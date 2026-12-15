@@ -1026,24 +1026,112 @@ const ER_EDGES: &[ErEdge] = &[
     },
 ];
 
-/// Full card height of `t`, header band plus one row per column plus
-/// bottom padding — the design-space twin of the Electron reference's
-/// `tableHeight`.
-fn er_table_height(t: &ErTable) -> f32 {
+/// `t`'s card height in raw design-space units (the Electron reference's
+/// own `tableHeight`), used only by [`DbClientApp::er_edge_ops`] to
+/// decide whether an edge leaves a table's side or its top/bottom — a
+/// direction call, not a paint position, so the much larger x/y gaps
+/// between tables than any [`er_card_height`] adjustment make this
+/// design-space approximation harmless there.
+fn er_table_design_height(t: &ErTable) -> f32 {
     ER_HEADER_H + t.columns.len() as f32 * ER_ROW_H + ER_PADDING_BOTTOM
 }
 
-/// Vertical center of `column_name`'s row within `t`, relative to
-/// `t`'s own top edge — where a FK edge attaches. Falls back to the
-/// first row if the name isn't found (should not happen for an
-/// [`ER_EDGES`] entry naming a real column).
-fn er_column_row_center_y(t: &ErTable, column_name: &str) -> f32 {
+/// Character budget reserved for the widest content a column's
+/// name/type pair could need, used only by [`er_min_card_width`] — not a
+/// font metric, just a fixed per-character slot wide enough for the
+/// gutter/gap math there to read clearly.
+const ER_NAME_TYPE_GAP_CHARS: f32 = 2.0;
+const ER_SIDE_PAD_CHARS: f32 = 1.0;
+const ER_MARKER_GUTTER_CHARS: f32 = 3.0;
+/// Hard ceiling on [`er_min_card_width`]'s own return value — this
+/// bounds only the *computed-from-content* minimum, never `t.width *
+/// scale` itself (which keeps growing at a GUI backend's own zoom the
+/// same way it always could), so a pathological case (very long column
+/// names) can't make one table dominate the whole canvas.
+const ER_MAX_CARD_WIDTH: f32 = 400.0;
+
+/// The narrowest already-scaled local width that still fits every
+/// column's name/type pair in full at `char_w`, up to [`ER_MAX_CARD_WIDTH`].
+///
+/// `t.width * scale` alone (the Electron reference's own fixed pixel
+/// value, scaled) assumes roughly one design unit per *pixel* — fine on
+/// a GUI backend, where `char_w` is a real small glyph advance. On TUI,
+/// `char_w` is `1.0` raw character cells, a far *larger* fraction of the
+/// same scaled width, so the same design-space number holds noticeably
+/// fewer characters there. [`er_card_width`] takes the larger of this
+/// and `t.width * scale`, fixing TUI without changing anything on GUI,
+/// where this computed minimum is already smaller than `t.width * scale`
+/// and the `max` is a no-op.
+fn er_min_card_width(table: &ErTable, char_w: f32) -> f32 {
+    let max_name = table
+        .columns
+        .iter()
+        .map(|c| c.name.chars().count())
+        .max()
+        .unwrap_or(0) as f32;
+    let max_type = table
+        .columns
+        .iter()
+        .map(|c| c.ty.chars().count())
+        .max()
+        .unwrap_or(0) as f32;
+    let needed_chars = ER_SIDE_PAD_CHARS * 2.0
+        + ER_MARKER_GUTTER_CHARS
+        + max_name
+        + ER_NAME_TYPE_GAP_CHARS
+        + max_type;
+    (needed_chars * char_w).min(ER_MAX_CARD_WIDTH)
+}
+
+/// `t`'s effective card width, in already-scaled local units like
+/// [`er_card_height`] — see [`er_min_card_width`]'s own doc for why this
+/// can exceed `t.width * scale`.
+fn er_card_width(t: &ErTable, scale: f32, char_w: f32) -> f32 {
+    (t.width * scale).max(er_min_card_width(t, char_w))
+}
+
+/// `t`'s effective card height at `scale`, in already-scaled local
+/// units — header band, the first-row clearance, one row per column
+/// and bottom padding, each sized the same way [`DbClientApp::er_table_ops`]
+/// sizes them so the card is never taller than what it actually paints
+/// (unlike the fixed proportional estimate this replaced, which left
+/// blank space at the bottom once the header/row clamps below made the
+/// painted content shorter than it assumed).
+fn er_card_height(t: &ErTable, scale: f32, is_cell_grid: bool) -> f32 {
+    let header_h = if is_cell_grid {
+        1.0
+    } else {
+        ER_HEADER_H * scale
+    };
+    let row_h = if is_cell_grid { 1.0 } else { ER_ROW_H * scale };
+    let content_pad_top = (4.0 * scale).max(if is_cell_grid { 1.0 } else { 0.0 });
+    let bottom_pad = if is_cell_grid {
+        1.0
+    } else {
+        ER_PADDING_BOTTOM * scale
+    };
+    header_h + content_pad_top + t.columns.len() as f32 * row_h + bottom_pad
+}
+
+/// Vertical center of `column_name`'s row within `t`'s card, in
+/// already-scaled local units relative to the card's own top edge —
+/// where a FK edge attaches. Falls back to the first row if the name
+/// isn't found (should not happen for an [`ER_EDGES`] entry naming a
+/// real column).
+fn er_column_row_center(t: &ErTable, column_name: &str, scale: f32, is_cell_grid: bool) -> f32 {
     let idx = t
         .columns
         .iter()
         .position(|c| c.name == column_name)
         .unwrap_or(0);
-    ER_HEADER_H + idx as f32 * ER_ROW_H + ER_ROW_H / 2.0
+    let header_h = if is_cell_grid {
+        1.0
+    } else {
+        ER_HEADER_H * scale
+    };
+    let row_h = if is_cell_grid { 1.0 } else { ER_ROW_H * scale };
+    let content_pad_top = (4.0 * scale).max(if is_cell_grid { 1.0 } else { 0.0 });
+    header_h + content_pad_top + idx as f32 * row_h + row_h / 2.0
 }
 
 // ─── Widget ids ──────────────────────────────────────────────────────────
@@ -7042,12 +7130,18 @@ impl DbClientApp {
         // instead of the Electron reference's taller proportional one.
         let is_cell_grid = line_h <= 1.5;
         let mut ops = Vec::new();
+        // Local to the canvas's own (0, 0) top-left, like every other op
+        // here (`er_to_local`'s own doc) — `rect` itself is the canvas's
+        // *absolute* screen position, not a local origin. Using it
+        // directly offset this fill by the canvas's own screen position,
+        // leaving a band of whatever the frame clear used along the
+        // canvas's own left/top edges instead of this fill's colour.
         ops.push(DrawOp::Rect {
-            rect: Self::snap_rect_to_whole_cells(rect),
+            rect: Self::snap_rect_to_whole_cells(Rect::new(0.0, 0.0, rect.width, rect.height)),
             color: bg,
         });
         for edge in ER_EDGES {
-            self.er_edge_ops(rect, edge, scale, &mut ops);
+            self.er_edge_ops(rect, edge, scale, char_w, is_cell_grid, &mut ops);
         }
         for table in ER_TABLES {
             self.er_table_ops(rect, table, scale, char_w, is_cell_grid, &mut ops);
@@ -7109,6 +7203,22 @@ impl DbClientApp {
         Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
     }
 
+    /// Intersects `r` with the canvas's own `(0, 0, canvas_w, canvas_h)`
+    /// bounds, or `None` if there is no overlap at all. See
+    /// [`DbClientApp::er_table_ops`]'s own comment for why declaring a
+    /// rect already clipped to what is actually visible matters
+    /// specifically for the whole-cell fast path.
+    fn clip_to_canvas(r: Rect, canvas_w: f32, canvas_h: f32) -> Option<Rect> {
+        let x0 = r.x.max(0.0);
+        let y0 = r.y.max(0.0);
+        let x1 = (r.x + r.width).min(canvas_w);
+        let y1 = (r.y + r.height).min(canvas_h);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+    }
+
     /// Draws one [`ErTable`] card: a rounded panel, a colored header bar
     /// with the table name, and one row per column with a key-icon
     /// marker on PK columns and an arrow marker on FK columns — matching
@@ -7126,9 +7236,13 @@ impl DbClientApp {
         let card = Rect::new(
             top_left.x,
             top_left.y,
-            table.width * scale,
-            er_table_height(table) * scale,
+            er_card_width(table, scale, char_w),
+            er_card_height(table, scale, is_cell_grid),
         );
+        if Self::clip_to_canvas(card, rect.width, rect.height).is_none() {
+            // Entirely scrolled/zoomed out of view — nothing to paint.
+            return;
+        }
         let header_h = if is_cell_grid {
             1.0_f32.min(card.height)
         } else {
@@ -7150,22 +7264,39 @@ impl DbClientApp {
         // unintended seam instead, so the border here wraps the body
         // only — matching what the reference actually looks like, not
         // what it literally draws.
-        let body_cells = Self::snap_rect_to_whole_cells(body);
-        ops.push(DrawOp::RoundedRect {
-            rect: Self::snap_rect_to_whole_cells(card),
-            radius: (6.0 * scale).max(1.0),
-            color: Color::rgb(31, 31, 31),
-        });
-        ops.push(DrawOp::StrokeRect {
-            rect: body_cells,
-            color: Color::rgb(60, 60, 60),
-            stroke_width: 1.0,
-        });
+        //
+        // Every rect below is clipped to the canvas's own visible
+        // bounds before being snapped to whole cells: the TUI painter's
+        // whole-cell fast path (crisp solid fill / box-drawing border)
+        // requires the *declared* rect to already sit fully inside its
+        // clip (`paint_cells.rs`'s own `clip_contains_span`), so an
+        // unclipped rect that is merely partially visible — scrolled or
+        // zoomed so its header sits above row 0, say — falls back to the
+        // braille degrade for its *entire* extent, including the part
+        // that is on screen. That showed up as a card's header/border
+        // vanishing while panning or zooming, intermittently, rather
+        // than staying crisp for whatever part of it remained in view.
+        if let Some(card_visible) = Self::clip_to_canvas(card, rect.width, rect.height) {
+            ops.push(DrawOp::RoundedRect {
+                rect: Self::snap_rect_to_whole_cells(card_visible),
+                radius: (6.0 * scale).max(1.0),
+                color: Color::rgb(31, 31, 31),
+            });
+        }
+        if let Some(body_visible) = Self::clip_to_canvas(body, rect.width, rect.height) {
+            ops.push(DrawOp::StrokeRect {
+                rect: Self::snap_rect_to_whole_cells(body_visible),
+                color: Color::rgb(60, 60, 60),
+                stroke_width: 1.0,
+            });
+        }
 
-        ops.push(DrawOp::Rect {
-            rect: Self::snap_rect_to_whole_cells(header),
-            color: Color::rgb(0, 120, 212),
-        });
+        if let Some(header_visible) = Self::clip_to_canvas(header, rect.width, rect.height) {
+            ops.push(DrawOp::Rect {
+                rect: Self::snap_rect_to_whole_cells(header_visible),
+                color: Color::rgb(0, 120, 212),
+            });
+        }
         ops.push(DrawOp::StyledTextRun {
             rect: Rect::new(
                 header.x + 8.0 * scale,
@@ -7269,44 +7400,70 @@ impl DbClientApp {
     /// tables' facing sides, attached at the specific FK/PK column row
     /// on each end, with a small dot at either end — matching the
     /// Electron reference's `drawEdge`.
-    fn er_edge_ops(&self, rect: Rect, edge: &ErEdge, scale: f32, ops: &mut Vec<DrawOp>) {
+    fn er_edge_ops(
+        &self,
+        rect: Rect,
+        edge: &ErEdge,
+        scale: f32,
+        char_w: f32,
+        is_cell_grid: bool,
+        ops: &mut Vec<DrawOp>,
+    ) {
         let Some(from) = ER_TABLES.iter().find(|t| t.id == edge.from_table) else {
             return;
         };
         let Some(to) = ER_TABLES.iter().find(|t| t.id == edge.to_table) else {
             return;
         };
-        let from_h = er_table_height(from);
-        let to_h = er_table_height(to);
+        // Origin plus effective size, all in already-scaled local units
+        // — [`er_card_width`]/[`er_card_height`] can exceed the design-
+        // space `table.width`/a simple `er_table_height(t) * scale` (see
+        // their own docs), so an edge computed from those stale design-
+        // space numbers would attach outside the card it is meant to
+        // touch. `dx`/`dy` only decide which side the edge leaves from,
+        // where the much larger x-gap between tables than any width
+        // adjustment makes the design-space approximation harmless.
+        let from_origin = self.er_to_local(rect, Point::new(from.x, from.y));
+        let to_origin = self.er_to_local(rect, Point::new(to.x, to.y));
+        let from_w = er_card_width(from, scale, char_w);
+        let to_w = er_card_width(to, scale, char_w);
+        let from_h = er_card_height(from, scale, is_cell_grid);
+        let to_h = er_card_height(to, scale, is_cell_grid);
         let dx = (to.x + to.width / 2.0) - (from.x + from.width / 2.0);
-        let dy = (to.y + to_h / 2.0) - (from.y + from_h / 2.0);
+        let dy = (to.y + er_table_design_height(to) / 2.0)
+            - (from.y + er_table_design_height(from) / 2.0);
 
-        let (p1, p2) = if dx.abs() >= dy.abs() {
-            let from_y = from.y + er_column_row_center_y(from, edge.from_col);
-            let to_y = to.y + er_column_row_center_y(to, edge.to_col);
+        let (a, b) = if dx.abs() >= dy.abs() {
+            let from_y =
+                from_origin.y + er_column_row_center(from, edge.from_col, scale, is_cell_grid);
+            let to_y = to_origin.y + er_column_row_center(to, edge.to_col, scale, is_cell_grid);
             if dx >= 0.0 {
                 (
-                    Point::new(from.x + from.width, from_y),
-                    Point::new(to.x, to_y),
+                    Point::new(from_origin.x + from_w, from_y),
+                    Point::new(to_origin.x, to_y),
                 )
             } else {
                 (
-                    Point::new(from.x, from_y),
-                    Point::new(to.x + to.width, to_y),
+                    Point::new(from_origin.x, from_y),
+                    Point::new(to_origin.x + to_w, to_y),
                 )
             }
         } else {
-            let from_x = from.x + from.width / 2.0;
-            let to_x = to.x + to.width / 2.0;
+            let from_x = from_origin.x + from_w / 2.0;
+            let to_x = to_origin.x + to_w / 2.0;
             if dy >= 0.0 {
-                (Point::new(from_x, from.y + from_h), Point::new(to_x, to.y))
+                (
+                    Point::new(from_x, from_origin.y + from_h),
+                    Point::new(to_x, to_origin.y),
+                )
             } else {
-                (Point::new(from_x, from.y), Point::new(to_x, to.y + to_h))
+                (
+                    Point::new(from_x, from_origin.y),
+                    Point::new(to_x, to_origin.y + to_h),
+                )
             }
         };
 
-        let a = self.er_to_local(rect, p1);
-        let b = self.er_to_local(rect, p2);
         let mid_x = (a.x + b.x) / 2.0;
         ops.push(DrawOp::Bezier {
             from: a,

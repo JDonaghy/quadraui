@@ -15967,7 +15967,7 @@ fn db_client_app_er_diagram_edge_lines_match_the_canvas_background() {
 /// actually starts (not the nominal half-card split), so the two never
 /// collide.
 #[test]
-fn db_client_app_er_diagram_long_column_text_clips_instead_of_overlapping() {
+fn db_client_app_er_diagram_cards_are_wide_enough_for_every_column_to_fit_untruncated() {
     let app = DbClientApp::new();
     let config = app.config();
     let mut driver = driver_with_shell(app, config, 120, 40);
@@ -15982,11 +15982,20 @@ fn db_client_app_er_diagram_long_column_text_clips_instead_of_overlapping() {
     driver.press_named(NamedKey::Enter);
 
     let screen = driver.screen();
+    // Longest name/type pairs across the mock tables — `er_card_width`
+    // sizes each card from its own longest column, so every one of
+    // these should show in full rather than truncating with an `…`.
+    for needle in ["created_at", "TIMESTAMP", "placed_at", "total_cents"] {
+        assert!(
+            screen.contains(needle),
+            "\"{needle}\" should display in full now that the card is \
+             sized to fit it, not truncated:\n{screen}"
+        );
+    }
     assert!(
-        screen.contains('…'),
-        "a long column name/type (e.g. \"created_at\"/\"TIMESTAMP\") should \
-         truncate with an ellipsis rather than overlapping the next \
-         column:\n{screen}"
+        !screen.contains('…'),
+        "nothing in this mock data is long enough to need truncation \
+         once the card is sized to fit it:\n{screen}"
     );
     assert!(
         !screen.contains("created_atTIMESTAMP") && !screen.contains("placed_atTIMESTAMP"),
@@ -16086,5 +16095,59 @@ fn db_client_app_er_diagram_header_is_one_row_with_body_only_border() {
         border_row_bg, header_blue,
         "the body's own top border row should not carry the header's \
          blue fill — the border wraps the body only:\n{screen}"
+    );
+}
+
+/// Zooming into the ER diagram such that a table card is only partly
+/// within the canvas (its header scrolled above row 0, say) must not
+/// make its border vanish — `paint_cells.rs`'s whole-cell fast path
+/// (crisp box-drawing border) requires its *declared* rect to already
+/// sit fully inside the canvas's clip, so an undipped card rect that is
+/// merely partially visible fell back to the braille degrade for its
+/// entire extent, including the part on screen — intermittently, since
+/// it depends on the exact pan/zoom state. `er_table_ops` now clips
+/// each rect to the canvas's own visible bounds before declaring it, so
+/// the fast path always applies to whatever part is actually in view.
+#[test]
+fn db_client_app_er_diagram_card_keeps_a_crisp_border_when_partly_scrolled_out_of_view() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+    driver.ctrl_char('k');
+    let (x, y) = driver.find("Open ER diagram").unwrap_or_else(|| {
+        panic!(
+            "palette should list the Open ER diagram action:\n{}",
+            driver.screen()
+        )
+    });
+    driver.click(x, y);
+    driver.press_named(NamedKey::Enter);
+
+    // Zoom in anchored near the top of the canvas, repeatedly — this
+    // reliably pans a card's header above the canvas's own top edge
+    // while leaving its body partly visible, the scenario that used to
+    // drop the border entirely.
+    let center = Point::new(65.0, 22.0);
+    for _ in 0..10 {
+        driver.dispatch(UiEvent::Scroll {
+            widget: None,
+            delta: quadraui::ScrollDelta { x: 0.0, y: 1.0 },
+            position: center,
+        });
+    }
+
+    let screen = driver.screen();
+    assert!(
+        driver.find("🔑").is_some(),
+        "a pk marker should still be on screen after zooming in:\n{screen}"
+    );
+    assert!(
+        screen.contains('┌')
+            || screen.contains('└')
+            || screen.contains('┐')
+            || screen.contains('┘'),
+        "a table card's border should still paint as real box-drawing \
+         glyphs after zooming such that it is only partly visible, not \
+         vanish entirely:\n{screen}"
     );
 }
