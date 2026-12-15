@@ -16362,6 +16362,9 @@ fn db_client_app_cmd_k_opens_the_palette() {
     assert!(
         driver.screen_contains("Compare schema..."),
         "Cmd+K must open the palette:\n{}",
+        driver.screen()
+    );
+}
 
 /// The New Connection dialog's connection-type radios sit on one row
 /// (`RadioGroup::inline`), and clicking one selects it.
