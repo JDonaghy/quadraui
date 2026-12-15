@@ -1357,6 +1357,7 @@ pub(crate) mod native_surface_paint {
     use crate::primitives::layout_metrics::{pixel_data_table_layout, TextMeasure};
     use crate::primitives::row_stack::stack_rows_from;
     use crate::primitives::scrollbar::Scrollbar;
+    use crate::style::Style;
     use crate::theme::Theme;
     use crate::types::{Decoration, StyledText};
 
@@ -1386,14 +1387,15 @@ pub(crate) mod native_surface_paint {
     }
 
     /// Shared paint context for [`paint_header`], [`paint_row`] and the
-    /// footer band: the table, its resolved layout, the theme, the rect
-    /// this frame paints into and its body row height. Every column
-    /// position derives from these, `h_scroll` shift included.
+    /// footer band: the table, its resolved layout, the theme, the style,
+    /// the rect this frame paints into and its body row height. Every
+    /// column position derives from these, `h_scroll` shift included.
     #[derive(Clone, Copy)]
     pub(crate) struct TablePaintCtx<'a> {
         pub table: &'a DataTable,
         pub layout: &'a DataTableLayout,
         pub theme: &'a Theme,
+        pub style: &'a Style,
         pub rect: Rect,
         pub line_height: f32,
     }
@@ -1442,7 +1444,7 @@ pub(crate) mod native_surface_paint {
         glyphs: Option<&DataTableGlyphs>,
         nerd_fonts_enabled: bool,
     ) {
-        let (table, theme, rect) = (ctx.table, ctx.theme, ctx.rect);
+        let (table, theme, style, rect) = (ctx.table, ctx.theme, ctx.style, ctx.rect);
         let header_height = ctx.layout.header_height;
         surface.surface_fill_rect(
             Rect::new(rect.x, rect.y, rect.width, header_height),
@@ -1473,11 +1475,16 @@ pub(crate) mod native_surface_paint {
             if rc.width <= 0.0 {
                 continue;
             }
+            // `style.text_transform` applied to the already-resolved
+            // title, before the sort glyph (not app text) is appended —
+            // the same already-resolved-text transform `Button`'s paint
+            // applies to its own label.
+            let title = style.text_transform.apply(&col.title);
             let title = match &table.sort {
                 Some((si, dir)) if *si == col_idx => {
-                    format!("{} {}", col.title, sort_glyph(dir))
+                    format!("{} {}", title, sort_glyph(dir))
                 }
-                _ => col.title.clone(),
+                _ => title.into_owned(),
             };
             let cell = ctx.content_rect(rc, rect.y, header_height);
 
@@ -1518,6 +1525,7 @@ pub(crate) mod native_surface_paint {
     pub(crate) fn paint_cell(
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        style: &Style,
         cell: Option<&StyledText>,
         cell_rect: Rect,
         align: ColumnAlign,
@@ -1529,6 +1537,12 @@ pub(crate) mod native_surface_paint {
         if cell_rect.width <= 0.0 {
             return;
         }
+        // `style.text_transform` mapped over each span's own text before
+        // any measuring/painting below ever sees it — the same per-span
+        // mapping `TreeView`'s row-text painter applies, since a cell is
+        // a `StyledText` rather than a plain `String`.
+        let styled = style.text_transform.apply_to_styled_text(styled);
+        let styled = &*styled;
         let (col_x, col_w) = (cell_rect.x, cell_rect.width);
         surface.surface_push_clip(cell_rect);
 
@@ -1656,6 +1670,7 @@ pub(crate) mod native_surface_paint {
             paint_cell(
                 surface,
                 theme,
+                ctx.style,
                 row.cells.get(col_idx),
                 ctx.content_rect(rc, row_y, line_height),
                 align,
@@ -1744,6 +1759,7 @@ pub(crate) mod native_surface_paint {
         table: &DataTable,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        style: &Style,
         rect: Rect,
         line_height: f32,
         state: &DataTablePaintState,
@@ -1759,6 +1775,7 @@ pub(crate) mod native_surface_paint {
             table,
             surface,
             theme,
+            style,
             rect,
             line_height,
             state,
@@ -1780,6 +1797,7 @@ pub(crate) mod native_surface_paint {
         table: &DataTable,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        style: &Style,
         rect: Rect,
         line_height: f32,
         state: &DataTablePaintState,
@@ -1791,6 +1809,7 @@ pub(crate) mod native_surface_paint {
             table,
             surface,
             theme,
+            style,
             rect,
             line_height,
             state,
@@ -1818,6 +1837,7 @@ pub(crate) mod native_surface_paint {
         table: &DataTable,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        style: &Style,
         rect: Rect,
         line_height: f32,
         state: &DataTablePaintState,
@@ -1843,6 +1863,7 @@ pub(crate) mod native_surface_paint {
             table,
             layout: &layout,
             theme,
+            style,
             rect,
             line_height,
         };
@@ -2099,6 +2120,7 @@ pub(crate) mod native_surface_paint {
                 &table,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(None),
@@ -2130,6 +2152,7 @@ pub(crate) mod native_surface_paint {
                 &unpadded,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(None),
@@ -2158,6 +2181,7 @@ pub(crate) mod native_surface_paint {
                 &padded,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(None),
@@ -2196,6 +2220,7 @@ pub(crate) mod native_surface_paint {
                 &table,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(None),
@@ -2224,6 +2249,7 @@ pub(crate) mod native_surface_paint {
                 &ascending,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(None),
@@ -2246,6 +2272,7 @@ pub(crate) mod native_surface_paint {
                 &descending,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(None),
@@ -2276,6 +2303,7 @@ pub(crate) mod native_surface_paint {
                 &ascending,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(None),
@@ -2298,6 +2326,7 @@ pub(crate) mod native_surface_paint {
                 &ascending,
                 &mut default_surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(None),
@@ -2325,6 +2354,7 @@ pub(crate) mod native_surface_paint {
                 &table,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(None),
@@ -2353,6 +2383,7 @@ pub(crate) mod native_surface_paint {
                 &table,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(Some(1)),
@@ -2378,6 +2409,7 @@ pub(crate) mod native_surface_paint {
                 &table,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(Some(0)),
@@ -2416,6 +2448,7 @@ pub(crate) mod native_surface_paint {
                 &table,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(None),
@@ -2458,6 +2491,7 @@ pub(crate) mod native_surface_paint {
                 &table,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(None),
@@ -2487,6 +2521,7 @@ pub(crate) mod native_surface_paint {
                 &table,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(None),
@@ -2515,6 +2550,7 @@ pub(crate) mod native_surface_paint {
                 &table,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 Rect::new(0.0, 0.0, 0.0, 100.0),
                 16.0,
                 &hover(None),
@@ -2537,6 +2573,7 @@ pub(crate) mod native_surface_paint {
                 &table,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(None),
@@ -2577,6 +2614,7 @@ pub(crate) mod native_surface_paint {
                 &table,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 rect,
                 16.0,
                 &hover(Some(1)),
@@ -2637,10 +2675,12 @@ pub(crate) mod native_surface_paint {
                         false
                     }
                 };
+            let style = Style::default();
             let ctx = TablePaintCtx {
                 table: &table,
                 layout: &layout,
                 theme: &theme,
+                style: &style,
                 rect,
                 line_height: 16.0,
             };
@@ -3115,6 +3155,7 @@ impl crate::primitive::Primitive for DataTable {
                 painted,
                 surface,
                 env.theme(),
+                env.style(),
                 layout.area,
                 layout.line_height,
                 &state,
@@ -3154,6 +3195,7 @@ impl crate::primitive::Primitive for DataTable {
             area,
             painted,
             env.theme(),
+            env.style(),
             &state,
             None,
             layout.nerd_fonts_enabled,
@@ -5402,6 +5444,7 @@ mod primitive_parity_tests {
             &table,
             &mut direct_surface,
             &theme,
+            &style,
             rect,
             ctx.line_height,
             &state,

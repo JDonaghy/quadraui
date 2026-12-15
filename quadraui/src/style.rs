@@ -177,6 +177,36 @@ impl TextTransform {
             TextTransform::Capitalize => std::borrow::Cow::Owned(capitalize_words(text)),
         }
     }
+
+    /// [`Self::apply`]'s counterpart for a widget whose row content is a
+    /// [`crate::types::StyledText`] (a list of spans) rather than one
+    /// plain string — a [`crate::primitives::tree::TreeRow::text`] or a
+    /// [`crate::primitives::data_table::DataRow::cells`] entry, neither of
+    /// which is a `String` like [`crate::Button::label`]. Maps [`Self::apply`]
+    /// over each span's own `text`, leaving that span's colour/attrs
+    /// (`fg`/`bg`/`bold`/`italic`/`underline`) untouched — the transform
+    /// changes what a span says, never how it looks. Borrows `text`
+    /// unchanged for [`TextTransform::None`], the same no-allocation
+    /// contract [`Self::apply`] itself documents.
+    #[must_use]
+    pub fn apply_to_styled_text<'a>(
+        self,
+        text: &'a crate::types::StyledText,
+    ) -> std::borrow::Cow<'a, crate::types::StyledText> {
+        if matches!(self, TextTransform::None) {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        std::borrow::Cow::Owned(crate::types::StyledText {
+            spans: text
+                .spans
+                .iter()
+                .map(|span| crate::types::StyledSpan {
+                    text: self.apply(&span.text).into_owned(),
+                    ..span.clone()
+                })
+                .collect(),
+        })
+    }
 }
 
 /// [`TextTransform::Capitalize`]'s own logic: upper-cases the first
@@ -1294,6 +1324,40 @@ mod tests {
         let text = "Save Draft";
         assert!(matches!(
             TextTransform::None.apply(text),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    /// [`TextTransform::apply_to_styled_text`] maps the transform over
+    /// each span's own text, leaving every span's colour untouched.
+    #[test]
+    fn apply_to_styled_text_transforms_each_span_leaves_colour_alone() {
+        use crate::types::{Color, StyledSpan, StyledText};
+
+        let red = Color::rgb(200, 0, 0);
+        let text = StyledText {
+            spans: vec![
+                StyledSpan::with_fg("save", red),
+                StyledSpan::plain(" draft"),
+            ],
+        };
+        let out = TextTransform::Uppercase.apply_to_styled_text(&text);
+        assert_eq!(out.spans[0].text, "SAVE");
+        assert_eq!(out.spans[0].fg, Some(red));
+        assert_eq!(out.spans[1].text, " DRAFT");
+        assert_eq!(out.spans[1].fg, None);
+    }
+
+    /// `TextTransform::None` borrows the whole [`crate::types::StyledText`]
+    /// unchanged rather than allocating a new one — the `StyledText`
+    /// counterpart of [`text_transform_none_borrows_rather_than_allocates`].
+    #[test]
+    fn apply_to_styled_text_none_borrows_rather_than_allocates() {
+        use crate::types::StyledText;
+
+        let text = StyledText::plain("Save Draft");
+        assert!(matches!(
+            TextTransform::None.apply_to_styled_text(&text),
             std::borrow::Cow::Borrowed(_)
         ));
     }

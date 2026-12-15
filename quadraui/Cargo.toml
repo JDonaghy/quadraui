@@ -1085,6 +1085,16 @@ path = "examples/tui_text_transform.rs"
 required-features = ["tui"]
 
 [[example]]
+name = "tui_tree_text_transform"
+path = "examples/tui_tree_text_transform.rs"
+required-features = ["tui"]
+
+[[example]]
+name = "tui_data_table_text_transform"
+path = "examples/tui_data_table_text_transform.rs"
+required-features = ["tui"]
+
+[[example]]
 name = "tui_tooltip"
 path = "examples/tui_tooltip.rs"
 required-features = ["tui"]

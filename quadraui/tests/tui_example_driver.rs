@@ -105,6 +105,8 @@ mod context_menu_style_demo;
 mod controls;
 #[path = "../examples/common/data_table_app.rs"]
 mod data_table_app;
+#[path = "../examples/common/data_table_text_transform_demo.rs"]
+mod data_table_text_transform_demo;
 #[path = "../examples/common/db_client_app.rs"]
 mod db_client_app;
 #[path = "../examples/common/demo.rs"]
@@ -242,6 +244,8 @@ mod toast_actions_app;
 mod toast_app;
 #[path = "../examples/common/tooltip_demo.rs"]
 mod tooltip_demo;
+#[path = "../examples/common/tree_text_transform_demo.rs"]
+mod tree_text_transform_demo;
 #[path = "../examples/common/wide_tab_bar_demo.rs"]
 mod wide_tab_bar_demo;
 #[path = "../examples/common/window_control_demo.rs"]
@@ -271,6 +275,7 @@ use command_line_selection_demo::CommandLineSelectionDemo;
 use context_menu_style_demo::ContextMenuStyleDemo;
 use controls::ControlsApp;
 use data_table_app::DataTableApp;
+use data_table_text_transform_demo::DataTableTextTransformDemo;
 use db_client_app::DbClientApp;
 use demo::AppState;
 use dialog_table_demo::DialogTableDemo;
@@ -336,6 +341,7 @@ use text_transform_demo::TextTransformDemo;
 use toast_actions_app::ToastActionsApp;
 use toast_app::ToastApp;
 use tooltip_demo::TooltipDemo;
+use tree_text_transform_demo::TreeTextTransformDemo;
 use wide_tab_bar_demo::WideTabBarDemo;
 use window_control_demo::WindowControlDemo;
 use workspace_demo::WorkspaceDemo;
@@ -15435,5 +15441,62 @@ fn text_transform_demo_click_still_activates_a_transformed_button() {
         driver.screen_contains("Activated button 2"),
         "{}",
         driver.screen()
+    );
+}
+
+// ── `text_transform` on `TreeView` row labels (`tui_tree_text_transform`) ──
+
+/// The top (plain) tree paints its row labels unchanged; the bottom
+/// (`Uppercase`-overridden) tree paints the identical labels upper-cased
+/// — [`tree_text_transform_demo::TreeTextTransformDemo`]'s own doc for
+/// why both trees share the identical rows. Reverting the demo's
+/// `with_scoped_style` call to a bare `draw_dyn` makes the second
+/// assertion fail, because the pushed `Style::text_transform` would
+/// never reach `TreeView`'s own paint.
+#[test]
+fn tree_text_transform_demo_paints_the_bottom_tree_uppercased() {
+    let driver = TuiDriver::new(TreeTextTransformDemo::new(), 40, 10);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("save draft"),
+        "the plain tree's row label must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("SAVE DRAFT"),
+        "the Uppercase-overridden tree's row label must paint upper-cased:\n{screen}"
+    );
+}
+
+// ── `text_transform` on `DataTable` headers/cells
+// (`tui_data_table_text_transform`) ────────────────────────────────────────
+
+/// The top (plain) table paints its column headers and cell text
+/// unchanged; the bottom (`Uppercase`-overridden) table paints the
+/// identical header and cell text upper-cased —
+/// [`data_table_text_transform_demo::DataTableTextTransformDemo`]'s own
+/// doc for why both tables share identical columns/rows. Reverting the
+/// demo's `with_scoped_style` call to a bare `draw_dyn` makes the
+/// upper-cased assertions fail, because the pushed
+/// `Style::text_transform` would never reach `DataTable`'s own
+/// `paint_header`/`paint_cell`.
+#[test]
+fn data_table_text_transform_demo_paints_the_bottom_table_uppercased() {
+    let driver = TuiDriver::new(DataTableTextTransformDemo::new(), 40, 12);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("name") && driver.screen_contains("status"),
+        "the plain table's headers must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("pod-a") && driver.screen_contains("running"),
+        "the plain table's cell text must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("NAME") && driver.screen_contains("STATUS"),
+        "the Uppercase-overridden table's headers must paint upper-cased:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("POD-A") && driver.screen_contains("RUNNING"),
+        "the Uppercase-overridden table's cell text must paint upper-cased:\n{screen}"
     );
 }
