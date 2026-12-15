@@ -16381,7 +16381,7 @@ fn db_client_app_edit_menu_cuts_and_undoes_in_the_editor() {
     let (x, y) = driver.find(query).expect("editor text");
     driver.click(x, y);
 
-    let mut run_edit_command = |driver: &mut TuiDriver<_>, item: &str| {
+    let run_edit_command = |driver: &mut TuiDriver<_>, item: &str| {
         let (ex, ey) = driver.find("Edit").expect("Edit menu title");
         driver.click(ex, ey);
         driver.render();
