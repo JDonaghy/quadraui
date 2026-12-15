@@ -843,6 +843,11 @@ struct ErEdge {
 const ER_HEADER_H: f32 = 28.0;
 const ER_ROW_H: f32 = 22.0;
 const ER_PADDING_BOTTOM: f32 = 8.0;
+/// Design-space width reserved for a column's pk/fk marker, wide enough
+/// for the widest one ("🔑 ") — see [`DbClientApp::er_table_ops`]'s own
+/// comment on why every column's name starts at the same x regardless
+/// of whether it has a marker.
+const ER_MARKER_GUTTER: f32 = 20.0;
 const ER_MIN_SCALE: f32 = 0.4;
 const ER_MAX_SCALE: f32 = 2.5;
 /// Bounding box of [`ER_TABLES`]'s own hand-placed layout, with a
@@ -3189,6 +3194,19 @@ impl DbClientApp {
             // render every table's title/columns/key markers legibly
             // at — below it, content overflows the pane rather than
             // becoming unreadable in place.
+            //
+            // Deliberately not raised further: this floor only matters
+            // when the natural fit ratio is already *below* it, i.e.
+            // exactly when the pane is too small to comfortably hold
+            // the diagram — raising the floor directly increases
+            // overflow in precisely that case. Confirmed concretely:
+            // at 0.12 a card's whole-cell-aligned fast paths (crisp
+            // border, solid header fill) started missing their own
+            // clip-containment check against this driver's 120x40
+            // canvas and silently fell back to the braille degrade.
+            // Making the diagram genuinely roomier needs either a
+            // bigger pane or interactive zoom (`er_zoom`, already
+            // wired to scroll), not a bigger floor here.
             .max(0.1)
     }
 
@@ -4869,6 +4887,7 @@ impl ShellApp for DbClientApp {
                     canvas_rect,
                     backend.theme().background,
                     backend.char_width(),
+                    backend.line_height(),
                 );
                 backend.draw_primitive(canvas_rect, &canvas);
             }
@@ -7011,8 +7030,17 @@ impl DbClientApp {
     /// every braille-degraded edge line and column row. Declaring this
     /// fill first (`canvas.rs`'s own "background fill declared before a
     /// label" pattern) makes both agree.
-    fn build_er_canvas(&self, rect: Rect, bg: Color, char_w: f32) -> Canvas {
+    fn build_er_canvas(&self, rect: Rect, bg: Color, char_w: f32, line_h: f32) -> Canvas {
         let scale = self.er_effective_scale(rect);
+        // `Backend::line_height()` is a `1.0` sentinel on TUI (raw
+        // character cells) and a real pixel line height on GUI backends
+        // (same sentinel `with_os_nerd_fonts_guess`'s own doc and this
+        // file's `row_height`/`cell_padding_x` comments already rely on).
+        // A coarse character grid can't show a tall header as a smooth
+        // bar the way a pixel surface can — it reads as several mostly
+        // blank rows of blue instead — so TUI gets a one-row header
+        // instead of the Electron reference's taller proportional one.
+        let is_cell_grid = line_h <= 1.5;
         let mut ops = Vec::new();
         ops.push(DrawOp::Rect {
             rect: Self::snap_rect_to_whole_cells(rect),
@@ -7022,7 +7050,7 @@ impl DbClientApp {
             self.er_edge_ops(rect, edge, scale, &mut ops);
         }
         for table in ER_TABLES {
-            self.er_table_ops(rect, table, scale, char_w, &mut ops);
+            self.er_table_ops(rect, table, scale, char_w, is_cell_grid, &mut ops);
         }
         Canvas {
             id: WidgetId::new(ER_CANVAS_ID),
@@ -7091,6 +7119,7 @@ impl DbClientApp {
         table: &ErTable,
         scale: f32,
         char_w: f32,
+        is_cell_grid: bool,
         ops: &mut Vec<DrawOp>,
     ) {
         let top_left = self.er_to_local(rect, Point::new(table.x, table.y));
@@ -7100,24 +7129,39 @@ impl DbClientApp {
             table.width * scale,
             er_table_height(table) * scale,
         );
-        // Snapped separately from the unsnapped `card` used below for header
-        // height and row math: the whole-cell-aligned fill/border this feeds
-        // is what lets Canvas's TUI painter (`paint_cells.rs`) paint a crisp
-        // solid background and box-drawing border instead of braille dots.
-        let card_cells = Self::snap_rect_to_whole_cells(card);
+        let header_h = if is_cell_grid {
+            1.0_f32.min(card.height)
+        } else {
+            (ER_HEADER_H * scale).min(card.height)
+        };
+        let header = Rect::new(card.x, card.y, card.width, header_h);
+        let body = Rect::new(
+            card.x,
+            card.y + header_h,
+            card.width,
+            (card.height - header_h).max(0.0),
+        );
+        // The Electron reference's own `drawTable` strokes the *whole*
+        // card (header included) before painting the header fill over
+        // it, so the border only survives as a barely-visible sliver of
+        // canvas antialiasing around the bright blue header — a pixel
+        // effect a character cell can't reproduce. A box-drawing line
+        // crossing through a solid-colour header reads as a loud,
+        // unintended seam instead, so the border here wraps the body
+        // only — matching what the reference actually looks like, not
+        // what it literally draws.
+        let body_cells = Self::snap_rect_to_whole_cells(body);
         ops.push(DrawOp::RoundedRect {
-            rect: card_cells,
+            rect: Self::snap_rect_to_whole_cells(card),
             radius: (6.0 * scale).max(1.0),
             color: Color::rgb(31, 31, 31),
         });
         ops.push(DrawOp::StrokeRect {
-            rect: card_cells,
+            rect: body_cells,
             color: Color::rgb(60, 60, 60),
             stroke_width: 1.0,
         });
 
-        let header_h = (ER_HEADER_H * scale).min(card.height);
-        let header = Rect::new(card.x, card.y, card.width, header_h);
         ops.push(DrawOp::Rect {
             rect: Self::snap_rect_to_whole_cells(header),
             color: Color::rgb(0, 120, 212),
@@ -7137,8 +7181,23 @@ impl DbClientApp {
         });
 
         let row_h = ER_ROW_H * scale;
+        // A fixed gutter wide enough for the widest marker ("🔑 ") so
+        // every column's name starts at the same x whether or not it has
+        // one — the Electron reference's own `fillText` always draws at
+        // the same `t.x + 10`, with the marker simply prefixed into that
+        // same string; reproducing that literally here would let a
+        // pk/fk row's marker shift its name text relative to an
+        // unmarked row's, which is the indent mismatch this avoids.
+        let gutter_w = ER_MARKER_GUTTER * scale;
+        // Clearance between the body's own top border line and the
+        // first data row — without it, a one-row `header_h` (the
+        // cell-grid case above) leaves row 0 landing exactly on the
+        // border's top edge, so its text and the border's horizontal
+        // line paint into the very same cells (declared-order painting
+        // has no notion of "leave this row alone").
+        let content_pad_top = (4.0 * scale).max(if is_cell_grid { 1.0 } else { 0.0 });
         for (i, col) in table.columns.iter().enumerate() {
-            let row_y = card.y + header_h + i as f32 * row_h;
+            let row_y = body.y + content_pad_top + i as f32 * row_h;
             if i % 2 == 1 {
                 // Snapped to whole cells so this reads as a flat subtle
                 // tint on TUI (`canvas.rs`'s own fast path), not braille
@@ -7156,9 +7215,9 @@ impl DbClientApp {
                 });
             }
             let marker = if col.pk {
-                "\u{1f511} "
+                "\u{1f511}"
             } else if col.fk {
-                "\u{21b3} "
+                "\u{21b3}"
             } else {
                 ""
             };
@@ -7169,25 +7228,32 @@ impl DbClientApp {
             } else {
                 Color::rgb(204, 204, 204)
             };
-            // Available width is measured from the text's own start (past
-            // the `8.0 * scale` left padding), not from `card.x` — the
-            // type column starts at `card.x + card.width * 0.55`
-            // regardless of that padding, so a width measured from
-            // `card.x` overstates how much room the name text actually
-            // has before the type column's own text starts overwriting
-            // it (declared-order Pass 2 painting has no per-op clip to
-            // stop that, this file's `truncate_to_width` is what does).
-            let name_width = (card.width * 0.55 - 8.0 * scale).max(1.0);
-            let name_text =
-                Self::truncate_to_width(&format!("{marker}{}", col.name), name_width, char_w);
+            if !marker.is_empty() {
+                ops.push(DrawOp::TextRun {
+                    rect: Rect::new(card.x + 8.0 * scale, row_y, gutter_w, row_h),
+                    text: marker.to_string(),
+                    color: name_color,
+                });
+            }
+            // Available width is measured from the text's own start
+            // (past the left padding and marker gutter), not from
+            // `card.x` — the type column starts at
+            // `card.x + card.width * 0.6` regardless of that padding, so
+            // a width measured from `card.x` overstates how much room
+            // the name text actually has before the type column's own
+            // text starts overwriting it (declared-order Pass 2 painting
+            // has no per-op clip to stop that, this file's own
+            // `truncate_to_width` is what does).
+            let name_x = card.x + 8.0 * scale + gutter_w;
+            let name_width = (card.width * 0.6 - 8.0 * scale - gutter_w).max(1.0);
             ops.push(DrawOp::TextRun {
-                rect: Rect::new(card.x + 8.0 * scale, row_y, name_width, row_h),
-                text: name_text,
+                rect: Rect::new(name_x, row_y, name_width, row_h),
+                text: Self::truncate_to_width(col.name, name_width, char_w),
                 color: name_color,
             });
-            let ty_width = (card.width * 0.45 - 8.0 * scale).max(1.0);
+            let ty_width = (card.width * 0.4 - 8.0 * scale).max(1.0);
             ops.push(DrawOp::TextRun {
-                rect: Rect::new(card.x + card.width * 0.55, row_y, ty_width, row_h),
+                rect: Rect::new(card.x + card.width * 0.6, row_y, ty_width, row_h),
                 text: Self::truncate_to_width(col.ty, ty_width, char_w),
                 color: Color::rgb(157, 157, 157),
             });

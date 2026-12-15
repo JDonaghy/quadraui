@@ -15994,3 +15994,59 @@ fn db_client_app_er_diagram_long_column_text_clips_instead_of_overlapping() {
          type column's text with no boundary between them:\n{screen}"
     );
 }
+
+/// The ER diagram's table header is a single solid-blue row — not the
+/// several-rows-tall bar a coarse character grid would otherwise degrade
+/// [`ER_HEADER_H`]'s taller, GUI-proportional height into — with the
+/// body's box-drawing border starting immediately below it, not around
+/// it: the row directly above the first data row shows the header's
+/// blue fill clear across the card, and the row directly above *that*
+/// does not (the pre-fix regression this test pins: a one-row header
+/// with no clearance let row 0's own text land exactly on the body's
+/// top border line, corrupting both).
+#[test]
+fn db_client_app_er_diagram_header_is_one_row_with_body_only_border() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+    driver.ctrl_char('k');
+    let (x, y) = driver.find("Open ER diagram").unwrap_or_else(|| {
+        panic!(
+            "palette should list the Open ER diagram action:\n{}",
+            driver.screen()
+        )
+    });
+    driver.click(x, y);
+    driver.press_named(NamedKey::Enter);
+
+    let screen = driver.screen();
+    let (px, py) = driver
+        .find("🔑")
+        .unwrap_or_else(|| panic!("a pk marker should be painted:\n{screen}"));
+    // One row above the pk marker's own row is the body's top border;
+    // one row above that is the header. Well right of the marker (past
+    // its own glyph and the "id" label) stays inside the card but clear
+    // of any text, so it shows the row's plain fill colour.
+    let probe_col = px as u16 + 8;
+    let header_row = py as u16 - 2;
+    let border_row = py as u16 - 1;
+    let header_bg = driver
+        .style_at(probe_col, header_row)
+        .expect("the header row should be on screen")
+        .bg;
+    let border_row_bg = driver
+        .style_at(probe_col, border_row)
+        .expect("the border row should be on screen")
+        .bg;
+    let header_blue = quadraui::tui::testing::Color::Rgb(0, 120, 212);
+    assert_eq!(
+        header_bg, header_blue,
+        "the row above the body's top border should be the header's \
+         solid blue fill:\n{screen}"
+    );
+    assert_ne!(
+        border_row_bg, header_blue,
+        "the body's own top border row should not carry the header's \
+         blue fill — the border wraps the body only:\n{screen}"
+    );
+}
