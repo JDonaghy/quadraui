@@ -554,12 +554,13 @@ impl Primitive for Form {
             all(feature = "macos", target_os = "macos")
         ))]
         {
-            super::native_surface_paint::paint(
+            super::native_surface_paint::paint_with_feedback(
                 &painted,
                 &layout.layout,
                 surface,
                 theme,
                 crate::Point::new(layout.area.x, layout.area.y),
+                self.stepper_feedback(env),
             );
             for (field_idx, toolbar_layout) in &layout.toolbars {
                 let Some(FieldKind::Toolbar(toolbar)) =
@@ -594,11 +595,39 @@ impl Primitive for Form {
         let theme = env.theme();
         let area = crate::tui::backend::q_rect_to_ratatui(layout.area);
         let painted = self.with_painted_edit(env);
-        super::cell_paint::draw_form(cells, area, &painted, theme);
+        super::cell_paint::draw_form_with_feedback(
+            cells,
+            area,
+            &painted,
+            theme,
+            self.stepper_feedback(env),
+        );
     }
 }
 
 impl Form {
+    /// The stepper feedback `env` carries for this form's embedded
+    /// `NumberInput` fields: [`Interactive::sub_regions`] publishes each
+    /// stepper as its own sub-region, so the runtime's hover and press
+    /// addresses name it.
+    fn stepper_feedback(&self, env: &crate::PaintEnv) -> super::FormStepperFeedback {
+        let stops = super::focus_order(self);
+        let resolve = |sub: Option<SubTarget>| {
+            let rel = sub?.0.checked_sub(SUB_ITEM_BASE)?;
+            let stop = (rel / SUB_ITEMS_PER_ROW) as usize;
+            let stepper = match rel % SUB_ITEMS_PER_ROW {
+                SUB_STEPPER_INCREMENT => crate::primitives::number_input::Stepper::Increment,
+                SUB_STEPPER_DECREMENT => crate::primitives::number_input::Stepper::Decrement,
+                _ => return None,
+            };
+            Some((*stops.get(stop)?, stepper))
+        };
+        super::FormStepperFeedback {
+            hovered: resolve(env.hovered_sub(&self.id)),
+            pressed: resolve(env.pressed_sub(&self.id)),
+        }
+    }
+
     /// This form as its painter shows it: [`Self::live`] over the
     /// persistent [`FormState`] and the focus `env` carries.
     fn with_painted_edit(&self, env: &crate::PaintEnv) -> std::borrow::Cow<'_, Self> {
@@ -2325,10 +2354,12 @@ impl Interactive for Form {
     /// [`super::focus_order`] so a sub-target and a focus stop name the
     /// same field — then one per item of a multi-item row, after every
     /// row, so the more specific item region wins over the row it sits
-    /// in.
+    /// in. A `NumberInput` field's two stepper buttons come first of all,
+    /// so the pointer on one names it rather than the control around it.
     fn sub_regions(&self, layout: &FormPrimitiveLayout) -> Vec<(Rect, SubTarget)> {
         let stops = super::focus_order(self);
         let mut regions: Vec<(Rect, SubTarget)> = Vec::new();
+        let mut steppers: Vec<(Rect, SubTarget)> = Vec::new();
         let mut items: Vec<(Rect, SubTarget)> = Vec::new();
         for (i, id) in stops.iter().enumerate() {
             let Some(vf) = layout.visible_field(id) else {
@@ -2338,9 +2369,28 @@ impl Interactive for Form {
                 items.push((*rect, SubTarget(sub_item(i, item_idx))));
             }
             regions.push((vf.bounds, SubTarget(i as u64)));
+            if let Some((_, FieldKind::NumberInput(number))) = self
+                .fields
+                .iter()
+                .find(|f| f.id == *id)
+                .map(|f| (f.id, &f.kind))
+            {
+                if let Some((_, rect)) = vf.item_bounds.first() {
+                    let n = number.layout(*rect);
+                    steppers.push((
+                        n.increment,
+                        SubTarget(sub_item(i, SUB_STEPPER_INCREMENT as usize)),
+                    ));
+                    steppers.push((
+                        n.decrement,
+                        SubTarget(sub_item(i, SUB_STEPPER_DECREMENT as usize)),
+                    ));
+                }
+            }
         }
-        items.extend(regions);
-        items
+        steppers.extend(items);
+        steppers.extend(regions);
+        steppers
     }
 }
 
@@ -2500,6 +2550,10 @@ const SUB_ITEM_BASE: u64 = 1 << 32;
 /// Item tags reserved per row, so row `n`'s items can never collide
 /// with row `n + 1`'s.
 const SUB_ITEMS_PER_ROW: u64 = 1 << 16;
+/// Item tags of a `NumberInput` field's two steppers, at the top of the
+/// per-row range so they never collide with a real item index.
+const SUB_STEPPER_INCREMENT: u64 = SUB_ITEMS_PER_ROW - 2;
+const SUB_STEPPER_DECREMENT: u64 = SUB_ITEMS_PER_ROW - 1;
 
 /// Write `cursor`/`selection_anchor` back onto `kind` for painting.
 /// No-op for `FieldKind` variants with no cursor (anything but the three

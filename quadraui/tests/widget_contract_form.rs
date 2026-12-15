@@ -621,3 +621,77 @@ fn picking_an_option_commits_it_and_closes_the_popup() {
     assert!(!driver.screen_contains("Light"), "{}", driver.screen());
     assert!(!driver.screen_contains("Dark"), "{}", driver.screen());
 }
+
+/// A form holding one `NumberInput`, drawn and routed as a
+/// `Surface::Widget`.
+struct NumberFormApp {
+    form: Form,
+}
+
+impl NumberFormApp {
+    fn new() -> Self {
+        let mut port = quadraui::NumberInput::new(WidgetId::new("port"), 0.0, 65535.0);
+        port.value = 5432.0;
+        Self {
+            form: Form {
+                id: WidgetId::new("conn"),
+                fields: vec![field("port", "Port", FieldKind::NumberInput(port))],
+                focused_field: None,
+                scroll_offset: 0,
+                has_focus: false,
+                label_position: Default::default(),
+                label_align: Default::default(),
+                label_width: None,
+                control_width: Default::default(),
+                min_control_width: None,
+                spacing: Default::default(),
+            },
+        }
+    }
+}
+
+impl AppLogic for NumberFormApp {
+    type AreaId = ();
+
+    fn render(&self, backend: &mut dyn Backend, _area: ()) {
+        let mut frame = ScreenLayout::new();
+        frame.push(Surface::Widget {
+            rect: FORM,
+            widget: Box::new(self.form.clone()),
+        });
+        frame.draw(backend);
+    }
+
+    fn frame_tree(&self, _area: ()) -> FrameTree {
+        let mut tree = FrameTree::new();
+        tree.push(self.form.id, FORM, Box::new(self.form.clone()));
+        tree
+    }
+
+    fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+        Reaction::Continue
+    }
+}
+
+/// Hovering an embedded `NumberInput`'s `+` stepper tints that stepper's
+/// cell (and only that one) through the form's own sub-regions; moving off
+/// restores it.
+#[test]
+fn hovering_an_embedded_number_inputs_stepper_tints_it() {
+    let mut driver = TuiDriver::new(NumberFormApp::new(), COLS, ROWS);
+    let plus = driver.find("+").expect("+ stepper");
+    let minus = driver.find("-").expect("- stepper");
+    let bg_at = |d: &TuiDriver<NumberFormApp>, p: (f32, f32)| {
+        d.style_at(p.0 as u16, p.1 as u16).expect("cell").bg
+    };
+    let rest_plus = bg_at(&driver, plus);
+    let rest_minus = bg_at(&driver, minus);
+
+    driver.mouse_move(plus.0, plus.1);
+    assert_ne!(bg_at(&driver, plus), rest_plus, "hovered + is tinted");
+    assert_eq!(bg_at(&driver, minus), rest_minus, "- is untouched");
+
+    driver.mouse_move(minus.0, minus.1);
+    assert_eq!(bg_at(&driver, plus), rest_plus, "+ restored");
+    assert_ne!(bg_at(&driver, minus), rest_minus, "hovered - is tinted");
+}
