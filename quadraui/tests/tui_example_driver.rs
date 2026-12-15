@@ -16296,3 +16296,47 @@ fn tree_table_text_transform_demo_paints_the_bottom_tree_table_uppercased() {
         "the Uppercase-overridden tree table's column-0 label must paint upper-cased:\n{screen}"
     );
 }
+
+/// `draw_editor_pane` scopes the SQL editor's border to a neutral
+/// colour via `with_scoped_style` instead of a manual
+/// `backend.set_theme`/restore pair — this pins both halves of that:
+/// the editor's own border paints neutral (not the real accent every
+/// other focused field uses), and the scoped override doesn't leak
+/// into unrelated chrome painted later the same frame.
+#[test]
+fn db_client_app_editor_pane_scoped_style_does_not_leak_into_the_rest_of_the_frame() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let driver = driver_with_shell(app, config, 120, 40);
+    let screen = driver.screen();
+
+    let (ex, ey) = driver
+        .find("┌───")
+        .unwrap_or_else(|| panic!("the editor's own top border should be painted:\n{screen}"));
+    let editor_border_fg = driver
+        .style_at(ex as u16, ey as u16)
+        .expect("editor border cell should be on screen")
+        .fg;
+    assert_eq!(
+        editor_border_fg,
+        quadraui::tui::testing::Color::Rgb(58, 58, 58),
+        "the permanently-focused SQL editor should get a neutral \
+         (DIVIDER_COLOR) border, not the real accent:\n{screen}"
+    );
+
+    // A different, genuinely-focused control elsewhere in the same
+    // frame should still show the real accent — proving the scoped
+    // override restored correctly rather than leaking outward.
+    let (cx, cy) = driver
+        .find("Local Postgres")
+        .unwrap_or_else(|| panic!("the sidebar's connection combo should be painted:\n{screen}"));
+    let combo_fg = driver
+        .style_at(cx as u16, cy as u16)
+        .expect("sidebar combo cell should be on screen")
+        .fg;
+    assert_ne!(
+        combo_fg, editor_border_fg,
+        "the editor's neutral-border override must not leak into \
+         unrelated chrome painted later the same frame:\n{screen}"
+    );
+}

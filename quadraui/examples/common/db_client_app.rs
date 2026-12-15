@@ -252,6 +252,7 @@ use quadraui::compose::bottom_panel::{
 use quadraui::compose::form_dialog::FormDialog;
 use quadraui::primitives::canvas::CanvasFontRole;
 use quadraui::primitives::form::{FieldKind, Form, FormEvent, FormField};
+use quadraui::with_scoped_style;
 use quadraui::{
     dispatch_mouse_drag, Chart, ChartKind, DragState, DragTarget, IconGrid, IconGridEvent,
     IconGridItem, MsvAxis, MultiSectionView, ScrollMode, Section, SectionBody, SectionHeader,
@@ -268,11 +269,11 @@ use quadraui::{
     NavigationMode, NumberInput, Palette, PaletteEvent, PaletteItem, PathPickerAction, Point,
     PopupPlacement, ProgressBar, Reaction, Rect, RichTextPopup, ScrollView, ScrollViewEvent,
     Select, SelectionMode, ShellApp, ShellConfig, ShellContext, Sidebar, SidebarAction,
-    SidebarSectionDef, Split, SplitDirection, StatusBar, StatusBarSegment, Style, StyledSpan,
-    StyledText, Terminal, TerminalCell, TextDisplay, TextDisplayLine, Theme, Toast, ToastCorner,
-    ToastOverlay, ToastSeverity, Toolbar, ToolbarButton, ToolbarEvent, ToolbarItemKind,
-    ToolbarOverflow, ToolbarOverflowPriorities, TreePath, TreeRow, UiEvent, WidgetId, Workspace,
-    WorkspaceDoc, WorkspaceEvent, PALETTE_CHROME_ROWS,
+    SidebarSectionDef, Split, SplitDirection, StatusBar, StatusBarSegment, Style, StyleOverride,
+    StyledSpan, StyledText, Terminal, TerminalCell, TextDisplay, TextDisplayLine, Theme, Toast,
+    ToastCorner, ToastOverlay, ToastSeverity, Toolbar, ToolbarButton, ToolbarEvent,
+    ToolbarItemKind, ToolbarOverflow, ToolbarOverflowPriorities, TreePath, TreeRow, UiEvent,
+    WidgetId, Workspace, WorkspaceDoc, WorkspaceEvent, PALETTE_CHROME_ROWS,
 };
 use quadraui::{RadioGroup, RadioOption};
 
@@ -2690,7 +2691,13 @@ impl DbClientApp {
                 // styling (`data-table.css`'s `text-transform:
                 // uppercase`) — the underlying column name stays
                 // lowercase everywhere else (the sidebar tree, the
-                // info panel, `rows_for`'s own lookups).
+                // info panel, `rows_for`'s own lookups). Deliberately
+                // not `Style::text_transform` here: `DataTable`'s paint
+                // applies that one ambient value to both the header
+                // title and every cell's own text (`paint_header`
+                // line ~1482, `paint_cell` line ~1544), so scoping it
+                // around the whole table's `draw_dyn` would uppercase
+                // real row data too, not just the header.
                 title: name.to_uppercase(),
                 width: ColumnWidth::Flex(1.0),
                 align: ColumnAlign::Left,
@@ -6943,22 +6950,20 @@ impl DbClientApp {
     /// that way for most of a session (see [`Focus`]'s own doc), so a
     /// full permanent accent-coloured border around it would read as
     /// louder emphasis than the reference app's own editor carries. It
-    /// gets a neutral border instead: [`Self::pre_render`]'s own hook
-    /// name for pushing a theme to the backend ahead of layout/paint
-    /// (`backend.set_theme`) works just as well scoped to one call —
-    /// swap `accent_fg` to [`DIVIDER_COLOR`] for this one `draw_dyn`,
-    /// then restore the real [`app_theme`] immediately after, so every
-    /// control `render_content` paints later this same frame (the
-    /// completions popup, the results table, the sidebar's connection
-    /// combo and tree, the status bar, any dialog/palette overlay) still
-    /// gets the real accent.
+    /// gets a neutral border instead: [`quadraui::with_scoped_style`]
+    /// pushes a [`StyleOverride`] onto the backend's current theme for
+    /// one paint call and restores exactly what changed afterward — the
+    /// scoped-swap-and-restore this function used to do by hand via
+    /// `backend.set_theme`, with no risk of an early return leaking the
+    /// override into whatever `render_content` paints later this same
+    /// frame (the completions popup, the results table, the sidebar's
+    /// connection combo and tree, the status bar, any dialog/palette
+    /// overlay) the way a manual restore call that never ran would.
     fn draw_editor_pane(&self, backend: &mut dyn Backend, rect: Rect) {
-        backend.set_theme(Theme {
-            accent_fg: DIVIDER_COLOR,
-            ..app_theme()
+        let neutral_accent = StyleOverride::new().accent(DIVIDER_COLOR);
+        with_scoped_style(backend, &neutral_accent, |b| {
+            b.draw_dyn(rect, &self.build_editor(), &());
         });
-        backend.draw_dyn(rect, &self.build_editor(), &());
-        backend.set_theme(app_theme());
     }
 
     /// Builds the real [`DiffRow`]s for `table`'s schema diff by matching
