@@ -61,6 +61,89 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-14
+### Added
+- `Icon::codicon("list-unordered")` — a verified list-view glyph, confirmed
+  against the bundled font's own `post`/`cmap` tables (#3430).
+- `compose::Workspace` gained `active_accent: Option<Color>` plus a
+  `with_active_accent` builder, passed through to the `TabBar` it builds —
+  previously hardcoded to `None` with no way for a host to set an
+  active-tab accent (#3435).
+- `ButtonVariant::Ghost` — paints no fill or border at rest, `Theme::hover_bg`
+  on hover, and a deeper `Theme::button_pressed_bg` tint when pressed, for a
+  button that should read as plain text until interacted with (#3436).
+- `quadraui::style_override` — `StyleOverride`/`StyleSets` (plus `FontWeight`
+  and the `primary`/`secondary`/`danger`/`subtle` built-in sets), the
+  binding-agnostic engine for merging a scoped `Theme`/`Style` override, with
+  `hover`/`pressed`/`focus` branches, over whatever is already in effect for
+  a subtree — re-exported from `quadraui::prelude` (#3438).
+- `quadraui::with_scoped_style` — a Rust-native host helper that applies a
+  resolved `StyleOverride` over a `Backend`'s current `Theme`/`Style` for one
+  paint call, restoring exactly what it changed afterward (skipping the
+  `Backend::set_theme`/`set_style` call entirely when nothing would change),
+  built the same way `quadraui-binding-core`'s own `push_styled_override`/
+  `pop_styled_override` already apply a wire-decoded override. Proves the
+  "define once, apply everywhere, hover-reactive" styling shape against one
+  primitive (`Button`, TUI) with an app-owned `StyleSets` registry and a
+  `"primary"` class carrying its own `hover` branch, resolved against the
+  same `PaintEnv`/`InteractionState` hover/press/focus signals every widget
+  already reads — see `examples/tui_style_classes.rs` (#3439).
+- `StyleOverride` gained a fluent builder (`StyleOverride::new().bg(..)
+  .hover(|h| h.border(..))`, one setter per token generated from the same
+  `style_override_tokens!` table the struct itself expands from, plus
+  hand-written `font_family`/`font_size`/`font_weight`/`hover`/`pressed`/
+  `focus` setters) as a less verbose alternative to a struct literal with
+  `..StyleOverride::default()`. The Rust-native "define once, apply
+  everywhere, hover-reactive" styling shape now also has a second pilot —
+  `Switch`, alongside `Button` — proving it generalizes
+  (`examples/tui_switch_style.rs`). Documented in `quadraui/docs/GUIDE.md`'s
+  "Where to go next" (#3440).
+- `quadraui::TextTransform` (`None`/`Uppercase`/`Lowercase`/`Capitalize`) — a
+  new `Style::text_transform` token, wired through the same
+  `style_override_tokens!`/`merged_over`/`resolve`/`apply_style` machinery
+  every other metric token already uses. `Button`'s own `native_surface_paint`
+  and `cell_paint` apply it to the already-resolved label content immediately
+  before each paint call, so it is backend-symmetric by construction — see
+  `examples/tui_text_transform.rs` (#3449). `quadraui-binding-core`'s
+  `"style"` wire format decodes the matching `"text_transform"` key through
+  the identical generic `metrics` table, with no new decode path.
+- `Style::text_transform` now reaches `TreeView` row labels, `DataTable`
+  column headers/cell text, and `TreeTable`'s own column-0 tree-cell label
+  (a structurally distinct paint path from `DataTable`'s plain columns, so
+  it gets its own demo + driver test rather than being assumed covered).
+  Applied at paint time only, mapped per-span for `TreeRow::text`/
+  `DataRow::cells` (both `StyledText`) so each span's own colour survives,
+  the same already-resolved-text transform `Button`'s own paint already
+  applied (#3449) — no new `Backend` method or `Primitive` capability.
+  `DataTable`'s pixel-backend `TablePaintCtx` and TUI `RowPaintCtx` both
+  gained a `style` field to carry the token through — see
+  `examples/tui_tree_text_transform.rs` /
+  `examples/tui_data_table_text_transform.rs` /
+  `examples/tui_tree_table_text_transform.rs` (#3457).
+
+### Fixed
+- `Toolbar::Group` paints a rounded-corner border and subtle background
+  fill, using the real `Style::corner_radius`, instead of a sharp-cornered
+  outline — matching the rounded chrome every button inside the group
+  already paints (#3428). A grouped `Action` button with its own `spec`
+  also now resolves against the real `Style` reaching `Toolbar::paint`,
+  instead of a hardcoded `Style::default()` that ignored any host
+  override.
+- `DiffView`'s side-by-side mode now paints a `Changed` row with a real,
+  distinct colour (`Theme::git_modified`/the new `Theme::diff_changed_bg`)
+  instead of reusing `Removed`'s red on the left and `Added`'s green on
+  the right independently (#3432).
+- `DiffView` side-by-side mode no longer tints body text by row status — only
+  the pane background does; status is now carried by a narrow marker glyph
+  (`-`/`+`/`~`) in front of each pane's text, and a side with no counterpart
+  line shows a "—" placeholder instead of staying blank (#3444).
+- TUI `Toolbar::Group` now paints its brackets, inter-child dividers, and a
+  resting/disabled child's own background in a tint 15% darker than the rest
+  of the bar (`bar_bg.darken(0.15)`), distinguishing a button group's
+  interior from the flat toolbar the same way the GUI backends' rounded
+  group fill already does (#3445).
+- `Canvas`'s TUI painter now paints a whole-cell-aligned `RoundedRect` fill and `StrokeRect` border through the backend's real solid-cell background and `CellSurface::draw_border` box-drawing glyphs instead of braille dots, matching the crispness `Rect` fills already had (#3454).
+
 ## [0.19.0] - 2026-12-13
 ### Added
 - `PlatformServices::show_file_open_dialog_multi` lets a caller open a
