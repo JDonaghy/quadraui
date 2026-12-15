@@ -2257,8 +2257,6 @@ impl DbClientApp {
         sidebar.active_section = Some(0);
 
         let mut workspace = Workspace::new(WidgetId::new(TABS_ID));
-        workspace.open(WorkspaceDoc::new("query:new", "New Query"));
-        workspace.activate("query:new");
         // Real active-tab indicator (quadraui#3435) -- TUI paints it as
         // an underline, GTK as a 2px top bar, matching the Electron
         // reference's own active-tab accent border.
@@ -5267,7 +5265,15 @@ impl ShellApp for DbClientApp {
 
                     let combo_h =
                         chrome_strip_height(backend, |s| s.toolbar_height).min(panel.height);
-                    let combo_rect = Rect::new(panel.x, panel.y, panel.width, combo_h);
+                    // One character cell of side padding keeps the field off the
+                    // sidebar edge (8px on a pixel backend, one column on TUI).
+                    let pad = backend.char_width();
+                    let combo_rect = Rect::new(
+                        panel.x + pad,
+                        panel.y,
+                        (panel.width - 2.0 * pad).max(0.0),
+                        combo_h,
+                    );
                     self.connection_combo_rect.set(Some(combo_rect));
                     backend.draw_dyn(combo_rect, &self.connection_combo, &());
 
@@ -5307,7 +5313,7 @@ impl ShellApp for DbClientApp {
                         .max(backend.char_width());
 
                     let grid_btn_rect = Rect::new(
-                        (toggle_rect.x + toggle_rect.width - grid_w).max(toggle_rect.x),
+                        (toggle_rect.x + toggle_rect.width - grid_w - pad).max(toggle_rect.x),
                         toggle_rect.y,
                         grid_w.min(toggle_rect.width),
                         toggle_h,
@@ -6775,118 +6781,121 @@ impl DbClientApp {
     fn build_toolbar(&self) -> Toolbar {
         Toolbar::new(WidgetId::new(TOOLBAR_ID))
             .with_bg(TOOLBAR_BG)
-            .with_buttons(vec![ToolbarButton::Group {
-                id: WidgetId::new(TOOLBAR_ACTIONS_GROUP),
-                items: vec![
-                    ToolbarButton::Action {
-                        id: WidgetId::new(TOOLBAR_SAVE),
-                        label: "Save".into(),
-                        icon: None,
-                        key_hint: None,
-                        enabled: true,
-                        is_active: false,
-                        tooltip: "Save query".into(),
-                        // `Ghost`: flat text until hovered, matching the
-                        // Electron reference's own secondary toolbar
-                        // buttons (`border: 1px solid transparent;
-                        // background: transparent` at rest, a real
-                        // border + fill only on `:hover`).
-                        spec: Some({
-                            let mut spec = ButtonSpec::new("Save");
-                            spec.variant = ButtonVariant::Ghost;
-                            spec
-                        }),
-                    },
-                    ToolbarButton::Action {
-                        id: WidgetId::new(TOOLBAR_RUN),
-                        label: "Run".into(),
-                        icon: Some("\u{25b6}".into()),
-                        key_hint: None,
-                        enabled: true,
-                        is_active: false,
-                        tooltip: "Run the current query".into(),
-                        // `ButtonSpec::new` already defaults to
-                        // `ButtonVariant::Primary` — the emphasised
-                        // call-to-action `app_theme`'s real accent
-                        // `accent_bg` paints, with a contrast-safe
-                        // label colour `Theme::button_primary_fg`
-                        // derives automatically.
-                        spec: Some(ButtonSpec::new("Run")),
-                    },
-                    ToolbarButton::Action {
-                        id: WidgetId::new(TOOLBAR_AUTORUN),
-                        label: "Auto-run".into(),
-                        icon: None,
-                        key_hint: None,
-                        enabled: true,
-                        is_active: self.auto_run,
-                        tooltip: "Run automatically on every edit".into(),
-                        // A real spec, not `None`, is what makes `is_active`
-                        // visible at all: a `spec: None` action paints a
-                        // plain pill with no chrome to tint, so "on" and
-                        // "off" read identically apart from text colour. A
-                        // `spec`-backed action instead folds `is_active`
-                        // into `button::native_surface_paint::paint`'s own
-                        // `is_pressed` (see `toolbar.rs`'s own doc on that
-                        // fold) — for `Ghost`, that reads as the same
-                        // "flat at rest" look every other toolbar button
-                        // gets while off, and a real filled/bordered pill
-                        // (`Theme::button_pressed_bg` over `hover_bg`)
-                        // while on.
-                        spec: Some({
-                            let mut spec = ButtonSpec::new("Auto-run");
-                            spec.variant = ButtonVariant::Ghost;
-                            spec
-                        }),
-                    },
-                    ToolbarButton::Action {
-                        id: WidgetId::new(TOOLBAR_FORMAT),
-                        label: "Format".into(),
-                        icon: None,
-                        key_hint: None,
-                        enabled: true,
-                        is_active: false,
-                        tooltip: "Format SQL".into(),
-                        // Same flat-until-hover `Ghost` chrome as Save.
-                        spec: Some({
-                            let mut spec = ButtonSpec::new("Format");
-                            spec.variant = ButtonVariant::Ghost;
-                            spec
-                        }),
-                    },
-                    ToolbarButton::Action {
-                        id: WidgetId::new(TOOLBAR_NEW_CONNECTION),
-                        label: "New Conn".into(),
-                        icon: None,
-                        key_hint: None,
-                        enabled: true,
-                        is_active: false,
-                        tooltip: "Add a database connection".into(),
-                        spec: Some({
-                            let mut spec = ButtonSpec::new("New Conn");
-                            spec.variant = ButtonVariant::Ghost;
-                            spec
-                        }),
-                    },
-                    ToolbarButton::Action {
-                        id: WidgetId::new(TOOLBAR_EXPORT),
-                        label: "Export".into(),
-                        icon: None,
-                        key_hint: None,
-                        enabled: true,
-                        is_active: false,
-                        tooltip: "Export query results".into(),
-                        spec: Some({
-                            let mut spec = ButtonSpec::new("Export");
-                            spec.variant = ButtonVariant::Ghost;
-                            spec
-                        }),
-                    },
-                ],
-                exclusive: false,
-                label: Some("Query actions".into()),
-                caption: None,
-            }])
+            .with_buttons(vec![
+                ToolbarButton::Group {
+                    id: WidgetId::new(TOOLBAR_ACTIONS_GROUP),
+                    items: vec![
+                        ToolbarButton::Action {
+                            id: WidgetId::new(TOOLBAR_SAVE),
+                            label: "Save".into(),
+                            icon: None,
+                            key_hint: None,
+                            enabled: true,
+                            is_active: false,
+                            tooltip: "Save query".into(),
+                            // `Ghost`: flat text until hovered, matching the
+                            // Electron reference's own secondary toolbar
+                            // buttons (`border: 1px solid transparent;
+                            // background: transparent` at rest, a real
+                            // border + fill only on `:hover`).
+                            spec: Some({
+                                let mut spec = ButtonSpec::new("Save");
+                                spec.variant = ButtonVariant::Ghost;
+                                spec
+                            }),
+                        },
+                        ToolbarButton::Action {
+                            id: WidgetId::new(TOOLBAR_RUN),
+                            label: "Run".into(),
+                            icon: Some("\u{25b6}".into()),
+                            key_hint: None,
+                            enabled: true,
+                            is_active: false,
+                            tooltip: "Run the current query".into(),
+                            // `ButtonSpec::new` already defaults to
+                            // `ButtonVariant::Primary` — the emphasised
+                            // call-to-action `app_theme`'s real accent
+                            // `accent_bg` paints, with a contrast-safe
+                            // label colour `Theme::button_primary_fg`
+                            // derives automatically.
+                            spec: Some(ButtonSpec::new("Run")),
+                        },
+                        ToolbarButton::Action {
+                            id: WidgetId::new(TOOLBAR_AUTORUN),
+                            label: "Auto-run".into(),
+                            icon: None,
+                            key_hint: None,
+                            enabled: true,
+                            is_active: self.auto_run,
+                            tooltip: "Run automatically on every edit".into(),
+                            // A real spec, not `None`, is what makes `is_active`
+                            // visible at all: a `spec: None` action paints a
+                            // plain pill with no chrome to tint, so "on" and
+                            // "off" read identically apart from text colour. A
+                            // `spec`-backed action instead folds `is_active`
+                            // into `button::native_surface_paint::paint`'s own
+                            // `is_pressed` (see `toolbar.rs`'s own doc on that
+                            // fold) — for `Ghost`, that reads as the same
+                            // "flat at rest" look every other toolbar button
+                            // gets while off, and a real filled/bordered pill
+                            // (`Theme::button_pressed_bg` over `hover_bg`)
+                            // while on.
+                            spec: Some({
+                                let mut spec = ButtonSpec::new("Auto-run");
+                                spec.variant = ButtonVariant::Ghost;
+                                spec
+                            }),
+                        },
+                        ToolbarButton::Action {
+                            id: WidgetId::new(TOOLBAR_FORMAT),
+                            label: "Format".into(),
+                            icon: None,
+                            key_hint: None,
+                            enabled: true,
+                            is_active: false,
+                            tooltip: "Format SQL".into(),
+                            // Same flat-until-hover `Ghost` chrome as Save.
+                            spec: Some({
+                                let mut spec = ButtonSpec::new("Format");
+                                spec.variant = ButtonVariant::Ghost;
+                                spec
+                            }),
+                        },
+                    ],
+                    exclusive: false,
+                    label: Some("Query actions".into()),
+                    caption: None,
+                },
+                ToolbarButton::Separator,
+                ToolbarButton::Action {
+                    id: WidgetId::new(TOOLBAR_NEW_CONNECTION),
+                    label: "New Conn".into(),
+                    icon: None,
+                    key_hint: None,
+                    enabled: true,
+                    is_active: false,
+                    tooltip: "Add a database connection".into(),
+                    spec: Some({
+                        let mut spec = ButtonSpec::new("New Conn");
+                        spec.variant = ButtonVariant::Ghost;
+                        spec
+                    }),
+                },
+                ToolbarButton::Action {
+                    id: WidgetId::new(TOOLBAR_EXPORT),
+                    label: "Export".into(),
+                    icon: None,
+                    key_hint: None,
+                    enabled: true,
+                    is_active: false,
+                    tooltip: "Export query results".into(),
+                    spec: Some({
+                        let mut spec = ButtonSpec::new("Export");
+                        spec.variant = ButtonVariant::Ghost;
+                        spec
+                    }),
+                },
+            ])
             .with_overflow(ToolbarOverflow::Menu)
             .with_overflow_priorities(
                 ToolbarOverflowPriorities::new()
@@ -6961,8 +6970,62 @@ impl DbClientApp {
     /// overlay) the way a manual restore call that never ran would.
     fn draw_editor_pane(&self, backend: &mut dyn Backend, rect: Rect) {
         let neutral_accent = StyleOverride::new().accent(DIVIDER_COLOR);
+        // Line-number gutter (the Settings dialog's "Line numbers"
+        // switch): a strip left of the field, one number per laid-out
+        // line, aligned to the field's own resolved line bounds.
+        let gutter_w = if self.settings.line_numbers {
+            (backend.char_width() * 5.0).min(rect.width / 2.0)
+        } else {
+            0.0
+        };
+        let field = Rect::new(
+            rect.x + gutter_w,
+            rect.y,
+            rect.width - gutter_w,
+            rect.height,
+        );
+        let editor = self.build_editor();
+        // Input routing hit-tests the field itself, not the gutter.
+        self.editor_rect.set(Some(field));
+        if gutter_w > 0.0 {
+            let layout = backend.layout_primitive(field, &editor);
+            let gutter_bg = Color::rgb(25, 25, 25);
+            backend.draw_dyn(
+                Rect::new(rect.x, rect.y, gutter_w, rect.height),
+                &StatusBar {
+                    id: WidgetId::new("db:editor-gutter-bg"),
+                    left_segments: vec![StatusBarSegment {
+                        text: String::new(),
+                        fg: gutter_bg,
+                        bg: gutter_bg,
+                        bold: false,
+                        action_id: None,
+                    }],
+                    right_segments: vec![],
+                },
+                &(),
+            );
+            for vl in &layout.layout.visible_lines {
+                let bar = StatusBar {
+                    id: WidgetId::new(format!("db:editor-gutter:{}", vl.line_idx)),
+                    left_segments: vec![],
+                    right_segments: vec![StatusBarSegment {
+                        text: format!("{} ", vl.line_idx + 1),
+                        fg: Color::rgb(110, 110, 110),
+                        bg: gutter_bg,
+                        bold: false,
+                        action_id: None,
+                    }],
+                };
+                backend.draw_dyn(
+                    Rect::new(rect.x, vl.bounds.y, gutter_w, vl.bounds.height),
+                    &bar,
+                    &(),
+                );
+            }
+        }
         with_scoped_style(backend, &neutral_accent, |b| {
-            b.draw_dyn(rect, &self.build_editor(), &());
+            b.draw_dyn(field, &editor, &());
         });
     }
 
@@ -7596,13 +7659,19 @@ impl DbClientApp {
                 let bar = StatusBar {
                     id: WidgetId::new(format!("db:info-row:{i}")),
                     left_segments: vec![StatusBarSegment {
-                        text: format!(" {name}: {ty} "),
+                        text: format!(" {name} "),
                         fg: Color::rgb(190, 190, 190),
                         bg: Color::rgb(25, 25, 25),
                         bold: false,
                         action_id: None,
                     }],
-                    right_segments: vec![],
+                    right_segments: vec![StatusBarSegment {
+                        text: format!("{ty} "),
+                        fg: Color::rgb(120, 120, 120),
+                        bg: Color::rgb(25, 25, 25),
+                        bold: false,
+                        action_id: None,
+                    }],
                 };
                 backend.draw_dyn(
                     Rect::new(rows_bounds.x, y, rows_bounds.width, lh),

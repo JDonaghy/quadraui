@@ -14134,8 +14134,8 @@ fn db_client_app_shell_dialog_and_palette_round_trip() {
         "sidebar should show the active table (and the activated tab):\n{initial}"
     );
     assert!(
-        initial.contains("New Query"),
-        "tab strip should show the initial query tab:\n{initial}"
+        initial.contains("users×"),
+        "tab strip should show the initial users tab:\n{initial}"
     );
     assert!(
         initial.contains("SELECT"),
@@ -14164,11 +14164,11 @@ fn db_client_app_shell_dialog_and_palette_round_trip() {
          straight over the opening corner:\n{initial}"
     );
     assert!(
-        initial.contains("New Conn") && initial.contains("Export  ]"),
-        "the toolbar's whole action group (ending with Export) must show \
-         its own closing bracket at a 120-column width, not clip mid-label \
-         — New Connection now sits inside the same flat group as the rest \
-         of the row, matching the Electron reference's single-row toolbar:\n{initial}"
+        initial.contains("Format  ]") && initial.contains("New Conn") && initial.contains("Export"),
+        "the bordered action group must close after Format, with New Conn \
+         and Export as plain buttons beside it (the Electron reference \
+         borders only Save/Run/Auto-run/Format) and nothing clipped at a \
+         120-column width:\n{initial}"
     );
 
     // ── Ctrl+N: New Connection dialog — RadioGroup + NumberInput fields ──
@@ -14964,6 +14964,7 @@ fn dragging_a_query_tab_reorders_the_strip() {
     let config = app.config();
     let mut driver = driver_with_shell(app, config, 120, 40);
 
+    driver.ctrl_char('t');
     let initial = driver.screen();
     let new_query_before = initial
         .find("New Query")
@@ -14972,14 +14973,14 @@ fn dragging_a_query_tab_reorders_the_strip() {
         .find("users×")
         .expect("tab strip shows the users tab");
     assert!(
-        new_query_before < users_before,
-        "New Query must start before the users tab:\n{initial}"
+        users_before < new_query_before,
+        "users must start before the New Query tab:\n{initial}"
     );
 
-    let (x0, y0) = driver.find("New Query").unwrap();
-    let (x1, y1) = driver.find("users×").unwrap();
+    let (x0, y0) = driver.find("users×").unwrap();
+    let (x1, y1) = driver.find("New Query").unwrap();
     driver.mouse_down(x0, y0);
-    // Past the drag threshold and landing on the users tab's body.
+    // Past the drag threshold and landing on the New Query tab's body.
     driver.mouse_move(x1 + 3.0, y1);
     driver.mouse_up(x1 + 3.0, y1);
 
@@ -14991,9 +14992,9 @@ fn dragging_a_query_tab_reorders_the_strip() {
         .find("users×")
         .expect("tab strip still shows the users tab");
     assert!(
-        users_after < new_query_after,
-        "dragging New Query past users must reorder the strip so users \
-         now paints first:\n{after}"
+        new_query_after < users_after,
+        "dragging users past New Query must reorder the strip so New \
+         Query now paints first:\n{after}"
     );
 }
 
