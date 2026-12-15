@@ -1468,6 +1468,7 @@ export interface ProgressBar {
 export interface RadioGroup {
   focused?: boolean; // Whether this group currently holds keyboard focus.
   id: WidgetId;
+  inline?: boolean; // Lay the options out on one row, left to right, instead of stacking them one per row — `( ) SQLite (•) Postgres ( ) MySQL`.
   options: RadioOption[];
   selected?: number | null; // Index into `RadioGroup::options` that is both the current selection and the keyboard cursor.
 }

@@ -21,11 +21,11 @@ use quadraui::{
     Surface, UiEvent, WidgetId,
 };
 
-const COLS: u16 = 20;
+const COLS: u16 = 30;
 const ROWS: u16 = 4;
 /// One row per option, same shape `RadioGroup`'s own cell `measure()`
 /// reports.
-const AREA: Rect = Rect::new(1.0, 1.0, 12.0, 2.0);
+const AREA: Rect = Rect::new(1.0, 1.0, 24.0, 2.0);
 
 fn group_id() -> WidgetId {
     WidgetId::new("settings:theme")
@@ -59,6 +59,15 @@ impl RadioGroupApp {
             ),
             changes: Vec::new(),
         }
+    }
+}
+
+impl RadioGroupApp {
+    /// The same two options laid out on one row.
+    fn inline() -> Self {
+        let mut app = Self::new();
+        app.group.inline = true;
+        app
     }
 }
 
@@ -180,4 +189,20 @@ fn a_disabled_option_still_paints_but_ignores_its_click() {
     driver.click(AREA.x, AREA.y + 1.0);
 
     assert!(driver.app().changes.is_empty());
+}
+
+/// An `inline` group paints every option on one row, and a click on each
+/// option's own text selects it — the shared layout feeds paint and
+/// routing alike.
+#[test]
+fn inline_group_paints_one_row_and_a_click_selects_the_option_under_it() {
+    let mut driver = TuiDriver::new(RadioGroupApp::inline(), COLS, ROWS);
+    let light = driver.find_bounds("Light").expect("Light");
+    let dark = driver.find_bounds("Dark").expect("Dark");
+    assert_eq!(light.y, dark.y, "one row:\n{}", driver.screen());
+    assert!(light.x < dark.x, "left to right:\n{}", driver.screen());
+
+    driver.click(dark.x, dark.y);
+    assert_eq!(driver.app().changes, vec![1]);
+    assert_eq!(driver.app().group.selected, Some(1));
 }

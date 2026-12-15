@@ -1499,6 +1499,7 @@ class RadioGroup(TypedDict):
     """Declarative description of a standalone radio group."""
     focused: NotRequired[bool]  # Whether this group currently holds keyboard focus.
     id: WidgetId
+    inline: NotRequired[bool]  # Lay the options out on one row, left to right, instead of stacking them one per row — `( ) SQLite (•) Postgres ( ) MySQL`.
     options: List[RadioOption]
     selected: NotRequired[Optional[int]]  # Index into `RadioGroup::options` that is both the current selection and the keyboard cursor.
 

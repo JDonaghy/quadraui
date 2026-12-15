@@ -1310,6 +1310,27 @@ fn draw_field_radio_group(
     if visible_field.item_bounds.is_empty() {
         return;
     }
+    if group.inline {
+        // One entry per option, already laid out side by side: paint the
+        // group through its own cell painter at exactly those rects.
+        let mut group = group.clone();
+        group.focused = is_focused;
+        let items: Vec<crate::event::Rect> = visible_field
+            .item_bounds
+            .iter()
+            .map(|(_, r)| {
+                crate::event::Rect::new(area.x as f32 + r.x, y as f32, r.width, r.height.min(1.0))
+            })
+            .collect();
+        let first = items[0];
+        let last = items[items.len() - 1];
+        let layout = crate::primitives::radio_group::RadioGroupLayout {
+            bounds: crate::event::Rect::new(first.x, first.y, last.x + last.width - first.x, 1.0),
+            items,
+        };
+        crate::primitives::radio_group::cell_paint::paint(&group, &layout, surface, theme);
+        return;
+    }
     // `item_bounds` is already clipped to the row's own clipped bottom
     // edge by `Form::layout` (see `items_start_y`'s doc), so this is a
     // second, defensive clamp against `area`'s own bottom edge rather
@@ -3396,6 +3417,54 @@ mod tests {
             row1.contains('\u{2022}'),
             "selected option's marker should paint; row 1: {row1:?}"
         );
+    }
+
+    /// An `inline` group paints every option on one row, and each option's
+    /// hit region lands on the option painted there.
+    #[test]
+    fn inline_radio_group_field_paints_one_row_and_hit_tests_agree() {
+        let mut group = RadioGroup::new(
+            WidgetId::new("db"),
+            vec![
+                RadioOption::new(WidgetId::new("db:sqlite"), "SQLite"),
+                RadioOption::new(WidgetId::new("db:pg"), "Postgres"),
+                RadioOption::new(WidgetId::new("db:my"), "MySQL"),
+            ],
+        );
+        group.inline = true;
+        group.selected = Some(1);
+        let f = make_radio_group_form(group);
+        let area = Rect::new(0, 0, 60, 2);
+        let mut buf = Buffer::empty(area);
+        draw_form(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &f,
+            &Theme::default(),
+        );
+        let row0: String = (0..60).map(|x| cell_char(&buf, x, 0)).collect();
+        let row1: String = (0..60).map(|x| cell_char(&buf, x, 1)).collect();
+        assert!(
+            row0.contains("SQLite") && row0.contains("Postgres") && row0.contains("MySQL"),
+            "all three options share row 0: {row0:?}"
+        );
+        assert!(
+            row0.contains("(\u{2022}) Postgres"),
+            "the selected option's marker paints: {row0:?}"
+        );
+        assert!(row1.trim().is_empty(), "no second row: {row1:?}");
+
+        let layout = tui_form_layout(&f, area);
+        let col = row0.find("MySQL").unwrap() as f32;
+        let vis = &layout.visible_fields[0];
+        let hit = vis.item_bounds.iter().find(|(id, r)| {
+            *id == WidgetId::new("db:my")
+                && r.x <= col
+                && col < r.x + r.width
+                && r.y <= 0.0
+                && 0.0 < r.y + r.height
+        });
+        assert!(hit.is_some(), "a click on `MySQL` resolves to its option");
     }
 
     /// A `LabelPosition::Top`-resolved `RadioGroup` reserves one extra

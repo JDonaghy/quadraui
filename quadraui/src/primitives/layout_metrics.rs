@@ -597,6 +597,26 @@ fn form_field_measure_inner(
         // `FormFieldMeasure::vertical`'s doc. Unlike every other
         // item-bearing kind above, the field's own row isn't `row_h` —
         // it's `row_h` *per option* (see `form_field_measure`'s doc).
+        FieldKind::RadioGroup(group) if group.inline => {
+            let start_x = items_start_x(&label_text(field), measure, false);
+            let width_of = |t: &str| measure.width_of(t);
+            let items: Vec<FormItemMeasure> = group
+                .options
+                .iter()
+                .map(|o| FormItemMeasure {
+                    id: o.id,
+                    width: crate::primitives::radio_group::pixel_inline_option_width(
+                        o, row_h, &width_of,
+                    ),
+                })
+                .collect();
+            FormFieldMeasure::with_items(
+                row_h,
+                start_x,
+                crate::primitives::radio_group::pixel_inline_gap(row_h),
+                items,
+            )
+        }
         FieldKind::RadioGroup(group) => {
             let start_x = items_start_x(&label_text(field), measure, false);
             let items: Vec<FormItemMeasure> = group
@@ -1251,6 +1271,41 @@ mod tests {
             min_control_width: None,
             row_align: None,
         }
+    }
+
+    /// An `inline` radio group is one row of side-by-side items, each as
+    /// wide as its marker plus label; the stacked default stays one row
+    /// per option.
+    #[test]
+    fn form_field_measure_inline_radio_group_is_one_row_of_items() {
+        use crate::primitives::radio_group::{RadioGroup, RadioOption};
+        let mut group = RadioGroup::new(
+            WidgetId::new("db"),
+            vec![
+                RadioOption::new(WidgetId::new("db:a"), "ab"),
+                RadioOption::new(WidgetId::new("db:b"), "abcd"),
+            ],
+        );
+        let stacked = form_field_measure(
+            &field_with("db", "Type", FieldKind::RadioGroup(group.clone())),
+            20.0,
+            &FakeMeasure,
+        );
+        assert_eq!(stacked.height, 40.0, "stacked: one row per option");
+
+        group.inline = true;
+        let m = form_field_measure(
+            &field_with("db", "Type", FieldKind::RadioGroup(group)),
+            20.0,
+            &FakeMeasure,
+        );
+        assert_eq!(m.height, 20.0, "inline: a single row");
+        assert!(!m.vertical);
+        assert_eq!(m.item_measures.len(), 2);
+        let marker = crate::primitives::radio_group::pixel_marker_size(20.0) + 6.0;
+        assert_eq!(m.item_measures[0].width, marker + 12.0);
+        assert_eq!(m.item_measures[1].width, marker + 24.0);
+        assert_eq!(m.item_gap, 15.0);
     }
 
     #[test]

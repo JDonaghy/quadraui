@@ -3498,6 +3498,8 @@ impl DbClientApp {
         ];
         let mut type_group = RadioGroup::new(WidgetId::new(FIELD_TYPE), type_options);
         type_group.selected = Some(self.new_conn_type_idx);
+        // One row — `( ) SQLite  (•) Postgres  ( ) MySQL` — as in the reference.
+        type_group.inline = true;
 
         Form {
             id: WidgetId::new("db:new-connection-form"),
