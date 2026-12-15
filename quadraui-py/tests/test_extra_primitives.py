@@ -641,7 +641,7 @@ def test_number_input_stepper_click_increments_and_decrements_the_value():
     app.set_handler(lambda event: received.append(event))
 
     app.push_event(
-        {"MouseDown": {"button": "Left", "position": {"x": 38.0, "y": 0.0}, "modifiers": {}}}
+        {"MouseDown": {"button": "Left", "position": {"x": 37.5, "y": 1.5}, "modifiers": {}}}
     )
     app.run(1)
     assert received[0]["FocusChanged"] == "ni:1"
