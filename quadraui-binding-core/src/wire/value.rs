@@ -769,6 +769,27 @@ pub(super) fn opt_cell_overflow(
     }
 }
 
+/// Reads `value[key]` as an optional [`quadraui::TextTransform`]
+/// (`"none"`/`"uppercase"`/`"lowercase"`/`"capitalize"`), raising a
+/// [`DecodeError`] at `context` if present but not one of those. `None`
+/// when absent.
+pub(super) fn opt_text_transform(
+    value: &Value,
+    key: &str,
+    context: &str,
+) -> Result<Option<quadraui::TextTransform>, DecodeError> {
+    match obj_get(value, key) {
+        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|_| {
+            DecodeError::type_mismatch(
+                context,
+                key,
+                "\"none\", \"uppercase\", \"lowercase\" or \"capitalize\"",
+            )
+        }),
+        None => Ok(None),
+    }
+}
+
 /// [`dict_str`], but raises a [`DecodeError`] when `key` is absent or
 /// `null` instead of returning `Ok(None)`.
 pub(super) fn dict_required_str(

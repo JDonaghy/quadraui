@@ -773,11 +773,13 @@ impl crate::primitive::Primitive for Button {
         env: &crate::PaintEnv,
     ) {
         let theme = env.theme();
+        let style = env.style();
         cell_paint::paint(
             self,
             layout,
             cells,
             theme,
+            style,
             env.is_hovered(&self.id),
             env.is_pressed(&self.id),
             self.focused || env.state.focus_ring_visible(),
@@ -879,6 +881,7 @@ pub(crate) mod cell_paint {
     use super::{Button, ButtonIconPosition, ButtonLayout, ButtonVariant};
     use crate::cell_surface::{CellStyle, CellSurface};
     use crate::primitives::layout_metrics::pixel::NOMINAL_CELL_PX_WIDTH;
+    use crate::style::Style;
     use crate::theme::Theme;
     use crate::types::Color;
 
@@ -911,12 +914,17 @@ pub(crate) mod cell_paint {
     ///
     /// `layout` must be the value [`super::cell_button_layout`] returned
     /// for the same button and rect, so paint and
-    /// [`ButtonLayout::hit_test`] can never disagree.
+    /// [`ButtonLayout::hit_test`] can never disagree. `style.text_transform`
+    /// applies to `button.label` before it is painted, the same already-
+    /// resolved-text transform [`super::native_surface_paint::paint`]
+    /// applies on every pixel backend.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint(
         button: &Button,
         layout: &ButtonLayout,
         surface: &mut dyn CellSurface,
         theme: &Theme,
+        style: &Style,
         is_hovered: bool,
         is_pressed: bool,
         is_focused: bool,
@@ -1001,13 +1009,18 @@ pub(crate) mod cell_paint {
                 .next()
                 .unwrap_or(' ')
         });
+        // `style.text_transform` applied to the already-resolved label
+        // content, before it is embedded in the icon+label run below --
+        // the same transform `native_surface_paint::paint` applies on
+        // every pixel backend.
+        let label = style.text_transform.apply(&button.label);
         let inner = match icon_ch {
-            None => button.label.clone(),
+            None => label.into_owned(),
             Some(ch) => {
                 let gap = " ".repeat(icon_gap_cells(button.icon_gap, w as usize));
                 match button.icon_position {
-                    ButtonIconPosition::Leading => format!("{ch}{gap}{}", button.label),
-                    ButtonIconPosition::Trailing => format!("{}{gap}{ch}", button.label),
+                    ButtonIconPosition::Leading => format!("{ch}{gap}{label}"),
+                    ButtonIconPosition::Trailing => format!("{label}{gap}{ch}"),
                 }
             }
         };
@@ -1119,8 +1132,44 @@ pub(crate) mod cell_paint {
                 &layout,
                 &mut surface,
                 theme,
+                &Style::default(),
                 is_hovered,
                 is_pressed,
+                button.focused,
+            );
+            (buf, layout)
+        }
+
+        /// [`paint_interactive`], but with `style` threaded through
+        /// instead of [`Style::default`] — for a test that varies
+        /// [`Style::text_transform`].
+        fn paint_with_style(area: RRect, button: &Button, style: &Style) -> (Buffer, ButtonLayout) {
+            let theme = Theme::default();
+            let mut buf = Buffer::empty(area);
+            let layout = cell_button_layout(
+                button,
+                &LayoutCtx::new(1.0, 1.0, false),
+                QRect::new(
+                    area.x as f32,
+                    area.y as f32,
+                    area.width as f32,
+                    area.height as f32,
+                ),
+            );
+            let mut cursor_sink = None;
+            let mut surface = TuiCellSurface::over(
+                &mut buf,
+                crate::backend::ColorDepth::TrueColor,
+                &mut cursor_sink,
+            );
+            super::paint(
+                button,
+                &layout,
+                &mut surface,
+                &theme,
+                style,
+                false,
+                false,
                 button.focused,
             );
             (buf, layout)
@@ -1459,7 +1508,16 @@ pub(crate) mod cell_paint {
                     crate::backend::ColorDepth::TrueColor,
                     &mut cursor_sink,
                 );
-                paint(&button, &layout, &mut surface, &theme, false, false, false);
+                paint(
+                    &button,
+                    &layout,
+                    &mut surface,
+                    &theme,
+                    &Style::default(),
+                    false,
+                    false,
+                    false,
+                );
                 (area.x..area.x + area.width)
                     .map(|x| cell_char(&buf, x, area.y))
                     .collect()
@@ -1523,6 +1581,38 @@ pub(crate) mod cell_paint {
             let (buf, _) = paint_button(area, &button, &Theme::default());
             assert_eq!(cell_char(&buf, 0, 0), '[');
             assert_eq!(cell_char(&buf, 2, 0), 'O');
+        }
+
+        /// `Style::text_transform` upper-cases the painted label on TUI —
+        /// confirms the cell-grid painter applies the same
+        /// already-resolved-text transform `native_surface_paint::paint`
+        /// applies on every pixel backend. The brackets around the label
+        /// are not part of the transformed content, so they stay literal
+        /// `[`/`]`.
+        #[test]
+        fn text_transform_uppercases_the_painted_label() {
+            let area = RRect::new(0, 0, 8, 1);
+            let button = mk_button("ok");
+            let style = Style::default().with_text_transform(crate::TextTransform::Uppercase);
+
+            let (buf, _) = paint_with_style(area, &button, &style);
+            assert_eq!(cell_char(&buf, 0, 0), '[');
+            assert_eq!(cell_char(&buf, 2, 0), 'O');
+            assert_eq!(cell_char(&buf, 3, 0), 'K');
+            assert_eq!(cell_char(&buf, 5, 0), ']');
+        }
+
+        /// `Style::default`'s [`crate::TextTransform::None`] paints the
+        /// label unchanged — pins the "no transform by default" contract
+        /// at the painted-cell level, not just on [`Style`] itself.
+        #[test]
+        fn no_text_transform_paints_the_label_unchanged() {
+            let area = RRect::new(0, 0, 8, 1);
+            let button = mk_button("Ok");
+
+            let (buf, _) = paint_with_style(area, &button, &Style::default());
+            assert_eq!(cell_char(&buf, 2, 0), 'O');
+            assert_eq!(cell_char(&buf, 3, 0), 'k');
         }
     }
 }
@@ -1750,6 +1840,13 @@ pub(crate) mod native_surface_paint {
                 theme.foreground
             };
 
+            // `style.text_transform` applied to the already-resolved
+            // label content, before it is measured or painted, so the
+            // two can never disagree -- the plain string transform runs
+            // once here rather than at each of this match's three
+            // `surface_draw_text_run` call sites below.
+            let label = style.text_transform.apply(&button.label);
+
             // The icon glyph, measured against the surface's current
             // font, alongside its own paint width/height. GUI backends
             // always carry the bundled codicon font (see
@@ -1764,7 +1861,7 @@ pub(crate) mod native_surface_paint {
             let (label_w, label_h) = if button.label.is_empty() {
                 (0.0, 0.0)
             } else {
-                surface.surface_measure_text(&button.label)
+                surface.surface_measure_text(&label)
             };
             let icon_w = icon_metrics.as_ref().map_or(0.0, |(_, w, _)| *w);
             let icon_h = icon_metrics.as_ref().map_or(0.0, |(_, _, h)| *h);
@@ -1809,7 +1906,7 @@ pub(crate) mod native_surface_paint {
                     if !button.label.is_empty() {
                         surface.surface_draw_text_run(
                             Rect::new(x, text_y, label_w, content_h),
-                            &button.label,
+                            &label,
                             fg,
                         );
                     }
@@ -1818,7 +1915,7 @@ pub(crate) mod native_surface_paint {
                     if !button.label.is_empty() {
                         surface.surface_draw_text_run(
                             Rect::new(x, text_y, label_w, content_h),
-                            &button.label,
+                            &label,
                             fg,
                         );
                         x += label_w + gap;
@@ -1832,7 +1929,7 @@ pub(crate) mod native_surface_paint {
                 (None, _) => {
                     surface.surface_draw_text_run(
                         Rect::new(x, text_y, label_w, content_h),
-                        &button.label,
+                        &label,
                         fg,
                     );
                 }
@@ -2097,6 +2194,51 @@ pub(crate) mod native_surface_paint {
                 *label_fg, theme.foreground,
                 "a bright accent fill must not paint its label in the plain foreground colour"
             );
+        }
+
+        /// `Style::text_transform` upper-cases the already-resolved label
+        /// content immediately before it reaches `surface_draw_text_run`
+        /// — the same transform `cell_paint::paint`'s own
+        /// `text_transform_uppercases_the_painted_label` test confirms on
+        /// TUI. `Button::label` itself is left untouched.
+        #[test]
+        fn text_transform_uppercases_the_text_run() {
+            let button = Button::new(WidgetId::new("b"), "save draft");
+            let theme = Theme::default();
+            let style = Style::default().with_text_transform(crate::TextTransform::Uppercase);
+            let mut surface = RecordingSurface::default();
+
+            paint(&button, &mut surface, &theme, RECT, &style, false, false);
+
+            assert!(
+                surface
+                    .text_runs
+                    .iter()
+                    .any(|(_, text, _)| text == "SAVE DRAFT"),
+                "expected an upper-cased text run, got {:?}",
+                surface.text_runs
+            );
+            assert_eq!(
+                button.label, "save draft",
+                "the descriptor itself is unchanged"
+            );
+        }
+
+        /// `Style::default`'s [`crate::TextTransform::None`] paints the
+        /// label unchanged.
+        #[test]
+        fn no_text_transform_paints_the_text_run_unchanged() {
+            let button = Button::new(WidgetId::new("b"), "Save Draft");
+            let theme = Theme::default();
+            let style = Style::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(&button, &mut surface, &theme, RECT, &style, false, false);
+
+            assert!(surface
+                .text_runs
+                .iter()
+                .any(|(_, text, _)| text == "Save Draft"));
         }
 
         #[test]

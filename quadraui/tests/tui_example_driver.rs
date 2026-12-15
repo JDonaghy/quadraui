@@ -105,6 +105,8 @@ mod context_menu_style_demo;
 mod controls;
 #[path = "../examples/common/data_table_app.rs"]
 mod data_table_app;
+#[path = "../examples/common/data_table_text_transform_demo.rs"]
+mod data_table_text_transform_demo;
 #[path = "../examples/common/db_client_app.rs"]
 mod db_client_app;
 #[path = "../examples/common/demo.rs"]
@@ -234,12 +236,18 @@ mod tab_mnemonics_demo;
 mod text_display_wrap_demo;
 #[path = "../examples/common/text_input_demo.rs"]
 mod text_input_demo;
+#[path = "../examples/common/text_transform_demo.rs"]
+mod text_transform_demo;
 #[path = "../examples/common/toast_actions_app.rs"]
 mod toast_actions_app;
 #[path = "../examples/common/toast_app.rs"]
 mod toast_app;
 #[path = "../examples/common/tooltip_demo.rs"]
 mod tooltip_demo;
+#[path = "../examples/common/tree_table_text_transform_demo.rs"]
+mod tree_table_text_transform_demo;
+#[path = "../examples/common/tree_text_transform_demo.rs"]
+mod tree_text_transform_demo;
 #[path = "../examples/common/wide_tab_bar_demo.rs"]
 mod wide_tab_bar_demo;
 #[path = "../examples/common/window_control_demo.rs"]
@@ -269,6 +277,7 @@ use command_line_selection_demo::CommandLineSelectionDemo;
 use context_menu_style_demo::ContextMenuStyleDemo;
 use controls::ControlsApp;
 use data_table_app::DataTableApp;
+use data_table_text_transform_demo::DataTableTextTransformDemo;
 use db_client_app::DbClientApp;
 use demo::AppState;
 use dialog_table_demo::DialogTableDemo;
@@ -330,9 +339,12 @@ use tab_icons_demo::TabIconsDemo;
 use tab_mnemonics_demo::TabMnemonicsDemo;
 use text_display_wrap_demo::{TextDisplayWrapDemo, TAIL_MARKER};
 use text_input_demo::TextInputDemo;
+use text_transform_demo::TextTransformDemo;
 use toast_actions_app::ToastActionsApp;
 use toast_app::ToastApp;
 use tooltip_demo::TooltipDemo;
+use tree_table_text_transform_demo::TreeTableTextTransformDemo;
+use tree_text_transform_demo::TreeTextTransformDemo;
 use wide_tab_bar_demo::WideTabBarDemo;
 use window_control_demo::WindowControlDemo;
 use workspace_demo::WorkspaceDemo;
@@ -4518,7 +4530,7 @@ fn data_table_f_key_toggles_footer_off() {
     );
 }
 
-/// `DataTable::bordered` (#2447): with the border on, the engine's focus
+// / `DataTable::bordered`: with the border on, the engine's focus
 /// ring must land on the frame, not the header/first-column/last-row
 /// content it used to paint over. `'b'` toggles it; this only checks the
 /// paint shape (top-left corner glyph, header inset one cell in) — the
@@ -16149,5 +16161,138 @@ fn db_client_app_er_diagram_card_keeps_a_crisp_border_when_partly_scrolled_out_o
         "a table card's border should still paint as real box-drawing \
          glyphs after zooming such that it is only partly visible, not \
          vanish entirely:\n{screen}"
+    );
+}
+
+// ── `text_transform` style token (`tui_text_transform`) ───────────────────
+
+/// The plain (first) button paints its lower-case label unchanged; the
+/// `Uppercase`-overridden (second) button paints it upper-cased; the
+/// `Capitalize`-overridden (third) paints it with its one word's first
+/// letter upper-cased too — [`text_transform_demo::TextTransformDemo`]'s
+/// own doc for why all three share the identical "save" label. Reverting
+/// [`quadraui::with_scoped_style`]'s call in the demo to a bare
+/// `draw_dyn` makes the second/third assertions fail, because the pushed
+/// `Style::text_transform` would never reach `Button`'s own paint.
+#[test]
+fn text_transform_demo_paints_each_buttons_own_transform() {
+    let driver = TuiDriver::new(TextTransformDemo::new(), 60, 6);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("save"),
+        "the plain button's label must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("SAVE"),
+        "the Uppercase-overridden button's label must paint upper-cased:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("Save"),
+        "the Capitalize-overridden button's label must paint with its first \
+         letter upper-cased:\n{screen}"
+    );
+}
+
+/// Clicking a transformed button still activates it — the token sits
+/// purely around the paint call and must not disturb routing or the
+/// button's own (untransformed) id/label the app's own event handling
+/// reads.
+#[test]
+fn text_transform_demo_click_still_activates_a_transformed_button() {
+    let mut driver = TuiDriver::new(TextTransformDemo::new(), 60, 6);
+    driver.set_double_click_folding(false);
+
+    let (x, y) = driver
+        .find("SAVE")
+        .unwrap_or_else(|| panic!("SAVE should be painted:\n{}", driver.screen()));
+    driver.click(x, y);
+
+    assert!(
+        driver.screen_contains("Activated button 2"),
+        "{}",
+        driver.screen()
+    );
+}
+
+// ── `text_transform` on `TreeView` row labels (`tui_tree_text_transform`) ──
+
+/// The top (plain) tree paints its row labels unchanged; the bottom
+/// (`Uppercase`-overridden) tree paints the identical labels upper-cased
+/// — [`tree_text_transform_demo::TreeTextTransformDemo`]'s own doc for
+/// why both trees share the identical rows. Reverting the demo's
+/// `with_scoped_style` call to a bare `draw_dyn` makes the second
+/// assertion fail, because the pushed `Style::text_transform` would
+/// never reach `TreeView`'s own paint.
+#[test]
+fn tree_text_transform_demo_paints_the_bottom_tree_uppercased() {
+    let driver = TuiDriver::new(TreeTextTransformDemo::new(), 40, 10);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("save draft"),
+        "the plain tree's row label must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("SAVE DRAFT"),
+        "the Uppercase-overridden tree's row label must paint upper-cased:\n{screen}"
+    );
+}
+
+// ── `text_transform` on `DataTable` headers/cells
+// (`tui_data_table_text_transform`) ────────────────────────────────────────
+
+/// The top (plain) table paints its column headers and cell text
+/// unchanged; the bottom (`Uppercase`-overridden) table paints the
+/// identical header and cell text upper-cased —
+/// [`data_table_text_transform_demo::DataTableTextTransformDemo`]'s own
+/// doc for why both tables share identical columns/rows. Reverting the
+/// demo's `with_scoped_style` call to a bare `draw_dyn` makes the
+/// upper-cased assertions fail, because the pushed
+/// `Style::text_transform` would never reach `DataTable`'s own
+/// `paint_header`/`paint_cell`.
+#[test]
+fn data_table_text_transform_demo_paints_the_bottom_table_uppercased() {
+    let driver = TuiDriver::new(DataTableTextTransformDemo::new(), 40, 12);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("name") && driver.screen_contains("status"),
+        "the plain table's headers must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("pod-a") && driver.screen_contains("running"),
+        "the plain table's cell text must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("NAME") && driver.screen_contains("STATUS"),
+        "the Uppercase-overridden table's headers must paint upper-cased:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("POD-A") && driver.screen_contains("RUNNING"),
+        "the Uppercase-overridden table's cell text must paint upper-cased:\n{screen}"
+    );
+}
+
+// ── `text_transform` on `TreeTable` column-0 labels
+// (`tui_tree_table_text_transform`) ─────────────────────────────────────────
+
+/// The top (plain) tree table paints its column-0 label unchanged; the
+/// bottom (`Uppercase`-overridden) one paints the identical label
+/// upper-cased — proves `Style::text_transform` reaches `TreeTable`'s own
+/// tree-cell paint path specifically, not just `DataTable`'s plain column
+/// paint, since `TreeTable` routes column 0 through an indent/chevron
+/// prefix before the same `paint_cell`/`draw_cell` every other column
+/// uses. Reverting the demo's `with_scoped_style` call to a bare
+/// `draw_dyn` makes the upper-cased assertion fail, because the pushed
+/// `Style::text_transform` would never reach `TreeTable`'s own paint.
+#[test]
+fn tree_table_text_transform_demo_paints_the_bottom_tree_table_uppercased() {
+    let driver = TuiDriver::new(TreeTableTextTransformDemo::new(), 40, 10);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("save draft"),
+        "the plain tree table's column-0 label must paint unchanged:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("SAVE DRAFT"),
+        "the Uppercase-overridden tree table's column-0 label must paint upper-cased:\n{screen}"
     );
 }

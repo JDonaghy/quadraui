@@ -1202,9 +1202,14 @@ pub(crate) mod native_surface_paint {
             } else {
                 def_fg
             };
+            // `style.text_transform` applied to the row's already-resolved
+            // text, mapped per-span so each span's own colour survives —
+            // the same already-resolved-text transform `Button`'s paint
+            // applies to its plain-`String` label.
+            let row_text = style.text_transform.apply_to_styled_text(&row.text);
             crate::primitives::row_stack::row_content_paint::paint_row_spans(
                 surface,
-                &row.text,
+                &row_text,
                 cursor_x,
                 text_right_limit,
                 (row_y, row_h),
@@ -2695,6 +2700,7 @@ impl crate::primitive::Primitive for TreeView {
         env: &crate::PaintEnv,
     ) {
         let theme = env.theme();
+        let style = env.style();
         let live = self.live(env.widget_state_as::<TreeViewState>());
         let (painted, _, scroll_px) = tree_paint_target(&live, layout, env);
         paint_cells::paint_tree_rows_with_scroll_px(
@@ -2702,6 +2708,7 @@ impl crate::primitive::Primitive for TreeView {
             crate::tui::backend::q_rect_to_ratatui(layout.area),
             painted,
             theme,
+            style,
             layout.nerd_fonts_enabled,
             scroll_px,
         );

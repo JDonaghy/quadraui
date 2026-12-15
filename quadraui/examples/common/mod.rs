@@ -137,6 +137,7 @@ pub mod controls;
     all(feature = "macos", target_os = "macos")
 ))]
 pub mod data_table_app;
+pub mod data_table_text_transform_demo;
 pub mod db_client_app;
 pub mod demo;
 pub mod dialog_table_demo;
@@ -242,12 +243,15 @@ pub mod tab_icons_demo;
 pub mod tab_mnemonics_demo;
 pub mod text_display_wrap_demo;
 pub mod text_input_demo;
+pub mod text_transform_demo;
 pub mod toast_actions_app;
 pub mod toast_app;
 pub mod toolbar_app;
 pub mod toolbar_button_size_demo;
 pub mod toolbar_overflow_demo;
 pub mod tooltip_demo;
+pub mod tree_table_text_transform_demo;
+pub mod tree_text_transform_demo;
 pub mod wide_tab_bar_demo;
 pub mod window_control_demo;
 pub mod workspace_demo;

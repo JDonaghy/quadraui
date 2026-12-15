@@ -655,6 +655,7 @@ pub(crate) mod native_surface_paint {
     use crate::primitives::layout_metrics::TextMeasure;
     use crate::primitives::tree::tree_cell::{paint_tree_cell, tree_indent_px};
     use crate::primitives::tree::tree_chevron_glyph;
+    use crate::style::Style;
     use crate::theme::Theme;
     use crate::types::{Decoration, TreeStyle};
 
@@ -676,10 +677,12 @@ pub(crate) mod native_surface_paint {
     /// the table's `Primitive::paint` goes through. Resolves the layout through
     /// `surface`'s own text measurer, then paints it with
     /// [`paint_laid_out`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint(
         table: &TreeTable,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        style: &Style,
         rect: Rect,
         line_height: f32,
         state: &DataTablePaintState,
@@ -693,6 +696,7 @@ pub(crate) mod native_surface_paint {
             table,
             surface,
             theme,
+            style,
             rect,
             line_height,
             state,
@@ -713,19 +717,21 @@ pub(crate) mod native_surface_paint {
         table: &TreeTable,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        style: &Style,
         rect: Rect,
         line_height: f32,
         state: &DataTablePaintState,
         nerd_fonts_enabled: bool,
         tt_layout: TreeTableLayout,
     ) -> TreeTableLayout {
-        let style = TreeStyle::default();
+        let tree_style = TreeStyle::default();
         let ipx = tree_indent_px(line_height);
         let leaf_gap = line_height * 0.8;
         let dt_layout = paint_with_layout(
             &table.table,
             surface,
             theme,
+            style,
             rect,
             line_height,
             state,
@@ -740,7 +746,7 @@ pub(crate) mod native_surface_paint {
                     idx,
                     node,
                     (hovered, striped),
-                    &style,
+                    &tree_style,
                     ipx,
                     leaf_gap,
                     nerd_fonts_enabled,
@@ -810,6 +816,7 @@ pub(crate) mod native_surface_paint {
             paint_cell(
                 surface,
                 ctx.theme,
+                ctx.style,
                 row.cells.first(),
                 cell.label_rect,
                 align,
@@ -951,6 +958,7 @@ pub(crate) mod native_surface_paint {
                 &tt,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 Rect::new(0.0, 0.0, 200.0, 100.0),
                 16.0,
                 &state,
@@ -996,6 +1004,7 @@ pub(crate) mod native_surface_paint {
                 &tt,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 Rect::new(0.0, 0.0, 200.0, 100.0),
                 16.0,
                 &state,
@@ -1030,6 +1039,7 @@ pub(crate) mod native_surface_paint {
                     tt,
                     &mut surface,
                     &theme,
+                    &Style::default(),
                     Rect::new(0.0, 0.0, 200.0, 100.0),
                     16.0,
                     &state,
@@ -1063,6 +1073,7 @@ pub(crate) mod native_surface_paint {
                 &tt,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 Rect::new(0.0, 0.0, 200.0, 100.0),
                 16.0,
                 &state,
@@ -1093,6 +1104,7 @@ pub(crate) mod native_surface_paint {
                     &tt,
                     &mut surface,
                     &theme,
+                    &Style::default(),
                     Rect::new(0.0, 0.0, 200.0, 100.0),
                     16.0,
                     &DataTablePaintState::default(),
@@ -1117,6 +1129,7 @@ pub(crate) mod native_surface_paint {
                 &tt,
                 &mut surface,
                 &theme,
+                &Style::default(),
                 Rect::new(0.0, 0.0, 200.0, 100.0),
                 16.0,
                 &state,
@@ -1638,6 +1651,7 @@ mod primitive_parity_tests {
             &tt,
             &mut direct_surface,
             &theme,
+            &style,
             rect,
             ctx.line_height,
             &state,
