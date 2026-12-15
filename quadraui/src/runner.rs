@@ -251,6 +251,23 @@ pub trait AppLogic {
         Reaction::Continue
     }
 
+    /// Events the app wants delivered as if the user had produced them —
+    /// the way a menu command like Edit ▸ Copy reaches the focused widget:
+    /// it queues the matching key press here and the runner routes it
+    /// through the same pipeline as a real event (focused-widget routing,
+    /// then `handle`).
+    ///
+    /// Polled once after every event the runner dispatches, so a
+    /// [`AppLogic::handle`] arm can queue events (return them from here
+    /// with `std::mem::take`) and have them routed before the next input.
+    /// Events returned here may themselves queue more; the runner stops
+    /// after a fixed number of rounds, so a loop cannot hang the UI.
+    ///
+    /// Default impl returns nothing.
+    fn take_injected_events(&mut self) -> Vec<UiEvent> {
+        Vec::new()
+    }
+
     /// Whether wheel/trackpad scroll events should use "natural scroll"
     /// direction (content follows the gesture, like a touchscreen) instead
     /// of the traditional wheel convention (wheel-down reveals content

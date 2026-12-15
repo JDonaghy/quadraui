@@ -16365,3 +16365,86 @@ fn db_client_app_cmd_k_opens_the_palette() {
         driver.screen()
     );
 }
+
+/// Edit ▸ Select All / Cut / Undo act on the focused SQL editor: each
+/// command queues the key press through `ShellApp::take_injected_events`
+/// and the runner routes it to the focused widget, so the editor's own
+/// selection and clipboard handling answer it.
+#[test]
+fn db_client_app_edit_menu_cuts_and_undoes_in_the_editor() {
+    let app = DbClientApp::new();
+    let config = app.config();
+    let mut driver = driver_with_shell(app, config, 120, 40);
+    let query = "SELECT * FROM users LIMIT 100;";
+    assert!(driver.screen_contains(query), "{}", driver.screen());
+
+    let (x, y) = driver.find(query).expect("editor text");
+    driver.click(x, y);
+
+    let mut run_edit_command = |driver: &mut TuiDriver<_>, item: &str| {
+        let (ex, ey) = driver.find("Edit").expect("Edit menu title");
+        driver.click(ex, ey);
+        driver.render();
+        let (ix, iy) = driver
+            .find(item)
+            .unwrap_or_else(|| panic!("Edit dropdown lists {item}:\n{}", driver.screen()));
+        driver.click(ix, iy);
+        driver.render();
+    };
+
+    run_edit_command(&mut driver, "Select All");
+    run_edit_command(&mut driver, "Cut");
+    assert!(
+        !driver.screen_contains(query),
+        "Cut must remove the selected query from the editor:\n{}",
+        driver.screen()
+    );
+
+    run_edit_command(&mut driver, "Undo");
+    assert!(
+        driver.screen_contains(query),
+        "Undo must bring the cut query back:\n{}",
+        driver.screen()
+    );
+}
+
+/// An app that re-queues an injected event from every injected event must
+/// not hang the runner: the drain stops after a fixed number of rounds.
+#[test]
+fn injected_events_that_requeue_themselves_are_bounded() {
+    use quadraui::{AppLogic, Backend, Reaction, UiEvent};
+
+    struct Requeues {
+        handled: usize,
+        queue: Vec<UiEvent>,
+    }
+    impl AppLogic for Requeues {
+        type AreaId = ();
+        fn render(&self, _backend: &mut dyn Backend, _area: ()) {}
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            if matches!(event, UiEvent::KeyPressed { .. }) {
+                self.handled += 1;
+                self.queue.push(event);
+            }
+            Reaction::Redraw
+        }
+        fn take_injected_events(&mut self) -> Vec<UiEvent> {
+            std::mem::take(&mut self.queue)
+        }
+    }
+
+    let mut driver = TuiDriver::new(
+        Requeues {
+            handled: 0,
+            queue: Vec::new(),
+        },
+        40,
+        10,
+    );
+    driver.type_char('a');
+    let handled = driver.app().handled;
+    assert!(
+        (2..=20).contains(&handled),
+        "the injected key must be delivered, and the loop must stop: handled {handled}"
+    );
+}

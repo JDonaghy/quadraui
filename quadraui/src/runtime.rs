@@ -411,6 +411,32 @@ where
     B: PreprocessBackend + crate::Backend,
     A: AppLogic,
 {
+    /// Rounds of [`AppLogic::take_injected_events`] drained per real event;
+    /// bounds an app that re-queues from its own injected events.
+    const MAX_INJECTED_ROUNDS: usize = 8;
+
+    let mut outcome = preprocess_one_event(event, backend, app);
+    for _ in 0..MAX_INJECTED_ROUNDS {
+        if outcome == Reaction::Exit {
+            break;
+        }
+        let injected = app.take_injected_events();
+        if injected.is_empty() {
+            break;
+        }
+        for ev in injected {
+            outcome = outcome.merge(preprocess_one_event(ev, backend, app));
+        }
+    }
+    outcome
+}
+
+/// The body of [`preprocess_event`] for exactly one event.
+fn preprocess_one_event<B, A>(event: UiEvent, backend: &mut B, app: &mut A) -> EventOutcome
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
     // ── 1. Ambient pointer hover/press ─────────────────────────────────
     // Resolved against the widgets painted in the frame on screen, so a
     // hover or press change repaints whether or not anything claims the

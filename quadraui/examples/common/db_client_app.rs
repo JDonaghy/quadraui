@@ -1246,6 +1246,12 @@ const MENU_FILE_NEW_QUERY: &str = "menu:new-query";
 const MENU_FILE_SAVE: &str = "menu:save";
 const MENU_FILE_CLOSE_TAB: &str = "menu:close-tab";
 const MENU_FILE_QUIT: &str = "menu:quit";
+const MENU_EDIT_UNDO: &str = "menu:undo";
+const MENU_EDIT_REDO: &str = "menu:redo";
+const MENU_EDIT_CUT: &str = "menu:cut";
+const MENU_EDIT_COPY: &str = "menu:copy";
+const MENU_EDIT_PASTE: &str = "menu:paste";
+const MENU_EDIT_SELECT_ALL: &str = "menu:select-all";
 const MENU_VIEW_TOGGLE_SIDEBAR: &str = "menu:toggle-sidebar";
 const MENU_VIEW_TOGGLE_OUTPUT: &str = "menu:toggle-output";
 const MENU_VIEW_TOGGLE_AI: &str = "menu:toggle-ai";
@@ -1275,16 +1281,12 @@ fn menu_separator() -> ContextMenuItem {
 /// The real `File`/`Edit`/`View`/`Query`/`Help` application menu,
 /// matching the Electron reference's own `main/menu.ts` structure.
 ///
-/// `Edit`'s dropdown (`Undo`/`Redo`/`Cut`/`Copy`/`Paste`/`Select All`) is
-/// disabled rather than wired to anything: the Electron reference's own
-/// items are bare `{ role: "undo" }`-style native-OS-edit-menu roles —
-/// real only because Electron's native text fields and OS text-editing
-/// services answer them for free, with no app code behind any of
-/// them. This app's SQL editor is a hand-rolled [`TextInputState`] with
-/// no selection range, clipboard integration, or undo stack of its own
-/// (see that struct's own doc), so there is no real handler to wire —
-/// disabling the dropdown is the honest representation of that gap
-/// rather than a menu item that silently does nothing when clicked.
+/// `Edit`'s dropdown (`Undo`/`Redo`/`Cut`/`Copy`/`Paste`/`Select All`)
+/// queues the matching key press through
+/// [`ShellApp::take_injected_events`], so the focused widget (the SQL
+/// editor's `TextInput`, a dialog field) handles it exactly as it
+/// handles the keystroke — the same job the Electron reference's
+/// native `{ role: "undo" }`-style items do.
 fn build_app_menu() -> AppMenu {
     AppMenu::new(
         WidgetId::new(MENU_BAR_ID),
@@ -1305,15 +1307,15 @@ fn build_app_menu() -> AppMenu {
             MenuDef {
                 id: WidgetId::new("menu:edit"),
                 label: "&Edit".into(),
-                disabled: true,
+                disabled: false,
                 items: vec![
-                    menu_action("menu:undo", "Undo", None),
-                    menu_action("menu:redo", "Redo", None),
+                    menu_action(MENU_EDIT_UNDO, "Undo", Some("Ctrl+Z")),
+                    menu_action(MENU_EDIT_REDO, "Redo", Some("Ctrl+Shift+Z")),
                     menu_separator(),
-                    menu_action("menu:cut", "Cut", None),
-                    menu_action("menu:copy", "Copy", None),
-                    menu_action("menu:paste", "Paste", None),
-                    menu_action("menu:select-all", "Select All", None),
+                    menu_action(MENU_EDIT_CUT, "Cut", Some("Ctrl+X")),
+                    menu_action(MENU_EDIT_COPY, "Copy", Some("Ctrl+C")),
+                    menu_action(MENU_EDIT_PASTE, "Paste", Some("Ctrl+V")),
+                    menu_action(MENU_EDIT_SELECT_ALL, "Select All", Some("Ctrl+A")),
                 ],
             },
             MenuDef {
@@ -2059,6 +2061,8 @@ pub struct DbClientApp {
     pending_toast: Option<String>,
     /// Last painted backend char width; lets descriptor builders pick pixel vs cell units.
     char_width_hint: Cell<f32>,
+    /// Key presses queued by Edit-menu commands; routed to the focused widget after the event.
+    injected_events: Vec<UiEvent>,
     /// Polled by [`ShellApp::take_requested_bottom_panel_tab`] — set by
     /// `View > Open Terminal`.
     requested_bottom_panel_tab: Option<WidgetId>,
@@ -2382,6 +2386,7 @@ impl DbClientApp {
             requested_panel: None,
             pending_toast: None,
             char_width_hint: Cell::new(1.0),
+            injected_events: Vec::new(),
             requested_bottom_panel_tab: None,
             sidebar_panel: SidebarPanel::Explorer,
             ai_chat,
@@ -4684,6 +4689,19 @@ impl DbClientApp {
         self.requested_bottom_panel_tab = Some(WidgetId::new(BOTTOM_PANEL_TERMINAL_TAB));
     }
 
+    /// Queues Ctrl+`c` (Ctrl+Shift+`c` when `shift`) for the focused widget.
+    fn queue_edit_key(&mut self, c: char, shift: bool) {
+        self.injected_events.push(UiEvent::KeyPressed {
+            key: Key::Char(c),
+            modifiers: Modifiers {
+                ctrl: true,
+                shift,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        });
+    }
+
     /// Dispatches one [`AppMenuEvent::Activated`] id — [`build_app_menu`]'s
     /// own item ids — to whatever existing handler this app already uses
     /// for the same action via a toolbar button, keyboard accelerator, or
@@ -4700,6 +4718,12 @@ impl DbClientApp {
             MENU_FILE_SAVE => self.save_query(),
             MENU_FILE_CLOSE_TAB => self.close_active_tab(),
             MENU_FILE_QUIT => return Reaction::Exit,
+            MENU_EDIT_UNDO => self.queue_edit_key('z', false),
+            MENU_EDIT_REDO => self.queue_edit_key('z', true),
+            MENU_EDIT_CUT => self.queue_edit_key('x', false),
+            MENU_EDIT_COPY => self.queue_edit_key('c', false),
+            MENU_EDIT_PASTE => self.queue_edit_key('v', false),
+            MENU_EDIT_SELECT_ALL => self.queue_edit_key('a', false),
             MENU_VIEW_TOGGLE_SIDEBAR => ctx.shell_mut().toggle_sidebar(),
             MENU_VIEW_TOGGLE_OUTPUT => ctx.shell_mut().toggle_bottom_panel(),
             MENU_VIEW_TOGGLE_AI => self.toggle_ai_panel(),
@@ -6699,6 +6723,10 @@ impl ShellApp for DbClientApp {
     /// — see that hook's own doc: "an action handler that jumps straight
     /// to a different panel... without the user clicking the
     /// ActivityBar", exactly `View > Toggle AI Assistant`'s own case.
+    fn take_injected_events(&mut self) -> Vec<UiEvent> {
+        std::mem::take(&mut self.injected_events)
+    }
+
     fn take_requested_panel(&mut self) -> Option<WidgetId> {
         self.requested_panel.take()
     }
