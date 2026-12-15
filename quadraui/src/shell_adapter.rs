@@ -631,6 +631,10 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
         self.app.frame_tree()
     }
 
+    fn take_injected_events(&mut self) -> Vec<UiEvent> {
+        self.app.take_injected_events()
+    }
+
     fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
         let mut reaction = self.app.tick(backend);
         // Timer-driven work (background poll completing, a queued command

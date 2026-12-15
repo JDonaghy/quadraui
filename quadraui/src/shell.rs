@@ -935,6 +935,14 @@ pub trait ShellApp {
     fn tick(&mut self, _backend: &mut dyn Backend) -> Reaction {
         Reaction::Continue
     }
+
+    /// Events the app wants routed as if the user had produced them (an
+    /// Edit-menu command queueing the key press the focused widget already
+    /// understands). See [`crate::AppLogic::take_injected_events`], which
+    /// the shell adapter forwards this to. Default: nothing.
+    fn take_injected_events(&mut self) -> Vec<UiEvent> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
