@@ -1886,6 +1886,7 @@ class StyleValue(TypedDict):
     tab_padding_x: NotRequired[Optional[float]]
     tab_preview_active_fg: NotRequired[Optional[StyleColorValue]]
     tab_preview_inactive_fg: NotRequired[Optional[StyleColorValue]]
+    text_transform: NotRequired[Optional[TextTransformValue]]
     title_fg: NotRequired[Optional[StyleColorValue]]
     toolbar_height: NotRequired[Optional[float]]
     tooltip_auto_dismiss_ms: NotRequired[Optional[int]]
@@ -2088,6 +2089,8 @@ class TextInput(TypedDict):
     placeholder: NotRequired[Optional[str]]  # Optional placeholder shown when `lines` is empty or contains a single empty string.
     scroll_col: NotRequired[int]  # Horizontal scroll, in char columns.
     scroll_offset: NotRequired[int]  # First visible line index.
+
+TextTransformValue = Literal['none', 'uppercase', 'lowercase', 'capitalize']
 
 class TimeOfDay(TypedDict):
     """Optional time-of-day field shown alongside the date grid. `hour` is `0..=23`, `minute` is `0..=59`."""

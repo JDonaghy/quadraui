@@ -242,6 +242,7 @@ pub mod tab_icons_demo;
 pub mod tab_mnemonics_demo;
 pub mod text_display_wrap_demo;
 pub mod text_input_demo;
+pub mod text_transform_demo;
 pub mod toast_actions_app;
 pub mod toast_app;
 pub mod toolbar_app;

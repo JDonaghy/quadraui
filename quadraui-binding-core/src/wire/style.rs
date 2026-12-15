@@ -10,7 +10,10 @@ use quadraui::{Color, Theme};
 use crate::layout::{style_override_tokens, FontWeight, StyleOverride, StyleSets};
 use crate::DecodeError;
 
-use super::value::{dict_str, must_be_dict, obj_get, opt_cell_overflow, opt_f32, opt_u64, opt_u8};
+use super::value::{
+    dict_str, must_be_dict, obj_get, opt_cell_overflow, opt_f32, opt_text_transform, opt_u64,
+    opt_u8,
+};
 
 /// The host state a layout-tree decode resolves a node's `"class"` key
 /// against: the [`StyleSets`] registry a binding's own `define_style`
@@ -660,6 +663,57 @@ mod tests {
             let error = err(decode(&bad));
             assert!(error.to_string().contains(key), "{error}");
         }
+    }
+
+    /// `"text_transform"` decodes on an inline `"style"` key, the same
+    /// place every other `style_override_tokens!`-generated token does --
+    /// [`crate::layout::StyleOverride`]'s "Token mapping" doc. Unlike
+    /// `"font_family"`/`"font_size"`/`"font_weight"` (hand-appended
+    /// because they carry no matching `Theme`/`Style` field), this token
+    /// comes from the same generic `metrics` table as
+    /// `"status_bar_cell_overflow"`, so it needs no hand-written decode
+    /// path.
+    #[test]
+    fn text_transform_decodes_each_variant_and_rejects_an_unknown_value() {
+        for (wire, variant) in [
+            ("none", quadraui::TextTransform::None),
+            ("uppercase", quadraui::TextTransform::Uppercase),
+            ("lowercase", quadraui::TextTransform::Lowercase),
+            ("capitalize", quadraui::TextTransform::Capitalize),
+        ] {
+            let value = json!({
+                "id": "btn",
+                "button": {"id": "btn", "label": "Go"},
+                "style": {"text_transform": wire},
+            });
+            let node = decode(&value).expect("valid styled leaf");
+            let LayoutNode::Styled(styled) = node else {
+                panic!("expected a styled wrapper");
+            };
+            assert_eq!(styled.style.text_transform, Some(variant));
+        }
+
+        let bad = json!({"row": [], "style": {"text_transform": "sideways"}});
+        let error = err(decode(&bad));
+        assert!(error.to_string().contains("text_transform"), "{error}");
+    }
+
+    /// A state branch may override `text_transform` too, the same as any
+    /// other token (see [`a_state_branch_may_override_font_tokens_too`]).
+    #[test]
+    fn a_state_branch_may_override_text_transform_too() {
+        let value = json!({
+            "row": [],
+            "style": {"hover": {"text_transform": "uppercase"}},
+        });
+        let node = decode(&value).expect("valid styled row");
+        let LayoutNode::Styled(styled) = node else {
+            panic!("expected a styled wrapper");
+        };
+        assert_eq!(
+            styled.style.hover.as_ref().and_then(|h| h.text_transform),
+            Some(quadraui::TextTransform::Uppercase)
+        );
     }
 
     /// An empty `"style": {}` is a no-op -- decoding falls through to the

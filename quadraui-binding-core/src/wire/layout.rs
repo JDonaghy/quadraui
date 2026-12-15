@@ -1214,6 +1214,15 @@ pub mod schema {
         Bold,
     }
 
+    #[derive(JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum TextTransformValue {
+        None,
+        Uppercase,
+        Lowercase,
+        Capitalize,
+    }
+
     macro_rules! style_schema_ty {
         (f32) => {
             f32
@@ -1226,6 +1235,9 @@ pub mod schema {
         };
         (CellOverflow) => {
             CellOverflowValue
+        };
+        (TextTransform) => {
+            TextTransformValue
         };
     }
 

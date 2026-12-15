@@ -1843,6 +1843,7 @@ export interface StyleValue {
   tab_padding_x?: number | null;
   tab_preview_active_fg?: StyleColorValue | null;
   tab_preview_inactive_fg?: StyleColorValue | null;
+  text_transform?: TextTransformValue | null;
   title_fg?: StyleColorValue | null;
   toolbar_height?: number | null;
   tooltip_auto_dismiss_ms?: number | null;
@@ -2042,6 +2043,8 @@ export interface TextInput {
   scroll_col?: number; // Horizontal scroll, in char columns.
   scroll_offset?: number; // First visible line index.
 }
+
+export type TextTransformValue = "none" | "uppercase" | "lowercase" | "capitalize";
 
 /** Optional time-of-day field shown alongside the date grid. `hour` is `0..=23`, `minute` is `0..=59`. */
 export interface TimeOfDay {

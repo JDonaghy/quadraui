@@ -867,7 +867,7 @@ pub use primitives::tree::{
 pub use primitives::tree_table::{
     TreeTable, TreeTableEvent, TreeTableHit, TreeTableLayout, TreeTableModelEvent, TreeTableNode,
 };
-pub use style::{CellOverflow, Style};
+pub use style::{CellOverflow, Style, TextTransform};
 pub use style_override::{
     with_scoped_style, FontWeight, StyleOverride, StyleSets, BUILTIN_STYLE_SET_NAMES,
 };
