@@ -14247,7 +14247,7 @@ fn db_client_app_shell_dialog_and_palette_round_trip() {
         driver.type_char(c);
     }
     let (x, y) = driver
-        .find("Connect  ")
+        .find("Connect ]")
         .unwrap_or_else(|| panic!("Connect button should be painted:\n{}", driver.screen()));
     driver.click(x, y);
     let connected = driver.screen();
