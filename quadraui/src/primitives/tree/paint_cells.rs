@@ -13,6 +13,7 @@ use ratatui::layout::Rect;
 
 use crate::cell_surface::{solid_style, CellStyle, CellSurface};
 use crate::primitives::tree::{TreeRowEditState, TreeRowMeasure, TreeView, TreeViewLayout};
+use crate::style::Style;
 use crate::theme::Theme;
 use crate::tui::{draw_styled_text, styled_text_continuation_at};
 use crate::types::{Color, Decoration, Icon, TreeStyle};
@@ -124,7 +125,15 @@ pub(crate) fn paint_tree_rows(
     theme: &Theme,
     nerd_fonts_enabled: bool,
 ) {
-    paint_tree_rows_with_scroll_px(surface, area, tree, theme, nerd_fonts_enabled, None)
+    paint_tree_rows_with_scroll_px(
+        surface,
+        area,
+        tree,
+        theme,
+        &Style::default(),
+        nerd_fonts_enabled,
+        None,
+    )
 }
 
 /// Like [`paint_tree_rows`], but with an explicit pixel-precise scroll
@@ -143,6 +152,7 @@ pub(crate) fn paint_tree_rows_with_scroll_px(
     area: Rect,
     tree: &TreeView,
     theme: &Theme,
+    style: &Style,
     nerd_fonts_enabled: bool,
     scroll_px: Option<f32>,
 ) {
@@ -239,13 +249,19 @@ pub(crate) fn paint_tree_rows_with_scroll_px(
                     start.saturating_sub(1).max(text_start)
                 });
 
+            // `style.text_transform` applied per-span, before the label
+            // ever reaches `draw_styled_text` — the same already-resolved
+            // text transform `Button`'s cell painter applies to its own
+            // plain-`String` label, mapped over spans instead since
+            // `TreeRow::text` is a `StyledText`.
+            let row_text = style.text_transform.apply_to_styled_text(&row.text);
             let text_area = Rect::new(row_x, area.y, max_text_col as u16, area.height);
             draw_styled_text(
                 surface,
                 text_area,
                 y,
                 text_start,
-                &row.text,
+                &row_text,
                 default_fg,
                 bg,
                 row.decoration,
@@ -254,7 +270,7 @@ pub(crate) fn paint_tree_rows_with_scroll_px(
 
             let label_truncated = draw_badge
                 && max_text_col > text_start
-                && text_start + row.text.visible_width() > max_text_col;
+                && text_start + row_text.visible_width() > max_text_col;
             if label_truncated {
                 // Overwrite the label's last painted cell with `…`,
                 // reusing whatever fg/bg that cell already has so
@@ -269,7 +285,7 @@ pub(crate) fn paint_tree_rows_with_scroll_px(
                 // half-painted.
                 let last_is_continuation = surface.get(last_col, y).is_some()
                     && styled_text_continuation_at(
-                        &row.text,
+                        &row_text,
                         text_start,
                         0,
                         max_text_col,
@@ -1014,6 +1030,7 @@ mod tests {
             area,
             &tree,
             &Theme::default(),
+            &Style::default(),
             false,
             Some(10.7),
         );
@@ -1479,7 +1496,7 @@ mod tests {
 
         let paint = |t: &TreeView, area: Rect, nerd: bool, scroll: Option<f32>, w, h| {
             oracle::paint(w, h, |s| {
-                paint_tree_rows_with_scroll_px(s, area, t, &theme, nerd, scroll);
+                paint_tree_rows_with_scroll_px(s, area, t, &theme, &Style::default(), nerd, scroll);
             })
         };
         oracle::assert_golden(

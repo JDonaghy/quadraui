@@ -288,17 +288,17 @@ rustdoc-args = ["--cfg", "docsrs"]
 terminal = ["dep:portable-pty", "dep:vt100"]
 
 # Public TUI rasterisers in `quadraui::tui`. Pulls in ratatui.
-# `dep:trash` (issue #956): `PlatformServices::move_to_trash` — see
+# `dep:trash`: `PlatformServices::move_to_trash` — see
 # `desktop::move_to_trash`'s doc for why the same cross-platform `trash`
 # crate backs every backend's override, TUI included.
-# `dep:keyring` (issue #958): `PlatformServices::secret_store` — see
+# `dep:keyring`: `PlatformServices::secret_store` — see
 # `backend::KeyringSecretStore`'s doc for why the same cross-platform
 # `keyring` crate backs every backend's default, TUI included (this is
 # the one Electron-parity capability that needs no window, no display
 # server, and no desktop session).
 # `dep:libc` (quadraui#1048): unix-only, see the `[target.'cfg(unix)'.dependencies]`
 # table below for why — a no-op reference on every other target.
-# `dep:directories` (issue #1781): `PlatformServices::app_path` — see
+# `dep:directories`: `PlatformServices::app_path` — see
 # `paths`'s module doc for why the same cross-platform `directories` crate
 # backs every backend's default, TUI included (same "needs only a
 # filesystem and env vars, not a live desktop session" reasoning as
@@ -323,16 +323,16 @@ tui = [
 tui-images = ["tui", "dep:image"]
 
 # Public GTK rasterisers in `quadraui::gtk`. Pulls in gtk4 + pangocairo.
-# `arboard/image-data` (issue #954): `GtkClipboard::read_image`/
+# `arboard/image-data`: `GtkClipboard::read_image`/
 # `write_image` need arboard's `get_image`/`set_image`, which are
 # `#[cfg(feature = "image-data")]` inside arboard itself. Enabling it
 # only here (not on the bare `tui` feature below) keeps a `tui`-only
 # build's dependency footprint exactly what it was before #954 — see
 # `arboard`'s own dependency comment for why that footprint was
 # deliberately kept minimal.
-# `dep:trash` (issue #956) / `dep:keyring` (issue #958): see `tui`'s own
+# `dep:trash` / `dep:keyring`: see `tui`'s own
 # comments above — same crates, same reasons.
-# `dep:fontconfig-sys` (issue #1013): `GtkBackend::register_font_from_memory`
+# `dep:fontconfig-sys`: `GtkBackend::register_font_from_memory`
 # needs `FcConfigAppFontAddFile`/`FcConfigGetFonts`/`FcPatternGetString` —
 # none of which `pango`/`pangocairo` expose, since Fontconfig is a
 # separate library Pango merely happens to be built against on every
@@ -360,7 +360,7 @@ tui-images = ["tui", "dep:image"]
 # everywhere else — same "`dep:X` on a target-gated optional dep is a
 # no-op off that target" pattern `win`'s own `dep:windows` entry below
 # already relies on.
-# `dep:core-text` / `dep:core-foundation` (issue #1367): GTK4 on macOS
+# `dep:core-text` / `dep:core-foundation`: GTK4 on macOS
 # runs Pango's `PangoCoreTextFontMap`, which never consults Fontconfig —
 # registering the bundled icon font with `FcConfigAppFontAddFile` alone
 # (as this feature already did) leaves every PUA glyph rendering as tofu
@@ -383,7 +383,7 @@ gtk = [
     "arboard/image-data",
     "dep:trash",
     "dep:keyring",
-    # `dep:directories` (issue #1781): see `tui`'s own comment above —
+    # `dep:directories`: see `tui`'s own comment above —
     # same crate, same reasons.
     "dep:directories",
     "dep:objc2",
@@ -413,7 +413,7 @@ gtk = [
 # column (`tests/conformance.rs`, quadraui#708/#722) rather than a
 # blocking one while per-primitive paint/click parity with the other
 # backends is still being closed out.
-# `dep:trash` (issue #956) / `dep:keyring` (issue #958) / `dep:directories`
+# `dep:trash` / `dep:keyring` / `dep:directories`
 # (issue #1781): see the `tui` feature's comments above — same crates,
 # same reasons.
 win = [
@@ -442,11 +442,11 @@ macos = [
     "dep:core-foundation",
     "dep:foreign-types",
     "dep:arboard",
-    # `MacClipboard::read_image`/`write_image` (#954) — see `gtk`'s
+    # `MacClipboard::read_image`/`write_image` — see `gtk`'s
     # matching comment above; same reasoning, same arboard feature.
     "arboard/image-data",
     "dep:dispatch2",
-    # `dep:trash` (issue #956) / `dep:keyring` (issue #958) / `dep:directories`
+    # `dep:trash` / `dep:keyring` / `dep:directories`
     # (issue #1781): see the `tui` feature's comments above — same crates,
     # same reasons.
     "dep:trash",
@@ -485,7 +485,7 @@ schema = ["dep:schemars"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
-# Unconditional (not feature-gated): `Theme::from_vscode_json` (#775)
+# Unconditional (not feature-gated): `Theme::from_vscode_json`
 # parses VS Code theme JSON in the core `theme` module, which every
 # backend feature builds — not just `tui`/`gtk`. Previously only a
 # dev-dependency (used by `#[cfg(test)]` round-trip tests across
@@ -496,7 +496,7 @@ serde_json = "1.0"
 schemars = { version = "1", optional = true }
 # Optional — pulled in by the `gtk` feature.
 gtk4 = { version = "0.11", features = ["v4_10"], optional = true }
-# Bumped alongside gtk4 (#796): pangocairo/pango/glib are one version
+# Bumped alongside gtk4: pangocairo/pango/glib are one version
 # family with gtk4-rs — pairing gtk4 0.11 with pangocairo 0.18 resolves
 # two incompatible `glib`/`pango` majors side by side (glib-sys 0.18 vs
 # 0.22), which fails to compile the moment gtk4 and pangocairo types
@@ -513,7 +513,7 @@ ratatui = { version = "0.30", optional = true }
 # `tui`/`gtk`'s rasterisers — see #471. Kept at the loosest bound
 # quadraui itself actually needs ("0.2", i.e. >=0.2.0) rather than
 # pinned to whatever patch version happened to resolve at bump time —
-# see /README-PATCH.md (#452, #795) for why a tighter bound here would
+# see /README-PATCH.md for why a tighter bound here would
 # NOT have prevented vt100's old unicode-width conflict anyway (vt100's
 # own manifest was the binding constraint, not this line) — and why
 # that conflict, and the `[patch.crates-io]` vendored shim it once
@@ -521,7 +521,7 @@ ratatui = { version = "0.30", optional = true }
 unicode-width = "0.2"
 # Optional — pulled in by `tui`, `gtk`, and `macos` for system clipboard
 # access. `default-features = false`: arboard's defaults pull in
-# `image-data` (and transitively `image` 0.25) unconditionally (#796).
+# `image-data` (and transitively `image` 0.25) unconditionally.
 # quadraui's `tui` feature genuinely never needs it — TUI's clipboard is
 # text-only by design (OSC 52 has no image form, #954) — so it stays off
 # there; `gtk` and `macos` turn it back on explicitly (`arboard/image-data`
@@ -532,7 +532,7 @@ arboard = { version = "3", optional = true, default-features = false }
 # Optional — pulled in by the `terminal` feature.
 portable-pty = { version = "0.9", optional = true }
 vt100 = { version = "0.16", optional = true }
-# Optional — pulled in by `tui`, `gtk`, `macos`, and `win` (issue #956):
+# Optional — pulled in by `tui`, `gtk`, `macos`, and `win`:
 # `PlatformServices::move_to_trash`'s one shared implementation across
 # every backend (`desktop::move_to_trash`). Cross-platform (Linux
 # freedesktop.org trash spec, macOS `NSFileManager
@@ -550,7 +550,7 @@ vt100 = { version = "0.16", optional = true }
 # extension whenever Explorer hides known extensions (the Windows default),
 # so `restore_from_trash` could neither match nor correctly restore a file.
 trash = { version = "5.3", optional = true }
-# Optional — pulled in by `tui`, `gtk`, `macos`, and `win` (issue #958):
+# Optional — pulled in by `tui`, `gtk`, `macos`, and `win`:
 # `PlatformServices::secret_store`'s one shared implementation across
 # every backend (`backend::KeyringSecretStore`) — see that type's own doc
 # for why no backend needs its own override. Default features (`v1`)
@@ -562,7 +562,7 @@ trash = { version = "5.3", optional = true }
 # session, not a live desktop" reasoning as `trash`'s own comment above,
 # which is why this pulls in on TUI too instead of degrading.
 keyring = { version = "4", optional = true }
-# Optional — pulled in by `tui`, `gtk`, `macos`, and `win` (issue #1781):
+# Optional — pulled in by `tui`, `gtk`, `macos`, and `win`:
 # `PlatformServices::app_path`'s one shared implementation across every
 # backend (`paths` module) — see that module's own doc for why no backend
 # needs its own override. Resolves the per-OS user-data/config/cache
@@ -585,7 +585,7 @@ directories = { version = "6", optional = true }
 # `Toggled`/`Live` enums, so plain `optional = true` with no feature list
 # pulls in exactly that.
 accesskit = { version = "0.25", optional = true }
-# Optional — pulled in by the `tui-images` feature (issue #2574):
+# Optional — pulled in by the `tui-images` feature:
 # `quadraui::tui::image_decode`'s PNG/JPEG/GIF(first frame)/WebP decode +
 # downscale, feeding the Kitty graphics protocol transmit step in
 # `quadraui::tui::kitty_graphics`. Already present in this crate's
@@ -704,7 +704,7 @@ objc2-app-kit = { version = "0.3", optional = true, features = [
     "NSDragging",
     "NSPasteboard",
     "NSPasteboardItem",
-    # `system_theme` (#952): `NSAppearance`/`effectiveAppearance` for
+    # `system_theme`: `NSAppearance`/`effectiveAppearance` for
     # light/dark, `NSWorkspace::accessibilityDisplayShouldIncreaseContrast`
     # for high contrast.
     #
@@ -748,7 +748,7 @@ objc2-app-kit = { version = "0.3", optional = true, features = [
     # `TrayService::set_icon`'s `NSImage::initWithData`/
     # `initWithContentsOfFile`, and `NSStatusBarButton::setImage`.
     "NSImage",
-    # `PlatformServices::displays` (#959): `NSScreen::screens`/`frame`/
+    # `PlatformServices::displays`: `NSScreen::screens`/`frame`/
     # `visibleFrame`/`backingScaleFactor`. `cursor_screen_point` needs no
     # feature of its own beyond the "NSEvent" already enabled above —
     # `NSEvent::mouseLocation` is a bare class method on that same class.
@@ -856,7 +856,7 @@ windows = { version = "0.62", optional = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
-    # DirectWrite text infrastructure (#21): `IDWriteFactory` /
+    # DirectWrite text infrastructure: `IDWriteFactory` /
     # `IDWriteTextFormat` / `IDWriteTextLayout` / font-collection metrics
     # lookups in `src/win/text.rs`, plus `ID2D1RenderTarget::DrawText` /
     # `DrawTextLayout` — both cfg-gated inside the `windows` crate itself
@@ -864,7 +864,7 @@ windows = { version = "0.62", optional = true, features = [
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
-    # WIC (#739): `IWICImagingFactory`/`IWICBitmapDecoder`/
+    # WIC: `IWICImagingFactory`/`IWICBitmapDecoder`/
     # `IWICFormatConverter` in `src/win/surface.rs`'s image decode — decodes
     # PNG/JPEG/... bytes to a pixel buffer Direct2D can consume via
     # `ID2D1RenderTarget::CreateBitmapFromWicBitmap` (that method, and
@@ -899,13 +899,13 @@ windows = { version = "0.62", optional = true, features = [
     "Win32_UI_Shell",
     # `COMDLG_FILTERSPEC` (file-type filters for `IFileDialog::SetFileTypes`).
     "Win32_UI_Shell_Common",
-    # `TaskDialogIndirect`/`TASKDIALOGCONFIG`/`TASKDIALOG_BUTTON` (#744):
+    # `TaskDialogIndirect`/`TASKDIALOGCONFIG`/`TASKDIALOG_BUTTON`:
     # `show_message_dialog`'s native alert. This is the module gate the
     # `windows` crate puts around all of `Win32::UI::Controls` (see that
     # crate's `Win32/UI/mod.rs`) — `TaskDialogIndirect` itself is also
     # gated on `Win32_UI_WindowsAndMessaging`, already present above.
     "Win32_UI_Controls",
-    # `CreateMutexW` (issue #957): `win::RunConfig::single_instance`'s
+    # `CreateMutexW`: `win::RunConfig::single_instance`'s
     # single-instance guard, checked before opening a window. `WM_COPYDATA`
     # itself, its `COPYDATASTRUCT` payload struct, and the `FindWindowW`/
     # `SendMessageW`/`SetForegroundWindow` calls that forward `argv` to an
@@ -927,7 +927,7 @@ windows = { version = "0.62", optional = true, features = [
     # needs.
     "Win32_System_Diagnostics",
     "Win32_System_Diagnostics_Debug",
-    # `system_theme` (#952): WinRT (not Win32) `UISettings`/
+    # `system_theme`: WinRT (not Win32) `UISettings`/
     # `AccessibilitySettings` in the `Windows.UI.ViewManagement` namespace —
     # `UISettings::GetColorValue` for background/accent colour,
     # `AccessibilitySettings::HighContrast` for the high-contrast flag. No
@@ -1013,7 +1013,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 # `[dev-dependencies]` tables and unifies with whatever this crate's own
 # build already activated, since it's the same path-dependency package.
 quadraui-mcp = { path = "../quadraui-mcp" }
-# criterion benches (issue #1118): 100k-row DataTable/Tree + 4k-line
+# criterion benches: 100k-row DataTable/Tree + 4k-line
 # Editor `frame_build`/`layout`/`paint` stages, one bench binary per
 # workload under `benches/`. `default-features = false` +
 # `features = ["html_reports"]` drops the `rayon` default (no benefit
@@ -1082,6 +1082,21 @@ required-features = ["tui"]
 [[example]]
 name = "tui_text_transform"
 path = "examples/tui_text_transform.rs"
+required-features = ["tui"]
+
+[[example]]
+name = "tui_tree_text_transform"
+path = "examples/tui_tree_text_transform.rs"
+required-features = ["tui"]
+
+[[example]]
+name = "tui_data_table_text_transform"
+path = "examples/tui_data_table_text_transform.rs"
+required-features = ["tui"]
+
+[[example]]
+name = "tui_tree_table_text_transform"
+path = "examples/tui_tree_table_text_transform.rs"
 required-features = ["tui"]
 
 [[example]]
@@ -1694,7 +1709,7 @@ name = "gtk_sidebar_panel"
 path = "examples/gtk_sidebar_panel.rs"
 required-features = ["gtk"]
 
-# #1041 — `SidebarPanelBody` sidebar-panel body composer. Both entries
+# `SidebarPanelBody` sidebar-panel body composer. Both entries
 # are mandatory, not cosmetic: without an explicit `[[example]]`, cargo's
 # autodiscovery picks the file up with NO `required-features`, so
 # `gtk_sidebar_panel_body.rs` gets compiled by `cargo test --features tui`
@@ -1819,7 +1834,7 @@ name = "gtk_file_dialog"
 path = "examples/gtk_file_dialog.rs"
 required-features = ["gtk"]
 
-# #955 — GTK platform-services smoke test (a real `gio::Notification`
+# GTK platform-services smoke test (a real `gio::Notification`
 # fired through the window's `gtk4::Application`, plus the resulting
 # `UiEvent::NotificationActivated` click-through). Same "services only,
 # report to stderr" posture as `win_platform_services`.
@@ -1869,7 +1884,7 @@ name = "tui_wide_tab_bar_demo"
 path = "examples/tui_wide_tab_bar_demo.rs"
 required-features = ["tui"]
 
-# Window-control demo (issue #950) — `Backend::window()` / `WindowControl`.
+# Window-control demo — `Backend::window()` / `WindowControl`.
 [[example]]
 name = "tui_window_control"
 path = "examples/tui_window_control.rs"
@@ -1880,7 +1895,7 @@ name = "gtk_window_control"
 path = "examples/gtk_window_control.rs"
 required-features = ["gtk"]
 
-# #620 — per-tab `TabIcon` glyphs through the `draw_tab_bar_icons`
+# Per-tab `TabIcon` glyphs through the `draw_tab_bar_icons`
 # sidecar. Paired runners over one shared `AppLogic`, per CLAUDE.md's
 # examples-are-paired-by-shape rule.
 [[example]]
@@ -1900,7 +1915,7 @@ name = "macos_tab_icons"
 path = "examples/macos_tab_icons.rs"
 required-features = ["macos"]
 
-# #631 — active-tab bracket framing via `TabChrome::active_frame`, painted
+# Active-tab bracket framing via `TabChrome::active_frame`, painted
 # through `Backend::draw_tab_bar_with_chrome`. Paired runners over one
 # shared `AppLogic`, per CLAUDE.md's examples-are-paired-by-shape rule.
 [[example]]
@@ -1918,7 +1933,7 @@ name = "gtk_tab_chrome"
 path = "examples/gtk_tab_chrome.rs"
 required-features = ["gtk"]
 
-# #595 — `Sidebar::reveal`. Both entries are mandatory, not
+# `Sidebar::reveal`. Both entries are mandatory, not
 # cosmetic: without an explicit `[[example]]`, cargo's autodiscovery
 # picks the file up with NO `required-features`, so
 # `gtk_sidebar_reveal.rs` gets compiled by `cargo test --features tui`
@@ -1933,7 +1948,7 @@ name = "gtk_sidebar_reveal"
 path = "examples/gtk_sidebar_reveal.rs"
 required-features = ["gtk"]
 
-# #19 / #31 — Win32 + Direct2D window bootstrap smoke test, now painting
+# Win32 + Direct2D window bootstrap smoke test, now painting
 # the same `AppState` (`TabBar` + `StatusBar`) as `tui_demo`/`gtk_demo`/
 # `macos_demo` now that #25–#30 landed the chrome-strip rasterisers.
 # Windows-only at runtime, but `quadraui::win::run` stays available on
@@ -1946,7 +1961,7 @@ name = "win_demo"
 path = "examples/win_demo.rs"
 required-features = ["win"]
 
-# #23 — Win-GUI platform services smoke test (clipboard, native file
+# Win-GUI platform services smoke test (clipboard, native file
 # dialogs, a `Shell_NotifyIconW` notification, `open_url`). Same
 # Windows-only-at-runtime / `cfg`-split-`main()` posture as `win_demo`
 # had pre-#31.
@@ -1955,7 +1970,7 @@ name = "win_platform_services"
 path = "examples/win_platform_services.rs"
 required-features = ["win"]
 
-# #31 — port every remaining paired example to Win-GUI now that #25–#30
+# Port every remaining paired example to Win-GUI now that #25–#30
 # landed the rasterisers each one needs. Each is a ~10-line runner
 # sharing the same backend-agnostic `AppLogic` impl in `examples/common/`
 # that `tui_*`/`gtk_*`/`macos_*` already use — see each file's module
@@ -2028,7 +2043,7 @@ name = "win_scroll_view"
 path = "examples/win_scroll_view.rs"
 required-features = ["win"]
 
-# #707 — Win-GUI shell runner (`win::shell_runner::run_with_shell`), the
+# Win-GUI shell runner (`win::shell_runner::run_with_shell`), the
 # Windows analogue of #465. Same `AppShellDemo` `ShellApp` impl
 # `tui_appshell_demo`/`gtk_appshell_demo`/`macos_appshell_demo` already
 # share; only the runner call differs. Same "compiles everywhere, only
@@ -2045,7 +2060,7 @@ name = "win_shell_menu"
 path = "examples/win_shell_menu.rs"
 required-features = ["win"]
 
-# #662 — `Image` primitive + `MenuBar` leading-icon slot. Both entries are
+# `Image` primitive + `MenuBar` leading-icon slot. Both entries are
 # mandatory (see #595's note above this same manifest for why): without an
 # explicit `[[example]]`, `gtk_image.rs` gets picked up by autodiscovery
 # with no `required-features` and fails `cargo test --features tui` on
@@ -2099,7 +2114,7 @@ name = "tui_canvas_regions"
 path = "examples/tui_canvas_regions.rs"
 required-features = ["tui"]
 
-# #596 — `Workspace` (open-N-view-one document tabs) mounted
+# `Workspace` (open-N-view-one document tabs) mounted
 # inside a `ShellView` panel. Both entries are mandatory (see #595's note
 # above): without an explicit `[[example]]`, `gtk_workspace.rs` gets
 # autodiscovered with no `required-features` and fails
@@ -2114,7 +2129,7 @@ name = "gtk_workspace"
 path = "examples/gtk_workspace.rs"
 required-features = ["gtk"]
 
-# #818 — MessageList / FindReplacePanel gained `hit_test` and had no prior
+# MessageList / FindReplacePanel gained `hit_test` and had no prior
 # example at all; no GTK counterpart exists yet (see the PR's downstream
 # notes), so only the `tui_*` entry exists here.
 [[example]]
@@ -2127,7 +2142,7 @@ name = "tui_find_replace"
 path = "examples/tui_find_replace.rs"
 required-features = ["tui"]
 
-# #905 — `TextDisplay` word-wraps an over-long line instead of silently
+# `TextDisplay` word-wraps an over-long line instead of silently
 # truncating it. Both entries are mandatory (see #595's note above): without
 # an explicit `[[example]]`, `gtk_text_display_wrap.rs` gets autodiscovered
 # with no `required-features` and fails `cargo test --features tui` on
@@ -2142,7 +2157,7 @@ name = "gtk_text_display_wrap"
 path = "examples/gtk_text_display_wrap.rs"
 required-features = ["gtk"]
 
-# Caret-shape demo (issue #1015) — `Backend::set_caret_shape`. Both entries
+# Caret-shape demo — `Backend::set_caret_shape`. Both entries
 # are mandatory (see #905's note above): without an explicit `[[example]]`,
 # `gtk_caret_shape.rs` gets autodiscovered with no `required-features` and
 # fails `cargo test --features tui` on `quadraui::gtk` being configured out.

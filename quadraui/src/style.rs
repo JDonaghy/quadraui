@@ -177,6 +177,57 @@ impl TextTransform {
             TextTransform::Capitalize => std::borrow::Cow::Owned(capitalize_words(text)),
         }
     }
+
+    /// [`Self::apply`]'s counterpart for a widget whose row content is a
+    /// [`crate::types::StyledText`] (a list of spans) rather than one
+    /// plain string — a [`crate::primitives::tree::TreeRow::text`] or a
+    /// [`crate::primitives::data_table::DataRow::cells`] entry, neither of
+    /// which is a `String` like [`crate::Button::label`]. Maps [`Self::apply`]
+    /// over each span's own `text`, leaving that span's colour/attrs
+    /// (`fg`/`bg`/`bold`/`italic`/`underline`) untouched — the transform
+    /// changes what a span says, never how it looks. Borrows `text`
+    /// unchanged for [`TextTransform::None`], the same no-allocation
+    /// contract [`Self::apply`] itself documents.
+    ///
+    /// [`TextTransform::Capitalize`] carries word-boundary state *across*
+    /// spans rather than resetting it at the start of each one — a word
+    /// a highlighting pass split across two spans (e.g. a fuzzy-match
+    /// highlight) still capitalizes only its true first letter, not the
+    /// first letter of each span that happens to start mid-word.
+    /// `Uppercase`/`Lowercase` have no such state, so they still map
+    /// [`Self::apply`] independently per span.
+    #[must_use]
+    pub fn apply_to_styled_text<'a>(
+        self,
+        text: &'a crate::types::StyledText,
+    ) -> std::borrow::Cow<'a, crate::types::StyledText> {
+        if matches!(self, TextTransform::None) {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        if matches!(self, TextTransform::Capitalize) {
+            let mut at_word_start = true;
+            return std::borrow::Cow::Owned(crate::types::StyledText {
+                spans: text
+                    .spans
+                    .iter()
+                    .map(|span| crate::types::StyledSpan {
+                        text: capitalize_words_with_state(&span.text, &mut at_word_start),
+                        ..span.clone()
+                    })
+                    .collect(),
+            });
+        }
+        std::borrow::Cow::Owned(crate::types::StyledText {
+            spans: text
+                .spans
+                .iter()
+                .map(|span| crate::types::StyledSpan {
+                    text: self.apply(&span.text).into_owned(),
+                    ..span.clone()
+                })
+                .collect(),
+        })
+    }
 }
 
 /// [`TextTransform::Capitalize`]'s own logic: upper-cases the first
@@ -184,15 +235,23 @@ impl TextTransform {
 /// every other character — including the rest of that same word —
 /// unchanged.
 fn capitalize_words(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
     let mut at_word_start = true;
+    capitalize_words_with_state(text, &mut at_word_start)
+}
+
+/// [`capitalize_words`], with the word-boundary flag threaded in rather
+/// than always starting `true` — lets [`TextTransform::apply_to_styled_text`]
+/// carry that state across a `StyledText`'s spans, so a word split mid-way
+/// by a span boundary is not mistaken for the start of a new one.
+fn capitalize_words_with_state(text: &str, at_word_start: &mut bool) -> String {
+    let mut result = String::with_capacity(text.len());
     for ch in text.chars() {
-        if at_word_start && ch.is_alphabetic() {
+        if *at_word_start && ch.is_alphabetic() {
             result.extend(ch.to_uppercase());
-            at_word_start = false;
+            *at_word_start = false;
         } else {
             result.push(ch);
-            at_word_start = ch.is_whitespace();
+            *at_word_start = ch.is_whitespace();
         }
     }
     result
@@ -1296,5 +1355,69 @@ mod tests {
             TextTransform::None.apply(text),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    /// [`TextTransform::apply_to_styled_text`] maps the transform over
+    /// each span's own text, leaving every span's colour untouched.
+    #[test]
+    fn apply_to_styled_text_transforms_each_span_leaves_colour_alone() {
+        use crate::types::{Color, StyledSpan, StyledText};
+
+        let red = Color::rgb(200, 0, 0);
+        let text = StyledText {
+            spans: vec![
+                StyledSpan::with_fg("save", red),
+                StyledSpan::plain(" draft"),
+            ],
+        };
+        let out = TextTransform::Uppercase.apply_to_styled_text(&text);
+        assert_eq!(out.spans[0].text, "SAVE");
+        assert_eq!(out.spans[0].fg, Some(red));
+        assert_eq!(out.spans[1].text, " DRAFT");
+        assert_eq!(out.spans[1].fg, None);
+    }
+
+    /// `TextTransform::None` borrows the whole [`crate::types::StyledText`]
+    /// unchanged rather than allocating a new one — the `StyledText`
+    /// counterpart of [`text_transform_none_borrows_rather_than_allocates`].
+    #[test]
+    fn apply_to_styled_text_none_borrows_rather_than_allocates() {
+        use crate::types::StyledText;
+
+        let text = StyledText::plain("Save Draft");
+        assert!(matches!(
+            TextTransform::None.apply_to_styled_text(&text),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    /// `Capitalize` must not mistake a span boundary that falls mid-word
+    /// (e.g. a fuzzy-match highlight) for the start of a new word. Mapping
+    /// the transform over each span independently, resetting word-start
+    /// state every time, would capitalize `"ve"` in `"ve draft"` even
+    /// though it is really the back half of `"save"` — this proves the
+    /// word-start flag carries across the whole `StyledText` instead.
+    #[test]
+    fn apply_to_styled_text_capitalize_does_not_break_a_word_split_across_spans() {
+        use crate::types::{Color, StyledSpan, StyledText};
+
+        let red = Color::rgb(200, 0, 0);
+        let text = StyledText {
+            spans: vec![
+                StyledSpan::with_fg("sa", red),
+                StyledSpan::plain("ve draft"),
+            ],
+        };
+        let out = TextTransform::Capitalize.apply_to_styled_text(&text);
+        assert_eq!(out.spans[0].text, "Sa");
+        assert_eq!(out.spans[0].fg, Some(red));
+        assert_eq!(out.spans[1].text, "ve Draft");
+        assert_eq!(out.spans[1].fg, None);
+        // Whole-string equivalent: splitting "Save Draft" at any point
+        // mid-word must read the same as capitalizing it unsplit.
+        assert_eq!(
+            format!("{}{}", out.spans[0].text, out.spans[1].text),
+            TextTransform::Capitalize.apply("save draft")
+        );
     }
 }
