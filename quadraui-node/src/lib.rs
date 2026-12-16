@@ -812,9 +812,6 @@ impl WindowCloseHandling for AppHost {
     }
 }
 
-/// The [`ShellApp`] a shell-chrome [`QuiApp`] wraps: it paints the app's
-/// render callback into the shell's main content bounds, and forwards every
-/// event the chrome does not consume to the app's own handler.
 /// Rects, under shell chrome, that get their own node tree besides the main
 /// content.
 #[derive(Default)]
@@ -823,6 +820,9 @@ struct ExtraRegions {
     bottom_panel: Option<Rect>,
 }
 
+/// The [`ShellApp`] a shell-chrome [`QuiApp`] wraps: it paints the app's
+/// render callback into the shell's main content bounds, and forwards every
+/// event the chrome does not consume to the app's own handler.
 struct ShellContent(NodeAppLogic);
 
 impl ShellContent {

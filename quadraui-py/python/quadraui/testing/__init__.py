@@ -718,9 +718,17 @@ class Harness:
         """Stands in for the app's own render callback so every real paint
         hands this harness the wire tree the app just produced -- queries
         then read exactly what painted, with no second render pass."""
-        self._wire = self._render()
+        main = self._render()
+        # A shell app's sidebar and bottom-panel trees are staged by the same
+        # render; queries see them beside the main tree.
+        regions = [
+            wire
+            for wire in (main, getattr(self.app, "_sidebar_wire", None), getattr(self.app, "_bottom_panel_wire", None))
+            if wire is not None
+        ]
+        self._wire = regions if len(regions) > 1 else main
         self._root = None
-        return self._wire
+        return main
 
     def _invalidate(self) -> None:
         self._wire = None
