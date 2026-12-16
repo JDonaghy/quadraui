@@ -419,7 +419,8 @@ test("the palette's \"Open ER diagram\" opens the ER diagram tab with real table
   h.type("ER diagram");
   h.press("Enter");
   assert.ok(db.erDiagramOpen);
-  h.assertText("users", "orders", "products"); // every table in the active connection
+  h.assertText("users", "orders"); // the reference layout's top row (the rest sits below the 100x30 viewport, as in the Rust port)
+  h.assertText("Reset view");
   h.assertText("\u{1f511}"); // the PK marker on each table's first column
   h.assertText("\u{21b3}"); // the FK marker on orders.user_id
 });
@@ -439,6 +440,19 @@ test("arrow keys pan the ER diagram and +/- zoom it, once focused", () => {
   h.press("-");
   h.press("-");
   assert.ok(db.erZoom < zoomBefore, "- must zoom back out below the post-+ level");
+});
+
+test("Reset view restores the ER diagram's initial pan and zoom", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openErDiagram"]();
+  h.refresh();
+  h.focus("db:er-diagram");
+  h.press("Right");
+  h.press("+");
+  assert.notEqual(db.erZoom, 1);
+  h.find({ id: "er:reset-view" }).click();
+  assert.deepEqual([db.erPanX, db.erPanY, db.erZoom], [4, 4, 1]);
 });
 
 test("the Back button leaves the ER diagram for the main view", () => {

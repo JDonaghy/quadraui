@@ -427,11 +427,12 @@ const MULTI_QUERY_RESULT_SETS: MultiQueryResultSet[] = [
   },
 ];
 
-// --- ER diagram: table boxes + FK edges, derived from the active
-// connection's own `columnsFor` -- no hardcoded per-connection layout.
-// A column named `<x>_id` (other than `id` itself) is treated as a FK to
-// `<x>s`, the same naive-pluralization convention this mock schema's own
-// table names already follow (`user_id` -> `users`). -----------------------
+// --- ER diagram: the Electron reference's `mock/er-diagram.ts` layout,
+// the same hand-placed design-space tables/edges `db_client_app.rs`'s own
+// `ER_TABLES`/`ER_EDGES` carry (users, orders, order_items, products) --
+// a fixed layout on an abstract 0..ER_DESIGN_WIDTH x 0..ER_DESIGN_HEIGHT
+// canvas that `erBaseScale` fits to whatever rect the widget paints into,
+// so one layout reads sensibly as both a pixel canvas and a TUI cell grid.
 
 interface ErColumn {
   name: string;
@@ -442,54 +443,129 @@ interface ErColumn {
 
 interface ErTable {
   name: string;
-  columns: ErColumn[];
   x: number;
   y: number;
+  width: number;
+  columns: ErColumn[];
 }
 
 interface ErEdge {
-  from: string;
-  to: string;
+  fromTable: string;
+  fromCol: string;
+  toTable: string;
+  toCol: string;
 }
 
-const ER_TABLE_W = 46;
-const ER_ROW_H = 3;
-const ER_HEADER_H = 3;
-const ER_GAP = 10;
+const ER_HEADER_H = 28;
+const ER_ROW_H = 22;
+const ER_PADDING_BOTTOM = 8;
+const ER_MARKER_GUTTER = 20;
+const ER_PIXEL_BASE_SCALE_FLOOR = 0.7;
+const ER_DESIGN_WIDTH = 940;
+const ER_DESIGN_HEIGHT = 520;
+const ER_DEFAULT_PAN = 4;
+const ER_MIN_ZOOM = 0.4;
+const ER_MAX_ZOOM = 2.5;
+const ER_PAN_STEP = 2;
+const ER_NAME_TYPE_GAP_CHARS = 2;
+const ER_SIDE_PAD_CHARS = 1;
+const ER_MARKER_GUTTER_CHARS = 3;
+const ER_MAX_CARD_WIDTH = 400;
 
-/**
- * One row of boxes, left to right -- this mock schema never has enough
- * tables (at most 4) to make a multi-row grid worth the extra vertical
- * space it would need in an already height-scarce TUI viewport (a
- * multi-row grid was tried first and clipped its second row off-screen).
- */
-function erTablesFor(tableNames: string[]): ErTable[] {
-  return tableNames.map((name, i) => {
-    const columns = columnsFor(name).map(([colName, type], j): ErColumn => ({
-      name: colName,
-      type,
-      pk: j === 0,
-      fk: colName.endsWith("_id") && colName !== "id",
-    }));
-    return { name, columns, x: i * (ER_TABLE_W + ER_GAP), y: 0 };
-  });
+function erCol(name: string, type: string, flag: "pk" | "fk" | "" = ""): ErColumn {
+  return { name, type, pk: flag === "pk", fk: flag === "fk" };
 }
 
-function erTableHeight(table: ErTable): number {
-  return ER_HEADER_H + table.columns.length * ER_ROW_H;
+const ER_TABLES: ErTable[] = [
+  {
+    name: "users", x: 40, y: 40, width: 190,
+    columns: [erCol("id", "INTEGER", "pk"), erCol("name", "TEXT"), erCol("email", "TEXT"), erCol("created_at", "TIMESTAMP")],
+  },
+  {
+    name: "orders", x: 360, y: 40, width: 200,
+    columns: [erCol("id", "INTEGER", "pk"), erCol("user_id", "INTEGER", "fk"), erCol("total_cents", "INTEGER"), erCol("placed_at", "TIMESTAMP")],
+  },
+  {
+    name: "order_items", x: 360, y: 280, width: 210,
+    columns: [erCol("id", "INTEGER", "pk"), erCol("order_id", "INTEGER", "fk"), erCol("product_id", "INTEGER", "fk"), erCol("quantity", "INTEGER")],
+  },
+  {
+    name: "products", x: 700, y: 280, width: 190,
+    columns: [erCol("id", "INTEGER", "pk"), erCol("sku", "TEXT"), erCol("name", "TEXT"), erCol("price_cents", "INTEGER")],
+  },
+];
+
+const ER_EDGES: ErEdge[] = [
+  { fromTable: "orders", fromCol: "user_id", toTable: "users", toCol: "id" },
+  { fromTable: "order_items", fromCol: "order_id", toTable: "orders", toCol: "id" },
+  { fromTable: "order_items", fromCol: "product_id", toTable: "products", toCol: "id" },
+];
+
+/** A card's design-space height, used only to decide which side an edge leaves from. */
+function erTableDesignHeight(t: ErTable): number {
+  return ER_HEADER_H + t.columns.length * ER_ROW_H + ER_PADDING_BOTTOM;
 }
 
-function erEdgesFor(tables: ErTable[]): ErEdge[] {
-  const names = new Set(tables.map((t) => t.name));
-  const edges: ErEdge[] = [];
-  for (const table of tables) {
-    for (const col of table.columns) {
-      if (!col.fk) continue;
-      const target = `${col.name.slice(0, -"_id".length)}s`;
-      if (names.has(target) && target !== table.name) edges.push({ from: table.name, to: target });
-    }
-  }
-  return edges;
+/** The narrowest already-scaled width that fits every column's name/type pair at `charW` (`er_min_card_width`). */
+function erMinCardWidth(t: ErTable, charW: number): number {
+  const maxName = Math.max(0, ...t.columns.map((c) => [...c.name].length));
+  const maxType = Math.max(0, ...t.columns.map((c) => [...c.type].length));
+  const needed = ER_SIDE_PAD_CHARS * 2 + ER_MARKER_GUTTER_CHARS + maxName + ER_NAME_TYPE_GAP_CHARS + maxType;
+  return Math.min(needed * charW, ER_MAX_CARD_WIDTH);
+}
+
+function erCardWidth(t: ErTable, scale: number, charW: number): number {
+  return Math.max(t.width * scale, erMinCardWidth(t, charW));
+}
+
+function erCardHeight(t: ErTable, scale: number, cellGrid: boolean): number {
+  const headerH = cellGrid ? 1 : ER_HEADER_H * scale;
+  const rowH = cellGrid ? 1 : ER_ROW_H * scale;
+  const padTop = Math.max(4 * scale, cellGrid ? 1 : 0);
+  const bottom = cellGrid ? 1 : ER_PADDING_BOTTOM * scale;
+  return headerH + padTop + t.columns.length * rowH + bottom;
+}
+
+function erColumnRowCenter(t: ErTable, colName: string, scale: number, cellGrid: boolean): number {
+  const idx = Math.max(0, t.columns.findIndex((c) => c.name === colName));
+  const headerH = cellGrid ? 1 : ER_HEADER_H * scale;
+  const rowH = cellGrid ? 1 : ER_ROW_H * scale;
+  const padTop = Math.max(4 * scale, cellGrid ? 1 : 0);
+  return headerH + padTop + idx * rowH + rowH / 2;
+}
+
+// --- helpers `db_client_app.rs` carries for the TUI Canvas painter's
+// whole-cell fast path: a rect whose four edges land on cell boundaries
+// and sit fully inside the clip paints as real cell backgrounds/borders;
+// anything fractional falls back to braille dithering. ----------------------
+
+interface Rect4 { x: number; y: number; width: number; height: number }
+
+function snapRectToWholeCells(r: Rect4): Rect4 {
+  const x0 = Math.round(r.x);
+  const y0 = Math.round(r.y);
+  const x1 = Math.round(r.x + r.width);
+  const y1 = Math.round(r.y + r.height);
+  return { x: x0, y: y0, width: Math.max(0, x1 - x0), height: Math.max(0, y1 - y0) };
+}
+
+function clipToCanvas(r: Rect4, w: number, h: number): Rect4 | null {
+  const x0 = Math.max(r.x, 0);
+  const y0 = Math.max(r.y, 0);
+  const x1 = Math.min(r.x + r.width, w);
+  const y1 = Math.min(r.y + r.height, h);
+  if (x1 <= x0 || y1 <= y0) return null;
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+function truncateToWidth(text: string, width: number, charW: number): string {
+  if (charW <= 0) return text;
+  const maxChars = Math.max(0, Math.floor(width / charW));
+  const chars = [...text];
+  if (chars.length <= maxChars) return text;
+  if (maxChars === 0) return "";
+  if (maxChars === 1) return chars[0];
+  return chars.slice(0, maxChars - 1).join("") + "…";
 }
 
 // --- Settings, field-for-field the same as `db_client_app.rs`'s own `AppSettings` ---
@@ -581,21 +657,12 @@ function statusSegment(text: string, opts: { accent?: boolean; muted?: boolean }
 // --- ER diagram canvas: a `defineWidget` script widget (real precedent:
 // `examples/rating.ts`), not a plain `canvas` leaf -- a script widget's
 // own `WidgetEvent` only carries `Canvas` region clicks and `Key` presses
-// (confirmed in `../js/app/widget.ts`), no raw pointer drag/scroll, so
-// drag-to-pan/scroll-to-zoom (the Rust port's and Electron reference's
-// own mouse gestures) aren't reachable from a script widget in this
-// binding today -- a real, worth-naming Node-binding gap, distinct from
-// the already-filed quadraui#3403 (Canvas has no pan/zoom transform
-// *helper* on either binding; this is about event *delivery*, not the
-// transform math). Keyboard-driven pan/zoom (arrows pan, +/- zoom) is the
-// sanctioned substitute this widget uses instead -- a real, accessible
-// interaction, not a stand-in for the missing one. The app owns the
-// pan/zoom transform itself and recomputes it every frame, same model as
-// the Rust port's own `er_to_local`. ---------------------------------------
+// (quadraui#3423), so pan/zoom is keyboard-driven (arrows pan, +/- zoom)
+// instead of the Rust port's mouse drag/scroll. The app owns the
+// pan/zoom transform and every coordinate goes through `erToLocal`, same
+// model as `db_client_app.rs`'s own `er_to_local`. ---------------------------
 
 interface ErDiagramProps {
-  tables: ErTable[];
-  edges: ErEdge[];
   panX: number;
   panY: number;
   zoom: number;
@@ -603,19 +670,14 @@ interface ErDiagramProps {
   onZoom?: (factor: number) => void;
 }
 
-const ER_MIN_ZOOM = 0.4;
-const ER_MAX_ZOOM = 3.0;
-const ER_PAN_STEP = 2;
+const ER_BG: Color = { r: 30, g: 30, b: 30, a: 255 };
+const ER_FK_COLOR: Color = { r: 158, g: 106, b: 3, a: 255 };
+const ER_PK_COLOR: Color = { r: 77, g: 170, b: 252, a: 255 };
 
-function erBaseScale(props: ErDiagramProps, rect: { width: number; height: number }): number {
-  const maxX = Math.max(1, ...props.tables.map((t) => t.x + ER_TABLE_W));
-  const maxY = Math.max(1, ...props.tables.map((t) => t.y + erTableHeight(t)));
+function erBaseScale(rect: { width: number; height: number }, charW: number): number {
   if (rect.width <= 0 || rect.height <= 0) return 1;
-  return Math.max(0.05, Math.min(rect.width / maxX, rect.height / maxY));
-}
-
-function erToLocal(props: ErDiagramProps, scale: number, x: number, y: number): { x: number; y: number } {
-  return { x: x * scale + props.panX, y: y * scale + props.panY };
+  const pixelFloor = charW > 2 ? ER_PIXEL_BASE_SCALE_FLOOR : 0;
+  return Math.max(Math.min(rect.width / ER_DESIGN_WIDTH, rect.height / ER_DESIGN_HEIGHT), pixelFloor, 0.1);
 }
 
 const erDiagramSpec: WidgetSpec<ErDiagramProps> = {
@@ -624,56 +686,114 @@ const erDiagramSpec: WidgetSpec<ErDiagramProps> = {
   },
 
   paint(ctx: WidgetLayoutCtx, props: ErDiagramProps, rect: WidgetRect): WidgetPaint {
-    const scale = erBaseScale(props, rect) * props.zoom;
+    const charW = ctx.charWidth;
+    const cellGrid = ctx.lineHeight <= 1.5;
+    const scale = Math.max(erBaseScale(rect, charW) * props.zoom, 0.01);
+    const toLocal = (x: number, y: number) => ({ x: x * scale + props.panX, y: y * scale + props.panY });
+    const W = rect.width;
+    const H = rect.height;
+    const op = (o: unknown) => o as WidgetPaint["ops"][number];
     const ops: WidgetPaint["ops"] = [];
-    const byName = new Map(props.tables.map((t) => [t.name, t]));
+    const byName = new Map(ER_TABLES.map((t) => [t.name, t]));
 
-    for (const edge of props.edges) {
-      const from = byName.get(edge.from);
-      const to = byName.get(edge.to);
+    // Full-bounds fill first: on TUI an unfilled shape cell would show the
+    // frame-clear colour around braille-degraded lines (a visible seam).
+    ops.push(op({ Rect: { rect: snapRectToWholeCells({ x: 0, y: 0, width: W, height: H }), color: ER_BG } }));
+
+    for (const edge of ER_EDGES) {
+      const from = byName.get(edge.fromTable);
+      const to = byName.get(edge.toTable);
       if (!from || !to) continue;
-      const a = erToLocal(props, scale, from.x + ER_TABLE_W / 2, from.y + erTableHeight(from) / 2);
-      const b = erToLocal(props, scale, to.x + ER_TABLE_W / 2, to.y + erTableHeight(to) / 2);
-      ops.push({ Line: { from: a, to: b, color: { r: 90, g: 90, b: 90, a: 255 }, stroke_width: 1 } } as WidgetPaint["ops"][number]);
+      const fo = toLocal(from.x, from.y);
+      const to_ = toLocal(to.x, to.y);
+      const fw = erCardWidth(from, scale, charW);
+      const tw = erCardWidth(to, scale, charW);
+      const fh = erCardHeight(from, scale, cellGrid);
+      const th = erCardHeight(to, scale, cellGrid);
+      const dx = to.x + to.width / 2 - (from.x + from.width / 2);
+      const dy = to.y + erTableDesignHeight(to) / 2 - (from.y + erTableDesignHeight(from) / 2);
+      let a: { x: number; y: number };
+      let b: { x: number; y: number };
+      if (Math.abs(dx) >= Math.abs(dy)) {
+        const fy = fo.y + erColumnRowCenter(from, edge.fromCol, scale, cellGrid);
+        const ty = to_.y + erColumnRowCenter(to, edge.toCol, scale, cellGrid);
+        [a, b] = dx >= 0 ? [{ x: fo.x + fw, y: fy }, { x: to_.x, y: ty }] : [{ x: fo.x, y: fy }, { x: to_.x + tw, y: ty }];
+      } else {
+        const fx = fo.x + fw / 2;
+        const tx = to_.x + tw / 2;
+        [a, b] = dy >= 0 ? [{ x: fx, y: fo.y + fh }, { x: tx, y: to_.y }] : [{ x: fx, y: fo.y }, { x: tx, y: to_.y + th }];
+      }
+      const midX = (a.x + b.x) / 2;
+      ops.push(op({
+        Bezier: {
+          from: a, control1: { x: midX, y: a.y }, control2: { x: midX, y: b.y }, to: b,
+          color: { r: 90, g: 90, b: 90, a: 255 }, stroke_width: Math.max(1.5 * scale, 1),
+        },
+      }));
+      const r = Math.max(3 * scale, 1);
+      ops.push(op({ Ellipse: { center: a, radius_x: r, radius_y: r, color: ER_FK_COLOR } }));
+      ops.push(op({ Ellipse: { center: b, radius_x: r, radius_y: r, color: ER_PK_COLOR } }));
     }
 
-    for (const table of props.tables) {
-      const topLeft = erToLocal(props, scale, table.x, table.y);
-      const w = ER_TABLE_W * scale;
-      const h = erTableHeight(table) * scale;
-      const cardRect = { x: topLeft.x, y: topLeft.y, width: w, height: h };
-      ops.push({ Rect: { rect: cardRect, color: { r: 31, g: 31, b: 31, a: 255 } } } as WidgetPaint["ops"][number]);
-      ops.push({
-        StrokeRect: { rect: cardRect, color: { r: 60, g: 60, b: 60, a: 255 }, stroke_width: 1 },
-      } as WidgetPaint["ops"][number]);
-      const headerH = Math.min(ER_HEADER_H * scale, h);
-      ops.push({
-        Rect: {
-          rect: { x: cardRect.x, y: cardRect.y, width: w, height: headerH },
-          color: { r: 0, g: 120, b: 212, a: 255 },
+    for (const table of ER_TABLES) {
+      const tl = toLocal(table.x, table.y);
+      const card = { x: tl.x, y: tl.y, width: erCardWidth(table, scale, charW), height: erCardHeight(table, scale, cellGrid) };
+      if (!clipToCanvas(card, W, H)) continue;
+      const headerH = cellGrid ? Math.min(1, card.height) : Math.min(ER_HEADER_H * scale, card.height);
+      const header = { x: card.x, y: card.y, width: card.width, height: headerH };
+      const body = { x: card.x, y: card.y + headerH, width: card.width, height: Math.max(card.height - headerH, 0) };
+
+      const cardVis = clipToCanvas(card, W, H);
+      if (cardVis) {
+        ops.push(op({ RoundedRect: { rect: snapRectToWholeCells(cardVis), radius: Math.max(6 * scale, 1), color: { r: 31, g: 31, b: 31, a: 255 } } }));
+      }
+      // The border wraps the body only: a box-drawing line through a solid
+      // header reads as a seam in a character grid.
+      const bodyVis = clipToCanvas(body, W, H);
+      if (bodyVis) {
+        ops.push(op({ StrokeRect: { rect: snapRectToWholeCells(bodyVis), color: { r: 60, g: 60, b: 60, a: 255 }, stroke_width: 1 } }));
+      }
+      const headerVis = clipToCanvas(header, W, H);
+      if (headerVis) {
+        ops.push(op({ Rect: { rect: snapRectToWholeCells(headerVis), color: { r: 0, g: 120, b: 212, a: 255 } } }));
+      }
+      ops.push(op({
+        StyledTextRun: {
+          rect: { x: header.x + 8 * scale, y: header.y, width: Math.max(header.width - 16 * scale, 1), height: header.height },
+          text: table.name, color: { r: 255, g: 255, b: 255, a: 255 }, role: "Chrome", italic: false, size: null,
         },
-      } as WidgetPaint["ops"][number]);
-      ops.push({
-        TextRun: {
-          rect: { x: cardRect.x + ctx.charWidth * 0.5, y: cardRect.y, width: w, height: headerH },
-          text: table.name,
-          color: { r: 255, g: 255, b: 255, a: 255 },
-        },
-      } as WidgetPaint["ops"][number]);
+      }));
+
+      const rowH = cellGrid ? 1 : ER_ROW_H * scale;
+      const gutterW = ER_MARKER_GUTTER * scale;
+      const padTop = Math.max(4 * scale, cellGrid ? 1 : 0);
       table.columns.forEach((col, i) => {
-        const rowY = cardRect.y + headerH + i * ER_ROW_H * scale;
-        const marker = col.pk ? "\u{1f511} " : col.fk ? "\u{21b3} " : "";
-        ops.push({
+        const rowY = body.y + padTop + i * rowH;
+        if (i % 2 === 1) {
+          ops.push(op({
+            Rect: {
+              rect: snapRectToWholeCells({ x: card.x + 1, y: rowY, width: Math.max(card.width - 2, 0), height: rowH }),
+              color: { r: 255, g: 255, b: 255, a: 5 },
+            },
+          }));
+        }
+        const marker = col.pk ? "\u{1f511}" : col.fk ? "\u{21b3}" : "";
+        const nameColor = col.pk ? ER_PK_COLOR : col.fk ? ER_FK_COLOR : { r: 204, g: 204, b: 204, a: 255 };
+        if (marker) {
+          ops.push(op({ TextRun: { rect: { x: card.x + 8 * scale, y: rowY, width: gutterW, height: rowH }, text: marker, color: nameColor } }));
+        }
+        const nameX = card.x + 8 * scale + gutterW;
+        const nameW = Math.max(card.width * 0.6 - 8 * scale - gutterW, 1);
+        ops.push(op({
+          TextRun: { rect: { x: nameX, y: rowY, width: nameW, height: rowH }, text: truncateToWidth(col.name, nameW, charW), color: nameColor },
+        }));
+        const typeW = Math.max(card.width * 0.4 - 8 * scale, 1);
+        ops.push(op({
           TextRun: {
-            rect: { x: cardRect.x + ctx.charWidth * 0.5, y: rowY, width: w, height: ER_ROW_H * scale },
-            text: `${marker}${col.name}`,
-            color: col.pk
-              ? { r: 77, g: 170, b: 252, a: 255 }
-              : col.fk
-                ? { r: 229, g: 170, b: 60, a: 255 }
-                : { r: 204, g: 204, b: 204, a: 255 },
+            rect: { x: card.x + card.width * 0.6, y: rowY, width: typeW, height: rowH },
+            text: truncateToWidth(col.type, typeW, charW), color: { r: 157, g: 157, b: 157, a: 255 },
           },
-        } as WidgetPaint["ops"][number]);
+        }));
       });
     }
     return { ops };
@@ -729,8 +849,8 @@ class DbClientApp {
   diffFocusedPane: "Left" | "Right" = "Left";
   performanceOpen = false;
   erDiagramOpen = false;
-  erPanX = 10;
-  erPanY = 10;
+  erPanX = ER_DEFAULT_PAN;
+  erPanY = ER_DEFAULT_PAN;
   erZoom = 1;
 
   openTabs: string[] = [];
@@ -1045,8 +1165,12 @@ class DbClientApp {
   private _openErDiagram(): void {
     this._closeAllPanes();
     this.erDiagramOpen = true;
-    this.erPanX = 10;
-    this.erPanY = 10;
+    this._resetErView();
+  }
+
+  private _resetErView(): void {
+    this.erPanX = ER_DEFAULT_PAN;
+    this.erPanY = ER_DEFAULT_PAN;
     this.erZoom = 1;
   }
 
@@ -1366,13 +1490,9 @@ class DbClientApp {
   }
 
   private _erDiagramLeaf(): Renderable {
-    const tables = erTablesFor(this._connection.tables);
-    const edges = erEdgesFor(tables);
     return ErDiagram({
       id: "db:er-diagram",
       focusable: true,
-      tables,
-      edges,
       panX: this.erPanX,
       panY: this.erPanY,
       zoom: this.erZoom,
@@ -1384,6 +1504,18 @@ class DbClientApp {
         this.erZoom = Math.max(ER_MIN_ZOOM, Math.min(ER_MAX_ZOOM, this.erZoom * factor));
       },
     });
+  }
+
+  /** Back + the "Reset view" button + the pan/zoom hint, like `db_client_app.rs`'s own ER band. */
+  private _erBand(): Renderable {
+    return Row(
+      [
+        Button("\u2190 Back (ER diagram)", { id: "db:pane-back", onClick: () => this._closeAllPanes() }),
+        Button("Reset view", { id: "er:reset-view", onClick: () => this._resetErView() }),
+        StatusBar([statusSegment(" Arrows pan \u00b7 +/- zoom ", { muted: true })], [], { id: "db:er-hint", size: "content" }),
+      ],
+      { size: "content" },
+    );
   }
 
   private _backBand(label: string): Renderable {
@@ -1747,7 +1879,7 @@ class DbClientApp {
         secondMin: 1.0,
       });
     } else if (this.erDiagramOpen) {
-      body = Split(Column([this._backBand("ER diagram"), this._erDiagramLeaf()]), this._statusLeaf(), {
+      body = Split(Column([this._erBand(), this._erDiagramLeaf()]), this._statusLeaf(), {
         id: "db:er-diagram-outer",
         orientation: "vertical",
         ratio: 0.9,
