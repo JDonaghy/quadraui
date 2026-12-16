@@ -138,13 +138,15 @@ const {
   Split,
   StatusBar,
   Table,
+  PasswordField,
   TextAreaField,
+  TextInputField,
   ToggleField,
   Tree,
   keyName,
 } = appModule;
 
-import type { ComponentLike } from "../js/app/nodes";
+import type { ComponentLike, FormFieldSpec } from "../js/app/nodes";
 import type {
   WidgetConstraints,
   WidgetEvent,
@@ -211,40 +213,29 @@ function plain(text: string): StyledText {
 
 interface ConnectionDef {
   name: string;
+  connType: string;
+  schema: string;
   tables: string[];
+  ssl: boolean;
 }
 
 const CONNECTIONS: ConnectionDef[] = [
-  { name: "local_postgres", tables: ["users", "orders", "products"] },
-  { name: "staging_mysql", tables: ["users", "sessions"] },
+  { name: "Local Postgres", connType: "Postgres", schema: "public", tables: ["users", "orders", "products"], ssl: false },
+  { name: "Analytics (read-only)", connType: "Postgres", schema: "analytics", tables: ["events", "sessions"], ssl: true },
 ];
 
 function columnsFor(table: string): [string, string][] {
   switch (table) {
     case "users":
-      return [
-        ["id", "int"],
-        ["email", "text"],
-        ["created_at", "timestamp"],
-      ];
+      return [["id", "INTEGER PK"], ["name", "TEXT"], ["email", "TEXT"], ["created_at", "TIMESTAMP"]];
     case "orders":
-      return [
-        ["id", "int"],
-        ["user_id", "int"],
-        ["total_cents", "int"],
-      ];
+      return [["id", "INTEGER PK"], ["user_id", "INTEGER FK"], ["total_cents", "INTEGER"], ["placed_at", "TIMESTAMP"]];
     case "products":
-      return [
-        ["id", "int"],
-        ["name", "text"],
-        ["price_cents", "int"],
-      ];
+      return [["id", "INTEGER PK"], ["sku", "TEXT"], ["name", "TEXT"], ["price_cents", "INTEGER"]];
+    case "events":
+      return [["id", "INTEGER PK"], ["name", "TEXT"], ["user_id", "INTEGER"], ["occurred_at", "TIMESTAMP"]];
     case "sessions":
-      return [
-        ["token", "text"],
-        ["user_id", "int"],
-        ["expires_at", "timestamp"],
-      ];
+      return [["id", "INTEGER PK"], ["user_id", "INTEGER"], ["started_at", "TIMESTAMP"], ["duration_s", "INTEGER"]];
     default:
       return [];
   }
@@ -254,25 +245,27 @@ function rowsFor(table: string): string[][] {
   switch (table) {
     case "users":
       return [
-        ["1", "alice@example.com", "2026-01-02 10:00:00"],
-        ["2", "bob@example.com", "2026-01-03 11:00:00"],
-        ["3", "cleo@example.com", "2026-01-04 12:00:00"],
+        ["1", "Ada Lovelace", "ada@example.com", "2024-01-03"],
+        ["2", "Grace Hopper", "grace@example.com", "2024-01-09"],
+        ["3", "Alan Turing", "alan@example.com", "2024-02-14"],
       ];
     case "orders":
       return [
-        ["1", "1", "4200"],
-        ["2", "2", "1999"],
+        ["101", "1", "4299", "2024-03-01"],
+        ["102", "2", "1500", "2024-03-02"],
       ];
     case "products":
       return [
-        ["1", "Widget", "999"],
-        ["2", "Gadget", "2999"],
+        ["1", "SKU-100", "Keyboard", "7999"],
+        ["2", "SKU-200", "Mouse", "2999"],
+      ];
+    case "events":
+      return [
+        ["1", "page_view", "1", "09:00:01"],
+        ["2", "click", "1", "09:00:04"],
       ];
     case "sessions":
-      return [
-        ["tok_a", "1", "2026-02-01 00:00:00"],
-        ["tok_b", "2", "2026-02-02 00:00:00"],
-      ];
+      return [["1", "1", "08:59:50", "612"]];
     default:
       return [];
   }
@@ -289,30 +282,38 @@ function fmtCol([name, ty]: [string, string]): string {
   return `${name.padEnd(16)}${ty}`;
 }
 
-function buildSchemaDiff(table: string): { left: string; right: string; hunks: DiffHunk[] } {
+/** `db_client_app.rs`'s `schema_columns_modified`: type-change the first non-PK column, drop the last, add two. */
+function schemaColumnsModified(table: string): [string, string][] {
   const cols = columnsFor(table);
-  if (cols.length === 0) return { left: "", right: "", hunks: [] };
+  if (cols.length === 0) return [];
+  const right = cols.map(([n, t]): [string, string] => [n, t]);
+  const idx = right.findIndex(([, ty]) => !ty.includes("PK"));
+  if (idx >= 0) {
+    const [name, ty] = right[idx];
+    right[idx] = [name, ty === "TEXT" ? "VARCHAR(255)" : ty === "TIMESTAMP" ? "TIMESTAMPTZ" : `${ty} NOT NULL`];
+  }
+  right.pop();
+  right.push(["updated_at", "TIMESTAMPTZ"], ["metadata", "JSONB"]);
+  return right;
+}
 
-  // Change the second column's type (the first is always `id`, this mock
-  // schema's own stand-in for a PK) rather than Rust's "first non-PK"
-  // search, since this port's `columnsFor` carries no PK marker to search.
-  const changedIdx = cols.length > 1 ? 1 : 0;
-  const [changedName, changedTy] = cols[changedIdx];
-  const newTy = changedTy === "text" ? "varchar(255)" : changedTy === "timestamp" ? "timestamptz" : `${changedTy} not null`;
-
-  const rows: DiffRow[] = cols.map(([name, ty], i): DiffRow => {
-    if (i === changedIdx) return { kind: "Changed", left: fmtCol([name, ty]), right: fmtCol([changedName, newTy]) };
-    if (i === cols.length - 1) return { kind: "Removed", left: fmtCol([name, ty]), right: null };
-    return { kind: "Same", left: fmtCol([name, ty]), right: fmtCol([name, ty]) };
+function buildSchemaDiff(table: string): { left: string; right: string; hunks: DiffHunk[] } {
+  const leftCols = columnsFor(table);
+  if (leftCols.length === 0) return { left: "", right: "", hunks: [] };
+  const rightCols = schemaColumnsModified(table);
+  const rightByName = new Map(rightCols);
+  const leftNames = new Set(leftCols.map(([n]) => n));
+  const rows: DiffRow[] = leftCols.map(([name, ty]): DiffRow => {
+    const rightTy = rightByName.get(name);
+    if (rightTy === undefined) return { kind: "Removed", left: fmtCol([name, ty]), right: null };
+    if (rightTy !== ty) return { kind: "Changed", left: fmtCol([name, ty]), right: fmtCol([name, rightTy]) };
+    return { kind: "Same", left: fmtCol([name, ty]), right: fmtCol([name, rightTy]) };
   });
-  rows.push({ kind: "Added", left: null, right: fmtCol(["updated_at", "timestamptz"]) });
-  rows.push({ kind: "Added", left: null, right: fmtCol(["metadata", "jsonb"]) });
-
-  const left = cols.map(fmtCol).join("\n");
-  const right = rows
-    .filter((r) => r.right !== null && r.right !== undefined)
-    .map((r) => r.right as string)
-    .join("\n");
+  for (const [name, ty] of rightCols) {
+    if (!leftNames.has(name)) rows.push({ kind: "Added", left: null, right: fmtCol([name, ty]) });
+  }
+  const left = leftCols.map(fmtCol).join("\n");
+  const right = rightCols.map(fmtCol).join("\n");
   return { left, right, hunks: [{ left_start: 1, right_start: 1, rows }] };
 }
 
@@ -570,7 +571,7 @@ function truncateToWidth(text: string, width: number, charW: number): string {
 
 // --- Settings, field-for-field the same as `db_client_app.rs`'s own `AppSettings` ---
 
-const ROW_LIMIT_OPTIONS = [100, 500, 1000, 5000];
+const ROW_LIMIT_OPTIONS = [50, 100, 250, 500, 1000];
 
 interface AppSettings {
   rowLimit: number;
@@ -578,6 +579,22 @@ interface AppSettings {
   wordWrap: boolean;
   lineNumbers: boolean;
   connStringTemplate: string;
+}
+
+const CONNECTION_TYPE_LABELS = ["SQLite", "Postgres", "MySQL"];
+
+interface NewConnDraft {
+  name: string;
+  typeIdx: number;
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  ssl: boolean;
+}
+
+function defaultNewConn(): NewConnDraft {
+  return { name: "", typeIdx: 1, host: "localhost", port: 5432, user: "", password: "", ssl: false };
 }
 
 function defaultSettings(): AppSettings {
@@ -818,7 +835,7 @@ const ErDiagram = defineWidget<ErDiagramProps>(erDiagramSpec);
 // --- the app ----------------------------------------------------------------
 
 class DbClientApp {
-  connections = CONNECTIONS;
+  connections: ConnectionDef[] = [...CONNECTIONS];
   connectionIdx = 0;
   comboText = CONNECTIONS[0].name;
   comboOpen = false;
@@ -835,6 +852,11 @@ class DbClientApp {
   queryColumns: ColumnDescriptor[] = [];
   queryRows: DataRow[] = [];
   columnOverrides: (number | null)[] = [];
+
+  autoRun = false;
+
+  newConnOpen = false;
+  newConn = defaultNewConn();
 
   settingsOpen = false;
   settings: AppSettings = defaultSettings();
@@ -1040,6 +1062,7 @@ class DbClientApp {
     const line = this.sqlLines[this.cursorLine];
     this.sqlLines[this.cursorLine] = line.slice(0, this.cursorCol) + ch + line.slice(this.cursorCol);
     this.cursorCol += 1;
+    this._afterEdit();
   }
 
   private _editorBackspace(): void {
@@ -1047,6 +1070,117 @@ class DbClientApp {
     const line = this.sqlLines[this.cursorLine];
     this.sqlLines[this.cursorLine] = line.slice(0, this.cursorCol - 1) + line.slice(this.cursorCol);
     this.cursorCol -= 1;
+    this._afterEdit();
+  }
+
+  private _afterEdit(): void {
+    if (this.autoRun) this._runQuery();
+  }
+
+  /** `db_client_app.rs`'s `format_sql`: upper-case SQL keywords, collapse whitespace runs. */
+  private _formatSql(): void {
+    const KEYWORDS = new Set([
+      "select", "from", "where", "order", "by", "limit", "insert", "into", "values", "update", "set",
+      "delete", "join", "on", "group", "having", "and", "or", "not", "null", "as",
+    ]);
+    this.sqlLines = this.sqlLines.map((line) =>
+      line
+        .split(/\s+/)
+        .filter((w) => w.length > 0)
+        .map((word) => {
+          const lower = word.toLowerCase();
+          const bare = lower.replace(/;+$/, "");
+          return KEYWORDS.has(bare) ? bare.toUpperCase() + lower.slice(bare.length) : word;
+        })
+        .join(" "),
+    );
+    this.cursorLine = Math.min(this.cursorLine, this.sqlLines.length - 1);
+    this.cursorCol = Math.min(this.cursorCol, this.sqlLines[this.cursorLine].length);
+    this.message = "formatted SQL";
+  }
+
+  // --- new connection pane (the Rust port's dialog; this App layer has no
+  // Dialog node, so it swaps the body like Settings does) -------------------
+
+  private _openNewConnection(): void {
+    this._closeAllPanes();
+    this.newConn = defaultNewConn();
+    this.newConnOpen = true;
+  }
+
+  private _connectNewConnection(): void {
+    const d = this.newConn;
+    if (d.name.trim() === "") {
+      this._pushToast("Connection needs a name", "Error");
+      return;
+    }
+    const type = CONNECTION_TYPE_LABELS[d.typeIdx] ?? "Postgres";
+    const user = d.user.trim();
+    const label =
+      `${d.name.trim()} (${type} ${user === "" ? "" : `${user}@`}${d.host.trim()}:${Math.round(d.port)}` +
+      `${d.ssl ? ", SSL" : ""}${d.password === "" ? "" : ", auth"})`;
+    this.newConnOpen = false;
+    this.connections = [...this.connections, { name: label, connType: type, schema: "public", tables: [], ssl: d.ssl }];
+    this._selectConnection(label);
+  }
+
+  private _newConnectionLeaf(): Renderable {
+    const d = this.newConn;
+    const radio: FormFieldSpec = {
+      id: "db:newconn:type",
+      callbacks: {},
+      build: (fieldId: string) => ({
+        id: fieldId,
+        label: plain("Type"),
+        kind: {
+          RadioGroup: {
+            id: fieldId,
+            options: CONNECTION_TYPE_LABELS.map((label) => ({ id: `conn-type:${label.toLowerCase()}`, label })),
+            selected: d.typeIdx,
+            inline: true,
+          },
+        },
+      }),
+    };
+    const port: FormFieldSpec = {
+      id: "db:newconn:port",
+      callbacks: {},
+      build: (fieldId: string) => ({
+        id: fieldId,
+        label: plain("Port"),
+        kind: { NumberInput: { id: fieldId, value: d.port, min: 1, max: 65535, step: 1, precision: 0 } },
+      }),
+    };
+    const form = Form(
+      [
+        TextInputField("Name", d.name, {
+          id: "db:newconn:name",
+          placeholder: "My database",
+          onChange: (v: string) => (this.newConn.name = v),
+        }),
+        radio,
+        TextInputField("Host", d.host, { id: "db:newconn:host", onChange: (v: string) => (this.newConn.host = v) }),
+        port,
+        TextInputField("User", d.user, { id: "db:newconn:user", onChange: (v: string) => (this.newConn.user = v) }),
+        PasswordField("Password", d.password, { id: "db:newconn:password", onChange: (v: string) => (this.newConn.password = v) }),
+        ToggleField("SSL", d.ssl, { id: "db:newconn:ssl", onChange: (v: boolean) => (this.newConn.ssl = v) }),
+      ],
+      { id: "db:newconn:form", hasFocus: true },
+    );
+    const buttons = Row(
+      [
+        Button("Connect", { id: "db:newconn:connect", onClick: () => this._connectNewConnection() }),
+        Button("Cancel", { id: "db:newconn:cancel", onClick: () => (this.newConnOpen = false) }),
+      ],
+      { size: "content" },
+    );
+    return Column([form, buttons]);
+  }
+
+  private _onNewConnFormEvent(fieldId: string, ev: Record<string, unknown>): void {
+    if ("RadioChanged" in ev) this.newConn.typeIdx = (ev.RadioChanged as { selected: number }).selected;
+    else if ("NumberChanged" in ev) this.newConn.port = (ev.NumberChanged as { value: number }).value;
+    else if ("NumberCommitted" in ev) this.newConn.port = (ev.NumberCommitted as { value: number }).value;
   }
 
   private _editorMove(delta: number): void {
@@ -1083,16 +1217,23 @@ class DbClientApp {
   private _paletteActions(): { label: string; run: () => void }[] {
     const actions: { label: string; run: () => void }[] = [];
     if (this.selectedTable !== null) actions.push({ label: "Run query", run: () => this._runQuery() });
-    for (const table of this._connection.tables) {
-      actions.push({ label: table, run: () => this._openTable(table, true) });
-    }
-    actions.push({ label: "Save query", run: () => (this.message = "query saved") });
+    actions.push({ label: "Format SQL", run: () => this._formatSql() });
+    actions.push({ label: "New connection", run: () => this._openNewConnection() });
     actions.push({ label: "Compare schema...", run: () => this._openSchemaDiff() });
-    actions.push({ label: "Open Performance tab", run: () => this._openPerformance() });
     actions.push({ label: "Open ER diagram", run: () => this._openErDiagram() });
-    actions.push({ label: "Open Terminal", run: () => this._openTerminal() });
-    actions.push({ label: "Open multi-statement results", run: () => this._openMultiQuery() });
+    actions.push({ label: "New Query (multi-statement)", run: () => this._openMultiQuery() });
+    actions.push({ label: "Open Performance tab", run: () => this._openPerformance() });
     actions.push({ label: "Export results...", run: () => this._openExportWizard() });
+    actions.push({ label: "Open Terminal", run: () => this._openTerminal() });
+    // Every table of every connection, like the Rust port's palette.
+    const seen = new Set<string>();
+    for (const conn of CONNECTIONS) {
+      for (const table of conn.tables) {
+        if (seen.has(table)) continue;
+        seen.add(table);
+        actions.push({ label: table, run: () => this._openTable(table, true) });
+      }
+    }
     return actions;
   }
 
@@ -1146,6 +1287,7 @@ class DbClientApp {
     this.terminalOpen = false;
     this.multiQueryOpen = false;
     this.exportWizardOpen = false;
+    this.newConnOpen = false;
   }
 
   private _openSchemaDiff(): void {
@@ -1683,6 +1825,8 @@ class DbClientApp {
           variant: this.sidebarViewMode === "Grid" ? "Primary" : "Secondary",
           onClick: () => (this.sidebarViewMode = "Grid"),
         }),
+        // Stands in for the Rust port's activity-bar gear (no ShellView here).
+        Button("\u2699", { id: "db:settings", variant: "Ghost", tooltip: "Settings", onClick: () => this._openSettings() }),
       ],
       { size: "content" },
     );
@@ -1756,9 +1900,16 @@ class DbClientApp {
   private _toolbarLeaf(): Renderable {
     return Row(
       [
-        Button("▶ Run", { id: "db:run", onClick: () => this._runQuery() }),
-        Button("\u{1F4BE} Save", { id: "db:save", onClick: () => (this.message = "query saved") }),
-        Button("⚙ Settings", { id: "db:settings", onClick: () => this._openSettings() }),
+        Button("Save", { id: "db:save", variant: "Ghost", onClick: () => (this.message = "query saved") }),
+        Button("\u25b6 Run", { id: "db:run", onClick: () => this._runQuery() }),
+        Button(this.autoRun ? "Auto-run \u2713" : "Auto-run", {
+          id: "db:autorun",
+          variant: "Ghost",
+          onClick: () => (this.autoRun = !this.autoRun),
+        }),
+        Button("Format", { id: "db:format", variant: "Ghost", onClick: () => this._formatSql() }),
+        Button("New Conn", { id: "db:new-conn", variant: "Ghost", onClick: () => this._openNewConnection() }),
+        Button("Export", { id: "db:export", variant: "Ghost", onClick: () => this._openExportWizard() }),
       ],
       { size: "content" },
     );
@@ -1853,6 +2004,14 @@ class DbClientApp {
     if (this.paletteOpen) {
       body = Split(this._paletteLeaf(), this._statusLeaf(), {
         id: "db:palette-outer",
+        orientation: "vertical",
+        ratio: 0.9,
+        firstMin: 3.0,
+        secondMin: 1.0,
+      });
+    } else if (this.newConnOpen) {
+      body = Split(this._newConnectionLeaf(), this._statusLeaf(), {
+        id: "db:newconn-outer",
         orientation: "vertical",
         ratio: 0.9,
         firstMin: 3.0,
@@ -1965,6 +2124,11 @@ class DbClientApp {
       }
     }
 
+    if (this.newConnOpen && "Form" in obj) {
+      const [fieldId, formEvent] = (obj as { Form: [string, Record<string, unknown>] }).Form;
+      this._onNewConnFormEvent(fieldId, formEvent);
+    }
+
     if ("Palette" in obj) {
       const [, paletteEvent] = (obj as { Palette: [string, unknown] }).Palette;
       this._handlePaletteEvent(paletteEvent);
@@ -2064,6 +2228,7 @@ class DbClientApp {
     if (name === null) return false;
     if (
       this.settingsOpen ||
+      this.newConnOpen ||
       this.paletteOpen ||
       this.schemaDiffOpen ||
       this.performanceOpen ||
