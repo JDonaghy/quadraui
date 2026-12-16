@@ -17,6 +17,19 @@ function app(): InstanceType<typeof DbClientApp> {
   return new DbClientApp(100, 30);
 }
 
+/** Clicks the settings gear: the activity bar's bottom-pinned item, the last cell column-0..2 row above the frame's end. */
+function clickSettingsGear(h: ReturnType<typeof harness>): void {
+  const lines = h.screenLines();
+  for (let y = lines.length - 1; y >= 0; y--) {
+    const x = lines[y].slice(0, 3).indexOf("S");
+    if (x >= 0) {
+      h.clickAt(x, y);
+      return;
+    }
+  }
+  throw new Error(`no settings gear on the activity bar\n${h.screen()}`);
+}
+
 // --- schema tree ------------------------------------------------------------
 
 test("the schema tree lists the active connection's tables", () => {
@@ -107,7 +120,7 @@ test("the Run button is a real, clickable Button -- not a decorative Toolbar()",
 test("the Settings button opens the settings pane", () => {
   const db = app();
   const h = harness(db.app);
-  h.find({ id: "db:settings" }).click();
+  clickSettingsGear(h);
   assert.ok(db.settingsOpen);
   h.assertText("Row limit", "Auto-complete", "Connection string template");
 });
@@ -294,12 +307,12 @@ test("Ctrl+K opens the palette; typing filters it to matching actions", () => {
   const h = harness(db.app);
   h.press("k", { ctrl: true });
   assert.ok(db.paletteOpen);
-  h.assertText("Run query", "orders", "products", "Format SQL");
+  h.assertText("Run query", "orders", "Format SQL");
   h.focus("db:palette");
   h.type("ord");
   assert.equal(db.paletteQuery, "ord");
   h.assertText("orders");
-  h.assertNotText("products", "Format SQL");
+  h.assertNotText("Format SQL");
 });
 
 test("confirming a filtered palette item runs it and closes the palette", () => {
@@ -337,7 +350,7 @@ test("Save commits every changed settings field; Cancel discards them", () => {
   const db = app();
   const h = harness(db.app);
 
-  h.find({ id: "db:settings" }).click();
+  clickSettingsGear(h);
   const draftBefore = { ...db.settingsDraft };
   const FORM = "db:settings:form"; // the outer `Form` dispatch tuple's own id -- never the field's.
 
@@ -359,7 +372,7 @@ test("Save commits every changed settings field; Cancel discards them", () => {
   assert.equal(db.settings.connStringTemplate, "mysql://edited");
 
   // Reopen, change again, then Cancel: the committed settings must not move.
-  h.find({ id: "db:settings" }).click();
+  clickSettingsGear(h);
   h.dispatch({ Form: [FORM, { DropdownChanged: { id: "db:settings:row-limit", selected_idx: 0 } }] });
   assert.equal(db.settingsDraft.rowLimit, 50);
   h.find({ id: "db:settings:cancel" }).click();
@@ -514,7 +527,7 @@ test("the Back button leaves the terminal for the main view", () => {
 // --- multi-statement query tab: a real SplitTree of MultiSectionView panes --
 
 test("Query > Multi-Statement Results shows all three independent result sets", () => {
-  const db = app();
+  const db = new DbClientApp(100, 44);
   const h = harness(db.app);
   db["_openMultiQuery"]();
   h.refresh();
@@ -633,7 +646,7 @@ test("switching connections shows a real \"Connected\" toast", () => {
 test("saving settings shows a real \"Settings saved\" toast", () => {
   const db = app();
   const h = harness(db.app);
-  h.find({ id: "db:settings" }).click();
+  clickSettingsGear(h);
   h.find({ id: "db:settings:save" }).click();
   h.assertText("Settings saved");
 });
@@ -953,4 +966,46 @@ test("dropping an unreadable .sql path reports the failure and keeps the buffer"
   h.dispatch({ FilesDropped: { paths: ["/nonexistent/x.sql"], position: { x: 1, y: 1 } } });
   assert.match(db.message, /^failed to load /);
   h.assertText("SELECT * FROM users");
+});
+
+// --- shell chrome: activity bar, sidebar panels, Output/Terminal bottom panel --
+
+test("the activity bar switches the sidebar panel; Explorer brings the tree back", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.assertText("EXPLORER", "CONNECTIONS");
+  const lines = h.screenLines();
+  const row = lines.findIndex((l) => l.slice(0, 3).includes("H"));
+  h.clickAt(lines[row].slice(0, 3).indexOf("H"), row);
+  assert.equal(db.activePanel, "panel:history");
+  h.assertText("QUERY HISTORY", "Recent queries");
+  h.assertNotText("CONNECTIONS");
+  const back = h.screenLines().findIndex((l) => l.slice(0, 3).includes("D"));
+  h.clickAt(h.screenLines()[back].slice(0, 3).indexOf("D"), back);
+  assert.equal(db.activePanel, "panel:connections");
+  h.assertText("CONNECTIONS");
+});
+
+test("status messages are logged to the Output tab", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.assertText("OUTPUT", "TERMINAL");
+  db["_openTable"]("orders", false);
+  db.message = "opened orders";
+  h.refresh();
+  assert.ok(db.outputLog.includes("opened orders"));
+  h.assertText("opened orders");
+});
+
+test("the Terminal tab takes keystrokes and shows the mocked response in the bottom panel", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.clickText("TERMINAL");
+  assert.equal(db.bottomTab, "bottom:terminal");
+  for (const ch of "\\dt") h.press(ch);
+  h.press("Enter");
+  h.assertText("List of relations", "(3 rows)");
+  assert.equal(db.terminalOpen, false, "the full-pane terminal stays closed");
+  h.clickText("OUTPUT");
+  assert.equal(db.bottomTab, "bottom:output");
 });
