@@ -864,3 +864,19 @@ test("the Line numbers setting shows and hides the editor gutter", () => {
   h.refresh();
   h.assertNotText("1 SELECT");
 });
+
+test("the performance tab starts with the Rust port's 8 runs; Run benchmark appends one and caps at 10", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openPerformance"]();
+  h.refresh();
+  h.assertText("8 runs", "avg 57ms", "last 55ms", "Run benchmark");
+  h.find({ id: "db:perf-run" }).click();
+  assert.equal(db.perfRuns.length, 9);
+  h.assertText("9 runs");
+  h.find({ id: "db:perf-run" }).click();
+  h.find({ id: "db:perf-run" }).click();
+  assert.equal(db.perfRuns.length, 10, "the oldest run is evicted past the cap");
+  assert.equal(db.perfRuns[0].id, 2);
+  assert.equal(db.perfRuns[9].id, 11);
+});

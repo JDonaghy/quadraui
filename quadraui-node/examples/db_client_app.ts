@@ -322,13 +322,18 @@ function buildSchemaDiff(table: string): { left: string; right: string; hunks: D
 
 interface PerfRun {
   id: number;
-  table: string;
   ms: number;
 }
 
-function mockPerfRuns(tables: string[]): PerfRun[] {
-  const baseMs: Record<string, number> = { users: 12, orders: 21, products: 8, sessions: 15 };
-  return tables.map((table, i) => ({ id: i + 1, table, ms: baseMs[table] ?? 10 + i * 4 }));
+/** `mock/performance.ts::initialRuns`, as `db_client_app.rs`'s `PERF_INITIAL_RUN_MS`. */
+const PERF_INITIAL_RUN_MS = [42, 58, 39, 71, 64, 47, 83, 55];
+const PERF_MAX_RUNS = 10;
+
+/** `mock_next_run_ms`: loosely orbits the trailing average, deterministic in the history length. */
+function mockNextRunMs(history: PerfRun[]): number {
+  const avg = history.length === 0 ? 55 : history.reduce((sum, r) => sum + r.ms, 0) / history.length;
+  const jitter = (Math.sin(history.length * 1.37) + 1) * 0.5;
+  return Math.max(1, Math.round(avg * (0.7 + jitter * 0.6)));
 }
 
 // --- terminal tab: canned psql-style responses, ported 1:1 from
@@ -870,6 +875,8 @@ class DbClientApp {
   diffScrollOffset = 0;
   diffFocusedPane: "Left" | "Right" = "Left";
   performanceOpen = false;
+  perfRuns: PerfRun[] = PERF_INITIAL_RUN_MS.map((ms, i) => ({ id: i + 1, ms }));
+  perfRunSeq = PERF_INITIAL_RUN_MS.length;
   erDiagramOpen = false;
   erPanX = ER_DEFAULT_PAN;
   erPanY = ER_DEFAULT_PAN;
@@ -1615,10 +1622,25 @@ class DbClientApp {
     });
   }
 
+  /**
+   * Appends one simulated run and evicts the oldest past `PERF_MAX_RUNS`
+   * (`finish_perf_run`). The Rust port delays this by ~7 ticks behind a
+   * spinner; this App layer has no tick hook, so the bar lands at once.
+   */
+  private _runBenchmark(): void {
+    const ms = mockNextRunMs(this.perfRuns);
+    this.perfRunSeq += 1;
+    this.perfRuns.push({ id: this.perfRunSeq, ms });
+    if (this.perfRuns.length > PERF_MAX_RUNS) this.perfRuns.shift();
+    this.message = `benchmark run complete: ${ms}ms`;
+  }
+
   private _performanceLeaf(): Renderable {
-    const runs = mockPerfRuns(this._connection.tables);
+    const runs = this.perfRuns;
     const data = runs.map((r) => r.ms);
-    return rawLeaf(
+    const avg = runs.length === 0 ? 0 : Math.floor(runs.reduce((sum, r) => sum + r.ms, 0) / runs.length);
+    const last = runs.length === 0 ? 0 : runs[runs.length - 1].ms;
+    const chart = rawLeaf(
       "chart",
       "db:perf-chart",
       {
@@ -1633,6 +1655,18 @@ class DbClientApp {
         show_legend: false,
       },
     );
+    const band = Row(
+      [
+        Button("Run benchmark", { id: "db:perf-run", onClick: () => this._runBenchmark() }),
+        StatusBar(
+          [statusSegment(` ${runs.length} runs \u00b7 avg ${avg}ms \u00b7 last ${last}ms `, { muted: true })],
+          [],
+          { id: "db:perf-summary", size: "content" },
+        ),
+      ],
+      { size: "content" },
+    );
+    return Column([band, chart]);
   }
 
   private _erDiagramLeaf(): Renderable {
