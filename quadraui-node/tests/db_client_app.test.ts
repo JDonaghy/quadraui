@@ -180,10 +180,11 @@ test("dragging a column divider resizes the results table", () => {
   assert.notEqual(headerY, -1, `no header row painted:\n${h.screen()}`);
   // The header row's first "│" is the outer sidebar/body split's own
   // divider, not a results-table column divider -- the table's own first
-  // internal divider (id/email) is the second occurrence.
+  // internal divider (id/name) follows the bordered table's own left edge.
   const headerLine = h.screenLines()[headerY];
-  const firstDivider = headerLine.indexOf("│");
-  const dividerX = headerLine.indexOf("│", firstDivider + 1);
+  const splitDivider = headerLine.indexOf("│");
+  const tableEdge = headerLine.indexOf("│", splitDivider + 1);
+  const dividerX = headerLine.indexOf("│", tableEdge + 1);
   assert.notEqual(dividerX, -1, "no results-table column-separator glyph on the header row");
   h.dispatch({ MouseDown: { button: "Left", position: { x: dividerX, y: headerY }, modifiers: {} } });
   h.dispatch({
@@ -886,4 +887,13 @@ test("the editor's gutter text is the bare line number (a trailing space is clip
   const h = harness(db.app);
   const lines = h.find({ id: "db:editor" }).get("lines") as { gutter_text: string }[];
   assert.equal(lines[0].gutter_text, "1");
+});
+
+test("the results table is bordered and striped with the first row selected, like the Rust port", () => {
+  const db = app();
+  const h = harness(db.app);
+  const table = h.find({ id: "db:results", role: "data_table" });
+  assert.equal(table.get("bordered"), true);
+  assert.equal(table.get("striped"), true);
+  assert.equal(table.get("selected_idx"), 0);
 });
