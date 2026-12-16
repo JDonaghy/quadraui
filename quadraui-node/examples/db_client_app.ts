@@ -124,6 +124,7 @@ const nodeFs = require("node:fs");
 const appModule = require("@quadraui/node/app");
 const {
   App,
+  ShellApp,
   Button,
   Column,
   ComboBox,
@@ -878,6 +879,35 @@ const ErDiagram = defineWidget<ErDiagramProps>(erDiagramSpec);
 
 // --- the app ----------------------------------------------------------------
 
+const OUTPUT_MAX_LINES = 200;
+const PANEL_CONNECTIONS = "panel:connections";
+const PANEL_SEARCH = "panel:search";
+const PANEL_HISTORY = "panel:history";
+const PANEL_EXTENSIONS = "panel:extensions";
+const SETTINGS_ITEM = "panel:settings";
+const BOTTOM_OUTPUT_TAB = "bottom:output";
+const BOTTOM_TERMINAL_TAB = "bottom:terminal";
+
+/** Chrome recipe: activity bar + sidebar + tabbed Output/Terminal panel. */
+const SHELL_CONFIG = {
+  title: "quadraui SQL",
+  panels: [
+    { id: PANEL_CONNECTIONS, icon: "D", tooltip: "Database Explorer", title: "EXPLORER" },
+    { id: PANEL_SEARCH, icon: "F", tooltip: "Search", title: "SEARCH" },
+    { id: PANEL_HISTORY, icon: "H", tooltip: "Query History", title: "QUERY HISTORY" },
+    { id: PANEL_EXTENSIONS, icon: "E", tooltip: "Extensions", title: "EXTENSIONS" },
+  ],
+  bottom_items: [{ id: SETTINGS_ITEM, icon: "S", tooltip: "Settings", title: "SETTINGS" }],
+  bottom_panel: {
+    tabs: [
+      { id: BOTTOM_OUTPUT_TAB, label: "OUTPUT" },
+      { id: BOTTOM_TERMINAL_TAB, label: "TERMINAL" },
+    ],
+    active_tab_id: BOTTOM_OUTPUT_TAB,
+    height_fraction: 0.3,
+  },
+};
+
 class DbClientApp {
   connections: ConnectionDef[] = [...CONNECTIONS];
   connectionIdx = 0;
@@ -941,13 +971,36 @@ class DbClientApp {
   exportDestination = "~/Downloads";
   exportProgressPct = 0;
 
-  message = "";
+  /** Last status line; every change is also appended to the Output tab. */
+  private _message = "";
+  outputLog: string[] = [];
+  get message(): string {
+    return this._message;
+  }
+  set message(value: string) {
+    this._message = value;
+    if (value !== "") {
+      this.outputLog.push(value);
+      if (this.outputLog.length > OUTPUT_MAX_LINES) this.outputLog.splice(0, this.outputLog.length - OUTPUT_MAX_LINES);
+    }
+  }
+  /** Sidebar panel the activity bar has selected. */
+  activePanel: string = PANEL_CONNECTIONS;
+  /** Bottom-panel tab the tab strip has selected. */
+  bottomTab: string = BOTTOM_OUTPUT_TAB;
   app: InstanceType<typeof App>;
 
   constructor(width = 100, height = 30) {
-    this.app = new App(width, height, {
+    this.app = new ShellApp(width, height, {
       view: () => this._view(),
       onEvent: (event: unknown) => this.onEvent(event),
+      shell: {
+        config: SHELL_CONFIG,
+        sidebarView: () => this._sidebarView(),
+        bottomPanelView: () => this._bottomPanelView(),
+        onShellEvent: (event: unknown) => this._onShellEvent(event),
+        onBottomPanelEvent: (event: unknown) => this._onBottomPanelEvent(event),
+      },
     });
     this.app.qui.setTheme(APP_THEME);
     this._openTable("users", false);
@@ -1937,11 +1990,43 @@ class DbClientApp {
           variant: this.sidebarViewMode === "Grid" ? "Primary" : "Secondary",
           onClick: () => (this.sidebarViewMode = "Grid"),
         }),
-        // Stands in for the Rust port's activity-bar gear (no ShellView here).
-        Button("\u2699", { id: "db:settings", variant: "Ghost", tooltip: "Settings", onClick: () => this._openSettings() }),
       ],
       { size: "content" },
     );
+  }
+
+  // --- shell chrome -----------------------------------------------------------
+
+  private _onShellEvent(event: unknown): void {
+    const obj = event as Record<string, unknown>;
+    if ("PanelChanged" in obj) {
+      this.activePanel = (obj.PanelChanged as { panel_id: string }).panel_id;
+    } else if ("BottomItemClicked" in obj) {
+      if ((obj.BottomItemClicked as { id: string }).id === SETTINGS_ITEM) this._openSettings();
+    }
+  }
+
+  private _onBottomPanelEvent(event: unknown): void {
+    const obj = event as Record<string, unknown>;
+    if ("TabActivated" in obj) this.bottomTab = obj.TabActivated as string;
+  }
+
+  /** Body of the sidebar panel the activity bar selected. */
+  private _sidebarView(): Renderable {
+    if (this.activePanel === PANEL_CONNECTIONS) return this._sidebarLeaf();
+    const label: Record<string, string> = {
+      [PANEL_SEARCH]: "Search across queries",
+      [PANEL_HISTORY]: "Recent queries",
+      [PANEL_EXTENSIONS]: "Installed extensions",
+    };
+    return Column([Text(` ${label[this.activePanel] ?? this.activePanel}`), Text(" (nothing here yet)")]);
+  }
+
+  /** Body of the bottom-panel tab the tab strip selected. */
+  private _bottomPanelView(): Renderable {
+    if (this.bottomTab === BOTTOM_TERMINAL_TAB) return this._terminalLeaf();
+    const lines = this.outputLog.length === 0 ? ["(no output yet)"] : this.outputLog;
+    return Column(lines.slice(-20).map((line) => Text(` ${line}`)));
   }
 
   private _sidebarLeaf(): Renderable {
@@ -1954,7 +2039,7 @@ class DbClientApp {
         onSelect: (idx: number) => this._selectConnection(this.connections[idx].name),
         onActivate: (idx: number) => this._selectConnection(this.connections[idx].name),
       });
-      return Column([Text(" EXPLORER"), toggle, Text(" CONNECTIONS"), grid]);
+      return Column([toggle, Text(" CONNECTIONS"), grid]);
     }
     const [rows, targets] = this._rows();
     const connectionNames = this.connections.map((c) => c.name);
@@ -2003,7 +2088,7 @@ class DbClientApp {
         );
       },
     });
-    return Column([Text(" EXPLORER"), toggle, combo, Text(" CONNECTIONS"), tree]);
+    return Column([toggle, combo, Text(" CONNECTIONS"), tree]);
   }
 
   private _rowIndex(rows: TreeRow[], path: TreePath): number {
@@ -2197,10 +2282,7 @@ class DbClientApp {
         orientation: "vertical",
         ratio: 0.4,
       });
-      const main = Split(this._sidebarLeaf(), Column([this._toolbarLeaf(), this._tabBarLeaf(), editorAndResults]), {
-        id: "db:main-split",
-        ratio: 0.25,
-      });
+      const main = Column([this._toolbarLeaf(), this._tabBarLeaf(), editorAndResults]);
       body = Split(main, this._statusLeaf(), {
         id: "db:outer",
         orientation: "vertical",
@@ -2294,7 +2376,7 @@ class DbClientApp {
       return true;
     }
 
-    if (this.terminalOpen && "KeyPressed" in obj) {
+    if ((this.terminalOpen || this.bottomTab === BOTTOM_TERMINAL_TAB) && "KeyPressed" in obj) {
       const key = (obj as { KeyPressed: { key: { Char?: string; Named?: string } } }).KeyPressed.key;
       if (typeof key.Char === "string") {
         this.terminalInput += key.Char;

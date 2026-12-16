@@ -716,9 +716,15 @@ export class Harness {
     // this harness the wire tree the app just produced -- queries then read
     // exactly what painted, with no second render pass.
     this.qui.setRender(() => {
-      this.wire = this.renderCallback();
+      const main = this.renderCallback();
+      // A shell app's sidebar and bottom-panel trees are staged by the same
+      // render; queries see them beside the main tree.
+      const regions = [main, app._sidebarWire, app._bottomPanelWire].filter(
+        (wire) => wire !== null && wire !== undefined,
+      );
+      this.wire = regions.length > 1 ? regions : main;
       this.rootWidget = null;
-      return this.wire;
+      return main;
     });
     this.refresh();
   }
