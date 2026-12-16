@@ -880,3 +880,10 @@ test("the performance tab starts with the Rust port's 8 runs; Run benchmark appe
   assert.equal(db.perfRuns[0].id, 2);
   assert.equal(db.perfRuns[9].id, 11);
 });
+
+test("the editor's gutter text is the bare line number (a trailing space is clipped off-pane by the pixel painter)", () => {
+  const db = app();
+  const h = harness(db.app);
+  const lines = h.find({ id: "db:editor" }).get("lines") as { gutter_text: string }[];
+  assert.equal(lines[0].gutter_text, "1");
+});

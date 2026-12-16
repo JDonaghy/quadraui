@@ -186,7 +186,13 @@ const defineWidget: <P extends object, S = Record<string, unknown>>(
 // default `MenuBar`'s own `nodes.ts` constructor carries, instead of
 // claiming an equal share of the stack. -----------------------------------
 
-function rawLeaf(kind: string, id: string, payload: Record<string, unknown>, contentSized = false): Node {
+function rawLeaf(
+  kind: string,
+  id: string,
+  payload: Record<string, unknown>,
+  contentSized = false,
+  fixedSize?: number,
+): Node {
   const node: Node = {
     kind,
     id,
@@ -194,6 +200,7 @@ function rawLeaf(kind: string, id: string, payload: Record<string, unknown>, con
     children: {},
     build: (nodeId: string) => ({ id: nodeId, [kind]: { ...payload, id: nodeId } }),
   };
+  if (fixedSize !== undefined) return { ...node, layout: { size: { Fixed: fixedSize } } };
   return contentSized ? { ...node, layout: { size: "Content" } } : node;
 }
 
@@ -586,6 +593,8 @@ interface AppSettings {
   connStringTemplate: string;
 }
 
+const COMMAND_CENTER_PX_HEIGHT = 34;
+
 const CONNECTION_TYPE_LABELS = ["SQLite", "Postgres", "MySQL"];
 
 interface NewConnDraft {
@@ -859,6 +868,8 @@ class DbClientApp {
   columnOverrides: (number | null)[] = [];
 
   autoRun = false;
+  /** True once `runNative` has been asked for: sizes the command center / menu bar for a pixel host. */
+  pixelHost = false;
 
   newConnOpen = false;
   newConn = defaultNewConn();
@@ -1797,7 +1808,10 @@ class DbClientApp {
         { id: "menu:help" },
       ),
     ];
-    return MenuBar(menus, { id: "db:menu-bar", onActivate: (itemId: string) => this._onMenuActivate(itemId) });
+    // macOS installs the menu bar into the OS menu bar; the painted leaf
+    // would still reserve a blank row, so a pixel host on macOS gives it none.
+    const size = this.pixelHost && process.platform === "darwin" ? 0 : "content";
+    return MenuBar(menus, { id: "db:menu-bar", size, onActivate: (itemId: string) => this._onMenuActivate(itemId) });
   }
 
   private _commandCenterLeaf(): Renderable {
@@ -1810,6 +1824,10 @@ class DbClientApp {
         search_label: `${this._connection.name} / ${this.selectedTable ?? "query"}`,
       },
       true,
+      // `CommandCenter::measure` reports no height on a pixel host ("a pixel
+      // host sizes the strip to its own title-bar row"), so Content would
+      // collapse it there; give it a title-bar-sized row instead.
+      this.pixelHost ? COMMAND_CENTER_PX_HEIGHT : undefined,
     );
   }
 
@@ -2327,6 +2345,7 @@ if (require.main === module) {
   if (flags.has("--tui")) {
     db.app.runTui();
   } else if (flags.has("--native")) {
+    db.pixelHost = true;
     db.app.runNative("quadraui db client");
   } else {
     runHeadless(db);
