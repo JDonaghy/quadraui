@@ -11,6 +11,8 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 ## [Unreleased]
 ### Added
 
+- `Widget.on_event` now receives raw `{"Pointer": {"phase": "Down"|"Move"|"Up", "button", "x", "y", "mods"}}` and `{"Wheel": {"dx", "dy", "x", "y", "mods"}}` events, with `x`/`y` local to the widget. Returning `True` from a `Down` starts a drag: the widget then gets the moves and the release even outside its bounds. A consumed wheel turn does not reach what is behind the widget. The test harness gains `drag_at` and `scroll_at` (#3423).
+
 - `ShellApp` gains `shell={"title_bar_view": ..., "status_bar_view": ...}` (trees painted into the title and status bars) and an `app.shell` control (`show_panel`, `show_bottom_tab`, `toggle_sidebar`, `set_sidebar_visible`, `toggle_bottom_panel`, `set_bottom_panel_visible`) that changes the shell from any callback. `QuiApp` gains `set_title_bar_render`, `set_status_bar_render` and `shell_control` (#3476).
 - `quadraui.app.ShellApp`: an `App` wrapped in shell chrome (activity bar, sidebar, optional tabbed bottom panel). `view()` paints into the main content; `shell={"config": ..., "sidebar_view": ..., "bottom_panel_view": ..., "on_shell_event": ..., "on_bottom_panel_event": ...}` supplies the chrome and the other regions' node trees. `QuiApp` takes a matching `shell=` config and gains `set_sidebar_render`, `set_bottom_panel_render`, `set_on_shell_event` and `set_on_bottom_panel_event` (#3424).
 

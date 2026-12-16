@@ -873,6 +873,22 @@ class Harness:
         self.dispatch({"MouseDown": {"button": "Left", "position": position, "modifiers": {}}})
         self.dispatch({"MouseUp": {"button": "Left", "position": position}})
 
+    def drag_at(self, start, end) -> None:
+        """Drags the left button from one cell to another: a press, a move
+        to the target, then the release. A widget that claims the press
+        sees every step; the engine delivers the move and release to it
+        wherever they land."""
+        sx, sy = float(start[0]), float(start[1])
+        ex, ey = float(end[0]), float(end[1])
+        self.dispatch({"MouseDown": {"button": "Left", "position": {"x": sx, "y": sy}, "modifiers": {}}})
+        self.dispatch({"MouseMoved": {"position": {"x": ex, "y": ey}, "buttons": {"left": True}}})
+        self.dispatch({"MouseUp": {"button": "Left", "position": {"x": ex, "y": ey}}})
+
+    def scroll_at(self, x: float, y: float, dy: float, dx: float = 0.0) -> None:
+        """Turns the scroll wheel over one cell; positive `dy` scrolls up,
+        as on every backend."""
+        self.dispatch({"Scroll": {"position": {"x": float(x), "y": float(y)}, "delta": {"x": float(dx), "y": float(dy)}}})
+
     def click_text(self, text: str, *, nth: int = 0) -> None:
         """Clicks the middle of where `text` painted on the frame -- the
         way a user clicks a label, with no coordinate in the test. `nth`

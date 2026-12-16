@@ -433,7 +433,7 @@ test("clicking a bar reports the run via a real DataPointClicked event", () => {
   assert.equal(db.message, "run 2 (series 0) clicked");
 });
 
-// --- ER diagram tab: real table boxes + FK edges, keyboard pan/zoom ----------
+// --- ER diagram tab: real table boxes + FK edges, drag pan, wheel zoom, keyboard pan/zoom ----------
 
 test("the palette's \"Open ER diagram\" opens the ER diagram tab with real table boxes", () => {
   const db = app();
@@ -464,6 +464,46 @@ test("arrow keys pan the ER diagram and +/- zoom it, once focused", () => {
   h.press("-");
   h.press("-");
   assert.ok(db.erZoom < zoomBefore, "- must zoom back out below the post-+ level");
+});
+
+test("dragging the ER diagram pans it by the pointer's movement", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openErDiagram"]();
+  h.refresh();
+  const [x0, y0] = [db.erPanX, db.erPanY];
+  h.dragAt([40, 12], [47, 15]);
+  assert.deepEqual([db.erPanX - x0, db.erPanY - y0], [7, 3]);
+  assert.equal(db.erZoom, 1, "a drag only pans");
+});
+
+test("the scroll wheel zooms the ER diagram, keeping the point under the cursor fixed", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openErDiagram"]();
+  h.refresh();
+  h.scrollAt(40, 12, 1);
+  assert.ok(db.erZoom > 1, "wheel up zooms in");
+  h.scrollAt(40, 12, -1);
+  h.scrollAt(40, 12, -1);
+  assert.ok(db.erZoom < 1, "wheel down zooms out");
+});
+
+test("wheel zoom is anchored at the cursor: the design point under it stays put", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openErDiagram"]();
+  h.refresh();
+  // The cursor's design-space point is (cursor - pan) / scale; scale is
+  // proportional to zoom, so (cursor - pan) / zoom must not change. The
+  // point is widget-local, as the wheel event delivers it.
+  const cursor = [40, 12];
+  const anchored = () => [(cursor[0] - db.erPanX) / db.erZoom, (cursor[1] - db.erPanY) / db.erZoom];
+  const before = anchored();
+  db["_erZoomAt"](1, cursor[0], cursor[1]);
+  const after = anchored();
+  assert.ok(db.erZoom > 1);
+  assert.ok(Math.abs(after[0] - before[0]) < 1e-6 && Math.abs(after[1] - before[1]) < 1e-6, `${before} -> ${after}`);
 });
 
 test("Reset view restores the ER diagram's initial pan and zoom", () => {

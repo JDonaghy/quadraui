@@ -17,6 +17,8 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Added
 
+- A `defineWidget` component's `onEvent` now receives raw `{ Pointer: { phase: "Down" | "Move" | "Up", button, x, y, mods } }` and `{ Wheel: { dx, dy, x, y, mods } }` events, with `x`/`y` local to the widget. Returning `true` from a `Down` starts a drag: the widget then gets the moves and the release even outside its bounds. A consumed wheel turn does not reach what is behind the widget. The test harness gains `dragAt` and `scrollAt` (#3423).
+
 - `ShellApp` gains `shell: { titleBarView, statusBarView }` (trees painted into the title and status bars) and an `app.shell` control (`showPanel`, `showBottomTab`, `toggleSidebar`, `setSidebarVisible`, `toggleBottomPanel`, `setBottomPanelVisible`) that changes the shell from any callback. `QuiApp` gains `setTitleBarRender`, `setStatusBarRender` and `shellControl` (#3476).
 - `ShellApp` (`@quadraui/node/app`): an `App` wrapped in shell chrome (activity bar, sidebar, optional tabbed bottom panel). `view()` paints into the main content; `shell: { config, sidebarView, bottomPanelView, onShellEvent, onBottomPanelEvent }` supplies the chrome and the other regions' node trees. `QuiApp` takes an optional shell config and gains `setSidebarRender`, `setBottomPanelRender`, `setOnShellEvent` and `setOnBottomPanelEvent` (#3424).
 

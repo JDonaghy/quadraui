@@ -2448,6 +2448,18 @@ impl ScriptWidget for PyScriptWidget {
                         })?;
                         dict.set_item("Canvas", value)?;
                     }
+                    ScriptedInputEvent::Pointer(pointer) => {
+                        let value = pythonize::pythonize(py, pointer).map_err(|err| {
+                            InternalError::new_err(format!("script widget pointer event: {err}"))
+                        })?;
+                        dict.set_item("Pointer", value)?;
+                    }
+                    ScriptedInputEvent::Wheel(wheel) => {
+                        let value = pythonize::pythonize(py, wheel).map_err(|err| {
+                            InternalError::new_err(format!("script widget wheel event: {err}"))
+                        })?;
+                        dict.set_item("Wheel", value)?;
+                    }
                     ScriptedInputEvent::Key(key) => {
                         let value = pythonize::pythonize(py, key).map_err(|err| {
                             InternalError::new_err(format!("script widget key event: {err}"))

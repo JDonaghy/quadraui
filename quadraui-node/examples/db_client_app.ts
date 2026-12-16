@@ -93,14 +93,11 @@
 //     Chart/DiffView events follow the same scoped-tuple shape instead
 //     (`{ Chart: [id, event] }` / `{ DiffView: [id, event] }`, per
 //     `js/wire.d.ts`'s own `_UiEventDict`).
-//  4. A `defineWidget` script widget's own `WidgetEvent` only carries
-//     `Canvas` region clicks and `Key` presses (confirmed in
-//     `../js/app/widget.ts`) -- no raw pointer drag/scroll. The ER
-//     diagram's pan/zoom is keyboard-driven (arrows pan, +/- zoom)
-//     instead of the Rust port's/Electron reference's mouse drag/scroll
-//     gestures, a real, worth-naming Node-binding gap in event delivery
-//     to script widgets (distinct from quadraui#3403, which is about the
-//     missing pan/zoom transform *helper*, not event delivery).
+//  4. The ER diagram pans by dragging and zooms with the scroll wheel
+//     (anchored at the cursor), as the Rust port does, through the raw
+//     `Pointer`/`Wheel` events a `defineWidget` component receives; arrows
+//     and +/- still work from the keyboard. The pan/zoom transform is
+//     hand-rolled in the app (the missing helper is quadraui#3403).
 //  5. This App layer has no tick/animation-frame hook at all (same root
 //     cause already named above for Toast's non-auto-dismiss) -- the
 //     export wizard's Progress step jumps straight to 100% on "Export"
@@ -718,9 +715,9 @@ function statusSegment(text: string, opts: { accent?: boolean; muted?: boolean }
 
 // --- ER diagram canvas: a `defineWidget` script widget (real precedent:
 // `examples/rating.ts`), not a plain `canvas` leaf -- a script widget's
-// own `WidgetEvent` only carries `Canvas` region clicks and `Key` presses
-// (quadraui#3423), so pan/zoom is keyboard-driven (arrows pan, +/- zoom)
-// instead of the Rust port's mouse drag/scroll. The app owns the
+// own `WidgetEvent` carries region clicks, raw pointer drags, wheel turns
+// and key presses: drag pans, the wheel zooms at the cursor, and arrows
+// and +/- do the same from the keyboard. The app owns the
 // pan/zoom transform and every coordinate goes through `erToLocal`, same
 // model as `db_client_app.rs`'s own `er_to_local`. ---------------------------
 
@@ -730,7 +727,15 @@ interface ErDiagramProps {
   zoom: number;
   onPan?: (dx: number, dy: number) => void;
   onZoom?: (factor: number) => void;
+  /** Wheel zoom anchored at a widget-local point; `wheelDy` is the wheel's own delta (positive = up). */
+  onZoomAt?: (wheelDy: number, x: number, y: number) => void;
 }
+
+/** The pointer position of the drag in progress, in widget-local coordinates. */
+type ErDragState = { last: { x: number; y: number } | null };
+
+/** The base scale the widget last painted at, so an anchored wheel zoom can fix the point under the cursor. */
+let erLastBaseScale = 1;
 
 const ER_BG: Color = { r: 30, g: 30, b: 30, a: 255 };
 const ER_FK_COLOR: Color = { r: 158, g: 106, b: 3, a: 255 };
@@ -742,7 +747,8 @@ function erBaseScale(rect: { width: number; height: number }, charW: number): nu
   return Math.max(Math.min(rect.width / ER_DESIGN_WIDTH, rect.height / ER_DESIGN_HEIGHT), pixelFloor, 0.1);
 }
 
-const erDiagramSpec: WidgetSpec<ErDiagramProps> = {
+const erDiagramSpec: WidgetSpec<ErDiagramProps, ErDragState> = {
+  initialState: () => ({ last: null }),
   measure(_ctx: WidgetLayoutCtx, _props: ErDiagramProps, constraints: WidgetConstraints): WidgetSize {
     return { width: constraints.maxWidth ?? 80, height: constraints.maxHeight ?? 24 };
   },
@@ -750,7 +756,8 @@ const erDiagramSpec: WidgetSpec<ErDiagramProps> = {
   paint(ctx: WidgetLayoutCtx, props: ErDiagramProps, rect: WidgetRect): WidgetPaint {
     const charW = ctx.charWidth;
     const cellGrid = ctx.lineHeight <= 1.5;
-    const scale = Math.max(erBaseScale(rect, charW) * props.zoom, 0.01);
+    erLastBaseScale = erBaseScale(rect, charW);
+    const scale = Math.max(erLastBaseScale * props.zoom, 0.01);
     const toLocal = (x: number, y: number) => ({ x: x * scale + props.panX, y: y * scale + props.panY });
     const W = rect.width;
     const H = rect.height;
@@ -861,7 +868,26 @@ const erDiagramSpec: WidgetSpec<ErDiagramProps> = {
     return { ops };
   },
 
-  onEvent(event: WidgetEvent, props: ErDiagramProps): boolean {
+  onEvent(event: WidgetEvent, props: ErDiagramProps, state: ErDragState): boolean {
+    if ("Pointer" in event) {
+      const p = event.Pointer;
+      if (p.phase === "Down") {
+        if (p.button !== "Left") return false;
+        state.last = { x: p.x, y: p.y };
+        return true;
+      }
+      if (p.phase === "Move" && state.last !== null) {
+        props.onPan?.(p.x - state.last.x, p.y - state.last.y);
+        state.last = { x: p.x, y: p.y };
+        return true;
+      }
+      if (p.phase === "Up") state.last = null;
+      return true;
+    }
+    if ("Wheel" in event) {
+      props.onZoomAt?.(event.Wheel.dy, event.Wheel.x, event.Wheel.y);
+      return true;
+    }
     if ("Key" in event) {
       const name = keyName({ KeyPressed: { key: event.Key } });
       if (name === "Up") return (props.onPan?.(0, ER_PAN_STEP), true);
@@ -875,7 +901,7 @@ const erDiagramSpec: WidgetSpec<ErDiagramProps> = {
   },
 };
 
-const ErDiagram = defineWidget<ErDiagramProps>(erDiagramSpec);
+const ErDiagram = defineWidget<ErDiagramProps, ErDragState>(erDiagramSpec);
 
 // --- the app ----------------------------------------------------------------
 
@@ -1822,7 +1848,20 @@ class DbClientApp {
       onZoom: (factor: number) => {
         this.erZoom = Math.max(ER_MIN_ZOOM, Math.min(ER_MAX_ZOOM, this.erZoom * factor));
       },
+      onZoomAt: (wheelDy: number, x: number, y: number) => this._erZoomAt(wheelDy, x, y),
     });
+  }
+
+  /** Zooms by `wheelDy` anchored at the widget-local point `(x, y)`: the point under the cursor stays fixed, as `db_client_app.rs`'s `zoom_er_at`. */
+  private _erZoomAt(wheelDy: number, x: number, y: number): void {
+    const oldScale = Math.max(erLastBaseScale * this.erZoom, 0.01);
+    const worldX = (x - this.erPanX) / oldScale;
+    const worldY = (y - this.erPanY) / oldScale;
+    const factor = Math.max(0.85, Math.min(1.15, 1 + wheelDy * 0.08));
+    this.erZoom = Math.max(ER_MIN_ZOOM, Math.min(ER_MAX_ZOOM, this.erZoom * factor));
+    const newScale = Math.max(erLastBaseScale * this.erZoom, 0.01);
+    this.erPanX = x - worldX * newScale;
+    this.erPanY = y - worldY * newScale;
   }
 
   /** Back + the "Reset view" button + the pan/zoom hint, like `db_client_app.rs`'s own ER band. */
@@ -1831,7 +1870,7 @@ class DbClientApp {
       [
         Button("\u2190 Back (ER diagram)", { id: "db:pane-back", size: "content", onClick: () => this._closeAllPanes() }),
         Button("Reset view", { id: "er:reset-view", size: "content", variant: "Secondary", onClick: () => this._resetErView() }),
-        StatusBar([statusSegment(" Arrows pan \u00b7 +/- zoom ", { muted: true })], [], { id: "db:er-hint", size: "content" }),
+        StatusBar([statusSegment(" Drag pans \u00b7 wheel zooms \u00b7 or arrows and +/- ", { muted: true })], [], { id: "db:er-hint", size: "content" }),
       ],
       { size: "content" },
     );
