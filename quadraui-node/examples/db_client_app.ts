@@ -865,6 +865,7 @@ class DbClientApp {
 
   queryColumns: ColumnDescriptor[] = [];
   queryRows: DataRow[] = [];
+  resultsSelected = 0;
   columnOverrides: (number | null)[] = [];
 
   autoRun = false;
@@ -1000,6 +1001,7 @@ class DbClientApp {
     }
     this.queryColumns = columnsFor(table).map(([name]) => ({ title: name.toUpperCase(), width: { Flex: 1.0 } }));
     this.queryRows = rowsFor(table).map((cells) => ({ cells: cells.map(plain) }));
+    this.resultsSelected = 0;
     this.columnOverrides = this.queryColumns.map(() => null);
     const sql = `SELECT * FROM ${table} LIMIT ${this.settings.rowLimit};`;
     this.sqlLines = [sql];
@@ -1978,6 +1980,10 @@ class DbClientApp {
   private _resultsLeaf(): Renderable {
     return Table(this.queryColumns, this.queryRows, {
       id: "db:results",
+      bordered: true,
+      striped: true,
+      selected: this.queryRows.length === 0 ? undefined : this.resultsSelected,
+      onSelect: (idx: number) => (this.resultsSelected = idx),
       columnOverrides: this.columnOverrides,
       onColumnResized: (_col: number, overrides: (number | null)[]) => {
         this.columnOverrides = overrides;
