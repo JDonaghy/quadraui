@@ -888,8 +888,19 @@ const SETTINGS_ITEM = "panel:settings";
 const BOTTOM_OUTPUT_TAB = "bottom:output";
 const BOTTOM_TERMINAL_TAB = "bottom:terminal";
 
-/** Chrome recipe: activity bar + sidebar + tabbed Output/Terminal panel. */
-const SHELL_CONFIG = {
+/**
+ * Chrome recipe: title bar (menu bar + command center), activity bar,
+ * sidebar, tabbed Output/Terminal panel and status bar. The title bar holds
+ * the command center alone on macOS (the OS draws the menu bar), the menu bar
+ * row plus the command center on other pixel hosts, and two cell rows on a
+ * terminal.
+ */
+function shellConfig(pixelHost: boolean) {
+  const titleBarLh = !pixelHost ? 2 : process.platform === "darwin" ? 1.5 : 2.5;
+  return {
+  has_title_bar: true,
+  title_bar_height_lh: titleBarLh,
+  has_status_bar: true,
   title: "quadraui SQL",
   panels: [
     { id: PANEL_CONNECTIONS, icon: "D", tooltip: "Database Explorer", title: "EXPLORER" },
@@ -906,7 +917,8 @@ const SHELL_CONFIG = {
     active_tab_id: BOTTOM_OUTPUT_TAB,
     height_fraction: 0.3,
   },
-};
+  };
+}
 
 class DbClientApp {
   connections: ConnectionDef[] = [...CONNECTIONS];
@@ -990,12 +1002,15 @@ class DbClientApp {
   bottomTab: string = BOTTOM_OUTPUT_TAB;
   app: InstanceType<typeof App>;
 
-  constructor(width = 100, height = 30) {
+  constructor(width = 100, height = 30, options: { pixelHost?: boolean } = {}) {
+    this.pixelHost = options.pixelHost ?? false;
     this.app = new ShellApp(width, height, {
       view: () => this._view(),
       onEvent: (event: unknown) => this.onEvent(event),
       shell: {
-        config: SHELL_CONFIG,
+        config: shellConfig(this.pixelHost),
+        titleBarView: () => Column([this._menuBarLeaf(), this._commandCenterLeaf()]),
+        statusBarView: () => this._statusLeaf(),
         sidebarView: () => this._sidebarView(),
         bottomPanelView: () => this._bottomPanelView(),
         onShellEvent: (event: unknown) => this._onShellEvent(event),
@@ -1863,6 +1878,20 @@ class DbClientApp {
       case "menu:query:export":
         this._openExportWizard();
         break;
+      case "menu:view:toggle-sidebar":
+        this.app.shell?.toggleSidebar();
+        break;
+      case "menu:view:toggle-bottom":
+        this.app.shell?.toggleBottomPanel();
+        break;
+      case "menu:view:show-output":
+        this.bottomTab = BOTTOM_OUTPUT_TAB;
+        this.app.shell?.showBottomTab(BOTTOM_OUTPUT_TAB);
+        break;
+      case "menu:view:show-terminal":
+        this.bottomTab = BOTTOM_TERMINAL_TAB;
+        this.app.shell?.showBottomTab(BOTTOM_TERMINAL_TAB);
+        break;
       default:
         // No tab/connection-dialog/doc system in this tier yet -- honest
         // placeholder rather than a fake action.
@@ -1914,6 +1943,17 @@ class DbClientApp {
           MenuItem("Export Results...", { id: "menu:query:export" }),
         ],
         { id: "menu:query" },
+      ),
+      Menu(
+        "&View",
+        [
+          MenuItem("Toggle Sidebar", { id: "menu:view:toggle-sidebar", keyEquivalent: "Ctrl+B" }),
+          MenuItem("Toggle Bottom Panel", { id: "menu:view:toggle-bottom" }),
+          MenuSeparator(),
+          MenuItem("Show Output", { id: "menu:view:show-output" }),
+          MenuItem("Show Terminal Panel", { id: "menu:view:show-terminal" }),
+        ],
+        { id: "menu:view" },
       ),
       Menu(
         "&Help",
@@ -2205,77 +2245,23 @@ class DbClientApp {
   private _view(): Renderable {
     let body: Renderable;
     if (this.paletteOpen) {
-      body = Split(this._paletteLeaf(), this._statusLeaf(), {
-        id: "db:palette-outer",
-        orientation: "vertical",
-        ratio: 0.9,
-        firstMin: 3.0,
-        secondMin: 1.0,
-      });
+      body = this._paletteLeaf();
     } else if (this.newConnOpen) {
-      body = Split(this._newConnectionLeaf(), this._statusLeaf(), {
-        id: "db:newconn-outer",
-        orientation: "vertical",
-        ratio: 0.9,
-        firstMin: 3.0,
-        secondMin: 1.0,
-      });
+      body = this._newConnectionLeaf();
     } else if (this.settingsOpen) {
-      body = Split(this._settingsLeaf(), this._statusLeaf(), {
-        id: "db:settings-outer",
-        orientation: "vertical",
-        ratio: 0.9,
-        firstMin: 3.0,
-        secondMin: 1.0,
-      });
+      body = this._settingsLeaf();
     } else if (this.schemaDiffOpen) {
-      body = Split(Column([this._backBand("schema diff"), this._schemaDiffLeaf()]), this._statusLeaf(), {
-        id: "db:schema-diff-outer",
-        orientation: "vertical",
-        ratio: 0.9,
-        firstMin: 3.0,
-        secondMin: 1.0,
-      });
+      body = Column([this._backBand("schema diff"), this._schemaDiffLeaf()]);
     } else if (this.performanceOpen) {
-      body = Split(Column([this._backBand("performance"), this._performanceLeaf()]), this._statusLeaf(), {
-        id: "db:performance-outer",
-        orientation: "vertical",
-        ratio: 0.9,
-        firstMin: 3.0,
-        secondMin: 1.0,
-      });
+      body = Column([this._backBand("performance"), this._performanceLeaf()]);
     } else if (this.erDiagramOpen) {
-      body = Split(Column([this._erBand(), this._erDiagramLeaf()]), this._statusLeaf(), {
-        id: "db:er-diagram-outer",
-        orientation: "vertical",
-        ratio: 0.9,
-        firstMin: 3.0,
-        secondMin: 1.0,
-      });
+      body = Column([this._erBand(), this._erDiagramLeaf()]);
     } else if (this.terminalOpen) {
-      body = Split(Column([this._backBand("terminal"), this._terminalLeaf()]), this._statusLeaf(), {
-        id: "db:terminal-outer",
-        orientation: "vertical",
-        ratio: 0.9,
-        firstMin: 3.0,
-        secondMin: 1.0,
-      });
+      body = Column([this._backBand("terminal"), this._terminalLeaf()]);
     } else if (this.multiQueryOpen) {
-      body = Split(Column([this._backBand("multi-statement results"), this._multiQueryLeaf()]), this._statusLeaf(), {
-        id: "db:multiquery-outer",
-        orientation: "vertical",
-        ratio: 0.9,
-        firstMin: 3.0,
-        secondMin: 1.0,
-      });
+      body = Column([this._backBand("multi-statement results"), this._multiQueryLeaf()]);
     } else if (this.exportWizardOpen) {
-      body = Split(this._exportWizardLeaf(), this._statusLeaf(), {
-        id: "db:export-outer",
-        orientation: "vertical",
-        ratio: 0.9,
-        firstMin: 3.0,
-        secondMin: 1.0,
-      });
+      body = this._exportWizardLeaf();
     } else {
       const editorAndResults = Split(this._editorLeaf(), this._resultsLeaf(), {
         id: "db:body-split",
@@ -2283,15 +2269,9 @@ class DbClientApp {
         ratio: 0.4,
       });
       const main = Column([this._toolbarLeaf(), this._tabBarLeaf(), editorAndResults]);
-      body = Split(main, this._statusLeaf(), {
-        id: "db:outer",
-        orientation: "vertical",
-        ratio: 0.93,
-        firstMin: 3.0,
-        secondMin: 1.0,
-      });
+      body = main;
     }
-    return Column([this._menuBarLeaf(), this._commandCenterLeaf(), body]);
+    return body;
   }
 
   // --- events -------------------------------------------------------------
@@ -2491,12 +2471,11 @@ exports.connectionRows = connectionRows;
 
 if (require.main === module) {
   const flags = new Set(process.argv.slice(2));
-  const db = new DbClientApp();
+  const db = new DbClientApp(undefined, undefined, { pixelHost: flags.has("--native") });
 
   if (flags.has("--tui")) {
     db.enableNerdFontsGuess().app.runTui();
   } else if (flags.has("--native")) {
-    db.pixelHost = true;
     db.app.runNative("quadraui db client");
   } else {
     runHeadless(db);

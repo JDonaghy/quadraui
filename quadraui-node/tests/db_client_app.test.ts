@@ -1009,3 +1009,50 @@ test("the Terminal tab takes keystrokes and shows the mocked response in the bot
   h.clickText("OUTPUT");
   assert.equal(db.bottomTab, "bottom:output");
 });
+
+// --- title bar / status bar in the shell chrome, View menu ----------------------
+
+test("the menu bar is the title bar's top row and the status bar is the last row", () => {
+  const db = app();
+  const h = harness(db.app);
+  const lines = h.screenLines();
+  if (lines[lines.length - 1] === "") lines.pop();
+  assert.ok(lines[0].includes("File") && lines[0].includes("View"), lines[0]);
+  assert.ok(lines[lines.length - 1].includes("Local Postgres"), "status bar is the frame's last row");
+  assert.ok(lines[lines.length - 1].includes("rows"));
+});
+
+test("View > Toggle Sidebar and Toggle Bottom Panel use the shell control", () => {
+  const db = app();
+  const h = harness(db.app);
+  const settle = () => {
+    db.app.qui.step();
+    h.refresh();
+  };
+  h.assertText("CONNECTIONS", "OUTPUT");
+  h.clickText("View");
+  h.clickText("Toggle Sidebar");
+  settle();
+  h.assertNotText("CONNECTIONS");
+  h.clickText("View");
+  h.clickText("Toggle Bottom Panel");
+  settle();
+  h.assertNotText("OUTPUT");
+  h.clickText("View");
+  h.clickText("Toggle Sidebar");
+  settle();
+  h.assertText("CONNECTIONS");
+});
+
+test("View > Show Terminal Panel switches the bottom panel to the Terminal tab", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.clickText("View");
+  h.clickText("Show Terminal Panel");
+  db.app.qui.step();
+  h.refresh();
+  assert.equal(db.bottomTab, "bottom:terminal");
+  for (const ch of "\\dt") h.press(ch);
+  h.press("Enter");
+  h.assertText("List of relations");
+});

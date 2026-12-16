@@ -889,8 +889,8 @@ impl ShellApp for ShellContent {
             title_bar: layout.title_bar_bounds,
             status_bar: layout.status_bar_bounds,
         };
-        self.0
-            .render_in(backend, layout.main_content_bounds, &extras);
+        let main = layout.main_content_clear_of_grip(backend.chrome_line_height());
+        self.0.render_in(backend, main, &extras);
     }
 
     fn handle(
