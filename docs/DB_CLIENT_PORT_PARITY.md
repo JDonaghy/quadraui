@@ -38,8 +38,8 @@ binding/library gap; **todo** = reachable today, not done yet.
 | Line-number gutter driven by the Settings "Line numbers" switch | done | See gotcha: gutter text has no trailing space. |
 | Results grid cell padding / row height (`row_height`, `cell_padding_x`) | gap | Not on the Node `Table()` options (#3377). |
 | Toolbar as one rounded `Group`, separator, overflow to `»` | gap | `Toolbar()` routes no clicks in the Node binding; Node uses a Row of `Button`s. |
-| SQL editor in a neutral-bordered box | todo | Node `Editor` has no border; a `TextArea` or wrapper would. |
-| Sidebar: EXPLORER title, padded combo, CONNECTIONS section, connection → schema → table tree | todo | Node shows one connection's tables. |
+| SQL editor in a neutral-bordered box | gap | The Node layout has no bordered container (`Column`/`Row`/`Scroll` take padding, not a border) and `Editor` has no `bordered` option; the Split dividers already hairline it top and bottom. Needs a library-side container border or `Editor.bordered`. |
+| Sidebar: EXPLORER title, combo, CONNECTIONS label, connection → schema → table tree over every connection; active table starred; tables are leaves | done | Expansion is a `collapsed` path set (default expanded). Right/Left expand/collapse, Left on a leaf goes to its parent; Enter on a table of another connection switches connection. Labels are `Text` rows, not shell panel titles. |
 | Columns inspector panel next to the results | gap | Needs the shell's inspector zone. |
 | Drop shadows on combo dropdown / rich-text popup | n/a | Library-side, nothing to do in the app. |
 
