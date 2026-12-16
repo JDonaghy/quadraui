@@ -25,27 +25,37 @@ test("the schema tree lists the active connection's tables", () => {
   h.assertText("users", "orders", "products");
 });
 
-test("Right expands the cursored table, revealing its columns", () => {
+test("the tree lists every connection -> schema -> tables, with the active table starred", () => {
   const db = app();
   const h = harness(db.app);
-  db.expandedTables.clear();
-  db.treeCursor = [0];
+  h.assertText("EXPLORER", "CONNECTIONS", "Local Postgres", "public", "users *", "Analytics");
+});
+
+test("Left collapses the cursored schema row and Right re-expands it", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.treeCursor = [0, 0];
   h.refresh();
-  // "email" alone would also match the already-open results table's own
-  // header; "email  text" is the tree's own column-row rendering
-  // (`name  type`, see `schemaRows`), unique to the expanded tree.
-  h.assertNotText("email  text");
+  h.press("Left");
+  h.assertNotText("orders");
   h.press("Right");
-  // The sidebar's own width truncates the widest column row's text, so
-  // "created_at  timestamp" only ever shows up to "timest" -- assert what
-  // actually paints, not the untruncated source string.
-  h.assertText("id  INTEGER PK", "name  TEXT", "email  TEXT");
+  h.assertText("orders");
+});
+
+test("Enter on a table of the other connection switches connection and opens it", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.treeCursor = [1, 0, 0]; // events
+  h.refresh();
+  h.press("Enter");
+  assert.equal(db.connectionIdx, 1);
+  assert.equal(db.selectedTable, "events");
 });
 
 test("Enter on the cursored table opens it: loads its rows and its SELECT", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [1]; // "orders"
+  db.treeCursor = [0, 0, 1]; // "orders"
   h.refresh();
   h.press("Enter");
   assert.equal(db.selectedTable, "orders");
@@ -57,7 +67,7 @@ test("a right-click on a table row opens a context menu; clicking its item opens
   const db = app();
   const h = harness(db.app);
   const tree = h.find({ id: "db:tree" });
-  tree.sendScoped({ ContextMenuRequested: { path: [2], position: { x: 2, y: 2 } } }); // "products"
+  tree.sendScoped({ ContextMenuRequested: { path: [0, 0, 2], position: { x: 2, y: 2 } } }); // "products"
   h.assertText("Open products", "Copy table name");
   h.clickText("Open products");
   assert.equal(db.selectedTable, "products");
@@ -66,7 +76,7 @@ test("a right-click on a table row opens a context menu; clicking its item opens
 
 // --- connection combo box ----------------------------------------------------
 
-test("committing a different connection in the combo box switches the schema tree", () => {
+test("committing a different connection in the combo box opens its first table in the tree", () => {
   const db = app();
   const h = harness(db.app);
   // `ComboBox`/`Form` fields route through the "Form" wire wrapper; the
@@ -78,8 +88,8 @@ test("committing a different connection in the combo box switches the schema tre
   h.dispatch({ Form: ["db:connection", { ComboBoxTextChanged: { id: "db:connection", value: "Analytics (read-only)" } }] });
   h.dispatch({ Form: ["db:connection", { ComboBoxCommitted: { id: "db:connection", value: "Analytics (read-only)" } }] });
   assert.equal(db.connections[db.connectionIdx].name, "Analytics (read-only)");
-  h.assertText("sessions");
-  h.assertNotText("orders");
+  h.assertText("sessions", "events *");
+  assert.equal(db.selectedTable, "events");
 });
 
 // --- toolbar (real `Button` nodes -- `Toolbar()` itself routes no clicks) ----
@@ -87,7 +97,7 @@ test("committing a different connection in the combo box switches the schema tre
 test("the Run button is a real, clickable Button -- not a decorative Toolbar()", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [0];
+  db.treeCursor = [0, 0, 0];
   h.refresh();
   h.press("Enter"); // open "users" first so there's something to re-run
   h.find({ id: "db:run" }).click();
@@ -171,7 +181,7 @@ test("a bare q or Escape with nothing focused still quits, same as a real termin
 test("dragging a column divider resizes the results table", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [0];
+  db.treeCursor = [0, 0, 0];
   h.refresh();
   h.press("Enter"); // open "users" -> id / email / created_at columns
   // Found from what actually painted -- the first column-separator glyph on
@@ -200,7 +210,7 @@ test("dragging a column divider resizes the results table", () => {
 test("a right-click on a results row opens a context menu; clicking it reports the copy", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [0];
+  db.treeCursor = [0, 0, 0];
   h.refresh();
   h.press("Enter"); // open "users"
   const results = h.find({ id: "db:results" });
@@ -215,7 +225,7 @@ test("a right-click on a results row opens a context menu; clicking it reports t
 test("the status bar shows the active connection, table and row count", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [0];
+  db.treeCursor = [0, 0, 0];
   h.refresh();
   h.press("Enter"); // open "users" -- 3 mock rows
   const status = h.find({ id: "db:status" });
@@ -250,7 +260,7 @@ test("File > Save Query activates the same action as the toolbar's Save button",
 test("Query > Run Query re-runs the active table's query", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [0];
+  db.treeCursor = [0, 0, 0];
   h.refresh();
   h.press("Enter"); // open "users" so there's something to re-run
   h.clickText("Query"); // a bar-item click opens its dropdown directly
@@ -263,7 +273,7 @@ test("Query > Run Query re-runs the active table's query", () => {
 test("the command center shows the active connection/table as its search label", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [1]; // "orders"
+  db.treeCursor = [0, 0, 1]; // "orders"
   h.refresh();
   h.press("Enter");
   h.assertText("Local Postgres / orders");
@@ -310,7 +320,7 @@ test("confirming a filtered palette item runs it and closes the palette", () => 
 test("Escape closes the palette without running anything", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [0];
+  db.treeCursor = [0, 0, 0];
   h.refresh();
   h.press("Enter"); // open "users"
   h.press("k", { ctrl: true });

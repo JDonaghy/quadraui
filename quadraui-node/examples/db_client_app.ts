@@ -137,6 +137,7 @@ const {
   Row,
   Split,
   StatusBar,
+  Text,
   Table,
   PasswordField,
   TextAreaField,
@@ -643,39 +644,50 @@ function defaultSettings(): AppSettings {
 type TreePath = number[];
 
 const TABLE_ICON: Icon = { codicon: "table", fallback: "TBL" };
-const COLUMN_ICON: Icon = { codicon: "list-unordered", fallback: "COL" };
 const CONNECTION_ICON: Icon = { codicon: "database", fallback: "DB" };
 
-/** One row per table, one child row per column -- index-aligned with `tableNames`/`columnOf`. */
-function schemaRows(tableNames: string[], expanded: Set<number>): [TreeRow[], (string | null)[]] {
+const SCHEMA_ICON: Icon = { codicon: "folder", fallback: "DIR" };
+
+/** What a sidebar row stands for: a connection (`table` null, path length 1), its schema (length 2) or a table. */
+interface RowTarget {
+  conn: number;
+  table: string | null;
+}
+
+/**
+ * connection -> schema -> tables for every connection. Rows are expanded
+ * unless their path is in `collapsed`; the active table carries a trailing
+ * `*`. `targets` is index-aligned with the rows.
+ */
+function connectionRows(
+  conns: ConnectionDef[],
+  collapsed: Set<string>,
+  activeTable: string | null,
+): [TreeRow[], RowTarget[]] {
   const rows: TreeRow[] = [];
-  const owningTable: (string | null)[] = [];
-  tableNames.forEach((table, i) => {
-    const isExpanded = expanded.has(i);
-    rows.push({
-      path: [i],
-      indent: 0,
-      icon: TABLE_ICON,
-      text: plain(table),
-      badge: null,
-      is_expanded: isExpanded,
-    });
-    owningTable.push(null);
-    if (isExpanded) {
-      columnsFor(table).forEach(([name, type], j) => {
-        rows.push({
-          path: [i, j],
-          indent: 1,
-          icon: COLUMN_ICON,
-          text: plain(`${name}  ${type}`),
-          badge: null,
-          is_expanded: false,
-        });
-        owningTable.push(table);
+  const targets: RowTarget[] = [];
+  conns.forEach((conn, ci) => {
+    const connOpen = !collapsed.has(String(ci));
+    rows.push({ path: [ci], indent: 0, icon: CONNECTION_ICON, text: plain(conn.name), badge: null, is_expanded: connOpen, decoration: "Header" });
+    targets.push({ conn: ci, table: null });
+    if (!connOpen) return;
+    const schemaOpen = !collapsed.has(`${ci},0`);
+    rows.push({ path: [ci, 0], indent: 1, icon: SCHEMA_ICON, text: plain(conn.schema), badge: null, is_expanded: schemaOpen });
+    targets.push({ conn: ci, table: null });
+    if (!schemaOpen) return;
+    conn.tables.forEach((table, ti) => {
+      rows.push({
+        path: [ci, 0, ti],
+        indent: 2,
+        icon: TABLE_ICON,
+        text: plain(table === activeTable ? `${table} *` : table),
+        badge: null,
+        is_expanded: null,
       });
-    }
+      targets.push({ conn: ci, table });
+    });
   });
-  return [rows, owningTable];
+  return [rows, targets];
 }
 
 function pathsEqual(a: TreePath, b: TreePath): boolean {
@@ -871,8 +883,8 @@ class DbClientApp {
   comboText = CONNECTIONS[0].name;
   comboOpen = false;
   comboHighlighted: number | null = null;
-  expandedTables = new Set<number>([0]);
-  treeCursor: TreePath = [0];
+  collapsedPaths = new Set<string>();
+  treeCursor: TreePath = [0, 0, 0];
   selectedTable: string | null = null;
   sidebarViewMode: "Tree" | "Grid" = "Tree";
 
@@ -957,8 +969,8 @@ class DbClientApp {
 
   // --- schema tree ----------------------------------------------------------
 
-  private _rows(): [TreeRow[], (string | null)[]] {
-    return schemaRows(this._connection.tables, this.expandedTables);
+  private _rows(): [TreeRow[], RowTarget[]] {
+    return connectionRows(this.connections, this.collapsedPaths, this.selectedTable);
   }
 
   private _selectConnection(name: string): void {
@@ -967,8 +979,7 @@ class DbClientApp {
     const idx = this.connections.findIndex((c) => c.name === name);
     if (idx === -1) return;
     this.connectionIdx = idx;
-    this.expandedTables = new Set([0]);
-    this.treeCursor = [0];
+    this.treeCursor = [idx, 0, 0];
     this._openTable(this._connection.tables[0] ?? null, false);
     this.message = `switched to ${name}`;
     this._pushToast(`Connected: ${name}`, "Success");
@@ -991,15 +1002,25 @@ class DbClientApp {
   }
 
   private _toggleExpand(path: TreePath): void {
-    if (path.length !== 1) return;
-    const [i] = path;
-    if (this.expandedTables.has(i)) this.expandedTables.delete(i);
-    else this.expandedTables.add(i);
+    if (path.length >= 3) return;
+    const key = path.join(",");
+    if (this.collapsedPaths.has(key)) this.collapsedPaths.delete(key);
+    else this.collapsedPaths.add(key);
   }
 
   private _openTableAtPath(path: TreePath): void {
-    const table = this._connection.tables[path[0]];
-    if (table !== undefined) this._openTable(table, true);
+    if (path.length < 3) {
+      this._toggleExpand(path);
+      return;
+    }
+    const conn = this.connections[path[0]];
+    const table = conn?.tables[path[2]];
+    if (table === undefined) return;
+    if (path[0] !== this.connectionIdx) {
+      this.connectionIdx = path[0];
+      this.comboText = conn.name;
+    }
+    this._openTable(table, true);
   }
 
   private _openTable(table: string | null, moveCursor: boolean): void {
@@ -1029,7 +1050,7 @@ class DbClientApp {
     this.cursorCol = sql.length;
     if (moveCursor) {
       const i = this._connection.tables.indexOf(table);
-      if (i !== -1) this.treeCursor = [i];
+      if (i !== -1) this.treeCursor = [this.connectionIdx, 0, i];
     }
     this.message = `opened ${table}`;
   }
@@ -1919,9 +1940,9 @@ class DbClientApp {
         onSelect: (idx: number) => this._selectConnection(this.connections[idx].name),
         onActivate: (idx: number) => this._selectConnection(this.connections[idx].name),
       });
-      return Column([toggle, grid]);
+      return Column([Text(" EXPLORER"), toggle, Text(" CONNECTIONS"), grid]);
     }
-    const [rows, owningTable] = this._rows();
+    const [rows, targets] = this._rows();
     const connectionNames = this.connections.map((c) => c.name);
     const combo = ComboBox(connectionNames, this.comboText, {
       id: "db:connection",
@@ -1949,12 +1970,13 @@ class DbClientApp {
       style: TREE_STYLE,
       onClick: (path: TreePath) => {
         this.treeCursor = path;
-        if (owningTable[this._rowIndex(rows, path)] === null) this._toggleExpand(path);
+        if (path.length < 3) this._toggleExpand(path);
       },
       onToggleExpand: (path: TreePath) => this._toggleExpand(path),
       onActivate: (path: TreePath) => this._openTableAtPath(path),
       onContextMenu: (path: TreePath, position: { x: number; y: number }) => {
-        const table = owningTable[this._rowIndex(rows, path)] ?? this._connection.tables[path[0]];
+        const table = targets[this._rowIndex(rows, path)]?.table;
+        if (table === null || table === undefined) return;
         this.app.actions.showOverlay(
           "context_menu",
           {
@@ -1967,7 +1989,7 @@ class DbClientApp {
         );
       },
     });
-    return Column([toggle, combo, tree]);
+    return Column([Text(" EXPLORER"), toggle, combo, Text(" CONNECTIONS"), tree]);
   }
 
   private _rowIndex(rows: TreeRow[], path: TreePath): number {
@@ -2337,17 +2359,13 @@ class DbClientApp {
   }
 
   private _expandCursor(): void {
-    if (this.treeCursor.length === 1 && !this.expandedTables.has(this.treeCursor[0])) {
-      this.expandedTables.add(this.treeCursor[0]);
-    }
+    if (this.treeCursor.length < 3) this.collapsedPaths.delete(this.treeCursor.join(","));
   }
 
   private _collapseCursor(): void {
-    if (this.treeCursor.length === 1 && this.expandedTables.has(this.treeCursor[0])) {
-      this.expandedTables.delete(this.treeCursor[0]);
-    } else if (this.treeCursor.length === 2) {
-      this.treeCursor = [this.treeCursor[0]];
-    }
+    const path = this.treeCursor;
+    if (path.length < 3 && !this.collapsedPaths.has(path.join(","))) this.collapsedPaths.add(path.join(","));
+    else if (path.length > 1) this.treeCursor = path.slice(0, -1);
   }
 }
 
@@ -2366,7 +2384,7 @@ exports.APP_THEME = APP_THEME;
 exports.columnsFor = columnsFor;
 exports.rowsFor = rowsFor;
 exports.defaultSettings = defaultSettings;
-exports.schemaRows = schemaRows;
+exports.connectionRows = connectionRows;
 
 if (require.main === module) {
   const flags = new Set(process.argv.slice(2));
