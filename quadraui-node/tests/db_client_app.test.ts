@@ -931,3 +931,26 @@ test("Nerd Fonts stay off by default and opt in through enableNerdFontsGuess", (
   db.enableNerdFontsGuess();
   assert.equal(db.app.qui.nerdFontsEnabled(), process.platform !== "win32");
 });
+
+// --- .sql file drop -----------------------------------------------------------
+
+test("dropping a .sql file loads it into the editor; other files are ignored", () => {
+  const db = app();
+  const h = harness(db.app);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dbdrop-"));
+  const sql = path.join(dir, "report.sql");
+  fs.writeFileSync(sql, "SELECT id\nFROM orders;\n");
+  h.dispatch({ FilesDropped: { paths: [path.join(dir, "notes.txt")], position: { x: 5, y: 5 } } });
+  h.assertNotText("FROM orders;");
+  h.dispatch({ FilesDropped: { paths: [path.join(dir, "notes.txt"), sql], position: { x: 5, y: 5 } } });
+  h.assertText("SELECT id", "FROM orders;");
+  assert.match(db.message, /^loaded .*report\.sql$/);
+});
+
+test("dropping an unreadable .sql path reports the failure and keeps the buffer", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.dispatch({ FilesDropped: { paths: ["/nonexistent/x.sql"], position: { x: 1, y: 1 } } });
+  assert.match(db.message, /^failed to load /);
+  h.assertText("SELECT * FROM users");
+});

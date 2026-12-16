@@ -120,6 +120,7 @@
 // toolbar's Run button) re-runs the current table's query. `q`/Escape
 // quits a live session.
 
+const nodeFs = require("node:fs");
 const appModule = require("@quadraui/node/app");
 const {
   App,
@@ -1141,6 +1142,19 @@ class DbClientApp {
   }
 
   /** `db_client_app.rs`'s `format_sql`: upper-case SQL keywords, collapse whitespace runs. */
+  /** Loads a dropped `.sql` file's text into the editor; the first `.sql` path wins. */
+  private _loadSqlFile(filePath: string): void {
+    try {
+      const contents: string = nodeFs.readFileSync(filePath, "utf8");
+      this.sqlLines = contents.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+      this.cursorLine = this.sqlLines.length - 1;
+      this.cursorCol = this.sqlLines[this.cursorLine].length;
+      this.message = `loaded ${filePath}`;
+    } catch (err) {
+      this.message = `failed to load ${filePath}: ${(err as Error).message}`;
+    }
+  }
+
   private _formatSql(): void {
     const KEYWORDS = new Set([
       "select", "from", "where", "order", "by", "limit", "insert", "into", "values", "update", "set",
@@ -2216,6 +2230,13 @@ class DbClientApp {
   onEvent(event: unknown): boolean {
     if (typeof event !== "object" || event === null) return false;
     const obj = event as Record<string, unknown>;
+
+    if ("FilesDropped" in obj) {
+      const { paths } = obj.FilesDropped as { paths: string[] };
+      const sql = paths.find((f) => f.toLowerCase().endsWith(".sql"));
+      if (sql !== undefined) this._loadSqlFile(sql);
+      return true;
+    }
 
     // Ctrl+K opens the palette globally -- "Palette, not CommandCenter" is
     // the Rust port's own module doc for why this isn't routed through
