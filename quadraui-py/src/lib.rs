@@ -175,9 +175,9 @@ use quadraui_binding_core::NativeExitPolicy;
 use quadraui_binding_core::{
     add_recent_document, begin_drag_out, begin_power_save_block, callback_reaction, caret_shape,
     clear_recent_documents, click_down_up_events, color_depth_name, draw_bands,
-    end_power_save_block, font_role, guarded as core_guarded, is_default_protocol_client,
-    key_pressed_event, login_item_enabled, menu_for_surface, merge_overrides,
-    paint_tree_frame_with, paint_tree_region, pointer_shape, record_pending_error,
+    end_power_save_block, finish_tree_frame, font_role, guarded as core_guarded,
+    is_default_protocol_client, key_pressed_event, login_item_enabled, menu_for_surface,
+    merge_overrides, paint_tree_region, pointer_shape, record_pending_error,
     remove_as_default_protocol_client, render_overlays, resolve_app_path,
     set_as_default_protocol_client, set_dock_menu, set_jump_list, set_login_item, step_driver,
     take_pending_error as core_take_pending_error, text_display_from_lines, theme_color_value,
@@ -668,15 +668,15 @@ impl PyAppLogic {
                 self.host.set_leaf_tooltips(leaf_tooltips);
             }
             Some(RenderOutput::Tree(mut node)) => {
-                paint_tree_frame_with(
+                paint_tree_region(
                     &self.engine,
-                    &self.host,
                     backend,
                     area,
                     &mut node,
-                    hits,
-                    leaf_tooltips,
+                    &mut hits,
+                    &mut leaf_tooltips,
                 );
+                finish_tree_frame(&self.engine, &self.host, backend, hits, leaf_tooltips);
                 return;
             }
             None => {}
@@ -4190,7 +4190,7 @@ impl QuiApp {
                 // session's `MacBackend` will ever hand out, since nothing
                 // outside `MacRunner` can reach it again once this call
                 // returns.
-                let captured_waker = app_logic.captured_waker.clone();
+                let captured_waker = app_logic.logic().captured_waker.clone();
                 let config = quadraui::macos::RunConfig::new(
                     title.unwrap_or(quadraui::macos::RunConfig::default().title),
                 )
@@ -4332,7 +4332,7 @@ impl QuiApp {
                 // session's `WinBackend` will ever hand out, since nothing
                 // outside `WinRunner` can reach it again once this call
                 // returns.
-                let captured_waker = app_logic.captured_waker.clone();
+                let captured_waker = app_logic.logic().captured_waker.clone();
                 let defaults = quadraui::win::RunConfig::default();
                 let config = quadraui::win::RunConfig::new(title.unwrap_or(defaults.title));
                 // SAFETY: `new_with`/`pump` require constructing and
@@ -7337,7 +7337,7 @@ def render():
             };
             let exit_requested = Rc::new(Cell::new(false));
             let logic = NativeAppLogic {
-                inner,
+                inner: AppHost::Plain(Box::new(inner)),
                 exit_requested: exit_requested.clone(),
             };
             let mut driver = TuiDriver::new(logic, 10, 10);
@@ -7376,7 +7376,7 @@ def render():
             };
             let exit_requested = Rc::new(Cell::new(false));
             let logic = NativeAppLogic {
-                inner,
+                inner: AppHost::Plain(Box::new(inner)),
                 exit_requested: exit_requested.clone(),
             };
             let mut driver = TuiDriver::new(logic, 10, 10);
@@ -7402,7 +7402,7 @@ def render():
     #[cfg(any(feature = "gtk", feature = "macos", feature = "win"))]
     fn native_app_logic_for_window_close(inner: PyAppLogic) -> NativeAppLogic {
         NativeAppLogic {
-            inner,
+            inner: AppHost::Plain(Box::new(inner)),
             #[cfg(all(feature = "macos", not(feature = "gtk")))]
             exit_requested: Rc::new(Cell::new(false)),
         }
