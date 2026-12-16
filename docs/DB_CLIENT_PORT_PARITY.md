@@ -60,7 +60,7 @@ binding/library gap; **todo** = reachable today, not done yet.
 | Completions popup | todo | Reachable via `showOverlay("completions", ...)`, untyped. |
 | Tab drag-reorder | done | |
 | Real Workspace tabs for diff/ER/performance/multi-query/terminal (toolbar hidden on non-query tabs) | gap | Node swaps the body and shows a Back band. Needs shell/tab routing (#3424). |
-| App shell: activity bar, side panels, bottom panel (Output/Terminal), inspector | gap | #3424 (`App`/`nodes.ts` has no bridge to `QuiApp.runShell`). |
+| App shell: activity bar, side panels, bottom panel (Output/Terminal), inspector | todo | The bridge exists: `new ShellApp({view, shell:{config, onShellEvent, onBottomPanelEvent}})` (#3424). The db client has not been moved onto it yet. `quadraui-py` has the same limitation `QuiApp.run_shell` had here (string-lines content, headless only) and needs the same bridge. |
 | AI assistant panel (`Chat`) | gap | #3421. |
 | Embedded export destination picker | gap | #3422 (the native folder dialog replaces it). |
 
