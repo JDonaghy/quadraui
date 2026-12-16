@@ -1333,7 +1333,9 @@ export function Editor(text: string, options: EditorOptions = {}): Node {
       const lineIdx = scrollTop + offset;
       return {
         raw_text: raw,
-        gutter_text: lineNumbers ? `${String(lineIdx + 1).padStart(digits)} ` : "",
+        // No trailing space: `Editor::gutter_text` is the number alone ("  42"); the pixel
+        // painter right-aligns it inside `gutter_char_width` and keeps its own one-column gap.
+        gutter_text: lineNumbers ? String(lineIdx + 1).padStart(digits) : "",
         spans: highlights?.[lineIdx] ?? [],
         line_idx: lineIdx,
         is_current_line: cursor != null && cursor.line === lineIdx,
