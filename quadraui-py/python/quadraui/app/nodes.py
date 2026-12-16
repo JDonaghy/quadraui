@@ -973,6 +973,8 @@ def Table(
     has_focus: bool = False,
     striped: Optional[bool] = None,
     bordered: Optional[bool] = None,
+    row_height: Optional[float] = None,
+    cell_padding_x: Optional[float] = None,
     column_overrides: Optional[list[Optional[float]]] = None,
     footer: Optional["DataRowDescriptor"] = None,
     window: Optional["ItemsWindow"] = None,
@@ -1007,7 +1009,10 @@ def Table(
     a header click with the direction that click asks for: descending when
     `col` is already sorted ascending, ascending otherwise -- re-sort the rows
     and pass the new `sort` back. `striped` tints every other row,
-    `bordered` reserves a frame margin, `column_overrides` holds per-column
+    `bordered` reserves a frame margin, `row_height` sets the row (and
+    header) pitch in pixels on a pixel backend (no effect on a terminal),
+    `cell_padding_x` the horizontal padding inside every cell (pixels, or
+    whole cells on a terminal; keep it small there), `column_overrides` holds per-column
     widths (usually the complete list `on_column_resized(col, overrides)`
     reported on a divider drag -- `col` is the dragged column and
     `overrides` is the whole `column_overrides`-shaped result, including
@@ -1060,6 +1065,10 @@ def Table(
             table["striped"] = striped
         if bordered is not None:
             table["bordered"] = bordered
+        if row_height is not None:
+            table["row_height"] = row_height
+        if cell_padding_x is not None:
+            table["cell_padding_x"] = cell_padding_x
         if column_overrides is not None:
             table["column_overrides"] = column_overrides
         if footer is not None:

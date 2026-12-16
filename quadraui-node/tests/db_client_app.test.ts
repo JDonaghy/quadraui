@@ -1096,3 +1096,17 @@ test("View > Show Terminal Panel switches the bottom panel to the Terminal tab",
   h.press("Enter");
   h.assertText("List of relations");
 });
+
+test("the results grid asks for the Rust app's row pitch and a one-cell inset on a terminal", () => {
+  const db = app();
+  const h = harness(db.app);
+  const grid = h.find({ id: "db:results", role: "data_table" });
+  assert.equal(grid.get("row_height"), 28);
+  assert.equal(grid.get("cell_padding_x"), 1);
+});
+
+test("on a pixel host the results grid's cell padding is 8 pixels", () => {
+  const db = new DbClientApp(100, 30, { pixelHost: true });
+  const h = harness(db.app);
+  assert.equal(h.find({ id: "db:results", role: "data_table" }).get("cell_padding_x"), 8);
+});

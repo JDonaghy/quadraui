@@ -2205,6 +2205,10 @@ class DbClientApp {
       id: "db:results",
       bordered: true,
       striped: true,
+      // Breathing room in a pixel window; one cell of inset on a terminal,
+      // where a row is a cell tall and a wider inset would eat a narrow column.
+      rowHeight: 28,
+      cellPaddingX: this.pixelHost ? 8 : 1,
       selected: this.queryRows.length === 0 ? undefined : this.resultsSelected,
       onSelect: (idx: number) => (this.resultsSelected = idx),
       columnOverrides: this.columnOverrides,
