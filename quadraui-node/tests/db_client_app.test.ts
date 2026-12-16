@@ -855,3 +855,12 @@ test("the palette lists the Rust port's action set, in its order", () => {
   h.press("k", { ctrl: true });
   h.assertText("Format SQL", "New connection", "New Query (multi-statement)", "events", "sessions");
 });
+
+test("the Line numbers setting shows and hides the editor gutter", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.assertText("1 SELECT");
+  db.settings.lineNumbers = false;
+  h.refresh();
+  h.assertNotText("1 SELECT");
+});

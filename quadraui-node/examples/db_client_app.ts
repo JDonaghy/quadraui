@@ -611,9 +611,9 @@ function defaultSettings(): AppSettings {
 
 type TreePath = number[];
 
-const TABLE_ICON: Icon = { glyph: "\u{1F4CB}", fallback: "T" };
-const COLUMN_ICON: Icon = { glyph: "\u{1F539}", fallback: "c" };
-const CONNECTION_ICON: Icon = { glyph: "\u{1F5C4}", fallback: "DB" };
+const TABLE_ICON: Icon = { codicon: "table", fallback: "TBL" };
+const COLUMN_ICON: Icon = { codicon: "list-unordered", fallback: "COL" };
+const CONNECTION_ICON: Icon = { codicon: "database", fallback: "DB" };
 
 /** One row per table, one child row per column -- index-aligned with `tableNames`/`columnOf`. */
 function schemaRows(tableNames: string[], expanded: Set<number>): [TreeRow[], (string | null)[]] {
@@ -1918,6 +1918,7 @@ class DbClientApp {
   private _editorLeaf(): Renderable {
     return Editor(this.sqlLines.join("\n"), {
       id: "db:editor",
+      lineNumbers: this.settings.lineNumbers,
       cursor: { line: this.cursorLine, col: this.cursorCol },
     });
   }
