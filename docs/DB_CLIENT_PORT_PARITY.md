@@ -56,7 +56,7 @@ binding/library gap; **todo** = reachable today, not done yet.
 | Cmd+key answers like Ctrl+key on macOS | todo | Check whether the binding already folds Meta into Ctrl. |
 | View menu / Toggle AI Assistant / bottom panel toggles | gap | Needs the shell. |
 | ER pan by drag, zoom by scroll anchored at the cursor | gap | `defineWidget` gets no pointer drag/scroll (#3423); Node uses arrows and +/-. |
-| Drop a `.sql` file to load it | todo | `FilesDropped` reaches handlers through the generic path; not wired. |
+| Drop a `.sql` file to load it | done | `FilesDropped` arrives in the global `onEvent`; first `.sql` path is read into the editor, others ignored, read failure goes to the status line. |
 | Completions popup | todo | Reachable via `showOverlay("completions", ...)`, untyped. |
 | Tab drag-reorder | done | |
 | Real Workspace tabs for diff/ER/performance/multi-query/terminal (toolbar hidden on non-query tabs) | gap | Node swaps the body and shows a Back band. Needs shell/tab routing (#3424). |
