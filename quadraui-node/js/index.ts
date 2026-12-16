@@ -567,9 +567,9 @@ export type RenderCtx = InstanceType<typeof native.RenderCtx>;
  * it stays unwrapped.
  */
 export class QuiApp extends native.QuiApp {
-  constructor(width: number, height: number) {
+  constructor(width: number, height: number, shell?: Record<string, unknown>) {
     try {
-      super(width, height);
+      super(width, height, shell);
     } catch (err) {
       throw toQuadrauiError(err);
     }

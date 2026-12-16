@@ -140,7 +140,7 @@ impl QuiApp {
         self.check_not_live()?;
         self.guarded(env, |app| {
             app.driver.render();
-            take_pending_error(app.driver.app_mut())?;
+            take_pending_error(app.driver.app_mut().logic_mut())?;
             let Some(style) = app.driver.style_at(x, y) else {
                 return Ok(None);
             };

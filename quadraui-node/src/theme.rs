@@ -62,7 +62,8 @@ impl QuiApp {
         self.check_not_live()?;
         let keys = Object::keys(&overrides)?;
         self.guarded(env, |app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             let theme = merge_overrides(backend.theme(), keys, |key| {
                 let json = match overrides.get::<Unknown>(key).map_err(|err| err.reason)? {
                     Some(val) => to_descriptor_value(val)?,
@@ -103,7 +104,8 @@ impl QuiApp {
         self.check_not_live()?;
         let keys = Object::keys(&overrides)?;
         self.guarded(env, |app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             let style = merge_overrides(backend.style(), keys, |key| {
                 match overrides.get::<Unknown>(key).map_err(|err| err.reason)? {
                     Some(val) => to_descriptor_value(val),
@@ -157,7 +159,8 @@ impl QuiApp {
             .map_err(|detail| invalid_descriptor_error(format!("defineStyle: {detail}")))?;
         let parsed = decode_style_overrides("defineStyle", &json).map_err(decode_error_to_js)?;
         self.guarded(env, |app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             app_logic.host.style_sets.define(name, parsed);
             backend.request_frame_in(std::time::Duration::ZERO);
             Ok(())
@@ -173,6 +176,7 @@ impl QuiApp {
             Ok(app
                 .driver
                 .app()
+                .logic()
                 .host
                 .style_sets
                 .names()
@@ -189,7 +193,8 @@ impl QuiApp {
     pub fn set_nerd_fonts(&mut self, env: Env, enabled: bool) -> Result<()> {
         self.check_not_live()?;
         self.guarded(env, |app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             backend.set_nerd_fonts(enabled);
             app_logic.host.nerd_fonts = Some(enabled);
             Ok(())
@@ -212,7 +217,8 @@ impl QuiApp {
     pub fn set_editor_font(&mut self, env: Env, family: String, size_pt: f64) -> Result<()> {
         self.check_not_live()?;
         self.guarded(env, |app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             backend.set_editor_font(&family, size_pt as f32);
             app_logic.host.editor_font = Some((family, size_pt as f32));
             Ok(())
@@ -226,7 +232,8 @@ impl QuiApp {
     pub fn set_ui_font(&mut self, env: Env, font_desc: String) -> Result<()> {
         self.check_not_live()?;
         self.guarded(env, |app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             backend.set_ui_font(&font_desc);
             app_logic.host.ui_font = Some(font_desc);
             Ok(())
@@ -246,7 +253,8 @@ impl QuiApp {
     ) -> Result<Option<Vec<String>>> {
         self.check_not_live()?;
         self.guarded(env, |app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             let families = backend.register_font_from_memory(&bytes);
             app_logic.host.registered_fonts.push(bytes);
             Ok(families)
@@ -261,7 +269,8 @@ impl QuiApp {
     pub fn set_nerd_font_fallback(&mut self, env: Env, family: String) -> Result<()> {
         self.check_not_live()?;
         self.guarded(env, |app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             backend.set_nerd_font_fallback(&family);
             app_logic.host.nerd_font_fallback = Some(family);
             Ok(())

@@ -943,6 +943,13 @@ pub trait ShellApp {
     fn take_injected_events(&mut self) -> Vec<UiEvent> {
         Vec::new()
     }
+
+    /// Focusable stops inside the main content, in Tab order, as
+    /// [`crate::AppLogic::extra_tab_stops`] defines them; the shell adapter
+    /// forwards this. Default: none.
+    fn extra_tab_stops(&self) -> Vec<(WidgetId, Rect)> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

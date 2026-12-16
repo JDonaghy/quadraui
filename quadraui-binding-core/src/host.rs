@@ -942,6 +942,27 @@ pub fn render_overlays(
     engine.set_hits(hits);
 }
 
+/// Resolves and paints a layout tree into `area`, refreshes `host`'s leaf
+/// tooltips from it, and runs the overlay pass: the whole tree-frame half of
+/// a binding's `AppLogic::render`. `area` is the full viewport for a plain
+/// app and the shell's main content bounds under shell chrome; hit rects
+/// the paint records are in the same absolute coordinates either way.
+pub fn paint_tree_frame(
+    engine: &InteractionEngine,
+    host: &BindingHost,
+    backend: &mut dyn Backend,
+    area: Rect,
+    node: &mut LayoutNode,
+) {
+    let mut hits = Vec::new();
+    resolve_layout_node(engine, backend, area, node);
+    engine.paint_with_widget_state(|| crate::render::paint_layout(backend, area, node, &mut hits));
+    let mut leaf_tooltips = HashMap::new();
+    crate::render::collect_leaf_tooltips(node, &mut leaf_tooltips);
+    host.set_leaf_tooltips(leaf_tooltips);
+    render_overlays(engine, backend, hits);
+}
+
 /// Maps a registered handler/tick callback's return value to a [`Reaction`]:
 /// `Some(false)` requests the same exit a raised exception would, with no
 /// exception needed; anything else (including the common case of no

@@ -189,6 +189,33 @@ impl<A: ShellApp> ShellAdapter<A> {
 /// backend-neutral inputs (`ShellConfig` + the app), so a future backend
 /// (macOS, win) adopts it by calling it directly — no per-backend copy
 /// needed.
+/// A [`ShellApp`] wrapped in its shell chrome, as an [`AppLogic`] that can
+/// also hand back the app it wraps. Built by [`shell_app_logic`].
+pub trait ShellHost: AppLogic<AreaId = ()> {
+    /// The wrapped [`ShellApp`], for a host that needs to reach it between
+    /// frames; downcast it to the concrete type that was passed in.
+    fn app_any(&self) -> &dyn std::any::Any;
+    /// Mutable form of [`Self::app_any`].
+    fn app_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+
+impl<A: ShellApp + 'static> ShellHost for ShellAdapter<A> {
+    fn app_any(&self) -> &dyn std::any::Any {
+        &self.app
+    }
+    fn app_any_mut(&mut self) -> &mut dyn std::any::Any {
+        &mut self.app
+    }
+}
+
+/// Wraps `app` in the shell chrome `config` describes and returns it as a
+/// [`ShellHost`], for a host that runs the result through its own driver or
+/// runner (a language binding, a test harness) instead of
+/// `run_with_shell`.
+pub fn shell_app_logic<A: ShellApp + 'static>(app: A, config: ShellConfig) -> Box<dyn ShellHost> {
+    Box::new(build_shell_adapter(app, config))
+}
+
 pub(crate) fn build_shell_adapter<A: ShellApp + 'static>(
     app: A,
     config: ShellConfig,
@@ -635,6 +662,10 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
         self.app.take_injected_events()
     }
 
+    fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+        self.app.extra_tab_stops()
+    }
+
     fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
         let mut reaction = self.app.tick(backend);
         // Timer-driven work (background poll completing, a queued command
@@ -762,6 +793,43 @@ mod tests {
         ) -> Reaction {
             Reaction::Continue
         }
+    }
+
+    /// The boxed host hands back the wrapped app, and forwards the app's
+    /// own Tab stops.
+    #[test]
+    fn shell_app_logic_exposes_the_wrapped_app_and_its_tab_stops() {
+        struct StopApp(u32);
+        impl ShellApp for StopApp {
+            fn render_content(&self, _backend: &mut dyn Backend, _layout: &ShellLayout) {}
+            fn handle(
+                &mut self,
+                _event: UiEvent,
+                _backend: &mut dyn Backend,
+                _ctx: &ShellContext,
+            ) -> Reaction {
+                Reaction::Continue
+            }
+            fn extra_tab_stops(&self) -> Vec<(WidgetId, Rect)> {
+                vec![(WidgetId::new("stop"), Rect::new(0.0, 0.0, 1.0, 1.0))]
+            }
+        }
+        let mut host = shell_app_logic(
+            StopApp(7),
+            ShellConfig::new("t", Vec::<PanelDefinition>::new()),
+        );
+        assert_eq!(
+            host.app_any().downcast_ref::<StopApp>().map(|a| a.0),
+            Some(7)
+        );
+        host.app_any_mut().downcast_mut::<StopApp>().unwrap().0 = 9;
+        assert_eq!(
+            host.app_any().downcast_ref::<StopApp>().map(|a| a.0),
+            Some(9)
+        );
+        let stops = AppLogic::extra_tab_stops(&*host, ());
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].0, WidgetId::new("stop"));
     }
 
     /// A shell-hosted app's own routed widgets reach the runtime: the

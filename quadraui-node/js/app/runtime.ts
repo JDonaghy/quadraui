@@ -577,6 +577,25 @@ export interface AppOptions {
    * `QuiApp.setOnUnknownKey`'s own doc.
    */
   onUnknownKey?(info: { key: string; path: string }): void;
+  /**
+   * Wraps the app in shell chrome: an activity bar, a sidebar and an
+   * optional bottom panel, with `view()` painted into the main content area
+   * instead of the whole viewport. See {@link ShellOptions}.
+   */
+  shell?: ShellOptions;
+}
+
+/**
+ * The chrome an {@link App} is wrapped in when `AppOptions.shell` is set.
+ * `config` has `QuiApp.runShell`'s `ShellConfig` shape (`title`, `panels`,
+ * `bottom_panel`, ...); the two callbacks receive the chrome's own events
+ * -- a panel switch, a sidebar or bottom-panel resize or hide -- which
+ * never reach `onEvent`.
+ */
+export interface ShellOptions {
+  config: Record<string, unknown>;
+  onShellEvent?(event: unknown): void;
+  onBottomPanelEvent?(event: unknown): void;
 }
 
 export interface HotReloadOptions {
@@ -671,7 +690,15 @@ export class App {
     this._view = options.view;
     this._onEvent = options.onEvent;
     this._quitKeys = options.quitKeys ?? true;
-    this.qui = new QuiApp(width, rows);
+    this.qui = new QuiApp(width, rows, options.shell?.config);
+    if (options.shell?.onShellEvent !== undefined) {
+      const onShellEvent = options.shell.onShellEvent;
+      this.qui.setOnShellEvent((event: unknown) => onShellEvent(event));
+    }
+    if (options.shell?.onBottomPanelEvent !== undefined) {
+      const onBottomPanelEvent = options.shell.onBottomPanelEvent;
+      this.qui.setOnBottomPanelEvent((event: unknown) => onBottomPanelEvent(event));
+    }
     this.qui.setRender(() => this._render());
     this.qui.setHandler((event: unknown) => this._handle(event));
     if (options.strict !== undefined) {
@@ -1391,5 +1418,23 @@ export class App {
 
   disarmWakeNotify(): void {
     this.qui.disarmWakeNotify();
+  }
+}
+
+/**
+ * An {@link App} that is always wrapped in shell chrome: `view()` renders
+ * into the main content area, beside an activity bar and sidebar and above
+ * an optional bottom panel. The same node constructors, callbacks, overlays
+ * and `runTui()`/`runNative()` apply as on a plain `App`.
+ */
+export class ShellApp extends App {
+  constructor(options: AppOptions & { shell: ShellOptions });
+  constructor(width: number, height: number, options: AppOptions & { shell: ShellOptions });
+  constructor(widthOrOptions: number | (AppOptions & { shell: ShellOptions }), height?: number, maybeOptions?: AppOptions & { shell: ShellOptions }) {
+    if (typeof widthOrOptions === "number") {
+      super(widthOrOptions, height as number, maybeOptions as AppOptions);
+    } else {
+      super(widthOrOptions);
+    }
   }
 }
