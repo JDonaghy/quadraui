@@ -207,7 +207,8 @@ function rawLeaf(
 // --- design tokens, matching the Electron reference + the Rust port's own
 // `ACCENT_COLOR`/`TOOLBAR_BG`/`DIVIDER_COLOR` (`db_client_app.rs`) ---------
 
-const ACCENT: Color = { r: 52, g: 152, b: 219, a: 255 };
+// The Electron reference's `--color-accent` (`#0078d4`), the same `ACCENT_COLOR` the Rust port uses.
+const ACCENT: Color = { r: 0, g: 120, b: 212, a: 255 };
 const TOOLBAR_BG: Color = { r: 45, g: 45, b: 45, a: 255 };
 const FG: Color = { r: 204, g: 204, b: 204, a: 255 };
 const FG_MUTED: Color = { r: 157, g: 157, b: 157, a: 255 };
@@ -593,6 +594,22 @@ interface AppSettings {
   connStringTemplate: string;
 }
 
+/** `db_client_app.rs`'s `app_theme()`: the reference's chrome colours, pinned so no widget falls back to a default hue. */
+const APP_THEME = {
+  background: "#090909",
+  surface_bg: "#191919",
+  input_bg: "#090909",
+  border_fg: "#3a3a3a",
+  accent_fg: "#0078d4",
+  accent_bg: "#0078d4",
+  // One shared chrome shade (the reference's `--color-chrome-bg`): the tab
+  // bar / activity bar paint `tab_bar_bg`, which would otherwise fall back
+  // to the default blue-grey. `separator` also strokes the command-center
+  // search box, so it gets the same neutral seam tone as every divider.
+  tab_bar_bg: "#191919",
+  separator: "#3a3a3a",
+};
+
 const COMMAND_CENTER_PX_HEIGHT = 34;
 
 const CONNECTION_TYPE_LABELS = ["SQLite", "Postgres", "MySQL"];
@@ -919,16 +936,19 @@ class DbClientApp {
       view: () => this._view(),
       onEvent: (event: unknown) => this.onEvent(event),
     });
-    this.app.qui.setTheme({
-      background: "#090909",
-      surface_bg: "#191919",
-      input_bg: "#090909",
-      border_fg: "#3a3a3a",
-      accent_fg: "#3498db",
-      accent_bg: "#3498db",
-      separator: "#3a3a3a",
-    });
+    this.app.qui.setTheme(APP_THEME);
     this._openTable("users", false);
+  }
+
+  /**
+   * Opt into guessing Nerd Font availability from the OS, like the Rust
+   * port's `with_os_nerd_fonts_guess`: Linux/macOS terminals commonly carry
+   * a patched font, Windows terminal fonts don't. Opt-in and off by default
+   * so headless tests keep asserting on the plain fallback labels.
+   */
+  enableNerdFontsGuess(): this {
+    this.app.qui.setNerdFonts(process.platform !== "win32");
+    return this;
   }
 
   private get _connection(): ConnectionDef {
@@ -1065,6 +1085,8 @@ class DbClientApp {
           is_active: i === this.activeTabIdx,
           is_closable: true,
         })),
+        // The active tab's accent indicator (TUI underline, pixel top bar).
+        active_accent: ACCENT,
       },
       true,
     );
@@ -2340,6 +2362,7 @@ function runHeadless(db: DbClientApp): void {
 
 exports.DbClientApp = DbClientApp;
 exports.CONNECTIONS = CONNECTIONS;
+exports.APP_THEME = APP_THEME;
 exports.columnsFor = columnsFor;
 exports.rowsFor = rowsFor;
 exports.defaultSettings = defaultSettings;
@@ -2350,7 +2373,7 @@ if (require.main === module) {
   const db = new DbClientApp();
 
   if (flags.has("--tui")) {
-    db.app.runTui();
+    db.enableNerdFontsGuess().app.runTui();
   } else if (flags.has("--native")) {
     db.pixelHost = true;
     db.app.runNative("quadraui db client");

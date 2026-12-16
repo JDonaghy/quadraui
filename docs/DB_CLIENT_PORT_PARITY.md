@@ -1,0 +1,106 @@
+# db_client port parity: Rust → Node → Python
+
+Running record of what the Rust `db_client_app.rs` (`quadraui/examples/common/`) has that each
+binding port has to catch up to. The Node port is `quadraui-node/examples/db_client_app.ts`; the
+Python port is next and should start from this file instead of re-deriving the list.
+
+The reference is the Electron app at `qu-beekeeper-showcase/electron-reference/`; the plan is
+`~/.claude/plans/keen-petting-lemur.md` (Phases 1-4).
+
+Status key: **done** = in Node on branch `node-db-client-rust-parity`; **gap** = blocked on a
+binding/library gap; **todo** = reachable today, not done yet.
+
+## 1. Data and content (copy verbatim, they drive every view)
+
+| Item | Node | Notes for Python |
+|---|---|---|
+| Connections: `Local Postgres` (public: users, orders, products), `Analytics (read-only)` (analytics: events, sessions); `conn_type`, `schema`, `ssl` | done | Not `local_postgres`/`staging_mysql`. |
+| `columns_for`: 4 columns per table with `INTEGER PK` / `INTEGER FK` / `TEXT` / `TIMESTAMP` types | done | Types are upper-case and carry PK/FK. |
+| `rows_for`: Ada Lovelace / Grace Hopper / Alan Turing, orders 101-102, products SKU-100/200, events, sessions | done | |
+| Default query `SELECT * FROM <t> LIMIT 100;`; row-limit options `[50, 100, 250, 500, 1000]` | done | Index 1 (100) is the default. |
+| Schema diff: type-change first non-PK column, drop last, add `updated_at TIMESTAMPTZ` + `metadata JSONB` | done | `schema_columns_modified`, match columns by name. |
+| Multi-statement tab: 3 statements, 3 result sets | done | |
+| Performance: 8 initial runs `[42,58,39,71,64,47,83,55]`, cap 10, `mock_next_run_ms` | done | Summary text ` N runs · avg Xms · last Yms `. |
+| ER layout: users/orders/order_items/products at fixed design-space coordinates, 3 FK edges | done | Design space 940x520, base scale fits it, pixel floor 0.7, TUI floor 0.1, default pan 4. |
+| Palette actions, in order: Run query, Format SQL, New connection, Compare schema..., Open ER diagram, New Query (multi-statement), Open Performance tab, Export results..., (Toggle AI Assistant), Open Terminal, then every table of every connection | done | AI entry is blocked (#3421). |
+
+## 2. Visual / theme quick wins
+
+| Item | Node | Notes |
+|---|---|---|
+| Accent `#0078d4` (not `#3498db`) for `accent_fg`/`accent_bg` and app-drawn accents | done | |
+| `tab_bar_bg = #191919` (same as `surface_bg`) so activity bar / tab bar are one chrome shade; `separator = #3a3a3a` so the command-center box border is neutral | done | `APP_THEME` constant. |
+| Active-tab accent (`Workspace.active_accent` in Rust; `active_accent` on the tab bar) | done | TUI underline, pixel top bar. |
+| Nerd-font opt-in on the TUI runner only (`with_os_nerd_fonts_guess`), off for headless tests | done | `enableNerdFontsGuess()`; `qui.setNerdFonts(platform != win32)`. |
+| Codicon icons with TUI fallback labels (`database`/`DB`, `folder`/`DIR`, `table`/`TBL`) | done | Use `{codicon, fallback}`. Only bundled names work (`codicon_names.rs`); `symbol-field` is not one, `list-unordered` is. |
+| Button variants: `Ghost` for Save/Auto-run/Format/New Conn/Export, `Primary` Run, `Secondary` Reset view | done | Content-size buttons in a Row or pixel hosts stretch them to equal widths. |
+| Results table: bordered, striped, first row selected, upper-case column titles | done | `Column.title` upper-cased in the app (a `text_transform` style would also upper-case row data). |
+| Line-number gutter driven by the Settings "Line numbers" switch | done | See gotcha: gutter text has no trailing space. |
+| Results grid cell padding / row height (`row_height`, `cell_padding_x`) | gap | Not on the Node `Table()` options (#3377). |
+| Toolbar as one rounded `Group`, separator, overflow to `»` | gap | `Toolbar()` routes no clicks in the Node binding; Node uses a Row of `Button`s. |
+| SQL editor in a neutral-bordered box | todo | Node `Editor` has no border; a `TextArea` or wrapper would. |
+| Sidebar: EXPLORER title, padded combo, CONNECTIONS section, connection → schema → table tree | todo | Node shows one connection's tables. |
+| Columns inspector panel next to the results | gap | Needs the shell's inspector zone. |
+| Drop shadows on combo dropdown / rich-text popup | n/a | Library-side, nothing to do in the app. |
+
+## 3. Behaviour
+
+| Item | Node | Notes |
+|---|---|---|
+| Toolbar: Save, Run, Auto-run (toggle, re-runs on edit), Format (`format_sql`), New Conn, Export | done | Settings gear moved to the sidebar header (stands in for the activity-bar gear). |
+| New Connection dialog: Name, inline Type radio (SQLite/Postgres/MySQL, default Postgres), Host, Port stepper, User, Password, SSL; label `Name (Type user@host:port, SSL, auth)`; empty name → error toast | done | As a body pane, not a dialog. Radio and number events are not mapped to field callbacks in `runtime.ts`; read `{Form:[id,{RadioChanged}]}` / `NumberChanged` raw in `onEvent`. |
+| Settings: row limit, auto-complete, word wrap, line numbers, connection-string template | done | |
+| Export wizard: format, headers, overwrite, destination (OS folder dialog), progress, toast | done | Progress jumps to 100% (no tick hook). |
+| Toasts: only "Connected: X", "Settings saved", "Connection needs a name", "Run a query with results first" | done | No auto-dismiss (no tick hook). |
+| Edit menu wired through injected key events (`take_injected_events`) | gap | No Node equivalent yet. |
+| Cmd+key answers like Ctrl+key on macOS | todo | Check whether the binding already folds Meta into Ctrl. |
+| View menu / Toggle AI Assistant / bottom panel toggles | gap | Needs the shell. |
+| ER pan by drag, zoom by scroll anchored at the cursor | gap | `defineWidget` gets no pointer drag/scroll (#3423); Node uses arrows and +/-. |
+| Drop a `.sql` file to load it | todo | `FilesDropped` reaches handlers through the generic path; not wired. |
+| Completions popup | todo | Reachable via `showOverlay("completions", ...)`, untyped. |
+| Tab drag-reorder | done | |
+| Real Workspace tabs for diff/ER/performance/multi-query/terminal (toolbar hidden on non-query tabs) | gap | Node swaps the body and shows a Back band. Needs shell/tab routing (#3424). |
+| App shell: activity bar, side panels, bottom panel (Output/Terminal), inspector | gap | #3424 (`App`/`nodes.ts` has no bridge to `QuiApp.runShell`). |
+| AI assistant panel (`Chat`) | gap | #3421. |
+| Embedded export destination picker | gap | #3422 (the native folder dialog replaces it). |
+
+## 4. Gotchas found while porting (apply to Python too)
+
+1. **`CommandCenter` has no height on a pixel host.** `measure` reports a height only in cells; a
+   `Content`-sized strip collapses to zero on macOS/GTK/Win. Give it a fixed title-bar-sized row
+   on a pixel host (Node uses 34 px) and keep `Content` on TUI.
+2. **A painted `MenuBar` still reserves its row on macOS**, where the menu is installed into the OS
+   menu bar. Size it 0 there.
+3. **Editor gutter text must be the bare number** (`"1"`, `"  42"`), not `"1 "`. The pixel painter
+   right-aligns it and keeps its own one-column gap, so a trailing space pushes the number
+   off-pane and it clips. Fixed in Node's `Editor()` constructor; check `quadraui-py`'s equivalent.
+   The Rust `app::editor` formats `"{:>digits$} "` and may have the same problem on macOS (not tested).
+4. **Row of buttons on a pixel host splits equally.** Pass `size="content"` to each button in a band.
+5. **Cell-snapped canvas ops.** For the ER diagram on TUI, snap `Rect`/`StrokeRect` to whole cells and clip
+   them to the canvas first, or the painter falls back to braille dithering. Fill the full canvas background
+   first. Use `StyledTextRun` for the header, `Bezier` + `Ellipse` for edges.
+6. **Card size from content.** Card width is `max(design_width * scale, chars * char_w)`; height uses one
+   cell per row on a cell grid (`line_height <= 1.5`), proportional units otherwise.
+7. **Pixel dumps without noise.** `screencapture -x -o -l <window-id>` captures just the app window (find
+   the id with `CGWindowListCopyWindowInfo`); a full-screen capture picks up unrelated windows. The macOS
+   window opens behind the terminal when launched from tmux.
+8. **Addon features.** `npm run build:debug` has no native backend; build with
+   `npx napi build --platform --features macos` to get `--native`. A stale `.node` after a `develop` pull
+   fails `build:dist` and several tests (`CodeEditorHandle`, `showFolderDialog`), so rebuild first.
+9. **Codicons:** unknown names fail the whole render with a decode error naming `codicon_names::NAMES`.
+
+## 5. How the comparison was made (reusable for Python)
+
+- TUI: dump the Rust screens with a scratch `TuiDriver` test (`driver_with_shell`, 100x30, open each view
+  from the Ctrl+K palette by label, click + Enter) and the Node/Python screens with the harness; diff by eye.
+- macOS: run the Rust `macos_db_client` example and the binding's `--native`, capture each window by id.
+
+## 6. Python-specific things to check first
+
+- `quadraui-py` examples: `appshell_demo.py`, `file_manager_app.py` (verify they are representative, the
+  plan flags `appshell_demo.py` as possibly mis-named).
+- Does `quadraui-py` expose `Toolbar` click routing, `RadioGroup`/`NumberInput` field helpers and a form
+  event callback for them? (Node does not.)
+- `Tabs` empty state: #1746 (tab layout node rejects an empty tabs list).
+- Gutter text trailing space, and `CommandCenter`/`MenuBar` sizing on pixel hosts (gotchas 1-3).
+- Python parity for window control / screen / native menu: #2237.

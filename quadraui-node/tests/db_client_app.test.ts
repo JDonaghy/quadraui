@@ -897,3 +897,27 @@ test("the results table is bordered and striped with the first row selected, lik
   assert.equal(table.get("striped"), true);
   assert.equal(table.get("selected_idx"), 0);
 });
+
+// --- quick-win parity with the Rust port's chrome -----------------------------
+
+test("the tab strip carries the reference accent (#0078d4) for the active tab", () => {
+  const db = app();
+  const h = harness(db.app);
+  const tabs = h.find({ id: "db:tabs", role: "tab_bar" });
+  assert.deepEqual(tabs.get("active_accent"), { r: 0, g: 120, b: 212, a: 255 });
+});
+
+test("the theme pins the Rust port's chrome tokens", () => {
+  const { APP_THEME } = require("../examples/db_client_app.ts");
+  assert.equal(APP_THEME.accent_fg, "#0078d4");
+  assert.equal(APP_THEME.accent_bg, "#0078d4");
+  assert.equal(APP_THEME.tab_bar_bg, "#191919");
+  assert.equal(APP_THEME.separator, "#3a3a3a");
+});
+
+test("Nerd Fonts stay off by default and opt in through enableNerdFontsGuess", () => {
+  const db = app();
+  assert.equal(db.app.qui.nerdFontsEnabled(), false);
+  db.enableNerdFontsGuess();
+  assert.equal(db.app.qui.nerdFontsEnabled(), process.platform !== "win32");
+});
