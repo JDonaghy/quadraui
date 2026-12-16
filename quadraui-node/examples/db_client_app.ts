@@ -1189,8 +1189,8 @@ class DbClientApp {
     );
     const buttons = Row(
       [
-        Button("Connect", { id: "db:newconn:connect", onClick: () => this._connectNewConnection() }),
-        Button("Cancel", { id: "db:newconn:cancel", onClick: () => (this.newConnOpen = false) }),
+        Button("Connect", { id: "db:newconn:connect", size: "content", onClick: () => this._connectNewConnection() }),
+        Button("Cancel", { id: "db:newconn:cancel", size: "content", onClick: () => (this.newConnOpen = false) }),
       ],
       { size: "content" },
     );
@@ -1555,8 +1555,8 @@ class DbClientApp {
       }), form];
       buttons = Row(
         [
-          Button("Cancel", { id: "db:export:cancel", onClick: () => this._cancelExportWizard() }),
-          Button("Next", { id: "db:export:next", onClick: () => (this.exportStep = "Destination") }),
+          Button("Cancel", { id: "db:export:cancel", size: "content", onClick: () => this._cancelExportWizard() }),
+          Button("Next", { id: "db:export:next", size: "content", onClick: () => (this.exportStep = "Destination") }),
         ],
         { size: "content" },
       );
@@ -1572,14 +1572,14 @@ class DbClientApp {
           [],
           { id: "db:export:dest-summary-2", size: "content" },
         ),
-        Row([Button("Browse...", { id: "db:export:browse", onClick: () => this._browseExportDestination() })], {
+        Row([Button("Browse...", { id: "db:export:browse", size: "content", onClick: () => this._browseExportDestination() })], {
           size: "content",
         }),
       ];
       buttons = Row(
         [
-          Button("Back", { id: "db:export:back", onClick: () => (this.exportStep = "Format") }),
-          Button("Export", { id: "db:export:start", onClick: () => this._startExportRun() }),
+          Button("Back", { id: "db:export:back", size: "content", onClick: () => (this.exportStep = "Format") }),
+          Button("Export", { id: "db:export:start", size: "content", onClick: () => this._startExportRun() }),
         ],
         { size: "content" },
       );
@@ -1601,6 +1601,7 @@ class DbClientApp {
       buttons = Row(
         [
           Button(this.exportProgressPct >= 100 ? "Done" : "Exporting...", {
+            size: "content",
             id: "db:export:finish",
             onClick: () => this._finishExportWizard(),
           }),
@@ -1670,7 +1671,7 @@ class DbClientApp {
     );
     const band = Row(
       [
-        Button("Run benchmark", { id: "db:perf-run", onClick: () => this._runBenchmark() }),
+        Button("Run benchmark", { id: "db:perf-run", size: "content", onClick: () => this._runBenchmark() }),
         StatusBar(
           [statusSegment(` ${runs.length} runs \u00b7 avg ${avg}ms \u00b7 last ${last}ms `, { muted: true })],
           [],
@@ -1703,8 +1704,8 @@ class DbClientApp {
   private _erBand(): Renderable {
     return Row(
       [
-        Button("\u2190 Back (ER diagram)", { id: "db:pane-back", onClick: () => this._closeAllPanes() }),
-        Button("Reset view", { id: "er:reset-view", onClick: () => this._resetErView() }),
+        Button("\u2190 Back (ER diagram)", { id: "db:pane-back", size: "content", onClick: () => this._closeAllPanes() }),
+        Button("Reset view", { id: "er:reset-view", size: "content", variant: "Secondary", onClick: () => this._resetErView() }),
         StatusBar([statusSegment(" Arrows pan \u00b7 +/- zoom ", { muted: true })], [], { id: "db:er-hint", size: "content" }),
       ],
       { size: "content" },
@@ -1712,7 +1713,7 @@ class DbClientApp {
   }
 
   private _backBand(label: string): Renderable {
-    return Row([Button(`← Back (${label})`, { id: "db:pane-back", onClick: () => this._closeAllPanes() })], {
+    return Row([Button(`← Back (${label})`, { id: "db:pane-back", size: "content", onClick: () => this._closeAllPanes() })], {
       size: "content",
     });
   }
@@ -2050,8 +2051,8 @@ class DbClientApp {
     );
     const buttons = Row(
       [
-        Button("Save", { id: "db:settings:save", onClick: () => this._saveSettings() }),
-        Button("Cancel", { id: "db:settings:cancel", onClick: () => this._cancelSettings() }),
+        Button("Save", { id: "db:settings:save", size: "content", onClick: () => this._saveSettings() }),
+        Button("Cancel", { id: "db:settings:cancel", size: "content", onClick: () => this._cancelSettings() }),
       ],
       { size: "content" },
     );
