@@ -176,7 +176,7 @@ test("dragging a column divider resizes the results table", () => {
   h.press("Enter"); // open "users" -> id / email / created_at columns
   // Found from what actually painted -- the first column-separator glyph on
   // the header row, not a hardcoded x.
-  const headerY = h.screenLines().findIndex((line) => line.includes("id") && line.includes("email"));
+  const headerY = h.screenLines().findIndex((line) => line.includes("ID") && line.includes("EMAIL"));
   assert.notEqual(headerY, -1, `no header row painted:\n${h.screen()}`);
   // The header row's first "│" is the outer sidebar/body split's own
   // divider, not a results-table column divider -- the table's own first
