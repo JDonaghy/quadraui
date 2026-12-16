@@ -55,7 +55,7 @@ binding/library gap; **todo** = reachable today, not done yet.
 | Edit menu wired through injected key events (`take_injected_events`) | gap | No Node equivalent yet. |
 | Cmd+key answers like Ctrl+key on macOS | todo | Check whether the binding already folds Meta into Ctrl. |
 | View menu / Toggle AI Assistant / bottom panel toggles | partial | View menu has Toggle Sidebar, Toggle Bottom Panel, Show Output, Show Terminal Panel (via `app.shell`). Toggle AI Assistant needs the AI panel (#3421). |
-| ER pan by drag, zoom by scroll anchored at the cursor | gap | `defineWidget` gets no pointer drag/scroll (#3423); Node uses arrows and +/-. |
+| ER pan by drag, zoom by scroll anchored at the cursor | done | A `defineWidget` component receives raw `Pointer` (down/move/up) and `Wheel` events; arrows and +/- still work. The transform is hand-rolled in the app (helper: #3403). |
 | Drop a `.sql` file to load it | done | `FilesDropped` arrives in the global `onEvent`; first `.sql` path is read into the editor, others ignored, read failure goes to the status line. |
 | Completions popup | todo | Reachable via `showOverlay("completions", ...)`, untyped. |
 | Tab drag-reorder | done | |

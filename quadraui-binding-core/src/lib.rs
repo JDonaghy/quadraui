@@ -301,9 +301,10 @@ pub use layout::{LayoutTabEntry, LayoutTabs, LeafDescriptor};
 pub use render::{collect_leaf_tooltips, draw_bands, paint_layout, paint_leaf, RenderFrame};
 pub use scripted::{
     ensure_scripted_widget_kind, register_scripted_widget, unregister_scripted_widget,
-    ScriptWidget, ScriptedA11y, ScriptedConstraints, ScriptedInputEvent, ScriptedLayout,
-    ScriptedPaint, ScriptedPrimitive, ScriptedProps, ScriptedSize, ScriptedState,
-    ScriptedWidgetDescriptor, SCRIPTED_WIDGET_KIND,
+    ScriptWidget, ScriptedA11y, ScriptedConstraints, ScriptedGesture, ScriptedInputEvent,
+    ScriptedLayout, ScriptedPaint, ScriptedPointer, ScriptedPointerPhase, ScriptedPrimitive,
+    ScriptedProps, ScriptedSize, ScriptedState, ScriptedWheel, ScriptedWidgetDescriptor,
+    SCRIPTED_WIDGET_KIND,
 };
 pub use services::{
     add_recent_document, app_identifier, begin_drag_out, begin_power_save_block,

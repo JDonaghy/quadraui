@@ -107,12 +107,19 @@ class Widget(Node):
         raise NotImplementedError("Widget subclasses must override paint()")
 
     def on_event(self, event: Dict[str, Any], props: Dict[str, Any], state: Dict[str, Any]) -> bool:
-        """Handles a region click/double-click or a focused key press.
+        """Handles a region click/double-click, a raw pointer gesture, a
+        wheel turn or a focused key press.
         `event` is `{"Canvas": <CanvasEvent>}` for a region click (the
         same payload shape a plain `Canvas` node's own region event
         carries, minus the leading widget id -- this widget already knows
-        which one it is) or `{"Key": <Key>}` for a key pressed while this
-        widget holds focus. Returns whether this widget consumed it; an
+        which one it is); `{"Pointer": {"phase": "Down"|"Move"|"Up",
+        "button", "x", "y", "mods"}}` for a raw pointer gesture, with
+        `x`/`y` local to the widget's top-left (a `Down` is always
+        delivered; return `True` to start a drag, and the widget then gets
+        the `Move`s and the `Up` even outside its bounds); `{"Wheel":
+        {"dx", "dy", "x", "y", "mods"}}` for a scroll-wheel turn (return
+        `True` to consume it); or `{"Key": <Key>}` for a key pressed while
+        this widget holds focus. Returns whether this widget consumed it; an
         app-level `on_*` callback stored on `self` (not `props`/`state`)
         is the usual way to also notify the surrounding app -- see
         `quadraui-py/examples/rating.py`. The default consumes nothing."""

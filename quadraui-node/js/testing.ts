@@ -849,6 +849,22 @@ export class Harness {
     this.dispatch({ MouseUp: { button: "Left", position } });
   }
 
+  /**
+   * Drags the left button from one cell to another: a press, a move to the
+   * target, then the release. A widget that claims the press sees every
+   * step; the engine delivers the move and release to it wherever they land.
+   */
+  dragAt(from: [number, number], to: [number, number]): void {
+    this.dispatch({ MouseDown: { button: "Left", position: { x: from[0], y: from[1] }, modifiers: {} } });
+    this.dispatch({ MouseMoved: { position: { x: to[0], y: to[1] }, buttons: { left: true } } });
+    this.dispatch({ MouseUp: { button: "Left", position: { x: to[0], y: to[1] } } });
+  }
+
+  /** Turns the scroll wheel over one cell; positive `dy` scrolls up, as on every backend. */
+  scrollAt(x: number, y: number, dy: number, dx = 0): void {
+    this.dispatch({ Scroll: { position: { x, y }, delta: { x: dx, y: dy } } });
+  }
+
   /** Clicks the middle of where `text` painted on the frame, with no coordinate in the test. */
   clickText(text: string, nth = 0): void {
     const found = this.locateAll(text);

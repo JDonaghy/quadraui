@@ -1573,6 +1573,8 @@ impl ScriptWidget for NodeScriptWidget {
                 ScriptedInputEvent::Canvas(canvas_event) => {
                     serde_json::json!({ "Canvas": canvas_event })
                 }
+                ScriptedInputEvent::Pointer(pointer) => serde_json::json!({ "Pointer": pointer }),
+                ScriptedInputEvent::Wheel(wheel) => serde_json::json!({ "Wheel": wheel }),
                 ScriptedInputEvent::Key(key) => serde_json::json!({ "Key": key }),
                 // `ScriptedInputEvent` is `#[non_exhaustive]` -- a future
                 // variant with no dict shape of its own yet reports as

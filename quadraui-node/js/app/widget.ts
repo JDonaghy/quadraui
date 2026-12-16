@@ -85,12 +85,45 @@ export interface WidgetPaint {
 }
 
 /**
+ * A raw pointer event, `x`/`y` LOCAL to the widget's top-left.
+ *
+ * A `Down` is always delivered; return `true` from `onEvent` to start a
+ * drag. The widget then captures the pointer and receives the `Move`s and
+ * the final `Up` even when the pointer leaves its bounds. A `Move` or
+ * `Up` with no drag in progress is not delivered.
+ */
+export interface WidgetPointer {
+  phase: "Down" | "Move" | "Up";
+  button: "Left" | "Right" | "Middle" | "X1" | "X2" | { Other: number };
+  x: number;
+  y: number;
+  mods: { shift: boolean; ctrl: boolean; alt: boolean; cmd: boolean };
+}
+
+/**
+ * A scroll-wheel event over the widget, `x`/`y` LOCAL to its top-left.
+ * Return `true` to consume it; otherwise it travels on to whatever is
+ * behind the widget.
+ */
+export interface WidgetWheel {
+  dx: number;
+  dy: number;
+  x: number;
+  y: number;
+  mods: { shift: boolean; ctrl: boolean; alt: boolean; cmd: boolean };
+}
+
+/**
  * A region click/double-click (the same payload shape a plain `canvas`
  * node's own region event carries, minus the leading widget id -- this
- * widget already knows which one it is) or a key pressed while this
- * widget holds focus.
+ * widget already knows which one it is), a raw pointer press/drag/release,
+ * a scroll-wheel turn, or a key pressed while this widget holds focus.
  */
-export type WidgetEvent = { Canvas: WireCanvasEvent } | { Key: WireKey };
+export type WidgetEvent =
+  | { Canvas: WireCanvasEvent }
+  | { Pointer: WidgetPointer }
+  | { Wheel: WidgetWheel }
+  | { Key: WireKey };
 
 /**
  * An optional accessibility node this widget contributes:
@@ -118,7 +151,7 @@ export interface WidgetSpec<P = Record<string, unknown>, S = Record<string, unkn
   measure(ctx: WidgetLayoutCtx, props: P, constraints: WidgetConstraints): WidgetSize;
   /** Builds this frame's display list and hit-testable regions. */
   paint(ctx: WidgetLayoutCtx, props: P, rect: WidgetRect): WidgetPaint;
-  /** Handles a region click/double-click or a focused key press. Returns whether this widget consumed it. */
+  /** Handles a region click, a raw pointer press/drag/release, a wheel turn or a focused key press. Returns whether this widget consumed it. */
   onEvent?(event: WidgetEvent, props: P, state: S): boolean;
   /** This widget's own accessibility node, or `null`/`undefined` to report nothing. */
   a11y?(props: P): WidgetA11yNode | null | undefined;
