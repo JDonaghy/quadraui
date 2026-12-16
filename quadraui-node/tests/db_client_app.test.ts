@@ -39,7 +39,7 @@ test("Right expands the cursored table, revealing its columns", () => {
   // The sidebar's own width truncates the widest column row's text, so
   // "created_at  timestamp" only ever shows up to "timest" -- assert what
   // actually paints, not the untruncated source string.
-  h.assertText("id  int", "email  text", "created_at  timest");
+  h.assertText("id  INTEGER PK", "name  TEXT", "email  TEXT");
 });
 
 test("Enter on the cursored table opens it: loads its rows and its SELECT", () => {
@@ -50,7 +50,7 @@ test("Enter on the cursored table opens it: loads its rows and its SELECT", () =
   h.press("Enter");
   assert.equal(db.selectedTable, "orders");
   h.assertText("SELECT * FROM orders");
-  h.assertText("4200"); // a real orders row
+  h.assertText("4299"); // a real orders row
 });
 
 test("a right-click on a table row opens a context menu; clicking its item opens that table", () => {
@@ -61,7 +61,7 @@ test("a right-click on a table row opens a context menu; clicking its item opens
   h.assertText("Open products", "Copy table name");
   h.clickText("Open products");
   assert.equal(db.selectedTable, "products");
-  h.assertText("999"); // a real products row
+  h.assertText("7999"); // a real products row
 });
 
 // --- connection combo box ----------------------------------------------------
@@ -75,9 +75,9 @@ test("committing a different connection in the combo box switches the schema tre
   // raw `Form` dispatch is the real, sanctioned shape here (see
   // `tests/app_layer.test.ts` and `examples/settings_app.ts`'s own
   // `runHeadless`, which both do exactly this).
-  h.dispatch({ Form: ["db:connection", { ComboBoxTextChanged: { id: "db:connection", value: "staging_mysql" } }] });
-  h.dispatch({ Form: ["db:connection", { ComboBoxCommitted: { id: "db:connection", value: "staging_mysql" } }] });
-  assert.equal(db.connections[db.connectionIdx].name, "staging_mysql");
+  h.dispatch({ Form: ["db:connection", { ComboBoxTextChanged: { id: "db:connection", value: "Analytics (read-only)" } }] });
+  h.dispatch({ Form: ["db:connection", { ComboBoxCommitted: { id: "db:connection", value: "Analytics (read-only)" } }] });
+  assert.equal(db.connections[db.connectionIdx].name, "Analytics (read-only)");
   h.assertText("sessions");
   h.assertNotText("orders");
 });
@@ -218,7 +218,7 @@ test("the status bar shows the active connection, table and row count", () => {
   h.refresh();
   h.press("Enter"); // open "users" -- 3 mock rows
   const status = h.find({ id: "db:status" });
-  assert.ok(status.text.includes("local_postgres"));
+  assert.ok(status.text.includes("Local Postgres"));
   assert.ok(status.text.includes("users"));
   assert.ok(status.text.includes("3 rows"));
 });
@@ -265,13 +265,13 @@ test("the command center shows the active connection/table as its search label",
   db.treeCursor = [1]; // "orders"
   h.refresh();
   h.press("Enter");
-  h.assertText("local_postgres / orders");
+  h.assertText("Local Postgres / orders");
 });
 
 test("clicking the command center's search label opens the palette", () => {
   const db = app();
   const h = harness(db.app);
-  h.clickText("local_postgres / users");
+  h.clickText("Local Postgres / users");
   assert.ok(db.paletteOpen);
   h.assertText("Go to anywhere");
 });
@@ -283,12 +283,12 @@ test("Ctrl+K opens the palette; typing filters it to matching actions", () => {
   const h = harness(db.app);
   h.press("k", { ctrl: true });
   assert.ok(db.paletteOpen);
-  h.assertText("Run query", "orders", "products", "Save query");
+  h.assertText("Run query", "orders", "products", "Format SQL");
   h.focus("db:palette");
   h.type("ord");
   assert.equal(db.paletteQuery, "ord");
   h.assertText("orders");
-  h.assertNotText("products", "Save query");
+  h.assertNotText("products", "Format SQL");
 });
 
 test("confirming a filtered palette item runs it and closes the palette", () => {
@@ -336,7 +336,7 @@ test("Save commits every changed settings field; Cancel discards them", () => {
   });
   h.dispatch({ Form: [FORM, { TextInputChanged: { id: "db:settings:conn-string", value: "mysql://edited" } }] });
 
-  assert.equal(db.settingsDraft.rowLimit, 5000);
+  assert.equal(db.settingsDraft.rowLimit, 500);
   assert.equal(db.settingsDraft.autoComplete, !draftBefore.autoComplete);
   assert.equal(db.settingsDraft.connStringTemplate, "mysql://edited");
   // The committed settings must not move until Save -- only the draft has.
@@ -344,16 +344,16 @@ test("Save commits every changed settings field; Cancel discards them", () => {
 
   h.find({ id: "db:settings:save" }).click();
   assert.equal(db.settingsOpen, false);
-  assert.equal(db.settings.rowLimit, 5000);
+  assert.equal(db.settings.rowLimit, 500);
   assert.equal(db.settings.connStringTemplate, "mysql://edited");
 
   // Reopen, change again, then Cancel: the committed settings must not move.
   h.find({ id: "db:settings" }).click();
   h.dispatch({ Form: [FORM, { DropdownChanged: { id: "db:settings:row-limit", selected_idx: 0 } }] });
-  assert.equal(db.settingsDraft.rowLimit, 100);
+  assert.equal(db.settingsDraft.rowLimit, 50);
   h.find({ id: "db:settings:cancel" }).click();
   assert.equal(db.settingsOpen, false);
-  assert.equal(db.settings.rowLimit, 5000, "Cancel must not have committed the draft's last change");
+  assert.equal(db.settings.rowLimit, 500, "Cancel must not have committed the draft's last change");
 });
 
 // --- schema diff tab: real DiffView content, added/removed/changed rows -------
@@ -367,8 +367,8 @@ test("Query > Compare Schema opens the schema diff tab with real added/removed/c
   h.clickText("Query");
   h.clickText("Compare Schema...");
   assert.ok(db.schemaDiffOpen);
-  h.assertText("local_postgres (current)", "proposed");
-  h.assertText("varchar(255)"); // the changed "email" column's new type
+  h.assertText("Local Postgres (current)", "proposed");
+  h.assertText("VARCHAR(255)"); // the changed "name" column's new type
   h.assertText("updated_at"); // an added column
   h.assertText("metadata"); // the other added column
   // "created_at" is the dropped column: it must still show on the left
@@ -614,9 +614,9 @@ test("closing the active first tab lands on the new first tab", () => {
 test("switching connections shows a real \"Connected\" toast", () => {
   const db = app();
   const h = harness(db.app);
-  h.dispatch({ Form: ["db:connection", { ComboBoxTextChanged: { id: "db:connection", value: "staging_mysql" } }] });
-  h.dispatch({ Form: ["db:connection", { ComboBoxCommitted: { id: "db:connection", value: "staging_mysql" } }] });
-  h.assertText("Connected: staging_mysql");
+  h.dispatch({ Form: ["db:connection", { ComboBoxTextChanged: { id: "db:connection", value: "Analytics (read-only)" } }] });
+  h.dispatch({ Form: ["db:connection", { ComboBoxCommitted: { id: "db:connection", value: "Analytics (read-only)" } }] });
+  h.assertText("Connected: Analytics (read-only)");
 });
 
 test("saving settings shows a real \"Settings saved\" toast", () => {
@@ -643,7 +643,7 @@ test("the List/Grid toggle switches the sidebar between the tree and a connectio
   const items = grid.get("items") as { label: { spans: { text: string }[] } }[];
   assert.deepEqual(
     items.map((i) => i.label.spans[0].text),
-    ["local_postgres — 3 tables", "staging_mysql — 2 tables"],
+    ["Local Postgres — 3 tables", "Analytics (read-only) — 2 tables"],
   );
   h.assertNotText("▾");
   h.find({ id: "db:sidebar:view:tree" }).click();
@@ -656,11 +656,11 @@ test("activating a card in the connections grid switches the active connection, 
   const h = harness(db.app);
   h.find({ id: "db:sidebar:view:grid" }).click();
   h.focus("db:conngrid");
-  h.press("Right"); // move the 2D cursor from local_postgres (idx 0) to staging_mysql (idx 1)
+  h.press("Right"); // move the 2D cursor from Local Postgres (idx 0) to Analytics (read-only) (idx 1)
   h.press("Enter"); // Enter fires ItemActivated, per icon_grid.rs's own handle_key
-  assert.equal(db.connections[db.connectionIdx].name, "staging_mysql");
+  assert.equal(db.connections[db.connectionIdx].name, "Analytics (read-only)");
   h.find({ id: "db:sidebar:view:tree" }).click();
-  h.assertText("sessions"); // staging_mysql's own table, proves the switch was real
+  h.assertText("sessions"); // Analytics (read-only)'s own table, proves the switch was real
 });
 
 // --- export wizard: format select + checkboxes (ready tier) -> the real
@@ -783,4 +783,75 @@ test("Escape-cancelling the folder dialog leaves the destination unchanged", () 
   h.find({ id: "db:export:browse" }).click();
 
   assert.equal(db.exportDestination, before);
+});
+
+// --- toolbar parity with the Rust port: Format / Auto-run / New Conn / Export ----
+
+test("the toolbar carries Save, Run, Auto-run, Format, New Conn and Export like the Rust port", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.assertText("Save", "Run", "Auto-run", "Format", "New Conn", "Export");
+  assert.equal(db.settings.rowLimit, 100, "the default row limit is the Rust port's 100");
+  h.assertText("LIMIT 100");
+});
+
+test("Format upper-cases SQL keywords, like the Rust port's format_sql", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.sqlLines = ["select  *   from users limit 5;"];
+  h.refresh();
+  h.find({ id: "db:format" }).click();
+  assert.deepEqual(db.sqlLines, ["SELECT * FROM users LIMIT 5;"]);
+  h.assertText("formatted SQL");
+});
+
+test("Auto-run toggles, and once on a keystroke in the editor re-runs the query", () => {
+  const db = app();
+  const h = harness(db.app);
+  assert.equal(db.autoRun, false);
+  h.find({ id: "db:autorun" }).click();
+  assert.equal(db.autoRun, true);
+  db.message = "";
+  db["_editorInsert"]("x");
+  assert.match(db.message, /ran query against users/);
+});
+
+test("New Conn opens the pane; Connect adds a labelled connection and switches to it", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.find({ id: "db:new-conn" }).click();
+  assert.ok(db.newConnOpen);
+  h.assertText("Name", "Type", "SQLite", "Postgres", "MySQL", "Host", "Port", "Password", "Connect");
+  const FORM = "db:newconn:form";
+  h.dispatch({ Form: [FORM, { TextInputChanged: { id: "db:newconn:name", value: "Prod" } }] });
+  h.dispatch({ Form: [FORM, { TextInputChanged: { id: "db:newconn:user", value: "ada" } }] });
+  h.dispatch({ Form: [FORM, { RadioChanged: { id: "db:newconn:type", selected: 2 } }] });
+  h.dispatch({ Form: [FORM, { NumberChanged: { id: "db:newconn:port", value: 3307 } }] });
+  h.find({ id: "db:newconn:connect" }).click();
+  assert.equal(db.newConnOpen, false);
+  assert.equal(db.connections[db.connectionIdx].name, "Prod (MySQL ada@localhost:3307)");
+  h.assertText("Connected: Prod (MySQL ada@localhost:3307)");
+});
+
+test("New Conn refuses an empty name with an error toast", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.find({ id: "db:new-conn" }).click();
+  h.find({ id: "db:newconn:connect" }).click();
+  assert.ok(db.newConnOpen, "the pane stays open");
+  h.assertText("Connection needs a name");
+});
+
+test("the Export button opens the export wizard", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.find({ id: "db:export" }).click();
+  assert.ok(db.exportWizardOpen);
+});
+
+test("the palette lists the Rust port's action set, in its order", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.press("k", { ctrl: true });
+  h.assertText("Format SQL", "New connection", "New Query (multi-statement)", "events", "sessions");
 });
