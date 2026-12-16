@@ -120,9 +120,11 @@
 // toolbar's Run button) re-runs the current table's query. `q`/Escape
 // quits a live session.
 
+const nodeFs = require("node:fs");
 const appModule = require("@quadraui/node/app");
 const {
   App,
+  ShellApp,
   Button,
   Column,
   ComboBox,
@@ -137,14 +139,17 @@ const {
   Row,
   Split,
   StatusBar,
+  Text,
   Table,
+  PasswordField,
   TextAreaField,
+  TextInputField,
   ToggleField,
   Tree,
   keyName,
 } = appModule;
 
-import type { ComponentLike } from "../js/app/nodes";
+import type { ComponentLike, FormFieldSpec } from "../js/app/nodes";
 import type {
   WidgetConstraints,
   WidgetEvent,
@@ -184,7 +189,13 @@ const defineWidget: <P extends object, S = Record<string, unknown>>(
 // default `MenuBar`'s own `nodes.ts` constructor carries, instead of
 // claiming an equal share of the stack. -----------------------------------
 
-function rawLeaf(kind: string, id: string, payload: Record<string, unknown>, contentSized = false): Node {
+function rawLeaf(
+  kind: string,
+  id: string,
+  payload: Record<string, unknown>,
+  contentSized = false,
+  fixedSize?: number,
+): Node {
   const node: Node = {
     kind,
     id,
@@ -192,13 +203,15 @@ function rawLeaf(kind: string, id: string, payload: Record<string, unknown>, con
     children: {},
     build: (nodeId: string) => ({ id: nodeId, [kind]: { ...payload, id: nodeId } }),
   };
+  if (fixedSize !== undefined) return { ...node, layout: { size: { Fixed: fixedSize } } };
   return contentSized ? { ...node, layout: { size: "Content" } } : node;
 }
 
 // --- design tokens, matching the Electron reference + the Rust port's own
 // `ACCENT_COLOR`/`TOOLBAR_BG`/`DIVIDER_COLOR` (`db_client_app.rs`) ---------
 
-const ACCENT: Color = { r: 52, g: 152, b: 219, a: 255 };
+// The Electron reference's `--color-accent` (`#0078d4`), the same `ACCENT_COLOR` the Rust port uses.
+const ACCENT: Color = { r: 0, g: 120, b: 212, a: 255 };
 const TOOLBAR_BG: Color = { r: 45, g: 45, b: 45, a: 255 };
 const FG: Color = { r: 204, g: 204, b: 204, a: 255 };
 const FG_MUTED: Color = { r: 157, g: 157, b: 157, a: 255 };
@@ -211,40 +224,29 @@ function plain(text: string): StyledText {
 
 interface ConnectionDef {
   name: string;
+  connType: string;
+  schema: string;
   tables: string[];
+  ssl: boolean;
 }
 
 const CONNECTIONS: ConnectionDef[] = [
-  { name: "local_postgres", tables: ["users", "orders", "products"] },
-  { name: "staging_mysql", tables: ["users", "sessions"] },
+  { name: "Local Postgres", connType: "Postgres", schema: "public", tables: ["users", "orders", "products"], ssl: false },
+  { name: "Analytics (read-only)", connType: "Postgres", schema: "analytics", tables: ["events", "sessions"], ssl: true },
 ];
 
 function columnsFor(table: string): [string, string][] {
   switch (table) {
     case "users":
-      return [
-        ["id", "int"],
-        ["email", "text"],
-        ["created_at", "timestamp"],
-      ];
+      return [["id", "INTEGER PK"], ["name", "TEXT"], ["email", "TEXT"], ["created_at", "TIMESTAMP"]];
     case "orders":
-      return [
-        ["id", "int"],
-        ["user_id", "int"],
-        ["total_cents", "int"],
-      ];
+      return [["id", "INTEGER PK"], ["user_id", "INTEGER FK"], ["total_cents", "INTEGER"], ["placed_at", "TIMESTAMP"]];
     case "products":
-      return [
-        ["id", "int"],
-        ["name", "text"],
-        ["price_cents", "int"],
-      ];
+      return [["id", "INTEGER PK"], ["sku", "TEXT"], ["name", "TEXT"], ["price_cents", "INTEGER"]];
+    case "events":
+      return [["id", "INTEGER PK"], ["name", "TEXT"], ["user_id", "INTEGER"], ["occurred_at", "TIMESTAMP"]];
     case "sessions":
-      return [
-        ["token", "text"],
-        ["user_id", "int"],
-        ["expires_at", "timestamp"],
-      ];
+      return [["id", "INTEGER PK"], ["user_id", "INTEGER"], ["started_at", "TIMESTAMP"], ["duration_s", "INTEGER"]];
     default:
       return [];
   }
@@ -254,25 +256,27 @@ function rowsFor(table: string): string[][] {
   switch (table) {
     case "users":
       return [
-        ["1", "alice@example.com", "2026-01-02 10:00:00"],
-        ["2", "bob@example.com", "2026-01-03 11:00:00"],
-        ["3", "cleo@example.com", "2026-01-04 12:00:00"],
+        ["1", "Ada Lovelace", "ada@example.com", "2024-01-03"],
+        ["2", "Grace Hopper", "grace@example.com", "2024-01-09"],
+        ["3", "Alan Turing", "alan@example.com", "2024-02-14"],
       ];
     case "orders":
       return [
-        ["1", "1", "4200"],
-        ["2", "2", "1999"],
+        ["101", "1", "4299", "2024-03-01"],
+        ["102", "2", "1500", "2024-03-02"],
       ];
     case "products":
       return [
-        ["1", "Widget", "999"],
-        ["2", "Gadget", "2999"],
+        ["1", "SKU-100", "Keyboard", "7999"],
+        ["2", "SKU-200", "Mouse", "2999"],
+      ];
+    case "events":
+      return [
+        ["1", "page_view", "1", "09:00:01"],
+        ["2", "click", "1", "09:00:04"],
       ];
     case "sessions":
-      return [
-        ["tok_a", "1", "2026-02-01 00:00:00"],
-        ["tok_b", "2", "2026-02-02 00:00:00"],
-      ];
+      return [["1", "1", "08:59:50", "612"]];
     default:
       return [];
   }
@@ -289,30 +293,38 @@ function fmtCol([name, ty]: [string, string]): string {
   return `${name.padEnd(16)}${ty}`;
 }
 
-function buildSchemaDiff(table: string): { left: string; right: string; hunks: DiffHunk[] } {
+/** `db_client_app.rs`'s `schema_columns_modified`: type-change the first non-PK column, drop the last, add two. */
+function schemaColumnsModified(table: string): [string, string][] {
   const cols = columnsFor(table);
-  if (cols.length === 0) return { left: "", right: "", hunks: [] };
+  if (cols.length === 0) return [];
+  const right = cols.map(([n, t]): [string, string] => [n, t]);
+  const idx = right.findIndex(([, ty]) => !ty.includes("PK"));
+  if (idx >= 0) {
+    const [name, ty] = right[idx];
+    right[idx] = [name, ty === "TEXT" ? "VARCHAR(255)" : ty === "TIMESTAMP" ? "TIMESTAMPTZ" : `${ty} NOT NULL`];
+  }
+  right.pop();
+  right.push(["updated_at", "TIMESTAMPTZ"], ["metadata", "JSONB"]);
+  return right;
+}
 
-  // Change the second column's type (the first is always `id`, this mock
-  // schema's own stand-in for a PK) rather than Rust's "first non-PK"
-  // search, since this port's `columnsFor` carries no PK marker to search.
-  const changedIdx = cols.length > 1 ? 1 : 0;
-  const [changedName, changedTy] = cols[changedIdx];
-  const newTy = changedTy === "text" ? "varchar(255)" : changedTy === "timestamp" ? "timestamptz" : `${changedTy} not null`;
-
-  const rows: DiffRow[] = cols.map(([name, ty], i): DiffRow => {
-    if (i === changedIdx) return { kind: "Changed", left: fmtCol([name, ty]), right: fmtCol([changedName, newTy]) };
-    if (i === cols.length - 1) return { kind: "Removed", left: fmtCol([name, ty]), right: null };
-    return { kind: "Same", left: fmtCol([name, ty]), right: fmtCol([name, ty]) };
+function buildSchemaDiff(table: string): { left: string; right: string; hunks: DiffHunk[] } {
+  const leftCols = columnsFor(table);
+  if (leftCols.length === 0) return { left: "", right: "", hunks: [] };
+  const rightCols = schemaColumnsModified(table);
+  const rightByName = new Map(rightCols);
+  const leftNames = new Set(leftCols.map(([n]) => n));
+  const rows: DiffRow[] = leftCols.map(([name, ty]): DiffRow => {
+    const rightTy = rightByName.get(name);
+    if (rightTy === undefined) return { kind: "Removed", left: fmtCol([name, ty]), right: null };
+    if (rightTy !== ty) return { kind: "Changed", left: fmtCol([name, ty]), right: fmtCol([name, rightTy]) };
+    return { kind: "Same", left: fmtCol([name, ty]), right: fmtCol([name, rightTy]) };
   });
-  rows.push({ kind: "Added", left: null, right: fmtCol(["updated_at", "timestamptz"]) });
-  rows.push({ kind: "Added", left: null, right: fmtCol(["metadata", "jsonb"]) });
-
-  const left = cols.map(fmtCol).join("\n");
-  const right = rows
-    .filter((r) => r.right !== null && r.right !== undefined)
-    .map((r) => r.right as string)
-    .join("\n");
+  for (const [name, ty] of rightCols) {
+    if (!leftNames.has(name)) rows.push({ kind: "Added", left: null, right: fmtCol([name, ty]) });
+  }
+  const left = leftCols.map(fmtCol).join("\n");
+  const right = rightCols.map(fmtCol).join("\n");
   return { left, right, hunks: [{ left_start: 1, right_start: 1, rows }] };
 }
 
@@ -321,13 +333,18 @@ function buildSchemaDiff(table: string): { left: string; right: string; hunks: D
 
 interface PerfRun {
   id: number;
-  table: string;
   ms: number;
 }
 
-function mockPerfRuns(tables: string[]): PerfRun[] {
-  const baseMs: Record<string, number> = { users: 12, orders: 21, products: 8, sessions: 15 };
-  return tables.map((table, i) => ({ id: i + 1, table, ms: baseMs[table] ?? 10 + i * 4 }));
+/** `mock/performance.ts::initialRuns`, as `db_client_app.rs`'s `PERF_INITIAL_RUN_MS`. */
+const PERF_INITIAL_RUN_MS = [42, 58, 39, 71, 64, 47, 83, 55];
+const PERF_MAX_RUNS = 10;
+
+/** `mock_next_run_ms`: loosely orbits the trailing average, deterministic in the history length. */
+function mockNextRunMs(history: PerfRun[]): number {
+  const avg = history.length === 0 ? 55 : history.reduce((sum, r) => sum + r.ms, 0) / history.length;
+  const jitter = (Math.sin(history.length * 1.37) + 1) * 0.5;
+  return Math.max(1, Math.round(avg * (0.7 + jitter * 0.6)));
 }
 
 // --- terminal tab: canned psql-style responses, ported 1:1 from
@@ -427,11 +444,12 @@ const MULTI_QUERY_RESULT_SETS: MultiQueryResultSet[] = [
   },
 ];
 
-// --- ER diagram: table boxes + FK edges, derived from the active
-// connection's own `columnsFor` -- no hardcoded per-connection layout.
-// A column named `<x>_id` (other than `id` itself) is treated as a FK to
-// `<x>s`, the same naive-pluralization convention this mock schema's own
-// table names already follow (`user_id` -> `users`). -----------------------
+// --- ER diagram: the Electron reference's `mock/er-diagram.ts` layout,
+// the same hand-placed design-space tables/edges `db_client_app.rs`'s own
+// `ER_TABLES`/`ER_EDGES` carry (users, orders, order_items, products) --
+// a fixed layout on an abstract 0..ER_DESIGN_WIDTH x 0..ER_DESIGN_HEIGHT
+// canvas that `erBaseScale` fits to whatever rect the widget paints into,
+// so one layout reads sensibly as both a pixel canvas and a TUI cell grid.
 
 interface ErColumn {
   name: string;
@@ -442,59 +460,134 @@ interface ErColumn {
 
 interface ErTable {
   name: string;
-  columns: ErColumn[];
   x: number;
   y: number;
+  width: number;
+  columns: ErColumn[];
 }
 
 interface ErEdge {
-  from: string;
-  to: string;
+  fromTable: string;
+  fromCol: string;
+  toTable: string;
+  toCol: string;
 }
 
-const ER_TABLE_W = 46;
-const ER_ROW_H = 3;
-const ER_HEADER_H = 3;
-const ER_GAP = 10;
+const ER_HEADER_H = 28;
+const ER_ROW_H = 22;
+const ER_PADDING_BOTTOM = 8;
+const ER_MARKER_GUTTER = 20;
+const ER_PIXEL_BASE_SCALE_FLOOR = 0.7;
+const ER_DESIGN_WIDTH = 940;
+const ER_DESIGN_HEIGHT = 520;
+const ER_DEFAULT_PAN = 4;
+const ER_MIN_ZOOM = 0.4;
+const ER_MAX_ZOOM = 2.5;
+const ER_PAN_STEP = 2;
+const ER_NAME_TYPE_GAP_CHARS = 2;
+const ER_SIDE_PAD_CHARS = 1;
+const ER_MARKER_GUTTER_CHARS = 3;
+const ER_MAX_CARD_WIDTH = 400;
 
-/**
- * One row of boxes, left to right -- this mock schema never has enough
- * tables (at most 4) to make a multi-row grid worth the extra vertical
- * space it would need in an already height-scarce TUI viewport (a
- * multi-row grid was tried first and clipped its second row off-screen).
- */
-function erTablesFor(tableNames: string[]): ErTable[] {
-  return tableNames.map((name, i) => {
-    const columns = columnsFor(name).map(([colName, type], j): ErColumn => ({
-      name: colName,
-      type,
-      pk: j === 0,
-      fk: colName.endsWith("_id") && colName !== "id",
-    }));
-    return { name, columns, x: i * (ER_TABLE_W + ER_GAP), y: 0 };
-  });
+function erCol(name: string, type: string, flag: "pk" | "fk" | "" = ""): ErColumn {
+  return { name, type, pk: flag === "pk", fk: flag === "fk" };
 }
 
-function erTableHeight(table: ErTable): number {
-  return ER_HEADER_H + table.columns.length * ER_ROW_H;
+const ER_TABLES: ErTable[] = [
+  {
+    name: "users", x: 40, y: 40, width: 190,
+    columns: [erCol("id", "INTEGER", "pk"), erCol("name", "TEXT"), erCol("email", "TEXT"), erCol("created_at", "TIMESTAMP")],
+  },
+  {
+    name: "orders", x: 360, y: 40, width: 200,
+    columns: [erCol("id", "INTEGER", "pk"), erCol("user_id", "INTEGER", "fk"), erCol("total_cents", "INTEGER"), erCol("placed_at", "TIMESTAMP")],
+  },
+  {
+    name: "order_items", x: 360, y: 280, width: 210,
+    columns: [erCol("id", "INTEGER", "pk"), erCol("order_id", "INTEGER", "fk"), erCol("product_id", "INTEGER", "fk"), erCol("quantity", "INTEGER")],
+  },
+  {
+    name: "products", x: 700, y: 280, width: 190,
+    columns: [erCol("id", "INTEGER", "pk"), erCol("sku", "TEXT"), erCol("name", "TEXT"), erCol("price_cents", "INTEGER")],
+  },
+];
+
+const ER_EDGES: ErEdge[] = [
+  { fromTable: "orders", fromCol: "user_id", toTable: "users", toCol: "id" },
+  { fromTable: "order_items", fromCol: "order_id", toTable: "orders", toCol: "id" },
+  { fromTable: "order_items", fromCol: "product_id", toTable: "products", toCol: "id" },
+];
+
+/** A card's design-space height, used only to decide which side an edge leaves from. */
+function erTableDesignHeight(t: ErTable): number {
+  return ER_HEADER_H + t.columns.length * ER_ROW_H + ER_PADDING_BOTTOM;
 }
 
-function erEdgesFor(tables: ErTable[]): ErEdge[] {
-  const names = new Set(tables.map((t) => t.name));
-  const edges: ErEdge[] = [];
-  for (const table of tables) {
-    for (const col of table.columns) {
-      if (!col.fk) continue;
-      const target = `${col.name.slice(0, -"_id".length)}s`;
-      if (names.has(target) && target !== table.name) edges.push({ from: table.name, to: target });
-    }
-  }
-  return edges;
+/** The narrowest already-scaled width that fits every column's name/type pair at `charW` (`er_min_card_width`). */
+function erMinCardWidth(t: ErTable, charW: number): number {
+  const maxName = Math.max(0, ...t.columns.map((c) => [...c.name].length));
+  const maxType = Math.max(0, ...t.columns.map((c) => [...c.type].length));
+  const needed = ER_SIDE_PAD_CHARS * 2 + ER_MARKER_GUTTER_CHARS + maxName + ER_NAME_TYPE_GAP_CHARS + maxType;
+  return Math.min(needed * charW, ER_MAX_CARD_WIDTH);
+}
+
+function erCardWidth(t: ErTable, scale: number, charW: number): number {
+  return Math.max(t.width * scale, erMinCardWidth(t, charW));
+}
+
+function erCardHeight(t: ErTable, scale: number, cellGrid: boolean): number {
+  const headerH = cellGrid ? 1 : ER_HEADER_H * scale;
+  const rowH = cellGrid ? 1 : ER_ROW_H * scale;
+  const padTop = Math.max(4 * scale, cellGrid ? 1 : 0);
+  const bottom = cellGrid ? 1 : ER_PADDING_BOTTOM * scale;
+  return headerH + padTop + t.columns.length * rowH + bottom;
+}
+
+function erColumnRowCenter(t: ErTable, colName: string, scale: number, cellGrid: boolean): number {
+  const idx = Math.max(0, t.columns.findIndex((c) => c.name === colName));
+  const headerH = cellGrid ? 1 : ER_HEADER_H * scale;
+  const rowH = cellGrid ? 1 : ER_ROW_H * scale;
+  const padTop = Math.max(4 * scale, cellGrid ? 1 : 0);
+  return headerH + padTop + idx * rowH + rowH / 2;
+}
+
+// --- helpers `db_client_app.rs` carries for the TUI Canvas painter's
+// whole-cell fast path: a rect whose four edges land on cell boundaries
+// and sit fully inside the clip paints as real cell backgrounds/borders;
+// anything fractional falls back to braille dithering. ----------------------
+
+interface Rect4 { x: number; y: number; width: number; height: number }
+
+function snapRectToWholeCells(r: Rect4): Rect4 {
+  const x0 = Math.round(r.x);
+  const y0 = Math.round(r.y);
+  const x1 = Math.round(r.x + r.width);
+  const y1 = Math.round(r.y + r.height);
+  return { x: x0, y: y0, width: Math.max(0, x1 - x0), height: Math.max(0, y1 - y0) };
+}
+
+function clipToCanvas(r: Rect4, w: number, h: number): Rect4 | null {
+  const x0 = Math.max(r.x, 0);
+  const y0 = Math.max(r.y, 0);
+  const x1 = Math.min(r.x + r.width, w);
+  const y1 = Math.min(r.y + r.height, h);
+  if (x1 <= x0 || y1 <= y0) return null;
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+function truncateToWidth(text: string, width: number, charW: number): string {
+  if (charW <= 0) return text;
+  const maxChars = Math.max(0, Math.floor(width / charW));
+  const chars = [...text];
+  if (chars.length <= maxChars) return text;
+  if (maxChars === 0) return "";
+  if (maxChars === 1) return chars[0];
+  return chars.slice(0, maxChars - 1).join("") + "…";
 }
 
 // --- Settings, field-for-field the same as `db_client_app.rs`'s own `AppSettings` ---
 
-const ROW_LIMIT_OPTIONS = [100, 500, 1000, 5000];
+const ROW_LIMIT_OPTIONS = [50, 100, 250, 500, 1000];
 
 interface AppSettings {
   rowLimit: number;
@@ -502,6 +595,40 @@ interface AppSettings {
   wordWrap: boolean;
   lineNumbers: boolean;
   connStringTemplate: string;
+}
+
+/** `db_client_app.rs`'s `app_theme()`: the reference's chrome colours, pinned so no widget falls back to a default hue. */
+const APP_THEME = {
+  background: "#090909",
+  surface_bg: "#191919",
+  input_bg: "#090909",
+  border_fg: "#3a3a3a",
+  accent_fg: "#0078d4",
+  accent_bg: "#0078d4",
+  // One shared chrome shade (the reference's `--color-chrome-bg`): the tab
+  // bar / activity bar paint `tab_bar_bg`, which would otherwise fall back
+  // to the default blue-grey. `separator` also strokes the command-center
+  // search box, so it gets the same neutral seam tone as every divider.
+  tab_bar_bg: "#191919",
+  separator: "#3a3a3a",
+};
+
+const COMMAND_CENTER_PX_HEIGHT = 34;
+
+const CONNECTION_TYPE_LABELS = ["SQLite", "Postgres", "MySQL"];
+
+interface NewConnDraft {
+  name: string;
+  typeIdx: number;
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  ssl: boolean;
+}
+
+function defaultNewConn(): NewConnDraft {
+  return { name: "", typeIdx: 1, host: "localhost", port: 5432, user: "", password: "", ssl: false };
 }
 
 function defaultSettings(): AppSettings {
@@ -518,40 +645,51 @@ function defaultSettings(): AppSettings {
 
 type TreePath = number[];
 
-const TABLE_ICON: Icon = { glyph: "\u{1F4CB}", fallback: "T" };
-const COLUMN_ICON: Icon = { glyph: "\u{1F539}", fallback: "c" };
-const CONNECTION_ICON: Icon = { glyph: "\u{1F5C4}", fallback: "DB" };
+const TABLE_ICON: Icon = { codicon: "table", fallback: "TBL" };
+const CONNECTION_ICON: Icon = { codicon: "database", fallback: "DB" };
 
-/** One row per table, one child row per column -- index-aligned with `tableNames`/`columnOf`. */
-function schemaRows(tableNames: string[], expanded: Set<number>): [TreeRow[], (string | null)[]] {
+const SCHEMA_ICON: Icon = { codicon: "folder", fallback: "DIR" };
+
+/** What a sidebar row stands for: a connection (`table` null, path length 1), its schema (length 2) or a table. */
+interface RowTarget {
+  conn: number;
+  table: string | null;
+}
+
+/**
+ * connection -> schema -> tables for every connection. Rows are expanded
+ * unless their path is in `collapsed`; the active table carries a trailing
+ * `*`. `targets` is index-aligned with the rows.
+ */
+function connectionRows(
+  conns: ConnectionDef[],
+  collapsed: Set<string>,
+  activeTable: string | null,
+): [TreeRow[], RowTarget[]] {
   const rows: TreeRow[] = [];
-  const owningTable: (string | null)[] = [];
-  tableNames.forEach((table, i) => {
-    const isExpanded = expanded.has(i);
-    rows.push({
-      path: [i],
-      indent: 0,
-      icon: TABLE_ICON,
-      text: plain(table),
-      badge: null,
-      is_expanded: isExpanded,
-    });
-    owningTable.push(null);
-    if (isExpanded) {
-      columnsFor(table).forEach(([name, type], j) => {
-        rows.push({
-          path: [i, j],
-          indent: 1,
-          icon: COLUMN_ICON,
-          text: plain(`${name}  ${type}`),
-          badge: null,
-          is_expanded: false,
-        });
-        owningTable.push(table);
+  const targets: RowTarget[] = [];
+  conns.forEach((conn, ci) => {
+    const connOpen = !collapsed.has(String(ci));
+    rows.push({ path: [ci], indent: 0, icon: CONNECTION_ICON, text: plain(conn.name), badge: null, is_expanded: connOpen, decoration: "Header" });
+    targets.push({ conn: ci, table: null });
+    if (!connOpen) return;
+    const schemaOpen = !collapsed.has(`${ci},0`);
+    rows.push({ path: [ci, 0], indent: 1, icon: SCHEMA_ICON, text: plain(conn.schema), badge: null, is_expanded: schemaOpen });
+    targets.push({ conn: ci, table: null });
+    if (!schemaOpen) return;
+    conn.tables.forEach((table, ti) => {
+      rows.push({
+        path: [ci, 0, ti],
+        indent: 2,
+        icon: TABLE_ICON,
+        text: plain(table === activeTable ? `${table} *` : table),
+        badge: null,
+        is_expanded: null,
       });
-    }
+      targets.push({ conn: ci, table });
+    });
   });
-  return [rows, owningTable];
+  return [rows, targets];
 }
 
 function pathsEqual(a: TreePath, b: TreePath): boolean {
@@ -581,21 +719,12 @@ function statusSegment(text: string, opts: { accent?: boolean; muted?: boolean }
 // --- ER diagram canvas: a `defineWidget` script widget (real precedent:
 // `examples/rating.ts`), not a plain `canvas` leaf -- a script widget's
 // own `WidgetEvent` only carries `Canvas` region clicks and `Key` presses
-// (confirmed in `../js/app/widget.ts`), no raw pointer drag/scroll, so
-// drag-to-pan/scroll-to-zoom (the Rust port's and Electron reference's
-// own mouse gestures) aren't reachable from a script widget in this
-// binding today -- a real, worth-naming Node-binding gap, distinct from
-// the already-filed quadraui#3403 (Canvas has no pan/zoom transform
-// *helper* on either binding; this is about event *delivery*, not the
-// transform math). Keyboard-driven pan/zoom (arrows pan, +/- zoom) is the
-// sanctioned substitute this widget uses instead -- a real, accessible
-// interaction, not a stand-in for the missing one. The app owns the
-// pan/zoom transform itself and recomputes it every frame, same model as
-// the Rust port's own `er_to_local`. ---------------------------------------
+// (quadraui#3423), so pan/zoom is keyboard-driven (arrows pan, +/- zoom)
+// instead of the Rust port's mouse drag/scroll. The app owns the
+// pan/zoom transform and every coordinate goes through `erToLocal`, same
+// model as `db_client_app.rs`'s own `er_to_local`. ---------------------------
 
 interface ErDiagramProps {
-  tables: ErTable[];
-  edges: ErEdge[];
   panX: number;
   panY: number;
   zoom: number;
@@ -603,19 +732,14 @@ interface ErDiagramProps {
   onZoom?: (factor: number) => void;
 }
 
-const ER_MIN_ZOOM = 0.4;
-const ER_MAX_ZOOM = 3.0;
-const ER_PAN_STEP = 2;
+const ER_BG: Color = { r: 30, g: 30, b: 30, a: 255 };
+const ER_FK_COLOR: Color = { r: 158, g: 106, b: 3, a: 255 };
+const ER_PK_COLOR: Color = { r: 77, g: 170, b: 252, a: 255 };
 
-function erBaseScale(props: ErDiagramProps, rect: { width: number; height: number }): number {
-  const maxX = Math.max(1, ...props.tables.map((t) => t.x + ER_TABLE_W));
-  const maxY = Math.max(1, ...props.tables.map((t) => t.y + erTableHeight(t)));
+function erBaseScale(rect: { width: number; height: number }, charW: number): number {
   if (rect.width <= 0 || rect.height <= 0) return 1;
-  return Math.max(0.05, Math.min(rect.width / maxX, rect.height / maxY));
-}
-
-function erToLocal(props: ErDiagramProps, scale: number, x: number, y: number): { x: number; y: number } {
-  return { x: x * scale + props.panX, y: y * scale + props.panY };
+  const pixelFloor = charW > 2 ? ER_PIXEL_BASE_SCALE_FLOOR : 0;
+  return Math.max(Math.min(rect.width / ER_DESIGN_WIDTH, rect.height / ER_DESIGN_HEIGHT), pixelFloor, 0.1);
 }
 
 const erDiagramSpec: WidgetSpec<ErDiagramProps> = {
@@ -624,56 +748,114 @@ const erDiagramSpec: WidgetSpec<ErDiagramProps> = {
   },
 
   paint(ctx: WidgetLayoutCtx, props: ErDiagramProps, rect: WidgetRect): WidgetPaint {
-    const scale = erBaseScale(props, rect) * props.zoom;
+    const charW = ctx.charWidth;
+    const cellGrid = ctx.lineHeight <= 1.5;
+    const scale = Math.max(erBaseScale(rect, charW) * props.zoom, 0.01);
+    const toLocal = (x: number, y: number) => ({ x: x * scale + props.panX, y: y * scale + props.panY });
+    const W = rect.width;
+    const H = rect.height;
+    const op = (o: unknown) => o as WidgetPaint["ops"][number];
     const ops: WidgetPaint["ops"] = [];
-    const byName = new Map(props.tables.map((t) => [t.name, t]));
+    const byName = new Map(ER_TABLES.map((t) => [t.name, t]));
 
-    for (const edge of props.edges) {
-      const from = byName.get(edge.from);
-      const to = byName.get(edge.to);
+    // Full-bounds fill first: on TUI an unfilled shape cell would show the
+    // frame-clear colour around braille-degraded lines (a visible seam).
+    ops.push(op({ Rect: { rect: snapRectToWholeCells({ x: 0, y: 0, width: W, height: H }), color: ER_BG } }));
+
+    for (const edge of ER_EDGES) {
+      const from = byName.get(edge.fromTable);
+      const to = byName.get(edge.toTable);
       if (!from || !to) continue;
-      const a = erToLocal(props, scale, from.x + ER_TABLE_W / 2, from.y + erTableHeight(from) / 2);
-      const b = erToLocal(props, scale, to.x + ER_TABLE_W / 2, to.y + erTableHeight(to) / 2);
-      ops.push({ Line: { from: a, to: b, color: { r: 90, g: 90, b: 90, a: 255 }, stroke_width: 1 } } as WidgetPaint["ops"][number]);
+      const fo = toLocal(from.x, from.y);
+      const to_ = toLocal(to.x, to.y);
+      const fw = erCardWidth(from, scale, charW);
+      const tw = erCardWidth(to, scale, charW);
+      const fh = erCardHeight(from, scale, cellGrid);
+      const th = erCardHeight(to, scale, cellGrid);
+      const dx = to.x + to.width / 2 - (from.x + from.width / 2);
+      const dy = to.y + erTableDesignHeight(to) / 2 - (from.y + erTableDesignHeight(from) / 2);
+      let a: { x: number; y: number };
+      let b: { x: number; y: number };
+      if (Math.abs(dx) >= Math.abs(dy)) {
+        const fy = fo.y + erColumnRowCenter(from, edge.fromCol, scale, cellGrid);
+        const ty = to_.y + erColumnRowCenter(to, edge.toCol, scale, cellGrid);
+        [a, b] = dx >= 0 ? [{ x: fo.x + fw, y: fy }, { x: to_.x, y: ty }] : [{ x: fo.x, y: fy }, { x: to_.x + tw, y: ty }];
+      } else {
+        const fx = fo.x + fw / 2;
+        const tx = to_.x + tw / 2;
+        [a, b] = dy >= 0 ? [{ x: fx, y: fo.y + fh }, { x: tx, y: to_.y }] : [{ x: fx, y: fo.y }, { x: tx, y: to_.y + th }];
+      }
+      const midX = (a.x + b.x) / 2;
+      ops.push(op({
+        Bezier: {
+          from: a, control1: { x: midX, y: a.y }, control2: { x: midX, y: b.y }, to: b,
+          color: { r: 90, g: 90, b: 90, a: 255 }, stroke_width: Math.max(1.5 * scale, 1),
+        },
+      }));
+      const r = Math.max(3 * scale, 1);
+      ops.push(op({ Ellipse: { center: a, radius_x: r, radius_y: r, color: ER_FK_COLOR } }));
+      ops.push(op({ Ellipse: { center: b, radius_x: r, radius_y: r, color: ER_PK_COLOR } }));
     }
 
-    for (const table of props.tables) {
-      const topLeft = erToLocal(props, scale, table.x, table.y);
-      const w = ER_TABLE_W * scale;
-      const h = erTableHeight(table) * scale;
-      const cardRect = { x: topLeft.x, y: topLeft.y, width: w, height: h };
-      ops.push({ Rect: { rect: cardRect, color: { r: 31, g: 31, b: 31, a: 255 } } } as WidgetPaint["ops"][number]);
-      ops.push({
-        StrokeRect: { rect: cardRect, color: { r: 60, g: 60, b: 60, a: 255 }, stroke_width: 1 },
-      } as WidgetPaint["ops"][number]);
-      const headerH = Math.min(ER_HEADER_H * scale, h);
-      ops.push({
-        Rect: {
-          rect: { x: cardRect.x, y: cardRect.y, width: w, height: headerH },
-          color: { r: 0, g: 120, b: 212, a: 255 },
+    for (const table of ER_TABLES) {
+      const tl = toLocal(table.x, table.y);
+      const card = { x: tl.x, y: tl.y, width: erCardWidth(table, scale, charW), height: erCardHeight(table, scale, cellGrid) };
+      if (!clipToCanvas(card, W, H)) continue;
+      const headerH = cellGrid ? Math.min(1, card.height) : Math.min(ER_HEADER_H * scale, card.height);
+      const header = { x: card.x, y: card.y, width: card.width, height: headerH };
+      const body = { x: card.x, y: card.y + headerH, width: card.width, height: Math.max(card.height - headerH, 0) };
+
+      const cardVis = clipToCanvas(card, W, H);
+      if (cardVis) {
+        ops.push(op({ RoundedRect: { rect: snapRectToWholeCells(cardVis), radius: Math.max(6 * scale, 1), color: { r: 31, g: 31, b: 31, a: 255 } } }));
+      }
+      // The border wraps the body only: a box-drawing line through a solid
+      // header reads as a seam in a character grid.
+      const bodyVis = clipToCanvas(body, W, H);
+      if (bodyVis) {
+        ops.push(op({ StrokeRect: { rect: snapRectToWholeCells(bodyVis), color: { r: 60, g: 60, b: 60, a: 255 }, stroke_width: 1 } }));
+      }
+      const headerVis = clipToCanvas(header, W, H);
+      if (headerVis) {
+        ops.push(op({ Rect: { rect: snapRectToWholeCells(headerVis), color: { r: 0, g: 120, b: 212, a: 255 } } }));
+      }
+      ops.push(op({
+        StyledTextRun: {
+          rect: { x: header.x + 8 * scale, y: header.y, width: Math.max(header.width - 16 * scale, 1), height: header.height },
+          text: table.name, color: { r: 255, g: 255, b: 255, a: 255 }, role: "Chrome", italic: false, size: null,
         },
-      } as WidgetPaint["ops"][number]);
-      ops.push({
-        TextRun: {
-          rect: { x: cardRect.x + ctx.charWidth * 0.5, y: cardRect.y, width: w, height: headerH },
-          text: table.name,
-          color: { r: 255, g: 255, b: 255, a: 255 },
-        },
-      } as WidgetPaint["ops"][number]);
+      }));
+
+      const rowH = cellGrid ? 1 : ER_ROW_H * scale;
+      const gutterW = ER_MARKER_GUTTER * scale;
+      const padTop = Math.max(4 * scale, cellGrid ? 1 : 0);
       table.columns.forEach((col, i) => {
-        const rowY = cardRect.y + headerH + i * ER_ROW_H * scale;
-        const marker = col.pk ? "\u{1f511} " : col.fk ? "\u{21b3} " : "";
-        ops.push({
+        const rowY = body.y + padTop + i * rowH;
+        if (i % 2 === 1) {
+          ops.push(op({
+            Rect: {
+              rect: snapRectToWholeCells({ x: card.x + 1, y: rowY, width: Math.max(card.width - 2, 0), height: rowH }),
+              color: { r: 255, g: 255, b: 255, a: 5 },
+            },
+          }));
+        }
+        const marker = col.pk ? "\u{1f511}" : col.fk ? "\u{21b3}" : "";
+        const nameColor = col.pk ? ER_PK_COLOR : col.fk ? ER_FK_COLOR : { r: 204, g: 204, b: 204, a: 255 };
+        if (marker) {
+          ops.push(op({ TextRun: { rect: { x: card.x + 8 * scale, y: rowY, width: gutterW, height: rowH }, text: marker, color: nameColor } }));
+        }
+        const nameX = card.x + 8 * scale + gutterW;
+        const nameW = Math.max(card.width * 0.6 - 8 * scale - gutterW, 1);
+        ops.push(op({
+          TextRun: { rect: { x: nameX, y: rowY, width: nameW, height: rowH }, text: truncateToWidth(col.name, nameW, charW), color: nameColor },
+        }));
+        const typeW = Math.max(card.width * 0.4 - 8 * scale, 1);
+        ops.push(op({
           TextRun: {
-            rect: { x: cardRect.x + ctx.charWidth * 0.5, y: rowY, width: w, height: ER_ROW_H * scale },
-            text: `${marker}${col.name}`,
-            color: col.pk
-              ? { r: 77, g: 170, b: 252, a: 255 }
-              : col.fk
-                ? { r: 229, g: 170, b: 60, a: 255 }
-                : { r: 204, g: 204, b: 204, a: 255 },
+            rect: { x: card.x + card.width * 0.6, y: rowY, width: typeW, height: rowH },
+            text: truncateToWidth(col.type, typeW, charW), color: { r: 157, g: 157, b: 157, a: 255 },
           },
-        } as WidgetPaint["ops"][number]);
+        }));
       });
     }
     return { ops };
@@ -697,14 +879,43 @@ const ErDiagram = defineWidget<ErDiagramProps>(erDiagramSpec);
 
 // --- the app ----------------------------------------------------------------
 
+const OUTPUT_MAX_LINES = 200;
+const PANEL_CONNECTIONS = "panel:connections";
+const PANEL_SEARCH = "panel:search";
+const PANEL_HISTORY = "panel:history";
+const PANEL_EXTENSIONS = "panel:extensions";
+const SETTINGS_ITEM = "panel:settings";
+const BOTTOM_OUTPUT_TAB = "bottom:output";
+const BOTTOM_TERMINAL_TAB = "bottom:terminal";
+
+/** Chrome recipe: activity bar + sidebar + tabbed Output/Terminal panel. */
+const SHELL_CONFIG = {
+  title: "quadraui SQL",
+  panels: [
+    { id: PANEL_CONNECTIONS, icon: "D", tooltip: "Database Explorer", title: "EXPLORER" },
+    { id: PANEL_SEARCH, icon: "F", tooltip: "Search", title: "SEARCH" },
+    { id: PANEL_HISTORY, icon: "H", tooltip: "Query History", title: "QUERY HISTORY" },
+    { id: PANEL_EXTENSIONS, icon: "E", tooltip: "Extensions", title: "EXTENSIONS" },
+  ],
+  bottom_items: [{ id: SETTINGS_ITEM, icon: "S", tooltip: "Settings", title: "SETTINGS" }],
+  bottom_panel: {
+    tabs: [
+      { id: BOTTOM_OUTPUT_TAB, label: "OUTPUT" },
+      { id: BOTTOM_TERMINAL_TAB, label: "TERMINAL" },
+    ],
+    active_tab_id: BOTTOM_OUTPUT_TAB,
+    height_fraction: 0.3,
+  },
+};
+
 class DbClientApp {
-  connections = CONNECTIONS;
+  connections: ConnectionDef[] = [...CONNECTIONS];
   connectionIdx = 0;
   comboText = CONNECTIONS[0].name;
   comboOpen = false;
   comboHighlighted: number | null = null;
-  expandedTables = new Set<number>([0]);
-  treeCursor: TreePath = [0];
+  collapsedPaths = new Set<string>();
+  treeCursor: TreePath = [0, 0, 0];
   selectedTable: string | null = null;
   sidebarViewMode: "Tree" | "Grid" = "Tree";
 
@@ -714,7 +925,15 @@ class DbClientApp {
 
   queryColumns: ColumnDescriptor[] = [];
   queryRows: DataRow[] = [];
+  resultsSelected = 0;
   columnOverrides: (number | null)[] = [];
+
+  autoRun = false;
+  /** True once `runNative` has been asked for: sizes the command center / menu bar for a pixel host. */
+  pixelHost = false;
+
+  newConnOpen = false;
+  newConn = defaultNewConn();
 
   settingsOpen = false;
   settings: AppSettings = defaultSettings();
@@ -728,9 +947,11 @@ class DbClientApp {
   diffScrollOffset = 0;
   diffFocusedPane: "Left" | "Right" = "Left";
   performanceOpen = false;
+  perfRuns: PerfRun[] = PERF_INITIAL_RUN_MS.map((ms, i) => ({ id: i + 1, ms }));
+  perfRunSeq = PERF_INITIAL_RUN_MS.length;
   erDiagramOpen = false;
-  erPanX = 10;
-  erPanY = 10;
+  erPanX = ER_DEFAULT_PAN;
+  erPanY = ER_DEFAULT_PAN;
   erZoom = 1;
 
   openTabs: string[] = [];
@@ -750,24 +971,50 @@ class DbClientApp {
   exportDestination = "~/Downloads";
   exportProgressPct = 0;
 
-  message = "";
+  /** Last status line; every change is also appended to the Output tab. */
+  private _message = "";
+  outputLog: string[] = [];
+  get message(): string {
+    return this._message;
+  }
+  set message(value: string) {
+    this._message = value;
+    if (value !== "") {
+      this.outputLog.push(value);
+      if (this.outputLog.length > OUTPUT_MAX_LINES) this.outputLog.splice(0, this.outputLog.length - OUTPUT_MAX_LINES);
+    }
+  }
+  /** Sidebar panel the activity bar has selected. */
+  activePanel: string = PANEL_CONNECTIONS;
+  /** Bottom-panel tab the tab strip has selected. */
+  bottomTab: string = BOTTOM_OUTPUT_TAB;
   app: InstanceType<typeof App>;
 
   constructor(width = 100, height = 30) {
-    this.app = new App(width, height, {
+    this.app = new ShellApp(width, height, {
       view: () => this._view(),
       onEvent: (event: unknown) => this.onEvent(event),
+      shell: {
+        config: SHELL_CONFIG,
+        sidebarView: () => this._sidebarView(),
+        bottomPanelView: () => this._bottomPanelView(),
+        onShellEvent: (event: unknown) => this._onShellEvent(event),
+        onBottomPanelEvent: (event: unknown) => this._onBottomPanelEvent(event),
+      },
     });
-    this.app.qui.setTheme({
-      background: "#090909",
-      surface_bg: "#191919",
-      input_bg: "#090909",
-      border_fg: "#3a3a3a",
-      accent_fg: "#3498db",
-      accent_bg: "#3498db",
-      separator: "#3a3a3a",
-    });
+    this.app.qui.setTheme(APP_THEME);
     this._openTable("users", false);
+  }
+
+  /**
+   * Opt into guessing Nerd Font availability from the OS, like the Rust
+   * port's `with_os_nerd_fonts_guess`: Linux/macOS terminals commonly carry
+   * a patched font, Windows terminal fonts don't. Opt-in and off by default
+   * so headless tests keep asserting on the plain fallback labels.
+   */
+  enableNerdFontsGuess(): this {
+    this.app.qui.setNerdFonts(process.platform !== "win32");
+    return this;
   }
 
   private get _connection(): ConnectionDef {
@@ -776,8 +1023,8 @@ class DbClientApp {
 
   // --- schema tree ----------------------------------------------------------
 
-  private _rows(): [TreeRow[], (string | null)[]] {
-    return schemaRows(this._connection.tables, this.expandedTables);
+  private _rows(): [TreeRow[], RowTarget[]] {
+    return connectionRows(this.connections, this.collapsedPaths, this.selectedTable);
   }
 
   private _selectConnection(name: string): void {
@@ -786,8 +1033,7 @@ class DbClientApp {
     const idx = this.connections.findIndex((c) => c.name === name);
     if (idx === -1) return;
     this.connectionIdx = idx;
-    this.expandedTables = new Set([0]);
-    this.treeCursor = [0];
+    this.treeCursor = [idx, 0, 0];
     this._openTable(this._connection.tables[0] ?? null, false);
     this.message = `switched to ${name}`;
     this._pushToast(`Connected: ${name}`, "Success");
@@ -810,15 +1056,25 @@ class DbClientApp {
   }
 
   private _toggleExpand(path: TreePath): void {
-    if (path.length !== 1) return;
-    const [i] = path;
-    if (this.expandedTables.has(i)) this.expandedTables.delete(i);
-    else this.expandedTables.add(i);
+    if (path.length >= 3) return;
+    const key = path.join(",");
+    if (this.collapsedPaths.has(key)) this.collapsedPaths.delete(key);
+    else this.collapsedPaths.add(key);
   }
 
   private _openTableAtPath(path: TreePath): void {
-    const table = this._connection.tables[path[0]];
-    if (table !== undefined) this._openTable(table, true);
+    if (path.length < 3) {
+      this._toggleExpand(path);
+      return;
+    }
+    const conn = this.connections[path[0]];
+    const table = conn?.tables[path[2]];
+    if (table === undefined) return;
+    if (path[0] !== this.connectionIdx) {
+      this.connectionIdx = path[0];
+      this.comboText = conn.name;
+    }
+    this._openTable(table, true);
   }
 
   private _openTable(table: string | null, moveCursor: boolean): void {
@@ -838,8 +1094,9 @@ class DbClientApp {
     } else {
       this.activeTabIdx = existing;
     }
-    this.queryColumns = columnsFor(table).map(([name]) => ({ title: name, width: { Flex: 1.0 } }));
+    this.queryColumns = columnsFor(table).map(([name]) => ({ title: name.toUpperCase(), width: { Flex: 1.0 } }));
     this.queryRows = rowsFor(table).map((cells) => ({ cells: cells.map(plain) }));
+    this.resultsSelected = 0;
     this.columnOverrides = this.queryColumns.map(() => null);
     const sql = `SELECT * FROM ${table} LIMIT ${this.settings.rowLimit};`;
     this.sqlLines = [sql];
@@ -847,7 +1104,7 @@ class DbClientApp {
     this.cursorCol = sql.length;
     if (moveCursor) {
       const i = this._connection.tables.indexOf(table);
-      if (i !== -1) this.treeCursor = [i];
+      if (i !== -1) this.treeCursor = [this.connectionIdx, 0, i];
     }
     this.message = `opened ${table}`;
   }
@@ -903,6 +1160,8 @@ class DbClientApp {
           is_active: i === this.activeTabIdx,
           is_closable: true,
         })),
+        // The active tab's accent indicator (TUI underline, pixel top bar).
+        active_accent: ACCENT,
       },
       true,
     );
@@ -920,6 +1179,7 @@ class DbClientApp {
     const line = this.sqlLines[this.cursorLine];
     this.sqlLines[this.cursorLine] = line.slice(0, this.cursorCol) + ch + line.slice(this.cursorCol);
     this.cursorCol += 1;
+    this._afterEdit();
   }
 
   private _editorBackspace(): void {
@@ -927,6 +1187,130 @@ class DbClientApp {
     const line = this.sqlLines[this.cursorLine];
     this.sqlLines[this.cursorLine] = line.slice(0, this.cursorCol - 1) + line.slice(this.cursorCol);
     this.cursorCol -= 1;
+    this._afterEdit();
+  }
+
+  private _afterEdit(): void {
+    if (this.autoRun) this._runQuery();
+  }
+
+  /** `db_client_app.rs`'s `format_sql`: upper-case SQL keywords, collapse whitespace runs. */
+  /** Loads a dropped `.sql` file's text into the editor; the first `.sql` path wins. */
+  private _loadSqlFile(filePath: string): void {
+    try {
+      const contents: string = nodeFs.readFileSync(filePath, "utf8");
+      this.sqlLines = contents.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+      this.cursorLine = this.sqlLines.length - 1;
+      this.cursorCol = this.sqlLines[this.cursorLine].length;
+      this.message = `loaded ${filePath}`;
+    } catch (err) {
+      this.message = `failed to load ${filePath}: ${(err as Error).message}`;
+    }
+  }
+
+  private _formatSql(): void {
+    const KEYWORDS = new Set([
+      "select", "from", "where", "order", "by", "limit", "insert", "into", "values", "update", "set",
+      "delete", "join", "on", "group", "having", "and", "or", "not", "null", "as",
+    ]);
+    this.sqlLines = this.sqlLines.map((line) =>
+      line
+        .split(/\s+/)
+        .filter((w) => w.length > 0)
+        .map((word) => {
+          const lower = word.toLowerCase();
+          const bare = lower.replace(/;+$/, "");
+          return KEYWORDS.has(bare) ? bare.toUpperCase() + lower.slice(bare.length) : word;
+        })
+        .join(" "),
+    );
+    this.cursorLine = Math.min(this.cursorLine, this.sqlLines.length - 1);
+    this.cursorCol = Math.min(this.cursorCol, this.sqlLines[this.cursorLine].length);
+    this.message = "formatted SQL";
+  }
+
+  // --- new connection pane (the Rust port's dialog; this App layer has no
+  // Dialog node, so it swaps the body like Settings does) -------------------
+
+  private _openNewConnection(): void {
+    this._closeAllPanes();
+    this.newConn = defaultNewConn();
+    this.newConnOpen = true;
+  }
+
+  private _connectNewConnection(): void {
+    const d = this.newConn;
+    if (d.name.trim() === "") {
+      this._pushToast("Connection needs a name", "Error");
+      return;
+    }
+    const type = CONNECTION_TYPE_LABELS[d.typeIdx] ?? "Postgres";
+    const user = d.user.trim();
+    const label =
+      `${d.name.trim()} (${type} ${user === "" ? "" : `${user}@`}${d.host.trim()}:${Math.round(d.port)}` +
+      `${d.ssl ? ", SSL" : ""}${d.password === "" ? "" : ", auth"})`;
+    this.newConnOpen = false;
+    this.connections = [...this.connections, { name: label, connType: type, schema: "public", tables: [], ssl: d.ssl }];
+    this._selectConnection(label);
+  }
+
+  private _newConnectionLeaf(): Renderable {
+    const d = this.newConn;
+    const radio: FormFieldSpec = {
+      id: "db:newconn:type",
+      callbacks: {},
+      build: (fieldId: string) => ({
+        id: fieldId,
+        label: plain("Type"),
+        kind: {
+          RadioGroup: {
+            id: fieldId,
+            options: CONNECTION_TYPE_LABELS.map((label) => ({ id: `conn-type:${label.toLowerCase()}`, label })),
+            selected: d.typeIdx,
+            inline: true,
+          },
+        },
+      }),
+    };
+    const port: FormFieldSpec = {
+      id: "db:newconn:port",
+      callbacks: {},
+      build: (fieldId: string) => ({
+        id: fieldId,
+        label: plain("Port"),
+        kind: { NumberInput: { id: fieldId, value: d.port, min: 1, max: 65535, step: 1, precision: 0 } },
+      }),
+    };
+    const form = Form(
+      [
+        TextInputField("Name", d.name, {
+          id: "db:newconn:name",
+          placeholder: "My database",
+          onChange: (v: string) => (this.newConn.name = v),
+        }),
+        radio,
+        TextInputField("Host", d.host, { id: "db:newconn:host", onChange: (v: string) => (this.newConn.host = v) }),
+        port,
+        TextInputField("User", d.user, { id: "db:newconn:user", onChange: (v: string) => (this.newConn.user = v) }),
+        PasswordField("Password", d.password, { id: "db:newconn:password", onChange: (v: string) => (this.newConn.password = v) }),
+        ToggleField("SSL", d.ssl, { id: "db:newconn:ssl", onChange: (v: boolean) => (this.newConn.ssl = v) }),
+      ],
+      { id: "db:newconn:form", hasFocus: true },
+    );
+    const buttons = Row(
+      [
+        Button("Connect", { id: "db:newconn:connect", size: "content", onClick: () => this._connectNewConnection() }),
+        Button("Cancel", { id: "db:newconn:cancel", size: "content", onClick: () => (this.newConnOpen = false) }),
+      ],
+      { size: "content" },
+    );
+    return Column([form, buttons]);
+  }
+
+  private _onNewConnFormEvent(fieldId: string, ev: Record<string, unknown>): void {
+    if ("RadioChanged" in ev) this.newConn.typeIdx = (ev.RadioChanged as { selected: number }).selected;
+    else if ("NumberChanged" in ev) this.newConn.port = (ev.NumberChanged as { value: number }).value;
+    else if ("NumberCommitted" in ev) this.newConn.port = (ev.NumberCommitted as { value: number }).value;
   }
 
   private _editorMove(delta: number): void {
@@ -963,16 +1347,23 @@ class DbClientApp {
   private _paletteActions(): { label: string; run: () => void }[] {
     const actions: { label: string; run: () => void }[] = [];
     if (this.selectedTable !== null) actions.push({ label: "Run query", run: () => this._runQuery() });
-    for (const table of this._connection.tables) {
-      actions.push({ label: table, run: () => this._openTable(table, true) });
-    }
-    actions.push({ label: "Save query", run: () => (this.message = "query saved") });
+    actions.push({ label: "Format SQL", run: () => this._formatSql() });
+    actions.push({ label: "New connection", run: () => this._openNewConnection() });
     actions.push({ label: "Compare schema...", run: () => this._openSchemaDiff() });
-    actions.push({ label: "Open Performance tab", run: () => this._openPerformance() });
     actions.push({ label: "Open ER diagram", run: () => this._openErDiagram() });
-    actions.push({ label: "Open Terminal", run: () => this._openTerminal() });
-    actions.push({ label: "Open multi-statement results", run: () => this._openMultiQuery() });
+    actions.push({ label: "New Query (multi-statement)", run: () => this._openMultiQuery() });
+    actions.push({ label: "Open Performance tab", run: () => this._openPerformance() });
     actions.push({ label: "Export results...", run: () => this._openExportWizard() });
+    actions.push({ label: "Open Terminal", run: () => this._openTerminal() });
+    // Every table of every connection, like the Rust port's palette.
+    const seen = new Set<string>();
+    for (const conn of CONNECTIONS) {
+      for (const table of conn.tables) {
+        if (seen.has(table)) continue;
+        seen.add(table);
+        actions.push({ label: table, run: () => this._openTable(table, true) });
+      }
+    }
     return actions;
   }
 
@@ -1026,6 +1417,7 @@ class DbClientApp {
     this.terminalOpen = false;
     this.multiQueryOpen = false;
     this.exportWizardOpen = false;
+    this.newConnOpen = false;
   }
 
   private _openSchemaDiff(): void {
@@ -1045,8 +1437,12 @@ class DbClientApp {
   private _openErDiagram(): void {
     this._closeAllPanes();
     this.erDiagramOpen = true;
-    this.erPanX = 10;
-    this.erPanY = 10;
+    this._resetErView();
+  }
+
+  private _resetErView(): void {
+    this.erPanX = ER_DEFAULT_PAN;
+    this.erPanY = ER_DEFAULT_PAN;
     this.erZoom = 1;
   }
 
@@ -1105,22 +1501,26 @@ class DbClientApp {
     this.multiQueryOpen = true;
   }
 
+  /**
+   * One pane: a read-only header ("Result Set N -- table · K rows", the
+   * Rust port's own `build_multiquery_pane_msv` label) above a bordered,
+   * striped `Table` with uppercase column titles. Rust paints the table
+   * into a `MultiSectionView` `Custom` body; this binding's wire has no
+   * way to host a table there, so the header is its own one-row bar.
+   */
   private _multiQueryPane(set: MultiQueryResultSet, idx: number): Renderable {
-    const items = set.rows.map((row) => ({ text: plain(row.join("  |  ")) }));
-    return rawLeaf("multi_section_view", `db:multiquery:msv:${idx}`, {
-      axis: "Vertical",
-      scroll_mode: "WholePanel",
-      allow_collapse: true,
-      allow_resize: false,
-      sections: [
-        {
-          id: `set-${idx}`,
-          header: { title: plain(`${set.label} (${set.rows.length} rows)`), show_chevron: true },
-          body: { List: { id: `db:multiquery:list:${idx}`, items, selected_idx: 0 } },
-          size: "EqualShare",
-        },
-      ],
-    });
+    const n = set.rows.length;
+    const header = StatusBar(
+      [statusSegment(` ${set.label} \u00b7 ${n} ${n === 1 ? "row" : "rows"} `, { muted: true })],
+      [],
+      { id: `db:multiquery:header:${idx}`, size: "content" },
+    );
+    const table = Table(
+      set.columns.map((name) => ({ title: name.toUpperCase(), width: { Flex: 1.0 } })),
+      set.rows.map((cells) => ({ cells: cells.map(plain) })),
+      { id: `db:multiquery:table:${idx}`, striped: true, bordered: true },
+    );
+    return Column([header, table]);
   }
 
   private _multiQueryLeaf(): Renderable {
@@ -1265,8 +1665,8 @@ class DbClientApp {
       }), form];
       buttons = Row(
         [
-          Button("Cancel", { id: "db:export:cancel", onClick: () => this._cancelExportWizard() }),
-          Button("Next", { id: "db:export:next", onClick: () => (this.exportStep = "Destination") }),
+          Button("Cancel", { id: "db:export:cancel", size: "content", onClick: () => this._cancelExportWizard() }),
+          Button("Next", { id: "db:export:next", size: "content", onClick: () => (this.exportStep = "Destination") }),
         ],
         { size: "content" },
       );
@@ -1282,14 +1682,14 @@ class DbClientApp {
           [],
           { id: "db:export:dest-summary-2", size: "content" },
         ),
-        Row([Button("Browse...", { id: "db:export:browse", onClick: () => this._browseExportDestination() })], {
+        Row([Button("Browse...", { id: "db:export:browse", size: "content", onClick: () => this._browseExportDestination() })], {
           size: "content",
         }),
       ];
       buttons = Row(
         [
-          Button("Back", { id: "db:export:back", onClick: () => (this.exportStep = "Format") }),
-          Button("Export", { id: "db:export:start", onClick: () => this._startExportRun() }),
+          Button("Back", { id: "db:export:back", size: "content", onClick: () => (this.exportStep = "Format") }),
+          Button("Export", { id: "db:export:start", size: "content", onClick: () => this._startExportRun() }),
         ],
         { size: "content" },
       );
@@ -1311,6 +1711,7 @@ class DbClientApp {
       buttons = Row(
         [
           Button(this.exportProgressPct >= 100 ? "Done" : "Exporting...", {
+            size: "content",
             id: "db:export:finish",
             onClick: () => this._finishExportWizard(),
           }),
@@ -1345,10 +1746,25 @@ class DbClientApp {
     });
   }
 
+  /**
+   * Appends one simulated run and evicts the oldest past `PERF_MAX_RUNS`
+   * (`finish_perf_run`). The Rust port delays this by ~7 ticks behind a
+   * spinner; this App layer has no tick hook, so the bar lands at once.
+   */
+  private _runBenchmark(): void {
+    const ms = mockNextRunMs(this.perfRuns);
+    this.perfRunSeq += 1;
+    this.perfRuns.push({ id: this.perfRunSeq, ms });
+    if (this.perfRuns.length > PERF_MAX_RUNS) this.perfRuns.shift();
+    this.message = `benchmark run complete: ${ms}ms`;
+  }
+
   private _performanceLeaf(): Renderable {
-    const runs = mockPerfRuns(this._connection.tables);
+    const runs = this.perfRuns;
     const data = runs.map((r) => r.ms);
-    return rawLeaf(
+    const avg = runs.length === 0 ? 0 : Math.floor(runs.reduce((sum, r) => sum + r.ms, 0) / runs.length);
+    const last = runs.length === 0 ? 0 : runs[runs.length - 1].ms;
+    const chart = rawLeaf(
       "chart",
       "db:perf-chart",
       {
@@ -1363,16 +1779,24 @@ class DbClientApp {
         show_legend: false,
       },
     );
+    const band = Row(
+      [
+        Button("Run benchmark", { id: "db:perf-run", size: "content", onClick: () => this._runBenchmark() }),
+        StatusBar(
+          [statusSegment(` ${runs.length} runs \u00b7 avg ${avg}ms \u00b7 last ${last}ms `, { muted: true })],
+          [],
+          { id: "db:perf-summary", size: "content" },
+        ),
+      ],
+      { size: "content" },
+    );
+    return Column([band, chart]);
   }
 
   private _erDiagramLeaf(): Renderable {
-    const tables = erTablesFor(this._connection.tables);
-    const edges = erEdgesFor(tables);
     return ErDiagram({
       id: "db:er-diagram",
       focusable: true,
-      tables,
-      edges,
       panX: this.erPanX,
       panY: this.erPanY,
       zoom: this.erZoom,
@@ -1386,8 +1810,20 @@ class DbClientApp {
     });
   }
 
+  /** Back + the "Reset view" button + the pan/zoom hint, like `db_client_app.rs`'s own ER band. */
+  private _erBand(): Renderable {
+    return Row(
+      [
+        Button("\u2190 Back (ER diagram)", { id: "db:pane-back", size: "content", onClick: () => this._closeAllPanes() }),
+        Button("Reset view", { id: "er:reset-view", size: "content", variant: "Secondary", onClick: () => this._resetErView() }),
+        StatusBar([statusSegment(" Arrows pan \u00b7 +/- zoom ", { muted: true })], [], { id: "db:er-hint", size: "content" }),
+      ],
+      { size: "content" },
+    );
+  }
+
   private _backBand(label: string): Renderable {
-    return Row([Button(`← Back (${label})`, { id: "db:pane-back", onClick: () => this._closeAllPanes() })], {
+    return Row([Button(`← Back (${label})`, { id: "db:pane-back", size: "content", onClick: () => this._closeAllPanes() })], {
       size: "content",
     });
   }
@@ -1485,7 +1921,10 @@ class DbClientApp {
         { id: "menu:help" },
       ),
     ];
-    return MenuBar(menus, { id: "db:menu-bar", onActivate: (itemId: string) => this._onMenuActivate(itemId) });
+    // macOS installs the menu bar into the OS menu bar; the painted leaf
+    // would still reserve a blank row, so a pixel host on macOS gives it none.
+    const size = this.pixelHost && process.platform === "darwin" ? 0 : "content";
+    return MenuBar(menus, { id: "db:menu-bar", size, onActivate: (itemId: string) => this._onMenuActivate(itemId) });
   }
 
   private _commandCenterLeaf(): Renderable {
@@ -1498,6 +1937,10 @@ class DbClientApp {
         search_label: `${this._connection.name} / ${this.selectedTable ?? "query"}`,
       },
       true,
+      // `CommandCenter::measure` reports no height on a pixel host ("a pixel
+      // host sizes the strip to its own title-bar row"), so Content would
+      // collapse it there; give it a title-bar-sized row instead.
+      this.pixelHost ? COMMAND_CENTER_PX_HEIGHT : undefined,
     );
   }
 
@@ -1552,6 +1995,40 @@ class DbClientApp {
     );
   }
 
+  // --- shell chrome -----------------------------------------------------------
+
+  private _onShellEvent(event: unknown): void {
+    const obj = event as Record<string, unknown>;
+    if ("PanelChanged" in obj) {
+      this.activePanel = (obj.PanelChanged as { panel_id: string }).panel_id;
+    } else if ("BottomItemClicked" in obj) {
+      if ((obj.BottomItemClicked as { id: string }).id === SETTINGS_ITEM) this._openSettings();
+    }
+  }
+
+  private _onBottomPanelEvent(event: unknown): void {
+    const obj = event as Record<string, unknown>;
+    if ("TabActivated" in obj) this.bottomTab = obj.TabActivated as string;
+  }
+
+  /** Body of the sidebar panel the activity bar selected. */
+  private _sidebarView(): Renderable {
+    if (this.activePanel === PANEL_CONNECTIONS) return this._sidebarLeaf();
+    const label: Record<string, string> = {
+      [PANEL_SEARCH]: "Search across queries",
+      [PANEL_HISTORY]: "Recent queries",
+      [PANEL_EXTENSIONS]: "Installed extensions",
+    };
+    return Column([Text(` ${label[this.activePanel] ?? this.activePanel}`), Text(" (nothing here yet)")]);
+  }
+
+  /** Body of the bottom-panel tab the tab strip selected. */
+  private _bottomPanelView(): Renderable {
+    if (this.bottomTab === BOTTOM_TERMINAL_TAB) return this._terminalLeaf();
+    const lines = this.outputLog.length === 0 ? ["(no output yet)"] : this.outputLog;
+    return Column(lines.slice(-20).map((line) => Text(` ${line}`)));
+  }
+
   private _sidebarLeaf(): Renderable {
     const toggle = this._viewToggleRow();
     if (this.sidebarViewMode === "Grid") {
@@ -1562,9 +2039,9 @@ class DbClientApp {
         onSelect: (idx: number) => this._selectConnection(this.connections[idx].name),
         onActivate: (idx: number) => this._selectConnection(this.connections[idx].name),
       });
-      return Column([toggle, grid]);
+      return Column([toggle, Text(" CONNECTIONS"), grid]);
     }
-    const [rows, owningTable] = this._rows();
+    const [rows, targets] = this._rows();
     const connectionNames = this.connections.map((c) => c.name);
     const combo = ComboBox(connectionNames, this.comboText, {
       id: "db:connection",
@@ -1592,12 +2069,13 @@ class DbClientApp {
       style: TREE_STYLE,
       onClick: (path: TreePath) => {
         this.treeCursor = path;
-        if (owningTable[this._rowIndex(rows, path)] === null) this._toggleExpand(path);
+        if (path.length < 3) this._toggleExpand(path);
       },
       onToggleExpand: (path: TreePath) => this._toggleExpand(path),
       onActivate: (path: TreePath) => this._openTableAtPath(path),
       onContextMenu: (path: TreePath, position: { x: number; y: number }) => {
-        const table = owningTable[this._rowIndex(rows, path)] ?? this._connection.tables[path[0]];
+        const table = targets[this._rowIndex(rows, path)]?.table;
+        if (table === null || table === undefined) return;
         this.app.actions.showOverlay(
           "context_menu",
           {
@@ -1610,7 +2088,7 @@ class DbClientApp {
         );
       },
     });
-    return Column([toggle, combo, tree]);
+    return Column([toggle, combo, Text(" CONNECTIONS"), tree]);
   }
 
   private _rowIndex(rows: TreeRow[], path: TreePath): number {
@@ -1620,9 +2098,16 @@ class DbClientApp {
   private _toolbarLeaf(): Renderable {
     return Row(
       [
-        Button("▶ Run", { id: "db:run", onClick: () => this._runQuery() }),
-        Button("\u{1F4BE} Save", { id: "db:save", onClick: () => (this.message = "query saved") }),
-        Button("⚙ Settings", { id: "db:settings", onClick: () => this._openSettings() }),
+        Button("Save", { id: "db:save", variant: "Ghost", onClick: () => (this.message = "query saved") }),
+        Button("\u25b6 Run", { id: "db:run", onClick: () => this._runQuery() }),
+        Button(this.autoRun ? "Auto-run \u2713" : "Auto-run", {
+          id: "db:autorun",
+          variant: "Ghost",
+          onClick: () => (this.autoRun = !this.autoRun),
+        }),
+        Button("Format", { id: "db:format", variant: "Ghost", onClick: () => this._formatSql() }),
+        Button("New Conn", { id: "db:new-conn", variant: "Ghost", onClick: () => this._openNewConnection() }),
+        Button("Export", { id: "db:export", variant: "Ghost", onClick: () => this._openExportWizard() }),
       ],
       { size: "content" },
     );
@@ -1631,6 +2116,7 @@ class DbClientApp {
   private _editorLeaf(): Renderable {
     return Editor(this.sqlLines.join("\n"), {
       id: "db:editor",
+      lineNumbers: this.settings.lineNumbers,
       cursor: { line: this.cursorLine, col: this.cursorCol },
     });
   }
@@ -1638,6 +2124,10 @@ class DbClientApp {
   private _resultsLeaf(): Renderable {
     return Table(this.queryColumns, this.queryRows, {
       id: "db:results",
+      bordered: true,
+      striped: true,
+      selected: this.queryRows.length === 0 ? undefined : this.resultsSelected,
+      onSelect: (idx: number) => (this.resultsSelected = idx),
       columnOverrides: this.columnOverrides,
       onColumnResized: (_col: number, overrides: (number | null)[]) => {
         this.columnOverrides = overrides;
@@ -1704,8 +2194,8 @@ class DbClientApp {
     );
     const buttons = Row(
       [
-        Button("Save", { id: "db:settings:save", onClick: () => this._saveSettings() }),
-        Button("Cancel", { id: "db:settings:cancel", onClick: () => this._cancelSettings() }),
+        Button("Save", { id: "db:settings:save", size: "content", onClick: () => this._saveSettings() }),
+        Button("Cancel", { id: "db:settings:cancel", size: "content", onClick: () => this._cancelSettings() }),
       ],
       { size: "content" },
     );
@@ -1717,6 +2207,14 @@ class DbClientApp {
     if (this.paletteOpen) {
       body = Split(this._paletteLeaf(), this._statusLeaf(), {
         id: "db:palette-outer",
+        orientation: "vertical",
+        ratio: 0.9,
+        firstMin: 3.0,
+        secondMin: 1.0,
+      });
+    } else if (this.newConnOpen) {
+      body = Split(this._newConnectionLeaf(), this._statusLeaf(), {
+        id: "db:newconn-outer",
         orientation: "vertical",
         ratio: 0.9,
         firstMin: 3.0,
@@ -1747,7 +2245,7 @@ class DbClientApp {
         secondMin: 1.0,
       });
     } else if (this.erDiagramOpen) {
-      body = Split(Column([this._backBand("ER diagram"), this._erDiagramLeaf()]), this._statusLeaf(), {
+      body = Split(Column([this._erBand(), this._erDiagramLeaf()]), this._statusLeaf(), {
         id: "db:er-diagram-outer",
         orientation: "vertical",
         ratio: 0.9,
@@ -1784,10 +2282,7 @@ class DbClientApp {
         orientation: "vertical",
         ratio: 0.4,
       });
-      const main = Split(this._sidebarLeaf(), Column([this._toolbarLeaf(), this._tabBarLeaf(), editorAndResults]), {
-        id: "db:main-split",
-        ratio: 0.25,
-      });
+      const main = Column([this._toolbarLeaf(), this._tabBarLeaf(), editorAndResults]);
       body = Split(main, this._statusLeaf(), {
         id: "db:outer",
         orientation: "vertical",
@@ -1818,6 +2313,13 @@ class DbClientApp {
     if (typeof event !== "object" || event === null) return false;
     const obj = event as Record<string, unknown>;
 
+    if ("FilesDropped" in obj) {
+      const { paths } = obj.FilesDropped as { paths: string[] };
+      const sql = paths.find((f) => f.toLowerCase().endsWith(".sql"));
+      if (sql !== undefined) this._loadSqlFile(sql);
+      return true;
+    }
+
     // Ctrl+K opens the palette globally -- "Palette, not CommandCenter" is
     // the Rust port's own module doc for why this isn't routed through
     // `CommandCenterTarget::Search` alone.
@@ -1827,6 +2329,11 @@ class DbClientApp {
         this._openPalette();
         return true;
       }
+    }
+
+    if (this.newConnOpen && "Form" in obj) {
+      const [fieldId, formEvent] = (obj as { Form: [string, Record<string, unknown>] }).Form;
+      this._onNewConnFormEvent(fieldId, formEvent);
     }
 
     if ("Palette" in obj) {
@@ -1869,7 +2376,7 @@ class DbClientApp {
       return true;
     }
 
-    if (this.terminalOpen && "KeyPressed" in obj) {
+    if ((this.terminalOpen || this.bottomTab === BOTTOM_TERMINAL_TAB) && "KeyPressed" in obj) {
       const key = (obj as { KeyPressed: { key: { Char?: string; Named?: string } } }).KeyPressed.key;
       if (typeof key.Char === "string") {
         this.terminalInput += key.Char;
@@ -1928,6 +2435,7 @@ class DbClientApp {
     if (name === null) return false;
     if (
       this.settingsOpen ||
+      this.newConnOpen ||
       this.paletteOpen ||
       this.schemaDiffOpen ||
       this.performanceOpen ||
@@ -1954,17 +2462,13 @@ class DbClientApp {
   }
 
   private _expandCursor(): void {
-    if (this.treeCursor.length === 1 && !this.expandedTables.has(this.treeCursor[0])) {
-      this.expandedTables.add(this.treeCursor[0]);
-    }
+    if (this.treeCursor.length < 3) this.collapsedPaths.delete(this.treeCursor.join(","));
   }
 
   private _collapseCursor(): void {
-    if (this.treeCursor.length === 1 && this.expandedTables.has(this.treeCursor[0])) {
-      this.expandedTables.delete(this.treeCursor[0]);
-    } else if (this.treeCursor.length === 2) {
-      this.treeCursor = [this.treeCursor[0]];
-    }
+    const path = this.treeCursor;
+    if (path.length < 3 && !this.collapsedPaths.has(path.join(","))) this.collapsedPaths.add(path.join(","));
+    else if (path.length > 1) this.treeCursor = path.slice(0, -1);
   }
 }
 
@@ -1979,18 +2483,20 @@ function runHeadless(db: DbClientApp): void {
 
 exports.DbClientApp = DbClientApp;
 exports.CONNECTIONS = CONNECTIONS;
+exports.APP_THEME = APP_THEME;
 exports.columnsFor = columnsFor;
 exports.rowsFor = rowsFor;
 exports.defaultSettings = defaultSettings;
-exports.schemaRows = schemaRows;
+exports.connectionRows = connectionRows;
 
 if (require.main === module) {
   const flags = new Set(process.argv.slice(2));
   const db = new DbClientApp();
 
   if (flags.has("--tui")) {
-    db.app.runTui();
+    db.enableNerdFontsGuess().app.runTui();
   } else if (flags.has("--native")) {
+    db.pixelHost = true;
     db.app.runNative("quadraui db client");
   } else {
     runHeadless(db);

@@ -17,6 +17,19 @@ function app(): InstanceType<typeof DbClientApp> {
   return new DbClientApp(100, 30);
 }
 
+/** Clicks the settings gear: the activity bar's bottom-pinned item, the last cell column-0..2 row above the frame's end. */
+function clickSettingsGear(h: ReturnType<typeof harness>): void {
+  const lines = h.screenLines();
+  for (let y = lines.length - 1; y >= 0; y--) {
+    const x = lines[y].slice(0, 3).indexOf("S");
+    if (x >= 0) {
+      h.clickAt(x, y);
+      return;
+    }
+  }
+  throw new Error(`no settings gear on the activity bar\n${h.screen()}`);
+}
+
 // --- schema tree ------------------------------------------------------------
 
 test("the schema tree lists the active connection's tables", () => {
@@ -25,48 +38,58 @@ test("the schema tree lists the active connection's tables", () => {
   h.assertText("users", "orders", "products");
 });
 
-test("Right expands the cursored table, revealing its columns", () => {
+test("the tree lists every connection -> schema -> tables, with the active table starred", () => {
   const db = app();
   const h = harness(db.app);
-  db.expandedTables.clear();
-  db.treeCursor = [0];
+  h.assertText("EXPLORER", "CONNECTIONS", "Local Postgres", "public", "users *", "Analytics");
+});
+
+test("Left collapses the cursored schema row and Right re-expands it", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.treeCursor = [0, 0];
   h.refresh();
-  // "email" alone would also match the already-open results table's own
-  // header; "email  text" is the tree's own column-row rendering
-  // (`name  type`, see `schemaRows`), unique to the expanded tree.
-  h.assertNotText("email  text");
+  h.press("Left");
+  h.assertNotText("orders");
   h.press("Right");
-  // The sidebar's own width truncates the widest column row's text, so
-  // "created_at  timestamp" only ever shows up to "timest" -- assert what
-  // actually paints, not the untruncated source string.
-  h.assertText("id  int", "email  text", "created_at  timest");
+  h.assertText("orders");
+});
+
+test("Enter on a table of the other connection switches connection and opens it", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.treeCursor = [1, 0, 0]; // events
+  h.refresh();
+  h.press("Enter");
+  assert.equal(db.connectionIdx, 1);
+  assert.equal(db.selectedTable, "events");
 });
 
 test("Enter on the cursored table opens it: loads its rows and its SELECT", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [1]; // "orders"
+  db.treeCursor = [0, 0, 1]; // "orders"
   h.refresh();
   h.press("Enter");
   assert.equal(db.selectedTable, "orders");
   h.assertText("SELECT * FROM orders");
-  h.assertText("4200"); // a real orders row
+  h.assertText("4299"); // a real orders row
 });
 
 test("a right-click on a table row opens a context menu; clicking its item opens that table", () => {
   const db = app();
   const h = harness(db.app);
   const tree = h.find({ id: "db:tree" });
-  tree.sendScoped({ ContextMenuRequested: { path: [2], position: { x: 2, y: 2 } } }); // "products"
+  tree.sendScoped({ ContextMenuRequested: { path: [0, 0, 2], position: { x: 2, y: 2 } } }); // "products"
   h.assertText("Open products", "Copy table name");
   h.clickText("Open products");
   assert.equal(db.selectedTable, "products");
-  h.assertText("999"); // a real products row
+  h.assertText("7999"); // a real products row
 });
 
 // --- connection combo box ----------------------------------------------------
 
-test("committing a different connection in the combo box switches the schema tree", () => {
+test("committing a different connection in the combo box opens its first table in the tree", () => {
   const db = app();
   const h = harness(db.app);
   // `ComboBox`/`Form` fields route through the "Form" wire wrapper; the
@@ -75,11 +98,11 @@ test("committing a different connection in the combo box switches the schema tre
   // raw `Form` dispatch is the real, sanctioned shape here (see
   // `tests/app_layer.test.ts` and `examples/settings_app.ts`'s own
   // `runHeadless`, which both do exactly this).
-  h.dispatch({ Form: ["db:connection", { ComboBoxTextChanged: { id: "db:connection", value: "staging_mysql" } }] });
-  h.dispatch({ Form: ["db:connection", { ComboBoxCommitted: { id: "db:connection", value: "staging_mysql" } }] });
-  assert.equal(db.connections[db.connectionIdx].name, "staging_mysql");
-  h.assertText("sessions");
-  h.assertNotText("orders");
+  h.dispatch({ Form: ["db:connection", { ComboBoxTextChanged: { id: "db:connection", value: "Analytics (read-only)" } }] });
+  h.dispatch({ Form: ["db:connection", { ComboBoxCommitted: { id: "db:connection", value: "Analytics (read-only)" } }] });
+  assert.equal(db.connections[db.connectionIdx].name, "Analytics (read-only)");
+  h.assertText("sessions", "events *");
+  assert.equal(db.selectedTable, "events");
 });
 
 // --- toolbar (real `Button` nodes -- `Toolbar()` itself routes no clicks) ----
@@ -87,7 +110,7 @@ test("committing a different connection in the combo box switches the schema tre
 test("the Run button is a real, clickable Button -- not a decorative Toolbar()", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [0];
+  db.treeCursor = [0, 0, 0];
   h.refresh();
   h.press("Enter"); // open "users" first so there's something to re-run
   h.find({ id: "db:run" }).click();
@@ -97,7 +120,7 @@ test("the Run button is a real, clickable Button -- not a decorative Toolbar()",
 test("the Settings button opens the settings pane", () => {
   const db = app();
   const h = harness(db.app);
-  h.find({ id: "db:settings" }).click();
+  clickSettingsGear(h);
   assert.ok(db.settingsOpen);
   h.assertText("Row limit", "Auto-complete", "Connection string template");
 });
@@ -171,19 +194,20 @@ test("a bare q or Escape with nothing focused still quits, same as a real termin
 test("dragging a column divider resizes the results table", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [0];
+  db.treeCursor = [0, 0, 0];
   h.refresh();
   h.press("Enter"); // open "users" -> id / email / created_at columns
   // Found from what actually painted -- the first column-separator glyph on
   // the header row, not a hardcoded x.
-  const headerY = h.screenLines().findIndex((line) => line.includes("id") && line.includes("email"));
+  const headerY = h.screenLines().findIndex((line) => line.includes("ID") && line.includes("EMAIL"));
   assert.notEqual(headerY, -1, `no header row painted:\n${h.screen()}`);
   // The header row's first "│" is the outer sidebar/body split's own
   // divider, not a results-table column divider -- the table's own first
-  // internal divider (id/email) is the second occurrence.
+  // internal divider (id/name) follows the bordered table's own left edge.
   const headerLine = h.screenLines()[headerY];
-  const firstDivider = headerLine.indexOf("│");
-  const dividerX = headerLine.indexOf("│", firstDivider + 1);
+  const splitDivider = headerLine.indexOf("│");
+  const tableEdge = headerLine.indexOf("│", splitDivider + 1);
+  const dividerX = headerLine.indexOf("│", tableEdge + 1);
   assert.notEqual(dividerX, -1, "no results-table column-separator glyph on the header row");
   h.dispatch({ MouseDown: { button: "Left", position: { x: dividerX, y: headerY }, modifiers: {} } });
   h.dispatch({
@@ -199,7 +223,7 @@ test("dragging a column divider resizes the results table", () => {
 test("a right-click on a results row opens a context menu; clicking it reports the copy", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [0];
+  db.treeCursor = [0, 0, 0];
   h.refresh();
   h.press("Enter"); // open "users"
   const results = h.find({ id: "db:results" });
@@ -214,11 +238,11 @@ test("a right-click on a results row opens a context menu; clicking it reports t
 test("the status bar shows the active connection, table and row count", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [0];
+  db.treeCursor = [0, 0, 0];
   h.refresh();
   h.press("Enter"); // open "users" -- 3 mock rows
   const status = h.find({ id: "db:status" });
-  assert.ok(status.text.includes("local_postgres"));
+  assert.ok(status.text.includes("Local Postgres"));
   assert.ok(status.text.includes("users"));
   assert.ok(status.text.includes("3 rows"));
 });
@@ -249,7 +273,7 @@ test("File > Save Query activates the same action as the toolbar's Save button",
 test("Query > Run Query re-runs the active table's query", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [0];
+  db.treeCursor = [0, 0, 0];
   h.refresh();
   h.press("Enter"); // open "users" so there's something to re-run
   h.clickText("Query"); // a bar-item click opens its dropdown directly
@@ -262,16 +286,16 @@ test("Query > Run Query re-runs the active table's query", () => {
 test("the command center shows the active connection/table as its search label", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [1]; // "orders"
+  db.treeCursor = [0, 0, 1]; // "orders"
   h.refresh();
   h.press("Enter");
-  h.assertText("local_postgres / orders");
+  h.assertText("Local Postgres / orders");
 });
 
 test("clicking the command center's search label opens the palette", () => {
   const db = app();
   const h = harness(db.app);
-  h.clickText("local_postgres / users");
+  h.clickText("Local Postgres / users");
   assert.ok(db.paletteOpen);
   h.assertText("Go to anywhere");
 });
@@ -283,12 +307,12 @@ test("Ctrl+K opens the palette; typing filters it to matching actions", () => {
   const h = harness(db.app);
   h.press("k", { ctrl: true });
   assert.ok(db.paletteOpen);
-  h.assertText("Run query", "orders", "products", "Save query");
+  h.assertText("Run query", "orders", "Format SQL");
   h.focus("db:palette");
   h.type("ord");
   assert.equal(db.paletteQuery, "ord");
   h.assertText("orders");
-  h.assertNotText("products", "Save query");
+  h.assertNotText("Format SQL");
 });
 
 test("confirming a filtered palette item runs it and closes the palette", () => {
@@ -309,7 +333,7 @@ test("confirming a filtered palette item runs it and closes the palette", () => 
 test("Escape closes the palette without running anything", () => {
   const db = app();
   const h = harness(db.app);
-  db.treeCursor = [0];
+  db.treeCursor = [0, 0, 0];
   h.refresh();
   h.press("Enter"); // open "users"
   h.press("k", { ctrl: true });
@@ -326,7 +350,7 @@ test("Save commits every changed settings field; Cancel discards them", () => {
   const db = app();
   const h = harness(db.app);
 
-  h.find({ id: "db:settings" }).click();
+  clickSettingsGear(h);
   const draftBefore = { ...db.settingsDraft };
   const FORM = "db:settings:form"; // the outer `Form` dispatch tuple's own id -- never the field's.
 
@@ -336,7 +360,7 @@ test("Save commits every changed settings field; Cancel discards them", () => {
   });
   h.dispatch({ Form: [FORM, { TextInputChanged: { id: "db:settings:conn-string", value: "mysql://edited" } }] });
 
-  assert.equal(db.settingsDraft.rowLimit, 5000);
+  assert.equal(db.settingsDraft.rowLimit, 500);
   assert.equal(db.settingsDraft.autoComplete, !draftBefore.autoComplete);
   assert.equal(db.settingsDraft.connStringTemplate, "mysql://edited");
   // The committed settings must not move until Save -- only the draft has.
@@ -344,16 +368,16 @@ test("Save commits every changed settings field; Cancel discards them", () => {
 
   h.find({ id: "db:settings:save" }).click();
   assert.equal(db.settingsOpen, false);
-  assert.equal(db.settings.rowLimit, 5000);
+  assert.equal(db.settings.rowLimit, 500);
   assert.equal(db.settings.connStringTemplate, "mysql://edited");
 
   // Reopen, change again, then Cancel: the committed settings must not move.
-  h.find({ id: "db:settings" }).click();
+  clickSettingsGear(h);
   h.dispatch({ Form: [FORM, { DropdownChanged: { id: "db:settings:row-limit", selected_idx: 0 } }] });
-  assert.equal(db.settingsDraft.rowLimit, 100);
+  assert.equal(db.settingsDraft.rowLimit, 50);
   h.find({ id: "db:settings:cancel" }).click();
   assert.equal(db.settingsOpen, false);
-  assert.equal(db.settings.rowLimit, 5000, "Cancel must not have committed the draft's last change");
+  assert.equal(db.settings.rowLimit, 500, "Cancel must not have committed the draft's last change");
 });
 
 // --- schema diff tab: real DiffView content, added/removed/changed rows -------
@@ -367,8 +391,8 @@ test("Query > Compare Schema opens the schema diff tab with real added/removed/c
   h.clickText("Query");
   h.clickText("Compare Schema...");
   assert.ok(db.schemaDiffOpen);
-  h.assertText("local_postgres (current)", "proposed");
-  h.assertText("varchar(255)"); // the changed "email" column's new type
+  h.assertText("Local Postgres (current)", "proposed");
+  h.assertText("VARCHAR(255)"); // the changed "name" column's new type
   h.assertText("updated_at"); // an added column
   h.assertText("metadata"); // the other added column
   // "created_at" is the dropped column: it must still show on the left
@@ -419,7 +443,8 @@ test("the palette's \"Open ER diagram\" opens the ER diagram tab with real table
   h.type("ER diagram");
   h.press("Enter");
   assert.ok(db.erDiagramOpen);
-  h.assertText("users", "orders", "products"); // every table in the active connection
+  h.assertText("users", "orders"); // the reference layout's top row (the rest sits below the 100x30 viewport, as in the Rust port)
+  h.assertText("Reset view");
   h.assertText("\u{1f511}"); // the PK marker on each table's first column
   h.assertText("\u{21b3}"); // the FK marker on orders.user_id
 });
@@ -439,6 +464,19 @@ test("arrow keys pan the ER diagram and +/- zoom it, once focused", () => {
   h.press("-");
   h.press("-");
   assert.ok(db.erZoom < zoomBefore, "- must zoom back out below the post-+ level");
+});
+
+test("Reset view restores the ER diagram's initial pan and zoom", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openErDiagram"]();
+  h.refresh();
+  h.focus("db:er-diagram");
+  h.press("Right");
+  h.press("+");
+  assert.notEqual(db.erZoom, 1);
+  h.find({ id: "er:reset-view" }).click();
+  assert.deepEqual([db.erPanX, db.erPanY, db.erZoom], [4, 4, 1]);
 });
 
 test("the Back button leaves the ER diagram for the main view", () => {
@@ -489,7 +527,7 @@ test("the Back button leaves the terminal for the main view", () => {
 // --- multi-statement query tab: a real SplitTree of MultiSectionView panes --
 
 test("Query > Multi-Statement Results shows all three independent result sets", () => {
-  const db = app();
+  const db = new DbClientApp(100, 44);
   const h = harness(db.app);
   db["_openMultiQuery"]();
   h.refresh();
@@ -600,15 +638,15 @@ test("closing the active first tab lands on the new first tab", () => {
 test("switching connections shows a real \"Connected\" toast", () => {
   const db = app();
   const h = harness(db.app);
-  h.dispatch({ Form: ["db:connection", { ComboBoxTextChanged: { id: "db:connection", value: "staging_mysql" } }] });
-  h.dispatch({ Form: ["db:connection", { ComboBoxCommitted: { id: "db:connection", value: "staging_mysql" } }] });
-  h.assertText("Connected: staging_mysql");
+  h.dispatch({ Form: ["db:connection", { ComboBoxTextChanged: { id: "db:connection", value: "Analytics (read-only)" } }] });
+  h.dispatch({ Form: ["db:connection", { ComboBoxCommitted: { id: "db:connection", value: "Analytics (read-only)" } }] });
+  h.assertText("Connected: Analytics (read-only)");
 });
 
 test("saving settings shows a real \"Settings saved\" toast", () => {
   const db = app();
   const h = harness(db.app);
-  h.find({ id: "db:settings" }).click();
+  clickSettingsGear(h);
   h.find({ id: "db:settings:save" }).click();
   h.assertText("Settings saved");
 });
@@ -629,7 +667,7 @@ test("the List/Grid toggle switches the sidebar between the tree and a connectio
   const items = grid.get("items") as { label: { spans: { text: string }[] } }[];
   assert.deepEqual(
     items.map((i) => i.label.spans[0].text),
-    ["local_postgres — 3 tables", "staging_mysql — 2 tables"],
+    ["Local Postgres — 3 tables", "Analytics (read-only) — 2 tables"],
   );
   h.assertNotText("▾");
   h.find({ id: "db:sidebar:view:tree" }).click();
@@ -642,11 +680,11 @@ test("activating a card in the connections grid switches the active connection, 
   const h = harness(db.app);
   h.find({ id: "db:sidebar:view:grid" }).click();
   h.focus("db:conngrid");
-  h.press("Right"); // move the 2D cursor from local_postgres (idx 0) to staging_mysql (idx 1)
+  h.press("Right"); // move the 2D cursor from Local Postgres (idx 0) to Analytics (read-only) (idx 1)
   h.press("Enter"); // Enter fires ItemActivated, per icon_grid.rs's own handle_key
-  assert.equal(db.connections[db.connectionIdx].name, "staging_mysql");
+  assert.equal(db.connections[db.connectionIdx].name, "Analytics (read-only)");
   h.find({ id: "db:sidebar:view:tree" }).click();
-  h.assertText("sessions"); // staging_mysql's own table, proves the switch was real
+  h.assertText("sessions"); // Analytics (read-only)'s own table, proves the switch was real
 });
 
 // --- export wizard: format select + checkboxes (ready tier) -> the real
@@ -769,4 +807,205 @@ test("Escape-cancelling the folder dialog leaves the destination unchanged", () 
   h.find({ id: "db:export:browse" }).click();
 
   assert.equal(db.exportDestination, before);
+});
+
+// --- toolbar parity with the Rust port: Format / Auto-run / New Conn / Export ----
+
+test("the toolbar carries Save, Run, Auto-run, Format, New Conn and Export like the Rust port", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.assertText("Save", "Run", "Auto-run", "Format", "New Conn", "Export");
+  assert.equal(db.settings.rowLimit, 100, "the default row limit is the Rust port's 100");
+  h.assertText("LIMIT 100");
+});
+
+test("Format upper-cases SQL keywords, like the Rust port's format_sql", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.sqlLines = ["select  *   from users limit 5;"];
+  h.refresh();
+  h.find({ id: "db:format" }).click();
+  assert.deepEqual(db.sqlLines, ["SELECT * FROM users LIMIT 5;"]);
+  h.assertText("formatted SQL");
+});
+
+test("Auto-run toggles, and once on a keystroke in the editor re-runs the query", () => {
+  const db = app();
+  const h = harness(db.app);
+  assert.equal(db.autoRun, false);
+  h.find({ id: "db:autorun" }).click();
+  assert.equal(db.autoRun, true);
+  db.message = "";
+  db["_editorInsert"]("x");
+  assert.match(db.message, /ran query against users/);
+});
+
+test("New Conn opens the pane; Connect adds a labelled connection and switches to it", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.find({ id: "db:new-conn" }).click();
+  assert.ok(db.newConnOpen);
+  h.assertText("Name", "Type", "SQLite", "Postgres", "MySQL", "Host", "Port", "Password", "Connect");
+  const FORM = "db:newconn:form";
+  h.dispatch({ Form: [FORM, { TextInputChanged: { id: "db:newconn:name", value: "Prod" } }] });
+  h.dispatch({ Form: [FORM, { TextInputChanged: { id: "db:newconn:user", value: "ada" } }] });
+  h.dispatch({ Form: [FORM, { RadioChanged: { id: "db:newconn:type", selected: 2 } }] });
+  h.dispatch({ Form: [FORM, { NumberChanged: { id: "db:newconn:port", value: 3307 } }] });
+  h.find({ id: "db:newconn:connect" }).click();
+  assert.equal(db.newConnOpen, false);
+  assert.equal(db.connections[db.connectionIdx].name, "Prod (MySQL ada@localhost:3307)");
+  h.assertText("Connected: Prod (MySQL ada@localhost:3307)");
+});
+
+test("New Conn refuses an empty name with an error toast", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.find({ id: "db:new-conn" }).click();
+  h.find({ id: "db:newconn:connect" }).click();
+  assert.ok(db.newConnOpen, "the pane stays open");
+  h.assertText("Connection needs a name");
+});
+
+test("the Export button opens the export wizard", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.find({ id: "db:export" }).click();
+  assert.ok(db.exportWizardOpen);
+});
+
+test("the palette lists the Rust port's action set, in its order", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.press("k", { ctrl: true });
+  h.assertText("Format SQL", "New connection", "New Query (multi-statement)", "events", "sessions");
+});
+
+test("the Line numbers setting shows and hides the editor gutter", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.assertText("1 SELECT");
+  db.settings.lineNumbers = false;
+  h.refresh();
+  h.assertNotText("1 SELECT");
+});
+
+test("the performance tab starts with the Rust port's 8 runs; Run benchmark appends one and caps at 10", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openPerformance"]();
+  h.refresh();
+  h.assertText("8 runs", "avg 57ms", "last 55ms", "Run benchmark");
+  h.find({ id: "db:perf-run" }).click();
+  assert.equal(db.perfRuns.length, 9);
+  h.assertText("9 runs");
+  h.find({ id: "db:perf-run" }).click();
+  h.find({ id: "db:perf-run" }).click();
+  assert.equal(db.perfRuns.length, 10, "the oldest run is evicted past the cap");
+  assert.equal(db.perfRuns[0].id, 2);
+  assert.equal(db.perfRuns[9].id, 11);
+});
+
+test("the editor's gutter text is the bare line number (a trailing space is clipped off-pane by the pixel painter)", () => {
+  const db = app();
+  const h = harness(db.app);
+  const lines = h.find({ id: "db:editor" }).get("lines") as { gutter_text: string }[];
+  assert.equal(lines[0].gutter_text, "1");
+});
+
+test("the results table is bordered and striped with the first row selected, like the Rust port", () => {
+  const db = app();
+  const h = harness(db.app);
+  const table = h.find({ id: "db:results", role: "data_table" });
+  assert.equal(table.get("bordered"), true);
+  assert.equal(table.get("striped"), true);
+  assert.equal(table.get("selected_idx"), 0);
+});
+
+// --- quick-win parity with the Rust port's chrome -----------------------------
+
+test("the tab strip carries the reference accent (#0078d4) for the active tab", () => {
+  const db = app();
+  const h = harness(db.app);
+  const tabs = h.find({ id: "db:tabs", role: "tab_bar" });
+  assert.deepEqual(tabs.get("active_accent"), { r: 0, g: 120, b: 212, a: 255 });
+});
+
+test("the theme pins the Rust port's chrome tokens", () => {
+  const { APP_THEME } = require("../examples/db_client_app.ts");
+  assert.equal(APP_THEME.accent_fg, "#0078d4");
+  assert.equal(APP_THEME.accent_bg, "#0078d4");
+  assert.equal(APP_THEME.tab_bar_bg, "#191919");
+  assert.equal(APP_THEME.separator, "#3a3a3a");
+});
+
+test("Nerd Fonts stay off by default and opt in through enableNerdFontsGuess", () => {
+  const db = app();
+  assert.equal(db.app.qui.nerdFontsEnabled(), false);
+  db.enableNerdFontsGuess();
+  assert.equal(db.app.qui.nerdFontsEnabled(), process.platform !== "win32");
+});
+
+// --- .sql file drop -----------------------------------------------------------
+
+test("dropping a .sql file loads it into the editor; other files are ignored", () => {
+  const db = app();
+  const h = harness(db.app);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dbdrop-"));
+  const sql = path.join(dir, "report.sql");
+  fs.writeFileSync(sql, "SELECT id\nFROM orders;\n");
+  h.dispatch({ FilesDropped: { paths: [path.join(dir, "notes.txt")], position: { x: 5, y: 5 } } });
+  h.assertNotText("FROM orders;");
+  h.dispatch({ FilesDropped: { paths: [path.join(dir, "notes.txt"), sql], position: { x: 5, y: 5 } } });
+  h.assertText("SELECT id", "FROM orders;");
+  assert.match(db.message, /^loaded .*report\.sql$/);
+});
+
+test("dropping an unreadable .sql path reports the failure and keeps the buffer", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.dispatch({ FilesDropped: { paths: ["/nonexistent/x.sql"], position: { x: 1, y: 1 } } });
+  assert.match(db.message, /^failed to load /);
+  h.assertText("SELECT * FROM users");
+});
+
+// --- shell chrome: activity bar, sidebar panels, Output/Terminal bottom panel --
+
+test("the activity bar switches the sidebar panel; Explorer brings the tree back", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.assertText("EXPLORER", "CONNECTIONS");
+  const lines = h.screenLines();
+  const row = lines.findIndex((l) => l.slice(0, 3).includes("H"));
+  h.clickAt(lines[row].slice(0, 3).indexOf("H"), row);
+  assert.equal(db.activePanel, "panel:history");
+  h.assertText("QUERY HISTORY", "Recent queries");
+  h.assertNotText("CONNECTIONS");
+  const back = h.screenLines().findIndex((l) => l.slice(0, 3).includes("D"));
+  h.clickAt(h.screenLines()[back].slice(0, 3).indexOf("D"), back);
+  assert.equal(db.activePanel, "panel:connections");
+  h.assertText("CONNECTIONS");
+});
+
+test("status messages are logged to the Output tab", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.assertText("OUTPUT", "TERMINAL");
+  db["_openTable"]("orders", false);
+  db.message = "opened orders";
+  h.refresh();
+  assert.ok(db.outputLog.includes("opened orders"));
+  h.assertText("opened orders");
+});
+
+test("the Terminal tab takes keystrokes and shows the mocked response in the bottom panel", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.clickText("TERMINAL");
+  assert.equal(db.bottomTab, "bottom:terminal");
+  for (const ch of "\\dt") h.press(ch);
+  h.press("Enter");
+  h.assertText("List of relations", "(3 rows)");
+  assert.equal(db.terminalOpen, false, "the full-pane terminal stays closed");
+  h.clickText("OUTPUT");
+  assert.equal(db.bottomTab, "bottom:output");
 });
