@@ -129,11 +129,12 @@ from .nodes import (
     Tree,
     TreeTable,
 )
-from .runtime import App, key_name
+from .runtime import App, ShellApp, key_name
 from .widget import Widget
 
 __all__ = [
     "App",
+    "ShellApp",
     "Node",
     "Component",
     "Widget",

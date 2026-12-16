@@ -342,6 +342,12 @@ _FORM_FIELD_EVENT_MAP: Dict[str, Tuple[str, Callable[[Dict[str, Any]], Tuple[Any
 }
 
 
+def _stamp_version(wire: Any) -> Any:
+    if isinstance(wire, dict) and "wire_version" not in wire:
+        return {**wire, "wire_version": WIRE_VERSION}
+    return wire
+
+
 class App:
     """A `QuiApp` driven by a `view()` callback returning `Node`/`Component`
     trees, with events dispatched to the `on_*` callbacks those trees
@@ -399,6 +405,7 @@ class App:
         quit_keys: bool = True,
         strict: bool = False,
         on_unknown_key: Optional[Callable[[str, str], None]] = None,
+        shell: Optional[Mapping[str, Any]] = None,
     ) -> None:
         from quadraui import QuiApp  # local import: avoids a cycle with quadraui/__init__.py
 
@@ -420,13 +427,30 @@ class App:
         self._migrate_next_render = False
         self.reload_error: Optional[BaseException] = None
         self.reload_count = 0
+        shell = dict(shell) if shell is not None else None
+        self._sidebar_view = shell.get("sidebar_view") if shell else None
+        self._bottom_panel_view = shell.get("bottom_panel_view") if shell else None
+        # Wire of the shell regions staged by the latest main render, handed
+        # to the native side right after it.
+        self._sidebar_wire: Any = None
+        self._bottom_panel_wire: Any = None
         self.qui = QuiApp(
             width,
             height,
             render=self._render,
             strict=strict,
             on_unknown_key=on_unknown_key,
+            shell=dict(shell["config"]) if shell else None,
         )
+        if shell:
+            if shell.get("on_shell_event") is not None:
+                self.qui.set_on_shell_event(shell["on_shell_event"])
+            if shell.get("on_bottom_panel_event") is not None:
+                self.qui.set_on_bottom_panel_event(shell["on_bottom_panel_event"])
+            if self._sidebar_view is not None:
+                self.qui.set_sidebar_render(lambda: self._sidebar_wire)
+            if self._bottom_panel_view is not None:
+                self.qui.set_bottom_panel_render(lambda: self._bottom_panel_wire)
         self.qui.set_handler(self._handle)
         self.actions = self.qui.actions()
         # Hoisted here (not inside `confirm`) because `waker()` is a `&self`
@@ -763,6 +787,18 @@ class App:
             try:
                 view = self._view(ctx) if _accepts_positional_ctx(self._view) else self._view()
                 wire = _walk(view, (), registry, self._component_states, new_states, migrate)
+                # The shell's own regions share this render's registry, so a
+                # callback in any of them resolves by its widget id.
+                if self._sidebar_view is not None:
+                    self._sidebar_wire = _stamp_version(
+                        _walk(self._call_region(self._sidebar_view, ctx), ("sidebar",), registry,
+                              self._component_states, new_states, migrate)
+                    )
+                if self._bottom_panel_view is not None:
+                    self._bottom_panel_wire = _stamp_version(
+                        _walk(self._call_region(self._bottom_panel_view, ctx), ("bottom",), registry,
+                              self._component_states, new_states, migrate)
+                    )
             finally:
                 _menu_views_var.reset(menu_views_token)
         except BaseException:
@@ -770,9 +806,11 @@ class App:
             raise
         self._registry = registry
         self._component_states = new_states
-        if isinstance(wire, dict) and "wire_version" not in wire:
-            wire = {**wire, "wire_version": WIRE_VERSION}
-        return wire
+        return _stamp_version(wire)
+
+    @staticmethod
+    def _call_region(view: Callable[..., Any], ctx: Any) -> Any:
+        return view(ctx) if _accepts_positional_ctx(view) else view()
 
     def _handle(self, event: Any) -> Optional[bool]:
         """`QuiApp`'s handler: `False` (end the run) once `quit()` was called
@@ -1070,3 +1108,22 @@ class App:
             {} if fallback_interval is None else {"fallback_interval": fallback_interval}
         )
         await _aio_run(self.qui, **kwargs)
+
+
+class ShellApp(App):
+    """An `App` that is always wrapped in shell chrome: `view()` renders
+    into the main content, beside an activity bar, a sidebar and an optional
+    tabbed bottom panel.
+
+    `shell` is a mapping: `config` (the `ShellConfig` dict: `title`,
+    `panels`, `bottom_items`, `bottom_panel`, ...), and optionally
+    `sidebar_view` and `bottom_panel_view` (each a `view()`-style callable
+    painted into the sidebar body / under the bottom panel's tab strip),
+    `on_shell_event` and `on_bottom_panel_event` (called with the pythonized
+    `ShellEvent` / `BottomPanelEvent`).
+    """
+
+    def __init__(self, width: int = 80, height: int = 24, *, shell: Mapping[str, Any], **kwargs: Any) -> None:
+        if "config" not in shell:
+            raise TypeError("ShellApp needs shell={'config': {...}}")
+        super().__init__(width, height, shell=shell, **kwargs)

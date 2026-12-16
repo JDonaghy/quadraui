@@ -15,6 +15,9 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+### Added
+
+- `ShellApp` (`@quadraui/node/app`): an `App` wrapped in shell chrome (activity bar, sidebar, optional tabbed bottom panel). `view()` paints into the main content; `shell: { config, sidebarView, bottomPanelView, onShellEvent, onBottomPanelEvent }` supplies the chrome and the other regions' node trees. `QuiApp` takes an optional shell config and gains `setSidebarRender`, `setBottomPanelRender`, `setOnShellEvent` and `setOnBottomPanelEvent` (#3424).
 
 ## [0.20.0] - 2026-12-14
 ## [0.19.0] - 2026-12-13

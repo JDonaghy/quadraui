@@ -9,6 +9,9 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+### Added
+
+- `quadraui.app.ShellApp`: an `App` wrapped in shell chrome (activity bar, sidebar, optional tabbed bottom panel). `view()` paints into the main content; `shell={"config": ..., "sidebar_view": ..., "bottom_panel_view": ..., "on_shell_event": ..., "on_bottom_panel_event": ...}` supplies the chrome and the other regions' node trees. `QuiApp` takes a matching `shell=` config and gains `set_sidebar_render`, `set_bottom_panel_render`, `set_on_shell_event` and `set_on_bottom_panel_event` (#3424).
 
 ## [0.20.0] - 2026-12-14
 ## [0.19.0] - 2026-12-13

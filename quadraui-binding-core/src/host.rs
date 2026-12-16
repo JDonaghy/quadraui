@@ -942,6 +942,36 @@ pub fn render_overlays(
     engine.set_hits(hits);
 }
 
+/// Resolves and paints a layout tree into `area` without the overlay pass,
+/// appending what it painted to `hits` and `leaf_tooltips`. Call it once per
+/// region (a shell's sidebar, bottom panel, main content), then
+/// [`finish_tree_frame`].
+pub fn paint_tree_region(
+    engine: &InteractionEngine,
+    backend: &mut dyn Backend,
+    area: Rect,
+    node: &mut LayoutNode,
+    hits: &mut Vec<PaintedHit>,
+    leaf_tooltips: &mut HashMap<WidgetId, String>,
+) {
+    resolve_layout_node(engine, backend, area, node);
+    engine.paint_with_widget_state(|| crate::render::paint_layout(backend, area, node, hits));
+    crate::render::collect_leaf_tooltips(node, leaf_tooltips);
+}
+
+/// Ends a frame painted with [`paint_tree_region`]: publishes the leaf
+/// tooltips, then runs the overlay pass and records `hits`.
+pub fn finish_tree_frame(
+    engine: &InteractionEngine,
+    host: &BindingHost,
+    backend: &mut dyn Backend,
+    hits: Vec<PaintedHit>,
+    leaf_tooltips: HashMap<WidgetId, String>,
+) {
+    host.set_leaf_tooltips(leaf_tooltips);
+    render_overlays(engine, backend, hits);
+}
+
 /// Maps a registered handler/tick callback's return value to a [`Reaction`]:
 /// `Some(false)` requests the same exit a raised exception would, with no
 /// exception needed; anything else (including the common case of no

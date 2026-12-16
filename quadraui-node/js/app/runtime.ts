@@ -207,6 +207,13 @@ function migrateComponentState(
   return state;
 }
 
+function stampVersion(wire: unknown): unknown {
+  if (typeof wire === "object" && wire !== null && !Array.isArray(wire) && !("wire_version" in (wire as object))) {
+    return { ...(wire as Record<string, unknown>), wire_version: WIRE_VERSION };
+  }
+  return wire;
+}
+
 function walk(
   value: Renderable,
   path: ReadonlyArray<string | number>,
@@ -577,6 +584,29 @@ export interface AppOptions {
    * `QuiApp.setOnUnknownKey`'s own doc.
    */
   onUnknownKey?(info: { key: string; path: string }): void;
+  /**
+   * Wraps the app in shell chrome: an activity bar, a sidebar and an
+   * optional bottom panel, with `view()` painted into the main content area
+   * instead of the whole viewport. See {@link ShellOptions}.
+   */
+  shell?: ShellOptions;
+}
+
+/**
+ * The chrome an {@link App} is wrapped in when `AppOptions.shell` is set.
+ * `config` has `QuiApp.runShell`'s `ShellConfig` shape (`title`, `panels`,
+ * `bottom_panel`, ...); the two callbacks receive the chrome's own events
+ * -- a panel switch, a sidebar or bottom-panel resize or hide -- which
+ * never reach `onEvent`.
+ */
+export interface ShellOptions {
+  /** Tree painted into the sidebar body under the active panel's header. */
+  sidebarView?: (ctx: RenderCtx) => Renderable;
+  /** Tree painted under the bottom panel's tab strip; read the active tab from `onBottomPanelEvent`. */
+  bottomPanelView?: (ctx: RenderCtx) => Renderable;
+  config: Record<string, unknown>;
+  onShellEvent?(event: unknown): void;
+  onBottomPanelEvent?(event: unknown): void;
 }
 
 export interface HotReloadOptions {
@@ -643,6 +673,11 @@ export class App {
   /** How many reloads have succeeded and rendered. */
   reloadCount = 0;
   private _view: (ctx: RenderCtx) => Renderable;
+  private _sidebarView: ((ctx: RenderCtx) => Renderable) | undefined;
+  private _bottomPanelView: ((ctx: RenderCtx) => Renderable) | undefined;
+  /** Wire of the shell regions staged by the latest main render, handed to the native side right after it. */
+  private _sidebarWire: unknown = null;
+  private _bottomPanelWire: unknown = null;
   private _onEvent: ((event: unknown) => boolean | void) | undefined;
   private _quitKeys: boolean;
   private _quitRequested = false;
@@ -671,8 +706,24 @@ export class App {
     this._view = options.view;
     this._onEvent = options.onEvent;
     this._quitKeys = options.quitKeys ?? true;
-    this.qui = new QuiApp(width, rows);
+    this.qui = new QuiApp(width, rows, options.shell?.config);
+    if (options.shell?.onShellEvent !== undefined) {
+      const onShellEvent = options.shell.onShellEvent;
+      this.qui.setOnShellEvent((event: unknown) => onShellEvent(event));
+    }
+    if (options.shell?.onBottomPanelEvent !== undefined) {
+      const onBottomPanelEvent = options.shell.onBottomPanelEvent;
+      this.qui.setOnBottomPanelEvent((event: unknown) => onBottomPanelEvent(event));
+    }
     this.qui.setRender(() => this._render());
+    this._sidebarView = options.shell?.sidebarView;
+    this._bottomPanelView = options.shell?.bottomPanelView;
+    if (this._sidebarView !== undefined) {
+      this.qui.setSidebarRender(() => this._sidebarWire);
+    }
+    if (this._bottomPanelView !== undefined) {
+      this.qui.setBottomPanelRender(() => this._bottomPanelWire);
+    }
     this.qui.setHandler((event: unknown) => this._handle(event));
     if (options.strict !== undefined) {
       this.qui.setStrict(options.strict);
@@ -995,6 +1046,18 @@ export class App {
       _setCurrentMenuViews(this._menuViews);
       try {
         wire = walk(this._view(ctx), [], registry, this._componentStates, newStates, migrate);
+        // The shell's own regions share this render's registry, so a
+        // callback in any of them resolves by its widget id.
+        if (this._sidebarView !== undefined) {
+          this._sidebarWire = stampVersion(
+            walk(this._sidebarView(ctx), ["sidebar"], registry, this._componentStates, newStates, migrate),
+          );
+        }
+        if (this._bottomPanelView !== undefined) {
+          this._bottomPanelWire = stampVersion(
+            walk(this._bottomPanelView(ctx), ["bottom"], registry, this._componentStates, newStates, migrate),
+          );
+        }
       } finally {
         _setCurrentMenuViews(null);
       }
@@ -1004,10 +1067,7 @@ export class App {
     }
     this._registry = registry;
     this._componentStates = newStates;
-    if (typeof wire === "object" && wire !== null && !Array.isArray(wire) && !("wire_version" in (wire as object))) {
-      wire = { ...(wire as Record<string, unknown>), wire_version: WIRE_VERSION };
-    }
-    return wire;
+    return stampVersion(wire);
   }
 
   /**
@@ -1391,5 +1451,23 @@ export class App {
 
   disarmWakeNotify(): void {
     this.qui.disarmWakeNotify();
+  }
+}
+
+/**
+ * An {@link App} that is always wrapped in shell chrome: `view()` renders
+ * into the main content area, beside an activity bar and sidebar and above
+ * an optional bottom panel. The same node constructors, callbacks, overlays
+ * and `runTui()`/`runNative()` apply as on a plain `App`.
+ */
+export class ShellApp extends App {
+  constructor(options: AppOptions & { shell: ShellOptions });
+  constructor(width: number, height: number, options: AppOptions & { shell: ShellOptions });
+  constructor(widthOrOptions: number | (AppOptions & { shell: ShellOptions }), height?: number, maybeOptions?: AppOptions & { shell: ShellOptions }) {
+    if (typeof widthOrOptions === "number") {
+      super(widthOrOptions, height as number, maybeOptions as AppOptions);
+    } else {
+      super(widthOrOptions);
+    }
   }
 }
