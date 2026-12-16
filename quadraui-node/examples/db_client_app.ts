@@ -958,7 +958,7 @@ class DbClientApp {
     } else {
       this.activeTabIdx = existing;
     }
-    this.queryColumns = columnsFor(table).map(([name]) => ({ title: name, width: { Flex: 1.0 } }));
+    this.queryColumns = columnsFor(table).map(([name]) => ({ title: name.toUpperCase(), width: { Flex: 1.0 } }));
     this.queryRows = rowsFor(table).map((cells) => ({ cells: cells.map(plain) }));
     this.columnOverrides = this.queryColumns.map(() => null);
     const sql = `SELECT * FROM ${table} LIMIT ${this.settings.rowLimit};`;
@@ -1229,22 +1229,26 @@ class DbClientApp {
     this.multiQueryOpen = true;
   }
 
+  /**
+   * One pane: a read-only header ("Result Set N -- table · K rows", the
+   * Rust port's own `build_multiquery_pane_msv` label) above a bordered,
+   * striped `Table` with uppercase column titles. Rust paints the table
+   * into a `MultiSectionView` `Custom` body; this binding's wire has no
+   * way to host a table there, so the header is its own one-row bar.
+   */
   private _multiQueryPane(set: MultiQueryResultSet, idx: number): Renderable {
-    const items = set.rows.map((row) => ({ text: plain(row.join("  |  ")) }));
-    return rawLeaf("multi_section_view", `db:multiquery:msv:${idx}`, {
-      axis: "Vertical",
-      scroll_mode: "WholePanel",
-      allow_collapse: true,
-      allow_resize: false,
-      sections: [
-        {
-          id: `set-${idx}`,
-          header: { title: plain(`${set.label} (${set.rows.length} rows)`), show_chevron: true },
-          body: { List: { id: `db:multiquery:list:${idx}`, items, selected_idx: 0 } },
-          size: "EqualShare",
-        },
-      ],
-    });
+    const n = set.rows.length;
+    const header = StatusBar(
+      [statusSegment(` ${set.label} \u00b7 ${n} ${n === 1 ? "row" : "rows"} `, { muted: true })],
+      [],
+      { id: `db:multiquery:header:${idx}`, size: "content" },
+    );
+    const table = Table(
+      set.columns.map((name) => ({ title: name.toUpperCase(), width: { Flex: 1.0 } })),
+      set.rows.map((cells) => ({ cells: cells.map(plain) })),
+      { id: `db:multiquery:table:${idx}`, striped: true, bordered: true },
+    );
+    return Column([header, table]);
   }
 
   private _multiQueryLeaf(): Renderable {
