@@ -910,6 +910,10 @@ impl ShellView {
         }
     }
 
+    pub fn show_sidebar(&mut self) {
+        self.sidebar_visible = true;
+    }
+
     pub fn hide_sidebar(&mut self) {
         self.sidebar_visible = false;
     }

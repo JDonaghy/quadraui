@@ -428,6 +428,10 @@ class App:
         self.reload_error: Optional[BaseException] = None
         self.reload_count = 0
         shell = dict(shell) if shell is not None else None
+        self._title_bar_view = shell.get("title_bar_view") if shell else None
+        self._status_bar_view = shell.get("status_bar_view") if shell else None
+        self._title_bar_wire: Any = None
+        self._status_bar_wire: Any = None
         self._sidebar_view = shell.get("sidebar_view") if shell else None
         self._bottom_panel_view = shell.get("bottom_panel_view") if shell else None
         # Wire of the shell regions staged by the latest main render, handed
@@ -451,8 +455,17 @@ class App:
                 self.qui.set_sidebar_render(lambda: self._sidebar_wire)
             if self._bottom_panel_view is not None:
                 self.qui.set_bottom_panel_render(lambda: self._bottom_panel_wire)
+            if self._title_bar_view is not None:
+                self.qui.set_title_bar_render(lambda: self._title_bar_wire)
+            if self._status_bar_view is not None:
+                self.qui.set_status_bar_render(lambda: self._status_bar_wire)
         self.qui.set_handler(self._handle)
         self.actions = self.qui.actions()
+        # Changes the shell from app code (show/hide/toggle the sidebar and
+        # bottom panel, switch the sidebar panel or bottom-panel tab). Set on
+        # a `ShellApp`; every call only queues, so it is safe from any
+        # callback and takes effect at the shell's next event or tick.
+        self.shell: Any = self.qui.shell_control() if shell else None
         # Hoisted here (not inside `confirm`) because `waker()` is a `&self`
         # method that borrows the underlying `QuiApp` cell -- calling it from
         # inside a dispatched callback (where `step()` already holds that
@@ -794,6 +807,16 @@ class App:
                         _walk(self._call_region(self._sidebar_view, ctx), ("sidebar",), registry,
                               self._component_states, new_states, migrate)
                     )
+                if self._title_bar_view is not None:
+                    self._title_bar_wire = _stamp_version(
+                        _walk(self._call_region(self._title_bar_view, ctx), ("title",), registry,
+                              self._component_states, new_states, migrate)
+                    )
+                if self._status_bar_view is not None:
+                    self._status_bar_wire = _stamp_version(
+                        _walk(self._call_region(self._status_bar_view, ctx), ("status",), registry,
+                              self._component_states, new_states, migrate)
+                    )
                 if self._bottom_panel_view is not None:
                     self._bottom_panel_wire = _stamp_version(
                         _walk(self._call_region(self._bottom_panel_view, ctx), ("bottom",), registry,
@@ -1117,10 +1140,14 @@ class ShellApp(App):
 
     `shell` is a mapping: `config` (the `ShellConfig` dict: `title`,
     `panels`, `bottom_items`, `bottom_panel`, ...), and optionally
-    `sidebar_view` and `bottom_panel_view` (each a `view()`-style callable
-    painted into the sidebar body / under the bottom panel's tab strip),
+    `sidebar_view`, `bottom_panel_view`, `title_bar_view` and `status_bar_view`
+    (each a `view()`-style callable painted into the sidebar body, under the
+    bottom panel's tab strip, and into the title / status bar -- the config
+    needs `has_title_bar` / `has_status_bar`),
     `on_shell_event` and `on_bottom_panel_event` (called with the pythonized
-    `ShellEvent` / `BottomPanelEvent`).
+    `ShellEvent` / `BottomPanelEvent`). `app.shell` changes the shell from app
+    code: `show_panel`, `show_bottom_tab`, `toggle_sidebar`,
+    `set_sidebar_visible`, `toggle_bottom_panel`, `set_bottom_panel_visible`.
     """
 
     def __init__(self, width: int = 80, height: int = 24, *, shell: Mapping[str, Any], **kwargs: Any) -> None:

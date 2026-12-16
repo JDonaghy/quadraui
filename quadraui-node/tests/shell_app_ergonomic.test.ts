@@ -90,3 +90,79 @@ test("sidebarView and bottomPanelView paint their own trees and receive clicks",
   h.clickText("Main btn");
   assert.deepEqual(state, { side: 1, bottom: 1, main: 1 });
 });
+
+const FULL_CONFIG = { ...SHELL_CONFIG, has_title_bar: true, has_status_bar: true };
+
+test("titleBarView and statusBarView paint into the title and status bars and receive clicks", () => {
+  const state = { title: 0, status: 0 };
+  const app = new ShellApp(100, 30, {
+    view: () => Text("main content"),
+    shell: {
+      config: FULL_CONFIG,
+      titleBarView: () => Button("Title btn", { id: "title:btn", onClick: () => (state.title += 1) }),
+      statusBarView: () => Button("Status btn", { id: "status:btn", onClick: () => (state.status += 1) }),
+    },
+  });
+  const h = harness(app);
+  h.assertText("Title btn", "Status btn", "main content");
+  const lines = h.screenLines();
+  assert.ok(lines[0].includes("Title btn"), "title bar is the top row");
+  assert.ok(lines[lines.length - 1].includes("Status btn") || lines[lines.length - 2].includes("Status btn"));
+  h.clickText("Title btn");
+  h.clickText("Status btn");
+  assert.deepEqual(state, { title: 1, status: 1 });
+});
+
+test("shell control shows, hides and toggles the sidebar and bottom panel", () => {
+  const app = new ShellApp(100, 30, { view: () => Text("main content"), shell: { config: SHELL_CONFIG } });
+  const h = harness(app);
+  h.assertText("FILES", "ALPHA");
+  app.shell.setSidebarVisible(false);
+  h.refresh();
+  app.qui.step();
+  h.refresh();
+  h.assertNotText("FILES");
+  app.shell.toggleSidebar();
+  app.qui.step();
+  h.refresh();
+  h.assertText("FILES");
+  app.shell.toggleBottomPanel();
+  app.qui.step();
+  h.refresh();
+  h.assertNotText("ALPHA");
+  app.shell.setBottomPanelVisible(true);
+  app.qui.step();
+  h.refresh();
+  h.assertText("ALPHA");
+});
+
+test("shell control switches the sidebar panel and the bottom-panel tab, notifying the callbacks", () => {
+  const events: unknown[] = [];
+  const bottom: unknown[] = [];
+  const app = new ShellApp(100, 30, {
+    view: () => Text("main content"),
+    shell: { config: SHELL_CONFIG, onShellEvent: (e: unknown) => events.push(e), onBottomPanelEvent: (e: unknown) => bottom.push(e) },
+  });
+  const h = harness(app);
+  app.shell.showPanel("panel:search");
+  app.qui.step();
+  h.refresh();
+  h.assertText("SEARCH");
+  assert.ok(events.some((e) => JSON.stringify(e).includes("panel:search")));
+  app.shell.showBottomTab("bp:b");
+  app.qui.step();
+  assert.ok(bottom.some((e) => JSON.stringify(e).includes("bp:b")));
+});
+
+test("shell control can be driven from inside a callback", () => {
+  let app: InstanceType<typeof ShellApp>;
+  app = new ShellApp(100, 30, {
+    view: () => Button("Hide sidebar", { id: "hide", onClick: () => app.shell.setSidebarVisible(false) }),
+    shell: { config: SHELL_CONFIG },
+  });
+  const h = harness(app);
+  h.assertText("FILES");
+  h.clickText("Hide sidebar");
+  h.refresh();
+  h.assertNotText("FILES");
+});

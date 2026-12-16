@@ -136,6 +136,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 use pyo3::types::{PyDict, PyList};
 
+use quadraui::shell::ShellRequest;
 use quadraui::shell_adapter::{shell_app_logic, ShellHost};
 use quadraui::tui::testing::{driver_with_shell, TuiDriver};
 use quadraui::tui::{RunConfig, StepOutcome, TuiBackend, TuiRunner};
@@ -184,8 +185,8 @@ use quadraui_binding_core::{
     update_apply_on_quit, update_check_for_update, update_download_and_stage,
     widget_state_snapshot, window_close_reaction, with_tray, with_window, BindingHost, DecodeError,
     ErasedShellDriver, EventSink, GuardedFailure, HitDetail, InteractionEngine, LayoutLeaf,
-    LayoutNode, LeafDescriptor, OverrideError, RenderOutput, ServiceError, StyleContext,
-    UpdateInfoWire, WindowCloseHandling,
+    LayoutNode, LeafDescriptor, OverrideError, RenderOutput, ServiceError, ShellRequests,
+    StyleContext, UpdateInfoWire, WindowCloseHandling,
 };
 use quadraui_binding_core::{apply_deferred_action, decode_overlay, DeferredAction, DeferredError};
 use quadraui_binding_core::{
@@ -505,6 +506,15 @@ struct PyAppLogic {
     /// Shell chrome only: called with no arguments for the active
     /// bottom-panel tab's layout tree, painted under the tab strip.
     bottom_panel_callback: Option<Py<PyAny>>,
+    /// Shell chrome only: called with no arguments for the title bar's
+    /// layout tree.
+    title_bar_callback: Option<Py<PyAny>>,
+    /// Shell chrome only: called with no arguments for the status bar's
+    /// layout tree.
+    status_bar_callback: Option<Py<PyAny>>,
+    /// Shell changes the app asked for, applied by the shell after the next
+    /// event or tick; shared with the [`QuiShellControl`] handle.
+    shell_requests: Rc<RefCell<ShellRequests>>,
     /// Shell chrome only: receives each pythonized `ShellEvent`.
     on_shell_event: Option<Py<PyAny>>,
     /// Shell chrome only: receives each pythonized `BottomPanelEvent`.
@@ -587,6 +597,8 @@ impl PyAppLogic {
 struct ExtraRegions {
     sidebar: Option<Rect>,
     bottom_panel: Option<Rect>,
+    title_bar: Option<Rect>,
+    status_bar: Option<Rect>,
 }
 
 impl PyAppLogic {
@@ -632,11 +644,13 @@ impl PyAppLogic {
         // after, `draw_bands`/`paint_layout` resume using it directly.
         drop(ctx_scope);
         let mut leaf_tooltips = HashMap::new();
-        // The sidebar and bottom-panel trees are painted before the main
+        // The shell regions' trees are painted before the main
         // view so its overlays land on top.
         for (extra_callback, rect) in [
             (self.sidebar_callback.as_ref(), extras.sidebar),
             (self.bottom_panel_callback.as_ref(), extras.bottom_panel),
+            (self.title_bar_callback.as_ref(), extras.title_bar),
+            (self.status_bar_callback.as_ref(), extras.status_bar),
         ] {
             let (Some(extra_callback), Some(rect)) = (extra_callback, rect) else {
                 continue;
@@ -846,6 +860,8 @@ impl ShellApp for ShellContent {
         let extras = ExtraRegions {
             sidebar: layout.sidebar_content_bounds,
             bottom_panel,
+            title_bar: layout.title_bar_bounds,
+            status_bar: layout.status_bar_bounds,
         };
         self.0
             .render_in(backend, layout.main_content_bounds, &extras);
@@ -866,6 +882,18 @@ impl ShellApp for ShellContent {
 
     fn extra_tab_stops(&self) -> Vec<(WidgetId, Rect)> {
         self.0.engine.tab_stops()
+    }
+
+    fn take_requested_panel(&mut self) -> Option<WidgetId> {
+        self.0.shell_requests.borrow_mut().take_panel()
+    }
+
+    fn take_requested_bottom_panel_tab(&mut self) -> Option<WidgetId> {
+        self.0.shell_requests.borrow_mut().take_tab()
+    }
+
+    fn take_requested_shell_ops(&mut self) -> Vec<ShellRequest> {
+        self.0.shell_requests.borrow_mut().take_ops()
     }
 
     fn on_shell_event_ctx(&mut self, event: &ShellEvent, _ctx: &ShellContext) {
@@ -2608,6 +2636,49 @@ struct QuiApp {
     wake_notify: WakeNotify,
 }
 
+/// The handle [`QuiApp::shell_control`] returns. Every method only queues a
+/// request on state shared with the shell content, so it is safe from inside
+/// any callback.
+#[pyclass(module = "quadraui", unsendable)]
+struct QuiShellControl(Rc<RefCell<ShellRequests>>);
+
+#[pymethods]
+impl QuiShellControl {
+    /// Makes the sidebar panel `id` active.
+    fn show_panel(&self, id: &str) {
+        self.0.borrow_mut().request_panel(id);
+    }
+
+    /// Makes the bottom-panel tab `id` active, showing the panel.
+    fn show_bottom_tab(&self, id: &str) {
+        self.0.borrow_mut().request_tab(id);
+    }
+
+    /// Flips the sidebar between shown and hidden.
+    fn toggle_sidebar(&self) {
+        self.0.borrow_mut().push_op(ShellRequest::ToggleSidebar);
+    }
+
+    /// Shows or hides the sidebar.
+    fn set_sidebar_visible(&self, visible: bool) {
+        self.0
+            .borrow_mut()
+            .push_op(ShellRequest::SetSidebarVisible(visible));
+    }
+
+    /// Flips the bottom panel between shown and hidden.
+    fn toggle_bottom_panel(&self) {
+        self.0.borrow_mut().push_op(ShellRequest::ToggleBottomPanel);
+    }
+
+    /// Shows or hides the bottom panel.
+    fn set_bottom_panel_visible(&self, visible: bool) {
+        self.0
+            .borrow_mut()
+            .push_op(ShellRequest::SetBottomPanelVisible(visible));
+    }
+}
+
 /// A thread-safe handle, returned by [`QuiApp::waker`], that a background
 /// thread calls `post`/`wake` on to deliver a value into its `QuiApp`'s
 /// event stream as a `{"User": value}` event and wake whichever loop
@@ -3595,6 +3666,28 @@ impl QuiApp {
     /// Replaces any previously registered render callback.
     fn set_render(&mut self, callback: Py<PyAny>) {
         self.driver.app_mut().logic_mut().render_callback = Some(callback);
+    }
+
+    /// Registers `callback` as the render callback of the shell's title bar:
+    /// a layout tree painted into the title-bar bounds. Needs
+    /// `has_title_bar` in the shell config.
+    fn set_title_bar_render(&mut self, callback: Py<PyAny>) {
+        self.driver.app_mut().logic_mut().title_bar_callback = Some(callback);
+    }
+
+    /// Registers `callback` as the render callback of the shell's status
+    /// bar: a layout tree painted into the status-bar bounds. Needs
+    /// `has_status_bar` in the shell config.
+    fn set_status_bar_render(&mut self, callback: Py<PyAny>) {
+        self.driver.app_mut().logic_mut().status_bar_callback = Some(callback);
+    }
+
+    /// A handle for changing the shell from app code: show or hide the
+    /// sidebar and bottom panel, switch the sidebar panel or bottom-panel
+    /// tab. Safe to call from any callback (like `actions()` it only
+    /// queues); the shell applies the changes at its next event or tick.
+    fn shell_control(&self) -> QuiShellControl {
+        QuiShellControl(self.driver.app().logic().shell_requests.clone())
     }
 
     /// Registers `callback` as the render callback of the shell sidebar's
@@ -6578,6 +6671,7 @@ fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<QuiApp>()?;
     m.add_class::<QuiAppWaker>()?;
     m.add_class::<QuiAppActions>()?;
+    m.add_class::<QuiShellControl>()?;
     m.add_class::<QuiShellApp>()?;
     m.add_class::<RenderCtx>()?;
     m.add_class::<code_editor::CodeEditorHandle>()?;

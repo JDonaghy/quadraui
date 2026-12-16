@@ -1028,6 +1028,7 @@ _EXPECTED_PYMETHODS_CLASSES = (
     "QuiShellApp",
     "QuiAppWaker",
     "QuiAppActions",
+    "QuiShellControl",
     "CodeEditorHandle",
 )
 
@@ -1213,7 +1214,7 @@ def rust_type_to_py(rust_type: str, is_param: bool = False) -> str:
         return "str"
     if t == "CellColors":
         return "Tuple[Tuple[int, int, int], Tuple[int, int, int]]"
-    if t in ("QuiApp", "QuiShellApp", "QuiAppWaker", "QuiAppActions", "RenderCtx"):
+    if t in ("QuiApp", "QuiShellApp", "QuiAppWaker", "QuiAppActions", "QuiShellControl", "RenderCtx"):
         return t
     m = re.match(r"^PyResult<(.+)>$", t)
     if m:

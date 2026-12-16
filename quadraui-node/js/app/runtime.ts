@@ -38,7 +38,7 @@
 // waiting on its own fallback poll.
 
 import type { Node, Renderable, ComponentLike } from "./nodes";
-import type { QuiAppActions, QuiAppWaker, RenderCtx, WidgetState, RunHandle } from "../index";
+import type { QuiAppActions, QuiShellControl, QuiAppWaker, RenderCtx, WidgetState, RunHandle } from "../index";
 import type { Poller, ReboundPrototypes, Watcher } from "./hotReload";
 
 import { QuiApp, run, getCurrentCtx, NATIVE_INPUT_POLL_MS } from "../index";
@@ -602,6 +602,10 @@ export interface AppOptions {
 export interface ShellOptions {
   /** Tree painted into the sidebar body under the active panel's header. */
   sidebarView?: (ctx: RenderCtx) => Renderable;
+  /** Tree painted into the title bar (the config needs `has_title_bar`). */
+  titleBarView?: (ctx: RenderCtx) => Renderable;
+  /** Tree painted into the status bar (the config needs `has_status_bar`). */
+  statusBarView?: (ctx: RenderCtx) => Renderable;
   /** Tree painted under the bottom panel's tab strip; read the active tab from `onBottomPanelEvent`. */
   bottomPanelView?: (ctx: RenderCtx) => Renderable;
   config: Record<string, unknown>;
@@ -675,6 +679,17 @@ export class App {
   private _view: (ctx: RenderCtx) => Renderable;
   private _sidebarView: ((ctx: RenderCtx) => Renderable) | undefined;
   private _bottomPanelView: ((ctx: RenderCtx) => Renderable) | undefined;
+  private _titleBarView: ((ctx: RenderCtx) => Renderable) | undefined;
+  private _statusBarView: ((ctx: RenderCtx) => Renderable) | undefined;
+  private _titleBarWire: unknown = null;
+  private _statusBarWire: unknown = null;
+  /**
+   * Changes the shell from app code: show/hide/toggle the sidebar and bottom
+   * panel, switch the sidebar panel or bottom-panel tab. Present on a
+   * {@link ShellApp}; every call only queues, so it is safe from any callback,
+   * and takes effect at the shell's next event or tick.
+   */
+  shell?: QuiShellControl;
   /** Wire of the shell regions staged by the latest main render, handed to the native side right after it. */
   private _sidebarWire: unknown = null;
   private _bottomPanelWire: unknown = null;
@@ -723,6 +738,17 @@ export class App {
     }
     if (this._bottomPanelView !== undefined) {
       this.qui.setBottomPanelRender(() => this._bottomPanelWire);
+    }
+    this._titleBarView = options.shell?.titleBarView;
+    this._statusBarView = options.shell?.statusBarView;
+    if (this._titleBarView !== undefined) {
+      this.qui.setTitleBarRender(() => this._titleBarWire);
+    }
+    if (this._statusBarView !== undefined) {
+      this.qui.setStatusBarRender(() => this._statusBarWire);
+    }
+    if (options.shell !== undefined) {
+      this.shell = this.qui.shellControl();
     }
     this.qui.setHandler((event: unknown) => this._handle(event));
     if (options.strict !== undefined) {
@@ -1056,6 +1082,16 @@ export class App {
         if (this._bottomPanelView !== undefined) {
           this._bottomPanelWire = stampVersion(
             walk(this._bottomPanelView(ctx), ["bottom"], registry, this._componentStates, newStates, migrate),
+          );
+        }
+        if (this._titleBarView !== undefined) {
+          this._titleBarWire = stampVersion(
+            walk(this._titleBarView(ctx), ["title"], registry, this._componentStates, newStates, migrate),
+          );
+        }
+        if (this._statusBarView !== undefined) {
+          this._statusBarWire = stampVersion(
+            walk(this._statusBarView(ctx), ["status"], registry, this._componentStates, newStates, migrate),
           );
         }
       } finally {
@@ -1461,6 +1497,8 @@ export class App {
  * and `runTui()`/`runNative()` apply as on a plain `App`.
  */
 export class ShellApp extends App {
+  declare shell: QuiShellControl;
+
   constructor(options: AppOptions & { shell: ShellOptions });
   constructor(width: number, height: number, options: AppOptions & { shell: ShellOptions });
   constructor(widthOrOptions: number | (AppOptions & { shell: ShellOptions }), height?: number, maybeOptions?: AppOptions & { shell: ShellOptions }) {

@@ -723,7 +723,13 @@ class Harness:
         # render; queries see them beside the main tree.
         regions = [
             wire
-            for wire in (main, getattr(self.app, "_sidebar_wire", None), getattr(self.app, "_bottom_panel_wire", None))
+            for wire in (
+                main,
+                getattr(self.app, "_title_bar_wire", None),
+                getattr(self.app, "_sidebar_wire", None),
+                getattr(self.app, "_bottom_panel_wire", None),
+                getattr(self.app, "_status_bar_wire", None),
+            )
             if wire is not None
         ]
         self._wire = regions if len(regions) > 1 else main

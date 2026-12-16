@@ -719,7 +719,7 @@ export class Harness {
       const main = this.renderCallback();
       // A shell app's sidebar and bottom-panel trees are staged by the same
       // render; queries see them beside the main tree.
-      const regions = [main, app._sidebarWire, app._bottomPanelWire].filter(
+      const regions = [main, app._titleBarWire, app._sidebarWire, app._bottomPanelWire, app._statusBarWire].filter(
         (wire) => wire !== null && wire !== undefined,
       );
       this.wire = regions.length > 1 ? regions : main;
