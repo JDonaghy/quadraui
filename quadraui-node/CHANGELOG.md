@@ -17,6 +17,7 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Added
 
+- `ShellApp` gains `shell: { titleBarView, statusBarView }` (trees painted into the title and status bars) and an `app.shell` control (`showPanel`, `showBottomTab`, `toggleSidebar`, `setSidebarVisible`, `toggleBottomPanel`, `setBottomPanelVisible`) that changes the shell from any callback. `QuiApp` gains `setTitleBarRender`, `setStatusBarRender` and `shellControl` (#3476).
 - `ShellApp` (`@quadraui/node/app`): an `App` wrapped in shell chrome (activity bar, sidebar, optional tabbed bottom panel). `view()` paints into the main content; `shell: { config, sidebarView, bottomPanelView, onShellEvent, onBottomPanelEvent }` supplies the chrome and the other regions' node trees. `QuiApp` takes an optional shell config and gains `setSidebarRender`, `setBottomPanelRender`, `setOnShellEvent` and `setOnBottomPanelEvent` (#3424).
 
 ## [0.20.0] - 2026-12-14

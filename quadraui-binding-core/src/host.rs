@@ -942,6 +942,42 @@ pub fn render_overlays(
     engine.set_hits(hits);
 }
 
+/// Shell chrome changes an app asked for, shared between the control handle
+/// script code holds and the shell content that hands them to the shell.
+#[derive(Default)]
+pub struct ShellRequests {
+    ops: Vec<quadraui::shell::ShellRequest>,
+    panel: Option<WidgetId>,
+    tab: Option<WidgetId>,
+}
+
+impl ShellRequests {
+    /// Queues a visibility change.
+    pub fn push_op(&mut self, op: quadraui::shell::ShellRequest) {
+        self.ops.push(op);
+    }
+    /// Asks for the sidebar panel `id` to become active.
+    pub fn request_panel(&mut self, id: &str) {
+        self.panel = Some(WidgetId::new(id));
+    }
+    /// Asks for the bottom-panel tab `id` to become active.
+    pub fn request_tab(&mut self, id: &str) {
+        self.tab = Some(WidgetId::new(id));
+    }
+    /// Drains the queued visibility changes, oldest first.
+    pub fn take_ops(&mut self) -> Vec<quadraui::shell::ShellRequest> {
+        std::mem::take(&mut self.ops)
+    }
+    /// Drains the requested sidebar panel.
+    pub fn take_panel(&mut self) -> Option<WidgetId> {
+        self.panel.take()
+    }
+    /// Drains the requested bottom-panel tab.
+    pub fn take_tab(&mut self) -> Option<WidgetId> {
+        self.tab.take()
+    }
+}
+
 /// Resolves and paints a layout tree into `area` without the overlay pass,
 /// appending what it painted to `hits` and `leaf_tooltips`. Call it once per
 /// region (a shell's sidebar, bottom panel, main content), then

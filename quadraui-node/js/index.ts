@@ -427,6 +427,7 @@ wrapNativeErrors(native.QuiApp.prototype, REENTRANT_RESTRICTED_METHODS);
 wrapNativeErrors(native.QuiShellApp.prototype);
 wrapNativeErrors(native.QuiAppWaker.prototype);
 wrapNativeErrors(native.QuiAppActions.prototype);
+wrapNativeErrors(native.QuiShellControl.prototype);
 wrapNativeErrors(native.RenderCtx.prototype);
 
 // ─── Module-level platform-services functions ──────────────────────────
@@ -636,6 +637,8 @@ export type QuiShellApp = InstanceType<typeof native.QuiShellApp>;
  * (`quadraui-node/src/lib.rs`'s `QuiAppWaker`) for the full method list.
  */
 export type QuiAppWaker = InstanceType<typeof native.QuiAppWaker>;
+/** The shell control handle `QuiApp.shellControl()` returns -- see `ShellApp.shell`. */
+export type QuiShellControl = InstanceType<typeof native.QuiShellControl>;
 
 /**
  * A `QuiApp.actions()` handle -- the sanctioned way to open a dialog/

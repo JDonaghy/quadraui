@@ -272,6 +272,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 
+use quadraui::shell::ShellRequest;
 use quadraui::shell_adapter::{shell_app_logic, ShellHost};
 use quadraui::tui::testing::{driver_with_shell, TuiDriver};
 use quadraui::tui::{RunConfig, StepOutcome, TuiRunner};
@@ -321,8 +322,8 @@ use quadraui_binding_core::{
     window_close_reaction, with_tray, with_window, BindingHost, DecodeError, ErasedShellDriver,
     EventSink, GuardedFailure, HitDetail, InteractionEngine, OverrideError, RenderOutput,
     ScriptWidget, ScriptedA11y, ScriptedConstraints, ScriptedInputEvent, ScriptedPaint,
-    ScriptedPrimitive, ScriptedProps, ScriptedSize, ScriptedState, ServiceError, StyleContext,
-    UpdateInfoWire, WindowCloseHandling,
+    ScriptedPrimitive, ScriptedProps, ScriptedSize, ScriptedState, ServiceError, ShellRequests,
+    StyleContext, UpdateInfoWire, WindowCloseHandling,
 };
 #[cfg(test)]
 use quadraui_binding_core::{decode_layout_node, decode_render_output, LayoutNode};
@@ -702,6 +703,13 @@ struct NodeAppLogic {
     on_shell_event: Option<NodeCallback>,
     /// Renders the sidebar panel's tree under shell chrome.
     sidebar_callback: Option<NodeCallback>,
+    /// Renders the shell's title-bar tree under shell chrome.
+    title_bar_callback: Option<NodeCallback>,
+    /// Renders the shell's status-bar tree under shell chrome.
+    status_bar_callback: Option<NodeCallback>,
+    /// Shell changes the app asked for, applied by the shell after the next
+    /// event or tick; shared with the [`QuiShellControl`] handle.
+    shell_requests: Rc<RefCell<ShellRequests>>,
     /// Renders the active bottom-panel tab's tree under shell chrome.
     bottom_panel_callback: Option<NodeCallback>,
     /// Invoked with each `BottomPanelEvent` the shell's bottom panel reports.
@@ -818,6 +826,8 @@ impl WindowCloseHandling for AppHost {
 struct ExtraRegions {
     sidebar: Option<Rect>,
     bottom_panel: Option<Rect>,
+    title_bar: Option<Rect>,
+    status_bar: Option<Rect>,
 }
 
 /// The [`ShellApp`] a shell-chrome [`QuiApp`] wraps: it paints the app's
@@ -876,9 +886,11 @@ impl ShellApp for ShellContent {
         let extras = ExtraRegions {
             sidebar: layout.sidebar_content_bounds,
             bottom_panel,
+            title_bar: layout.title_bar_bounds,
+            status_bar: layout.status_bar_bounds,
         };
-        self.0
-            .render_in(backend, layout.main_content_bounds, &extras);
+        let main = layout.main_content_clear_of_grip(backend.chrome_line_height());
+        self.0.render_in(backend, main, &extras);
     }
 
     fn handle(
@@ -896,6 +908,18 @@ impl ShellApp for ShellContent {
 
     fn extra_tab_stops(&self) -> Vec<(WidgetId, Rect)> {
         self.0.engine.tab_stops()
+    }
+
+    fn take_requested_panel(&mut self) -> Option<WidgetId> {
+        self.0.shell_requests.borrow_mut().take_panel()
+    }
+
+    fn take_requested_bottom_panel_tab(&mut self) -> Option<WidgetId> {
+        self.0.shell_requests.borrow_mut().take_tab()
+    }
+
+    fn take_requested_shell_ops(&mut self) -> Vec<ShellRequest> {
+        self.0.shell_requests.borrow_mut().take_ops()
     }
 
     fn on_shell_event_ctx(&mut self, event: &ShellEvent, _ctx: &ShellContext) {
@@ -960,12 +984,14 @@ impl NodeAppLogic {
         );
         drop(ctx_scope);
         let mut leaf_tooltips = HashMap::new();
-        // The sidebar and bottom-panel trees are produced after the main
+        // The shell regions' trees are produced after the main
         // view (their wire is staged during its render) and painted before
         // it, so the main content's overlays land on top.
         for (extra_callback, rect) in [
             (self.sidebar_callback.as_ref(), extras.sidebar),
             (self.bottom_panel_callback.as_ref(), extras.bottom_panel),
+            (self.title_bar_callback.as_ref(), extras.title_bar),
+            (self.status_bar_callback.as_ref(), extras.status_bar),
         ] {
             let (Some(extra_callback), Some(rect)) = (extra_callback, rect) else {
                 continue;
@@ -2609,6 +2635,55 @@ struct DeferredDialog {
     callback: NodeCallback,
 }
 
+/// The handle [`QuiApp::shell_control`] returns. Every method only queues a
+/// request on state shared with the shell content, so it is safe from inside
+/// any callback.
+#[napi]
+pub struct QuiShellControl(Rc<RefCell<ShellRequests>>);
+
+#[napi]
+impl QuiShellControl {
+    /// Makes the sidebar panel `id` active.
+    #[napi(js_name = "showPanel")]
+    pub fn show_panel(&self, id: String) {
+        self.0.borrow_mut().request_panel(&id);
+    }
+
+    /// Makes the bottom-panel tab `id` active, showing the panel.
+    #[napi(js_name = "showBottomTab")]
+    pub fn show_bottom_tab(&self, id: String) {
+        self.0.borrow_mut().request_tab(&id);
+    }
+
+    /// Flips the sidebar between shown and hidden.
+    #[napi(js_name = "toggleSidebar")]
+    pub fn toggle_sidebar(&self) {
+        self.0.borrow_mut().push_op(ShellRequest::ToggleSidebar);
+    }
+
+    /// Shows or hides the sidebar.
+    #[napi(js_name = "setSidebarVisible")]
+    pub fn set_sidebar_visible(&self, visible: bool) {
+        self.0
+            .borrow_mut()
+            .push_op(ShellRequest::SetSidebarVisible(visible));
+    }
+
+    /// Flips the bottom panel between shown and hidden.
+    #[napi(js_name = "toggleBottomPanel")]
+    pub fn toggle_bottom_panel(&self) {
+        self.0.borrow_mut().push_op(ShellRequest::ToggleBottomPanel);
+    }
+
+    /// Shows or hides the bottom panel.
+    #[napi(js_name = "setBottomPanelVisible")]
+    pub fn set_bottom_panel_visible(&self, visible: bool) {
+        self.0
+            .borrow_mut()
+            .push_op(ShellRequest::SetBottomPanelVisible(visible));
+    }
+}
+
 /// A handle, returned by `QuiApp::actions()`, that queues a dialog/
 /// context-menu/toast/notification/file action for `flush_deferred_actions`
 /// (or, for a file/folder dialog, [`flush_deferred_dialogs`]) to apply
@@ -3199,6 +3274,47 @@ impl QuiApp {
         self.check_not_live()?;
         self.driver.app_mut().logic_mut().bottom_panel_callback = Some(callback.create_ref()?);
         Ok(())
+    }
+
+    /// Registers `callback` as the render callback of the shell's title bar:
+    /// a layout tree painted into the title-bar bounds. Needs
+    /// `has_title_bar` in the shell config.
+    #[napi(js_name = "setTitleBarRender")]
+    pub fn set_title_bar_render(
+        &mut self,
+        callback: Function<'_, Unknown<'static>, Unknown<'static>>,
+    ) -> Result<()> {
+        self.check_not_dispatching()?;
+        self.check_not_live()?;
+        self.driver.app_mut().logic_mut().title_bar_callback = Some(callback.create_ref()?);
+        Ok(())
+    }
+
+    /// Registers `callback` as the render callback of the shell's status
+    /// bar: a layout tree painted into the status-bar bounds. Needs
+    /// `has_status_bar` in the shell config.
+    #[napi(js_name = "setStatusBarRender")]
+    pub fn set_status_bar_render(
+        &mut self,
+        callback: Function<'_, Unknown<'static>, Unknown<'static>>,
+    ) -> Result<()> {
+        self.check_not_dispatching()?;
+        self.check_not_live()?;
+        self.driver.app_mut().logic_mut().status_bar_callback = Some(callback.create_ref()?);
+        Ok(())
+    }
+
+    /// A handle for changing the shell from app code: show or hide the
+    /// sidebar and bottom panel, switch the sidebar panel or bottom-panel
+    /// tab. Safe to call from any callback (like [`Self::actions`] it only
+    /// queues); the shell applies the changes at its next event or tick.
+    #[napi(js_name = "shellControl")]
+    pub fn shell_control(&self) -> Result<QuiShellControl> {
+        self.check_not_dispatching()?;
+        self.check_not_live()?;
+        Ok(QuiShellControl(Rc::clone(
+            &self.driver.app().logic().shell_requests,
+        )))
     }
 
     fn with_host(width: u16, height: u16, host: AppHost) -> Result<Self> {

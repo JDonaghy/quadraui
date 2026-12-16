@@ -254,6 +254,27 @@ pub struct ShellLayout {
     pub status_bar_bounds: Option<Rect>,
 }
 
+impl ShellLayout {
+    /// [`Self::main_content_bounds`] without the rows the bottom panel's
+    /// drag grip covers along its bottom edge: a press there starts a panel
+    /// resize, so a widget painted under it would never receive the click.
+    /// `line_height` is the backend's chrome line height. Equal to
+    /// `main_content_bounds` when there is no bottom panel.
+    pub fn main_content_clear_of_grip(&self, line_height: f32) -> Rect {
+        let main = self.main_content_bounds;
+        if self.bottom_panel_bounds.is_none() {
+            return main;
+        }
+        let grip = if line_height > 1.0 {
+            line_height * 0.5
+        } else {
+            (line_height * 0.5).round()
+        }
+        .max(1.0);
+        Rect::new(main.x, main.y, main.width, (main.height - grip).max(0.0))
+    }
+}
+
 // ── ShellView ────────────────────────────────────────────────────────
 
 /// The [`WidgetId`] an app shell paints under unless told otherwise. Its
@@ -908,6 +929,10 @@ impl ShellView {
                 return;
             }
         }
+    }
+
+    pub fn show_sidebar(&mut self) {
+        self.sidebar_visible = true;
     }
 
     pub fn hide_sidebar(&mut self) {
@@ -2450,6 +2475,25 @@ mod tests {
         assert_eq!(
             l_px.title_bar_bounds.unwrap().height,
             l_plain.title_bar_bounds.unwrap().height
+        );
+    }
+
+    #[test]
+    fn main_content_clear_of_grip_trims_only_under_a_bottom_panel() {
+        let mut s = shell().with_bottom_panel(10.0);
+        let with_panel = s.shell_layout(area(), 1.0);
+        let main = with_panel.main_content_bounds;
+        let clear = with_panel.main_content_clear_of_grip(1.0);
+        assert_eq!(clear.height, main.height - 1.0, "one cell row for the grip");
+        assert_eq!(
+            (clear.x, clear.y, clear.width),
+            (main.x, main.y, main.width)
+        );
+        s.hide_bottom_panel();
+        let without = s.shell_layout(area(), 1.0);
+        assert_eq!(
+            without.main_content_clear_of_grip(1.0),
+            without.main_content_bounds
         );
     }
 

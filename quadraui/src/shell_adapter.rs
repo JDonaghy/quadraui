@@ -20,7 +20,7 @@ use crate::compose::bottom_panel::{
 use crate::compose::Handled;
 use crate::event::{Point, Rect};
 use crate::runner::{AppLogic, Reaction};
-use crate::shell::{ShellApp, ShellConfig, ShellContext};
+use crate::shell::{ShellApp, ShellConfig, ShellContext, ShellRequest};
 use crate::types::WidgetId;
 use crate::{ActivityBarEvent, Backend, MouseButton, PointerShape, ResizeEdge, UiEvent};
 
@@ -111,6 +111,24 @@ impl<A: ShellApp> ShellAdapter<A> {
         self.shell.show_bottom_panel();
         self.app.on_bottom_panel_event(&ev);
         true
+    }
+
+    /// Apply every pending [`ShellApp::take_requested_shell_ops`] request to
+    /// the shell, in order. Returns `true` iff any applied (the caller should
+    /// redraw).
+    fn apply_requested_shell_ops(&mut self) -> bool {
+        let ops = self.app.take_requested_shell_ops();
+        for op in &ops {
+            match *op {
+                ShellRequest::ToggleSidebar => self.shell.toggle_sidebar(),
+                ShellRequest::SetSidebarVisible(true) => self.shell.show_sidebar(),
+                ShellRequest::SetSidebarVisible(false) => self.shell.hide_sidebar(),
+                ShellRequest::ToggleBottomPanel => self.shell.toggle_bottom_panel(),
+                ShellRequest::SetBottomPanelVisible(true) => self.shell.show_bottom_panel(),
+                ShellRequest::SetBottomPanelVisible(false) => self.shell.hide_bottom_panel(),
+            }
+        }
+        !ops.is_empty()
     }
 
     /// Build a [`ShellContext`] for the current dispatch and notify
@@ -265,10 +283,9 @@ pub(crate) fn build_shell_adapter<A: ShellApp + 'static>(
     }
     shell.set_title_bar_visible(config.has_title_bar);
 
-    // Seed initial sidebar visibility before the first render. `ShellView`
-    // has no `show_sidebar()`/`set_sidebar_visible()` setter — only
-    // `hide_sidebar()`/`toggle_sidebar()` — but `ShellView::new` already
-    // starts visible, so hiding is the only transition this needs.
+    // Seed initial sidebar visibility before the first render.
+    // `ShellView::new` already starts visible, so hiding is the only
+    // transition this needs.
     if !config.sidebar_visible {
         shell.hide_sidebar();
     }
@@ -637,6 +654,10 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
             reaction = Reaction::Redraw;
         }
 
+        if self.apply_requested_shell_ops() {
+            reaction = Reaction::Redraw;
+        }
+
         // Reaching here with `divider_active` true means the pointer is
         // hovering the divider but not dragging it (a drag returned early
         // above, via the `SidebarResized` match arm), so `self.app.handle`
@@ -678,6 +699,9 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
             reaction = Reaction::Redraw;
         }
         if self.apply_requested_bottom_panel_tab() && reaction == Reaction::Continue {
+            reaction = Reaction::Redraw;
+        }
+        if self.apply_requested_shell_ops() && reaction == Reaction::Continue {
             reaction = Reaction::Redraw;
         }
         reaction
@@ -830,6 +854,45 @@ mod tests {
         let stops = AppLogic::extra_tab_stops(&*host, ());
         assert_eq!(stops.len(), 1);
         assert_eq!(stops[0].0, WidgetId::new("stop"));
+    }
+
+    /// Requests an app queues through `take_requested_shell_ops` land on the
+    /// rendered shell at the next tick, in order, and ask for a redraw.
+    #[test]
+    fn requested_shell_ops_apply_to_the_shell_on_tick() {
+        struct OpApp(Vec<ShellRequest>);
+        impl ShellApp for OpApp {
+            fn render_content(&self, _backend: &mut dyn Backend, _layout: &ShellLayout) {}
+            fn handle(
+                &mut self,
+                _event: UiEvent,
+                _backend: &mut dyn Backend,
+                _ctx: &ShellContext,
+            ) -> Reaction {
+                Reaction::Continue
+            }
+            fn take_requested_shell_ops(&mut self) -> Vec<ShellRequest> {
+                std::mem::take(&mut self.0)
+            }
+        }
+        let config =
+            ShellConfig::new("t", Vec::<PanelDefinition>::new()).with_sidebar_visible(true);
+        let mut adapter = build_shell_adapter(
+            OpApp(vec![
+                ShellRequest::SetSidebarVisible(false),
+                ShellRequest::SetSidebarVisible(true),
+                ShellRequest::ToggleSidebar,
+            ]),
+            config,
+        );
+        let mut backend = crate::testing::RecordingBackend::new();
+        assert!(adapter.shell.sidebar_visible());
+        assert_eq!(adapter.tick(&mut backend), Reaction::Redraw);
+        assert!(
+            !adapter.shell.sidebar_visible(),
+            "hide, show, toggle ends hidden"
+        );
+        assert_eq!(adapter.tick(&mut backend), Reaction::Continue, "drained");
     }
 
     /// A shell-hosted app's own routed widgets reach the runtime: the

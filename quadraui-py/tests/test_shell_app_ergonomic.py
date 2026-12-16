@@ -96,3 +96,88 @@ def test_sidebar_view_and_bottom_panel_view_paint_their_own_trees_and_receive_cl
     h.click_text("Bottom btn")
     h.click_text("Main btn")
     assert state == {"side": 1, "bottom": 1, "main": 1}
+
+
+FULL_CONFIG = {**SHELL_CONFIG, "has_title_bar": True, "has_status_bar": True}
+
+
+def test_title_bar_view_and_status_bar_view_paint_and_receive_clicks():
+    state = {"title": 0, "status": 0}
+
+    def bump(key):
+        return lambda: state.__setitem__(key, state[key] + 1)
+
+    app = ShellApp(
+        100,
+        30,
+        view=lambda: Text("main content"),
+        shell={
+            "config": FULL_CONFIG,
+            "title_bar_view": lambda: Button("Title btn", id="title:btn", on_click=bump("title")),
+            "status_bar_view": lambda: Button("Status btn", id="status:btn", on_click=bump("status")),
+        },
+    )
+    h = harness(app)
+    h.assert_text("Title btn", "Status btn", "main content")
+    assert "Title btn" in h.screen_lines()[0]
+    h.click_text("Title btn")
+    h.click_text("Status btn")
+    assert state == {"title": 1, "status": 1}
+
+
+def test_shell_control_shows_hides_and_toggles_the_sidebar_and_bottom_panel():
+    app = ShellApp(100, 30, view=lambda: Text("main content"), shell={"config": SHELL_CONFIG})
+    h = harness(app)
+    h.assert_text("FILES", "ALPHA")
+
+    def settle():
+        app.qui.step()
+        h.refresh()
+
+    app.shell.set_sidebar_visible(False)
+    settle()
+    h.assert_not_text("FILES")
+    app.shell.toggle_sidebar()
+    settle()
+    h.assert_text("FILES")
+    app.shell.toggle_bottom_panel()
+    settle()
+    h.assert_not_text("ALPHA")
+    app.shell.set_bottom_panel_visible(True)
+    settle()
+    h.assert_text("ALPHA")
+
+
+def test_shell_control_switches_panel_and_tab_and_notifies_callbacks():
+    events, bottom = [], []
+    app = ShellApp(
+        100,
+        30,
+        view=lambda: Text("main content"),
+        shell={"config": SHELL_CONFIG, "on_shell_event": events.append, "on_bottom_panel_event": bottom.append},
+    )
+    h = harness(app)
+    app.shell.show_panel("panel:search")
+    app.qui.step()
+    h.refresh()
+    h.assert_text("SEARCH")
+    assert any("panel:search" in str(e) for e in events)
+    app.shell.show_bottom_tab("bp:b")
+    app.qui.step()
+    assert any("bp:b" in str(e) for e in bottom)
+
+
+def test_shell_control_can_be_driven_from_inside_a_callback():
+    holder = {}
+    app = ShellApp(
+        100,
+        30,
+        view=lambda: Button("Hide sidebar", id="hide", on_click=lambda: holder["app"].shell.set_sidebar_visible(False)),
+        shell={"config": SHELL_CONFIG},
+    )
+    holder["app"] = app
+    h = harness(app)
+    h.assert_text("FILES")
+    h.click_text("Hide sidebar")
+    h.refresh()
+    h.assert_not_text("FILES")
