@@ -954,13 +954,50 @@ pub fn paint_tree_frame(
     area: Rect,
     node: &mut LayoutNode,
 ) {
-    let mut hits = Vec::new();
-    resolve_layout_node(engine, backend, area, node);
-    engine.paint_with_widget_state(|| crate::render::paint_layout(backend, area, node, &mut hits));
-    let mut leaf_tooltips = HashMap::new();
-    crate::render::collect_leaf_tooltips(node, &mut leaf_tooltips);
+    paint_tree_frame_with(
+        engine,
+        host,
+        backend,
+        area,
+        node,
+        Vec::new(),
+        HashMap::new(),
+    );
+}
+
+/// [`paint_tree_frame`] for a frame whose other regions were already
+/// painted with [`paint_tree_region`]: `hits` and `leaf_tooltips` carry what
+/// those regions recorded, so one overlay pass and one hit-set cover the
+/// whole frame.
+pub fn paint_tree_frame_with(
+    engine: &InteractionEngine,
+    host: &BindingHost,
+    backend: &mut dyn Backend,
+    area: Rect,
+    node: &mut LayoutNode,
+    mut hits: Vec<PaintedHit>,
+    mut leaf_tooltips: HashMap<WidgetId, String>,
+) {
+    paint_tree_region(engine, backend, area, node, &mut hits, &mut leaf_tooltips);
     host.set_leaf_tooltips(leaf_tooltips);
     render_overlays(engine, backend, hits);
+}
+
+/// Resolves and paints a layout tree into `area` without the overlay pass,
+/// appending what it painted to `hits` and `leaf_tooltips`. A shell host
+/// paints its sidebar, bottom panel and main content with one call each,
+/// then finishes the frame with [`paint_tree_frame_with`].
+pub fn paint_tree_region(
+    engine: &InteractionEngine,
+    backend: &mut dyn Backend,
+    area: Rect,
+    node: &mut LayoutNode,
+    hits: &mut Vec<PaintedHit>,
+    leaf_tooltips: &mut HashMap<WidgetId, String>,
+) {
+    resolve_layout_node(engine, backend, area, node);
+    engine.paint_with_widget_state(|| crate::render::paint_layout(backend, area, node, hits));
+    crate::render::collect_leaf_tooltips(node, leaf_tooltips);
 }
 
 /// Maps a registered handler/tick callback's return value to a [`Reaction`]:

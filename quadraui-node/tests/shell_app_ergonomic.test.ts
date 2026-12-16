@@ -72,3 +72,21 @@ test("a malformed shell config is rejected", () => {
     () => new ShellApp({ view: () => Text("x"), shell: { config: { panels: "nope" } } }),
   );
 });
+
+test("sidebarView and bottomPanelView paint their own trees and receive clicks", () => {
+  const state = { side: 0, bottom: 0, main: 0 };
+  const app = new ShellApp(100, 30, {
+    view: () => Button("Main btn", { id: "main:btn", onClick: () => (state.main += 1) }),
+    shell: {
+      config: SHELL_CONFIG,
+      sidebarView: () => Button("Side btn", { id: "side:btn", onClick: () => (state.side += 1) }),
+      bottomPanelView: () => Button("Bottom btn", { id: "bottom:btn", onClick: () => (state.bottom += 1) }),
+    },
+  });
+  const h = harness(app);
+  h.assertText("Main btn", "Side btn", "Bottom btn", "FILES", "ALPHA");
+  h.clickText("Side btn");
+  h.clickText("Bottom btn");
+  h.clickText("Main btn");
+  assert.deepEqual(state, { side: 1, bottom: 1, main: 1 });
+});

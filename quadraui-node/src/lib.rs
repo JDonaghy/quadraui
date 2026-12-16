@@ -312,10 +312,10 @@ use quadraui_binding_core::{
     decode_render_output_with_styles, decode_shell_config, decode_style_overrides, draw_bands,
     end_power_save_block, font_role, guarded as core_guarded, install_crash_handler,
     is_default_protocol_client, key_pressed_event, login_item_enabled, menu_for_surface,
-    merge_overrides, overlay_anchor_from_value, paint_tree_frame, pointer_shape,
-    record_pending_error, remove_as_default_protocol_client, render_overlays, resolve_app_path,
-    set_app_identifier, set_as_default_protocol_client, set_dock_menu, set_jump_list,
-    set_login_item, step_driver, take_pending_error as core_take_pending_error,
+    merge_overrides, overlay_anchor_from_value, paint_tree_frame_with, paint_tree_region,
+    pointer_shape, record_pending_error, remove_as_default_protocol_client, render_overlays,
+    resolve_app_path, set_app_identifier, set_as_default_protocol_client, set_dock_menu,
+    set_jump_list, set_login_item, step_driver, take_pending_error as core_take_pending_error,
     text_display_from_lines, theme_color_value, update_apply_on_quit, update_check_for_update,
     update_download_and_stage, validate_style_set_name, widget_state_snapshot,
     window_close_reaction, with_tray, with_window, BindingHost, DecodeError, ErasedShellDriver,
@@ -700,6 +700,10 @@ struct NodeAppLogic {
     /// Invoked with each `ShellEvent` the shell chrome reports. Only ever
     /// fires for an app built with [`QuiApp::with_shell`].
     on_shell_event: Option<NodeCallback>,
+    /// Renders the sidebar panel's tree under shell chrome.
+    sidebar_callback: Option<NodeCallback>,
+    /// Renders the active bottom-panel tab's tree under shell chrome.
+    bottom_panel_callback: Option<NodeCallback>,
     /// Invoked with each `BottomPanelEvent` the shell's bottom panel reports.
     on_bottom_panel_event: Option<NodeCallback>,
 }
@@ -811,6 +815,14 @@ impl WindowCloseHandling for AppHost {
 /// The [`ShellApp`] a shell-chrome [`QuiApp`] wraps: it paints the app's
 /// render callback into the shell's main content bounds, and forwards every
 /// event the chrome does not consume to the app's own handler.
+/// Rects, under shell chrome, that get their own node tree besides the main
+/// content.
+#[derive(Default)]
+struct ExtraRegions {
+    sidebar: Option<Rect>,
+    bottom_panel: Option<Rect>,
+}
+
 struct ShellContent(NodeAppLogic);
 
 impl ShellContent {
@@ -845,7 +857,28 @@ impl ShellApp for ShellContent {
     }
 
     fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
-        self.0.render_in(backend, layout.main_content_bounds);
+        let bottom_panel = layout.bottom_panel_bounds.map(|bounds| {
+            // The tab strip takes the panel's top row; the active tab's tree
+            // fills the rest.
+            let lh = backend.chrome_line_height();
+            let strip = if lh > 1.0 {
+                lh.max(backend.style().tab_height)
+            } else {
+                lh
+            };
+            Rect::new(
+                bounds.x,
+                bounds.y + strip,
+                bounds.width,
+                (bounds.height - strip).max(0.0),
+            )
+        });
+        let extras = ExtraRegions {
+            sidebar: layout.sidebar_content_bounds,
+            bottom_panel,
+        };
+        self.0
+            .render_in(backend, layout.main_content_bounds, &extras);
     }
 
     fn handle(
@@ -875,7 +908,7 @@ impl ShellApp for ShellContent {
 }
 
 impl NodeAppLogic {
-    fn render_in(&self, backend: &mut dyn Backend, area: Rect) {
+    fn render_in(&self, backend: &mut dyn Backend, area: Rect, extras: &ExtraRegions) {
         let mut hits = Vec::new();
         let Some(callback) = self.render_callback.as_ref() else {
             self.engine
@@ -926,16 +959,54 @@ impl NodeAppLogic {
             &self.host.wire_diagnostics,
         );
         drop(ctx_scope);
+        let mut leaf_tooltips = HashMap::new();
+        // The sidebar and bottom-panel trees are produced after the main
+        // view (their wire is staged during its render) and painted before
+        // it, so the main content's overlays land on top.
+        for (extra_callback, rect) in [
+            (self.sidebar_callback.as_ref(), extras.sidebar),
+            (self.bottom_panel_callback.as_ref(), extras.bottom_panel),
+        ] {
+            let (Some(extra_callback), Some(rect)) = (extra_callback, rect) else {
+                continue;
+            };
+            let styles = StyleContext::new(&self.host.style_sets, &theme);
+            let output = render_output_from_callback(
+                env,
+                extra_callback,
+                &self.pending_error,
+                styles,
+                &self.host.wire_diagnostics,
+            );
+            if let Some(RenderOutput::Tree(mut node)) = output {
+                paint_tree_region(
+                    &self.engine,
+                    backend,
+                    rect,
+                    &mut node,
+                    &mut hits,
+                    &mut leaf_tooltips,
+                );
+            }
+        }
         match render_result {
             Some(RenderOutput::Flat(frame)) => {
                 // Every widget paints from the state its own input
                 // handling walked (a list's cursor, a text input's caret).
                 self.engine
                     .paint_with_widget_state(|| draw_bands(backend, &frame.widgets, &mut hits));
-                self.host.set_leaf_tooltips(HashMap::new());
+                self.host.set_leaf_tooltips(leaf_tooltips);
             }
             Some(RenderOutput::Tree(mut node)) => {
-                paint_tree_frame(&self.engine, &self.host, backend, area, &mut node);
+                paint_tree_frame_with(
+                    &self.engine,
+                    &self.host,
+                    backend,
+                    area,
+                    &mut node,
+                    hits,
+                    leaf_tooltips,
+                );
                 return;
             }
             None => {}
@@ -1581,6 +1652,7 @@ impl AppLogic for NodeAppLogic {
         self.render_in(
             backend,
             Rect::new(0.0, 0.0, viewport.width, viewport.height),
+            &ExtraRegions::default(),
         );
     }
 
@@ -3099,6 +3171,33 @@ impl QuiApp {
         self.check_not_dispatching()?;
         self.check_not_live()?;
         self.driver.app_mut().logic_mut().on_bottom_panel_event = Some(callback.create_ref()?);
+        Ok(())
+    }
+
+    /// Registers `callback` as the render callback of the shell sidebar's
+    /// panel content: a layout tree painted into the sidebar body. Only
+    /// painted on an app built with a shell config.
+    #[napi(js_name = "setSidebarRender")]
+    pub fn set_sidebar_render(
+        &mut self,
+        callback: Function<'_, Unknown<'static>, Unknown<'static>>,
+    ) -> Result<()> {
+        self.check_not_dispatching()?;
+        self.check_not_live()?;
+        self.driver.app_mut().logic_mut().sidebar_callback = Some(callback.create_ref()?);
+        Ok(())
+    }
+
+    /// Registers `callback` as the render callback of the shell bottom
+    /// panel's active tab: a layout tree painted under the tab strip.
+    #[napi(js_name = "setBottomPanelRender")]
+    pub fn set_bottom_panel_render(
+        &mut self,
+        callback: Function<'_, Unknown<'static>, Unknown<'static>>,
+    ) -> Result<()> {
+        self.check_not_dispatching()?;
+        self.check_not_live()?;
+        self.driver.app_mut().logic_mut().bottom_panel_callback = Some(callback.create_ref()?);
         Ok(())
     }
 

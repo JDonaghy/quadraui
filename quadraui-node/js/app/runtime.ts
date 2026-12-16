@@ -207,6 +207,13 @@ function migrateComponentState(
   return state;
 }
 
+function stampVersion(wire: unknown): unknown {
+  if (typeof wire === "object" && wire !== null && !Array.isArray(wire) && !("wire_version" in (wire as object))) {
+    return { ...(wire as Record<string, unknown>), wire_version: WIRE_VERSION };
+  }
+  return wire;
+}
+
 function walk(
   value: Renderable,
   path: ReadonlyArray<string | number>,
@@ -593,6 +600,10 @@ export interface AppOptions {
  * never reach `onEvent`.
  */
 export interface ShellOptions {
+  /** Tree painted into the sidebar body under the active panel's header. */
+  sidebarView?: (ctx: RenderCtx) => Renderable;
+  /** Tree painted under the bottom panel's tab strip; read the active tab from `onBottomPanelEvent`. */
+  bottomPanelView?: (ctx: RenderCtx) => Renderable;
   config: Record<string, unknown>;
   onShellEvent?(event: unknown): void;
   onBottomPanelEvent?(event: unknown): void;
@@ -662,6 +673,11 @@ export class App {
   /** How many reloads have succeeded and rendered. */
   reloadCount = 0;
   private _view: (ctx: RenderCtx) => Renderable;
+  private _sidebarView: ((ctx: RenderCtx) => Renderable) | undefined;
+  private _bottomPanelView: ((ctx: RenderCtx) => Renderable) | undefined;
+  /** Wire of the shell regions staged by the latest main render, handed to the native side right after it. */
+  private _sidebarWire: unknown = null;
+  private _bottomPanelWire: unknown = null;
   private _onEvent: ((event: unknown) => boolean | void) | undefined;
   private _quitKeys: boolean;
   private _quitRequested = false;
@@ -700,6 +716,14 @@ export class App {
       this.qui.setOnBottomPanelEvent((event: unknown) => onBottomPanelEvent(event));
     }
     this.qui.setRender(() => this._render());
+    this._sidebarView = options.shell?.sidebarView;
+    this._bottomPanelView = options.shell?.bottomPanelView;
+    if (this._sidebarView !== undefined) {
+      this.qui.setSidebarRender(() => this._sidebarWire);
+    }
+    if (this._bottomPanelView !== undefined) {
+      this.qui.setBottomPanelRender(() => this._bottomPanelWire);
+    }
     this.qui.setHandler((event: unknown) => this._handle(event));
     if (options.strict !== undefined) {
       this.qui.setStrict(options.strict);
@@ -1022,6 +1046,18 @@ export class App {
       _setCurrentMenuViews(this._menuViews);
       try {
         wire = walk(this._view(ctx), [], registry, this._componentStates, newStates, migrate);
+        // The shell's own regions share this render's registry, so a
+        // callback in any of them resolves by its widget id.
+        if (this._sidebarView !== undefined) {
+          this._sidebarWire = stampVersion(
+            walk(this._sidebarView(ctx), ["sidebar"], registry, this._componentStates, newStates, migrate),
+          );
+        }
+        if (this._bottomPanelView !== undefined) {
+          this._bottomPanelWire = stampVersion(
+            walk(this._bottomPanelView(ctx), ["bottom"], registry, this._componentStates, newStates, migrate),
+          );
+        }
       } finally {
         _setCurrentMenuViews(null);
       }
@@ -1031,10 +1067,7 @@ export class App {
     }
     this._registry = registry;
     this._componentStates = newStates;
-    if (typeof wire === "object" && wire !== null && !Array.isArray(wire) && !("wire_version" in (wire as object))) {
-      wire = { ...(wire as Record<string, unknown>), wire_version: WIRE_VERSION };
-    }
-    return wire;
+    return stampVersion(wire);
   }
 
   /**

@@ -285,13 +285,13 @@ pub use host::NativeExitPolicy;
 pub use host::{
     app_path_kind, apply_split_divider_drag, callback_reaction, callback_reaction_for_render,
     caret_shape, click_down_up_events, color_depth_name, dialog_severity, font_role, guarded,
-    key_pressed_event, menu_for_surface, merge_overrides, paint_tree_frame, panic_message,
-    pointer_shape, power_save_kind, record_pending_error, reentrant_call_message, render_overlays,
-    resize_edge, resolve_layout_node, resolve_layout_tabs_active, resolve_scroll_offset,
-    resolve_split_ratio, step_driver, take_pending_error, text_display_from_lines,
-    theme_color_value, toast_corner, widget_state_snapshot, window_close_reaction, with_tray,
-    with_window, BindingHost, ErasedShellDriver, GuardedFailure, OverrideError,
-    WidgetStateSnapshot, WindowCloseHandling,
+    key_pressed_event, menu_for_surface, merge_overrides, paint_tree_frame, paint_tree_frame_with,
+    paint_tree_region, panic_message, pointer_shape, power_save_kind, record_pending_error,
+    reentrant_call_message, render_overlays, resize_edge, resolve_layout_node,
+    resolve_layout_tabs_active, resolve_scroll_offset, resolve_split_ratio, step_driver,
+    take_pending_error, text_display_from_lines, theme_color_value, toast_corner,
+    widget_state_snapshot, window_close_reaction, with_tray, with_window, BindingHost,
+    ErasedShellDriver, GuardedFailure, OverrideError, WidgetStateSnapshot, WindowCloseHandling,
 };
 pub use layout::LayoutGrid;
 pub use layout::{validate_unique_leaf_ids, LayoutContainer, LayoutLeaf, LayoutNode};
