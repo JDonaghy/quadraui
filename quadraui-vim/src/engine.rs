@@ -9,9 +9,12 @@
 //! count, and `.` — each delegating to a pure function in
 //! [`crate::motion`]. `i`/`I`/`a`/`A`/`o`/`O`/`gi`/`gI`/`R` enter
 //! [`crate::insert`]'s Insert/Replace mode, which owns the grammar typed
-//! there and the host hooks it reads. Operators (which will apply
-//! [`crate::textobj`]'s ranges), registers, `:`-commands, … are later work
-//! on top of this same loop.
+//! there and the host hooks it reads. `d`/`y`/`c`/`g~`/`gu`/`gU`/`g?`/
+//! `<`/`>`/`=` and their shortcuts route through `crate::operator`'s
+//! operator-pending grammar (dispatching into `crate::operator_change`/
+//! `crate::operator_case`/`crate::operator_shift_join` for the operators
+//! each owns), registers go through [`RegisterStore`]. Operator + text
+//! object and `:`-commands are later work on top of this same loop.
 
 use quadraui_text::{
     Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, RegisterStore, Selection, Selections,
@@ -21,6 +24,9 @@ use quadraui_text::{
 use crate::insert::{self, InsertState, LastChange};
 use crate::motion;
 use crate::operator;
+use crate::operator_case;
+use crate::operator_change;
+use crate::operator_shift_join;
 use crate::register;
 
 /// Vim's editing mode. `#[non_exhaustive]`: a future mode (Replace,
@@ -87,10 +93,9 @@ pub type FoldQuery = fn(Pos) -> Option<Range>;
 
 /// Host options Vim's grammar reads, named after their `:h` option.
 ///
-/// Not every option here is consulted by this crate's current grammar —
-/// `shiftwidth`/`expandtab`/`joinspaces` are read by indent and join
-/// operators this crate doesn't implement yet. They're
-/// still part of this type now so a host wires its options through one
+/// `shiftwidth`/`shiftround`/`expandtab` are read by `<`/`>`;
+/// `joinspaces` by `J`/`gJ`. They're part of this type even before a
+/// grammar that reads them exists, so a host wires its options through one
 /// struct once, rather than this type growing a required field (and every
 /// call site) each time the grammar grows.
 #[derive(Debug, Clone)]
@@ -98,6 +103,10 @@ pub type FoldQuery = fn(Pos) -> Option<Range>;
 pub struct HostContext {
     /// `'shiftwidth'` — spaces per indent level for `<<`/`>>`.
     pub shiftwidth: usize,
+    /// `'shiftround'` — whether `<<`/`>>` round the resulting indent to the
+    /// next/previous multiple of `'shiftwidth'` instead of always adding or
+    /// removing exactly one.
+    pub shiftround: bool,
     /// `'tabstop'` — screen width of a tab character.
     pub tabstop: usize,
     /// `'expandtab'` — whether an inserted tab becomes spaces.
@@ -178,6 +187,7 @@ impl Default for HostContext {
     fn default() -> Self {
         Self {
             shiftwidth: 8,
+            shiftround: false,
             tabstop: 8,
             expandtab: false,
             iskeyword: "@,48-57,_,192-255".to_string(),
@@ -269,8 +279,18 @@ enum Pending {
     Find(motion::FindKind, usize),
     /// `"`, waiting for the register-name character.
     Register,
-    /// `d`/`y`, waiting for its motion.
+    /// `d`/`y`/`c`/`g~`/`gu`/`gU`/`g?`/`<`/`>`/`=`, waiting for its motion.
     Operator(operator::Pending),
+    /// `r`, waiting for the replacement character (or `<CR>`), with its
+    /// count.
+    Replace(usize),
+    /// `:`, waiting for `<CR>`/`<Esc>` to end it. This crate has no
+    /// command-line mode of its own (`:`-commands are later work) — every
+    /// key typed here, `<CR>`/`<Esc>` included, is swallowed rather than
+    /// dispatched as a fresh Normal-mode command, so a `:`-command's own
+    /// text (`:set ts=8<CR>`'s `s`, say) can never collide with an
+    /// unrelated Normal-mode command of the same letter.
+    CommandLine,
 }
 
 impl Default for VimEngine {
@@ -495,7 +515,9 @@ impl VimEngine {
         // whatever `self.pending` is doing — kept outside it so they don't
         // disturb the plain-motion `f`/`g` grammar below.
         if let Some((pending, kind, count)) = self.pending_find_operator.take() {
-            return operator::handle_operator_find_char(self, buf, reg, pending, kind, count, key);
+            return operator::handle_operator_find_char(
+                self, buf, ctx, reg, pending, kind, count, key,
+            );
         }
         if let Some((pending, count)) = self.pending_g_operator.take() {
             return operator::handle_operator_g_key(self, buf, ctx, reg, pending, count, key);
@@ -544,6 +566,18 @@ impl VimEngine {
             }
             Pending::Operator(pending) => {
                 return operator::handle_operator_motion(self, buf, ctx, reg, pending, key);
+            }
+            Pending::Replace(count) => {
+                return operator_change::replace_chars(self, buf, count, key);
+            }
+            Pending::CommandLine => {
+                if !matches!(
+                    key,
+                    Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape)
+                ) {
+                    self.pending = Pending::CommandLine;
+                }
+                return Vec::new();
             }
         }
 
@@ -668,6 +702,47 @@ impl VimEngine {
                     register: named_register,
                 });
             }
+            Key::Char('c') => {
+                self.pending = Pending::Operator(operator::Pending {
+                    op: operator::Op::Change,
+                    count: explicit_count,
+                    register: named_register,
+                });
+            }
+            Key::Char('<') => {
+                self.pending = Pending::Operator(operator::Pending {
+                    op: operator::Op::ShiftLeft,
+                    count: explicit_count,
+                    register: named_register,
+                });
+            }
+            Key::Char('>') => {
+                self.pending = Pending::Operator(operator::Pending {
+                    op: operator::Op::ShiftRight,
+                    count: explicit_count,
+                    register: named_register,
+                });
+            }
+            Key::Char('=') => {
+                self.pending = Pending::Operator(operator::Pending {
+                    op: operator::Op::HostIndent,
+                    count: explicit_count,
+                    register: named_register,
+                });
+            }
+            Key::Char('r') => self.pending = Pending::Replace(count),
+            Key::Char(':') => self.pending = Pending::CommandLine,
+            Key::Char('C') => {
+                return operator_change::change_to_eol(self, buf, reg, count, named_register)
+            }
+            Key::Char('s') => {
+                return operator_change::substitute_char(self, buf, reg, count, named_register)
+            }
+            Key::Char('S') => {
+                return operator_change::change_lines(self, buf, ctx, reg, count, named_register)
+            }
+            Key::Char('~') => return operator_case::toggle_case_at_cursor(self, buf, count),
+            Key::Char('J') => return operator_shift_join::join_lines(self, buf, ctx, count),
             Key::Char('x') => {
                 return operator::delete_char_forward(self, buf, reg, count, named_register)
             }
@@ -767,6 +842,35 @@ impl VimEngine {
             Key::Char('P') => {
                 return operator::put(self, buf, reg, n, register, operator::PutSide::Before, true)
             }
+            Key::Char('~') => {
+                self.pending = Pending::Operator(operator::Pending {
+                    op: operator::Op::CaseToggle,
+                    count,
+                    register,
+                });
+            }
+            Key::Char('u') => {
+                self.pending = Pending::Operator(operator::Pending {
+                    op: operator::Op::CaseLower,
+                    count,
+                    register,
+                });
+            }
+            Key::Char('U') => {
+                self.pending = Pending::Operator(operator::Pending {
+                    op: operator::Op::CaseUpper,
+                    count,
+                    register,
+                });
+            }
+            Key::Char('?') => {
+                self.pending = Pending::Operator(operator::Pending {
+                    op: operator::Op::Rot13,
+                    count,
+                    register,
+                });
+            }
+            Key::Char('J') => return operator_shift_join::join_lines_no_space(self, buf, n),
             _ => {}
         }
         Vec::new()
@@ -1170,5 +1274,39 @@ four five",
         assert_eq!(Mode::Visual(VisualKind::Char).to_string(), "Visual");
         assert_eq!(Mode::Visual(VisualKind::Line).to_string(), "VisualLine");
         assert_eq!(Mode::Visual(VisualKind::Block).to_string(), "VisualBlock");
+    }
+
+    #[test]
+    fn c2w_opens_exactly_one_undo_group_across_the_whole_change() {
+        // `c2w` deletes through the Insert session's own
+        // `Effect::UndoGroupBegin`/`UndoGroupEnd`: the delete itself must
+        // not open a second group, no matter how many keys land before
+        // `<Esc>` closes it.
+        let mut buf = VecBuffer::from_text("foo bar baz");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        let mut effects = engine.handle_key(&mut buf, &ctx, Key::Char('c'));
+        effects.extend(engine.handle_key(&mut buf, &ctx, Key::Char('2')));
+        effects.extend(engine.handle_key(&mut buf, &ctx, Key::Char('w')));
+        for c in "hi".chars() {
+            effects.extend(engine.handle_key(&mut buf, &ctx, Key::Char(c)));
+        }
+        effects.extend(engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Escape)));
+
+        let begins = effects
+            .iter()
+            .filter(|e| matches!(e, Effect::UndoGroupBegin))
+            .count();
+        let ends = effects
+            .iter()
+            .filter(|e| matches!(e, Effect::UndoGroupEnd))
+            .count();
+        assert_eq!(
+            begins, 1,
+            "expected exactly one UndoGroupBegin: {effects:?}"
+        );
+        assert_eq!(ends, 1, "expected exactly one UndoGroupEnd: {effects:?}");
+        assert_eq!(buf.text(), "hi baz");
+        assert_eq!(engine.mode(), Mode::Normal);
     }
 }

@@ -143,6 +143,13 @@ const SMOKE_SUBSET: &[(&str, &str)] = &[
     ("misc", "misc:Q skip"),
     ("misc", "misc:ZZ skip"),
     ("misc", "misc:tilde op setting? tildeop skip"),
+    ("misc", "misc:~ count past eol cursor"),
+    ("misc", "misc:J with 2 count"),
+    ("misc", "misc:g~3~"),
+    ("misc", "misc:g~g~"),
+    ("misc", "misc:count 2 on ~"),
+    ("misc", "misc:cc on last line indent"),
+    ("misc", "misc:5>>"),
     ("misc", "misc:3 then Esc then x"),
     ("misc", "misc:g then Esc"),
     ("misc", "misc:f then Esc"),
@@ -187,13 +194,9 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `>>`, `u`, `:`-commands, `/` search, `H`, `'virtualedit'` and `c`
     // (change, #3491 — not this issue's `d`/`y`).
     ("word", "word:virtualedit=all lets l pass $"),
-    ("word", "word:>> then j col"),
     ("word", "word:u then j col"),
-    ("word", "word:: then j col"),
     ("word", "word:/ then j col"),
     ("word", "word:H then j col"),
-    ("word", "word:cw on last char of word"),
-    ("word", "word:cw at eol punct"),
     // `<BS>`/`<Tab>` rounding to a `'shiftwidth'`/`'softtabstop'` stop
     // within the indent (`'smarttab'`) — this crate's `<BS>`/`<Tab>`
     // always move/insert one character at a time.
@@ -201,8 +204,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("ins", "ins:BS mid indent"),
     ("ins", "ins:Tab uses softtabstop not tabstop"),
     ("ins", "ins:BS over softtabstop removes a whole soft-tab"),
-    ("ins", "ins:BS over softtabstop unaligned leading indent"),
-    ("ins", "ins:BS over softtabstop unaligned mid-line run"),
     // Backspacing over a line's pre-existing leading whitespace (not an
     // autoindent this session itself inserted) joins with the previous
     // line one character early, rather than deleting that whitespace as
@@ -212,7 +213,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `:s/a/b/<CR>`) — this crate has no command-line mode yet.
     ("ins", "ins:Tab at start (nosmarttab)"),
     ("ins", "ins:Tab mid line ts8"),
-    ("ins", "ins:autoindent with tabs noet"),
     ("ins", "ins:C-t noet"),
     ("ins", "ins:C-o :s"),
     // `Ctrl-E`/`Ctrl-Y` (copy the character below/above the cursor) aren't
@@ -242,39 +242,12 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // ---------------------------------------------------------------
 
     // `c`/`cc`/`s`/`S` (change) — #3491.
-    ("op", "op:cc keeps indent"),
-    ("op", "op:S keeps indent"),
-    ("op", "op:2cc"),
-    ("op", "op:cc on blank"),
-    ("op", "op:cc noautoindent"),
-    ("op", "op:s"),
-    ("op", "op:3s"),
-    ("op", "op:3s beyond eol"),
-    ("op", "op:cw on empty line"),
-    ("op", "op:cw on word"),
-    ("op", "op:cw on whitespace"),
-    ("op", "op:cw at end of word"),
-    ("op", "op:cw on punctuation"),
-    ("op", "op:2cw"),
-    ("op", "op:c2w"),
-    ("op", "op:cW"),
-    ("op", "op:cw last word of line"),
-    ("op", "op:c3w spans lines"),
-    ("op", "op:cw on single char word"),
-    ("op", "op:ce"),
-    ("op", "op:cb"),
-    ("op", "op:c$"),
-    ("op", "op:C"),
-    ("op", "op:2C"),
-    ("op", "op:c0"),
     // Operator + text object (`as`/`is`/`iw` sentence/word objects) — #3492.
     ("op", "op:das"),
     ("op", "op:dis"),
     ("op", "op:yiw cursor"),
     ("op", "op:g~iw"),
     ("op", "op:gUap"),
-    ("op", "op:gUw punctuation"),
-    ("op", "op:3gUw"),
     ("op", "op:gUiw then w ."),
     // Search (`/`, `?`, `n`) and mark (`` ` ``, `'`) motions as an
     // operator's target — this crate's Normal mode has neither search nor
@@ -309,57 +282,27 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `p`/`P`.
     ("op", "op:]p"),
     ("op", "op:[p"),
-    // `J`/`gJ` (join) — not `d`/`y`/`p`.
-    ("op", "op:J basic"),
-    ("op", "op:J after period (nvim nojoinspaces)"),
-    ("op", "op:J after period (vim joinspaces)"),
-    ("op", "op:J next starts with )"),
-    ("op", "op:J next blank"),
-    ("op", "op:J current ends with space"),
-    ("op", "op:3J"),
-    ("op", "op:5J count too big"),
-    ("op", "op:gJ"),
-    ("op", "op:3gJ"),
-    ("op", "op:J cursor col"),
-    ("op", "op:J with tab indent"),
-    // `r`/`~` (replace-char / case-toggle) — not `d`/`y`/`p`.
-    ("op", "op:r"),
-    ("op", "op:3r"),
-    ("op", "op:5r beyond eol"),
-    ("op", "op:r<CR>"),
-    ("op", "op:3r<CR>"),
-    ("op", "op:~"),
-    ("op", "op:3~"),
-    ("op", "op:5~ past eol"),
-    ("op", "op:~ on non-letter"),
-    ("op", "op:g~~ cursor"),
-    // `gu`/`gU`/`g?` (lower/upper/rot13-case operators) — not `d`/`y`/`p`.
-    ("op", "op:gUU"),
-    ("op", "op:guu"),
-    ("op", "op:3guu"),
-    ("op", "op:gu$"),
-    ("op", "op:gUe"),
-    ("op", "op:g?? rot13"),
-    ("op", "op:g?w"),
-    // `>`/`<`/`=` (shift/reindent) — not `d`/`y`/`p`.
-    ("op", "op:>>"),
-    ("op", "op:3>>"),
-    ("op", "op:3>> skips blank"),
-    ("op", "op:>2j"),
+    // `>`/`<`/`=` (shift/reindent) — text objects and dot-repeat/Visual
+    // forcing are out of scope for this issue, same as the `d`/`y` cases
+    // above.
     ("op", "op:>ip"),
-    ("op", "op:<< partial indent"),
-    ("op", "op:>> cursor"),
-    ("op", "op:>> cursor sol"),
     ("op", "op:>> then ."),
     ("op", "op:V2>"),
     ("op", "op:3>> j ."),
-    ("op", "op:>> noet ts8"),
+    // These fixtures drive `:set <option>=<value><CR>` to change
+    // 'tabstop'/'expandtab'/'shiftwidth'/'shiftround' at runtime before
+    // shifting; `:`-commands are swallowed verbatim (not parsed) until
+    // EX-command support lands, so the option never actually changes and
+    // the shift runs against the HostContext the fixture's `setup` field
+    // set instead.
     ("op", "op:>> noet ts4"),
     ("op", "op:>>>> noet ts4"),
     ("op", "op:>> existing tab noet"),
-    ("op", "op:<< mixed tab space"),
     ("op", "op:>> shiftround rounds up"),
     ("op", "op:<< shiftround rounds down"),
+    // `=` has no real indenter (it emits `Effect::HostCommand` for the
+    // host to carry out), so it never reformats the buffer itself — a
+    // permanent deviation, not a bug.
     ("op", "op:=G braces"),
     ("op", "op:=ip flat"),
     ("op", "op:== single"),
@@ -379,24 +322,14 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // with Insert mode's own indent handling — unrelated to this issue's
     // operators.
     ("op", "op:2O"),
-    ("op", "op:o noai"),
     ("op", "op:A Tab noet"),
     // Multi-byte text under operators this crate hasn't ported yet (`r`,
     // `~`, `s`, `cw`) — #3491/#3492's multi-byte cases, not this issue's
     // `d`/`y`.
-    ("op", "op:mb:rX on latin-1 e-acute"),
-    ("op", "op:mb:~ on latin-1 e-acute"),
-    ("op", "op:mb:s on latin-1 e-acute"),
-    ("op", "op:mb:cw over latin-1 word"),
-    ("op", "op:mb:rX on cyrillic"),
-    ("op", "op:mb:rX on CJK"),
-    ("op", "op:mb:cw over CJK word"),
-    ("op", "op:mb:rX on emoji"),
     (
         "op",
         "op:mb:rX replaces combining-mark cluster with one char",
     ),
-    ("op", "op:mb:rX after CJK prefix"),
     // `x` is this issue's own operator, but it deletes one codepoint at the
     // cursor, not one grapheme cluster or one screen cell: a combining
     // mark, a decomposed Hangul jamo sequence, or `2x` on a double-width
@@ -431,9 +364,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("reg", "reg:\"1p shifted by dd in visual"),
     // `s`/`cw`/`cc` (change) filling the small-delete/numbered registers —
     // same #3491 gap as the `op:s`/`op:cc` cases above.
-    ("reg", "reg:\"- after s"),
-    ("reg", "reg:\"1 after cc"),
-    ("reg", "reg:\"- after cw"),
     // `:normal` — this crate has no command line.
     ("reg", "reg:\"a in :normal"),
     // The expression register `"=` — needs an expression evaluator this
