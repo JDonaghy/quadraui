@@ -13,8 +13,9 @@
 //! `<`/`>`/`=` and their shortcuts route through `crate::operator`'s
 //! operator-pending grammar (dispatching into `crate::operator_change`/
 //! `crate::operator_case`/`crate::operator_shift_join` for the operators
-//! each owns), registers go through [`RegisterStore`]. Operator + text
-//! object and `:`-commands are later work on top of this same loop.
+//! each owns, and `crate::operator_textobj` for `i`/`a` + text object),
+//! registers go through [`RegisterStore`]. `:`-commands are later work on
+//! top of this same loop.
 
 use quadraui_text::{
     Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, RegisterStore, Selection, Selections,
@@ -27,6 +28,7 @@ use crate::operator;
 use crate::operator_case;
 use crate::operator_change;
 use crate::operator_shift_join;
+use crate::operator_textobj;
 use crate::register;
 
 /// Vim's editing mode. `#[non_exhaustive]`: a future mode (Replace,
@@ -261,6 +263,13 @@ pub struct VimEngine {
     /// state, kept outside [`Pending`] for the same reason as
     /// [`Self::pending_find_operator`].
     pub(crate) pending_g_operator: Option<(operator::Pending, Option<usize>)>,
+    /// `d`/`y`/`c`/`g~`/`gu`/`gU`/`g?`/`<`/`>`/`=` + `i`/`a`, waiting for
+    /// the text-object key that completes it (`diw`, `ci(`, `dap`, …) — the
+    /// operator, whether `a` (around) rather than `i` (inner) was typed, and
+    /// the combined count. [`operator_textobj::handle_operator_textobj`]'s
+    /// own pending state, kept outside [`Pending`] for the same reason as
+    /// [`Self::pending_find_operator`].
+    pub(crate) pending_operator_textobj: Option<(operator::Pending, bool, usize)>,
     /// This engine's own default register store, used by
     /// [`Self::handle_key`]/[`Self::handle_key_mod`] — see
     /// [`register::EngineRegisters`]'s own doc comment for when a host
@@ -316,6 +325,7 @@ impl VimEngine {
             pending_register: None,
             pending_find_operator: None,
             pending_g_operator: None,
+            pending_operator_textobj: None,
             registers: register::EngineRegisters::default(),
         }
     }
@@ -347,6 +357,7 @@ impl VimEngine {
             pending_register: None,
             pending_find_operator: None,
             pending_g_operator: None,
+            pending_operator_textobj: None,
             registers: register::EngineRegisters::default(),
         }
     }
@@ -488,6 +499,7 @@ impl VimEngine {
         self.pending != Pending::None
             || self.pending_find_operator.is_some()
             || self.pending_g_operator.is_some()
+            || self.pending_operator_textobj.is_some()
     }
 
     /// Whether the next key in Normal mode would continue an in-progress
@@ -511,7 +523,7 @@ impl VimEngine {
         reg: &mut R,
         key: Key,
     ) -> Vec<Effect> {
-        // These two chords each wait on their own key regardless of
+        // These three chords each wait on their own key regardless of
         // whatever `self.pending` is doing — kept outside it so they don't
         // disturb the plain-motion `f`/`g` grammar below.
         if let Some((pending, kind, count)) = self.pending_find_operator.take() {
@@ -521,6 +533,11 @@ impl VimEngine {
         }
         if let Some((pending, count)) = self.pending_g_operator.take() {
             return operator::handle_operator_g_key(self, buf, ctx, reg, pending, count, key);
+        }
+        if let Some((pending, around, count)) = self.pending_operator_textobj.take() {
+            return operator_textobj::handle_operator_textobj(
+                self, buf, ctx, reg, pending, around, count, key,
+            );
         }
 
         // A count typed after an operator (`2` in `d2w`, the second `2` in

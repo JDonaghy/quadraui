@@ -2,8 +2,9 @@
 //! `d`/`y`/`c`/`g~`/`gu`/`gU`/`g?`/`<`/`>`/`=` with the cursor motions in
 //! [`crate::motion`] to produce [`Edit`]s through [`TextBuffer::apply`] —
 //! plus their shortcuts (`x`/`X`/`D`/`Y`) and put (`p`/`P`/`gp`/`gP`).
-//! Operator + text object (`diw`, `ci(`, …) is later work (#3492);
-//! `Ctrl-A`/`Ctrl-X` is #3493.
+//! `i`/`a` instead of a motion dispatches to [`crate::operator_textobj`],
+//! which composes the same operators with [`crate::textobj`]'s ranges
+//! (`diw`, `ci(`, `dap`, …). `Ctrl-A`/`Ctrl-X` is #3493.
 //!
 //! Vim's own motion-type rules (`:h exclusive`, `:h inclusive`,
 //! `:h linewise`) decide how a motion's landing position becomes a range:
@@ -319,7 +320,7 @@ pub(crate) fn apply_charwise<B: TextBuffer, R: RegisterStore>(
 /// Applies `pending`'s operator over lines `start_line..=end_line`.
 /// `start_line > end_line` is a no-op (the motion that built them failed to
 /// move anywhere a linewise range could span).
-fn apply_linewise<B: TextBuffer, R: RegisterStore>(
+pub(crate) fn apply_linewise<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
@@ -467,6 +468,10 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         }
         'g' => {
             engine.pending_g_operator = Some((pending, motion_count));
+            Vec::new()
+        }
+        'i' | 'a' => {
+            engine.pending_operator_textobj = Some((pending, c == 'a', count));
             Vec::new()
         }
         'w' | 'W' => apply_word_forward(engine, buf, ctx, reg, pending, count, c == 'W'),
