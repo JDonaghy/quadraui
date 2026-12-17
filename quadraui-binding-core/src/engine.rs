@@ -29,8 +29,9 @@ use quadraui::{
 };
 
 use crate::drag::{
-    enclosing_scroll_child, find_split_layout, find_split_tree_layout, gesture_target_at,
-    scroll_scrollbar, scroll_view_at, ActiveDrag, DragGestureWireEvent, GestureDrag, ScrollDrag,
+    drag_row_index, drag_source_indices, drag_target_idx, enclosing_scroll_child,
+    find_split_layout, find_split_tree_layout, gesture_target_at, scroll_scrollbar, scroll_view_at,
+    ActiveDrag, DragGestureWireEvent, GestureDrag, ScrollDrag,
 };
 use crate::hit::{
     event_position, hit_test_painted, set_event_widget, widget_row_at, HitDetail, PaintedHit,
@@ -3247,19 +3248,28 @@ impl InteractionEngine {
             *self.active_drag.borrow_mut() = None;
             *self.scroll_drag.borrow_mut() = None;
             // Ends an armed `GestureDrag` the same way, dispatching
-            // `Dropped` first when it ended over a valid drop target (its
-            // own `target` is `Some`) — the gesture is cleared either way,
-            // so a `MouseUp` over nothing droppable still ends it, just
-            // silently (see `GestureDrag::target`'s own doc).
+            // `Dropped` when it ended over a valid drop target (its own
+            // `target` is `Some`) or `DragCancelled` otherwise — the
+            // gesture is cleared either way.
             if let Some(gesture) = self.gesture_drag.borrow_mut().take() {
-                if let Some((target, target_detail)) = gesture.target {
-                    gesture_reaction = sink.dispatch_drag_gesture(DragGestureWireEvent::Dropped {
-                        source: gesture.source,
-                        source_detail: gesture.source_detail,
-                        target,
-                        target_detail,
-                    });
-                }
+                gesture_reaction = match gesture.target {
+                    Some((target_id, target_detail)) => {
+                        sink.dispatch_drag_gesture(DragGestureWireEvent::Dropped {
+                            source_id: gesture.source,
+                            indices: gesture.indices,
+                            target_id,
+                            target_idx: drag_target_idx(
+                                &self.drag_roles.borrow(),
+                                target_id,
+                                &target_detail,
+                            ),
+                            modifiers: gesture.modifiers,
+                        })
+                    }
+                    None => sink.dispatch_drag_gesture(DragGestureWireEvent::DragCancelled {
+                        id: gesture.source,
+                    }),
+                };
             }
             // Ends a [`Self::dyn_widget_capture`] drag the same way — a
             // captured `DynWidget` (e.g. `CellGrid`'s own
@@ -3542,22 +3552,15 @@ impl InteractionEngine {
                         return None;
                     }
                     active.target = new_target.clone();
-                    new_target.map(|(target, target_detail)| {
-                        (
-                            active.source,
-                            active.source_detail.clone(),
-                            target,
-                            target_detail,
-                        )
-                    })
+                    let modifiers = active.modifiers;
+                    new_target.map(|(target, target_detail)| (target, target_detail, modifiers))
                 })
             };
-            if let Some((source, source_detail, target, target_detail)) = dispatch_over {
+            if let Some((target, target_detail, modifiers)) = dispatch_over {
                 drag_over_reaction = sink.dispatch_drag_gesture(DragGestureWireEvent::DragOver {
-                    source,
-                    source_detail,
-                    target,
-                    target_detail,
+                    id: target,
+                    target_idx: drag_target_idx(&self.drag_roles.borrow(), target, &target_detail),
+                    modifiers,
                 });
             }
         }
@@ -3656,7 +3659,15 @@ impl InteractionEngine {
         // of one press). Mirrors `Self::active_drag`'s own arm timing,
         // right after `hit`/`set_event_widget` resolve the id this
         // `MouseDown` landed on.
-        if let (UiEvent::MouseDown { position, .. }, Some((id, detail))) = (&event, &hit) {
+        if let (
+            UiEvent::MouseDown {
+                position,
+                modifiers,
+                ..
+            },
+            Some((id, detail)),
+        ) = (&event, &hit)
+        {
             if self
                 .drag_roles
                 .borrow()
@@ -3666,16 +3677,18 @@ impl InteractionEngine {
                 let hit_map = self.hit_map.borrow();
                 let detail = drag_row_detail(&hit_map, *id, detail.clone(), *position, backend);
                 drop(hit_map);
+                let indices = self
+                    .widget_states
+                    .with(|states| drag_source_indices(states, *id, drag_row_index(&detail)));
                 *self.gesture_drag.borrow_mut() = Some(GestureDrag {
                     source: *id,
-                    source_detail: detail.clone(),
+                    source_detail: detail,
+                    indices: indices.clone(),
+                    modifiers: *modifiers,
                     target: None,
                 });
-                drag_started_reaction =
-                    sink.dispatch_drag_gesture(DragGestureWireEvent::DragStarted {
-                        source: *id,
-                        source_detail: detail,
-                    });
+                drag_started_reaction = sink
+                    .dispatch_drag_gesture(DragGestureWireEvent::DragStarted { id: *id, indices });
             }
         }
 
@@ -9149,13 +9162,12 @@ mod tests {
     }
 
     /// A `MouseDown` landing on a `List` row [`InteractionEngine::set_drag_roles`]
-    /// marks [`DragRole::draggable`] arms the gesture with
-    /// [`HitDetail::Row`] — not the generic [`HitDetail::WidgetBody`]
-    /// every other click/hover on that same row still resolves to — so a
-    /// host's own `DragStarted` handler gets the row index without
-    /// re-deriving it from a raw pixel position.
+    /// marks [`DragRole::draggable`] arms the gesture and dispatches
+    /// `DragStarted` with that row's own index as its sole `indices` entry
+    /// — the list has no pre-existing selection, so the pressed row alone
+    /// is reported rather than a wider set.
     #[test]
-    fn drag_started_on_a_draggable_list_row_carries_its_own_row_detail() {
+    fn drag_started_on_a_draggable_list_row_carries_its_own_row_index() {
         use crate::wire::DragRole;
 
         let mut driver = list_driver(3, 0);
@@ -9165,6 +9177,7 @@ mod tests {
             DragRole {
                 draggable: true,
                 drop_target: false,
+                ..DragRole::default()
             },
         )]));
 
@@ -9175,21 +9188,19 @@ mod tests {
         assert_eq!(
             dispatched.as_slice(),
             [DragGestureWireEvent::DragStarted {
-                source: WidgetId::new("list"),
-                source_detail: HitDetail::Row { index: 1 },
+                id: WidgetId::new("list"),
+                indices: vec![1],
             }]
         );
     }
 
     /// A `MouseMoved` continuing an armed gesture onto a different row of
-    /// the SAME `List` (both `draggable` and `drop_target`, the reordering
-    /// shape) reports `DragOver` with that new row's own
-    /// [`HitDetail::Row`] as `target_detail` — distinct from the gesture's
-    /// own `source_detail`, even though both addresses share one
-    /// `WidgetId`.
+    /// the SAME `List` (both `draggable` and `drop_target: "rows"`, the
+    /// reordering shape) reports `DragOver` with that new row's own index
+    /// as `target_idx`.
     #[test]
-    fn drag_over_a_different_row_of_the_same_list_carries_its_own_row_detail() {
-        use crate::wire::DragRole;
+    fn drag_over_a_different_row_of_the_same_list_carries_its_own_row_index() {
+        use crate::wire::{DragRole, DropTargetKind};
 
         let mut driver = list_driver(3, 0);
         driver.render();
@@ -9198,6 +9209,8 @@ mod tests {
             DragRole {
                 draggable: true,
                 drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
+                ..DragRole::default()
             },
         )]));
 
@@ -9209,10 +9222,9 @@ mod tests {
         let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
         assert!(
             dispatched.contains(&DragGestureWireEvent::DragOver {
-                source: WidgetId::new("list"),
-                source_detail: HitDetail::Row { index: 0 },
-                target: WidgetId::new("list"),
-                target_detail: HitDetail::Row { index: 2 },
+                id: WidgetId::new("list"),
+                target_idx: Some(2),
+                modifiers: Modifiers::default(),
             }),
             "expected a DragOver onto row 2: {:?}",
             dispatched
@@ -9220,12 +9232,12 @@ mod tests {
     }
 
     /// A `List` painted below a header band (its `area.y` is non-zero)
-    /// still reports the row actually under the pointer: the drag's
-    /// [`HitDetail::Row`] resolves the absolute press position against the
-    /// list's widget-local row rects, not the frame origin.
+    /// still reports the row actually under the pointer: the drag's row
+    /// index resolves the absolute press position against the list's
+    /// widget-local row rects, not the frame origin.
     #[test]
-    fn drag_on_a_list_painted_below_a_header_carries_the_pressed_rows_detail() {
-        use crate::wire::DragRole;
+    fn drag_on_a_list_painted_below_a_header_carries_the_pressed_rows_index() {
+        use crate::wire::{DragRole, DropTargetKind};
 
         let mut driver = list_driver(3, 0);
         driver.app_mut().top = 3.0;
@@ -9235,6 +9247,8 @@ mod tests {
             DragRole {
                 draggable: true,
                 drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
+                ..DragRole::default()
             },
         )]));
 
@@ -9248,19 +9262,465 @@ mod tests {
         assert_eq!(
             dispatched.first(),
             Some(&DragGestureWireEvent::DragStarted {
-                source: WidgetId::new("list"),
-                source_detail: HitDetail::Row { index: 1 },
+                id: WidgetId::new("list"),
+                indices: vec![1],
             }),
             "{dispatched:?}"
         );
         assert!(
             dispatched.contains(&DragGestureWireEvent::DragOver {
-                source: WidgetId::new("list"),
-                source_detail: HitDetail::Row { index: 1 },
-                target: WidgetId::new("list"),
-                target_detail: HitDetail::Row { index: 2 },
+                id: WidgetId::new("list"),
+                target_idx: Some(2),
+                modifiers: Modifiers::default(),
             }),
             "expected a DragOver onto row 2: {dispatched:?}"
+        );
+    }
+
+    /// Pressing row 1, moving, and releasing on row 4 reports `Dropped`
+    /// with `indices: [1]` (no pre-existing selection to widen it) and
+    /// `target_idx: Some(4)` — the shape a reordering drop handler reads.
+    #[test]
+    fn drag_dropped_on_a_different_row_reports_its_indices_and_target_idx() {
+        use crate::wire::{DragRole, DropTargetKind};
+
+        let mut driver = list_driver(5, 0);
+        driver.app_mut().top = 1.0;
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("list"),
+            DragRole {
+                draggable: true,
+                drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
+                ..DragRole::default()
+            },
+        )]));
+
+        let (x1, y1) = driver.find("item 1").expect("item 1 is painted");
+        driver.mouse_down(x1, y1);
+        let (x4, y4) = driver.find("item 4").expect("item 4 is painted");
+        driver.mouse_move(x4, y4);
+        driver.mouse_up(x4, y4);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert!(
+            dispatched.contains(&DragGestureWireEvent::Dropped {
+                source_id: WidgetId::new("list"),
+                indices: vec![1],
+                target_id: WidgetId::new("list"),
+                target_idx: Some(4),
+                modifiers: Modifiers::default(),
+            }),
+            "expected a Dropped onto row 4: {dispatched:?}"
+        );
+    }
+
+    /// A `List` marked `drop_target: "widget"` (explicit `DropTargetKind::Widget`,
+    /// same as the bare legacy `true`) still resolves its rows structurally
+    /// (`drag_row_detail`/`widget_row_at` sees the same `HitDetail::Row` it
+    /// would for a `"rows"`-scoped target) but reports `target_idx: None`
+    /// on both `DragOver` and `Dropped` regardless — a widget-scoped drop
+    /// target drops onto the whole leaf, never a specific row.
+    #[test]
+    fn drag_over_and_dropped_on_a_widget_scoped_target_report_no_row_index() {
+        use crate::wire::{DragRole, DropTargetKind};
+
+        let mut driver = list_driver(5, 0);
+        driver.app_mut().top = 1.0;
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("list"),
+            DragRole {
+                draggable: true,
+                drop_target: true,
+                drop_target_kind: DropTargetKind::Widget,
+                ..DragRole::default()
+            },
+        )]));
+
+        let (x1, y1) = driver.find("item 1").expect("item 1 is painted");
+        driver.mouse_down(x1, y1);
+        let (x4, y4) = driver.find("item 4").expect("item 4 is painted");
+        driver.mouse_move(x4, y4);
+
+        {
+            let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+            assert!(
+                dispatched.contains(&DragGestureWireEvent::DragOver {
+                    id: WidgetId::new("list"),
+                    target_idx: None,
+                    modifiers: Modifiers::default(),
+                }),
+                "expected a DragOver with no row index: {dispatched:?}"
+            );
+        }
+
+        driver.mouse_up(x4, y4);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert!(
+            dispatched.contains(&DragGestureWireEvent::Dropped {
+                source_id: WidgetId::new("list"),
+                indices: vec![1],
+                target_id: WidgetId::new("list"),
+                target_idx: None,
+                modifiers: Modifiers::default(),
+            }),
+            "expected a Dropped with no row index: {dispatched:?}"
+        );
+    }
+
+    /// Holding Alt for the arming `MouseDown` carries `modifiers.alt` onto
+    /// every wire event the rest of that same gesture dispatches —
+    /// `DragOver` and `Dropped` alike — since a backend only ever reports
+    /// modifier state on the press itself (see [`GestureDrag::modifiers`]'s
+    /// own doc).
+    #[test]
+    fn holding_alt_on_the_arming_press_sets_modifiers_alt_throughout_the_gesture() {
+        use crate::wire::{DragRole, DropTargetKind};
+
+        let mut driver = list_driver(5, 0);
+        driver.app_mut().top = 1.0;
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("list"),
+            DragRole {
+                draggable: true,
+                drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
+                ..DragRole::default()
+            },
+        )]));
+
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let (x1, y1) = driver.find("item 1").expect("item 1 is painted");
+        driver.dispatch(UiEvent::MouseDown {
+            widget: None,
+            button: quadraui::MouseButton::Left,
+            position: Point::new(x1, y1),
+            modifiers: alt,
+        });
+        let (x4, y4) = driver.find("item 4").expect("item 4 is painted");
+        driver.mouse_move(x4, y4);
+        driver.mouse_up(x4, y4);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert!(
+            dispatched.contains(&DragGestureWireEvent::Dropped {
+                source_id: WidgetId::new("list"),
+                indices: vec![1],
+                target_id: WidgetId::new("list"),
+                target_idx: Some(4),
+                modifiers: alt,
+            }),
+            "expected the Dropped event to carry modifiers.alt: {dispatched:?}"
+        );
+    }
+
+    /// A `MouseUp` with no drop target under the pointer ends the gesture
+    /// as `DragCancelled` rather than silently.
+    #[test]
+    fn drag_released_over_nothing_droppable_reports_drag_cancelled() {
+        use crate::wire::DragRole;
+
+        let mut driver = list_driver(3, 0);
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("list"),
+            DragRole {
+                draggable: true,
+                drop_target: false,
+                ..DragRole::default()
+            },
+        )]));
+
+        let (x, y) = driver.find("item 1").expect("item 1 is painted");
+        driver.mouse_down(x, y);
+        driver.mouse_up(x, y);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert!(
+            dispatched.contains(&DragGestureWireEvent::DragCancelled {
+                id: WidgetId::new("list"),
+            }),
+            "expected a DragCancelled: {dispatched:?}"
+        );
+    }
+
+    /// A minimal [`AppLogic`] painting a single `quadraui::TreeView` as a
+    /// `"tree"` widget leaf — mirrors [`IconGridLogic`], swapping the
+    /// icon-grid band for a flat (no branches) tree, for the drag-gesture
+    /// row-resolution coverage below.
+    struct TreeLogic {
+        tree: quadraui::TreeView,
+        engine: InteractionEngine,
+        sink: RefCell<RecordingSink>,
+    }
+
+    impl AppLogic for TreeLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let area = viewport_rect(backend);
+            let content = LayoutNode::Leaf(LayoutLeaf {
+                id: "tree".to_string(),
+                descriptor: LeafDescriptor::Widget {
+                    kind: "tree",
+                    widget: Rc::new(self.tree.clone()),
+                },
+            });
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &content, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+            self.engine.tab_stops()
+        }
+
+        fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+            self.engine
+                .handle(event, backend, &mut *self.sink.borrow_mut())
+        }
+    }
+
+    /// A `row_count`-row flat [`TreeLogic`], rendered once — mirrors
+    /// [`icon_grid_driver`]. `selection_mode` is [`quadraui::SelectionMode::Multi`]
+    /// so the multi-selection-widening coverage below can build one up
+    /// through real Ctrl-click gestures.
+    fn tree_driver(row_count: usize) -> TuiDriver<TreeLogic> {
+        let tree = quadraui::TreeView {
+            id: WidgetId::new("tree"),
+            rows: (0..row_count)
+                .map(|i| quadraui::TreeRow {
+                    path: vec![i as u16],
+                    indent: 0,
+                    icon: None,
+                    text: StyledText::plain(format!("row {i}")),
+                    badge: None,
+                    is_expanded: None,
+                    decoration: Default::default(),
+                    edit: None,
+                })
+                .collect(),
+            selection_mode: quadraui::SelectionMode::Multi,
+            selected_path: None,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            style: quadraui::TreeStyle::default(),
+            has_focus: true,
+        };
+        let logic = TreeLogic {
+            tree,
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 60, 16);
+        driver.render();
+        driver
+    }
+
+    /// A `MouseDown` landing on a draggable `TreeView` row resolves to
+    /// [`HitDetail::Row`] through [`crate::hit::widget_row_at`]'s
+    /// [`quadraui::TreeView`] branch, so `DragStarted` carries that row's
+    /// own index rather than an empty `indices`.
+    #[test]
+    fn drag_started_on_a_draggable_tree_row_carries_its_own_row_index() {
+        use crate::wire::DragRole;
+
+        let mut driver = tree_driver(3);
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("tree"),
+            DragRole {
+                draggable: true,
+                drop_target: false,
+                ..DragRole::default()
+            },
+        )]));
+
+        let (x, y) = driver.find("row 1").expect("row 1 is painted");
+        driver.mouse_down(x, y);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert_eq!(
+            dispatched.as_slice(),
+            [DragGestureWireEvent::DragStarted {
+                id: WidgetId::new("tree"),
+                indices: vec![1],
+            }]
+        );
+    }
+
+    /// A `MouseMoved` continuing an armed gesture onto a different row of a
+    /// `TreeView` marked `drop_target: "rows"` reports `DragOver` with that
+    /// row's own index as `target_idx`, via the same [`quadraui::TreeView`]
+    /// branch of [`crate::hit::widget_row_at`].
+    #[test]
+    fn drag_over_a_different_row_of_a_tree_carries_its_own_row_index() {
+        use crate::wire::{DragRole, DropTargetKind};
+
+        let mut driver = tree_driver(3);
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("tree"),
+            DragRole {
+                draggable: true,
+                drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
+                ..DragRole::default()
+            },
+        )]));
+
+        let (x0, y0) = driver.find("row 0").expect("row 0 is painted");
+        driver.mouse_down(x0, y0);
+        let (x2, y2) = driver.find("row 2").expect("row 2 is painted");
+        driver.mouse_move(x2, y2);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert!(
+            dispatched.contains(&DragGestureWireEvent::DragOver {
+                id: WidgetId::new("tree"),
+                target_idx: Some(2),
+                modifiers: Modifiers::default(),
+            }),
+            "expected a DragOver onto row 2: {:?}",
+            dispatched
+        );
+    }
+
+    /// Ctrl-clicking two rows of a [`quadraui::SelectionMode::Multi`] tree
+    /// builds a multi-selection in its own [`quadraui::primitives::tree::TreeViewState`];
+    /// pressing (plain, no Ctrl) one of those already-selected rows to arm
+    /// a drag reports the WHOLE selection as `DragStarted`'s `indices`, not
+    /// just the pressed row — [`crate::drag::drag_source_indices`] widens
+    /// to the selection it reads from state *before* this same press's own
+    /// click handling collapses it back down to one row.
+    #[test]
+    fn drag_started_on_a_row_already_in_a_multi_selection_carries_the_whole_selection() {
+        use crate::wire::DragRole;
+
+        let mut driver = tree_driver(4);
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("tree"),
+            DragRole {
+                draggable: true,
+                drop_target: false,
+                ..DragRole::default()
+            },
+        )]));
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let (x1, y1) = driver.find("row 1").expect("row 1 is painted");
+        driver.dispatch(UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: Point::new(x1, y1),
+            modifiers: ctrl,
+        });
+        driver.mouse_up(x1, y1);
+        let (x3, y3) = driver.find("row 3").expect("row 3 is painted");
+        driver.dispatch(UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: Point::new(x3, y3),
+            modifiers: ctrl,
+        });
+        driver.mouse_up(x3, y3);
+
+        // Rows 1 and 3 are now both selected (a Ctrl-click toggles
+        // membership rather than replacing it) -- clear any `DragStarted`
+        // the two presses above already recorded before the press this
+        // test actually asserts on.
+        driver
+            .app()
+            .sink
+            .borrow_mut()
+            .drag_gesture_dispatched
+            .clear();
+
+        driver.mouse_down(x1, y1);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert_eq!(
+            dispatched.first(),
+            Some(&DragGestureWireEvent::DragStarted {
+                id: WidgetId::new("tree"),
+                indices: vec![1, 3],
+            }),
+            "expected the whole multi-selection, not just the pressed row: {dispatched:?}"
+        );
+    }
+
+    /// A `MouseDown` landing on a draggable `IconGrid` tile resolves to
+    /// [`HitDetail::Row`] through [`crate::hit::widget_row_at`]'s
+    /// [`quadraui::IconGrid`] branch, mirroring the `TreeView` coverage
+    /// above.
+    #[test]
+    fn drag_started_on_a_draggable_icon_grid_tile_carries_its_own_item_index() {
+        use crate::wire::DragRole;
+
+        let mut driver = icon_grid_driver(0);
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("grid"),
+            DragRole {
+                draggable: true,
+                drop_target: false,
+                ..DragRole::default()
+            },
+        )]));
+
+        let (x, y) = driver.find("beta").expect("the beta tile is painted");
+        driver.mouse_down(x, y);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert_eq!(
+            dispatched.as_slice(),
+            [DragGestureWireEvent::DragStarted {
+                id: WidgetId::new("grid"),
+                indices: vec![1],
+            }]
+        );
+    }
+
+    /// A `MouseMoved` continuing an armed gesture onto a different tile of
+    /// an `IconGrid` marked `drop_target: "rows"` reports `DragOver` with
+    /// that tile's own item index as `target_idx`.
+    #[test]
+    fn drag_over_a_different_tile_of_an_icon_grid_carries_its_own_item_index() {
+        use crate::wire::{DragRole, DropTargetKind};
+
+        let mut driver = icon_grid_driver(0);
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("grid"),
+            DragRole {
+                draggable: true,
+                drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
+                ..DragRole::default()
+            },
+        )]));
+
+        let (x0, y0) = driver.find("alpha").expect("the alpha tile is painted");
+        driver.mouse_down(x0, y0);
+        let (x2, y2) = driver.find("gamma").expect("the gamma tile is painted");
+        driver.mouse_move(x2, y2);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert!(
+            dispatched.contains(&DragGestureWireEvent::DragOver {
+                id: WidgetId::new("grid"),
+                target_idx: Some(2),
+                modifiers: Modifiers::default(),
+            }),
+            "expected a DragOver onto the gamma tile (index 2): {:?}",
+            dispatched
         );
     }
 
@@ -9621,6 +10081,80 @@ mod tests {
                 ) if *id == bar
             )),
             "expected a TabReordered {{ from_index: 0, to_index: 2 }} wire event, got {dispatched:?}"
+        );
+    }
+
+    /// A `tab_bar` leaf also marked [`DragRole::draggable`]/`drop_target`
+    /// (a binding opting the same strip into the generic
+    /// [`DragGestureWireEvent`] gesture alongside its own built-in
+    /// reorder) still reports `TabReordered` exactly as the undecorated
+    /// strip above does — the two mechanisms run in parallel rather than
+    /// one replacing the other, since [`InteractionEngine::dyn_widget_capture`]
+    /// claims every `MouseMoved`/`MouseUp` for the strip before the
+    /// generic gesture's own continuation/drop block ever runs, so the
+    /// generic side of the same press always ends in `DragCancelled`
+    /// (no drop target ever resolves) rather than a conflicting `Dropped`.
+    #[test]
+    fn a_draggable_drop_target_tab_bar_still_reorders_and_reports_drag_cancelled() {
+        use crate::wire::DragRole;
+
+        let logic = TabsLogic {
+            tab_count: 4,
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 40, 10);
+        driver.render();
+        let bar = WidgetId::new("tabs");
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            bar,
+            DragRole {
+                draggable: true,
+                drop_target: true,
+                ..DragRole::default()
+            },
+        )]));
+        let (x0, y0) = driver
+            .tab_center(&bar, 0)
+            .expect("tab 0 should have painted geometry");
+        let (x2, y2) = driver
+            .tab_center(&bar, 2)
+            .expect("tab 2 should have painted geometry");
+
+        driver.drag(x0, y0, x2, y2);
+
+        let dispatched = &driver.app().sink.borrow().dispatched;
+        assert!(
+            dispatched.iter().any(|(event, _)| matches!(
+                event,
+                UiEvent::TabBar(
+                    id,
+                    TabBarEvent::TabReordered {
+                        from_index: 0,
+                        to_index: 2,
+                    }
+                ) if *id == bar
+            )),
+            "the strip's own reorder must still fire: got {dispatched:?}"
+        );
+        let drag_dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert!(
+            drag_dispatched.iter().any(
+                |event| matches!(event, DragGestureWireEvent::DragStarted { id, .. } if *id == bar)
+            ),
+            "expected the generic gesture to also arm on the same press: got {drag_dispatched:?}"
+        );
+        assert!(
+            drag_dispatched
+                .iter()
+                .any(|event| matches!(event, DragGestureWireEvent::DragCancelled { id } if *id == bar)),
+            "the generic gesture never finds a drop target under the strip's own capture, so it must report DragCancelled rather than a conflicting Dropped: got {drag_dispatched:?}"
+        );
+        assert!(
+            !drag_dispatched
+                .iter()
+                .any(|event| matches!(event, DragGestureWireEvent::Dropped { .. })),
+            "got an unexpected Dropped alongside the strip's own reorder: {drag_dispatched:?}"
         );
     }
 
@@ -11319,6 +11853,7 @@ mod tests {
             DragRole {
                 draggable: true,
                 drop_target: false,
+                ..DragRole::default()
             },
         );
         first.insert(
@@ -11326,6 +11861,7 @@ mod tests {
             DragRole {
                 draggable: false,
                 drop_target: true,
+                ..DragRole::default()
             },
         );
         engine.set_drag_roles(first);
@@ -11334,6 +11870,7 @@ mod tests {
             Some(&DragRole {
                 draggable: true,
                 drop_target: false,
+                ..DragRole::default()
             })
         );
         assert_eq!(engine.drag_roles().len(), 2);
@@ -11347,6 +11884,7 @@ mod tests {
             DragRole {
                 draggable: true,
                 drop_target: true,
+                ..DragRole::default()
             },
         );
         engine.set_drag_roles(second);
@@ -11357,6 +11895,7 @@ mod tests {
             Some(&DragRole {
                 draggable: true,
                 drop_target: true,
+                ..DragRole::default()
             })
         );
     }
@@ -11377,6 +11916,7 @@ mod tests {
             DragRole {
                 draggable: true,
                 drop_target: false,
+                ..DragRole::default()
             },
         );
         engine.set_drag_roles(roles);
@@ -11392,6 +11932,7 @@ mod tests {
             Some(&DragRole {
                 draggable: true,
                 drop_target: false,
+                ..DragRole::default()
             }),
             "set_hits must not clear drag_roles -- a binding sets each independently"
         );

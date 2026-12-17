@@ -633,14 +633,20 @@ export interface DiffView {
 /** What a `DiffView` reports. `scroll_offset` and `focused_pane` are the app's: it writes each back onto the descriptor. */
 export type DiffViewEvent = { Scrolled: _DiffViewEventScrolled; } | { PaneFocused: _DiffViewEventPaneFocused; };
 
-/** Wire-shaped drag-gesture event `crate::engine::InteractionEngine::handle` dispatches through `crate::engine::EventSink::dispatch_drag_gesture`, a default method on that trait: it defaults to ignoring the event and reporting `quadraui::Reaction::Continue`, so every existing `crate::engine::EventSink` impl keeps compiling unchanged until a binding deliberately overrides it to thread this to its own callback. Derives `Serialize` only, not `Deserialize`: `HitDetail` — the shape every `*_detail` field below reuses rather than inventing a second drag-specific hit description — has no `Deserialize` of its own either, since neither type has a reverse (host -> engine) decode path. */
-export type DragGestureWireEvent = _DragGestureWireEventDragStarted | _DragGestureWireEventDragOver | _DragGestureWireEventDropped;
+/** Wire-shaped drag-gesture event `crate::engine::InteractionEngine::handle` dispatches through `crate::engine::EventSink::dispatch_drag_gesture`, a default method on that trait: it defaults to ignoring the event and reporting `quadraui::Reaction::Continue`, so every existing `crate::engine::EventSink` impl keeps compiling unchanged until a binding deliberately overrides it to thread this to its own callback. `modifiers` is always `GestureDrag::modifiers`'s own frozen snapshot — the arming `MouseDown` is the only point in a gesture's lifetime a backend reports modifier state, so a continuation or ending event carries whatever was held down at the start, never a later change; on TUI that is only ever what SGR mouse reporting carries (Shift/Alt/Ctrl, never `cmd`). Derives `Serialize` only, not `Deserialize`: this crate has no reverse (host -> engine) decode path for it. */
+export type DragGestureWireEvent = _DragGestureWireEventDragStarted | _DragGestureWireEventDragOver | _DragGestureWireEventDropped | _DragGestureWireEventDragCancelled;
 
 /** One drawing instruction. Coordinates are LOCAL to the canvas — see the module doc's "Coordinate frame" section. */
 export type DrawOp = "PopClip" | _DrawOpDict;
 
 /** Cardinal direction for a split drop. */
 export type DropEdge = "Left" | "Right" | "Top" | "Bottom";
+
+/** The address scheme a leaf's (or `"sidebar_panel"` chrome's) `"drop_target"` wire key names: the bare legacy `true`/`false`, or `"rows"`/`"widget"` naming `crate::wire::value::DropTargetKind` explicitly. Mirrors `drag_role_from_leaf_value`'s own accepted shape. */
+export type DropTargetKindValue = "rows" | "widget";
+
+/** See `DropTargetKindValue`. */
+export type DropTargetValue = boolean | DropTargetKindValue;
 
 /** What a `DualModePalette` reports. `DualModePalette::apply` stores the query, mode and highlight changes; the confirmations and the dismissal are the host's to act on. */
 export type DualModePaletteAction = "Cancelled" | _DualModePaletteActionDict;
@@ -1000,8 +1006,9 @@ export interface LayoutLeafNode {
   data_table?: DataTable;
   date_picker?: DatePicker;
   diff_view?: DiffView;
+  drag_payload_kind?: string | null; // An arbitrary string tag a binding reads back off the drag this leaf starts — see `crate::wire::value::DragRole::drag_payload_kind`.
   draggable?: boolean | null;
-  drop_target?: boolean | null;
+  drop_target?: DropTargetValue | null;
   editor?: Editor;
   find_replace?: FindReplacePanel;
   form?: Form;
@@ -1099,8 +1106,9 @@ export interface LayoutSidebarPanelNode {
 
 export interface LayoutSidebarPanelPayload {
   content: LayoutNode;
+  drag_payload_kind?: string | null; // Same `"drag_payload_kind"` key a leaf's `LeafCommon` carries.
   draggable?: boolean | null; // Same `"draggable"` flag a leaf's `LeafCommon` carries.
-  drop_target?: boolean | null; // Same `"drop_target"` flag a leaf's `LeafCommon` carries.
+  drop_target?: DropTargetValue | null; // Same `"drop_target"` key a leaf's `LeafCommon` carries.
   id: string;
   toolbar?: Toolbar | null;
   toolbar_height?: number | null;
@@ -2500,29 +2508,35 @@ export interface _DiffViewEventScrolled {
   scroll_offset: number;
 }
 
-/** The pointer moved onto a NEW leaf `drag_roles` marks `crate::wire::DragRole::drop_target` while the gesture above is still armed — dispatched once per target change (including back to the same leaf under a different `HitDetail`, e.g. a different `List` row), never on every `MouseMoved` pixel that lands on the unchanged target. */
+/** The gesture ended (`MouseUp`) with no valid drop target under the pointer — the counterpart of `Self::Dropped` for a drag released over nothing, so a host can clear whatever "dragging" affordance it painted for `id` without having to infer "no `Dropped` arrived" itself. */
+export interface _DragGestureWireEventDragCancelled {
+  id: WidgetId;
+  kind: "drag_cancelled";
+}
+
+/** The pointer moved onto a NEW leaf `drag_roles` marks `crate::wire::DragRole::drop_target` while the gesture above is still armed — dispatched once per target change (including back to the same leaf under a different row), never on every `MouseMoved` pixel that lands on the unchanged target. `target_idx` is the row under the pointer within `id`, or `None` when the hit has no row address (a `crate::wire::DropTargetKind::Widget` target, or any other non-row sub-part). */
 export interface _DragGestureWireEventDragOver {
+  id: WidgetId;
   kind: "drag_over";
-  source: WidgetId;
-  source_detail: HitDetail;
-  target: WidgetId;
-  target_detail: HitDetail;
+  modifiers: Modifiers;
+  target_idx?: number | null;
 }
 
-/** A `MouseDown` landed on a leaf `crate::engine::InteractionEngine::drag_roles` marks `crate::wire::DragRole::draggable` — the gesture's own arming moment. Dispatched before the leaf's own ordinary click/selection semantics (if any) also fire through `crate::engine::EventSink::dispatch` for the same `MouseDown` — the two are independent effects of one press, not alternatives. */
+/** A `MouseDown` landed on a leaf `crate::engine::InteractionEngine::drag_roles` marks `crate::wire::DragRole::draggable` — the gesture's own arming moment. Dispatched before the leaf's own ordinary click/selection semantics (if any) also fire through `crate::engine::EventSink::dispatch` for the same `MouseDown` — the two are independent effects of one press, not alternatives. `indices` is `id`'s full current multi-selection when the pressed row is already part of it, else just the pressed row — see `drag_source_indices`. */
 export interface _DragGestureWireEventDragStarted {
+  id: WidgetId;
+  indices: number[];
   kind: "drag_started";
-  source: WidgetId;
-  source_detail: HitDetail;
 }
 
-/** The gesture ended (`MouseUp`) while hovering a valid drop target — the host applies whatever mutation `source`/`source_detail` dropped onto `target`/`target_detail` stands for (e.g. reordering a `List`'s own backing collection from `source_detail`'s row index to `target_detail`'s). A `MouseUp` with no drop target under the pointer ends the gesture silently instead — no `Dropped` is dispatched at all. */
+/** The gesture ended (`MouseUp`) while hovering a valid drop target — the host applies whatever mutation `indices` (out of `source_id`) dropped onto `target_id`/`target_idx` stands for (e.g. reordering a `List`'s own backing collection). A `MouseUp` with no drop target under the pointer reports `Self::DragCancelled` instead. */
 export interface _DragGestureWireEventDropped {
+  indices: number[];
   kind: "dropped";
-  source: WidgetId;
-  source_detail: HitDetail;
-  target: WidgetId;
-  target_detail: HitDetail;
+  modifiers: Modifiers;
+  source_id: WidgetId;
+  target_id: WidgetId;
+  target_idx?: number | null;
 }
 
 export interface _DrawOpArc {
@@ -2864,7 +2878,7 @@ export interface _FormEventToolbarButtonClicked {
 
 export type _HeaderHitDict = { Action: string; };
 
-/** Landed on row `index` of a `List`/`DataTable`/`TreeTable`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover. */
+/** Landed on row `index` of a `List`/`DataTable`/`TreeTable`/`TreeView`/`IconGrid`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover. */
 export interface _HitDetailRow {
   index: number;
   kind: "row";

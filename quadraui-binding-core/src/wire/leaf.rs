@@ -20,9 +20,10 @@ use super::value::{
 /// [`crate::widget_kinds::widget_leaf_kinds`] kind must be present and
 /// hold a `dict` — a leaf with two kind keys is rejected. Also reads this leaf's
 /// optional
-/// `"draggable"`/`"drop_target"` [`DRAG_ROLE_KEYS`], recording a
-/// [`super::value::DragRole`] against `id` in `diagnostics`'s side table
-/// when either is set, and this leaf's optional `"a11y"` [`A11Y_KEYS`]
+/// `"draggable"`/`"drop_target"`/`"drag_payload_kind"` [`DRAG_ROLE_KEYS`],
+/// recording a [`super::value::DragRole`] against `id` in `diagnostics`'s
+/// side table when any of the three is set, and this leaf's optional
+/// `"a11y"` [`A11Y_KEYS`]
 /// accessibility override, recording a [`quadraui::A11yInfo`] against
 /// `id` in `diagnostics`'s side table when its sub-dict sets at least one
 /// of `"label"`/`"description"`/`"live"`. [`TITLE_BAR_KEYS`] is only
@@ -42,7 +43,7 @@ pub(super) fn layout_leaf_from_value(
     let context = format!("{what} › leaf#{id}");
     // "id" plus whichever of `widget_leaf_kinds()` holds
     // this leaf's one descriptor, plus the sibling keys every layout-tree
-    // node dict may carry regardless of its own kind, plus the two
+    // node dict may carry regardless of its own kind, plus the three
     // leaf-only drag-role keys, the one leaf-only accessibility-override
     // key, and the one leaf-only title-bar-placement key (`super::layout`
     // rejects any of these unconditionally on a container, so they stay
@@ -236,6 +237,7 @@ mod tests {
             Some(&DragRole {
                 draggable: true,
                 drop_target: false,
+                ..DragRole::default()
             })
         );
         assert_eq!(
@@ -243,6 +245,7 @@ mod tests {
             Some(&DragRole {
                 draggable: false,
                 drop_target: true,
+                ..DragRole::default()
             })
         );
         assert_eq!(
@@ -272,6 +275,92 @@ mod tests {
             Some(&DragRole {
                 draggable: true,
                 drop_target: true,
+                ..DragRole::default()
+            })
+        );
+    }
+
+    /// `"drop_target": "rows"` records [`DropTargetKind::Rows`]; the bare
+    /// legacy `true` and the explicit `"widget"` string both record
+    /// [`DropTargetKind::Widget`] — [`drag_role_from_leaf_value`] maps the
+    /// two onto the identical variant.
+    #[test]
+    fn drop_target_string_form_records_its_own_address_scheme() {
+        use crate::wire::value::{DragRole, DropTargetKind};
+
+        let diagnostics = DecodeDiagnostics::warn();
+        let value = json!({
+            "id": "rows1",
+            "list": {"id": "rows1", "items": [], "selected_idx": 0},
+            "drop_target": "rows",
+        });
+        layout_leaf_from_value("test", &value, &diagnostics).expect("decodes cleanly");
+        assert_eq!(
+            diagnostics.drag_roles().get("rows1"),
+            Some(&DragRole {
+                drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
+                ..DragRole::default()
+            })
+        );
+
+        for (id, value) in [
+            (
+                "widget1",
+                json!({"id": "widget1", "button": {"id": "widget1", "label": "A"}, "drop_target": "widget"}),
+            ),
+            (
+                "legacy1",
+                json!({"id": "legacy1", "button": {"id": "legacy1", "label": "A"}, "drop_target": true}),
+            ),
+        ] {
+            let diagnostics = DecodeDiagnostics::warn();
+            layout_leaf_from_value("test", &value, &diagnostics).expect("decodes cleanly");
+            assert_eq!(
+                diagnostics.drag_roles().get(id),
+                Some(&DragRole {
+                    drop_target: true,
+                    drop_target_kind: DropTargetKind::Widget,
+                    ..DragRole::default()
+                })
+            );
+        }
+    }
+
+    /// `"drop_target"` set to a string outside `"rows"`/`"widget"` is a
+    /// type-mismatch decode error naming the key.
+    #[test]
+    fn an_unrecognised_drop_target_string_is_a_decode_error() {
+        let diagnostics = DecodeDiagnostics::warn();
+        let value = json!({
+            "id": "bad1",
+            "button": {"id": "bad1", "label": "Bad"},
+            "drop_target": "rowz",
+        });
+        let error = err(layout_leaf_from_value("test", &value, &diagnostics));
+        assert!(error.to_string().contains("drop_target"), "{error}");
+    }
+
+    /// `"drag_payload_kind"` records its own string verbatim, independent
+    /// of `"draggable"`/`"drop_target"`.
+    #[test]
+    fn drag_payload_kind_records_its_own_string() {
+        use crate::wire::value::DragRole;
+
+        let diagnostics = DecodeDiagnostics::warn();
+        let value = json!({
+            "id": "files1",
+            "list": {"id": "files1", "items": [], "selected_idx": 0},
+            "draggable": true,
+            "drag_payload_kind": "files",
+        });
+        layout_leaf_from_value("test", &value, &diagnostics).expect("decodes cleanly");
+        assert_eq!(
+            diagnostics.drag_roles().get("files1"),
+            Some(&DragRole {
+                draggable: true,
+                drag_payload_kind: Some("files".to_string()),
+                ..DragRole::default()
             })
         );
     }
