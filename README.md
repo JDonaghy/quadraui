@@ -423,6 +423,10 @@ Pick the backends you ship; `terminal` is independent of them.
   can export a JSON Schema of its wire format (`quadraui-binding-core`'s
   `export_wire_schema`). No runtime effect; pairs with any backend above,
   or none.
+- `syntax` — tree-sitter syntax highlighting for the app-layer editor
+  (`quadraui::app::EditorWidget::with_language`), via `quadraui-syntax`
+  (Rust and SQL grammars). The parse tree stays in sync on edit, undo and
+  redo; pairs with any backend above, or none.
 
 ## What's in the box
 
