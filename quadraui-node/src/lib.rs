@@ -285,6 +285,7 @@ use quadraui::{
 };
 #[cfg(test)]
 use quadraui_binding_core::callback_reaction;
+use quadraui_binding_core::hit::drag_roles_by_widget_id;
 use quadraui_binding_core::register_scripted_widget as core_register_scripted_widget;
 use quadraui_binding_core::{apply_deferred_action, DeferredAction, DeferredError};
 // Exactly the three conditions under which `LiveRunner::Gtk`/`Mac`/`Win`
@@ -319,11 +320,11 @@ use quadraui_binding_core::{
     set_login_item, step_driver, take_pending_error as core_take_pending_error,
     text_display_from_lines, theme_color_value, update_apply_on_quit, update_check_for_update,
     update_download_and_stage, validate_style_set_name, widget_state_snapshot,
-    window_close_reaction, with_tray, with_window, BindingHost, DecodeError, ErasedShellDriver,
-    EventSink, GuardedFailure, HitDetail, InteractionEngine, OverrideError, RenderOutput,
-    ScriptWidget, ScriptedA11y, ScriptedConstraints, ScriptedInputEvent, ScriptedPaint,
-    ScriptedPrimitive, ScriptedProps, ScriptedSize, ScriptedState, ServiceError, ShellRequests,
-    StyleContext, UpdateInfoWire, WindowCloseHandling,
+    window_close_reaction, with_tray, with_window, BindingHost, DecodeError, DragGestureWireEvent,
+    ErasedShellDriver, EventSink, GuardedFailure, HitDetail, InteractionEngine, OverrideError,
+    RenderOutput, ScriptWidget, ScriptedA11y, ScriptedConstraints, ScriptedInputEvent,
+    ScriptedPaint, ScriptedPrimitive, ScriptedProps, ScriptedSize, ScriptedState, ServiceError,
+    ShellRequests, StyleContext, UpdateInfoWire, WindowCloseHandling,
 };
 #[cfg(test)]
 use quadraui_binding_core::{decode_layout_node, decode_render_output, LayoutNode};
@@ -932,6 +933,20 @@ impl ShellApp for ShellContent {
 }
 
 impl NodeAppLogic {
+    /// Replaces [`Self::engine`]'s retained drag-role table
+    /// ([`InteractionEngine::set_drag_roles`]) from whatever
+    /// `draggable`/`drop_target`/`drag_payload_kind` keys this render's
+    /// decode(s) have recorded against [`Self::host`]'s
+    /// [`BindingHost::wire_diagnostics`] so far -- called once per
+    /// [`Self::render_in`] pass, alongside every [`render_overlays`]/
+    /// [`finish_tree_frame`] call the same way [`InteractionEngine::set_hits`]
+    /// is, per [`InteractionEngine::set_drag_roles`]'s own doc.
+    fn sync_drag_roles(&self) {
+        self.engine.set_drag_roles(drag_roles_by_widget_id(
+            &self.host.wire_diagnostics.drag_roles(),
+        ));
+    }
+
     fn render_in(&self, backend: &mut dyn Backend, area: Rect, extras: &ExtraRegions) {
         let mut hits = Vec::new();
         let Some(callback) = self.render_callback.as_ref() else {
@@ -942,6 +957,7 @@ impl NodeAppLogic {
             // resolve -- clears out anything a previously registered
             // callback's tree may have left behind.
             self.host.set_leaf_tooltips(HashMap::new());
+            self.sync_drag_roles();
             render_overlays(&self.engine, backend, hits);
             return;
         };
@@ -952,6 +968,7 @@ impl NodeAppLogic {
             // `render_output_from_callback`'s own failure path (skip
             // painting this frame) rather than panicking with no caller
             // around to catch it.
+            self.sync_drag_roles();
             render_overlays(&self.engine, backend, hits);
             return;
         };
@@ -1032,11 +1049,13 @@ impl NodeAppLogic {
                     &mut hits,
                     &mut leaf_tooltips,
                 );
+                self.sync_drag_roles();
                 finish_tree_frame(&self.engine, &self.host, backend, hits, leaf_tooltips);
                 return;
             }
             None => {}
         }
+        self.sync_drag_roles();
         render_overlays(&self.engine, backend, hits);
     }
 
@@ -1966,6 +1985,32 @@ impl EventSink for NodeEventSink<'_> {
             }
         }
     }
+
+    /// [`crate::engine::InteractionEngine::handle`]'s own drag-gesture
+    /// arm/continue/clear (see `quadraui_binding_core::drag::GestureDrag`'s
+    /// own doc) reaches here as an already wire-shaped
+    /// [`DragGestureWireEvent`] -- flat and tagged by its own `"kind"` key
+    /// (`drag_started`/`drag_over`/`dropped`/`drag_cancelled`) via its
+    /// `Serialize` impl, unlike every ordinary [`UiEvent`] this binding
+    /// converts through [`Self::dispatch`] (which wraps the variant name
+    /// around the payload instead). Delivered to the SAME registered
+    /// handler [`Self::dispatch`] calls -- `./js/app/runtime.ts`'s own
+    /// `App._dispatch` tells the two apart by checking for a top-level
+    /// `"kind"` key before falling back to the `{"<Variant>": ...}` shape.
+    /// No `hit_detail` ever accompanies this event (a drag gesture carries
+    /// no `HitDetail` of its own -- `indices`/`target_idx` already address
+    /// whatever row it landed on).
+    fn dispatch_drag_gesture(&mut self, event: DragGestureWireEvent) -> Reaction {
+        let payload: Unknown<'static> =
+            match encode_via_json(self.env, "dispatch_drag_gesture", &event) {
+                Ok(value) => value,
+                Err(err) => {
+                    record_error(self.pending_error, err);
+                    return Reaction::Exit;
+                }
+            };
+        self.call_handler(payload)
+    }
 }
 
 impl NodeEventSink<'_> {
@@ -1992,6 +2037,15 @@ impl NodeEventSink<'_> {
                 return Reaction::Exit;
             }
         };
+        self.call_handler(js_payload)
+    }
+
+    /// Calls the registered handler with an already-converted `payload` and
+    /// maps its return value the ordinary (non-`WindowClose`) way -- shared
+    /// by [`Self::dispatch_user`] and [`EventSink::dispatch_drag_gesture`],
+    /// neither of which can ever carry `UiEvent::WindowClose`'s own return
+    /// override.
+    fn call_handler(&self, payload: Unknown<'static>) -> Reaction {
         let func = match self.handler.borrow_back(&self.env) {
             Ok(func) => func,
             Err(err) => {
@@ -1999,7 +2053,7 @@ impl NodeEventSink<'_> {
                 return Reaction::Exit;
             }
         };
-        match func.call(js_payload) {
+        match func.call(payload) {
             Ok(result) => {
                 callback_reaction_for_render(bool_from_return(result), self.render_callback_present)
             }
