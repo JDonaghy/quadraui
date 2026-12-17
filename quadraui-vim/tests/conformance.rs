@@ -70,8 +70,9 @@ struct Expect {
     #[serde(default)]
     selections: Vec<SelectionSpec>,
     mode: String,
-    /// Asserted only when present — this runner doesn't implement
-    /// registers yet, so a fixture naming `regs` can never be run.
+    /// Asserted only when present — no vendored fixture actually names
+    /// `regs`, so this is never run against the register store this crate
+    /// does implement.
     #[serde(default)]
     regs: Option<toml::Value>,
     /// Reserved; `tests/vim_corpus.rs` on the vimcode side parses this but
@@ -118,8 +119,8 @@ const AREAS: &[(&str, &str)] = &[
 /// its grammar exists for the fixtures to run; [`KNOWN_DEVIATIONS`] then
 /// covers whatever still deviates.
 const EXPECTED_UNSUPPORTED_AREAS: &[&str] = &[
-    "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "mark", "misc", "num", "op", "opt",
-    "reg", "scroll", "search", "to", "undo", "vb", "vis",
+    "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "mark", "misc", "num", "opt",
+    "scroll", "search", "to", "undo", "vb", "vis",
 ];
 
 /// Individual cases run (and must pass) despite their area being on
@@ -183,19 +184,15 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("word", "word:gm"),
     ("word", "word:gM"),
     ("word", "word:go"),
-    // Operators, `p`, `>>`, `u`, `:`-commands, `/` search, `H` and `'virtualedit'`.
-    ("word", "word:yyp on empty buffer"),
-    ("word", "word:d$ then j col"),
+    // `>>`, `u`, `:`-commands, `/` search, `H`, `'virtualedit'` and `c`
+    // (change, #3491 — not this issue's `d`/`y`).
     ("word", "word:virtualedit=all lets l pass $"),
-    ("word", "word:p then j col"),
-    ("word", "word:dd then j col? (nosol)"),
     ("word", "word:>> then j col"),
     ("word", "word:u then j col"),
     ("word", "word:: then j col"),
     ("word", "word:/ then j col"),
     ("word", "word:H then j col"),
     ("word", "word:cw on last char of word"),
-    ("word", "word:dw over punct at eol"),
     ("word", "word:cw at eol punct"),
     // `<BS>`/`<Tab>` rounding to a `'shiftwidth'`/`'softtabstop'` stop
     // within the indent (`'smarttab'`) — this crate's `<BS>`/`<Tab>`
@@ -218,10 +215,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("ins", "ins:autoindent with tabs noet"),
     ("ins", "ins:C-t noet"),
     ("ins", "ins:C-o :s"),
-    // `Ctrl-O{cmd}` names a Normal-mode command (`dw`, `p`) this crate's
-    // Normal mode doesn't implement yet (operators, paste).
-    ("ins", "ins:C-o dw"),
-    ("ins", "ins:C-o p"),
     // `Ctrl-E`/`Ctrl-Y` (copy the character below/above the cursor) aren't
     // part of this issue's Insert-key list and aren't implemented.
     ("ins", "ins:C-e"),
@@ -233,12 +226,220 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("ins", "ins:C-p completion"),
     ("ins", "ins:C-x C-l line completion"),
     ("ins", "ins:C-x C-f filename completion"),
-    // `Ctrl-R{reg}` reads `HostContext::register_lookup`; these fixtures
-    // populate the register with `yy`, an operator this crate doesn't
-    // implement yet, so the register this runner's host hook would read
-    // from is never actually filled.
+    // `Ctrl-R{reg}` in Insert mode reads `HostContext::register_lookup`, a
+    // host-supplied callback — never this crate's own register store, so a
+    // register an operator filled earlier in the same fixture is invisible
+    // to it.
     ("ins", "ins:C-r register linewise mid line"),
     ("ins", "ins:C-r with tab in register"),
+    // ---------------------------------------------------------------
+    // `op`/`reg`: everything beyond this issue's `d`/`y` (+ `x`/`X`/`D`/`Y`)
+    // and `p`/`P`/`gp`/`gP` — other operators, operator + text object, the
+    // ex/search/mark motions as operator targets, `v`/`V`/`Ctrl-V` forcing a
+    // pending operator's motion type, and the expression/command/search
+    // registers. Each is its own later issue (#3491 `c`, #3492 text
+    // objects, #3493 `Ctrl-A`/`Ctrl-X`); none is `d`/`y`/`p`/`P` itself.
+    // ---------------------------------------------------------------
+
+    // `c`/`cc`/`s`/`S` (change) — #3491.
+    ("op", "op:cc keeps indent"),
+    ("op", "op:S keeps indent"),
+    ("op", "op:2cc"),
+    ("op", "op:cc on blank"),
+    ("op", "op:cc noautoindent"),
+    ("op", "op:s"),
+    ("op", "op:3s"),
+    ("op", "op:3s beyond eol"),
+    ("op", "op:cw on empty line"),
+    ("op", "op:cw on word"),
+    ("op", "op:cw on whitespace"),
+    ("op", "op:cw at end of word"),
+    ("op", "op:cw on punctuation"),
+    ("op", "op:2cw"),
+    ("op", "op:c2w"),
+    ("op", "op:cW"),
+    ("op", "op:cw last word of line"),
+    ("op", "op:c3w spans lines"),
+    ("op", "op:cw on single char word"),
+    ("op", "op:ce"),
+    ("op", "op:cb"),
+    ("op", "op:c$"),
+    ("op", "op:C"),
+    ("op", "op:2C"),
+    ("op", "op:c0"),
+    // Operator + text object (`as`/`is`/`iw` sentence/word objects) — #3492.
+    ("op", "op:das"),
+    ("op", "op:dis"),
+    ("op", "op:yiw cursor"),
+    ("op", "op:g~iw"),
+    ("op", "op:gUap"),
+    ("op", "op:gUw punctuation"),
+    ("op", "op:3gUw"),
+    ("op", "op:gUiw then w ."),
+    // Search (`/`, `?`, `n`) and mark (`` ` ``, `'`) motions as an
+    // operator's target — this crate's Normal mode has neither search nor
+    // marks yet.
+    ("op", "op:d/pat"),
+    ("op", "op:d/pat/e"),
+    ("op", "op:d?pat"),
+    ("op", "op:dn"),
+    ("op", "op:d/pat multiline"),
+    ("op", "op:d/pat/+1 linewise"),
+    ("op", "op:d/pat to col1 exclusive rule"),
+    ("op", "op:d'a"),
+    ("op", "op:d`a"),
+    ("op", "op:y`a cursor"),
+    // `;`/`,` repeating the last `f`/`F`/`t`/`T` as an operator's own motion
+    // (rather than as a plain cursor move) — not part of this issue's
+    // `f`/`F`/`t`/`T` operator support.
+    ("op", "op:d;"),
+    ("op", "op:d,"),
+    // Visual mode (`v`/`V`/`Ctrl-V`) — including forcing a pending
+    // operator's motion type onto a different kind (`:h o_v`) and a
+    // blockwise register's own put — not part of this issue.
+    ("op", "op:p charwise multiline"),
+    ("op", "op:P charwise multiline"),
+    ("op", "op:dvj charwise force"),
+    ("op", "op:dVw linewise force"),
+    ("op", "op:dVj linewise force"),
+    ("op", "op:dve exclusive force"),
+    ("op", "op:dv$"),
+    ("op", "op:d<C-v>j blockwise force"),
+    // `]p`/`[p` (indent-adjusted put) — a different feature from plain
+    // `p`/`P`.
+    ("op", "op:]p"),
+    ("op", "op:[p"),
+    // `J`/`gJ` (join) — not `d`/`y`/`p`.
+    ("op", "op:J basic"),
+    ("op", "op:J after period (nvim nojoinspaces)"),
+    ("op", "op:J after period (vim joinspaces)"),
+    ("op", "op:J next starts with )"),
+    ("op", "op:J next blank"),
+    ("op", "op:J current ends with space"),
+    ("op", "op:3J"),
+    ("op", "op:5J count too big"),
+    ("op", "op:gJ"),
+    ("op", "op:3gJ"),
+    ("op", "op:J cursor col"),
+    ("op", "op:J with tab indent"),
+    // `r`/`~` (replace-char / case-toggle) — not `d`/`y`/`p`.
+    ("op", "op:r"),
+    ("op", "op:3r"),
+    ("op", "op:5r beyond eol"),
+    ("op", "op:r<CR>"),
+    ("op", "op:3r<CR>"),
+    ("op", "op:~"),
+    ("op", "op:3~"),
+    ("op", "op:5~ past eol"),
+    ("op", "op:~ on non-letter"),
+    ("op", "op:g~~ cursor"),
+    // `gu`/`gU`/`g?` (lower/upper/rot13-case operators) — not `d`/`y`/`p`.
+    ("op", "op:gUU"),
+    ("op", "op:guu"),
+    ("op", "op:3guu"),
+    ("op", "op:gu$"),
+    ("op", "op:gUe"),
+    ("op", "op:g?? rot13"),
+    ("op", "op:g?w"),
+    // `>`/`<`/`=` (shift/reindent) — not `d`/`y`/`p`.
+    ("op", "op:>>"),
+    ("op", "op:3>>"),
+    ("op", "op:3>> skips blank"),
+    ("op", "op:>2j"),
+    ("op", "op:>ip"),
+    ("op", "op:<< partial indent"),
+    ("op", "op:>> cursor"),
+    ("op", "op:>> cursor sol"),
+    ("op", "op:>> then ."),
+    ("op", "op:V2>"),
+    ("op", "op:3>> j ."),
+    ("op", "op:>> noet ts8"),
+    ("op", "op:>> noet ts4"),
+    ("op", "op:>>>> noet ts4"),
+    ("op", "op:>> existing tab noet"),
+    ("op", "op:<< mixed tab space"),
+    ("op", "op:>> shiftround rounds up"),
+    ("op", "op:<< shiftround rounds down"),
+    ("op", "op:=G braces"),
+    ("op", "op:=ip flat"),
+    ("op", "op:== single"),
+    // `gq`/`gw` (format) — not `d`/`y`/`p`.
+    ("op", "op:gqq tw20"),
+    ("op", "op:gqip tw20"),
+    ("op", "op:gqj joins short"),
+    ("op", "op:gwip cursor"),
+    ("op", "op:gqq cursor"),
+    ("op", "op:gqq indented"),
+    ("op", "op:Vgq"),
+    // `!` (filter through an external command) — needs a host process, not
+    // part of this crate's buffer-only seam.
+    ("op", "op:!Gsort"),
+    ("op", "op:!!tr"),
+    // `O`/`o`/`A` with `'autoindent'`/`'expandtab'`/`'tabstop'` interacting
+    // with Insert mode's own indent handling — unrelated to this issue's
+    // operators.
+    ("op", "op:2O"),
+    ("op", "op:o noai"),
+    ("op", "op:A Tab noet"),
+    // Multi-byte text under operators this crate hasn't ported yet (`r`,
+    // `~`, `s`, `cw`) or counting cells instead of codepoints for `x` —
+    // #3491/#3492's multi-byte cases, not this issue's `d`/`y`.
+    ("op", "op:mb:rX on latin-1 e-acute"),
+    ("op", "op:mb:~ on latin-1 e-acute"),
+    ("op", "op:mb:s on latin-1 e-acute"),
+    ("op", "op:mb:cw over latin-1 word"),
+    ("op", "op:mb:rX on cyrillic"),
+    ("op", "op:mb:rX on CJK"),
+    ("op", "op:mb:cw over CJK word"),
+    ("op", "op:mb:rX on emoji"),
+    ("op", "op:mb:x deletes combining-mark cluster"),
+    (
+        "op",
+        "op:mb:rX replaces combining-mark cluster with one char",
+    ),
+    ("op", "op:mb:x deletes decomposed hangul jamo cluster"),
+    ("op", "op:mb:2x counts cells not codepoints"),
+    ("op", "op:mb:rX after CJK prefix"),
+    // Search (`/`, `?`, `n`) motions filling `"1` — same search-motion gap
+    // as the `op:d/...` cases above, just observed through the register
+    // instead of the buffer.
+    ("reg", "reg:d/ goes to \"1"),
+    ("reg", "reg:dn goes to \"1"),
+    // `":`/`"/` (last command-line / last search pattern) — this crate has
+    // neither a command line nor search.
+    ("reg", "reg:\": last cmd"),
+    ("reg", "reg:\"/ last search"),
+    // `Ctrl-R{reg}` in Insert mode — see the `ins:C-r ...` entries above;
+    // same host-callback seam, not this crate's register store.
+    ("reg", "reg:i C-r a"),
+    ("reg", "reg:i C-r \""),
+    ("reg", "reg:i C-r 0"),
+    ("reg", "reg:i C-r a linewise"),
+    // Visual mode operators/put (`"ayy`, `viw`, `"_dP`, a visual `dd`
+    // shifting the numbered ring, `"0` after a visual yank) — not part of
+    // this issue; `d`/`y`/`p`/`P` are Normal-mode only here.
+    ("reg", "reg:\"ayy \"ap count in visual"),
+    ("reg", "reg:yiw viwp swaps"),
+    ("reg", "reg:viw\"_dP"),
+    ("reg", "reg:\"0 after visual y"),
+    ("reg", "reg:\"1p shifted by dd in visual"),
+    // `s`/`cw`/`cc` (change) filling the small-delete/numbered registers —
+    // same #3491 gap as the `op:s`/`op:cc` cases above.
+    ("reg", "reg:\"- after s"),
+    ("reg", "reg:\"1 after cc"),
+    ("reg", "reg:\"- after cw"),
+    // `:normal` — this crate has no command line.
+    ("reg", "reg:\"a in :normal"),
+    // The expression register `"=` — needs an expression evaluator this
+    // crate doesn't have.
+    ("reg", "reg:\"= expr"),
+    ("reg", "reg:C-r = in insert"),
+    // `u` (undo) — this issue is about the edits/registers an operator
+    // produces, not undo itself.
+    ("reg", "reg:p from \"1 then u then \"2p"),
+    // Fills the register with a visual-mode `y` (`vjy2p`) — same visual-mode
+    // gap as the `reg:"ayy ...`/`reg:yiw ...` group above.
+    ("reg", "reg:paste count charwise multiline"),
 ];
 
 // ---------------------------------------------------------------------
@@ -501,7 +702,7 @@ fn mode_name(mode: Mode) -> &'static str {
 /// `expect.mode` this crate's `Mode` can't name).
 fn run_fixture(fixture: &Fixture) -> Result<(), String> {
     if fixture.expect.regs.is_some() {
-        return Err("expect.regs: registers aren't implemented".to_string());
+        return Err("expect.regs: this runner never asserts the final register state".to_string());
     }
     let keys = parse_keys(&fixture.keys).ok_or("unsupported key notation in `keys`")?;
     let ctx = host_context_from_setup(&fixture.setup);
