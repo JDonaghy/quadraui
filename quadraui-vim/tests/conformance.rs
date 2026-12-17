@@ -120,7 +120,7 @@ const AREAS: &[(&str, &str)] = &[
 /// covers whatever still deviates.
 const EXPECTED_UNSUPPORTED_AREAS: &[&str] = &[
     "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "mark", "misc", "num", "opt",
-    "scroll", "search", "to", "undo", "vb", "vis",
+    "scroll", "search", "undo", "vb", "vis",
 ];
 
 /// Individual cases run (and must pass) despite their area being on
@@ -369,6 +369,25 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // Fills the register with a visual-mode `y` (`vjy2p`) — same visual-mode
     // gap as the `reg:"ayy ...`/`reg:yiw ...` group above.
     ("reg", "reg:paste count charwise multiline"),
+    // ---------------------------------------------------------------
+    // `to`: operator + text-object composition (this issue's own area).
+    // Every failure here falls into a gap this crate already deviates on
+    // elsewhere in the corpus, not a new one.
+    // ---------------------------------------------------------------
+
+    // `vip` (Visual select-inner-paragraph) then `J` — Visual mode isn't
+    // implemented yet, same gap as the `op:p charwise multiline`/`op:dvj
+    // charwise force`/… group above.
+    ("to", "to:vipJ"),
+    // `=ip` — `=` has no real indenter (`:h v_ib`'s formatter), same
+    // permanent deviation as `op:=ip flat` above.
+    ("to", "to:=ip"),
+    // `ci'X<Esc>4l.` — `.` replays a completed Insert session's own typed
+    // keys at the new cursor (`crate::insert::repeat_last_change`), not
+    // the `c` + text-object command that opened it; re-running `ci'`
+    // itself on `.` needs dot-repeat for Normal-mode operators (#1941),
+    // same gap as `op:gUiw then w .` above.
+    ("to", "to:ci' then ."),
 ];
 
 // ---------------------------------------------------------------------
