@@ -6724,6 +6724,29 @@ fn app_path(kind: &str) -> PyResult<String> {
         .map_err(|err| service_error_to_py("app_path", err))
 }
 
+/// Stores one `ChatEvent` the chat reported onto its `chat` descriptor and
+/// returns the updated descriptor --
+/// [`quadraui_binding_core::chat_apply`]. A `chat` is controlled by its app
+/// (it paints exactly the fields it is sent), so the app keeps the descriptor
+/// and runs every write-back event through this rather than copying what each
+/// event writes.
+#[pyfunction]
+fn chat_apply(
+    py: Python<'_>,
+    chat: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let decode = |what: &str, value: &Bound<'_, PyAny>| -> PyResult<serde_json::Value> {
+        pythonize::depythonize(value)
+            .map_err(|err| InvalidDescriptorError::new_err(format!("chat_apply: {what}: {err}")))
+    };
+    let applied = quadraui_binding_core::chat_apply(decode("chat", chat)?, decode("event", event)?)
+        .map_err(|err| InvalidDescriptorError::new_err(format!("chat_apply: {err}")))?;
+    pythonize::pythonize(py, &applied)
+        .map(Bound::unbind)
+        .map_err(|err| InvalidDescriptorError::new_err(format!("chat_apply: {err}")))
+}
+
 /// Sets the app identifier scoping [`app_path`]'s app-scoped kinds --
 /// [`quadraui_binding_core::set_app_identifier`]. A module-level function:
 /// the identifier is process-global, not per-`QuiApp`.
@@ -6780,6 +6803,7 @@ fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<code_editor::CodeEditorHandle>()?;
     m.add_function(wrap_pyfunction!(current_ctx, m)?)?;
     m.add_function(wrap_pyfunction!(app_path, m)?)?;
+    m.add_function(wrap_pyfunction!(chat_apply, m)?)?;
     m.add_function(wrap_pyfunction!(set_app_identifier, m)?)?;
     m.add_function(wrap_pyfunction!(install_crash_handler, m)?)?;
     let py = m.py();

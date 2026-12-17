@@ -168,6 +168,7 @@ from ._quadraui import (
     UnsupportedError,
     VersionMismatchError,
     app_path,
+    chat_apply,
     current_ctx,
     install_crash_handler,
     set_app_identifier,
@@ -239,6 +240,7 @@ __all__ = [
     "StaleRenderCtxError",
     "current_ctx",
     "app_path",
+    "chat_apply",
     "set_app_identifier",
     "install_crash_handler",
 ]
