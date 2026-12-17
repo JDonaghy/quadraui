@@ -733,10 +733,10 @@ impl VimEngine {
             Key::Char('r') => self.pending = Pending::Replace(count),
             Key::Char(':') => self.pending = Pending::CommandLine,
             Key::Char('C') => {
-                return operator_change::change_to_eol(self, buf, reg, count, named_register)
+                return operator_change::change_to_eol(self, buf, ctx, reg, count, named_register)
             }
             Key::Char('s') => {
-                return operator_change::substitute_char(self, buf, reg, count, named_register)
+                return operator_change::substitute_char(self, buf, ctx, reg, count, named_register)
             }
             Key::Char('S') => {
                 return operator_change::change_lines(self, buf, ctx, reg, count, named_register)

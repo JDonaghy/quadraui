@@ -302,7 +302,7 @@ pub(crate) fn apply_charwise<B: TextBuffer, R: RegisterStore>(
             if buf.apply(Edit::delete(range)).is_ok() {
                 let target = Pos::new(lo.line, lo.col.min(buf.line_len(lo.line)));
                 effects.extend(crate::operator_change::begin_change_insert(
-                    engine, buf, target,
+                    engine, buf, ctx, target,
                 ));
             }
             effects
@@ -370,7 +370,7 @@ fn apply_linewise<B: TextBuffer, R: RegisterStore>(
             if crate::operator_change::clear_lines_to_one(buf, start_line, end_line).is_ok() {
                 let target = Pos::new(start_line, 0);
                 effects.extend(crate::operator_change::begin_change_insert(
-                    engine, buf, target,
+                    engine, buf, ctx, target,
                 ));
             }
             effects
