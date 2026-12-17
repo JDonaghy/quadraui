@@ -29,9 +29,9 @@ use quadraui::{
 };
 
 use crate::drag::{
-    drag_row_index, drag_source_indices, enclosing_scroll_child, find_split_layout,
-    find_split_tree_layout, gesture_target_at, scroll_scrollbar, scroll_view_at, ActiveDrag,
-    DragGestureWireEvent, GestureDrag, ScrollDrag,
+    drag_row_index, drag_source_indices, drag_target_idx, enclosing_scroll_child,
+    find_split_layout, find_split_tree_layout, gesture_target_at, scroll_scrollbar, scroll_view_at,
+    ActiveDrag, DragGestureWireEvent, GestureDrag, ScrollDrag,
 };
 use crate::hit::{
     event_position, hit_test_painted, set_event_widget, widget_row_at, HitDetail, PaintedHit,
@@ -3258,7 +3258,11 @@ impl InteractionEngine {
                             source_id: gesture.source,
                             indices: gesture.indices,
                             target_id,
-                            target_idx: drag_row_index(&target_detail),
+                            target_idx: drag_target_idx(
+                                &self.drag_roles.borrow(),
+                                target_id,
+                                &target_detail,
+                            ),
                             modifiers: gesture.modifiers,
                         })
                     }
@@ -3555,7 +3559,7 @@ impl InteractionEngine {
             if let Some((target, target_detail, modifiers)) = dispatch_over {
                 drag_over_reaction = sink.dispatch_drag_gesture(DragGestureWireEvent::DragOver {
                     id: target,
-                    target_idx: drag_row_index(&target_detail),
+                    target_idx: drag_target_idx(&self.drag_roles.borrow(), target, &target_detail),
                     modifiers,
                 });
             }
@@ -9191,12 +9195,12 @@ mod tests {
     }
 
     /// A `MouseMoved` continuing an armed gesture onto a different row of
-    /// the SAME `List` (both `draggable` and `drop_target`, the reordering
-    /// shape) reports `DragOver` with that new row's own index as
-    /// `target_idx`.
+    /// the SAME `List` (both `draggable` and `drop_target: "rows"`, the
+    /// reordering shape) reports `DragOver` with that new row's own index
+    /// as `target_idx`.
     #[test]
     fn drag_over_a_different_row_of_the_same_list_carries_its_own_row_index() {
-        use crate::wire::DragRole;
+        use crate::wire::{DragRole, DropTargetKind};
 
         let mut driver = list_driver(3, 0);
         driver.render();
@@ -9205,6 +9209,7 @@ mod tests {
             DragRole {
                 draggable: true,
                 drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
                 ..DragRole::default()
             },
         )]));
@@ -9232,7 +9237,7 @@ mod tests {
     /// widget-local row rects, not the frame origin.
     #[test]
     fn drag_on_a_list_painted_below_a_header_carries_the_pressed_rows_index() {
-        use crate::wire::DragRole;
+        use crate::wire::{DragRole, DropTargetKind};
 
         let mut driver = list_driver(3, 0);
         driver.app_mut().top = 3.0;
@@ -9242,6 +9247,7 @@ mod tests {
             DragRole {
                 draggable: true,
                 drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
                 ..DragRole::default()
             },
         )]));
@@ -9276,7 +9282,7 @@ mod tests {
     /// `target_idx: Some(4)` — the shape a reordering drop handler reads.
     #[test]
     fn drag_dropped_on_a_different_row_reports_its_indices_and_target_idx() {
-        use crate::wire::DragRole;
+        use crate::wire::{DragRole, DropTargetKind};
 
         let mut driver = list_driver(5, 0);
         driver.app_mut().top = 1.0;
@@ -9286,6 +9292,7 @@ mod tests {
             DragRole {
                 draggable: true,
                 drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
                 ..DragRole::default()
             },
         )]));
@@ -9309,14 +9316,15 @@ mod tests {
         );
     }
 
-    /// Holding Alt for the arming `MouseDown` carries `modifiers.alt` onto
-    /// every wire event the rest of that same gesture dispatches —
-    /// `DragOver` and `Dropped` alike — since a backend only ever reports
-    /// modifier state on the press itself (see [`GestureDrag::modifiers`]'s
-    /// own doc).
+    /// A `List` marked `drop_target: "widget"` (explicit `DropTargetKind::Widget`,
+    /// same as the bare legacy `true`) still resolves its rows structurally
+    /// (`drag_row_detail`/`widget_row_at` sees the same `HitDetail::Row` it
+    /// would for a `"rows"`-scoped target) but reports `target_idx: None`
+    /// on both `DragOver` and `Dropped` regardless — a widget-scoped drop
+    /// target drops onto the whole leaf, never a specific row.
     #[test]
-    fn holding_alt_on_the_arming_press_sets_modifiers_alt_throughout_the_gesture() {
-        use crate::wire::DragRole;
+    fn drag_over_and_dropped_on_a_widget_scoped_target_report_no_row_index() {
+        use crate::wire::{DragRole, DropTargetKind};
 
         let mut driver = list_driver(5, 0);
         driver.app_mut().top = 1.0;
@@ -9326,6 +9334,61 @@ mod tests {
             DragRole {
                 draggable: true,
                 drop_target: true,
+                drop_target_kind: DropTargetKind::Widget,
+                ..DragRole::default()
+            },
+        )]));
+
+        let (x1, y1) = driver.find("item 1").expect("item 1 is painted");
+        driver.mouse_down(x1, y1);
+        let (x4, y4) = driver.find("item 4").expect("item 4 is painted");
+        driver.mouse_move(x4, y4);
+
+        {
+            let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+            assert!(
+                dispatched.contains(&DragGestureWireEvent::DragOver {
+                    id: WidgetId::new("list"),
+                    target_idx: None,
+                    modifiers: Modifiers::default(),
+                }),
+                "expected a DragOver with no row index: {dispatched:?}"
+            );
+        }
+
+        driver.mouse_up(x4, y4);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert!(
+            dispatched.contains(&DragGestureWireEvent::Dropped {
+                source_id: WidgetId::new("list"),
+                indices: vec![1],
+                target_id: WidgetId::new("list"),
+                target_idx: None,
+                modifiers: Modifiers::default(),
+            }),
+            "expected a Dropped with no row index: {dispatched:?}"
+        );
+    }
+
+    /// Holding Alt for the arming `MouseDown` carries `modifiers.alt` onto
+    /// every wire event the rest of that same gesture dispatches —
+    /// `DragOver` and `Dropped` alike — since a backend only ever reports
+    /// modifier state on the press itself (see [`GestureDrag::modifiers`]'s
+    /// own doc).
+    #[test]
+    fn holding_alt_on_the_arming_press_sets_modifiers_alt_throughout_the_gesture() {
+        use crate::wire::{DragRole, DropTargetKind};
+
+        let mut driver = list_driver(5, 0);
+        driver.app_mut().top = 1.0;
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("list"),
+            DragRole {
+                draggable: true,
+                drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
                 ..DragRole::default()
             },
         )]));

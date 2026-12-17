@@ -274,14 +274,39 @@ pub fn gesture_target_at(
 }
 
 /// The row index [`HitDetail::Row`] carries, or `None` for every other
-/// [`HitDetail`] variant — every [`DragGestureWireEvent`] field that used
-/// to carry a whole `HitDetail` now carries just this: a leaf with no row
-/// concept of its own (a plain draggable `Button`, or a leaf whose
-/// [`DragRole::drop_target_kind`](crate::wire::DropTargetKind) is
-/// `Widget`) always resolves to `None`.
+/// [`HitDetail`] variant — a leaf with no row concept of its own (a plain
+/// draggable `Button`) always resolves to `None` this way. Used both for
+/// [`DragGestureWireEvent::DragStarted`]'s own `indices` (via
+/// [`drag_source_indices`], which cares only about the *source* leaf's row
+/// shape) and, gated through [`drag_target_idx`], for a drop *target*'s
+/// `target_idx`.
 pub(crate) fn drag_row_index(detail: &HitDetail) -> Option<usize> {
     match detail {
         HitDetail::Row { index } => Some(*index),
+        _ => None,
+    }
+}
+
+/// The `target_idx` a drop onto `detail` on drop-target leaf `id` resolves
+/// to: [`drag_row_index`]'s own answer when `id`'s
+/// [`DragRole::drop_target_kind`](crate::wire::DropTargetKind) is
+/// [`crate::wire::DropTargetKind::Rows`], or `None` unconditionally when it
+/// is [`crate::wire::DropTargetKind::Widget`] — a leaf marked
+/// `"drop_target": "widget"` (or the bare legacy `true`, which
+/// [`crate::wire::value::drag_role_from_leaf_value`] maps onto the same
+/// variant) drops onto the whole widget, never a specific row, regardless
+/// of whether the hit under the pointer happens to be a
+/// [`HitDetail::Row`]. `id` absent from `drag_roles` (defensive only: both
+/// call sites only reach here for a leaf [`gesture_target_at`] already
+/// matched against that same map) falls back to the same `Widget` default
+/// [`DragRole`] itself uses.
+pub(crate) fn drag_target_idx(
+    drag_roles: &HashMap<WidgetId, DragRole>,
+    id: WidgetId,
+    detail: &HitDetail,
+) -> Option<usize> {
+    match drag_roles.get(&id).map(|role| role.drop_target_kind) {
+        Some(crate::wire::DropTargetKind::Rows) => drag_row_index(detail),
         _ => None,
     }
 }
