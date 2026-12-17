@@ -562,6 +562,17 @@ export interface TableOptions extends LayoutOptions {
   striped?: boolean;
   /** Reserve a 1-cell/pixel frame margin around the table. */
   bordered?: boolean;
+  /**
+   * Row (and header) pitch, in surface-native units: pixels on a pixel
+   * backend. Has no effect on a terminal, where a row is one cell.
+   */
+  rowHeight?: number;
+  /**
+   * Horizontal padding inside every header, body and footer cell, in
+   * surface-native units: pixels on a pixel backend, whole cells on a
+   * terminal. Keep it small enough that a narrow terminal column keeps room.
+   */
+  cellPaddingX?: number;
   /** Per-column width overrides, usually `onColumnResized`'s `overrides`. */
   columnOverrides?: (number | null)[];
   /** A pinned summary row laid out against the body's columns. */
@@ -632,6 +643,8 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     hasFocus = false,
     striped,
     bordered,
+    rowHeight,
+    cellPaddingX,
     columnOverrides,
     footer,
     window,
@@ -662,6 +675,8 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     if (wireSort !== null) table.sort = wireSort;
     if (striped !== undefined) table.striped = striped;
     if (bordered !== undefined) table.bordered = bordered;
+    if (rowHeight !== undefined) table.row_height = rowHeight;
+    if (cellPaddingX !== undefined) table.cell_padding_x = cellPaddingX;
     if (columnOverrides !== undefined) table.column_overrides = columnOverrides;
     if (footer !== undefined) table.footer = footer;
     if (window !== undefined) table.items_window = window;

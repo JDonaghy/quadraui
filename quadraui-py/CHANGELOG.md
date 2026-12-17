@@ -11,6 +11,8 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 ## [Unreleased]
 ### Added
 
+- `Table()` takes `row_height` and `cell_padding_x`, which set the `DataTable`'s row pitch (pixels; no effect on a terminal) and the horizontal padding inside every cell (pixels, or whole cells on a terminal) (#3377).
+
 - `Widget.on_event` now receives raw `{"Pointer": {"phase": "Down"|"Move"|"Up", "button", "x", "y", "mods"}}` and `{"Wheel": {"dx", "dy", "x", "y", "mods"}}` events, with `x`/`y` local to the widget. Returning `True` from a `Down` starts a drag: the widget then gets the moves and the release even outside its bounds. A consumed wheel turn does not reach what is behind the widget. The test harness gains `drag_at` and `scroll_at` (#3423).
 
 - `ShellApp` gains `shell={"title_bar_view": ..., "status_bar_view": ...}` (trees painted into the title and status bars) and an `app.shell` control (`show_panel`, `show_bottom_tab`, `toggle_sidebar`, `set_sidebar_visible`, `toggle_bottom_panel`, `set_bottom_panel_visible`) that changes the shell from any callback. `QuiApp` gains `set_title_bar_render`, `set_status_bar_render` and `shell_control` (#3476).

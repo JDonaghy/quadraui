@@ -52,6 +52,22 @@ def _payload(ui):
     return ui.find(id="t", role="data_table")
 
 
+def test_row_height_and_cell_padding_x_reach_the_descriptor():
+    payload = _payload(_ui(row_height=28, cell_padding_x=8))
+    assert payload["row_height"] == 28
+    assert payload["cell_padding_x"] == 8
+    plain = _payload(_ui())
+    assert plain.get("row_height") is None
+    assert plain.get("cell_padding_x") is None
+
+
+def test_cell_padding_x_insets_a_cells_text_by_that_many_cells_on_a_terminal():
+    def at(**kwargs):
+        return _ui(**kwargs).locate_all("alice")[0][0]
+
+    assert at(cell_padding_x=2) - at(cell_padding_x=0) == 2
+
+
 def test_every_field_reaches_the_descriptor():
     footer = _row("total", "180")
     ui = _ui(

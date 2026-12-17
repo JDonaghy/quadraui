@@ -78,6 +78,20 @@ test("every field reaches the descriptor", () => {
   assert.deepEqual(t.get("footer"), footer);
 });
 
+test("rowHeight and cellPaddingX reach the descriptor", () => {
+  const t = table(ui({ rowHeight: 28, cellPaddingX: 8 }));
+  assert.equal(t.get("row_height"), 28);
+  assert.equal(t.get("cell_padding_x"), 8);
+  const plain = table(ui());
+  assert.equal(plain.get("row_height") ?? null, null);
+  assert.equal(plain.get("cell_padding_x") ?? null, null);
+});
+
+test("cellPaddingX insets a cell's text by that many cells on a terminal", () => {
+  const at = (options: Record<string, unknown>) => ui(options).locateAll("alice")[0][0];
+  assert.equal(at({ cellPaddingX: 2 }) - at({ cellPaddingX: 0 }), 2);
+});
+
 test("striped rows alternate their background", () => {
   const h = ui({ striped: true });
   assert.deepEqual(bg(h, "alice"), bg(h, "cleo"));
