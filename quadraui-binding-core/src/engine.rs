@@ -9811,6 +9811,80 @@ mod tests {
         );
     }
 
+    /// A `tab_bar` leaf also marked [`DragRole::draggable`]/`drop_target`
+    /// (a binding opting the same strip into the generic
+    /// [`DragGestureWireEvent`] gesture alongside its own built-in
+    /// reorder) still reports `TabReordered` exactly as the undecorated
+    /// strip above does — the two mechanisms run in parallel rather than
+    /// one replacing the other, since [`InteractionEngine::dyn_widget_capture`]
+    /// claims every `MouseMoved`/`MouseUp` for the strip before the
+    /// generic gesture's own continuation/drop block ever runs, so the
+    /// generic side of the same press always ends in `DragCancelled`
+    /// (no drop target ever resolves) rather than a conflicting `Dropped`.
+    #[test]
+    fn a_draggable_drop_target_tab_bar_still_reorders_and_reports_drag_cancelled() {
+        use crate::wire::DragRole;
+
+        let logic = TabsLogic {
+            tab_count: 4,
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 40, 10);
+        driver.render();
+        let bar = WidgetId::new("tabs");
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            bar.clone(),
+            DragRole {
+                draggable: true,
+                drop_target: true,
+                ..DragRole::default()
+            },
+        )]));
+        let (x0, y0) = driver
+            .tab_center(&bar, 0)
+            .expect("tab 0 should have painted geometry");
+        let (x2, y2) = driver
+            .tab_center(&bar, 2)
+            .expect("tab 2 should have painted geometry");
+
+        driver.drag(x0, y0, x2, y2);
+
+        let dispatched = &driver.app().sink.borrow().dispatched;
+        assert!(
+            dispatched.iter().any(|(event, _)| matches!(
+                event,
+                UiEvent::TabBar(
+                    id,
+                    TabBarEvent::TabReordered {
+                        from_index: 0,
+                        to_index: 2,
+                    }
+                ) if *id == bar
+            )),
+            "the strip's own reorder must still fire: got {dispatched:?}"
+        );
+        let drag_dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert!(
+            drag_dispatched
+                .iter()
+                .any(|event| matches!(event, DragGestureWireEvent::DragStarted { id, .. } if *id == bar)),
+            "expected the generic gesture to also arm on the same press: got {drag_dispatched:?}"
+        );
+        assert!(
+            drag_dispatched
+                .iter()
+                .any(|event| matches!(event, DragGestureWireEvent::DragCancelled { id } if *id == bar)),
+            "the generic gesture never finds a drop target under the strip's own capture, so it must report DragCancelled rather than a conflicting Dropped: got {drag_dispatched:?}"
+        );
+        assert!(
+            !drag_dispatched
+                .iter()
+                .any(|event| matches!(event, DragGestureWireEvent::Dropped { .. })),
+            "got an unexpected Dropped alongside the strip's own reorder: {drag_dispatched:?}"
+        );
+    }
+
     /// A minimal [`AppLogic`] painting a single `quadraui::SidebarPanel`
     /// node with a toolbar, for the toolbar-button-click coverage below.
     struct SidebarPanelLogic {

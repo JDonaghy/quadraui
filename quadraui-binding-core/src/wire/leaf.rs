@@ -20,9 +20,10 @@ use super::value::{
 /// [`crate::widget_kinds::widget_leaf_kinds`] kind must be present and
 /// hold a `dict` — a leaf with two kind keys is rejected. Also reads this leaf's
 /// optional
-/// `"draggable"`/`"drop_target"` [`DRAG_ROLE_KEYS`], recording a
-/// [`super::value::DragRole`] against `id` in `diagnostics`'s side table
-/// when either is set, and this leaf's optional `"a11y"` [`A11Y_KEYS`]
+/// `"draggable"`/`"drop_target"`/`"drag_payload_kind"` [`DRAG_ROLE_KEYS`],
+/// recording a [`super::value::DragRole`] against `id` in `diagnostics`'s
+/// side table when any of the three is set, and this leaf's optional
+/// `"a11y"` [`A11Y_KEYS`]
 /// accessibility override, recording a [`quadraui::A11yInfo`] against
 /// `id` in `diagnostics`'s side table when its sub-dict sets at least one
 /// of `"label"`/`"description"`/`"live"`. [`TITLE_BAR_KEYS`] is only
@@ -42,7 +43,7 @@ pub(super) fn layout_leaf_from_value(
     let context = format!("{what} › leaf#{id}");
     // "id" plus whichever of `widget_leaf_kinds()` holds
     // this leaf's one descriptor, plus the sibling keys every layout-tree
-    // node dict may carry regardless of its own kind, plus the two
+    // node dict may carry regardless of its own kind, plus the three
     // leaf-only drag-role keys, the one leaf-only accessibility-override
     // key, and the one leaf-only title-bar-placement key (`super::layout`
     // rejects any of these unconditionally on a container, so they stay
