@@ -14,11 +14,14 @@
 //! on top of this same loop.
 
 use quadraui_text::{
-    Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, Selection, Selections, TextBuffer,
+    Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, RegisterStore, Selection, Selections,
+    TextBuffer,
 };
 
 use crate::insert::{self, InsertState, LastChange};
 use crate::motion;
+use crate::operator;
+use crate::register;
 
 /// Vim's editing mode. `#[non_exhaustive]`: a future mode (Replace,
 /// Command-line, …) is a new variant here, not a second mode-like type.
@@ -217,7 +220,7 @@ pub struct VimEngine {
     /// A multi-key command waiting for its next key.
     pending: Pending,
     /// The last `f`/`F`/`t`/`T` and its character, for `;`/`,`.
-    last_find: Option<(motion::FindKind, char)>,
+    pub(crate) last_find: Option<(motion::FindKind, char)>,
     /// The active Insert/Replace session's transient state — multi-key
     /// pending input (`Ctrl-V{char}`, `Ctrl-K{digraph}`, …), the keys typed
     /// so far (for the count-at-`<Esc>` repeat and `.`), and whether an
@@ -233,16 +236,41 @@ pub struct VimEngine {
     pub(crate) last_insert_left_pos: Option<Pos>,
     /// The last completed Insert/Replace session, replayed by `.`.
     pub(crate) last_change: Option<LastChange>,
+    /// `"x` typed in Normal mode: the register the next command (an
+    /// operator, `x`/`X`/`D`/`Y`, or `p`/`P`/`gp`/`gP`) reads/writes
+    /// instead of the unnamed one. Taken (and so cleared) by whichever
+    /// command consumes it, same as a count prefix.
+    pub(crate) pending_register: Option<char>,
+    /// `d`/`y` + `f`/`F`/`t`/`T`, waiting for the character to find —
+    /// [`operator::handle_operator_find_char`]'s own pending state, kept
+    /// outside [`Pending`] so it doesn't disturb the plain-motion `f`/`F`/
+    /// `t`/`T` grammar [`Pending::Find`] already covers.
+    pub(crate) pending_find_operator: Option<(operator::Pending, motion::FindKind, usize)>,
+    /// `d`/`y` + `g`, waiting for the key that completes it (`dgg`, `dge`,
+    /// `dgE`, `dg_`) — [`operator::handle_operator_g_key`]'s own pending
+    /// state, kept outside [`Pending`] for the same reason as
+    /// [`Self::pending_find_operator`].
+    pub(crate) pending_g_operator: Option<(operator::Pending, Option<usize>)>,
+    /// This engine's own default register store, used by
+    /// [`Self::handle_key`]/[`Self::handle_key_mod`] — see
+    /// [`register::EngineRegisters`]'s own doc comment for when a host
+    /// wants its own instead.
+    registers: register::EngineRegisters,
 }
 
 /// A Normal-mode command prefix waiting for the key that completes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
     None,
-    /// `g`, with the count typed before it.
-    G(Option<usize>),
+    /// `g`, with the count typed before it and whichever register was
+    /// named before that (`"agp`'s `a`).
+    G(Option<usize>, Option<char>),
     /// `f`/`F`/`t`/`T`, waiting for the character, with its count.
     Find(motion::FindKind, usize),
+    /// `"`, waiting for the register-name character.
+    Register,
+    /// `d`/`y`, waiting for its motion.
+    Operator(operator::Pending),
 }
 
 impl Default for VimEngine {
@@ -265,6 +293,10 @@ impl VimEngine {
             last_inserted_text: String::new(),
             last_insert_left_pos: None,
             last_change: None,
+            pending_register: None,
+            pending_find_operator: None,
+            pending_g_operator: None,
+            registers: register::EngineRegisters::default(),
         }
     }
 
@@ -292,6 +324,10 @@ impl VimEngine {
             last_inserted_text: String::new(),
             last_insert_left_pos: None,
             last_change: None,
+            pending_register: None,
+            pending_find_operator: None,
+            pending_g_operator: None,
+            registers: register::EngineRegisters::default(),
         }
     }
 
@@ -351,6 +387,13 @@ impl VimEngine {
     /// `mods` names which modifiers were held — Insert mode's `Ctrl-W`/
     /// `Ctrl-R`/… chords need [`Modifiers::ctrl`]; every other mode in this
     /// crate's current grammar ignores it.
+    ///
+    /// Registers (`"a`, `"0`-`"9`, …) read/write this engine's own default
+    /// store ([`register::EngineRegisters`]) — see
+    /// [`Self::handle_key_mod_with_registers`] for a host supplying its
+    /// own instead (Vim's registers are global across every buffer it has
+    /// open, so a host running more than one buffer through more than one
+    /// `VimEngine` wanting that sharing needs this).
     pub fn handle_key_mod<B: TextBuffer>(
         &mut self,
         buf: &mut B,
@@ -358,10 +401,28 @@ impl VimEngine {
         key: Key,
         mods: Modifiers,
     ) -> Vec<Effect> {
+        let mut registers = std::mem::take(&mut self.registers);
+        let effects = self.handle_key_mod_with_registers(buf, ctx, &mut registers, key, mods);
+        self.registers = registers;
+        effects
+    }
+
+    /// Like [`Self::handle_key_mod`], but reads/writes registers through
+    /// `reg` instead of this engine's own default store — for a host that
+    /// owns register storage above any single `VimEngine` (e.g. one
+    /// `quadraui_text::RegisterStore` shared by every buffer it has open).
+    pub fn handle_key_mod_with_registers<B: TextBuffer, R: RegisterStore>(
+        &mut self,
+        buf: &mut B,
+        ctx: &HostContext,
+        reg: &mut R,
+        key: Key,
+        mods: Modifiers,
+    ) -> Vec<Effect> {
         match self.mode {
-            Mode::Normal => self.handle_normal_key(buf, ctx, key),
-            Mode::Insert => insert::handle_insert_key(self, buf, ctx, key, mods),
-            Mode::Replace => insert::handle_replace_key(self, buf, ctx, key, mods),
+            Mode::Normal => self.handle_normal_key(buf, ctx, reg, key),
+            Mode::Insert => insert::handle_insert_key(self, buf, ctx, reg, key, mods),
+            Mode::Replace => insert::handle_replace_key(self, buf, ctx, reg, key, mods),
             // Entering/operating in Visual mode isn't part of this
             // crate's current minimal grammar yet.
             Mode::Visual(_) => Vec::new(),
@@ -399,11 +460,14 @@ impl VimEngine {
         self.selections = Selections::cursor(pos);
     }
 
-    /// Whether a Normal-mode multi-key command (`f`, `g`, …) is still
-    /// waiting for its next key — what `Ctrl-O{cmd}`'s one-shot Normal
-    /// dispatch checks to know a command hasn't finished yet.
+    /// Whether a Normal-mode multi-key command (`f`, `g`, `"`, an operator
+    /// waiting for its motion, …) is still waiting for its next key — what
+    /// `Ctrl-O{cmd}`'s one-shot Normal dispatch checks to know a command
+    /// hasn't finished yet.
     pub(crate) fn has_normal_pending(&self) -> bool {
         self.pending != Pending::None
+            || self.pending_find_operator.is_some()
+            || self.pending_g_operator.is_some()
     }
 
     /// Whether the next key in Normal mode would continue an in-progress
@@ -420,12 +484,41 @@ impl VimEngine {
         self.has_normal_pending() || self.pending_count.is_some()
     }
 
-    pub(crate) fn handle_normal_key<B: TextBuffer>(
+    pub(crate) fn handle_normal_key<B: TextBuffer, R: RegisterStore>(
         &mut self,
         buf: &mut B,
         ctx: &HostContext,
+        reg: &mut R,
         key: Key,
     ) -> Vec<Effect> {
+        // These two chords each wait on their own key regardless of
+        // whatever `self.pending` is doing — kept outside it so they don't
+        // disturb the plain-motion `f`/`g` grammar below.
+        if let Some((pending, kind, count)) = self.pending_find_operator.take() {
+            return operator::handle_operator_find_char(self, buf, reg, pending, kind, count, key);
+        }
+        if let Some((pending, count)) = self.pending_g_operator.take() {
+            return operator::handle_operator_g_key(self, buf, ctx, reg, pending, count, key);
+        }
+
+        // A count typed after an operator (`2` in `d2w`, the second `2` in
+        // `2d2w`) accumulates the same way a leading count does, without
+        // consuming the operator still waiting for its motion.
+        if matches!(self.pending, Pending::Operator(_)) {
+            if let Key::Char(c) = key {
+                if c.is_ascii_digit() && (c != '0' || self.pending_count.is_some()) {
+                    let digit = (c as u8 - b'0') as usize;
+                    self.pending_count = Some(
+                        self.pending_count
+                            .unwrap_or(0)
+                            .saturating_mul(10)
+                            .saturating_add(digit),
+                    );
+                    return Vec::new();
+                }
+            }
+        }
+
         match std::mem::replace(&mut self.pending, Pending::None) {
             Pending::None => {}
             Pending::Find(kind, count) => {
@@ -438,8 +531,19 @@ impl VimEngine {
                 }
                 return Vec::new();
             }
-            Pending::G(count) => {
-                return self.handle_g_key(buf, ctx, key, count);
+            Pending::G(count, register) => {
+                return self.handle_g_key(buf, ctx, reg, key, count, register);
+            }
+            Pending::Register => {
+                if let Key::Char(c) = key {
+                    if register::is_valid_name(c) {
+                        self.pending_register = Some(c);
+                    }
+                }
+                return Vec::new();
+            }
+            Pending::Operator(pending) => {
+                return operator::handle_operator_motion(self, buf, ctx, reg, pending, key);
             }
         }
 
@@ -455,8 +559,17 @@ impl VimEngine {
                 return Vec::new();
             }
         }
+        // `"x` names a register for whichever command follows — it must
+        // not consume a count typed before it (`3"ap` pastes 3 times from
+        // register `a`), so this is handled before `pending_count` is
+        // taken below.
+        if key == Key::Char('"') {
+            self.pending = Pending::Register;
+            return Vec::new();
+        }
         let explicit_count = self.pending_count.take();
         let count = explicit_count.unwrap_or(1);
+        let named_register = self.pending_register.take();
         let pos = self.primary_pos();
         match key {
             Key::Char('h') => self.move_to(motion::left(buf, ctx, pos, count, "h")),
@@ -535,13 +648,60 @@ impl VimEngine {
                 let to = motion::goto_line(buf, ctx, explicit_count, true, want);
                 self.line_jump_to(ctx, to, want);
             }
-            Key::Char('g') => self.pending = Pending::G(explicit_count),
+            Key::Char('g') => self.pending = Pending::G(explicit_count, named_register),
             Key::Char('_') => self.move_to_line_start(buf, pos, count - 1, true),
             Key::Char('+') | Key::Named(NamedKey::Enter) => {
                 self.move_to_line_start(buf, pos, count, true)
             }
             Key::Char('-') => self.move_to_line_start(buf, pos, count, false),
-            Key::Char('x') => self.delete_forward(buf, count),
+            Key::Char('d') => {
+                self.pending = Pending::Operator(operator::Pending {
+                    op: operator::Op::Delete,
+                    count: explicit_count,
+                    register: named_register,
+                });
+            }
+            Key::Char('y') => {
+                self.pending = Pending::Operator(operator::Pending {
+                    op: operator::Op::Yank,
+                    count: explicit_count,
+                    register: named_register,
+                });
+            }
+            Key::Char('x') => {
+                return operator::delete_char_forward(self, buf, reg, count, named_register)
+            }
+            Key::Char('X') => {
+                return operator::delete_char_backward(self, buf, reg, count, named_register)
+            }
+            Key::Char('D') => {
+                return operator::delete_to_eol(self, buf, reg, count, named_register)
+            }
+            Key::Char('Y') => {
+                return operator::yank_current_lines(self, buf, reg, count, named_register)
+            }
+            Key::Char('p') => {
+                return operator::put(
+                    self,
+                    buf,
+                    reg,
+                    count,
+                    named_register,
+                    operator::PutSide::After,
+                    false,
+                )
+            }
+            Key::Char('P') => {
+                return operator::put(
+                    self,
+                    buf,
+                    reg,
+                    count,
+                    named_register,
+                    operator::PutSide::Before,
+                    false,
+                )
+            }
             Key::Char('i') => {
                 return insert::enter_insert(self, buf, ctx, insert::EntryKind::I, count)
             }
@@ -568,13 +728,15 @@ impl VimEngine {
     }
 
     /// The key after a `g` prefix in Normal mode; `count` is the count typed
-    /// before the `g`.
-    fn handle_g_key<B: TextBuffer>(
+    /// before the `g`, `register` whichever register was named before that.
+    fn handle_g_key<B: TextBuffer, R: RegisterStore>(
         &mut self,
         buf: &mut B,
         ctx: &HostContext,
+        reg: &mut R,
         key: Key,
         count: Option<usize>,
+        register: Option<char>,
     ) -> Vec<Effect> {
         let pos = self.primary_pos();
         let n = count.unwrap_or(1);
@@ -598,6 +760,12 @@ impl VimEngine {
             }
             Key::Char('I') => {
                 return insert::enter_insert_at(self, buf, ctx, Pos::new(pos.line, 0), n);
+            }
+            Key::Char('p') => {
+                return operator::put(self, buf, reg, n, register, operator::PutSide::After, true)
+            }
+            Key::Char('P') => {
+                return operator::put(self, buf, reg, n, register, operator::PutSide::Before, true)
             }
             _ => {}
         }
@@ -669,23 +837,6 @@ impl VimEngine {
             Pos::new(pos.line, pos.col + 1)
         };
         self.set_primary_cursor(new_pos);
-    }
-
-    /// Deletes up to `count` characters forward from the cursor, clamped
-    /// to the current line — vim's `x`, which never crosses a line
-    /// boundary regardless of count.
-    fn delete_forward<B: TextBuffer>(&mut self, buf: &mut B, count: usize) {
-        let pos = self.primary_pos();
-        let line_len = buf.line_len(pos.line);
-        let end_col = (pos.col + count).min(line_len);
-        if end_col > pos.col {
-            let range = Range::new(pos, Pos::new(pos.line, end_col));
-            if buf.apply(Edit::delete(range)).is_err() {
-                return;
-            }
-        }
-        let new_max_col = buf.line_len(pos.line).saturating_sub(1);
-        self.move_to(Pos::new(pos.line, pos.col.min(new_max_col)));
     }
 
     /// Applies vim's `<Esc>` cursor policy when leaving Insert/Replace

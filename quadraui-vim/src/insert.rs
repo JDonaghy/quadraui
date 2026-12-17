@@ -21,7 +21,9 @@
 
 use std::collections::HashMap;
 
-use quadraui_text::{Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, TextBuffer};
+use quadraui_text::{
+    Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, RegisterStore, TextBuffer,
+};
 
 use crate::digraphs;
 use crate::engine::{HostContext, Mode, VimEngine};
@@ -388,10 +390,11 @@ fn replay_repeats<B: TextBuffer>(
 // Per-key dispatch (live — records keys for the count/`.` repeat).
 // ---------------------------------------------------------------------
 
-pub(crate) fn handle_insert_key<B: TextBuffer>(
+pub(crate) fn handle_insert_key<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
     key: Key,
     mods: Modifiers,
 ) -> Vec<Effect> {
@@ -399,7 +402,7 @@ pub(crate) fn handle_insert_key<B: TextBuffer>(
         return end_session(engine, buf, ctx);
     }
     if one_shot_active(engine) {
-        return run_one_shot(engine, buf, ctx, key);
+        return run_one_shot(engine, buf, ctx, reg, key);
     }
     if is_ctrl_at(engine, &key, mods) {
         reinsert(engine, buf, engine.last_inserted_text.clone());
@@ -411,10 +414,11 @@ pub(crate) fn handle_insert_key<B: TextBuffer>(
     type_insert_key(engine, buf, ctx, key, mods)
 }
 
-pub(crate) fn handle_replace_key<B: TextBuffer>(
+pub(crate) fn handle_replace_key<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
     key: Key,
     mods: Modifiers,
 ) -> Vec<Effect> {
@@ -422,7 +426,7 @@ pub(crate) fn handle_replace_key<B: TextBuffer>(
         return end_session(engine, buf, ctx);
     }
     if one_shot_active(engine) {
-        return run_one_shot(engine, buf, ctx, key);
+        return run_one_shot(engine, buf, ctx, reg, key);
     }
     if is_ctrl_at(engine, &key, mods) {
         reinsert(engine, buf, engine.last_inserted_text.clone());
@@ -458,20 +462,35 @@ fn is_ctrl_at(engine: &VimEngine, key: &Key, mods: Modifiers) -> bool {
     no_pending && mods.ctrl && matches!(key, Key::Char('@'))
 }
 
-/// `Ctrl-O{cmd}`'s one key: feeds `key` to Normal mode's own dispatcher,
-/// returning to Insert/Replace once that leaves no pending prefix or count
-/// behind — i.e. once one whole command has run.
-fn run_one_shot<B: TextBuffer>(
+/// `Ctrl-O{cmd}`'s one key: feeds `key` to Normal mode's own dispatcher
+/// (through `reg`, the same register store the surrounding Insert session
+/// is otherwise not using, so a `y`/`d` typed earlier through that store
+/// is still visible to a `p` run this way), returning to Insert/Replace
+/// once that leaves no pending prefix or count behind — i.e. once one
+/// whole command has run.
+fn run_one_shot<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
     key: Key,
 ) -> Vec<Effect> {
     let is_dollar = matches!(key, Key::Char('$'));
-    engine.handle_normal_key(buf, ctx, key);
-    if is_dollar {
+    let line_before = engine.primary_pos().line;
+    let is_put = matches!(key, Key::Char('p' | 'P'));
+    let effects = engine.handle_normal_key(buf, ctx, reg, key);
+    if is_dollar
+        || (is_put
+            && effects.contains(&Effect::UndoGroupBegin)
+            && engine.primary_pos().line == line_before)
+    {
         // `:h i_CTRL-O`: `Ctrl-O $` leaves the cursor after the last
         // character (as `A` would), not on it, so insertion still appends.
+        // `Ctrl-O p`/`Ctrl-O P` have the same documented quirk for a
+        // same-line (charwise) paste that actually pasted something — the
+        // cursor ends up one column further right than a plain Normal
+        // `p`/`P` would leave it, which is what makes `<Esc>`'s own "step
+        // one left" land back on the pasted text's last character.
         let pos = engine.primary_pos();
         engine.set_primary_cursor(Pos::new(pos.line, pos.col + 1));
     }

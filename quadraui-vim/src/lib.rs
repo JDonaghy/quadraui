@@ -23,6 +23,15 @@
 //! host with its own keymap can call one directly; [`VimEngine`]'s Normal
 //! mode drives its cursor motions through the same functions.
 //!
+//! `d`/`y` and their shortcuts (`x`/`X`/`D`/`Y`) and put (`p`/`P`/`gp`/
+//! `gP`) are the operator-pending grammar in `operator` (private — a host
+//! drives it through [`VimEngine`], same as every other Normal-mode
+//! command); named/numbered/blackhole registers go through
+//! [`quadraui_text::RegisterStore`], either a host's own (passed to
+//! [`VimEngine::handle_key_mod_with_registers`]) or [`VimEngine`]'s own
+//! default. `c`/`s`/`~`/shift/join and operator + text object are later
+//! work.
+//!
 //! [`vim_regex`] and [`digraphs`] are self-contained utility modules ported
 //! from vimcode: Vim-pattern → Rust-`regex` translation and the Neovim
 //! default digraph table, neither of which needs [`VimEngine`] to be unit
@@ -55,6 +64,8 @@ pub mod digraphs;
 mod engine;
 mod insert;
 pub mod motion;
+mod operator;
+mod register;
 pub mod textobj;
 pub mod vim_regex;
 
