@@ -1716,6 +1716,59 @@ def Toolbar(buttons: list["ToolbarButtonDescriptor"], *, id: Optional[str] = Non
     return {"id": resolved_id, "buttons": buttons}
 
 
+def ToolbarStrip(
+    buttons: Sequence["ToolbarButtonDescriptor"],
+    *,
+    id: Optional[str] = None,
+    orientation: Optional[str] = None,
+    overflow: Optional[str] = None,
+    item_gap: Optional[float] = None,
+    focused_index: Optional[int] = None,
+    bg: Optional[Dict[str, int]] = None,
+    on_click: Optional[Callable[[str, bool], None]] = None,
+    on_group_select: Optional[Callable[[str, str], None]] = None,
+    on_menu: Optional[Callable[[str], None]] = None,
+    on_overflow: Optional[Callable[[str], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A standalone `Toolbar` strip that reports its clicks. `buttons` are
+    the same `ToolbarButton` values `Toolbar()` takes; unlike that
+    descriptor helper, which only feeds `SidebarPanel`'s `toolbar=` slot,
+    this is a node, so a click reaches `on_click` and friends.
+
+    `on_click(id, is_active)` fires when an `Action` button is clicked, or
+    activated with Enter/Space while focused; `is_active` is the button's
+    toggled state after the click. `on_group_select(group, id)` fires when
+    a child of an `exclusive` `Group` is chosen, instead of `on_click`.
+    `on_menu(id)` fires when a `MenuButton`'s menu is requested, and
+    `on_overflow(id)` when the overflow chevron of a toolbar with
+    `overflow="Menu"` is clicked. `orientation` is `"Horizontal"` or
+    `"Vertical"`; `overflow` is `"Clip"`, `"Wrap"` or `"Menu"`; `item_gap`
+    is blank space between adjacent top-level buttons, and `bg` the strip's
+    background colour."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": node_id, "buttons": list(buttons)}
+        if orientation is not None:
+            payload["orientation"] = orientation
+        if overflow is not None:
+            payload["overflow"] = overflow
+        if item_gap is not None:
+            payload["item_gap"] = item_gap
+        if focused_index is not None:
+            payload["focused_index"] = focused_index
+        if bg is not None:
+            payload["bg"] = bg
+        return {"id": node_id, "toolbar": payload}
+
+    callbacks = _callbacks(
+        on_click=on_click, on_group_select=on_group_select, on_menu=on_menu, on_overflow=on_overflow
+    )
+    return _sized(Node("toolbar", id, callbacks, {}, build), size, min, max)
+
+
 def Breadcrumbs(
     crumbs: Sequence["CrumbDescriptor"],
     *,

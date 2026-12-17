@@ -105,15 +105,20 @@ test("committing a different connection in the combo box opens its first table i
   assert.equal(db.selectedTable, "events");
 });
 
-// --- toolbar (real `Button` nodes -- `Toolbar()` itself routes no clicks) ----
+// --- toolbar (one `ToolbarStrip`, as the Rust port's `build_toolbar`) ----
 
-test("the Run button is a real, clickable Button -- not a decorative Toolbar()", () => {
+/** One button of the query toolbar, found by label through the real hit test. */
+function toolbarButton(h: any, label: string) {
+  return h.find({ id: "db:toolbar", role: "toolbar" }).button(label);
+}
+
+test("the Run button runs the query: the toolbar routes its clicks", () => {
   const db = app();
   const h = harness(db.app);
   db.treeCursor = [0, 0, 0];
   h.refresh();
   h.press("Enter"); // open "users" first so there's something to re-run
-  h.find({ id: "db:run" }).click();
+  toolbarButton(h, "Run").click();
   h.assertText("ran query against users");
 });
 
@@ -864,7 +869,7 @@ test("Format upper-cases SQL keywords, like the Rust port's format_sql", () => {
   const h = harness(db.app);
   db.sqlLines = ["select  *   from users limit 5;"];
   h.refresh();
-  h.find({ id: "db:format" }).click();
+  toolbarButton(h, "Format").click();
   assert.deepEqual(db.sqlLines, ["SELECT * FROM users LIMIT 5;"]);
   h.assertText("formatted SQL");
 });
@@ -873,7 +878,7 @@ test("Auto-run toggles, and once on a keystroke in the editor re-runs the query"
   const db = app();
   const h = harness(db.app);
   assert.equal(db.autoRun, false);
-  h.find({ id: "db:autorun" }).click();
+  toolbarButton(h, "Auto-run").click();
   assert.equal(db.autoRun, true);
   db.message = "";
   db["_editorInsert"]("x");
@@ -883,7 +888,7 @@ test("Auto-run toggles, and once on a keystroke in the editor re-runs the query"
 test("New Conn opens the pane; Connect adds a labelled connection and switches to it", () => {
   const db = app();
   const h = harness(db.app);
-  h.find({ id: "db:new-conn" }).click();
+  toolbarButton(h, "New Conn").click();
   assert.ok(db.newConnOpen);
   h.assertText("Name", "Type", "SQLite", "Postgres", "MySQL", "Host", "Port", "Password", "Connect");
   const FORM = "db:newconn:form";
@@ -900,7 +905,7 @@ test("New Conn opens the pane; Connect adds a labelled connection and switches t
 test("New Conn refuses an empty name with an error toast", () => {
   const db = app();
   const h = harness(db.app);
-  h.find({ id: "db:new-conn" }).click();
+  toolbarButton(h, "New Conn").click();
   h.find({ id: "db:newconn:connect" }).click();
   assert.ok(db.newConnOpen, "the pane stays open");
   h.assertText("Connection needs a name");
@@ -909,7 +914,7 @@ test("New Conn refuses an empty name with an error toast", () => {
 test("the Export button opens the export wizard", () => {
   const db = app();
   const h = harness(db.app);
-  h.find({ id: "db:export" }).click();
+  toolbarButton(h, "Export").click();
   assert.ok(db.exportWizardOpen);
 });
 
@@ -1109,4 +1114,21 @@ test("on a pixel host the results grid's cell padding is 8 pixels", () => {
   const db = new DbClientApp(100, 30, { pixelHost: true });
   const h = harness(db.app);
   assert.equal(h.find({ id: "db:results", role: "data_table" }).get("cell_padding_x"), 8);
+});
+
+test("the toolbar is one group plus a separator, like the Rust port's build_toolbar", () => {
+  const db = app();
+  const h = harness(db.app);
+  const bar = h.find({ id: "db:toolbar", role: "toolbar" });
+  assert.deepEqual(bar.buttonLabels, ["Save", "Run", "Auto-run", "Format", "New Conn", "Export"]);
+});
+
+test("a window too narrow for the toolbar folds it behind a chevron whose menu runs the action", () => {
+  const db = new DbClientApp(45, 30);
+  const h = harness(db.app);
+  h.assertNotText("Export");
+  h.clickText("»");
+  h.assertText("Export");
+  h.clickText("Export");
+  assert.ok(db.exportWizardOpen, "the Export action ran");
 });

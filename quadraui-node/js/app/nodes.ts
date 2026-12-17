@@ -57,6 +57,8 @@ import type {
   TabBarSegment as TabBarSegmentDescriptor,
   TextDisplayLine as TextDisplayLineDescriptor,
   ToolbarButton as ToolbarButtonDescriptor,
+  ToolbarOrientation,
+  ToolbarOverflow,
   Toolbar as ToolbarDescriptor,
   TreeRow as TreeRowDescriptor,
   TreeStyle,
@@ -2032,6 +2034,56 @@ export interface ToolbarOptions {
 export function Toolbar(buttons: ToolbarButtonDescriptor[], options: ToolbarOptions = {}): ToolbarDescriptor {
   const resolvedId = options.id ?? `auto:toolbar:${toolbarAutoIds++}`;
   return { id: resolvedId, buttons };
+}
+
+export interface ToolbarStripOptions extends LayoutOptions {
+  id?: string;
+  /** Main-axis direction the buttons flow along. */
+  orientation?: ToolbarOrientation;
+  /** What happens to buttons that do not fit: clipped, wrapped, or moved into an overflow menu. */
+  overflow?: ToolbarOverflow;
+  /** Blank space between each pair of adjacent top-level buttons. */
+  itemGap?: number;
+  /** Index of the keyboard-focused button. */
+  focusedIndex?: number;
+  /** Background colour of the strip. */
+  bg?: Color;
+  /** Fires when an `Action` button is clicked, or activated with Enter/Space while focused; `isActive` is the button's toggled state after the click. */
+  onClick?: (id: string, isActive: boolean) => void;
+  /** Fires when a child of an `exclusive` `Group` is chosen, instead of `onClick`. */
+  onGroupSelect?: (group: string, id: string) => void;
+  /** Fires when a `MenuButton`'s menu is requested. */
+  onMenu?: (id: string) => void;
+  /** Fires when the overflow chevron is clicked, for a toolbar with `overflow: "Menu"`. */
+  onOverflow?: (id: string) => void;
+}
+
+/**
+ * A standalone `Toolbar` strip that reports its clicks. `buttons` are the
+ * same `ToolbarButton` wire values {@link Toolbar} takes; unlike that
+ * descriptor helper, which only feeds {@link SidebarPanel}'s `toolbar`
+ * slot, this is a node, so a click reaches `onClick` and friends.
+ */
+export function ToolbarStrip(buttons: ToolbarButtonDescriptor[], options: ToolbarStripOptions = {}): Node {
+  const { id = null, orientation, overflow, itemGap, focusedIndex, bg, onClick, onGroupSelect, onMenu, onOverflow } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = { id: nodeId, buttons };
+    if (orientation !== undefined) payload.orientation = orientation;
+    if (overflow !== undefined) payload.overflow = overflow;
+    if (itemGap !== undefined) payload.item_gap = itemGap;
+    if (focusedIndex !== undefined) payload.focused_index = focusedIndex;
+    if (bg !== undefined) payload.bg = bg;
+    return { id: nodeId, toolbar: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_click: onClick as AnyCallback | undefined,
+    on_group_select: onGroupSelect as AnyCallback | undefined,
+    on_menu: onMenu as AnyCallback | undefined,
+    on_overflow: onOverflow as AnyCallback | undefined,
+  });
+  return sized({ kind: "toolbar", id, callbacks, children: {}, build }, options);
 }
 
 export interface BreadcrumbsOptions extends LayoutOptions {

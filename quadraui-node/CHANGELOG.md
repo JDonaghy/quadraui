@@ -17,6 +17,8 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Added
 
+- `ToolbarStrip()`: a standalone toolbar node that routes its clicks to `onClick(id, isActive)`, `onGroupSelect(group, id)`, `onMenu(id)` and `onOverflow(id)`, and takes `orientation`, `overflow`, `itemGap`, `focusedIndex` and `bg`. The existing `Toolbar()` helper is unchanged (it only feeds `SidebarPanel`'s `toolbar` slot). The test harness's `toolbar.buttons` now lists the buttons inside a group (#3482).
+
 - `Table()` takes `rowHeight` and `cellPaddingX`, which set the `DataTable`'s row pitch (pixels; no effect on a terminal) and the horizontal padding inside every cell (pixels, or whole cells on a terminal) (#3377).
 
 - A `defineWidget` component's `onEvent` now receives raw `{ Pointer: { phase: "Down" | "Move" | "Up", button, x, y, mods } }` and `{ Wheel: { dx, dy, x, y, mods } }` events, with `x`/`y` local to the widget. Returning `true` from a `Down` starts a drag: the widget then gets the moves and the release even outside its bounds. A consumed wheel turn does not reach what is behind the widget. The test harness gains `dragAt` and `scrollAt` (#3423).

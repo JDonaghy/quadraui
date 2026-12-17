@@ -557,17 +557,28 @@ class Widget:
 
     @property
     def buttons(self) -> List[ToolbarButton]:
-        """Every action button of a toolbar strip (separators and spacers
-        are not buttons and are skipped)."""
+        """Every action button of a toolbar strip, including those inside a
+        group (separators and spacers are not buttons and are skipped)."""
         if not isinstance(self.descriptor, dict) or "buttons" not in self.descriptor:
             raise TypeError(f"a {self.role!r} widget has no buttons")
         out: List[ToolbarButton] = []
-        for i, entry in enumerate(self.descriptor["buttons"]):
+
+        # A `Group` holds its buttons in `items` (its own `label` names the
+        # group for assistive technology, it is not a button): descend into it.
+        def collect(entry: Any, top: int) -> None:
             if not isinstance(entry, dict):
-                continue
+                return
             for payload in entry.values():
-                if isinstance(payload, dict) and "label" in payload:
-                    out.append(ToolbarButton(self._harness, self.id, i, payload.get("id", ""), payload["label"]))
+                if not isinstance(payload, dict):
+                    continue
+                if isinstance(payload.get("items"), list):
+                    for child in payload["items"]:
+                        collect(child, top)
+                elif "label" in payload:
+                    out.append(ToolbarButton(self._harness, self.id, top, payload.get("id", ""), payload["label"]))
+
+        for i, entry in enumerate(self.descriptor["buttons"]):
+            collect(entry, i)
         return out
 
     @property
