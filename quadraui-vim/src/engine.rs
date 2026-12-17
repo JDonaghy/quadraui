@@ -14,14 +14,16 @@
 //! operator-pending grammar (dispatching into `crate::operator_change`/
 //! `crate::operator_case`/`crate::operator_shift_join` for the operators
 //! each owns, and `crate::operator_textobj` for `i`/`a` + text object),
-//! registers go through [`RegisterStore`]. `:`-commands are later work on
-//! top of this same loop.
+//! registers go through [`RegisterStore`]. `Ctrl-A`/`Ctrl-X` route through
+//! [`crate::addsub`], which owns the `'nrformats'`-driven number search
+//! and arithmetic. `:`-commands are later work on top of this same loop.
 
 use quadraui_text::{
     Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, RegisterStore, Selection, Selections,
     TextBuffer,
 };
 
+use crate::addsub;
 use crate::insert::{self, InsertState, LastChange};
 use crate::motion;
 use crate::operator;
@@ -161,6 +163,13 @@ pub struct HostContext {
     /// register store yet (`:h registers>` is a separate, larger area) —
     /// `None` (the default) means every register reads back empty.
     pub register_lookup: Option<fn(char) -> Option<String>>,
+    /// `'nrformats'` — which numeric literal shapes `Ctrl-A`/`Ctrl-X`
+    /// recognise besides plain decimal, as Vim's own comma-separated
+    /// keyword list (`:h 'nrformats'`): `"bin"` for `0b`/`0B`, `"octal"`
+    /// for a leading-zero run of `0`-`7` digits, `"hex"` for `0x`/`0X`,
+    /// and `"alpha"` for a single ASCII letter. Unknown keywords are
+    /// ignored. Neovim's own default omits `"octal"`.
+    pub nrformats: Vec<String>,
 }
 
 /// [`HostContext::display_width`]'s default: terminal cell width, with a
@@ -202,6 +211,7 @@ impl Default for HostContext {
             autoindent: Some(default_autoindent),
             abbrev_lookup: None,
             register_lookup: None,
+            nrformats: vec!["bin".to_string(), "hex".to_string()],
         }
     }
 }
@@ -451,7 +461,7 @@ impl VimEngine {
         mods: Modifiers,
     ) -> Vec<Effect> {
         match self.mode {
-            Mode::Normal => self.handle_normal_key(buf, ctx, reg, key),
+            Mode::Normal => self.handle_normal_key(buf, ctx, reg, key, mods),
             Mode::Insert => insert::handle_insert_key(self, buf, ctx, reg, key, mods),
             Mode::Replace => insert::handle_replace_key(self, buf, ctx, reg, key, mods),
             // Entering/operating in Visual mode isn't part of this
@@ -522,6 +532,7 @@ impl VimEngine {
         ctx: &HostContext,
         reg: &mut R,
         key: Key,
+        mods: Modifiers,
     ) -> Vec<Effect> {
         // These three chords each wait on their own key regardless of
         // whatever `self.pending` is doing — kept outside it so they don't
@@ -622,6 +633,21 @@ impl VimEngine {
         let count = explicit_count.unwrap_or(1);
         let named_register = self.pending_register.take();
         let pos = self.primary_pos();
+        // `Ctrl-A`/`Ctrl-X`: checked ahead of the plain-key match below so
+        // the held `Ctrl` doesn't fall through to `a`'s/`x`'s own
+        // unmodified bindings (`a` enters Insert after the cursor, `x`
+        // deletes forward).
+        if mods.ctrl {
+            match key {
+                Key::Char('a') => {
+                    return addsub::increment_number_at_cursor(self, buf, ctx, count as i64);
+                }
+                Key::Char('x') => {
+                    return addsub::increment_number_at_cursor(self, buf, ctx, -(count as i64));
+                }
+                _ => {}
+            }
+        }
         match key {
             Key::Char('h') => self.move_to(motion::left(buf, ctx, pos, count, "h")),
             Key::Named(NamedKey::Backspace) => {

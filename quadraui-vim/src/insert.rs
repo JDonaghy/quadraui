@@ -478,7 +478,7 @@ fn run_one_shot<B: TextBuffer, R: RegisterStore>(
     let is_dollar = matches!(key, Key::Char('$'));
     let line_before = engine.primary_pos().line;
     let is_put = matches!(key, Key::Char('p' | 'P'));
-    let effects = engine.handle_normal_key(buf, ctx, reg, key);
+    let effects = engine.handle_normal_key(buf, ctx, reg, key, Modifiers::default());
     if is_dollar
         || (is_put
             && effects.contains(&Effect::UndoGroupBegin)

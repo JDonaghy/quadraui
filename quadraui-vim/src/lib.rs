@@ -64,6 +64,7 @@
 //! assert_eq!(buf.text(), "hi");
 //! ```
 
+mod addsub;
 pub mod digraphs;
 mod engine;
 mod insert;

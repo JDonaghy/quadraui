@@ -119,8 +119,8 @@ const AREAS: &[(&str, &str)] = &[
 /// its grammar exists for the fixtures to run; [`KNOWN_DEVIATIONS`] then
 /// covers whatever still deviates.
 const EXPECTED_UNSUPPORTED_AREAS: &[&str] = &[
-    "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "mark", "misc", "num", "opt",
-    "scroll", "search", "undo", "vb", "vis",
+    "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "mark", "misc", "opt", "scroll",
+    "search", "undo", "vb", "vis",
 ];
 
 /// Individual cases run (and must pass) despite their area being on
@@ -388,6 +388,42 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // itself on `.` needs dot-repeat for Normal-mode operators (#1941),
     // same gap as `op:gUiw then w .` above.
     ("to", "to:ci' then ."),
+    // ---------------------------------------------------------------
+    // `num`: `Ctrl-A`/`Ctrl-X` (this issue's own area). Every failure here
+    // falls into a gap this crate already deviates on elsewhere in the
+    // corpus, not a new one.
+    // ---------------------------------------------------------------
+
+    // `.` after `<C-a>`/`<C-x>` — dot-repeat only replays a completed
+    // Insert/Replace session's own typed keys
+    // (`crate::insert::repeat_last_change`), not an arbitrary Normal-mode
+    // command; repeating `<C-a>`/`<C-x>` itself needs dot-repeat for
+    // Normal-mode commands in general (#1941), same gap as
+    // `op:gUiw then w .`/`to:ci' then .` above.
+    ("num", "num:C-a ."),
+    ("num", "num:3C-a ."),
+    ("num", "num:3C-a 2."),
+    // `V`/`v`/`Ctrl-V` entering Visual mode, and `g<C-a>` progressive
+    // increment — Visual mode isn't implemented yet (`Mode::Visual(_) =>
+    // Vec::new()` in `VimEngine::handle_key_mod_with_registers`), same gap
+    // as the `op:p charwise multiline`/`op:dvj charwise force`/… group
+    // above. `addsub::addsub_on_line`'s `sel` parameter exists so the
+    // Visual-mode slice that implements these can drive it per line
+    // without duplicating the number search.
+    ("num", "num:V C-a"),
+    ("num", "num:V g C-a"),
+    ("num", "num:V 2g C-a"),
+    ("num", "num:V C-x"),
+    ("num", "num:V g C-x"),
+    ("num", "num:v C-a partial"),
+    ("num", "num:C-v block C-a"),
+    ("num", "num:V C-a skips lines without numbers"),
+    ("num", "num:V C-a only first number per line"),
+    ("num", "num:V C-a cursor"),
+    ("num", "num:v C-a on -5 in visual (no minus)"),
+    // `u` (undo) — this issue is about the edit `<C-a>`/`<C-x>` produces,
+    // not undo itself, same gap as `reg:p from "1 then u then "2p` above.
+    ("num", "num:C-a on 10 then u"),
 ];
 
 // ---------------------------------------------------------------------
@@ -569,9 +605,16 @@ fn host_context_from_setup(setup: &str) -> HostContext {
             "autoindent" => {
                 ctx.autoindent = parse_lua_bool(&value).then_some(quadraui_vim::default_autoindent);
             }
+            "nrformats" => {
+                ctx.nrformats = value
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
             // Not read by this crate's current grammar (cindent,
-            // backspace, completeopt, fold*, hidden, magic, nrformats,
-            // showmatch, smartindent, smarttab, softtabstop, wrap, …).
+            // backspace, completeopt, fold*, hidden, magic, showmatch,
+            // smartindent, smarttab, softtabstop, wrap, …).
             _ => {}
         }
     }
