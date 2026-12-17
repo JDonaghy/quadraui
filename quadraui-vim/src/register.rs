@@ -103,6 +103,9 @@ pub(crate) fn record_yank(
     if named == Some(BLACKHOLE) {
         return Vec::new();
     }
+    // `""` explicitly names the unnamed register, which Vim treats the same
+    // as not naming one at all (`:h quote_quote`).
+    let named = named.filter(|&c| c != UNNAMED);
     let effects = write_named(store, named, text, linewise);
     if named.is_none() {
         store.set_register(YANK, text.to_string(), linewise);
@@ -126,6 +129,9 @@ pub(crate) fn record_delete(
     if named == Some(BLACKHOLE) {
         return Vec::new();
     }
+    // `""` explicitly names the unnamed register, which Vim treats the same
+    // as not naming one at all (`:h quote_quote`).
+    let named = named.filter(|&c| c != UNNAMED);
     let effects = write_named(store, named, text, linewise);
     if multiline {
         shift_numbered(store, text, linewise);
@@ -248,6 +254,24 @@ mod tests {
         record_delete(&mut store, Some('a'), "x", false, false);
         assert_eq!(store.get_register(SMALL_DELETE), None);
         assert_eq!(store.get_register('1'), None);
+    }
+
+    #[test]
+    fn explicitly_naming_the_unnamed_register_behaves_like_naming_none() {
+        // `""yy` and `""dw` name the unnamed register explicitly, which
+        // Vim treats exactly like not naming a register at all (`:h
+        // quote_quote`): the yank still fills `"0`, and a small delete
+        // still fills `"-`.
+        let mut store = MapStore::default();
+        record_yank(&mut store, Some(UNNAMED), "hi", false);
+        assert_eq!(store.get_register(YANK), Some(("hi".to_string(), false)));
+
+        let mut store = MapStore::default();
+        record_delete(&mut store, Some(UNNAMED), "x", false, false);
+        assert_eq!(
+            store.get_register(SMALL_DELETE),
+            Some(("x".to_string(), false))
+        );
     }
 
     #[test]

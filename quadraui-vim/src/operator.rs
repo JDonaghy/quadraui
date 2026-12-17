@@ -311,10 +311,14 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
     pending: Pending,
     key: Key,
 ) -> Vec<Effect> {
+    // Take the count before the early return below: `<Esc>` cancels an
+    // operator and its typed count together (`:h Esc` via `d2<Esc>x` ==
+    // `x`, not `2x`), so a non-`Char` key (including `Escape`) must still
+    // clear `pending_count` rather than leave it for the next command.
+    let motion_count = engine.pending_count.take();
     let Key::Char(c) = key else {
         return Vec::new();
     };
-    let motion_count = engine.pending_count.take();
     let count = combine_counts(pending.count, motion_count);
     let pos = engine.primary_pos();
 
@@ -924,6 +928,12 @@ mod tests {
                 .filter(|e| **e == Effect::UndoGroupBegin)
                 .count(),
             1
+        );
+        // One `Delete` edit for "foo " — an operator applies its motion's
+        // range as a single edit, not one per character or word.
+        assert_eq!(
+            buf.applied,
+            vec![Edit::delete(Range::new(Pos::new(0, 0), Pos::new(0, 4)))]
         );
     }
 

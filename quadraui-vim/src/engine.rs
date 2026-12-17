@@ -982,6 +982,24 @@ mod tests {
     }
 
     #[test]
+    fn escape_cancels_an_operators_count_along_with_the_operator() {
+        // `:h Esc`: `d2<Esc>` cancels the operator and its typed count
+        // together, so the following `x` deletes one character, not two,
+        // and `has_pending_normal_input` no longer reports a count.
+        let mut buf = VecBuffer::from_text("abcdef");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('2'));
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Escape));
+        assert!(!engine.has_pending_normal_input());
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('x'));
+        assert_eq!(buf.text(), "bcdef");
+    }
+
+    #[test]
     fn h_and_l_wrap_across_lines_when_whichwrap_allows_it() {
         let mut buf = VecBuffer::from_text("ab\ncd");
         let ctx = HostContext {

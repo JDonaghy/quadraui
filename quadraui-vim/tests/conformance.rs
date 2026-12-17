@@ -382,8 +382,8 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("op", "op:o noai"),
     ("op", "op:A Tab noet"),
     // Multi-byte text under operators this crate hasn't ported yet (`r`,
-    // `~`, `s`, `cw`) or counting cells instead of codepoints for `x` —
-    // #3491/#3492's multi-byte cases, not this issue's `d`/`y`.
+    // `~`, `s`, `cw`) — #3491/#3492's multi-byte cases, not this issue's
+    // `d`/`y`.
     ("op", "op:mb:rX on latin-1 e-acute"),
     ("op", "op:mb:~ on latin-1 e-acute"),
     ("op", "op:mb:s on latin-1 e-acute"),
@@ -392,14 +392,20 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("op", "op:mb:rX on CJK"),
     ("op", "op:mb:cw over CJK word"),
     ("op", "op:mb:rX on emoji"),
-    ("op", "op:mb:x deletes combining-mark cluster"),
     (
         "op",
         "op:mb:rX replaces combining-mark cluster with one char",
     ),
+    ("op", "op:mb:rX after CJK prefix"),
+    // `x` is this issue's own operator, but it deletes one codepoint at the
+    // cursor, not one grapheme cluster or one screen cell: a combining
+    // mark, a decomposed Hangul jamo sequence, or `2x` on a double-width
+    // cell all leave text behind that Vim's `x` would have taken with
+    // them. Grapheme-cluster-aware deletion is a real gap in `x` itself,
+    // tracked here rather than deferred to another issue.
+    ("op", "op:mb:x deletes combining-mark cluster"),
     ("op", "op:mb:x deletes decomposed hangul jamo cluster"),
     ("op", "op:mb:2x counts cells not codepoints"),
-    ("op", "op:mb:rX after CJK prefix"),
     // Search (`/`, `?`, `n`) motions filling `"1` — same search-motion gap
     // as the `op:d/...` cases above, just observed through the register
     // instead of the buffer.
