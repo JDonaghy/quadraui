@@ -35,17 +35,13 @@ use crate::register;
 
 /// Opens the one undo group a `c`/`s`/`S`/`r`-family change leaves open
 /// until `<Esc>` closes it, and enters Insert at `target`.
-///
-/// `enter_insert_at`'s own `HostContext` parameter is unused (it only
-/// matters for motions that compute `target` themselves, like `gi`, which
-/// this isn't), so a throwaway default stands in for it rather than
-/// threading a real one through every caller here just to ignore it.
 pub(crate) fn begin_change_insert<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
+    ctx: &HostContext,
     target: Pos,
 ) -> Vec<Effect> {
-    insert::enter_insert_at(engine, buf, &HostContext::default(), target, 1)
+    insert::enter_insert_at(engine, buf, ctx, target, 1)
 }
 
 /// Deletes lines `start..=end` down to a single empty line at `start`,
@@ -102,7 +98,7 @@ pub(crate) fn change_lines<B: TextBuffer, R: RegisterStore>(
             let _ = buf.apply(Edit::insert(Pos::new(start_line, 0), indent.clone()));
         }
         let target = Pos::new(start_line, indent.chars().count());
-        effects.extend(begin_change_insert(engine, buf, target));
+        effects.extend(begin_change_insert(engine, buf, ctx, target));
     }
     effects
 }
@@ -116,6 +112,7 @@ pub(crate) fn change_lines<B: TextBuffer, R: RegisterStore>(
 pub(crate) fn change_to_eol<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
+    ctx: &HostContext,
     reg: &mut R,
     count: usize,
     register: Option<char>,
@@ -125,7 +122,10 @@ pub(crate) fn change_to_eol<B: TextBuffer, R: RegisterStore>(
     let target_line = (pos.line + count.saturating_sub(1)).min(last);
     let end = Pos::new(target_line, buf.line_len(target_line));
     if pos >= end {
-        return Vec::new();
+        // Nothing to delete (an empty line, or the cursor already sitting
+        // at the end of the line/buffer) — `C` still enters Insert right
+        // where the cursor is, same as `c$` with an empty range would.
+        return begin_change_insert(engine, buf, ctx, pos);
     }
     let range = Range::new(pos, end);
     let text = operator::text_in_range(buf, range);
@@ -133,7 +133,7 @@ pub(crate) fn change_to_eol<B: TextBuffer, R: RegisterStore>(
     let mut effects = register::record_delete(reg, register, &text, false, multiline);
     if buf.apply(Edit::delete(range)).is_ok() {
         let target = Pos::new(pos.line, pos.col.min(buf.line_len(pos.line)));
-        effects.extend(begin_change_insert(engine, buf, target));
+        effects.extend(begin_change_insert(engine, buf, ctx, target));
     }
     effects
 }
@@ -148,6 +148,7 @@ pub(crate) fn change_to_eol<B: TextBuffer, R: RegisterStore>(
 pub(crate) fn substitute_char<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
+    ctx: &HostContext,
     reg: &mut R,
     count: usize,
     register: Option<char>,
@@ -163,7 +164,7 @@ pub(crate) fn substitute_char<B: TextBuffer, R: RegisterStore>(
             return effects;
         }
     }
-    effects.extend(begin_change_insert(engine, buf, pos));
+    effects.extend(begin_change_insert(engine, buf, ctx, pos));
     effects
 }
 
@@ -187,6 +188,12 @@ pub(crate) fn replace_chars<B: TextBuffer>(
     if count == 0 || count > available {
         return Vec::new();
     }
+    // A key that isn't a replaceable character (`r<Esc>`, `r<F1>`, …)
+    // replaces nothing — bail before opening an undo group at all, rather
+    // than emitting an empty `UndoGroupBegin`/`UndoGroupEnd` pair.
+    if !matches!(key, Key::Named(NamedKey::Enter) | Key::Char(_)) {
+        return Vec::new();
+    }
     let range = Range::new(pos, Pos::new(pos.line, pos.col + count));
     let mut effects = vec![Effect::UndoGroupBegin];
     let landed = match key {
@@ -208,7 +215,7 @@ pub(crate) fn replace_chars<B: TextBuffer>(
                 None
             }
         }
-        _ => None,
+        _ => unreachable!("non-replaceable keys returned above"),
     };
     if let Some(landed) = landed {
         engine.curswant = None;
@@ -239,7 +246,7 @@ pub(crate) fn handle_cw<B: TextBuffer, R: RegisterStore>(
         // `:h cw` on a wholly empty line: nothing to delete (in particular,
         // not the newline a plain `dw` would take to join with the next
         // line) — just open Insert on it, like `s` would.
-        return begin_change_insert(engine, buf, pos);
+        return begin_change_insert(engine, buf, ctx, pos);
     }
     let on_whitespace = buf
         .line(pos.line)
@@ -408,12 +415,40 @@ mod tests {
     #[test]
     fn s_deletes_into_insert_at_the_same_column() {
         let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
         let mut reg = EngineRegisters::default();
         let mut engine = VimEngine::new();
-        substitute_char(&mut engine, &mut buf, &mut reg, 2, None);
+        substitute_char(&mut engine, &mut buf, &ctx, &mut reg, 2, None);
         assert_eq!(buf.text(), "c");
         assert_eq!(engine.mode(), crate::engine::Mode::Insert);
         assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+    }
+
+    #[test]
+    fn c_on_an_empty_buffer_enters_insert_without_deleting() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = HostContext::default();
+        let mut reg = EngineRegisters::default();
+        let mut engine = VimEngine::new();
+        let effects = change_to_eol(&mut engine, &mut buf, &ctx, &mut reg, 1, None);
+        assert_eq!(buf.text(), "");
+        assert_eq!(engine.mode(), crate::engine::Mode::Insert);
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+        assert!(effects.contains(&Effect::UndoGroupBegin));
+    }
+
+    #[test]
+    fn c_on_an_empty_line_between_others_enters_insert() {
+        let mut buf = VecBuffer::from_text("a\n\nb");
+        let ctx = HostContext::default();
+        let mut reg = EngineRegisters::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(1, 0));
+        let effects = change_to_eol(&mut engine, &mut buf, &ctx, &mut reg, 1, None);
+        assert_eq!(buf.text(), "a\n\nb");
+        assert_eq!(engine.mode(), crate::engine::Mode::Insert);
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+        assert!(effects.contains(&Effect::UndoGroupBegin));
     }
 
     #[test]

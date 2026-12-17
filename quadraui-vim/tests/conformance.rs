@@ -241,7 +241,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // objects, #3493 `Ctrl-A`/`Ctrl-X`); none is `d`/`y`/`p`/`P` itself.
     // ---------------------------------------------------------------
 
-    // `c`/`cc`/`s`/`S` (change) — #3491.
     // Operator + text object (`as`/`is`/`iw` sentence/word objects) — #3492.
     ("op", "op:das"),
     ("op", "op:dis"),
@@ -323,9 +322,9 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // operators.
     ("op", "op:2O"),
     ("op", "op:A Tab noet"),
-    // Multi-byte text under operators this crate hasn't ported yet (`r`,
-    // `~`, `s`, `cw`) — #3491/#3492's multi-byte cases, not this issue's
-    // `d`/`y`.
+    // `r` replacing a combining-mark cluster: like `x` below, `r` replaces
+    // one codepoint at the cursor, not one grapheme cluster — a real gap in
+    // `r` itself, not a missing operator.
     (
         "op",
         "op:mb:rX replaces combining-mark cluster with one char",
@@ -362,8 +361,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("reg", "reg:viw\"_dP"),
     ("reg", "reg:\"0 after visual y"),
     ("reg", "reg:\"1p shifted by dd in visual"),
-    // `s`/`cw`/`cc` (change) filling the small-delete/numbered registers —
-    // same #3491 gap as the `op:s`/`op:cc` cases above.
     // `:normal` — this crate has no command line.
     ("reg", "reg:\"a in :normal"),
     // The expression register `"=` — needs an expression evaluator this
