@@ -9451,6 +9451,279 @@ mod tests {
         );
     }
 
+    /// A minimal [`AppLogic`] painting a single `quadraui::TreeView` as a
+    /// `"tree"` widget leaf — mirrors [`IconGridLogic`], swapping the
+    /// icon-grid band for a flat (no branches) tree, for the drag-gesture
+    /// row-resolution coverage below.
+    struct TreeLogic {
+        tree: quadraui::TreeView,
+        engine: InteractionEngine,
+        sink: RefCell<RecordingSink>,
+    }
+
+    impl AppLogic for TreeLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let area = viewport_rect(backend);
+            let content = LayoutNode::Leaf(LayoutLeaf {
+                id: "tree".to_string(),
+                descriptor: LeafDescriptor::Widget {
+                    kind: "tree",
+                    widget: Rc::new(self.tree.clone()),
+                },
+            });
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &content, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+            self.engine.tab_stops()
+        }
+
+        fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+            self.engine
+                .handle(event, backend, &mut *self.sink.borrow_mut())
+        }
+    }
+
+    /// A `row_count`-row flat [`TreeLogic`], rendered once — mirrors
+    /// [`icon_grid_driver`]. `selection_mode` is [`quadraui::SelectionMode::Multi`]
+    /// so the multi-selection-widening coverage below can build one up
+    /// through real Ctrl-click gestures.
+    fn tree_driver(row_count: usize) -> TuiDriver<TreeLogic> {
+        let tree = quadraui::TreeView {
+            id: WidgetId::new("tree"),
+            rows: (0..row_count)
+                .map(|i| quadraui::TreeRow {
+                    path: vec![i as u16],
+                    indent: 0,
+                    icon: None,
+                    text: StyledText::plain(format!("row {i}")),
+                    badge: None,
+                    is_expanded: None,
+                    decoration: Default::default(),
+                    edit: None,
+                })
+                .collect(),
+            selection_mode: quadraui::SelectionMode::Multi,
+            selected_path: None,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            style: quadraui::TreeStyle::default(),
+            has_focus: true,
+        };
+        let logic = TreeLogic {
+            tree,
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 60, 16);
+        driver.render();
+        driver
+    }
+
+    /// A `MouseDown` landing on a draggable `TreeView` row resolves to
+    /// [`HitDetail::Row`] through [`crate::hit::widget_row_at`]'s
+    /// [`quadraui::TreeView`] branch, so `DragStarted` carries that row's
+    /// own index rather than an empty `indices`.
+    #[test]
+    fn drag_started_on_a_draggable_tree_row_carries_its_own_row_index() {
+        use crate::wire::DragRole;
+
+        let mut driver = tree_driver(3);
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("tree"),
+            DragRole {
+                draggable: true,
+                drop_target: false,
+                ..DragRole::default()
+            },
+        )]));
+
+        let (x, y) = driver.find("row 1").expect("row 1 is painted");
+        driver.mouse_down(x, y);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert_eq!(
+            dispatched.as_slice(),
+            [DragGestureWireEvent::DragStarted {
+                id: WidgetId::new("tree"),
+                indices: vec![1],
+            }]
+        );
+    }
+
+    /// A `MouseMoved` continuing an armed gesture onto a different row of a
+    /// `TreeView` marked `drop_target: "rows"` reports `DragOver` with that
+    /// row's own index as `target_idx`, via the same [`quadraui::TreeView`]
+    /// branch of [`crate::hit::widget_row_at`].
+    #[test]
+    fn drag_over_a_different_row_of_a_tree_carries_its_own_row_index() {
+        use crate::wire::{DragRole, DropTargetKind};
+
+        let mut driver = tree_driver(3);
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("tree"),
+            DragRole {
+                draggable: true,
+                drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
+                ..DragRole::default()
+            },
+        )]));
+
+        let (x0, y0) = driver.find("row 0").expect("row 0 is painted");
+        driver.mouse_down(x0, y0);
+        let (x2, y2) = driver.find("row 2").expect("row 2 is painted");
+        driver.mouse_move(x2, y2);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert!(
+            dispatched.contains(&DragGestureWireEvent::DragOver {
+                id: WidgetId::new("tree"),
+                target_idx: Some(2),
+                modifiers: Modifiers::default(),
+            }),
+            "expected a DragOver onto row 2: {:?}",
+            dispatched
+        );
+    }
+
+    /// Ctrl-clicking two rows of a [`quadraui::SelectionMode::Multi`] tree
+    /// builds a multi-selection in its own [`quadraui::primitives::tree::TreeViewState`];
+    /// pressing (plain, no Ctrl) one of those already-selected rows to arm
+    /// a drag reports the WHOLE selection as `DragStarted`'s `indices`, not
+    /// just the pressed row — [`crate::drag::drag_source_indices`] widens
+    /// to the selection it reads from state *before* this same press's own
+    /// click handling collapses it back down to one row.
+    #[test]
+    fn drag_started_on_a_row_already_in_a_multi_selection_carries_the_whole_selection() {
+        use crate::wire::DragRole;
+
+        let mut driver = tree_driver(4);
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("tree"),
+            DragRole {
+                draggable: true,
+                drop_target: false,
+                ..DragRole::default()
+            },
+        )]));
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let (x1, y1) = driver.find("row 1").expect("row 1 is painted");
+        driver.dispatch(UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: Point::new(x1, y1),
+            modifiers: ctrl,
+        });
+        driver.mouse_up(x1, y1);
+        let (x3, y3) = driver.find("row 3").expect("row 3 is painted");
+        driver.dispatch(UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: Point::new(x3, y3),
+            modifiers: ctrl,
+        });
+        driver.mouse_up(x3, y3);
+
+        // Rows 1 and 3 are now both selected (a Ctrl-click toggles
+        // membership rather than replacing it) -- clear any `DragStarted`
+        // the two presses above already recorded before the press this
+        // test actually asserts on.
+        driver
+            .app()
+            .sink
+            .borrow_mut()
+            .drag_gesture_dispatched
+            .clear();
+
+        driver.mouse_down(x1, y1);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert_eq!(
+            dispatched.first(),
+            Some(&DragGestureWireEvent::DragStarted {
+                id: WidgetId::new("tree"),
+                indices: vec![1, 3],
+            }),
+            "expected the whole multi-selection, not just the pressed row: {dispatched:?}"
+        );
+    }
+
+    /// A `MouseDown` landing on a draggable `IconGrid` tile resolves to
+    /// [`HitDetail::Row`] through [`crate::hit::widget_row_at`]'s
+    /// [`quadraui::IconGrid`] branch, mirroring the `TreeView` coverage
+    /// above.
+    #[test]
+    fn drag_started_on_a_draggable_icon_grid_tile_carries_its_own_item_index() {
+        use crate::wire::DragRole;
+
+        let mut driver = icon_grid_driver(0);
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("grid"),
+            DragRole {
+                draggable: true,
+                drop_target: false,
+                ..DragRole::default()
+            },
+        )]));
+
+        let (x, y) = driver.find("beta").expect("the beta tile is painted");
+        driver.mouse_down(x, y);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert_eq!(
+            dispatched.as_slice(),
+            [DragGestureWireEvent::DragStarted {
+                id: WidgetId::new("grid"),
+                indices: vec![1],
+            }]
+        );
+    }
+
+    /// A `MouseMoved` continuing an armed gesture onto a different tile of
+    /// an `IconGrid` marked `drop_target: "rows"` reports `DragOver` with
+    /// that tile's own item index as `target_idx`.
+    #[test]
+    fn drag_over_a_different_tile_of_an_icon_grid_carries_its_own_item_index() {
+        use crate::wire::{DragRole, DropTargetKind};
+
+        let mut driver = icon_grid_driver(0);
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("grid"),
+            DragRole {
+                draggable: true,
+                drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
+                ..DragRole::default()
+            },
+        )]));
+
+        let (x0, y0) = driver.find("alpha").expect("the alpha tile is painted");
+        driver.mouse_down(x0, y0);
+        let (x2, y2) = driver.find("gamma").expect("the gamma tile is painted");
+        driver.mouse_move(x2, y2);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert!(
+            dispatched.contains(&DragGestureWireEvent::DragOver {
+                id: WidgetId::new("grid"),
+                target_idx: Some(2),
+                modifiers: Modifiers::default(),
+            }),
+            "expected a DragOver onto the gamma tile (index 2): {:?}",
+            dispatched
+        );
+    }
+
     /// A minimal [`AppLogic`] painting a single `quadraui::SplitTree` node
     /// (via [`paint_layout`], not [`draw_bands`] — `SplitTree` is a
     /// `LayoutNode` shape, not a widget kind), for the

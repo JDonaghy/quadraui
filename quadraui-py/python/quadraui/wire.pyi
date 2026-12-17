@@ -2928,7 +2928,7 @@ class _HeaderHitDict(TypedDict):
     Action: str  # Right-aligned action button.
 
 class _HitDetailRow(TypedDict):
-    """Landed on row `index` of a `List`/`DataTable`/`TreeTable`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover."""
+    """Landed on row `index` of a `List`/`DataTable`/`TreeTable`/`TreeView`/`IconGrid`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover."""
     index: int
     kind: Literal['row']
 

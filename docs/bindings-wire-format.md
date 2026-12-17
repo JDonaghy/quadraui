@@ -5959,7 +5959,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 <a id="wire-_hitdetailrow"></a>
 #### `_HitDetailRow`
 
-Landed on row `index` of a `List`/`DataTable`/`TreeTable`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover.
+Landed on row `index` of a `List`/`DataTable`/`TreeTable`/`TreeView`/`IconGrid`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
