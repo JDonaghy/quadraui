@@ -517,6 +517,23 @@ fn accelerator_to_ns(acc: &Accelerator) -> Option<(String, NSEventModifierFlags)
         KeyBinding::Find => Some(("f".into(), cmd())),
         KeyBinding::Replace => Some(("h".into(), cmd())),
         KeyBinding::Quit => Some(("q".into(), cmd())),
+        KeyBinding::NewTab => Some(("t".into(), cmd())),
+        KeyBinding::CloseTab => Some(("w".into(), cmd())),
+        KeyBinding::NewFolder => Some(("n".into(), cmd() | shift())),
+        KeyBinding::GoToLocation => Some(("l".into(), cmd())),
+        KeyBinding::ToggleHidden => Some(("h".into(), cmd())),
+        // No single-character `keyEquivalent` spelling for a named-key
+        // (F2, Delete, Enter, Tab, arrows) binding — same "rare" case the
+        // doc above already carves out for chord literals.
+        KeyBinding::Rename
+        | KeyBinding::MoveToTrash
+        | KeyBinding::Properties
+        | KeyBinding::NavigateBack
+        | KeyBinding::NavigateUp
+        | KeyBinding::OpenItem
+        | KeyBinding::Refresh
+        | KeyBinding::NextTab
+        | KeyBinding::PrevTab => None,
         KeyBinding::Literal(s) => parse_key_binding(s).and_then(parsed_to_ns),
     }
 }
@@ -680,6 +697,36 @@ mod tests {
             mask,
             NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
         );
+    }
+
+    #[test]
+    fn accelerator_new_folder_maps_to_cmd_shift_n() {
+        let acc = Accelerator {
+            id: AcceleratorId::new("files.new-folder"),
+            binding: KeyBinding::NewFolder,
+            scope: AcceleratorScope::Global,
+            label: None,
+        };
+        let (key, mask) = accelerator_to_ns(&acc).expect("NewFolder maps");
+        assert_eq!(key, "n");
+        assert_eq!(
+            mask,
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+        );
+    }
+
+    #[test]
+    fn accelerator_rename_has_no_ns_menu_equivalent() {
+        // `Rename` resolves to the named key `F2`, which `parsed_to_ns`
+        // can't spell as a single-character `keyEquivalent` — same "rare"
+        // case documented on `accelerator_to_ns`.
+        let acc = Accelerator {
+            id: AcceleratorId::new("files.rename"),
+            binding: KeyBinding::Rename,
+            scope: AcceleratorScope::Global,
+            label: None,
+        };
+        assert!(accelerator_to_ns(&acc).is_none());
     }
 
     #[test]

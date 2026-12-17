@@ -54,6 +54,10 @@ identifier the app-scoped kinds resolve under.
 that writes a crash record on an uncaught panic, from a ``cfg`` dict whose
 keys (``"app_version"``, ``"upload_endpoint"``, ``"metadata"``,
 ``"log_dir"``) are all optional.
+``quadraui.describe_key_binding(binding)`` returns a short, platform-neutral
+English verb name (``"Rename"``, ``"Move to Trash"``, ...) for a universal
+``wire.KeyBinding`` value, or ``None`` for a ``{"Literal": ...}`` binding,
+which has no universal verb name of its own.
 
 ``QuiApp.viewport()``, ``line_height()``, ``char_width()``,
 ``chrome_line_height()``, ``scales_text_rows()``, ``snap_height(h)``, ``measure_text(text, role)``,
@@ -169,6 +173,7 @@ from ._quadraui import (
     VersionMismatchError,
     app_path,
     current_ctx,
+    describe_key_binding,
     install_crash_handler,
     set_app_identifier,
 )
@@ -241,4 +246,5 @@ __all__ = [
     "app_path",
     "set_app_identifier",
     "install_crash_handler",
+    "describe_key_binding",
 ]

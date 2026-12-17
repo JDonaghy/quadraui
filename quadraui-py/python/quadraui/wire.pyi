@@ -959,7 +959,7 @@ class Key(TypedDict):
     Named: NotRequired[NamedKey]  # Named non-printable key.
 
 # The key combination to bind.
-KeyBinding = Union[Literal['Save', 'Open', 'New', 'Close', 'Copy', 'Cut', 'Paste', 'Find', 'Replace', 'Quit', 'Undo', 'Redo', 'SelectAll'], _KeyBindingDict]
+KeyBinding = Union[Literal['Save', 'Open', 'New', 'Close', 'Copy', 'Cut', 'Paste', 'Find', 'Replace', 'Quit', 'Undo', 'Redo', 'SelectAll', 'Rename', 'MoveToTrash', 'Properties', 'NavigateBack', 'NavigateUp', 'OpenItem', 'Refresh', 'NewTab', 'CloseTab', 'NextTab', 'PrevTab', 'NewFolder', 'GoToLocation', 'ToggleHidden'], _KeyBindingDict]
 
 # Horizontal alignment of a `Left`-positioned label inside its label column. Only meaningful when the resolved `LabelPosition` is `Left` and a label column width is established (either an explicit `Form::label_width`/`FormField::label_width` or the backend's own widest-label measurement).
 LabelAlign = Literal['Start', 'Center', 'End']

@@ -145,7 +145,6 @@ use quadraui::AcceleratorScope;
 use quadraui::DrawsPrimitives;
 #[cfg(test)]
 use quadraui::Key;
-#[cfg(test)]
 use quadraui::KeyBinding;
 #[cfg(test)]
 use quadraui::Modifiers;
@@ -6748,6 +6747,21 @@ fn install_crash_handler(cfg: &Bound<'_, PyAny>) -> PyResult<()> {
         .map_err(|err| service_error_to_py("install_crash_handler", err))
 }
 
+/// Short, platform-neutral English name for the action `binding`
+/// represents (`quadraui::accelerator::KeyBinding::describe`) -- e.g.
+/// `"Rename"`, `"Move to Trash"` -- for a command palette, verb list, or
+/// status-bar hint. `binding` is a `wire.KeyBinding` value: either one of
+/// the universal variant names (`"Save"`, `"Rename"`, …) or
+/// `{"Literal": "<combo>"}`. Returns `None` for a `Literal` binding, which
+/// has no universal verb name of its own.
+#[pyfunction]
+fn describe_key_binding(binding: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    let binding: KeyBinding = pythonize::depythonize(binding).map_err(|err| {
+        InvalidDescriptorError::new_err(format!("describe_key_binding: invalid binding: {err}"))
+    })?;
+    Ok(binding.describe().map(str::to_string))
+}
+
 /// The compiled extension module (`_quadraui`) that `python/quadraui/__init__.py`
 /// imports names from, via `python/quadraui/_ext.py`.
 #[cfg(not(feature = "gtk-ext"))]
@@ -6782,6 +6796,7 @@ fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(app_path, m)?)?;
     m.add_function(wrap_pyfunction!(set_app_identifier, m)?)?;
     m.add_function(wrap_pyfunction!(install_crash_handler, m)?)?;
+    m.add_function(wrap_pyfunction!(describe_key_binding, m)?)?;
     let py = m.py();
     m.add("QuadrauiError", py.get_type::<QuadrauiError>())?;
     m.add(

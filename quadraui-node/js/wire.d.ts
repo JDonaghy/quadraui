@@ -943,7 +943,7 @@ export type JustifyValue = "start" | "center" | "end" | "space_between";
 export type Key = { Char: string; } | { Named: NamedKey; };
 
 /** The key combination to bind. */
-export type KeyBinding = ("Save" | "Open" | "New" | "Close" | "Copy" | "Cut" | "Paste" | "Find" | "Replace" | "Quit" | "Undo" | "Redo" | "SelectAll") | _KeyBindingDict;
+export type KeyBinding = ("Save" | "Open" | "New" | "Close" | "Copy" | "Cut" | "Paste" | "Find" | "Replace" | "Quit" | "Undo" | "Redo" | "SelectAll" | "Rename" | "MoveToTrash" | "Properties" | "NavigateBack" | "NavigateUp" | "OpenItem" | "Refresh" | "NewTab" | "CloseTab" | "NextTab" | "PrevTab" | "NewFolder" | "GoToLocation" | "ToggleHidden") | _KeyBindingDict;
 
 /** Horizontal alignment of a `Left`-positioned label inside its label column. Only meaningful when the resolved `LabelPosition` is `Left` and a label column width is established (either an explicit `Form::label_width`/`FormField::label_width` or the backend's own widest-label measurement). */
 export type LabelAlign = "Start" | "Center" | "End";
