@@ -1705,6 +1705,11 @@ path = "examples/tui_editor_widget.rs"
 required-features = ["tui"]
 
 [[example]]
+name = "tui_editor_syntax"
+path = "examples/tui_editor_syntax.rs"
+required-features = ["tui", "syntax"]
+
+[[example]]
 name = "tui_ribbon"
 path = "examples/tui_ribbon.rs"
 required-features = ["tui"]
