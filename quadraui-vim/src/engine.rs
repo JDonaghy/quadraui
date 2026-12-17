@@ -389,7 +389,7 @@ impl VimEngine {
     /// crate's current grammar ignores it.
     ///
     /// Registers (`"a`, `"0`-`"9`, …) read/write this engine's own default
-    /// store ([`register::EngineRegisters`]) — see
+    /// store — see
     /// [`Self::handle_key_mod_with_registers`] for a host supplying its
     /// own instead (Vim's registers are global across every buffer it has
     /// open, so a host running more than one buffer through more than one
