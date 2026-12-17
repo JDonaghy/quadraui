@@ -1149,6 +1149,7 @@ CALLABLE_PARAM_NAMES = {
 # `export_wire_schema` definition). A free function uses `None` as its "class".
 PARAM_OVERRIDES: Dict[Tuple[Optional[str], str, str], str] = {
     (None, "install_crash_handler", "cfg"): "Mapping[str, Any]",
+    (None, "describe_key_binding", "binding"): "KeyBinding",
     ("QuiApp", "run_shell", "config"): "ShellConfigDescriptor",
     ("QuiApp", "push_event", "descriptor"): "UiEvent",
     ("QuiApp", "show_overlay", "kind"): "OverlayKind",
@@ -1358,6 +1359,7 @@ from .wire import (
     Accelerator,
     ContextMenuItem,
     ImageSource,
+    KeyBinding,
     ShellConfigDescriptor,
     SystemTheme,
     UiEvent,

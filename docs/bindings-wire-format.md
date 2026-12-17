@@ -2707,7 +2707,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 The key combination to bind.
 
-Alias for `("Save" | "Open" | "New" | "Close" | "Copy" | "Cut" | "Paste" | "Find" | "Replace" | "Quit" | "Undo" | "Redo" | "SelectAll") | _KeyBindingDict`.
+Alias for `("Save" | "Open" | "New" | "Close" | "Copy" | "Cut" | "Paste" | "Find" | "Replace" | "Quit" | "Undo" | "Redo" | "SelectAll" | "Rename" | "MoveToTrash" | "Properties" | "NavigateBack" | "NavigateUp" | "OpenItem" | "Refresh" | "NewTab" | "CloseTab" | "NextTab" | "PrevTab" | "NewFolder" | "GoToLocation" | "ToggleHidden") | _KeyBindingDict`.
 
 <a id="wire-labelalign"></a>
 #### `LabelAlign`
