@@ -14,7 +14,7 @@ use quadraui::primitive::DynWidget;
 /// and each is painted, hit-tested and routed through the widget's own
 /// `Primitive`/`Interactive` contract, its `Interactive::State` kept
 /// across frames by [`crate::engine::InteractionEngine`].
-pub const WIDGET_KINDS: [&str; 49] = [
+pub const WIDGET_KINDS: [&str; 50] = [
     "text_display",
     "list",
     "tree",
@@ -37,6 +37,7 @@ pub const WIDGET_KINDS: [&str; 49] = [
     "scrollbar",
     "command_line",
     "message_list",
+    "chat",
     "multi_section_view",
     "find_replace",
     "icon_grid",
@@ -135,8 +136,84 @@ pub(crate) fn decode_widget_leaf(
     crate::wire::decode_widget_checked(diagnostics, what, kind, value).map(Rc::from)
 }
 
+/// Stores one `ChatEvent` write-back on a `chat` descriptor, both in their
+/// wire JSON form: [`quadraui::compose::Chat::apply`] run on the decoded
+/// descriptor, then re-encoded. A binding keeps a chat's controlled state as
+/// JSON and calls this for every event the chat reports, so no binding
+/// carries its own copy of what each event writes back.
+///
+/// Fails with a message naming whichever of `chat`/`event` did not decode.
+pub fn chat_apply(
+    chat: serde_json::Value,
+    event: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut chat: quadraui::compose::Chat =
+        serde_json::from_value(chat).map_err(|err| format!("chat descriptor: {err}"))?;
+    let event: quadraui::compose::ChatEvent =
+        serde_json::from_value(event).map_err(|err| format!("chat event: {err}"))?;
+    chat.apply(&event);
+    serde_json::to_value(&chat).map_err(|err| format!("chat descriptor: {err}"))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chat_apply_stores_each_write_back_and_leaves_semantic_events_alone() {
+        use serde_json::json;
+        let turn = json!({ "role": "User", "text": { "spans": [] } });
+        let chat = json!({ "id": "ai", "transcript": [turn, turn, turn] });
+
+        let typed = chat_apply(
+            chat.clone(),
+            json!({ "InputChanged": { "lines": ["hi", "there"], "cursor": [1, 5], "anchor": null } }),
+        )
+        .unwrap();
+        assert_eq!(typed["input_lines"], json!(["hi", "there"]));
+        assert_eq!(typed["input_cursor"], json!([1, 5]));
+
+        let folded = chat_apply(
+            typed.clone(),
+            json!({ "TurnCollapsed": { "turn_idx": 2, "collapsed": true } }),
+        )
+        .unwrap();
+        assert_eq!(folded["collapsed_turns"], json!([2]));
+
+        let scrolled = chat_apply(
+            folded.clone(),
+            json!({ "TranscriptScrolled": { "scroll_top": 7, "stuck_to_bottom": false } }),
+        )
+        .unwrap();
+        assert_eq!(scrolled["transcript_scroll_top"], json!(7));
+        assert_eq!(scrolled["stuck_to_bottom"], json!(false));
+
+        let focused = chat_apply(
+            scrolled.clone(),
+            json!({ "FocusedTurnChanged": { "turn": 1 } }),
+        )
+        .unwrap();
+        assert_eq!(focused["focused_turn"], json!(1));
+        assert_eq!(focused["input_has_focus"], json!(false));
+
+        // A unit variant arrives as a bare string and changes nothing.
+        assert_eq!(
+            chat_apply(focused.clone(), json!("StopRequested")).unwrap(),
+            focused
+        );
+        assert_eq!(
+            chat_apply(focused.clone(), json!({ "Submit": { "text": "x" } })).unwrap(),
+            focused
+        );
+    }
+
+    #[test]
+    fn chat_apply_names_the_side_that_did_not_decode() {
+        use serde_json::json;
+        let bad_chat = chat_apply(json!({ "transcript": 3 }), json!("Cancelled")).unwrap_err();
+        assert!(bad_chat.starts_with("chat descriptor:"), "{bad_chat}");
+        let bad_event = chat_apply(json!({ "id": "ai" }), json!({ "Nope": {} })).unwrap_err();
+        assert!(bad_event.starts_with("chat event:"), "{bad_event}");
+    }
+
     use super::*;
     use crate::hit::PaintedHit;
     use crate::layout::{LayoutLeaf, LeafDescriptor};

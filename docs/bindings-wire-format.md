@@ -502,7 +502,10 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`Chart`](#wire-chart)
 - [`ChartEvent`](#wire-chartevent)
 - [`ChartKind`](#wire-chartkind)
+- [`Chat`](#wire-chat)
 - [`ChatEvent`](#wire-chatevent)
+- [`ChatRole`](#wire-chatrole)
+- [`ChatTurn`](#wire-chatturn)
 - [`Checkbox`](#wire-checkbox)
 - [`ClassValue`](#wire-classvalue)
 - [`Color`](#wire-color)
@@ -1694,12 +1697,60 @@ Chart visualisation kind.
 
 Alias for `"Sparkline" | "Line" | "Bar" | "BarGrouped"`.
 
+<a id="wire-chat"></a>
+#### `Chat`
+
+A chat overlay: a 1-row status strip at the top, a scrollable transcript in the middle, an optional hint row and a multi-line input with a Send/Stop segment at the bottom.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `busy` | `boolean` | no | Whether a generation is in flight: shows the spinner and turns the Send segment into Stop. |
+| `collapsed_turns` | `number[]` | no | Transcript indices of the collapsed turns. |
+| `focused_turn` | `number \| null` | no | The transcript's keyboard focus cursor: `Some(turn)` while `Tab` or a transcript click parked focus on a turn. |
+| `has_focus` | `boolean` | no | Whether this chat panel currently holds keyboard focus, distinct from `Self::input_has_focus` (which arbitrates focus *within* the panel, between the composer and a focused transcript turn). |
+| `hint` | `StyledText \| null` | no | The persistent hint row above the input; `None` omits the row. |
+| `id` | `WidgetId` | yes |  |
+| `input_anchor` | `[number, number] \| null` | no | The input selection's fixed end, if a selection is active. |
+| `input_cursor` | `[number, number]` | no | The input caret, as a logical `(line, char column)`. |
+| `input_has_focus` | `boolean` | no | Whether the input shows its caret. |
+| `input_lines` | `string[]` | no | The input buffer's logical lines; never empty. |
+| `input_rows` | `[number, number]` | no | The input box's auto-grow `(min, max)` visual row clamp. |
+| `input_scroll_offset` | `number` | no | First visible visual row of the input box. |
+| `model_label` | `string` | no | The model chip in the status strip; empty for none. |
+| `scrollbar_width` | `number \| null` | no | Fixed scrollbar track width, or `None` for one line height. |
+| `spinner_frame` | `number` | no | The spinner's animation frame. |
+| `status` | `StyledText` | no | The status-strip context label (e.g. |
+| `stuck_to_bottom` | `boolean` | no | Whether the transcript follows its tail. |
+| `submit_on_enter` | `boolean` | no | Whether plain `Enter` submits (and `Shift+Enter` breaks the line). |
+| `transcript` | `ChatTurn[]` | no | The transcript, oldest turn first. |
+| `transcript_scroll_top` | `number` | no | First visible wrapped transcript row, while not following the tail. |
+| `turn_summaries` | `Record<string, unknown>` | no | Per-turn summary-line overrides, keyed by transcript index. |
+
 <a id="wire-chatevent"></a>
 #### `ChatEvent`
 
 What a `Chat` reports.
 
 Alias for `("Cancelled" | "StopRequested") | _ChatEventDict`.
+
+<a id="wire-chatrole"></a>
+#### `ChatRole`
+
+Role of a chat participant.
+
+Alias for `"User" | "Assistant" | "System"`.
+
+<a id="wire-chatturn"></a>
+#### `ChatTurn`
+
+A single turn in the chat transcript.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `line_scales` | `number[]` | no | Per-line font-scale factors, parallel to the logical lines in `text`. |
+| `role` | `ChatRole` | yes |  |
+| `text` | `StyledText` | yes |  |
+| `timestamp_unix` | `number \| null` | no | Unix epoch seconds; `None` when not recorded. |
 
 <a id="wire-checkbox"></a>
 #### `Checkbox`
@@ -2795,6 +2846,7 @@ A widget leaf: an `id` plus exactly one widget-kind key holding that kind's desc
 | `canvas` | `Canvas` | no |  |
 | `cell_grid` | `CellGrid` | no |  |
 | `chart` | `Chart` | no |  |
+| `chat` | `Chat` | no |  |
 | `checkbox` | `Checkbox` | no |  |
 | `class` | `ClassValue \| null` | no |  |
 | `combo_box` | `ComboBox` | no |  |
@@ -3570,6 +3622,7 @@ A flat render frame: one optional descriptor per widget kind.
 | `canvas` | `Canvas \| null` | no |  |
 | `cell_grid` | `CellGrid \| null` | no |  |
 | `chart` | `Chart \| null` | no |  |
+| `chat` | `Chat \| null` | no |  |
 | `checkbox` | `Checkbox \| null` | no |  |
 | `combo_box` | `ComboBox \| null` | no |  |
 | `command_center` | `CommandCenter \| null` | no |  |
@@ -4814,7 +4867,7 @@ Alias for `string`.
 
 Every leaf widget kind key a layout-tree leaf node may carry.
 
-Alias for `"activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller"`.
+Alias for `"activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller"`.
 
 <a id="wire-widgetstatesnapshot"></a>
 #### `WidgetStateSnapshot`

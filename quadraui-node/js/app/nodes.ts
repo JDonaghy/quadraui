@@ -19,6 +19,9 @@ import type {
   ButtonIconPosition,
   ButtonVariant,
   Cell as CellDescriptor,
+  Chat as ChatDescriptor,
+  ChatEvent,
+  ChatRole,
   CellEditMode,
   CellEditState,
   Color,
@@ -67,6 +70,7 @@ import type {
   ValidationState,
   WidgetId,
 } from "../wire";
+import { chatApply } from "../index";
 
 /** A row path: the index at each tree depth. */
 type TreePath = number[];
@@ -2184,6 +2188,101 @@ export function ToolbarStrip(buttons: ToolbarButtonDescriptor[], options: Toolba
     on_overflow: onOverflow as AnyCallback | undefined,
   });
   return sized({ kind: "toolbar", id, callbacks, children: {}, build }, options);
+}
+
+// --- chat ---------------------------------------------------------------
+
+/** The `Chat` descriptor's fields without its `id`, which the node supplies. */
+export type ChatFields = Omit<ChatDescriptor, "id">;
+
+/**
+ * The state of one {@link Chat}. A chat is controlled: it paints exactly the
+ * fields it is sent, and each gesture (typing, scrolling, folding a turn,
+ * moving focus) comes back as an event the app has to store. A `ChatModel`
+ * holds those fields and stores the events for you -- {@link Chat} wires its
+ * write-back events to {@link ChatModel.apply} -- so the app only keeps the
+ * model, changes what it owns (`transcript`, `busy`, `status`) and reacts to
+ * `onSubmit`/`onStop`.
+ *
+ * Storing an event runs the library's own `Chat::apply`
+ * ({@link chatApply}), not a copy of it.
+ */
+export class ChatModel {
+  /** The descriptor fields sent each frame. Change them directly. */
+  fields: ChatFields;
+
+  constructor(fields: ChatFields = {}) {
+    this.fields = { ...fields };
+  }
+
+  /** Stores one event the chat reported; the semantic ones (`Submit`, `Cancelled`, ...) change nothing. */
+  apply(event: ChatEvent): void {
+    const { id: _id, ...rest } = chatApply({ id: "", ...this.fields }, event) as ChatDescriptor;
+    this.fields = rest;
+  }
+
+  /** Appends a turn. A string is plain text; pass a `StyledText` for styled spans. */
+  pushTurn(role: ChatRole, text: string | StyledText): void {
+    const turn = { role, text: typeof text === "string" ? plainText(text) : text };
+    this.fields.transcript = [...(this.fields.transcript ?? []), turn];
+  }
+
+  /** The input buffer as one string, `\n` between lines. */
+  get inputText(): string {
+    return (this.fields.input_lines ?? [""]).join("\n");
+  }
+
+  /** Empties the input and puts the caret at its start -- what an app does after a `Submit`. */
+  clearInput(): void {
+    this.fields.input_lines = [""];
+    this.fields.input_cursor = [0, 0];
+    this.fields.input_anchor = null;
+    this.fields.input_scroll_offset = 0;
+  }
+}
+
+export interface ChatOptions extends LayoutOptions {
+  id?: string;
+  /** Fires on `Submit` with the whole input (lines joined by `\n`). The app appends it to the transcript and calls {@link ChatModel.clearInput}. */
+  onSubmit?: (text: string) => void;
+  /** Fires on `StopRequested` -- Stop was clicked while `busy`. */
+  onStop?: () => void;
+  /** Fires on `Cancelled` -- Esc was pressed. */
+  onCancel?: () => void;
+  /** Fires on `KeyPressed` -- a key the chat did not consume. */
+  onKey?: (key: string, modifiers: Modifiers) => void;
+  /** Fires on `TurnClicked`; `rowInTurn` 0 is the role header row. */
+  onTurnClick?: (turnIdx: number, rowInTurn: number) => void;
+  /** Fires after the model has stored a write-back event (`InputChanged`, `TranscriptScrolled`, `FocusedTurnChanged`, `TurnCollapsed`). */
+  onChange?: (event: ChatEvent) => void;
+}
+
+/**
+ * A `Chat` -- a status strip, a scrollable transcript and a multi-line
+ * composer with a Send/Stop button, as one widget. `model` holds its
+ * state ({@link ChatModel}); the widget's own write-back events are stored
+ * on it before any `onChange` runs. Give the chat a fixed `id` when more
+ * than one is on screen.
+ */
+export function Chat(model: ChatModel, options: ChatOptions = {}): Node {
+  const { id = null, onSubmit, onStop, onCancel, onKey, onTurnClick, onChange } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    return { id: nodeId, chat: { ...model.fields, id: nodeId } };
+  }
+
+  const callbacks = callbacksFrom({
+    on_submit: onSubmit as AnyCallback | undefined,
+    on_stop: onStop as AnyCallback | undefined,
+    on_cancel: onCancel as AnyCallback | undefined,
+    on_key: onKey as AnyCallback | undefined,
+    on_turn_click: onTurnClick as AnyCallback | undefined,
+    on_chat_state: ((event: ChatEvent) => {
+      model.apply(event);
+      onChange?.(event);
+    }) as AnyCallback,
+  });
+  return sized({ kind: "chat", id, callbacks, children: {}, build }, options);
 }
 
 export interface BreadcrumbsOptions extends LayoutOptions {

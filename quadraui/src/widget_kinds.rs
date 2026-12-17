@@ -522,6 +522,9 @@ widget_kinds! {
     // `Interactive` impls carry no feature gate.
     "breadcrumbs" => crate::Breadcrumbs,
     "message_list" => crate::MessageList,
+    // The full chat panel (status strip, transcript, composer): a composite,
+    // ungated like its own `Primitive`/`Interactive` impls.
+    "chat" => crate::compose::Chat,
     "password" => crate::PasswordInput,
     "textarea" => crate::TextArea,
     "text_input" => crate::TextInput,
@@ -793,6 +796,54 @@ mod tests {
                 other => panic!("expected Err(KindError::Decode), got {}", describe(other)),
             }
         }
+    }
+
+    /// A binding names only the chat state it owns: an id and a transcript
+    /// decode, every other field takes the `Chat::new` default.
+    #[test]
+    fn chat_decodes_from_a_minimal_payload_with_new_chats_defaults() {
+        let payload = serde_json::json!({
+            "id": "ai",
+            "transcript": [{
+                "role": "Assistant",
+                "text": { "spans": [{ "text": "hello", "fg": null, "bg": null }] },
+            }],
+            "busy": true,
+        });
+        let widget = decode_widget("chat", payload).expect("a minimal chat decodes");
+        assert_eq!(widget.id().map(|w| w.as_str()), Some("ai"));
+
+        let defaults = serde_json::to_value(crate::compose::Chat::new("ai")).unwrap();
+        let minimal: crate::compose::Chat =
+            serde_json::from_value(serde_json::json!({ "id": "ai" })).unwrap();
+        assert_eq!(serde_json::to_value(&minimal).unwrap(), defaults);
+        assert_eq!(minimal.input_lines, vec![String::new()]);
+        assert!(minimal.input_has_focus && minimal.has_focus && minimal.stuck_to_bottom);
+        assert_eq!(minimal.input_rows, (1, 8));
+    }
+
+    /// A chat with every collection populated round-trips through its wire
+    /// form: the `BTreeSet`/`BTreeMap` keyed by transcript index survive
+    /// JSON's string keys.
+    #[test]
+    fn chat_round_trips_through_json_with_index_keyed_state() {
+        let mut chat = crate::compose::Chat::new("ai");
+        chat.push_turn(
+            crate::compose::ChatRole::User,
+            crate::StyledText::plain("hi"),
+        );
+        chat.collapsed_turns.insert(0);
+        chat.turn_summaries.insert(0, "greeting".into());
+        chat.submit_on_enter = true;
+        let value = serde_json::to_value(&chat).unwrap();
+        let back: crate::compose::Chat = serde_json::from_value(value).unwrap();
+        assert!(back.collapsed_turns.contains(&0));
+        assert_eq!(
+            back.turn_summaries.get(&0).map(String::as_str),
+            Some("greeting")
+        );
+        assert!(back.submit_on_enter);
+        assert_eq!(back.transcript.len(), 1);
     }
 
     /// The group-F kinds a binding host sends round-trip through

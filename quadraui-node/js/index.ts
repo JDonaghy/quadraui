@@ -15,6 +15,8 @@
 // against that same `dist/` build.
 declare function require(id: string): unknown;
 
+import type { Chat, ChatEvent } from "./wire";
+
 type NativeModule = typeof import("../index.js");
 
 /**
@@ -530,6 +532,21 @@ export function registerScriptedWidget(
 ): void {
   try {
     native.registerScriptedWidget(id, measure, paint, onEvent, a11y, focusable);
+  } catch (err) {
+    throw toQuadrauiError(err);
+  }
+}
+
+/**
+ * Stores one `ChatEvent` a `chat` reported onto its descriptor and returns
+ * the updated descriptor (the library's own `Chat::apply`). A chat paints
+ * exactly the fields it is sent, so an app keeps the descriptor and runs each
+ * write-back event through this; {@link ChatModel} (`@quadraui/node/app`)
+ * does that for you.
+ */
+export function chatApply(chat: Chat, event: ChatEvent): Chat {
+  try {
+    return native.chatApply(chat, event) as Chat;
   } catch (err) {
     throw toQuadrauiError(err);
   }
