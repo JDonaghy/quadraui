@@ -369,8 +369,44 @@ export type ChartEvent = { DataPointHovered: _ChartEventDataPointHovered; } | { 
 /** Chart visualisation kind. */
 export type ChartKind = "Sparkline" | "Line" | "Bar" | "BarGrouped";
 
+/** A chat overlay: a 1-row status strip at the top, a scrollable transcript in the middle, an optional hint row and a multi-line input with a Send/Stop segment at the bottom. */
+export interface Chat {
+  busy?: boolean; // Whether a generation is in flight: shows the spinner and turns the Send segment into Stop.
+  collapsed_turns?: number[]; // Transcript indices of the collapsed turns.
+  focused_turn?: number | null; // The transcript's keyboard focus cursor: `Some(turn)` while `Tab` or a transcript click parked focus on a turn.
+  has_focus?: boolean; // Whether this chat panel currently holds keyboard focus, distinct from `Self::input_has_focus` (which arbitrates focus *within* the panel, between the composer and a focused transcript turn).
+  hint?: StyledText | null; // The persistent hint row above the input; `None` omits the row.
+  id: WidgetId;
+  input_anchor?: [number, number] | null; // The input selection's fixed end, if a selection is active.
+  input_cursor?: [number, number]; // The input caret, as a logical `(line, char column)`.
+  input_has_focus?: boolean; // Whether the input shows its caret.
+  input_lines?: string[]; // The input buffer's logical lines; never empty.
+  input_rows?: [number, number]; // The input box's auto-grow `(min, max)` visual row clamp.
+  input_scroll_offset?: number; // First visible visual row of the input box.
+  model_label?: string; // The model chip in the status strip; empty for none.
+  scrollbar_width?: number | null; // Fixed scrollbar track width, or `None` for one line height.
+  spinner_frame?: number; // The spinner's animation frame.
+  status?: StyledText; // The status-strip context label (e.g.
+  stuck_to_bottom?: boolean; // Whether the transcript follows its tail.
+  submit_on_enter?: boolean; // Whether plain `Enter` submits (and `Shift+Enter` breaks the line).
+  transcript?: ChatTurn[]; // The transcript, oldest turn first.
+  transcript_scroll_top?: number; // First visible wrapped transcript row, while not following the tail.
+  turn_summaries?: Record<string, unknown>; // Per-turn summary-line overrides, keyed by transcript index.
+}
+
 /** What a `Chat` reports. */
 export type ChatEvent = ("Cancelled" | "StopRequested") | _ChatEventDict;
+
+/** Role of a chat participant. */
+export type ChatRole = "User" | "Assistant" | "System";
+
+/** A single turn in the chat transcript. */
+export interface ChatTurn {
+  line_scales?: number[]; // Per-line font-scale factors, parallel to the logical lines in `text`.
+  role: ChatRole;
+  text: StyledText;
+  timestamp_unix?: number | null; // Unix epoch seconds; `None` when not recorded.
+}
 
 /** A standalone boolean toggle. */
 export interface Checkbox {
@@ -1003,6 +1039,7 @@ export interface LayoutLeafNode {
   canvas?: Canvas;
   cell_grid?: CellGrid;
   chart?: Chart;
+  chat?: Chat;
   checkbox?: Checkbox;
   class?: ClassValue | null;
   combo_box?: ComboBox;
@@ -1511,6 +1548,7 @@ export interface RenderFrameDict {
   canvas?: Canvas | null;
   cell_grid?: CellGrid | null;
   chart?: Chart | null;
+  chat?: Chat | null;
   checkbox?: Checkbox | null;
   combo_box?: ComboBox | null;
   command_center?: CommandCenter | null;
@@ -2244,7 +2282,7 @@ export type Weekday = "Sunday" | "Monday" | "Tuesday" | "Wednesday" | "Thursday"
 export type WidgetId = string;
 
 /** Every leaf widget kind key a layout-tree leaf node may carry. */
-export type WidgetKind = "activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller";
+export type WidgetKind = "activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller";
 
 /** What a binding's `widget_state(id)` reports for one id: the `quadraui::interactive::StateSummary` the widget painted under `id` keeps in its own state (selection, scroll, active tab, expansion), plus a `Split`'s divider ratio, which the host keeps. */
 export interface WidgetStateSnapshot {

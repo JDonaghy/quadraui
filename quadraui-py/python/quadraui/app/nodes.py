@@ -38,6 +38,8 @@ if TYPE_CHECKING:
         Accelerator,
         BreadcrumbsOverflow,
         Cell as CellDescriptor,
+        ChatEvent,
+        ChatRole,
         CellEditMode,
         CellEditState,
         Color,
@@ -2579,3 +2581,94 @@ def Image(
         return {"id": node_id, "image": payload}
 
     return _sized(Node("image", id, {}, {}, build), size, min, max)
+
+
+class ChatModel:
+    """The state of one `Chat`. A chat is controlled: it paints exactly the
+    fields it is sent, and each gesture (typing, scrolling, folding a turn,
+    moving focus) comes back as an event the app has to store. A `ChatModel`
+    holds those fields and stores the events for you -- `Chat` wires its
+    write-back events to `ChatModel.apply` -- so the app only keeps the model,
+    changes what it owns (`transcript`, `busy`, `status`) and reacts to
+    `on_submit`/`on_stop`.
+
+    Storing an event runs the library's own `Chat::apply` (`chat_apply`), not
+    a copy of it. `fields` is the descriptor without its `id`; change it
+    directly."""
+
+    def __init__(self, **fields: Any) -> None:
+        self.fields: Dict[str, Any] = dict(fields)
+
+    def apply(self, event: "ChatEvent") -> None:
+        """Stores one event the chat reported; the semantic ones (`Submit`,
+        `Cancelled`, ...) change nothing."""
+        from quadraui._quadraui import chat_apply
+
+        applied = dict(chat_apply({"id": "", **self.fields}, event))
+        applied.pop("id", None)
+        self.fields = applied
+
+    def push_turn(self, role: "ChatRole", text: Union[str, "StyledText"]) -> None:
+        """Appends a turn. A string is plain text; pass a `StyledText` for
+        styled spans."""
+        styled = {"spans": [{"text": text, "fg": None, "bg": None}]} if isinstance(text, str) else text
+        self.fields["transcript"] = [*self.fields.get("transcript", ()), {"role": role, "text": styled}]
+
+    @property
+    def input_text(self) -> str:
+        """The input buffer as one string, `\\n` between lines."""
+        return "\n".join(self.fields.get("input_lines", [""]))
+
+    def clear_input(self) -> None:
+        """Empties the input and puts the caret at its start -- what an app
+        does after a `Submit`."""
+        self.fields["input_lines"] = [""]
+        self.fields["input_cursor"] = (0, 0)
+        self.fields["input_anchor"] = None
+        self.fields["input_scroll_offset"] = 0
+
+
+def Chat(
+    model: ChatModel,
+    *,
+    id: Optional[str] = None,
+    on_submit: Optional[Callable[[str], None]] = None,
+    on_stop: Optional[Callable[[], None]] = None,
+    on_cancel: Optional[Callable[[], None]] = None,
+    on_key: Optional[Callable[[str, Dict[str, bool]], None]] = None,
+    on_turn_click: Optional[Callable[[int, int], None]] = None,
+    on_change: Optional[Callable[["ChatEvent"], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `Chat` -- a status strip, a scrollable transcript and a multi-line
+    composer with a Send/Stop button, as one widget. `model` holds its state
+    (`ChatModel`); the widget's own write-back events are stored on it before
+    any `on_change` runs. Give the chat a fixed `id` when more than one is on
+    screen.
+
+    `on_submit(text)` fires with the whole input (lines joined by `\\n`); the
+    app appends it to the transcript and calls `model.clear_input()`.
+    `on_stop()` fires when Stop is clicked while `busy`, `on_cancel()` on Esc,
+    `on_key(key, modifiers)` for a key the chat did not consume, and
+    `on_turn_click(turn_idx, row_in_turn)` for a click on a transcript turn
+    (row 0 is the role header)."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        return {"id": node_id, "chat": {**model.fields, "id": node_id}}
+
+    def on_chat_state(event: "ChatEvent") -> None:
+        model.apply(event)
+        if on_change is not None:
+            on_change(event)
+
+    callbacks = _callbacks(
+        on_submit=on_submit,
+        on_stop=on_stop,
+        on_cancel=on_cancel,
+        on_key=on_key,
+        on_turn_click=on_turn_click,
+        on_chat_state=on_chat_state,
+    )
+    return _sized(Node("chat", id, callbacks, {}, build), size, min, max)

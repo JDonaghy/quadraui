@@ -22,7 +22,7 @@ binding/library gap; **todo** = reachable today, not done yet.
 | Multi-statement tab: 3 statements, 3 result sets | done | |
 | Performance: 8 initial runs `[42,58,39,71,64,47,83,55]`, cap 10, `mock_next_run_ms` | done | Summary text ` N runs · avg Xms · last Yms `. |
 | ER layout: users/orders/order_items/products at fixed design-space coordinates, 3 FK edges | done | Design space 940x520, base scale fits it, pixel floor 0.7, TUI floor 0.1, default pan 4. |
-| Palette actions, in order: Run query, Format SQL, New connection, Compare schema..., Open ER diagram, New Query (multi-statement), Open Performance tab, Export results..., (Toggle AI Assistant), Open Terminal, then every table of every connection | done | AI entry is blocked (#3421). |
+| Palette actions, in order: Run query, Format SQL, New connection, Compare schema..., Open ER diagram, New Query (multi-statement), Open Performance tab, Export results..., (Toggle AI Assistant), Open Terminal, then every table of every connection | done | The AI entry needs the AI panel in the shell. |
 
 ## 2. Visual / theme quick wins
 
@@ -54,14 +54,14 @@ binding/library gap; **todo** = reachable today, not done yet.
 | Toasts: only "Connected: X", "Settings saved", "Connection needs a name", "Run a query with results first" | done | No auto-dismiss (no tick hook). |
 | Edit menu wired through injected key events (`take_injected_events`) | gap | No Node equivalent yet. |
 | Cmd+key answers like Ctrl+key on macOS | todo | Check whether the binding already folds Meta into Ctrl. |
-| View menu / Toggle AI Assistant / bottom panel toggles | partial | View menu has Toggle Sidebar, Toggle Bottom Panel, Show Output, Show Terminal Panel (via `app.shell`). Toggle AI Assistant needs the AI panel (#3421). |
+| View menu / Toggle AI Assistant / bottom panel toggles | partial | View menu has Toggle Sidebar, Toggle Bottom Panel, Show Output, Show Terminal Panel (via `app.shell`). Toggle AI Assistant needs the AI panel, which needs a place in the shell. |
 | ER pan by drag, zoom by scroll anchored at the cursor | done | A `defineWidget` component receives raw `Pointer` (down/move/up) and `Wheel` events; arrows and +/- still work. The transform is hand-rolled in the app (helper: #3403). |
 | Drop a `.sql` file to load it | done | `FilesDropped` arrives in the global `onEvent`; first `.sql` path is read into the editor, others ignored, read failure goes to the status line. |
 | Completions popup | todo | Reachable via `showOverlay("completions", ...)`, untyped. |
 | Tab drag-reorder | done | |
 | Real Workspace tabs for diff/ER/performance/multi-query/terminal (toolbar hidden on non-query tabs) | gap | Node swaps the body and shows a Back band. Needs workspace-tab routing on top of the shell. |
 | App shell: activity bar, side panels, bottom panel (Output/Terminal), inspector | partial | Done: title bar (menu bar + command center via `titleBarView`), activity bar (Explorer/Search/History/Extensions + bottom Settings gear), sidebar body per panel (`sidebarView`), tabbed Output/Terminal bottom panel (`bottomPanelView`; status messages feed Output, Terminal tab takes keystrokes), status bar (`statusBarView`), and app control of the shell (`app.shell`: show/hide/toggle sidebar and bottom panel, switch panel/tab). Bridge: `new ShellApp({view, shell:{config, titleBarView, sidebarView, bottomPanelView, statusBarView, onShellEvent, onBottomPanelEvent}})`. Still open: inspector panel, AI panel, content for the placeholder Search/History/Extensions panels. Python has the same bridge (`quadraui.app.ShellApp`); the Python db client can start on it. |
-| AI assistant panel (`Chat`) | gap | #3421. |
+| AI assistant panel (`Chat`) | partial | The widget is now available: `Chat(model, {onSubmit, onStop, ...})` with a `ChatModel` (Python `Chat`/`ChatModel`). Still to do in the app: a panel hosting it in the shell, the canned replies, the quick-action buttons stacked below it, and markdown replies (the model takes plain or styled turns; rendering a markdown string into a turn is not exposed yet). |
 | Embedded export destination picker | gap | #3422 (the native folder dialog replaces it). |
 
 ## 4. Gotchas found while porting (apply to Python too)

@@ -90,6 +90,8 @@ from .component import Component
 from .nodes import (
     Breadcrumbs,
     ToolbarStrip,
+    Chat,
+    ChatModel,
     Button,
     CellGrid,
     CellGridCheckbox,
@@ -151,6 +153,8 @@ __all__ = [
     "TabBar",
     "Breadcrumbs",
     "ToolbarStrip",
+    "Chat",
+    "ChatModel",
     "Tree",
     "Table",
     "TreeTable",
