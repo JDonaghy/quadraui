@@ -504,7 +504,7 @@ fn parse_ui_font_desc(desc: &str) -> Option<(ParsedFamily, f64)> {
 /// already chose the exact modifier they want (e.g. `<C-s>` for a
 /// deliberate Ctrl+S that coexists with the native Cmd+S), and
 /// `accelerator_to_ns`/`render_binding` don't rewrite literals either.
-fn macos_universal_binding_modifiers(
+pub(super) fn macos_universal_binding_modifiers(
     binding: &KeyBinding,
     mut parsed: ParsedBinding,
 ) -> ParsedBinding {
@@ -3776,7 +3776,7 @@ mod tests {
     /// `KeyBinding::Redo` parses to `<C-S-z>` (Ctrl+Shift+Z) — verifies
     /// the Ctrl→Cmd translation preserves the co-occurring Shift
     /// modifier instead of clobbering it, matching
-    /// `accelerator_to_ns`'s `cmd() | shift()` for the same variant.
+    /// `accelerator_to_ns`'s ⌘⇧Z for the same variant.
     #[test]
     fn match_keypress_universal_binding_preserves_shift_modifier() {
         let mut b = MacBackend::new();
