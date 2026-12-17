@@ -233,20 +233,18 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("ins", "ins:C-r register linewise mid line"),
     ("ins", "ins:C-r with tab in register"),
     // ---------------------------------------------------------------
-    // `op`/`reg`: everything beyond this issue's `d`/`y` (+ `x`/`X`/`D`/`Y`)
-    // and `p`/`P`/`gp`/`gP` — other operators, operator + text object, the
+    // `op`/`reg`: everything beyond this issue's `d`/`y`/`c`/text-object
+    // (+ `x`/`X`/`D`/`Y`) and `p`/`P`/`gp`/`gP` — Ctrl-A/Ctrl-X, the
     // ex/search/mark motions as operator targets, `v`/`V`/`Ctrl-V` forcing a
     // pending operator's motion type, and the expression/command/search
-    // registers. Each is its own later issue (#3491 `c`, #3492 text
-    // objects, #3493 `Ctrl-A`/`Ctrl-X`); none is `d`/`y`/`p`/`P` itself.
+    // registers. Each is its own later issue (#3493 `Ctrl-A`/`Ctrl-X`);
+    // none is `d`/`y`/`c`/`p`/`P` or a text object itself.
     // ---------------------------------------------------------------
 
-    // Operator + text object (`as`/`is`/`iw` sentence/word objects) — #3492.
-    ("op", "op:das"),
-    ("op", "op:dis"),
-    ("op", "op:yiw cursor"),
-    ("op", "op:g~iw"),
-    ("op", "op:gUap"),
+    // `.` repeating a Normal-mode operator + text-object command
+    // (`gUiw` then `w` then `.`) — `.` only replays a completed
+    // Insert/Replace session's own `LastChange`, not an arbitrary
+    // Normal-mode command.
     ("op", "op:gUiw then w ."),
     // Search (`/`, `?`, `n`) and mark (`` ` ``, `'`) motions as an
     // operator's target — this crate's Normal mode has neither search nor
@@ -281,10 +279,8 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `p`/`P`.
     ("op", "op:]p"),
     ("op", "op:[p"),
-    // `>`/`<`/`=` (shift/reindent) — text objects and dot-repeat/Visual
-    // forcing are out of scope for this issue, same as the `d`/`y` cases
-    // above.
-    ("op", "op:>ip"),
+    // `>`/`<`/`=` (shift/reindent) — dot-repeat/Visual forcing are out of
+    // scope for this issue, same as the `d`/`y` cases above.
     ("op", "op:>> then ."),
     ("op", "op:V2>"),
     ("op", "op:3>> j ."),

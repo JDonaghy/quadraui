@@ -31,7 +31,10 @@
 //! named/numbered/blackhole registers go through
 //! [`quadraui_text::RegisterStore`], either a host's own (passed to
 //! [`VimEngine::handle_key_mod_with_registers`]) or [`VimEngine`]'s own
-//! default. Operator + text object is later work (#3492).
+//! default. `i`/`a` after one of those operators composes it with
+//! [`textobj`]'s ranges in `operator_textobj` (also private), applying
+//! vim's inclusive/exclusive and linewise-promotion rules the same way a
+//! motion's range does.
 //!
 //! [`vim_regex`] and [`digraphs`] are self-contained utility modules ported
 //! from vimcode: Vim-pattern → Rust-`regex` translation and the Neovim
@@ -69,6 +72,7 @@ mod operator;
 mod operator_case;
 mod operator_change;
 mod operator_shift_join;
+mod operator_textobj;
 mod register;
 pub mod textobj;
 pub mod vim_regex;
