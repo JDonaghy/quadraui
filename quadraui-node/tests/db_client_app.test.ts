@@ -454,6 +454,17 @@ test("the palette's \"Open ER diagram\" opens the ER diagram tab with real table
   h.assertText("\u{21b3}"); // the FK marker on orders.user_id
 });
 
+test("Ctrl+K opens the palette with its input focused: typing filters with no click first", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.press("k", { ctrl: true });
+  db.app.qui.step(); // the app's queued focus move lands once the key event returns
+  h.refresh();
+  h.type("ER diagram");
+  h.press("Enter");
+  assert.ok(db.erDiagramOpen, "the typed query selected \"Open ER diagram\" and Enter ran it");
+});
+
 test("arrow keys pan the ER diagram and +/- zoom it, once focused", () => {
   const db = app();
   const h = harness(db.app);
@@ -1131,4 +1142,38 @@ test("a window too narrow for the toolbar folds it behind a chevron whose menu r
   h.assertText("Export");
   h.clickText("Export");
   assert.ok(db.exportWizardOpen, "the Export action ran");
+});
+
+// --- the menus' Ctrl shortcuts work from the keyboard, not just as labels ----
+
+test("Ctrl+S saves, like File > Save Query", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.press("s", { ctrl: true });
+  assert.equal(db.message, "query saved");
+});
+
+test("Ctrl+B toggles the sidebar, like View > Toggle Sidebar", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.assertText("CONNECTIONS");
+  h.press("b", { ctrl: true });
+  db.app.qui.step();
+  h.refresh();
+  h.assertNotText("CONNECTIONS");
+  h.press("b", { ctrl: true });
+  db.app.qui.step();
+  h.refresh();
+  h.assertText("CONNECTIONS");
+});
+
+test("Ctrl+T and Ctrl+W reach the same handlers as File > New Query and Close Tab", () => {
+  const db = app();
+  const h = harness(db.app);
+  const calls: string[] = [];
+  const original = db["_onMenuActivate"].bind(db);
+  db["_onMenuActivate"] = (id: string) => (calls.push(id), original(id));
+  h.press("t", { ctrl: true });
+  h.press("w", { ctrl: true });
+  assert.deepEqual(calls, ["menu:file:new-query", "menu:file:close-tab"]);
 });

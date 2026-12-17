@@ -213,6 +213,17 @@ function rawLeaf(
 const ACCENT: Color = { r: 0, g: 120, b: 212, a: 255 };
 const TOOLBAR_BG: Color = { r: 45, g: 45, b: 45, a: 255 };
 
+/** `Style::toolbar_height`'s default, in portable pixels. */
+const TOOLBAR_PX_HEIGHT = 35;
+
+/** Ctrl+letter shortcuts the menus advertise, mapped to the menu item each one stands for. */
+const CTRL_SHORTCUTS: Record<string, string> = {
+  t: "menu:file:new-query",
+  s: "menu:file:save",
+  w: "menu:file:close-tab",
+  b: "menu:view:toggle-sidebar",
+};
+
 /** The toolbar's actions as `[id, label]`, the overflow menu's items. */
 const TOOLBAR_ACTIONS: Array<[string, string]> = [
   ["db:save", "Save"],
@@ -1430,6 +1441,7 @@ class DbClientApp {
     this.paletteOpen = true;
     this.paletteQuery = "";
     this.paletteSelectedIdx = 0;
+    this.app.actions.setFocus("db:palette");
   }
 
   private _handlePaletteEvent(paletteEvent: unknown): void {
@@ -2192,8 +2204,9 @@ class DbClientApp {
    * New Conn and Export, overflowing into a menu when narrow.
    */
   private _toolbarLeaf(): Renderable {
-    const action = (id: string, label: string, tooltip: string, extra: Record<string, unknown> = {}, variant = "Ghost") => ({
-      Action: { id, label, tooltip, spec: { label, variant }, ...extra },
+    const action = (id: string, label: string, tooltip: string, extra: Record<string, unknown> = {}, variant = "Ghost", icon?: Icon) => ({
+      // The icon rides on the spec: a spec-backed action paints from the spec alone.
+      Action: { id, label, tooltip, spec: { label, variant, ...(icon !== undefined ? { icon } : {}) }, ...extra },
     });
     return ToolbarStrip(
       [
@@ -2204,7 +2217,7 @@ class DbClientApp {
             exclusive: false,
             items: [
               action("db:save", "Save", "Save query"),
-              action("db:run", "Run", "Run the current query", { icon: "\u25b6" }, "Primary"),
+              action("db:run", "Run", "Run the current query", {}, "Primary", { codicon: "play", fallback: "\u25b6" }),
               action("db:autorun", this.autoRun ? "Auto-run \u2713" : "Auto-run", "Run automatically on every edit", {
                 is_active: this.autoRun,
               }),
@@ -2220,7 +2233,9 @@ class DbClientApp {
         id: "db:toolbar",
         overflow: "Menu",
         bg: TOOLBAR_BG,
-        size: "content",
+        // Pixel hosts get the theme's toolbar height (the Rust app uses
+        // `Style::toolbar_height`, 35); a terminal keeps one row.
+        size: this.pixelHost ? TOOLBAR_PX_HEIGHT : "content",
         onClick: (id: string) => this._toolbarAction(id),
         // The event names no position, so the menu opens at the top of the
         // main content; db_client_app.rs anchors it under the chevron.
@@ -2402,6 +2417,14 @@ class DbClientApp {
       const kp = (obj as { KeyPressed: { key: { Char?: string }; modifiers?: { ctrl?: boolean } } }).KeyPressed;
       if (kp.key.Char === "k" && kp.modifiers?.ctrl === true) {
         this._openPalette();
+        return true;
+      }
+      // The menus' advertised Ctrl shortcuts, handled here so they work in a
+      // terminal, where a menu's `keyEquivalent` is only a label. (Ctrl+Enter
+      // is not here: a terminal sends it as a plain Enter.)
+      const menuId = kp.modifiers?.ctrl === true && kp.key.Char !== undefined ? CTRL_SHORTCUTS[kp.key.Char] : undefined;
+      if (menuId !== undefined) {
+        this._onMenuActivate(menuId);
         return true;
       }
     }

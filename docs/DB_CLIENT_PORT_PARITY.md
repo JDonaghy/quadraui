@@ -95,6 +95,23 @@ binding/library gap; **todo** = reachable today, not done yet.
   from the Ctrl+K palette by label, click + Enter) and the Node/Python screens with the harness; diff by eye.
 - macOS: run the Rust `macos_db_client` example and the binding's `--native`, capture each window by id.
 
+### Verification pass
+
+The Node app was run in a real terminal (tmux, with real SGR mouse and key bytes) and in the native macOS window.
+
+Checked and working: shell chrome in a terminal (menu bar, command center, grouped toolbar, activity bar, bottom-panel tabs, status bar); the File dropdown and the palette stacking above the chrome; ER drag-pan and anchored wheel zoom with real mouse events; live resize (toolbar folds to `[ » ]` when narrow and returns when wide); the overflow menu running an action; the View menu's toggles.
+
+Found and fixed:
+- **The palette opened without keyboard focus.** After Ctrl+K typing and arrows did nothing until the input was clicked; the headless tests focus the input themselves, which hid it. The app now moves focus to the palette (`app.actions.setFocus`).
+- **Menu shortcuts were labels only.** Ctrl+T/S/W and Ctrl+B were advertised in the menus but handled nowhere (only Ctrl+K worked). They are now handled; Ctrl+Enter is not, because a terminal sends it as a plain Enter.
+- **The toolbar was squashed on a pixel host** (one text line tall, Run had lost its icon). It now takes the theme's toolbar height there and the play icon rides on the button spec.
+
+Known and not fixed here:
+- The TUI draws Nerd Font icon glyphs when the OS guess says fonts are available (as the Rust app does); a terminal without a Nerd Font shows blanks where icons go.
+- Buttons inside a toolbar group have no gap between them on a pixel host ("Run" butts against "Auto-run"), and the play icon sits tight against its pill's edge: the library has no inter-item spacing (#3394).
+- The overflow menu is anchored at the top of the main content, not under the chevron (the event carries no position).
+- The Python shell and the ER drag were not run in a real window; only the Node app was.
+
 ## 6. Python-specific things to check first
 
 - `quadraui-py` examples: `appshell_demo.py`, `file_manager_app.py` (verify they are representative, the
