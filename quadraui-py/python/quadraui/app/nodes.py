@@ -988,6 +988,7 @@ def Table(
     on_rows_requested: Optional[Callable[[int, int], None]] = None,
     on_selection: Optional[Callable[[list[int]], None]] = None,
     on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
+    on_header_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
     on_click: Optional[Callable[[int, str], None]] = None,
     draggable: Optional[bool] = None,
     drop_target: Optional[bool] = None,
@@ -1030,6 +1031,8 @@ def Table(
     `selected_indices` to paint it. `on_context_menu(idx, position)` fires
     on a right-click (`ContextMenuRequested`), and `on_click(idx, button)`
     on a middle or back/forward press (`RowClicked`).
+    `on_header_context_menu(col, position)` fires on a right-click on the
+    header strip itself, rather than a row (`HeaderContextMenuRequested`).
 
     `draggable=True` arms this table as a drag source, `drop_target=True`
     as a drop target -- a generic gesture (`DragGestureWireEvent`)
@@ -1090,6 +1093,7 @@ def Table(
         on_rows_requested=on_rows_requested,
         on_selection=on_selection,
         on_context_menu=on_context_menu,
+        on_header_context_menu=on_header_context_menu,
         on_click=on_click,
     )
     return _sized(Node("data_table", id, callbacks, {}, build), size, min, max)
@@ -1120,6 +1124,7 @@ def TreeTable(
     on_header_click: Optional[Callable[[int], None]] = None,
     on_selection: Optional[Callable[[list[str]], None]] = None,
     on_context_menu: Optional[Callable[[str, Dict[str, float]], None]] = None,
+    on_header_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
     on_column_resized: Optional[Callable[[int, list[Optional[float]]], None]] = None,
     on_rows_requested: Optional[Callable[[int, int], None]] = None,
     draggable: Optional[bool] = None,
@@ -1169,7 +1174,9 @@ def TreeTable(
     Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection and fire
     `on_selection(ids)` (`SelectionSet`); pass the set back as
     `selected_ids` to paint it. `on_context_menu(id, position)` fires on
-    a right-click (`ContextMenuRequested`); `on_column_resized(col,
+    a right-click (`ContextMenuRequested`); `on_header_context_menu(col,
+    position)` fires on a right-click on the header strip itself, rather
+    than a row (`HeaderContextMenuRequested`); `on_column_resized(col,
     overrides)` fires on a divider drag (`ColumnResized`) --
     `overrides` is the complete resized-column-shaped list (the dragged
     column and the one it traded space with, by position), so set every
@@ -1230,6 +1237,7 @@ def TreeTable(
         on_header_click=on_header_click,
         on_selection=on_selection,
         on_context_menu=on_context_menu,
+        on_header_context_menu=on_header_context_menu,
         on_column_resized=on_column_resized,
         on_rows_requested=on_rows_requested,
         on_drag_started=on_drag_started,

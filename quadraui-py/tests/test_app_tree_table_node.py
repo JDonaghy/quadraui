@@ -278,6 +278,18 @@ def test_right_click_fires_on_context_menu():
     assert set(seen[0][1]) >= {"x", "y"}
 
 
+def test_right_click_on_the_header_fires_on_header_context_menu():
+    seen = []
+    nodes = [_node("a", "alpha"), _node("b", "beta")]
+    ui = _ui(nodes, on_header_context_menu=lambda col, position: seen.append((col, position)))
+    x, y = ui.locate_all("Name")[0]
+    position = {"x": float(x), "y": float(y)}
+    ui.dispatch({"MouseDown": {"button": "Right", "position": position, "modifiers": {}}})
+    ui.dispatch({"MouseUp": {"button": "Right", "position": position}})
+    assert [col for col, _ in seen] == [0]
+    assert set(seen[0][1]) >= {"x", "y"}
+
+
 def test_column_resized_fires_on_column_resized():
     seen = []
     nodes = [_node("a", "alpha")]
