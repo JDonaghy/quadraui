@@ -20,6 +20,10 @@ use quadraui_syntax::SyntaxLanguage;
 pub const RUST_ID: &str = "rust-editor";
 pub const SQL_ID: &str = "sql-editor";
 
+fn main() -> Result<(), quadraui::RunError> {
+    quadraui::app::run_tui(SyntaxDemo::new())
+}
+
 pub const RUST_SAMPLE: &str =
     "fn main() {\n    let greeting = \"hello\";\n    println!(\"{greeting}\");\n}\n";
 pub const SQL_SAMPLE: &str = "SELECT name FROM users\nWHERE status = 'active';\n";
@@ -91,8 +95,4 @@ impl View for SyntaxDemo {
         }
         Command::None
     }
-}
-
-fn main() -> Result<(), quadraui::RunError> {
-    quadraui::app::run_tui(SyntaxDemo::new())
 }
