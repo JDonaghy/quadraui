@@ -550,6 +550,7 @@ fn sidebar_panel_drag_role_keys_round_trip_into_the_id_keyed_side_table() {
     let both = DragRole {
         draggable: true,
         drop_target: true,
+        ..DragRole::default()
     };
     assert_eq!(diagnostics.drag_roles().get("sb1"), Some(&both));
     let (result, diagnostics) = decode_sidebar_panel_with(json!({}));

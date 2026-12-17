@@ -187,15 +187,19 @@ impl<'de> Visitor<'de> for ValueVisitor {
 pub(super) const UNIVERSAL_NODE_SIBLING_KEYS: [&str; 6] =
     ["style", "class", "size", "min", "max", "wire_version"];
 
-/// The two leaf-only drag-role wire keys [`drag_role_from_leaf_value`]
-/// reads: `"draggable"` (this leaf can be picked up and dragged) and
-/// `"drop_target"` (this leaf accepts a drop). Both are optional and
-/// independent — a leaf may set either, both, or neither. Valid only on an
-/// id-addressable leaf or `"sidebar_panel"` chrome dict (each folds them
-/// into its known-key list alongside `"id"`); any other container dict
-/// carrying either is a hard [`DecodeError`], checked by [`super::layout`] unconditionally
-/// rather than through the warn/strict [`DecodeDiagnostics`] policy.
-pub(super) const DRAG_ROLE_KEYS: [&str; 2] = ["draggable", "drop_target"];
+/// The three leaf-only drag-role wire keys [`drag_role_from_leaf_value`]
+/// reads: `"draggable"` (this leaf can be picked up and dragged),
+/// `"drop_target"` (this leaf accepts a drop — a bare `true`/`false`, or
+/// `"rows"`/`"widget"` naming which address scheme [`DropTargetKind`] a
+/// drop on it resolves to) and `"drag_payload_kind"` (an arbitrary string
+/// tag a binding reads back off the drag it started, e.g. to pick an OS
+/// file-drag payload). All three are optional and independent — a leaf
+/// may set any subset. Valid only on an id-addressable leaf or
+/// `"sidebar_panel"` chrome dict (each folds them into its known-key list
+/// alongside `"id"`); any other container dict carrying one is a hard
+/// [`DecodeError`], checked by [`super::layout`] unconditionally rather
+/// than through the warn/strict [`DecodeDiagnostics`] policy.
+pub(super) const DRAG_ROLE_KEYS: [&str; 3] = ["draggable", "drop_target", "drag_payload_kind"];
 
 /// The leaf-only `"title_bar"` key, marking a leaf as
 /// [`crate::layout::LayoutNode::TitleBarContent`].
@@ -206,32 +210,81 @@ pub(super) fn title_bar_from_leaf_value(context: &str, value: &Value) -> Result<
     Ok(opt_bool(value, "title_bar", context)?.unwrap_or(false))
 }
 
-/// One leaf's decoded drag-role flags — see [`DRAG_ROLE_KEYS`]. Recorded
-/// into [`DecodeDiagnostics::drag_roles`]'s id-keyed side table rather than
-/// onto `LayoutLeaf` itself; no paint or dispatch path reads it yet.
+/// Which address scheme a leaf's `"drop_target"` wire key names when it
+/// accepts a drop: [`Self::Rows`] for a row-addressed drop (the `List`/
+/// `DataTable`/`TreeView`/`TreeTable` shape, where a [`DragGestureWireEvent`]
+/// `target_idx` is the specific row under the pointer) or [`Self::Widget`]
+/// for a whole-leaf drop with no row concept (`target_idx` always `None`).
+/// The legacy bare `true` means the same thing as the explicit `"widget"`
+/// string — [`drag_role_from_leaf_value`] maps both onto this variant — so
+/// a binding written before this distinction existed keeps behaving the
+/// same way.
+///
+/// [`DragGestureWireEvent`]: crate::drag::DragGestureWireEvent
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DropTargetKind {
+    Rows,
+    #[default]
+    Widget,
+}
+
+/// One leaf's decoded drag-role keys — see [`DRAG_ROLE_KEYS`]. Recorded
+/// into [`DecodeDiagnostics::drag_roles`]'s id-keyed side table rather than
+/// onto `LayoutLeaf` itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DragRole {
     pub draggable: bool,
     pub drop_target: bool,
+    /// Which address scheme [`Self::drop_target`] resolves to — only
+    /// meaningful while that flag is set.
+    pub drop_target_kind: DropTargetKind,
+    /// The leaf's own `"drag_payload_kind"` tag, verbatim, when it set one.
+    pub drag_payload_kind: Option<String>,
 }
 
 /// Reads the leaf-only [`DRAG_ROLE_KEYS`] off a leaf dict `value`, returning
-/// `Ok(None)` when neither key is present (the overwhelmingly common case —
-/// no leaf opts into either drag role) rather than a [`DragRole`] that's
-/// `Default`-equal to "neither". Each key present must be a JSON bool; a
-/// non-bool value is a [`DecodeError::type_mismatch`].
+/// `Ok(None)` when none of the three keys is present (the overwhelmingly
+/// common case — no leaf opts into any drag role) rather than a
+/// [`DragRole`] that's `Default`-equal to "none of them". `"draggable"`
+/// must be a JSON bool when present; `"drop_target"` must be a bool or one
+/// of `"rows"`/`"widget"`; `"drag_payload_kind"` must be a string. Any
+/// other shape is a [`DecodeError::type_mismatch`].
 pub(super) fn drag_role_from_leaf_value(
     context: &str,
     value: &Value,
 ) -> Result<Option<DragRole>, DecodeError> {
     let draggable = opt_bool(value, "draggable", context)?;
-    let drop_target = opt_bool(value, "drop_target", context)?;
-    if draggable.is_none() && drop_target.is_none() {
+    let (drop_target, drop_target_kind) = match obj_get(value, "drop_target") {
+        None => (None, DropTargetKind::Widget),
+        Some(Value::Bool(flag)) => (Some(*flag), DropTargetKind::Widget),
+        Some(Value::String(kind)) => match kind.as_str() {
+            "rows" => (Some(true), DropTargetKind::Rows),
+            "widget" => (Some(true), DropTargetKind::Widget),
+            _ => {
+                return Err(DecodeError::type_mismatch(
+                    context,
+                    "drop_target",
+                    "a bool, \"rows\" or \"widget\"",
+                ))
+            }
+        },
+        Some(_) => {
+            return Err(DecodeError::type_mismatch(
+                context,
+                "drop_target",
+                "a bool, \"rows\" or \"widget\"",
+            ))
+        }
+    };
+    let drag_payload_kind = dict_str(context, value, "drag_payload_kind")?;
+    if draggable.is_none() && drop_target.is_none() && drag_payload_kind.is_none() {
         return Ok(None);
     }
     Ok(Some(DragRole {
         draggable: draggable.unwrap_or(false),
         drop_target: drop_target.unwrap_or(false),
+        drop_target_kind,
+        drag_payload_kind,
     }))
 }
 

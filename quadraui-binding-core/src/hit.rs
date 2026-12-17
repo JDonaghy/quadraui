@@ -338,7 +338,7 @@ pub fn hit_test_painted(hit_map: &[PaintedHit], point: Point) -> Option<(WidgetI
 pub fn drag_roles_by_widget_id(roles: &HashMap<String, DragRole>) -> HashMap<WidgetId, DragRole> {
     roles
         .iter()
-        .map(|(id, role)| (WidgetId::new(id.clone()), *role))
+        .map(|(id, role)| (WidgetId::new(id.clone()), role.clone()))
         .collect()
 }
 
@@ -505,6 +505,7 @@ mod tests {
             DragRole {
                 draggable: true,
                 drop_target: false,
+                ..DragRole::default()
             },
         );
         roles.insert(
@@ -512,6 +513,7 @@ mod tests {
             DragRole {
                 draggable: false,
                 drop_target: true,
+                ..DragRole::default()
             },
         );
 
@@ -523,6 +525,7 @@ mod tests {
             Some(&DragRole {
                 draggable: true,
                 drop_target: false,
+                ..DragRole::default()
             })
         );
         assert_eq!(
@@ -530,6 +533,7 @@ mod tests {
             Some(&DragRole {
                 draggable: false,
                 drop_target: true,
+                ..DragRole::default()
             })
         );
     }

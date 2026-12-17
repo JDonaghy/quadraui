@@ -225,14 +225,24 @@ pub struct GestureDrag {
     /// [`Self::source`] — [`HitDetail::WidgetBody`] for a widget leaf,
     /// which resolves its own sub-regions.
     pub source_detail: HitDetail,
+    /// [`DragGestureWireEvent::DragStarted`]'s own `indices`, resolved once
+    /// at arm time and carried unchanged through to
+    /// [`DragGestureWireEvent::Dropped`] — see
+    /// [`drag_source_indices`] for how it is derived.
+    pub indices: Vec<usize>,
+    /// The [`quadraui::Modifiers`] the arming `MouseDown` carried — the
+    /// only point in this gesture's lifetime a backend reports them (see
+    /// [`DragGestureWireEvent`]'s own doc), so every `DragOver`/`Dropped`
+    /// this gesture dispatches reports this same frozen snapshot.
+    pub modifiers: quadraui::Modifiers,
     /// The leaf (and its own [`HitDetail`]) currently under the pointer,
     /// when that leaf's own [`DragRole::drop_target`] is set — `None`
     /// while the pointer hovers nothing accepting a drop, including right
     /// after arming (before the first `MouseMoved`). Updated by every
     /// `MouseMoved` while this gesture is armed, via [`gesture_target_at`];
     /// read back on the terminating `MouseUp` to resolve `Dropped`'s own
-    /// target — a `MouseUp` with this still `None` ends the gesture with
-    /// no `Dropped` dispatched at all.
+    /// target — a `MouseUp` with this still `None` ends the gesture as
+    /// [`DragGestureWireEvent::DragCancelled`] instead.
     pub target: Option<(WidgetId, HitDetail)>,
 }
 
@@ -263,16 +273,91 @@ pub fn gesture_target_at(
     }
 }
 
+/// The row index [`HitDetail::Row`] carries, or `None` for every other
+/// [`HitDetail`] variant — every [`DragGestureWireEvent`] field that used
+/// to carry a whole `HitDetail` now carries just this: a leaf with no row
+/// concept of its own (a plain draggable `Button`, or a leaf whose
+/// [`DragRole::drop_target_kind`](crate::wire::DropTargetKind) is
+/// `Widget`) always resolves to `None`.
+pub(crate) fn drag_row_index(detail: &HitDetail) -> Option<usize> {
+    match detail {
+        HitDetail::Row { index } => Some(*index),
+        _ => None,
+    }
+}
+
+/// [`DragGestureWireEvent::DragStarted`]/`Dropped`'s own `indices`: the
+/// dragged widget's full current multi-selection when `row` is already
+/// part of it, else `row` alone — `vec![]` when `row` is `None` (the press
+/// landed on no row at all). Reads `id`'s [`quadraui::Interactive::State`]
+/// back out of `states` through [`quadraui::WidgetStateStore::get`] —
+/// read-only, so calling this never seeds a default state for a widget
+/// that has never handled an event — and only [`ListViewState`],
+/// [`DataTableState`], [`TreeViewState`] and [`TreeTableState`] (via its
+/// own wrapped [`DataTableState`]) carry a multi-selection; every other
+/// widget's own state (an `IconGrid`'s single tile, a `TabBar`'s single
+/// active tab) has none, so `row` alone is always the answer there.
+///
+/// [`ListViewState`]: quadraui::primitives::list::ListViewState
+/// [`DataTableState`]: quadraui::primitives::data_table::DataTableState
+/// [`TreeViewState`]: quadraui::primitives::tree::TreeViewState
+/// [`TreeTableState`]: quadraui::primitives::tree_table::TreeTableState
+pub fn drag_source_indices(
+    states: &quadraui::WidgetStateStore,
+    id: WidgetId,
+    row: Option<usize>,
+) -> Vec<usize> {
+    let Some(row) = row else {
+        return Vec::new();
+    };
+    let selection = states.get(&id).and_then(selected_rows_in_state);
+    match selection {
+        Some(selected) if selected.contains(&row) => selected.to_vec(),
+        _ => vec![row],
+    }
+}
+
+/// The multi-selection [`crate::types::SelectionCore::selected`] slice
+/// inside whichever row-oriented widget's own [`Interactive::State`]
+/// `state` downcasts to — see [`drag_source_indices`] for the full list.
+/// `None` for every other widget's own state shape.
+///
+/// [`crate::types::SelectionCore::selected`]: quadraui::types::SelectionCore
+/// [`Interactive::State`]: quadraui::Interactive
+fn selected_rows_in_state(state: &dyn std::any::Any) -> Option<&[usize]> {
+    use quadraui::primitives::data_table::DataTableState;
+    use quadraui::primitives::list::ListViewState;
+    use quadraui::primitives::tree::TreeViewState;
+    use quadraui::primitives::tree_table::TreeTableState;
+
+    if let Some(s) = state.downcast_ref::<ListViewState>() {
+        return Some(&s.selection.selected);
+    }
+    if let Some(s) = state.downcast_ref::<DataTableState>() {
+        return Some(&s.selection.selected);
+    }
+    if let Some(s) = state.downcast_ref::<TreeViewState>() {
+        return Some(&s.selection.selected);
+    }
+    if let Some(s) = state.downcast_ref::<TreeTableState>() {
+        return Some(&s.table.selection.selected);
+    }
+    None
+}
+
 /// Wire-shaped drag-gesture event [`crate::engine::InteractionEngine::handle`]
 /// dispatches through [`crate::engine::EventSink::dispatch_drag_gesture`],
 /// a default method on that trait: it defaults to ignoring the event and
 /// reporting [`quadraui::Reaction::Continue`], so every existing
 /// [`crate::engine::EventSink`] impl keeps compiling unchanged until a
 /// binding deliberately overrides it to thread this to its own callback.
-/// Derives `Serialize` only, not `Deserialize`: [`HitDetail`] — the shape
-/// every `*_detail` field below reuses rather than inventing a second
-/// drag-specific hit description — has no `Deserialize` of its own either,
-/// since neither type has a reverse (host -> engine) decode path.
+/// `modifiers` is always [`GestureDrag::modifiers`]'s own frozen snapshot
+/// — the arming `MouseDown` is the only point in a gesture's lifetime a
+/// backend reports modifier state, so a continuation or ending event
+/// carries whatever was held down at the start, never a later change; on
+/// TUI that is only ever what SGR mouse reporting carries (Shift/Alt/Ctrl,
+/// never `cmd`). Derives `Serialize` only, not `Deserialize`: this crate
+/// has no reverse (host -> engine) decode path for it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -283,34 +368,39 @@ pub enum DragGestureWireEvent {
     /// moment. Dispatched before the leaf's own ordinary click/selection
     /// semantics (if any) also fire through [`crate::engine::EventSink::dispatch`]
     /// for the same `MouseDown` — the two are independent effects of one
-    /// press, not alternatives.
-    DragStarted {
-        source: WidgetId,
-        source_detail: HitDetail,
-    },
+    /// press, not alternatives. `indices` is `id`'s full current
+    /// multi-selection when the pressed row is already part of it, else
+    /// just the pressed row — see [`drag_source_indices`].
+    DragStarted { id: WidgetId, indices: Vec<usize> },
     /// The pointer moved onto a NEW leaf `drag_roles` marks
     /// [`crate::wire::DragRole::drop_target`] while the gesture above is
     /// still armed — dispatched once per target change (including back to
-    /// the same leaf under a different [`HitDetail`], e.g. a different
-    /// `List` row), never on every `MouseMoved` pixel that lands on the
-    /// unchanged target.
+    /// the same leaf under a different row), never on every `MouseMoved`
+    /// pixel that lands on the unchanged target. `target_idx` is the row
+    /// under the pointer within `id`, or `None` when the hit has no row
+    /// address (a [`crate::wire::DropTargetKind::Widget`] target, or any
+    /// other non-row sub-part).
     DragOver {
-        source: WidgetId,
-        source_detail: HitDetail,
-        target: WidgetId,
-        target_detail: HitDetail,
+        id: WidgetId,
+        target_idx: Option<usize>,
+        modifiers: quadraui::Modifiers,
     },
     /// The gesture ended (`MouseUp`) while hovering a valid drop target —
-    /// the host applies whatever mutation `source`/`source_detail` dropped
-    /// onto `target`/`target_detail` stands for (e.g. reordering a
-    /// `List`'s own backing collection from `source_detail`'s row index to
-    /// `target_detail`'s). A `MouseUp` with no drop target under the
-    /// pointer ends the gesture silently instead — no `Dropped` is
-    /// dispatched at all.
+    /// the host applies whatever mutation `indices` (out of `source_id`)
+    /// dropped onto `target_id`/`target_idx` stands for (e.g. reordering a
+    /// `List`'s own backing collection). A `MouseUp` with no drop target
+    /// under the pointer reports [`Self::DragCancelled`] instead.
     Dropped {
-        source: WidgetId,
-        source_detail: HitDetail,
-        target: WidgetId,
-        target_detail: HitDetail,
+        source_id: WidgetId,
+        indices: Vec<usize>,
+        target_id: WidgetId,
+        target_idx: Option<usize>,
+        modifiers: quadraui::Modifiers,
     },
+    /// The gesture ended (`MouseUp`) with no valid drop target under the
+    /// pointer — the counterpart of [`Self::Dropped`] for a drag released
+    /// over nothing, so a host can clear whatever "dragging" affordance it
+    /// painted for `id` without having to infer "no `Dropped` arrived"
+    /// itself.
+    DragCancelled { id: WidgetId },
 }
