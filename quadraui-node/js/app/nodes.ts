@@ -28,6 +28,7 @@ import type {
   Crumb as CrumbDescriptor,
   CursorShape,
   DataRow as DataRowDescriptor,
+  DropTargetValue,
   EditorHit,
   EditorSelection,
   EditorStyledSpan,
@@ -203,6 +204,76 @@ function callbacksFrom(named: Record<string, AnyCallback | undefined>): Record<s
     }
   }
   return result;
+}
+
+/**
+ * A leaf's generic draggable/drop-target gesture options -- a
+ * `DragGestureWireEvent` independent of whatever row-level click/selection
+ * semantics that same leaf's own other `on*` options document; both fire
+ * for the same press. Mixed into {@link TableOptions}, {@link
+ * TreeTableOptions}, {@link ListOptions} and {@link IconGridOptions}.
+ */
+export interface DragRoleOptions {
+  /** Arms this leaf as a drag source. */
+  draggable?: boolean;
+  /**
+   * Arms this leaf as a drop target: `true` (or the explicit `"widget"`)
+   * for the leaf as a whole, `"rows"` to address whichever row the
+   * pointer lands on -- `onDragOver`'s/`onDrop`'s own `targetIdx`.
+   */
+  dropTarget?: DropTargetValue;
+  /** An arbitrary string tag a binding reads back off the drag this leaf starts. */
+  dragPayloadKind?: string;
+  /**
+   * Fires once a drag starts on this leaf (`DragGestureWireEvent::DragStarted`).
+   * `indices` is this leaf's full current multi-selection when the pressed
+   * row was already part of it, else just the pressed row.
+   */
+  onDragStart?: (indices: number[]) => void;
+  /**
+   * Fires each time the pointer enters this leaf while a drag from
+   * elsewhere is still armed (`DragGestureWireEvent::DragOver`), once per
+   * target change rather than on every `MouseMoved` pixel. `targetIdx` is
+   * the row under the pointer, or `null` for a `dropTarget: "widget"` leaf
+   * (or any other non-row sub-part).
+   */
+  onDragOver?: (targetIdx: number | null, modifiers: Modifiers) => void;
+  /**
+   * Fires once, on release over this leaf while it is a valid drop target
+   * (`DragGestureWireEvent::Dropped`). `sourceId` is the dragged leaf's own
+   * id, `indices` its dragged selection, `targetIdx` the row the gesture
+   * landed on here -- the same address `onDragOver`'s own carries.
+   */
+  onDrop?: (sourceId: string, indices: number[], targetIdx: number | null, modifiers: Modifiers) => void;
+}
+
+/**
+ * Merges `draggable`/`dropTarget`/`dragPayloadKind` into a leaf's own
+ * outer wire object, in place, as siblings of `id` and the one
+ * widget-kind key -- the shape the wire decoder's `LeafCommon` requires
+ * for all three keys. Leaf-only: a container (`Split`/`Column`/`Row`/
+ * `Tabs`/`SidebarPanel`/`Scroll`/`split_tree`/`grid`) rejects any of them
+ * with a hard decode error, so this is only ever called from a leaf
+ * node's own `build`.
+ */
+function dragRoleWire(wire: Record<string, unknown>, options: DragRoleOptions): void {
+  if (options.draggable !== undefined) wire.draggable = options.draggable;
+  if (options.dropTarget !== undefined) wire.drop_target = options.dropTarget;
+  if (options.dragPayloadKind !== undefined) wire.drag_payload_kind = options.dragPayloadKind;
+}
+
+/**
+ * The `on_drag_start`/`on_drag_over`/`on_drop` trio {@link
+ * DragRoleOptions} carries, as a {@link callbacksFrom}-shaped fragment --
+ * shared across every leaf constructor that mixes it in, rather than each
+ * one repeating the same three lines.
+ */
+function dragRoleCallbacks(options: DragRoleOptions): Record<string, AnyCallback | undefined> {
+  return {
+    on_drag_start: options.onDragStart as AnyCallback | undefined,
+    on_drag_over: options.onDragOver as AnyCallback | undefined,
+    on_drop: options.onDrop as AnyCallback | undefined,
+  };
 }
 
 // --- composition: split / column / row / sidebarPanel / scroll / tabs -----
@@ -553,7 +624,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
  */
 export type TableSort = [number, boolean] | [number, SortDirection];
 
-export interface TableOptions extends LayoutOptions {
+export interface TableOptions extends LayoutOptions, DragRoleOptions {
   id?: string;
   /** The cursor row (`selected_idx`). */
   selected?: number;
@@ -636,6 +707,11 @@ function nextSortAscending(sort: [number, SortDirection] | null, col: number): b
  * `selectedIndices` to paint it. `onContextMenu(idx, position)` fires on a
  * right-click (`ContextMenuRequested`), and `onClick(idx, button)` on a
  * middle or back/forward press (`RowClicked`).
+ *
+ * `draggable: true` arms this table as a drag source, `dropTarget: true`/
+ * `"rows"` as a drop target -- see {@link DragRoleOptions} for
+ * `onDragStart`/`onDragOver`/`onDrop`, the generic gesture surface mixed
+ * into every node constructor that accepts it.
  */
 export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], options: TableOptions = {}): Node {
   const {
@@ -682,7 +758,9 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     if (columnOverrides !== undefined) table.column_overrides = columnOverrides;
     if (footer !== undefined) table.footer = footer;
     if (window !== undefined) table.items_window = window;
-    return { id: nodeId, data_table: table };
+    const wire: Record<string, unknown> = { id: nodeId, data_table: table };
+    dragRoleWire(wire, options);
+    return wire;
   }
 
   const headerClick =
@@ -702,11 +780,12 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     on_selection: onSelection as AnyCallback | undefined,
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_click: onClick as AnyCallback | undefined,
+    ...dragRoleCallbacks(options),
   });
   return sized({ kind: "data_table", id, callbacks, children: {}, build }, options);
 }
 
-export interface TreeTableOptions extends LayoutOptions {
+export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
   id?: string;
   /** Pins the selected node from app state. */
   selectedId?: string;
@@ -794,6 +873,10 @@ export interface TreeTableOptions extends LayoutOptions {
  * for more through `onRowsRequested(start, count)` (`RowsRequested`) and
  * the app re-renders with that slice and `window: { start, ... }`, the
  * same protocol `Table`'s own `window` follows.
+ *
+ * `draggable`/`dropTarget`/`onDragStart`/`onDragOver`/`onDrop` are the
+ * same generic drag-gesture surface `Table`'s own documents -- see
+ * {@link DragRoleOptions}.
  */
 export function TreeTable(
   columns: ColumnDescriptor[],
@@ -846,7 +929,9 @@ export function TreeTable(
     if (sortOverride !== undefined) payload.sort_override = sortOverride;
     if (striped !== undefined) payload.striped = striped;
     if (window !== undefined) payload.items_window = window;
-    return { id: nodeId, tree_table_controller: payload };
+    const wire: Record<string, unknown> = { id: nodeId, tree_table_controller: payload };
+    dragRoleWire(wire, options);
+    return wire;
   }
 
   const callbacks = callbacksFrom({
@@ -859,11 +944,12 @@ export function TreeTable(
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_column_resized: onColumnResized as AnyCallback | undefined,
     on_rows_requested: onRowsRequested as AnyCallback | undefined,
+    ...dragRoleCallbacks(options),
   });
   return sized({ kind: "tree_table_controller", id, callbacks, children: {}, build }, options);
 }
 
-export interface ListOptions extends LayoutOptions {
+export interface ListOptions extends LayoutOptions, DragRoleOptions {
   id?: string;
   /**
    * The row index to render as selected -- defaults to `0`, the same as
@@ -896,6 +982,10 @@ export interface ListOptions extends LayoutOptions {
  * (`ContextMenuRequested`) and `onClick(idx, button)` on a middle or
  * back/forward press (`ItemClicked`). `KeyPressed` falls through to
  * `onEvent`.
+ *
+ * `draggable`/`dropTarget`/`onDragStart`/`onDragOver`/`onDrop` are the
+ * same generic drag-gesture surface `Table`'s own documents -- see
+ * {@link DragRoleOptions}.
  */
 export function List(items: ListItemDescriptor[], options: ListOptions = {}): Node {
   const {
@@ -920,7 +1010,9 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     };
     if (title !== undefined) payload.title = title;
     if (bordered !== undefined) payload.bordered = bordered;
-    return { id: nodeId, list: payload };
+    const wire: Record<string, unknown> = { id: nodeId, list: payload };
+    dragRoleWire(wire, options);
+    return wire;
   }
 
   const callbacks = callbacksFrom({
@@ -929,11 +1021,12 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     on_selection: onSelection as AnyCallback | undefined,
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_click: onClick as AnyCallback | undefined,
+    ...dragRoleCallbacks(options),
   });
   return sized({ kind: "list", id, callbacks, children: {}, build }, options);
 }
 
-export interface IconGridOptions extends LayoutOptions {
+export interface IconGridOptions extends LayoutOptions, DragRoleOptions {
   id?: string;
   /**
    * The tile index to render as selected -- defaults to `0`, the same as
@@ -966,6 +1059,10 @@ export interface IconGridOptions extends LayoutOptions {
  * `onContextMenu(idx, position)` fires on a right-click or the Menu key /
  * Shift+F10 on the selected tile (`ContextMenuRequested`). `KeyPressed`
  * falls through to `onEvent`.
+ *
+ * `draggable`/`dropTarget`/`onDragStart`/`onDragOver`/`onDrop` are the
+ * same generic drag-gesture surface `Table`'s own documents -- see
+ * {@link DragRoleOptions}.
  */
 export function IconGrid(items: IconGridItemDescriptor[], options: IconGridOptions = {}): Node {
   const { id = null, selected, tileSize, hasFocus = false, onSelect, onActivate, onContextMenu } = options;
@@ -978,13 +1075,16 @@ export function IconGrid(items: IconGridItemDescriptor[], options: IconGridOptio
       has_focus: hasFocus,
     };
     if (tileSize !== undefined) payload.tile_size = tileSize;
-    return { id: nodeId, icon_grid: payload };
+    const wire: Record<string, unknown> = { id: nodeId, icon_grid: payload };
+    dragRoleWire(wire, options);
+    return wire;
   }
 
   const callbacks = callbacksFrom({
     on_select: onSelect as AnyCallback | undefined,
     on_activate: onActivate as AnyCallback | undefined,
     on_context_menu: onContextMenu as AnyCallback | undefined,
+    ...dragRoleCallbacks(options),
   });
   return sized({ kind: "icon_grid", id, callbacks, children: {}, build }, options);
 }

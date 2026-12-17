@@ -1255,6 +1255,54 @@ export class App {
   }
 
   /**
+   * `DragGestureWireEvent`'s own wire shape -- flat and tagged by its own
+   * `kind` (`"drag_started"` / `"drag_over"` / `"dropped"` /
+   * `"drag_cancelled"`), unlike every {@link CONTAINER_EVENT_MAP} entry's
+   * `{"<Container>": [id, {<variant>: ...}]}` shape, since this event's
+   * `id` names whichever leaf the gesture currently concerns -- the
+   * `draggable=true` source on `"drag_started"`, the `drop_target`
+   * leaf the pointer is currently over on `"drag_over"`, or `source_id`/
+   * `target_id` on `"dropped"` once the gesture names both ends at once.
+   * `onDragStart(indices)` is looked up on `id` (the drag's source);
+   * `onDragOver(targetIdx, modifiers)` on `id` again (this time the
+   * hovered target -- `"drag_over"` carries no source id of its own, only
+   * `GestureDrag`'s internal state remembers which leaf is being
+   * dragged); `onDrop(sourceId, indices, targetIdx, modifiers)` on
+   * `target_id` -- see {@link DragGestureWireEvent}'s own doc for what
+   * each field means.
+   * `"drag_cancelled"` has no typed callback yet, so it falls through
+   * unclaimed to `onEvent` like any other event with none.
+   */
+  private _dispatchDragGesture(obj: Record<string, unknown>): boolean {
+    const kind = obj.kind;
+    if (kind === "drag_started") {
+      const callback = this._registry[obj.id as string]?.on_drag_start;
+      if (callback === undefined) {
+        return false;
+      }
+      this._invokeCallback(callback, obj.indices);
+      return true;
+    }
+    if (kind === "drag_over") {
+      const callback = this._registry[obj.id as string]?.on_drag_over;
+      if (callback === undefined) {
+        return false;
+      }
+      this._invokeCallback(callback, obj.target_idx ?? null, obj.modifiers);
+      return true;
+    }
+    if (kind === "dropped") {
+      const callback = this._registry[obj.target_id as string]?.on_drop;
+      if (callback === undefined) {
+        return false;
+      }
+      this._invokeCallback(callback, obj.source_id, obj.indices, obj.target_idx ?? null, obj.modifiers);
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Tries every node-callback dispatch path in turn; `true` means the event
    * was claimed -- a callback ran, or (see `_dispatchButtonClicked`) it is
    * the semantic twin of one that does -- so `_handle` must not also call
@@ -1352,6 +1400,17 @@ export class App {
         return true;
       }
       return false;
+    }
+
+    // `DragGestureWireEvent` is the only event reaching this method tagged
+    // by a flat top-level `kind` rather than wrapped under its own
+    // container key -- a new event shape that also uses `kind` as a
+    // top-level key would collide with this check.
+    if (
+      "kind" in obj &&
+      (obj.kind === "drag_started" || obj.kind === "drag_over" || obj.kind === "dropped")
+    ) {
+      return this._dispatchDragGesture(obj);
     }
 
     // A windowed widget asking for another slice of its rows: a top-level
