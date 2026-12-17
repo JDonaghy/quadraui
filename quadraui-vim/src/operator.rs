@@ -1,9 +1,9 @@
 //! Operator-pending grammar: `[count]["x]operator[count]motion`, composing
-//! `d`/`y` with the cursor motions in [`crate::motion`] to produce
-//! [`Edit`]s through [`TextBuffer::apply`] — plus their shortcuts (`x`/`X`/
-//! `D`/`Y`) and put (`p`/`P`/`gp`/`gP`). `c`/`s`/`~`/`gu`/`gU`/`>`/`<`/`=`
-//! and operator + text object (`diw`, `ci(`, …) are later work (#3491,
-//! #3492); `Ctrl-A`/`Ctrl-X` is #3493.
+//! `d`/`y`/`c`/`g~`/`gu`/`gU`/`g?`/`<`/`>`/`=` with the cursor motions in
+//! [`crate::motion`] to produce [`Edit`]s through [`TextBuffer::apply`] —
+//! plus their shortcuts (`x`/`X`/`D`/`Y`) and put (`p`/`P`/`gp`/`gP`).
+//! Operator + text object (`diw`, `ci(`, …) is later work (#3492);
+//! `Ctrl-A`/`Ctrl-X` is #3493.
 //!
 //! Vim's own motion-type rules (`:h exclusive`, `:h inclusive`,
 //! `:h linewise`) decide how a motion's landing position becomes a range:
@@ -17,6 +17,15 @@
 //! `v`/`V`/`Ctrl-V` forcing a pending operator's motion mode (`:h o_v`) and
 //! a blockwise register's own put aren't implemented yet — see
 //! `KNOWN_DEVIATIONS` in `tests/conformance.rs`.
+//!
+//! `c` (change), `g~`/`gu`/`gU`/`g?` (case) and `<`/`>`/`=` (shift/indent)
+//! are later operators (`crate::operator_change`, `crate::operator_case`,
+//! `crate::operator_shift_join`) that reuse this module's motion-range
+//! dispatch ([`handle_operator_motion`]/[`handle_operator_g_key`]/
+//! [`handle_operator_find_char`]) and its two range primitives
+//! ([`apply_charwise`]/[`apply_linewise`]) rather than re-deriving a
+//! motion's range themselves — each just adds an [`Op`] variant and a match
+//! arm in those two primitives.
 
 use quadraui_text::{Edit, EditError, Effect, Key, Pos, Range, RegisterStore, TextBuffer};
 
@@ -24,11 +33,32 @@ use crate::engine::{HostContext, VimEngine};
 use crate::motion::{self, FindKind};
 use crate::register;
 
-/// `d`/`y` — the two operators this slice implements.
+/// Every charwise/linewise operator this crate implements, each combined
+/// with a motion through the same dispatch ([`handle_operator_motion`] and
+/// friends) and the same two range primitives ([`apply_charwise`]/
+/// [`apply_linewise`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Op {
     Delete,
     Yank,
+    /// `c` — delete then enter Insert at the range's start
+    /// (`crate::operator_change`).
+    Change,
+    /// `g~` — toggle case (`crate::operator_case`).
+    CaseToggle,
+    /// `gu` — lowercase (`crate::operator_case`).
+    CaseLower,
+    /// `gU` — uppercase (`crate::operator_case`).
+    CaseUpper,
+    /// `g?` — ROT13 (`crate::operator_case`).
+    Rot13,
+    /// `<` — shift left (`crate::operator_shift_join`).
+    ShiftLeft,
+    /// `>` — shift right (`crate::operator_shift_join`).
+    ShiftRight,
+    /// `=` — host-owned reindent; emits `Effect::HostCommand` and makes no
+    /// buffer edit of its own (`crate::operator_shift_join`).
+    HostIndent,
 }
 
 impl Op {
@@ -36,7 +66,22 @@ impl Op {
         match self {
             Op::Delete => 'd',
             Op::Yank => 'y',
+            Op::Change => 'c',
+            Op::CaseToggle => '~',
+            Op::CaseLower => 'u',
+            Op::CaseUpper => 'U',
+            Op::Rot13 => '?',
+            Op::ShiftLeft => '<',
+            Op::ShiftRight => '>',
+            Op::HostIndent => '=',
         }
+    }
+
+    /// Whether this operator is always linewise regardless of its motion's
+    /// own type (`:h <`) — `<`/`>`/`=`, unlike every other [`Op`], which
+    /// keep their motion's natural charwise/linewise shape.
+    fn always_linewise(self) -> bool {
+        matches!(self, Op::ShiftLeft | Op::ShiftRight | Op::HostIndent)
     }
 }
 
@@ -57,7 +102,7 @@ fn combine_counts(a: Option<usize>, b: Option<usize>) -> usize {
     a.unwrap_or(1) * b.unwrap_or(1)
 }
 
-fn order(a: Pos, b: Pos) -> (Pos, Pos) {
+pub(crate) fn order(a: Pos, b: Pos) -> (Pos, Pos) {
     if a <= b {
         (a, b)
     } else {
@@ -65,7 +110,7 @@ fn order(a: Pos, b: Pos) -> (Pos, Pos) {
     }
 }
 
-fn order_lines(a: usize, b: usize) -> (usize, usize) {
+pub(crate) fn order_lines(a: usize, b: usize) -> (usize, usize) {
     if a <= b {
         (a, b)
     } else {
@@ -76,18 +121,18 @@ fn order_lines(a: usize, b: usize) -> (usize, usize) {
 /// One `char` past `pos` on its own line — turns a motion's *inclusive*
 /// landing character (`e`, `$`, `%`, `f`/`t`, `ge`, `g_`, …) into the
 /// exclusive-end [`apply_charwise`] expects.
-fn step_right<B: TextBuffer + ?Sized>(buf: &B, pos: Pos) -> Pos {
+pub(crate) fn step_right<B: TextBuffer + ?Sized>(buf: &B, pos: Pos) -> Pos {
     Pos::new(pos.line, (pos.col + 1).min(buf.line_len(pos.line)))
 }
 
-fn clamp_cursor_col<B: TextBuffer + ?Sized>(buf: &B, pos: Pos) -> Pos {
+pub(crate) fn clamp_cursor_col<B: TextBuffer + ?Sized>(buf: &B, pos: Pos) -> Pos {
     let max = buf.line_len(pos.line).saturating_sub(1);
     Pos::new(pos.line, pos.col.min(max))
 }
 
 /// The text a [`Range`] spans, lines joined with `\n` (never the buffer's
 /// own trailing line separator — [`TextBuffer::line`] never includes one).
-fn text_in_range<B: TextBuffer + ?Sized>(buf: &B, range: Range) -> String {
+pub(crate) fn text_in_range<B: TextBuffer + ?Sized>(buf: &B, range: Range) -> String {
     let Range { start, end } = range;
     if start.line == end.line {
         return buf
@@ -120,7 +165,7 @@ fn text_in_range<B: TextBuffer + ?Sized>(buf: &B, range: Range) -> String {
 /// The text of lines `start..=end`, each followed by `\n` — Vim's linewise
 /// register convention (`:h linewise`), which always ends in a newline even
 /// for a single line.
-fn text_of_lines<B: TextBuffer + ?Sized>(buf: &B, start: usize, end: usize) -> String {
+pub(crate) fn text_of_lines<B: TextBuffer + ?Sized>(buf: &B, start: usize, end: usize) -> String {
     let mut out = String::new();
     for l in start..=end {
         if let Some(line) = buf.line(l) {
@@ -136,7 +181,11 @@ fn text_of_lines<B: TextBuffer + ?Sized>(buf: &B, start: usize, end: usize) -> S
 /// instead) so no extra blank line is left behind — deleting every line
 /// collapses to the one empty line [`TextBuffer::line_count`] always
 /// guarantees.
-fn delete_lines<B: TextBuffer>(buf: &mut B, start: usize, end: usize) -> Result<(), EditError> {
+pub(crate) fn delete_lines<B: TextBuffer>(
+    buf: &mut B,
+    start: usize,
+    end: usize,
+) -> Result<(), EditError> {
     let last = buf.line_count().saturating_sub(1);
     let range = if end < last {
         Range::new(Pos::new(start, 0), Pos::new(end + 1, 0))
@@ -170,9 +219,11 @@ fn delete_lines<B: TextBuffer>(buf: &mut B, start: usize, end: usize) -> Result<
 /// even when the deleted text sits on one line — unlike every other
 /// charwise motion, where that only happens once the text itself spans a
 /// newline.
-fn apply_charwise<B: TextBuffer, R: RegisterStore>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_charwise<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
+    ctx: &HostContext,
     reg: &mut R,
     pending: Pending,
     range: Range,
@@ -183,6 +234,18 @@ fn apply_charwise<B: TextBuffer, R: RegisterStore>(
     if lo >= hi {
         return Vec::new();
     }
+    if pending.op.always_linewise() {
+        // `:h <`: `<`/`>`/`=` act on every line their motion's range
+        // touches, never a partial line — skip the exclusive/inclusive
+        // adjustment below entirely and hand the whole span to
+        // `apply_linewise` as lines.
+        let end_line = if hi.col == 0 && hi.line > lo.line {
+            hi.line - 1
+        } else {
+            hi.line
+        };
+        return apply_linewise(engine, buf, ctx, reg, pending, lo.line, end_line);
+    }
     engine.curswant = None;
     // `:h exclusive-linewise`: an exclusive motion whose end lands exactly
     // at column 0 of a line becomes linewise when the start was at or
@@ -191,13 +254,14 @@ fn apply_charwise<B: TextBuffer, R: RegisterStore>(
     if !inclusive && hi.col == 0 && hi.line > lo.line {
         let fnb = motion::first_non_blank(buf, lo.line);
         if lo.col <= fnb.col {
-            return apply_linewise(engine, buf, reg, pending, lo.line, hi.line - 1);
+            return apply_linewise(engine, buf, ctx, reg, pending, lo.line, hi.line - 1);
         }
         let prev = hi.line - 1;
         let prev_len = buf.line_len(prev);
         return apply_charwise(
             engine,
             buf,
+            ctx,
             reg,
             pending,
             Range::new(lo, Pos::new(prev, prev_len)),
@@ -229,6 +293,26 @@ fn apply_charwise<B: TextBuffer, R: RegisterStore>(
             effects.push(Effect::UndoGroupEnd);
             effects
         }
+        Op::Change => {
+            // No `UndoGroupBegin`/`UndoGroupEnd` pair of its own: the one
+            // `begin_change_insert` opens is the group that stays open
+            // until `<Esc>` — see `crate::operator_change`'s module doc.
+            let mut effects =
+                register::record_delete(reg, pending.register, &text, false, multiline);
+            if buf.apply(Edit::delete(range)).is_ok() {
+                let target = Pos::new(lo.line, lo.col.min(buf.line_len(lo.line)));
+                effects.extend(crate::operator_change::begin_change_insert(
+                    engine, buf, target,
+                ));
+            }
+            effects
+        }
+        Op::CaseToggle | Op::CaseLower | Op::CaseUpper | Op::Rot13 => {
+            crate::operator_case::apply_case_charwise(engine, buf, pending.op, range, &text)
+        }
+        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent => {
+            unreachable!("Op::always_linewise redirects to apply_linewise before this match")
+        }
     }
 }
 
@@ -238,6 +322,7 @@ fn apply_charwise<B: TextBuffer, R: RegisterStore>(
 fn apply_linewise<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
+    ctx: &HostContext,
     reg: &mut R,
     pending: Pending,
     start_line: usize,
@@ -274,6 +359,36 @@ fn apply_linewise<B: TextBuffer, R: RegisterStore>(
             effects.push(Effect::UndoGroupEnd);
             effects
         }
+        Op::Change => {
+            // Plain linewise `c` + motion (`cj`, `cG`, `c}` redirected here
+            // by `:h exclusive-linewise`, …) clears the whole span down to
+            // one blank line with *no* indent preserved — only the literal
+            // doubled `cc`/`S` keep it (`crate::operator_change::change_lines`,
+            // intercepted in `handle_operator_motion` before this is ever
+            // reached for them).
+            let mut effects = register::record_delete(reg, pending.register, &text, true, true);
+            if crate::operator_change::clear_lines_to_one(buf, start_line, end_line).is_ok() {
+                let target = Pos::new(start_line, 0);
+                effects.extend(crate::operator_change::begin_change_insert(
+                    engine, buf, target,
+                ));
+            }
+            effects
+        }
+        Op::CaseToggle | Op::CaseLower | Op::CaseUpper | Op::Rot13 => {
+            crate::operator_case::apply_case_linewise(
+                engine, buf, pending.op, start_line, end_line, &text,
+            )
+        }
+        Op::ShiftLeft | Op::ShiftRight => crate::operator_shift_join::shift_lines(
+            engine,
+            buf,
+            ctx,
+            start_line,
+            end_line,
+            pending.op == Op::ShiftRight,
+        ),
+        Op::HostIndent => crate::operator_shift_join::host_indent(start_line, end_line),
     }
 }
 
@@ -284,6 +399,7 @@ fn apply_linewise<B: TextBuffer, R: RegisterStore>(
 fn apply_doubled<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
+    ctx: &HostContext,
     reg: &mut R,
     pending: Pending,
     count: usize,
@@ -294,7 +410,7 @@ fn apply_doubled<B: TextBuffer, R: RegisterStore>(
         return Vec::new();
     }
     let end = (line + count.saturating_sub(1)).min(last);
-    apply_linewise(engine, buf, reg, pending, line, end)
+    apply_linewise(engine, buf, ctx, reg, pending, line, end)
 }
 
 // ---------------------------------------------------------------------
@@ -323,7 +439,23 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
     let pos = engine.primary_pos();
 
     if c == pending.op.key() {
-        return apply_doubled(engine, buf, reg, pending, count);
+        // `cc` (unlike every other doubled operator here) keeps its first
+        // line's indent — `crate::operator_change::change_lines` owns that,
+        // not the generic `apply_doubled` + `apply_linewise::Op::Change`
+        // path (which plain linewise `c` + motion, e.g. `cj`/`c}`, still
+        // goes through and does *not* keep the indent).
+        return if pending.op == Op::Change {
+            crate::operator_change::change_lines(engine, buf, ctx, reg, count, pending.register)
+        } else {
+            apply_doubled(engine, buf, ctx, reg, pending, count)
+        };
+    }
+
+    // `:h cw`: a change starting on a non-blank acts like `ce`, not `de` —
+    // intercepted ahead of the generic `'w'`/`'W'` dispatch below, which is
+    // `dw`/`yw`'s shape.
+    if pending.op == Op::Change && matches!(c, 'w' | 'W') {
+        return crate::operator_change::handle_cw(engine, buf, ctx, reg, pending, count, c == 'W');
     }
 
     match c {
@@ -340,13 +472,23 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         'w' | 'W' => apply_word_forward(engine, buf, ctx, reg, pending, count, c == 'W'),
         'b' | 'B' => {
             let to = motion::word_backward(buf, ctx, pos, count, c == 'B');
-            apply_charwise(engine, buf, reg, pending, Range::new(to, pos), false, false)
+            apply_charwise(
+                engine,
+                buf,
+                ctx,
+                reg,
+                pending,
+                Range::new(to, pos),
+                false,
+                false,
+            )
         }
         'e' | 'E' => {
             let to = motion::word_end(buf, ctx, pos, count, c == 'E');
             apply_charwise(
                 engine,
                 buf,
+                ctx,
                 reg,
                 pending,
                 Range::new(pos, step_right(buf, to)),
@@ -357,6 +499,7 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         '0' => apply_charwise(
             engine,
             buf,
+            ctx,
             reg,
             pending,
             Range::new(Pos::new(pos.line, 0), pos),
@@ -365,7 +508,16 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         ),
         '^' => {
             let (lo, hi) = order(motion::first_non_blank(buf, pos.line), pos);
-            apply_charwise(engine, buf, reg, pending, Range::new(lo, hi), false, false)
+            apply_charwise(
+                engine,
+                buf,
+                ctx,
+                reg,
+                pending,
+                Range::new(lo, hi),
+                false,
+                false,
+            )
         }
         '$' => {
             let Some(end) = motion::line_end(buf, pos, count) else {
@@ -374,6 +526,7 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
             apply_charwise(
                 engine,
                 buf,
+                ctx,
                 reg,
                 pending,
                 Range::new(pos, step_right(buf, end)),
@@ -384,11 +537,29 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         '|' => {
             let to = motion::column(buf, ctx, pos, count);
             let (lo, hi) = order(pos, to);
-            apply_charwise(engine, buf, reg, pending, Range::new(lo, hi), false, false)
+            apply_charwise(
+                engine,
+                buf,
+                ctx,
+                reg,
+                pending,
+                Range::new(lo, hi),
+                false,
+                false,
+            )
         }
         'h' => {
             let to = motion::left(buf, ctx, pos, count, "h");
-            apply_charwise(engine, buf, reg, pending, Range::new(to, pos), false, false)
+            apply_charwise(
+                engine,
+                buf,
+                ctx,
+                reg,
+                pending,
+                Range::new(to, pos),
+                false,
+                false,
+            )
         }
         'l' => {
             // Operator-pending `l` isn't clamped to the last valid cursor
@@ -399,6 +570,7 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
             apply_charwise(
                 engine,
                 buf,
+                ctx,
                 reg,
                 pending,
                 Range::new(pos, end),
@@ -412,21 +584,21 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
                 return Vec::new();
             }
             let end = (pos.line + count).min(last);
-            apply_linewise(engine, buf, reg, pending, pos.line, end)
+            apply_linewise(engine, buf, ctx, reg, pending, pos.line, end)
         }
         'k' => {
             if pos.line == 0 {
                 return Vec::new();
             }
             let start = pos.line.saturating_sub(count);
-            apply_linewise(engine, buf, reg, pending, start, pos.line)
+            apply_linewise(engine, buf, ctx, reg, pending, start, pos.line)
         }
         'G' => {
             let target = motion_count
                 .map(|n| n.saturating_sub(1).min(buf.line_count().saturating_sub(1)))
                 .unwrap_or_else(|| buf.line_count().saturating_sub(1));
             let (start, end) = order_lines(pos.line, target);
-            apply_linewise(engine, buf, reg, pending, start, end)
+            apply_linewise(engine, buf, ctx, reg, pending, start, end)
         }
         '%' => {
             let Some(end) = motion::match_pair(buf, pos) else {
@@ -438,6 +610,7 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
             apply_charwise(
                 engine,
                 buf,
+                ctx,
                 reg,
                 pending,
                 Range::new(lo, step_right(buf, hi)),
@@ -450,7 +623,16 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
                 return Vec::new();
             };
             let (lo, hi) = order(pos, to);
-            apply_charwise(engine, buf, reg, pending, Range::new(lo, hi), false, false)
+            apply_charwise(
+                engine,
+                buf,
+                ctx,
+                reg,
+                pending,
+                Range::new(lo, hi),
+                false,
+                false,
+            )
         }
         '{' | '}' => {
             // `{`/`}` are exclusive motions (`:h exclusive`), not linewise —
@@ -461,7 +643,16 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
                 return Vec::new();
             };
             let (lo, hi) = order(pos, to);
-            apply_charwise(engine, buf, reg, pending, Range::new(lo, hi), false, false)
+            apply_charwise(
+                engine,
+                buf,
+                ctx,
+                reg,
+                pending,
+                Range::new(lo, hi),
+                false,
+                false,
+            )
         }
         _ => Vec::new(),
     }
@@ -472,16 +663,21 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
 /// crossing into the next one (`:h word-motions`) — [`motion::fwd_word`]'s
 /// own `eol` flag, called directly rather than through
 /// [`motion::word_forward`] (which always crosses).
-fn apply_word_forward<B: TextBuffer, R: RegisterStore>(
-    engine: &mut VimEngine,
-    buf: &mut B,
+/// `w`/`W`'s own range for an operator starting at `pos` — the *last*
+/// word-step of a multi-count motion stops at the end of the line it
+/// started on instead of crossing into the next one (`:h word-motions`),
+/// unlike plain motion `w`/[`motion::word_forward`] (which always
+/// crosses) — [`motion::fwd_word`]'s own `eol` flag, called directly.
+/// Exposed for [`crate::operator_change::handle_cw`]'s own "on whitespace"
+/// branch, which needs this exact range before deciding whether `cw`
+/// should fall back to consuming straight to the buffer's end instead.
+pub(crate) fn word_forward_end<B: TextBuffer + ?Sized>(
+    buf: &B,
     ctx: &HostContext,
-    reg: &mut R,
-    pending: Pending,
+    pos: Pos,
     count: usize,
     big: bool,
-) -> Vec<Effect> {
-    let pos = engine.primary_pos();
+) -> Pos {
     let mut end = {
         let t = motion::Text::new(buf);
         let kw = motion::Keyword::parse(&ctx.iskeyword);
@@ -501,9 +697,24 @@ fn apply_word_forward<B: TextBuffer, R: RegisterStore>(
             end = Pos::new(prev, prev_len);
         }
     }
+    end
+}
+
+fn apply_word_forward<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    pending: Pending,
+    count: usize,
+    big: bool,
+) -> Vec<Effect> {
+    let pos = engine.primary_pos();
+    let end = word_forward_end(buf, ctx, pos, count, big);
     apply_charwise(
         engine,
         buf,
+        ctx,
         reg,
         pending,
         Range::new(pos, end),
@@ -528,13 +739,22 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
     };
     let pos = engine.primary_pos();
     let n = count.unwrap_or(1);
+    // `g~g~`/`gugu`/`gUgU`/`g?g?`: the alternate spelling of a case
+    // operator's doubled form (`:h g~~`) — same effect as typing the
+    // operator's own key twice in a row (`g~~`), which
+    // `handle_operator_motion`'s own doubled check already covers; this is
+    // the other way to spell it, reached through the `g` prefix again
+    // instead.
+    if c == pending.op.key() {
+        return apply_doubled(engine, buf, ctx, reg, pending, n);
+    }
     match c {
         'g' => {
             let target = count
                 .map(|n| n.saturating_sub(1).min(buf.line_count().saturating_sub(1)))
                 .unwrap_or(0);
             let (start, end) = order_lines(pos.line, target);
-            apply_linewise(engine, buf, reg, pending, start, end)
+            apply_linewise(engine, buf, ctx, reg, pending, start, end)
         }
         'e' | 'E' => {
             let to = motion::word_end_backward(buf, ctx, pos, n, c == 'E');
@@ -544,6 +764,7 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
             apply_charwise(
                 engine,
                 buf,
+                ctx,
                 reg,
                 pending,
                 Range::new(to, step_right(buf, pos)),
@@ -559,6 +780,7 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
             apply_charwise(
                 engine,
                 buf,
+                ctx,
                 reg,
                 pending,
                 Range::new(lo, step_right(buf, hi)),
@@ -574,9 +796,11 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
 /// `dt{char}`, `dT{char}` and their `y` equivalents. `count` already
 /// combines the operator's own count with whatever was typed before the
 /// find key.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_operator_find_char<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
+    ctx: &HostContext,
     reg: &mut R,
     pending: Pending,
     kind: FindKind,
@@ -595,15 +819,23 @@ pub(crate) fn handle_operator_find_char<B: TextBuffer, R: RegisterStore>(
         FindKind::Forward | FindKind::TillForward => apply_charwise(
             engine,
             buf,
+            ctx,
             reg,
             pending,
             Range::new(pos, step_right(buf, to)),
             true,
             false,
         ),
-        FindKind::Backward | FindKind::TillBackward => {
-            apply_charwise(engine, buf, reg, pending, Range::new(to, pos), false, false)
-        }
+        FindKind::Backward | FindKind::TillBackward => apply_charwise(
+            engine,
+            buf,
+            ctx,
+            reg,
+            pending,
+            Range::new(to, pos),
+            false,
+            false,
+        ),
     }
 }
 
@@ -942,7 +1174,14 @@ mod tests {
         let mut buf = VecBuffer::from_text("a\nb");
         let mut reg = SpyStore::default();
         let mut engine = VimEngine::new();
-        apply_doubled(&mut engine, &mut buf, &mut reg, pending(Op::Yank), 1);
+        apply_doubled(
+            &mut engine,
+            &mut buf,
+            &HostContext::default(),
+            &mut reg,
+            pending(Op::Yank),
+            1,
+        );
         assert_eq!(reg.get_register('"'), Some(("a\n".to_string(), true)));
         put(
             &mut engine,
@@ -967,6 +1206,7 @@ mod tests {
         apply_doubled(
             &mut engine,
             &mut buf,
+            &HostContext::default(),
             &mut reg,
             Pending {
                 op: Op::Delete,
