@@ -355,7 +355,7 @@ impl VimEngine {
     /// Closes an active Insert/Replace session's undo group immediately,
     /// without the rest of a normal `<Esc>` (replaying a count/`.`'s
     /// further repeats, stripping a stale autoindent, recording
-    /// [`Self::last_change`] for `.`) — for a host abandoning this engine
+    /// the last change for `.`) — for a host abandoning this engine
     /// outright (a runtime keymap switch away from vim), not an ordinary
     /// session end. Returns `Effect::UndoGroupEnd` plus the mode's
     /// `ModeChanged` back to Normal when a session was open; an empty list
@@ -472,7 +472,7 @@ impl VimEngine {
 
     /// Whether the next key in Normal mode would continue an in-progress
     /// command rather than start a fresh one: a pending `f`/`g` chord
-    /// ([`Self::has_normal_pending`]) or a count prefix already typed
+    /// (`has_normal_pending`) or a count prefix already typed
     /// (`3` before `u`). A host driving this engine through a key or two
     /// of its own, outside [`Self::handle_key_mod`] — `quadraui-editor`'s
     /// `VimKeymap` deciding whether to treat `u`/`Ctrl-R` as its own
