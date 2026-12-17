@@ -1,0 +1,995 @@
+//! Operator-pending grammar: `[count]["x]operator[count]motion`, composing
+//! `d`/`y` with the cursor motions in [`crate::motion`] to produce
+//! [`Edit`]s through [`TextBuffer::apply`] — plus their shortcuts (`x`/`X`/
+//! `D`/`Y`) and put (`p`/`P`/`gp`/`gP`). `c`/`s`/`~`/`gu`/`gU`/`>`/`<`/`=`
+//! and operator + text object (`diw`, `ci(`, …) are later work (#3491,
+//! #3492); `Ctrl-A`/`Ctrl-X` is #3493.
+//!
+//! Vim's own motion-type rules (`:h exclusive`, `:h inclusive`,
+//! `:h linewise`) decide how a motion's landing position becomes a range:
+//! `w`/`b`/`h`/`l`/`0`/`^`/`|`/`(`/`)` are exclusive, `e`/`E`/`ge`/`gE`/
+//! `g_`/`$`/`%`/`f`/`t` are inclusive, and `j`/`k`/`gg`/`G`/`{`/`}` (and the
+//! doubled `dd`/`yy` form) are linewise. [`apply_charwise`] and
+//! [`apply_linewise`] are the two primitives every motion's range funnels
+//! through; [`apply_charwise`] also makes the one adjustment
+//! `:h exclusive-linewise` describes on top of a plain exclusive range.
+//!
+//! `v`/`V`/`Ctrl-V` forcing a pending operator's motion mode (`:h o_v`) and
+//! a blockwise register's own put aren't implemented yet — see
+//! `KNOWN_DEVIATIONS` in `tests/conformance.rs`.
+
+use quadraui_text::{Edit, EditError, Effect, Key, Pos, Range, RegisterStore, TextBuffer};
+
+use crate::engine::{HostContext, VimEngine};
+use crate::motion::{self, FindKind};
+use crate::register;
+
+/// `d`/`y` — the two operators this slice implements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Op {
+    Delete,
+    Yank,
+}
+
+impl Op {
+    fn key(self) -> char {
+        match self {
+            Op::Delete => 'd',
+            Op::Yank => 'y',
+        }
+    }
+}
+
+/// A `d`/`y` waiting for its motion — [`crate::engine::Pending::Operator`]'s
+/// payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pending {
+    pub(crate) op: Op,
+    /// The count typed before the operator (`2` in `2dw`).
+    pub(crate) count: Option<usize>,
+    pub(crate) register: Option<char>,
+}
+
+/// `a * b`, Vim's rule for combining an operator's own count with its
+/// motion's (`2d3w` deletes 6 words) — absent counts default to `1`, not
+/// `0`.
+fn combine_counts(a: Option<usize>, b: Option<usize>) -> usize {
+    a.unwrap_or(1) * b.unwrap_or(1)
+}
+
+fn order(a: Pos, b: Pos) -> (Pos, Pos) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn order_lines(a: usize, b: usize) -> (usize, usize) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+/// One `char` past `pos` on its own line — turns a motion's *inclusive*
+/// landing character (`e`, `$`, `%`, `f`/`t`, `ge`, `g_`, …) into the
+/// exclusive-end [`apply_charwise`] expects.
+fn step_right<B: TextBuffer + ?Sized>(buf: &B, pos: Pos) -> Pos {
+    Pos::new(pos.line, (pos.col + 1).min(buf.line_len(pos.line)))
+}
+
+fn clamp_cursor_col<B: TextBuffer + ?Sized>(buf: &B, pos: Pos) -> Pos {
+    let max = buf.line_len(pos.line).saturating_sub(1);
+    Pos::new(pos.line, pos.col.min(max))
+}
+
+/// The text a [`Range`] spans, lines joined with `\n` (never the buffer's
+/// own trailing line separator — [`TextBuffer::line`] never includes one).
+fn text_in_range<B: TextBuffer + ?Sized>(buf: &B, range: Range) -> String {
+    let Range { start, end } = range;
+    if start.line == end.line {
+        return buf
+            .line(start.line)
+            .map(|l| {
+                l.chars()
+                    .skip(start.col)
+                    .take(end.col - start.col)
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    let mut out = String::new();
+    if let Some(line) = buf.line(start.line) {
+        out.extend(line.chars().skip(start.col));
+    }
+    out.push('\n');
+    for l in (start.line + 1)..end.line {
+        if let Some(line) = buf.line(l) {
+            out.push_str(&line);
+        }
+        out.push('\n');
+    }
+    if let Some(line) = buf.line(end.line) {
+        out.extend(line.chars().take(end.col));
+    }
+    out
+}
+
+/// The text of lines `start..=end`, each followed by `\n` — Vim's linewise
+/// register convention (`:h linewise`), which always ends in a newline even
+/// for a single line.
+fn text_of_lines<B: TextBuffer + ?Sized>(buf: &B, start: usize, end: usize) -> String {
+    let mut out = String::new();
+    for l in start..=end {
+        if let Some(line) = buf.line(l) {
+            out.push_str(&line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Deletes lines `start..=end`, merging with whatever follows `end` (or,
+/// when `end` is the buffer's last line, with whatever precedes `start`
+/// instead) so no extra blank line is left behind — deleting every line
+/// collapses to the one empty line [`TextBuffer::line_count`] always
+/// guarantees.
+fn delete_lines<B: TextBuffer>(buf: &mut B, start: usize, end: usize) -> Result<(), EditError> {
+    let last = buf.line_count().saturating_sub(1);
+    let range = if end < last {
+        Range::new(Pos::new(start, 0), Pos::new(end + 1, 0))
+    } else if start > 0 {
+        Range::new(
+            Pos::new(start - 1, buf.line_len(start - 1)),
+            Pos::new(end, buf.line_len(end)),
+        )
+    } else {
+        Range::new(Pos::new(start, 0), Pos::new(end, buf.line_len(end)))
+    };
+    buf.apply(Edit::delete(range))
+}
+
+// ---------------------------------------------------------------------
+// The two primitives every operator range funnels through.
+// ---------------------------------------------------------------------
+
+/// Applies `pending`'s operator over the charwise range `range` (its `end`
+/// exclusive).
+///
+/// `inclusive` is whether the motion that produced `range` is naturally
+/// inclusive of its last character (already folded into `range.end` by the
+/// caller) — `false` for `w`/`b`/`h`/`l`/`0`/`^`/`|`/`(`/`)`, `true` for
+/// everything already stepped past its landing character with
+/// [`step_right`]. It only matters for the `:h exclusive-linewise`
+/// adjustment below, which applies to exclusive motions alone.
+///
+/// `force_numbered` is `:h registers`'s special case for a handful of
+/// motions (`%` among them) whose delete always shifts the numbered ring
+/// even when the deleted text sits on one line — unlike every other
+/// charwise motion, where that only happens once the text itself spans a
+/// newline.
+fn apply_charwise<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    reg: &mut R,
+    pending: Pending,
+    range: Range,
+    inclusive: bool,
+    force_numbered: bool,
+) -> Vec<Effect> {
+    let Range { start: lo, end: hi } = range;
+    if lo >= hi {
+        return Vec::new();
+    }
+    engine.curswant = None;
+    // `:h exclusive-linewise`: an exclusive motion whose end lands exactly
+    // at column 0 of a line becomes linewise when the start was at or
+    // before the first non-blank of its own line, otherwise stays charwise
+    // but has its end pulled back onto the previous line's last character.
+    if !inclusive && hi.col == 0 && hi.line > lo.line {
+        let fnb = motion::first_non_blank(buf, lo.line);
+        if lo.col <= fnb.col {
+            return apply_linewise(engine, buf, reg, pending, lo.line, hi.line - 1);
+        }
+        let prev = hi.line - 1;
+        let prev_len = buf.line_len(prev);
+        return apply_charwise(
+            engine,
+            buf,
+            reg,
+            pending,
+            Range::new(lo, Pos::new(prev, prev_len)),
+            true,
+            force_numbered,
+        );
+    }
+
+    let text = text_in_range(buf, range);
+    let multiline = force_numbered || text.contains('\n');
+    match pending.op {
+        Op::Yank => {
+            let effects = register::record_yank(reg, pending.register, &text, false);
+            engine.set_primary_cursor(clamp_cursor_col(buf, lo));
+            effects
+        }
+        Op::Delete => {
+            let mut effects = vec![Effect::UndoGroupBegin];
+            effects.extend(register::record_delete(
+                reg,
+                pending.register,
+                &text,
+                false,
+                multiline,
+            ));
+            if buf.apply(Edit::delete(range)).is_ok() {
+                engine.set_primary_cursor(clamp_cursor_col(buf, lo));
+            }
+            effects.push(Effect::UndoGroupEnd);
+            effects
+        }
+    }
+}
+
+/// Applies `pending`'s operator over lines `start_line..=end_line`.
+/// `start_line > end_line` is a no-op (the motion that built them failed to
+/// move anywhere a linewise range could span).
+fn apply_linewise<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    reg: &mut R,
+    pending: Pending,
+    start_line: usize,
+    end_line: usize,
+) -> Vec<Effect> {
+    if start_line > end_line {
+        return Vec::new();
+    }
+    engine.curswant = None;
+    let text = text_of_lines(buf, start_line, end_line);
+    let col = engine.primary_pos().col;
+    match pending.op {
+        Op::Yank => {
+            let effects = register::record_yank(reg, pending.register, &text, true);
+            let line = start_line.min(buf.line_count().saturating_sub(1));
+            let max_col = buf.line_len(line).saturating_sub(1);
+            engine.set_primary_cursor(Pos::new(line, col.min(max_col)));
+            effects
+        }
+        Op::Delete => {
+            let mut effects = vec![Effect::UndoGroupBegin];
+            effects.extend(register::record_delete(
+                reg,
+                pending.register,
+                &text,
+                true,
+                true,
+            ));
+            if delete_lines(buf, start_line, end_line).is_ok() {
+                let line = start_line.min(buf.line_count().saturating_sub(1));
+                let max_col = buf.line_len(line).saturating_sub(1);
+                engine.set_primary_cursor(Pos::new(line, col.min(max_col)));
+            }
+            effects.push(Effect::UndoGroupEnd);
+            effects
+        }
+    }
+}
+
+/// `dd`/`yy`: the doubled form of an operator, linewise over `count` lines
+/// from the cursor. Vim aborts the whole command (touching nothing) when
+/// the cursor is already on the last line and `count` asks for more lines
+/// below it than exist; otherwise it clamps to however many lines remain.
+fn apply_doubled<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    reg: &mut R,
+    pending: Pending,
+    count: usize,
+) -> Vec<Effect> {
+    let line = engine.primary_pos().line;
+    let last = buf.line_count().saturating_sub(1);
+    if count > 1 && line >= last {
+        return Vec::new();
+    }
+    let end = (line + count.saturating_sub(1)).min(last);
+    apply_linewise(engine, buf, reg, pending, line, end)
+}
+
+// ---------------------------------------------------------------------
+// `d`/`y` + motion dispatch.
+// ---------------------------------------------------------------------
+
+/// The key after a pending `d`/`y` — [`crate::engine::VimEngine::handle_normal_key`]'s
+/// dispatch once [`crate::engine::Pending::Operator`] is waiting.
+pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    pending: Pending,
+    key: Key,
+) -> Vec<Effect> {
+    // Take the count before the early return below: `<Esc>` cancels an
+    // operator and its typed count together (`:h Esc` via `d2<Esc>x` ==
+    // `x`, not `2x`), so a non-`Char` key (including `Escape`) must still
+    // clear `pending_count` rather than leave it for the next command.
+    let motion_count = engine.pending_count.take();
+    let Key::Char(c) = key else {
+        return Vec::new();
+    };
+    let count = combine_counts(pending.count, motion_count);
+    let pos = engine.primary_pos();
+
+    if c == pending.op.key() {
+        return apply_doubled(engine, buf, reg, pending, count);
+    }
+
+    match c {
+        'f' | 'F' | 't' | 'T' => {
+            if let Some(kind) = FindKind::from_key(c) {
+                engine.pending_find_operator = Some((pending, kind, count));
+            }
+            Vec::new()
+        }
+        'g' => {
+            engine.pending_g_operator = Some((pending, motion_count));
+            Vec::new()
+        }
+        'w' | 'W' => apply_word_forward(engine, buf, ctx, reg, pending, count, c == 'W'),
+        'b' | 'B' => {
+            let to = motion::word_backward(buf, ctx, pos, count, c == 'B');
+            apply_charwise(engine, buf, reg, pending, Range::new(to, pos), false, false)
+        }
+        'e' | 'E' => {
+            let to = motion::word_end(buf, ctx, pos, count, c == 'E');
+            apply_charwise(
+                engine,
+                buf,
+                reg,
+                pending,
+                Range::new(pos, step_right(buf, to)),
+                true,
+                false,
+            )
+        }
+        '0' => apply_charwise(
+            engine,
+            buf,
+            reg,
+            pending,
+            Range::new(Pos::new(pos.line, 0), pos),
+            false,
+            false,
+        ),
+        '^' => {
+            let (lo, hi) = order(motion::first_non_blank(buf, pos.line), pos);
+            apply_charwise(engine, buf, reg, pending, Range::new(lo, hi), false, false)
+        }
+        '$' => {
+            let Some(end) = motion::line_end(buf, pos, count) else {
+                return Vec::new();
+            };
+            apply_charwise(
+                engine,
+                buf,
+                reg,
+                pending,
+                Range::new(pos, step_right(buf, end)),
+                true,
+                false,
+            )
+        }
+        '|' => {
+            let to = motion::column(buf, ctx, pos, count);
+            let (lo, hi) = order(pos, to);
+            apply_charwise(engine, buf, reg, pending, Range::new(lo, hi), false, false)
+        }
+        'h' => {
+            let to = motion::left(buf, ctx, pos, count, "h");
+            apply_charwise(engine, buf, reg, pending, Range::new(to, pos), false, false)
+        }
+        'l' => {
+            // Operator-pending `l` isn't clamped to the last valid cursor
+            // column the way normal-mode `l` is (`:h v_l`) — it may land one
+            // past the last character, same as any other exclusive motion,
+            // so `dl` at end-of-line still deletes that last character.
+            let end = Pos::new(pos.line, (pos.col + count).min(buf.line_len(pos.line)));
+            apply_charwise(
+                engine,
+                buf,
+                reg,
+                pending,
+                Range::new(pos, end),
+                false,
+                false,
+            )
+        }
+        'j' => {
+            let last = buf.line_count().saturating_sub(1);
+            if pos.line >= last {
+                return Vec::new();
+            }
+            let end = (pos.line + count).min(last);
+            apply_linewise(engine, buf, reg, pending, pos.line, end)
+        }
+        'k' => {
+            if pos.line == 0 {
+                return Vec::new();
+            }
+            let start = pos.line.saturating_sub(count);
+            apply_linewise(engine, buf, reg, pending, start, pos.line)
+        }
+        'G' => {
+            let target = motion_count
+                .map(|n| n.saturating_sub(1).min(buf.line_count().saturating_sub(1)))
+                .unwrap_or_else(|| buf.line_count().saturating_sub(1));
+            let (start, end) = order_lines(pos.line, target);
+            apply_linewise(engine, buf, reg, pending, start, end)
+        }
+        '%' => {
+            let Some(end) = motion::match_pair(buf, pos) else {
+                return Vec::new();
+            };
+            let (lo, hi) = order(pos, end);
+            // `:h registers`: a `%`-motion delete always shifts the
+            // numbered ring, even for a same-line match.
+            apply_charwise(
+                engine,
+                buf,
+                reg,
+                pending,
+                Range::new(lo, step_right(buf, hi)),
+                true,
+                true,
+            )
+        }
+        '(' | ')' => {
+            let Some(to) = motion::sentence(buf, pos, count, c == ')') else {
+                return Vec::new();
+            };
+            let (lo, hi) = order(pos, to);
+            apply_charwise(engine, buf, reg, pending, Range::new(lo, hi), false, false)
+        }
+        '{' | '}' => {
+            // `{`/`}` are exclusive motions (`:h exclusive`), not linewise —
+            // routing through `apply_charwise` lets its own
+            // `:h exclusive-linewise` adjustment decide whether the paragraph
+            // boundary's landing line is included.
+            let Some(to) = motion::paragraph(buf, pos, count, c == '}') else {
+                return Vec::new();
+            };
+            let (lo, hi) = order(pos, to);
+            apply_charwise(engine, buf, reg, pending, Range::new(lo, hi), false, false)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `dw`/`yw`/`dW`/`yW`: like `b`/`e`, but the *last* word-step of a
+/// multi-count motion stops at the end of the line it started on instead of
+/// crossing into the next one (`:h word-motions`) — [`motion::fwd_word`]'s
+/// own `eol` flag, called directly rather than through
+/// [`motion::word_forward`] (which always crosses).
+fn apply_word_forward<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    pending: Pending,
+    count: usize,
+    big: bool,
+) -> Vec<Effect> {
+    let pos = engine.primary_pos();
+    let mut end = {
+        let t = motion::Text::new(buf);
+        let kw = motion::Keyword::parse(&ctx.iskeyword);
+        let start = t.clamp(pos);
+        motion::fwd_word(&t, &kw, start, count.max(1), big, true).0
+    };
+    // A landing at column 0 of a later line crossed a line boundary the
+    // `eol` flag should have stopped at — pull it back to just past the
+    // last character of the line the final step started from, unless that
+    // line was empty: crossing an empty line's newline (joining it with
+    // whatever follows) is the word motion actually landing on it as a
+    // word of its own, not an overrun to clamp.
+    if end.line > pos.line && end.col == 0 {
+        let prev = end.line - 1;
+        let prev_len = buf.line_len(prev);
+        if prev_len > 0 {
+            end = Pos::new(prev, prev_len);
+        }
+    }
+    apply_charwise(
+        engine,
+        buf,
+        reg,
+        pending,
+        Range::new(pos, end),
+        false,
+        false,
+    )
+}
+
+/// The key after `d`/`y` + `g` — `dgg`/`ygg`, `dge`/`yge`, `dgE`/`ygE`,
+/// `dg_`/`yg_`. `count` is whatever was typed between the operator and `g`.
+pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    pending: Pending,
+    count: Option<usize>,
+    key: Key,
+) -> Vec<Effect> {
+    let Key::Char(c) = key else {
+        return Vec::new();
+    };
+    let pos = engine.primary_pos();
+    let n = count.unwrap_or(1);
+    match c {
+        'g' => {
+            let target = count
+                .map(|n| n.saturating_sub(1).min(buf.line_count().saturating_sub(1)))
+                .unwrap_or(0);
+            let (start, end) = order_lines(pos.line, target);
+            apply_linewise(engine, buf, reg, pending, start, end)
+        }
+        'e' | 'E' => {
+            let to = motion::word_end_backward(buf, ctx, pos, n, c == 'E');
+            if to >= pos {
+                return Vec::new();
+            }
+            apply_charwise(
+                engine,
+                buf,
+                reg,
+                pending,
+                Range::new(to, step_right(buf, pos)),
+                true,
+                false,
+            )
+        }
+        '_' => {
+            let Some(to) = motion::last_non_blank(buf, pos, n) else {
+                return Vec::new();
+            };
+            let (lo, hi) = order(pos, to);
+            apply_charwise(
+                engine,
+                buf,
+                reg,
+                pending,
+                Range::new(lo, step_right(buf, hi)),
+                true,
+                false,
+            )
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The character after `d`/`y` + `f`/`F`/`t`/`T` — `df{char}`, `dF{char}`,
+/// `dt{char}`, `dT{char}` and their `y` equivalents. `count` already
+/// combines the operator's own count with whatever was typed before the
+/// find key.
+pub(crate) fn handle_operator_find_char<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    reg: &mut R,
+    pending: Pending,
+    kind: FindKind,
+    count: usize,
+    key: Key,
+) -> Vec<Effect> {
+    let Key::Char(target) = key else {
+        return Vec::new();
+    };
+    let pos = engine.primary_pos();
+    let Some(to) = motion::find_char(buf, pos, kind, target, count, false) else {
+        return Vec::new();
+    };
+    engine.last_find = Some((kind, target));
+    match kind {
+        FindKind::Forward | FindKind::TillForward => apply_charwise(
+            engine,
+            buf,
+            reg,
+            pending,
+            Range::new(pos, step_right(buf, to)),
+            true,
+            false,
+        ),
+        FindKind::Backward | FindKind::TillBackward => {
+            apply_charwise(engine, buf, reg, pending, Range::new(to, pos), false, false)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Shortcuts: `x`, `X`, `D`, `Y`.
+// ---------------------------------------------------------------------
+
+/// `x`: deletes up to `count` characters forward, clamped to the current
+/// line, into the unnamed/small-delete registers (or `register`, if named).
+pub(crate) fn delete_char_forward<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    reg: &mut R,
+    count: usize,
+    register: Option<char>,
+) -> Vec<Effect> {
+    let pos = engine.primary_pos();
+    let end_col = (pos.col + count).min(buf.line_len(pos.line));
+    if end_col <= pos.col {
+        return Vec::new();
+    }
+    engine.curswant = None;
+    let range = Range::new(pos, Pos::new(pos.line, end_col));
+    let text = text_in_range(buf, range);
+    let mut effects = vec![Effect::UndoGroupBegin];
+    effects.extend(register::record_delete(reg, register, &text, false, false));
+    if buf.apply(Edit::delete(range)).is_ok() {
+        let max = buf.line_len(pos.line).saturating_sub(1);
+        engine.set_primary_cursor(Pos::new(pos.line, pos.col.min(max)));
+    }
+    effects.push(Effect::UndoGroupEnd);
+    effects
+}
+
+/// `X`: deletes up to `count` characters backward, clamped to the current
+/// line.
+pub(crate) fn delete_char_backward<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    reg: &mut R,
+    count: usize,
+    register: Option<char>,
+) -> Vec<Effect> {
+    let pos = engine.primary_pos();
+    let start_col = pos.col.saturating_sub(count);
+    if start_col >= pos.col {
+        return Vec::new();
+    }
+    engine.curswant = None;
+    let range = Range::new(Pos::new(pos.line, start_col), pos);
+    let text = text_in_range(buf, range);
+    let mut effects = vec![Effect::UndoGroupBegin];
+    effects.extend(register::record_delete(reg, register, &text, false, false));
+    if buf.apply(Edit::delete(range)).is_ok() {
+        engine.set_primary_cursor(Pos::new(pos.line, start_col));
+    }
+    effects.push(Effect::UndoGroupEnd);
+    effects
+}
+
+/// `D`: deletes from the cursor through the end of the `count`-th line
+/// below it (`:h D`) — `d$` when `count` is `1`.
+pub(crate) fn delete_to_eol<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    reg: &mut R,
+    count: usize,
+    register: Option<char>,
+) -> Vec<Effect> {
+    let pos = engine.primary_pos();
+    let last = buf.line_count().saturating_sub(1);
+    let target_line = (pos.line + count.saturating_sub(1)).min(last);
+    let end = Pos::new(target_line, buf.line_len(target_line));
+    if pos >= end {
+        return Vec::new();
+    }
+    engine.curswant = None;
+    let range = Range::new(pos, end);
+    let text = text_in_range(buf, range);
+    let multiline = text.contains('\n');
+    let mut effects = vec![Effect::UndoGroupBegin];
+    effects.extend(register::record_delete(
+        reg, register, &text, false, multiline,
+    ));
+    if buf.apply(Edit::delete(range)).is_ok() {
+        engine.set_primary_cursor(clamp_cursor_col(buf, pos));
+    }
+    effects.push(Effect::UndoGroupEnd);
+    effects
+}
+
+/// `Y`: yanks the current line plus `count - 1` more below it — `yy` when
+/// `count` is `1`.
+pub(crate) fn yank_current_lines<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    reg: &mut R,
+    count: usize,
+    register: Option<char>,
+) -> Vec<Effect> {
+    let pos = engine.primary_pos();
+    engine.curswant = None;
+    let last = buf.line_count().saturating_sub(1);
+    let end = (pos.line + count.saturating_sub(1)).min(last);
+    let text = text_of_lines(buf, pos.line, end);
+    let effects = register::record_yank(reg, register, &text, true);
+    let max_col = buf.line_len(pos.line).saturating_sub(1);
+    engine.set_primary_cursor(Pos::new(pos.line, pos.col.min(max_col)));
+    effects
+}
+
+// ---------------------------------------------------------------------
+// Put: `p`, `P`, `gp`, `gP`.
+// ---------------------------------------------------------------------
+
+/// Whether a put lands its text after or before the cursor (`p`/`gp` vs
+/// `P`/`gP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PutSide {
+    After,
+    Before,
+}
+
+/// One char past the end of `text` (which may contain `\n`) once inserted
+/// at `at` — where typing `text` would leave the cursor.
+fn end_of_insert(at: Pos, text: &str) -> Pos {
+    match text.rfind('\n') {
+        Some(idx) => {
+            let lines_crossed = text[..idx].matches('\n').count() + 1;
+            let last_line_len = text[idx + 1..].chars().count();
+            Pos::new(at.line + lines_crossed, last_line_len)
+        }
+        None => Pos::new(at.line, at.col + text.chars().count()),
+    }
+}
+
+/// `p`/`P`/`gp`/`gP`: pastes `register`'s content (or the unnamed register)
+/// `count` times, before or after the cursor per `side`; `leave_after`
+/// lands the cursor just past the pasted text (`gp`/`gP`) instead of on it
+/// (`p`/`P`).
+pub(crate) fn put<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    reg: &mut R,
+    count: usize,
+    register: Option<char>,
+    side: PutSide,
+    leave_after: bool,
+) -> Vec<Effect> {
+    let name = register.unwrap_or(crate::register::UNNAMED);
+    let Some((text, linewise)) = crate::register::read(reg, name, &engine.last_inserted_text)
+    else {
+        return Vec::new();
+    };
+    if text.is_empty() {
+        return Vec::new();
+    }
+    engine.curswant = None;
+    let pos = engine.primary_pos();
+    let mut effects = vec![Effect::UndoGroupBegin];
+    if linewise {
+        put_linewise(engine, buf, &text, count, pos, side, leave_after);
+    } else {
+        put_charwise(engine, buf, &text, count, pos, side, leave_after);
+    }
+    effects.push(Effect::UndoGroupEnd);
+    effects
+}
+
+fn put_charwise<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    text: &str,
+    count: usize,
+    pos: Pos,
+    side: PutSide,
+    leave_after: bool,
+) {
+    let repeated = text.repeat(count.max(1));
+    let at = match side {
+        PutSide::Before => pos,
+        PutSide::After if buf.line_len(pos.line) == 0 => pos,
+        PutSide::After => Pos::new(pos.line, pos.col + 1),
+    };
+    if buf.apply(Edit::insert(at, repeated.clone())).is_err() {
+        return;
+    }
+    let end = end_of_insert(at, &repeated);
+    let landing = if leave_after {
+        end
+    } else {
+        Pos::new(end.line, end.col.saturating_sub(1))
+    };
+    engine.set_primary_cursor(landing);
+}
+
+fn put_linewise<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    text: &str,
+    count: usize,
+    pos: Pos,
+    side: PutSide,
+    leave_after: bool,
+) {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let repeated_body = std::iter::repeat_n(body, count.max(1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let repeated = format!("{repeated_body}\n");
+    let inserted_lines = repeated.matches('\n').count();
+    let last = buf.line_count().saturating_sub(1);
+
+    let first_pasted_line = match side {
+        PutSide::Before => pos.line,
+        PutSide::After => pos.line + 1,
+    };
+
+    if side == PutSide::After && pos.line == last {
+        // No line "after" the last one to insert at the start of — append
+        // after its content instead, supplying the leading newline the
+        // register's own trailing one would otherwise turn into a blank
+        // line at the end.
+        let at = Pos::new(pos.line, buf.line_len(pos.line));
+        if buf
+            .apply(Edit::insert(at, format!("\n{repeated_body}")))
+            .is_err()
+        {
+            return;
+        }
+    } else if buf
+        .apply(Edit::insert(Pos::new(first_pasted_line, 0), repeated))
+        .is_err()
+    {
+        return;
+    }
+
+    if leave_after {
+        let landing_line =
+            (first_pasted_line + inserted_lines).min(buf.line_count().saturating_sub(1));
+        engine.set_primary_cursor(Pos::new(landing_line, 0));
+    } else {
+        let landing_line = first_pasted_line.min(buf.line_count().saturating_sub(1));
+        engine.set_primary_cursor(motion::first_non_blank(buf, landing_line));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quadraui_text::VecBuffer;
+
+    #[derive(Default)]
+    struct SpyStore {
+        inner: register::EngineRegisters,
+    }
+
+    impl RegisterStore for SpyStore {
+        fn get_register(&self, name: char) -> Option<(String, bool)> {
+            self.inner.get_register(name)
+        }
+        fn set_register(&mut self, name: char, text: String, linewise: bool) {
+            self.inner.set_register(name, text, linewise);
+        }
+    }
+
+    /// A `TextBuffer` that records every `apply` call, wrapping the
+    /// reference [`VecBuffer`] — proves an operator wraps its edits in one
+    /// undo group (the acceptance unit test named in the issue), and that
+    /// each `Edit` it issues is well-formed.
+    #[derive(Default)]
+    struct RecordingBuffer {
+        inner: VecBuffer,
+        applied: Vec<Edit>,
+    }
+
+    impl TextBuffer for RecordingBuffer {
+        fn line_count(&self) -> usize {
+            self.inner.line_count()
+        }
+        fn line(&self, index: usize) -> Option<std::borrow::Cow<'_, str>> {
+            self.inner.line(index)
+        }
+        fn apply(&mut self, edit: Edit) -> Result<(), quadraui_text::EditError> {
+            self.applied.push(edit.clone());
+            self.inner.apply(edit)
+        }
+    }
+
+    fn pending(op: Op) -> Pending {
+        Pending {
+            op,
+            count: None,
+            register: None,
+        }
+    }
+
+    #[test]
+    fn dw_deletes_one_word() {
+        let mut buf = RecordingBuffer {
+            inner: VecBuffer::from_text("foo bar"),
+            applied: Vec::new(),
+        };
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        let effects = apply_word_forward(
+            &mut engine,
+            &mut buf,
+            &HostContext::default(),
+            &mut reg,
+            pending(Op::Delete),
+            1,
+            false,
+        );
+        assert_eq!(buf.inner.text(), "bar");
+        assert_eq!(effects[0], Effect::UndoGroupBegin);
+        assert_eq!(*effects.last().unwrap(), Effect::UndoGroupEnd);
+        // One undo group — not one per internal edit.
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|e| **e == Effect::UndoGroupBegin)
+                .count(),
+            1
+        );
+        // One `Delete` edit for "foo " — an operator applies its motion's
+        // range as a single edit, not one per character or word.
+        assert_eq!(
+            buf.applied,
+            vec![Edit::delete(Range::new(Pos::new(0, 0), Pos::new(0, 4)))]
+        );
+    }
+
+    #[test]
+    fn yy_then_p_round_trips_through_the_register_store() {
+        let mut buf = VecBuffer::from_text("a\nb");
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        apply_doubled(&mut engine, &mut buf, &mut reg, pending(Op::Yank), 1);
+        assert_eq!(reg.get_register('"'), Some(("a\n".to_string(), true)));
+        put(
+            &mut engine,
+            &mut buf,
+            &mut reg,
+            1,
+            None,
+            PutSide::After,
+            false,
+        );
+        assert_eq!(buf.text(), "a\na\nb");
+    }
+
+    #[test]
+    fn a_named_linewise_delete_also_shifts_the_numbered_ring() {
+        // `:h quote_number`: a linewise (or multi-line) delete fills `"1`
+        // regardless of whether a register was also named — confirmed
+        // against the vendored corpus's `reg:"add then "1p`.
+        let mut buf = VecBuffer::from_text("a\nb\nc");
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        apply_doubled(
+            &mut engine,
+            &mut buf,
+            &mut reg,
+            Pending {
+                op: Op::Delete,
+                count: None,
+                register: Some('a'),
+            },
+            1,
+        );
+        assert_eq!(buf.text(), "b\nc");
+        assert_eq!(reg.get_register('a'), Some(("a\n".to_string(), true)));
+        assert_eq!(reg.get_register('1'), Some(("a\n".to_string(), true)));
+    }
+
+    #[test]
+    fn x_writes_the_small_delete_register() {
+        let mut buf = VecBuffer::from_text("abc");
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        delete_char_forward(&mut engine, &mut buf, &mut reg, 1, None);
+        assert_eq!(buf.text(), "bc");
+        assert_eq!(
+            reg.get_register(register::SMALL_DELETE),
+            Some(("a".to_string(), false))
+        );
+    }
+}

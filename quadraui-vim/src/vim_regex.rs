@@ -92,7 +92,7 @@ pub enum PosConstraint {
     /// `\%23c` / `\%<23c` / `\%>23c` — 1-indexed byte column of the match start.
     Col(Cmp, usize),
     /// `\%V` — the match start must fall inside the last Visual selection,
-    /// supplied to [`compile`] as a byte range.
+    /// supplied to `compile` as a byte range.
     Visual,
 }
 
