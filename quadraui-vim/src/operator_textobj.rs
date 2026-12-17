@@ -48,6 +48,21 @@ pub(crate) fn handle_operator_textobj<B: TextBuffer, R: RegisterStore>(
     };
     let pos = engine.primary_pos();
     let Some(object) = textobj::select(buf, ctx, pos, count, around, obj) else {
+        // `aw`/`aW` always need a neighbouring word to pair with; when that
+        // fails (the count asks for more words than exist, or the line is
+        // pure whitespace), Vim aborts the operator with no edit, but the
+        // cursor has already been walked to the end of the line during the
+        // (abandoned) search (`to:d5aw too many`, `to:daw on only
+        // whitespace line`). Every other text object (brackets, quotes,
+        // tags, …) leaves the cursor untouched on failure (`to:di( count 3
+        // too many`).
+        if around && matches!(obj, 'w' | 'W') {
+            engine.curswant = None;
+            engine.set_primary_cursor(operator::clamp_cursor_col(
+                buf,
+                Pos::new(pos.line, usize::MAX),
+            ));
+        }
         return Vec::new();
     };
     if object.linewise {
