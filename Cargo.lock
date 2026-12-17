@@ -3582,6 +3582,7 @@ dependencies = [
  "proptest",
  "quadraui-editor",
  "quadraui-mcp",
+ "quadraui-syntax",
  "quadraui-text",
  "quote",
  "ratatui",

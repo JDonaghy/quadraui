@@ -36,18 +36,24 @@
 mod cmdline;
 mod keys;
 
-use quadraui_editor::{execute_line, EditorHost, VimKeymap, VsCodeKeymap};
+use quadraui_editor::{execute_line, Document, EditorHost, VimKeymap, VsCodeKeymap};
 use quadraui_editor::{Editor as Session, ExState, Keymap, UndoKind, View as SessionView, ViewId};
+#[cfg(feature = "syntax")]
+use quadraui_syntax::{Syntax, SyntaxLanguage};
 use quadraui_text::{Edit, Effect, Pos, Range, Selection, Selections};
 
 use super::node::{widget, Node};
 use crate::behaviour::scroll::ensure_visible;
 use crate::event::{Key, NamedKey, Rect, UiEvent};
 use crate::interactive::PointerKind;
+#[cfg(feature = "syntax")]
+use crate::primitives::editor::Style;
 use crate::primitives::editor::{
     CursorPos, CursorShape, Editor, EditorCursor, EditorEvent, EditorHit, EditorLine,
     EditorSelection, EditorStyledSpan, SelectionKind,
 };
+#[cfg(feature = "syntax")]
+use crate::theme::Theme;
 use crate::types::Modifiers;
 use crate::types::WidgetId;
 
@@ -122,6 +128,13 @@ pub struct EditorWidget {
     /// separate semantic events (a `:w`-style "command" vs. this
     /// "host_command") tells them apart by which of the two it came from.
     host_commands: Vec<(String, Vec<String>)>,
+    /// The palette [`EditorWidget::with_language`] maps a
+    /// [`quadraui_syntax::Syntax`] scope name through, when the document
+    /// carries one and no [`EditorWidget::with_highlighter`] override is
+    /// set — see [`EditorWidget::with_theme`]. `Theme::default`'s dark
+    /// palette until an app sets its own.
+    #[cfg(feature = "syntax")]
+    theme: Theme,
 }
 
 /// One input for an [`EditorWidget`], reported by its
@@ -229,15 +242,53 @@ impl EditorWidget {
             search: None,
             auto_prompt: true,
             host_commands: Vec::new(),
+            #[cfg(feature = "syntax")]
+            theme: Theme::default(),
         }
     }
 
-    /// Sets the function that computes each line's syntax spans.
+    /// Sets the function that computes each line's syntax spans. Takes
+    /// precedence over [`EditorWidget::with_language`] when both are set —
+    /// an app with its own highlighter (LSP semantic tokens, say) is never
+    /// second-guessed by the tree-sitter one.
     pub fn with_highlighter(
         mut self,
         highlighter: impl Fn(usize, &str) -> Vec<EditorStyledSpan> + 'static,
     ) -> Self {
         self.highlighter = Some(Box::new(highlighter));
+        self
+    }
+
+    /// Attaches tree-sitter syntax highlighting for `language` to the
+    /// session's document (see [`quadraui_syntax::Syntax`]): every
+    /// [`EditorWidget::descriptor`] built afterwards carries that
+    /// document's own per-line highlight spans, each one's scope name
+    /// (`"keyword"`, `"string"`, …) mapped to a colour through
+    /// [`EditorWidget::with_theme`]'s [`Theme`] (see
+    /// [`syntax_scope_color`]) — never a literal colour. Edits, undo/redo
+    /// and [`EditorWidget::set_text`] keep the attached tree in sync
+    /// automatically; [`quadraui_editor::Document::attach_syntax`] (and
+    /// the sync `quadraui-editor` already wires into every edit path) does
+    /// the work, this only calls it. [`EditorWidget::with_highlighter`]
+    /// overrides this when both are set.
+    #[cfg(feature = "syntax")]
+    pub fn with_language(mut self, language: SyntaxLanguage) -> Self {
+        let doc_id = self.session.view(self.view).map(SessionView::document);
+        if let Some(doc_id) = doc_id {
+            if let Some(doc) = self.session.document_mut(doc_id) {
+                doc.attach_syntax(Syntax::new_for_language(language));
+            }
+        }
+        self
+    }
+
+    /// Sets the [`Theme`] [`EditorWidget::with_language`] maps syntax
+    /// scope names through (`Theme::default`'s dark palette until this is
+    /// called). Call again whenever the app's own theme changes — the
+    /// widget keeps no live link to it, only the last value passed here.
+    #[cfg(feature = "syntax")]
+    pub fn with_theme(mut self, theme: Theme) -> Self {
+        self.theme = theme;
         self
     }
 
@@ -704,6 +755,47 @@ impl EditorWidget {
         self.search.as_ref().map(|(pattern, _)| pattern.clone())
     }
 
+    /// `doc`'s attached [`quadraui_syntax::Syntax`] highlights, one entry
+    /// per document line, each already mapped through [`Self::theme`] to
+    /// an [`EditorStyledSpan`] — or `None` when [`Self::with_highlighter`]
+    /// overrides it, no `Syntax` is attached, or the `syntax` feature is
+    /// off. See [`Self::descriptor`], the only caller — computed once per
+    /// descriptor build, not once per line (re-extracting a tree-sitter
+    /// capture set is whole-document work).
+    #[cfg(feature = "syntax")]
+    fn syntax_lines(&self, doc: &Document) -> Option<Vec<Vec<EditorStyledSpan>>> {
+        if self.highlighter.is_some() {
+            return None;
+        }
+        let syntax = doc.syntax()?;
+        Some(
+            syntax
+                .line_highlights()
+                .into_iter()
+                .map(|line| {
+                    line.into_iter()
+                        .map(|h| EditorStyledSpan {
+                            start_byte: h.start_byte,
+                            end_byte: h.end_byte,
+                            style: Style {
+                                fg: syntax_scope_color(&h.scope, &self.theme),
+                                bg: None,
+                                bold: false,
+                                italic: false,
+                                font_scale: 1.0,
+                            },
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+
+    #[cfg(not(feature = "syntax"))]
+    fn syntax_lines(&self, _doc: &Document) -> Option<Vec<Vec<EditorStyledSpan>>> {
+        None
+    }
+
     /// Undoes (`undo`) or redoes one step of the document's history and
     /// pulls the selections back inside the restored text.
     fn step_history(&mut self, undo: bool) {
@@ -908,8 +1000,17 @@ impl EditorWidget {
         let digits = self.gutter_cells().saturating_sub(1);
         // The open search prompt's own in-progress text, or the last
         // submitted search once it's closed — what every visible line's
-        // `spans` highlights alongside `self.highlighter`'s own, below.
+        // `spans` highlights alongside `self.highlighter`'s/the attached
+        // `Syntax`'s own, below.
         let search_pattern = self.highlight_pattern();
+        // Computed once for the whole visible range, not per line:
+        // `Syntax::line_highlights` re-extracts captures over the whole
+        // document's text every call, so calling it from inside the
+        // `map` below would make building this descriptor quadratic in
+        // line count. `None` when there's no attached `Syntax` (or the
+        // `syntax` feature is off), or an explicit `with_highlighter`
+        // overrides it.
+        let syntax_lines = self.syntax_lines(doc);
         // The view's viewport size is the last placed size an input
         // reported, and none has before the first one; the primitive
         // clips whatever falls past its rect, so a floor of rows keeps a
@@ -930,6 +1031,11 @@ impl EditorWidget {
                             .highlighter
                             .as_ref()
                             .map_or_else(Vec::new, |h| h(idx, text));
+                        if let Some(line_spans) =
+                            syntax_lines.as_ref().and_then(|lines| lines.get(idx))
+                        {
+                            spans.extend(line_spans.iter().cloned());
+                        }
                         if let Some(pattern) = &search_pattern {
                             spans.extend(cmdline::match_spans(quadraui_editor::line_matches(
                                 doc, idx, pattern,
@@ -1004,6 +1110,36 @@ impl EditorWidget {
                 .extend(selection_of(sel, visual, |l| self.line_len(l)));
         }
         editor
+    }
+}
+
+/// Maps a [`quadraui_syntax::Syntax`] highlight scope — the query's
+/// capture name (`"keyword"`, `"string"`, `"function.call"`, …; see
+/// `quadraui_syntax::SyntaxLanguage::query_source`) — to a colour on
+/// `theme`.
+///
+/// `quadraui::Theme` carries no per-token syntax field of its own (see
+/// [`Theme::from_vscode_json`]'s own doc for why: those stay app-side),
+/// so each scope picks the closest-fitting *generic* field rather than a
+/// literal colour — this is the "theme path" [`EditorWidget::with_language`]
+/// promises instead of [`EditorWidget::with_highlighter`]'s free-form
+/// per-span colour. Only the segment before a `.` matters (`"keyword.control"`
+/// -> `"keyword"`, `"function.call"` -> `"function"`): the query's finer
+/// sub-captures have no finer-grained `Theme` field to tell them apart
+/// from their base category. An unrecognised base falls back to
+/// `theme.foreground`, same as plain text.
+#[cfg(feature = "syntax")]
+fn syntax_scope_color(scope: &str, theme: &Theme) -> crate::types::Color {
+    match scope.split('.').next().unwrap_or(scope) {
+        "keyword" => theme.accent_fg,
+        "string" | "regex" => theme.match_fg,
+        "comment" => theme.muted_fg,
+        "number" | "boolean" | "constant" => theme.warning_fg,
+        "type" => theme.link_fg,
+        "function" | "macro" | "method" => theme.header_fg,
+        "attribute" | "lifetime" | "module" => theme.accent_fg,
+        "operator" | "punctuation" | "escape" => theme.muted_fg,
+        _ => theme.foreground,
     }
 }
 
@@ -1539,5 +1675,96 @@ mod tests {
         assert_eq!(ed.prompt_kind(), None, "the built-in trigger is off");
         ed.open_command_line();
         assert_eq!(ed.prompt_kind(), Some(PromptKind::Command));
+    }
+
+    #[cfg(feature = "syntax")]
+    mod with_language {
+        use super::*;
+
+        const RUST_SAMPLE: &str = "fn main() {\n    let s = \"hi\";\n}\n";
+
+        fn rust_editor(text: &str) -> EditorWidget {
+            EditorWidget::vim("e", text).with_language(SyntaxLanguage::Rust)
+        }
+
+        #[test]
+        fn colours_keywords_and_strings_through_the_theme() {
+            let ed = rust_editor(RUST_SAMPLE);
+            let theme = Theme::default();
+            let d = ed.descriptor(Rect::default());
+
+            let fn_span = d.lines[0]
+                .spans
+                .iter()
+                .find(|s| (s.start_byte, s.end_byte) == (0, 2))
+                .expect("`fn` highlighted");
+            assert_eq!(fn_span.style.fg, theme.accent_fg, "keyword colour");
+
+            let let_span = d.lines[1]
+                .spans
+                .iter()
+                .find(|s| (s.start_byte, s.end_byte) == (4, 7))
+                .expect("`let` highlighted");
+            assert_eq!(let_span.style.fg, theme.accent_fg, "keyword colour");
+
+            // `    let s = "hi";` — the quoted string (with its quotes) is
+            // bytes 12..16.
+            let string_span = d.lines[1]
+                .spans
+                .iter()
+                .find(|s| (s.start_byte, s.end_byte) == (12, 16))
+                .expect("string literal highlighted");
+            assert_eq!(string_span.style.fg, theme.match_fg, "string colour");
+            assert_ne!(
+                string_span.style.fg, fn_span.style.fg,
+                "keyword and string are distinct colours"
+            );
+        }
+
+        #[test]
+        fn with_highlighter_overrides_the_attached_syntax() {
+            let ed = rust_editor(RUST_SAMPLE).with_highlighter(|_, _| Vec::new());
+            let d = ed.descriptor(Rect::default());
+            assert!(
+                d.lines[0].spans.is_empty(),
+                "an explicit highlighter wins over the attached Syntax"
+            );
+        }
+
+        #[test]
+        fn set_text_reparses_to_match_a_fresh_widget_on_the_same_text() {
+            let mut ed = rust_editor(RUST_SAMPLE);
+            let replaced = "fn other() -> i32 {\n    42\n}\n";
+            ed.set_text(replaced);
+            let after = ed.descriptor(Rect::default()).lines;
+            let fresh = rust_editor(replaced).descriptor(Rect::default()).lines;
+            assert_eq!(
+                after, fresh,
+                "set_text's reparse must match a from-scratch parse"
+            );
+        }
+
+        #[test]
+        fn typing_then_undo_restores_the_original_spans() {
+            let mut ed = rust_editor(RUST_SAMPLE);
+            let before = ed.descriptor(Rect::default()).lines;
+
+            for c in "ix".chars() {
+                ed.update(key(c));
+            }
+            ed.update(EditorInput::key(
+                Key::Named(NamedKey::Escape),
+                Modifiers::default(),
+            ));
+            assert_eq!(ed.text(), format!("x{RUST_SAMPLE}"));
+            ed.update(key('u'));
+            assert_eq!(ed.text(), RUST_SAMPLE);
+
+            let after = ed.descriptor(Rect::default()).lines;
+            assert_eq!(
+                before, after,
+                "undo must restore the original highlight spans, not just the text"
+            );
+        }
     }
 }

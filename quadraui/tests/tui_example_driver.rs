@@ -53,6 +53,17 @@ mod tui_commands_demo_ex;
 #[allow(dead_code)]
 mod tui_mcp_demo_ex;
 
+// `tui_editor_syntax.rs` also has no `examples/common/` module: unlike
+// `tui_editor_widget.rs` it needs the optional `syntax` feature
+// (`quadraui_syntax::SyntaxLanguage`), and its two sessions, each its own
+// `EditorWidget`, have no reason to share a type with a GTK sibling this
+// issue doesn't ship. Its own `fn main()` rides along unused under the
+// `#[path]` include.
+#[cfg(feature = "syntax")]
+#[path = "../examples/tui_editor_syntax.rs"]
+#[allow(dead_code)]
+mod tui_editor_syntax_ex;
+
 #[path = "../examples/common/toolbar_app.rs"]
 mod toolbar_app;
 use toolbar_app::ToolbarApp;
@@ -15301,6 +15312,142 @@ fn editor_widget_searches_with_incremental_highlight_and_n_repeats() {
     driver.type_char('n');
     let sel = *driver.app().editor.selections().expect("view").primary();
     assert_eq!(sel.head, quadraui_text::Pos::new(1, 8), "{sel:?}");
+}
+
+// ─── SyntaxDemo: `EditorWidget::with_language` over quadraui-syntax ────────
+
+#[cfg(feature = "syntax")]
+fn syntax_driver() -> TuiDriver<quadraui::app::Run<tui_editor_syntax_ex::SyntaxDemo>> {
+    TuiDriver::new(
+        quadraui::app::Run::new(tui_editor_syntax_ex::SyntaxDemo::new()),
+        60,
+        16,
+    )
+}
+
+/// `fn` (a keyword) and the `"hello"` string literal (minus its quotes,
+/// which `find` would also match as part of the surrounding text) each
+/// paint in a distinct colour, both mapped from `Theme::default()` — the
+/// same palette [`tui_editor_syntax_ex::SyntaxDemo::new`] leaves in place
+/// (no `with_theme` call) — through `EditorWidget::with_language`, not a
+/// literal colour the example chose itself.
+#[cfg(feature = "syntax")]
+#[test]
+fn editor_syntax_colours_rust_keywords_and_strings_through_the_theme() {
+    let driver = syntax_driver();
+    let screen = driver.screen();
+    assert!(driver.screen_contains("fn main"), "{screen}");
+    assert!(driver.screen_contains("\"hello\""), "{screen}");
+
+    let theme = quadraui::Theme::default();
+    let keyword_fg = quadraui::tui::ratatui_color(theme.accent_fg);
+    let string_fg = quadraui::tui::ratatui_color(theme.match_fg);
+
+    // `+1`: the document's own default cursor sits on `fn`'s first
+    // column before anything focuses the editor, and a cursor cell
+    // paints inverted, not its span's own colour — `fn`'s second column
+    // is still inside the same keyword span (bytes 0..2) but outside the
+    // cursor cell.
+    let fn_cell = driver.find_bounds("fn main").expect("`fn` painted");
+    let fn_style = driver
+        .style_at(fn_cell.x as u16 + 1, fn_cell.y as u16)
+        .expect("styled cell");
+    assert_eq!(
+        fn_style.fg, keyword_fg,
+        "`fn` should be the keyword colour:\n{screen}"
+    );
+
+    let hello_cell = driver.find_bounds("hello").expect("string literal painted");
+    let hello_style = driver
+        .style_at(hello_cell.x as u16, hello_cell.y as u16)
+        .expect("styled cell");
+    assert_eq!(
+        hello_style.fg, string_fg,
+        "the string literal should be the string colour:\n{screen}"
+    );
+
+    // `greeting`'s first occurrence (the `let` binding's own name) isn't
+    // any capture the Rust query names — plain text, neither colour.
+    let plain_cell = driver.find_bounds("greeting").expect("identifier painted");
+    let plain_style = driver
+        .style_at(plain_cell.x as u16, plain_cell.y as u16)
+        .expect("styled cell");
+    assert_ne!(plain_style.fg, keyword_fg, "{screen}");
+    assert_ne!(plain_style.fg, string_fg, "{screen}");
+}
+
+/// The SQL session gets its own grammar: `SELECT`/`FROM`/`WHERE` are
+/// keywords, `'active'` is a string literal — same two colours as the
+/// Rust session above, proving the mapping is generic across languages,
+/// not hand-tuned per grammar.
+#[cfg(feature = "syntax")]
+#[test]
+fn editor_syntax_colours_sql_keywords_and_strings_through_the_theme() {
+    let driver = syntax_driver();
+    let screen = driver.screen();
+    assert!(driver.screen_contains("SELECT name"), "{screen}");
+    assert!(driver.screen_contains("'active'"), "{screen}");
+
+    let theme = quadraui::Theme::default();
+    let keyword_fg = quadraui::tui::ratatui_color(theme.accent_fg);
+    let string_fg = quadraui::tui::ratatui_color(theme.match_fg);
+
+    // `+1`: see the matching comment on the Rust test above — this
+    // session's own default cursor sits on `SELECT`'s first column.
+    let select_cell = driver.find_bounds("SELECT").expect("`SELECT` painted");
+    let select_style = driver
+        .style_at(select_cell.x as u16 + 1, select_cell.y as u16)
+        .expect("styled cell");
+    assert_eq!(select_style.fg, keyword_fg, "{screen}");
+
+    let active_cell = driver
+        .find_bounds("active")
+        .expect("string literal painted");
+    let active_style = driver
+        .style_at(active_cell.x as u16, active_cell.y as u16)
+        .expect("styled cell");
+    assert_eq!(active_style.fg, string_fg, "{screen}");
+}
+
+/// Typing into the Rust session then undoing restores not just the text
+/// but the painted highlight — `quadraui-editor` keeps the attached
+/// `Syntax` in sync on every edit, undo included.
+#[cfg(feature = "syntax")]
+#[test]
+fn editor_syntax_stays_correct_after_typing_and_undo() {
+    let mut driver = syntax_driver();
+    let (x, y) = driver.find("fn main").expect("rust session painted");
+    driver.click(x, y);
+
+    let theme = quadraui::Theme::default();
+    let keyword_fg = quadraui::tui::ratatui_color(theme.accent_fg);
+
+    for c in "ifn ".chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Escape);
+    assert!(
+        driver.screen_contains("fn fn main"),
+        "typed text landed:\n{}",
+        driver.screen()
+    );
+
+    driver.type_char('u');
+    assert!(
+        !driver.screen_contains("fn fn main"),
+        "undo removed the typed text:\n{}",
+        driver.screen()
+    );
+    let fn_cell = driver.find_bounds("fn main").expect("`fn` painted again");
+    let fn_style = driver
+        .style_at(fn_cell.x as u16, fn_cell.y as u16)
+        .expect("styled cell");
+    assert_eq!(
+        fn_style.fg,
+        keyword_fg,
+        "undo must restore the keyword highlight, not just the text:\n{}",
+        driver.screen()
+    );
 }
 
 // ── Rust-native style-classes pilot (`tui_style_classes`) ─────────────────

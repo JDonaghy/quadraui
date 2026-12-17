@@ -483,6 +483,21 @@ control = []
 # emit the binding wire schema from the Rust types themselves.
 schema = ["dep:schemars"]
 
+# Tree-sitter syntax highlighting for the app-layer `EditorWidget`
+# (`EditorWidget::with_language`): attaches a `quadraui-syntax` parse tree
+# to the session's `Document` (`quadraui-editor/syntax`, which already
+# keeps it in sync on edit/undo/redo/set_text) and feeds its per-line
+# highlight spans into the `Editor` descriptor. Pulls in `quadraui-syntax`
+# directly too, not just transitively through `quadraui-editor` — this
+# crate's own code and its examples name `quadraui_syntax::SyntaxLanguage`
+# directly, which needs it as a direct dependency, not merely one
+# `quadraui-editor` happens to re-export. Pairs with any backend feature
+# or none at all, same as `layout`/`a11y`/`control` above. Only `rust` and
+# `sql` grammars (not `quadraui-syntax`'s `all-languages` default): the
+# two this crate's own demo and driver test exercise; an app that wants
+# more enables `quadraui-syntax`'s other grammar features itself.
+syntax = ["quadraui-editor/syntax", "dep:quadraui-syntax"]
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 # Unconditional (not feature-gated): `Theme::from_vscode_json`
@@ -622,6 +637,16 @@ regex = "1"
 # cycle.
 quadraui-editor = { version = "0.1.0", path = "../quadraui-editor" }
 quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
+# Optional (`syntax` feature): `SyntaxLanguage`/`Syntax` for
+# `app::EditorWidget::with_language`. `default-features = false` plus
+# the two grammars below unify with `quadraui-editor`'s own narrower
+# `quadraui-syntax` dependency (same path, "rust" only) into exactly
+# "rust" + "sql" — not `quadraui-syntax`'s `all-languages` default — see
+# the `syntax` feature's own comment above for why.
+quadraui-syntax = { version = "0.1.0", path = "../quadraui-syntax", optional = true, default-features = false, features = [
+    "rust",
+    "sql",
+] }
 
 [build-dependencies]
 # `build.rs`'s `pangoft2` probe (`gtk` feature only): the hand-declared
