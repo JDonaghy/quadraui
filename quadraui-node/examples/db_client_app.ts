@@ -142,6 +142,7 @@ const {
   TextAreaField,
   TextInputField,
   ToggleField,
+  ToolbarStrip,
   Tree,
   keyName,
 } = appModule;
@@ -168,6 +169,7 @@ import type {
   IconGridItem,
   StatusBarSegment,
   StyledText,
+  ToolbarButton as ToolbarButtonDescriptor,
   TreeRow,
   TreeStyle,
 } from "../js/wire";
@@ -210,6 +212,27 @@ function rawLeaf(
 // The Electron reference's `--color-accent` (`#0078d4`), the same `ACCENT_COLOR` the Rust port uses.
 const ACCENT: Color = { r: 0, g: 120, b: 212, a: 255 };
 const TOOLBAR_BG: Color = { r: 45, g: 45, b: 45, a: 255 };
+
+/** `Style::toolbar_height`'s default, in portable pixels. */
+const TOOLBAR_PX_HEIGHT = 35;
+
+/** Ctrl+letter shortcuts the menus advertise, mapped to the menu item each one stands for. */
+const CTRL_SHORTCUTS: Record<string, string> = {
+  t: "menu:file:new-query",
+  s: "menu:file:save",
+  w: "menu:file:close-tab",
+  b: "menu:view:toggle-sidebar",
+};
+
+/** The toolbar's actions as `[id, label]`, the overflow menu's items. */
+const TOOLBAR_ACTIONS: Array<[string, string]> = [
+  ["db:save", "Save"],
+  ["db:run", "Run"],
+  ["db:autorun", "Auto-run"],
+  ["db:format", "Format"],
+  ["db:new-conn", "New Conn"],
+  ["db:export", "Export"],
+];
 const FG: Color = { r: 204, g: 204, b: 204, a: 255 };
 const FG_MUTED: Color = { r: 157, g: 157, b: 157, a: 255 };
 
@@ -1418,6 +1441,7 @@ class DbClientApp {
     this.paletteOpen = true;
     this.paletteQuery = "";
     this.paletteSelectedIdx = 0;
+    this.app.actions.setFocus("db:palette");
   }
 
   private _handlePaletteEvent(paletteEvent: unknown): void {
@@ -2174,22 +2198,65 @@ class DbClientApp {
     return rows.findIndex((r) => pathsEqual(r.path, path));
   }
 
+  /**
+   * The query toolbar, shaped like `db_client_app.rs`'s `build_toolbar`: one
+   * non-exclusive group (Save, Run, Auto-run, Format), a separator, then
+   * New Conn and Export, overflowing into a menu when narrow.
+   */
   private _toolbarLeaf(): Renderable {
-    return Row(
+    const action = (id: string, label: string, tooltip: string, extra: Record<string, unknown> = {}, variant = "Ghost", icon?: Icon) => ({
+      // The icon rides on the spec: a spec-backed action paints from the spec alone.
+      Action: { id, label, tooltip, spec: { label, variant, ...(icon !== undefined ? { icon } : {}) }, ...extra },
+    });
+    return ToolbarStrip(
       [
-        Button("Save", { id: "db:save", variant: "Ghost", onClick: () => (this.message = "query saved") }),
-        Button("\u25b6 Run", { id: "db:run", onClick: () => this._runQuery() }),
-        Button(this.autoRun ? "Auto-run \u2713" : "Auto-run", {
-          id: "db:autorun",
-          variant: "Ghost",
-          onClick: () => (this.autoRun = !this.autoRun),
-        }),
-        Button("Format", { id: "db:format", variant: "Ghost", onClick: () => this._formatSql() }),
-        Button("New Conn", { id: "db:new-conn", variant: "Ghost", onClick: () => this._openNewConnection() }),
-        Button("Export", { id: "db:export", variant: "Ghost", onClick: () => this._openExportWizard() }),
-      ],
-      { size: "content" },
+        {
+          Group: {
+            id: "db:toolbar:actions",
+            label: "Query actions",
+            exclusive: false,
+            items: [
+              action("db:save", "Save", "Save query"),
+              action("db:run", "Run", "Run the current query", {}, "Primary", { codicon: "play", fallback: "\u25b6" }),
+              action("db:autorun", this.autoRun ? "Auto-run \u2713" : "Auto-run", "Run automatically on every edit", {
+                is_active: this.autoRun,
+              }),
+              action("db:format", "Format", "Format the SQL"),
+            ],
+          },
+        },
+        "Separator",
+        action("db:new-conn", "New Conn", "Add a connection"),
+        action("db:export", "Export", "Export the results"),
+      ] as ToolbarButtonDescriptor[],
+      {
+        id: "db:toolbar",
+        overflow: "Menu",
+        bg: TOOLBAR_BG,
+        // Pixel hosts get the theme's toolbar height (the Rust app uses
+        // `Style::toolbar_height`, 35); a terminal keeps one row.
+        size: this.pixelHost ? TOOLBAR_PX_HEIGHT : "content",
+        onClick: (id: string) => this._toolbarAction(id),
+        // The event names no position, so the menu opens at the top of the
+        // main content; db_client_app.rs anchors it under the chevron.
+        onOverflow: () =>
+          this.app.actions.showOverlay(
+            "context_menu",
+            { items: TOOLBAR_ACTIONS.map(([id, label]) => ({ id: `db:ctx:toolbar:${id}`, label: plain(label) })) },
+            { x: 0, y: 3 },
+          ),
+      },
     );
+  }
+
+  /** Runs the toolbar action `id`, from a click on its button or from the overflow menu. */
+  private _toolbarAction(id: string): void {
+    if (id === "db:save") this.message = "query saved";
+    else if (id === "db:run") this._runQuery();
+    else if (id === "db:autorun") this.autoRun = !this.autoRun;
+    else if (id === "db:format") this._formatSql();
+    else if (id === "db:new-conn") this._openNewConnection();
+    else if (id === "db:export") this._openExportWizard();
   }
 
   private _editorLeaf(): Renderable {
@@ -2352,6 +2419,14 @@ class DbClientApp {
         this._openPalette();
         return true;
       }
+      // The menus' advertised Ctrl shortcuts, handled here so they work in a
+      // terminal, where a menu's `keyEquivalent` is only a label. (Ctrl+Enter
+      // is not here: a terminal sends it as a plain Enter.)
+      const menuId = kp.modifiers?.ctrl === true && kp.key.Char !== undefined ? CTRL_SHORTCUTS[kp.key.Char] : undefined;
+      if (menuId !== undefined) {
+        this._onMenuActivate(menuId);
+        return true;
+      }
     }
 
     if (this.newConnOpen && "Form" in obj) {
@@ -2423,6 +2498,7 @@ class DbClientApp {
       const id = (event as { ContextMenuItemActivated: string }).ContextMenuItemActivated;
       if (id.startsWith("db:ctx:open:")) this._openTable(id.slice("db:ctx:open:".length), true);
       else if (id.startsWith("db:ctx:copy:")) this.message = `copied "${id.slice("db:ctx:copy:".length)}"`;
+      else if (id.startsWith("db:ctx:toolbar:")) this._toolbarAction(id.slice("db:ctx:toolbar:".length));
       else if (id.startsWith("db:ctx:copy-row:")) this.message = `copied row ${id.slice("db:ctx:copy-row:".length)}`;
       return true;
     }

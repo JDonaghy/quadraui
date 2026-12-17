@@ -452,6 +452,12 @@ const CONTAINER_EVENT_MAP: Record<
     TabActivated: ["on_activate", (p) => [p.index]],
     TabReordered: ["on_reorder", (p) => [p.from_index, p.to_index]],
   },
+  Toolbar: {
+    ButtonClicked: ["on_click", (p) => [p.id, p.is_active]],
+    GroupSelected: ["on_group_select", (p) => [p.group, p.id]],
+    MenuRequested: ["on_menu", (p) => [p.id]],
+    OverflowRequested: ["on_overflow", (p) => [p.id]],
+  },
   Breadcrumbs: {
     CrumbClicked: ["on_click", (p) => [p.index]],
     EditRequested: ["on_edit_request", () => []],

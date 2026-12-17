@@ -277,6 +277,12 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "TabActivated": ("on_activate", lambda p: (p["index"],)),
         "TabReordered": ("on_reorder", lambda p: (p["from_index"], p["to_index"])),
     },
+    "Toolbar": {
+        "ButtonClicked": ("on_click", lambda p: (p["id"], p["is_active"])),
+        "GroupSelected": ("on_group_select", lambda p: (p["group"], p["id"])),
+        "MenuRequested": ("on_menu", lambda p: (p["id"],)),
+        "OverflowRequested": ("on_overflow", lambda p: (p["id"],)),
+    },
     "Breadcrumbs": {
         "CrumbClicked": ("on_click", lambda p: (p["index"],)),
         "EditRequested": ("on_edit_request", lambda _p: ()),

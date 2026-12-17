@@ -89,6 +89,7 @@ from .code_editor import CodeEditor, Document
 from .component import Component
 from .nodes import (
     Breadcrumbs,
+    ToolbarStrip,
     Button,
     CellGrid,
     CellGridCheckbox,
@@ -147,6 +148,7 @@ __all__ = [
     "Tab",
     "Tabs",
     "Breadcrumbs",
+    "ToolbarStrip",
     "Tree",
     "Table",
     "TreeTable",

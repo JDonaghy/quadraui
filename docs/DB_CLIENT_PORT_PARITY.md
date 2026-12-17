@@ -37,7 +37,7 @@ binding/library gap; **todo** = reachable today, not done yet.
 | Results table: bordered, striped, first row selected, upper-case column titles | done | `Column.title` upper-cased in the app (a `text_transform` style would also upper-case row data). |
 | Line-number gutter driven by the Settings "Line numbers" switch | done | See gotcha: gutter text has no trailing space. |
 | Results grid cell padding / row height (`row_height`, `cell_padding_x`) | done | `Table()` takes `rowHeight` / `cellPaddingX` (Python `row_height` / `cell_padding_x`); the results grid uses 28 px rows and 8 px padding on a pixel host, 1 cell on a terminal. |
-| Toolbar as one rounded `Group`, separator, overflow to `»` | gap | `Toolbar()` routes no clicks in the Node binding; Node uses a Row of `Button`s. |
+| Toolbar as one rounded `Group`, separator, overflow to `»` | done | `ToolbarStrip()` (Python `ToolbarStrip`) is a toolbar node that routes clicks (`onClick`, `onGroupSelect`, `onMenu`, `onOverflow`); the db client uses one non-exclusive Group, a separator and overflow to a menu. The overflow menu lists every toolbar action and opens near the top of the main content, since the event carries no chevron position (Rust anchors it under the chevron and lists only the dropped items). |
 | SQL editor in a neutral-bordered box | gap | The Node layout has no bordered container (`Column`/`Row`/`Scroll` take padding, not a border) and `Editor` has no `bordered` option; the Split dividers already hairline it top and bottom. Needs a library-side container border or `Editor.bordered`. |
 | Sidebar: EXPLORER title, combo, CONNECTIONS label, connection → schema → table tree over every connection; active table starred; tables are leaves | done | Expansion is a `collapsed` path set (default expanded). Right/Left expand/collapse, Left on a leaf goes to its parent; Enter on a table of another connection switches connection. Labels are `Text` rows, not shell panel titles. |
 | Columns inspector panel next to the results | gap | Needs the shell's inspector zone. |
@@ -95,12 +95,29 @@ binding/library gap; **todo** = reachable today, not done yet.
   from the Ctrl+K palette by label, click + Enter) and the Node/Python screens with the harness; diff by eye.
 - macOS: run the Rust `macos_db_client` example and the binding's `--native`, capture each window by id.
 
+### Verification pass
+
+The Node app was run in a real terminal (tmux, with real SGR mouse and key bytes) and in the native macOS window.
+
+Checked and working: shell chrome in a terminal (menu bar, command center, grouped toolbar, activity bar, bottom-panel tabs, status bar); the File dropdown and the palette stacking above the chrome; ER drag-pan and anchored wheel zoom with real mouse events; live resize (toolbar folds to `[ » ]` when narrow and returns when wide); the overflow menu running an action; the View menu's toggles.
+
+Found and fixed:
+- **The palette opened without keyboard focus.** After Ctrl+K typing and arrows did nothing until the input was clicked; the headless tests focus the input themselves, which hid it. The app now moves focus to the palette (`app.actions.setFocus`).
+- **Menu shortcuts were labels only.** Ctrl+T/S/W and Ctrl+B were advertised in the menus but handled nowhere (only Ctrl+K worked). They are now handled; Ctrl+Enter is not, because a terminal sends it as a plain Enter.
+- **The toolbar was squashed on a pixel host** (one text line tall, Run had lost its icon). It now takes the theme's toolbar height there and the play icon rides on the button spec.
+
+Known and not fixed here:
+- The TUI draws Nerd Font icon glyphs when the OS guess says fonts are available (as the Rust app does); a terminal without a Nerd Font shows blanks where icons go.
+- Buttons inside a toolbar group have no gap between them on a pixel host ("Run" butts against "Auto-run"), and the play icon sits tight against its pill's edge: the library has no inter-item spacing (#3394).
+- The overflow menu is anchored at the top of the main content, not under the chevron (the event carries no position).
+- The Python shell and the ER drag were not run in a real window; only the Node app was.
+
 ## 6. Python-specific things to check first
 
 - `quadraui-py` examples: `appshell_demo.py`, `file_manager_app.py` (verify they are representative, the
   plan flags `appshell_demo.py` as possibly mis-named).
-- Does `quadraui-py` expose `Toolbar` click routing, `RadioGroup`/`NumberInput` field helpers and a form
-  event callback for them? (Node does not.)
+- Does `quadraui-py` expose `RadioGroup`/`NumberInput` field helpers and a form event callback for them?
+  (Node does not.) Toolbar click routing is settled: both bindings have `ToolbarStrip`.
 - `Tabs` empty state: #1746 (tab layout node rejects an empty tabs list).
 - Gutter text trailing space, and `CommandCenter`/`MenuBar` sizing on pixel hosts (gotchas 1-3).
 - Python parity for window control / screen / native menu: #2237.

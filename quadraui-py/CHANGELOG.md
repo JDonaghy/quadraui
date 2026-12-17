@@ -11,6 +11,8 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 ## [Unreleased]
 ### Added
 
+- `ToolbarStrip()`: a standalone toolbar node that routes its clicks to `on_click(id, is_active)`, `on_group_select(group, id)`, `on_menu(id)` and `on_overflow(id)`, and takes `orientation`, `overflow`, `item_gap`, `focused_index` and `bg`. The existing `Toolbar()` helper is unchanged (it only feeds `SidebarPanel`'s `toolbar=` slot). The test harness's `toolbar.buttons` now lists the buttons inside a group (#3482).
+
 - `Table()` takes `row_height` and `cell_padding_x`, which set the `DataTable`'s row pitch (pixels; no effect on a terminal) and the horizontal padding inside every cell (pixels, or whole cells on a terminal) (#3377).
 
 - `Widget.on_event` now receives raw `{"Pointer": {"phase": "Down"|"Move"|"Up", "button", "x", "y", "mods"}}` and `{"Wheel": {"dx", "dy", "x", "y", "mods"}}` events, with `x`/`y` local to the widget. Returning `True` from a `Down` starts a drag: the widget then gets the moves and the release even outside its bounds. A consumed wheel turn does not reach what is behind the widget. The test harness gains `drag_at` and `scroll_at` (#3423).

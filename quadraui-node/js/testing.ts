@@ -522,24 +522,32 @@ export class Widget {
 
   // --- toolbar -------------------------------------------------------------
 
-  /** Every action button of a toolbar strip (separators and spacers are skipped). */
+  /** Every action button of a toolbar strip, including those inside a group (separators and spacers are skipped). */
   get buttons(): ToolbarButton[] {
     const entries = this.descriptor?.buttons;
     if (entries === undefined) {
       throw new TypeError(`a ${JSON.stringify(this.role)} widget has no buttons`);
     }
     const out: ToolbarButton[] = [];
-    entries.forEach((entry: unknown, i: number) => {
+    // A `Group` holds its buttons in `items` (its own `label` names the
+    // group for assistive technology, it is not a button): descend into it.
+    const collect = (entry: unknown, top: number): void => {
       if (typeof entry !== "object" || entry === null) {
         return;
       }
       for (const payload of Object.values(entry)) {
-        if (typeof payload === "object" && payload !== null && "label" in payload) {
-          const action = payload as { id?: string; label: string };
-          out.push(new ToolbarButton(this.harness, i, action.id ?? "", action.label));
+        if (typeof payload !== "object" || payload === null) {
+          continue;
+        }
+        const item = payload as { id?: string; label?: string; items?: unknown[] };
+        if (Array.isArray(item.items)) {
+          item.items.forEach((child) => collect(child, top));
+        } else if (item.label !== undefined) {
+          out.push(new ToolbarButton(this.harness, top, item.id ?? "", item.label));
         }
       }
-    });
+    };
+    entries.forEach((entry: unknown, i: number) => collect(entry, i));
     return out;
   }
 

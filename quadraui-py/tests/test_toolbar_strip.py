@@ -1,0 +1,111 @@
+"""`ToolbarStrip` is a toolbar *node*: unlike the `Toolbar()` descriptor
+helper, a click on one of its buttons reaches the app's `on_click`."""
+
+from quadraui.app import App, Column, Text, ToolbarStrip
+from quadraui.testing import harness
+
+
+def _action(button_id, label, **extra):
+    return {"Action": {"id": button_id, "label": label, **extra}}
+
+
+def _build(on_click):
+    buttons = [
+        _action("tb:save", "Save"),
+        "Separator",
+        _action("tb:run", "Run"),
+        _action("tb:auto", "Auto", is_active=False),
+    ]
+    app = App(60, 8, view=lambda: Column(ToolbarStrip(buttons, id="tb", on_click=on_click, size="content"), Text("below")))
+    return harness(app)
+
+
+def test_clicking_a_toolbar_button_calls_on_click_with_its_id():
+    seen = []
+    ui = _build(lambda button_id, active: seen.append((button_id, active)))
+    ui.assert_text("Save", "Run", "Auto")
+    ui.find(role="toolbar").button("Run").click()
+    assert [s[0] for s in seen] == ["tb:run"]
+
+
+def test_each_button_reports_its_own_id():
+    seen = []
+    ui = _build(lambda button_id, active: seen.append(button_id))
+    ui.find(role="toolbar").button("Save").click()
+    ui.find(role="toolbar").button("Auto").click()
+    assert seen == ["tb:save", "tb:auto"]
+
+
+def test_a_toggle_button_reports_the_state_its_click_flips_it_to():
+    seen = []
+    ui = _build(lambda button_id, active: seen.append((button_id, active)))
+    ui.find(role="toolbar").button("Auto").click()
+    assert seen == [("tb:auto", True)]
+
+
+def test_a_disabled_button_never_reaches_on_click():
+    seen = []
+    buttons = [_action("tb:off", "Off", enabled=False), _action("tb:on", "On")]
+    ui = harness(App(40, 6, view=lambda: ToolbarStrip(buttons, id="tb", on_click=lambda i, a: seen.append(i))))
+    ui.click_text("Off")
+    ui.click_text("On")
+    assert seen == ["tb:on"]
+
+
+def test_a_toolbar_with_no_on_click_still_paints_and_ignores_clicks():
+    ui = harness(App(40, 6, view=lambda: ToolbarStrip([_action("tb:x", "Only")], id="tb")))
+    ui.click_text("Only")
+    ui.assert_text("Only")
+
+
+def test_a_callback_may_change_app_state_and_the_next_frame_shows_it():
+    state = {"label": "Run"}
+
+    def view():
+        return ToolbarStrip([_action("tb:run", state["label"])], id="tb", on_click=lambda i, a: state.update(label="Done"))
+
+    ui = harness(App(40, 6, view=view))
+    ui.click_text("Run")
+    ui.assert_text("Done")
+
+
+def test_a_button_inside_a_group_reaches_on_click_and_is_listed_by_the_harness():
+    seen = []
+    group = {"Group": {"id": "g", "label": "Actions", "exclusive": False, "items": [_action("tb:a", "Alpha"), _action("tb:b", "Beta")]}}
+    ui = harness(
+        App(50, 6, view=lambda: ToolbarStrip([group, "Separator", _action("tb:c", "Gamma")], id="tb", on_click=lambda i, a: seen.append(i)))
+    )
+    bar = ui.find(role="toolbar")
+    assert bar.button_labels == ["Alpha", "Beta", "Gamma"]
+    bar.button("Beta").click()
+    bar.button("Gamma").click()
+    assert seen == ["tb:b", "tb:c"]
+
+
+def test_a_child_of_an_exclusive_group_reports_on_group_select_not_on_click():
+    selected, clicked = [], []
+    group = {"Group": {"id": "view", "exclusive": True, "items": [_action("view:list", "List", is_active=True), _action("view:grid", "Grid")]}}
+    ui = harness(
+        App(
+            40,
+            6,
+            view=lambda: ToolbarStrip(
+                [group],
+                id="tb",
+                on_click=lambda i, a: clicked.append(i),
+                on_group_select=lambda g, i: selected.append((g, i)),
+            ),
+        )
+    )
+    ui.find(role="toolbar").button("Grid").click()
+    assert selected == [("view", "view:grid")]
+    assert clicked == []
+
+
+def test_a_strip_too_narrow_for_its_buttons_shows_an_overflow_chevron_that_reports_on_overflow():
+    overflowed = []
+    buttons = [_action("tb:one", "First button"), _action("tb:two", "Second button"), _action("tb:three", "Third button")]
+    ui = harness(App(24, 6, view=lambda: ToolbarStrip(buttons, id="tb", overflow="Menu", on_overflow=lambda i: overflowed.append(i))))
+    ui.assert_not_text("Third button")
+    ui.click_text("»")
+    assert len(overflowed) == 1
