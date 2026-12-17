@@ -9834,7 +9834,7 @@ mod tests {
         driver.render();
         let bar = WidgetId::new("tabs");
         driver.app().engine.set_drag_roles(HashMap::from([(
-            bar.clone(),
+            bar,
             DragRole {
                 draggable: true,
                 drop_target: true,
@@ -9866,9 +9866,9 @@ mod tests {
         );
         let drag_dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
         assert!(
-            drag_dispatched
-                .iter()
-                .any(|event| matches!(event, DragGestureWireEvent::DragStarted { id, .. } if *id == bar)),
+            drag_dispatched.iter().any(
+                |event| matches!(event, DragGestureWireEvent::DragStarted { id, .. } if *id == bar)
+            ),
             "expected the generic gesture to also arm on the same press: got {drag_dispatched:?}"
         );
         assert!(
