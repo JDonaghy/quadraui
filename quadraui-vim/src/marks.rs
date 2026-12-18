@@ -14,17 +14,81 @@
 //! crate's Normal mode doesn't yet enter Visual mode
 //! (`Mode::Visual(_) => Vec::new()` in
 //! [`VimEngine::handle_key_mod_with_registers`](crate::VimEngine::handle_key_mod_with_registers)).
-//! Every stored position shifts as edits happen through
-//! [`Edit::shift_pos`], the one position-shifting algorithm in the
-//! workspace — the same method `quadraui-editor`'s own
-//! `Document::MarkSet::notify_edit` shifts its range marks by —
+//! Every stored position shifts as edits happen through [`ShiftPos`], the
+//! one position-shifting algorithm in this crate (mirroring
+//! `quadraui-editor`'s own `Document::MarkSet::notify_edit`, which shifts
+//! its range marks by the same algorithm) —
 //! [`VimEngine::notify_edit`](crate::VimEngine::notify_edit) reuses it to
 //! shift a host-originated edit's selections too, so there is exactly one
 //! place in this crate that knows how an edit moves a position.
 
 use std::collections::HashMap;
 
-use quadraui_text::{Edit, EditError, Pos, TextBuffer};
+use quadraui_text::{Edit, EditError, Pos, Range, TextBuffer};
+
+/// Shifts a position by an [`Edit`] — a position strictly before the edit
+/// is untouched, one at or after it moves by the edit's size, and one a
+/// `Delete` range cuts through collapses to the deletion's start. Exposed
+/// as a trait (rather than a free function) so every call site keeps the
+/// `edit.shift_pos(pos)` shape used throughout this module and
+/// [`crate::engine`].
+pub(crate) trait ShiftPos {
+    fn shift_pos(&self, pos: Pos) -> Pos;
+}
+
+impl ShiftPos for Edit {
+    fn shift_pos(&self, pos: Pos) -> Pos {
+        match self {
+            Edit::Insert { pos: at, text } => shift_pos_for_insert(pos, *at, text),
+            Edit::Delete { range } => shift_pos_for_delete(pos, *range),
+            // `Edit` is `#[non_exhaustive]`: an edit variant this crate
+            // doesn't yet know how to shift a position for leaves every
+            // mark where it was, rather than guessing.
+            _ => pos,
+        }
+    }
+}
+
+/// `pos`'s position after inserting `text` at `at`.
+fn shift_pos_for_insert(pos: Pos, at: Pos, text: &str) -> Pos {
+    if pos < at {
+        return pos;
+    }
+    let mut parts = text.split('\n');
+    let first_len = parts.next().map_or(0, |s| s.chars().count());
+    let mut added_lines = 0usize;
+    let mut last_len = first_len;
+    for part in parts {
+        added_lines += 1;
+        last_len = part.chars().count();
+    }
+    if pos.line == at.line {
+        if added_lines == 0 {
+            Pos::new(pos.line, pos.col + first_len)
+        } else {
+            Pos::new(pos.line + added_lines, last_len + (pos.col - at.col))
+        }
+    } else {
+        Pos::new(pos.line + added_lines, pos.col)
+    }
+}
+
+/// `pos`'s position after deleting `range`. A position strictly inside
+/// `range` collapses to `range.start`.
+fn shift_pos_for_delete(pos: Pos, range: Range) -> Pos {
+    let Range { start, end } = range;
+    if pos <= start {
+        return pos;
+    }
+    if pos < end {
+        return start;
+    }
+    if pos.line > end.line {
+        Pos::new(pos.line - (end.line - start.line), pos.col)
+    } else {
+        Pos::new(start.line, start.col + (pos.col - end.col))
+    }
+}
 
 /// Vim's local marks (`m{a-z}`), global marks (`m{A-Z}`, tracked here too so
 /// a single-document host sees them resolve without any wiring of its own —
@@ -242,8 +306,7 @@ impl MarkTable {
     }
 
     /// Shifts every position this table holds for `edit`, the same `Edit`
-    /// just applied to the buffer it's anchored to — see
-    /// [`Edit::shift_pos`].
+    /// just applied to the buffer it's anchored to — see [`ShiftPos`].
     ///
     /// A named (`a`-`z`/`A`-`Z`) mark whose *entire line* a `Delete` range
     /// removes is dropped outright (`:h mark-motions`: Vim's own

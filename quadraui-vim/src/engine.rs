@@ -25,7 +25,7 @@ use quadraui_text::{
 
 use crate::addsub;
 use crate::insert::{self, InsertState, LastChange};
-use crate::marks::{self, MarkTable};
+use crate::marks::{self, MarkTable, ShiftPos};
 use crate::motion;
 use crate::operator;
 use crate::operator_case;
@@ -513,9 +513,8 @@ impl VimEngine {
     /// buffer, bypassing this engine's own [`Self::handle_key_mod`] —
     /// shifts every selection and every mark this engine holds
     /// ([`MarkTable::notify_edit`]) so each still names the same logical
-    /// position afterwards, through the same [`Edit::shift_pos`]
-    /// `quadraui-editor`'s own `MarkSet::notify_edit` shifts its range
-    /// marks by.
+    /// position afterwards, through the same [`ShiftPos`] algorithm
+    /// [`MarkTable::notify_edit`] shifts its own marks by.
     pub fn notify_edit(&mut self, edit: &Edit) {
         self.selections
             .map(|sel| Selection::new(edit.shift_pos(sel.anchor), edit.shift_pos(sel.head)));
