@@ -159,7 +159,10 @@ def CodeEditor(
     (`doc.set_language`) -- the same declarative, re-render-to-change
     shape as `keymap`, for a host that switches a buffer's language when
     it switches file. Raises `ValueError` for a language this build has
-    no grammar compiled in for.
+    no grammar compiled in for. `language=None` (the default) means
+    "leave whatever `doc` already has alone", not "detach highlighting" --
+    a declarative host can't detach through `CodeEditor` itself; call
+    `doc.set_language(None)` imperatively instead.
 
     See this module's own doc for the beside-`Editor()` design decision,
     the one line of `on_event` wiring keyboard input still needs, and the
