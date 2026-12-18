@@ -862,6 +862,12 @@ impl MacBackend {
         self.pending_window_press.arm(event, 0.0, 0.0);
     }
 
+    /// Install how [`PlatformServices::begin_drag_out`] starts its OS drag
+    /// session — `macos::run` passes one bound to the window's view.
+    pub(crate) fn set_drag_out_starter(&self, starter: super::services::DragOutStarter) {
+        self.services.set_drag_out_starter(starter);
+    }
+
     /// Shared `Rc<Cell<bool>>` controlling whether `InlineInput` carets
     /// paint their stroke each frame. The run-loop blink timer clones
     /// this and toggles the cell to drive the blink animation; tests

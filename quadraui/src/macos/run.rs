@@ -82,10 +82,12 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSBackingStoreType, NSDragOperation, NSDraggingInfo, NSEvent,
-    NSEventMask, NSGraphicsContext, NSPasteboardTypeFileURL, NSTrackingArea, NSTrackingAreaOptions,
-    NSView, NSViewFrameDidChangeNotification, NSWindow, NSWindowDelegate,
+    NSApplicationTerminateReply, NSBackingStoreType, NSDragOperation, NSDraggingContext,
+    NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSEventMask,
+    NSGraphicsContext, NSPasteboardTypeFileURL, NSPasteboardWriting, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSViewFrameDidChangeNotification, NSWindow, NSWindowDelegate,
     NSWindowDidChangeBackingPropertiesNotification, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSWorkspace,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSDate, NSDefaultRunLoopMode, NSNotification, NSNotificationCenter,
@@ -636,6 +638,13 @@ pub(crate) struct QuadraViewIvars {
     paint_deferred: crate::desktop::DeferredPaint,
     /// Pointer moves not yet dispatched — see [`QuadraView::note_move`].
     mouse_moves: crate::desktop::MouseMoveCoalescer,
+    /// The latest left-button `mouseDragged:` event of the press in
+    /// progress, cleared on its `mouseUp:`. `beginDraggingSessionWithItems:
+    /// event:source:` needs the mouse event driving the drag, and the
+    /// drag-out request arrives through `AppLogic::handle`, where the
+    /// `NSEvent` itself is long gone — see
+    /// [`QuadraView::begin_drag_out_session`].
+    last_drag_event: RefCell<Option<Retained<NSEvent>>>,
 }
 
 define_class!(
@@ -883,6 +892,7 @@ define_class!(
 
         #[unsafe(method(mouseUp:))]
         fn objc_mouse_up(&self, event: &NSEvent) {
+            self.ivars().last_drag_event.borrow_mut().take();
             let (x, y, _flags) = self.locate(event);
             self.dispatch(ns_mouse_up(event.buttonNumber() as i64, x, y));
         }
@@ -906,9 +916,19 @@ define_class!(
             self.note_move(event, None);
         }
 
+        /// Also stashes the event for a drag-out session (see
+        /// `last_drag_event`). A drag past the view's bounds is dispatched
+        /// at once instead of waiting for the next paint's coalesced
+        /// flush, so a drag-out it triggers starts from inside this
+        /// `mouseDragged:` callback, with this event as its driver.
         #[unsafe(method(mouseDragged:))]
         fn objc_mouse_dragged(&self, event: &NSEvent) {
+            *self.ivars().last_drag_event.borrow_mut() = Some(event.retain());
             self.note_move(event, Some(MouseButton::Left));
+            let (x, y, _flags) = self.locate(event);
+            if !self.bounds_contain(x, y) {
+                self.flush_moves();
+            }
         }
 
         #[unsafe(method(rightMouseDragged:))]
@@ -1286,6 +1306,44 @@ define_class!(
     // `NSObject` subclass — already states below).
     unsafe impl NSObjectProtocol for QuadraView {}
 
+    // ── OS drag-out source ──────────────────────────────────────────
+    //
+    // The view is the `NSDraggingSource` of every session
+    // `begin_drag_out_session` starts.
+    unsafe impl NSDraggingSource for QuadraView {
+        /// Copy outside this app, nothing inside it: a drag the OS took
+        /// over has already ended this window's own gesture, so dropping
+        /// it back here would land as a stray `FilesDropped` of the app's
+        /// own files.
+        #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+        fn dragging_source_operation_mask(
+            &self,
+            _session: &NSDraggingSession,
+            context: NSDraggingContext,
+        ) -> NSDragOperation {
+            drag_out_operation(context)
+        }
+
+        /// The session took the press's `mouseUp:` (AppKit never delivers
+        /// it to this view once a session starts), so the release is
+        /// dispatched here instead, at the pointer's last position, to
+        /// end the press for the app and the runtime alike.
+        #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+        fn dragging_session_ended(
+            &self,
+            _session: &NSDraggingSession,
+            _screen_point: NSPoint,
+            _operation: NSDragOperation,
+        ) {
+            self.ivars().last_drag_event.borrow_mut().take();
+            if let Some(window) = self.window() {
+                let win_pt = window.mouseLocationOutsideOfEventStream();
+                let view_pt = self.convertPoint_fromView(win_pt, None);
+                self.dispatch(ns_mouse_up(0, view_pt.x, view_pt.y));
+            }
+        }
+    }
+
     // ── Window close ─────────────────────────────────────────────────
     //
     // Before this, the red traffic-light button, Cmd-W, and the
@@ -1330,6 +1388,33 @@ define_class!(
     }
 );
 
+/// The drag operation a drag-out session offers in `context`: `Copy` to
+/// another app (Finder copies the files), `None` back into this one.
+fn drag_out_operation(context: NSDraggingContext) -> NSDragOperation {
+    if context == NSDraggingContext::OutsideApplication {
+        NSDragOperation::Copy
+    } else {
+        NSDragOperation::None
+    }
+}
+
+/// Side of the square each dragged item's image occupies, in points.
+const DRAG_ITEM_SIZE: f64 = 32.0;
+
+/// Where the `index`th dragged item's image starts, in view coordinates:
+/// centred on the pointer at `(x, y)`, each later item offset a few points
+/// down-right so a multi-file drag reads as a stack.
+fn drag_item_frame(x: f64, y: f64, index: usize) -> NSRect {
+    let offset = 4.0 * index as f64;
+    NSRect::new(
+        NSPoint::new(
+            x - DRAG_ITEM_SIZE / 2.0 + offset,
+            y - DRAG_ITEM_SIZE / 2.0 + offset,
+        ),
+        NSSize::new(DRAG_ITEM_SIZE, DRAG_ITEM_SIZE),
+    )
+}
+
 impl QuadraView {
     fn new(
         mtm: MainThreadMarker,
@@ -1357,8 +1442,66 @@ impl QuadraView {
             cursor_tracking_area: RefCell::new(None),
             paint_deferred: Default::default(),
             mouse_moves: Default::default(),
+            last_drag_event: RefCell::new(None),
         });
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// Whether view-local `(x, y)` lies inside this view's bounds.
+    fn bounds_contain(&self, x: f64, y: f64) -> bool {
+        let b = self.bounds();
+        x >= 0.0 && y >= 0.0 && x < b.size.width && y < b.size.height
+    }
+
+    /// Starts an `NSDraggingSession` from this view carrying `payload`'s
+    /// files as file URLs (each shown with its Finder icon) and its text
+    /// as a string item — what [`PlatformServices::begin_drag_out`]
+    /// reaches through the starter [`run_with`] installs. Driven by the
+    /// press's latest `mouseDragged:` event, falling back to
+    /// `NSApp.currentEvent`; with neither there is no drag to hand over
+    /// and this is a `PlatformFailure`.
+    ///
+    /// [`PlatformServices::begin_drag_out`]: crate::PlatformServices::begin_drag_out
+    fn begin_drag_out_session(&self, payload: &crate::DragOutPayload) -> crate::ServiceResult<()> {
+        let mtm = self.mtm();
+        let event = self
+            .ivars()
+            .last_drag_event
+            .borrow()
+            .clone()
+            .or_else(|| NSApplication::sharedApplication(mtm).currentEvent());
+        let Some(event) = event else {
+            return Err(crate::BackendError::PlatformFailure {
+                context: "begin_drag_out: no mouse event to drag from".into(),
+            });
+        };
+        let (x, y, _flags) = self.locate(&event);
+        let workspace = NSWorkspace::sharedWorkspace();
+        let mut items: Vec<Retained<NSDraggingItem>> = Vec::new();
+        for (i, path) in payload.files().iter().enumerate() {
+            let ns_path = NSString::from_str(&path.to_string_lossy());
+            let url = NSURL::fileURLWithPath(&ns_path);
+            let writer: &ProtocolObject<dyn NSPasteboardWriting> = ProtocolObject::from_ref(&*url);
+            let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
+            let icon = workspace.iconForFile(&ns_path);
+            let frame = drag_item_frame(x, y, i);
+            // SAFETY: `contents` must be an `NSImage` (or `CGImageRef`);
+            // `iconForFile:` always returns one.
+            unsafe { item.setDraggingFrame_contents(frame, Some(&icon)) };
+            items.push(item);
+        }
+        if let Some(text) = payload.text() {
+            let string = NSString::from_str(text);
+            let writer: &ProtocolObject<dyn NSPasteboardWriting> =
+                ProtocolObject::from_ref(&*string);
+            let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
+            item.setDraggingFrame(drag_item_frame(x, y, items.len()));
+            items.push(item);
+        }
+        let items = NSArray::from_retained_slice(&items);
+        let source: &ProtocolObject<dyn NSDraggingSource> = ProtocolObject::from_ref(self);
+        let _session = self.beginDraggingSessionWithItems_event_source(&items, &event, source);
+        Ok(())
     }
 
     /// Convert `NSEvent.locationInWindow` into view-local coordinates
@@ -2611,6 +2754,16 @@ fn bootstrap<A: AppLogic + 'static>(
         window_closed.clone(),
     );
     window.setContentView(Some(&view));
+    // `PlatformServices::begin_drag_out` starts its session from this
+    // view. Held weakly: the backend outlives nothing here, but the view
+    // owns the backend (its ivar), so a strong ref would be a cycle.
+    let drag_view = objc2::rc::Weak::from_retained(&view);
+    backend
+        .borrow()
+        .set_drag_out_starter(Box::new(move |payload| match drag_view.load() {
+            Some(view) => view.begin_drag_out_session(payload),
+            None => Err(crate::BackendError::Unsupported),
+        }));
     window.setAcceptsMouseMovedEvents(true);
     window.makeFirstResponder(Some(view.as_super()));
     // The view doubles as its own window delegate so
@@ -4148,5 +4301,34 @@ mod tests {
         let (app, _backend, (_paint, _handle, tick)) = closures();
         assert_eq!(tick(), Reaction::Redraw);
         assert_eq!(app.borrow().calls.get(), 1);
+    }
+}
+
+#[cfg(test)]
+mod drag_out_source_tests {
+    use super::*;
+
+    #[test]
+    fn a_drag_out_copies_to_other_apps_and_offers_nothing_back_inside() {
+        assert_eq!(
+            drag_out_operation(NSDraggingContext::OutsideApplication),
+            NSDragOperation::Copy
+        );
+        assert_eq!(
+            drag_out_operation(NSDraggingContext::WithinApplication),
+            NSDragOperation::None
+        );
+    }
+
+    #[test]
+    fn drag_item_frames_centre_on_the_pointer_and_stack_down_right() {
+        let first = drag_item_frame(100.0, 50.0, 0);
+        assert_eq!(first.size, NSSize::new(DRAG_ITEM_SIZE, DRAG_ITEM_SIZE));
+        assert_eq!(
+            first.origin,
+            NSPoint::new(100.0 - DRAG_ITEM_SIZE / 2.0, 50.0 - DRAG_ITEM_SIZE / 2.0)
+        );
+        let second = drag_item_frame(100.0, 50.0, 1);
+        assert!(second.origin.x > first.origin.x && second.origin.y > first.origin.y);
     }
 }
