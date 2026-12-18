@@ -257,11 +257,26 @@ impl MarkTable {
     /// lists), matching `quadraui-editor`'s own `MarkSet` (a decoration
     /// anchored to a span of text stays alive, pinned to a point, rather
     /// than vanishing out from under a caller still holding its id).
-    pub(crate) fn notify_edit(&mut self, edit: &Edit) {
+    ///
+    /// `lens` holds the pre-edit lengths of the lines a `Delete` range
+    /// starts and ends on. It lets a delete that runs from the end of the
+    /// previous line to the end of the mark's line (`dd` on the buffer's
+    /// last line) count as removing that line too. `None` when the caller
+    /// can't know them (a host-originated edit): only a delete running onto
+    /// the next line then counts as removing a whole line.
+    pub(crate) fn notify_edit(&mut self, edit: &Edit, lens: Option<DeleteLineLens>) {
         if let Edit::Delete { range } = edit {
             self.named.retain(|_, pos| {
+                let line = pos.line;
+                let runs_past_line = range.end.line > line;
+                let takes_rest_of_last_line = range.start.line < line
+                    && range.end.line == line
+                    && lens.is_some_and(|lens| {
+                        range.end.col >= lens.end
+                            && (range.start.line + 1 < line || range.start.col >= lens.start)
+                    });
                 let whole_line_deleted =
-                    range.start <= Pos::new(pos.line, 0) && range.end.line > pos.line;
+                    range.start <= Pos::new(line, 0) && (runs_past_line || takes_rest_of_last_line);
                 if !whole_line_deleted {
                     *pos = edit.shift_pos(*pos);
                 }
@@ -350,13 +365,28 @@ pub(crate) fn edit_bracket_marks(edit: &Edit) -> (Pos, Pos) {
 /// [`MarkTable`] (and set the automatic marks/change list) for whatever
 /// edits just happened, no matter which module (`operator`, `insert`, …)
 /// made them, without any of those modules calling back into this one.
+///
+/// Each recorded `Delete` carries the [`DeleteLineLens`]
+/// [`MarkTable::notify_edit`] needs to tell a whole-line delete from a
+/// charwise one once the buffer has moved on.
 pub(crate) struct TrackedBuffer<'a, B: TextBuffer> {
     inner: &'a mut B,
-    applied: &'a mut Vec<Edit>,
+    applied: &'a mut Vec<(Edit, Option<DeleteLineLens>)>,
+}
+
+/// Pre-edit lengths, in chars, of the lines a `Delete` range starts and
+/// ends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeleteLineLens {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
 impl<'a, B: TextBuffer> TrackedBuffer<'a, B> {
-    pub(crate) fn new(inner: &'a mut B, applied: &'a mut Vec<Edit>) -> Self {
+    pub(crate) fn new(
+        inner: &'a mut B,
+        applied: &'a mut Vec<(Edit, Option<DeleteLineLens>)>,
+    ) -> Self {
         Self { inner, applied }
     }
 }
@@ -371,9 +401,16 @@ impl<B: TextBuffer> TextBuffer for TrackedBuffer<'_, B> {
     }
 
     fn apply(&mut self, edit: Edit) -> Result<(), EditError> {
+        let lens = match &edit {
+            Edit::Delete { range } => Some(DeleteLineLens {
+                start: self.inner.line_len(range.start.line),
+                end: self.inner.line_len(range.end.line),
+            }),
+            _ => None,
+        };
         let recorded = edit.clone();
         self.inner.apply(edit)?;
-        self.applied.push(recorded);
+        self.applied.push((recorded, lens));
         Ok(())
     }
 }
@@ -395,7 +432,7 @@ mod tests {
     fn mark_below_an_inserted_line_shifts_down_one_line() {
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('a', pos(2, 1));
-        marks.notify_edit(&Edit::insert(pos(0, 0), "x\n"));
+        marks.notify_edit(&Edit::insert(pos(0, 0), "x\n"), None);
         assert_eq!(marks.get('a'), Some(pos(3, 1)));
     }
 
@@ -407,7 +444,7 @@ mod tests {
         // destroy it.
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('a', pos(0, 3));
-        marks.notify_edit(&Edit::delete(range((0, 1), (0, 5))));
+        marks.notify_edit(&Edit::delete(range((0, 1), (0, 5))), None);
         assert_eq!(marks.get('a'), Some(pos(0, 1)));
     }
 
@@ -419,8 +456,34 @@ mod tests {
         // collapsed to the deletion point.
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('a', pos(1, 0));
-        marks.notify_edit(&Edit::delete(range((1, 0), (2, 0))));
+        marks.notify_edit(&Edit::delete(range((1, 0), (2, 0))), None);
         assert_eq!(marks.get('a'), None);
+    }
+
+    #[test]
+    fn mark_on_a_deleted_last_line_is_dropped() {
+        // `dd` on the buffer's last line deletes from the end of the line
+        // above through the end of the marked line.
+        let mut marks = MarkTable::new(pos(0, 0));
+        marks.set('a', pos(1, 2));
+        marks.notify_edit(
+            &Edit::delete(range((0, 3), (1, 5))),
+            Some(DeleteLineLens { start: 3, end: 5 }),
+        );
+        assert_eq!(marks.get('a'), None);
+    }
+
+    #[test]
+    fn mark_on_the_tail_line_of_a_charwise_join_survives() {
+        // A charwise delete from mid-line through the end of the next line
+        // joins the two in Vim; the second line's mark moves, it isn't lost.
+        let mut marks = MarkTable::new(pos(0, 0));
+        marks.set('a', pos(1, 2));
+        marks.notify_edit(
+            &Edit::delete(range((0, 1), (1, 5))),
+            Some(DeleteLineLens { start: 3, end: 5 }),
+        );
+        assert_eq!(marks.get('a'), Some(pos(0, 1)));
     }
 
     #[test]
@@ -431,8 +494,8 @@ mod tests {
         // mark it sits under is kept, collapsed to the line's start.
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('a', pos(0, 2));
-        marks.notify_edit(&Edit::delete(range((0, 0), (0, 4))));
-        marks.notify_edit(&Edit::insert(pos(0, 0), "        "));
+        marks.notify_edit(&Edit::delete(range((0, 0), (0, 4))), None);
+        marks.notify_edit(&Edit::insert(pos(0, 0), "        "), None);
         assert_eq!(marks.get('a'), Some(pos(0, 8)));
     }
 
@@ -443,8 +506,8 @@ mod tests {
         // the line, which keeps a mark anywhere on that line.
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('a', pos(0, 0));
-        marks.notify_edit(&Edit::delete(range((0, 2), (0, 3))));
-        marks.notify_edit(&Edit::insert(pos(0, 2), "X"));
+        marks.notify_edit(&Edit::delete(range((0, 2), (0, 3))), None);
+        marks.notify_edit(&Edit::insert(pos(0, 2), "X"), None);
         assert_eq!(marks.get('a'), Some(pos(0, 0)));
     }
 
@@ -452,7 +515,7 @@ mod tests {
     fn mark_wholly_before_an_edit_is_untouched() {
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('a', pos(0, 0));
-        marks.notify_edit(&Edit::delete(range((0, 5), (0, 8))));
+        marks.notify_edit(&Edit::delete(range((0, 5), (0, 8))), None);
         assert_eq!(marks.get('a'), Some(pos(0, 0)));
     }
 
