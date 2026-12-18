@@ -454,7 +454,7 @@ struct ByteToPosConverter<'a> {
     text: &'a str,
     byte: usize,
     line: usize,
-    line_start: usize,
+    col: usize,
 }
 
 impl<'a> ByteToPosConverter<'a> {
@@ -463,22 +463,26 @@ impl<'a> ByteToPosConverter<'a> {
             text,
             byte: 0,
             line: 0,
-            line_start: 0,
+            col: 0,
         }
     }
 
     fn convert(&mut self, target: usize) -> Pos {
         let bytes = self.text.as_bytes();
-        while self.byte < target && self.byte < bytes.len() {
-            if bytes[self.byte] == b'\n' {
+        let target = target.min(bytes.len());
+        while self.byte < target {
+            let b = bytes[self.byte];
+            if b == b'\n' {
                 self.line += 1;
-                self.line_start = self.byte + 1;
+                self.col = 0;
+            } else if (b & 0xC0) != 0x80 {
+                // Count a char at its leading byte; continuation bytes
+                // (`10xxxxxx`) belong to the char already counted.
+                self.col += 1;
             }
             self.byte += 1;
         }
-        let end = target.min(self.text.len());
-        let col = self.text[self.line_start..end].chars().count();
-        Pos::new(self.line, col)
+        Pos::new(self.line, self.col)
     }
 }
 
@@ -828,6 +832,40 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(5),
             "search over {line_count} lines took {elapsed:?}; byte_to_pos conversion is no longer O(n)"
+        );
+    }
+
+    #[test]
+    fn find_matches_is_linear_on_one_long_line_with_many_matches() {
+        // Every match on the same line: a column recount from the line start
+        // per match would be O(line_len * match_count) here.
+        let text = "e ".repeat(200_000);
+        let buf = VecBuffer::from_text(&text);
+        let ctx = HostContext::default();
+
+        let start = std::time::Instant::now();
+        let matches = find_matches(&buf, &ctx, "e", true).expect("valid pattern");
+        let elapsed = start.elapsed();
+
+        assert_eq!(matches.len(), 200_000);
+        assert_eq!(matches[199_999].0, Pos::new(0, 399_998));
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "search over one long line took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn find_matches_counts_columns_in_chars_across_multibyte_text() {
+        let buf = VecBuffer::from_text("é foo\nüü foo");
+        let ctx = HostContext::default();
+        let matches = find_matches(&buf, &ctx, "foo", true).expect("valid pattern");
+        assert_eq!(
+            matches,
+            vec![
+                (Pos::new(0, 2), Pos::new(0, 5)),
+                (Pos::new(1, 3), Pos::new(1, 6)),
+            ]
         );
     }
 
