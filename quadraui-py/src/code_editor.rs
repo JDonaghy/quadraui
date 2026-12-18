@@ -29,7 +29,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use serde_json::json;
 
-use quadraui::app::quadraui_editor::{Document, VimKeymap, VsCodeKeymap};
+use quadraui::app::quadraui_editor::{Document, DocumentId, VimKeymap, VsCodeKeymap};
 use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::event::{Key, Rect, UiEvent};
 use quadraui::types::Modifiers;
@@ -69,11 +69,17 @@ fn language_error(got: &str) -> PyErr {
     ))
 }
 
-/// The document `widget`'s session view shows, mutably — `None` only if
-/// the session/view this [`CodeEditorHandle`] was built with is somehow
-/// gone, which never happens through this crate's own constructors.
+/// The [`DocumentId`] `widget`'s session view shows — `None` only if the
+/// session/view this [`CodeEditorHandle`] was built with is somehow gone,
+/// which never happens through this crate's own constructors.
+fn doc_id_of(widget: &EditorWidget) -> Option<DocumentId> {
+    Some(widget.session().view(widget.view_id())?.document())
+}
+
+/// The document `widget`'s session view shows, mutably — see
+/// [`doc_id_of`] for when this is `None`.
 fn document_mut(widget: &mut EditorWidget) -> Option<&mut Document> {
-    let doc_id = widget.session().view(widget.view_id())?.document();
+    let doc_id = doc_id_of(widget)?;
     widget.session_mut().document_mut(doc_id)
 }
 
@@ -81,7 +87,7 @@ fn document_mut(widget: &mut EditorWidget) -> Option<&mut Document> {
 /// [`quadraui_syntax::Syntax`] `widget`'s document currently has
 /// attached, or `None` if it has none.
 fn language_id_of(widget: &EditorWidget) -> Option<String> {
-    let doc_id = widget.session().view(widget.view_id())?.document();
+    let doc_id = doc_id_of(widget)?;
     widget
         .session()
         .document(doc_id)?
