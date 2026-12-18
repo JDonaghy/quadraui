@@ -45,6 +45,7 @@ if TYPE_CHECKING:
         ControlWidth,
         Crumb as CrumbDescriptor,
         DataRow as DataRowDescriptor,
+        DropTargetKindValue,
         FormSpacing,
         Icon,
         IconGridItem as IconGridItemDescriptor,
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
         StatusBarSegment,
         StyledText,
         TabBarSegment as TabBarSegmentDescriptor,
+        TabItem as TabItemDescriptor,
         TextDisplayLine as TextDisplayLineDescriptor,
         ToolbarButton as ToolbarButtonDescriptor,
         Toolbar as ToolbarDescriptor,
@@ -75,6 +77,7 @@ __all__ = [
     "Scroll",
     "Tab",
     "Tabs",
+    "TabBar",
     "Breadcrumbs",
     "Tree",
     "Table",
@@ -223,17 +226,55 @@ def _callbacks(**named: Optional[Callable[..., None]]) -> Dict[str, Callable[...
     return {name: fn for name, fn in named.items() if fn is not None}
 
 
-def _drag_role_wire(wire: Dict[str, Any], draggable: Optional[bool], drop_target: Optional[bool]) -> None:
-    """Merges `draggable=`/`drop_target=` into a leaf's own outer wire
-    dict, in place, as siblings of `id` and the one widget-kind key --
-    the shape the wire decoder's `LeafCommon` requires for both keys.
-    Leaf-only: a container (`Split`/`Column`/`Row`/`Tabs`/`SidebarPanel`/
-    `Scroll`/`split_tree`/`grid`) rejects either key with a hard decode
+# `drop_target=`'s own type: the bare legacy `True`/`False` (still means
+# "widget"), or `"rows"`/`"widget"` naming `crate::wire::value::DropTargetKind`
+# explicitly so a drop resolves `DragOver`/`Dropped`'s own `target_idx` to a
+# row index rather than `None` -- see `crate::wire::value::drag_role_from_leaf_value`.
+DropTarget = Union[bool, "DropTargetKindValue"]
+
+
+def _drag_role_wire(
+    wire: Dict[str, Any],
+    draggable: Optional[bool],
+    drop_target: Optional["DropTarget"],
+    drag_payload_kind: Optional[str] = None,
+) -> None:
+    """Merges `draggable=`/`drop_target=`/`drag_payload_kind=` into a
+    leaf's own outer wire dict, in place, as siblings of `id` and the one
+    widget-kind key -- the shape the wire decoder's `LeafCommon` requires
+    for all three keys. Leaf-only: a container (`Split`/`Column`/`Row`/
+    `Tabs`/`Scroll`/`split_tree`/`grid`) rejects them with a hard decode
     error, so this is only ever called from a leaf node's own `build`."""
     if draggable is not None:
         wire["draggable"] = draggable
     if drop_target is not None:
         wire["drop_target"] = drop_target
+    if drag_payload_kind is not None:
+        wire["drag_payload_kind"] = drag_payload_kind
+
+
+def _drag_event_callbacks(
+    on_drag_start: Optional[Callable[..., None]],
+    on_drag_over: Optional[Callable[..., None]],
+    on_drop: Optional[Callable[..., None]],
+    on_drag_started: Optional[Callable[..., None]] = None,
+    on_dropped: Optional[Callable[..., None]] = None,
+) -> Dict[str, Callable[..., None]]:
+    """Resolves the drag-gesture callback keywords every draggable/
+    drop_target leaf shares: `on_drag_start`/`on_drop` are the current
+    names, `on_drag_started`/`on_dropped` the pre-`DragGestureWireEvent`-
+    reshape spelling this layer still accepts as an alias -- the new
+    keyword wins when a caller somehow passes both. `on_drag_over` keeps
+    its one name; only its own call shape changed. Registers under the
+    new names alone, so `App._dispatch`'s own lookup
+    (`_dispatch_drag_gesture`) only ever has one callback-name table to
+    check per event kind, regardless of which keyword spelling the node
+    was built with."""
+    return _callbacks(
+        on_drag_start=on_drag_start if on_drag_start is not None else on_drag_started,
+        on_drag_over=on_drag_over,
+        on_drop=on_drop if on_drop is not None else on_dropped,
+    )
 
 
 def _as_styled_text(value: Any) -> Any:
@@ -470,6 +511,79 @@ def Tabs(
     callbacks = _callbacks(on_close=on_close, on_activate=on_activate, on_reorder=on_reorder)
     children = {"tabs": [spec.content for spec in tabs]}
     return _sized(Node("tabs", id, callbacks, children, build), size, min, max)
+
+
+def TabBar(
+    tabs: list["TabItemDescriptor"],
+    *,
+    id: Optional[str] = None,
+    active_accent: Optional["Color"] = None,
+    compact: Optional[bool] = None,
+    show_tab_close: Optional[bool] = None,
+    scroll_offset: Optional[int] = None,
+    right_segments: Optional[list["TabBarSegmentDescriptor"]] = None,
+    on_activate: Optional[Callable[[int], None]] = None,
+    on_close: Optional[Callable[[int], None]] = None,
+    on_reorder: Optional[Callable[[int, int], None]] = None,
+    draggable: Optional[bool] = None,
+    drop_target: Optional["DropTarget"] = None,
+    drag_payload_kind: Optional[str] = None,
+    on_drag_start: Optional[Callable[[list[int]], None]] = None,
+    on_drag_over: Optional[Callable[[Optional[int], Dict[str, bool]], None]] = None,
+    on_drop: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
+    on_drag_started: Optional[Callable[[list[int]], None]] = None,
+    on_dropped: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A standalone `tab_bar` leaf: just the strip, with no per-tab
+    `content` subtree of its own -- unlike `Tabs`, which pairs the same
+    strip with each tab's own content panel. `tabs` is a plain list of
+    raw `TabItem` dicts (`{"label": ..., "is_active": ..., "is_closable":
+    ..., "is_dirty": ..., "is_preview": ...}`), per this module's own
+    policy of not re-validating a `TypedDict` shape your type checker
+    already knows.
+
+    `on_activate(index)` fires on `TabActivated` (a click); `on_close(index)`
+    on `TabClosed` (the tab's own close button, only painted when
+    `show_tab_close` and the tab's own `is_closable` both hold);
+    `on_reorder(from_index, to_index)` on `TabReordered` (a press-drag-
+    release gesture that moved one tab within this bar) -- the same three
+    events/callback names `Tabs`' own strip reports, since both wire
+    kinds share one `UiEvent::TabBar` shape.
+
+    `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
+    `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
+    still work as aliases) are the same generic drag-gesture surface
+    `Table`'s own doc describes -- distinct from `on_reorder`'s own
+    within-bar `TabReordered`: this is the generic gesture a `tab_bar`
+    marked both `draggable` and `drop_target` fires for the same press,
+    e.g. to drag a tab out into another bar entirely."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": node_id, "tabs": tabs}
+        if active_accent is not None:
+            payload["active_accent"] = active_accent
+        if compact is not None:
+            payload["compact"] = compact
+        if show_tab_close is not None:
+            payload["show_tab_close"] = show_tab_close
+        if scroll_offset is not None:
+            payload["scroll_offset"] = scroll_offset
+        if right_segments is not None:
+            payload["right_segments"] = right_segments
+        wire: Dict[str, Any] = {"id": node_id, "tab_bar": payload}
+        _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
+        return wire
+
+    callbacks = _callbacks(
+        on_activate=on_activate,
+        on_close=on_close,
+        on_reorder=on_reorder,
+        **_drag_event_callbacks(on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped),
+    )
+    return _sized(Node("tab_bar", id, callbacks, {}, build), size, min, max)
 
 
 def Form(
@@ -885,6 +999,14 @@ def Tree(
     on_select: Optional[Callable[[list[int]], None]] = None,
     on_selection: Optional[Callable[[list[list[int]]], None]] = None,
     on_context_menu: Optional[Callable[[list[int], Dict[str, float]], None]] = None,
+    draggable: Optional[bool] = None,
+    drop_target: Optional["DropTarget"] = None,
+    drag_payload_kind: Optional[str] = None,
+    on_drag_start: Optional[Callable[[list[int]], None]] = None,
+    on_drag_over: Optional[Callable[[Optional[int], Dict[str, bool]], None]] = None,
+    on_drop: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
+    on_drag_started: Optional[Callable[[list[int]], None]] = None,
+    on_dropped: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -898,7 +1020,15 @@ def Tree(
     `selection_mode="Multi"`, a Ctrl/Cmd or Shift click);
     `on_context_menu(path, position)` on `ContextMenuRequested` (a
     right-click). Scroll is framework-owned; nothing here ever needs to
-    read or write it."""
+    read or write it.
+
+    `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
+    `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
+    still work as aliases) are the same generic drag-gesture surface
+    `Table`'s own doc describes -- see there for the full contract.
+    `indices` there is the tree's own flat visible-row ordinal, the same
+    one `on_select`/`on_click` report as `path[-1]`'s sibling index at the
+    root, not a full `path`."""
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -909,7 +1039,9 @@ def Tree(
             "has_focus": has_focus,
             "style": style if style is not None else _DEFAULT_TREE_STYLE,
         }
-        return {"id": node_id, "tree": payload}
+        wire: Dict[str, Any] = {"id": node_id, "tree": payload}
+        _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
+        return wire
 
     callbacks = _callbacks(
         on_click=on_click,
@@ -918,6 +1050,7 @@ def Tree(
         on_select=on_select,
         on_selection=on_selection,
         on_context_menu=on_context_menu,
+        **_drag_event_callbacks(on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped),
     )
     return _sized(Node("tree", id, callbacks, {}, build), size, min, max)
 
@@ -991,10 +1124,13 @@ def Table(
     on_header_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
     on_click: Optional[Callable[[int, str], None]] = None,
     draggable: Optional[bool] = None,
-    drop_target: Optional[bool] = None,
-    on_drag_started: Optional[Callable[[Dict[str, Any]], None]] = None,
-    on_drag_over: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
-    on_dropped: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
+    drop_target: Optional["DropTarget"] = None,
+    drag_payload_kind: Optional[str] = None,
+    on_drag_start: Optional[Callable[[list[int]], None]] = None,
+    on_drag_over: Optional[Callable[[Optional[int], Dict[str, bool]], None]] = None,
+    on_drop: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
+    on_drag_started: Optional[Callable[[list[int]], None]] = None,
+    on_dropped: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -1035,18 +1171,25 @@ def Table(
     header strip itself, rather than a row (`HeaderContextMenuRequested`).
 
     `draggable=True` arms this table as a drag source, `drop_target=True`
-    as a drop target -- a generic gesture (`DragGestureWireEvent`)
-    independent of the row-level click/selection semantics above, which
-    still fire for the same press. `on_drag_started(detail)` fires once a
-    drag starts, with this table's own `HitDetail` dict; `on_drag_over(source,
-    source_detail, target_detail)` fires each time the pointer enters it
-    while a drag from elsewhere is armed, and `on_dropped(source,
-    source_detail, target_detail)` once, on release over it -- `source` is
-    the dragged leaf's own id, `source_detail` its `HitDetail`, and
-    `target_detail` this table's own `HitDetail` for wherever on itself the
-    pointer landed (e.g. which row to drop onto). Not yet forwarded by the
-    Rust binding, so none of these three callbacks fires from a real
-    gesture yet."""
+    (or `"rows"`/`"widget"`, naming the address scheme explicitly -- a bare
+    `True` means `"widget"`) as a drop target -- a generic gesture
+    (`DragGestureWireEvent`) independent of the row-level click/selection
+    semantics above, which still fire for the same press. `drag_payload_kind`
+    is an arbitrary string tag read back off the drag this table starts,
+    for a host juggling more than one kind of draggable content.
+
+    `on_drag_start(indices)` fires once a drag starts (`DragStarted`), with
+    the dragged row's own index, or the table's full current multi-selection
+    when that row is already part of it. `on_drag_over(target_idx, modifiers)`
+    fires each time the pointer enters this table while a drag from
+    anywhere is armed (`DragOver`), and `on_drop(source_id, indices,
+    target_idx, modifiers)` once, on release over it (`Dropped`) --
+    `source_id` is the dragged leaf's own id, `indices` its dragged
+    row(s), and `target_idx` is the row under the pointer within this
+    table when `drop_target="rows"`, else `None`. `modifiers` is a
+    `{"shift", "ctrl", "alt", "cmd"}` dict frozen from the drag's own
+    arming press. `on_drag_started`/`on_dropped` are this layer's older
+    spelling of `on_drag_start`/`on_drop`, kept working as aliases."""
 
     sort_wire = _sort_wire(sort)
 
@@ -1079,7 +1222,7 @@ def Table(
         if window is not None:
             table["items_window"] = window
         wire: Dict[str, Any] = {"id": node_id, "data_table": table}
-        _drag_role_wire(wire, draggable, drop_target)
+        _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
         return wire
 
     callbacks = _callbacks(
@@ -1087,14 +1230,12 @@ def Table(
         on_select=on_select,
         on_header_click=_header_click_with_sort(on_header_click, on_sort, sort_wire),
         on_column_resized=on_column_resized,
-        on_drag_started=on_drag_started,
-        on_drag_over=on_drag_over,
-        on_dropped=on_dropped,
         on_rows_requested=on_rows_requested,
         on_selection=on_selection,
         on_context_menu=on_context_menu,
         on_header_context_menu=on_header_context_menu,
         on_click=on_click,
+        **_drag_event_callbacks(on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped),
     )
     return _sized(Node("data_table", id, callbacks, {}, build), size, min, max)
 
@@ -1128,10 +1269,13 @@ def TreeTable(
     on_column_resized: Optional[Callable[[int, list[Optional[float]]], None]] = None,
     on_rows_requested: Optional[Callable[[int, int], None]] = None,
     draggable: Optional[bool] = None,
-    drop_target: Optional[bool] = None,
-    on_drag_started: Optional[Callable[[Dict[str, Any]], None]] = None,
-    on_drag_over: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
-    on_dropped: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
+    drop_target: Optional["DropTarget"] = None,
+    drag_payload_kind: Optional[str] = None,
+    on_drag_start: Optional[Callable[[list[int]], None]] = None,
+    on_drag_over: Optional[Callable[[Optional[int], Dict[str, bool]], None]] = None,
+    on_drop: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
+    on_drag_started: Optional[Callable[[list[int]], None]] = None,
+    on_dropped: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -1190,9 +1334,10 @@ def TreeTable(
     `window={"start": start, ...}`, the same protocol `Table`'s own
     `window` follows.
 
-    `draggable=True`/`drop_target=True` and `on_drag_started`/`on_drag_over`/
-    `on_dropped` are the same generic drag-gesture surface `Table`'s own
-    doc describes -- see there for the full contract.
+    `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
+    `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
+    still work as aliases) are the same generic drag-gesture surface
+    `Table`'s own doc describes -- see there for the full contract.
     """
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
@@ -1226,7 +1371,7 @@ def TreeTable(
         if window is not None:
             payload["items_window"] = window
         wire: Dict[str, Any] = {"id": node_id, "tree_table_controller": payload}
-        _drag_role_wire(wire, draggable, drop_target)
+        _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
         return wire
 
     callbacks = _callbacks(
@@ -1240,9 +1385,7 @@ def TreeTable(
         on_header_context_menu=on_header_context_menu,
         on_column_resized=on_column_resized,
         on_rows_requested=on_rows_requested,
-        on_drag_started=on_drag_started,
-        on_drag_over=on_drag_over,
-        on_dropped=on_dropped,
+        **_drag_event_callbacks(on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped),
     )
     return _sized(Node("tree_table_controller", id, callbacks, {}, build), size, min, max)
 
@@ -1474,10 +1617,13 @@ def List(
     on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
     on_click: Optional[Callable[[int, str], None]] = None,
     draggable: Optional[bool] = None,
-    drop_target: Optional[bool] = None,
-    on_drag_started: Optional[Callable[[Dict[str, Any]], None]] = None,
-    on_drag_over: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
-    on_dropped: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
+    drop_target: Optional["DropTarget"] = None,
+    drag_payload_kind: Optional[str] = None,
+    on_drag_start: Optional[Callable[[list[int]], None]] = None,
+    on_drag_over: Optional[Callable[[Optional[int], Dict[str, bool]], None]] = None,
+    on_drop: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
+    on_drag_started: Optional[Callable[[list[int]], None]] = None,
+    on_dropped: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -1500,9 +1646,10 @@ def List(
     button)` on a middle or back/forward press (`ItemClicked`).
     `KeyPressed` falls through to `on_event`.
 
-    `draggable=True`/`drop_target=True` and `on_drag_started`/`on_drag_over`/
-    `on_dropped` are the same generic drag-gesture surface `Table`'s own
-    doc describes -- see there for the full contract."""
+    `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
+    `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
+    still work as aliases) are the same generic drag-gesture surface
+    `Table`'s own doc describes -- see there for the full contract."""
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -1516,7 +1663,7 @@ def List(
         if bordered is not None:
             payload["bordered"] = bordered
         wire: Dict[str, Any] = {"id": node_id, "list": payload}
-        _drag_role_wire(wire, draggable, drop_target)
+        _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
         return wire
 
     callbacks = _callbacks(
@@ -1525,9 +1672,7 @@ def List(
         on_selection=on_selection,
         on_context_menu=on_context_menu,
         on_click=on_click,
-        on_drag_started=on_drag_started,
-        on_drag_over=on_drag_over,
-        on_dropped=on_dropped,
+        **_drag_event_callbacks(on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped),
     )
     return _sized(Node("list", id, callbacks, {}, build), size, min, max)
 
@@ -1543,10 +1688,13 @@ def IconGrid(
     on_activate: Optional[Callable[[int], None]] = None,
     on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
     draggable: Optional[bool] = None,
-    drop_target: Optional[bool] = None,
-    on_drag_started: Optional[Callable[[Dict[str, Any]], None]] = None,
-    on_drag_over: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
-    on_dropped: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
+    drop_target: Optional["DropTarget"] = None,
+    drag_payload_kind: Optional[str] = None,
+    on_drag_start: Optional[Callable[[list[int]], None]] = None,
+    on_drag_over: Optional[Callable[[Optional[int], Dict[str, bool]], None]] = None,
+    on_drop: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
+    on_drag_started: Optional[Callable[[list[int]], None]] = None,
+    on_dropped: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -1569,9 +1717,10 @@ def IconGrid(
     (cells on TUI, pixels on GUI); omitted, the widget picks its own
     default. `KeyPressed` falls through to `on_event`.
 
-    `draggable=True`/`drop_target=True` and `on_drag_started`/`on_drag_over`/
-    `on_dropped` are the same generic drag-gesture surface `Table`'s own
-    doc describes -- see there for the full contract."""
+    `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
+    `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
+    still work as aliases) are the same generic drag-gesture surface
+    `Table`'s own doc describes -- see there for the full contract."""
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -1583,16 +1732,14 @@ def IconGrid(
         if tile_size is not None:
             payload["tile_size"] = list(tile_size)
         wire: Dict[str, Any] = {"id": node_id, "icon_grid": payload}
-        _drag_role_wire(wire, draggable, drop_target)
+        _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
         return wire
 
     callbacks = _callbacks(
         on_select=on_select,
         on_activate=on_activate,
         on_context_menu=on_context_menu,
-        on_drag_started=on_drag_started,
-        on_drag_over=on_drag_over,
-        on_dropped=on_dropped,
+        **_drag_event_callbacks(on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped),
     )
     return _sized(Node("icon_grid", id, callbacks, {}, build), size, min, max)
 
