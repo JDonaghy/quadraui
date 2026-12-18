@@ -3706,6 +3706,7 @@ dependencies = [
  "objc2",
  "quadraui",
  "quadraui-binding-core",
+ "quadraui-syntax",
  "quadraui-text",
  "serde",
  "serde_json",

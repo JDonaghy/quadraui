@@ -90,9 +90,14 @@ export class Document {
   /** @internal */
   _onHostCommand?: (name: string, args: string[]) => void;
 
-  /** A fresh session on `text`, driven by `keymap` (defaults to `"vim"`). */
-  constructor(text: string, keymap: "vim" | "vscode" = "vim") {
-    this._handle = new CodeEditorHandle(text, keymap);
+  /**
+   * A fresh session on `text`, driven by `keymap` (defaults to `"vim"`).
+   * `language` (e.g. `"rust"`, `"sql"`), if given, attaches tree-sitter
+   * highlighting for it up front -- see {@link Document.setLanguage}.
+   * Throws for a language this build has no grammar compiled in for.
+   */
+  constructor(text: string, keymap: "vim" | "vscode" = "vim", language?: string) {
+    this._handle = new CodeEditorHandle(text, keymap, language ?? null);
   }
 
   /** The document's whole text. */
@@ -123,6 +128,22 @@ export class Document {
   /** The active keymap's name: `"vim"` or `"vscode"`. */
   getKeymapName(): string {
     return this._handle.keymapName();
+  }
+
+  /** The LSP-style id (`"rust"`, `"sql"`, …) of the language currently highlighted, or `null` if none is attached. */
+  getLanguage(): string | null {
+    return this._handle.language();
+  }
+
+  /**
+   * Attaches tree-sitter highlighting for `language` (an LSP-style id like
+   * `"rust"`, or a markdown fence name like `"py"`/`"js"`) -- for a host
+   * switching to a different file. `null`/`undefined` detaches
+   * highlighting entirely. Throws for a language this build has no
+   * grammar compiled in for.
+   */
+  setLanguage(language: string | null | undefined): void {
+    this._handle.setLanguage(language ?? null);
   }
 
   /**
@@ -179,9 +200,15 @@ export interface CodeEditorOptions {
    */
   keymap?: "vim" | "vscode";
   /**
-   * A syntax-highlighting hint (e.g. `"rust"`, `"python"`) -- accepted for
-   * forward compatibility but not yet wired to a real highlighter; every
-   * frame currently paints with no syntax spans regardless of this value.
+   * A syntax-highlighting hint (e.g. `"rust"`, `"sql"`), if given and
+   * different from `doc.getLanguage()`, attaches tree-sitter highlighting
+   * for it (`doc.setLanguage`) -- declarative, like every other
+   * MVU-rendered value here, for a host that switches a buffer's
+   * language when it switches file. Throws for a language this build has
+   * no grammar compiled in for. Leaving this unset (the default) means
+   * "leave whatever `doc` already has alone", not "detach highlighting" --
+   * a declarative caller can't detach through `CodeEditor` itself; call
+   * `doc.setLanguage(null)` imperatively instead.
    */
   language?: string;
   /** Fires with the session's new text whenever a key this editor consumed changed it (typing, undo/redo, `:s`, …). */
@@ -203,10 +230,14 @@ export interface CodeEditorOptions {
  * wiring keyboard input still needs, and the pointer/scroll scope cut.
  */
 export function CodeEditor(doc: Document, options: CodeEditorOptions = {}): Node {
-  const { id = null, keymap, onChange, onSelectionChange, onModeChanged, onCommand, onHostCommand } = options;
+  const { id = null, keymap, language, onChange, onSelectionChange, onModeChanged, onCommand, onHostCommand } =
+    options;
 
   if (keymap !== undefined && doc.getKeymapName() !== keymap) {
     doc._handle.setKeymap(keymap);
+  }
+  if (language !== undefined && doc.getLanguage() !== language) {
+    doc.setLanguage(language);
   }
   doc._onChange = onChange;
   doc._onSelectionChange = onSelectionChange;

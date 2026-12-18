@@ -17,6 +17,8 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Added
 
+- `Document(text, keymap, language)` and `CodeEditor(doc, { ..., language })` now attach real tree-sitter highlighting (`quadraui_syntax`) instead of accepting and ignoring the argument: `Document.getLanguage`/`setLanguage` read and swap it directly, and `CodeEditor`'s `language` option swaps it declaratively on render, the same way its `keymap` option already does. An unknown language throws rather than silently painting plain text. The native addon now links every grammar `quadraui-syntax`'s default features ship (~20 languages), growing its binary size accordingly; there is no feature to opt into a smaller grammar set yet (#3488).
+
 - `ToolbarStrip()`: a standalone toolbar node that routes its clicks to `onClick(id, isActive)`, `onGroupSelect(group, id)`, `onMenu(id)` and `onOverflow(id)`, and takes `orientation`, `overflow`, `itemGap`, `focusedIndex` and `bg`. The existing `Toolbar()` helper is unchanged (it only feeds `SidebarPanel`'s `toolbar` slot). The test harness's `toolbar.buttons` now lists the buttons inside a group (#3482).
 
 - `Table()` takes `rowHeight` and `cellPaddingX`, which set the `DataTable`'s row pitch (pixels; no effect on a terminal) and the horizontal padding inside every cell (pixels, or whole cells on a terminal) (#3377).
