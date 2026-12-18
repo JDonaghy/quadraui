@@ -1599,6 +1599,52 @@ impl EventSink for PyEventSink<'_> {
             }
         })
     }
+
+    /// Hands the handler a `{"kind": "drag_out", "id": ..., "indices":
+    /// [...]}` dict — the same flat `kind`-tagged shape
+    /// [`Self::dispatch_drag_gesture`] sends — and reads its return value
+    /// as the files to drag out: see [`drag_out_paths_from_return`]. `App`
+    /// answers with its `on_drag_out` callback's list; a raw handler that
+    /// returns anything but a list starts no drag-out. A raising handler
+    /// records its error for the run loop to re-raise and drags nothing.
+    fn drag_out_paths(&mut self, source: WidgetId, indices: &[usize]) -> Vec<PathBuf> {
+        Python::attach(|py| {
+            let payload = PyDict::new(py);
+            let built = payload
+                .set_item("kind", "drag_out")
+                .and_then(|()| payload.set_item("id", source.as_str()))
+                .and_then(|()| payload.set_item("indices", indices.to_vec()));
+            if let Err(err) = built {
+                record_error(self.pending_error, err);
+                return Vec::new();
+            }
+            match self.handler.call1(py, (payload,)) {
+                Ok(result) => match drag_out_paths_from_return(result.bind(py)) {
+                    Ok(paths) => paths,
+                    Err(err) => {
+                        record_error(self.pending_error, err);
+                        Vec::new()
+                    }
+                },
+                Err(err) => {
+                    record_error(self.pending_error, err);
+                    Vec::new()
+                }
+            }
+        })
+    }
+}
+
+/// The files a handler's answer to a `"drag_out"` event names: a `list` or
+/// `tuple` of `str`/`os.PathLike` becomes those paths; any other return
+/// (`None`, a `bool` reaction) means "no drag-out" and is an empty list.
+/// A list holding something that is not a path is a `TypeError`.
+fn drag_out_paths_from_return(result: &Bound<'_, PyAny>) -> PyResult<Vec<PathBuf>> {
+    if result.is_instance_of::<PyList>() || result.is_instance_of::<pyo3::types::PyTuple>() {
+        result.extract::<Vec<PathBuf>>()
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 // ── ShellApp / `QuiApp.run_shell` ──────────────────────────────────────────
