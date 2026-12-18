@@ -9,6 +9,8 @@ Run against a built wheel/extension, e.g.:
     pytest quadraui-py/tests/test_app_code_editor.py
 """
 
+import pytest
+
 from quadraui.app import App, CodeEditor, Column, Document
 
 _NO_MODS = {"shift": False, "ctrl": False, "alt": False, "cmd": False}
@@ -33,11 +35,11 @@ def _focus(app, widget_id):
     app.step()
 
 
-def _editor_app(doc, **handlers):
+def _editor_app(doc, *, language=None, **handlers):
     app = App(
         40,
         10,
-        view=lambda: Column(CodeEditor(doc, id="ed", keymap="vim", **handlers)),
+        view=lambda: Column(CodeEditor(doc, id="ed", keymap="vim", language=language, **handlers)),
         on_event=lambda e: app._focused_id == "ed" and doc.handle_key(e),
     )
     return app
@@ -140,3 +142,60 @@ def test_code_editor_colon_w_via_the_command_line_arrives_as_a_command_event():
     assert commands == [("w", [])]
     # ":w" is not a buffer edit -- the document itself is unchanged.
     assert doc.get_text() == "hi"
+
+
+def _locate(app, needle):
+    """The `(x, y)` cell position of `needle`'s first occurrence on the
+    currently rendered screen -- `App` has no `find`/`find_bounds` of its
+    own (only `QuiShellApp` does), so this reads the same plain-text
+    `screen()` every other test here already asserts against."""
+    for y, line in enumerate(app.screen().split("\n")):
+        x = line.find(needle)
+        if x != -1:
+            return x, y
+    raise AssertionError(f"{needle!r} not on screen:\n{app.screen()}")
+
+
+def test_code_editor_language_colours_rust_keywords_and_strings_through_the_theme():
+    doc = Document('fn main() {\n    let greeting = "hello";\n}', "vim", language="rust")
+    assert doc.get_language() == "rust"
+    app = _editor_app(doc)
+    assert app.screen_contains("fn main")
+    assert app.screen_contains('"hello"')
+
+    theme = app.qui.theme()
+    keyword_fg = tuple(theme["accent_fg"][c] for c in "rgb")
+    string_fg = tuple(theme["match_fg"][c] for c in "rgb")
+
+    # `+1`: the document's own default cursor sits on `fn`'s first column
+    # before anything focuses the editor, and a cursor cell paints
+    # inverted, not its span's own colour.
+    fx, fy = _locate(app, "fn")
+    assert app.qui.cell_colors(fx + 1, fy)[0] == keyword_fg
+
+    hx, hy = _locate(app, "hello")
+    assert app.qui.cell_colors(hx, hy)[0] == string_fg
+
+    # `greeting` (the `let` binding's own name) isn't any capture the Rust
+    # query names -- plain text, neither colour.
+    gx, gy = _locate(app, "greeting")
+    plain_fg = app.qui.cell_colors(gx, gy)[0]
+    assert plain_fg != keyword_fg
+    assert plain_fg != string_fg
+
+
+def test_code_editor_language_kwarg_on_render_attaches_highlighting_declaratively():
+    doc = Document("SELECT 1", "vim")
+    assert doc.get_language() is None
+    app = _editor_app(doc, language="sql")
+    assert doc.get_language() == "sql"
+
+    theme = app.qui.theme()
+    keyword_fg = tuple(theme["accent_fg"][c] for c in "rgb")
+    sx, sy = _locate(app, "SELECT")
+    assert app.qui.cell_colors(sx + 1, sy)[0] == keyword_fg
+
+
+def test_code_editor_unknown_language_is_a_value_error_not_silent_no_highlight():
+    with pytest.raises(ValueError):
+        Document("x", "vim", language="not-a-real-language")

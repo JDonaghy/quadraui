@@ -29,10 +29,11 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use serde_json::json;
 
-use quadraui::app::quadraui_editor::{VimKeymap, VsCodeKeymap};
+use quadraui::app::quadraui_editor::{Document, VimKeymap, VsCodeKeymap};
 use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::event::{Key, Rect, UiEvent};
 use quadraui::types::Modifiers;
+use quadraui_syntax::{Syntax, SyntaxLanguage};
 use quadraui_text::Effect;
 
 /// The fixed internal `quadraui::types::WidgetId` every [`CodeEditorHandle`]
@@ -44,6 +45,48 @@ const HANDLE_ID: &str = "code-editor";
 
 fn keymap_error(got: &str) -> PyErr {
     PyValueError::new_err(format!("keymap must be \"vim\" or \"vscode\", got {got:?}"))
+}
+
+/// Resolves a `language=` string (an LSP-style id like `"rust"`, or a
+/// markdown fence name like `"py"`/`"js"`) to a [`SyntaxLanguage`] this
+/// build has a grammar for — `Err` names every language this build
+/// actually has compiled in, so an unsupported language is a clear error
+/// rather than a silent "no highlighting".
+fn resolve_language(name: &str) -> PyResult<SyntaxLanguage> {
+    SyntaxLanguage::from_language_id(name)
+        .or_else(|| SyntaxLanguage::from_name(name))
+        .ok_or_else(|| language_error(name))
+}
+
+fn language_error(got: &str) -> PyErr {
+    let known: Vec<&str> = SyntaxLanguage::ALL
+        .iter()
+        .map(|l| l.language_id())
+        .collect();
+    PyValueError::new_err(format!(
+        "unknown language {got:?} -- this build has: {}",
+        known.join(", ")
+    ))
+}
+
+/// The document `widget`'s session view shows, mutably — `None` only if
+/// the session/view this [`CodeEditorHandle`] was built with is somehow
+/// gone, which never happens through this crate's own constructors.
+fn document_mut(widget: &mut EditorWidget) -> Option<&mut Document> {
+    let doc_id = widget.session().view(widget.view_id())?.document();
+    widget.session_mut().document_mut(doc_id)
+}
+
+/// The LSP-style language id (`"rust"`, `"sql"`, …) of whatever
+/// [`quadraui_syntax::Syntax`] `widget`'s document currently has
+/// attached, or `None` if it has none.
+fn language_id_of(widget: &EditorWidget) -> Option<String> {
+    let doc_id = widget.session().view(widget.view_id())?.document();
+    widget
+        .session()
+        .document(doc_id)?
+        .syntax()
+        .map(|syntax| syntax.language_id().to_string())
 }
 
 /// `key`/`mods` for the `Key` input [`CodeEditorHandle::handle_event`]
@@ -86,16 +129,51 @@ pub struct CodeEditorHandle {
 #[pymethods]
 impl CodeEditorHandle {
     /// A fresh session on `text`, driven by `keymap` (`"vim"` or
-    /// `"vscode"`, defaulting to `"vim"`).
+    /// `"vscode"`, defaulting to `"vim"`). `language`, if given, attaches
+    /// tree-sitter highlighting for it up front — see
+    /// [`CodeEditorHandle::set_language`].
     #[new]
-    #[pyo3(signature = (text, keymap=None))]
-    fn new(text: String, keymap: Option<String>) -> PyResult<Self> {
-        let widget = match keymap.as_deref().unwrap_or("vim") {
+    #[pyo3(signature = (text, keymap=None, language=None))]
+    fn new(text: String, keymap: Option<String>, language: Option<String>) -> PyResult<Self> {
+        let mut widget = match keymap.as_deref().unwrap_or("vim") {
             "vim" => EditorWidget::vim(HANDLE_ID, &text),
             "vscode" => EditorWidget::vscode(HANDLE_ID, &text),
             other => return Err(keymap_error(other)),
         };
+        if let Some(language) = language.as_deref() {
+            widget = widget.with_language(resolve_language(language)?);
+        }
         Ok(Self { widget })
+    }
+
+    /// The LSP-style id (`"rust"`, `"sql"`, …) of the language currently
+    /// highlighted, or `None` if none is attached.
+    fn language(&self) -> Option<String> {
+        language_id_of(&self.widget)
+    }
+
+    /// Attaches tree-sitter highlighting for `language` (an LSP-style id
+    /// like `"rust"`, or a markdown fence name like `"py"`/`"js"`) to the
+    /// document, replacing whatever was attached before — the same
+    /// `quadraui_editor::Document::attach_syntax` sync
+    /// `EditorWidget::with_language` uses, so edits, undo/redo and
+    /// `set_text` keep the highlighting correct afterwards. `None`
+    /// detaches highlighting entirely, painting plain text again — for a
+    /// host switching to a file with no known language. Raises
+    /// `ValueError` for a language this build has no grammar compiled in
+    /// for.
+    fn set_language(&mut self, language: Option<&str>) -> PyResult<()> {
+        let resolved = language.map(resolve_language).transpose()?;
+        let Some(doc) = document_mut(&mut self.widget) else {
+            return Ok(());
+        };
+        match resolved {
+            Some(lang) => doc.attach_syntax(Syntax::new_for_language(lang)),
+            None => {
+                doc.detach_syntax();
+            }
+        }
+        Ok(())
     }
 
     /// The document's whole text.
