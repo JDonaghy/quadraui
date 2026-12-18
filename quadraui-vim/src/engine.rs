@@ -25,6 +25,7 @@ use quadraui_text::{
 
 use crate::addsub;
 use crate::insert::{self, InsertState, LastChange};
+use crate::marks::{self, MarkTable};
 use crate::motion;
 use crate::operator;
 use crate::operator_case;
@@ -285,6 +286,10 @@ pub struct VimEngine {
     /// [`register::EngineRegisters`]'s own doc comment for when a host
     /// wants its own instead.
     registers: register::EngineRegisters,
+    /// `m{a-z}`/`m{A-Z}`, the automatic marks, the pcmark and jump list
+    /// (`` ` ``/`'`, `Ctrl-O`/`Ctrl-I`), and the change list (`g;`/`g,`) —
+    /// see [`MarkTable`]'s own doc comment.
+    pub(crate) marks: MarkTable,
 }
 
 /// A Normal-mode command prefix waiting for the key that completes it.
@@ -310,6 +315,12 @@ enum Pending {
     /// text (`:set ts=8<CR>`'s `s`, say) can never collide with an
     /// unrelated Normal-mode command of the same letter.
     CommandLine,
+    /// `m`, waiting for the mark-name character (`:h mark-motions`).
+    Mark,
+    /// `` ` `` or `'`, waiting for the mark-name character to jump to —
+    /// `true` for an exact (`` ` ``) jump, `false` for a linewise (`'`)
+    /// one onto the mark's line's first non-blank.
+    JumpMark(bool),
 }
 
 impl Default for VimEngine {
@@ -337,6 +348,7 @@ impl VimEngine {
             pending_g_operator: None,
             pending_operator_textobj: None,
             registers: register::EngineRegisters::default(),
+            marks: MarkTable::new(Pos::default()),
         }
     }
 
@@ -353,6 +365,7 @@ impl VimEngine {
     /// collapsed, cursor-only selection is accepted) or that a position is
     /// in bounds for whatever buffer is paired with this engine later.
     pub fn from_state(mode: Mode, selections: Selections) -> Self {
+        let start = selections.primary().head;
         Self {
             mode,
             selections,
@@ -369,6 +382,7 @@ impl VimEngine {
             pending_g_operator: None,
             pending_operator_textobj: None,
             registers: register::EngineRegisters::default(),
+            marks: MarkTable::new(start),
         }
     }
 
@@ -460,32 +474,56 @@ impl VimEngine {
         key: Key,
         mods: Modifiers,
     ) -> Vec<Effect> {
-        match self.mode {
-            Mode::Normal => self.handle_normal_key(buf, ctx, reg, key, mods),
-            Mode::Insert => insert::handle_insert_key(self, buf, ctx, reg, key, mods),
-            Mode::Replace => insert::handle_replace_key(self, buf, ctx, reg, key, mods),
+        let mut applied = Vec::new();
+        let mut tracked = marks::TrackedBuffer::new(buf, &mut applied);
+        let effects = match self.mode {
+            Mode::Normal => self.handle_normal_key(&mut tracked, ctx, reg, key, mods),
+            Mode::Insert => insert::handle_insert_key(self, &mut tracked, ctx, reg, key, mods),
+            Mode::Replace => insert::handle_replace_key(self, &mut tracked, ctx, reg, key, mods),
             // Entering/operating in Visual mode isn't part of this
             // crate's current minimal grammar yet.
             Mode::Visual(_) => Vec::new(),
+        };
+        // Every edit this key produced, from whichever module made it
+        // (`operator`, `insert`, …) without any of them calling back into
+        // `self.marks` themselves — see `marks::TrackedBuffer`'s own doc
+        // comment. `` `[ ``/`'[`/`` `] ``/`']` span the whole batch (a
+        // linewise `>>` across several lines applies one `Edit` per
+        // line): the first edit's own open, shifted through every edit
+        // after it the same way any other mark would be, and the last
+        // edit's own close.
+        let mut batch_open = None;
+        let mut batch_close = None;
+        for edit in &applied {
+            if let Some(open) = batch_open.as_mut() {
+                *open = marks::shift_pos_for_edit(*open, edit);
+            }
+            self.marks.notify_edit(edit);
+            let (open, close) = marks::edit_bracket_marks(edit);
+            batch_open.get_or_insert(open);
+            batch_close = Some(close);
         }
+        if let (Some(open), Some(close)) = (batch_open, batch_close) {
+            self.marks.record_edit(open, close);
+        }
+        effects
     }
 
-    /// Notifies the engine that the host applied an edit it didn't itself
-    /// produce (an LSP formatting edit, an external undo/redo, …),
-    /// replacing `range` with `new_len` characters of replacement text —
-    /// shifting every selection so it still names the same logical
-    /// position afterwards.
-    ///
-    /// Assumes the replacement text contains no `\n`: a host applying a
-    /// multi-line replacement should instead rebuild the engine's
-    /// selections directly from its own post-edit cursor policy.
-    pub fn notify_edit(&mut self, range: Range, new_len: usize) {
+    /// Notifies the engine that the host applied `edit` directly to the
+    /// buffer, bypassing this engine's own [`Self::handle_key_mod`] —
+    /// shifts every selection and every mark this engine holds
+    /// ([`MarkTable::notify_edit`]) so each still names the same logical
+    /// position afterwards, through the same [`marks::shift_pos_for_edit`]
+    /// `quadraui-editor`'s own `MarkSet::notify_edit` shifts its range
+    /// marks by.
+    pub fn notify_edit(&mut self, edit: &Edit) {
         self.selections.map(|sel| {
             Selection::new(
-                shift_pos_for_edit(sel.anchor, range, new_len),
-                shift_pos_for_edit(sel.head, range, new_len),
+                marks::shift_pos_for_edit(sel.anchor, edit),
+                marks::shift_pos_for_edit(sel.head, edit),
             )
         });
+        self.marks.notify_edit(edit);
     }
 
     pub(crate) fn primary_pos(&self) -> Pos {
@@ -607,6 +645,18 @@ impl VimEngine {
                 }
                 return Vec::new();
             }
+            Pending::Mark => {
+                if let Key::Char(name) = key {
+                    self.marks.set(name, self.primary_pos());
+                }
+                return Vec::new();
+            }
+            Pending::JumpMark(exact) => {
+                if let Key::Char(name) = key {
+                    return self.jump_to_mark(buf, name, exact);
+                }
+                return Vec::new();
+            }
         }
 
         if let Key::Char(c) = key {
@@ -645,6 +695,8 @@ impl VimEngine {
                 Key::Char('x') => {
                     return addsub::increment_number_at_cursor(self, buf, ctx, -(count as i64));
                 }
+                Key::Char('o') => return self.jump_list_navigate(buf, count, false),
+                Key::Char('i') => return self.jump_list_navigate(buf, count, true),
                 _ => {}
             }
         }
@@ -702,6 +754,7 @@ impl VimEngine {
                     None => motion::match_pair(buf, pos),
                 };
                 if let Some(to) = to {
+                    self.marks.record_jump(pos, to.line);
                     if explicit_count.is_some() {
                         let want = self.curswant(buf, ctx);
                         self.line_jump_to(ctx, to, want);
@@ -712,20 +765,26 @@ impl VimEngine {
             }
             Key::Char(c @ ('(' | ')')) => {
                 if let Some(to) = motion::sentence(buf, pos, count, c == ')') {
+                    self.marks.record_jump(pos, to.line);
                     self.move_to(to);
                 }
             }
             Key::Char(c @ ('{' | '}')) => {
                 if let Some(to) = motion::paragraph(buf, pos, count, c == '}') {
+                    self.marks.record_jump(pos, to.line);
                     self.move_to(to);
                 }
             }
             Key::Char('G') => {
                 let want = self.curswant(buf, ctx);
                 let to = motion::goto_line(buf, ctx, explicit_count, true, want);
+                self.marks.record_jump(pos, to.line);
                 self.line_jump_to(ctx, to, want);
             }
             Key::Char('g') => self.pending = Pending::G(explicit_count, named_register),
+            Key::Char('m') => self.pending = Pending::Mark,
+            Key::Char('`') => self.pending = Pending::JumpMark(true),
+            Key::Char('\'') => self.pending = Pending::JumpMark(false),
             Key::Char('_') => self.move_to_line_start(buf, pos, count - 1, true),
             Key::Char('+') | Key::Named(NamedKey::Enter) => {
                 self.move_to_line_start(buf, pos, count, true)
@@ -862,6 +921,7 @@ impl VimEngine {
             Key::Char('g') => {
                 let want = self.curswant(buf, ctx);
                 let to = motion::goto_line(buf, ctx, count, false, want);
+                self.marks.record_jump(pos, to.line);
                 self.line_jump_to(ctx, to, want);
             }
             Key::Char(c @ ('e' | 'E')) => {
@@ -914,6 +974,8 @@ impl VimEngine {
                 });
             }
             Key::Char('J') => return operator_shift_join::join_lines_no_space(self, buf, n),
+            Key::Char(';') => self.change_list_navigate(buf, n, false),
+            Key::Char(',') => self.change_list_navigate(buf, n, true),
             _ => {}
         }
         Vec::new()
@@ -1008,29 +1070,102 @@ impl VimEngine {
         let max_col = buf.line_len(pos.line).saturating_sub(1);
         self.move_to(Pos::new(pos.line, pos.col.min(max_col)));
     }
-}
 
-/// Shifts `pos` for a host-originated edit that replaced `range` with
-/// `new_len` characters of (single-line) replacement text — see
-/// [`VimEngine::notify_edit`].
-fn shift_pos_for_edit(pos: Pos, range: Range, new_len: usize) -> Pos {
-    if pos <= range.start {
-        return pos;
+    /// `` `{name} ``/`'{name}`: jumps to the mark `name` names, linewise
+    /// (onto its line's first non-blank) unless `exact`. A no-op when
+    /// `name` names nothing (`:h 'z`'s "mark not set" — this crate reports
+    /// it by simply not moving, rather than an error effect). `name`
+    /// uppercase also returns [`Effect::Jump`], since an uppercase mark
+    /// may have been set in a document other than the one open now —
+    /// [`VimEngine`] itself only ever resolves it against its own buffer,
+    /// the same way a lowercase mark does, but a host tracking more than
+    /// one document gets the chance to override that with its own
+    /// cross-document mark store.
+    fn jump_to_mark<B: TextBuffer>(&mut self, buf: &B, name: char, exact: bool) -> Vec<Effect> {
+        let Some(target) = self.resolve_mark(name) else {
+            return Vec::new();
+        };
+        let dest = if exact {
+            target
+        } else {
+            let line = target.line.min(buf.line_count().saturating_sub(1));
+            motion::first_non_blank(buf, line)
+        };
+        let dest = self.clamp_to_buffer(buf, dest);
+        let pos = self.primary_pos();
+        self.marks.record_jump(pos, dest.line);
+        self.move_to(dest);
+        if name.is_ascii_uppercase() {
+            vec![Effect::Jump {
+                file: None,
+                pos: dest,
+            }]
+        } else {
+            Vec::new()
+        }
     }
-    if pos < range.end {
-        // Strictly inside the removed span: collapses to where the edit
-        // started. `range` is end-exclusive, so a position exactly at
-        // `range.end` sits on the first character after the replaced span
-        // and falls through to the shift below instead.
-        return range.start;
+
+    /// Resolves any mark name a motion can jump to: every name
+    /// [`MarkTable::get`] owns, plus `^` — [`Self::last_insert_left_pos`],
+    /// which this engine already tracks for `gi` and so doesn't duplicate
+    /// into [`MarkTable`].
+    fn resolve_mark(&self, name: char) -> Option<Pos> {
+        if name == '^' {
+            return self.last_insert_left_pos;
+        }
+        self.marks.get(name)
     }
-    if pos.line == range.end.line {
-        Pos::new(
-            range.start.line,
-            range.start.col + new_len + (pos.col - range.end.col),
-        )
-    } else {
-        Pos::new(pos.line - (range.end.line - range.start.line), pos.col)
+
+    /// Clamps `pos` into `buf`'s current bounds — a mark/jump-list/
+    /// change-list entry can still name a line or column the buffer no
+    /// longer has (the line was deleted outright rather than just
+    /// shifted, say), the same defensive clamp every other line-wise jump
+    /// in this module already applies.
+    fn clamp_to_buffer<B: TextBuffer>(&self, buf: &B, pos: Pos) -> Pos {
+        let line = pos.line.min(buf.line_count().saturating_sub(1));
+        let col = pos.col.min(buf.line_len(line).saturating_sub(1));
+        Pos::new(line, col)
+    }
+
+    /// `Ctrl-O` (`forward == false`) / `Ctrl-I` (`forward == true`),
+    /// repeated `count` times — stops early once the jump list has
+    /// nothing further in that direction, same as Vim's own "already at
+    /// oldest/newest" behaviour.
+    fn jump_list_navigate<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        count: usize,
+        forward: bool,
+    ) -> Vec<Effect> {
+        for _ in 0..count.max(1) {
+            let current = self.primary_pos();
+            let target = if forward {
+                self.marks.jump_forward()
+            } else {
+                self.marks.jump_back(current)
+            };
+            match target {
+                Some(to) => self.move_to(self.clamp_to_buffer(buf, to)),
+                None => break,
+            }
+        }
+        Vec::new()
+    }
+
+    /// `g;` (`forward == false`) / `g,` (`forward == true`), repeated
+    /// `count` times.
+    fn change_list_navigate<B: TextBuffer>(&mut self, buf: &B, count: usize, forward: bool) {
+        for _ in 0..count.max(1) {
+            let target = if forward {
+                self.marks.change_forward()
+            } else {
+                self.marks.change_back()
+            };
+            match target {
+                Some(to) => self.move_to(self.clamp_to_buffer(buf, to)),
+                None => break,
+            }
+        }
     }
 }
 
@@ -1173,7 +1308,8 @@ mod tests {
         // Host replaced columns 2..5 (3 chars) on line 0 with 2 chars: a
         // net shrink of 1, so a cursor after the edit moves back by 1.
         let range = Range::new(Pos::new(0, 2), Pos::new(0, 5));
-        engine.notify_edit(range, 2);
+        engine.notify_edit(&Edit::delete(range));
+        engine.notify_edit(&Edit::insert(range.start, "ab"));
         assert_eq!(engine.selections().primary().head, Pos::new(0, 9));
     }
 
@@ -1183,7 +1319,7 @@ mod tests {
         engine.set_primary_cursor(Pos::new(0, 3));
 
         let range = Range::new(Pos::new(0, 1), Pos::new(0, 5));
-        engine.notify_edit(range, 0);
+        engine.notify_edit(&Edit::delete(range));
         assert_eq!(engine.selections().primary().head, Pos::new(0, 1));
     }
 
@@ -1197,7 +1333,8 @@ mod tests {
 
         // Host replaced columns 2..5 (3 chars) on line 0 with 2 chars.
         let range = Range::new(Pos::new(0, 2), Pos::new(0, 5));
-        engine.notify_edit(range, 2);
+        engine.notify_edit(&Edit::delete(range));
+        engine.notify_edit(&Edit::insert(range.start, "ab"));
         assert_eq!(engine.selections().primary().head, Pos::new(0, 4));
     }
 

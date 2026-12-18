@@ -68,6 +68,7 @@ mod addsub;
 pub mod digraphs;
 mod engine;
 mod insert;
+mod marks;
 pub mod motion;
 mod operator;
 mod operator_case;
