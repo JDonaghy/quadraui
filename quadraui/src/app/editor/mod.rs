@@ -1391,6 +1391,40 @@ mod tests {
     }
 
     #[test]
+    fn vim_h_reads_the_views_real_scroll_position_after_a_wheel_scroll() {
+        // A mouse wheel moves `View::scroll_top` outside any key the vim
+        // engine sees (`EditorWidget::scroll_by`). `H` must read that real
+        // position back, not whatever the engine last set for itself
+        // (which starts at `0`).
+        let text = (0..50)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut ed = EditorWidget::vim("e", &text);
+        ed.set_viewport_size(10, 80);
+        ed.scroll_by(20);
+        if let Some(view) = ed.session.view_mut(ed.view) {
+            view.set_selections(Selections::cursor(Pos::new(25, 0)));
+        }
+        assert_eq!(ed.session_view().unwrap().scroll_top(), 20);
+
+        ed.update(key('H'));
+        assert_eq!(
+            ed.selections().expect("view").primary().head.line,
+            20,
+            "H should land on the window's real top row"
+        );
+
+        // `zz` moves the engine's own viewport; the view's `scroll_top`
+        // must pick it up afterwards instead of staying frozen where the
+        // wheel last left it — centering line 20 in a 10-row window
+        // lands at 16.
+        ed.update(key('z'));
+        ed.update(key('z'));
+        assert_eq!(ed.session_view().unwrap().scroll_top(), 16);
+    }
+
+    #[test]
     fn descriptor_carries_text_cursor_and_gutter() {
         let ed = EditorWidget::vscode("e", "one\ntwo");
         let d = ed.descriptor(Rect::default());

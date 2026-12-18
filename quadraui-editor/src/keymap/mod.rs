@@ -91,6 +91,32 @@ pub trait Keymap {
     fn has_pending_normal_input(&self) -> bool {
         false
     }
+
+    /// Pushes the host's real viewport state in before the next
+    /// [`Self::handle_key`] call — [`crate::View::scroll_top`] (moved
+    /// independently of this keymap by a mouse wheel or scrollbar drag)
+    /// and [`crate::View::viewport_size`]'s row count. Called by
+    /// [`crate::Editor::handle_key`] on every key, so a keymap whose
+    /// grammar has scroll/screen-position commands of its own (vim's
+    /// `Ctrl-D`/`Ctrl-F`/`Ctrl-B`/`Ctrl-E`/`Ctrl-Y`/`zt`/`zz`/`zb`, and
+    /// `H`/`M`/`L`, which read the viewport without a dedicated motion of
+    /// their own having touched it first) work out their target from
+    /// where the view actually is rather than from a value this keymap
+    /// last set itself. The default does nothing: `VsCodeKeymap`'s
+    /// grammar has no such commands to feed.
+    fn sync_viewport(&mut self, scroll_top: usize, viewport_rows: usize) {
+        let _ = (scroll_top, viewport_rows);
+    }
+
+    /// This keymap's own idea of [`crate::View::scroll_top`] after the
+    /// last [`Self::handle_key`]/[`Self::sync_viewport`] call, for
+    /// [`crate::Editor::handle_key`] to copy back into the view — `None`
+    /// when this keymap's grammar never moves the viewport on its own
+    /// (`VsCodeKeymap`'s default), so the view's own scroll position (set
+    /// by the host's wheel/scrollbar handling) is left untouched.
+    fn scroll_top(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Adapts `quadraui-edit`'s [`EditEngine`] to [`Keymap`]. Every call is a
@@ -208,6 +234,15 @@ impl Keymap for VimKeymap {
     fn has_pending_normal_input(&self) -> bool {
         self.engine.has_pending_normal_input()
     }
+
+    fn sync_viewport(&mut self, scroll_top: usize, viewport_rows: usize) {
+        self.engine.set_scroll_top(scroll_top);
+        self.ctx.viewport_rows = viewport_rows;
+    }
+
+    fn scroll_top(&self) -> Option<usize> {
+        Some(self.engine.scroll_top())
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +266,36 @@ mod tests {
             &mut sel,
         );
         assert_eq!(sel.primary().head, Pos::new(0, 6));
+    }
+
+    #[test]
+    fn vim_keymap_reports_its_engines_scroll_top_after_a_scroll_command() {
+        let mut doc = Document::from_text(
+            &(0..50)
+                .map(|n| format!("line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            UndoKind::Linear,
+        );
+        let mut sel = Selections::default();
+        let mut vim = VimKeymap::new(VimHostContext::default());
+        // A host that never calls `sync_viewport` sees the engine's own
+        // default scroll position.
+        assert_eq!(vim.scroll_top(), Some(0));
+        vim.sync_viewport(0, 10);
+        // `zz` centers the cursor's line in a 10-row window.
+        vim.handle_key(Key::Char('z'), Modifiers::default(), &mut doc, &mut sel);
+        vim.handle_key(Key::Char('z'), Modifiers::default(), &mut doc, &mut sel);
+        assert_eq!(vim.scroll_top(), Some(0), "cursor at line 0 can't center");
+
+        vim.handle_key(Key::Char('G'), Modifiers::default(), &mut doc, &mut sel);
+        vim.handle_key(Key::Char('z'), Modifiers::default(), &mut doc, &mut sel);
+        vim.handle_key(Key::Char('z'), Modifiers::default(), &mut doc, &mut sel);
+        assert_eq!(
+            vim.scroll_top(),
+            Some(45),
+            "cursor on line 49 centers at 45"
+        );
     }
 
     #[test]
