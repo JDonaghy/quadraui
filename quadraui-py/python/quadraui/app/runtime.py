@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, cast
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union, cast
 
 from . import hot_reload as _hr
 from .component import Component
@@ -843,15 +843,36 @@ class App:
     def _call_region(view: Callable[..., Any], ctx: Any) -> Any:
         return view(ctx) if _accepts_positional_ctx(view) else view()
 
-    def _handle(self, event: Any) -> Optional[bool]:
+    def _handle(self, event: Any) -> Union[Optional[bool], List[Any]]:
         """`QuiApp`'s handler: `False` (end the run) once `quit()` was called
-        or a default quit key arrived, `None` (keep running) otherwise."""
+        or a default quit key arrived, `None` (keep running) otherwise. A
+        `"drag_out"` event is a question rather than a notification: it is
+        answered with the files to drag out (see `_drag_out_paths`)."""
         self._dispatching = True
         try:
+            if isinstance(event, dict) and event.get("kind") == "drag_out":
+                return self._drag_out_paths(event)
             self._handle_event(event)
         finally:
             self._dispatching = False
         return False if self._quit_requested else None
+
+    def _drag_out_paths(self, event: Dict[str, Any]) -> List[Any]:
+        """The files a drag leaving the window carries out to the OS: the
+        dragged leaf's own `on_drag_out(indices)` answer, as a list. No
+        `on_drag_out` registered for `event["id"]` (or one returning
+        `None`) answers `[]`, which keeps the drag in-window. Called
+        directly rather than through `_invoke_callback`: the native side
+        needs the answer now, so an `async def` callback cannot be
+        awaited for it and is a `TypeError`."""
+        callback = self._registry.get(event["id"], {}).get("on_drag_out")
+        if callback is None:
+            return []
+        paths = callback(event["indices"])
+        if inspect.iscoroutine(paths):
+            paths.close()
+            raise TypeError("on_drag_out must return its paths synchronously, not be `async def`")
+        return [] if paths is None else list(paths)
 
     def _handle_event(self, event: Any) -> None:
         if isinstance(event, dict) and event.get("User") == QUIT_WAKE:

@@ -259,7 +259,8 @@ def _drag_event_callbacks(
     on_drop: Optional[Callable[..., None]],
     on_drag_started: Optional[Callable[..., None]] = None,
     on_dropped: Optional[Callable[..., None]] = None,
-) -> Dict[str, Callable[..., None]]:
+    on_drag_out: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Callable[..., Any]]:
     """Resolves the drag-gesture callback keywords every draggable/
     drop_target leaf shares: `on_drag_start`/`on_drop` are the current
     names, `on_drag_started`/`on_dropped` the pre-`DragGestureWireEvent`-
@@ -269,11 +270,13 @@ def _drag_event_callbacks(
     new names alone, so `App._dispatch`'s own lookup
     (`_dispatch_drag_gesture`) only ever has one callback-name table to
     check per event kind, regardless of which keyword spelling the node
-    was built with."""
+    was built with. `on_drag_out` registers as-is: `App` calls it when a
+    drag from this leaf leaves the window (see `Table`'s own doc)."""
     return _callbacks(
         on_drag_start=on_drag_start if on_drag_start is not None else on_drag_started,
         on_drag_over=on_drag_over,
         on_drop=on_drop if on_drop is not None else on_dropped,
+        on_drag_out=on_drag_out,
     )
 
 
@@ -531,6 +534,7 @@ def TabBar(
     on_drag_start: Optional[Callable[[list[int]], None]] = None,
     on_drag_over: Optional[Callable[[Optional[int], Dict[str, bool]], None]] = None,
     on_drop: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
+    on_drag_out: Optional[Callable[[list[int]], Sequence[Any]]] = None,
     on_drag_started: Optional[Callable[[list[int]], None]] = None,
     on_dropped: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
     size: "SizeSpec" = None,
@@ -581,7 +585,9 @@ def TabBar(
         on_activate=on_activate,
         on_close=on_close,
         on_reorder=on_reorder,
-        **_drag_event_callbacks(on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped),
+        **_drag_event_callbacks(
+            on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
+        ),
     )
     return _sized(Node("tab_bar", id, callbacks, {}, build), size, min, max)
 
@@ -1005,6 +1011,7 @@ def Tree(
     on_drag_start: Optional[Callable[[list[int]], None]] = None,
     on_drag_over: Optional[Callable[[Optional[int], Dict[str, bool]], None]] = None,
     on_drop: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
+    on_drag_out: Optional[Callable[[list[int]], Sequence[Any]]] = None,
     on_drag_started: Optional[Callable[[list[int]], None]] = None,
     on_dropped: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
     size: "SizeSpec" = None,
@@ -1050,7 +1057,9 @@ def Tree(
         on_select=on_select,
         on_selection=on_selection,
         on_context_menu=on_context_menu,
-        **_drag_event_callbacks(on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped),
+        **_drag_event_callbacks(
+            on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
+        ),
     )
     return _sized(Node("tree", id, callbacks, {}, build), size, min, max)
 
@@ -1129,6 +1138,7 @@ def Table(
     on_drag_start: Optional[Callable[[list[int]], None]] = None,
     on_drag_over: Optional[Callable[[Optional[int], Dict[str, bool]], None]] = None,
     on_drop: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
+    on_drag_out: Optional[Callable[[list[int]], Sequence[Any]]] = None,
     on_drag_started: Optional[Callable[[list[int]], None]] = None,
     on_dropped: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
     size: "SizeSpec" = None,
@@ -1189,7 +1199,16 @@ def Table(
     table when `drop_target="rows"`, else `None`. `modifiers` is a
     `{"shift", "ctrl", "alt", "cmd"}` dict frozen from the drag's own
     arming press. `on_drag_started`/`on_dropped` are this layer's older
-    spelling of `on_drag_start`/`on_drop`, kept working as aliases."""
+    spelling of `on_drag_start`/`on_drop`, kept working as aliases.
+
+    `on_drag_out(indices) -> list[path]` fires when a drag from this table
+    leaves the window, with the same `indices` `on_drag_start` got. The
+    `str`/`os.PathLike` paths it returns are handed to the OS as a file
+    drag (Finder, Explorer, another app) through `begin_drag_out`, and the
+    in-window drag ends as cancelled. Return an empty list to keep the
+    drag in-window. It is asked once each time the pointer leaves, and
+    must answer synchronously (no `async def`). Backends with no OS drag
+    session (TUI) keep the drag in-window."""
 
     sort_wire = _sort_wire(sort)
 
@@ -1235,7 +1254,9 @@ def Table(
         on_context_menu=on_context_menu,
         on_header_context_menu=on_header_context_menu,
         on_click=on_click,
-        **_drag_event_callbacks(on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped),
+        **_drag_event_callbacks(
+            on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
+        ),
     )
     return _sized(Node("data_table", id, callbacks, {}, build), size, min, max)
 
@@ -1274,6 +1295,7 @@ def TreeTable(
     on_drag_start: Optional[Callable[[list[int]], None]] = None,
     on_drag_over: Optional[Callable[[Optional[int], Dict[str, bool]], None]] = None,
     on_drop: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
+    on_drag_out: Optional[Callable[[list[int]], Sequence[Any]]] = None,
     on_drag_started: Optional[Callable[[list[int]], None]] = None,
     on_dropped: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
     size: "SizeSpec" = None,
@@ -1385,7 +1407,9 @@ def TreeTable(
         on_header_context_menu=on_header_context_menu,
         on_column_resized=on_column_resized,
         on_rows_requested=on_rows_requested,
-        **_drag_event_callbacks(on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped),
+        **_drag_event_callbacks(
+            on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
+        ),
     )
     return _sized(Node("tree_table_controller", id, callbacks, {}, build), size, min, max)
 
@@ -1622,6 +1646,7 @@ def List(
     on_drag_start: Optional[Callable[[list[int]], None]] = None,
     on_drag_over: Optional[Callable[[Optional[int], Dict[str, bool]], None]] = None,
     on_drop: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
+    on_drag_out: Optional[Callable[[list[int]], Sequence[Any]]] = None,
     on_drag_started: Optional[Callable[[list[int]], None]] = None,
     on_dropped: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
     size: "SizeSpec" = None,
@@ -1672,7 +1697,9 @@ def List(
         on_selection=on_selection,
         on_context_menu=on_context_menu,
         on_click=on_click,
-        **_drag_event_callbacks(on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped),
+        **_drag_event_callbacks(
+            on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
+        ),
     )
     return _sized(Node("list", id, callbacks, {}, build), size, min, max)
 
@@ -1693,6 +1720,7 @@ def IconGrid(
     on_drag_start: Optional[Callable[[list[int]], None]] = None,
     on_drag_over: Optional[Callable[[Optional[int], Dict[str, bool]], None]] = None,
     on_drop: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
+    on_drag_out: Optional[Callable[[list[int]], Sequence[Any]]] = None,
     on_drag_started: Optional[Callable[[list[int]], None]] = None,
     on_dropped: Optional[Callable[[str, list[int], Optional[int], Dict[str, bool]], None]] = None,
     size: "SizeSpec" = None,
@@ -1739,7 +1767,9 @@ def IconGrid(
         on_select=on_select,
         on_activate=on_activate,
         on_context_menu=on_context_menu,
-        **_drag_event_callbacks(on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped),
+        **_drag_event_callbacks(
+            on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
+        ),
     )
     return _sized(Node("icon_grid", id, callbacks, {}, build), size, min, max)
 
