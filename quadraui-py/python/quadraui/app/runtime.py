@@ -868,7 +868,9 @@ class App:
         callback = self._registry.get(event["id"], {}).get("on_drag_out")
         if callback is None:
             return []
-        paths = callback(event["indices"])
+        # The registry types every callback as returning None; on_drag_out
+        # is the one that answers a value.
+        paths: Any = cast(Callable[..., Any], callback)(event["indices"])
         if inspect.iscoroutine(paths):
             paths.close()
             raise TypeError("on_drag_out must return its paths synchronously, not be `async def`")
