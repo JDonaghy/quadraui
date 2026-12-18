@@ -496,7 +496,7 @@ impl VimEngine {
         let mut batch_close = None;
         for edit in &applied {
             if let Some(open) = batch_open.as_mut() {
-                *open = marks::shift_pos_for_edit(*open, edit);
+                *open = edit.shift_pos(*open);
             }
             self.marks.notify_edit(edit);
             let (open, close) = marks::edit_bracket_marks(edit);
@@ -513,16 +513,12 @@ impl VimEngine {
     /// buffer, bypassing this engine's own [`Self::handle_key_mod`] —
     /// shifts every selection and every mark this engine holds
     /// ([`MarkTable::notify_edit`]) so each still names the same logical
-    /// position afterwards, through the same [`marks::shift_pos_for_edit`]
+    /// position afterwards, through the same [`Edit::shift_pos`]
     /// `quadraui-editor`'s own `MarkSet::notify_edit` shifts its range
     /// marks by.
     pub fn notify_edit(&mut self, edit: &Edit) {
-        self.selections.map(|sel| {
-            Selection::new(
-                marks::shift_pos_for_edit(sel.anchor, edit),
-                marks::shift_pos_for_edit(sel.head, edit),
-            )
-        });
+        self.selections
+            .map(|sel| Selection::new(edit.shift_pos(sel.anchor), edit.shift_pos(sel.head)));
         self.marks.notify_edit(edit);
     }
 
@@ -1261,6 +1257,38 @@ mod tests {
         engine.handle_key(&mut buf, &ctx, Key::Char('x'));
         assert_eq!(buf.text(), "abef");
         assert_eq!(engine.selections().primary().head, Pos::new(0, 2));
+    }
+
+    #[test]
+    fn mark_survives_a_reindent() {
+        // `0ma>>`: `>>` deletes the line's old leading whitespace and
+        // reinserts the new indent — a charwise delete that doesn't remove
+        // the mark's whole line, so `a` is still set afterwards (`:h
+        // mark-motions`: Vim only destroys a mark when its whole line is
+        // deleted).
+        let mut buf = VecBuffer::from_text("  ab\ncd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('0'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('>'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('>'));
+        assert!(engine.resolve_mark('a').is_some());
+    }
+
+    #[test]
+    fn mark_survives_a_case_toggle() {
+        // `ma~`: `~` deletes the toggled character before reinserting it
+        // with its case flipped — the mark under the cursor is kept.
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('~'));
+        assert_eq!(buf.text(), "Abc");
+        assert!(engine.resolve_mark('a').is_some());
     }
 
     #[test]
