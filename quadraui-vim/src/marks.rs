@@ -616,7 +616,7 @@ mod tests {
         tracked
             .apply(Edit::insert(pos(0, 0), "x"))
             .expect("insert within bounds");
-        assert_eq!(applied, vec![Edit::insert(pos(0, 0), "x")]);
+        assert_eq!(applied, vec![(Edit::insert(pos(0, 0), "x"), None)]);
         assert_eq!(buf.text(), "xab");
     }
 
