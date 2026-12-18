@@ -494,11 +494,11 @@ impl VimEngine {
         // edit's own close.
         let mut batch_open = None;
         let mut batch_close = None;
-        for edit in &applied {
+        for (edit, lens) in &applied {
             if let Some(open) = batch_open.as_mut() {
                 *open = edit.shift_pos(*open);
             }
-            self.marks.notify_edit(edit);
+            self.marks.notify_edit(edit, *lens);
             let (open, close) = marks::edit_bracket_marks(edit);
             batch_open.get_or_insert(open);
             batch_close = Some(close);
@@ -519,7 +519,7 @@ impl VimEngine {
     pub fn notify_edit(&mut self, edit: &Edit) {
         self.selections
             .map(|sel| Selection::new(edit.shift_pos(sel.anchor), edit.shift_pos(sel.head)));
-        self.marks.notify_edit(edit);
+        self.marks.notify_edit(edit, None);
     }
 
     pub(crate) fn primary_pos(&self) -> Pos {
