@@ -406,7 +406,15 @@ fn find_next<B: TextBuffer + ?Sized>(
 /// Every non-overlapping match of `pattern` over the whole buffer, as
 /// `(start, end)` [`Pos`] pairs — [`quadraui_text::TextBuffer::text`] joined
 /// with `vim_regex`'s own byte-offset matches converted back through
-/// [`byte_to_pos`].
+/// [`ByteToPosConverter`].
+///
+/// [`vim_regex::CompiledRegex::match_spans`] reports matches in ascending,
+/// non-overlapping byte order, so every start/end pair this walks is
+/// non-decreasing end to end. [`ByteToPosConverter`] exploits that to convert
+/// the whole list in one forward pass over `text` rather than rescanning from
+/// byte 0 for every offset — the naive approach was O(buffer_len ×
+/// match_count), which made `/`, `n`, `N` and `*` hang on a large buffer with
+/// many matches.
 fn find_matches<B: TextBuffer + ?Sized>(
     buf: &B,
     ctx: &HostContext,
@@ -426,30 +434,52 @@ fn find_matches<B: TextBuffer + ?Sized>(
         true,
     )?;
     let text = buf.text();
+    let mut converter = ByteToPosConverter::new(&text);
     Ok(compiled
         .match_spans(&text)
         .into_iter()
-        .map(|(start, end)| (byte_to_pos(&text, start), byte_to_pos(&text, end)))
+        .map(|(start, end)| (converter.convert(start), converter.convert(end)))
         .collect())
 }
 
-/// Converts a byte offset into `text` (as [`quadraui_text::TextBuffer::text`]
-/// builds it: lines joined with `\n`) into the [`Pos`] (line, `char` column)
-/// it names.
-fn byte_to_pos(text: &str, byte: usize) -> Pos {
-    let mut line = 0;
-    let mut line_start = 0;
-    for (i, b) in text.bytes().enumerate() {
-        if i >= byte {
-            break;
-        }
-        if b == b'\n' {
-            line += 1;
-            line_start = i + 1;
+/// Converts a non-decreasing sequence of byte offsets into `text` (as
+/// [`quadraui_text::TextBuffer::text`] builds it: lines joined with `\n`)
+/// into the [`Pos`] (line, `char` column) each names, in one forward pass.
+///
+/// [`Self::convert`] must be called with byte offsets in non-decreasing
+/// order — it resumes scanning from wherever the previous call left off
+/// rather than rescanning `text` from byte 0, so the whole sequence costs
+/// O(`text.len()`) total instead of O(`text.len()` × calls).
+struct ByteToPosConverter<'a> {
+    text: &'a str,
+    byte: usize,
+    line: usize,
+    line_start: usize,
+}
+
+impl<'a> ByteToPosConverter<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            byte: 0,
+            line: 0,
+            line_start: 0,
         }
     }
-    let col = text[line_start..byte.min(text.len())].chars().count();
-    Pos::new(line, col)
+
+    fn convert(&mut self, target: usize) -> Pos {
+        let bytes = self.text.as_bytes();
+        while self.byte < target && self.byte < bytes.len() {
+            if bytes[self.byte] == b'\n' {
+                self.line += 1;
+                self.line_start = self.byte + 1;
+            }
+            self.byte += 1;
+        }
+        let end = target.min(self.text.len());
+        let col = self.text[self.line_start..end].chars().count();
+        Pos::new(self.line, col)
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -771,6 +801,33 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::Message(m) if m.starts_with("E385"))),
             "expected an E385 message, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn find_matches_is_linear_in_buffer_size_not_buffer_size_times_match_count() {
+        // A few hundred KB with a match on every line is enough to turn an
+        // O(buffer_len * match_count) byte_to_pos into a multi-second (or
+        // worse) search; a linear conversion finishes well under that.
+        let line_count = 20_000;
+        let text = "aaaaaaaaaaaaaaaaaaaa e\n".repeat(line_count);
+        let mut buf = VecBuffer::from_text(&text);
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        let start = std::time::Instant::now();
+        let effects = engine.submit_search(&mut buf, &ctx, "e", true, 1);
+        let elapsed = start.elapsed();
+
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::Message(m) if m.starts_with("E486"))),
+            "expected a match, got {effects:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "search over {line_count} lines took {elapsed:?}; byte_to_pos conversion is no longer O(n)"
         );
     }
 
