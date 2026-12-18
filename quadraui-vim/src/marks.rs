@@ -49,6 +49,29 @@ impl ShiftPos for Edit {
     }
 }
 
+/// Shifts a batch's own accumulated `` `[ `` through a later edit in the
+/// same batch, the way [`ShiftPos::shift_pos`] shifts any other mark
+/// *except* at one point: an `Insert` landing exactly at `pos` leaves it
+/// where it is instead of pushing it past the inserted text.
+///
+/// `ShiftPos::shift_pos`'s ordinary right-gravity-at-the-insertion-point
+/// is correct for a mark that merely *happens* to sit where unrelated
+/// text gets inserted later (it should end up after that text, same as
+/// Vim's own marks do) — but `` `[ `` here isn't an unrelated mark, it's
+/// the open corner of the very edit sequence producing this insert: `r`/
+/// `~`/`Ctrl-A`/`Ctrl-X` each delete a character then insert its
+/// replacement at the same spot, and the batch's open corner needs to
+/// stay anchored to where that replace began, not drift to its far
+/// (right) side the way a bystander mark would.
+pub(crate) fn shift_batch_open(edit: &Edit, pos: Pos) -> Pos {
+    if let Edit::Insert { pos: at, .. } = edit {
+        if pos == *at {
+            return pos;
+        }
+    }
+    edit.shift_pos(pos)
+}
+
 /// `pos`'s position after inserting `text` at `at`.
 fn shift_pos_for_insert(pos: Pos, at: Pos, text: &str) -> Pos {
     if pos < at {
@@ -266,6 +289,17 @@ impl MarkTable {
         self.record_change(close);
     }
 
+    /// Overrides `` `[ `` alone, leaving `` `] ``/`.`/the change list as
+    /// whatever the most recent [`Self::record_edit`] already set. An
+    /// Insert/Replace session spans several [`Self::record_edit`] calls,
+    /// one per keystroke, each of which moves `` `[ `` to just that
+    /// keystroke's own one-character edit; the engine calls this once,
+    /// leaving the session, to pull it back to where the whole session
+    /// actually started.
+    pub(crate) fn set_bracket_open(&mut self, open: Pos) {
+        self.bracket_open = Some(open);
+    }
+
     /// Pushes `pos` onto the change list: a further change on the same
     /// line as the list's most recent entry replaces that entry rather
     /// than growing the list (`:h changelist` — Vim doesn't add a second
@@ -401,7 +435,23 @@ fn end_of_insert(at: Pos, text: &str) -> Pos {
 /// buffer-free approximation of vim's own rule, which does; `` `] ``
 /// after an insert landing at column 0 of a line the insert didn't itself
 /// just open is this function's own, listed deviation.
-pub(crate) fn edit_bracket_marks(edit: &Edit) -> (Pos, Pos) {
+///
+/// `lens` is [`TrackedBuffer`]'s own record of the pre-edit length of
+/// whichever line(s) a `Delete` touches — needed here because
+/// [`crate::operator::delete_lines`] deletes a whole-line range spanning
+/// through the buffer's last line by removing the *previous* line's
+/// trailing newline instead (there is no next line's newline to remove),
+/// so `range.start` sits at that previous line's end rather than at
+/// column 0 of the line the deletion conceptually starts on. `range`
+/// running from its start line's own end through its end line's own end
+/// — `lens.start`/`lens.end` matching `range.start.col`/`range.end.col`
+/// exactly — is this convention's own tell: open on the next line's
+/// column 0 instead of `range.start` itself. `J`'s own trailing-newline
+/// delete has the same `range.start.col == lens.start` shape but only
+/// consumes the next line's leading blanks, not the whole thing, so the
+/// `range.end.col == lens.end` half of the check keeps this from also
+/// firing for it.
+pub(crate) fn edit_bracket_marks(edit: &Edit, lens: Option<DeleteLineLens>) -> (Pos, Pos) {
     match edit {
         Edit::Insert { pos, text } if text.is_empty() => (*pos, *pos),
         Edit::Insert { pos, text } => {
@@ -417,7 +467,19 @@ pub(crate) fn edit_bracket_marks(edit: &Edit) -> (Pos, Pos) {
             };
             (open, close)
         }
-        Edit::Delete { range } => (range.start, range.start),
+        Edit::Delete { range } => {
+            let open = match lens {
+                Some(lens)
+                    if range.start.col > 0
+                        && range.start.col == lens.start
+                        && range.end.col == lens.end =>
+                {
+                    Pos::new(range.start.line + 1, 0)
+                }
+                _ => range.start,
+            };
+            (open, open)
+        }
         _ => (Pos::default(), Pos::default()),
     }
 }
@@ -598,7 +660,7 @@ mod tests {
     #[test]
     fn record_edit_sets_bracket_and_change_marks() {
         let mut marks = MarkTable::new(pos(0, 0));
-        let (open, close) = edit_bracket_marks(&Edit::insert(pos(0, 0), "hi"));
+        let (open, close) = edit_bracket_marks(&Edit::insert(pos(0, 0), "hi"), None);
         marks.record_edit(open, close);
         assert_eq!(marks.get('['), Some(pos(0, 0)));
         assert_eq!(marks.get(']'), Some(pos(0, 1)));

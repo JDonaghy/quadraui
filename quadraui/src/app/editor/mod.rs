@@ -486,8 +486,8 @@ impl EditorWidget {
                     self.scroll_to_cursor();
                     return Vec::new();
                 }
-                if let Some(undo) = self.history_step(&key, mods) {
-                    self.step_history(undo);
+                if let Some(undo) = self.vscode_history_step(&key, mods) {
+                    self.vscode_step_history(undo);
                     self.scroll_to_cursor();
                     return Vec::new();
                 }
@@ -515,33 +515,21 @@ impl EditorWidget {
         unhandled
     }
 
-    /// Whether `key` is the keymap's undo (`Some(true)`) or redo
-    /// (`Some(false)`) binding: `u`/`Ctrl-R` in vim's Normal mode,
-    /// `Ctrl-Z` and `Ctrl-Y`/`Ctrl-Shift-Z` in VS Code. Neither keymap's
-    /// grammar has these yet, so the widget runs them against the
-    /// document's own undo history.
-    ///
-    /// Vim's branch only fires when the engine isn't already mid
-    /// multi-key command or count prefix (`fu`'s `u` is the find target
-    /// for `f`, not a request to undo; `3u` is "undo 3 times" once the
-    /// grammar grows a count, not one undo with `3` discarded) — see
-    /// [`quadraui_editor::View::has_pending_normal_input`].
-    fn history_step(&self, key: &Key, mods: Modifiers) -> Option<bool> {
+    /// Whether `key` is VS Code's undo (`Some(true)`) or redo
+    /// (`Some(false)`) binding — `Ctrl-Z` and `Ctrl-Y`/`Ctrl-Shift-Z`.
+    /// `quadraui-edit`'s `EditEngine` has no undo/redo key of its own, so
+    /// the widget runs these straight against the document's own undo
+    /// history. Vim's `u`/`Ctrl-R`/`U` need no such seam: `VimEngine`
+    /// binds them itself and answers with `Effect::Undo`/`Effect::Redo`,
+    /// which `quadraui_editor::Editor::apply_effects` already handles —
+    /// this widget never sees them.
+    fn vscode_history_step(&self, key: &Key, mods: Modifiers) -> Option<bool> {
         let Key::Char(c) = key else {
             return None;
         };
         let c = c.to_ascii_lowercase();
-        let plain = !(mods.ctrl || mods.alt || mods.cmd);
         let ctrl = (mods.ctrl || mods.cmd) && !mods.alt;
-        let vim_pending = self
-            .session_view()
-            .is_some_and(|v| v.has_pending_normal_input());
         match self.keymap_name() {
-            "vim" if !vim_pending && matches!(self.mode_label(), "" | "Normal") => match c {
-                'u' if plain => Some(true),
-                'r' if ctrl && !mods.shift => Some(false),
-                _ => None,
-            },
             "vscode" => match c {
                 'z' if ctrl => Some(!mods.shift),
                 'y' if ctrl && !mods.shift => Some(false),
@@ -830,8 +818,10 @@ impl EditorWidget {
     }
 
     /// Undoes (`undo`) or redoes one step of the document's history and
-    /// pulls the selections back inside the restored text.
-    fn step_history(&mut self, undo: bool) {
+    /// pulls the selections back inside the restored text — VS Code's own
+    /// `Ctrl-Z`/`Ctrl-Y`/`Ctrl-Shift-Z` path; see
+    /// [`Self::vscode_history_step`].
+    fn vscode_step_history(&mut self, undo: bool) {
         let Some(doc_id) = self.session_view().map(|v| v.document()) else {
             return;
         };
@@ -1387,19 +1377,17 @@ mod tests {
     }
 
     #[test]
-    fn vim_count_prefix_is_not_stolen_as_undo() {
-        // A bare count prefix (`3`) must still reach the engine as part
-        // of the next command instead of being discarded by an
-        // intercepted `u`.
+    fn vim_count_prefix_reaches_the_engines_own_counted_undo() {
+        // A count prefix (`3`) reaches `VimEngine` as part of the next
+        // command rather than being discarded by some other interceptor
+        // — `u` is the engine's own binding, so `3u` really does ask for
+        // three undos, clamped at the oldest change already reached.
         let mut ed = EditorWidget::vim("e", "hello");
         ed.update(key('x'));
         assert_eq!(ed.text(), "ello");
         ed.update(key('3'));
         ed.update(key('u'));
-        // The vim grammar has no `u` motion of its own, so `3u` is simply
-        // an unrecognized Normal-mode command — the point is that the
-        // widget's undo binding did not fire and swallow the `x`.
-        assert_eq!(ed.text(), "ello", "3u must not undo the x");
+        assert_eq!(ed.text(), "hello", "3u undoes the x, clamped at the start");
     }
 
     #[test]

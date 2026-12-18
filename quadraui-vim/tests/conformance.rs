@@ -18,7 +18,9 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use quadraui_text::{Key, Modifiers, NamedKey, Pos, Selection, Selections, TextBuffer, VecBuffer};
+use quadraui_text::{
+    Effect, Key, Modifiers, NamedKey, Pos, Selection, Selections, TextBuffer, VecBuffer,
+};
 use quadraui_vim::{HostContext, Mode, VimEngine, VisualKind};
 use serde::Deserialize;
 
@@ -119,8 +121,7 @@ const AREAS: &[(&str, &str)] = &[
 /// its grammar exists for the fixtures to run; [`KNOWN_DEVIATIONS`] then
 /// covers whatever still deviates.
 const EXPECTED_UNSUPPORTED_AREAS: &[&str] = &[
-    "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "misc", "opt", "scroll", "undo", "vb",
-    "vis",
+    "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "misc", "opt", "vb", "vis",
 ];
 
 /// Individual cases run (and must pass) despite their area being on
@@ -174,7 +175,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("word", "word:]m next method start"),
     ("word", "word:[m previous method start"),
     ("word", "word:]M next method end"),
-    ("word", "word:[M previous method end"),
     ("word", "word:]* comment end"),
     ("word", "word:[* comment start"),
     ("word", "word:]/ comment end"),
@@ -191,11 +191,8 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("word", "word:gm"),
     ("word", "word:gM"),
     ("word", "word:go"),
-    // `>>`, `u`, `:`-commands, `H` and `'virtualedit'` — not this issue's
-    // `d`/`y`.
+    // `>>`, `:`-commands and `'virtualedit'` — not this issue's `d`/`y`.
     ("word", "word:virtualedit=all lets l pass $"),
-    ("word", "word:u then j col"),
-    ("word", "word:H then j col"),
     // `<BS>`/`<Tab>` rounding to a `'shiftwidth'`/`'softtabstop'` stop
     // within the indent (`'smarttab'`) — this crate's `<BS>`/`<Tab>`
     // always move/insert one character at a time.
@@ -352,9 +349,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // crate doesn't have.
     ("reg", "reg:\"= expr"),
     ("reg", "reg:C-r = in insert"),
-    // `u` (undo) — this issue is about the edits/registers an operator
-    // produces, not undo itself.
-    ("reg", "reg:p from \"1 then u then \"2p"),
     // Fills the register with a visual-mode `y` (`vjy2p`) — same visual-mode
     // gap as the `reg:"ayy ...`/`reg:yiw ...` group above.
     ("reg", "reg:paste count charwise multiline"),
@@ -410,9 +404,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("num", "num:V C-a only first number per line"),
     ("num", "num:V C-a cursor"),
     ("num", "num:v C-a on -5 in visual (no minus)"),
-    // `u` (undo) — this issue is about the edit `<C-a>`/`<C-x>` produces,
-    // not undo itself, same gap as `reg:p from "1 then u then "2p` above.
-    ("num", "num:C-a on 10 then u"),
     // ---------------------------------------------------------------
     // `mark`: marks, the jump list and the change list (this issue's own
     // area). Every failure here falls into a gap this crate already
@@ -477,6 +468,82 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("search", "search:dgn"),
     ("search", "search:gN"),
     ("search", "search:gn wraps when wrapscan on"),
+    // ---------------------------------------------------------------
+    // `scroll`: scroll and screen motions (this issue's own area). Every
+    // failure here falls into a gap this crate already deviates on
+    // elsewhere in the corpus, or needs a feature outside this issue's
+    // `Ctrl-D`/`Ctrl-U`/`Ctrl-F`/`Ctrl-B`/`Ctrl-E`/`Ctrl-Y`/`H`/`M`/`L`/
+    // `zt`/`zz`/`zb` list.
+    // ---------------------------------------------------------------
+
+    // `dH`/`dL`/`dM` — `H`/`M`/`L` as an operator's own motion needs
+    // `operator.rs`'s `Op`/`apply_charwise` to know about them, outside
+    // this issue's `crate::scroll`/`VimEngine` scope.
+    ("scroll", "scroll:dH"),
+    ("scroll", "scroll:dL"),
+    ("scroll", "scroll:dM"),
+    // `'scrolloff'` — not a `HostContext` option this issue adds, and
+    // `:set so=5` never runs anyway (no ex layer; see every `:`-embedded
+    // `ins:C-o :s`-style fixture above).
+    ("scroll", "scroll:so=5 30G H"),
+    ("scroll", "scroll:so=5 C-e"),
+    // `zl`/`zh`/`zL`/`zH`/`ze`/`zs` — Vim's *horizontal* scroll, a
+    // different axis (`'sidescroll'`/screen columns) from the vertical
+    // `zt`/`zz`/`zb` this issue lists; `crate::scroll` has no column-
+    // viewport concept at all yet.
+    (
+        "scroll",
+        "scroll:zl scrolls view right and pulls the cursor into it",
+    ),
+    (
+        "scroll",
+        "scroll:zh scrolls view left and pulls the cursor into it",
+    ),
+    ("scroll", "scroll:zL scrolls a half screenwidth right"),
+    ("scroll", "scroll:zH scrolls a half screenwidth left"),
+    ("scroll", "scroll:ze scrolls so cursor is at the right edge"),
+    ("scroll", "scroll:zs scrolls so cursor is at the left edge"),
+    // ---------------------------------------------------------------
+    // `undo`: `u`/`Ctrl-R`/`U` with counts (this issue's own area). Every
+    // failure here either depends on a feature this crate doesn't have at
+    // all (macros, dot-repeat, Visual mode, an ex layer) or sits past
+    // what `` `[ ``/`` `] `` plus a host's own undo storage can restore.
+    // ---------------------------------------------------------------
+
+    // `U` is this crate's simplified stand-in for Vim's real per-line
+    // undo/redo-toggle (`:h U`), which needs its own line-snapshot
+    // storage this issue doesn't add — same simplification vimcode's own
+    // Neovim-conformance harness settled on, and its
+    // `tests/nvim_conformance.rs` records the `[""]`/`["def"]` these two
+    // fixtures expect as an exporter artifact of `nvim_buf_set_lines`'s
+    // undofile interaction: typing `xxxU` on `"abcdef"` through a real,
+    // interactive `nvim --headless` gives back `"abcdef"`, matching
+    // `:h U`'s documented behavior, not what got recorded here.
+    ("undo", "undo:U"),
+    ("undo", "undo:UU"),
+    // `Ctrl-G u` (start a new undo-able change without leaving Insert
+    // mode) and a cursor key breaking the current Insert session's undo
+    // in two — neither is a key this crate's Insert-mode grammar binds.
+    ("undo", "undo:C-g u splits"),
+    ("undo", "undo:arrow breaks undo"),
+    // `:%s` actually substituting — this crate forwards `:`-command text
+    // verbatim as `Effect::HostCommand` rather than running an ex layer
+    // (`:h :s`), so nothing happens for `u` to undo.
+    ("undo", "undo:u after :%s cursor"),
+    // Visual mode (`v`/`V`/`Ctrl-V`), dot-repeat (`.`) and macros
+    // (`q`/`@`) — `Mode::Visual(_) => Vec::new()` and the `vis`/`dot`/
+    // `mac` areas above are all still unimplemented; `u` only ever sees
+    // whichever edit (if any) one of these would otherwise have made.
+    ("undo", "undo:u after visual d"),
+    ("undo", "undo:u after macro"),
+    ("undo", "undo:u after ."),
+    ("undo", "undo:u after <C-v>I"),
+    // `g-`/`g+` (undo-tree time travel) are a different pair of commands
+    // from `u`/`Ctrl-R`/`U` this issue lists, and need the branching
+    // undo tree `quadraui_editor::document::undo` doesn't build yet — a
+    // linear `UndoStack` has no abandoned branch for them to cross.
+    ("undo", "undo:g- crosses a branch abandoned by u then edit"),
+    ("undo", "undo:g+ crosses a branch abandoned by u then edit"),
 ];
 
 // ---------------------------------------------------------------------
@@ -699,6 +766,165 @@ fn unquote(value: &str) -> String {
 }
 
 // ---------------------------------------------------------------------
+// A minimal reference host: applies the `Effect::Undo`/`Effect::Redo`/
+// `Effect::UndoGroupBegin`/`Effect::UndoGroupEnd` a real host's undo
+// storage would, so the UNDO-area fixtures exercise those effects rather
+// than this runner silently discarding them. Mirrors
+// `quadraui_editor::document::undo`'s linear `UndoStack`: one snapshot per
+// committed group, holding the buffer text alone — no cursor. The cursor
+// a `u`/`Ctrl-R`/`U` lands on after undo/redo is `VimEngine`'s own job (it
+// sets it, from `` `[ ``, in the same key dispatch that returns
+// `Effect::Undo`/`Effect::Redo`, before this reference host ever sees the
+// effect), so restoring a historical cursor here would clobber it — the
+// host only clamps whatever the engine already set into the
+// just-restored buffer's bounds, the same way
+// `Editor::clamp_views_to_document` does.
+// ---------------------------------------------------------------------
+
+type Snapshot = String;
+
+#[derive(Default)]
+struct UndoHistory {
+    past: Vec<Snapshot>,
+    future: Vec<Snapshot>,
+    group_depth: usize,
+    group_start: Option<Snapshot>,
+}
+
+impl UndoHistory {
+    fn begin_group(&mut self, snapshot: Snapshot) {
+        if self.group_depth == 0 {
+            self.group_start = Some(snapshot);
+        }
+        self.group_depth += 1;
+    }
+
+    fn end_group(&mut self, snapshot: Snapshot) {
+        self.group_depth = self.group_depth.saturating_sub(1);
+        if self.group_depth == 0 {
+            if let Some(before) = self.group_start.take() {
+                if before != snapshot {
+                    self.past.push(before);
+                    self.future.clear();
+                }
+            }
+        }
+    }
+
+    fn undo(&mut self, current: Snapshot) -> Option<Snapshot> {
+        if self.group_depth > 0 {
+            return None;
+        }
+        let prior = self.past.pop()?;
+        self.future.push(current);
+        Some(prior)
+    }
+
+    fn redo(&mut self, current: Snapshot) -> Option<Snapshot> {
+        if self.group_depth > 0 {
+            return None;
+        }
+        let next = self.future.pop()?;
+        self.past.push(current);
+        Some(next)
+    }
+}
+
+/// Clamps every selection in `sels` into `buf`'s current bounds, the same
+/// "a Normal-mode cursor always sits on a character, never past the last
+/// one" rule every other Normal-mode landing in this crate already uses
+/// (`operator::clamp_cursor_col`) — a real host's own `Effect::Undo`/
+/// `Effect::Redo` handling restores the buffer and then needs exactly
+/// this to land a mark that was only ever valid in the pre-undo buffer
+/// (`` `[ `` on an append whose typed text undo just erased) back inside
+/// the smaller one it just restored.
+fn clamp_selections_to_buffer(mut sels: Selections, buf: &VecBuffer) -> Selections {
+    let last = buf.line_count().saturating_sub(1);
+    let clamp = |pos: Pos| -> Pos {
+        let line = pos.line.min(last);
+        Pos::new(line, pos.col.min(buf.line_len(line).saturating_sub(1)))
+    };
+    sels.map(|sel| Selection::new(clamp(sel.anchor), clamp(sel.head)));
+    sels
+}
+
+/// Drives one key through `engine`, wrapping it in its own undo group the
+/// same way `quadraui_editor::view::Editor::drive_keymap` wraps every
+/// `Keymap::handle_key` call — opened *before* the key does anything and
+/// closed *after*, so a key with no `Effect::UndoGroupBegin`/`End` of its
+/// own (a plain `x`) still becomes one committed step, and a key that
+/// does emit its own pair (vim's `o`/`O`, an Insert session spanning many
+/// calls) nests inside this outer one without widening it. Returns every
+/// other effect unchanged, in order — [`Effect::Undo`]/[`Effect::Redo`]
+/// among them, deliberately *not* handled by this function: the real host
+/// only reads those once its own wrapping has already closed (see
+/// `Editor::handle_key`'s `drive_keymap` then `apply_effects`), so an
+/// `Effect::Undo` returned by `u` itself is never mistaken for a group
+/// still open around the key that emitted it.
+fn drive_key_through_history(
+    engine: &mut VimEngine,
+    buf: &mut VecBuffer,
+    ctx: &HostContext,
+    history: &mut UndoHistory,
+    key: Key,
+    mods: Modifiers,
+) -> Vec<Effect> {
+    history.begin_group(buf.text());
+    let effects = engine.handle_key_mod(buf, ctx, key, mods);
+    let mut remaining = Vec::with_capacity(effects.len());
+    for effect in effects {
+        match effect {
+            Effect::UndoGroupBegin => history.begin_group(buf.text()),
+            Effect::UndoGroupEnd => history.end_group(buf.text()),
+            other => remaining.push(other),
+        }
+    }
+    history.end_group(buf.text());
+    remaining
+}
+
+/// Applies whichever of `effects` this reference host understands
+/// (`Effect::Undo`/`Effect::Redo`) and discards the rest (this runner
+/// asserts on buffer text, mode and selections only — see
+/// [`Fixture::expect`]'s own doc comment on `effects`). Called after
+/// [`drive_key_through_history`]'s own wrapping has already closed, same
+/// as the real host's `apply_effects` running after `drive_keymap`.
+fn apply_undo_redo_effects(
+    engine: &mut VimEngine,
+    buf: &mut VecBuffer,
+    history: &mut UndoHistory,
+    effects: Vec<Effect>,
+) {
+    for effect in effects {
+        match effect {
+            Effect::Undo { count } => {
+                for _ in 0..count {
+                    let current = buf.text();
+                    let Some(text) = history.undo(current) else {
+                        break;
+                    };
+                    *buf = VecBuffer::from_text(&text);
+                    let sels = engine.selections().clone();
+                    engine.set_selections(clamp_selections_to_buffer(sels, buf));
+                }
+            }
+            Effect::Redo { count } => {
+                for _ in 0..count {
+                    let current = buf.text();
+                    let Some(text) = history.redo(current) else {
+                        break;
+                    };
+                    *buf = VecBuffer::from_text(&text);
+                    let sels = engine.selections().clone();
+                    engine.set_selections(clamp_selections_to_buffer(sels, buf));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // Running one fixture.
 // ---------------------------------------------------------------------
 
@@ -757,8 +983,11 @@ fn run_fixture(fixture: &Fixture) -> Result<(), String> {
     let selections = build_selections(&fixture.selections);
     let mode = initial_mode(&selections);
     let mut engine = VimEngine::from_state(mode, selections);
+    let mut history = UndoHistory::default();
     for (key, mods) in keys {
-        engine.handle_key_mod(&mut buf, &ctx, key, mods);
+        let remaining =
+            drive_key_through_history(&mut engine, &mut buf, &ctx, &mut history, key, mods);
+        apply_undo_redo_effects(&mut engine, &mut buf, &mut history, remaining);
     }
 
     let got_text = buf.text();
