@@ -134,6 +134,52 @@ test("CodeEditor ':w' via the command line arrives as a command event", () => {
   assert.equal(doc.getText(), "hi");
 });
 
+function colon(h: any, line: string) {
+  h.press(":");
+  h.type(line);
+  h.press("Enter");
+}
+
+test("CodeEditor undo tree keeps an abandoned branch reachable via earlier/later", () => {
+  const doc = new Document("", "vim", undefined, "tree");
+  assert.equal(doc.getUndoKind(), "tree");
+  const app = editorApp(doc);
+  const h = harness(app);
+  h.focus("ed");
+
+  h.press("i");
+  h.type("a");
+  h.press("Escape");
+  assert.equal(doc.getText(), "a");
+  h.assertText("a");
+
+  // Back to the shared root, then a fresh edit abandons the "a" branch --
+  // a plain linear undo history would have discarded it for good.
+  colon(h, "earlier 1");
+  assert.equal(doc.getText(), "");
+  h.press("i");
+  h.type("b");
+  h.press("Escape");
+  assert.equal(doc.getText(), "b");
+  h.assertText("b");
+
+  // ":earlier 1" from "b" crosses into "a" -- the branch a plain `u`
+  // from "b" (whose tree parent is the shared root) cannot reach.
+  colon(h, "earlier 1");
+  assert.equal(doc.getText(), "a");
+  h.assertText("a");
+
+  // ":later 1" steps forward again, landing back on "b".
+  colon(h, "later 1");
+  assert.equal(doc.getText(), "b");
+  h.assertText("b");
+});
+
+test("CodeEditor default undo kind is linear", () => {
+  const doc = new Document("hi", "vim");
+  assert.equal(doc.getUndoKind(), "linear");
+});
+
 function locateText(app: any, needle: string): [number, number] {
   const lines = app.screen().split("\n");
   for (let y = 0; y < lines.length; y++) {

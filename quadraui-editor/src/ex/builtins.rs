@@ -1,5 +1,6 @@
 //! The built-in verbs beyond `:s` (which lives in [`super::substitute`]):
-//! `:g`/`:v`, `:noh`, `:set`, `:d`, `:m`, `:t`/`:co`, and `:norm`.
+//! `:g`/`:v`, `:noh`, `:set`, `:d`, `:m`, `:t`/`:co`, `:norm`, and
+//! `:earlier`/`:later`.
 
 use quadraui_text::{Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, Selections, TextBuffer};
 use quadraui_vim::{vim_regex, HostContext, VimEngine};
@@ -109,6 +110,74 @@ pub fn global(
 /// rather than falling through to [`crate::EditorHost::unknown_command`].
 pub fn noh() -> Vec<Effect> {
     Vec::new()
+}
+
+/// `:earlier {count}` / `:later {count}` — the step-count form only (no
+/// `[smhd]` wall-clock suffix, no undofile persistence; see
+/// [`crate::document`]'s own undo module doc for why both stay out of
+/// scope).
+///
+/// On [`crate::document::UndoKind::Tree`], each step walks to the node
+/// committed immediately before/after the current one *by creation
+/// order*, not by tree position — vim's own chronological `g-`/`g+`,
+/// which crosses into a branch a plain `u` plus a new edit abandoned.
+/// [`Document::undo_tree_jump_to`] does the jump; since every node's
+/// [`Document::undo_tree_current_id`] is handed out in commit order
+/// across every branch, "one step earlier/later" is just that id minus
+/// or plus one. On [`crate::document::UndoKind::Linear`], which has no
+/// tree to cross branches in, each step instead is a plain
+/// [`Document::undo`]/[`Document::redo`] — the closest equivalent, and
+/// the same one `u`/`<C-r>` already give.
+///
+/// [`super::command::execute_line`] wraps every dispatch in its own undo
+/// group — harmless for a command that edits nothing, since
+/// [`Document::end_undo_group`]'s own commit only records a step when the
+/// snapshot it's closing actually changed, but `undo`/`redo`/
+/// `undo_tree_jump_to` themselves refuse to run while *any* group is
+/// still open. Closing it before navigating and reopening it right after
+/// (with no edit landing in between to spuriously commit) keeps that one
+/// call balanced against `execute_line`'s own matching `end_undo_group`.
+pub fn earlier_later(doc: &mut Document, args: &str, earlier: bool) -> Result<Vec<Effect>, String> {
+    let args = args.trim();
+    let count: usize = if args.is_empty() {
+        1
+    } else {
+        args.parse()
+            .map_err(|_| format!("E475: Invalid argument: {args}"))?
+    };
+
+    doc.end_undo_group();
+    let mut moved_any = false;
+    for _ in 0..count {
+        let moved = match doc.undo_tree_current_id() {
+            Some(id) => {
+                let target = if earlier {
+                    id.checked_sub(1)
+                } else {
+                    id.checked_add(1)
+                };
+                target.is_some_and(|target| doc.undo_tree_jump_to(target))
+            }
+            None if earlier => doc.undo(),
+            None => doc.redo(),
+        };
+        if !moved {
+            break;
+        }
+        moved_any = true;
+    }
+    doc.begin_undo_group();
+
+    Ok(if moved_any {
+        Vec::new()
+    } else {
+        let message = if earlier {
+            "Already at oldest change"
+        } else {
+            "Already at newest change"
+        };
+        vec![Effect::Message(message.to_string())]
+    })
 }
 
 /// `:se[t] {option}[={value}] ...` — one or more space-separated option
