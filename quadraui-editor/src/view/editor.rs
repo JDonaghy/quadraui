@@ -98,7 +98,13 @@ impl Editor {
         host.save(doc_id, &doc.text());
     }
 
-    /// Handles one key for `view`: runs it through that view's keymap,
+    /// Handles one key for `view`: syncs the keymap's own viewport state
+    /// from [`View::scroll_top`]/[`View::viewport_size`] (see
+    /// [`Keymap::sync_viewport`]) before, runs the key through that
+    /// view's keymap, copies [`Keymap::scroll_top`] back into the view
+    /// after (so a vim `zt`/`zz`/`zb`/`Ctrl-D`/… has somewhere visible to
+    /// land, and the view's scroll position survives a mouse wheel or
+    /// scrollbar drag that moved it independently in between keys),
     /// re-maps every other view on the same document by whatever edits
     /// were made, then applies the host's default handling for every
     /// `Effect` the keymap returned. Returns whichever effects default
@@ -112,7 +118,13 @@ impl Editor {
         mods: Modifiers,
     ) -> Vec<Effect> {
         let effects = self.drive_keymap(view, |v, doc| {
-            v.keymap.handle_key(key, mods, doc, &mut v.selections)
+            let (rows, _) = v.viewport_size();
+            v.keymap.sync_viewport(v.scroll_top, rows);
+            let effects = v.keymap.handle_key(key, mods, doc, &mut v.selections);
+            if let Some(top) = v.keymap.scroll_top() {
+                v.scroll_top = top;
+            }
+            effects
         });
         self.propagate_edits(view);
         self.apply_effects(host, view, effects)
@@ -393,6 +405,46 @@ mod tests {
             editor.view(a).unwrap().selections().primary().head,
             Pos::new(0, 0)
         );
+    }
+
+    #[test]
+    fn handle_key_syncs_the_views_scroll_top_with_vims_own_scroll_commands() {
+        let mut editor = Editor::new();
+        let text = (0..50)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let doc = editor.open_document(&text, UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        editor.view_mut(view).unwrap().set_viewport_size(10, 80);
+        let mut host = NullHost;
+
+        // A mouse wheel (or scrollbar drag) moves the view's own
+        // `scroll_top` independently of any key the keymap sees; the
+        // cursor (line 25) stays inside the window it scrolled to
+        // (rows 20-29).
+        editor.view_mut(view).unwrap().set_scroll(20, 0);
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(25, 0)));
+
+        // `H` must read the view's real scroll position, not whatever
+        // `VimEngine` last set for itself (which starts at `0`) — landing
+        // on the window's first line, `20`.
+        editor.handle_key(&mut host, view, Key::Char('H'), Modifiers::default());
+        assert_eq!(
+            editor.view(view).unwrap().selections().primary().head.line,
+            20
+        );
+
+        // `zz` moves the engine's own viewport; the view's `scroll_top`
+        // must reflect it afterwards, not stay frozen where the wheel
+        // last left it — centering line 20 in a 10-row window lands at
+        // 16.
+        editor.handle_key(&mut host, view, Key::Char('z'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('z'), Modifiers::default());
+        assert_eq!(editor.view(view).unwrap().scroll_top(), 16);
     }
 
     #[test]

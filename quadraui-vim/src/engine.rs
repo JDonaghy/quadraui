@@ -528,6 +528,30 @@ impl VimEngine {
         self.selections = selections;
     }
 
+    /// First buffer row this engine believes the host's viewport is
+    /// showing (Vim's `w_topline`) — moved by `Ctrl-D`/`Ctrl-U`/`Ctrl-F`/
+    /// `Ctrl-B`/`Ctrl-E`/`Ctrl-Y`/`zt`/`zz`/`zb` and by the implicit
+    /// redraw-before-every-command clamp every other key runs through
+    /// [`crate::scroll::clamp_scroll_top`]. A host that renders its own
+    /// scrollable view reads this back after every key and uses it to
+    /// position that view, since none of the scroll commands have any
+    /// other visible effect.
+    pub fn scroll_top(&self) -> usize {
+        self.scroll_top
+    }
+
+    /// Overwrites [`Self::scroll_top`] — for a host whose own view can
+    /// move independently of this engine (a mouse wheel, a scrollbar drag)
+    /// to push the real top row back in before the next key, so `H`/`M`/
+    /// `L` and the scroll commands work out their target from where the
+    /// viewport actually is rather than from a stale value this engine
+    /// last set itself. The next [`Self::handle_key`] clamps whatever is
+    /// passed here back into view of the cursor, the same as it does to
+    /// its own value on every call.
+    pub fn set_scroll_top(&mut self, scroll_top: usize) {
+        self.scroll_top = scroll_top;
+    }
+
     /// Closes an active Insert/Replace session's undo group immediately,
     /// without the rest of a normal `<Esc>` (replaying a count/`.`'s
     /// further repeats, stripping a stale autoindent, recording
