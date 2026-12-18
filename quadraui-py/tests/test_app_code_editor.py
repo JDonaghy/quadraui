@@ -214,3 +214,57 @@ def test_code_editor_language_alias_across_renders_keeps_highlighting_attached()
     app = _editor_app(doc, language="python")
     assert doc.get_language() == "python"
     assert app.screen_contains("print")
+
+
+def test_code_editor_language_set_after_construction_keeps_spans_correct_through_edit_undo_and_set_text():
+    """`Document.__init__` forwards its own `language` straight through to
+    `CodeEditorHandle::new`, which attaches `Syntax` at construction --
+    `EditorWidget`'s own sync then keeps it correct on every edit. A
+    language set *after* construction (the only way `CodeEditor`'s
+    declarative `language=` kwarg ever sets one, since by the time a
+    render sees it `doc` already exists) instead goes through
+    `CodeEditorHandle::set_language`'s own `document_mut` + `attach_syntax`
+    path -- untested by the above. This exercises typing, `u` undo and
+    `set_text` afterwards and checks every span against a theme colour, the
+    same way a from-scratch parse of the same text would classify it."""
+    doc = Document("x = 1", "vim")
+    app = _editor_app(doc, language="python")
+    assert doc.get_language() == "python"
+
+    theme = app.qui.theme()
+    keyword_fg = tuple(theme["accent_fg"][c] for c in "rgb")
+    string_fg = tuple(theme["match_fg"][c] for c in "rgb")
+
+    # Typing a keyword in front of the existing text: the incremental
+    # reparse after the edit must classify it, not just the text that was
+    # there at `attach_syntax` time.
+    _focus(app, "ed")
+    app.push_event(_char("i"))
+    app.step()
+    _type(app, "import os; ")
+    app.push_event(_named("Escape"))
+    app.step()
+    assert doc.get_text() == "import os; x = 1"
+    app = _editor_app(doc, language="python")
+    ix, iy = _locate(app, "import")
+    assert app.qui.cell_colors(ix, iy)[0] == keyword_fg
+
+    # `u` undo reverts the whole typed insertion in one step -- the
+    # restored snapshot's spans must come from a fresh parse of the
+    # reverted text, not anything the typed-in tree computed. A fresh
+    # `App` needs its own focus event: `_editor_app`'s `on_event` closure
+    # reads its own `app._focused_id`, not the previous `App`'s.
+    _focus(app, "ed")
+    app.push_event(_char("u"))
+    app.step()
+    assert doc.get_text() == "x = 1"
+    app = _editor_app(doc, language="python")
+    assert "import" not in app.screen()
+
+    # `set_text` replaces the whole buffer in one step -- same
+    # requirement, for a document whose language was attached after
+    # construction rather than passed to `Document.__init__`.
+    doc.set_text('greeting = "hi"')
+    app = _editor_app(doc, language="python")
+    gx, gy = _locate(app, '"hi"')
+    assert app.qui.cell_colors(gx, gy)[0] == string_fg
