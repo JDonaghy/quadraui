@@ -10,7 +10,10 @@
 //! [`GestureDrag`] is a different shape entirely: a generic draggable/
 //! drop-target gesture over ANY leaf `InteractionEngine::drag_roles`
 //! marks, rather than a fixed-geometry divider/thumb — see its own doc,
-//! and [`DragGestureWireEvent`] for what it reports.
+//! and [`DragGestureWireEvent`] for what it reports. A [`GestureDrag`]
+//! whose pointer leaves the window ([`pointer_left_window`]) asks the
+//! binding for the files its rows stand for and hands them to the OS as a
+//! drag-out session — see `InteractionEngine::handle`'s `MouseMoved` arm.
 
 use std::collections::HashMap;
 
@@ -244,6 +247,25 @@ pub struct GestureDrag {
     /// target — a `MouseUp` with this still `None` ends the gesture as
     /// [`DragGestureWireEvent::DragCancelled`] instead.
     pub target: Option<(WidgetId, HitDetail)>,
+    /// Whether the pointer is outside the window and this gesture has
+    /// already asked [`crate::engine::EventSink::drag_out_paths`] for this
+    /// excursion — set on the first `MouseMoved` outside the window, cleared
+    /// on the first one back inside, so a drag that leaves, returns and
+    /// leaves again asks once per exit rather than once per move. See
+    /// [`pointer_left_window`].
+    pub drag_out_attempted: bool,
+}
+
+/// Whether `point` lies outside `window` — the `(0, 0)`-origin rect of
+/// the backend's current viewport. A GUI backend keeps reporting
+/// `MouseMoved` to the view that received the press while the button is
+/// held, including positions past the window's own edges (negative, or
+/// beyond its width/height); an armed [`GestureDrag`] reading such a
+/// position is the backend-neutral signal that a row drag left the
+/// window. A terminal never reports a cell outside its own grid, so on TUI
+/// this is never `true`.
+pub fn pointer_left_window(window: quadraui::Rect, point: Point) -> bool {
+    !window.contains(point)
 }
 
 /// The drop-target `(id, HitDetail)` the pointer at `point` currently

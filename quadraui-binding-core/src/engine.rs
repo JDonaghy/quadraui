@@ -30,8 +30,8 @@ use quadraui::{
 
 use crate::drag::{
     drag_row_index, drag_source_indices, drag_target_idx, enclosing_scroll_child,
-    find_split_layout, find_split_tree_layout, gesture_target_at, scroll_scrollbar, scroll_view_at,
-    ActiveDrag, DragGestureWireEvent, GestureDrag, ScrollDrag,
+    find_split_layout, find_split_tree_layout, gesture_target_at, pointer_left_window,
+    scroll_scrollbar, scroll_view_at, ActiveDrag, DragGestureWireEvent, GestureDrag, ScrollDrag,
 };
 use crate::hit::{
     event_position, hit_test_painted, set_event_widget, widget_row_at, HitDetail, PaintedHit,
@@ -563,6 +563,22 @@ pub trait EventSink {
     ) -> quadraui::Reaction {
         let _ = event;
         quadraui::Reaction::Continue
+    }
+
+    /// An armed drag gesture's pointer left the window: `source` is the
+    /// leaf the drag started on and `indices` the rows it carries (the
+    /// same `indices` its `DragStarted` reported). Returns the file paths
+    /// those rows stand for — the binding's own `on_drag_out` callback's
+    /// answer — which [`InteractionEngine::handle`] hands to
+    /// [`quadraui::PlatformServices::begin_drag_out`] to start an OS drag
+    /// session. An empty answer leaves the gesture armed in-window, so the
+    /// pointer can still come back and drop.
+    ///
+    /// Defaults to no paths — a sink that does not override this never
+    /// starts a drag-out.
+    fn drag_out_paths(&mut self, source: WidgetId, indices: &[usize]) -> Vec<std::path::PathBuf> {
+        let _ = (source, indices);
+        Vec::new()
     }
 }
 
@@ -3243,6 +3259,45 @@ impl InteractionEngine {
         reaction.merge(self.route(tab, backend, sink))
     }
 
+    /// The drag-out step of an armed [`Self::gesture_drag`] for a pointer
+    /// at `position`: the first move outside `window` per excursion asks
+    /// `sink` for the dragged rows' files ([`EventSink::drag_out_paths`])
+    /// and hands them to `services`'
+    /// [`quadraui::PlatformServices::begin_drag_out`]. Once the OS owns the
+    /// drag the in-window gesture is over — the backend never sees this
+    /// press's `MouseUp` — so it is cleared and reported as
+    /// [`DragGestureWireEvent::DragCancelled`]. No paths, or a backend with
+    /// no drag-out session (`Unsupported`), leaves the gesture armed so
+    /// the pointer can still come back and drop. A no-op returning
+    /// `Continue` when no gesture is armed.
+    fn continue_gesture_drag_out(
+        &self,
+        window: Rect,
+        position: Point,
+        services: &dyn quadraui::PlatformServices,
+        sink: &mut dyn EventSink,
+    ) -> quadraui::Reaction {
+        let request = self.gesture_drag.borrow_mut().as_mut().and_then(|active| {
+            let outside = pointer_left_window(window, position);
+            let ask = outside && !active.drag_out_attempted;
+            active.drag_out_attempted = outside;
+            ask.then(|| (active.source, active.indices.clone()))
+        });
+        let Some((source, indices)) = request else {
+            return quadraui::Reaction::Continue;
+        };
+        let paths = sink.drag_out_paths(source, &indices);
+        if paths.is_empty() {
+            return quadraui::Reaction::Continue;
+        }
+        let payload = quadraui::DragOutPayload::new().with_files(paths);
+        if services.begin_drag_out(payload).is_err() {
+            return quadraui::Reaction::Continue;
+        }
+        *self.gesture_drag.borrow_mut() = None;
+        sink.dispatch_drag_gesture(DragGestureWireEvent::DragCancelled { id: source })
+    }
+
     fn route(
         &mut self,
         mut event: UiEvent,
@@ -3558,6 +3613,19 @@ impl InteractionEngine {
             }
         }
 
+        // A move past the window's edge while a `Self::gesture_drag` is
+        // armed may hand the drag to the OS — see
+        // `Self::continue_gesture_drag_out`.
+        if let UiEvent::MouseMoved { position, .. } = &event {
+            let window = viewport_rect(backend);
+            drag_over_reaction = drag_over_reaction.merge(self.continue_gesture_drag_out(
+                window,
+                *position,
+                backend.services(),
+                sink,
+            ));
+        }
+
         // A move while a `Self::gesture_drag` is armed updates its own
         // `target` by re-hit-testing `position` against this frame's
         // `Self::drag_roles` (via `gesture_target_at`), dispatching
@@ -3593,11 +3661,17 @@ impl InteractionEngine {
                 })
             };
             if let Some((target, target_detail, modifiers)) = dispatch_over {
-                drag_over_reaction = sink.dispatch_drag_gesture(DragGestureWireEvent::DragOver {
-                    id: target,
-                    target_idx: drag_target_idx(&self.drag_roles.borrow(), target, &target_detail),
-                    modifiers,
-                });
+                drag_over_reaction = drag_over_reaction.merge(sink.dispatch_drag_gesture(
+                    DragGestureWireEvent::DragOver {
+                        id: target,
+                        target_idx: drag_target_idx(
+                            &self.drag_roles.borrow(),
+                            target,
+                            &target_detail,
+                        ),
+                        modifiers,
+                    },
+                ));
             }
         }
 
@@ -3759,6 +3833,7 @@ impl InteractionEngine {
                     indices: indices.clone(),
                     modifiers: *modifiers,
                     target: None,
+                    drag_out_attempted: false,
                 });
                 drag_started_reaction = sink
                     .dispatch_drag_gesture(DragGestureWireEvent::DragStarted { id: *id, indices });
@@ -4151,6 +4226,12 @@ mod tests {
         /// order — mirrors [`Self::dispatched`] for an `EventSink` method
         /// whose payload isn't a [`UiEvent`].
         files_dropped_target_dispatched: Vec<FilesDroppedTargetWireEvent>,
+        /// Every [`EventSink::drag_out_paths`] call's `(source, indices)`,
+        /// in order.
+        drag_out_requests: Vec<(WidgetId, Vec<usize>)>,
+        /// What [`EventSink::drag_out_paths`] answers — empty (no
+        /// drag-out) unless a test sets it.
+        drag_out_answer: Vec<std::path::PathBuf>,
     }
 
     impl EventSink for RecordingSink {
@@ -4170,6 +4251,15 @@ mod tests {
         ) -> Reaction {
             self.files_dropped_target_dispatched.push(event);
             Reaction::Continue
+        }
+
+        fn drag_out_paths(
+            &mut self,
+            source: WidgetId,
+            indices: &[usize],
+        ) -> Vec<std::path::PathBuf> {
+            self.drag_out_requests.push((source, indices.to_vec()));
+            self.drag_out_answer.clone()
         }
     }
 
@@ -9638,6 +9728,207 @@ mod tests {
             }),
             "expected a DragCancelled: {dispatched:?}"
         );
+    }
+
+    /// A [`quadraui::PlatformServices`] whose `begin_drag_out` succeeds and
+    /// records every payload it was handed — the shape a GUI backend with
+    /// a real OS drag session (macOS) reports, which no headless backend
+    /// does.
+    #[derive(Default)]
+    struct DragOutServices {
+        started: RefCell<Vec<quadraui::DragOutPayload>>,
+        clipboard: quadraui::testing::NullClipboard,
+    }
+
+    impl quadraui::PlatformServices for DragOutServices {
+        fn clipboard(&self) -> &dyn quadraui::Clipboard {
+            &self.clipboard
+        }
+        fn show_file_open_dialog(
+            &self,
+            _opts: quadraui::FileDialogOptions,
+        ) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn show_file_save_dialog(
+            &self,
+            _opts: quadraui::FileDialogOptions,
+        ) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn show_folder_open_dialog(
+            &self,
+            _opts: quadraui::FileDialogOptions,
+        ) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn show_message_dialog(
+            &self,
+            _opts: quadraui::MessageDialogOptions,
+        ) -> Option<quadraui::MessageDialogChoice> {
+            None
+        }
+        fn send_notification(&self, _n: quadraui::Notification) -> quadraui::ServiceResult<()> {
+            Ok(())
+        }
+        fn open_url(&self, _url: &str) {}
+        fn platform_name(&self) -> &'static str {
+            "drag-out-test"
+        }
+        fn begin_drag_out(&self, items: quadraui::DragOutPayload) -> quadraui::ServiceResult<()> {
+            self.started.borrow_mut().push(items);
+            Ok(())
+        }
+    }
+
+    /// A 5-row draggable/drop-target `"list"` with a press already armed
+    /// on `item 1` — the starting point every drag-out test shares.
+    fn list_driver_dragging_item_1() -> TuiDriver<ListLogic> {
+        use crate::wire::{DragRole, DropTargetKind};
+
+        let mut driver = list_driver(5, 0);
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("list"),
+            DragRole {
+                draggable: true,
+                drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
+                ..DragRole::default()
+            },
+        )]));
+        let (x, y) = driver.find("item 1").expect("item 1 is painted");
+        driver.mouse_down(x, y);
+        driver
+    }
+
+    fn move_to(driver: &mut TuiDriver<ListLogic>, position: Point) {
+        driver.dispatch(UiEvent::MouseMoved {
+            position,
+            buttons: quadraui::ButtonMask::default(),
+        });
+    }
+
+    /// A row drag whose pointer leaves the window asks the sink for the
+    /// dragged rows' files once per excursion — not on every move outside
+    /// — and asks again after the pointer comes back and leaves again.
+    #[test]
+    fn row_drag_leaving_the_window_asks_for_drag_out_paths_once_per_exit() {
+        let mut driver = list_driver_dragging_item_1();
+        let window = viewport_rect(driver.backend());
+        let outside = Point::new(window.x + window.width + 3.0, 2.0);
+
+        move_to(&mut driver, outside);
+        move_to(&mut driver, Point::new(outside.x + 1.0, 2.0));
+        assert_eq!(
+            driver.app().sink.borrow().drag_out_requests,
+            vec![(WidgetId::new("list"), vec![1])],
+            "one request for one excursion"
+        );
+
+        let (x3, y3) = driver.find("item 3").expect("item 3 is painted");
+        driver.mouse_move(x3, y3);
+        move_to(&mut driver, Point::new(-1.0, y3));
+        assert_eq!(
+            driver.app().sink.borrow().drag_out_requests.len(),
+            2,
+            "a second excursion asks again"
+        );
+    }
+
+    /// On a backend with no OS drag-out session (TUI reports
+    /// `Unsupported`) the gesture survives the excursion: coming back and
+    /// releasing over a row still drops there.
+    #[test]
+    fn unsupported_drag_out_keeps_the_gesture_armed_for_an_in_window_drop() {
+        let mut driver = list_driver_dragging_item_1();
+        driver.app().sink.borrow_mut().drag_out_answer = vec!["/tmp/item-1.txt".into()];
+        move_to(&mut driver, Point::new(-4.0, -4.0));
+
+        let (x3, y3) = driver.find("item 3").expect("item 3 is painted");
+        driver.mouse_move(x3, y3);
+        driver.mouse_up(x3, y3);
+
+        let sink = driver.app().sink.borrow();
+        assert_eq!(sink.drag_out_requests.len(), 1);
+        assert!(
+            sink.drag_gesture_dispatched
+                .contains(&DragGestureWireEvent::Dropped {
+                    source_id: WidgetId::new("list"),
+                    indices: vec![1],
+                    target_id: WidgetId::new("list"),
+                    target_idx: Some(3),
+                    modifiers: Modifiers::default(),
+                }),
+            "expected the in-window drop to still land: {:?}",
+            sink.drag_gesture_dispatched
+        );
+    }
+
+    /// With a backend that starts the OS session, the paths the sink
+    /// answered reach `begin_drag_out`, and the in-window gesture ends as
+    /// `DragCancelled` — a later release never reports a `Dropped`.
+    #[test]
+    fn drag_out_hands_the_paths_to_begin_drag_out_and_ends_the_gesture() {
+        let mut driver = list_driver_dragging_item_1();
+        let window = viewport_rect(driver.backend());
+        let services = DragOutServices::default();
+        {
+            let app = driver.app();
+            let mut sink = app.sink.borrow_mut();
+            sink.drag_out_answer = vec!["/tmp/item-1.txt".into()];
+            let reaction = app.engine.continue_gesture_drag_out(
+                window,
+                Point::new(window.width + 2.0, 1.0),
+                &services,
+                &mut *sink,
+            );
+            assert_eq!(reaction, Reaction::Continue);
+        }
+        assert_eq!(
+            services.started.borrow().as_slice(),
+            &[quadraui::DragOutPayload::new()
+                .with_files([std::path::PathBuf::from("/tmp/item-1.txt")])]
+        );
+
+        let (x3, y3) = driver.find("item 3").expect("item 3 is painted");
+        driver.mouse_move(x3, y3);
+        driver.mouse_up(x3, y3);
+        let sink = driver.app().sink.borrow();
+        assert!(
+            sink.drag_gesture_dispatched
+                .contains(&DragGestureWireEvent::DragCancelled {
+                    id: WidgetId::new("list"),
+                }),
+            "the drag-out must end the gesture as DragCancelled: {:?}",
+            sink.drag_gesture_dispatched
+        );
+        assert!(
+            !sink
+                .drag_gesture_dispatched
+                .iter()
+                .any(|e| matches!(e, DragGestureWireEvent::Dropped { .. })),
+            "a gesture the OS took over never drops in-window: {:?}",
+            sink.drag_gesture_dispatched
+        );
+    }
+
+    /// An app with no `on_drag_out` (the sink answers no paths) never
+    /// starts an OS session.
+    #[test]
+    fn no_drag_out_paths_starts_no_os_session() {
+        let driver = list_driver_dragging_item_1();
+        let window = viewport_rect(driver.backend());
+        let services = DragOutServices::default();
+        let app = driver.app();
+        app.engine.continue_gesture_drag_out(
+            window,
+            Point::new(-1.0, 1.0),
+            &services,
+            &mut *app.sink.borrow_mut(),
+        );
+        assert!(services.started.borrow().is_empty());
+        assert_eq!(app.sink.borrow().drag_out_requests.len(), 1);
     }
 
     /// A minimal [`AppLogic`] painting a single `quadraui::TreeView` as a
