@@ -209,8 +209,61 @@ impl Keyword {
         Self { table }
     }
 
-    fn contains(&self, c: char) -> bool {
+    pub(crate) fn contains(&self, c: char) -> bool {
         (c as u32) < 256 && self.table[c as usize]
+    }
+
+    /// The `[...]`-body fragments `\k` / `\K` expand to when this table is
+    /// the active `'iskeyword'` (`:h /\k`, `:h /\K`) — derived from the same
+    /// parsed `table` [`Keyword::contains`] already reads, rather than
+    /// re-parsing the `'iskeyword'` spec a second time. `\K` excludes
+    /// (ASCII) digits.
+    pub(crate) fn regex_class_bodies(&self) -> (String, String) {
+        (
+            self.regex_class_body(|_| true),
+            self.regex_class_body(|c| !c.is_ascii_digit()),
+        )
+    }
+
+    fn regex_class_body(&self, keep: impl Fn(char) -> bool) -> String {
+        let mut body = String::new();
+        let mut i: u32 = 0;
+        while i < 256 {
+            let c = char::from_u32(i).unwrap_or('\0');
+            if !(self.table[i as usize] && keep(c)) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < 256 {
+                let cc = char::from_u32(i).unwrap_or('\0');
+                if !(self.table[i as usize] && keep(cc)) {
+                    break;
+                }
+                i += 1;
+            }
+            push_class_range(&mut body, start, i - 1);
+        }
+        body
+    }
+}
+
+/// Appends one character to a regex `[...]`-class body, backslash-escaping
+/// it if it would otherwise end or alter the class (`]`, `^`, `-`, `\`).
+fn push_class_char(body: &mut String, c: char) {
+    if matches!(c, '\\' | ']' | '^' | '-') {
+        body.push('\\');
+    }
+    body.push(c);
+}
+
+/// Appends the inclusive code point range `start..=end` to a regex
+/// `[...]`-class body, as a single character when the range has only one.
+fn push_class_range(body: &mut String, start: u32, end: u32) {
+    push_class_char(body, char::from_u32(start).unwrap_or('\0'));
+    if end > start {
+        body.push('-');
+        push_class_char(body, char::from_u32(end).unwrap_or('\0'));
     }
 }
 
@@ -1415,6 +1468,23 @@ mod tests {
         assert!(!is_word(&kw, 'a') && is_word(&kw, 'b'));
         let kw = Keyword::parse("@-@");
         assert!(is_word(&kw, '@') && !is_word(&kw, 'a'));
+    }
+
+    #[test]
+    fn regex_class_bodies_match_the_same_characters_contains_does() {
+        use regex::Regex;
+
+        let kw = Keyword::parse("@,48-57,_,192-255,-");
+        let (class, class_no_digits) = kw.regex_class_bodies();
+        let re = Regex::new(&format!("^[{class}]+$")).unwrap();
+        let re_no_digits = Regex::new(&format!("^[{class_no_digits}]+$")).unwrap();
+
+        assert!(re.is_match("abcZ_5-é"));
+        assert!(!re.is_match("."));
+        // `\K` excludes digits even though `contains` (and so `\k`) keeps
+        // them.
+        assert!(is_word(&kw, '5') && !re_no_digits.is_match("5"));
+        assert!(re_no_digits.is_match("a"));
     }
 
     #[test]

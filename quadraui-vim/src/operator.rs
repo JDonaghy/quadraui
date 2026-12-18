@@ -659,6 +659,20 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
                 false,
             )
         }
+        '/' | '?' => {
+            engine.pending_search = Some(crate::search::PendingSearch::for_operator(
+                c == '/',
+                pending,
+                count,
+            ));
+            Vec::new()
+        }
+        'n' | 'N' => {
+            let forward = (c == 'n') == engine.last_search_forward;
+            crate::search::apply_operator_over_repeat(
+                engine, buf, ctx, reg, pending, forward, count,
+            )
+        }
         _ => Vec::new(),
     }
 }

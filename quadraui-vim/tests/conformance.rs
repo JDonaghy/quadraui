@@ -119,8 +119,8 @@ const AREAS: &[(&str, &str)] = &[
 /// its grammar exists for the fixtures to run; [`KNOWN_DEVIATIONS`] then
 /// covers whatever still deviates.
 const EXPECTED_UNSUPPORTED_AREAS: &[&str] = &[
-    "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "misc", "opt", "scroll", "search",
-    "undo", "vb", "vis",
+    "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "misc", "opt", "scroll", "undo", "vb",
+    "vis",
 ];
 
 /// Individual cases run (and must pass) despite their area being on
@@ -191,11 +191,10 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("word", "word:gm"),
     ("word", "word:gM"),
     ("word", "word:go"),
-    // `>>`, `u`, `:`-commands, `/` search, `H`, `'virtualedit'` and `c`
-    // (change, #3491 — not this issue's `d`/`y`).
+    // `>>`, `u`, `:`-commands, `H` and `'virtualedit'` — not this issue's
+    // `d`/`y`.
     ("word", "word:virtualedit=all lets l pass $"),
     ("word", "word:u then j col"),
-    ("word", "word:/ then j col"),
     ("word", "word:H then j col"),
     // `<BS>`/`<Tab>` rounding to a `'shiftwidth'`/`'softtabstop'` stop
     // within the indent (`'smarttab'`) — this crate's `<BS>`/`<Tab>`
@@ -246,16 +245,9 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // Insert/Replace session's own `LastChange`, not an arbitrary
     // Normal-mode command.
     ("op", "op:gUiw then w ."),
-    // Search (`/`, `?`, `n`) and mark (`` ` ``, `'`) motions as an
-    // operator's target — this crate's Normal mode has neither search nor
-    // marks yet.
-    ("op", "op:d/pat"),
-    ("op", "op:d/pat/e"),
-    ("op", "op:d?pat"),
-    ("op", "op:dn"),
-    ("op", "op:d/pat multiline"),
-    ("op", "op:d/pat/+1 linewise"),
-    ("op", "op:d/pat to col1 exclusive rule"),
+    // Mark motions (`` ` ``, `'`) as an operator's target — a different
+    // motion family from the search motions (`/`, `?`, `n`, `N`) this
+    // crate's operator-pending grammar now also composes with.
     ("op", "op:d'a"),
     ("op", "op:d`a"),
     ("op", "op:y`a cursor"),
@@ -334,13 +326,10 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("op", "op:mb:x deletes combining-mark cluster"),
     ("op", "op:mb:x deletes decomposed hangul jamo cluster"),
     ("op", "op:mb:2x counts cells not codepoints"),
-    // Search (`/`, `?`, `n`) motions filling `"1` — same search-motion gap
-    // as the `op:d/...` cases above, just observed through the register
-    // instead of the buffer.
-    ("reg", "reg:d/ goes to \"1"),
-    ("reg", "reg:dn goes to \"1"),
-    // `":`/`"/` (last command-line / last search pattern) — this crate has
-    // neither a command line nor search.
+    // `":`/`"/` (last command-line / last search pattern) — the special
+    // registers holding each, not this crate's engine-side
+    // `last_search_pattern` state `n`/`N` read; this crate has no command
+    // line at all, and no register reads `"/` yet either.
     ("reg", "reg:\": last cmd"),
     ("reg", "reg:\"/ last search"),
     // `Ctrl-R{reg}` in Insert mode — see the `ins:C-r ...` entries above;
@@ -430,15 +419,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // deviates on elsewhere in the corpus, not a new one.
     // ---------------------------------------------------------------
 
-    // `/foo<CR>` — search isn't implemented, so `/` is an unbound no-op
-    // and the rest of the fixture's keys (`f`/`o`/`o`/`<CR>`) are read as
-    // ordinary Normal-mode commands instead (`o` opens a line and enters
-    // Insert mode, same as every other search-dependent fixture already
-    // on this list's `op`/`reg` groups).
-    ("mark", "mark:'' after search"),
-    ("mark", "jump:/foo C-o"),
-    // `n` repeats the last search, which doesn't exist either.
-    ("mark", "jump:n C-o"),
     // `` `] `` after a yank — a yank never calls `TextBuffer::apply` (it
     // only reads the buffer into a register), so there's no `Edit` for
     // `marks::TrackedBuffer` to see; `` `[ ``/`` `] `` only update from an
@@ -463,6 +443,40 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `:s` — this crate has no command line yet, same gap as every
     // `ins:C-o :s`-style fixture already on the `ins` list.
     ("mark", "mark:`[ `] after :s"),
+    // ---------------------------------------------------------------
+    // `search`: `/`, `?`, `n`, `N`, `*`, `#`, `g*`, `g#` and search offsets
+    // (this issue's own area). Every failure here falls into a gap this
+    // crate already deviates on elsewhere in the corpus, not a new one.
+    // ---------------------------------------------------------------
+
+    // A `:set`/`:s` embedded in `keys` (`:set ic<CR>`, `:set ic scs<CR>`) —
+    // this crate has no command line yet, same gap as every
+    // `ins:C-o :s`-style fixture already on the `ins` list; the option
+    // never actually changes, so the search runs against whatever
+    // `HostContext` the fixture's `setup` field set instead. Only the
+    // cases where that actually changes the outcome are listed — a
+    // fixture whose expectation happens to hold either way (a literal
+    // `\C`/`\c` pattern override, or a pattern with only one case-variant
+    // in the buffer) passes regardless and isn't a deviation.
+    ("search", "search:ic"),
+    ("search", "search:scs lower"),
+    ("search", "search:* with ic scs"),
+    // `* then :s//` / `/ then :s//` — `:s` itself, same gap as above.
+    ("search", "search:* then :s//"),
+    ("search", "search:/ then :s//"),
+    // `gn`/`gN` (select the next/previous search match as a Visual
+    // selection or an operator's own text object, `:h gn`) and `gd` (jump
+    // to the identifier's local declaration, `:h gd`) — different
+    // primitives from the plain `/`/`?`/`n`/`N`/`*`/`#`/`g*`/`g#` motions
+    // and operator-composed search this issue covers; `gn`/`gN` also need
+    // Visual mode for their selecting half, same gap as the
+    // `op:p charwise multiline`/`op:dvj charwise force`/… group.
+    ("search", "search:gd"),
+    ("search", "search:gn selects"),
+    ("search", "search:cgn ."),
+    ("search", "search:dgn"),
+    ("search", "search:gN"),
+    ("search", "search:gn wraps when wrapscan on"),
 ];
 
 // ---------------------------------------------------------------------
@@ -651,6 +665,9 @@ fn host_context_from_setup(setup: &str) -> HostContext {
                     .filter(|s| !s.is_empty())
                     .collect();
             }
+            "ignorecase" => ctx.ignorecase = parse_lua_bool(&value),
+            "smartcase" => ctx.smartcase = parse_lua_bool(&value),
+            "wrapscan" => ctx.wrapscan = parse_lua_bool(&value),
             // Not read by this crate's current grammar (cindent,
             // backspace, completeopt, fold*, hidden, magic, showmatch,
             // smartindent, smarttab, softtabstop, wrap, …).
