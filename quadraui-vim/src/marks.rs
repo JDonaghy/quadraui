@@ -14,18 +14,17 @@
 //! crate's Normal mode doesn't yet enter Visual mode
 //! (`Mode::Visual(_) => Vec::new()` in
 //! [`VimEngine::handle_key_mod_with_registers`](crate::VimEngine::handle_key_mod_with_registers)).
-//! Every stored position shifts as edits happen through [`shift_pos_for_edit`],
-//! the same [`Edit`]-driven algorithm `quadraui-editor`'s own
-//! `Document::MarkSet::notify_edit` shifts its range marks by (ported here
-//! rather than depended on, since `quadraui-editor` itself depends on this
-//! crate) — [`VimEngine::notify_edit`](crate::VimEngine::notify_edit) reuses
-//! the very same function to shift a host-originated edit's selections, so
-//! there is exactly one position-shifting algorithm in this crate rather
-//! than a second one per caller.
+//! Every stored position shifts as edits happen through
+//! [`Edit::shift_pos`], the one position-shifting algorithm in the
+//! workspace — the same method `quadraui-editor`'s own
+//! `Document::MarkSet::notify_edit` shifts its range marks by —
+//! [`VimEngine::notify_edit`](crate::VimEngine::notify_edit) reuses it to
+//! shift a host-originated edit's selections too, so there is exactly one
+//! place in this crate that knows how an edit moves a position.
 
 use std::collections::HashMap;
 
-use quadraui_text::{Edit, EditError, Pos, Range, TextBuffer};
+use quadraui_text::{Edit, EditError, Pos, TextBuffer};
 
 /// Vim's local marks (`m{a-z}`), global marks (`m{A-Z}`, tracked here too so
 /// a single-document host sees them resolve without any wiring of its own —
@@ -70,8 +69,18 @@ pub(crate) struct MarkTable {
 }
 
 /// Both lists are capped at this many entries, same as Neovim's own
-/// `'tagstack'`-adjacent jump/change lists (`:h jumplist`).
+/// jump list and change list (`JUMPLISTSIZE`, `:h jumplist`).
 const MAX_LIST_LEN: usize = 100;
+
+/// Pushes `entry` onto `list`, dropping its oldest entry once that would
+/// put it over [`MAX_LIST_LEN`] — the cap both [`MarkTable::append_jump_entry`]
+/// and [`MarkTable::jump_back`]'s live-end push share.
+fn push_capped(list: &mut Vec<Pos>, entry: Pos) {
+    list.push(entry);
+    if list.len() > MAX_LIST_LEN {
+        list.remove(0);
+    }
+}
 
 impl MarkTable {
     /// A fresh table for a buffer whose cursor starts at `start`.
@@ -128,10 +137,7 @@ impl MarkTable {
         if self.jump_list.last() == Some(&entry) {
             return;
         }
-        self.jump_list.push(entry);
-        if self.jump_list.len() > MAX_LIST_LEN {
-            self.jump_list.remove(0);
-        }
+        push_capped(&mut self.jump_list, entry);
         self.jump_list_pos = self.jump_list.len();
     }
 
@@ -144,10 +150,7 @@ impl MarkTable {
                 return None;
             }
             if self.jump_list.last() != Some(&current) {
-                self.jump_list.push(current);
-                if self.jump_list.len() > MAX_LIST_LEN {
-                    self.jump_list.remove(0);
-                }
+                push_capped(&mut self.jump_list, current);
             }
             if self.jump_list.len() < 2 {
                 return None;
@@ -214,10 +217,7 @@ impl MarkTable {
                 return;
             }
         }
-        self.change_list.push(pos);
-        if self.change_list.len() > MAX_LIST_LEN {
-            self.change_list.remove(0);
-        }
+        push_capped(&mut self.change_list, pos);
         self.change_list_pos = self.change_list.len();
     }
 
@@ -243,28 +243,33 @@ impl MarkTable {
 
     /// Shifts every position this table holds for `edit`, the same `Edit`
     /// just applied to the buffer it's anchored to — see
-    /// [`shift_pos_for_edit`].
+    /// [`Edit::shift_pos`].
     ///
-    /// A named (`a`-`z`/`A`-`Z`) mark a `Delete` range wholly covers is
-    /// dropped outright (`:h mark-motions`: deleting the text a mark sits
-    /// in deletes the mark), unlike every other position this table
-    /// holds — the automatic marks, the pcmark, and the jump/change
-    /// lists all collapse to the deletion's start instead, same as
-    /// `quadraui-editor`'s own `MarkSet` (a decoration anchored to a span
-    /// of text stays alive, pinned to a point, rather than vanishing out
-    /// from under a caller still holding its id).
+    /// A named (`a`-`z`/`A`-`Z`) mark whose *entire line* a `Delete` range
+    /// removes is dropped outright (`:h mark-motions`: Vim's own
+    /// `mark_adjust` only deletes a lowercase mark when its whole line is
+    /// deleted). A charwise delete that merely passes through the mark's
+    /// column — `>>`/`<<` re-indenting the line, `~`/`g~`/`gu`/`gU` toggling
+    /// a case, `Ctrl-A`/`Ctrl-X` replacing a number, all of which delete
+    /// the old text before inserting its replacement — collapses the mark
+    /// to the deletion's start instead, same as every other position this
+    /// table holds (the automatic marks, the pcmark, and the jump/change
+    /// lists), matching `quadraui-editor`'s own `MarkSet` (a decoration
+    /// anchored to a span of text stays alive, pinned to a point, rather
+    /// than vanishing out from under a caller still holding its id).
     pub(crate) fn notify_edit(&mut self, edit: &Edit) {
         if let Edit::Delete { range } = edit {
             self.named.retain(|_, pos| {
-                let deleted = *pos >= range.start && *pos < range.end;
-                if !deleted {
-                    *pos = shift_pos_for_delete(*pos, *range);
+                let whole_line_deleted =
+                    range.start <= Pos::new(pos.line, 0) && range.end.line > pos.line;
+                if !whole_line_deleted {
+                    *pos = edit.shift_pos(*pos);
                 }
-                !deleted
+                !whole_line_deleted
             });
         } else {
             for pos in self.named.values_mut() {
-                *pos = shift_pos_for_edit(*pos, edit);
+                *pos = edit.shift_pos(*pos);
             }
         }
         for p in [
@@ -279,67 +284,11 @@ impl MarkTable {
         .into_iter()
         .flatten()
         {
-            *p = shift_pos_for_edit(*p, edit);
+            *p = edit.shift_pos(*p);
         }
         for pos in self.jump_list.iter_mut().chain(self.change_list.iter_mut()) {
-            *pos = shift_pos_for_edit(*pos, edit);
+            *pos = edit.shift_pos(*pos);
         }
-    }
-}
-
-/// `pos`'s position after `edit` — the same positional math
-/// `quadraui-editor`'s `Document::MarkSet::notify_edit` shifts a range
-/// mark's start/end by, ported here since this crate can't depend on that
-/// one (`quadraui-editor` depends on `quadraui-vim`, not the other way
-/// round). [`crate::VimEngine::notify_edit`] and [`MarkTable::notify_edit`]
-/// both shift every position they own through this one function, so
-/// there's a single place that knows how an `Edit` moves a `Pos`.
-pub(crate) fn shift_pos_for_edit(pos: Pos, edit: &Edit) -> Pos {
-    match edit {
-        Edit::Insert { pos: at, text } => shift_pos_for_insert(pos, *at, text),
-        Edit::Delete { range } => shift_pos_for_delete(pos, *range),
-        // `Edit` is `#[non_exhaustive]`: a variant this crate doesn't yet
-        // know how to shift a position for leaves it where it was, rather
-        // than guessing.
-        _ => pos,
-    }
-}
-
-fn shift_pos_for_insert(pos: Pos, at: Pos, text: &str) -> Pos {
-    if pos < at {
-        return pos;
-    }
-    let mut parts = text.split('\n');
-    let first_len = parts.next().map_or(0, |s| s.chars().count());
-    let mut added_lines = 0usize;
-    let mut last_len = first_len;
-    for part in parts {
-        added_lines += 1;
-        last_len = part.chars().count();
-    }
-    if pos.line == at.line {
-        if added_lines == 0 {
-            Pos::new(pos.line, pos.col + first_len)
-        } else {
-            Pos::new(pos.line + added_lines, last_len + (pos.col - at.col))
-        }
-    } else {
-        Pos::new(pos.line + added_lines, pos.col)
-    }
-}
-
-fn shift_pos_for_delete(pos: Pos, range: Range) -> Pos {
-    let Range { start, end } = range;
-    if pos <= start {
-        return pos;
-    }
-    if pos < end {
-        return start;
-    }
-    if pos.line > end.line {
-        Pos::new(pos.line - (end.line - start.line), pos.col)
-    } else {
-        Pos::new(start.line, start.col + (pos.col - end.col))
     }
 }
 
@@ -432,6 +381,7 @@ impl<B: TextBuffer> TextBuffer for TrackedBuffer<'_, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quadraui_text::Range;
 
     fn pos(line: usize, col: usize) -> Pos {
         Pos::new(line, col)
@@ -450,15 +400,19 @@ mod tests {
     }
 
     #[test]
-    fn mark_inside_a_deleted_range_is_dropped() {
+    fn mark_inside_a_charwise_deleted_range_collapses_to_its_start() {
+        // A charwise delete that doesn't remove the mark's whole line (the
+        // shape `>>`/`~`/`Ctrl-A` all delete-then-reinsert through) merely
+        // collapses the mark, same as every other position — it does not
+        // destroy it.
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('a', pos(0, 3));
         marks.notify_edit(&Edit::delete(range((0, 1), (0, 5))));
-        assert_eq!(marks.get('a'), None);
+        assert_eq!(marks.get('a'), Some(pos(0, 1)));
     }
 
     #[test]
-    fn mark_at_the_very_start_of_a_deleted_range_is_also_dropped() {
+    fn mark_on_a_linewise_deleted_line_is_dropped() {
         // `dd` on the line a mark sits on deletes that whole line's range
         // (including its start, where the mark may sit) — unlike the
         // automatic marks/jump-change lists, a named mark doesn't survive
@@ -467,6 +421,31 @@ mod tests {
         marks.set('a', pos(1, 0));
         marks.notify_edit(&Edit::delete(range((1, 0), (2, 0))));
         assert_eq!(marks.get('a'), None);
+    }
+
+    #[test]
+    fn mark_on_an_indented_line_survives_a_reindent() {
+        // `>>`/`<<` (`replace_indent`) deletes the old leading whitespace
+        // on the line before inserting the new indent — a charwise delete
+        // starting at column 0 but not spanning onto the next line, so the
+        // mark it sits under is kept, collapsed to the line's start.
+        let mut marks = MarkTable::new(pos(0, 0));
+        marks.set('a', pos(0, 2));
+        marks.notify_edit(&Edit::delete(range((0, 0), (0, 4))));
+        marks.notify_edit(&Edit::insert(pos(0, 0), "        "));
+        assert_eq!(marks.get('a'), Some(pos(0, 8)));
+    }
+
+    #[test]
+    fn mark_on_a_toggled_character_survives_the_case_operator() {
+        // `~`/`g~`/`gu`/`gU` delete the old character(s) before reinserting
+        // the toggled-case text — a charwise delete through the middle of
+        // the line, which keeps a mark anywhere on that line.
+        let mut marks = MarkTable::new(pos(0, 0));
+        marks.set('a', pos(0, 0));
+        marks.notify_edit(&Edit::delete(range((0, 2), (0, 3))));
+        marks.notify_edit(&Edit::insert(pos(0, 2), "X"));
+        assert_eq!(marks.get('a'), Some(pos(0, 0)));
     }
 
     #[test]

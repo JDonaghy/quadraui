@@ -94,57 +94,11 @@ fn shift_range_for_edit(range: Range, edit: &Edit) -> Range {
 /// `crate::view` to re-map every other open view's selections onto the
 /// same point in the edited text (anchor and head shifted independently,
 /// never through [`Range::new`], so a reversed selection doesn't have its
-/// ends swapped).
+/// ends swapped). Thin forward to [`Edit::shift_pos`], the one copy of this
+/// positional algorithm in the workspace — `quadraui-vim`'s own `MarkTable`
+/// shifts through the very same method.
 pub(crate) fn shift_pos_for_edit(pos: Pos, edit: &Edit) -> Pos {
-    match edit {
-        Edit::Insert { pos: at, text } => shift_pos_for_insert(pos, *at, text),
-        Edit::Delete { range } => shift_pos_for_delete(pos, *range),
-        // `Edit` is `#[non_exhaustive]`: an edit variant this crate doesn't
-        // yet know how to shift a position for leaves every mark where it
-        // was, rather than guessing.
-        _ => pos,
-    }
-}
-
-/// `pos`'s position after inserting `text` at `at`.
-fn shift_pos_for_insert(pos: Pos, at: Pos, text: &str) -> Pos {
-    if pos < at {
-        return pos;
-    }
-    let mut parts = text.split('\n');
-    let first_len = parts.next().map_or(0, |s| s.chars().count());
-    let mut added_lines = 0usize;
-    let mut last_len = first_len;
-    for part in parts {
-        added_lines += 1;
-        last_len = part.chars().count();
-    }
-    if pos.line == at.line {
-        if added_lines == 0 {
-            Pos::new(pos.line, pos.col + first_len)
-        } else {
-            Pos::new(pos.line + added_lines, last_len + (pos.col - at.col))
-        }
-    } else {
-        Pos::new(pos.line + added_lines, pos.col)
-    }
-}
-
-/// `pos`'s position after deleting `range`. A position strictly inside
-/// `range` collapses to `range.start`.
-fn shift_pos_for_delete(pos: Pos, range: Range) -> Pos {
-    let Range { start, end } = range;
-    if pos <= start {
-        return pos;
-    }
-    if pos < end {
-        return start;
-    }
-    if pos.line > end.line {
-        Pos::new(pos.line - (end.line - start.line), pos.col)
-    } else {
-        Pos::new(start.line, start.col + (pos.col - end.col))
-    }
+    edit.shift_pos(pos)
 }
 
 #[cfg(test)]
