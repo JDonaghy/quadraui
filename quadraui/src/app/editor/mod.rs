@@ -210,10 +210,43 @@ impl EditorHost for Host {
 }
 
 impl EditorWidget {
-    /// A session on `text` driven by `keymap`, addressed as `id`.
+    /// A session on `text` driven by `keymap`, addressed as `id`, with a
+    /// linear undo history (`u`/`<C-r>` only; a fresh edit after an undo
+    /// discards whatever was undone) — see
+    /// [`EditorWidget::new_with_undo_kind`] to pick
+    /// [`UndoKind::Tree`] instead.
     pub fn new(id: &str, text: &str, keymap: Box<dyn Keymap>) -> Self {
+        Self::new_with_undo_kind(id, text, keymap, UndoKind::Linear)
+    }
+
+    /// A session on `text` driven by `keymap`, addressed as `id`, with
+    /// `undo_kind` as the document's undo backend.
+    ///
+    /// [`UndoKind::Linear`] is [`EditorWidget::new`]'s default and stays
+    /// the right choice for most apps: `u`/`<C-r>` already behave the way
+    /// most editors do, and each step costs one buffer+marks snapshot —
+    /// the same cost either backend pays, just kept only for the live
+    /// branch instead of every branch ever committed. [`UndoKind::Tree`]
+    /// keeps every branch reachable (an edit made after undoing no longer
+    /// discards the undone future — see
+    /// [`quadraui_editor::Document::undo_tree_jump_to`], which the
+    /// built-in `:`-prompt's `:earlier`/`:later` step-count form is built
+    /// on), at the cost of one such snapshot per abandoned branch too,
+    /// retained for as long as the document stays open — worth it for an
+    /// app that wants that history, but on a very large buffer a reason
+    /// to stay with `Linear` unless the app actually uses it. `u`/`<C-r>`
+    /// (vim) and `Ctrl-Z`/`Ctrl-Y` (VS Code) behave identically under
+    /// either, since both route through [`quadraui_editor::Document::undo`]/
+    /// [`quadraui_editor::Document::redo`], which only differ in which
+    /// backend they step.
+    pub fn new_with_undo_kind(
+        id: &str,
+        text: &str,
+        keymap: Box<dyn Keymap>,
+        undo_kind: UndoKind,
+    ) -> Self {
         let mut session = Session::new();
-        let document = session.open_document(text, UndoKind::Linear);
+        let document = session.open_document(text, undo_kind);
         let view = session.new_view(document, keymap);
         Self::from_session(id, session, view)
     }
@@ -1532,6 +1565,57 @@ mod tests {
         assert_eq!(ed.text(), "bar");
         ed.update(key('u'));
         assert_eq!(ed.text(), "foo");
+    }
+
+    #[test]
+    fn earlier_and_later_cross_an_abandoned_branch_under_tree_undo() {
+        let mut ed = EditorWidget::new_with_undo_kind(
+            "e",
+            "",
+            Box::new(VimKeymap::new(Default::default())),
+            UndoKind::Tree,
+        );
+        ed.update(key('i'));
+        ed.update(key('a'));
+        press(&mut ed, NamedKey::Escape);
+        assert_eq!(ed.text(), "a");
+
+        ed.update(key(':'));
+        type_str(&mut ed, "earlier 1");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.text(), "");
+
+        // A fresh edit from the shared root abandons the "a" branch.
+        ed.update(key('i'));
+        ed.update(key('b'));
+        press(&mut ed, NamedKey::Escape);
+        assert_eq!(ed.text(), "b");
+
+        // `:earlier 1` still crosses into "a" — the branch a plain `u`
+        // from "b" (whose tree parent is the shared root) cannot reach.
+        ed.update(key(':'));
+        type_str(&mut ed, "earlier 1");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.text(), "a");
+
+        ed.update(key(':'));
+        type_str(&mut ed, "later 1");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.text(), "b");
+    }
+
+    #[test]
+    fn linear_undo_kind_is_still_the_new_constructors_default() {
+        let vim = EditorWidget::vim("e", "hi");
+        let vscode = EditorWidget::vscode("e", "hi");
+        let plain = EditorWidget::new("e", "hi", Box::new(VimKeymap::new(Default::default())));
+        for ed in [vim, vscode, plain] {
+            let doc_id = ed.session_view().unwrap().document();
+            assert_eq!(
+                ed.session().document(doc_id).unwrap().undo_kind(),
+                UndoKind::Linear
+            );
+        }
     }
 
     #[test]

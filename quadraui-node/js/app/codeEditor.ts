@@ -91,13 +91,26 @@ export class Document {
   _onHostCommand?: (name: string, args: string[]) => void;
 
   /**
-   * A fresh session on `text`, driven by `keymap` (defaults to `"vim"`).
-   * `language` (e.g. `"rust"`, `"sql"`), if given, attaches tree-sitter
-   * highlighting for it up front -- see {@link Document.setLanguage}.
-   * Throws for a language this build has no grammar compiled in for.
+   * A fresh session on `text`, driven by `keymap` (defaults to `"vim"`),
+   * with `undo` (defaults to `"linear"`) as the document's undo backend:
+   * `"linear"` is `u`/`<C-r>` only (a fresh edit after an undo discards
+   * whatever was undone); `"tree"` keeps every branch reachable,
+   * including one a later edit abandons, at the cost of one extra
+   * full-buffer snapshot per abandoned branch kept alive -- see
+   * {@link Document.getUndoKind} and, once `undo` is `"tree"`,
+   * `:earlier`/`:later`'s step-count form in the built-in `:` command
+   * line. `language` (e.g. `"rust"`, `"sql"`), if given, attaches
+   * tree-sitter highlighting for it up front -- see
+   * {@link Document.setLanguage}. Throws for a language this build has
+   * no grammar compiled in for.
    */
-  constructor(text: string, keymap: "vim" | "vscode" = "vim", language?: string) {
-    this._handle = new CodeEditorHandle(text, keymap, language ?? null);
+  constructor(
+    text: string,
+    keymap: "vim" | "vscode" = "vim",
+    language?: string,
+    undo: "linear" | "tree" = "linear",
+  ) {
+    this._handle = new CodeEditorHandle(text, keymap, language ?? null, undo);
   }
 
   /** The document's whole text. */
@@ -128,6 +141,15 @@ export class Document {
   /** The active keymap's name: `"vim"` or `"vscode"`. */
   getKeymapName(): string {
     return this._handle.keymapName();
+  }
+
+  /**
+   * Which undo backend this session's document uses -- `"linear"` or
+   * `"tree"`, set once at construction via `undo` (see the constructor's
+   * own doc).
+   */
+  getUndoKind(): "linear" | "tree" {
+    return (this._handle.undoKind() as "linear" | "tree" | null) ?? "linear";
   }
 
   /** The LSP-style id (`"rust"`, `"sql"`, …) of the language currently highlighted, or `null` if none is attached. */

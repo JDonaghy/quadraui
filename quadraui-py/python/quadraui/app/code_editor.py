@@ -43,6 +43,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional
 from .nodes import Node
 
 Keymap = Literal["vim", "vscode"]
+UndoKind = Literal["linear", "tree"]
 
 
 class Document:
@@ -52,12 +53,25 @@ class Document:
     one outside the render loop (it is the host-owned state a
     `CodeEditor(doc, ...)` call renders, not something rebuilt every
     frame) and pass it to every `CodeEditor` call that shows it.
+
+    `undo` picks the document's undo backend, fixed for the session's
+    lifetime: `"linear"` (the default -- `u`/`<C-r>` only, the same cost
+    as every other editor's undo) or `"tree"` (every branch stays
+    reachable, including one a later edit abandons, at the cost of one
+    extra full-buffer snapshot per abandoned branch kept alive; see
+    `get_undo_kind`).
     """
 
-    def __init__(self, text: str, keymap: Keymap = "vim", language: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        text: str,
+        keymap: Keymap = "vim",
+        language: Optional[str] = None,
+        undo: UndoKind = "linear",
+    ) -> None:
         from quadraui import CodeEditorHandle  # local import: avoids a cycle with quadraui/__init__.py
 
-        self._handle = CodeEditorHandle(text, keymap, language)
+        self._handle = CodeEditorHandle(text, keymap, language, undo)
         self._on_change: Optional[Callable[[str], None]] = None
         self._on_selection_change: Optional[Callable[[Dict[str, Any]], None]] = None
         self._on_mode_changed: Optional[Callable[[str], None]] = None
@@ -95,6 +109,15 @@ class Document:
         """The LSP-style id (`"rust"`, `"sql"`, …) of the language
         currently highlighted, or `None` if none is attached."""
         return self._handle.language()
+
+    def get_undo_kind(self) -> str:
+        """Which undo backend this session's document uses: `"linear"`
+        (`u`/`<C-r>` only -- a fresh edit after an undo discards whatever
+        was undone) or `"tree"` (every branch stays reachable, including
+        one a new edit abandons, via `:earlier`/`:later`'s step-count
+        form in the built-in `:` command line) -- set once, at
+        construction, via `undo=`."""
+        return self._handle.undo_kind() or "linear"
 
     def set_language(self, language: Optional[str]) -> None:
         """Attaches tree-sitter highlighting for `language` (an LSP-style

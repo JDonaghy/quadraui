@@ -144,6 +144,60 @@ def test_code_editor_colon_w_via_the_command_line_arrives_as_a_command_event():
     assert doc.get_text() == "hi"
 
 
+def _colon(app, line):
+    """Types `line` into the built-in `:` command line and submits it."""
+    app.push_event(_char(":"))
+    app.step()
+    _type(app, line)
+    app.push_event(_named("Enter"))
+    app.step()
+
+
+def test_code_editor_undo_tree_keeps_an_abandoned_branch_reachable_via_earlier_later():
+    doc = Document("", "vim", undo="tree")
+    assert doc.get_undo_kind() == "tree"
+    app = _editor_app(doc)
+    _focus(app, "ed")
+
+    app.push_event(_char("i"))
+    app.step()
+    app.push_event(_char("a"))
+    app.step()
+    app.push_event(_named("Escape"))
+    app.step()
+    assert doc.get_text() == "a"
+    assert app.screen_contains("a")
+
+    # Back to the shared root, then a fresh edit abandons the "a" branch --
+    # a plain linear undo history would have discarded it for good.
+    _colon(app, "earlier 1")
+    assert doc.get_text() == ""
+    app.push_event(_char("i"))
+    app.step()
+    app.push_event(_char("b"))
+    app.step()
+    app.push_event(_named("Escape"))
+    app.step()
+    assert doc.get_text() == "b"
+    assert app.screen_contains("b")
+
+    # ":earlier 1" from "b" crosses into "a" -- the branch a plain `u`
+    # from "b" (whose tree parent is the shared root) cannot reach.
+    _colon(app, "earlier 1")
+    assert doc.get_text() == "a"
+    assert app.screen_contains("a")
+
+    # ":later 1" steps forward again, landing back on "b".
+    _colon(app, "later 1")
+    assert doc.get_text() == "b"
+    assert app.screen_contains("b")
+
+
+def test_code_editor_default_undo_kind_is_linear():
+    doc = Document("hi", "vim")
+    assert doc.get_undo_kind() == "linear"
+
+
 def _locate(app, needle):
     """The `(x, y)` cell position of `needle`'s first occurrence on the
     currently rendered screen -- `App` has no `find`/`find_bounds` of its

@@ -30,7 +30,9 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use serde_json::{json, Value as JsonValue};
 
-use quadraui::app::quadraui_editor::{Document, DocumentId, VimKeymap, VsCodeKeymap};
+use quadraui::app::quadraui_editor::{
+    Document, DocumentId, Keymap, UndoKind, VimKeymap, VsCodeKeymap,
+};
 use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::event::{Key, Rect, UiEvent};
 use quadraui::types::Modifiers;
@@ -49,6 +51,33 @@ fn keymap_error(got: &str) -> Error {
         Status::InvalidArg,
         format!("keymap must be \"vim\" or \"vscode\", got {got:?}"),
     )
+}
+
+fn undo_kind_error(got: &str) -> Error {
+    Error::new(
+        Status::InvalidArg,
+        format!("undo must be \"linear\" or \"tree\", got {got:?}"),
+    )
+}
+
+/// Resolves an `undo` string to the [`UndoKind`] it names. `None` (the
+/// default, unset) means [`UndoKind::Linear`] —
+/// `quadraui::app::EditorWidget::new`'s own default; see that
+/// constructor's doc for why.
+fn resolve_undo_kind(name: Option<&str>) -> Result<UndoKind> {
+    match name {
+        None | Some("linear") => Ok(UndoKind::Linear),
+        Some("tree") => Ok(UndoKind::Tree),
+        Some(other) => Err(undo_kind_error(other)),
+    }
+}
+
+/// `"linear"`/`"tree"` for whichever [`UndoKind`] names `kind`.
+fn undo_kind_name(kind: UndoKind) -> &'static str {
+    match kind {
+        UndoKind::Linear => "linear",
+        UndoKind::Tree => "tree",
+    }
 }
 
 /// Resolves a `language=` string (an LSP-style id like `"rust"`, or a
@@ -138,20 +167,39 @@ pub struct CodeEditorHandle {
 #[napi]
 impl CodeEditorHandle {
     /// A fresh session on `text`, driven by `keymap` (`"vim"` or
-    /// `"vscode"`, defaulting to `"vim"`). `language`, if given, attaches
+    /// `"vscode"`, defaulting to `"vim"`), with `undo` (`"linear"` or
+    /// `"tree"`, defaulting to `"linear"`) as the document's undo
+    /// backend — see `quadraui::app::EditorWidget::new_with_undo_kind`'s
+    /// own doc for the tradeoff. `language`, if given, attaches
     /// tree-sitter highlighting for it up front — see
     /// [`CodeEditorHandle::set_language`].
     #[napi(constructor)]
-    pub fn new(text: String, keymap: Option<String>, language: Option<String>) -> Result<Self> {
-        let mut widget = match keymap.as_deref().unwrap_or("vim") {
-            "vim" => EditorWidget::vim(HANDLE_ID, &text),
-            "vscode" => EditorWidget::vscode(HANDLE_ID, &text),
+    pub fn new(
+        text: String,
+        keymap: Option<String>,
+        language: Option<String>,
+        undo: Option<String>,
+    ) -> Result<Self> {
+        let undo_kind = resolve_undo_kind(undo.as_deref())?;
+        let keymap_box: Box<dyn Keymap> = match keymap.as_deref().unwrap_or("vim") {
+            "vim" => Box::new(VimKeymap::new(Default::default())),
+            "vscode" => Box::new(VsCodeKeymap::new(Default::default())),
             other => return Err(keymap_error(other)),
         };
+        let mut widget = EditorWidget::new_with_undo_kind(HANDLE_ID, &text, keymap_box, undo_kind);
         if let Some(language) = language.as_deref() {
             widget = widget.with_language(resolve_language(language)?);
         }
         Ok(Self { widget })
+    }
+
+    /// Which undo backend this session's document uses: `"linear"` or
+    /// `"tree"` — see [`CodeEditorHandle::new`]'s own `undo` doc.
+    #[napi(js_name = "undoKind")]
+    pub fn undo_kind(&self) -> Option<String> {
+        let doc_id = doc_id_of(&self.widget)?;
+        let kind = self.widget.session().document(doc_id)?.undo_kind();
+        Some(undo_kind_name(kind).to_string())
     }
 
     /// The LSP-style id (`"rust"`, `"sql"`, …) of the language currently
@@ -355,7 +403,7 @@ mod tests {
     /// parse, never on a no-op, so it's the signal this test reads.
     #[test]
     fn set_language_is_idempotent_across_aliases_for_the_same_language() {
-        let mut handle = CodeEditorHandle::new("print(1)".to_string(), None, None)
+        let mut handle = CodeEditorHandle::new("print(1)".to_string(), None, None, None)
             .expect("valid keymap, no language");
 
         handle

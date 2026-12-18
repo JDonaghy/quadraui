@@ -13,7 +13,8 @@
 //!
 //! Built-ins: `:s` (via `quadraui-vim`'s `vim_regex`), `:g`/`:v`, `:noh`,
 //! `:set` (the options [`quadraui_vim::HostContext`] exposes), a bare
-//! `:<n>` (jump to line `n`), `:d`, `:m`, `:t`/`:co`, and `:norm`. An app
+//! `:<n>` (jump to line `n`), `:d`, `:m`, `:t`/`:co`, `:norm`, and
+//! `:earlier`/`:later` (step-count form only). An app
 //! that wants fewer of them — a small SQL box accepting only `:w`/`:q`,
 //! say — shrinks [`ExState::builtins`] down from its default
 //! [`BuiltinSet::ALL`]; anything turned off falls through to
@@ -77,6 +78,10 @@ impl BuiltinSet {
     pub const COPY: BuiltinSet = BuiltinSet(1 << 7);
     /// `:norm`/`:normal`.
     pub const NORMAL: BuiltinSet = BuiltinSet(1 << 8);
+    /// `:earlier`/`:later` (step-count form only — this crate's own undo
+    /// module doc explains why the `[smhd]` wall-clock suffix and
+    /// undofile persistence are out of scope).
+    pub const UNDO_NAV: BuiltinSet = BuiltinSet(1 << 9);
 
     /// Every built-in this crate implements — [`ExState`]'s default.
     pub const ALL: BuiltinSet = BuiltinSet(
@@ -88,7 +93,8 @@ impl BuiltinSet {
             | Self::DELETE.0
             | Self::MOVE.0
             | Self::COPY.0
-            | Self::NORMAL.0,
+            | Self::NORMAL.0
+            | Self::UNDO_NAV.0,
     );
     /// No built-ins at all — every ex command line surfaces to the host
     /// unexecuted (a bare range still just jumps nowhere and reports
@@ -268,6 +274,81 @@ mod tests {
             vec![Effect::HostCommand(
                 "s".to_string(),
                 vec!["/a/x/".to_string()]
+            )]
+        );
+    }
+
+    #[test]
+    fn earlier_crosses_into_a_branch_a_new_edit_abandoned_under_tree_undo() {
+        use quadraui_text::{Edit, Pos};
+
+        let mut doc = Document::from_text("", UndoKind::Tree);
+        let mut state = ExState::new();
+        doc.apply(Edit::insert(Pos::new(0, 0), "a")).unwrap();
+        assert_eq!(doc.text(), "a");
+
+        // Back to the shared root, then a fresh edit from there abandons
+        // the "a" branch the same way a plain `u` + new edit would.
+        execute_line("earlier 1", &mut doc, &mut state);
+        assert_eq!(doc.text(), "");
+        doc.apply(Edit::insert(Pos::new(0, 0), "b")).unwrap();
+        assert_eq!(doc.text(), "b");
+
+        // `:earlier` from "b" steps to the chronologically previous
+        // commit -- "a" -- not to "b"'s own tree parent (the root): this
+        // is exactly the branch crossing a plain `u` from "b" cannot do.
+        execute_line("earlier 1", &mut doc, &mut state);
+        assert_eq!(doc.text(), "a");
+
+        // `:later` steps forward again, landing back on "b".
+        execute_line("later 1", &mut doc, &mut state);
+        assert_eq!(doc.text(), "b");
+    }
+
+    #[test]
+    fn earlier_and_later_fall_back_to_plain_undo_redo_under_linear() {
+        let mut doc = Document::from_text("a", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("s/a/b/", &mut doc, &mut state);
+        assert_eq!(doc.text(), "b");
+        execute_line("earlier 1", &mut doc, &mut state);
+        assert_eq!(doc.text(), "a");
+        execute_line("later 1", &mut doc, &mut state);
+        assert_eq!(doc.text(), "b");
+    }
+
+    #[test]
+    fn earlier_past_the_oldest_change_reports_a_message_and_stops() {
+        let mut doc = Document::from_text("a", UndoKind::Tree);
+        let mut state = ExState::new();
+        let effects = execute_line("earlier 5", &mut doc, &mut state);
+        assert_eq!(
+            effects,
+            vec![Effect::Message("Already at oldest change".to_string())]
+        );
+    }
+
+    #[test]
+    fn earlier_with_a_non_numeric_count_is_an_error_message() {
+        let mut doc = Document::from_text("a", UndoKind::Tree);
+        let mut state = ExState::new();
+        let effects = execute_line("earlier x", &mut doc, &mut state);
+        assert!(matches!(effects.as_slice(), [Effect::Message(m)] if m.contains("E475")));
+    }
+
+    #[test]
+    fn disabling_undo_nav_falls_through_to_the_host() {
+        let mut doc = Document::from_text("a", UndoKind::Tree);
+        let mut state = ExState {
+            builtins: BuiltinSet::ALL.without(BuiltinSet::UNDO_NAV),
+            ..ExState::new()
+        };
+        let effects = execute_line("earlier 1", &mut doc, &mut state);
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand(
+                "earlier".to_string(),
+                vec!["1".to_string()]
             )]
         );
     }
