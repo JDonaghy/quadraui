@@ -1,15 +1,17 @@
 //! `ButtonSize`/`ButtonSpec::size` `AppLogic` ([`tui_toolbar_button_size`]).
 //!
 //! A two-row [`Toolbar`] with one plain `Action` ("Open", side-by-side
-//! icon + label) and one `Action` whose `spec.size` toggles between
-//! [`ButtonSize::Normal`] and [`ButtonSize::Large`] — the icon-above-
-//! label stacked layout `cell_paint`'s `Action` painter resolves when
-//! the toolbar area actually has a second row to stack into (see
-//! `ButtonSize`'s own doc).
+//! icon + label), one top-level `Action` whose `spec.size` toggles
+//! between [`ButtonSize::Normal`] and [`ButtonSize::Large`], and a
+//! `ToolbarButton::Group` holding a permanently-`Large` "Bold" child
+//! beside a plain "Italic" one — the icon-above-label stacked layout
+//! `cell_paint` resolves for a `Large` item, top-level or inside a
+//! `Group`, whenever the toolbar area actually has a second row to
+//! stack into (see `ButtonSize`'s own doc).
 //!
 //! Controls:
 //! - l          toggle the "New" button between `Normal` and `Large`
-//! - click      fire either button's action
+//! - click      fire any button's action
 //! - q / Esc    quit
 
 use quadraui::primitives::button::{ButtonSize, ButtonSpec};
@@ -51,6 +53,8 @@ impl ToolbarButtonSizeDemo {
         } else {
             ButtonSize::Normal
         };
+        let mut bold_spec = ButtonSpec::new("Bold");
+        bold_spec.size = ButtonSize::Large;
         Toolbar::new(WidgetId::new("demo:toolbar")).with_buttons(vec![
             ToolbarButton::Action {
                 spec: Some(new_spec),
@@ -71,6 +75,38 @@ impl ToolbarButtonSizeDemo {
                 enabled: true,
                 is_active: false,
                 tooltip: "Open an existing document".into(),
+            },
+            // A `Group` whose `Large` child ("Bold") stacks icon over
+            // label into its own two `content_rows`, the same shape the
+            // top-level "New" button gets when `self.large` — proof the
+            // stacked layout isn't a top-level-only special case.
+            ToolbarButton::Group {
+                id: WidgetId::new("demo:format"),
+                exclusive: false,
+                label: None,
+                caption: None,
+                items: vec![
+                    ToolbarButton::Action {
+                        spec: Some(bold_spec),
+                        id: WidgetId::new("demo:bold"),
+                        label: "Bold".into(),
+                        icon: Some("B".into()),
+                        key_hint: None,
+                        enabled: true,
+                        is_active: false,
+                        tooltip: "Toggle bold".into(),
+                    },
+                    ToolbarButton::Action {
+                        spec: None,
+                        id: WidgetId::new("demo:italic"),
+                        label: "Italic".into(),
+                        icon: Some("I".into()),
+                        key_hint: None,
+                        enabled: true,
+                        is_active: false,
+                        tooltip: "Toggle italic".into(),
+                    },
+                ],
             },
         ])
     }
@@ -102,6 +138,8 @@ impl ToolbarButtonSizeDemo {
         match id.as_str() {
             "demo:new" => self.last_message = "New".into(),
             "demo:open" => self.last_message = "Open".into(),
+            "demo:bold" => self.last_message = "Bold".into(),
+            "demo:italic" => self.last_message = "Italic".into(),
             other => self.last_message = format!("Unknown action: {other}"),
         }
     }
