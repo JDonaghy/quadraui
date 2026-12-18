@@ -1091,7 +1091,7 @@ impl VimEngine {
             Key::Char('H') => self.motion_h(buf, ctx, count),
             Key::Char('M') => self.motion_m(buf, ctx),
             Key::Char('L') => self.motion_l(buf, ctx, count),
-            Key::Char(c @ ('u' | 'U')) => {
+            Key::Char('u' | 'U') => {
                 // The cursor lands on the start of whatever edit is about
                 // to be undone — this crate's own `` `[ `` mark, set by
                 // every edit this engine makes — exactly as Vim's own `u`
@@ -1100,7 +1100,6 @@ impl VimEngine {
                 // actually has. `U` is treated as a plain `u` here rather
                 // than Vim's real per-line undo-and-redo toggle, which
                 // needs undo storage this crate doesn't own.
-                let _ = c;
                 if let Some(open) = self.marks.get('[') {
                     self.set_primary_cursor(open);
                 }
