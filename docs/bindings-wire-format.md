@@ -559,6 +559,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`EditorStyledSpan`](#wire-editorstyledspan)
 - [`EmptyBody`](#wire-emptybody)
 - [`FieldKind`](#wire-fieldkind)
+- [`FilesDroppedTargetWireEvent`](#wire-filesdroppedtargetwireevent)
 - [`FindReplaceClickTarget`](#wire-findreplaceclicktarget)
 - [`FindReplaceEvent`](#wire-findreplaceevent)
 - [`FindReplaceField`](#wire-findreplacefield)
@@ -2338,6 +2339,16 @@ Empty-state body. Rendered centered (cross-axis) and vertically centered (main-a
 The input variant carried by a `FormField`.
 
 Alias for `("Label" | "Button") | _FieldKindDict`.
+
+<a id="wire-filesdroppedtargetwireevent"></a>
+#### `FilesDroppedTargetWireEvent`
+
+Extra routing info a `quadraui::UiEvent::FilesDropped` resolves to when its drop position lands on a leaf whose `drag_roles` marks `crate::wire::DropTargetKind::Rows` — `InteractionEngine::handle` dispatches this through `EventSink::dispatch_files_dropped_target`, alongside (never instead of) the plain `FilesDropped` `EventSink::dispatch` call for the same drop. `quadraui::UiEvent::FilesDropped` carries no `target_id`/`target_idx` field of its own — adding one there would break every existing downstream `match` over `quadraui::UiEvent` (vimcode, coord-tui) — so this is reported as its own wire shape instead.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `target_id` | `WidgetId` | yes | The leaf the drop landed on. |
+| `target_idx` | `number \| null` | no | The row under the drop position within `Self::target_id`, or `None` when the drop landed on the leaf but not on a specific row (e.g. |
 
 <a id="wire-findreplaceclicktarget"></a>
 #### `FindReplaceClickTarget`
