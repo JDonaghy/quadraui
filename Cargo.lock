@@ -3728,6 +3728,7 @@ dependencies = [
  "pythonize",
  "quadraui",
  "quadraui-binding-core",
+ "quadraui-syntax",
  "quadraui-text",
  "serde",
  "serde_json",

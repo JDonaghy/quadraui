@@ -11,6 +11,8 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 ## [Unreleased]
 ### Added
 
+- `Document(text, keymap, language=...)` and `CodeEditor(doc, ..., language=...)` now attach real tree-sitter highlighting (`quadraui_syntax`) instead of accepting and ignoring the argument: `Document.get_language`/`set_language` read and swap it directly, and `CodeEditor`'s `language` kwarg swaps it declaratively on render, the same way its `keymap` kwarg already does. An unknown language raises `ValueError` rather than silently painting plain text (#3487).
+
 - `ToolbarStrip()`: a standalone toolbar node that routes its clicks to `on_click(id, is_active)`, `on_group_select(group, id)`, `on_menu(id)` and `on_overflow(id)`, and takes `orientation`, `overflow`, `item_gap`, `focused_index` and `bg`. The existing `Toolbar()` helper is unchanged (it only feeds `SidebarPanel`'s `toolbar=` slot). The test harness's `toolbar.buttons` now lists the buttons inside a group (#3482).
 
 - `Table()` takes `row_height` and `cell_padding_x`, which set the `DataTable`'s row pitch (pixels; no effect on a terminal) and the horizontal padding inside every cell (pixels, or whole cells on a terminal) (#3377).
