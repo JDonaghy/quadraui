@@ -85,6 +85,7 @@ mod operator_change;
 mod operator_shift_join;
 mod operator_textobj;
 mod register;
+mod scroll;
 mod search;
 pub mod textobj;
 pub mod vim_regex;

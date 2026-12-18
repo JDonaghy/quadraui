@@ -16,7 +16,21 @@
 //! each owns, and `crate::operator_textobj` for `i`/`a` + text object),
 //! registers go through [`RegisterStore`]. `Ctrl-A`/`Ctrl-X` route through
 //! [`crate::addsub`], which owns the `'nrformats'`-driven number search
-//! and arithmetic. `:`-commands are later work on top of this same loop.
+//! and arithmetic. `u`/`Ctrl-R`/`U` (with a count) answer
+//! [`quadraui_text::Effect::Undo`]/[`quadraui_text::Effect::Redo`] —
+//! undo/redo storage itself is a host's own job
+//! (`quadraui_editor::document::undo`, say); this engine only lands the
+//! cursor, from `` `[ ``, before handing the effect off. `:` collects its
+//! command line a key at a time (ended by
+//! `<CR>`/`<Esc>`, same shape as `/`/`?`) and surfaces it verbatim as
+//! [`quadraui_text::Effect::HostCommand`] on `<CR>` — this crate has no
+//! ex-command grammar of its own, same as `gd`/`gr`/`Ctrl-W`/`g@`, which
+//! this crate doesn't interpret either and forwards the same way.
+//! [`crate::scroll`] owns the viewport-relative motions
+//! (`Ctrl-D`/`Ctrl-U`/`Ctrl-F`/`Ctrl-B`/`Ctrl-E`/`Ctrl-Y`/`H`/`M`/`L`/`zt`/
+//! `zz`/`zb`), reading [`HostContext::viewport_rows`] and keeping
+//! [`VimEngine::scroll_top`] minimally in view of the cursor after every
+//! key, the same way Vim's own redraw does.
 
 use quadraui_text::{
     Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, RegisterStore, Selection, Selections,
@@ -33,6 +47,7 @@ use crate::operator_change;
 use crate::operator_shift_join;
 use crate::operator_textobj;
 use crate::register;
+use crate::scroll;
 
 /// Vim's editing mode. `#[non_exhaustive]`: a future mode (Replace,
 /// Command-line, …) is a new variant here, not a second mode-like type.
@@ -87,6 +102,16 @@ pub enum VisualKind {
     Line,
     /// `Ctrl-V` — a rectangular column span.
     Block,
+}
+
+/// Where `z`+`t`/`z`/`b`/`<CR>`/`.`/`-` lands the cursor's line in the
+/// window — the three screen rows [`crate::scroll::scroll_cursor_top`]/
+/// `_center`/`_bottom` scroll to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZLanding {
+    Top,
+    Center,
+    Bottom,
 }
 
 /// A host-supplied query for the fold (if any) containing `pos`, returned
@@ -218,7 +243,7 @@ impl Default for HostContext {
             whichwrap: "b,s".to_string(),
             startofline: false,
             joinspaces: false,
-            viewport_rows: 24,
+            viewport_rows: 22,
             fold_query: None,
             display_width: default_display_width,
             autoindent: Some(default_autoindent),
@@ -328,6 +353,43 @@ pub struct VimEngine {
     /// [`Self::pending_find_operator`] (and because it owns a `String` a
     /// `Copy` enum like [`Pending`] can't hold).
     pub(crate) pending_search: Option<crate::search::PendingSearch>,
+    /// `:` waiting for the rest of its command line, one key at a time,
+    /// ended by `<CR>`/`<Esc>` — kept outside [`Pending`] for the same
+    /// reason as [`Self::pending_search`]. `<CR>` surfaces the collected
+    /// text as [`Effect::HostCommand`] for a host with its own ex layer
+    /// (`quadraui_editor::ex::execute_line`, say) to run; `<Esc>` discards
+    /// it. A host with its own `:`-prompt widget (one that already
+    /// collects the line itself) never needs this — it calls
+    /// [`VimEngine::submit_command_line`] directly instead of replaying
+    /// the typed keys.
+    pub(crate) pending_command_line: Option<String>,
+    /// First buffer row shown in the host's viewport — Vim's `w_topline`.
+    /// Moved explicitly by the scroll commands (`Ctrl-D`/`Ctrl-U`/`Ctrl-F`/
+    /// `Ctrl-B`/`Ctrl-E`/`Ctrl-Y`/`zt`/`zz`/`zb`) and otherwise kept
+    /// minimally in view of the cursor after every key
+    /// ([`crate::scroll::clamp_scroll_top`]), the same way Vim's own
+    /// redraw-before-every-command scrolls a `j`/`G`/… that walked the
+    /// cursor out of the current window — see `H`/`M`/`L`, which read this
+    /// field without any dedicated motion of their own having touched it.
+    pub(crate) scroll_top: usize,
+    /// Vim's `'scroll'` option: the line count `Ctrl-D`/`Ctrl-U` last used
+    /// (set by an explicit count, read back by a later call with none) —
+    /// see [`VimEngine::effective_scroll`].
+    pub(crate) remembered_scroll: Option<usize>,
+    /// Where the Insert/Replace session now in progress started, captured
+    /// the moment `Mode` became [`Mode::Insert`]/[`Mode::Replace`] (`i`,
+    /// `a`, `A`, `o`, `O`, `c{motion}`, `R`, …) — every key after that
+    /// re-records `` `[ ``/`` `] `` from just its own one-character edit
+    /// ([`marks::edit_bracket_marks`]), so without this the session's own
+    /// `` `[ `` would end up wherever its *last* keystroke landed instead
+    /// of where it began. `None` outside an Insert/Replace session.
+    pub(crate) insert_session_open: Option<Pos>,
+    /// Whether the Insert/Replace session `insert_session_open` is
+    /// tracking has actually edited the buffer yet — an empty session
+    /// (`i<Esc>`) leaves `` `[ ``/`` `] `` exactly as whatever the last
+    /// unrelated edit set them to, same as real Vim recording no change
+    /// for it.
+    pub(crate) insert_session_edited: bool,
 }
 
 /// A Normal-mode command prefix waiting for the key that completes it.
@@ -337,6 +399,14 @@ enum Pending {
     /// `g`, with the count typed before it and whichever register was
     /// named before that (`"agp`'s `a`).
     G(Option<usize>, Option<char>),
+    /// `z`, waiting for `t`/`z`/`b`/`<CR>`/`.`/`-` to complete it.
+    Z,
+    /// `Ctrl-W`, waiting for the window-command key — host-owned, same as
+    /// `gd`/`gr`/`g@`.
+    CtrlW,
+    /// `g@`, waiting for its motion key — host-owned, forwarded verbatim
+    /// since `'operatorfunc'` itself is always host-supplied.
+    OperatorFunc,
     /// `f`/`F`/`t`/`T`, waiting for the character, with its count.
     Find(motion::FindKind, usize),
     /// `"`, waiting for the register-name character.
@@ -346,13 +416,6 @@ enum Pending {
     /// `r`, waiting for the replacement character (or `<CR>`), with its
     /// count.
     Replace(usize),
-    /// `:`, waiting for `<CR>`/`<Esc>` to end it. This crate has no
-    /// command-line mode of its own (`:`-commands are later work) — every
-    /// key typed here, `<CR>`/`<Esc>` included, is swallowed rather than
-    /// dispatched as a fresh Normal-mode command, so a `:`-command's own
-    /// text (`:set ts=8<CR>`'s `s`, say) can never collide with an
-    /// unrelated Normal-mode command of the same letter.
-    CommandLine,
     /// `m`, waiting for the mark-name character (`:h mark-motions`).
     Mark,
     /// `` ` `` or `'`, waiting for the mark-name character to jump to —
@@ -392,6 +455,11 @@ impl VimEngine {
             last_search_forward: true,
             last_search_smartcase_applies: false,
             pending_search: None,
+            pending_command_line: None,
+            scroll_top: 0,
+            remembered_scroll: None,
+            insert_session_open: None,
+            insert_session_edited: false,
         }
     }
 
@@ -431,6 +499,11 @@ impl VimEngine {
             last_search_forward: true,
             last_search_smartcase_applies: false,
             pending_search: None,
+            pending_command_line: None,
+            scroll_top: 0,
+            remembered_scroll: None,
+            insert_session_open: None,
+            insert_session_edited: false,
         }
     }
 
@@ -522,6 +595,16 @@ impl VimEngine {
         key: Key,
         mods: Modifiers,
     ) -> Vec<Effect> {
+        // Vim's own redraw-before-every-command: keeps `scroll_top`
+        // minimally in view of the cursor before this key does anything,
+        // the same way a plain cursor motion (`j`, `G`, …) in real Vim
+        // scrolls the window on its own without needing to know about
+        // scrolling itself — `H`/`M`/`L`/`Ctrl-D`/… read `scroll_top`
+        // straight off this, with no dedicated motion of their own having
+        // had to touch it first.
+        self.scroll_top =
+            scroll::clamp_scroll_top(buf, ctx, self.scroll_top, self.primary_pos().line);
+        let was_insert_like = matches!(self.mode, Mode::Insert | Mode::Replace);
         let mut applied = Vec::new();
         let mut tracked = marks::TrackedBuffer::new(buf, &mut applied);
         let effects = match self.mode {
@@ -532,6 +615,29 @@ impl VimEngine {
             // crate's current minimal grammar yet.
             Mode::Visual(_) => Vec::new(),
         };
+        let is_insert_like = matches!(self.mode, Mode::Insert | Mode::Replace);
+        if !was_insert_like && is_insert_like {
+            // Just entered Insert/Replace (`i`/`a`/`A`/`o`/`O`/`c{motion}`/
+            // `R`/…) — note where, before any keystroke after this one can
+            // move `` `[ `` to its own one-character edit instead. `o`/`O`
+            // already applied this same key's own edit (the newline that
+            // opens the line) before landing the cursor on it — read the
+            // textual splice point straight from that edit rather than
+            // `primary_pos()`'s post-landing line, since undoing it removes
+            // the opened line entirely rather than shrinking it: landing
+            // back on a line that no longer exists is wrong in a way no
+            // post-undo column clamp alone fixes.
+            self.insert_session_open = Some(
+                applied
+                    .first()
+                    .and_then(|(edit, _)| match edit {
+                        Edit::Insert { pos, .. } => Some(*pos),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| self.primary_pos()),
+            );
+            self.insert_session_edited = false;
+        }
         // Every edit this key produced, from whichever module made it
         // (`operator`, `insert`, …) without any of them calling back into
         // `self.marks` themselves — see `marks::TrackedBuffer`'s own doc
@@ -544,15 +650,31 @@ impl VimEngine {
         let mut batch_close = None;
         for (edit, lens) in &applied {
             if let Some(open) = batch_open.as_mut() {
-                *open = edit.shift_pos(*open);
+                *open = marks::shift_batch_open(edit, *open);
             }
             self.marks.notify_edit(edit, *lens);
-            let (open, close) = marks::edit_bracket_marks(edit);
+            let (open, close) = marks::edit_bracket_marks(edit, *lens);
             batch_open.get_or_insert(open);
             batch_close = Some(close);
         }
         if let (Some(open), Some(close)) = (batch_open, batch_close) {
             self.marks.record_edit(open, close);
+            if was_insert_like || is_insert_like {
+                self.insert_session_edited = true;
+            }
+        }
+        if was_insert_like && !is_insert_like {
+            // Just left Insert/Replace (`<Esc>`) — `` `[ `` has been
+            // re-pointed at every keystroke's own edit since
+            // `insert_session_open` was recorded; pull it back to the
+            // session's actual start, same as real Vim's `` `[ `` for a
+            // whole Insert session. An empty session (`i<Esc>`) never
+            // edited anything, so leaves the marks it inherited alone.
+            if let Some(open) = self.insert_session_open.take() {
+                if self.insert_session_edited {
+                    self.marks.set_bracket_open(open);
+                }
+            }
         }
         effects
     }
@@ -594,6 +716,18 @@ impl VimEngine {
         effects
     }
 
+    /// `:`'s own `<CR>`: surfaces `line` (the text typed after `:`, no
+    /// leading colon) verbatim as [`Effect::HostCommand`] for a host with
+    /// its own ex layer (`quadraui_editor::ex::execute_line`, say) to run
+    /// — this crate has no ex-command grammar of its own (`:s`, `:g`,
+    /// `:set`, … are a host's job, same as `=`'s `Effect::HostCommand`
+    /// for reindenting). Also callable directly by a host whose own
+    /// `:`-prompt widget already collected the line itself, instead of
+    /// replaying it key by key through [`Self::handle_key`].
+    pub fn submit_command_line(&mut self, line: &str) -> Vec<Effect> {
+        vec![Effect::HostCommand(line.to_string(), Vec::new())]
+    }
+
     pub(crate) fn primary_pos(&self) -> Pos {
         self.selections.primary().head
     }
@@ -617,18 +751,18 @@ impl VimEngine {
             || self.pending_g_operator.is_some()
             || self.pending_operator_textobj.is_some()
             || self.pending_search.is_some()
+            || self.pending_command_line.is_some()
     }
 
     /// Whether the next key in Normal mode would continue an in-progress
-    /// command rather than start a fresh one: a pending `f`/`g` chord
+    /// command rather than start a fresh one: a pending `f`/`g`/`:` chord
     /// (`has_normal_pending`) or a count prefix already typed
     /// (`3` before `u`). A host driving this engine through a key or two
-    /// of its own, outside [`Self::handle_key_mod`] — `quadraui-editor`'s
-    /// `VimKeymap` deciding whether to treat `u`/`Ctrl-R` as its own
-    /// undo/redo — checks this first: intercepting a key the engine was
-    /// still waiting on (the `u` in `fu`, or the `u` after a bare `3`)
-    /// would both discard the pending state and eat the key the engine
-    /// needed next.
+    /// of its own, outside [`Self::handle_key_mod`] — one that intercepts
+    /// specific keys before offering them to this engine — checks this
+    /// first: intercepting a key the engine was still waiting on (the `u`
+    /// in `fu`, or the `u` after a bare `3`) would both discard the
+    /// pending state and eat the key the engine needed next.
     pub fn has_pending_normal_input(&self) -> bool {
         self.has_normal_pending() || self.pending_count.is_some()
     }
@@ -646,6 +780,30 @@ impl VimEngine {
         // it so it doesn't disturb the plain-motion `f`/`g` grammar.
         if let Some(pending) = self.pending_search.take() {
             return crate::search::handle_pending_search_key(self, buf, ctx, reg, pending, key);
+        }
+
+        // `:` collecting its command line, same shape as the search chord
+        // above: every key but `<CR>`/`<Esc>` is swallowed into the typed
+        // text rather than dispatched as a fresh Normal-mode command, so a
+        // `:`-command's own text (`:set ts=8<CR>`'s `s`, say) can never
+        // collide with an unrelated Normal-mode command of the same
+        // letter.
+        if let Some(mut line) = self.pending_command_line.take() {
+            match key {
+                Key::Named(NamedKey::Enter) => return self.submit_command_line(&line),
+                Key::Named(NamedKey::Escape) => {}
+                Key::Named(NamedKey::Backspace) => {
+                    if line.pop().is_some() {
+                        self.pending_command_line = Some(line);
+                    }
+                }
+                Key::Char(c) => {
+                    line.push(c);
+                    self.pending_command_line = Some(line);
+                }
+                _ => self.pending_command_line = Some(line),
+            }
+            return Vec::new();
         }
 
         // These three chords each wait on their own key regardless of
@@ -698,6 +856,25 @@ impl VimEngine {
             Pending::G(count, register) => {
                 return self.handle_g_key(buf, ctx, reg, key, count, register);
             }
+            Pending::Z => {
+                self.handle_z_key(buf, ctx, key);
+                return Vec::new();
+            }
+            Pending::CtrlW => {
+                if let Key::Char(c) = key {
+                    return vec![Effect::HostCommand(
+                        "ctrl-w".to_string(),
+                        vec![c.to_string()],
+                    )];
+                }
+                return Vec::new();
+            }
+            Pending::OperatorFunc => {
+                if let Key::Char(c) = key {
+                    return vec![Effect::HostCommand("g@".to_string(), vec![c.to_string()])];
+                }
+                return Vec::new();
+            }
             Pending::Register => {
                 if let Key::Char(c) = key {
                     if register::is_valid_name(c) {
@@ -711,15 +888,6 @@ impl VimEngine {
             }
             Pending::Replace(count) => {
                 return operator_change::replace_chars(self, buf, count, key);
-            }
-            Pending::CommandLine => {
-                if !matches!(
-                    key,
-                    Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape)
-                ) {
-                    self.pending = Pending::CommandLine;
-                }
-                return Vec::new();
             }
             Pending::Mark => {
                 if let Key::Char(name) = key {
@@ -773,6 +941,43 @@ impl VimEngine {
                 }
                 Key::Char('o') => return self.jump_list_navigate(buf, count, false),
                 Key::Char('i') => return self.jump_list_navigate(buf, count, true),
+                Key::Char('r') => {
+                    if let Some(open) = self.marks.get('[') {
+                        self.set_primary_cursor(open);
+                    }
+                    return vec![Effect::Redo { count }];
+                }
+                Key::Char('d') => {
+                    self.ctrl_d_u(buf, ctx, explicit_count, true);
+                    return Vec::new();
+                }
+                Key::Char('u') => {
+                    self.ctrl_d_u(buf, ctx, explicit_count, false);
+                    return Vec::new();
+                }
+                Key::Char('f') => {
+                    self.ctrl_f(buf, ctx, count);
+                    return Vec::new();
+                }
+                Key::Char('b') => {
+                    self.ctrl_b(buf, ctx, count);
+                    return Vec::new();
+                }
+                Key::Char('e') => {
+                    self.ctrl_e_y(buf, ctx, count, true);
+                    return Vec::new();
+                }
+                Key::Char('y') => {
+                    self.ctrl_e_y(buf, ctx, count, false);
+                    return Vec::new();
+                }
+                // `Ctrl-W{cmd}`: window commands (split, close, move
+                // focus, …) are a host's own job — this crate has no
+                // concept of more than one window.
+                Key::Char('w') => {
+                    self.pending = Pending::CtrlW;
+                    return Vec::new();
+                }
                 _ => {}
             }
         }
@@ -858,6 +1063,25 @@ impl VimEngine {
                 self.line_jump_to(ctx, to, want);
             }
             Key::Char('g') => self.pending = Pending::G(explicit_count, named_register),
+            Key::Char('z') => self.pending = Pending::Z,
+            Key::Char('H') => self.motion_h(buf, ctx, count),
+            Key::Char('M') => self.motion_m(buf, ctx),
+            Key::Char('L') => self.motion_l(buf, ctx, count),
+            Key::Char(c @ ('u' | 'U')) => {
+                // The cursor lands on the start of whatever edit is about
+                // to be undone — this crate's own `` `[ `` mark, set by
+                // every edit this engine makes — exactly as Vim's own `u`
+                // does; the host's generic `Effect::Undo`/`Redo` handling
+                // then clamps it into whatever bounds the restored buffer
+                // actually has. `U` is treated as a plain `u` here rather
+                // than Vim's real per-line undo-and-redo toggle, which
+                // needs undo storage this crate doesn't own.
+                let _ = c;
+                if let Some(open) = self.marks.get('[') {
+                    self.set_primary_cursor(open);
+                }
+                return vec![Effect::Undo { count }];
+            }
             Key::Char('m') => self.pending = Pending::Mark,
             Key::Char('`') => self.pending = Pending::JumpMark(true),
             Key::Char('\'') => self.pending = Pending::JumpMark(false),
@@ -926,7 +1150,7 @@ impl VimEngine {
                 });
             }
             Key::Char('r') => self.pending = Pending::Replace(count),
-            Key::Char(':') => self.pending = Pending::CommandLine,
+            Key::Char(':') => self.pending_command_line = Some(String::new()),
             Key::Char('C') => {
                 return operator_change::change_to_eol(self, buf, ctx, reg, count, named_register)
             }
@@ -1072,9 +1296,39 @@ impl VimEngine {
             Key::Char(c @ ('*' | '#')) => {
                 return crate::search::search_word_under_cursor(self, buf, ctx, c == '*', false, n)
             }
+            // `gd`/`gr`: host-owned (an LSP go-to-definition/references),
+            // same as `=`'s `Effect::HostCommand` for reindenting — this
+            // crate has no symbol table of its own to resolve either one.
+            Key::Char('d') => return vec![Effect::HostCommand("gd".to_string(), Vec::new())],
+            Key::Char('r') => return vec![Effect::HostCommand("gr".to_string(), Vec::new())],
+            // `g@{motion}`: calls a host-supplied `'operatorfunc'` over a
+            // motion's range — a different range-builder from this
+            // crate's own operator-pending grammar (`crate::operator`),
+            // and the function itself is always host-defined, so the
+            // host is the only side that can interpret the motion key
+            // after it anyway.
+            Key::Char('@') => self.pending = Pending::OperatorFunc,
             _ => {}
         }
         Vec::new()
+    }
+
+    /// The key after a `z` prefix in Normal mode: `t`/`z`/`b` scroll the
+    /// window so the cursor's line sits at the top/center/bottom without
+    /// moving the cursor; `<CR>`/`.`/`-` do the same and then also move it
+    /// to the line's first non-blank. Any other key is a no-op (`zl`/`zh`/
+    /// `zL`/`zH`/`ze`/`zs`, Vim's horizontal scroll, aren't part of this
+    /// crate's grammar).
+    fn handle_z_key<B: TextBuffer>(&mut self, buf: &mut B, ctx: &HostContext, key: Key) {
+        match key {
+            Key::Char('t') => self.scroll_cursor_to(buf, ctx, ZLanding::Top, false),
+            Key::Char('z') => self.scroll_cursor_to(buf, ctx, ZLanding::Center, false),
+            Key::Char('b') => self.scroll_cursor_to(buf, ctx, ZLanding::Bottom, false),
+            Key::Named(NamedKey::Enter) => self.scroll_cursor_to(buf, ctx, ZLanding::Top, true),
+            Key::Char('.') => self.scroll_cursor_to(buf, ctx, ZLanding::Center, true),
+            Key::Char('-') => self.scroll_cursor_to(buf, ctx, ZLanding::Bottom, true),
+            _ => {}
+        }
     }
 
     /// The remembered display column `j`/`k` aim for: the one a vertical
@@ -1112,7 +1366,13 @@ impl VimEngine {
         }
     }
 
-    /// `j` (`down`) / `k`: `count` lines, keeping `curswant`.
+    /// `j` (`down`) / `k`: `count` lines, keeping `curswant`. Fold-aware
+    /// via [`HostContext::fold_query`]: a closed fold occupies exactly one
+    /// visible row, so `j`/`k` step over its whole hidden body rather than
+    /// landing inside it — [`scroll::next_visible_line`]/
+    /// [`scroll::prev_visible_line`] in place of [`motion::line_offset`].
+    /// No move at all when already on the last (`j`) or first (`k`) line,
+    /// same as [`motion::vertical`].
     pub(crate) fn move_v<B: TextBuffer>(
         &mut self,
         buf: &B,
@@ -1121,10 +1381,165 @@ impl VimEngine {
         down: bool,
     ) {
         let want = self.curswant(buf, ctx);
-        if let Some(to) = motion::vertical(buf, ctx, self.primary_pos(), want, count, down) {
-            self.set_primary_cursor(to);
+        let pos = self.primary_pos();
+        let max_line = buf.line_count().saturating_sub(1);
+        let can_move = if down {
+            pos.line < max_line
+        } else {
+            pos.line > 0
+        };
+        if can_move {
+            let line = if down {
+                scroll::next_visible_line(buf, ctx, pos.line, count)
+            } else {
+                scroll::prev_visible_line(ctx, pos.line, count)
+            };
+            self.set_primary_cursor(Pos::new(
+                line,
+                motion::col_for_display_col(buf, ctx, line, want),
+            ));
         }
         self.curswant = Some(want);
+    }
+
+    /// `Ctrl-D`/`Ctrl-U`: Vim's `'scroll'` option — an explicit count sets
+    /// (and remembers) how many lines to scroll; otherwise this is either
+    /// whatever a prior `Ctrl-D`/`Ctrl-U` last set, or half the window.
+    fn effective_scroll(&mut self, ctx: &HostContext, explicit: Option<usize>) -> usize {
+        if let Some(n) = explicit {
+            self.remembered_scroll = Some(n);
+            return n;
+        }
+        self.remembered_scroll
+            .unwrap_or_else(|| scroll::half_window(ctx))
+    }
+
+    /// `Ctrl-D`/`Ctrl-U`: scroll the viewport and move the cursor by the
+    /// same number of visible rows (positive `delta` = `Ctrl-D`).
+    fn ctrl_d_u<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        ctx: &HostContext,
+        explicit: Option<usize>,
+        down: bool,
+    ) {
+        let n = self.effective_scroll(ctx, explicit) as isize;
+        let delta = if down { n } else { -n };
+        let (top, line) =
+            scroll::scroll_and_move_by(buf, ctx, self.scroll_top, self.primary_pos().line, delta);
+        self.scroll_top = top;
+        let want = self.curswant(buf, ctx);
+        let to = motion::line_jump(buf, ctx, line, want);
+        self.line_jump_to(ctx, to, want);
+    }
+
+    /// `Ctrl-F`: `count` full pages forward, each landing on the next
+    /// page's own two-line overlap — a count past the end just clamps at
+    /// the last page, same as a single `Ctrl-F` already there.
+    fn ctrl_f<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
+        let mut line = self.primary_pos().line;
+        for _ in 0..count {
+            let (top, next_line) = scroll::page_down(buf, ctx, self.scroll_top);
+            self.scroll_top = top;
+            line = next_line;
+        }
+        let want = self.curswant(buf, ctx);
+        let to = motion::line_jump(buf, ctx, line, want);
+        self.line_jump_to(ctx, to, want);
+    }
+
+    /// `Ctrl-B`: `count` full pages backward — a count past the top just
+    /// clamps at the first page, same as a single `Ctrl-B` already there.
+    fn ctrl_b<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
+        let mut moved = false;
+        let mut line = self.primary_pos().line;
+        for _ in 0..count {
+            match scroll::page_up(buf, ctx, self.scroll_top) {
+                Some((top, next_line)) => {
+                    self.scroll_top = top;
+                    line = next_line;
+                    moved = true;
+                }
+                None => break,
+            }
+        }
+        if moved {
+            let want = self.curswant(buf, ctx);
+            let to = motion::line_jump(buf, ctx, line, want);
+            self.line_jump_to(ctx, to, want);
+        }
+    }
+
+    /// `Ctrl-E`/`Ctrl-Y`: scroll `count` lines (positive `delta` =
+    /// `Ctrl-E`), pulling the cursor back into view only if the scroll
+    /// pushed it out.
+    fn ctrl_e_y<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize, down: bool) {
+        let delta = if down { 1 } else { -1 };
+        let (top, line) = scroll::scroll_viewport_with_cursor(
+            buf,
+            ctx,
+            self.scroll_top,
+            self.primary_pos().line,
+            delta,
+            count,
+        );
+        self.scroll_top = top;
+        if line != self.primary_pos().line {
+            let want = self.curswant(buf, ctx);
+            let to = motion::line_jump(buf, ctx, line, want);
+            self.line_jump_to(ctx, to, want);
+        }
+    }
+
+    /// `H`: the `count`th line from the top of the window.
+    fn motion_h<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
+        let target = scroll::screen_top_target(buf, ctx, self.scroll_top, count);
+        let want = self.curswant(buf, ctx);
+        self.marks.record_jump(self.primary_pos(), target);
+        let to = motion::line_jump(buf, ctx, target, want);
+        self.line_jump_to(ctx, to, want);
+    }
+
+    /// `M`: the middle of the lines actually visible. Unlike `H`/`L`, a
+    /// count is accepted (so it doesn't leak into the next command) but
+    /// ignored, matching Vim.
+    fn motion_m<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext) {
+        let target = scroll::middle_visible_line(buf, ctx, self.scroll_top);
+        let want = self.curswant(buf, ctx);
+        self.marks.record_jump(self.primary_pos(), target);
+        let to = motion::line_jump(buf, ctx, target, want);
+        self.line_jump_to(ctx, to, want);
+    }
+
+    /// `L`: the `count`th line from the bottom of the window.
+    fn motion_l<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
+        let target = scroll::screen_bottom_target(buf, ctx, self.scroll_top, count);
+        let want = self.curswant(buf, ctx);
+        self.marks.record_jump(self.primary_pos(), target);
+        let to = motion::line_jump(buf, ctx, target, want);
+        self.line_jump_to(ctx, to, want);
+    }
+
+    /// `zt`/`zz`/`zb` and their first-non-blank `z<CR>`/`z.`/`z-` forms:
+    /// scrolls the window so the cursor's line sits at `landing`, without
+    /// moving the cursor itself (plain `zt`/`zz`/`zb`) or onto the line's
+    /// first non-blank (`first_non_blank`).
+    fn scroll_cursor_to<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        ctx: &HostContext,
+        landing: ZLanding,
+        first_non_blank: bool,
+    ) {
+        let line = self.primary_pos().line;
+        self.scroll_top = match landing {
+            ZLanding::Top => scroll::scroll_cursor_top(line),
+            ZLanding::Center => scroll::scroll_cursor_center(ctx, line),
+            ZLanding::Bottom => scroll::scroll_cursor_bottom(ctx, line),
+        };
+        if first_non_blank {
+            self.move_to(motion::first_non_blank(buf, line));
+        }
     }
 
     /// Inserts `c` (a single character, or `'\n'` for a newline) at the
@@ -1616,5 +2031,87 @@ four five",
         assert_eq!(ends, 1, "expected exactly one UndoGroupEnd: {effects:?}");
         assert_eq!(buf.text(), "hi baz");
         assert_eq!(engine.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn u_and_ctrl_r_undo_and_redo_with_a_count() {
+        let mut buf = VecBuffer::from_text("abcdef");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('2'));
+        assert!(effects.is_empty());
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('u'));
+        assert_eq!(effects, vec![Effect::Undo { count: 2 }]);
+
+        let effects = engine.handle_key_mod(&mut buf, &ctx, Key::Char('r'), ctrl_mods());
+        assert_eq!(effects, vec![Effect::Redo { count: 1 }]);
+
+        // `U` is this crate's simplified stand-in for Vim's real per-line
+        // undo/redo-toggle: identical to a plain `u`.
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('U'));
+        assert_eq!(effects, vec![Effect::Undo { count: 1 }]);
+    }
+
+    #[test]
+    fn colon_gd_gr_and_ctrl_w_all_forward_to_the_host() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        for c in ":s/a/b/".chars() {
+            assert!(engine.handle_key(&mut buf, &ctx, Key::Char(c)).is_empty());
+        }
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Enter));
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand("s/a/b/".to_string(), Vec::new())]
+        );
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('g'));
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand("gd".to_string(), Vec::new())]
+        );
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('g'));
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('r'));
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand("gr".to_string(), Vec::new())]
+        );
+
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('w'), ctrl_mods());
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('s'));
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand(
+                "ctrl-w".to_string(),
+                vec!["s".to_string()]
+            )]
+        );
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('g'));
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('@'));
+        assert!(effects.is_empty());
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('w'));
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand("g@".to_string(), vec!["w".to_string()])]
+        );
+
+        assert_eq!(
+            buf.text(),
+            "abc",
+            "every forwarded verb left the buffer alone"
+        );
+    }
+
+    fn ctrl_mods() -> Modifiers {
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        }
     }
 }
