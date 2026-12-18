@@ -73,15 +73,11 @@ quadraui-binding-core = { path = "../quadraui-binding-core" }
 quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
 # `code_editor.rs`'s own dependency, not `quadraui`'s re-export: resolving
 # `CodeEditorHandle`'s `language` string to a `SyntaxLanguage`
-# (`from_language_id`/`from_name`) needs this crate directly, since
-# `quadraui` doesn't re-export it the way it re-exports `quadraui_editor`.
-# Default features (every grammar `quadraui-syntax` ships, not just the
-# `rust`+`sql` pair `quadraui`'s own `syntax` feature compiles in for its
-# demo): a general-purpose Python binding's `CodeEditor(language=...)`
-# should cover whatever language a host's file is in, not just the two
-# grammars one in-tree example happens to exercise — a few MB of extra
-# tree-sitter grammars in the wheel is the right trade against silently
-# not highlighting a host's actual language.
+# (`from_language_id`/`from_name`) needs this crate directly. Default
+# features (every grammar this crate ships, not just the `rust`+`sql` pair
+# `quadraui`'s own `syntax` feature compiles in for its demo) — a
+# general-purpose binding's `language=` should cover whatever a host's file
+# is in, not just the grammars one in-tree example exercises.
 quadraui-syntax = { version = "0.1.0", path = "../quadraui-syntax" }
 pyo3 = { version = "0.29", features = ["abi3-py38"] }
 pythonize = "0.29"

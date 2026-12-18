@@ -199,3 +199,18 @@ def test_code_editor_language_kwarg_on_render_attaches_highlighting_declarativel
 def test_code_editor_unknown_language_is_a_value_error_not_silent_no_highlight():
     with pytest.raises(ValueError):
         Document("x", "vim", language="not-a-real-language")
+
+
+def test_code_editor_language_alias_across_renders_keeps_highlighting_attached():
+    """A render passing a different alias for the same canonical language
+    (`"py"` then `"python"`, both `SyntaxLanguage::Python`) must not raise,
+    must not drop highlighting, and must leave `get_language()` at the
+    canonical id either way -- `CodeEditor`'s own `doc.get_language() !=
+    language` guard always fires for this pair (`"python" != "py"`), so
+    this is only safe because `CodeEditorHandle.set_language` resolves both
+    names and treats the second call as a no-op underneath it."""
+    doc = Document("print(1)", "vim", language="py")
+    assert doc.get_language() == "python"
+    app = _editor_app(doc, language="python")
+    assert doc.get_language() == "python"
+    assert app.screen_contains("print")

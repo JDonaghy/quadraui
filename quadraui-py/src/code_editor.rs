@@ -159,14 +159,23 @@ impl CodeEditorHandle {
     /// `EditorWidget::with_language` uses, so edits, undo/redo and
     /// `set_text` keep the highlighting correct afterwards. `None`
     /// detaches highlighting entirely, painting plain text again — for a
-    /// host switching to a file with no known language. Raises
-    /// `ValueError` for a language this build has no grammar compiled in
-    /// for.
+    /// host switching to a file with no known language. A no-op when the
+    /// document already has a [`Syntax`] for the same resolved
+    /// [`SyntaxLanguage`] (comparing resolved languages, not raw names, so
+    /// an alias like `"py"` matches a document already attached via its
+    /// canonical id `"python"`) — a declarative caller that re-resolves
+    /// `language=` every render never rebuilds the highlighter or
+    /// reparses from scratch. Raises `ValueError` for a language this
+    /// build has no grammar compiled in for.
     fn set_language(&mut self, language: Option<&str>) -> PyResult<()> {
         let resolved = language.map(resolve_language).transpose()?;
         let Some(doc) = document_mut(&mut self.widget) else {
             return Ok(());
         };
+        let current = doc.syntax().map(|syntax| syntax.language());
+        if current == resolved {
+            return Ok(());
+        }
         match resolved {
             Some(lang) => doc.attach_syntax(Syntax::new_for_language(lang)),
             None => {
@@ -321,5 +330,68 @@ impl CodeEditorHandle {
         pythonize::pythonize(py, &result)
             .map(|v| v.unbind())
             .map_err(|err| PyValueError::new_err(format!("handle_event: {err}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `code_editor.py`'s `CodeEditor()` re-calls `set_language` on every
+    /// render with whatever `language=` string the caller passes, which
+    /// may be a different alias than the one a previous call used for the
+    /// same canonical language (e.g. `"py"` then `"python"`, both
+    /// `SyntaxLanguage::Python`). `set_language` must resolve both to the
+    /// same language and treat the second call as a no-op — not rebuild a
+    /// fresh `Syntax` (and reparse the whole document from scratch) every
+    /// time. `Syntax::stats().full_parses` only increments on a from-scratch
+    /// parse, never on a no-op, so it's the signal this test reads.
+    #[test]
+    fn set_language_is_idempotent_across_aliases_for_the_same_language() {
+        let mut handle = CodeEditorHandle::new("print(1)".to_string(), None, None)
+            .expect("valid keymap, no language");
+
+        handle
+            .set_language(Some("py"))
+            .expect("py is a known alias");
+        let full_parses_after_first = document_mut(&mut handle.widget)
+            .and_then(|doc| doc.syntax())
+            .expect("attach_syntax ran")
+            .stats()
+            .full_parses;
+        assert_eq!(
+            full_parses_after_first, 1,
+            "the first set_language call attaches a fresh Syntax, so exactly one full parse"
+        );
+
+        handle
+            .set_language(Some("python"))
+            .expect("python is py's canonical id");
+        let full_parses_after_second = document_mut(&mut handle.widget)
+            .and_then(|doc| doc.syntax())
+            .expect("syntax is still attached")
+            .stats()
+            .full_parses;
+        assert_eq!(
+            full_parses_after_second, full_parses_after_first,
+            "a second call naming an equivalent alias for the same resolved language must not \
+             reattach (and so must not reparse) the document's Syntax"
+        );
+
+        // A call for a genuinely different language still reattaches: a
+        // brand new `Syntax` with its own fresh `stats()`, not the `Python`
+        // one's stats carried forward.
+        handle
+            .set_language(Some("sql"))
+            .expect("sql is a known language");
+        let syntax_after_switch = document_mut(&mut handle.widget)
+            .and_then(|doc| doc.syntax())
+            .expect("syntax is still attached");
+        assert_eq!(syntax_after_switch.language(), SyntaxLanguage::Sql);
+        assert_eq!(
+            syntax_after_switch.stats().full_parses,
+            1,
+            "switching to a different language attaches a fresh Syntax with one full parse"
+        );
     }
 }
