@@ -97,6 +97,11 @@ const REQUIRED_FEATURE: &[(&str, &str)] = &[
     // `NSDragOperation`'s own names.
     ("NSDragOperation", "NSDragging"),
     ("NSDraggingInfo", "NSDragging"),
+    ("NSDraggingContext", "NSDragging"),
+    ("NSDraggingSource", "NSDragging"),
+    ("NSDraggingItem", "NSDraggingItem"),
+    ("NSDraggingSession", "NSDraggingSession"),
+    ("NSPasteboardWriting", "NSPasteboard"),
     ("NSEvent", "NSEvent"),
     // Both live in the `NSEvent` header, not features of their own.
     ("NSEventMask", "NSEvent"),

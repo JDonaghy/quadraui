@@ -727,6 +727,11 @@ objc2-app-kit = { version = "0.3", optional = true, features = [
     # `QuadraView`) and the pasteboard types they read the dropped file
     # URLs from.
     "NSDragging",
+    # OS drag-out (`PlatformServices::begin_drag_out`): the items and the
+    # session `NSView::beginDraggingSessionWithItems:event:source:` takes
+    # and returns.
+    "NSDraggingItem",
+    "NSDraggingSession",
     "NSPasteboard",
     "NSPasteboardItem",
     # `system_theme`: `NSAppearance`/`effectiveAppearance` for
