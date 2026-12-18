@@ -119,8 +119,8 @@ const AREAS: &[(&str, &str)] = &[
 /// its grammar exists for the fixtures to run; [`KNOWN_DEVIATIONS`] then
 /// covers whatever still deviates.
 const EXPECTED_UNSUPPORTED_AREAS: &[&str] = &[
-    "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "mark", "misc", "opt", "scroll",
-    "search", "undo", "vb", "vis",
+    "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "misc", "opt", "scroll", "search",
+    "undo", "vb", "vis",
 ];
 
 /// Individual cases run (and must pass) despite their area being on
@@ -424,6 +424,45 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `u` (undo) — this issue is about the edit `<C-a>`/`<C-x>` produces,
     // not undo itself, same gap as `reg:p from "1 then u then "2p` above.
     ("num", "num:C-a on 10 then u"),
+    // ---------------------------------------------------------------
+    // `mark`: marks, the jump list and the change list (this issue's own
+    // area). Every failure here falls into a gap this crate already
+    // deviates on elsewhere in the corpus, not a new one.
+    // ---------------------------------------------------------------
+
+    // `/foo<CR>` — search isn't implemented, so `/` is an unbound no-op
+    // and the rest of the fixture's keys (`f`/`o`/`o`/`<CR>`) are read as
+    // ordinary Normal-mode commands instead (`o` opens a line and enters
+    // Insert mode, same as every other search-dependent fixture already
+    // on this list's `op`/`reg` groups).
+    ("mark", "mark:'' after search"),
+    ("mark", "jump:/foo C-o"),
+    // `n` repeats the last search, which doesn't exist either.
+    ("mark", "jump:n C-o"),
+    // `` `] `` after a yank — a yank never calls `TextBuffer::apply` (it
+    // only reads the buffer into a register), so there's no `Edit` for
+    // `marks::TrackedBuffer` to see; `` `[ ``/`` `] `` only update from an
+    // edit-producing command (a put, an operator, …) here.
+    ("mark", "mark:`] after yank"),
+    // `V`/`v` entering Visual mode to set `` `< ``/`` `> `` — Visual mode
+    // isn't implemented yet (`Mode::Visual(_) => Vec::new()`), same gap
+    // as the `op:p charwise multiline`/`op:dvj charwise force`/… group.
+    ("mark", "mark:'> after V"),
+    ("mark", "mark:`< after v"),
+    ("mark", "mark:'< after v"),
+    // `gv` reselects the last Visual selection — same Visual-mode gap.
+    ("mark", "mark:`> after gv"),
+    // `d'a`/`` c`a ``/`y'a` — marks aren't an operator's motion target
+    // yet, same gap as `op:d'a`/`` op:d`a ``/`` op:y`a cursor `` already
+    // on the `op` list; `y'a` additionally falls through to a bare `a`
+    // (enter Insert after the cursor) once the dropped operator leaves
+    // Normal mode's `'` unconsumed.
+    ("mark", "mark:d'a linewise"),
+    ("mark", "mark:c`a"),
+    ("mark", "mark:y'a cursor"),
+    // `:s` — this crate has no command line yet, same gap as every
+    // `ins:C-o :s`-style fixture already on the `ins` list.
+    ("mark", "mark:`[ `] after :s"),
 ];
 
 // ---------------------------------------------------------------------
