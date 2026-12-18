@@ -260,6 +260,15 @@ def test_code_editor_language_set_after_construction_keeps_spans_correct_through
     assert doc.get_text() == "x = 1"
     app = _editor_app(doc, language="python")
     assert "import" not in app.screen()
+    # The reverted text's own `x` is plain -- neither keyword- nor
+    # string-coloured. A span the typed-in tree computed for `import`
+    # surviving the undo (rather than a fresh from-scratch parse of the
+    # reverted text) would otherwise be invisible to a screen-text-only
+    # check.
+    xx, xy = _locate(app, "x")
+    plain_fg = app.qui.cell_colors(xx, xy)[0]
+    assert plain_fg != keyword_fg
+    assert plain_fg != string_fg
 
     # `set_text` replaces the whole buffer in one step -- same
     # requirement, for a document whose language was attached after
