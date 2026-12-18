@@ -502,6 +502,26 @@ fn is_escape(event: &UiEvent) -> bool {
     )
 }
 
+/// Extra routing info a [`quadraui::UiEvent::FilesDropped`] resolves to
+/// when its drop position lands on a leaf whose `drag_roles` marks
+/// [`crate::wire::DropTargetKind::Rows`] — [`InteractionEngine::handle`]
+/// dispatches this through [`EventSink::dispatch_files_dropped_target`],
+/// alongside (never instead of) the plain `FilesDropped`
+/// [`EventSink::dispatch`] call for the same drop. `quadraui::UiEvent::FilesDropped`
+/// carries no `target_id`/`target_idx` field of its own — adding one there
+/// would break every existing downstream `match` over `quadraui::UiEvent`
+/// (vimcode, coord-tui) — so this is reported as its own wire shape instead.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FilesDroppedTargetWireEvent {
+    /// The leaf the drop landed on.
+    pub target_id: WidgetId,
+    /// The row under the drop position within [`Self::target_id`], or
+    /// `None` when the drop landed on the leaf but not on a specific row
+    /// (e.g. its empty tail past the last row).
+    pub target_idx: Option<usize>,
+}
+
 /// The one binding-specific step [`InteractionEngine::handle`] cannot do
 /// itself: handing a resolved [`UiEvent`] (and, for a pointer event that
 /// landed on a specific sub-area, its [`HitDetail`]) to the binding's own
@@ -525,6 +545,22 @@ pub trait EventSink {
     /// keeps compiling unchanged against this new default method until it
     /// deliberately overrides it.
     fn dispatch_drag_gesture(&mut self, event: DragGestureWireEvent) -> quadraui::Reaction {
+        let _ = event;
+        quadraui::Reaction::Continue
+    }
+
+    /// [`InteractionEngine::handle`]'s own `FilesDropped` handling reported
+    /// `event` — see [`FilesDroppedTargetWireEvent`]'s own doc for why this
+    /// is a separate method rather than an enriched `UiEvent::FilesDropped`.
+    ///
+    /// Defaults to ignoring the event and reporting
+    /// [`quadraui::Reaction::Continue`] — every existing [`EventSink`] impl
+    /// keeps compiling unchanged against this new default method until it
+    /// deliberately overrides it.
+    fn dispatch_files_dropped_target(
+        &mut self,
+        event: FilesDroppedTargetWireEvent,
+    ) -> quadraui::Reaction {
         let _ = event;
         quadraui::Reaction::Continue
     }
@@ -3649,6 +3685,43 @@ impl InteractionEngine {
             set_event_widget(&mut event, id);
         }
 
+        // A `FilesDropped` whose drop position lands on a leaf
+        // `Self::drag_roles` marks `DropTargetKind::Rows` resolves
+        // `target_id`/`target_idx` through `Self::dispatch_files_dropped_target`,
+        // dispatched alongside (never instead of) the plain `FilesDropped`
+        // further below — `quadraui::UiEvent::FilesDropped` has no
+        // `target_id`/`target_idx` field of its own to enrich (adding one
+        // would break every existing downstream `match` over
+        // `quadraui::UiEvent`), so this is reported as its own, separately
+        // dispatched wire shape instead.
+        let mut files_dropped_reaction = Reaction::Continue;
+        if let UiEvent::FilesDropped { position, .. } = &event {
+            let position = *position;
+            if let Some((target_id, detail)) = hit_test_painted(&self.hit_map.borrow(), position) {
+                let is_rows_target = matches!(
+                    self.drag_roles
+                        .borrow()
+                        .get(&target_id)
+                        .map(|role| role.drop_target_kind),
+                    Some(crate::wire::DropTargetKind::Rows)
+                );
+                if is_rows_target {
+                    let detail = drag_row_detail(
+                        &self.hit_map.borrow(),
+                        target_id,
+                        detail,
+                        position,
+                        backend,
+                    );
+                    files_dropped_reaction =
+                        sink.dispatch_files_dropped_target(FilesDroppedTargetWireEvent {
+                            target_id,
+                            target_idx: drag_row_index(&detail),
+                        });
+                }
+            }
+        }
+
         // A `MouseDown` landing on a leaf `Self::drag_roles` marks
         // `DragRole::draggable` arms `Self::gesture_drag` and dispatches
         // `DragGestureWireEvent::DragStarted` — tracked as a side effect of
@@ -3936,6 +4009,7 @@ impl InteractionEngine {
             .merge(event_reaction)
             .merge(persisted_state)
             .merge(widget_key_reaction)
+            .merge(files_dropped_reaction)
             .merge(gesture_reaction)
             .merge(popup_reaction)
             .merge(drag_started_reaction)
@@ -4045,7 +4119,10 @@ mod tests {
         UiEvent, WidgetId,
     };
 
-    use super::{style_token, theme_token, viewport_rect, EventSink, InteractionEngine};
+    use super::{
+        style_token, theme_token, viewport_rect, EventSink, FilesDroppedTargetWireEvent,
+        InteractionEngine,
+    };
     use crate::drag::find_split_tree_layout;
     use crate::drag::DragGestureWireEvent;
     use crate::hit::{HitDetail, PaintedHit};
@@ -4070,6 +4147,10 @@ mod tests {
         /// mirrors [`Self::dispatched`] for an `EventSink` method whose
         /// payload isn't a [`UiEvent`].
         drag_gesture_dispatched: Vec<DragGestureWireEvent>,
+        /// Every [`EventSink::dispatch_files_dropped_target`] call, in
+        /// order — mirrors [`Self::dispatched`] for an `EventSink` method
+        /// whose payload isn't a [`UiEvent`].
+        files_dropped_target_dispatched: Vec<FilesDroppedTargetWireEvent>,
     }
 
     impl EventSink for RecordingSink {
@@ -4080,6 +4161,14 @@ mod tests {
 
         fn dispatch_drag_gesture(&mut self, event: DragGestureWireEvent) -> Reaction {
             self.drag_gesture_dispatched.push(event);
+            Reaction::Continue
+        }
+
+        fn dispatch_files_dropped_target(
+            &mut self,
+            event: FilesDroppedTargetWireEvent,
+        ) -> Reaction {
+            self.files_dropped_target_dispatched.push(event);
             Reaction::Continue
         }
     }
@@ -9313,6 +9402,106 @@ mod tests {
                 modifiers: Modifiers::default(),
             }),
             "expected a Dropped onto row 4: {dispatched:?}"
+        );
+    }
+
+    /// A `FilesDropped` whose drop position lands on a `List` row
+    /// `set_drag_roles` marks `drop_target: "rows"` dispatches
+    /// `EventSink::dispatch_files_dropped_target` with that row's own
+    /// index as `target_idx`, alongside the plain `FilesDropped` the
+    /// `dispatch` recording also sees unchanged.
+    #[test]
+    fn files_dropped_on_a_rows_drop_target_row_reports_its_target_id_and_idx() {
+        use crate::wire::{DragRole, DropTargetKind};
+
+        let mut driver = list_driver(5, 0);
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("list"),
+            DragRole {
+                draggable: false,
+                drop_target: true,
+                drop_target_kind: DropTargetKind::Rows,
+                ..DragRole::default()
+            },
+        )]));
+
+        let (x, y) = driver.find("item 2").expect("item 2 is painted");
+        driver.dispatch(UiEvent::FilesDropped {
+            paths: vec![std::path::PathBuf::from("/tmp/a.txt")],
+            position: Point::new(x, y),
+        });
+
+        let target_dispatched = &driver.app().sink.borrow().files_dropped_target_dispatched;
+        assert_eq!(
+            target_dispatched.as_slice(),
+            [FilesDroppedTargetWireEvent {
+                target_id: WidgetId::new("list"),
+                target_idx: Some(2),
+            }],
+            "{target_dispatched:?}"
+        );
+        let plain_dispatched = &driver.app().sink.borrow().dispatched;
+        assert!(
+            plain_dispatched
+                .iter()
+                .any(|(event, _)| matches!(event, UiEvent::FilesDropped { .. })),
+            "the plain FilesDropped still reaches EventSink::dispatch unchanged: {plain_dispatched:?}"
+        );
+    }
+
+    /// A `FilesDropped` landing on a `List` row marked `drop_target: "widget"`
+    /// (no row concept) never dispatches
+    /// `EventSink::dispatch_files_dropped_target` at all — mirrors
+    /// `drag_target_idx`'s own `Widget`-kind gate.
+    #[test]
+    fn files_dropped_on_a_widget_scoped_target_dispatches_no_target_event() {
+        use crate::wire::{DragRole, DropTargetKind};
+
+        let mut driver = list_driver(5, 0);
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("list"),
+            DragRole {
+                draggable: false,
+                drop_target: true,
+                drop_target_kind: DropTargetKind::Widget,
+                ..DragRole::default()
+            },
+        )]));
+
+        let (x, y) = driver.find("item 2").expect("item 2 is painted");
+        driver.dispatch(UiEvent::FilesDropped {
+            paths: vec![std::path::PathBuf::from("/tmp/a.txt")],
+            position: Point::new(x, y),
+        });
+
+        let target_dispatched = &driver.app().sink.borrow().files_dropped_target_dispatched;
+        assert!(
+            target_dispatched.is_empty(),
+            "a widget-scoped drop target has no row to report: {target_dispatched:?}"
+        );
+    }
+
+    /// A `FilesDropped` landing on a leaf absent from `drag_roles`
+    /// altogether — the common case, a binding that never calls
+    /// `set_drag_roles` — never dispatches
+    /// `EventSink::dispatch_files_dropped_target`.
+    #[test]
+    fn files_dropped_with_no_drag_roles_set_dispatches_no_target_event() {
+        let mut driver = list_driver(5, 0);
+        driver.render();
+
+        let (x, y) = driver.find("item 2").expect("item 2 is painted");
+        driver.dispatch(UiEvent::FilesDropped {
+            paths: vec![std::path::PathBuf::from("/tmp/a.txt")],
+            position: Point::new(x, y),
+        });
+
+        let target_dispatched = &driver.app().sink.borrow().files_dropped_target_dispatched;
+        assert!(
+            target_dispatched.is_empty(),
+            "no drag_roles means no drop target: {target_dispatched:?}"
         );
     }
 

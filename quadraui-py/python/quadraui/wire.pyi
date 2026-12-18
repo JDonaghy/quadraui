@@ -746,6 +746,11 @@ class EmptyBody(TypedDict):
 # The input variant carried by a `FormField`.
 FieldKind = Union[Literal['Label', 'Button'], _FieldKindDict]
 
+class FilesDroppedTargetWireEvent(TypedDict):
+    """Extra routing info a `quadraui::UiEvent::FilesDropped` resolves to when its drop position lands on a leaf whose `drag_roles` marks `crate::wire::DropTargetKind::Rows` — `InteractionEngine::handle` dispatches this through `EventSink::dispatch_files_dropped_target`, alongside (never instead of) the plain `FilesDropped` `EventSink::dispatch` call for the same drop. `quadraui::UiEvent::FilesDropped` carries no `target_id`/`target_idx` field of its own — adding one there would break every existing downstream `match` over `quadraui::UiEvent` (vimcode, coord-tui) — so this is reported as its own wire shape instead."""
+    target_id: WidgetId  # The leaf the drop landed on.
+    target_idx: NotRequired[Optional[int]]  # The row under the drop position within `Self::target_id`, or `None` when the drop landed on the leaf but not on a specific row (e.g.
+
 # Click target within the find/replace overlay. `FindReplacePanel::hit_test` resolves a native point to one of these, and the panel's own `crate::interactive::Interactive::handle` turns it into a `FindReplaceEvent`.
 FindReplaceClickTarget = Union[Literal['ToggleCase', 'ToggleWholeWord', 'ToggleRegex', 'PrevMatch', 'NextMatch', 'ToggleInSelection', 'Close', 'TogglePreserveCase', 'ReplaceCurrent', 'ReplaceAll', 'Chevron'], _FindReplaceClickTargetDict]
 
