@@ -41,6 +41,15 @@
 //! default digraph table, neither of which needs [`VimEngine`] to be unit
 //! tested.
 //!
+//! `/` and `?` collect their pattern a key at a time in Normal mode (ended
+//! by `<CR>`/`<Esc>`) in `search` (private), which also owns `n`/`N`/`*`/
+//! `#`/`g*`/`g#`, search offsets (`/pat/e+1`), and `d`/`y`/`c`/… composed
+//! with a search as an operator's motion (`d/pat<CR>`, `dn`), all sharing
+//! one last-pattern/direction/offset state on [`VimEngine`] itself. A host
+//! with its own command-line UI (a prompt widget that already collects the
+//! pattern) calls [`VimEngine::submit_search`] directly with the already-
+//! typed text instead of replaying it key by key.
+//!
 //! # Example
 //!
 //! Drives `i`, some text, `<Esc>`, and a motion through [`VimEngine`]
@@ -76,6 +85,7 @@ mod operator_change;
 mod operator_shift_join;
 mod operator_textobj;
 mod register;
+mod search;
 pub mod textobj;
 pub mod vim_regex;
 

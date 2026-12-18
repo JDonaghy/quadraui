@@ -171,6 +171,18 @@ pub struct HostContext {
     /// and `"alpha"` for a single ASCII letter. Unknown keywords are
     /// ignored. Neovim's own default omits `"octal"`.
     pub nrformats: Vec<String>,
+    /// `'ignorecase'` — whether a search pattern matches regardless of
+    /// case. Read by `/`, `?`, `n`, `N`; never by `*`/`#`/`g*`/`g#`
+    /// (`:h 'smartcase'`'s "Not used ... for the commands `*`, `#` ...").
+    pub ignorecase: bool,
+    /// `'smartcase'` — with [`Self::ignorecase`] on, a *typed* search
+    /// pattern containing an uppercase letter matches case-sensitively
+    /// after all; a `\c`/`\C` in the pattern itself always overrides both.
+    pub smartcase: bool,
+    /// `'wrapscan'` — whether a search wraps around the start/end of the
+    /// buffer instead of stopping with "no match" when the cursor is
+    /// already past every match in the searched direction.
+    pub wrapscan: bool,
 }
 
 /// [`HostContext::display_width`]'s default: terminal cell width, with a
@@ -213,6 +225,9 @@ impl Default for HostContext {
             abbrev_lookup: None,
             register_lookup: None,
             nrformats: vec!["bin".to_string(), "hex".to_string()],
+            ignorecase: false,
+            smartcase: false,
+            wrapscan: true,
         }
     }
 }
@@ -290,6 +305,29 @@ pub struct VimEngine {
     /// (`` ` ``/`'`, `Ctrl-O`/`Ctrl-I`), and the change list (`g;`/`g,`) —
     /// see [`MarkTable`]'s own doc comment.
     pub(crate) marks: MarkTable,
+    /// The last search pattern submitted by `/`, `?`, `*`, `#`, `g*` or
+    /// `g#` — Vim's "last search pattern" (`:h quote/`), what `n`/`N`
+    /// repeat. Empty when no search has run yet.
+    pub(crate) last_search_pattern: String,
+    /// The search-offset suffix (`:h search-offset`, e.g. `e+1` in
+    /// `/pat/e+1`) attached to [`Self::last_search_pattern`]. Empty means
+    /// no offset: land on the match's own start.
+    pub(crate) last_search_offset: String,
+    /// The direction [`Self::last_search_pattern`] was last searched in —
+    /// `true` for `/`/`*`/`g*`, `false` for `?`/`#`/`g#`. `n` repeats this
+    /// direction, `N` reverses it.
+    pub(crate) last_search_forward: bool,
+    /// Whether [`HostContext::smartcase`] applies to
+    /// [`Self::last_search_pattern`] — `true` for a typed `/`/`?` pattern,
+    /// `false` for `*`/`#`/`g*`/`g#`'s own built `\<word\>` pattern
+    /// (`:h 'smartcase'`).
+    pub(crate) last_search_smartcase_applies: bool,
+    /// `/` or `?` waiting for the rest of its pattern, one key at a time,
+    /// ended by `<CR>`/`<Esc>` — [`crate::search`]'s own pending state, kept
+    /// outside [`Pending`] for the same reason as
+    /// [`Self::pending_find_operator`] (and because it owns a `String` a
+    /// `Copy` enum like [`Pending`] can't hold).
+    pub(crate) pending_search: Option<crate::search::PendingSearch>,
 }
 
 /// A Normal-mode command prefix waiting for the key that completes it.
@@ -349,6 +387,11 @@ impl VimEngine {
             pending_operator_textobj: None,
             registers: register::EngineRegisters::default(),
             marks: MarkTable::new(Pos::default()),
+            last_search_pattern: String::new(),
+            last_search_offset: String::new(),
+            last_search_forward: true,
+            last_search_smartcase_applies: false,
+            pending_search: None,
         }
     }
 
@@ -383,6 +426,11 @@ impl VimEngine {
             pending_operator_textobj: None,
             registers: register::EngineRegisters::default(),
             marks: MarkTable::new(start),
+            last_search_pattern: String::new(),
+            last_search_offset: String::new(),
+            last_search_forward: true,
+            last_search_smartcase_applies: false,
+            pending_search: None,
         }
     }
 
@@ -521,6 +569,31 @@ impl VimEngine {
         self.marks.notify_edit(edit, None);
     }
 
+    /// Runs a search whose pattern a host's own command-line UI already
+    /// collected (a `/`/`?` prompt widget that gathers its own keystrokes)
+    /// instead of this engine's char-by-char `/`/`?` ([`Self::handle_key`]
+    /// typed straight through, ended by `<CR>`/`<Esc>`) — the seam
+    /// `quadraui::app::EditorWidget`'s own search prompt calls once the
+    /// user submits. `forward` is `/` (`true`) vs `?` (`false`); `text` is
+    /// everything the prompt collected after that leading delimiter,
+    /// offset and all (`"bar/e+1"` for what typing `/bar/e+1<CR>` here
+    /// would collect); `count` repeats the resulting jump that many times
+    /// (`:h count-search`).
+    pub fn submit_search<B: TextBuffer>(
+        &mut self,
+        buf: &mut B,
+        ctx: &HostContext,
+        text: &str,
+        forward: bool,
+        count: usize,
+    ) -> Vec<Effect> {
+        let mut registers = std::mem::take(&mut self.registers);
+        let pending = crate::search::PendingSearch::with_text(forward, text, count);
+        let effects = crate::search::submit(self, buf, ctx, &mut registers, pending);
+        self.registers = registers;
+        effects
+    }
+
     pub(crate) fn primary_pos(&self) -> Pos {
         self.selections.primary().head
     }
@@ -543,6 +616,7 @@ impl VimEngine {
             || self.pending_find_operator.is_some()
             || self.pending_g_operator.is_some()
             || self.pending_operator_textobj.is_some()
+            || self.pending_search.is_some()
     }
 
     /// Whether the next key in Normal mode would continue an in-progress
@@ -567,6 +641,13 @@ impl VimEngine {
         key: Key,
         mods: Modifiers,
     ) -> Vec<Effect> {
+        // Like the three chords below, `/`/`?` collecting their pattern
+        // waits on its own key regardless of `self.pending` — kept outside
+        // it so it doesn't disturb the plain-motion `f`/`g` grammar.
+        if let Some(pending) = self.pending_search.take() {
+            return crate::search::handle_pending_search_key(self, buf, ctx, reg, pending, key);
+        }
+
         // These three chords each wait on their own key regardless of
         // whatever `self.pending` is doing — kept outside it so they don't
         // disturb the plain-motion `f`/`g` grammar below.
@@ -780,6 +861,23 @@ impl VimEngine {
             Key::Char('m') => self.pending = Pending::Mark,
             Key::Char('`') => self.pending = Pending::JumpMark(true),
             Key::Char('\'') => self.pending = Pending::JumpMark(false),
+            Key::Char(c @ ('/' | '?')) => {
+                self.pending_search = Some(crate::search::PendingSearch::new(c == '/', count));
+            }
+            Key::Char(c @ ('n' | 'N')) => {
+                let forward = (c == 'n') == self.last_search_forward;
+                return crate::search::step(self, buf, ctx, forward, count);
+            }
+            Key::Char(c @ ('*' | '#')) => {
+                return crate::search::search_word_under_cursor(
+                    self,
+                    buf,
+                    ctx,
+                    c == '*',
+                    true,
+                    count,
+                )
+            }
             Key::Char('_') => self.move_to_line_start(buf, pos, count - 1, true),
             Key::Char('+') | Key::Named(NamedKey::Enter) => {
                 self.move_to_line_start(buf, pos, count, true)
@@ -971,6 +1069,9 @@ impl VimEngine {
             Key::Char('J') => return operator_shift_join::join_lines_no_space(self, buf, n),
             Key::Char(';') => self.change_list_navigate(buf, n, false),
             Key::Char(',') => self.change_list_navigate(buf, n, true),
+            Key::Char(c @ ('*' | '#')) => {
+                return crate::search::search_word_under_cursor(self, buf, ctx, c == '*', false, n)
+            }
             _ => {}
         }
         Vec::new()
