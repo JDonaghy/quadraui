@@ -944,32 +944,46 @@ class App:
 
     def _dispatch_drag_gesture(self, event: Dict[str, Any]) -> bool:
         """`DragGestureWireEvent`'s own wire shape -- flat and tagged by its
-        own `kind` (`"drag_started"`/`"drag_over"`/`"dropped"`), unlike
-        every `_CONTAINER_EVENT_MAP` entry's `{"<Container>": [id,
-        {<variant>: ...}]}` shape, since this event names no single
-        widget's own id at its outer level: `source` is the leaf a
-        `draggable=True` gesture started on, `target` the `drop_target=True`
-        leaf the pointer is currently over (`drag_over`) or released onto
-        (`dropped`). `on_drag_started(detail)` is looked up on `source`;
-        `on_drag_over`/`on_dropped` on `target`, both with `(source,
-        source_detail, target_detail)` -- the dragged leaf's own id and
-        `HitDetail`, plus where on `target` itself the gesture landed (e.g.
-        reordering a `List`'s own backing collection from `source_detail`'s
-        row index to `target_detail`'s -- see `DragGestureWireEvent::Dropped`'s
-        own doc)."""
+        own `kind` (`"drag_started"`/`"drag_over"`/`"dropped"`/
+        `"drag_cancelled"`), unlike every `_CONTAINER_EVENT_MAP` entry's
+        `{"<Container>": [id, {<variant>: ...}]}` shape, since this event
+        names no single widget's own id at its outer level the same way.
+
+        `"drag_started"`'s `id` is the leaf a `draggable=True` gesture
+        started on -- looked up for `on_drag_start(indices)`, `indices`
+        being that leaf's own current multi-selection (or just the pressed
+        row) at arm time. `"drag_over"`'s `id` is the `drop_target=True`
+        leaf the pointer just entered -- looked up for `on_drag_over(
+        target_idx, modifiers)`, `target_idx` the row under the pointer
+        within it (`None` for a `drop_target="widget"` leaf, or a hit with
+        no row address). `"dropped"`'s `target_id` is the same drop-target
+        leaf the gesture ended over -- looked up for `on_drop(source_id,
+        indices, target_idx, modifiers)`, carrying the dragged leaf's own
+        id and its `indices` alongside `target_idx`/`modifiers`.
+        `"drag_cancelled"` (a release over no drop target) has no
+        registered callback of its own yet and always falls through
+        unclaimed, the same as an event none of the three above found a
+        callback for."""
         kind = event.get("kind")
         if kind == "drag_started":
-            callback = self._registry.get(event["source"], {}).get("on_drag_started")
+            callback = self._registry.get(event["id"], {}).get("on_drag_start")
             if callback is None:
                 return False
-            self._invoke_callback(callback, event["source_detail"])
+            self._invoke_callback(callback, event["indices"])
             return True
-        if kind in ("drag_over", "dropped"):
-            callback_name = "on_drag_over" if kind == "drag_over" else "on_dropped"
-            callback = self._registry.get(event["target"], {}).get(callback_name)
+        if kind == "drag_over":
+            callback = self._registry.get(event["id"], {}).get("on_drag_over")
             if callback is None:
                 return False
-            self._invoke_callback(callback, event["source"], event["source_detail"], event["target_detail"])
+            self._invoke_callback(callback, event["target_idx"], event["modifiers"])
+            return True
+        if kind == "dropped":
+            callback = self._registry.get(event["target_id"], {}).get("on_drop")
+            if callback is None:
+                return False
+            self._invoke_callback(
+                callback, event["source_id"], event["indices"], event["target_idx"], event["modifiers"]
+            )
             return True
         return False
 

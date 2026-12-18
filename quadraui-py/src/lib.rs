@@ -170,6 +170,8 @@ use quadraui::{CanvasRegion, DrawOp};
 // bare names (rather than a `qbc::` path prefix) so this file's own call
 // sites, most of which predate the crate split, need no further change.
 use quadraui_binding_core::decode_style_overrides;
+use quadraui_binding_core::drag::DragGestureWireEvent;
+use quadraui_binding_core::hit::drag_roles_by_widget_id;
 use quadraui_binding_core::validate_style_set_name;
 #[cfg(any(feature = "gtk", feature = "macos", feature = "win"))]
 use quadraui_binding_core::NativeExitPolicy;
@@ -643,6 +645,16 @@ impl PyAppLogic {
         // `RenderCtxScope`'s own doc for why this must happen before, not
         // after, `draw_bands`/`paint_layout` resume using it directly.
         drop(ctx_scope);
+        // Replaces this frame's retained draggable/drop-target roles with
+        // whatever this decode just recorded (cumulative across every
+        // decode this session, per `DecodeDiagnostics::drag_roles`'s own
+        // doc) -- so a `MouseDown`/`MouseMoved`/`MouseUp` the engine
+        // handles against this same frame's hit map can arm and continue a
+        // `GestureDrag` for a leaf this decode marked `draggable`/
+        // `drop_target`.
+        self.engine.set_drag_roles(drag_roles_by_widget_id(
+            &self.host.wire_diagnostics.drag_roles(),
+        ));
         let mut leaf_tooltips = HashMap::new();
         // The shell regions' trees are painted before the main
         // view so its overlays land on top.
@@ -662,6 +674,9 @@ impl PyAppLogic {
                 styles,
                 &self.host.wire_diagnostics,
             );
+            self.engine.set_drag_roles(drag_roles_by_widget_id(
+                &self.host.wire_diagnostics.drag_roles(),
+            ));
             if let Some(RenderOutput::Tree(mut node)) = output {
                 paint_tree_region(
                     &self.engine,
@@ -1546,6 +1561,36 @@ impl EventSink for PyEventSink<'_> {
                 Ok(result) if matches!(event, UiEvent::WindowClose) => {
                     reaction_from_window_close_return(result.bind(py), self.render_callback_present)
                 }
+                Ok(result) => reaction_for_callback(result.bind(py), self.render_callback_present),
+                Err(err) => {
+                    record_error(self.pending_error, err);
+                    Reaction::Exit
+                }
+            }
+        })
+    }
+
+    /// Pythonizes `event` (a [`DragGestureWireEvent`], already
+    /// `#[serde(tag = "kind")]`-tagged) and hands it to the same registered
+    /// handler [`Self::dispatch`] calls for every other event — so
+    /// `App._dispatch`'s own `kind`-tagged routing (`_dispatch_drag_gesture`)
+    /// sees `DragStarted`/`DragOver`/`Dropped`/`DragCancelled` exactly as
+    /// [`InteractionEngine::handle`]'s own `GestureDrag` arm/continue/clear
+    /// produced them, with no `"hit"` key to attach (this event carries no
+    /// [`HitDetail`] of its own).
+    fn dispatch_drag_gesture(&mut self, event: DragGestureWireEvent) -> Reaction {
+        Python::attach(|py| {
+            let payload = match pythonize::pythonize(py, &event) {
+                Ok(value) => value,
+                Err(err) => {
+                    record_error(
+                        self.pending_error,
+                        InternalError::new_err(format!("failed to pythonize drag event: {err}")),
+                    );
+                    return Reaction::Exit;
+                }
+            };
+            match self.handler.call1(py, (payload,)) {
                 Ok(result) => reaction_for_callback(result.bind(py), self.render_callback_present),
                 Err(err) => {
                     record_error(self.pending_error, err);
