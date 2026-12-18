@@ -15439,8 +15439,10 @@ fn editor_syntax_stays_correct_after_typing_and_undo() {
         driver.screen()
     );
     let fn_cell = driver.find_bounds("fn main").expect("`fn` painted again");
+    // `+1`: Vim's undo puts the cursor at the start of the undone change,
+    // i.e. on `fn`'s first column, so sample the `n` beside it instead.
     let fn_style = driver
-        .style_at(fn_cell.x as u16, fn_cell.y as u16)
+        .style_at(fn_cell.x as u16 + 1, fn_cell.y as u16)
         .expect("styled cell");
     assert_eq!(
         fn_style.fg,
