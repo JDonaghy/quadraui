@@ -3312,6 +3312,75 @@ fn toolbar_button_size_click_large_new_fires_from_either_row() {
     }
 }
 
+/// The `ToolbarButton::Group`'s own `Large` "Bold" child also stacks its
+/// icon above its label on its own two rows — the same shape the
+/// top-level "New" button gets, not a `Group`-only single-row fallback.
+#[test]
+fn toolbar_button_size_large_group_child_stacks_icon_above_label() {
+    let driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+    let icon_y = driver
+        .find_bounds("B")
+        .unwrap_or_else(|| panic!("Bold icon must be visible:\n{}", driver.screen()))
+        .y;
+    let label_y = driver
+        .find_bounds("Bold")
+        .unwrap_or_else(|| panic!("Bold label must be visible:\n{}", driver.screen()))
+        .y;
+    assert!(
+        label_y > icon_y,
+        "label row ({label_y}) must paint below the icon row ({icon_y}):\n{}",
+        driver.screen()
+    );
+    // The group's plain "Italic" sibling never stacks — both its icon
+    // and label stay on the one row a non-`Large` child always gets.
+    let italic_icon_y = driver
+        .find_bounds("I")
+        .unwrap_or_else(|| panic!("Italic icon must be visible:\n{}", driver.screen()))
+        .y;
+    let italic_label_y = driver
+        .find_bounds("Italic")
+        .unwrap_or_else(|| panic!("Italic label must be visible:\n{}", driver.screen()))
+        .y;
+    assert_eq!(
+        italic_icon_y, italic_label_y,
+        "a plain Action child paints on one row:\n{}",
+        driver.screen()
+    );
+}
+
+/// The `Group`'s `Large` "Bold" child is one clickable item spanning
+/// both of its rows, same as the top-level "New" button.
+#[test]
+fn toolbar_button_size_click_large_group_child_fires_from_either_row() {
+    fn status_line(driver: &TuiDriver<ToolbarButtonSizeDemo>) -> String {
+        driver
+            .screen()
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    for target in ["B", "Bold"] {
+        let mut driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+        let before = status_line(&driver);
+        assert!(
+            !before.contains("Bold"),
+            "status line must not already name the button: {before:?}"
+        );
+        let (x, y) = driver
+            .find(target)
+            .unwrap_or_else(|| panic!("{target:?} must be visible:\n{}", driver.screen()));
+        driver.click(x, y);
+        let after = status_line(&driver);
+        assert!(
+            after.contains("Bold"),
+            "click on {target:?} at ({x}, {y}) must fire demo:bold: {after:?}\n{}",
+            driver.screen()
+        );
+    }
+}
+
 // ─── ToolbarOverflowDemo: Clip / Wrap / Menu ────────────────────────────────
 
 /// A 50-column driver makes the demo's (viewport-width/2, floored at 24)
