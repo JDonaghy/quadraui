@@ -1161,6 +1161,7 @@ mod tests {
 
     /// A [`crate::primitives::button::ButtonSize::Large`] action —
     /// [`action`] plus a `spec` naming that size.
+    #[cfg(feature = "tui")]
     fn large_action(id: &str, label: &str) -> ToolbarButton {
         let mut spec = crate::primitives::button::ButtonSpec::new(label);
         spec.size = crate::primitives::button::ButtonSize::Large;
