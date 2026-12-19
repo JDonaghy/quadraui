@@ -14101,6 +14101,43 @@ fn editor_widget_types_in_vim_insert_mode_and_undoes() {
 }
 
 #[test]
+fn editor_widget_f3_wraps_a_long_line_onto_the_row_below() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('o');
+    let long = "x".repeat(80);
+    for c in long.chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Escape);
+    assert!(
+        !driver.screen_contains(&long),
+        "unwrapped, the 80-char line should run off the 60-col viewport:\n{}",
+        driver.screen()
+    );
+
+    driver.press_named(NamedKey::F(3));
+    let wrapped = driver.screen();
+    assert!(wrapped.contains("[wrap]"), "{wrapped}");
+    let x_rows = wrapped.lines().filter(|l| l.contains("xxxxxxxxxx")).count();
+    assert!(
+        x_rows >= 2,
+        "wrapped, the long line's tail should paint on the row below \
+         instead of staying hidden off-screen:\n{wrapped}"
+    );
+
+    // F3 again turns it back off, collapsing the line to one row again.
+    driver.press_named(NamedKey::F(3));
+    let unwrapped = driver.screen();
+    assert!(!unwrapped.contains("[wrap]"), "{unwrapped}");
+    let x_rows = unwrapped
+        .lines()
+        .filter(|l| l.contains("xxxxxxxxxx"))
+        .count();
+    assert_eq!(x_rows, 1, "{unwrapped}");
+}
+
+#[test]
 fn editor_widget_selects_with_a_drag_and_shift_arrows() {
     let mut driver = editor_driver();
     let line = driver.find_bounds("let greeting").expect("second line");

@@ -2,10 +2,10 @@
 //! status line.
 //!
 //! The editor starts with vim keys; F2 switches between vim and VS Code
-//! keys over the same text and cursor. Click the editor (or Tab to it) to
-//! give it keyboard focus. Undo is `u` in vim's Normal mode and Ctrl-Z in
-//! VS Code. Ctrl-Q quits. Rust keywords are highlighted through the
-//! widget's highlighter hook.
+//! keys over the same text and cursor. F3 toggles soft word-wrap. Click
+//! the editor (or Tab to it) to give it keyboard focus. Undo is `u` in
+//! vim's Normal mode and Ctrl-Z in VS Code. Ctrl-Q quits. Rust keywords
+//! are highlighted through the widget's highlighter hook.
 
 use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::prelude::*;
@@ -63,12 +63,20 @@ impl EditorDemo {
         } else {
             String::new()
         };
+        let wrap = if self.wrap() { " [wrap]" } else { "" };
         format!(
-            " [{}]{mode}  Ln {}, Col {}   F2 keymap  Ctrl-Q quit",
+            " [{}]{mode}{wrap}  Ln {}, Col {}   F2 keymap  F3 wrap  Ctrl-Q quit",
             self.editor.keymap_name(),
             pos.line + 1,
             pos.col + 1,
         )
+    }
+
+    fn wrap(&self) -> bool {
+        self.editor
+            .session()
+            .view(self.editor.view_id())
+            .is_some_and(|v| v.wrap())
     }
 
     fn toggle_keymap(&mut self) {
@@ -82,6 +90,14 @@ impl EditorDemo {
                 .set_keymap(Box::new(quadraui::app::quadraui_editor::VimKeymap::new(
                     Default::default(),
                 )));
+        }
+    }
+
+    fn toggle_wrap(&mut self) {
+        let view_id = self.editor.view_id();
+        if let Some(view) = self.editor.session_mut().view_mut(view_id) {
+            let wrap = !view.wrap();
+            view.set_wrap(wrap);
         }
     }
 }
@@ -102,6 +118,10 @@ impl View for EditorDemo {
             Some((Key::Char('q' | 'Q'), mods)) if mods.ctrl => return Command::Exit,
             Some((Key::Named(NamedKey::F(2)), _)) => {
                 self.toggle_keymap();
+                return Command::None;
+            }
+            Some((Key::Named(NamedKey::F(3)), _)) => {
+                self.toggle_wrap();
                 return Command::None;
             }
             _ => {}
