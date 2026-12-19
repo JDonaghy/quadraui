@@ -3342,7 +3342,8 @@ fn toolbar_button_size_large_group_child_stacks_icon_above_label() {
         .unwrap_or_else(|| panic!("Italic label must be visible:\n{}", driver.screen()))
         .y;
     assert_eq!(
-        italic_icon_y, italic_label_y,
+        italic_icon_y,
+        italic_label_y,
         "a plain Action child paints on one row:\n{}",
         driver.screen()
     );
