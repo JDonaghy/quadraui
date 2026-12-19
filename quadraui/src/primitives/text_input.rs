@@ -30,7 +30,7 @@
 //! break a downstream consumer (`TextInput` is `#[non_exhaustive]` and
 //! built via `with_*`/`Default`, so a new field is a non-breaking
 //! addition under `docs/PRIMITIVE_RULES.md` rule 8; see
-//! `tests/downstream_struct_literals.rs`), but because the selection
+//! `tests/source_guards/downstream_struct_literals.rs`), but because the selection
 //! anchor and undo history aren't *content* at all.
 //!
 //! `TextInput` is this crate's public paint-time snapshot type: every
@@ -2990,7 +2990,7 @@ mod tests {
     }
 
     /// Chaining every `with_*` builder reaches exactly the values the
-    /// exhaustive literal in `tests/downstream_struct_literals.rs` sets
+    /// exhaustive literal in `tests/source_guards/downstream_struct_literals.rs` sets
     /// field-for-field, without writing a struct literal at all.
     #[test]
     fn with_builders_reach_every_field_a_struct_literal_can_set() {

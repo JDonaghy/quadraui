@@ -74,7 +74,7 @@ every frame, which is cheap in practice.
 ## 2. What a backend implements
 
 `Backend` is platform services only: 66 methods, none of them named after a
-widget. `tests/backend_method_ratchet.rs` pins the trait to exactly this set,
+widget. `tests/source_guards/backend_method_ratchet.rs` pins the trait to exactly this set,
 so a new method lands with a deliberate edit to that list. Grouped by job:
 
 | Job | Methods |
@@ -381,7 +381,7 @@ and then `src/tui/cell_surface.rs`; for pixels, `src/gtk/surface.rs`.
       own name (`NSApplicationActivationPolicy` is in `NSRunningApplication`,
       `NSBackingStoreType` in `NSGraphics`). `src/macos` only compiles on
       `target_os = "macos"`, so nothing on a Linux box catches this;
-      `quadraui/tests/macos_appkit_features.rs` is the portable guard, and
+      `quadraui/tests/source_guards/macos_appkit_features.rs` is the portable guard, and
       a new import is registered there too.
 - [ ] **Type-check your backend's target from wherever you are, before
       pushing.** `cargo check --features <backend>` on the host triple
@@ -463,7 +463,7 @@ A new backend adds `src/<platform>/` with its `backend`, `events`, `run`,
 `shell_runner`, `services`, paint-surface and `testing` modules,
 `impl Backend for <Platform>Backend`, and
 `impl crate::backend::sealed::Sealed for <Platform>Backend` (required —
-`Backend` is sealed). `tests/per_backend_file_ratchet.rs` lists the exact
+`Backend` is sealed). `tests/source_guards/per_backend_file_ratchet.rs` lists the exact
 platform modules each backend directory holds (`PLATFORM_FILES`) and freezes
 each directory's line count, which may only shrink; a new backend adds its
 own entry and baseline there. No file in a backend directory paints, lays

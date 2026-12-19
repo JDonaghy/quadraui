@@ -5,9 +5,9 @@
 //! widget *outside* the crate: if `Swatch` below implements
 //! [`quadraui::Primitive`] and every pixel backend paints it with no change
 //! to `Backend`/`gtk`/`macos`/`win`, the seam does what it claims. Sibling
-//! file to `paint_surface_public_api.rs`, one level up: `PaintSurface` is
-//! the unsealed paint seam, `Primitive` is the `layout()` + `paint()` pair
-//! built on top of it.
+//! file to `tests/source_guards/paint_surface_public_api.rs`: `PaintSurface`
+//! is the unsealed paint seam, `Primitive` is the `layout()` + `paint()`
+//! pair built on top of it.
 //!
 //! Three things are asserted:
 //!

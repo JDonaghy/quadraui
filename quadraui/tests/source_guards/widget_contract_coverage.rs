@@ -22,9 +22,7 @@ use std::path::{Path, PathBuf};
 use syn::parse::{Parse, ParseStream};
 use syn::{Item, Type};
 
-#[path = "common/syn_source.rs"]
-mod syn_source;
-use syn_source::{is_cfg_test, parse_rust_file};
+use crate::syn_source::{is_cfg_test, parse_rust_file};
 
 fn src_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")

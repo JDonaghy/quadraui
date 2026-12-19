@@ -197,8 +197,8 @@ operator-run.
 widget paints through `PaintSurface`, which `quadraui/src/win/surface.rs`
 implements over Direct2D. A Win-only paint bug is fixed in that surface (or in
 the widget itself, for every backend at once), never by adding a per-widget
-method to `src/win/backend.rs` — `tests/backend_method_ratchet.rs` and
-`tests/per_backend_file_ratchet.rs` reject both.
+method to `src/win/backend.rs` — `tests/source_guards/backend_method_ratchet.rs` and
+`tests/source_guards/per_backend_file_ratchet.rs` reject both.
 
 ## Reference consumer: vimcode — where each pattern was prototyped
 

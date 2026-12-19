@@ -77,10 +77,10 @@ needs one of them added. A leaf widget lives in
    Verify by mutating the formula and watching the test fail.
 7. **Never a `Backend` method, never a per-backend file.** `Backend` is sealed
    and in-tree only, and holds platform services alone.
-   `tests/backend_method_ratchet.rs` pins the trait to its exact list of
+   `tests/source_guards/backend_method_ratchet.rs` pins the trait to its exact list of
    platform methods and fails on any `*_layout` method or `draw_*` method
    other than the frame-level `draw_focus_ring`;
-   `tests/per_backend_file_ratchet.rs` pins each backend directory to its
+   `tests/source_guards/per_backend_file_ratchet.rs` pins each backend directory to its
    exact list of platform modules, lets its line count only shrink, and pins
    `frame::Surface` to `Widget` + `Opaque`. A diff that adds a
    `draw_<name>`/`<name>_layout` method, a widget file under a backend

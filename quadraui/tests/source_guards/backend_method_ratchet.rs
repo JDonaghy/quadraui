@@ -5,7 +5,7 @@
 //! `draw_*`/`*_layout` pair on the sealed `Backend` trait.
 //!
 //! Every test parses real source with [`syn`] rather than grepping line
-//! counts (mirrors `tests/backend_todo_gate.rs`'s approach):
+//! counts (mirrors `backend_todo_gate.rs`'s approach):
 //!
 //! 1. [`backend_trait_holds_exactly_the_platform_methods`] asserts the
 //!    trait-body method set equals [`BACKEND_PLATFORM_METHODS`], so the
@@ -28,9 +28,7 @@ use std::path::PathBuf;
 
 use syn::{Item, ItemImpl, ItemTrait, TraitItem, Type};
 
-#[path = "common/syn_source.rs"]
-mod syn_source;
-use syn_source::{collect_rs_files, parse_rust_file};
+use crate::syn_source::{collect_rs_files, parse_rust_file};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
