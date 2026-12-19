@@ -338,7 +338,13 @@ fn a_host_routes_a_click_into_a_script_defined_widget() {
     driver.render();
     driver.click(8.0, 0.0);
 
-    assert_eq!(log.borrow().len(), 1, "{:?}", log.borrow());
+    // The region click, then the raw press the script also receives.
+    assert_eq!(log.borrow().len(), 2, "{:?}", log.borrow());
+    assert!(
+        log.borrow()[1].starts_with("Pointer("),
+        "{:?}",
+        log.borrow()
+    );
     assert!(
         log.borrow()[0].contains("RegionClicked"),
         "{:?}",

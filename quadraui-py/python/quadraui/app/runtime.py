@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, cast
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union, cast
 
 from . import hot_reload as _hr
 from .component import Component
@@ -248,6 +248,7 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "SelectionSet": ("on_selection", lambda p: (p["indices"],)),
         "ContextMenuRequested": ("on_context_menu", lambda p: (p["idx"], p["position"])),
         "RowClicked": ("on_click", lambda p: (p["idx"], p["button"])),
+        "HeaderContextMenuRequested": ("on_header_context_menu", lambda p: (p["col"], p["position"])),
     },
     "List": {
         "SelectionChanged": ("on_select", lambda p: (p["idx"],)),
@@ -266,6 +267,7 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "SelectionSet": ("on_selection", lambda p: (p["ids"],)),
         "ContextMenuRequested": ("on_context_menu", lambda p: (p["id"], p["position"])),
         "ColumnResized": ("on_column_resized", lambda p: (p["col"], p["overrides"])),
+        "HeaderContextMenuRequested": ("on_header_context_menu", lambda p: (p["col"], p["position"])),
     },
     "IconGrid": {
         "SelectionChanged": ("on_select", lambda p: (p["idx"],)),
@@ -276,6 +278,23 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "TabClosed": ("on_close", lambda p: (p["index"],)),
         "TabActivated": ("on_activate", lambda p: (p["index"],)),
         "TabReordered": ("on_reorder", lambda p: (p["from_index"], p["to_index"])),
+    },
+    "Toolbar": {
+        "ButtonClicked": ("on_click", lambda p: (p["id"], p["is_active"])),
+        "GroupSelected": ("on_group_select", lambda p: (p["group"], p["id"])),
+        "MenuRequested": ("on_menu", lambda p: (p["id"],)),
+        "OverflowRequested": ("on_overflow", lambda p: (p["id"],)),
+    },
+    "Chat": {
+        "Submit": ("on_submit", lambda p: (p["text"],)),
+        "StopRequested": ("on_stop", lambda _p: ()),
+        "Cancelled": ("on_cancel", lambda _p: ()),
+        "KeyPressed": ("on_key", lambda p: (p["key"], p["modifiers"])),
+        "TurnClicked": ("on_turn_click", lambda p: (p["turn_idx"], p["row_in_turn"])),
+        "InputChanged": ("on_chat_state", lambda p: ({"InputChanged": p},)),
+        "TranscriptScrolled": ("on_chat_state", lambda p: ({"TranscriptScrolled": p},)),
+        "FocusedTurnChanged": ("on_chat_state", lambda p: ({"FocusedTurnChanged": p},)),
+        "TurnCollapsed": ("on_chat_state", lambda p: ({"TurnCollapsed": p},)),
     },
     "Breadcrumbs": {
         "CrumbClicked": ("on_click", lambda p: (p["index"],)),
@@ -342,6 +361,12 @@ _FORM_FIELD_EVENT_MAP: Dict[str, Tuple[str, Callable[[Dict[str, Any]], Tuple[Any
 }
 
 
+def _stamp_version(wire: Any) -> Any:
+    if isinstance(wire, dict) and "wire_version" not in wire:
+        return {**wire, "wire_version": WIRE_VERSION}
+    return wire
+
+
 class App:
     """A `QuiApp` driven by a `view()` callback returning `Node`/`Component`
     trees, with events dispatched to the `on_*` callbacks those trees
@@ -399,6 +424,7 @@ class App:
         quit_keys: bool = True,
         strict: bool = False,
         on_unknown_key: Optional[Callable[[str, str], None]] = None,
+        shell: Optional[Mapping[str, Any]] = None,
     ) -> None:
         from quadraui import QuiApp  # local import: avoids a cycle with quadraui/__init__.py
 
@@ -420,15 +446,45 @@ class App:
         self._migrate_next_render = False
         self.reload_error: Optional[BaseException] = None
         self.reload_count = 0
+        shell = dict(shell) if shell is not None else None
+        self._title_bar_view = shell.get("title_bar_view") if shell else None
+        self._status_bar_view = shell.get("status_bar_view") if shell else None
+        self._title_bar_wire: Any = None
+        self._status_bar_wire: Any = None
+        self._sidebar_view = shell.get("sidebar_view") if shell else None
+        self._bottom_panel_view = shell.get("bottom_panel_view") if shell else None
+        # Wire of the shell regions staged by the latest main render, handed
+        # to the native side right after it.
+        self._sidebar_wire: Any = None
+        self._bottom_panel_wire: Any = None
         self.qui = QuiApp(
             width,
             height,
             render=self._render,
             strict=strict,
             on_unknown_key=on_unknown_key,
+            shell=dict(shell["config"]) if shell else None,
         )
+        if shell:
+            if shell.get("on_shell_event") is not None:
+                self.qui.set_on_shell_event(shell["on_shell_event"])
+            if shell.get("on_bottom_panel_event") is not None:
+                self.qui.set_on_bottom_panel_event(shell["on_bottom_panel_event"])
+            if self._sidebar_view is not None:
+                self.qui.set_sidebar_render(lambda: self._sidebar_wire)
+            if self._bottom_panel_view is not None:
+                self.qui.set_bottom_panel_render(lambda: self._bottom_panel_wire)
+            if self._title_bar_view is not None:
+                self.qui.set_title_bar_render(lambda: self._title_bar_wire)
+            if self._status_bar_view is not None:
+                self.qui.set_status_bar_render(lambda: self._status_bar_wire)
         self.qui.set_handler(self._handle)
         self.actions = self.qui.actions()
+        # Changes the shell from app code (show/hide/toggle the sidebar and
+        # bottom panel, switch the sidebar panel or bottom-panel tab). Set on
+        # a `ShellApp`; every call only queues, so it is safe from any
+        # callback and takes effect at the shell's next event or tick.
+        self.shell: Any = self.qui.shell_control() if shell else None
         # Hoisted here (not inside `confirm`) because `waker()` is a `&self`
         # method that borrows the underlying `QuiApp` cell -- calling it from
         # inside a dispatched callback (where `step()` already holds that
@@ -763,6 +819,28 @@ class App:
             try:
                 view = self._view(ctx) if _accepts_positional_ctx(self._view) else self._view()
                 wire = _walk(view, (), registry, self._component_states, new_states, migrate)
+                # The shell's own regions share this render's registry, so a
+                # callback in any of them resolves by its widget id.
+                if self._sidebar_view is not None:
+                    self._sidebar_wire = _stamp_version(
+                        _walk(self._call_region(self._sidebar_view, ctx), ("sidebar",), registry,
+                              self._component_states, new_states, migrate)
+                    )
+                if self._title_bar_view is not None:
+                    self._title_bar_wire = _stamp_version(
+                        _walk(self._call_region(self._title_bar_view, ctx), ("title",), registry,
+                              self._component_states, new_states, migrate)
+                    )
+                if self._status_bar_view is not None:
+                    self._status_bar_wire = _stamp_version(
+                        _walk(self._call_region(self._status_bar_view, ctx), ("status",), registry,
+                              self._component_states, new_states, migrate)
+                    )
+                if self._bottom_panel_view is not None:
+                    self._bottom_panel_wire = _stamp_version(
+                        _walk(self._call_region(self._bottom_panel_view, ctx), ("bottom",), registry,
+                              self._component_states, new_states, migrate)
+                    )
             finally:
                 _menu_views_var.reset(menu_views_token)
         except BaseException:
@@ -770,19 +848,44 @@ class App:
             raise
         self._registry = registry
         self._component_states = new_states
-        if isinstance(wire, dict) and "wire_version" not in wire:
-            wire = {**wire, "wire_version": WIRE_VERSION}
-        return wire
+        return _stamp_version(wire)
 
-    def _handle(self, event: Any) -> Optional[bool]:
+    @staticmethod
+    def _call_region(view: Callable[..., Any], ctx: Any) -> Any:
+        return view(ctx) if _accepts_positional_ctx(view) else view()
+
+    def _handle(self, event: Any) -> Union[Optional[bool], List[Any]]:
         """`QuiApp`'s handler: `False` (end the run) once `quit()` was called
-        or a default quit key arrived, `None` (keep running) otherwise."""
+        or a default quit key arrived, `None` (keep running) otherwise. A
+        `"drag_out"` event is a question rather than a notification: it is
+        answered with the files to drag out (see `_drag_out_paths`)."""
         self._dispatching = True
         try:
+            if isinstance(event, dict) and event.get("kind") == "drag_out":
+                return self._drag_out_paths(event)
             self._handle_event(event)
         finally:
             self._dispatching = False
         return False if self._quit_requested else None
+
+    def _drag_out_paths(self, event: Dict[str, Any]) -> List[Any]:
+        """The files a drag leaving the window carries out to the OS: the
+        dragged leaf's own `on_drag_out(indices)` answer, as a list. No
+        `on_drag_out` registered for `event["id"]` (or one returning
+        `None`) answers `[]`, which keeps the drag in-window. Called
+        directly rather than through `_invoke_callback`: the native side
+        needs the answer now, so an `async def` callback cannot be
+        awaited for it and is a `TypeError`."""
+        callback = self._registry.get(event["id"], {}).get("on_drag_out")
+        if callback is None:
+            return []
+        # The registry types every callback as returning None; on_drag_out
+        # is the one that answers a value.
+        paths: Any = cast(Callable[..., Any], callback)(event["indices"])
+        if inspect.iscoroutine(paths):
+            paths.close()
+            raise TypeError("on_drag_out must return its paths synchronously, not be `async def`")
+        return [] if paths is None else list(paths)
 
     def _handle_event(self, event: Any) -> None:
         if isinstance(event, dict) and event.get("User") == QUIT_WAKE:
@@ -875,32 +978,46 @@ class App:
 
     def _dispatch_drag_gesture(self, event: Dict[str, Any]) -> bool:
         """`DragGestureWireEvent`'s own wire shape -- flat and tagged by its
-        own `kind` (`"drag_started"`/`"drag_over"`/`"dropped"`), unlike
-        every `_CONTAINER_EVENT_MAP` entry's `{"<Container>": [id,
-        {<variant>: ...}]}` shape, since this event names no single
-        widget's own id at its outer level: `source` is the leaf a
-        `draggable=True` gesture started on, `target` the `drop_target=True`
-        leaf the pointer is currently over (`drag_over`) or released onto
-        (`dropped`). `on_drag_started(detail)` is looked up on `source`;
-        `on_drag_over`/`on_dropped` on `target`, both with `(source,
-        source_detail, target_detail)` -- the dragged leaf's own id and
-        `HitDetail`, plus where on `target` itself the gesture landed (e.g.
-        reordering a `List`'s own backing collection from `source_detail`'s
-        row index to `target_detail`'s -- see `DragGestureWireEvent::Dropped`'s
-        own doc)."""
+        own `kind` (`"drag_started"`/`"drag_over"`/`"dropped"`/
+        `"drag_cancelled"`), unlike every `_CONTAINER_EVENT_MAP` entry's
+        `{"<Container>": [id, {<variant>: ...}]}` shape, since this event
+        names no single widget's own id at its outer level the same way.
+
+        `"drag_started"`'s `id` is the leaf a `draggable=True` gesture
+        started on -- looked up for `on_drag_start(indices)`, `indices`
+        being that leaf's own current multi-selection (or just the pressed
+        row) at arm time. `"drag_over"`'s `id` is the `drop_target=True`
+        leaf the pointer just entered -- looked up for `on_drag_over(
+        target_idx, modifiers)`, `target_idx` the row under the pointer
+        within it (`None` for a `drop_target="widget"` leaf, or a hit with
+        no row address). `"dropped"`'s `target_id` is the same drop-target
+        leaf the gesture ended over -- looked up for `on_drop(source_id,
+        indices, target_idx, modifiers)`, carrying the dragged leaf's own
+        id and its `indices` alongside `target_idx`/`modifiers`.
+        `"drag_cancelled"` (a release over no drop target) has no
+        registered callback of its own yet and always falls through
+        unclaimed, the same as an event none of the three above found a
+        callback for."""
         kind = event.get("kind")
         if kind == "drag_started":
-            callback = self._registry.get(event["source"], {}).get("on_drag_started")
+            callback = self._registry.get(event["id"], {}).get("on_drag_start")
             if callback is None:
                 return False
-            self._invoke_callback(callback, event["source_detail"])
+            self._invoke_callback(callback, event["indices"])
             return True
-        if kind in ("drag_over", "dropped"):
-            callback_name = "on_drag_over" if kind == "drag_over" else "on_dropped"
-            callback = self._registry.get(event["target"], {}).get(callback_name)
+        if kind == "drag_over":
+            callback = self._registry.get(event["id"], {}).get("on_drag_over")
             if callback is None:
                 return False
-            self._invoke_callback(callback, event["source"], event["source_detail"], event["target_detail"])
+            self._invoke_callback(callback, event["target_idx"], event["modifiers"])
+            return True
+        if kind == "dropped":
+            callback = self._registry.get(event["target_id"], {}).get("on_drop")
+            if callback is None:
+                return False
+            self._invoke_callback(
+                callback, event["source_id"], event["indices"], event["target_idx"], event["modifiers"]
+            )
             return True
         return False
 
@@ -1070,3 +1187,26 @@ class App:
             {} if fallback_interval is None else {"fallback_interval": fallback_interval}
         )
         await _aio_run(self.qui, **kwargs)
+
+
+class ShellApp(App):
+    """An `App` that is always wrapped in shell chrome: `view()` renders
+    into the main content, beside an activity bar, a sidebar and an optional
+    tabbed bottom panel.
+
+    `shell` is a mapping: `config` (the `ShellConfig` dict: `title`,
+    `panels`, `bottom_items`, `bottom_panel`, ...), and optionally
+    `sidebar_view`, `bottom_panel_view`, `title_bar_view` and `status_bar_view`
+    (each a `view()`-style callable painted into the sidebar body, under the
+    bottom panel's tab strip, and into the title / status bar -- the config
+    needs `has_title_bar` / `has_status_bar`),
+    `on_shell_event` and `on_bottom_panel_event` (called with the pythonized
+    `ShellEvent` / `BottomPanelEvent`). `app.shell` changes the shell from app
+    code: `show_panel`, `show_bottom_tab`, `toggle_sidebar`,
+    `set_sidebar_visible`, `toggle_bottom_panel`, `set_bottom_panel_visible`.
+    """
+
+    def __init__(self, width: int = 80, height: int = 24, *, shell: Mapping[str, Any], **kwargs: Any) -> None:
+        if "config" not in shell:
+            raise TypeError("ShellApp needs shell={'config': {...}}")
+        super().__init__(width, height, shell=shell, **kwargs)

@@ -230,10 +230,11 @@ impl QuiApp {
         open: impl FnOnce(&mut dyn Backend, &mut NodeAppLogic) -> Result<()>,
     ) -> Result<()> {
         self.guarded(env, |app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             open(backend, app_logic)?;
             app.driver.render();
-            take_pending_error(app.driver.app_mut())?;
+            take_pending_error(app.driver.app_mut().logic_mut())?;
             Ok(())
         })
     }
@@ -247,11 +248,12 @@ impl QuiApp {
         close: impl FnOnce(&mut dyn Backend, &mut NodeAppLogic) -> bool,
     ) -> Result<bool> {
         self.guarded(env, |app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             let closed = close(backend, app_logic);
             if closed {
                 app.driver.render();
-                take_pending_error(app.driver.app_mut())?;
+                take_pending_error(app.driver.app_mut().logic_mut())?;
             }
             Ok(closed)
         })

@@ -215,7 +215,7 @@ TypeScript, by people comfortable with a pre-1.0 API.
 
 ## Status
 
-`0.20.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI and
+`0.21.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI and
 `@quadraui/node` on npm at the same minor version. The docs site tracks
 `develop`. Breaking changes are grouped
 into scheduled minor releases and recorded in `CHANGELOG.md`. What a `0.x`
@@ -261,7 +261,7 @@ tracker.
 
 ```toml
 [dependencies]
-quadraui = { version = "0.20", features = ["tui", "gtk"] }
+quadraui = { version = "0.21", features = ["tui", "gtk"] }
 ```
 
 **Python and Node.js** — `pip install quadraui` and
@@ -423,6 +423,10 @@ Pick the backends you ship; `terminal` is independent of them.
   can export a JSON Schema of its wire format (`quadraui-binding-core`'s
   `export_wire_schema`). No runtime effect; pairs with any backend above,
   or none.
+- `syntax` — tree-sitter syntax highlighting for the app-layer editor
+  (`quadraui::app::EditorWidget::with_language`), via `quadraui-syntax`
+  (Rust and SQL grammars). The parse tree stays in sync on edit, undo and
+  redo; pairs with any backend above, or none.
 
 ## What's in the box
 

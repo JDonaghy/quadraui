@@ -8,8 +8,7 @@
 //! test's own `apply` writes back onto the owned descriptor — re-flattening
 //! the rows the way a host owning the tree would.
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{

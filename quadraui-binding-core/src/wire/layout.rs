@@ -668,6 +668,7 @@ fn layout_sidebar_panel_from_value(
             "content",
             "draggable",
             "drop_target",
+            "drag_payload_kind",
         ],
     )?;
     if let Some(role) = drag_role_from_leaf_value(&context, value)? {
@@ -1469,9 +1470,12 @@ pub mod schema {
         /// Same `"draggable"` flag a leaf's `LeafCommon` carries.
         #[serde(default)]
         pub draggable: Option<bool>,
-        /// Same `"drop_target"` flag a leaf's `LeafCommon` carries.
+        /// Same `"drop_target"` key a leaf's `LeafCommon` carries.
         #[serde(default)]
-        pub drop_target: Option<bool>,
+        pub drop_target: Option<DropTargetValue>,
+        /// Same `"drag_payload_kind"` key a leaf's `LeafCommon` carries.
+        #[serde(default)]
+        pub drag_payload_kind: Option<String>,
         pub content: Box<LayoutNode>,
     }
 
@@ -1552,6 +1556,26 @@ pub mod schema {
         pub live: Option<A11yLiveValue>,
     }
 
+    /// The address scheme a leaf's (or `"sidebar_panel"` chrome's)
+    /// `"drop_target"` wire key names: the bare legacy `true`/`false`, or
+    /// `"rows"`/`"widget"` naming [`crate::wire::value::DropTargetKind`]
+    /// explicitly. Mirrors [`drag_role_from_leaf_value`]'s own accepted
+    /// shape.
+    #[derive(JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DropTargetKindValue {
+        Rows,
+        Widget,
+    }
+
+    /// See [`DropTargetKindValue`].
+    #[derive(JsonSchema)]
+    #[serde(untagged)]
+    pub enum DropTargetValue {
+        Bool(bool),
+        Kind(DropTargetKindValue),
+    }
+
     /// The keys a leaf node carries besides its one widget-kind key.
     #[derive(JsonSchema)]
     pub struct LeafCommon {
@@ -1559,7 +1583,11 @@ pub mod schema {
         #[serde(default)]
         pub draggable: Option<bool>,
         #[serde(default)]
-        pub drop_target: Option<bool>,
+        pub drop_target: Option<DropTargetValue>,
+        /// An arbitrary string tag a binding reads back off the drag this
+        /// leaf starts — see [`crate::wire::value::DragRole::drag_payload_kind`].
+        #[serde(default)]
+        pub drag_payload_kind: Option<String>,
         #[serde(default)]
         pub a11y: Option<LeafA11y>,
         /// Designates this leaf as title-bar content (see

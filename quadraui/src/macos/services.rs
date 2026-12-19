@@ -401,7 +401,18 @@ pub struct MacPlatformServices {
     /// Monotonic counter feeding [`request_identifier`]'s synthetic
     /// identifiers for untagged notifications.
     next_notification_id: Cell<u64>,
+    /// Starts an OS drag-out session from the window's view — installed
+    /// by `macos::run` once the view exists, since the session needs the
+    /// view (its `NSDraggingSource`) and the mouse event driving the
+    /// drag, neither of which this type owns. `None` until then (and for a
+    /// backend with no window, e.g. headless tests), so
+    /// [`PlatformServices::begin_drag_out`] reports `Unsupported`.
+    drag_out_starter: RefCell<Option<DragOutStarter>>,
 }
+
+/// [`MacPlatformServices`]' drag-out session starter — see
+/// [`MacPlatformServices::set_drag_out_starter`].
+pub(crate) type DragOutStarter = Box<dyn Fn(&crate::DragOutPayload) -> ServiceResult<()>>;
 
 impl MacPlatformServices {
     pub fn new() -> Self {
@@ -411,7 +422,16 @@ impl MacPlatformServices {
             notification_categories: RefCell::new(HashMap::new()),
             notification_delegate: RefCell::new(None),
             next_notification_id: Cell::new(0),
+            drag_out_starter: RefCell::new(None),
         }
+    }
+
+    /// Install the function [`PlatformServices::begin_drag_out`] starts
+    /// its OS drag session through. Called once by `macos::run` after it
+    /// creates the window's view; interior-mutable for the same reason as
+    /// [`Self::set_notification_sink`].
+    pub(crate) fn set_drag_out_starter(&self, starter: DragOutStarter) {
+        *self.drag_out_starter.borrow_mut() = Some(starter);
     }
 
     /// Install the sink notification-activation events are delivered
@@ -679,6 +699,23 @@ impl Default for MacPlatformServices {
 impl PlatformServices for MacPlatformServices {
     fn clipboard(&self) -> &dyn Clipboard {
         &self.clipboard
+    }
+
+    /// Starts an `NSDraggingSession` from the window's view carrying
+    /// `items`' files (as file URLs) and text — see
+    /// [`Self::set_drag_out_starter`]. An empty payload is rejected with
+    /// the contract's fixed `PlatformFailure`; no window yet is
+    /// `Unsupported`.
+    fn begin_drag_out(&self, items: crate::DragOutPayload) -> ServiceResult<()> {
+        if items.is_empty() {
+            return Err(BackendError::PlatformFailure {
+                context: "begin_drag_out: empty payload".into(),
+            });
+        }
+        match self.drag_out_starter.borrow().as_ref() {
+            Some(start) => start(&items),
+            None => Err(BackendError::Unsupported),
+        }
     }
 
     fn show_file_open_dialog(&self, opts: FileDialogOptions) -> Option<PathBuf> {
@@ -1267,6 +1304,38 @@ impl Clipboard for MacClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn begin_drag_out_rejects_an_empty_payload() {
+        let svc = MacPlatformServices::new();
+        assert_eq!(
+            svc.begin_drag_out(crate::DragOutPayload::new()),
+            Err(BackendError::PlatformFailure {
+                context: "begin_drag_out: empty payload".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn begin_drag_out_is_unsupported_before_a_view_installs_a_starter() {
+        let svc = MacPlatformServices::new();
+        let payload = crate::DragOutPayload::new().with_files([PathBuf::from("/tmp/a.txt")]);
+        assert_eq!(svc.begin_drag_out(payload), Err(BackendError::Unsupported));
+    }
+
+    #[test]
+    fn begin_drag_out_hands_the_payload_to_the_installed_starter() {
+        let svc = MacPlatformServices::new();
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let record = std::rc::Rc::clone(&seen);
+        svc.set_drag_out_starter(Box::new(move |payload| {
+            record.borrow_mut().push(payload.clone());
+            Ok(())
+        }));
+        let payload = crate::DragOutPayload::new().with_files([PathBuf::from("/tmp/a.txt")]);
+        assert_eq!(svc.begin_drag_out(payload.clone()), Ok(()));
+        assert_eq!(seen.borrow().as_slice(), &[payload]);
+    }
 
     #[test]
     fn platform_name_is_macos() {

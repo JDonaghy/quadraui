@@ -10,7 +10,7 @@ Run against a built wheel/extension, e.g.:
 
 import pytest
 
-from quadraui import InternalError, InvalidDescriptorError, QuiApp
+from quadraui import InternalError, InvalidDescriptorError, QuiApp, describe_key_binding
 
 _CTRL = {"shift": False, "ctrl": True, "alt": False, "cmd": False}
 
@@ -167,3 +167,18 @@ def test_unregister_all_global_shortcuts_raises_internal_error_on_this_binding()
     app = QuiApp(10, 10)
     with pytest.raises(InternalError):
         app.unregister_all_global_shortcuts()
+
+
+def test_describe_key_binding_names_a_universal_file_manager_verb():
+    assert describe_key_binding("Rename") == "Rename"
+    assert describe_key_binding("MoveToTrash") == "Move to Trash"
+    assert describe_key_binding("Save") == "Save"
+
+
+def test_describe_key_binding_is_none_for_a_literal():
+    assert describe_key_binding({"Literal": "<C-p>"}) is None
+
+
+def test_describe_key_binding_rejects_an_unknown_variant():
+    with pytest.raises(InvalidDescriptorError):
+        describe_key_binding("NotARealBinding")

@@ -361,7 +361,7 @@ const INLINE_LEAF_CASES: Array<{
     tree: {
       row: [{ id: "ni:1", number_input: { id: "ni:1", min: 0.0, max: 100.0, value: 42.0 } }],
     },
-    events: [{ MouseDown: { button: "Left", position: { x: 38.0, y: 0.0 }, modifiers: {} } }],
+    events: [{ MouseDown: { button: "Left", position: { x: 37.5, y: 1.5 }, modifiers: {} } }],
     expected: [
       { FocusChanged: "ni:1" },
       ["ni:1", { NumberChanged: { id: "ni:1", value: 43 } }],

@@ -50,16 +50,27 @@ pub struct EditorPaintOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum EditorHit {
-    /// Click landed on a text position. `line` is the buffer line index
-    /// (always accurate — row height is uniform on every backend).
+    /// Click landed on a text position.
     ///
-    /// From [`EditorLayout::hit_test`], `col` is the cell column under
-    /// the point (`(x - text_bounds.x) / cell_width`, plus `scroll_left`),
-    /// which knows nothing of the row's text. The editor's own pointer
-    /// events carry the text column instead, resolved against the painted
+    /// From [`EditorLayout::hit_test`] alone, `line` is a view-row index
+    /// (`scroll_top + row`) — accurate only while wrap and folds are
+    /// off, since `scroll_top` then indexes buffer lines one-for-one.
+    /// Once either is on, `scroll_top` indexes the wrap/fold row plan
+    /// instead, so a hit on any row below a wrapped line or a closed
+    /// fold needs translating through that plan to land on the right
+    /// buffer line. `EditorLayout::resolve` (the path every pointer
+    /// event actually takes) does that translation using
+    /// `editor.lines[row].line_idx`; call `hit_test` directly only when
+    /// wrap and folds are both known to be off.
+    ///
+    /// `col` is the cell column under the point
+    /// (`(x - text_bounds.x) / cell_width`, plus `scroll_left`), which
+    /// knows nothing of the row's text. The editor's own pointer events
+    /// carry the text column instead, resolved against the painted
     /// glyphs by [`EditorLayout::col_at_x`].
     BufferPos { line: usize, col: usize },
-    /// Click landed in the gutter region.
+    /// Click landed in the gutter region. `line_idx` has the same
+    /// view-row caveat as [`EditorHit::BufferPos`]'s `line`.
     Gutter { line_idx: usize, gutter_col: usize },
     /// Click landed on the vertical scrollbar track.
     VScrollbar,
@@ -97,13 +108,15 @@ pub struct EditorLayout {
 }
 
 impl EditorLayout {
-    /// Resolve an absolute point to an editor zone with buffer-relative
-    /// positions.
+    /// Resolve an absolute point to an editor zone with a view-row
+    /// `line`/`line_idx` — see [`EditorHit::BufferPos`] for why that
+    /// isn't a buffer line once wrap or a closed fold is in play, and
+    /// `EditorLayout::resolve` for the path that corrects it.
     ///
-    /// Zone classification (gutter / scrollbar / text-area) and the
-    /// resolved `line` are always accurate. The `col` on the returned
-    /// [`EditorHit::BufferPos`] is the cell column under the point; the
-    /// text column under it is [`Self::col_at_x`].
+    /// Zone classification (gutter / scrollbar / text-area) is always
+    /// accurate. The `col` on the returned [`EditorHit::BufferPos`] is
+    /// the cell column under the point; the text column under it is
+    /// [`Self::col_at_x`].
     pub fn hit_test(&self, x: f32, y: f32) -> EditorHit {
         if x < self.bounds.x
             || x >= self.bounds.x + self.bounds.width

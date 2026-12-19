@@ -52,6 +52,22 @@ def _payload(ui):
     return ui.find(id="t", role="data_table")
 
 
+def test_row_height_and_cell_padding_x_reach_the_descriptor():
+    payload = _payload(_ui(row_height=28, cell_padding_x=8))
+    assert payload["row_height"] == 28
+    assert payload["cell_padding_x"] == 8
+    plain = _payload(_ui())
+    assert plain.get("row_height") is None
+    assert plain.get("cell_padding_x") is None
+
+
+def test_cell_padding_x_insets_a_cells_text_by_that_many_cells_on_a_terminal():
+    def at(**kwargs):
+        return _ui(**kwargs).locate_all("alice")[0][0]
+
+    assert at(cell_padding_x=2) - at(cell_padding_x=0) == 2
+
+
 def test_every_field_reaches_the_descriptor():
     footer = _row("total", "180")
     ui = _ui(
@@ -161,6 +177,17 @@ def test_right_click_fires_on_context_menu():
     ui.dispatch({"MouseDown": {"button": "Right", "position": position, "modifiers": {}}})
     ui.dispatch({"MouseUp": {"button": "Right", "position": position}})
     assert [idx for idx, _ in seen] == [1]
+    assert set(seen[0][1]) >= {"x", "y"}
+
+
+def test_right_click_on_the_header_fires_on_header_context_menu():
+    seen = []
+    ui = _ui(on_header_context_menu=lambda col, position: seen.append((col, position)))
+    x, y = ui.locate_all("Age in years")[0]
+    position = {"x": float(x), "y": float(y)}
+    ui.dispatch({"MouseDown": {"button": "Right", "position": position, "modifiers": {}}})
+    ui.dispatch({"MouseUp": {"button": "Right", "position": position}})
+    assert [col for col, _ in seen] == [1]
     assert set(seen[0][1]) >= {"x", "y"}
 
 

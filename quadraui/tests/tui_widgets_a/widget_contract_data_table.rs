@@ -7,8 +7,7 @@
 //! `Interactive::handle`, and comes back out as the `DataTableEvent` this
 //! test's own `apply` writes back onto the owned descriptor.
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{

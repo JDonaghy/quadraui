@@ -61,6 +61,110 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-19
+### Added
+- `quadraui-vim` now implements the `[count]["x]operator[count]motion`
+  grammar for the `d`/`y` operators and their shortcuts (`x`/`X`/`D`/`Y`),
+  plus `p`/`P`/`gp`/`gP`, composing with every motion `quadraui-vim`
+  already ported. Registers go through `quadraui_text::RegisterStore`
+  (unnamed `"`, numbered `0`-`9` shifting on delete, `a`-`z`/`A`-`Z`
+  append, `_` blackhole, `-` small delete, `+`/`*` mirrored via
+  `Effect::ClipboardSet`/`ClipboardGet`) (#1941).
+- `quadraui_text::RegisterStore` gains `set_register_blockwise` and
+  `is_register_blockwise`, default methods that fall back to a charwise
+  write and no flag, so existing stores keep compiling (#1942). This lands
+  the shared primitive ahead of `quadraui-vim`'s own blockwise-register
+  Visual mode support, which depends on it.
+- `compose::Chat`, `ChatTurn` and `ChatRole` serialize and deserialize (and derive `JsonSchema` under the `schema` feature), and `"chat"` joins the `widget_kinds!` table, so a binding can send a chat panel as a wire descriptor. Only `id` is required on the wire; every other field defaults to what `Chat::new` gives. `quadraui-binding-core` gains `chat_apply`, which stores a `ChatEvent` write-back on a chat descriptor through `Chat::apply`.
+- `shell_adapter::shell_app_logic` returns a `ShellApp` wrapped in its shell chrome as a `ShellHost` (an `AppLogic` that also hands back the wrapped app), and `ShellApp::extra_tab_stops` lets the main content take part in Tab cycling (#3424).
+- `Icon::codicon("sparkle")` — the bundled font's sparkle glyph (an AI-assistant icon), now reachable by name.
+- `RadioGroup::inline` (default `false`) lays the options out on one row, left to right, instead of one per row; works standalone and embedded in `Form` on pixel backends and TUI, through the same layout that feeds paint, hit-testing and key routing. Present in the wire format, `wire.pyi` and `wire.d.ts` (#3467).
+- `RadioGroup`'s pixel marker is now a compact ring (about two thirds of the row, centred) with an inner dot when selected, instead of a row-high disc; options and `Form` measure from the same size (#3467).
+- `Form`'s embedded `NumberInput` now tints the hovered or pressed `-`/`+` stepper on pixel backends and TUI, and a standalone `NumberInput` does the same; the form publishes each stepper as its own sub-region, so hover and press come from `PaintEnv` with no descriptor field (#3468).
+- `AppLogic::take_injected_events` and `ShellApp::take_injected_events` (default: none) let an app queue events — such as the key press an Edit-menu command stands for — that the runner routes through the normal pipeline (focused-widget routing, then `handle`) after each dispatched event, bounded to eight rounds. The db_client showcase's Edit menu now uses it (#3469).
+- `ShellApp::take_requested_shell_ops` lets an app ask the shell to show, hide or toggle its sidebar and bottom panel (`ShellRequest`), applied by the shell adapter after every `handle` and `tick`; `ShellView::show_sidebar` completes the show/hide pair (#3476).
+- `ShellLayout::main_content_clear_of_grip` returns the main content bounds without the rows the bottom panel's resize grip covers, so a host does not paint widgets where a click starts a panel resize (#3476).
+- New `quadraui` crate feature `syntax` (enables `quadraui-editor/syntax`): `app::EditorWidget::with_language(SyntaxLanguage)` attaches tree-sitter highlighting from `quadraui-syntax` to the session's document and feeds its per-line spans into the `Editor` descriptor, mapping each highlight's scope name (`keyword`, `string`, …) to a colour through `Theme` rather than a literal colour; `with_highlighter` still overrides it when both are set (#3484).
+- `quadraui::app::EditorWidget::new_with_undo_kind` lets a host pick the document's undo backend (`quadraui_editor::UndoKind::Linear`, `EditorWidget::new`'s existing default, or `Tree`, which keeps every branch reachable — including one a later edit abandons — through the built-in `:` command line's new `:earlier`/`:later` step-count form); `quadraui-py`'s and `quadraui-node`'s `Document`/`CodeEditorHandle` expose the same choice as `undo="linear" | "tree"` (#3485).
+- `quadraui-vim` now implements the change/substitute (`c`/`cc`/`C`/`s`/`S`),
+  replace-char (`r{char}`/`r<CR>`), case (`~`/`g~`/`gu`/`gU`/`g?` and their
+  doubled forms), shift (`<`/`>`/`<<`/`>>`, with `=` emitting a host
+  `Effect::HostCommand` instead of reindenting itself) and join (`J`/`gJ`)
+  operators, each wrapped in exactly one undo group (#3491).
+- `quadraui-vim` now composes every operator (`d`/`c`/`y`/`<`/`>`/`g~`/`gu`/
+  `gU`/`g?`) with `i`/`a` + a text object (`diw`, `daw`, `ci"`, `da(`, `dit`,
+  `yap`, `d2aw`, …), applying vim's inclusive/exclusive and
+  linewise-promotion rules the same way a motion's range does (#3492).
+- `quadraui-vim` now implements `Ctrl-A`/`Ctrl-X` number increment/decrement
+  with a count (`5<C-a>`), decimal/`0x` hex/`0b` binary/octal per
+  `'nrformats'`, negative numbers, the first number at or after the cursor
+  on the line, leading-zero width preservation, and cursor landing on the
+  last digit (#3493).
+- `quadraui-vim` now implements search motions on top of its ported
+  `vim_regex`: `/`, `?`, `n`, `N`, `*`, `#`, `g*`, `g#`, search offsets
+  (`/pat/e+1`), `'ignorecase'`/`'smartcase'`/`'wrapscan'` from
+  `HostContext`, word-bounded `*`/`#` search, and `d`/`y`/`c`/… composed
+  with a search as an operator's own motion (`d/pat<CR>`, `dn`). A host
+  with its own command-line UI (a `/`/`?` prompt widget that already
+  collects the typed pattern) calls `VimEngine::submit_search` directly
+  instead of replaying the text key by key (#3497).
+- `quadraui-vim` now implements undo/redo (`u`, `Ctrl-R`, `U` with counts,
+  as `Effect::Undo`/`Effect::Redo` — undo storage itself still lives in a
+  host's own document), scroll and screen motions (`Ctrl-D`/`Ctrl-U`/
+  `Ctrl-F`/`Ctrl-B`/`Ctrl-E`/`Ctrl-Y`/`H`/`M`/`L`/`zt`/`zz`/`zb`/`z<CR>`/
+  `z.`/`z-`, reading `HostContext::viewport_rows` and keeping `j`/`k`
+  fold-aware through `HostContext::fold_query`), and routes `:`, `gd`,
+  `gr`, `g@{motion}` and `Ctrl-W{cmd}` to a host as `Effect::HostCommand`.
+  `quadraui::app::EditorWidget` no longer runs vim's `u`/`Ctrl-R` against
+  the document itself — `VimEngine` now binds them (#3498).
+- `quadraui_vim::VimEngine` exposes `scroll_top()`/`set_scroll_top()`, and
+  `quadraui_editor::Keymap` grew `sync_viewport()`/`scroll_top()` (a
+  no-op/`None` default, overridden by `VimKeymap`), so `Editor::handle_key`
+  keeps a view's `scroll_top`/viewport row count and the vim engine's own
+  viewport in sync in both directions — a host's mouse wheel or scrollbar
+  drag is visible to `H`/`M`/`L`/`Ctrl-D`/…, and `zt`/`zz`/`zb`/`Ctrl-E`/
+  `Ctrl-Y` now move something a host actually renders.
+- A `FilesDropped` whose drop position lands on a leaf marked `"drop_target": "rows"` now also dispatches a `FilesDroppedTargetWireEvent{target_id, target_idx}`, resolved by hit-testing the painted frame (#3503).
+- A row drag that leaves the window now asks the app for the files its rows stand for (`EventSink::drag_out_paths`, Python `on_drag_out(indices) -> list[path]` on `Table`/`TreeTable`/`List`/`Tree`/`IconGrid`/`TabBar`) and hands them to `PlatformServices::begin_drag_out`, which macOS now implements as a real `NSDraggingSession` — drag rows out to Finder (#3504).
+- `KeyBinding` gained 14 universal file-manager verbs (`Rename`, `MoveToTrash`, `Properties`, `NavigateBack`, `NavigateUp`, `OpenItem`, `Refresh`, `NewTab`, `CloseTab`, `NextTab`, `PrevTab`, `NewFolder`, `GoToLocation`, `ToggleHidden`), each resolving and rendering platform-appropriately like the existing `Save`/`Copy`/… variants, plus a `KeyBinding::describe()` method returning a short human-readable verb name for every universal variant (#3505).
+- `EditorWidget::descriptor` now consults the session's `View::wrap()` state
+  and builds one `EditorLine` per visual row from `quadraui_editor`'s
+  `visible_rows` plan, so a long buffer line soft-wraps into several
+  on-screen rows (each flagged `is_wrap_continuation`/`segment_col_offset`)
+  instead of running off the viewport's right edge unseen (#3534).
+
+### Changed
+- A leaf's `"drop_target"` wire key now also accepts `"rows"`/`"widget"` (a bare `true`/`false` still means `"widget"`), and leaves gain a `"drag_payload_kind"` string tag; `DragGestureWireEvent` is reshaped to `DragStarted{id, indices}`, `DragOver{id, target_idx, modifiers}`, `Dropped{source_id, indices, target_id, target_idx, modifiers}` and a new `DragCancelled{id}`, where `indices` is the dragged widget's full multi-selection when the pressed row is already selected, else just that row (#3500).
+
+### Fixed
+- `Canvas`'s TUI painter now blends a `TextRun`/`StyledTextRun` cell's background into whatever solid fill is already recorded there (a `Rect`/`RoundedRect` painted underneath it), instead of always painting `theme.background` — text over its own card/header fill no longer shows a mismatched-colour patch behind every character (#3462).
+- `RichTextPopup` and `ComboBox`'s dropdown list now paint a drop shadow
+  (`PaintSurface::surface_draw_shadow`, driven by `Style::shadow_elevation`
+  — already shipped and already used by `Dialog`/`ContextMenu`/`Palette`/
+  `Toast`/`Tooltip`) instead of a flat, unshadowed panel — the two overlay
+  primitives that gap missed. Both also now report the shadow's bleed
+  through `Primitive::paint_bleed`, so the host widens their paint clip
+  the same way every other elevated overlay already does. TUI is
+  unaffected (`surface_draw_shadow` is a `PaintSurface`-only default
+  method; TUI's `CellSurface` path has no shadow concept, consistent with
+  every other overlay). Both panels keep their existing sharp corners —
+  this change is scoped to the shadow only, not a visual redesign (#3464).
+- A pixel-backend `NumberInput` now lays its `-`/`+` steppers out as two square buttons beside the text, with each glyph centred, instead of a 3-pixel stacked column the user could neither see nor click; `Form`'s number field measures room for them. Cell-grid layout is unchanged.
+- The resize cursor no longer sticks after the pointer leaves a `Split` divider, a `MultiSectionView` divider drag, or the shell's sidebar divider; each hands back the default arrow.
+- A TUI `NumberInput` three rows tall now hit-tests its `+` and `-` where they are painted, side by side on the middle row; clicking `+` there used to step the value down (#3468).
+- A `ButtonSize::Large` child of a `ToolbarButton::Group` now stacks its icon
+  above its label into its own two rows on TUI, the same shape a top-level
+  `Large` action already gets, instead of always falling back to the
+  single-row fit a group previously painted every child's content into
+  regardless of size (#3526). This still stacks when the `Group` also
+  carries a `caption`: the caption paints on its own row below the stacked
+  pair instead of displacing it. `Toolbar::measure`'s cell-grid arm now
+  reports a 2-row natural height for a `Group` holding a `Large` child (the
+  same way it already does for a captioned `Group`'s own caption row), and
+  3 rows when a single `Group` has both; a bar given fewer rows than it
+  needs falls back gracefully — first dropping the caption, then the
+  stacking itself.
+
 ## [0.20.0] - 2026-12-14
 ### Added
 - `Icon::codicon("list-unordered")` — a verified list-view glyph, confirmed

@@ -50,7 +50,12 @@ gtk-ext = ["gtk"]
 # `tui-images` adds the image decoder the TUI `image` leaf paints Kitty
 # graphics and the half-block mosaic from; without it every image paints
 # its `fallback_text`, even on a Kitty-protocol terminal.
-quadraui = { path = "../quadraui", features = ["tui", "tui-images"] }
+# `syntax` wires `CodeEditorHandle`'s `language` argument to a real
+# `quadraui_syntax` tree-sitter highlighter (`EditorWidget::with_language`)
+# rather than a value accepted and ignored -- same unconditional shape as
+# `tui`/`tui-images` above, no separate JS-visible flag. Mirrors
+# `quadraui-py/Cargo.toml`'s own reasoning for the same line.
+quadraui = { path = "../quadraui", features = ["tui", "tui-images", "syntax"] }
 # The language-neutral interaction engine (hit testing, semantic event
 # synthesis, text-input/drag controllers, the retained descriptor model,
 # render -> frame assembly) this binding is a thin napi-rs leaf over. See
@@ -63,6 +68,15 @@ quadraui-binding-core = { path = "../quadraui-binding-core" }
 # `quadraui/Cargo.toml` depends on, so it's always the same crate, never a
 # second copy.
 quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
+# `code_editor.rs`'s own dependency, not `quadraui`'s re-export: resolving
+# `CodeEditorHandle`'s `language` string to a `SyntaxLanguage`
+# (`from_language_id`/`from_name`) needs this crate directly. Default
+# features (every grammar this crate ships, not just the `rust`+`sql` pair
+# `quadraui`'s own `syntax` feature compiles in for its demo) -- a
+# general-purpose binding's `language` should cover whatever a host's file
+# is in, not just the grammars one in-tree example exercises. Mirrors
+# `quadraui-py/Cargo.toml`'s own reasoning for the same line.
+quadraui-syntax = { version = "0.1.0", path = "../quadraui-syntax" }
 # `napi4` is the lowest N-API version with `ThreadsafeFunction` support.
 # `QuiApp.waker` deliberately does not use one -- its `SharedWaker` payload
 # only ever needs to cross into a plain queue a later `step()` drains, not

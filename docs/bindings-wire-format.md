@@ -502,7 +502,10 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`Chart`](#wire-chart)
 - [`ChartEvent`](#wire-chartevent)
 - [`ChartKind`](#wire-chartkind)
+- [`Chat`](#wire-chat)
 - [`ChatEvent`](#wire-chatevent)
+- [`ChatRole`](#wire-chatrole)
+- [`ChatTurn`](#wire-chatturn)
 - [`Checkbox`](#wire-checkbox)
 - [`ClassValue`](#wire-classvalue)
 - [`Color`](#wire-color)
@@ -546,6 +549,8 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`DragGestureWireEvent`](#wire-draggesturewireevent)
 - [`DrawOp`](#wire-drawop)
 - [`DropEdge`](#wire-dropedge)
+- [`DropTargetKindValue`](#wire-droptargetkindvalue)
+- [`DropTargetValue`](#wire-droptargetvalue)
 - [`DualModePaletteAction`](#wire-dualmodepaletteaction)
 - [`Editor`](#wire-editor)
 - [`EditorCursor`](#wire-editorcursor)
@@ -557,6 +562,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`EditorStyledSpan`](#wire-editorstyledspan)
 - [`EmptyBody`](#wire-emptybody)
 - [`FieldKind`](#wire-fieldkind)
+- [`FilesDroppedTargetWireEvent`](#wire-filesdroppedtargetwireevent)
 - [`FindReplaceClickTarget`](#wire-findreplaceclicktarget)
 - [`FindReplaceEvent`](#wire-findreplaceevent)
 - [`FindReplaceField`](#wire-findreplacefield)
@@ -807,6 +813,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_DataTableEventSelectionSet`](#wire-_datatableeventselectionset)
 - [`_DiffViewEventPaneFocused`](#wire-_diffvieweventpanefocused)
 - [`_DiffViewEventScrolled`](#wire-_diffvieweventscrolled)
+- [`_DragGestureWireEventDragCancelled`](#wire-_draggesturewireeventdragcancelled)
 - [`_DragGestureWireEventDragOver`](#wire-_draggesturewireeventdragover)
 - [`_DragGestureWireEventDragStarted`](#wire-_draggesturewireeventdragstarted)
 - [`_DragGestureWireEventDropped`](#wire-_draggesturewireeventdropped)
@@ -1690,12 +1697,60 @@ Chart visualisation kind.
 
 Alias for `"Sparkline" | "Line" | "Bar" | "BarGrouped"`.
 
+<a id="wire-chat"></a>
+#### `Chat`
+
+A chat overlay: a 1-row status strip at the top, a scrollable transcript in the middle, an optional hint row and a multi-line input with a Send/Stop segment at the bottom.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `busy` | `boolean` | no | Whether a generation is in flight: shows the spinner and turns the Send segment into Stop. |
+| `collapsed_turns` | `number[]` | no | Transcript indices of the collapsed turns. |
+| `focused_turn` | `number \| null` | no | The transcript's keyboard focus cursor: `Some(turn)` while `Tab` or a transcript click parked focus on a turn. |
+| `has_focus` | `boolean` | no | Whether this chat panel currently holds keyboard focus, distinct from `Self::input_has_focus` (which arbitrates focus *within* the panel, between the composer and a focused transcript turn). |
+| `hint` | `StyledText \| null` | no | The persistent hint row above the input; `None` omits the row. |
+| `id` | `WidgetId` | yes |  |
+| `input_anchor` | `[number, number] \| null` | no | The input selection's fixed end, if a selection is active. |
+| `input_cursor` | `[number, number]` | no | The input caret, as a logical `(line, char column)`. |
+| `input_has_focus` | `boolean` | no | Whether the input shows its caret. |
+| `input_lines` | `string[]` | no | The input buffer's logical lines; never empty. |
+| `input_rows` | `[number, number]` | no | The input box's auto-grow `(min, max)` visual row clamp. |
+| `input_scroll_offset` | `number` | no | First visible visual row of the input box. |
+| `model_label` | `string` | no | The model chip in the status strip; empty for none. |
+| `scrollbar_width` | `number \| null` | no | Fixed scrollbar track width, or `None` for one line height. |
+| `spinner_frame` | `number` | no | The spinner's animation frame. |
+| `status` | `StyledText` | no | The status-strip context label (e.g. |
+| `stuck_to_bottom` | `boolean` | no | Whether the transcript follows its tail. |
+| `submit_on_enter` | `boolean` | no | Whether plain `Enter` submits (and `Shift+Enter` breaks the line). |
+| `transcript` | `ChatTurn[]` | no | The transcript, oldest turn first. |
+| `transcript_scroll_top` | `number` | no | First visible wrapped transcript row, while not following the tail. |
+| `turn_summaries` | `Record<string, unknown>` | no | Per-turn summary-line overrides, keyed by transcript index. |
+
 <a id="wire-chatevent"></a>
 #### `ChatEvent`
 
 What a `Chat` reports.
 
 Alias for `("Cancelled" | "StopRequested") | _ChatEventDict`.
+
+<a id="wire-chatrole"></a>
+#### `ChatRole`
+
+Role of a chat participant.
+
+Alias for `"User" | "Assistant" | "System"`.
+
+<a id="wire-chatturn"></a>
+#### `ChatTurn`
+
+A single turn in the chat transcript.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `line_scales` | `number[]` | no | Per-line font-scale factors, parallel to the logical lines in `text`. |
+| `role` | `ChatRole` | yes |  |
+| `text` | `StyledText` | yes |  |
+| `timestamp_unix` | `number \| null` | no | Unix epoch seconds; `None` when not recorded. |
 
 <a id="wire-checkbox"></a>
 #### `Checkbox`
@@ -2150,9 +2205,9 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 <a id="wire-draggesturewireevent"></a>
 #### `DragGestureWireEvent`
 
-Wire-shaped drag-gesture event `crate::engine::InteractionEngine::handle` dispatches through `crate::engine::EventSink::dispatch_drag_gesture`, a default method on that trait: it defaults to ignoring the event and reporting `quadraui::Reaction::Continue`, so every existing `crate::engine::EventSink` impl keeps compiling unchanged until a binding deliberately overrides it to thread this to its own callback. Derives `Serialize` only, not `Deserialize`: `HitDetail` — the shape every `*_detail` field below reuses rather than inventing a second drag-specific hit description — has no `Deserialize` of its own either, since neither type has a reverse (host -> engine) decode path.
+Wire-shaped drag-gesture event `crate::engine::InteractionEngine::handle` dispatches through `crate::engine::EventSink::dispatch_drag_gesture`, a default method on that trait: it defaults to ignoring the event and reporting `quadraui::Reaction::Continue`, so every existing `crate::engine::EventSink` impl keeps compiling unchanged until a binding deliberately overrides it to thread this to its own callback. `modifiers` is always `GestureDrag::modifiers`'s own frozen snapshot — the arming `MouseDown` is the only point in a gesture's lifetime a backend reports modifier state, so a continuation or ending event carries whatever was held down at the start, never a later change; on TUI that is only ever what SGR mouse reporting carries (Shift/Alt/Ctrl, never `cmd`). Derives `Serialize` only, not `Deserialize`: this crate has no reverse (host -> engine) decode path for it.
 
-Alias for `_DragGestureWireEventDragStarted | _DragGestureWireEventDragOver | _DragGestureWireEventDropped`.
+Alias for `_DragGestureWireEventDragStarted | _DragGestureWireEventDragOver | _DragGestureWireEventDropped | _DragGestureWireEventDragCancelled`.
 
 <a id="wire-drawop"></a>
 #### `DrawOp`
@@ -2167,6 +2222,20 @@ Alias for `"PopClip" | _DrawOpDict`.
 Cardinal direction for a split drop.
 
 Alias for `"Left" | "Right" | "Top" | "Bottom"`.
+
+<a id="wire-droptargetkindvalue"></a>
+#### `DropTargetKindValue`
+
+The address scheme a leaf's (or `"sidebar_panel"` chrome's) `"drop_target"` wire key names: the bare legacy `true`/`false`, or `"rows"`/`"widget"` naming `crate::wire::value::DropTargetKind` explicitly. Mirrors `drag_role_from_leaf_value`'s own accepted shape.
+
+Alias for `"rows" | "widget"`.
+
+<a id="wire-droptargetvalue"></a>
+#### `DropTargetValue`
+
+See `DropTargetKindValue`.
+
+Alias for `boolean | DropTargetKindValue`.
 
 <a id="wire-dualmodepaletteaction"></a>
 #### `DualModePaletteAction`
@@ -2321,6 +2390,16 @@ Empty-state body. Rendered centered (cross-axis) and vertically centered (main-a
 The input variant carried by a `FormField`.
 
 Alias for `("Label" | "Button") | _FieldKindDict`.
+
+<a id="wire-filesdroppedtargetwireevent"></a>
+#### `FilesDroppedTargetWireEvent`
+
+Extra routing info a `quadraui::UiEvent::FilesDropped` resolves to when its drop position lands on a leaf whose `drag_roles` marks `crate::wire::DropTargetKind::Rows` — `InteractionEngine::handle` dispatches this through `EventSink::dispatch_files_dropped_target`, alongside (never instead of) the plain `FilesDropped` `EventSink::dispatch` call for the same drop. `quadraui::UiEvent::FilesDropped` carries no `target_id`/`target_idx` field of its own — adding one there would break every existing downstream `match` over `quadraui::UiEvent` (vimcode, coord-tui) — so this is reported as its own wire shape instead.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `target_id` | `WidgetId` | yes | The leaf the drop landed on. |
+| `target_idx` | `number \| null` | no | The row under the drop position within `Self::target_id`, or `None` when the drop landed on the leaf but not on a specific row (e.g. |
 
 <a id="wire-findreplaceclicktarget"></a>
 #### `FindReplaceClickTarget`
@@ -2679,7 +2758,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 The key combination to bind.
 
-Alias for `("Save" | "Open" | "New" | "Close" | "Copy" | "Cut" | "Paste" | "Find" | "Replace" | "Quit" | "Undo" | "Redo" | "SelectAll") | _KeyBindingDict`.
+Alias for `("Save" | "Open" | "New" | "Close" | "Copy" | "Cut" | "Paste" | "Find" | "Replace" | "Quit" | "Undo" | "Redo" | "SelectAll" | "Rename" | "MoveToTrash" | "Properties" | "NavigateBack" | "NavigateUp" | "OpenItem" | "Refresh" | "NewTab" | "CloseTab" | "NextTab" | "PrevTab" | "NewFolder" | "GoToLocation" | "ToggleHidden") | _KeyBindingDict`.
 
 <a id="wire-labelalign"></a>
 #### `LabelAlign`
@@ -2767,6 +2846,7 @@ A widget leaf: an `id` plus exactly one widget-kind key holding that kind's desc
 | `canvas` | `Canvas` | no |  |
 | `cell_grid` | `CellGrid` | no |  |
 | `chart` | `Chart` | no |  |
+| `chat` | `Chat` | no |  |
 | `checkbox` | `Checkbox` | no |  |
 | `class` | `ClassValue \| null` | no |  |
 | `combo_box` | `ComboBox` | no |  |
@@ -2776,8 +2856,9 @@ A widget leaf: an `id` plus exactly one widget-kind key holding that kind's desc
 | `data_table` | `DataTable` | no |  |
 | `date_picker` | `DatePicker` | no |  |
 | `diff_view` | `DiffView` | no |  |
+| `drag_payload_kind` | `string \| null` | no | An arbitrary string tag a binding reads back off the drag this leaf starts — see `crate::wire::value::DragRole::drag_payload_kind`. |
 | `draggable` | `boolean \| null` | no |  |
-| `drop_target` | `boolean \| null` | no |  |
+| `drop_target` | `DropTargetValue \| null` | no |  |
 | `editor` | `Editor` | no |  |
 | `find_replace` | `FindReplacePanel` | no |  |
 | `form` | `Form` | no |  |
@@ -2897,8 +2978,9 @@ The sibling keys every node dict may carry.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `content` | `LayoutNode` | yes |  |
+| `drag_payload_kind` | `string \| null` | no | Same `"drag_payload_kind"` key a leaf's `LeafCommon` carries. |
 | `draggable` | `boolean \| null` | no | Same `"draggable"` flag a leaf's `LeafCommon` carries. |
-| `drop_target` | `boolean \| null` | no | Same `"drop_target"` flag a leaf's `LeafCommon` carries. |
+| `drop_target` | `DropTargetValue \| null` | no | Same `"drop_target"` key a leaf's `LeafCommon` carries. |
 | `id` | `string` | yes |  |
 | `toolbar` | `Toolbar \| null` | no |  |
 | `toolbar_height` | `number \| null` | no |  |
@@ -3499,6 +3581,7 @@ Declarative description of a standalone radio group.
 | --- | --- | --- | --- |
 | `focused` | `boolean` | no | Whether this group currently holds keyboard focus. |
 | `id` | `WidgetId` | yes |  |
+| `inline` | `boolean` | no | Lay the options out on one row, left to right, instead of stacking them one per row — `( ) SQLite (•) Postgres ( ) MySQL`. |
 | `options` | `RadioOption[]` | yes |  |
 | `selected` | `number \| null` | no | Index into `RadioGroup::options` that is both the current selection and the keyboard cursor. |
 
@@ -3539,6 +3622,7 @@ A flat render frame: one optional descriptor per widget kind.
 | `canvas` | `Canvas \| null` | no |  |
 | `cell_grid` | `CellGrid \| null` | no |  |
 | `chart` | `Chart \| null` | no |  |
+| `chat` | `Chat \| null` | no |  |
 | `checkbox` | `Checkbox \| null` | no |  |
 | `combo_box` | `ComboBox \| null` | no |  |
 | `command_center` | `CommandCenter \| null` | no |  |
@@ -4783,7 +4867,7 @@ Alias for `string`.
 
 Every leaf widget kind key a layout-tree leaf node may carry.
 
-Alias for `"activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller"`.
+Alias for `"activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller"`.
 
 <a id="wire-widgetstatesnapshot"></a>
 #### `WidgetStateSnapshot`
@@ -5286,42 +5370,52 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `scroll_offset` | `number` | yes |  |
 
-<a id="wire-_draggesturewireeventdragover"></a>
-#### `_DragGestureWireEventDragOver`
+<a id="wire-_draggesturewireeventdragcancelled"></a>
+#### `_DragGestureWireEventDragCancelled`
 
-The pointer moved onto a NEW leaf `drag_roles` marks `crate::wire::DragRole::drop_target` while the gesture above is still armed — dispatched once per target change (including back to the same leaf under a different `HitDetail`, e.g. a different `List` row), never on every `MouseMoved` pixel that lands on the unchanged target.
+The gesture ended (`MouseUp`) with no valid drop target under the pointer — the counterpart of `Self::Dropped` for a drag released over nothing, so a host can clear whatever "dragging" affordance it painted for `id` without having to infer "no `Dropped` arrived" itself.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `id` | `WidgetId` | yes |  |
+| `kind` | `"drag_cancelled"` | yes |  |
+
+<a id="wire-_draggesturewireeventdragover"></a>
+#### `_DragGestureWireEventDragOver`
+
+The pointer moved onto a NEW leaf `drag_roles` marks `crate::wire::DragRole::drop_target` while the gesture above is still armed — dispatched once per target change (including back to the same leaf under a different row), never on every `MouseMoved` pixel that lands on the unchanged target. `target_idx` is the row under the pointer within `id`, or `None` when the hit has no row address (a `crate::wire::DropTargetKind::Widget` target, or any other non-row sub-part).
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `WidgetId` | yes |  |
 | `kind` | `"drag_over"` | yes |  |
-| `source` | `WidgetId` | yes |  |
-| `source_detail` | `HitDetail` | yes |  |
-| `target` | `WidgetId` | yes |  |
-| `target_detail` | `HitDetail` | yes |  |
+| `modifiers` | `Modifiers` | yes |  |
+| `target_idx` | `number \| null` | no |  |
 
 <a id="wire-_draggesturewireeventdragstarted"></a>
 #### `_DragGestureWireEventDragStarted`
 
-A `MouseDown` landed on a leaf `crate::engine::InteractionEngine::drag_roles` marks `crate::wire::DragRole::draggable` — the gesture's own arming moment. Dispatched before the leaf's own ordinary click/selection semantics (if any) also fire through `crate::engine::EventSink::dispatch` for the same `MouseDown` — the two are independent effects of one press, not alternatives.
+A `MouseDown` landed on a leaf `crate::engine::InteractionEngine::drag_roles` marks `crate::wire::DragRole::draggable` — the gesture's own arming moment. Dispatched before the leaf's own ordinary click/selection semantics (if any) also fire through `crate::engine::EventSink::dispatch` for the same `MouseDown` — the two are independent effects of one press, not alternatives. `indices` is `id`'s full current multi-selection when the pressed row is already part of it, else just the pressed row — see `drag_source_indices`.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `id` | `WidgetId` | yes |  |
+| `indices` | `number[]` | yes |  |
 | `kind` | `"drag_started"` | yes |  |
-| `source` | `WidgetId` | yes |  |
-| `source_detail` | `HitDetail` | yes |  |
 
 <a id="wire-_draggesturewireeventdropped"></a>
 #### `_DragGestureWireEventDropped`
 
-The gesture ended (`MouseUp`) while hovering a valid drop target — the host applies whatever mutation `source`/`source_detail` dropped onto `target`/`target_detail` stands for (e.g. reordering a `List`'s own backing collection from `source_detail`'s row index to `target_detail`'s). A `MouseUp` with no drop target under the pointer ends the gesture silently instead — no `Dropped` is dispatched at all.
+The gesture ended (`MouseUp`) while hovering a valid drop target — the host applies whatever mutation `indices` (out of `source_id`) dropped onto `target_id`/`target_idx` stands for (e.g. reordering a `List`'s own backing collection). A `MouseUp` with no drop target under the pointer reports `Self::DragCancelled` instead.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `indices` | `number[]` | yes |  |
 | `kind` | `"dropped"` | yes |  |
-| `source` | `WidgetId` | yes |  |
-| `source_detail` | `HitDetail` | yes |  |
-| `target` | `WidgetId` | yes |  |
-| `target_detail` | `HitDetail` | yes |  |
+| `modifiers` | `Modifiers` | yes |  |
+| `source_id` | `WidgetId` | yes |  |
+| `target_id` | `WidgetId` | yes |  |
+| `target_idx` | `number \| null` | no |  |
 
 <a id="wire-_drawoparc"></a>
 #### `_DrawOpArc`
@@ -5929,7 +6023,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 <a id="wire-_hitdetailrow"></a>
 #### `_HitDetailRow`
 
-Landed on row `index` of a `List`/`DataTable`/`TreeTable`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover.
+Landed on row `index` of a `List`/`DataTable`/`TreeTable`/`TreeView`/`IconGrid`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |

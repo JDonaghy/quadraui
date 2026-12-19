@@ -3554,7 +3554,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "accesskit",
  "arboard",
@@ -3582,6 +3582,7 @@ dependencies = [
  "proptest",
  "quadraui-editor",
  "quadraui-mcp",
+ "quadraui-syntax",
  "quadraui-text",
  "quote",
  "ratatui",
@@ -3602,7 +3603,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-binding-core"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "jsonschema",
  "quadraui",
@@ -3624,7 +3625,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-editor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quadraui-edit",
  "quadraui-syntax",
@@ -3666,7 +3667,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-lua"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "jsonschema",
  "mlua",
@@ -3705,6 +3706,7 @@ dependencies = [
  "objc2",
  "quadraui",
  "quadraui-binding-core",
+ "quadraui-syntax",
  "quadraui-text",
  "serde",
  "serde_json",
@@ -3720,13 +3722,14 @@ dependencies = [
 
 [[package]]
 name = "quadraui-py"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "objc2",
  "pyo3",
  "pythonize",
  "quadraui",
  "quadraui-binding-core",
+ "quadraui-syntax",
  "quadraui-text",
  "serde",
  "serde_json",
@@ -3771,11 +3774,11 @@ dependencies = [
 
 [[package]]
 name = "quadraui-text"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "quadraui-vim"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fancy-regex 0.11.0",
  "quadraui-text",

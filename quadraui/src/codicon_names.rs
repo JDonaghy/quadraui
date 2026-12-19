@@ -110,6 +110,7 @@ pub(crate) const NAMES: &[(&str, char)] = &[
     ("layout", '\u{ebeb}'),
     ("layers", '\u{ebd2}'),
     ("database", '\u{eace}'),
+    ("sparkle", '\u{ec10}'),
     ("bold", '\u{eaa3}'),
     ("italic", '\u{eb0d}'),
     ("filter", '\u{eaf1}'),

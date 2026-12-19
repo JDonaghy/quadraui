@@ -86,7 +86,8 @@
 // own doc; it mirrors `quadraui.testing` the same way this file mirrors
 // `quadraui.app`.
 
-export { App, WIRE_VERSION, keyName } from "./runtime";
+export { App, ShellApp, WIRE_VERSION, keyName } from "./runtime";
+export type { ShellOptions } from "./runtime";
 export { Component } from "./component";
 export { defineWidget } from "./widget";
 export { CodeEditor, Document } from "./codeEditor";
@@ -100,11 +101,14 @@ export {
   Tab,
   Tabs,
   Breadcrumbs,
+  ToolbarStrip,
   Tree,
   Table,
   TreeTable,
   List,
   IconGrid,
+  Chat,
+  ChatModel,
   CellGrid,
   cellGridCheckbox,
   Editor,
@@ -144,12 +148,15 @@ export type {
   TabOptions,
   TabsOptions,
   BreadcrumbsOptions,
+  ToolbarStripOptions,
   TreeOptions,
   TableOptions,
   TableSort,
   TreeTableOptions,
   ListOptions,
   IconGridOptions,
+  ChatOptions,
+  ChatFields,
   CellGridOptions,
   CellGridCell,
   CellGridColumnWidth,

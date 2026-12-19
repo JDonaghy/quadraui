@@ -5,8 +5,7 @@
 //! drags into the `UiEvent::ScrollView(_, Scrolled { .. })` this app
 //! writes back onto the descriptor's offset.
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{

@@ -1028,6 +1028,7 @@ _EXPECTED_PYMETHODS_CLASSES = (
     "QuiShellApp",
     "QuiAppWaker",
     "QuiAppActions",
+    "QuiShellControl",
     "CodeEditorHandle",
 )
 
@@ -1148,6 +1149,7 @@ CALLABLE_PARAM_NAMES = {
 # `export_wire_schema` definition). A free function uses `None` as its "class".
 PARAM_OVERRIDES: Dict[Tuple[Optional[str], str, str], str] = {
     (None, "install_crash_handler", "cfg"): "Mapping[str, Any]",
+    (None, "describe_key_binding", "binding"): "KeyBinding",
     ("QuiApp", "run_shell", "config"): "ShellConfigDescriptor",
     ("QuiApp", "push_event", "descriptor"): "UiEvent",
     ("QuiApp", "show_overlay", "kind"): "OverlayKind",
@@ -1213,7 +1215,7 @@ def rust_type_to_py(rust_type: str, is_param: bool = False) -> str:
         return "str"
     if t == "CellColors":
         return "Tuple[Tuple[int, int, int], Tuple[int, int, int]]"
-    if t in ("QuiApp", "QuiShellApp", "QuiAppWaker", "QuiAppActions", "RenderCtx"):
+    if t in ("QuiApp", "QuiShellApp", "QuiAppWaker", "QuiAppActions", "QuiShellControl", "RenderCtx"):
         return t
     m = re.match(r"^PyResult<(.+)>$", t)
     if m:
@@ -1357,6 +1359,7 @@ from .wire import (
     Accelerator,
     ContextMenuItem,
     ImageSource,
+    KeyBinding,
     ShellConfigDescriptor,
     SystemTheme,
     UiEvent,

@@ -38,7 +38,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{MainThreadMarker, NSProcessInfo, NSString};
 
-use crate::accelerator::{parse_key_binding, Accelerator, KeyBinding, ParsedBinding};
+use crate::accelerator::{parse_binding, Accelerator, ParsedBinding};
 use crate::event::UiEvent;
 use crate::primitives::context_menu::ContextMenuItem;
 use crate::primitives::menu_bar::{MenuBar, MenuBarItem};
@@ -502,23 +502,12 @@ fn strip_mnemonic(label: &str) -> String {
 /// expressed as a single character with modifiers (rare — chord
 /// shortcuts aren't menu-bindable on macOS).
 fn accelerator_to_ns(acc: &Accelerator) -> Option<(String, NSEventModifierFlags)> {
-    match &acc.binding {
-        // Universal bindings: rendered with ⌘ as the modifier on macOS.
-        KeyBinding::Save => Some(("s".into(), cmd())),
-        KeyBinding::Open => Some(("o".into(), cmd())),
-        KeyBinding::New => Some(("n".into(), cmd())),
-        KeyBinding::Close => Some(("w".into(), cmd())),
-        KeyBinding::Copy => Some(("c".into(), cmd())),
-        KeyBinding::Cut => Some(("x".into(), cmd())),
-        KeyBinding::Paste => Some(("v".into(), cmd())),
-        KeyBinding::Undo => Some(("z".into(), cmd())),
-        KeyBinding::Redo => Some(("z".into(), cmd() | shift())),
-        KeyBinding::SelectAll => Some(("a".into(), cmd())),
-        KeyBinding::Find => Some(("f".into(), cmd())),
-        KeyBinding::Replace => Some(("h".into(), cmd())),
-        KeyBinding::Quit => Some(("q".into(), cmd())),
-        KeyBinding::Literal(s) => parse_key_binding(s).and_then(parsed_to_ns),
-    }
+    // Universal bindings resolve through the shared `parse_binding` table,
+    // with Ctrl rendered as ⌘ on macOS; named keys (F2, Delete, Tab, …)
+    // have no single-character `keyEquivalent` and fall out as `None`.
+    parse_binding(&acc.binding)
+        .map(|p| super::backend::macos_universal_binding_modifiers(&acc.binding, p))
+        .and_then(parsed_to_ns)
 }
 
 fn parsed_to_ns(p: ParsedBinding) -> Option<(String, NSEventModifierFlags)> {
@@ -546,14 +535,6 @@ fn parsed_to_ns(p: ParsedBinding) -> Option<(String, NSEventModifierFlags)> {
         mask |= NSEventModifierFlags::Command;
     }
     Some((key, mask))
-}
-
-fn cmd() -> NSEventModifierFlags {
-    NSEventModifierFlags::Command
-}
-
-fn shift() -> NSEventModifierFlags {
-    NSEventModifierFlags::Shift
 }
 
 /// Build a standalone `NSMenu` from `items`, wiring `target`'s
@@ -638,7 +619,7 @@ pub(crate) fn show_context_menu(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accelerator::{AcceleratorId, AcceleratorScope};
+    use crate::accelerator::{AcceleratorId, AcceleratorScope, KeyBinding};
     use crate::types::{StyledText, WidgetId};
 
     fn events() -> Rc<RefCell<VecDeque<UiEvent>>> {
@@ -680,6 +661,36 @@ mod tests {
             mask,
             NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
         );
+    }
+
+    #[test]
+    fn accelerator_new_folder_maps_to_cmd_shift_n() {
+        let acc = Accelerator {
+            id: AcceleratorId::new("files.new-folder"),
+            binding: KeyBinding::NewFolder,
+            scope: AcceleratorScope::Global,
+            label: None,
+        };
+        let (key, mask) = accelerator_to_ns(&acc).expect("NewFolder maps");
+        assert_eq!(key, "n");
+        assert_eq!(
+            mask,
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+        );
+    }
+
+    #[test]
+    fn accelerator_rename_has_no_ns_menu_equivalent() {
+        // `Rename` resolves to the named key `F2`, which `parsed_to_ns`
+        // can't spell as a single-character `keyEquivalent` — same "rare"
+        // case documented on `accelerator_to_ns`.
+        let acc = Accelerator {
+            id: AcceleratorId::new("files.rename"),
+            binding: KeyBinding::Rename,
+            scope: AcceleratorScope::Global,
+            label: None,
+        };
+        assert!(accelerator_to_ns(&acc).is_none());
     }
 
     #[test]

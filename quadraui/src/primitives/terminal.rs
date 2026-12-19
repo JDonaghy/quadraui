@@ -2495,7 +2495,7 @@ mod contract_tests {
     /// handed straight to [`Interactive::handle`] (a binding host's
     /// dispatch shape), and one upward wheel notch all resolve to the
     /// same [`crate::UiEvent`]. The `TuiDriver` leg lives in
-    /// `tests/widget_contract_terminal.rs`.
+    /// `tests/tui_widgets_b/widget_contract_terminal.rs`.
     #[test]
     fn route_widget_action_scroll_matches_direct_handle_and_the_wheel() {
         let t = term(5, 10, None);

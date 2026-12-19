@@ -29,10 +29,13 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use serde_json::json;
 
-use quadraui::app::quadraui_editor::{VimKeymap, VsCodeKeymap};
+use quadraui::app::quadraui_editor::{
+    Document, DocumentId, Keymap, UndoKind, VimKeymap, VsCodeKeymap,
+};
 use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::event::{Key, Rect, UiEvent};
 use quadraui::types::Modifiers;
+use quadraui_syntax::{Syntax, SyntaxLanguage};
 use quadraui_text::Effect;
 
 /// The fixed internal `quadraui::types::WidgetId` every [`CodeEditorHandle`]
@@ -44,6 +47,78 @@ const HANDLE_ID: &str = "code-editor";
 
 fn keymap_error(got: &str) -> PyErr {
     PyValueError::new_err(format!("keymap must be \"vim\" or \"vscode\", got {got:?}"))
+}
+
+fn undo_kind_error(got: &str) -> PyErr {
+    PyValueError::new_err(format!("undo must be \"linear\" or \"tree\", got {got:?}"))
+}
+
+/// Resolves an `undo=` string to the [`UndoKind`] it names. `None`
+/// (the default, unset) means [`UndoKind::Linear`] —
+/// `quadraui::app::EditorWidget::new`'s own default; see that
+/// constructor's doc for why.
+fn resolve_undo_kind(name: Option<&str>) -> PyResult<UndoKind> {
+    match name {
+        None | Some("linear") => Ok(UndoKind::Linear),
+        Some("tree") => Ok(UndoKind::Tree),
+        Some(other) => Err(undo_kind_error(other)),
+    }
+}
+
+/// `"linear"`/`"tree"` for whichever [`UndoKind`] names `kind`.
+fn undo_kind_name(kind: UndoKind) -> &'static str {
+    match kind {
+        UndoKind::Linear => "linear",
+        UndoKind::Tree => "tree",
+    }
+}
+
+/// Resolves a `language=` string (an LSP-style id like `"rust"`, or a
+/// markdown fence name like `"py"`/`"js"`) to a [`SyntaxLanguage`] this
+/// build has a grammar for — `Err` names every language this build
+/// actually has compiled in, so an unsupported language is a clear error
+/// rather than a silent "no highlighting".
+fn resolve_language(name: &str) -> PyResult<SyntaxLanguage> {
+    SyntaxLanguage::from_language_id(name)
+        .or_else(|| SyntaxLanguage::from_name(name))
+        .ok_or_else(|| language_error(name))
+}
+
+fn language_error(got: &str) -> PyErr {
+    let known: Vec<&str> = SyntaxLanguage::ALL
+        .iter()
+        .map(|l| l.language_id())
+        .collect();
+    PyValueError::new_err(format!(
+        "unknown language {got:?} -- this build has: {}",
+        known.join(", ")
+    ))
+}
+
+/// The [`DocumentId`] `widget`'s session view shows — `None` only if the
+/// session/view this [`CodeEditorHandle`] was built with is somehow gone,
+/// which never happens through this crate's own constructors.
+fn doc_id_of(widget: &EditorWidget) -> Option<DocumentId> {
+    Some(widget.session().view(widget.view_id())?.document())
+}
+
+/// The document `widget`'s session view shows, mutably — see
+/// [`doc_id_of`] for when this is `None`.
+fn document_mut(widget: &mut EditorWidget) -> Option<&mut Document> {
+    let doc_id = doc_id_of(widget)?;
+    widget.session_mut().document_mut(doc_id)
+}
+
+/// The LSP-style language id (`"rust"`, `"sql"`, …) of whatever
+/// [`quadraui_syntax::Syntax`] `widget`'s document currently has
+/// attached, or `None` if it has none.
+fn language_id_of(widget: &EditorWidget) -> Option<String> {
+    let doc_id = doc_id_of(widget)?;
+    widget
+        .session()
+        .document(doc_id)?
+        .syntax()
+        .map(|syntax| syntax.language_id().to_string())
 }
 
 /// `key`/`mods` for the `Key` input [`CodeEditorHandle::handle_event`]
@@ -86,16 +161,78 @@ pub struct CodeEditorHandle {
 #[pymethods]
 impl CodeEditorHandle {
     /// A fresh session on `text`, driven by `keymap` (`"vim"` or
-    /// `"vscode"`, defaulting to `"vim"`).
+    /// `"vscode"`, defaulting to `"vim"`), with `undo` (`"linear"` or
+    /// `"tree"`, defaulting to `"linear"`) as the document's undo
+    /// backend — see `quadraui::app::EditorWidget::new_with_undo_kind`'s
+    /// own doc for the tradeoff. `language`, if given, attaches
+    /// tree-sitter highlighting for it up front — see
+    /// [`CodeEditorHandle::set_language`].
     #[new]
-    #[pyo3(signature = (text, keymap=None))]
-    fn new(text: String, keymap: Option<String>) -> PyResult<Self> {
-        let widget = match keymap.as_deref().unwrap_or("vim") {
-            "vim" => EditorWidget::vim(HANDLE_ID, &text),
-            "vscode" => EditorWidget::vscode(HANDLE_ID, &text),
+    #[pyo3(signature = (text, keymap=None, language=None, undo=None))]
+    fn new(
+        text: String,
+        keymap: Option<String>,
+        language: Option<String>,
+        undo: Option<String>,
+    ) -> PyResult<Self> {
+        let undo_kind = resolve_undo_kind(undo.as_deref())?;
+        let keymap_box: Box<dyn Keymap> = match keymap.as_deref().unwrap_or("vim") {
+            "vim" => Box::new(VimKeymap::new(Default::default())),
+            "vscode" => Box::new(VsCodeKeymap::new(Default::default())),
             other => return Err(keymap_error(other)),
         };
+        let mut widget = EditorWidget::new_with_undo_kind(HANDLE_ID, &text, keymap_box, undo_kind);
+        if let Some(language) = language.as_deref() {
+            widget = widget.with_language(resolve_language(language)?);
+        }
         Ok(Self { widget })
+    }
+
+    /// Which undo backend this session's document uses: `"linear"` or
+    /// `"tree"` — see [`CodeEditorHandle::new`]'s own `undo=` doc.
+    fn undo_kind(&self) -> Option<String> {
+        let doc_id = doc_id_of(&self.widget)?;
+        let kind = self.widget.session().document(doc_id)?.undo_kind();
+        Some(undo_kind_name(kind).to_string())
+    }
+
+    /// The LSP-style id (`"rust"`, `"sql"`, …) of the language currently
+    /// highlighted, or `None` if none is attached.
+    fn language(&self) -> Option<String> {
+        language_id_of(&self.widget)
+    }
+
+    /// Attaches tree-sitter highlighting for `language` (an LSP-style id
+    /// like `"rust"`, or a markdown fence name like `"py"`/`"js"`) to the
+    /// document, replacing whatever was attached before — the same
+    /// `quadraui_editor::Document::attach_syntax` sync
+    /// `EditorWidget::with_language` uses, so edits, undo/redo and
+    /// `set_text` keep the highlighting correct afterwards. `None`
+    /// detaches highlighting entirely, painting plain text again — for a
+    /// host switching to a file with no known language. A no-op when the
+    /// document already has a [`Syntax`] for the same resolved
+    /// [`SyntaxLanguage`] (comparing resolved languages, not raw names, so
+    /// an alias like `"py"` matches a document already attached via its
+    /// canonical id `"python"`) — a declarative caller that re-resolves
+    /// `language=` every render never rebuilds the highlighter or
+    /// reparses from scratch. Raises `ValueError` for a language this
+    /// build has no grammar compiled in for.
+    fn set_language(&mut self, language: Option<&str>) -> PyResult<()> {
+        let resolved = language.map(resolve_language).transpose()?;
+        let Some(doc) = document_mut(&mut self.widget) else {
+            return Ok(());
+        };
+        let current = doc.syntax().map(|syntax| syntax.language());
+        if current == resolved {
+            return Ok(());
+        }
+        match resolved {
+            Some(lang) => doc.attach_syntax(Syntax::new_for_language(lang)),
+            None => {
+                doc.detach_syntax();
+            }
+        }
+        Ok(())
     }
 
     /// The document's whole text.
@@ -243,5 +380,68 @@ impl CodeEditorHandle {
         pythonize::pythonize(py, &result)
             .map(|v| v.unbind())
             .map_err(|err| PyValueError::new_err(format!("handle_event: {err}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `code_editor.py`'s `CodeEditor()` re-calls `set_language` on every
+    /// render with whatever `language=` string the caller passes, which
+    /// may be a different alias than the one a previous call used for the
+    /// same canonical language (e.g. `"py"` then `"python"`, both
+    /// `SyntaxLanguage::Python`). `set_language` must resolve both to the
+    /// same language and treat the second call as a no-op — not rebuild a
+    /// fresh `Syntax` (and reparse the whole document from scratch) every
+    /// time. `Syntax::stats().full_parses` only increments on a from-scratch
+    /// parse, never on a no-op, so it's the signal this test reads.
+    #[test]
+    fn set_language_is_idempotent_across_aliases_for_the_same_language() {
+        let mut handle = CodeEditorHandle::new("print(1)".to_string(), None, None, None)
+            .expect("valid keymap, no language");
+
+        handle
+            .set_language(Some("py"))
+            .expect("py is a known alias");
+        let full_parses_after_first = document_mut(&mut handle.widget)
+            .and_then(|doc| doc.syntax())
+            .expect("attach_syntax ran")
+            .stats()
+            .full_parses;
+        assert_eq!(
+            full_parses_after_first, 1,
+            "the first set_language call attaches a fresh Syntax, so exactly one full parse"
+        );
+
+        handle
+            .set_language(Some("python"))
+            .expect("python is py's canonical id");
+        let full_parses_after_second = document_mut(&mut handle.widget)
+            .and_then(|doc| doc.syntax())
+            .expect("syntax is still attached")
+            .stats()
+            .full_parses;
+        assert_eq!(
+            full_parses_after_second, full_parses_after_first,
+            "a second call naming an equivalent alias for the same resolved language must not \
+             reattach (and so must not reparse) the document's Syntax"
+        );
+
+        // A call for a genuinely different language still reattaches: a
+        // brand new `Syntax` with its own fresh `stats()`, not the `Python`
+        // one's stats carried forward.
+        handle
+            .set_language(Some("sql"))
+            .expect("sql is a known language");
+        let syntax_after_switch = document_mut(&mut handle.widget)
+            .and_then(|doc| doc.syntax())
+            .expect("syntax is still attached");
+        assert_eq!(syntax_after_switch.language(), SyntaxLanguage::Sql);
+        assert_eq!(
+            syntax_after_switch.stats().full_parses,
+            1,
+            "switching to a different language attaches a fresh Syntax with one full parse"
+        );
     }
 }

@@ -20,7 +20,7 @@ use crate::compose::bottom_panel::{
 use crate::compose::Handled;
 use crate::event::{Point, Rect};
 use crate::runner::{AppLogic, Reaction};
-use crate::shell::{ShellApp, ShellConfig, ShellContext};
+use crate::shell::{ShellApp, ShellConfig, ShellContext, ShellRequest};
 use crate::types::WidgetId;
 use crate::{ActivityBarEvent, Backend, MouseButton, PointerShape, ResizeEdge, UiEvent};
 
@@ -48,6 +48,9 @@ pub(crate) struct ShellAdapter<A: ShellApp> {
     /// `Backend::set_editor_font`. `None` leaves the backend's own
     /// default font in place.
     pub(crate) editor_font: Option<(String, f32)>,
+    /// True while the sidebar divider's resize cursor is the one showing,
+    /// so the pointer leaving the divider hands the arrow back.
+    divider_cursor_shown: bool,
 }
 
 impl<A: ShellApp> ShellAdapter<A> {
@@ -68,6 +71,7 @@ impl<A: ShellApp> ShellAdapter<A> {
             active_panel_id,
             bottom_panel,
             editor_font,
+            divider_cursor_shown: false,
         }
     }
 
@@ -107,6 +111,24 @@ impl<A: ShellApp> ShellAdapter<A> {
         self.shell.show_bottom_panel();
         self.app.on_bottom_panel_event(&ev);
         true
+    }
+
+    /// Apply every pending [`ShellApp::take_requested_shell_ops`] request to
+    /// the shell, in order. Returns `true` iff any applied (the caller should
+    /// redraw).
+    fn apply_requested_shell_ops(&mut self) -> bool {
+        let ops = self.app.take_requested_shell_ops();
+        for op in &ops {
+            match *op {
+                ShellRequest::ToggleSidebar => self.shell.toggle_sidebar(),
+                ShellRequest::SetSidebarVisible(true) => self.shell.show_sidebar(),
+                ShellRequest::SetSidebarVisible(false) => self.shell.hide_sidebar(),
+                ShellRequest::ToggleBottomPanel => self.shell.toggle_bottom_panel(),
+                ShellRequest::SetBottomPanelVisible(true) => self.shell.show_bottom_panel(),
+                ShellRequest::SetBottomPanelVisible(false) => self.shell.hide_bottom_panel(),
+            }
+        }
+        !ops.is_empty()
     }
 
     /// Build a [`ShellContext`] for the current dispatch and notify
@@ -185,6 +207,33 @@ impl<A: ShellApp> ShellAdapter<A> {
 /// backend-neutral inputs (`ShellConfig` + the app), so a future backend
 /// (macOS, win) adopts it by calling it directly — no per-backend copy
 /// needed.
+/// A [`ShellApp`] wrapped in its shell chrome, as an [`AppLogic`] that can
+/// also hand back the app it wraps. Built by [`shell_app_logic`].
+pub trait ShellHost: AppLogic<AreaId = ()> {
+    /// The wrapped [`ShellApp`], for a host that needs to reach it between
+    /// frames; downcast it to the concrete type that was passed in.
+    fn app_any(&self) -> &dyn std::any::Any;
+    /// Mutable form of [`Self::app_any`].
+    fn app_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+
+impl<A: ShellApp + 'static> ShellHost for ShellAdapter<A> {
+    fn app_any(&self) -> &dyn std::any::Any {
+        &self.app
+    }
+    fn app_any_mut(&mut self) -> &mut dyn std::any::Any {
+        &mut self.app
+    }
+}
+
+/// Wraps `app` in the shell chrome `config` describes and returns it as a
+/// [`ShellHost`], for a host that runs the result through its own driver or
+/// runner (a language binding, a test harness) instead of
+/// `run_with_shell`.
+pub fn shell_app_logic<A: ShellApp + 'static>(app: A, config: ShellConfig) -> Box<dyn ShellHost> {
+    Box::new(build_shell_adapter(app, config))
+}
+
 pub(crate) fn build_shell_adapter<A: ShellApp + 'static>(
     app: A,
     config: ShellConfig,
@@ -234,10 +283,9 @@ pub(crate) fn build_shell_adapter<A: ShellApp + 'static>(
     }
     shell.set_title_bar_visible(config.has_title_bar);
 
-    // Seed initial sidebar visibility before the first render. `ShellView`
-    // has no `show_sidebar()`/`set_sidebar_visible()` setter — only
-    // `hide_sidebar()`/`toggle_sidebar()` — but `ShellView::new` already
-    // starts visible, so hiding is the only transition this needs.
+    // Seed initial sidebar visibility before the first render.
+    // `ShellView::new` already starts visible, so hiding is the only
+    // transition this needs.
     if !config.sidebar_visible {
         shell.hide_sidebar();
     }
@@ -460,6 +508,12 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
         if let UiEvent::MouseMoved { position, .. } = &event {
             let dragging = matches!(shell_ev, ShellEvent::SidebarResized { .. });
             divider_active = self.divider_resize_cursor_active(backend, area, *position, dragging);
+            if !divider_active && self.divider_cursor_shown {
+                // Before `self.app.handle`, so an app or widget that sets
+                // its own cursor for this move still wins.
+                backend.set_cursor(PointerShape::Default);
+            }
+            self.divider_cursor_shown = divider_active;
             if dragging {
                 backend.set_cursor(PointerShape::Resize(ResizeEdge::East));
             }
@@ -600,6 +654,10 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
             reaction = Reaction::Redraw;
         }
 
+        if self.apply_requested_shell_ops() {
+            reaction = Reaction::Redraw;
+        }
+
         // Reaching here with `divider_active` true means the pointer is
         // hovering the divider but not dragging it (a drag returned early
         // above, via the `SidebarResized` match arm), so `self.app.handle`
@@ -621,6 +679,14 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
         self.app.frame_tree()
     }
 
+    fn take_injected_events(&mut self) -> Vec<UiEvent> {
+        self.app.take_injected_events()
+    }
+
+    fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+        self.app.extra_tab_stops()
+    }
+
     fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
         let mut reaction = self.app.tick(backend);
         // Timer-driven work (background poll completing, a queued command
@@ -633,6 +699,9 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
             reaction = Reaction::Redraw;
         }
         if self.apply_requested_bottom_panel_tab() && reaction == Reaction::Continue {
+            reaction = Reaction::Redraw;
+        }
+        if self.apply_requested_shell_ops() && reaction == Reaction::Continue {
             reaction = Reaction::Redraw;
         }
         reaction
@@ -748,6 +817,82 @@ mod tests {
         ) -> Reaction {
             Reaction::Continue
         }
+    }
+
+    /// The boxed host hands back the wrapped app, and forwards the app's
+    /// own Tab stops.
+    #[test]
+    fn shell_app_logic_exposes_the_wrapped_app_and_its_tab_stops() {
+        struct StopApp(u32);
+        impl ShellApp for StopApp {
+            fn render_content(&self, _backend: &mut dyn Backend, _layout: &ShellLayout) {}
+            fn handle(
+                &mut self,
+                _event: UiEvent,
+                _backend: &mut dyn Backend,
+                _ctx: &ShellContext,
+            ) -> Reaction {
+                Reaction::Continue
+            }
+            fn extra_tab_stops(&self) -> Vec<(WidgetId, Rect)> {
+                vec![(WidgetId::new("stop"), Rect::new(0.0, 0.0, 1.0, 1.0))]
+            }
+        }
+        let mut host = shell_app_logic(
+            StopApp(7),
+            ShellConfig::new("t", Vec::<PanelDefinition>::new()),
+        );
+        assert_eq!(
+            host.app_any().downcast_ref::<StopApp>().map(|a| a.0),
+            Some(7)
+        );
+        host.app_any_mut().downcast_mut::<StopApp>().unwrap().0 = 9;
+        assert_eq!(
+            host.app_any().downcast_ref::<StopApp>().map(|a| a.0),
+            Some(9)
+        );
+        let stops = AppLogic::extra_tab_stops(&*host, ());
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].0, WidgetId::new("stop"));
+    }
+
+    /// Requests an app queues through `take_requested_shell_ops` land on the
+    /// rendered shell at the next tick, in order, and ask for a redraw.
+    #[test]
+    fn requested_shell_ops_apply_to_the_shell_on_tick() {
+        struct OpApp(Vec<ShellRequest>);
+        impl ShellApp for OpApp {
+            fn render_content(&self, _backend: &mut dyn Backend, _layout: &ShellLayout) {}
+            fn handle(
+                &mut self,
+                _event: UiEvent,
+                _backend: &mut dyn Backend,
+                _ctx: &ShellContext,
+            ) -> Reaction {
+                Reaction::Continue
+            }
+            fn take_requested_shell_ops(&mut self) -> Vec<ShellRequest> {
+                std::mem::take(&mut self.0)
+            }
+        }
+        let config =
+            ShellConfig::new("t", Vec::<PanelDefinition>::new()).with_sidebar_visible(true);
+        let mut adapter = build_shell_adapter(
+            OpApp(vec![
+                ShellRequest::SetSidebarVisible(false),
+                ShellRequest::SetSidebarVisible(true),
+                ShellRequest::ToggleSidebar,
+            ]),
+            config,
+        );
+        let mut backend = crate::testing::RecordingBackend::new();
+        assert!(adapter.shell.sidebar_visible());
+        assert_eq!(adapter.tick(&mut backend), Reaction::Redraw);
+        assert!(
+            !adapter.shell.sidebar_visible(),
+            "hide, show, toggle ends hidden"
+        );
+        assert_eq!(adapter.tick(&mut backend), Reaction::Continue, "drained");
     }
 
     /// A shell-hosted app's own routed widgets reach the runtime: the
@@ -980,9 +1125,23 @@ mod tests {
             },
             &mut backend,
         );
+        assert_eq!(
+            backend.cursor_calls,
+            vec![PointerShape::Default],
+            "leaving the divider must hand the arrow back exactly once"
+        );
+
+        backend.cursor_calls.clear();
+        adapter.handle(
+            UiEvent::MouseMoved {
+                position: off_divider,
+                buttons: crate::event::ButtonMask::default(),
+            },
+            &mut backend,
+        );
         assert!(
             backend.cursor_calls.is_empty(),
-            "away from the divider, `handle()` must not call `set_cursor` at all — \
+            "a move that never touched the divider must not call `set_cursor` — \
              the shell has no opinion there and must leave the app's own choice alone"
         );
     }
@@ -1127,8 +1286,8 @@ mod tests {
         );
         assert_eq!(
             backend.cursor_calls,
-            vec![PointerShape::Default],
-            "away from the divider, the app's own cursor choice must stand untouched"
+            vec![PointerShape::Default, PointerShape::Default],
+            "leaving the divider resets the arrow once, then the app's own choice stands"
         );
     }
 

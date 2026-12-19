@@ -5,8 +5,7 @@
 //! routes through `Interactive::handle` back out as the
 //! `UiEvent::SplitDividerDragged` this app writes onto `ratio`.
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{Rect, Split, SplitDirection, UiEvent, WidgetId};

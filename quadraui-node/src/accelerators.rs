@@ -36,7 +36,8 @@ impl QuiApp {
         self.check_not_live()?;
         let acc: Accelerator = decode_via_json("registerAccelerator", descriptor)?;
         self.guarded(env, |app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             backend.register_accelerator(&acc);
             app_logic.host.accelerators.insert(acc.id.clone(), acc);
             Ok(())
@@ -51,7 +52,8 @@ impl QuiApp {
         self.check_not_live()?;
         self.guarded(env, |app| {
             let id = AcceleratorId::new(id);
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             backend.unregister_accelerator(&id);
             app_logic.host.accelerators.remove(&id);
             Ok(())

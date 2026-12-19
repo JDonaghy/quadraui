@@ -252,26 +252,28 @@ use quadraui::compose::bottom_panel::{
 use quadraui::compose::form_dialog::FormDialog;
 use quadraui::primitives::canvas::CanvasFontRole;
 use quadraui::primitives::form::{FieldKind, Form, FormEvent, FormField};
-use quadraui::{
-    compute_hunks, Backend, ButtonSpec, ButtonVariant, Canvas, Chat, ChatEvent, ChatRole, Color,
-    Column, ColumnAlign, ColumnWidth, ComboBox, CommandCenter, CommandCenterTarget, CompletionItem,
-    CompletionKind, Completions, ContextMenu, ContextMenuItem, DataRow, DataTable, DataTableEvent,
-    Decoration, Dialog, DialogButton, DialogContentSlot, DialogInput, DiffEditability, DiffMode,
-    DiffPane, DiffView, DrawOp, DrawsPrimitives, FolderPicker, FontRole, FrameTree, Icon, Key,
-    ListViewEvent, Modifiers, MouseButton, NamedKey, NavigationMode, NumberInput, Palette,
-    PaletteEvent, PaletteItem, PathPickerAction, Point, PopupPlacement, ProgressBar, Reaction,
-    Rect, RichTextPopup, ScrollView, ScrollViewEvent, Select, SelectionMode, ShellApp, ShellConfig,
-    ShellContext, Sidebar, SidebarAction, SidebarSectionDef, Split, SplitDirection, StatusBar,
-    StatusBarSegment, Style, StyledSpan, StyledText, Terminal, TerminalCell, TextDisplay,
-    TextDisplayLine, Theme, Toast, ToastCorner, ToastOverlay, ToastSeverity, Toolbar,
-    ToolbarButton, ToolbarEvent, ToolbarItemKind, ToolbarOverflow, ToolbarOverflowPriorities,
-    TreePath, TreeRow, UiEvent, WidgetId, Workspace, WorkspaceDoc, WorkspaceEvent,
-    PALETTE_CHROME_ROWS,
-};
+use quadraui::with_scoped_style;
 use quadraui::{
     dispatch_mouse_drag, Chart, ChartKind, DragState, DragTarget, IconGrid, IconGridEvent,
     IconGridItem, MsvAxis, MultiSectionView, ScrollMode, Section, SectionBody, SectionHeader,
     SectionSize, Series, Spinner, SplitTree,
+};
+use quadraui::{AppMenu, AppMenuEvent, AppMenuState, Handled, MenuDef, ResolvedMenuStyle, Switch};
+use quadraui::{
+    Backend, ButtonSpec, ButtonVariant, Canvas, Chat, ChatEvent, ChatRole, Color, Column,
+    ColumnAlign, ColumnWidth, ComboBox, CommandCenter, CommandCenterTarget, CompletionItem,
+    CompletionKind, Completions, ContextMenu, ContextMenuItem, DataRow, DataTable, DataTableEvent,
+    Decoration, Dialog, DialogButton, DialogContentSlot, DialogInput, DiffEditability, DiffHunk,
+    DiffMode, DiffPane, DiffRow, DiffRowKind, DiffView, DrawOp, DrawsPrimitives, FolderPicker,
+    FontRole, FrameTree, Icon, Key, ListViewEvent, Modifiers, MouseButton, NamedKey,
+    NavigationMode, NumberInput, Palette, PaletteEvent, PaletteItem, PathPickerAction, Point,
+    PopupPlacement, ProgressBar, Reaction, Rect, RichTextPopup, ScrollView, ScrollViewEvent,
+    Select, SelectionMode, ShellApp, ShellConfig, ShellContext, Sidebar, SidebarAction,
+    SidebarSectionDef, Split, SplitDirection, StatusBar, StatusBarSegment, Style, StyleOverride,
+    StyledSpan, StyledText, Terminal, TerminalCell, TextDisplay, TextDisplayLine, Theme, Toast,
+    ToastCorner, ToastOverlay, ToastSeverity, Toolbar, ToolbarButton, ToolbarEvent,
+    ToolbarItemKind, ToolbarOverflow, ToolbarOverflowPriorities, TreePath, TreeRow, UiEvent,
+    WidgetId, Workspace, WorkspaceDoc, WorkspaceEvent, PALETTE_CHROME_ROWS,
 };
 use quadraui::{RadioGroup, RadioOption};
 
@@ -392,25 +394,18 @@ enum SidebarViewMode {
 /// cascade): the reference app's own hairline seams carry no hue either.
 const DIVIDER_COLOR: Color = Color::rgb(58, 58, 58);
 
-/// The one real UI accent this app uses, grounded in the reference app's
-/// actual design tokens rather than a screenshot sample (pixel-sampling a
-/// screenshot earlier mis-read the status bar/Run button as a teal+gold
-/// accent pair; neither colour exists in the reference app's actual
-/// token set). From `beekeeper-quadraui/apps/studio/src/assets/styles/
-/// tokens/fallback.css`'s dark-theme block: `--blue-9`, which
-/// `semantics.scss` maps the `info` family (and so `--info-solid-bg`) to
-/// — the same token the reference app's own CSS drives its primary
-/// button fill, hover state and badges from (`_layout.scss`'s
-/// `--btn-primary-bg`/`--badge-primary-bg`, `titlebar.scss`'s
-/// `--btn-bg-hover`, all `var(--info-solid-bg)`). Drives `accent_fg`
-/// below — every focus ring, the active-tab top border
+/// The one real UI accent this app uses, matching the Electron
+/// reference's own `tokens.css` exactly: `--color-accent: #0078d4`,
+/// labelled there as driving `focusBorder`/`button.background`/`badge`/
+/// `progressBar`/`tab active border`. Drives `accent_fg` below — every
+/// focus ring, the active-tab top border
 /// ([`Theme::tab_active_border_top`]) and any selected-row highlight
 /// that reads `theme.accent_fg` — all thin rings/borders against this
 /// app's near-black `background`/`surface_bg`, where the contrast is
 /// high regardless (`ACCENT_COLOR` against `rgb(9, 9, 9)` measures
-/// ~6.5:1). See `accent_bg`'s own doc on [`app_theme`] for why this
+/// ~8.1:1). See `accent_bg`'s own doc on [`app_theme`] for why this
 /// colour is *not* also used for the Run button's fill.
-const ACCENT_COLOR: Color = Color::rgb(52, 152, 219);
+const ACCENT_COLOR: Color = Color::rgb(0, 120, 212);
 
 /// The toolbar strip's own background — distinctly lighter than
 /// [`Theme::surface_bg`] (the `Secondary`-variant Save/Auto-run/Format
@@ -445,6 +440,15 @@ fn app_theme() -> Theme {
         background: Color::rgb(9, 9, 9),
         surface_bg: Color::rgb(25, 25, 25),
         input_bg: Color::rgb(9, 9, 9),
+        // Unset, this falls through to `Theme::default()`'s own
+        // `rgb(20, 22, 30)` — the ActivityBar's real paint colour
+        // (`activity_bar.rs`'s own `.with_bg(theme.tab_bar_bg)`), which
+        // doesn't match this app's `surface_bg`/the Electron reference's
+        // single shared `--color-chrome-bg` token (sideBar/activityBar/
+        // statusBar/panel/titleBar all one colour there). Matching
+        // `surface_bg` here keeps the activity bar the same shade as
+        // the sidebar panel it sits beside, same as the reference.
+        tab_bar_bg: Color::rgb(25, 25, 25),
         border_fg: DIVIDER_COLOR,
         accent_fg: ACCENT_COLOR,
         accent_bg: ACCENT_COLOR,
@@ -457,6 +461,30 @@ fn app_theme() -> Theme {
         // the rest of the app instead of leaking an unrelated default.
         separator: DIVIDER_COLOR,
         ..Theme::default()
+    }
+}
+
+/// The Settings dialog's own committed/draft state — matches the Electron
+/// reference's own `AppSettings` interface field-for-field
+/// (`rowLimit`/`autoComplete`/`wordWrap`/`showGutter`/`connectionStringTemplate`).
+#[derive(Debug, Clone, PartialEq)]
+struct AppSettings {
+    row_limit: u32,
+    auto_complete: bool,
+    word_wrap: bool,
+    line_numbers: bool,
+    conn_string: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            row_limit: SETTINGS_ROW_LIMIT_OPTIONS[1],
+            auto_complete: true,
+            word_wrap: false,
+            line_numbers: true,
+            conn_string: DEFAULT_CONN_STRING_TEMPLATE.into(),
+        }
     }
 }
 
@@ -652,11 +680,13 @@ fn schema_ddl(table: &str) -> String {
 /// `mock/schema-diff.ts::buildSchemaDiff` shape exactly (one type
 /// change, one dropped column, two added columns) so every table in
 /// the sidebar renders a real added/removed/changed diff without a
-/// second real schema to compare against.
-fn schema_ddl_modified(table: &str) -> String {
+/// second real schema to compare against. Returns the structured
+/// column list, not joined text — [`DbClientApp::build_schema_diff_rows`]
+/// matches columns by name, not as a generic line diff.
+fn schema_columns_modified(table: &str) -> Vec<(String, String)> {
     let cols = columns_for(table);
     if cols.is_empty() {
-        return String::new();
+        return Vec::new();
     }
     let mut right: Vec<(String, String)> = cols
         .iter()
@@ -680,12 +710,7 @@ fn schema_ddl_modified(table: &str) -> String {
     right.pop();
     right.push(("updated_at".into(), "TIMESTAMPTZ".into()));
     right.push(("metadata".into(), "JSONB".into()));
-
     right
-        .iter()
-        .map(|(name, ty)| format!("{name:<16}{ty}"))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 // ─── Multi-statement query tab mock data ────────────────────────────────
@@ -819,7 +844,14 @@ struct ErEdge {
 const ER_HEADER_H: f32 = 28.0;
 const ER_ROW_H: f32 = 22.0;
 const ER_PADDING_BOTTOM: f32 = 8.0;
+/// Design-space width reserved for a column's pk/fk marker, wide enough
+/// for the widest one ("🔑 ") — see [`DbClientApp::er_table_ops`]'s own
+/// comment on why every column's name starts at the same x regardless
+/// of whether it has a marker.
+const ER_MARKER_GUTTER: f32 = 20.0;
 const ER_MIN_SCALE: f32 = 0.4;
+/// Lowest auto-fit scale on a pixel backend (22px design rows stay at or above one text line).
+const ER_PIXEL_BASE_SCALE_FLOOR: f32 = 0.7;
 const ER_MAX_SCALE: f32 = 2.5;
 /// Bounding box of [`ER_TABLES`]'s own hand-placed layout, with a
 /// little breathing room — the design-space canvas
@@ -830,8 +862,13 @@ const ER_DESIGN_HEIGHT: f32 = 520.0;
 /// Default pan offset (both axes), applied on top of the auto-fit
 /// [`DbClientApp::er_base_scale`] — a small margin so the first table's
 /// top-left corner doesn't sit flush against the canvas edge. Restored
-/// by [`DbClientApp::reset_er_view`].
-const ER_DEFAULT_PAN: f32 = 20.0;
+/// by [`DbClientApp::reset_er_view`]. Deliberately small: TUI's `Rect`
+/// reports raw character cells (`Backend::char_width`/`line_height`
+/// are a `1.0` sentinel there, unlike GUI's real point metrics), so the
+/// canvas pane's own height is often only a couple dozen units — a
+/// pan this size still leaves most of that budget for the diagram
+/// itself instead of pushing every table below the visible area.
+const ER_DEFAULT_PAN: f32 = 4.0;
 
 /// Matches the Electron reference's `mock/er-diagram.ts` table
 /// positions, widths and columns exactly (`users`, `orders`,
@@ -992,24 +1029,112 @@ const ER_EDGES: &[ErEdge] = &[
     },
 ];
 
-/// Full card height of `t`, header band plus one row per column plus
-/// bottom padding — the design-space twin of the Electron reference's
-/// `tableHeight`.
-fn er_table_height(t: &ErTable) -> f32 {
+/// `t`'s card height in raw design-space units (the Electron reference's
+/// own `tableHeight`), used only by [`DbClientApp::er_edge_ops`] to
+/// decide whether an edge leaves a table's side or its top/bottom — a
+/// direction call, not a paint position, so the much larger x/y gaps
+/// between tables than any [`er_card_height`] adjustment make this
+/// design-space approximation harmless there.
+fn er_table_design_height(t: &ErTable) -> f32 {
     ER_HEADER_H + t.columns.len() as f32 * ER_ROW_H + ER_PADDING_BOTTOM
 }
 
-/// Vertical center of `column_name`'s row within `t`, relative to
-/// `t`'s own top edge — where a FK edge attaches. Falls back to the
-/// first row if the name isn't found (should not happen for an
-/// [`ER_EDGES`] entry naming a real column).
-fn er_column_row_center_y(t: &ErTable, column_name: &str) -> f32 {
+/// Character budget reserved for the widest content a column's
+/// name/type pair could need, used only by [`er_min_card_width`] — not a
+/// font metric, just a fixed per-character slot wide enough for the
+/// gutter/gap math there to read clearly.
+const ER_NAME_TYPE_GAP_CHARS: f32 = 2.0;
+const ER_SIDE_PAD_CHARS: f32 = 1.0;
+const ER_MARKER_GUTTER_CHARS: f32 = 3.0;
+/// Hard ceiling on [`er_min_card_width`]'s own return value — this
+/// bounds only the *computed-from-content* minimum, never `t.width *
+/// scale` itself (which keeps growing at a GUI backend's own zoom the
+/// same way it always could), so a pathological case (very long column
+/// names) can't make one table dominate the whole canvas.
+const ER_MAX_CARD_WIDTH: f32 = 400.0;
+
+/// The narrowest already-scaled local width that still fits every
+/// column's name/type pair in full at `char_w`, up to [`ER_MAX_CARD_WIDTH`].
+///
+/// `t.width * scale` alone (the Electron reference's own fixed pixel
+/// value, scaled) assumes roughly one design unit per *pixel* — fine on
+/// a GUI backend, where `char_w` is a real small glyph advance. On TUI,
+/// `char_w` is `1.0` raw character cells, a far *larger* fraction of the
+/// same scaled width, so the same design-space number holds noticeably
+/// fewer characters there. [`er_card_width`] takes the larger of this
+/// and `t.width * scale`, fixing TUI without changing anything on GUI,
+/// where this computed minimum is already smaller than `t.width * scale`
+/// and the `max` is a no-op.
+fn er_min_card_width(table: &ErTable, char_w: f32) -> f32 {
+    let max_name = table
+        .columns
+        .iter()
+        .map(|c| c.name.chars().count())
+        .max()
+        .unwrap_or(0) as f32;
+    let max_type = table
+        .columns
+        .iter()
+        .map(|c| c.ty.chars().count())
+        .max()
+        .unwrap_or(0) as f32;
+    let needed_chars = ER_SIDE_PAD_CHARS * 2.0
+        + ER_MARKER_GUTTER_CHARS
+        + max_name
+        + ER_NAME_TYPE_GAP_CHARS
+        + max_type;
+    (needed_chars * char_w).min(ER_MAX_CARD_WIDTH)
+}
+
+/// `t`'s effective card width, in already-scaled local units like
+/// [`er_card_height`] — see [`er_min_card_width`]'s own doc for why this
+/// can exceed `t.width * scale`.
+fn er_card_width(t: &ErTable, scale: f32, char_w: f32) -> f32 {
+    (t.width * scale).max(er_min_card_width(t, char_w))
+}
+
+/// `t`'s effective card height at `scale`, in already-scaled local
+/// units — header band, the first-row clearance, one row per column
+/// and bottom padding, each sized the same way [`DbClientApp::er_table_ops`]
+/// sizes them so the card is never taller than what it actually paints
+/// (unlike the fixed proportional estimate this replaced, which left
+/// blank space at the bottom once the header/row clamps below made the
+/// painted content shorter than it assumed).
+fn er_card_height(t: &ErTable, scale: f32, is_cell_grid: bool) -> f32 {
+    let header_h = if is_cell_grid {
+        1.0
+    } else {
+        ER_HEADER_H * scale
+    };
+    let row_h = if is_cell_grid { 1.0 } else { ER_ROW_H * scale };
+    let content_pad_top = (4.0 * scale).max(if is_cell_grid { 1.0 } else { 0.0 });
+    let bottom_pad = if is_cell_grid {
+        1.0
+    } else {
+        ER_PADDING_BOTTOM * scale
+    };
+    header_h + content_pad_top + t.columns.len() as f32 * row_h + bottom_pad
+}
+
+/// Vertical center of `column_name`'s row within `t`'s card, in
+/// already-scaled local units relative to the card's own top edge —
+/// where a FK edge attaches. Falls back to the first row if the name
+/// isn't found (should not happen for an [`ER_EDGES`] entry naming a
+/// real column).
+fn er_column_row_center(t: &ErTable, column_name: &str, scale: f32, is_cell_grid: bool) -> f32 {
     let idx = t
         .columns
         .iter()
         .position(|c| c.name == column_name)
         .unwrap_or(0);
-    ER_HEADER_H + idx as f32 * ER_ROW_H + ER_ROW_H / 2.0
+    let header_h = if is_cell_grid {
+        1.0
+    } else {
+        ER_HEADER_H * scale
+    };
+    let row_h = if is_cell_grid { 1.0 } else { ER_ROW_H * scale };
+    let content_pad_top = (4.0 * scale).max(if is_cell_grid { 1.0 } else { 0.0 });
+    header_h + content_pad_top + idx as f32 * row_h + row_h / 2.0
 }
 
 // ─── Widget ids ──────────────────────────────────────────────────────────
@@ -1031,6 +1156,7 @@ const DIFF_VIEW_ID: &str = "db:diff-view";
 const ER_DIAGRAM_TAB_ID: &str = "er:diagram";
 const ER_CANVAS_ID: &str = "db:er-canvas";
 const ER_BAND_ID: &str = "db:er-band";
+const SCHEMA_DIFF_CAPTION_ID: &str = "db:schema-diff-caption";
 const ER_RESET_ACTION_ID: &str = "er:reset-view";
 const SIDEBAR_CTXMENU_ID: &str = "db:sidebar-ctxmenu";
 /// Prefix for a [`Workspace`] tab id comparing one table's schema
@@ -1094,6 +1220,153 @@ const FIELD_SSL: &str = "field:ssl";
 const DIALOG_CANCEL: &str = "dialog:cancel";
 const DIALOG_CONNECT: &str = "dialog:connect";
 
+// ─── Settings dialog ──────────────────────────────────────────────────────
+
+/// Bottom activity-bar gear icon — matches the Electron reference's own
+/// `bottomItems: [{ id: "settings", iconName: "settings-gear", ... }]`.
+const SETTINGS_PANEL_ID: &str = "panel:settings";
+const SETTINGS_DIALOG_ID: &str = "db:settings";
+const SETTINGS_FORM_ID: &str = "db:settings-form";
+const SETTINGS_CANCEL: &str = "settings:cancel";
+const SETTINGS_SAVE: &str = "settings:save";
+const SETTINGS_ROW_LIMIT_SELECT_ID: &str = "db:settings-row-limit";
+const SETTINGS_AUTOCOMPLETE_SWITCH_ID: &str = "db:settings-autocomplete";
+const FIELD_SETTINGS_WORD_WRAP: &str = "field:settings-word-wrap";
+const FIELD_SETTINGS_LINE_NUMBERS: &str = "field:settings-line-numbers";
+const FIELD_SETTINGS_CONN_STRING: &str = "field:settings-conn-string";
+/// Row-limit choices, matching the Electron reference's own
+/// `[50, 100, 250, 500, 1000]` `<select>` options exactly.
+const SETTINGS_ROW_LIMIT_OPTIONS: [u32; 5] = [50, 100, 250, 500, 1000];
+const DEFAULT_CONN_STRING_TEMPLATE: &str = "postgres://{user}:{password}@{host}:{port}/{database}";
+
+// ─── Application menu bar ───────────────────────────────────────────────
+
+const MENU_BAR_ID: &str = "db:menu-bar";
+const MENU_FILE_NEW_QUERY: &str = "menu:new-query";
+const MENU_FILE_SAVE: &str = "menu:save";
+const MENU_FILE_CLOSE_TAB: &str = "menu:close-tab";
+const MENU_FILE_QUIT: &str = "menu:quit";
+const MENU_EDIT_UNDO: &str = "menu:undo";
+const MENU_EDIT_REDO: &str = "menu:redo";
+const MENU_EDIT_CUT: &str = "menu:cut";
+const MENU_EDIT_COPY: &str = "menu:copy";
+const MENU_EDIT_PASTE: &str = "menu:paste";
+const MENU_EDIT_SELECT_ALL: &str = "menu:select-all";
+const MENU_VIEW_TOGGLE_SIDEBAR: &str = "menu:toggle-sidebar";
+const MENU_VIEW_TOGGLE_OUTPUT: &str = "menu:toggle-output";
+const MENU_VIEW_TOGGLE_AI: &str = "menu:toggle-ai";
+const MENU_VIEW_OPEN_TERMINAL: &str = "menu:open-terminal";
+const MENU_QUERY_RUN: &str = "menu:run-query";
+const MENU_QUERY_FORMAT: &str = "menu:format-sql";
+const MENU_QUERY_NEW_CONNECTION: &str = "menu:new-connection";
+const MENU_QUERY_PALETTE: &str = "menu:command-palette";
+const MENU_HELP_DOCS: &str = "menu:documentation";
+const MENU_HELP_ABOUT: &str = "menu:about";
+
+/// One activatable [`AppMenu`] dropdown item — `menu_bar_app.rs`'s own
+/// `action` helper.
+fn menu_action(id: &str, label: &str, detail: Option<&str>) -> ContextMenuItem {
+    ContextMenuItem {
+        id: Some(WidgetId::new(id)),
+        label: StyledText::plain(label),
+        detail: detail.map(StyledText::plain),
+        ..Default::default()
+    }
+}
+
+fn menu_separator() -> ContextMenuItem {
+    ContextMenuItem::default()
+}
+
+/// The real `File`/`Edit`/`View`/`Query`/`Help` application menu,
+/// matching the Electron reference's own `main/menu.ts` structure.
+///
+/// `Edit`'s dropdown (`Undo`/`Redo`/`Cut`/`Copy`/`Paste`/`Select All`)
+/// queues the matching key press through
+/// [`ShellApp::take_injected_events`], so the focused widget (the SQL
+/// editor's `TextInput`, a dialog field) handles it exactly as it
+/// handles the keystroke — the same job the Electron reference's
+/// native `{ role: "undo" }`-style items do.
+fn build_app_menu() -> AppMenu {
+    AppMenu::new(
+        WidgetId::new(MENU_BAR_ID),
+        vec![
+            MenuDef {
+                id: WidgetId::new("menu:file"),
+                label: "&File".into(),
+                disabled: false,
+                items: vec![
+                    menu_action(MENU_FILE_NEW_QUERY, "New Query", Some("Ctrl+T")),
+                    menu_action(MENU_FILE_SAVE, "Save Query", Some("Ctrl+S")),
+                    menu_separator(),
+                    menu_action(MENU_FILE_CLOSE_TAB, "Close Tab", Some("Ctrl+W")),
+                    menu_separator(),
+                    menu_action(MENU_FILE_QUIT, "Quit", None),
+                ],
+            },
+            MenuDef {
+                id: WidgetId::new("menu:edit"),
+                label: "&Edit".into(),
+                disabled: false,
+                items: vec![
+                    menu_action(MENU_EDIT_UNDO, "Undo", Some("Ctrl+Z")),
+                    menu_action(MENU_EDIT_REDO, "Redo", Some("Ctrl+Shift+Z")),
+                    menu_separator(),
+                    menu_action(MENU_EDIT_CUT, "Cut", Some("Ctrl+X")),
+                    menu_action(MENU_EDIT_COPY, "Copy", Some("Ctrl+C")),
+                    menu_action(MENU_EDIT_PASTE, "Paste", Some("Ctrl+V")),
+                    menu_action(MENU_EDIT_SELECT_ALL, "Select All", Some("Ctrl+A")),
+                ],
+            },
+            MenuDef {
+                id: WidgetId::new("menu:view"),
+                label: "&View".into(),
+                disabled: false,
+                items: vec![
+                    menu_action(MENU_VIEW_TOGGLE_SIDEBAR, "Toggle Sidebar", Some("Ctrl+B")),
+                    menu_action(
+                        MENU_VIEW_TOGGLE_OUTPUT,
+                        "Toggle Output Panel",
+                        Some("Ctrl+J"),
+                    ),
+                    menu_action(
+                        MENU_VIEW_TOGGLE_AI,
+                        "Toggle AI Assistant",
+                        Some("Ctrl+Shift+A"),
+                    ),
+                    menu_action(MENU_VIEW_OPEN_TERMINAL, "Open Terminal", None),
+                ],
+            },
+            MenuDef {
+                id: WidgetId::new("menu:query"),
+                label: "&Query".into(),
+                disabled: false,
+                items: vec![
+                    menu_action(MENU_QUERY_RUN, "Run Query", Some("Ctrl+Enter")),
+                    menu_action(MENU_QUERY_FORMAT, "Format SQL", Some("Ctrl+Shift+F")),
+                    menu_separator(),
+                    menu_action(
+                        MENU_QUERY_NEW_CONNECTION,
+                        "New Connection...",
+                        Some("Ctrl+N"),
+                    ),
+                    menu_separator(),
+                    menu_action(MENU_QUERY_PALETTE, "Command Palette...", Some("Ctrl+K")),
+                ],
+            },
+            MenuDef {
+                id: WidgetId::new("menu:help"),
+                label: "&Help".into(),
+                disabled: false,
+                items: vec![
+                    menu_action(MENU_HELP_DOCS, "Documentation", None),
+                    menu_action(MENU_HELP_ABOUT, "About quadraui Electron Reference", None),
+                ],
+            },
+        ],
+    )
+}
+
 // ─── Export wizard ────────────────────────────────────────────────────────
 
 /// Ctrl+K palette label for the export wizard, matching the Electron
@@ -1150,6 +1423,12 @@ const OUTPUT_LOG_MAX_LINES: usize = 200;
 /// than inventing a second, parallel docked-panel concept this app would
 /// own itself) is the "extend, don't fork" call here.
 const AI_PANEL_ID: &str = "panel:ai";
+/// Activity-bar entries that exist only for visual parity with the
+/// Electron reference: clicking one raises an "isn't wired up" toast and
+/// leaves the sidebar on whichever panel was showing.
+const PLACEHOLDER_SEARCH_ID: &str = "panel:search";
+const PLACEHOLDER_HISTORY_ID: &str = "panel:history";
+const PLACEHOLDER_EXTENSIONS_ID: &str = "panel:extensions";
 const AI_CHAT_ID: &str = "db:ai-chat";
 /// Prefix for a suggested-query chip's [`WidgetId`] — encodes its index
 /// into [`DbClientApp::ai_chips`] so [`UiEvent::ButtonActivated`] (which
@@ -1661,6 +1940,8 @@ pub struct DbClientApp {
     workspace: Workspace,
     sidebar: Sidebar,
     expanded: HashSet<TreePath>,
+    /// See [`DbClientApp::with_os_nerd_fonts_guess`].
+    guess_nerd_fonts: bool,
 
     // Toolbar row / sidebar connection picker
     connection_names: Vec<String>,
@@ -1731,6 +2012,60 @@ pub struct DbClientApp {
     new_conn_user: String,
     new_conn_password: String,
     new_conn_ssl: bool,
+
+    // Settings dialog — real draft + commit state, matching the Electron
+    // reference's own `settings`/`settingsDraft` pair exactly: every
+    // control below edits `settings_draft` only; `settings` (the
+    // committed state) is untouched until Save copies the draft over it,
+    // and Cancel simply drops the draft on the floor.
+    settings_open: bool,
+    settings: AppSettings,
+    settings_draft: AppSettings,
+    /// The real, standalone [`Select`] painted for the row-limit field —
+    /// [`Self::export_format`]'s own convention (a field with no `Form`
+    /// `FieldKind` embedding reuses the primitive directly rather than
+    /// `FieldKind::Dropdown`'s separate popup implementation).
+    settings_row_limit_select: Select,
+    /// The real, standalone [`Switch`] painted for the auto-complete
+    /// field — `Form` has no `FieldKind` that embeds one (see that
+    /// primitive's own module doc: "additive... for a host that wants a
+    /// toggle outside a form"), so it paints the same way
+    /// [`Self::settings_row_limit_select`] does.
+    settings_autocomplete_switch: Switch,
+    settings_content_height: Cell<f32>,
+    /// The label-column width [`Self::draw_settings_dialog`] last
+    /// resolved from the live backend's chrome metrics — cached the same
+    /// way [`Self::settings_content_height`] is, since [`Self::frame_tree`]
+    /// has no backend handle to re-derive it with and the `Form`'s
+    /// painted field layout must match what the routed `Form` resolves.
+    settings_label_width_cache: Cell<f32>,
+    settings_form_rect: Cell<Option<Rect>>,
+    settings_row_limit_rect: Cell<Option<Rect>>,
+    settings_autocomplete_rect: Cell<Option<Rect>>,
+
+    // Application menu bar
+    /// `File`/`Edit`/`View`/`Query`/`Help` — real on every backend:
+    /// [`AppMenu`] installs it as the platform's own menu bar on a
+    /// `BackendCaps::native_menu` backend (macOS) and paints a real
+    /// in-window strip everywhere else (GTK, Win-GUI, TUI), through the
+    /// same call either way (see [`Self::setup`]/[`Self::setup_shell`]).
+    menu: AppMenu,
+    menu_state: AppMenuState,
+    menu_bar_rect: Cell<Option<Rect>>,
+    /// Polled by [`ShellApp::take_requested_panel`] — set by
+    /// [`Self::toggle_ai_panel`] (`View > Toggle AI Assistant`), the
+    /// menu's own app-initiated equivalent of clicking the AI
+    /// activity-bar icon.
+    requested_panel: Option<WidgetId>,
+    /// Toast text queued by a shell event (which has no backend); raised on the next tick.
+    pending_toast: Option<String>,
+    /// Last painted backend char width; lets descriptor builders pick pixel vs cell units.
+    char_width_hint: Cell<f32>,
+    /// Key presses queued by Edit-menu commands; routed to the focused widget after the event.
+    injected_events: Vec<UiEvent>,
+    /// Polled by [`ShellApp::take_requested_bottom_panel_tab`] — set by
+    /// `View > Open Terminal`.
+    requested_bottom_panel_tab: Option<WidgetId>,
 
     // AI assistant panel
     sidebar_panel: SidebarPanel,
@@ -1938,8 +2273,10 @@ impl DbClientApp {
         sidebar.active_section = Some(0);
 
         let mut workspace = Workspace::new(WidgetId::new(TABS_ID));
-        workspace.open(WorkspaceDoc::new("query:new", "New Query"));
-        workspace.activate("query:new");
+        // Real active-tab indicator (quadraui#3435) -- TUI paints it as
+        // an underline, GTK as a 2px top bar, matching the Electron
+        // reference's own active-tab accent border.
+        workspace.active_accent = Some(ACCENT_COLOR);
 
         let connection_names: Vec<String> =
             CONNECTIONS.iter().map(|c| c.name.to_string()).collect();
@@ -1972,6 +2309,7 @@ impl DbClientApp {
             workspace,
             sidebar,
             expanded: HashSet::new(),
+            guess_nerd_fonts: false,
             connection_names,
             active_connection: 0,
             connection_combo,
@@ -2018,6 +2356,38 @@ impl DbClientApp {
             new_conn_user: String::new(),
             new_conn_password: String::new(),
             new_conn_ssl: false,
+            settings_open: false,
+            settings: AppSettings::default(),
+            settings_draft: AppSettings::default(),
+            settings_row_limit_select: {
+                let mut select = Select::new(
+                    WidgetId::new(SETTINGS_ROW_LIMIT_SELECT_ID),
+                    SETTINGS_ROW_LIMIT_OPTIONS
+                        .iter()
+                        .map(|n| format!("{n} rows"))
+                        .collect(),
+                );
+                select.selected_idx = 1;
+                select
+            },
+            settings_autocomplete_switch: {
+                let mut switch = Switch::new(WidgetId::new(SETTINGS_AUTOCOMPLETE_SWITCH_ID));
+                switch.value = true;
+                switch
+            },
+            settings_content_height: Cell::new(0.0),
+            settings_label_width_cache: Cell::new(0.0),
+            settings_form_rect: Cell::new(None),
+            settings_row_limit_rect: Cell::new(None),
+            settings_autocomplete_rect: Cell::new(None),
+            menu: build_app_menu(),
+            menu_state: AppMenuState::default(),
+            menu_bar_rect: Cell::new(None),
+            requested_panel: None,
+            pending_toast: None,
+            char_width_hint: Cell::new(1.0),
+            injected_events: Vec::new(),
+            requested_bottom_panel_tab: None,
             sidebar_panel: SidebarPanel::Explorer,
             ai_chat,
             ai_pending_ticks: 0,
@@ -2084,6 +2454,22 @@ impl DbClientApp {
         app
     }
 
+    /// Opts into guessing Nerd Font availability from the target OS at
+    /// [`Self::setup`] — matching vimcode's own TUI entry point
+    /// (`icons::set_nerd_fonts` resolved from `default_use_nerd_fonts`):
+    /// Linux/macOS terminals commonly carry a patched Nerd Font, Windows
+    /// terminal fonts (Consolas, Cascadia Mono) don't by default. Opt-in
+    /// and off by default — only the real terminal runner
+    /// (`examples/tui_db_client.rs`) should call this; headless tests
+    /// build the app via plain [`Self::new`] and assert on specific
+    /// fallback text (`"DB"`, `"TBL"`, the Grid-toggle label, …), which a
+    /// guessed-on Nerd Font glyph would silently replace with a PUA
+    /// codepoint the test harness can't render.
+    pub fn with_os_nerd_fonts_guess(mut self) -> Self {
+        self.guess_nerd_fonts = true;
+        self
+    }
+
     /// Takes `&self`, not a bare associated function, because the bottom
     /// panel's Output/Terminal tabs need to share this exact app
     /// instance's [`Self::output_log`]/[`Self::terminal_state`] —
@@ -2111,19 +2497,28 @@ impl DbClientApp {
                 },
                 PanelDefinition {
                     id: WidgetId::new(AI_PANEL_ID),
-                    // No bundled codicon reads as "AI"/sparkle/assistant
-                    // (`src/codicon_names.rs` has no such glyph — the
-                    // closest entries are generic file/tree icons), so
-                    // this panel stays on the plain-ASCII fallback every
-                    // other panel already widens to on its own rather
-                    // than reaching for an unverified, possibly-blank
-                    // Nerd-Font codepoint outside this crate's bundled
-                    // set — "reuse, don't invent" cuts toward the
-                    // existing ASCII-fallback convention here, not a new
-                    // glyph mapping.
+                    // Real glyph attached below via `with_panel_icon`.
                     icon: "A".into(),
                     tooltip: "AI Assistant".into(),
                     title: "AI ASSISTANT".into(),
+                },
+                PanelDefinition {
+                    id: WidgetId::new(PLACEHOLDER_SEARCH_ID),
+                    icon: "F".into(),
+                    tooltip: "Search".into(),
+                    title: "SEARCH".into(),
+                },
+                PanelDefinition {
+                    id: WidgetId::new(PLACEHOLDER_HISTORY_ID),
+                    icon: "H".into(),
+                    tooltip: "Query History".into(),
+                    title: "QUERY HISTORY".into(),
+                },
+                PanelDefinition {
+                    id: WidgetId::new(PLACEHOLDER_EXTENSIONS_ID),
+                    icon: "E".into(),
+                    tooltip: "Extensions".into(),
+                    title: "EXTENSIONS".into(),
                 },
             ],
         )
@@ -2132,6 +2527,32 @@ impl DbClientApp {
         .with_panel_icon(
             WidgetId::new("panel:connections"),
             Icon::codicon("database", "D").expect("bundled codicon"),
+        )
+        .with_panel_icon(
+            WidgetId::new(AI_PANEL_ID),
+            Icon::codicon("sparkle", "A").expect("bundled codicon"),
+        )
+        .with_panel_icon(
+            WidgetId::new(PLACEHOLDER_SEARCH_ID),
+            Icon::codicon("search", "F").expect("bundled codicon"),
+        )
+        .with_panel_icon(
+            WidgetId::new(PLACEHOLDER_HISTORY_ID),
+            Icon::codicon("history", "H").expect("bundled codicon"),
+        )
+        .with_panel_icon(
+            WidgetId::new(PLACEHOLDER_EXTENSIONS_ID),
+            Icon::codicon("extensions", "E").expect("bundled codicon"),
+        )
+        .with_bottom_items(vec![PanelDefinition {
+            id: WidgetId::new(SETTINGS_PANEL_ID),
+            icon: "S".into(),
+            tooltip: "Settings".into(),
+            title: "SETTINGS".into(),
+        }])
+        .with_panel_icon(
+            WidgetId::new(SETTINGS_PANEL_ID),
+            Icon::codicon("settings-gear", "S").expect("bundled codicon"),
         )
         .with_bottom_panel_config(BottomPanelConfig {
             tabs: vec![
@@ -2308,7 +2729,18 @@ impl DbClientApp {
         self.results_columns = cols
             .iter()
             .map(|(name, _)| Column {
-                title: name.to_string(),
+                // Uppercase to match the Electron reference's header
+                // styling (`data-table.css`'s `text-transform:
+                // uppercase`) — the underlying column name stays
+                // lowercase everywhere else (the sidebar tree, the
+                // info panel, `rows_for`'s own lookups). Deliberately
+                // not `Style::text_transform` here: `DataTable`'s paint
+                // applies that one ambient value to both the header
+                // title and every cell's own text (`paint_header`
+                // line ~1482, `paint_cell` line ~1544), so scoping it
+                // around the whole table's `draw_dyn` would uppercase
+                // real row data too, not just the header.
+                title: name.to_uppercase(),
                 width: ColumnWidth::Flex(1.0),
                 align: ColumnAlign::Left,
             })
@@ -2628,16 +3060,23 @@ impl DbClientApp {
     /// tree/grid content — `Primary` when `mode` is the active
     /// [`SidebarViewMode`], `Secondary` otherwise, the same
     /// active/inactive contrast [`DbClientApp::build_er_reset_button`]'s
-    /// sibling controls already use. Plain text labels ("List"/"Grid"),
-    /// not glyphs: this file's own ASCII-fallback convention (see
-    /// [`DbClientApp::config`]'s doc on the AI panel's "A" icon) for a
-    /// pair with no bundled codicon confirmed to read as either.
+    /// sibling controls already use. Icon-only (empty label, a tooltip
+    /// carries the name), matching the Electron reference's own
+    /// icon-only `sidebar__view-btn`. `"list-unordered"` is a real,
+    /// verified bundled codicon (quadraui#3430); there is still no
+    /// dedicated "grid view" glyph in the bundled font (confirmed by
+    /// the same issue) — `"table"` stands in as the closest existing
+    /// icon to a structured/grid layout, the same "nearest literal
+    /// icon, not a same-named match" convention `codicon_names.rs`'s own
+    /// doc already uses for a few other concepts.
     fn build_view_toggle_button(&self, mode: SidebarViewMode) -> quadraui::Button {
-        let (id, label) = match mode {
-            SidebarViewMode::Tree => (VIEW_TOGGLE_TREE_ID, "List"),
-            SidebarViewMode::Grid => (VIEW_TOGGLE_GRID_ID, "Grid"),
+        let (id, icon_name, ascii_fallback, tooltip) = match mode {
+            SidebarViewMode::Tree => (VIEW_TOGGLE_TREE_ID, "list-unordered", "L", "List view"),
+            SidebarViewMode::Grid => (VIEW_TOGGLE_GRID_ID, "table", "G", "Grid view"),
         };
-        let mut button = quadraui::Button::new(WidgetId::new(id), label);
+        let mut button = quadraui::Button::new(WidgetId::new(id), "");
+        button.icon = Some(Icon::codicon(icon_name, ascii_fallback).expect("bundled codicon"));
+        button.tooltip = Some(tooltip.into());
         button.variant = if self.sidebar_view_mode == mode {
             ButtonVariant::Primary
         } else {
@@ -2753,7 +3192,11 @@ impl DbClientApp {
                 .columns
                 .iter()
                 .map(|name| Column {
-                    title: name.to_string(),
+                    // Same uppercase-header match as `build_table`'s own
+                    // results columns — this reuses the shared
+                    // `DataTable` widget, the same one Electron's CSS
+                    // class applies `text-transform: uppercase` to.
+                    title: name.to_uppercase(),
                     width: ColumnWidth::Flex(1.0),
                     align: ColumnAlign::Left,
                 })
@@ -2878,9 +3321,41 @@ impl DbClientApp {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return 1.0;
         }
+        // Text and rows have a fixed pixel size on a pixel backend, so
+        // below this the cards' content overruns their (scaled) spacing
+        // and the tables paint over each other. The initial view starts
+        // at this legible floor even when it can't show everything —
+        // pan and zoom reach the rest.
+        let pixel_floor = if self.char_width_hint.get() > 2.0 {
+            ER_PIXEL_BASE_SCALE_FLOOR
+        } else {
+            0.0
+        };
         (rect.width / ER_DESIGN_WIDTH)
             .min(rect.height / ER_DESIGN_HEIGHT)
-            .max(0.05)
+            .max(pixel_floor)
+            // A floor, not just a zero-guard: on a small TUI pane the
+            // raw fit ratio can be small enough that table text and
+            // box borders lose their separation entirely in the
+            // braille grid. 0.1 is the smallest value this file's own
+            // driver probes (120x40, a typical small terminal) still
+            // render every table's title/columns/key markers legibly
+            // at — below it, content overflows the pane rather than
+            // becoming unreadable in place.
+            //
+            // Deliberately not raised further: this floor only matters
+            // when the natural fit ratio is already *below* it, i.e.
+            // exactly when the pane is too small to comfortably hold
+            // the diagram — raising the floor directly increases
+            // overflow in precisely that case. Confirmed concretely:
+            // at 0.12 a card's whole-cell-aligned fast paths (crisp
+            // border, solid header fill) started missing their own
+            // clip-containment check against this driver's 120x40
+            // canvas and silently fell back to the braille degrade.
+            // Making the diagram genuinely roomier needs either a
+            // bigger pane or interactive zoom (`er_zoom`, already
+            // wired to scroll), not a bigger floor here.
+            .max(0.1)
     }
 
     /// [`DbClientApp::er_base_scale`] combined with the user's own
@@ -2932,6 +3407,8 @@ impl DbClientApp {
             "New Query (multi-statement)",
             "Open Performance tab",
             EXPORT_PALETTE_LABEL,
+            "Toggle AI Assistant",
+            "Open Terminal",
         ];
         for conn in CONNECTIONS {
             for &table in conn.tables {
@@ -2983,6 +3460,8 @@ impl DbClientApp {
             "New Query (multi-statement)" => self.open_multiquery_tab(),
             "Open Performance tab" => self.open_perf_tab(),
             EXPORT_PALETTE_LABEL => self.try_open_export_wizard(backend),
+            "Toggle AI Assistant" => self.toggle_ai_panel(),
+            "Open Terminal" => self.open_terminal_tab(),
             table => {
                 let table: Option<&'static str> = CONNECTIONS
                     .iter()
@@ -3019,6 +3498,8 @@ impl DbClientApp {
         ];
         let mut type_group = RadioGroup::new(WidgetId::new(FIELD_TYPE), type_options);
         type_group.selected = Some(self.new_conn_type_idx);
+        // One row — `( ) SQLite  (•) Postgres  ( ) MySQL` — as in the reference.
+        type_group.inline = true;
 
         Form {
             id: WidgetId::new("db:new-connection-form"),
@@ -3193,7 +3674,8 @@ impl DbClientApp {
                     is_default: true,
                     is_cancel: false,
                     tint: None,
-                    spec: None,
+                    // The accent-filled primary action, as in the reference.
+                    spec: Some(ButtonSpec::new("Connect")),
                 },
             ])
     }
@@ -3425,6 +3907,311 @@ impl DbClientApp {
             ToastSeverity::Success,
             backend,
         );
+    }
+
+    // ── Settings dialog ────────────────────────────────────────────────
+
+    /// Opens the dialog with a fresh draft copy of the last-saved
+    /// settings — the same `settingsDraft = { ...settings }` convention
+    /// the Electron reference's own `openSettingsDialog` uses, and the
+    /// same draft/commit split [`Self::open_new_connection_dialog`]
+    /// already follows in this file.
+    fn open_settings_dialog(&mut self) {
+        self.dialog_open = false;
+        self.palette_open = false;
+        self.export_wizard_open = false;
+        self.settings_draft = self.settings.clone();
+        // The standalone `Select`/`Switch` draft widgets have no `Form`
+        // row of their own to re-derive their displayed value from each
+        // frame (unlike `Self::build_settings_form`'s `Toggle`/`TextArea`
+        // fields, which always read straight from `settings_draft`) —
+        // they carry their own `selected_idx`/`value`, so re-syncing them
+        // from the fresh draft here is what makes a Cancel'd edit not
+        // reappear the next time the dialog opens.
+        self.settings_row_limit_select.selected_idx = SETTINGS_ROW_LIMIT_OPTIONS
+            .iter()
+            .position(|&n| n == self.settings_draft.row_limit)
+            .unwrap_or(1);
+        self.settings_autocomplete_switch.value = self.settings_draft.auto_complete;
+        self.settings_open = true;
+        self.last_event = "settings dialog open".into();
+    }
+
+    /// Cancel, Escape, and an outside/backdrop click (`Dialog`'s own
+    /// `onDismiss` via `Dialog::cancel_button_id`) all route here: the
+    /// draft is simply dropped, since nothing ever wrote it back into
+    /// `Self::settings`.
+    fn close_settings_dialog(&mut self) {
+        self.settings_open = false;
+        self.last_event = "settings cancelled".into();
+    }
+
+    fn save_settings_dialog(&mut self, backend: &mut dyn Backend) {
+        self.settings = self.settings_draft.clone();
+        self.settings_open = false;
+        self.last_event = "settings saved".into();
+        self.push_toast("Settings saved", ToastSeverity::Success, backend);
+    }
+
+    /// Rows the settings dialog's [`DialogContentSlot`] needs, in
+    /// backend-agnostic row units — one each for the standalone
+    /// [`Select`]/[`Switch`] rows, plus [`Self::build_settings_form`]'s
+    /// own field count (word wrap, line numbers, a 2-row connection
+    /// string [`FieldKind::TextArea`]).
+    fn settings_content_rows(&self) -> f32 {
+        2.0 + 2.0 + 3.0
+    }
+
+    /// The settings dialog's modal chrome: title, body text and
+    /// Cancel/Save buttons, and a [`DialogInput::ContentSlot`] reserving
+    /// `content_height` for [`Self::draw_settings_dialog`] to paint
+    /// into — the same "app owns step state, composes `Dialog` directly"
+    /// call [`Self::build_export_dialog`] already makes for the same
+    /// reason: two of this dialog's fields (the row-limit [`Select`],
+    /// the auto-complete [`Switch`]) are real standalone primitives with
+    /// no `Form` `FieldKind` of their own, so a plain `FormDialog` can't
+    /// host them.
+    fn build_settings_dialog(&self, content_height: f32) -> Dialog {
+        Dialog {
+            id: WidgetId::new(SETTINGS_DIALOG_ID),
+            title: StyledText::plain("Settings"),
+            body: vec![StyledText::plain("Changes take effect when you save.")],
+            buttons: vec![
+                DialogButton {
+                    id: WidgetId::new(SETTINGS_CANCEL),
+                    label: "Cancel".into(),
+                    is_default: false,
+                    is_cancel: true,
+                    tint: None,
+                    spec: None,
+                },
+                DialogButton {
+                    id: WidgetId::new(SETTINGS_SAVE),
+                    label: "Save".into(),
+                    is_default: true,
+                    is_cancel: false,
+                    tint: None,
+                    spec: None,
+                },
+            ],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: Some(DialogInput::ContentSlot(DialogContentSlot {
+                height: Some(content_height),
+                width: None,
+            })),
+        }
+    }
+
+    /// Shared label-column width for every row in the settings dialog —
+    /// the standalone [`Select`]/[`Switch`] rows (painted with a small
+    /// [`StatusBar`] label, since neither has a `Form` row to align to)
+    /// and [`Self::build_settings_form`]'s own fields (via its
+    /// `label_width`) all use this exact value, so the dialog's whole
+    /// label column lines up in one line, matching the Electron
+    /// reference's own settings form layout.
+    fn settings_label_width(&self, backend: &dyn Backend) -> f32 {
+        // Wide enough for "Connection string", the longest label, plus
+        // breathing room — the same fixed-chars-times-`char_width`
+        // sizing `Self::draw_export_wizard`'s own Browse button rect
+        // uses for the same reason (no label-measuring primitive to
+        // reach for here).
+        18.0 * backend.char_width().max(1.0)
+    }
+
+    /// Paints `label` as a left-aligned row of chrome-colored text at
+    /// `rect` — the small, already-used-in-this-file trick
+    /// [`Self::draw_modal_backdrop`] reuses [`StatusBar`] for (a
+    /// `StatusBar`'s cell painter washes its whole given rect with its
+    /// first segment's own colors before drawing anything else), applied
+    /// here to give the standalone [`Select`]/[`Switch`] rows a label
+    /// column without a `Form` row to paint one for them.
+    fn draw_settings_row_label(backend: &mut dyn Backend, rect: Rect, label: &str) {
+        let bar = StatusBar {
+            id: WidgetId::new(format!("db:settings-label:{label}")),
+            left_segments: vec![StatusBarSegment {
+                text: format!(" {label}"),
+                fg: backend.theme().surface_fg,
+                bg: backend.theme().surface_bg,
+                bold: false,
+                action_id: None,
+            }],
+            right_segments: vec![],
+        };
+        backend.draw_dyn(rect, &bar, &());
+    }
+
+    /// The row-limit [`Select`], as painted and routed — mirrors
+    /// [`Self::export_select_widget`]'s own doc on why this is a method
+    /// rather than reading [`Self::settings_row_limit_select`] directly
+    /// at both call sites: [`Self::draw_settings_dialog`] (paint) and
+    /// [`ShellApp::frame_tree`] (routing) must push the exact same
+    /// descriptor so hit-testing agrees with what was painted.
+    fn settings_row_limit_widget(&self) -> Select {
+        self.settings_row_limit_select.clone()
+    }
+
+    fn settings_autocomplete_widget(&self) -> Switch {
+        self.settings_autocomplete_switch.clone()
+    }
+
+    /// The [`Form`] hosting the word-wrap/line-numbers checkboxes and
+    /// the connection-string-template [`FieldKind::TextArea`] — real
+    /// `FieldKind`s the same way [`Self::build_export_options_form`]'s
+    /// own toggles are, since `Form` already has a `FieldKind` for a
+    /// checkbox (`Toggle`, "the standalone form of... `Checkbox`") and
+    /// for a multi-line text field (`TextArea`), so no standalone
+    /// primitive is needed for either.
+    ///
+    /// The row-limit/auto-complete rows above this form in the dialog
+    /// are *not* fields of it: `Form` has no `FieldKind` that embeds a
+    /// [`Select`] or a [`Switch`] (see [`Self::settings_row_limit_widget`]'s
+    /// own doc), so those two paint and route as standalone widgets
+    /// instead, in [`Self::draw_settings_dialog`].
+    fn build_settings_form(&self, label_w: f32) -> Form {
+        Form {
+            id: WidgetId::new(SETTINGS_FORM_ID),
+            fields: vec![
+                FormField {
+                    id: WidgetId::new(FIELD_SETTINGS_WORD_WRAP),
+                    label: StyledText::plain("Word wrap"),
+                    kind: FieldKind::Toggle {
+                        value: self.settings_draft.word_wrap,
+                    },
+                    hint: StyledText::plain("Wrap long lines in the SQL editor"),
+                    disabled: false,
+                    validation: None,
+                    label_position: None,
+                    label_align: None,
+                    label_width: None,
+                    tab_index: None,
+                    control_width: None,
+                    min_control_width: None,
+                    row_align: None,
+                },
+                FormField {
+                    id: WidgetId::new(FIELD_SETTINGS_LINE_NUMBERS),
+                    label: StyledText::plain("Line numbers"),
+                    kind: FieldKind::Toggle {
+                        value: self.settings_draft.line_numbers,
+                    },
+                    hint: StyledText::plain("Show the editor's line-number gutter"),
+                    disabled: false,
+                    validation: None,
+                    label_position: None,
+                    label_align: None,
+                    label_width: None,
+                    tab_index: None,
+                    control_width: None,
+                    min_control_width: None,
+                    row_align: None,
+                },
+                FormField {
+                    id: WidgetId::new(FIELD_SETTINGS_CONN_STRING),
+                    label: StyledText::plain("Connection string"),
+                    kind: FieldKind::TextArea {
+                        value: self.settings_draft.conn_string.clone(),
+                        placeholder: DEFAULT_CONN_STRING_TEMPLATE.into(),
+                        cursor: Some(self.settings_draft.conn_string.len()),
+                        visible_rows: 2,
+                    },
+                    hint: StyledText::default(),
+                    disabled: false,
+                    validation: None,
+                    label_position: None,
+                    label_align: None,
+                    label_width: None,
+                    tab_index: None,
+                    control_width: None,
+                    min_control_width: None,
+                    row_align: None,
+                },
+            ],
+            focused_field: None,
+            scroll_offset: 0,
+            has_focus: true,
+            label_position: Default::default(),
+            label_align: Default::default(),
+            label_width: Some(label_w),
+            control_width: Default::default(),
+            min_control_width: None,
+            spacing: Default::default(),
+        }
+    }
+
+    /// Paints the settings dialog's modal chrome (via
+    /// [`Self::build_settings_dialog`]) and, into the
+    /// [`DialogInput::ContentSlot`] hole that leaves: the row-limit
+    /// [`Select`] and auto-complete [`Switch`] as their own top rows,
+    /// then [`Self::build_settings_form`] underneath — the same "cache
+    /// every sub-widget's rect so `Self::frame_tree` (no backend handle)
+    /// can register the identical bounds for routing" convention
+    /// [`Self::draw_export_wizard`] already follows.
+    fn draw_settings_dialog(&self, backend: &mut dyn Backend, viewport: Rect) {
+        let row_h = backend.chrome_line_height().max(1.0);
+        let content_height = row_h * self.settings_content_rows();
+        self.settings_content_height.set(content_height);
+
+        let dialog = self.build_settings_dialog(content_height);
+        backend.draw_dyn(viewport, &dialog, &());
+        let dialog_layout = backend.layout_primitive(viewport, &dialog);
+
+        self.settings_row_limit_rect.set(None);
+        self.settings_autocomplete_rect.set(None);
+        self.settings_form_rect.set(None);
+
+        let Some(input_bounds) = dialog_layout.layout.input_bounds else {
+            return;
+        };
+
+        let label_w = self
+            .settings_label_width(backend)
+            .min(input_bounds.width * 0.6);
+        self.settings_label_width_cache.set(label_w);
+
+        // `Self::build_settings_form`'s fields paint first, then the two
+        // standalone rows — deliberately not Electron's own top-to-bottom
+        // field order: `Select::popups` floats its open option list
+        // anchored directly below the field on a pixel backend
+        // (`Select`'s own module doc; a cell grid has no such popup, see
+        // `Self::settings_row_limit_widget`'s own doc), so putting the
+        // row-limit field last means that popup opens over the dialog's
+        // own empty space below it rather than over the Word wrap/Line
+        // numbers/Connection string rows a middle position would cover.
+        let form_h = (input_bounds.height - row_h * 2.0).max(0.0);
+        let form_rect = Rect::new(input_bounds.x, input_bounds.y, input_bounds.width, form_h);
+        self.settings_form_rect.set(Some(form_rect));
+        backend.draw_dyn(form_rect, &self.build_settings_form(label_w), &());
+
+        let autocomplete_y = input_bounds.y + form_h;
+        let autocomplete_label = Rect::new(input_bounds.x, autocomplete_y, label_w, row_h);
+        let autocomplete_control = Rect::new(
+            input_bounds.x + label_w,
+            autocomplete_y,
+            (input_bounds.width - label_w).max(0.0),
+            row_h,
+        );
+        Self::draw_settings_row_label(backend, autocomplete_label, "Auto-complete");
+        self.settings_autocomplete_rect
+            .set(Some(autocomplete_control));
+        backend.draw_dyn(
+            autocomplete_control,
+            &self.settings_autocomplete_widget(),
+            &(),
+        );
+
+        let row_limit_y = autocomplete_y + row_h;
+        let row_limit_label = Rect::new(input_bounds.x, row_limit_y, label_w, row_h);
+        let row_limit_control = Rect::new(
+            input_bounds.x + label_w,
+            row_limit_y,
+            (input_bounds.width - label_w).max(0.0),
+            row_h,
+        );
+        Self::draw_settings_row_label(backend, row_limit_label, "Row limit");
+        self.settings_row_limit_rect.set(Some(row_limit_control));
+        backend.draw_dyn(row_limit_control, &self.settings_row_limit_widget(), &());
     }
 
     // ── Export wizard ────────────────────────────────────────────────────
@@ -3810,20 +4597,157 @@ impl DbClientApp {
         }
     }
 
-    /// Opens (and switches to) a fresh, uniquely-named query tab seeded
-    /// with `sql` — the landing spot for a suggested-query chip clicked
-    /// while no query tab is active (an ER diagram, schema diff, or no
-    /// tab at all).
-    fn open_ai_query_tab(&mut self, sql: String) {
+    /// Opens (and switches to) a fresh, uniquely-named query tab titled
+    /// `title` and seeded with `sql` — shared by [`Self::open_ai_query_tab`]
+    /// (a suggested-query chip clicked while no query tab is active) and
+    /// [`Self::new_query_tab`] (`File > New Query`), rather than each
+    /// re-deriving the open-and-activate-and-seed sequence.
+    fn open_fresh_query_tab(&mut self, title: &str, id_prefix: &str, sql: String) {
         self.ai_query_tab_seq += 1;
-        let tab_id = format!("query:ai-{}", self.ai_query_tab_seq);
+        let tab_id = format!("query:{id_prefix}-{}", self.ai_query_tab_seq);
         let events = self
             .workspace
-            .open(WorkspaceDoc::new(tab_id.clone(), "AI Query"));
+            .open(WorkspaceDoc::new(tab_id.clone(), title));
         self.workspace.activate(&tab_id);
         self.record_workspace(&events);
         self.editor.set_text(sql);
         self.focus = Focus::Editor;
+    }
+
+    fn open_ai_query_tab(&mut self, sql: String) {
+        self.open_fresh_query_tab("AI Query", "ai", sql);
+    }
+
+    /// `File > New Query` / its `Ctrl+T` accelerator — matches the
+    /// Electron reference's own `makeQueryTab(null)`: a blank tab with no
+    /// bound table, titled "New Query".
+    fn new_query_tab(&mut self) {
+        self.open_fresh_query_tab("New Query", "new", String::new());
+        self.last_event = "new query tab opened".into();
+    }
+
+    /// `File > Close Tab` / its `Ctrl+W` accelerator — matches the
+    /// Electron reference's own `closeTab(activeTabId)`.
+    fn close_active_tab(&mut self) {
+        let Some(id) = self.workspace.active_id().map(str::to_string) else {
+            return;
+        };
+        let events = self.workspace.close(id);
+        self.record_workspace(&events);
+        self.sync_active_table_after_workspace_change();
+    }
+
+    /// Re-syncs [`Self::active_table`]/the info panel from whichever tab
+    /// is now active after a workspace mutation that didn't go through
+    /// the `UiEvent::Workspace` tab-strip arm — shared so
+    /// [`Self::close_active_tab`] doesn't re-derive the same
+    /// `"table:"`-prefix lookup that arm already does.
+    fn sync_active_table_after_workspace_change(&mut self) {
+        let Some(id) = self.workspace.active_id() else {
+            return;
+        };
+        let Some(table) = id.strip_prefix("table:") else {
+            return;
+        };
+        let table: Option<&'static str> = CONNECTIONS
+            .iter()
+            .flat_map(|c| c.tables.iter())
+            .find(|&&t| t == table)
+            .copied();
+        if let Some(table) = table {
+            self.active_table = table.into();
+            self.update_info_panel();
+        }
+    }
+
+    /// `File > Save Query` / its `Ctrl+S` accelerator and the toolbar's
+    /// own Save button — this app has no real backend to persist to
+    /// (see the module doc's "no real data" framing), so, matching the
+    /// toolbar's pre-existing behaviour exactly, this only updates
+    /// [`Self::last_event`].
+    fn save_query(&mut self) {
+        self.last_event = "saved (mock)".into();
+    }
+
+    /// `View > Toggle AI Assistant` / its `Ctrl+Shift+A` accelerator —
+    /// the menu's own app-initiated equivalent of clicking the AI
+    /// activity-bar icon, via [`ShellApp::take_requested_panel`] (see
+    /// that hook's own doc on why a direct `ctx.shell_mut().show_panel`
+    /// call here would desync [`Self::sidebar_panel`] from the
+    /// unnotified switch).
+    fn toggle_ai_panel(&mut self) {
+        let target = if self.sidebar_panel == SidebarPanel::Ai {
+            WidgetId::new("panel:connections")
+        } else {
+            WidgetId::new(AI_PANEL_ID)
+        };
+        self.requested_panel = Some(target);
+    }
+
+    /// `View > Open Terminal` — the menu's own app-initiated equivalent
+    /// of clicking the Terminal tab in the bottom-panel strip, via
+    /// [`ShellApp::take_requested_bottom_panel_tab`].
+    fn open_terminal_tab(&mut self) {
+        self.requested_bottom_panel_tab = Some(WidgetId::new(BOTTOM_PANEL_TERMINAL_TAB));
+    }
+
+    /// Queues Ctrl+`c` (Ctrl+Shift+`c` when `shift`) for the focused widget.
+    fn queue_edit_key(&mut self, c: char, shift: bool) {
+        self.injected_events.push(UiEvent::KeyPressed {
+            key: Key::Char(c),
+            modifiers: Modifiers {
+                ctrl: true,
+                shift,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        });
+    }
+
+    /// Dispatches one [`AppMenuEvent::Activated`] id — [`build_app_menu`]'s
+    /// own item ids — to whatever existing handler this app already uses
+    /// for the same action via a toolbar button, keyboard accelerator, or
+    /// Ctrl+K palette entry, matching the Electron reference's own
+    /// `installMenuBridge` switch 1:1 (`main/menu.ts`'s commands).
+    fn run_menu_command(
+        &mut self,
+        id: &str,
+        backend: &mut dyn Backend,
+        ctx: &ShellContext,
+    ) -> Reaction {
+        match id {
+            MENU_FILE_NEW_QUERY => self.new_query_tab(),
+            MENU_FILE_SAVE => self.save_query(),
+            MENU_FILE_CLOSE_TAB => self.close_active_tab(),
+            MENU_FILE_QUIT => return Reaction::Exit,
+            MENU_EDIT_UNDO => self.queue_edit_key('z', false),
+            MENU_EDIT_REDO => self.queue_edit_key('z', true),
+            MENU_EDIT_CUT => self.queue_edit_key('x', false),
+            MENU_EDIT_COPY => self.queue_edit_key('c', false),
+            MENU_EDIT_PASTE => self.queue_edit_key('v', false),
+            MENU_EDIT_SELECT_ALL => self.queue_edit_key('a', false),
+            MENU_VIEW_TOGGLE_SIDEBAR => ctx.shell_mut().toggle_sidebar(),
+            MENU_VIEW_TOGGLE_OUTPUT => ctx.shell_mut().toggle_bottom_panel(),
+            MENU_VIEW_TOGGLE_AI => self.toggle_ai_panel(),
+            MENU_VIEW_OPEN_TERMINAL => self.open_terminal_tab(),
+            MENU_QUERY_RUN => self.run_query(),
+            MENU_QUERY_FORMAT => self.format_sql(),
+            MENU_QUERY_NEW_CONNECTION => self.open_new_connection_dialog(),
+            MENU_QUERY_PALETTE => self.open_palette(),
+            MENU_HELP_DOCS => self.push_toast(
+                "Documentation isn't included in this visual reference build.",
+                ToastSeverity::Info,
+                backend,
+            ),
+            MENU_HELP_ABOUT => self.push_toast(
+                "A pure visual/interaction reference for a Beekeeper-Studio-style \
+                 SQL client. All data is mocked — no real backend or network access.",
+                ToastSeverity::Info,
+                backend,
+            ),
+            _ => {}
+        }
+        Reaction::Redraw
     }
 
     /// Builds the hover popover for chip `chip`: title, word-wrapped
@@ -3970,11 +4894,37 @@ impl ShellApp for DbClientApp {
     fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
         let lh = backend.line_height();
 
-        // ── Title bar: CommandCenter ────────────────────────────────────
+        // ── Title bar: application menu + CommandCenter ─────────────────
+        // A native-style menu (macOS) installs through the platform
+        // itself and paints nothing, so the whole row stays the
+        // `CommandCenter`'s, unchanged from before this menu existed. A
+        // painted menu (GTK, Win-GUI, TUI) takes one real row above it —
+        // `Self::setup_shell` already grew `title_bar_height_lh` to fit
+        // both, so splitting the row here never shrinks the
+        // `CommandCenter` strip below its own usable height.
         if let Some(tb) = layout.title_bar_bounds {
-            self.cmd_center_rect.set(Some(tb));
+            let (menu_rect, cmd_rect) = if self.menu.native {
+                (Rect::new(tb.x, tb.y, tb.width, 0.0), tb)
+            } else {
+                let menu_h = lh.min(tb.height);
+                (
+                    Rect::new(tb.x, tb.y, tb.width, menu_h),
+                    Rect::new(tb.x, tb.y + menu_h, tb.width, (tb.height - menu_h).max(0.0)),
+                )
+            };
+            self.menu_bar_rect.set(Some(menu_rect));
+            // Paint the bar strip only, here. `AppMenu::render` would also
+            // paint any open dropdown cascade immediately, but this app's
+            // sidebar/tab-strip/toolbar/editor/status-bar below still have
+            // to paint after this and some of them spatially overlap where
+            // the cascade opens — painting it this early would let that
+            // later content draw over it. The cascade itself paints last,
+            // in the overlay section at the end of this method, through
+            // `AppMenu::render_dropdown`.
+            let _ = self.menu.build_menu_bar().present(backend, menu_rect);
+            self.cmd_center_rect.set(Some(cmd_rect));
             let center = self.build_command_center();
-            backend.draw_dyn(tb, &center, &());
+            backend.draw_dyn(cmd_rect, &center, &());
         }
 
         let Some(main) = Some(layout.main_content_bounds) else {
@@ -4031,10 +4981,28 @@ impl ShellApp for DbClientApp {
                     main.width,
                     (main.height - tabs_h - divider_h).max(0.0),
                 );
-                self.diff_view_rect.set(Some(body));
                 if let Some(table) = self.active_diff_table() {
+                    // A caption strip above the diff grid — matching the
+                    // Electron reference's own "Comparing X — A vs B"
+                    // header (`schema-diff-view.ts`'s own `.schema-diff__header`),
+                    // same carved-band-above-the-primitive shape the ER
+                    // diagram's own pan/zoom hint strip already uses.
+                    let caption_h =
+                        chrome_strip_height(backend, |s| s.toolbar_height).min(body.height);
+                    let caption_rect = Rect::new(body.x, body.y, body.width, caption_h);
+                    backend.draw_dyn(caption_rect, &self.build_schema_diff_caption(&table), &());
+
+                    let diff_rect = Rect::new(
+                        body.x,
+                        body.y + caption_h,
+                        body.width,
+                        (body.height - caption_h).max(0.0),
+                    );
+                    self.diff_view_rect.set(Some(diff_rect));
                     let diff = self.build_schema_diff_view(&table);
-                    backend.draw_primitive(body, &diff);
+                    backend.draw_primitive(diff_rect, &diff);
+                } else {
+                    self.diff_view_rect.set(Some(body));
                 }
             }
             TabKind::ErDiagram => {
@@ -4085,7 +5053,12 @@ impl ShellApp for DbClientApp {
                     (body.height - band_h).max(0.0),
                 );
                 self.er_canvas_rect.set(Some(canvas_rect));
-                let canvas = self.build_er_canvas(canvas_rect);
+                let canvas = self.build_er_canvas(
+                    canvas_rect,
+                    backend.theme().background,
+                    backend.char_width(),
+                    backend.line_height(),
+                );
                 backend.draw_primitive(canvas_rect, &canvas);
             }
             TabKind::Query => {
@@ -4359,6 +5332,7 @@ impl ShellApp for DbClientApp {
         // its connection selector (above `CONNECTIONS`/`ENTITIES`), not
         // crammed into the toolbar row. Same carve-a-strip-then-divider
         // shape as the tab/toolbar seam above.
+        self.char_width_hint.set(backend.char_width());
         if let Some(panel) = layout.sidebar_content_bounds {
             match self.sidebar_panel {
                 SidebarPanel::Explorer => {
@@ -4369,7 +5343,15 @@ impl ShellApp for DbClientApp {
 
                     let combo_h =
                         chrome_strip_height(backend, |s| s.toolbar_height).min(panel.height);
-                    let combo_rect = Rect::new(panel.x, panel.y, panel.width, combo_h);
+                    // One character cell of side padding keeps the field off the
+                    // sidebar edge (8px on a pixel backend, one column on TUI).
+                    let pad = backend.char_width();
+                    let combo_rect = Rect::new(
+                        panel.x + pad,
+                        panel.y,
+                        (panel.width - 2.0 * pad).max(0.0),
+                        combo_h,
+                    );
                     self.connection_combo_rect.set(Some(combo_rect));
                     backend.draw_dyn(combo_rect, &self.connection_combo, &());
 
@@ -4409,7 +5391,7 @@ impl ShellApp for DbClientApp {
                         .max(backend.char_width());
 
                     let grid_btn_rect = Rect::new(
-                        (toggle_rect.x + toggle_rect.width - grid_w).max(toggle_rect.x),
+                        (toggle_rect.x + toggle_rect.width - grid_w - pad).max(toggle_rect.x),
                         toggle_rect.y,
                         grid_w.min(toggle_rect.width),
                         toggle_h,
@@ -4529,18 +5511,32 @@ impl ShellApp for DbClientApp {
             backend.draw_dyn(sb, &bar, &());
         }
 
-        // ── Overlays: New Connection dialog, Ctrl+K palette, export wizard ──
-        if self.dialog_open || self.palette_open || self.export_wizard_open {
+        // ── Overlays: New Connection dialog, Ctrl+K palette, export wizard, settings ──
+        if self.dialog_open || self.palette_open || self.export_wizard_open || self.settings_open {
             let viewport = backend.viewport().rect();
             self.viewport_rect.set(Some(viewport));
             if self.dialog_open {
                 let dialog = Self::with_form(self.build_dialog(), self.build_new_connection_form());
                 Self::draw_modal_backdrop(backend, viewport);
-                backend.draw_dyn(viewport, &dialog, &());
+                // A focused form row normally washes in `selected_bg`; the
+                // reference dialog keeps rows flat and lets the field's own
+                // focus ring show focus, so the wash is painted in the row's
+                // resting colours.
+                let theme = backend.theme();
+                let flat_rows = StyleOverride::new()
+                    .selected_bg(theme.tab_bar_bg)
+                    .header_fg(theme.foreground);
+                with_scoped_style(backend, &flat_rows, |b| {
+                    b.draw_dyn(viewport, &dialog, &());
+                });
             }
             if self.export_wizard_open {
                 Self::draw_modal_backdrop(backend, viewport);
                 self.draw_export_wizard(backend, viewport);
+            }
+            if self.settings_open {
+                Self::draw_modal_backdrop(backend, viewport);
+                self.draw_settings_dialog(backend, viewport);
             }
             if self.palette_open {
                 // No `draw_modal_backdrop` call needed here: unlike the
@@ -4571,6 +5567,18 @@ impl ShellApp for DbClientApp {
         if !self.toasts.is_empty() {
             let overlay = self.build_toast_overlay();
             backend.draw_dyn(layout.window_bounds, &overlay, &());
+        }
+
+        // ── App menu dropdown cascade ────────────────────────────────
+        // Painted last, on top of every region above (sidebar, tab strip,
+        // toolbar, editor, status bar, any dialog/palette/toast) so an
+        // open File/Edit/… dropdown is never drawn under content that
+        // paints after the bar strip itself (which painted early, at the
+        // top of this method, through `build_menu_bar().present`). A
+        // no-op when nothing is open, and under `ResolvedMenuStyle::Native`
+        // (the platform owns that cascade there).
+        if let Some(bar_rect) = self.menu_bar_rect.get() {
+            self.menu.render_dropdown(backend, bar_rect);
         }
 
         // The runtime's generic focus ring is painted outside this
@@ -4765,6 +5773,29 @@ impl ShellApp for DbClientApp {
                 }
             }
         }
+        // Settings dialog: the modal chrome at the cached viewport rect,
+        // plus the two standalone widgets `Self::draw_settings_dialog`
+        // painted into its `DialogInput::ContentSlot` and the `Form`
+        // beneath them — same "register the exact rect that was
+        // painted into" convention as the export wizard above.
+        if self.settings_open {
+            if let Some(r) = self.viewport_rect.get() {
+                let dialog = self.build_settings_dialog(self.settings_content_height.get());
+                tree.push(dialog.id, r, Box::new(dialog));
+            }
+            if let Some(r) = self.settings_row_limit_rect.get() {
+                let select = self.settings_row_limit_widget();
+                tree.push(select.id, r, Box::new(select));
+            }
+            if let Some(r) = self.settings_autocomplete_rect.get() {
+                let switch = self.settings_autocomplete_widget();
+                tree.push(switch.id, r, Box::new(switch));
+            }
+            if let Some(r) = self.settings_form_rect.get() {
+                let form = self.build_settings_form(self.settings_label_width_cache.get());
+                tree.push(form.id, r, Box::new(form));
+            }
+        }
         // Bottom-panel Terminal tab: `TerminalBottomPanelContent::render`
         // is a plain `BackendWidget` (paint-only, no `Interactive`), so
         // the real `Terminal` widget this pushes at the exact same rect
@@ -4799,8 +5830,56 @@ impl ShellApp for DbClientApp {
         &mut self,
         event: UiEvent,
         backend: &mut dyn Backend,
-        _ctx: &ShellContext,
+        ctx: &ShellContext,
     ) -> Reaction {
+        // On macOS Cmd is the shortcut modifier (the Electron reference
+        // accepts `ctrlKey || metaKey`); fold it into `ctrl` so every
+        // Ctrl+<key> shortcut below also answers to Cmd+<key>.
+        let event = match event {
+            UiEvent::KeyPressed {
+                key,
+                modifiers,
+                repeat,
+            } if modifiers.cmd && !modifiers.ctrl => UiEvent::KeyPressed {
+                key,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    cmd: false,
+                    ..modifiers
+                },
+                repeat,
+            },
+            other => other,
+        };
+        // ── Application menu bar ─────────────────────────────────────────
+        // First crack at every event while no other modal owns input —
+        // `AppMenu`'s own routing (`route`'s doc) already ignores
+        // everything but its own Escape/mnemonic/pointer cases while
+        // closed, so this never steals a keystroke this app's other
+        // shortcuts (Ctrl+K, Ctrl+N, …) or the focused editor need.
+        if !self.dialog_open
+            && !self.palette_open
+            && !self.export_wizard_open
+            && !self.settings_open
+        {
+            if let Some(bar_rect) = self.menu_bar_rect.get() {
+                match self
+                    .menu
+                    .handle_ui_event(&mut self.menu_state, &event, backend, bar_rect)
+                {
+                    Handled::Event(AppMenuEvent::Activated(id)) => {
+                        return self.run_menu_command(id.as_str(), backend, ctx);
+                    }
+                    Handled::Event(AppMenuEvent::Changed(view)) => {
+                        self.menu.view = view;
+                        return Reaction::Redraw;
+                    }
+                    Handled::Event(_) => return Reaction::Redraw,
+                    Handled::Consumed => return Reaction::Redraw,
+                    Handled::Ignored => {}
+                }
+            }
+        }
         match event {
             // ── Terminal tab: raw keys bubble here unconsumed (`Terminal`'s
             // own module doc: "a focused terminal lets every key... bubble
@@ -4867,6 +5946,102 @@ impl ShellApp for DbClientApp {
                 ..
             } => {
                 self.open_new_connection_dialog();
+                Reaction::Redraw
+            }
+
+            // ── Menu bar accelerators ────────────────────────────────────
+            // Same shortcuts `build_app_menu`'s items display, bound here
+            // the same way Ctrl+K/Ctrl+N above already are — a menu click
+            // and its accelerator both end up at the one handler method,
+            // never two implementations of what the action does.
+            UiEvent::KeyPressed {
+                key: Key::Char('t'),
+                modifiers: Modifiers { ctrl: true, .. },
+                ..
+            } if !self.dialog_open
+                && !self.palette_open
+                && !self.export_wizard_open
+                && !self.settings_open =>
+            {
+                self.new_query_tab();
+                Reaction::Redraw
+            }
+            UiEvent::KeyPressed {
+                key: Key::Char('w'),
+                modifiers: Modifiers { ctrl: true, .. },
+                ..
+            } if !self.dialog_open
+                && !self.palette_open
+                && !self.export_wizard_open
+                && !self.settings_open =>
+            {
+                self.close_active_tab();
+                Reaction::Redraw
+            }
+            UiEvent::KeyPressed {
+                key: Key::Char('s'),
+                modifiers: Modifiers { ctrl: true, .. },
+                ..
+            } if !self.dialog_open
+                && !self.palette_open
+                && !self.export_wizard_open
+                && !self.settings_open =>
+            {
+                self.save_query();
+                Reaction::Redraw
+            }
+            UiEvent::KeyPressed {
+                key: Key::Char('b'),
+                modifiers: Modifiers { ctrl: true, .. },
+                ..
+            } => {
+                ctx.shell_mut().toggle_sidebar();
+                Reaction::Redraw
+            }
+            UiEvent::KeyPressed {
+                key: Key::Char('j'),
+                modifiers: Modifiers { ctrl: true, .. },
+                ..
+            } => {
+                ctx.shell_mut().toggle_bottom_panel();
+                Reaction::Redraw
+            }
+            UiEvent::KeyPressed {
+                key: Key::Char('a' | 'A'),
+                modifiers:
+                    Modifiers {
+                        ctrl: true,
+                        shift: true,
+                        ..
+                    },
+                ..
+            } => {
+                self.toggle_ai_panel();
+                Reaction::Redraw
+            }
+            UiEvent::KeyPressed {
+                key: Key::Char('f' | 'F'),
+                modifiers:
+                    Modifiers {
+                        ctrl: true,
+                        shift: true,
+                        ..
+                    },
+                ..
+            } => {
+                self.format_sql();
+                Reaction::Redraw
+            }
+            UiEvent::KeyPressed {
+                key: Key::Named(NamedKey::Enter),
+                modifiers: Modifiers { ctrl: true, .. },
+                ..
+            } if !self.dialog_open
+                && !self.palette_open
+                && !self.export_wizard_open
+                && !self.settings_open =>
+            {
+                self.run_query();
                 Reaction::Redraw
             }
 
@@ -4947,6 +6122,53 @@ impl ShellApp for DbClientApp {
                             picker.apply(&other, visible_rows.max(1));
                         }
                     }
+                }
+                Reaction::Redraw
+            }
+
+            // ── Settings dialog ──────────────────────────────────────────
+            UiEvent::MessageDialogResolved(id) if self.settings_open => {
+                match id.as_str() {
+                    SETTINGS_SAVE => self.save_settings_dialog(backend),
+                    SETTINGS_CANCEL => self.close_settings_dialog(),
+                    _ => {}
+                }
+                Reaction::Redraw
+            }
+            UiEvent::Form(id, FormEvent::DropdownChanged { selected_idx, .. })
+                if id.as_str() == SETTINGS_ROW_LIMIT_SELECT_ID =>
+            {
+                self.settings_row_limit_select.selected_idx = selected_idx;
+                self.settings_draft.row_limit = SETTINGS_ROW_LIMIT_OPTIONS
+                    .get(selected_idx)
+                    .copied()
+                    .unwrap_or(self.settings_draft.row_limit);
+                Reaction::Redraw
+            }
+            UiEvent::SwitchToggled { widget, value }
+                if widget.as_str() == SETTINGS_AUTOCOMPLETE_SWITCH_ID =>
+            {
+                self.settings_autocomplete_switch.value = value;
+                self.settings_draft.auto_complete = value;
+                Reaction::Redraw
+            }
+            UiEvent::Form(id, event) if id.as_str() == SETTINGS_FORM_ID => {
+                match event {
+                    FormEvent::ToggleChanged {
+                        id: field_id,
+                        value,
+                    } => match field_id.as_str() {
+                        FIELD_SETTINGS_WORD_WRAP => self.settings_draft.word_wrap = value,
+                        FIELD_SETTINGS_LINE_NUMBERS => self.settings_draft.line_numbers = value,
+                        _ => {}
+                    },
+                    FormEvent::TextInputChanged {
+                        id: field_id,
+                        value,
+                    } if field_id.as_str() == FIELD_SETTINGS_CONN_STRING => {
+                        self.settings_draft.conn_string = value;
+                    }
+                    _ => {}
                 }
                 Reaction::Redraw
             }
@@ -5258,19 +6480,7 @@ impl ShellApp for DbClientApp {
             UiEvent::Workspace(_, intent) => {
                 let events = self.workspace.apply(intent);
                 self.record_workspace(&events);
-                if let Some(id) = self.workspace.active_id() {
-                    if let Some(table) = id.strip_prefix("table:") {
-                        let table: Option<&'static str> = CONNECTIONS
-                            .iter()
-                            .flat_map(|c| c.tables.iter())
-                            .find(|&&t| t == table)
-                            .copied();
-                        if let Some(table) = table {
-                            self.active_table = table.into();
-                            self.update_info_panel();
-                        }
-                    }
-                }
+                self.sync_active_table_after_workspace_change();
                 Reaction::Redraw
             }
 
@@ -5279,7 +6489,7 @@ impl ShellApp for DbClientApp {
                 match id.as_str() {
                     TOOLBAR_RUN => self.run_query(),
                     TOOLBAR_FORMAT => self.format_sql(),
-                    TOOLBAR_SAVE => self.last_event = "saved (mock)".into(),
+                    TOOLBAR_SAVE => self.save_query(),
                     TOOLBAR_NEW_CONNECTION => self.open_new_connection_dialog(),
                     TOOLBAR_EXPORT => self.try_open_export_wizard(backend),
                     TOOLBAR_AUTORUN => {
@@ -5459,13 +6669,108 @@ impl ShellApp for DbClientApp {
     /// hook that tells the app which panel the activity bar now shows
     /// (a mouse click on the sparkle/"A" icon, or any programmatic
     /// switch).
+    /// Resolves once, at startup, which style [`Self::menu`] presents
+    /// in — real on every backend either way (see [`build_app_menu`]'s
+    /// own doc): native where `Backend::backend_caps().native_menu` is
+    /// set (macOS today, via `Backend::effective_menu_style`), painted
+    /// in-window everywhere else (GTK, Win-GUI, TUI). `effective_menu_style`
+    /// is a fixed property of which backend compiled in, not something
+    /// that changes mid-run, so resolving it once here (rather than every
+    /// frame) is sufficient — unlike `AppMenu::handle_ui_event`'s own
+    /// per-event resync, which this app's raw-event dispatch in
+    /// [`Self::handle`] never calls (see that method's own doc on why).
+    fn setup(&mut self, backend: &mut dyn Backend) {
+        self.menu.native = backend.effective_menu_style() == ResolvedMenuStyle::Native;
+        if self.guess_nerd_fonts && !backend.nerd_fonts_enabled() {
+            // Only a backend that starts conservative (`false`) reaches
+            // here — quadraui's GUI backends already default `true`
+            // (they bundle and self-register the codicon font at
+            // construction; see `Backend::set_nerd_fonts`'s own doc), so
+            // this is a no-op there regardless of OS. TUI starts `false`
+            // deliberately, since terminal Nerd Font support can't be
+            // queried — matches vimcode's own TUI entry point: Linux/
+            // macOS terminals commonly carry a patched Nerd Font;
+            // Windows terminal fonts (Consolas, Cascadia Mono) don't by
+            // default, so guess from the target OS the same way.
+            //
+            // `guess_nerd_fonts` defaults to `false` and is opted into
+            // only by the real terminal entry point
+            // (`examples/tui_db_client.rs`'s `main`, via
+            // `DbClientApp::with_os_nerd_fonts_guess`) — never by
+            // `DbClientApp::new()` directly, since `TuiDriver`'s headless
+            // tests build the app the same way and assert on specific
+            // fallback text; a guessed-on Nerd Font glyph would replace
+            // that text with a PUA codepoint the test harness can't
+            // render, breaking assertions that have nothing to do with
+            // icons.
+            backend.set_nerd_fonts(!cfg!(target_os = "windows"));
+        }
+    }
+
+    /// A painted (non-native) menu bar needs a real row of its own above
+    /// the existing [`CommandCenter`] strip — [`Self::render_content`]
+    /// splits [`ShellLayout::title_bar_bounds`] into the menu's own
+    /// top row plus the `CommandCenter`'s original row beneath it, so
+    /// the title bar needs one extra line-height reserved for it ahead
+    /// of the first layout. A native menu bar needs none: it installs
+    /// outside the window entirely, so the title bar stays its original
+    /// height.
+    fn setup_shell(&mut self, ctx: &ShellContext) {
+        if !self.menu.native {
+            ctx.shell_mut().title_bar_height_lh = 2.5;
+        }
+    }
+
+    /// Polled once per dispatch by [`crate::shell_adapter::ShellAdapter`]
+    /// — see that hook's own doc: "an action handler that jumps straight
+    /// to a different panel... without the user clicking the
+    /// ActivityBar", exactly `View > Toggle AI Assistant`'s own case.
+    fn take_injected_events(&mut self) -> Vec<UiEvent> {
+        std::mem::take(&mut self.injected_events)
+    }
+
+    fn take_requested_panel(&mut self) -> Option<WidgetId> {
+        self.requested_panel.take()
+    }
+
+    /// `View > Open Terminal`'s own equivalent of [`Self::take_requested_panel`]
+    /// for the bottom-panel tab strip — see that trait method's own doc.
+    fn take_requested_bottom_panel_tab(&mut self) -> Option<WidgetId> {
+        self.requested_bottom_panel_tab.take()
+    }
+
     fn on_shell_event_ctx(&mut self, event: &ShellEvent, _ctx: &ShellContext) {
         if let ShellEvent::PanelChanged { panel_id } = event {
+            let placeholder = match panel_id.as_str() {
+                PLACEHOLDER_SEARCH_ID => Some("search"),
+                PLACEHOLDER_HISTORY_ID => Some("history"),
+                PLACEHOLDER_EXTENSIONS_ID => Some("extensions"),
+                _ => None,
+            };
+            if let Some(name) = placeholder {
+                self.pending_toast =
+                    Some(format!("\"{name}\" isn't wired up in this reference pass"));
+                self.requested_panel = Some(WidgetId::new(match self.sidebar_panel {
+                    SidebarPanel::Ai => AI_PANEL_ID,
+                    SidebarPanel::Explorer => "panel:connections",
+                }));
+                return;
+            }
             self.sidebar_panel = if panel_id.as_str() == AI_PANEL_ID {
                 SidebarPanel::Ai
             } else {
                 SidebarPanel::Explorer
             };
+        }
+        // The gear icon pinned to the bottom of the activity bar opens a
+        // real dialog, not a sidebar panel — per the test
+        // `bottom_item_click_emits_event_no_sidebar_change`'s own doc, a
+        // bare `BottomItemClicked` never retitles the sidebar header on
+        // its own, so no `show_panel` call is needed (or wanted) here.
+        if let ShellEvent::BottomItemClicked { id } = event {
+            if id.as_str() == SETTINGS_PANEL_ID {
+                self.open_settings_dialog();
+            }
         }
     }
 
@@ -5492,6 +6797,10 @@ impl ShellApp for DbClientApp {
     /// implicit idle-poll cadence (if any) the runner happens to use.
     fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
         let mut redraw = false;
+        if let Some(msg) = self.pending_toast.take() {
+            self.push_toast(msg, ToastSeverity::Info, backend);
+            redraw = true;
+        }
 
         if self.ai_pending_ticks > 0 {
             self.ai_pending_ticks -= 1;
@@ -5614,9 +6923,14 @@ impl DbClientApp {
                             enabled: true,
                             is_active: false,
                             tooltip: "Save query".into(),
+                            // `Ghost`: flat text until hovered, matching the
+                            // Electron reference's own secondary toolbar
+                            // buttons (`border: 1px solid transparent;
+                            // background: transparent` at rest, a real
+                            // border + fill only on `:hover`).
                             spec: Some({
                                 let mut spec = ButtonSpec::new("Save");
-                                spec.variant = ButtonVariant::Secondary;
+                                spec.variant = ButtonVariant::Ghost;
                                 spec
                             }),
                         },
@@ -5651,15 +6965,14 @@ impl DbClientApp {
                             // `spec`-backed action instead folds `is_active`
                             // into `button::native_surface_paint::paint`'s own
                             // `is_pressed` (see `toolbar.rs`'s own doc on that
-                            // fold), which — for `Secondary`, the same outlined
-                            // family as Save/Format/New Conn below — tints the
-                            // resting `surface_bg` fill toward `accent_fg`
-                            // (`Theme::button_pressed_bg`) instead of leaving it
-                            // transparent: filled/tinted while on, plain
-                            // outlined while off.
+                            // fold) — for `Ghost`, that reads as the same
+                            // "flat at rest" look every other toolbar button
+                            // gets while off, and a real filled/bordered pill
+                            // (`Theme::button_pressed_bg` over `hover_bg`)
+                            // while on.
                             spec: Some({
                                 let mut spec = ButtonSpec::new("Auto-run");
-                                spec.variant = ButtonVariant::Secondary;
+                                spec.variant = ButtonVariant::Ghost;
                                 spec
                             }),
                         },
@@ -5671,26 +6984,10 @@ impl DbClientApp {
                             enabled: true,
                             is_active: false,
                             tooltip: "Format SQL".into(),
-                            // Same outlined `Secondary` chrome as Save — every
-                            // control in this row gets real button chrome, not
-                            // just the two the reference app happens to show.
+                            // Same flat-until-hover `Ghost` chrome as Save.
                             spec: Some({
                                 let mut spec = ButtonSpec::new("Format");
-                                spec.variant = ButtonVariant::Secondary;
-                                spec
-                            }),
-                        },
-                        ToolbarButton::Action {
-                            id: WidgetId::new(TOOLBAR_EXPORT),
-                            label: "Export".into(),
-                            icon: None,
-                            key_hint: None,
-                            enabled: true,
-                            is_active: false,
-                            tooltip: "Export query results".into(),
-                            spec: Some({
-                                let mut spec = ButtonSpec::new("Export");
-                                spec.variant = ButtonVariant::Secondary;
+                                spec.variant = ButtonVariant::Ghost;
                                 spec
                             }),
                         },
@@ -5708,19 +7005,25 @@ impl DbClientApp {
                     enabled: true,
                     is_active: false,
                     tooltip: "Add a database connection".into(),
-                    // `spec: None`, not the outlined `Secondary` chrome
-                    // Save/Run/Auto-run/Format carry: New Conn sits outside
-                    // the `Group` above as its own top-level `Action`, and
-                    // the top-level `Action` arm is the only one that still
-                    // honours `spec` — `paint_group` drops a child's `spec`
-                    // entirely, so Save/Run/Auto-run/Format already render
-                    // as plain text (their `spec`s are inert there) while
-                    // New Conn alone painted a full-height rounded pill,
-                    // reading as misaligned next to them. Leaving this
-                    // `None` makes New Conn render through the same plain
-                    // pill/label path every other button already uses in
-                    // practice, so the row is visually consistent again.
-                    spec: None,
+                    spec: Some({
+                        let mut spec = ButtonSpec::new("New Conn");
+                        spec.variant = ButtonVariant::Ghost;
+                        spec
+                    }),
+                },
+                ToolbarButton::Action {
+                    id: WidgetId::new(TOOLBAR_EXPORT),
+                    label: "Export".into(),
+                    icon: None,
+                    key_hint: None,
+                    enabled: true,
+                    is_active: false,
+                    tooltip: "Export query results".into(),
+                    spec: Some({
+                        let mut spec = ButtonSpec::new("Export");
+                        spec.variant = ButtonVariant::Ghost;
+                        spec
+                    }),
                 },
             ])
             .with_overflow(ToolbarOverflow::Menu)
@@ -5786,46 +7089,181 @@ impl DbClientApp {
     /// that way for most of a session (see [`Focus`]'s own doc), so a
     /// full permanent accent-coloured border around it would read as
     /// louder emphasis than the reference app's own editor carries. It
-    /// gets a neutral border instead: [`Self::pre_render`]'s own hook
-    /// name for pushing a theme to the backend ahead of layout/paint
-    /// (`backend.set_theme`) works just as well scoped to one call —
-    /// swap `accent_fg` to [`DIVIDER_COLOR`] for this one `draw_dyn`,
-    /// then restore the real [`app_theme`] immediately after, so every
-    /// control `render_content` paints later this same frame (the
-    /// completions popup, the results table, the sidebar's connection
-    /// combo and tree, the status bar, any dialog/palette overlay) still
-    /// gets the real accent.
+    /// gets a neutral border instead: [`quadraui::with_scoped_style`]
+    /// pushes a [`StyleOverride`] onto the backend's current theme for
+    /// one paint call and restores exactly what changed afterward — the
+    /// scoped-swap-and-restore this function used to do by hand via
+    /// `backend.set_theme`, with no risk of an early return leaking the
+    /// override into whatever `render_content` paints later this same
+    /// frame (the completions popup, the results table, the sidebar's
+    /// connection combo and tree, the status bar, any dialog/palette
+    /// overlay) the way a manual restore call that never ran would.
     fn draw_editor_pane(&self, backend: &mut dyn Backend, rect: Rect) {
-        backend.set_theme(Theme {
-            accent_fg: DIVIDER_COLOR,
-            ..app_theme()
+        let neutral_accent = StyleOverride::new().accent(DIVIDER_COLOR);
+        // Line-number gutter (the Settings dialog's "Line numbers"
+        // switch): a strip left of the field, one number per laid-out
+        // line, aligned to the field's own resolved line bounds.
+        let gutter_w = if self.settings.line_numbers {
+            (backend.char_width() * 5.0).min(rect.width / 2.0)
+        } else {
+            0.0
+        };
+        let field = Rect::new(
+            rect.x + gutter_w,
+            rect.y,
+            rect.width - gutter_w,
+            rect.height,
+        );
+        let editor = self.build_editor();
+        // Input routing hit-tests the field itself, not the gutter.
+        self.editor_rect.set(Some(field));
+        if gutter_w > 0.0 {
+            let layout = backend.layout_primitive(field, &editor);
+            let gutter_bg = Color::rgb(25, 25, 25);
+            backend.draw_dyn(
+                Rect::new(rect.x, rect.y, gutter_w, rect.height),
+                &StatusBar {
+                    id: WidgetId::new("db:editor-gutter-bg"),
+                    left_segments: vec![StatusBarSegment {
+                        text: String::new(),
+                        fg: gutter_bg,
+                        bg: gutter_bg,
+                        bold: false,
+                        action_id: None,
+                    }],
+                    right_segments: vec![],
+                },
+                &(),
+            );
+            for vl in &layout.layout.visible_lines {
+                let bar = StatusBar {
+                    id: WidgetId::new(format!("db:editor-gutter:{}", vl.line_idx)),
+                    left_segments: vec![],
+                    right_segments: vec![StatusBarSegment {
+                        text: format!("{} ", vl.line_idx + 1),
+                        fg: Color::rgb(110, 110, 110),
+                        bg: gutter_bg,
+                        bold: false,
+                        action_id: None,
+                    }],
+                };
+                backend.draw_dyn(
+                    Rect::new(rect.x, vl.bounds.y, gutter_w, vl.bounds.height),
+                    &bar,
+                    &(),
+                );
+            }
+        }
+        with_scoped_style(backend, &neutral_accent, |b| {
+            b.draw_dyn(field, &editor, &());
         });
-        backend.draw_dyn(rect, &self.build_editor(), &());
-        backend.set_theme(app_theme());
+    }
+
+    /// Builds the real [`DiffRow`]s for `table`'s schema diff by matching
+    /// columns *by name* (mirroring the Electron reference's own
+    /// `buildSchemaDiff`), not by diffing the two column lists as generic
+    /// text. A line-based diff (`quadraui::diff::compute_hunks`) pairs any
+    /// two adjacent removed/added lines as a single "changed" block
+    /// regardless of whether the columns are actually related — a real,
+    /// confusing bug this produced: a dropped `created_at` column paired
+    /// with an unrelated added `updated_at` column, both painting as
+    /// "changed" instead of one real removal and one real addition. A
+    /// schema diff is a list of *named* fields, not prose, so matching by
+    /// key is the semantically correct algorithm here, the same reason
+    /// the Electron reference never runs its own mock through a text
+    /// diff either.
+    pub(crate) fn build_schema_diff_rows(table: &str) -> Vec<DiffRow> {
+        let left_cols = columns_for(table);
+        let right_cols = schema_columns_modified(table);
+        let right_by_name: std::collections::HashMap<&str, &str> = right_cols
+            .iter()
+            .map(|(name, ty)| (name.as_str(), ty.as_str()))
+            .collect();
+        let left_names: std::collections::HashSet<&str> =
+            left_cols.iter().map(|(name, _)| *name).collect();
+        let fmt = |name: &str, ty: &str| format!("{name:<16}{ty}");
+
+        let mut rows: Vec<DiffRow> = left_cols
+            .iter()
+            .map(|(name, ty)| match right_by_name.get(name) {
+                None => DiffRow {
+                    left: Some(fmt(name, ty)),
+                    right: None,
+                    kind: DiffRowKind::Removed,
+                },
+                Some(right_ty) if right_ty != ty => DiffRow {
+                    left: Some(fmt(name, ty)),
+                    right: Some(fmt(name, right_ty)),
+                    kind: DiffRowKind::Changed,
+                },
+                Some(right_ty) => DiffRow {
+                    left: Some(fmt(name, ty)),
+                    right: Some(fmt(name, right_ty)),
+                    kind: DiffRowKind::Same,
+                },
+            })
+            .collect();
+        rows.extend(
+            right_cols
+                .iter()
+                .filter(|(name, _)| !left_names.contains(name.as_str()))
+                .map(|(name, ty)| DiffRow {
+                    left: None,
+                    right: Some(fmt(name, ty)),
+                    kind: DiffRowKind::Added,
+                }),
+        );
+        rows
     }
 
     /// Builds the [`DiffView`] for the active schema-diff tab, comparing
-    /// `table`'s current column list ([`schema_ddl`]) against the
-    /// synthetic transformed version ([`schema_ddl_modified`]) — see
-    /// that function's own doc for why this is enough to render a real
-    /// added/removed/changed diff without a second live schema.
+    /// `table`'s current column list against the synthetic transformed
+    /// version ([`schema_columns_modified`]) — see that function's own
+    /// doc for why this is enough to render a real added/removed/changed
+    /// diff without a second live schema.
     fn build_schema_diff_view(&self, table: &str) -> DiffView {
         let (left_label, right_label) = Self::schema_diff_labels(table);
-        let left = schema_ddl(table);
-        let right = schema_ddl_modified(table);
-        let hunks = compute_hunks(&left, &right);
+        let rows = Self::build_schema_diff_rows(table);
         DiffView {
             id: WidgetId::new(DIFF_VIEW_ID),
-            left,
-            right,
+            left: schema_ddl(table),
+            right: schema_columns_modified(table)
+                .iter()
+                .map(|(name, ty)| format!("{name:<16}{ty}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
             left_label: Some(left_label),
             right_label: Some(right_label),
-            hunks,
+            hunks: vec![DiffHunk {
+                left_start: 1,
+                right_start: 1,
+                rows,
+            }],
             mode: DiffMode::SideBySide,
             editability: DiffEditability::ReadOnly,
             scroll_offset: 0,
             focused_pane: DiffPane::Left,
             has_focus: true,
+        }
+    }
+
+    /// The caption strip above the schema-diff grid — matching the
+    /// Electron reference's own `.schema-diff__header` ("Comparing
+    /// `table` — `left` vs `right`"), non-interactive so a plain
+    /// [`StatusBar`] (no `action_id`) is the right shape, same as the
+    /// ER diagram's own pan/zoom hint strip.
+    fn build_schema_diff_caption(&self, table: &str) -> StatusBar {
+        let (left_label, right_label) = Self::schema_diff_labels(table);
+        StatusBar {
+            id: WidgetId::new(SCHEMA_DIFF_CAPTION_ID),
+            left_segments: vec![StatusBarSegment {
+                text: format!(" Comparing {table} — {left_label} vs {right_label} "),
+                fg: Color::rgb(170, 170, 170),
+                bg: Color::rgb(25, 25, 25),
+                bold: false,
+                action_id: None,
+            }],
+            right_segments: Vec::new(),
         }
     }
 
@@ -5862,19 +7300,49 @@ impl DbClientApp {
         button
     }
 
-    /// Builds the ER diagram's whole [`Canvas`] — every [`ER_EDGES`]
-    /// line first (so tables paint over them, same z-order as the
-    /// Electron reference's `draw()`), then every [`ER_TABLES`] box —
-    /// all coordinates passed through [`DbClientApp::er_to_local`] so
-    /// painting always reflects the current pan/zoom.
-    fn build_er_canvas(&self, rect: Rect) -> Canvas {
+    /// Builds the ER diagram's whole [`Canvas`] — a full-bounds background
+    /// fill first, then every [`ER_EDGES`] line (so tables paint over
+    /// them, same z-order as the Electron reference's `draw()`), then
+    /// every [`ER_TABLES`] box — all coordinates passed through
+    /// [`DbClientApp::er_to_local`] so painting always reflects the
+    /// current pan/zoom.
+    ///
+    /// The background fill matters specifically for TUI: `canvas.rs`'s
+    /// own module doc says a `TextRun`'s cell always repaints
+    /// `theme.background` under itself, and an unfilled shape cell falls
+    /// back to the same colour, so without an explicit fill here those
+    /// cells show `bg` while the untouched canvas cells around them show
+    /// whatever the frame clear used instead — a visible seam around
+    /// every braille-degraded edge line and column row. Declaring this
+    /// fill first (`canvas.rs`'s own "background fill declared before a
+    /// label" pattern) makes both agree.
+    fn build_er_canvas(&self, rect: Rect, bg: Color, char_w: f32, line_h: f32) -> Canvas {
         let scale = self.er_effective_scale(rect);
+        // `Backend::line_height()` is a `1.0` sentinel on TUI (raw
+        // character cells) and a real pixel line height on GUI backends
+        // (same sentinel `with_os_nerd_fonts_guess`'s own doc and this
+        // file's `row_height`/`cell_padding_x` comments already rely on).
+        // A coarse character grid can't show a tall header as a smooth
+        // bar the way a pixel surface can — it reads as several mostly
+        // blank rows of blue instead — so TUI gets a one-row header
+        // instead of the Electron reference's taller proportional one.
+        let is_cell_grid = line_h <= 1.5;
         let mut ops = Vec::new();
+        // Local to the canvas's own (0, 0) top-left, like every other op
+        // here (`er_to_local`'s own doc) — `rect` itself is the canvas's
+        // *absolute* screen position, not a local origin. Using it
+        // directly offset this fill by the canvas's own screen position,
+        // leaving a band of whatever the frame clear used along the
+        // canvas's own left/top edges instead of this fill's colour.
+        ops.push(DrawOp::Rect {
+            rect: Self::snap_rect_to_whole_cells(Rect::new(0.0, 0.0, rect.width, rect.height)),
+            color: bg,
+        });
         for edge in ER_EDGES {
-            self.er_edge_ops(rect, edge, scale, &mut ops);
+            self.er_edge_ops(rect, edge, scale, char_w, is_cell_grid, &mut ops);
         }
         for table in ER_TABLES {
-            self.er_table_ops(rect, table, scale, &mut ops);
+            self.er_table_ops(rect, table, scale, char_w, is_cell_grid, &mut ops);
         }
         Canvas {
             id: WidgetId::new(ER_CANVAS_ID),
@@ -5884,35 +7352,149 @@ impl DbClientApp {
         }
     }
 
+    /// Truncates `text` to the widest prefix (plus a trailing `…`) that
+    /// fits within `width` units at `char_w` units per character —
+    /// `DrawOp::TextRun`'s own declared `rect` is advisory-only on TUI
+    /// (not used for clipping — only an active `PushClip` does that, per
+    /// `canvas.rs`'s own module doc), so an overlong column name/type
+    /// just overwrites whatever is painted after it instead of stopping
+    /// at its own column boundary. `char_w` is `1.0` on TUI (raw
+    /// character cells) and the real glyph advance on GUI backends, so
+    /// this clips correctly on both rather than assuming cell units.
+    fn truncate_to_width(text: &str, width: f32, char_w: f32) -> String {
+        if char_w <= 0.0 {
+            return text.to_string();
+        }
+        let max_chars = (width / char_w).floor().max(0.0) as usize;
+        let len = text.chars().count();
+        if len <= max_chars {
+            return text.to_string();
+        }
+        if max_chars == 0 {
+            return String::new();
+        }
+        if max_chars == 1 {
+            return text.chars().take(1).collect();
+        }
+        let mut truncated: String = text.chars().take(max_chars - 1).collect();
+        truncated.push('…');
+        truncated
+    }
+
+    /// Snaps `rect`'s four edges to whole units so a flat [`DrawOp::Rect`]
+    /// fill qualifies for the TUI `Canvas` painter's solid-cell fast path
+    /// (`canvas.rs`'s own module doc: a `Rect` whose edges all land on
+    /// cell boundaries paints as real cell backgrounds; any fractional
+    /// edge falls back to the braille degrade instead, same as every
+    /// other filled shape). A table header built from floating-point
+    /// scale/pan math essentially never lands on a cell boundary by
+    /// chance, so without this it always took the braille path — fine
+    /// for a large card body, but a thin header bar's braille dithering
+    /// reads as a dim, multi-row-tall smear instead of a crisp bar at a
+    /// small zoom. Harmless on GUI backends, which don't quantise to
+    /// cells at all.
+    fn snap_rect_to_whole_cells(rect: Rect) -> Rect {
+        let x0 = rect.x.round();
+        let y0 = rect.y.round();
+        let x1 = (rect.x + rect.width).round();
+        let y1 = (rect.y + rect.height).round();
+        Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+    }
+
+    /// Intersects `r` with the canvas's own `(0, 0, canvas_w, canvas_h)`
+    /// bounds, or `None` if there is no overlap at all. See
+    /// [`DbClientApp::er_table_ops`]'s own comment for why declaring a
+    /// rect already clipped to what is actually visible matters
+    /// specifically for the whole-cell fast path.
+    fn clip_to_canvas(r: Rect, canvas_w: f32, canvas_h: f32) -> Option<Rect> {
+        let x0 = r.x.max(0.0);
+        let y0 = r.y.max(0.0);
+        let x1 = (r.x + r.width).min(canvas_w);
+        let y1 = (r.y + r.height).min(canvas_h);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+    }
+
     /// Draws one [`ErTable`] card: a rounded panel, a colored header bar
     /// with the table name, and one row per column with a key-icon
     /// marker on PK columns and an arrow marker on FK columns — matching
     /// the Electron reference's `drawTable`.
-    fn er_table_ops(&self, rect: Rect, table: &ErTable, scale: f32, ops: &mut Vec<DrawOp>) {
+    fn er_table_ops(
+        &self,
+        rect: Rect,
+        table: &ErTable,
+        scale: f32,
+        char_w: f32,
+        is_cell_grid: bool,
+        ops: &mut Vec<DrawOp>,
+    ) {
         let top_left = self.er_to_local(rect, Point::new(table.x, table.y));
         let card = Rect::new(
             top_left.x,
             top_left.y,
-            table.width * scale,
-            er_table_height(table) * scale,
+            er_card_width(table, scale, char_w),
+            er_card_height(table, scale, is_cell_grid),
         );
-        ops.push(DrawOp::RoundedRect {
-            rect: card,
-            radius: (6.0 * scale).max(1.0),
-            color: Color::rgb(31, 31, 31),
-        });
-        ops.push(DrawOp::StrokeRect {
-            rect: card,
-            color: Color::rgb(60, 60, 60),
-            stroke_width: 1.0,
-        });
-
-        let header_h = (ER_HEADER_H * scale).min(card.height);
+        if Self::clip_to_canvas(card, rect.width, rect.height).is_none() {
+            // Entirely scrolled/zoomed out of view — nothing to paint.
+            return;
+        }
+        let header_h = if is_cell_grid {
+            1.0_f32.min(card.height)
+        } else {
+            (ER_HEADER_H * scale).min(card.height)
+        };
         let header = Rect::new(card.x, card.y, card.width, header_h);
-        ops.push(DrawOp::Rect {
-            rect: header,
-            color: Color::rgb(0, 120, 212),
-        });
+        let body = Rect::new(
+            card.x,
+            card.y + header_h,
+            card.width,
+            (card.height - header_h).max(0.0),
+        );
+        // The Electron reference's own `drawTable` strokes the *whole*
+        // card (header included) before painting the header fill over
+        // it, so the border only survives as a barely-visible sliver of
+        // canvas antialiasing around the bright blue header — a pixel
+        // effect a character cell can't reproduce. A box-drawing line
+        // crossing through a solid-colour header reads as a loud,
+        // unintended seam instead, so the border here wraps the body
+        // only — matching what the reference actually looks like, not
+        // what it literally draws.
+        //
+        // Every rect below is clipped to the canvas's own visible
+        // bounds before being snapped to whole cells: the TUI painter's
+        // whole-cell fast path (crisp solid fill / box-drawing border)
+        // requires the *declared* rect to already sit fully inside its
+        // clip (`paint_cells.rs`'s own `clip_contains_span`), so an
+        // unclipped rect that is merely partially visible — scrolled or
+        // zoomed so its header sits above row 0, say — falls back to the
+        // braille degrade for its *entire* extent, including the part
+        // that is on screen. That showed up as a card's header/border
+        // vanishing while panning or zooming, intermittently, rather
+        // than staying crisp for whatever part of it remained in view.
+        if let Some(card_visible) = Self::clip_to_canvas(card, rect.width, rect.height) {
+            ops.push(DrawOp::RoundedRect {
+                rect: Self::snap_rect_to_whole_cells(card_visible),
+                radius: (6.0 * scale).max(1.0),
+                color: Color::rgb(31, 31, 31),
+            });
+        }
+        if let Some(body_visible) = Self::clip_to_canvas(body, rect.width, rect.height) {
+            ops.push(DrawOp::StrokeRect {
+                rect: Self::snap_rect_to_whole_cells(body_visible),
+                color: Color::rgb(60, 60, 60),
+                stroke_width: 1.0,
+            });
+        }
+
+        if let Some(header_visible) = Self::clip_to_canvas(header, rect.width, rect.height) {
+            ops.push(DrawOp::Rect {
+                rect: Self::snap_rect_to_whole_cells(header_visible),
+                color: Color::rgb(0, 120, 212),
+            });
+        }
         ops.push(DrawOp::StyledTextRun {
             rect: Rect::new(
                 header.x + 8.0 * scale,
@@ -5927,19 +7509,49 @@ impl DbClientApp {
             size: None,
         });
 
-        let row_h = ER_ROW_H * scale;
+        // One cell per row on a character grid — the proportional
+        // design-space value (same reasoning as `header_h` above) packs
+        // each row's text into roughly 2 cells' worth of vertical
+        // space, with only the first ever carrying a glyph, so the
+        // second reads as an unexplained blank line after every column.
+        let row_h = if is_cell_grid { 1.0 } else { ER_ROW_H * scale };
+        // A fixed gutter wide enough for the widest marker ("🔑 ") so
+        // every column's name starts at the same x whether or not it has
+        // one — the Electron reference's own `fillText` always draws at
+        // the same `t.x + 10`, with the marker simply prefixed into that
+        // same string; reproducing that literally here would let a
+        // pk/fk row's marker shift its name text relative to an
+        // unmarked row's, which is the indent mismatch this avoids.
+        let gutter_w = ER_MARKER_GUTTER * scale;
+        // Clearance between the body's own top border line and the
+        // first data row — without it, a one-row `header_h` (the
+        // cell-grid case above) leaves row 0 landing exactly on the
+        // border's top edge, so its text and the border's horizontal
+        // line paint into the very same cells (declared-order painting
+        // has no notion of "leave this row alone").
+        let content_pad_top = (4.0 * scale).max(if is_cell_grid { 1.0 } else { 0.0 });
         for (i, col) in table.columns.iter().enumerate() {
-            let row_y = card.y + header_h + i as f32 * row_h;
+            let row_y = body.y + content_pad_top + i as f32 * row_h;
             if i % 2 == 1 {
+                // Snapped to whole cells so this reads as a flat subtle
+                // tint on TUI (`canvas.rs`'s own fast path), not braille
+                // dithering — the unsnapped version essentially never
+                // landed on cell boundaries, same issue the card/header
+                // fills above already had.
                 ops.push(DrawOp::Rect {
-                    rect: Rect::new(card.x + 1.0, row_y, (card.width - 2.0).max(0.0), row_h),
+                    rect: Self::snap_rect_to_whole_cells(Rect::new(
+                        card.x + 1.0,
+                        row_y,
+                        (card.width - 2.0).max(0.0),
+                        row_h,
+                    )),
                     color: Color::rgb(255, 255, 255).with_alpha(0.02),
                 });
             }
             let marker = if col.pk {
-                "\u{1f511} "
+                "\u{1f511}"
             } else if col.fk {
-                "\u{21b3} "
+                "\u{21b3}"
             } else {
                 ""
             };
@@ -5950,24 +7562,33 @@ impl DbClientApp {
             } else {
                 Color::rgb(204, 204, 204)
             };
+            if !marker.is_empty() {
+                ops.push(DrawOp::TextRun {
+                    rect: Rect::new(card.x + 8.0 * scale, row_y, gutter_w, row_h),
+                    text: marker.to_string(),
+                    color: name_color,
+                });
+            }
+            // Available width is measured from the text's own start
+            // (past the left padding and marker gutter), not from
+            // `card.x` — the type column starts at
+            // `card.x + card.width * 0.6` regardless of that padding, so
+            // a width measured from `card.x` overstates how much room
+            // the name text actually has before the type column's own
+            // text starts overwriting it (declared-order Pass 2 painting
+            // has no per-op clip to stop that, this file's own
+            // `truncate_to_width` is what does).
+            let name_x = card.x + 8.0 * scale + gutter_w;
+            let name_width = (card.width * 0.6 - 8.0 * scale - gutter_w).max(1.0);
             ops.push(DrawOp::TextRun {
-                rect: Rect::new(
-                    card.x + 8.0 * scale,
-                    row_y,
-                    (card.width * 0.55).max(1.0),
-                    row_h,
-                ),
-                text: format!("{marker}{}", col.name),
+                rect: Rect::new(name_x, row_y, name_width, row_h),
+                text: Self::truncate_to_width(col.name, name_width, char_w),
                 color: name_color,
             });
+            let ty_width = (card.width * 0.4 - 8.0 * scale).max(1.0);
             ops.push(DrawOp::TextRun {
-                rect: Rect::new(
-                    card.x + card.width * 0.55,
-                    row_y,
-                    (card.width * 0.45 - 8.0 * scale).max(1.0),
-                    row_h,
-                ),
-                text: col.ty.to_string(),
+                rect: Rect::new(card.x + card.width * 0.6, row_y, ty_width, row_h),
+                text: Self::truncate_to_width(col.ty, ty_width, char_w),
                 color: Color::rgb(157, 157, 157),
             });
         }
@@ -5977,44 +7598,70 @@ impl DbClientApp {
     /// tables' facing sides, attached at the specific FK/PK column row
     /// on each end, with a small dot at either end — matching the
     /// Electron reference's `drawEdge`.
-    fn er_edge_ops(&self, rect: Rect, edge: &ErEdge, scale: f32, ops: &mut Vec<DrawOp>) {
+    fn er_edge_ops(
+        &self,
+        rect: Rect,
+        edge: &ErEdge,
+        scale: f32,
+        char_w: f32,
+        is_cell_grid: bool,
+        ops: &mut Vec<DrawOp>,
+    ) {
         let Some(from) = ER_TABLES.iter().find(|t| t.id == edge.from_table) else {
             return;
         };
         let Some(to) = ER_TABLES.iter().find(|t| t.id == edge.to_table) else {
             return;
         };
-        let from_h = er_table_height(from);
-        let to_h = er_table_height(to);
+        // Origin plus effective size, all in already-scaled local units
+        // — [`er_card_width`]/[`er_card_height`] can exceed the design-
+        // space `table.width`/a simple `er_table_height(t) * scale` (see
+        // their own docs), so an edge computed from those stale design-
+        // space numbers would attach outside the card it is meant to
+        // touch. `dx`/`dy` only decide which side the edge leaves from,
+        // where the much larger x-gap between tables than any width
+        // adjustment makes the design-space approximation harmless.
+        let from_origin = self.er_to_local(rect, Point::new(from.x, from.y));
+        let to_origin = self.er_to_local(rect, Point::new(to.x, to.y));
+        let from_w = er_card_width(from, scale, char_w);
+        let to_w = er_card_width(to, scale, char_w);
+        let from_h = er_card_height(from, scale, is_cell_grid);
+        let to_h = er_card_height(to, scale, is_cell_grid);
         let dx = (to.x + to.width / 2.0) - (from.x + from.width / 2.0);
-        let dy = (to.y + to_h / 2.0) - (from.y + from_h / 2.0);
+        let dy = (to.y + er_table_design_height(to) / 2.0)
+            - (from.y + er_table_design_height(from) / 2.0);
 
-        let (p1, p2) = if dx.abs() >= dy.abs() {
-            let from_y = from.y + er_column_row_center_y(from, edge.from_col);
-            let to_y = to.y + er_column_row_center_y(to, edge.to_col);
+        let (a, b) = if dx.abs() >= dy.abs() {
+            let from_y =
+                from_origin.y + er_column_row_center(from, edge.from_col, scale, is_cell_grid);
+            let to_y = to_origin.y + er_column_row_center(to, edge.to_col, scale, is_cell_grid);
             if dx >= 0.0 {
                 (
-                    Point::new(from.x + from.width, from_y),
-                    Point::new(to.x, to_y),
+                    Point::new(from_origin.x + from_w, from_y),
+                    Point::new(to_origin.x, to_y),
                 )
             } else {
                 (
-                    Point::new(from.x, from_y),
-                    Point::new(to.x + to.width, to_y),
+                    Point::new(from_origin.x, from_y),
+                    Point::new(to_origin.x + to_w, to_y),
                 )
             }
         } else {
-            let from_x = from.x + from.width / 2.0;
-            let to_x = to.x + to.width / 2.0;
+            let from_x = from_origin.x + from_w / 2.0;
+            let to_x = to_origin.x + to_w / 2.0;
             if dy >= 0.0 {
-                (Point::new(from_x, from.y + from_h), Point::new(to_x, to.y))
+                (
+                    Point::new(from_x, from_origin.y + from_h),
+                    Point::new(to_x, to_origin.y),
+                )
             } else {
-                (Point::new(from_x, from.y), Point::new(to_x, to.y + to_h))
+                (
+                    Point::new(from_x, from_origin.y),
+                    Point::new(to_x, to_origin.y + to_h),
+                )
             }
         };
 
-        let a = self.er_to_local(rect, p1);
-        let b = self.er_to_local(rect, p2);
         let mid_x = (a.x + b.x) / 2.0;
         ops.push(DrawOp::Bezier {
             from: a,
@@ -6066,8 +7713,12 @@ impl DbClientApp {
             // value rather than this app's usual pixel-scale spacing
             // tokens — 1 keeps a real, visible inset on both without
             // swallowing a narrow TUI column's entire width.
-            row_height: Some(22.0),
-            cell_padding_x: Some(1.0),
+            row_height: Some(28.0),
+            cell_padding_x: Some(if self.char_width_hint.get() > 2.0 {
+                8.0
+            } else {
+                1.0
+            }),
         }
     }
 
@@ -6142,13 +7793,19 @@ impl DbClientApp {
                 let bar = StatusBar {
                     id: WidgetId::new(format!("db:info-row:{i}")),
                     left_segments: vec![StatusBarSegment {
-                        text: format!(" {name}: {ty} "),
+                        text: format!(" {name} "),
                         fg: Color::rgb(190, 190, 190),
                         bg: Color::rgb(25, 25, 25),
                         bold: false,
                         action_id: None,
                     }],
-                    right_segments: vec![],
+                    right_segments: vec![StatusBarSegment {
+                        text: format!("{ty} "),
+                        fg: Color::rgb(120, 120, 120),
+                        bg: Color::rgb(25, 25, 25),
+                        bold: false,
+                        action_id: None,
+                    }],
                 };
                 backend.draw_dyn(
                     Rect::new(rows_bounds.x, y, rows_bounds.width, lh),

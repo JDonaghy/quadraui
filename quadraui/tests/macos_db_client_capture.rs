@@ -116,6 +116,24 @@ fn write_mac_png(
 /// toast) is already proven headlessly by
 /// `db_client_app_export_wizard_full_round_trip`.
 ///
+/// `DB_CLIENT_CAPTURE_OPEN_SETTINGS=1` clicks the gear icon pinned to the
+/// bottom of the activity bar, then changes the row-limit `Select`, the
+/// auto-complete `Switch` and the Word wrap checkbox — the same controls
+/// `db_client_app_settings_dialog_round_trip` (`tui_example_driver.rs`)
+/// drives headlessly — so every real control the Electron reference's
+/// own settings form has shows up mid-edit in a real rendered frame.
+///
+/// `DB_CLIENT_CAPTURE_SHOW_MENU_BAR=1` opens the File dropdown — the
+/// macOS counterpart of `db_client_app_menu_bar_commands`
+/// (`tui_example_driver.rs`). Real macOS declares `BackendCaps::native_menu`,
+/// so a live run installs the File/Edit/View/Query/Help bar as the real
+/// system menu bar instead of painting it; `quadraui::macos::testing`'s
+/// headless driver forces `MenuStyle::Custom` for exactly this reason
+/// (a `BitmapSurface` has no system menu bar to attach a real `NSMenu`
+/// to), so this capture shows the *same* painted degrade
+/// `db_client_app_menu_bar_commands` already proves headlessly on TUI —
+/// genuinely rendered here through the macOS rasteriser, not a stand-in.
+///
 /// `DB_CLIENT_CAPTURE_OPEN_TERMINAL=1` clicks the bottom panel's
 /// TERMINAL tab, clicks inside it to focus the real `Terminal` widget,
 /// types `\dt` and presses Enter — matching
@@ -144,8 +162,22 @@ fn capture_db_client_png() {
     }
 
     if std::env::var("DB_CLIENT_CAPTURE_RESIZE_DIVIDER").as_deref() == Ok("1") {
-        let email_x = driver.find("email").expect("email header should paint").0;
-        let (_, header_y) = driver.find("name").expect("name header should paint");
+        // `find("EMAIL").0` is this span's horizontal *center*
+        // (`DriverCore::find`, shared by `MacDriver`/`WinDriver`), not its
+        // left edge — unlike `TuiDriver::find`, which returns
+        // `b.x + 0.5` (the span's left edge, cell-snapped). The divider
+        // between `NAME` and `EMAIL` sits at `EMAIL`'s own left edge, one
+        // point before its padded label text starts, so this must read
+        // `find_bounds` directly rather than reusing the TUI test's
+        // `find(...).0 - 1.0` recipe, which on this backend lands deep
+        // inside the `EMAIL` header's own label instead of on the
+        // divider. Column headers paint uppercase (matching the Electron
+        // reference's own header styling), so the search text must too.
+        let email_x = driver
+            .find_bounds("EMAIL")
+            .expect("EMAIL header should paint")
+            .x;
+        let (_, header_y) = driver.find("NAME").expect("NAME header should paint");
         let divider_x = email_x - 1.0;
         driver.drag(divider_x, header_y, divider_x + 40.0, header_y);
         driver.render();
@@ -208,8 +240,11 @@ fn capture_db_client_png() {
     }
 
     if std::env::var("DB_CLIENT_CAPTURE_GRID_VIEW").as_deref() == Ok("1") {
+        // Icon-only now (quadraui#3430) -- "G" is `"table"`'s own ASCII
+        // fallback, the same single-letter-icon convention the AI
+        // panel's "A" search above already relies on.
         let (x, y) = driver
-            .find("Grid")
+            .find("G")
             .expect("the Grid view-toggle button should paint");
         driver.click(x, y);
         driver.render();
@@ -271,6 +306,56 @@ fn capture_db_client_png() {
         // already proves the full three-step round trip headlessly.
         let (nx, ny) = driver.find("Next").expect("the Next button should paint");
         driver.click(nx, ny);
+        driver.render();
+    }
+
+    if std::env::var("DB_CLIENT_CAPTURE_OPEN_SETTINGS").as_deref() == Ok("1") {
+        // The gear's fallback glyph is `"S"` (`PanelDefinition::icon`),
+        // but macOS has real Nerd Font glyphs available, so
+        // `with_panel_icon`'s `Icon::codicon("settings-gear", "S")`
+        // paints the glyph, not the ASCII fallback — searching for the
+        // literal `settings-gear` codepoint (`src/codicon_names.rs`)
+        // finds the real painted icon instead of a stray "S" elsewhere
+        // on screen (e.g. inside "SELECT").
+        let (x, y) = driver
+            .find("\u{eb51}")
+            .expect("the Settings gear codicon should paint");
+        driver.click(x, y);
+        driver.render();
+
+        // `Select::popups`'s own doc: on a pixel backend a click only
+        // opens the option list, it doesn't move the choice directly
+        // (unlike TUI's cell-grid one-step cycle) — a second click, on
+        // the now-open popup's own "250 rows" row, actually picks it.
+        let (x, y) = driver
+            .find("100 rows")
+            .expect("the row-limit Select should paint");
+        driver.click(x, y);
+        driver.render();
+        let (x, y) = driver
+            .find("250 rows")
+            .expect("the open option list should show 250 rows");
+        driver.click(x, y);
+        driver.render();
+
+        let (x, y) = driver
+            .find("Auto-complete")
+            .expect("the Auto-complete label should paint");
+        driver.click(x + 200.0, y);
+        driver.render();
+
+        let (x, y) = driver
+            .find("Word wrap")
+            .expect("the Word wrap label should paint");
+        driver.click(x + 200.0, y);
+        driver.render();
+    }
+
+    if std::env::var("DB_CLIENT_CAPTURE_SHOW_MENU_BAR").as_deref() == Ok("1") {
+        let (x, y) = driver
+            .find("File")
+            .expect("the File menu label should paint");
+        driver.click(x, y);
         driver.render();
     }
 

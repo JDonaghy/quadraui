@@ -1,7 +1,7 @@
 #![cfg(all(feature = "macos", target_os = "macos"))]
 //! Headless `MacDriver` paint->click round trip for a `Form`'s
 //! `FieldKind::Dropdown` field, on the real CoreGraphics/CoreText
-//! backend — the native-pixel twin of `tests/widget_contract_form.rs`'s
+//! backend — the native-pixel twin of `tests/tui_widgets_a/widget_contract_form.rs`'s
 //! `DropdownApp` suite.
 //!
 //! A click opens the option-list popup with no app round-trip through

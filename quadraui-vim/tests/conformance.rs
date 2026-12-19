@@ -18,7 +18,9 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use quadraui_text::{Key, Modifiers, NamedKey, Pos, Selection, Selections, TextBuffer, VecBuffer};
+use quadraui_text::{
+    Effect, Key, Modifiers, NamedKey, Pos, Selection, Selections, TextBuffer, VecBuffer,
+};
 use quadraui_vim::{HostContext, Mode, VimEngine, VisualKind};
 use serde::Deserialize;
 
@@ -70,8 +72,9 @@ struct Expect {
     #[serde(default)]
     selections: Vec<SelectionSpec>,
     mode: String,
-    /// Asserted only when present — this runner doesn't implement
-    /// registers yet, so a fixture naming `regs` can never be run.
+    /// Asserted only when present — no vendored fixture actually names
+    /// `regs`, so this is never run against the register store this crate
+    /// does implement.
     #[serde(default)]
     regs: Option<toml::Value>,
     /// Reserved; `tests/vim_corpus.rs` on the vimcode side parses this but
@@ -118,8 +121,7 @@ const AREAS: &[(&str, &str)] = &[
 /// its grammar exists for the fixtures to run; [`KNOWN_DEVIATIONS`] then
 /// covers whatever still deviates.
 const EXPECTED_UNSUPPORTED_AREAS: &[&str] = &[
-    "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "mark", "misc", "num", "op", "opt",
-    "reg", "scroll", "search", "to", "undo", "vb", "vis",
+    "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "misc", "opt", "vb", "vis",
 ];
 
 /// Individual cases run (and must pass) despite their area being on
@@ -142,6 +144,13 @@ const SMOKE_SUBSET: &[(&str, &str)] = &[
     ("misc", "misc:Q skip"),
     ("misc", "misc:ZZ skip"),
     ("misc", "misc:tilde op setting? tildeop skip"),
+    ("misc", "misc:~ count past eol cursor"),
+    ("misc", "misc:J with 2 count"),
+    ("misc", "misc:g~3~"),
+    ("misc", "misc:g~g~"),
+    ("misc", "misc:count 2 on ~"),
+    ("misc", "misc:cc on last line indent"),
+    ("misc", "misc:5>>"),
     ("misc", "misc:3 then Esc then x"),
     ("misc", "misc:g then Esc"),
     ("misc", "misc:f then Esc"),
@@ -166,7 +175,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("word", "word:]m next method start"),
     ("word", "word:[m previous method start"),
     ("word", "word:]M next method end"),
-    ("word", "word:[M previous method end"),
     ("word", "word:]* comment end"),
     ("word", "word:[* comment start"),
     ("word", "word:]/ comment end"),
@@ -183,20 +191,8 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("word", "word:gm"),
     ("word", "word:gM"),
     ("word", "word:go"),
-    // Operators, `p`, `>>`, `u`, `:`-commands, `/` search, `H` and `'virtualedit'`.
-    ("word", "word:yyp on empty buffer"),
-    ("word", "word:d$ then j col"),
+    // `>>`, `:`-commands and `'virtualedit'` — not this issue's `d`/`y`.
     ("word", "word:virtualedit=all lets l pass $"),
-    ("word", "word:p then j col"),
-    ("word", "word:dd then j col? (nosol)"),
-    ("word", "word:>> then j col"),
-    ("word", "word:u then j col"),
-    ("word", "word:: then j col"),
-    ("word", "word:/ then j col"),
-    ("word", "word:H then j col"),
-    ("word", "word:cw on last char of word"),
-    ("word", "word:dw over punct at eol"),
-    ("word", "word:cw at eol punct"),
     // `<BS>`/`<Tab>` rounding to a `'shiftwidth'`/`'softtabstop'` stop
     // within the indent (`'smarttab'`) — this crate's `<BS>`/`<Tab>`
     // always move/insert one character at a time.
@@ -204,8 +200,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("ins", "ins:BS mid indent"),
     ("ins", "ins:Tab uses softtabstop not tabstop"),
     ("ins", "ins:BS over softtabstop removes a whole soft-tab"),
-    ("ins", "ins:BS over softtabstop unaligned leading indent"),
-    ("ins", "ins:BS over softtabstop unaligned mid-line run"),
     // Backspacing over a line's pre-existing leading whitespace (not an
     // autoindent this session itself inserted) joins with the previous
     // line one character early, rather than deleting that whitespace as
@@ -215,13 +209,8 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `:s/a/b/<CR>`) — this crate has no command-line mode yet.
     ("ins", "ins:Tab at start (nosmarttab)"),
     ("ins", "ins:Tab mid line ts8"),
-    ("ins", "ins:autoindent with tabs noet"),
     ("ins", "ins:C-t noet"),
     ("ins", "ins:C-o :s"),
-    // `Ctrl-O{cmd}` names a Normal-mode command (`dw`, `p`) this crate's
-    // Normal mode doesn't implement yet (operators, paste).
-    ("ins", "ins:C-o dw"),
-    ("ins", "ins:C-o p"),
     // `Ctrl-E`/`Ctrl-Y` (copy the character below/above the cursor) aren't
     // part of this issue's Insert-key list and aren't implemented.
     ("ins", "ins:C-e"),
@@ -233,12 +222,328 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("ins", "ins:C-p completion"),
     ("ins", "ins:C-x C-l line completion"),
     ("ins", "ins:C-x C-f filename completion"),
-    // `Ctrl-R{reg}` reads `HostContext::register_lookup`; these fixtures
-    // populate the register with `yy`, an operator this crate doesn't
-    // implement yet, so the register this runner's host hook would read
-    // from is never actually filled.
+    // `Ctrl-R{reg}` in Insert mode reads `HostContext::register_lookup`, a
+    // host-supplied callback — never this crate's own register store, so a
+    // register an operator filled earlier in the same fixture is invisible
+    // to it.
     ("ins", "ins:C-r register linewise mid line"),
     ("ins", "ins:C-r with tab in register"),
+    // ---------------------------------------------------------------
+    // `op`/`reg`: everything beyond this issue's `d`/`y`/`c`/text-object
+    // (+ `x`/`X`/`D`/`Y`) and `p`/`P`/`gp`/`gP` — Ctrl-A/Ctrl-X, the
+    // ex/search/mark motions as operator targets, `v`/`V`/`Ctrl-V` forcing a
+    // pending operator's motion type, and the expression/command/search
+    // registers. Each is its own later issue (#3493 `Ctrl-A`/`Ctrl-X`);
+    // none is `d`/`y`/`c`/`p`/`P` or a text object itself.
+    // ---------------------------------------------------------------
+
+    // `.` repeating a Normal-mode operator + text-object command
+    // (`gUiw` then `w` then `.`) — `.` only replays a completed
+    // Insert/Replace session's own `LastChange`, not an arbitrary
+    // Normal-mode command.
+    ("op", "op:gUiw then w ."),
+    // Mark motions (`` ` ``, `'`) as an operator's target — a different
+    // motion family from the search motions (`/`, `?`, `n`, `N`) this
+    // crate's operator-pending grammar now also composes with.
+    ("op", "op:d'a"),
+    ("op", "op:d`a"),
+    ("op", "op:y`a cursor"),
+    // `;`/`,` repeating the last `f`/`F`/`t`/`T` as an operator's own motion
+    // (rather than as a plain cursor move) — not part of this issue's
+    // `f`/`F`/`t`/`T` operator support.
+    ("op", "op:d;"),
+    ("op", "op:d,"),
+    // Visual mode (`v`/`V`/`Ctrl-V`) — including forcing a pending
+    // operator's motion type onto a different kind (`:h o_v`) and a
+    // blockwise register's own put — not part of this issue.
+    ("op", "op:p charwise multiline"),
+    ("op", "op:P charwise multiline"),
+    ("op", "op:dvj charwise force"),
+    ("op", "op:dVw linewise force"),
+    ("op", "op:dVj linewise force"),
+    ("op", "op:dve exclusive force"),
+    ("op", "op:dv$"),
+    ("op", "op:d<C-v>j blockwise force"),
+    // `]p`/`[p` (indent-adjusted put) — a different feature from plain
+    // `p`/`P`.
+    ("op", "op:]p"),
+    ("op", "op:[p"),
+    // `>`/`<`/`=` (shift/reindent) — dot-repeat/Visual forcing are out of
+    // scope for this issue, same as the `d`/`y` cases above.
+    ("op", "op:>> then ."),
+    ("op", "op:V2>"),
+    ("op", "op:3>> j ."),
+    // These fixtures drive `:set <option>=<value><CR>` to change
+    // 'tabstop'/'expandtab'/'shiftwidth'/'shiftround' at runtime before
+    // shifting; `:`-commands are swallowed verbatim (not parsed) until
+    // EX-command support lands, so the option never actually changes and
+    // the shift runs against the HostContext the fixture's `setup` field
+    // set instead.
+    ("op", "op:>> noet ts4"),
+    ("op", "op:>>>> noet ts4"),
+    ("op", "op:>> existing tab noet"),
+    ("op", "op:>> shiftround rounds up"),
+    ("op", "op:<< shiftround rounds down"),
+    // `=` has no real indenter (it emits `Effect::HostCommand` for the
+    // host to carry out), so it never reformats the buffer itself — a
+    // permanent deviation, not a bug.
+    ("op", "op:=G braces"),
+    ("op", "op:=ip flat"),
+    ("op", "op:== single"),
+    // `gq`/`gw` (format) — not `d`/`y`/`p`.
+    ("op", "op:gqq tw20"),
+    ("op", "op:gqip tw20"),
+    ("op", "op:gqj joins short"),
+    ("op", "op:gwip cursor"),
+    ("op", "op:gqq cursor"),
+    ("op", "op:gqq indented"),
+    ("op", "op:Vgq"),
+    // `!` (filter through an external command) — needs a host process, not
+    // part of this crate's buffer-only seam.
+    ("op", "op:!Gsort"),
+    ("op", "op:!!tr"),
+    // `O`/`o`/`A` with `'autoindent'`/`'expandtab'`/`'tabstop'` interacting
+    // with Insert mode's own indent handling — unrelated to this issue's
+    // operators.
+    ("op", "op:2O"),
+    ("op", "op:A Tab noet"),
+    // `r` replacing a combining-mark cluster: like `x` below, `r` replaces
+    // one codepoint at the cursor, not one grapheme cluster — a real gap in
+    // `r` itself, not a missing operator.
+    (
+        "op",
+        "op:mb:rX replaces combining-mark cluster with one char",
+    ),
+    // `x` is this issue's own operator, but it deletes one codepoint at the
+    // cursor, not one grapheme cluster or one screen cell: a combining
+    // mark, a decomposed Hangul jamo sequence, or `2x` on a double-width
+    // cell all leave text behind that Vim's `x` would have taken with
+    // them. Grapheme-cluster-aware deletion is a real gap in `x` itself,
+    // tracked here rather than deferred to another issue.
+    ("op", "op:mb:x deletes combining-mark cluster"),
+    ("op", "op:mb:x deletes decomposed hangul jamo cluster"),
+    ("op", "op:mb:2x counts cells not codepoints"),
+    // `":`/`"/` (last command-line / last search pattern) — the special
+    // registers holding each, not this crate's engine-side
+    // `last_search_pattern` state `n`/`N` read; this crate has no command
+    // line at all, and no register reads `"/` yet either.
+    ("reg", "reg:\": last cmd"),
+    ("reg", "reg:\"/ last search"),
+    // `Ctrl-R{reg}` in Insert mode — see the `ins:C-r ...` entries above;
+    // same host-callback seam, not this crate's register store.
+    ("reg", "reg:i C-r a"),
+    ("reg", "reg:i C-r \""),
+    ("reg", "reg:i C-r 0"),
+    ("reg", "reg:i C-r a linewise"),
+    // Visual mode operators/put (`"ayy`, `viw`, `"_dP`, a visual `dd`
+    // shifting the numbered ring, `"0` after a visual yank) — not part of
+    // this issue; `d`/`y`/`p`/`P` are Normal-mode only here.
+    ("reg", "reg:\"ayy \"ap count in visual"),
+    ("reg", "reg:yiw viwp swaps"),
+    ("reg", "reg:viw\"_dP"),
+    ("reg", "reg:\"0 after visual y"),
+    ("reg", "reg:\"1p shifted by dd in visual"),
+    // `:normal` — this crate has no command line.
+    ("reg", "reg:\"a in :normal"),
+    // The expression register `"=` — needs an expression evaluator this
+    // crate doesn't have.
+    ("reg", "reg:\"= expr"),
+    ("reg", "reg:C-r = in insert"),
+    // Fills the register with a visual-mode `y` (`vjy2p`) — same visual-mode
+    // gap as the `reg:"ayy ...`/`reg:yiw ...` group above.
+    ("reg", "reg:paste count charwise multiline"),
+    // ---------------------------------------------------------------
+    // `to`: operator + text-object composition (this issue's own area).
+    // Every failure here falls into a gap this crate already deviates on
+    // elsewhere in the corpus, not a new one.
+    // ---------------------------------------------------------------
+
+    // `vip` (Visual select-inner-paragraph) then `J` — Visual mode isn't
+    // implemented yet, same gap as the `op:p charwise multiline`/`op:dvj
+    // charwise force`/… group above.
+    ("to", "to:vipJ"),
+    // `=ip` — `=` has no real indenter (`:h v_ib`'s formatter), same
+    // permanent deviation as `op:=ip flat` above.
+    ("to", "to:=ip"),
+    // `ci'X<Esc>4l.` — `.` replays a completed Insert session's own typed
+    // keys at the new cursor (`crate::insert::repeat_last_change`), not
+    // the `c` + text-object command that opened it; re-running `ci'`
+    // itself on `.` needs dot-repeat for Normal-mode operators (#1941),
+    // same gap as `op:gUiw then w .` above.
+    ("to", "to:ci' then ."),
+    // ---------------------------------------------------------------
+    // `num`: `Ctrl-A`/`Ctrl-X` (this issue's own area). Every failure here
+    // falls into a gap this crate already deviates on elsewhere in the
+    // corpus, not a new one.
+    // ---------------------------------------------------------------
+
+    // `.` after `<C-a>`/`<C-x>` — dot-repeat only replays a completed
+    // Insert/Replace session's own typed keys
+    // (`crate::insert::repeat_last_change`), not an arbitrary Normal-mode
+    // command; repeating `<C-a>`/`<C-x>` itself needs dot-repeat for
+    // Normal-mode commands in general (#1941), same gap as
+    // `op:gUiw then w .`/`to:ci' then .` above.
+    ("num", "num:C-a ."),
+    ("num", "num:3C-a ."),
+    ("num", "num:3C-a 2."),
+    // `V`/`v`/`Ctrl-V` entering Visual mode, and `g<C-a>` progressive
+    // increment — Visual mode isn't implemented yet (`Mode::Visual(_) =>
+    // Vec::new()` in `VimEngine::handle_key_mod_with_registers`), same gap
+    // as the `op:p charwise multiline`/`op:dvj charwise force`/… group
+    // above. `addsub::addsub_on_line`'s `sel` parameter exists so the
+    // Visual-mode slice that implements these can drive it per line
+    // without duplicating the number search.
+    ("num", "num:V C-a"),
+    ("num", "num:V g C-a"),
+    ("num", "num:V 2g C-a"),
+    ("num", "num:V C-x"),
+    ("num", "num:V g C-x"),
+    ("num", "num:v C-a partial"),
+    ("num", "num:C-v block C-a"),
+    ("num", "num:V C-a skips lines without numbers"),
+    ("num", "num:V C-a only first number per line"),
+    ("num", "num:V C-a cursor"),
+    ("num", "num:v C-a on -5 in visual (no minus)"),
+    // ---------------------------------------------------------------
+    // `mark`: marks, the jump list and the change list (this issue's own
+    // area). Every failure here falls into a gap this crate already
+    // deviates on elsewhere in the corpus, not a new one.
+    // ---------------------------------------------------------------
+
+    // `` `] `` after a yank — a yank never calls `TextBuffer::apply` (it
+    // only reads the buffer into a register), so there's no `Edit` for
+    // `marks::TrackedBuffer` to see; `` `[ ``/`` `] `` only update from an
+    // edit-producing command (a put, an operator, …) here.
+    ("mark", "mark:`] after yank"),
+    // `V`/`v` entering Visual mode to set `` `< ``/`` `> `` — Visual mode
+    // isn't implemented yet (`Mode::Visual(_) => Vec::new()`), same gap
+    // as the `op:p charwise multiline`/`op:dvj charwise force`/… group.
+    ("mark", "mark:'> after V"),
+    ("mark", "mark:`< after v"),
+    ("mark", "mark:'< after v"),
+    // `gv` reselects the last Visual selection — same Visual-mode gap.
+    ("mark", "mark:`> after gv"),
+    // `d'a`/`` c`a ``/`y'a` — marks aren't an operator's motion target
+    // yet, same gap as `op:d'a`/`` op:d`a ``/`` op:y`a cursor `` already
+    // on the `op` list; `y'a` additionally falls through to a bare `a`
+    // (enter Insert after the cursor) once the dropped operator leaves
+    // Normal mode's `'` unconsumed.
+    ("mark", "mark:d'a linewise"),
+    ("mark", "mark:c`a"),
+    ("mark", "mark:y'a cursor"),
+    // `:s` — this crate has no command line yet, same gap as every
+    // `ins:C-o :s`-style fixture already on the `ins` list.
+    ("mark", "mark:`[ `] after :s"),
+    // ---------------------------------------------------------------
+    // `search`: `/`, `?`, `n`, `N`, `*`, `#`, `g*`, `g#` and search offsets
+    // (this issue's own area). Every failure here falls into a gap this
+    // crate already deviates on elsewhere in the corpus, not a new one.
+    // ---------------------------------------------------------------
+
+    // A `:set`/`:s` embedded in `keys` (`:set ic<CR>`, `:set ic scs<CR>`) —
+    // this crate has no command line yet, same gap as every
+    // `ins:C-o :s`-style fixture already on the `ins` list; the option
+    // never actually changes, so the search runs against whatever
+    // `HostContext` the fixture's `setup` field set instead. Only the
+    // cases where that actually changes the outcome are listed — a
+    // fixture whose expectation happens to hold either way (a literal
+    // `\C`/`\c` pattern override, or a pattern with only one case-variant
+    // in the buffer) passes regardless and isn't a deviation.
+    ("search", "search:ic"),
+    ("search", "search:scs lower"),
+    ("search", "search:* with ic scs"),
+    // `* then :s//` / `/ then :s//` — `:s` itself, same gap as above.
+    ("search", "search:* then :s//"),
+    ("search", "search:/ then :s//"),
+    // `gn`/`gN` (select the next/previous search match as a Visual
+    // selection or an operator's own text object, `:h gn`) and `gd` (jump
+    // to the identifier's local declaration, `:h gd`) — different
+    // primitives from the plain `/`/`?`/`n`/`N`/`*`/`#`/`g*`/`g#` motions
+    // and operator-composed search this issue covers; `gn`/`gN` also need
+    // Visual mode for their selecting half, same gap as the
+    // `op:p charwise multiline`/`op:dvj charwise force`/… group.
+    ("search", "search:gd"),
+    ("search", "search:gn selects"),
+    ("search", "search:cgn ."),
+    ("search", "search:dgn"),
+    ("search", "search:gN"),
+    ("search", "search:gn wraps when wrapscan on"),
+    // ---------------------------------------------------------------
+    // `scroll`: scroll and screen motions (this issue's own area). Every
+    // failure here falls into a gap this crate already deviates on
+    // elsewhere in the corpus, or needs a feature outside this issue's
+    // `Ctrl-D`/`Ctrl-U`/`Ctrl-F`/`Ctrl-B`/`Ctrl-E`/`Ctrl-Y`/`H`/`M`/`L`/
+    // `zt`/`zz`/`zb` list.
+    // ---------------------------------------------------------------
+
+    // `dH`/`dL`/`dM` — `H`/`M`/`L` as an operator's own motion needs
+    // `operator.rs`'s `Op`/`apply_charwise` to know about them, outside
+    // this issue's `crate::scroll`/`VimEngine` scope.
+    ("scroll", "scroll:dH"),
+    ("scroll", "scroll:dL"),
+    ("scroll", "scroll:dM"),
+    // `'scrolloff'` — not a `HostContext` option this issue adds, and
+    // `:set so=5` never runs anyway (no ex layer; see every `:`-embedded
+    // `ins:C-o :s`-style fixture above).
+    ("scroll", "scroll:so=5 30G H"),
+    ("scroll", "scroll:so=5 C-e"),
+    // `zl`/`zh`/`zL`/`zH`/`ze`/`zs` — Vim's *horizontal* scroll, a
+    // different axis (`'sidescroll'`/screen columns) from the vertical
+    // `zt`/`zz`/`zb` this issue lists; `crate::scroll` has no column-
+    // viewport concept at all yet.
+    (
+        "scroll",
+        "scroll:zl scrolls view right and pulls the cursor into it",
+    ),
+    (
+        "scroll",
+        "scroll:zh scrolls view left and pulls the cursor into it",
+    ),
+    ("scroll", "scroll:zL scrolls a half screenwidth right"),
+    ("scroll", "scroll:zH scrolls a half screenwidth left"),
+    ("scroll", "scroll:ze scrolls so cursor is at the right edge"),
+    ("scroll", "scroll:zs scrolls so cursor is at the left edge"),
+    // ---------------------------------------------------------------
+    // `undo`: `u`/`Ctrl-R`/`U` with counts (this issue's own area). Every
+    // failure here either depends on a feature this crate doesn't have at
+    // all (macros, dot-repeat, Visual mode, an ex layer) or sits past
+    // what `` `[ ``/`` `] `` plus a host's own undo storage can restore.
+    // ---------------------------------------------------------------
+
+    // `U` is this crate's simplified stand-in for Vim's real per-line
+    // undo/redo-toggle (`:h U`), which needs its own line-snapshot
+    // storage this issue doesn't add — same simplification vimcode's own
+    // Neovim-conformance harness settled on, and its
+    // `tests/nvim_conformance.rs` records the `[""]`/`["def"]` these two
+    // fixtures expect as an exporter artifact of `nvim_buf_set_lines`'s
+    // undofile interaction: typing `xxxU` on `"abcdef"` through a real,
+    // interactive `nvim --headless` gives back `"abcdef"`, matching
+    // `:h U`'s documented behavior, not what got recorded here.
+    ("undo", "undo:U"),
+    ("undo", "undo:UU"),
+    // `Ctrl-G u` (start a new undo-able change without leaving Insert
+    // mode) and a cursor key breaking the current Insert session's undo
+    // in two — neither is a key this crate's Insert-mode grammar binds.
+    ("undo", "undo:C-g u splits"),
+    ("undo", "undo:arrow breaks undo"),
+    // `:%s` actually substituting — this crate forwards `:`-command text
+    // verbatim as `Effect::HostCommand` rather than running an ex layer
+    // (`:h :s`), so nothing happens for `u` to undo.
+    ("undo", "undo:u after :%s cursor"),
+    // Visual mode (`v`/`V`/`Ctrl-V`), dot-repeat (`.`) and macros
+    // (`q`/`@`) — `Mode::Visual(_) => Vec::new()` and the `vis`/`dot`/
+    // `mac` areas above are all still unimplemented; `u` only ever sees
+    // whichever edit (if any) one of these would otherwise have made.
+    ("undo", "undo:u after visual d"),
+    ("undo", "undo:u after macro"),
+    ("undo", "undo:u after ."),
+    ("undo", "undo:u after <C-v>I"),
+    // `g-`/`g+` (undo-tree time travel) are a different pair of commands
+    // from `u`/`Ctrl-R`/`U` this issue lists, and need the branching
+    // undo tree `quadraui_editor::document::undo` doesn't build yet — a
+    // linear `UndoStack` has no abandoned branch for them to cross.
+    ("undo", "undo:g- crosses a branch abandoned by u then edit"),
+    ("undo", "undo:g+ crosses a branch abandoned by u then edit"),
 ];
 
 // ---------------------------------------------------------------------
@@ -420,9 +725,19 @@ fn host_context_from_setup(setup: &str) -> HostContext {
             "autoindent" => {
                 ctx.autoindent = parse_lua_bool(&value).then_some(quadraui_vim::default_autoindent);
             }
+            "nrformats" => {
+                ctx.nrformats = value
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            "ignorecase" => ctx.ignorecase = parse_lua_bool(&value),
+            "smartcase" => ctx.smartcase = parse_lua_bool(&value),
+            "wrapscan" => ctx.wrapscan = parse_lua_bool(&value),
             // Not read by this crate's current grammar (cindent,
-            // backspace, completeopt, fold*, hidden, magic, nrformats,
-            // showmatch, smartindent, smarttab, softtabstop, wrap, …).
+            // backspace, completeopt, fold*, hidden, magic, showmatch,
+            // smartindent, smarttab, softtabstop, wrap, …).
             _ => {}
         }
     }
@@ -448,6 +763,165 @@ fn unquote(value: &str) -> String {
         }
     }
     value.to_string()
+}
+
+// ---------------------------------------------------------------------
+// A minimal reference host: applies the `Effect::Undo`/`Effect::Redo`/
+// `Effect::UndoGroupBegin`/`Effect::UndoGroupEnd` a real host's undo
+// storage would, so the UNDO-area fixtures exercise those effects rather
+// than this runner silently discarding them. Mirrors
+// `quadraui_editor::document::undo`'s linear `UndoStack`: one snapshot per
+// committed group, holding the buffer text alone — no cursor. The cursor
+// a `u`/`Ctrl-R`/`U` lands on after undo/redo is `VimEngine`'s own job (it
+// sets it, from `` `[ ``, in the same key dispatch that returns
+// `Effect::Undo`/`Effect::Redo`, before this reference host ever sees the
+// effect), so restoring a historical cursor here would clobber it — the
+// host only clamps whatever the engine already set into the
+// just-restored buffer's bounds, the same way
+// `Editor::clamp_views_to_document` does.
+// ---------------------------------------------------------------------
+
+type Snapshot = String;
+
+#[derive(Default)]
+struct UndoHistory {
+    past: Vec<Snapshot>,
+    future: Vec<Snapshot>,
+    group_depth: usize,
+    group_start: Option<Snapshot>,
+}
+
+impl UndoHistory {
+    fn begin_group(&mut self, snapshot: Snapshot) {
+        if self.group_depth == 0 {
+            self.group_start = Some(snapshot);
+        }
+        self.group_depth += 1;
+    }
+
+    fn end_group(&mut self, snapshot: Snapshot) {
+        self.group_depth = self.group_depth.saturating_sub(1);
+        if self.group_depth == 0 {
+            if let Some(before) = self.group_start.take() {
+                if before != snapshot {
+                    self.past.push(before);
+                    self.future.clear();
+                }
+            }
+        }
+    }
+
+    fn undo(&mut self, current: Snapshot) -> Option<Snapshot> {
+        if self.group_depth > 0 {
+            return None;
+        }
+        let prior = self.past.pop()?;
+        self.future.push(current);
+        Some(prior)
+    }
+
+    fn redo(&mut self, current: Snapshot) -> Option<Snapshot> {
+        if self.group_depth > 0 {
+            return None;
+        }
+        let next = self.future.pop()?;
+        self.past.push(current);
+        Some(next)
+    }
+}
+
+/// Clamps every selection in `sels` into `buf`'s current bounds, the same
+/// "a Normal-mode cursor always sits on a character, never past the last
+/// one" rule every other Normal-mode landing in this crate already uses
+/// (`operator::clamp_cursor_col`) — a real host's own `Effect::Undo`/
+/// `Effect::Redo` handling restores the buffer and then needs exactly
+/// this to land a mark that was only ever valid in the pre-undo buffer
+/// (`` `[ `` on an append whose typed text undo just erased) back inside
+/// the smaller one it just restored.
+fn clamp_selections_to_buffer(mut sels: Selections, buf: &VecBuffer) -> Selections {
+    let last = buf.line_count().saturating_sub(1);
+    let clamp = |pos: Pos| -> Pos {
+        let line = pos.line.min(last);
+        Pos::new(line, pos.col.min(buf.line_len(line).saturating_sub(1)))
+    };
+    sels.map(|sel| Selection::new(clamp(sel.anchor), clamp(sel.head)));
+    sels
+}
+
+/// Drives one key through `engine`, wrapping it in its own undo group the
+/// same way `quadraui_editor::view::Editor::drive_keymap` wraps every
+/// `Keymap::handle_key` call — opened *before* the key does anything and
+/// closed *after*, so a key with no `Effect::UndoGroupBegin`/`End` of its
+/// own (a plain `x`) still becomes one committed step, and a key that
+/// does emit its own pair (vim's `o`/`O`, an Insert session spanning many
+/// calls) nests inside this outer one without widening it. Returns every
+/// other effect unchanged, in order — [`Effect::Undo`]/[`Effect::Redo`]
+/// among them, deliberately *not* handled by this function: the real host
+/// only reads those once its own wrapping has already closed (see
+/// `Editor::handle_key`'s `drive_keymap` then `apply_effects`), so an
+/// `Effect::Undo` returned by `u` itself is never mistaken for a group
+/// still open around the key that emitted it.
+fn drive_key_through_history(
+    engine: &mut VimEngine,
+    buf: &mut VecBuffer,
+    ctx: &HostContext,
+    history: &mut UndoHistory,
+    key: Key,
+    mods: Modifiers,
+) -> Vec<Effect> {
+    history.begin_group(buf.text());
+    let effects = engine.handle_key_mod(buf, ctx, key, mods);
+    let mut remaining = Vec::with_capacity(effects.len());
+    for effect in effects {
+        match effect {
+            Effect::UndoGroupBegin => history.begin_group(buf.text()),
+            Effect::UndoGroupEnd => history.end_group(buf.text()),
+            other => remaining.push(other),
+        }
+    }
+    history.end_group(buf.text());
+    remaining
+}
+
+/// Applies whichever of `effects` this reference host understands
+/// (`Effect::Undo`/`Effect::Redo`) and discards the rest (this runner
+/// asserts on buffer text, mode and selections only — see
+/// [`Fixture::expect`]'s own doc comment on `effects`). Called after
+/// [`drive_key_through_history`]'s own wrapping has already closed, same
+/// as the real host's `apply_effects` running after `drive_keymap`.
+fn apply_undo_redo_effects(
+    engine: &mut VimEngine,
+    buf: &mut VecBuffer,
+    history: &mut UndoHistory,
+    effects: Vec<Effect>,
+) {
+    for effect in effects {
+        match effect {
+            Effect::Undo { count } => {
+                for _ in 0..count {
+                    let current = buf.text();
+                    let Some(text) = history.undo(current) else {
+                        break;
+                    };
+                    *buf = VecBuffer::from_text(&text);
+                    let sels = engine.selections().clone();
+                    engine.set_selections(clamp_selections_to_buffer(sels, buf));
+                }
+            }
+            Effect::Redo { count } => {
+                for _ in 0..count {
+                    let current = buf.text();
+                    let Some(text) = history.redo(current) else {
+                        break;
+                    };
+                    *buf = VecBuffer::from_text(&text);
+                    let sels = engine.selections().clone();
+                    engine.set_selections(clamp_selections_to_buffer(sels, buf));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -501,7 +975,7 @@ fn mode_name(mode: Mode) -> &'static str {
 /// `expect.mode` this crate's `Mode` can't name).
 fn run_fixture(fixture: &Fixture) -> Result<(), String> {
     if fixture.expect.regs.is_some() {
-        return Err("expect.regs: registers aren't implemented".to_string());
+        return Err("expect.regs: this runner never asserts the final register state".to_string());
     }
     let keys = parse_keys(&fixture.keys).ok_or("unsupported key notation in `keys`")?;
     let ctx = host_context_from_setup(&fixture.setup);
@@ -509,8 +983,11 @@ fn run_fixture(fixture: &Fixture) -> Result<(), String> {
     let selections = build_selections(&fixture.selections);
     let mode = initial_mode(&selections);
     let mut engine = VimEngine::from_state(mode, selections);
+    let mut history = UndoHistory::default();
     for (key, mods) in keys {
-        engine.handle_key_mod(&mut buf, &ctx, key, mods);
+        let remaining =
+            drive_key_through_history(&mut engine, &mut buf, &ctx, &mut history, key, mods);
+        apply_undo_redo_effects(&mut engine, &mut buf, &mut history, remaining);
     }
 
     let got_text = buf.text();

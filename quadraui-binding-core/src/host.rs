@@ -942,6 +942,72 @@ pub fn render_overlays(
     engine.set_hits(hits);
 }
 
+/// Shell chrome changes an app asked for, shared between the control handle
+/// script code holds and the shell content that hands them to the shell.
+#[derive(Default)]
+pub struct ShellRequests {
+    ops: Vec<quadraui::shell::ShellRequest>,
+    panel: Option<WidgetId>,
+    tab: Option<WidgetId>,
+}
+
+impl ShellRequests {
+    /// Queues a visibility change.
+    pub fn push_op(&mut self, op: quadraui::shell::ShellRequest) {
+        self.ops.push(op);
+    }
+    /// Asks for the sidebar panel `id` to become active.
+    pub fn request_panel(&mut self, id: &str) {
+        self.panel = Some(WidgetId::new(id));
+    }
+    /// Asks for the bottom-panel tab `id` to become active.
+    pub fn request_tab(&mut self, id: &str) {
+        self.tab = Some(WidgetId::new(id));
+    }
+    /// Drains the queued visibility changes, oldest first.
+    pub fn take_ops(&mut self) -> Vec<quadraui::shell::ShellRequest> {
+        std::mem::take(&mut self.ops)
+    }
+    /// Drains the requested sidebar panel.
+    pub fn take_panel(&mut self) -> Option<WidgetId> {
+        self.panel.take()
+    }
+    /// Drains the requested bottom-panel tab.
+    pub fn take_tab(&mut self) -> Option<WidgetId> {
+        self.tab.take()
+    }
+}
+
+/// Resolves and paints a layout tree into `area` without the overlay pass,
+/// appending what it painted to `hits` and `leaf_tooltips`. Call it once per
+/// region (a shell's sidebar, bottom panel, main content), then
+/// [`finish_tree_frame`].
+pub fn paint_tree_region(
+    engine: &InteractionEngine,
+    backend: &mut dyn Backend,
+    area: Rect,
+    node: &mut LayoutNode,
+    hits: &mut Vec<PaintedHit>,
+    leaf_tooltips: &mut HashMap<WidgetId, String>,
+) {
+    resolve_layout_node(engine, backend, area, node);
+    engine.paint_with_widget_state(|| crate::render::paint_layout(backend, area, node, hits));
+    crate::render::collect_leaf_tooltips(node, leaf_tooltips);
+}
+
+/// Ends a frame painted with [`paint_tree_region`]: publishes the leaf
+/// tooltips, then runs the overlay pass and records `hits`.
+pub fn finish_tree_frame(
+    engine: &InteractionEngine,
+    host: &BindingHost,
+    backend: &mut dyn Backend,
+    hits: Vec<PaintedHit>,
+    leaf_tooltips: HashMap<WidgetId, String>,
+) {
+    host.set_leaf_tooltips(leaf_tooltips);
+    render_overlays(engine, backend, hits);
+}
+
 /// Maps a registered handler/tick callback's return value to a [`Reaction`]:
 /// `Some(false)` requests the same exit a raised exception would, with no
 /// exception needed; anything else (including the common case of no

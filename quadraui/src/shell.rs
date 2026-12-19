@@ -775,6 +775,22 @@ impl<'a> ShellContext<'a> {
     }
 }
 
+/// A change to the shell chrome an app asks for through
+/// [`ShellApp::take_requested_shell_ops`]. The adapter applies it to the
+/// shell it renders, so the app needs no handle on the shell itself.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellRequest {
+    /// Flip the sidebar between shown and hidden.
+    ToggleSidebar,
+    /// Show (`true`) or hide (`false`) the sidebar.
+    SetSidebarVisible(bool),
+    /// Flip the bottom panel between shown and hidden.
+    ToggleBottomPanel,
+    /// Show (`true`) or hide (`false`) the bottom panel.
+    SetBottomPanelVisible(bool),
+}
+
 /// Application trait for apps that use the ShellView chrome.
 ///
 /// The shell handles: activity bar rendering + clicks, sidebar
@@ -916,6 +932,19 @@ pub trait ShellApp {
         None
     }
 
+    /// Poll for pending **app-initiated** shell visibility changes (hide the
+    /// sidebar, show the bottom panel, ...), in the order they were asked.
+    ///
+    /// [`ShellAdapter`](crate::shell_adapter::ShellAdapter) drains this after
+    /// every [`Self::handle`] dispatch and every [`Self::tick`], the same
+    /// points it polls [`Self::take_requested_panel`], and redraws when it
+    /// applied anything.
+    ///
+    /// Default: no requests.
+    fn take_requested_shell_ops(&mut self) -> Vec<ShellRequest> {
+        Vec::new()
+    }
+
     /// Notified when the bottom panel tab strip emits an event
     /// (tab activation, close, maximise toggle, or resize).
     ///
@@ -934,6 +963,21 @@ pub trait ShellApp {
     /// that must happen without a user input event. Default is no-op.
     fn tick(&mut self, _backend: &mut dyn Backend) -> Reaction {
         Reaction::Continue
+    }
+
+    /// Events the app wants routed as if the user had produced them (an
+    /// Edit-menu command queueing the key press the focused widget already
+    /// understands). See [`crate::AppLogic::take_injected_events`], which
+    /// the shell adapter forwards this to. Default: nothing.
+    fn take_injected_events(&mut self) -> Vec<UiEvent> {
+        Vec::new()
+    }
+
+    /// Focusable stops inside the main content, in Tab order, as
+    /// [`crate::AppLogic::extra_tab_stops`] defines them; the shell adapter
+    /// forwards this. Default: none.
+    fn extra_tab_stops(&self) -> Vec<(WidgetId, Rect)> {
+        Vec::new()
     }
 }
 

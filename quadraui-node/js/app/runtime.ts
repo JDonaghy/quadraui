@@ -38,7 +38,7 @@
 // waiting on its own fallback poll.
 
 import type { Node, Renderable, ComponentLike } from "./nodes";
-import type { QuiAppActions, QuiAppWaker, RenderCtx, WidgetState, RunHandle } from "../index";
+import type { QuiAppActions, QuiShellControl, QuiAppWaker, RenderCtx, WidgetState, RunHandle } from "../index";
 import type { Poller, ReboundPrototypes, Watcher } from "./hotReload";
 
 import { QuiApp, run, getCurrentCtx, NATIVE_INPUT_POLL_MS } from "../index";
@@ -205,6 +205,13 @@ function migrateComponentState(
     }
   }
   return state;
+}
+
+function stampVersion(wire: unknown): unknown {
+  if (typeof wire === "object" && wire !== null && !Array.isArray(wire) && !("wire_version" in (wire as object))) {
+    return { ...(wire as Record<string, unknown>), wire_version: WIRE_VERSION };
+  }
+  return wire;
 }
 
 function walk(
@@ -445,6 +452,23 @@ const CONTAINER_EVENT_MAP: Record<
     TabActivated: ["on_activate", (p) => [p.index]],
     TabReordered: ["on_reorder", (p) => [p.from_index, p.to_index]],
   },
+  Toolbar: {
+    ButtonClicked: ["on_click", (p) => [p.id, p.is_active]],
+    GroupSelected: ["on_group_select", (p) => [p.group, p.id]],
+    MenuRequested: ["on_menu", (p) => [p.id]],
+    OverflowRequested: ["on_overflow", (p) => [p.id]],
+  },
+  Chat: {
+    Submit: ["on_submit", (p) => [p.text]],
+    StopRequested: ["on_stop", () => []],
+    Cancelled: ["on_cancel", () => []],
+    KeyPressed: ["on_key", (p) => [p.key, p.modifiers]],
+    TurnClicked: ["on_turn_click", (p) => [p.turn_idx, p.row_in_turn]],
+    InputChanged: ["on_chat_state", (p) => [{ InputChanged: p }]],
+    TranscriptScrolled: ["on_chat_state", (p) => [{ TranscriptScrolled: p }]],
+    FocusedTurnChanged: ["on_chat_state", (p) => [{ FocusedTurnChanged: p }]],
+    TurnCollapsed: ["on_chat_state", (p) => [{ TurnCollapsed: p }]],
+  },
   Breadcrumbs: {
     CrumbClicked: ["on_click", (p) => [p.index]],
     EditRequested: ["on_edit_request", () => []],
@@ -577,6 +601,33 @@ export interface AppOptions {
    * `QuiApp.setOnUnknownKey`'s own doc.
    */
   onUnknownKey?(info: { key: string; path: string }): void;
+  /**
+   * Wraps the app in shell chrome: an activity bar, a sidebar and an
+   * optional bottom panel, with `view()` painted into the main content area
+   * instead of the whole viewport. See {@link ShellOptions}.
+   */
+  shell?: ShellOptions;
+}
+
+/**
+ * The chrome an {@link App} is wrapped in when `AppOptions.shell` is set.
+ * `config` has `QuiApp.runShell`'s `ShellConfig` shape (`title`, `panels`,
+ * `bottom_panel`, ...); the two callbacks receive the chrome's own events
+ * -- a panel switch, a sidebar or bottom-panel resize or hide -- which
+ * never reach `onEvent`.
+ */
+export interface ShellOptions {
+  /** Tree painted into the sidebar body under the active panel's header. */
+  sidebarView?: (ctx: RenderCtx) => Renderable;
+  /** Tree painted into the title bar (the config needs `has_title_bar`). */
+  titleBarView?: (ctx: RenderCtx) => Renderable;
+  /** Tree painted into the status bar (the config needs `has_status_bar`). */
+  statusBarView?: (ctx: RenderCtx) => Renderable;
+  /** Tree painted under the bottom panel's tab strip; read the active tab from `onBottomPanelEvent`. */
+  bottomPanelView?: (ctx: RenderCtx) => Renderable;
+  config: Record<string, unknown>;
+  onShellEvent?(event: unknown): void;
+  onBottomPanelEvent?(event: unknown): void;
 }
 
 export interface HotReloadOptions {
@@ -643,6 +694,22 @@ export class App {
   /** How many reloads have succeeded and rendered. */
   reloadCount = 0;
   private _view: (ctx: RenderCtx) => Renderable;
+  private _sidebarView: ((ctx: RenderCtx) => Renderable) | undefined;
+  private _bottomPanelView: ((ctx: RenderCtx) => Renderable) | undefined;
+  private _titleBarView: ((ctx: RenderCtx) => Renderable) | undefined;
+  private _statusBarView: ((ctx: RenderCtx) => Renderable) | undefined;
+  private _titleBarWire: unknown = null;
+  private _statusBarWire: unknown = null;
+  /**
+   * Changes the shell from app code: show/hide/toggle the sidebar and bottom
+   * panel, switch the sidebar panel or bottom-panel tab. Present on a
+   * {@link ShellApp}; every call only queues, so it is safe from any callback,
+   * and takes effect at the shell's next event or tick.
+   */
+  shell?: QuiShellControl;
+  /** Wire of the shell regions staged by the latest main render, handed to the native side right after it. */
+  private _sidebarWire: unknown = null;
+  private _bottomPanelWire: unknown = null;
   private _onEvent: ((event: unknown) => boolean | void) | undefined;
   private _quitKeys: boolean;
   private _quitRequested = false;
@@ -671,8 +738,35 @@ export class App {
     this._view = options.view;
     this._onEvent = options.onEvent;
     this._quitKeys = options.quitKeys ?? true;
-    this.qui = new QuiApp(width, rows);
+    this.qui = new QuiApp(width, rows, options.shell?.config);
+    if (options.shell?.onShellEvent !== undefined) {
+      const onShellEvent = options.shell.onShellEvent;
+      this.qui.setOnShellEvent((event: unknown) => onShellEvent(event));
+    }
+    if (options.shell?.onBottomPanelEvent !== undefined) {
+      const onBottomPanelEvent = options.shell.onBottomPanelEvent;
+      this.qui.setOnBottomPanelEvent((event: unknown) => onBottomPanelEvent(event));
+    }
     this.qui.setRender(() => this._render());
+    this._sidebarView = options.shell?.sidebarView;
+    this._bottomPanelView = options.shell?.bottomPanelView;
+    if (this._sidebarView !== undefined) {
+      this.qui.setSidebarRender(() => this._sidebarWire);
+    }
+    if (this._bottomPanelView !== undefined) {
+      this.qui.setBottomPanelRender(() => this._bottomPanelWire);
+    }
+    this._titleBarView = options.shell?.titleBarView;
+    this._statusBarView = options.shell?.statusBarView;
+    if (this._titleBarView !== undefined) {
+      this.qui.setTitleBarRender(() => this._titleBarWire);
+    }
+    if (this._statusBarView !== undefined) {
+      this.qui.setStatusBarRender(() => this._statusBarWire);
+    }
+    if (options.shell !== undefined) {
+      this.shell = this.qui.shellControl();
+    }
     this.qui.setHandler((event: unknown) => this._handle(event));
     if (options.strict !== undefined) {
       this.qui.setStrict(options.strict);
@@ -995,6 +1089,28 @@ export class App {
       _setCurrentMenuViews(this._menuViews);
       try {
         wire = walk(this._view(ctx), [], registry, this._componentStates, newStates, migrate);
+        // The shell's own regions share this render's registry, so a
+        // callback in any of them resolves by its widget id.
+        if (this._sidebarView !== undefined) {
+          this._sidebarWire = stampVersion(
+            walk(this._sidebarView(ctx), ["sidebar"], registry, this._componentStates, newStates, migrate),
+          );
+        }
+        if (this._bottomPanelView !== undefined) {
+          this._bottomPanelWire = stampVersion(
+            walk(this._bottomPanelView(ctx), ["bottom"], registry, this._componentStates, newStates, migrate),
+          );
+        }
+        if (this._titleBarView !== undefined) {
+          this._titleBarWire = stampVersion(
+            walk(this._titleBarView(ctx), ["title"], registry, this._componentStates, newStates, migrate),
+          );
+        }
+        if (this._statusBarView !== undefined) {
+          this._statusBarWire = stampVersion(
+            walk(this._statusBarView(ctx), ["status"], registry, this._componentStates, newStates, migrate),
+          );
+        }
       } finally {
         _setCurrentMenuViews(null);
       }
@@ -1004,10 +1120,7 @@ export class App {
     }
     this._registry = registry;
     this._componentStates = newStates;
-    if (typeof wire === "object" && wire !== null && !Array.isArray(wire) && !("wire_version" in (wire as object))) {
-      wire = { ...(wire as Record<string, unknown>), wire_version: WIRE_VERSION };
-    }
-    return wire;
+    return stampVersion(wire);
   }
 
   /**
@@ -1153,6 +1266,54 @@ export class App {
   }
 
   /**
+   * `DragGestureWireEvent`'s own wire shape -- flat and tagged by its own
+   * `kind` (`"drag_started"` / `"drag_over"` / `"dropped"` /
+   * `"drag_cancelled"`), unlike every {@link CONTAINER_EVENT_MAP} entry's
+   * `{"<Container>": [id, {<variant>: ...}]}` shape, since this event's
+   * `id` names whichever leaf the gesture currently concerns -- the
+   * `draggable=true` source on `"drag_started"`, the `drop_target`
+   * leaf the pointer is currently over on `"drag_over"`, or `source_id`/
+   * `target_id` on `"dropped"` once the gesture names both ends at once.
+   * `onDragStart(indices)` is looked up on `id` (the drag's source);
+   * `onDragOver(targetIdx, modifiers)` on `id` again (this time the
+   * hovered target -- `"drag_over"` carries no source id of its own, only
+   * `GestureDrag`'s internal state remembers which leaf is being
+   * dragged); `onDrop(sourceId, indices, targetIdx, modifiers)` on
+   * `target_id` -- see {@link DragGestureWireEvent}'s own doc for what
+   * each field means.
+   * `"drag_cancelled"` has no typed callback yet, so it falls through
+   * unclaimed to `onEvent` like any other event with none.
+   */
+  private _dispatchDragGesture(obj: Record<string, unknown>): boolean {
+    const kind = obj.kind;
+    if (kind === "drag_started") {
+      const callback = this._registry[obj.id as string]?.on_drag_start;
+      if (callback === undefined) {
+        return false;
+      }
+      this._invokeCallback(callback, obj.indices);
+      return true;
+    }
+    if (kind === "drag_over") {
+      const callback = this._registry[obj.id as string]?.on_drag_over;
+      if (callback === undefined) {
+        return false;
+      }
+      this._invokeCallback(callback, obj.target_idx ?? null, obj.modifiers);
+      return true;
+    }
+    if (kind === "dropped") {
+      const callback = this._registry[obj.target_id as string]?.on_drop;
+      if (callback === undefined) {
+        return false;
+      }
+      this._invokeCallback(callback, obj.source_id, obj.indices, obj.target_idx ?? null, obj.modifiers);
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Tries every node-callback dispatch path in turn; `true` means the event
    * was claimed -- a callback ran, or (see `_dispatchButtonClicked`) it is
    * the semantic twin of one that does -- so `_handle` must not also call
@@ -1250,6 +1411,17 @@ export class App {
         return true;
       }
       return false;
+    }
+
+    // `DragGestureWireEvent` is the only event reaching this method tagged
+    // by a flat top-level `kind` rather than wrapped under its own
+    // container key -- a new event shape that also uses `kind` as a
+    // top-level key would collide with this check.
+    if (
+      "kind" in obj &&
+      (obj.kind === "drag_started" || obj.kind === "drag_over" || obj.kind === "dropped")
+    ) {
+      return this._dispatchDragGesture(obj);
     }
 
     // A windowed widget asking for another slice of its rows: a top-level
@@ -1391,5 +1563,25 @@ export class App {
 
   disarmWakeNotify(): void {
     this.qui.disarmWakeNotify();
+  }
+}
+
+/**
+ * An {@link App} that is always wrapped in shell chrome: `view()` renders
+ * into the main content area, beside an activity bar and sidebar and above
+ * an optional bottom panel. The same node constructors, callbacks, overlays
+ * and `runTui()`/`runNative()` apply as on a plain `App`.
+ */
+export class ShellApp extends App {
+  declare shell: QuiShellControl;
+
+  constructor(options: AppOptions & { shell: ShellOptions });
+  constructor(width: number, height: number, options: AppOptions & { shell: ShellOptions });
+  constructor(widthOrOptions: number | (AppOptions & { shell: ShellOptions }), height?: number, maybeOptions?: AppOptions & { shell: ShellOptions }) {
+    if (typeof widthOrOptions === "number") {
+      super(widthOrOptions, height as number, maybeOptions as AppOptions);
+    } else {
+      super(widthOrOptions);
+    }
   }
 }

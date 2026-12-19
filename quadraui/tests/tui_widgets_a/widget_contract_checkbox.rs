@@ -5,8 +5,7 @@
 //! widget-contract engine and back out as the `FormEvent::ToggleChanged`
 //! this app applies onto `Checkbox::value`.
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::{Checkbox, FormEvent, NamedKey, Rect, UiEvent, WidgetId};
 

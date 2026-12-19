@@ -67,7 +67,7 @@
 //! (`examples/common/{tab_group_demo,tab_chrome_demo,wide_tab_bar_demo}.rs`,
 //! run via `tui_tabgroup.rs` / `gtk_tabgroup.rs`) plus `TuiDriver`
 //! end-to-end tests in `tests/tui_example_driver.rs` and
-//! `tests/widget_contract_tab_group.rs` — this is the editor-group
+//! `tests/tui_widgets_b/widget_contract_tab_group.rs` — this is the editor-group
 //! split/tab shape `CLAUDE.md`'s vimcode reference table points at, not
 //! speculative API. [`crate::compose::workspace::Workspace`] is the
 //! single-strip counterpart; see that module's doc for how the two

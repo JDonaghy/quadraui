@@ -15,6 +15,8 @@
 // against that same `dist/` build.
 declare function require(id: string): unknown;
 
+import type { Chat, ChatEvent } from "./wire";
+
 type NativeModule = typeof import("../index.js");
 
 /**
@@ -427,6 +429,7 @@ wrapNativeErrors(native.QuiApp.prototype, REENTRANT_RESTRICTED_METHODS);
 wrapNativeErrors(native.QuiShellApp.prototype);
 wrapNativeErrors(native.QuiAppWaker.prototype);
 wrapNativeErrors(native.QuiAppActions.prototype);
+wrapNativeErrors(native.QuiShellControl.prototype);
 wrapNativeErrors(native.RenderCtx.prototype);
 
 // ─── Module-level platform-services functions ──────────────────────────
@@ -535,6 +538,21 @@ export function registerScriptedWidget(
 }
 
 /**
+ * Stores one `ChatEvent` a `chat` reported onto its descriptor and returns
+ * the updated descriptor (the library's own `Chat::apply`). A chat paints
+ * exactly the fields it is sent, so an app keeps the descriptor and runs each
+ * write-back event through this; {@link ChatModel} (`@quadraui/node/app`)
+ * does that for you.
+ */
+export function chatApply(chat: Chat, event: ChatEvent): Chat {
+  try {
+    return native.chatApply(chat, event) as Chat;
+  } catch (err) {
+    throw toQuadrauiError(err);
+  }
+}
+
+/**
  * Render-time capabilities a script `render`/`view` callback needs from
  * the live backend painting this frame -- real text measurement
  * (`measureText`/`lineHeight`/`charWidth`), cell-grid-vs-pixel surface
@@ -567,9 +585,9 @@ export type RenderCtx = InstanceType<typeof native.RenderCtx>;
  * it stays unwrapped.
  */
 export class QuiApp extends native.QuiApp {
-  constructor(width: number, height: number) {
+  constructor(width: number, height: number, shell?: Record<string, unknown>) {
     try {
-      super(width, height);
+      super(width, height, shell);
     } catch (err) {
       throw toQuadrauiError(err);
     }
@@ -636,6 +654,8 @@ export type QuiShellApp = InstanceType<typeof native.QuiShellApp>;
  * (`quadraui-node/src/lib.rs`'s `QuiAppWaker`) for the full method list.
  */
 export type QuiAppWaker = InstanceType<typeof native.QuiAppWaker>;
+/** The shell control handle `QuiApp.shellControl()` returns -- see `ShellApp.shell`. */
+export type QuiShellControl = InstanceType<typeof native.QuiShellControl>;
 
 /**
  * A `QuiApp.actions()` handle -- the sanctioned way to open a dialog/
@@ -655,9 +675,10 @@ export type QuiAppActions = InstanceType<typeof native.QuiAppActions>;
  * engine, undo, the built-in `:`/`/`/`?` command line) — the native state
  * `@quadraui/node/app`'s `Document`/`CodeEditor` wrap. Unlike every other
  * handle above, it is constructed directly (`new CodeEditorHandle(text,
- * keymap)`), not handed out by a live `QuiApp`: it has no dependency on the
- * render/dispatch pipeline at all. See the native binding's own doc comment
- * (`quadraui-node/src/code_editor.rs`) for the full method list.
+ * keymap, language)`), not handed out by a live `QuiApp`: it has no
+ * dependency on the render/dispatch pipeline at all. See the native
+ * binding's own doc comment (`quadraui-node/src/code_editor.rs`) for the
+ * full method list.
  */
 export const CodeEditorHandle = native.CodeEditorHandle;
 export type CodeEditorHandle = InstanceType<typeof native.CodeEditorHandle>;

@@ -89,6 +89,9 @@ from .code_editor import CodeEditor, Document
 from .component import Component
 from .nodes import (
     Breadcrumbs,
+    ToolbarStrip,
+    Chat,
+    ChatModel,
     Button,
     CellGrid,
     CellGridCheckbox,
@@ -117,6 +120,7 @@ from .nodes import (
     StatusBar,
     Tab,
     Table,
+    TabBar,
     Tabs,
     TextArea,
     TextAreaField,
@@ -129,11 +133,12 @@ from .nodes import (
     Tree,
     TreeTable,
 )
-from .runtime import App, key_name
+from .runtime import App, ShellApp, key_name
 from .widget import Widget
 
 __all__ = [
     "App",
+    "ShellApp",
     "Node",
     "Component",
     "Widget",
@@ -145,7 +150,11 @@ __all__ = [
     "Scroll",
     "Tab",
     "Tabs",
+    "TabBar",
     "Breadcrumbs",
+    "ToolbarStrip",
+    "Chat",
+    "ChatModel",
     "Tree",
     "Table",
     "TreeTable",

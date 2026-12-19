@@ -1,6 +1,6 @@
 [package]
 name = "quadraui-editor"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -40,7 +40,7 @@ quadraui-syntax = { version = "0.1.0", path = "../quadraui-syntax", optional = t
     "rust",
 ] }
 quadraui-edit = { version = "0.1.0", path = "../quadraui-edit" }
-quadraui-vim = { version = "0.1.0", path = "../quadraui-vim" }
+quadraui-vim = { version = "0.1.1", path = "../quadraui-vim" }
 ropey = { version = "1", default-features = false, features = ["simd"] }
 
 [dev-dependencies]

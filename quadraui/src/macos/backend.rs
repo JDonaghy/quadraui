@@ -504,7 +504,7 @@ fn parse_ui_font_desc(desc: &str) -> Option<(ParsedFamily, f64)> {
 /// already chose the exact modifier they want (e.g. `<C-s>` for a
 /// deliberate Ctrl+S that coexists with the native Cmd+S), and
 /// `accelerator_to_ns`/`render_binding` don't rewrite literals either.
-fn macos_universal_binding_modifiers(
+pub(super) fn macos_universal_binding_modifiers(
     binding: &KeyBinding,
     mut parsed: ParsedBinding,
 ) -> ParsedBinding {
@@ -860,6 +860,12 @@ impl MacBackend {
     /// (mirrors `GtkBackend::stash_window_press`).
     pub(crate) fn stash_window_press(&mut self, event: Retained<NSEvent>) {
         self.pending_window_press.arm(event, 0.0, 0.0);
+    }
+
+    /// Install how [`PlatformServices::begin_drag_out`] starts its OS drag
+    /// session — `macos::run` passes one bound to the window's view.
+    pub(crate) fn set_drag_out_starter(&self, starter: super::services::DragOutStarter) {
+        self.services.set_drag_out_starter(starter);
     }
 
     /// Shared `Rc<Cell<bool>>` controlling whether `InlineInput` carets
@@ -3770,7 +3776,7 @@ mod tests {
     /// `KeyBinding::Redo` parses to `<C-S-z>` (Ctrl+Shift+Z) — verifies
     /// the Ctrl→Cmd translation preserves the co-occurring Shift
     /// modifier instead of clobbering it, matching
-    /// `accelerator_to_ns`'s `cmd() | shift()` for the same variant.
+    /// `accelerator_to_ns`'s ⌘⇧Z for the same variant.
     #[test]
     fn match_keypress_universal_binding_preserves_shift_modifier() {
         let mut b = MacBackend::new();

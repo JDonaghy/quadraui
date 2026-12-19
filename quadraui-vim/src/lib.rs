@@ -23,10 +23,32 @@
 //! host with its own keymap can call one directly; [`VimEngine`]'s Normal
 //! mode drives its cursor motions through the same functions.
 //!
+//! `d`/`y`/`c`/`g~`/`gu`/`gU`/`g?`/`<`/`>`/`=` and their shortcuts (`x`/
+//! `X`/`D`/`Y`/`C`/`s`/`S`/`r`/`~`/`J`/`gJ`) and put (`p`/`P`/`gp`/`gP`)
+//! are the operator-pending grammar in `operator`/`operator_change`/
+//! `operator_case`/`operator_shift_join` (all private — a host drives them
+//! through [`VimEngine`], same as every other Normal-mode command);
+//! named/numbered/blackhole registers go through
+//! [`quadraui_text::RegisterStore`], either a host's own (passed to
+//! [`VimEngine::handle_key_mod_with_registers`]) or [`VimEngine`]'s own
+//! default. `i`/`a` after one of those operators composes it with
+//! [`textobj`]'s ranges in `operator_textobj` (also private), applying
+//! vim's inclusive/exclusive and linewise-promotion rules the same way a
+//! motion's range does.
+//!
 //! [`vim_regex`] and [`digraphs`] are self-contained utility modules ported
 //! from vimcode: Vim-pattern → Rust-`regex` translation and the Neovim
 //! default digraph table, neither of which needs [`VimEngine`] to be unit
 //! tested.
+//!
+//! `/` and `?` collect their pattern a key at a time in Normal mode (ended
+//! by `<CR>`/`<Esc>`) in `search` (private), which also owns `n`/`N`/`*`/
+//! `#`/`g*`/`g#`, search offsets (`/pat/e+1`), and `d`/`y`/`c`/… composed
+//! with a search as an operator's motion (`d/pat<CR>`, `dn`), all sharing
+//! one last-pattern/direction/offset state on [`VimEngine`] itself. A host
+//! with its own command-line UI (a prompt widget that already collects the
+//! pattern) calls [`VimEngine::submit_search`] directly with the already-
+//! typed text instead of replaying it key by key.
 //!
 //! # Example
 //!
@@ -51,10 +73,20 @@
 //! assert_eq!(buf.text(), "hi");
 //! ```
 
+mod addsub;
 pub mod digraphs;
 mod engine;
 mod insert;
+mod marks;
 pub mod motion;
+mod operator;
+mod operator_case;
+mod operator_change;
+mod operator_shift_join;
+mod operator_textobj;
+mod register;
+mod scroll;
+mod search;
 pub mod textobj;
 pub mod vim_regex;
 

@@ -191,19 +191,39 @@ fn tui_toolbar_effective(bar: &Toolbar, width: f32) -> Toolbar {
 
 /// Which row within `rows` [`super::cell_paint::draw_group_horizontal`]
 /// paints a [`ToolbarButton::Group`]'s `caption` text on, given the row
-/// the group's own content already paints on (`text_row`): the row
-/// directly under `text_row` when `rows` has one, otherwise the row
+/// the group's own content already paints on (`text_row`) and whether
+/// that group holds a [`crate::primitives::button::ButtonSize::Large`]
+/// child (`has_large_child`).
+///
+/// A plain group's content is one row (`text_row`), so the caption goes
+/// directly under it when `rows` has a second row to spare, otherwise
 /// directly over it, otherwise `None` (a single-row slot has no second
 /// row to spare — the caption silently doesn't paint, the same graceful
 /// degrade every other TUI chrome in this module falls back to under
-/// width pressure).
+/// width pressure). A `Large` child's content is *two* rows
+/// (`text_row`, `text_row + 1` — the stacked icon and label), so its
+/// caption goes two rows under `text_row` when there's room, otherwise
+/// one row over it (never between the stacked pair), otherwise `None`.
 ///
 /// The single source of truth for "which row is the caption's" — both
 /// the paint path (which row to paint `caption` on, and which rows to
 /// exclude it from) and [`tui_toolbar_effective_layout`] (which row to
 /// carve out of a captioned `Group`'s own hit-test bounds) resolve it
 /// here, so they can never disagree about where the caption lands.
-pub(super) fn group_caption_row(text_row: u16, rows: &std::ops::Range<u16>) -> Option<u16> {
+pub(super) fn group_caption_row(
+    text_row: u16,
+    rows: &std::ops::Range<u16>,
+    has_large_child: bool,
+) -> Option<u16> {
+    if has_large_child {
+        return if text_row + 2 < rows.end {
+            Some(text_row + 2)
+        } else if text_row > rows.start {
+            Some(text_row - 1)
+        } else {
+            None
+        };
+    }
     if text_row + 1 < rows.end {
         Some(text_row + 1)
     } else if text_row > rows.start {
@@ -241,24 +261,25 @@ fn exclude_group_caption_rows(
     }
     let text_row = tui_text_row(valign, area);
     let rows = area.y..area.y + area.height;
-    let Some(caption_row) = group_caption_row(text_row, &rows) else {
-        return;
-    };
 
     for vis in &mut layout.visible_items {
         if vis.kind != ToolbarItemKind::Group {
             continue;
         }
-        let has_caption = matches!(
-            bar.buttons.get(vis.item_idx),
-            Some(ToolbarButton::Group {
-                caption: Some(_),
-                ..
-            })
-        );
-        if !has_caption {
+        let Some(ToolbarButton::Group {
+            caption: Some(_),
+            items,
+            ..
+        }) = bar.buttons.get(vis.item_idx)
+        else {
             continue;
-        }
+        };
+        let has_large_child = items
+            .iter()
+            .any(|item| matches!(item, ToolbarButton::Action { spec, .. } if super::is_large_action(spec)));
+        let Some(caption_row) = group_caption_row(text_row, &rows, has_large_child) else {
+            continue;
+        };
         trim_caption_row(&mut vis.bounds, text_row, caption_row);
         for child in &mut vis.group_children {
             trim_caption_row(&mut child.bounds, text_row, caption_row);

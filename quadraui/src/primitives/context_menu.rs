@@ -5085,7 +5085,7 @@ mod widget_contract_tests {
     /// highlighted row — the same `UiEvent::ContextMenuItemActivated` a
     /// pointer click on that row produces. The pointer legs (TuiDriver and
     /// the binding host) assert the same event in
-    /// `tests/widget_contract_menus_event_parity.rs` and
+    /// `tests/tui_widgets_a/widget_contract_menus_event_parity.rs` and
     /// `quadraui-binding-core`'s engine tests.
     #[test]
     fn route_widget_action_click_matches_the_parity_event() {

@@ -126,6 +126,8 @@ pub(super) fn is_known_builtin(name: &str) -> bool {
         || matches_abbrev(name, "copy", 2)
         || name == "t"
         || matches_abbrev(name, "normal", 4)
+        || name == "earlier"
+        || name == "later"
 }
 
 pub(super) fn dispatch(
@@ -158,6 +160,10 @@ pub(super) fn dispatch(
         builtins::copy(range, args, state, doc)
     } else if matches_abbrev(name, "normal", 4) && state.builtins.contains(BuiltinSet::NORMAL) {
         builtins::normal(range, args, bang, state, doc)
+    } else if name == "earlier" && state.builtins.contains(BuiltinSet::UNDO_NAV) {
+        builtins::earlier_later(doc, args, true)
+    } else if name == "later" && state.builtins.contains(BuiltinSet::UNDO_NAV) {
+        builtins::earlier_later(doc, args, false)
     } else {
         Ok(passthrough(name, bang, args))
     }

@@ -369,8 +369,44 @@ export type ChartEvent = { DataPointHovered: _ChartEventDataPointHovered; } | { 
 /** Chart visualisation kind. */
 export type ChartKind = "Sparkline" | "Line" | "Bar" | "BarGrouped";
 
+/** A chat overlay: a 1-row status strip at the top, a scrollable transcript in the middle, an optional hint row and a multi-line input with a Send/Stop segment at the bottom. */
+export interface Chat {
+  busy?: boolean; // Whether a generation is in flight: shows the spinner and turns the Send segment into Stop.
+  collapsed_turns?: number[]; // Transcript indices of the collapsed turns.
+  focused_turn?: number | null; // The transcript's keyboard focus cursor: `Some(turn)` while `Tab` or a transcript click parked focus on a turn.
+  has_focus?: boolean; // Whether this chat panel currently holds keyboard focus, distinct from `Self::input_has_focus` (which arbitrates focus *within* the panel, between the composer and a focused transcript turn).
+  hint?: StyledText | null; // The persistent hint row above the input; `None` omits the row.
+  id: WidgetId;
+  input_anchor?: [number, number] | null; // The input selection's fixed end, if a selection is active.
+  input_cursor?: [number, number]; // The input caret, as a logical `(line, char column)`.
+  input_has_focus?: boolean; // Whether the input shows its caret.
+  input_lines?: string[]; // The input buffer's logical lines; never empty.
+  input_rows?: [number, number]; // The input box's auto-grow `(min, max)` visual row clamp.
+  input_scroll_offset?: number; // First visible visual row of the input box.
+  model_label?: string; // The model chip in the status strip; empty for none.
+  scrollbar_width?: number | null; // Fixed scrollbar track width, or `None` for one line height.
+  spinner_frame?: number; // The spinner's animation frame.
+  status?: StyledText; // The status-strip context label (e.g.
+  stuck_to_bottom?: boolean; // Whether the transcript follows its tail.
+  submit_on_enter?: boolean; // Whether plain `Enter` submits (and `Shift+Enter` breaks the line).
+  transcript?: ChatTurn[]; // The transcript, oldest turn first.
+  transcript_scroll_top?: number; // First visible wrapped transcript row, while not following the tail.
+  turn_summaries?: Record<string, unknown>; // Per-turn summary-line overrides, keyed by transcript index.
+}
+
 /** What a `Chat` reports. */
 export type ChatEvent = ("Cancelled" | "StopRequested") | _ChatEventDict;
+
+/** Role of a chat participant. */
+export type ChatRole = "User" | "Assistant" | "System";
+
+/** A single turn in the chat transcript. */
+export interface ChatTurn {
+  line_scales?: number[]; // Per-line font-scale factors, parallel to the logical lines in `text`.
+  role: ChatRole;
+  text: StyledText;
+  timestamp_unix?: number | null; // Unix epoch seconds; `None` when not recorded.
+}
 
 /** A standalone boolean toggle. */
 export interface Checkbox {
@@ -633,14 +669,20 @@ export interface DiffView {
 /** What a `DiffView` reports. `scroll_offset` and `focused_pane` are the app's: it writes each back onto the descriptor. */
 export type DiffViewEvent = { Scrolled: _DiffViewEventScrolled; } | { PaneFocused: _DiffViewEventPaneFocused; };
 
-/** Wire-shaped drag-gesture event `crate::engine::InteractionEngine::handle` dispatches through `crate::engine::EventSink::dispatch_drag_gesture`, a default method on that trait: it defaults to ignoring the event and reporting `quadraui::Reaction::Continue`, so every existing `crate::engine::EventSink` impl keeps compiling unchanged until a binding deliberately overrides it to thread this to its own callback. Derives `Serialize` only, not `Deserialize`: `HitDetail` — the shape every `*_detail` field below reuses rather than inventing a second drag-specific hit description — has no `Deserialize` of its own either, since neither type has a reverse (host -> engine) decode path. */
-export type DragGestureWireEvent = _DragGestureWireEventDragStarted | _DragGestureWireEventDragOver | _DragGestureWireEventDropped;
+/** Wire-shaped drag-gesture event `crate::engine::InteractionEngine::handle` dispatches through `crate::engine::EventSink::dispatch_drag_gesture`, a default method on that trait: it defaults to ignoring the event and reporting `quadraui::Reaction::Continue`, so every existing `crate::engine::EventSink` impl keeps compiling unchanged until a binding deliberately overrides it to thread this to its own callback. `modifiers` is always `GestureDrag::modifiers`'s own frozen snapshot — the arming `MouseDown` is the only point in a gesture's lifetime a backend reports modifier state, so a continuation or ending event carries whatever was held down at the start, never a later change; on TUI that is only ever what SGR mouse reporting carries (Shift/Alt/Ctrl, never `cmd`). Derives `Serialize` only, not `Deserialize`: this crate has no reverse (host -> engine) decode path for it. */
+export type DragGestureWireEvent = _DragGestureWireEventDragStarted | _DragGestureWireEventDragOver | _DragGestureWireEventDropped | _DragGestureWireEventDragCancelled;
 
 /** One drawing instruction. Coordinates are LOCAL to the canvas — see the module doc's "Coordinate frame" section. */
 export type DrawOp = "PopClip" | _DrawOpDict;
 
 /** Cardinal direction for a split drop. */
 export type DropEdge = "Left" | "Right" | "Top" | "Bottom";
+
+/** The address scheme a leaf's (or `"sidebar_panel"` chrome's) `"drop_target"` wire key names: the bare legacy `true`/`false`, or `"rows"`/`"widget"` naming `crate::wire::value::DropTargetKind` explicitly. Mirrors `drag_role_from_leaf_value`'s own accepted shape. */
+export type DropTargetKindValue = "rows" | "widget";
+
+/** See `DropTargetKindValue`. */
+export type DropTargetValue = boolean | DropTargetKindValue;
 
 /** What a `DualModePalette` reports. `DualModePalette::apply` stores the query, mode and highlight changes; the confirmations and the dismissal are the host's to act on. */
 export type DualModePaletteAction = "Cancelled" | _DualModePaletteActionDict;
@@ -745,6 +787,12 @@ export interface EmptyBody {
 
 /** The input variant carried by a `FormField`. */
 export type FieldKind = ("Label" | "Button") | _FieldKindDict;
+
+/** Extra routing info a `quadraui::UiEvent::FilesDropped` resolves to when its drop position lands on a leaf whose `drag_roles` marks `crate::wire::DropTargetKind::Rows` — `InteractionEngine::handle` dispatches this through `EventSink::dispatch_files_dropped_target`, alongside (never instead of) the plain `FilesDropped` `EventSink::dispatch` call for the same drop. `quadraui::UiEvent::FilesDropped` carries no `target_id`/`target_idx` field of its own — adding one there would break every existing downstream `match` over `quadraui::UiEvent` (vimcode, coord-tui) — so this is reported as its own wire shape instead. */
+export interface FilesDroppedTargetWireEvent {
+  target_id: WidgetId; // The leaf the drop landed on.
+  target_idx?: number | null; // The row under the drop position within `Self::target_id`, or `None` when the drop landed on the leaf but not on a specific row (e.g.
+}
 
 /** Click target within the find/replace overlay. `FindReplacePanel::hit_test` resolves a native point to one of these, and the panel's own `crate::interactive::Interactive::handle` turns it into a `FindReplaceEvent`. */
 export type FindReplaceClickTarget = ("ToggleCase" | "ToggleWholeWord" | "ToggleRegex" | "PrevMatch" | "NextMatch" | "ToggleInSelection" | "Close" | "TogglePreserveCase" | "ReplaceCurrent" | "ReplaceAll" | "Chevron") | _FindReplaceClickTargetDict;
@@ -931,7 +979,7 @@ export type JustifyValue = "start" | "center" | "end" | "space_between";
 export type Key = { Char: string; } | { Named: NamedKey; };
 
 /** The key combination to bind. */
-export type KeyBinding = ("Save" | "Open" | "New" | "Close" | "Copy" | "Cut" | "Paste" | "Find" | "Replace" | "Quit" | "Undo" | "Redo" | "SelectAll") | _KeyBindingDict;
+export type KeyBinding = ("Save" | "Open" | "New" | "Close" | "Copy" | "Cut" | "Paste" | "Find" | "Replace" | "Quit" | "Undo" | "Redo" | "SelectAll" | "Rename" | "MoveToTrash" | "Properties" | "NavigateBack" | "NavigateUp" | "OpenItem" | "Refresh" | "NewTab" | "CloseTab" | "NextTab" | "PrevTab" | "NewFolder" | "GoToLocation" | "ToggleHidden") | _KeyBindingDict;
 
 /** Horizontal alignment of a `Left`-positioned label inside its label column. Only meaningful when the resolved `LabelPosition` is `Left` and a label column width is established (either an explicit `Form::label_width`/`FormField::label_width` or the backend's own widest-label measurement). */
 export type LabelAlign = "Start" | "Center" | "End";
@@ -991,6 +1039,7 @@ export interface LayoutLeafNode {
   canvas?: Canvas;
   cell_grid?: CellGrid;
   chart?: Chart;
+  chat?: Chat;
   checkbox?: Checkbox;
   class?: ClassValue | null;
   combo_box?: ComboBox;
@@ -1000,8 +1049,9 @@ export interface LayoutLeafNode {
   data_table?: DataTable;
   date_picker?: DatePicker;
   diff_view?: DiffView;
+  drag_payload_kind?: string | null; // An arbitrary string tag a binding reads back off the drag this leaf starts — see `crate::wire::value::DragRole::drag_payload_kind`.
   draggable?: boolean | null;
-  drop_target?: boolean | null;
+  drop_target?: DropTargetValue | null;
   editor?: Editor;
   find_replace?: FindReplacePanel;
   form?: Form;
@@ -1099,8 +1149,9 @@ export interface LayoutSidebarPanelNode {
 
 export interface LayoutSidebarPanelPayload {
   content: LayoutNode;
+  drag_payload_kind?: string | null; // Same `"drag_payload_kind"` key a leaf's `LeafCommon` carries.
   draggable?: boolean | null; // Same `"draggable"` flag a leaf's `LeafCommon` carries.
-  drop_target?: boolean | null; // Same `"drop_target"` flag a leaf's `LeafCommon` carries.
+  drop_target?: DropTargetValue | null; // Same `"drop_target"` key a leaf's `LeafCommon` carries.
   id: string;
   toolbar?: Toolbar | null;
   toolbar_height?: number | null;
@@ -1468,6 +1519,7 @@ export interface ProgressBar {
 export interface RadioGroup {
   focused?: boolean; // Whether this group currently holds keyboard focus.
   id: WidgetId;
+  inline?: boolean; // Lay the options out on one row, left to right, instead of stacking them one per row — `( ) SQLite (•) Postgres ( ) MySQL`.
   options: RadioOption[];
   selected?: number | null; // Index into `RadioGroup::options` that is both the current selection and the keyboard cursor.
 }
@@ -1496,6 +1548,7 @@ export interface RenderFrameDict {
   canvas?: Canvas | null;
   cell_grid?: CellGrid | null;
   chart?: Chart | null;
+  chat?: Chat | null;
   checkbox?: Checkbox | null;
   combo_box?: ComboBox | null;
   command_center?: CommandCenter | null;
@@ -2229,7 +2282,7 @@ export type Weekday = "Sunday" | "Monday" | "Tuesday" | "Wednesday" | "Thursday"
 export type WidgetId = string;
 
 /** Every leaf widget kind key a layout-tree leaf node may carry. */
-export type WidgetKind = "activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller";
+export type WidgetKind = "activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller";
 
 /** What a binding's `widget_state(id)` reports for one id: the `quadraui::interactive::StateSummary` the widget painted under `id` keeps in its own state (selection, scroll, active tab, expansion), plus a `Split`'s divider ratio, which the host keeps. */
 export interface WidgetStateSnapshot {
@@ -2499,29 +2552,35 @@ export interface _DiffViewEventScrolled {
   scroll_offset: number;
 }
 
-/** The pointer moved onto a NEW leaf `drag_roles` marks `crate::wire::DragRole::drop_target` while the gesture above is still armed — dispatched once per target change (including back to the same leaf under a different `HitDetail`, e.g. a different `List` row), never on every `MouseMoved` pixel that lands on the unchanged target. */
+/** The gesture ended (`MouseUp`) with no valid drop target under the pointer — the counterpart of `Self::Dropped` for a drag released over nothing, so a host can clear whatever "dragging" affordance it painted for `id` without having to infer "no `Dropped` arrived" itself. */
+export interface _DragGestureWireEventDragCancelled {
+  id: WidgetId;
+  kind: "drag_cancelled";
+}
+
+/** The pointer moved onto a NEW leaf `drag_roles` marks `crate::wire::DragRole::drop_target` while the gesture above is still armed — dispatched once per target change (including back to the same leaf under a different row), never on every `MouseMoved` pixel that lands on the unchanged target. `target_idx` is the row under the pointer within `id`, or `None` when the hit has no row address (a `crate::wire::DropTargetKind::Widget` target, or any other non-row sub-part). */
 export interface _DragGestureWireEventDragOver {
+  id: WidgetId;
   kind: "drag_over";
-  source: WidgetId;
-  source_detail: HitDetail;
-  target: WidgetId;
-  target_detail: HitDetail;
+  modifiers: Modifiers;
+  target_idx?: number | null;
 }
 
-/** A `MouseDown` landed on a leaf `crate::engine::InteractionEngine::drag_roles` marks `crate::wire::DragRole::draggable` — the gesture's own arming moment. Dispatched before the leaf's own ordinary click/selection semantics (if any) also fire through `crate::engine::EventSink::dispatch` for the same `MouseDown` — the two are independent effects of one press, not alternatives. */
+/** A `MouseDown` landed on a leaf `crate::engine::InteractionEngine::drag_roles` marks `crate::wire::DragRole::draggable` — the gesture's own arming moment. Dispatched before the leaf's own ordinary click/selection semantics (if any) also fire through `crate::engine::EventSink::dispatch` for the same `MouseDown` — the two are independent effects of one press, not alternatives. `indices` is `id`'s full current multi-selection when the pressed row is already part of it, else just the pressed row — see `drag_source_indices`. */
 export interface _DragGestureWireEventDragStarted {
+  id: WidgetId;
+  indices: number[];
   kind: "drag_started";
-  source: WidgetId;
-  source_detail: HitDetail;
 }
 
-/** The gesture ended (`MouseUp`) while hovering a valid drop target — the host applies whatever mutation `source`/`source_detail` dropped onto `target`/`target_detail` stands for (e.g. reordering a `List`'s own backing collection from `source_detail`'s row index to `target_detail`'s). A `MouseUp` with no drop target under the pointer ends the gesture silently instead — no `Dropped` is dispatched at all. */
+/** The gesture ended (`MouseUp`) while hovering a valid drop target — the host applies whatever mutation `indices` (out of `source_id`) dropped onto `target_id`/`target_idx` stands for (e.g. reordering a `List`'s own backing collection). A `MouseUp` with no drop target under the pointer reports `Self::DragCancelled` instead. */
 export interface _DragGestureWireEventDropped {
+  indices: number[];
   kind: "dropped";
-  source: WidgetId;
-  source_detail: HitDetail;
-  target: WidgetId;
-  target_detail: HitDetail;
+  modifiers: Modifiers;
+  source_id: WidgetId;
+  target_id: WidgetId;
+  target_idx?: number | null;
 }
 
 export interface _DrawOpArc {
@@ -2863,7 +2922,7 @@ export interface _FormEventToolbarButtonClicked {
 
 export type _HeaderHitDict = { Action: string; };
 
-/** Landed on row `index` of a `List`/`DataTable`/`TreeTable`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover. */
+/** Landed on row `index` of a `List`/`DataTable`/`TreeTable`/`TreeView`/`IconGrid`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover. */
 export interface _HitDetailRow {
   index: number;
   kind: "row";

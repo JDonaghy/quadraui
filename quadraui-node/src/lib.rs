@@ -272,6 +272,8 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 
+use quadraui::shell::ShellRequest;
+use quadraui::shell_adapter::{shell_app_logic, ShellHost};
 use quadraui::tui::testing::{driver_with_shell, TuiDriver};
 use quadraui::tui::{RunConfig, StepOutcome, TuiRunner};
 use quadraui::DrawsPrimitives;
@@ -283,6 +285,7 @@ use quadraui::{
 };
 #[cfg(test)]
 use quadraui_binding_core::callback_reaction;
+use quadraui_binding_core::hit::drag_roles_by_widget_id;
 use quadraui_binding_core::register_scripted_widget as core_register_scripted_widget;
 use quadraui_binding_core::{apply_deferred_action, DeferredAction, DeferredError};
 // Exactly the three conditions under which `LiveRunner::Gtk`/`Mac`/`Win`
@@ -307,21 +310,21 @@ use quadraui_binding_core::{apply_deferred_action, DeferredAction, DeferredError
 use quadraui_binding_core::NativeExitPolicy;
 use quadraui_binding_core::{
     add_recent_document, begin_drag_out, begin_power_save_block, callback_reaction_for_render,
-    caret_shape, clear_recent_documents, click_down_up_events, collect_leaf_tooltips,
-    color_depth_name, decode_overlay, decode_render_output_with_styles, decode_shell_config,
-    decode_style_overrides, draw_bands, end_power_save_block, font_role, guarded as core_guarded,
+    caret_shape, clear_recent_documents, click_down_up_events, color_depth_name, decode_overlay,
+    decode_render_output_with_styles, decode_shell_config, decode_style_overrides, draw_bands,
+    end_power_save_block, finish_tree_frame, font_role, guarded as core_guarded,
     install_crash_handler, is_default_protocol_client, key_pressed_event, login_item_enabled,
-    menu_for_surface, merge_overrides, overlay_anchor_from_value, paint_layout, pointer_shape,
+    menu_for_surface, merge_overrides, overlay_anchor_from_value, paint_tree_region, pointer_shape,
     record_pending_error, remove_as_default_protocol_client, render_overlays, resolve_app_path,
-    resolve_layout_node, set_app_identifier, set_as_default_protocol_client, set_dock_menu,
-    set_jump_list, set_login_item, step_driver, take_pending_error as core_take_pending_error,
+    set_app_identifier, set_as_default_protocol_client, set_dock_menu, set_jump_list,
+    set_login_item, step_driver, take_pending_error as core_take_pending_error,
     text_display_from_lines, theme_color_value, update_apply_on_quit, update_check_for_update,
     update_download_and_stage, validate_style_set_name, widget_state_snapshot,
-    window_close_reaction, with_tray, with_window, BindingHost, DecodeError, ErasedShellDriver,
-    EventSink, GuardedFailure, HitDetail, InteractionEngine, OverrideError, RenderOutput,
-    ScriptWidget, ScriptedA11y, ScriptedConstraints, ScriptedInputEvent, ScriptedPaint,
-    ScriptedPrimitive, ScriptedProps, ScriptedSize, ScriptedState, ServiceError, StyleContext,
-    UpdateInfoWire, WindowCloseHandling,
+    window_close_reaction, with_tray, with_window, BindingHost, DecodeError, DragGestureWireEvent,
+    ErasedShellDriver, EventSink, GuardedFailure, HitDetail, InteractionEngine, OverrideError,
+    RenderOutput, ScriptWidget, ScriptedA11y, ScriptedConstraints, ScriptedInputEvent,
+    ScriptedPaint, ScriptedPrimitive, ScriptedProps, ScriptedSize, ScriptedState, ServiceError,
+    ShellRequests, StyleContext, UpdateInfoWire, WindowCloseHandling,
 };
 #[cfg(test)]
 use quadraui_binding_core::{decode_layout_node, decode_render_output, LayoutNode};
@@ -469,7 +472,7 @@ enum LiveRunner {
     /// enum -- and every `Option<LiveRunner>`/match on it -- to this one
     /// variant's footprint for no benefit to the variants that are
     /// actually small).
-    Tui(Box<TuiRunner<NodeAppLogic>>),
+    Tui(Box<TuiRunner<AppHost>>),
     /// A live GTK window -- [`QuiApp::start_native`]. Takes priority over
     /// `Mac`/`Win` when more than one native feature is enabled, mirroring
     /// `quadraui-py`'s own `run_native` priority.
@@ -491,7 +494,7 @@ enum LiveRunner {
         not(feature = "macos")
     ))]
     Win(
-        quadraui::win::WinRunner<NativeExitPolicy<NodeAppLogic>>,
+        quadraui::win::WinRunner<NativeExitPolicy<AppHost>>,
         NativeLiveState,
     ),
     /// Stands in for a real native variant in this module's own tests --
@@ -510,7 +513,7 @@ impl LiveRunner {
     /// live `Env` before running its body.
     fn set_env(&mut self, env: Env) {
         match self {
-            LiveRunner::Tui(runner) => runner.app_mut().env.set(Some(env)),
+            LiveRunner::Tui(runner) => runner.app_mut().logic_mut().env.set(Some(env)),
             #[cfg(feature = "gtk")]
             LiveRunner::Gtk(_, state) => state.env.set(Some(env)),
             #[cfg(all(feature = "macos", target_os = "macos", not(feature = "gtk")))]
@@ -568,7 +571,7 @@ impl LiveRunner {
     /// every other variant.
     fn take_error(&mut self) -> Result<()> {
         match self {
-            LiveRunner::Tui(runner) => take_pending_error(runner.app_mut()),
+            LiveRunner::Tui(runner) => take_pending_error(runner.app_mut().logic_mut()),
             #[cfg(feature = "gtk")]
             LiveRunner::Gtk(_, state) => take_pending_error_cell(&state.pending_error),
             #[cfg(all(feature = "macos", target_os = "macos", not(feature = "gtk")))]
@@ -696,9 +699,366 @@ struct NodeAppLogic {
     /// rest of this struct, then `take()`s it right after that call
     /// returns.
     captured_waker: CapturedWaker,
+    /// Invoked with each `ShellEvent` the shell chrome reports. Only ever
+    /// fires for an app built with [`QuiApp::with_shell`].
+    on_shell_event: Option<NodeCallback>,
+    /// Renders the sidebar panel's tree under shell chrome.
+    sidebar_callback: Option<NodeCallback>,
+    /// Renders the shell's title-bar tree under shell chrome.
+    title_bar_callback: Option<NodeCallback>,
+    /// Renders the shell's status-bar tree under shell chrome.
+    status_bar_callback: Option<NodeCallback>,
+    /// Shell changes the app asked for, applied by the shell after the next
+    /// event or tick; shared with the [`QuiShellControl`] handle.
+    shell_requests: Rc<RefCell<ShellRequests>>,
+    /// Renders the active bottom-panel tab's tree under shell chrome.
+    bottom_panel_callback: Option<NodeCallback>,
+    /// Invoked with each `BottomPanelEvent` the shell's bottom panel reports.
+    on_bottom_panel_event: Option<NodeCallback>,
+}
+
+/// What a [`QuiApp`]'s driver runs: the plain app, or the same app inside
+/// shell chrome (activity bar, side panels, bottom panel) with its render
+/// callback painted into the shell's main content area. Every
+/// registered-callback, engine and queue field lives on the one
+/// [`NodeAppLogic`] either way, reached through [`Self::logic`]/
+/// [`Self::logic_mut`].
+enum AppHost {
+    Plain(Box<NodeAppLogic>),
+    Shell(Box<dyn ShellHost>),
+}
+
+impl Default for AppHost {
+    fn default() -> Self {
+        AppHost::Plain(Box::default())
+    }
+}
+
+impl AppHost {
+    fn logic(&self) -> &NodeAppLogic {
+        match self {
+            AppHost::Plain(logic) => logic,
+            AppHost::Shell(host) => {
+                &host
+                    .app_any()
+                    .downcast_ref::<ShellContent>()
+                    .expect("a shell host always wraps a ShellContent")
+                    .0
+            }
+        }
+    }
+
+    fn logic_mut(&mut self) -> &mut NodeAppLogic {
+        match self {
+            AppHost::Plain(logic) => logic,
+            AppHost::Shell(host) => {
+                &mut host
+                    .app_any_mut()
+                    .downcast_mut::<ShellContent>()
+                    .expect("a shell host always wraps a ShellContent")
+                    .0
+            }
+        }
+    }
+}
+
+impl AppLogic for AppHost {
+    type AreaId = ();
+
+    fn setup(&mut self, backend: &mut dyn Backend) {
+        match self {
+            AppHost::Plain(logic) => logic.setup(backend),
+            AppHost::Shell(host) => host.setup(backend),
+        }
+    }
+
+    fn render(&self, backend: &mut dyn Backend, area: ()) {
+        match self {
+            AppHost::Plain(logic) => logic.render(backend, area),
+            AppHost::Shell(host) => host.render(backend, area),
+        }
+    }
+
+    fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+        match self {
+            AppHost::Plain(logic) => logic.handle(event, backend),
+            AppHost::Shell(host) => host.handle(event, backend),
+        }
+    }
+
+    fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
+        match self {
+            AppHost::Plain(logic) => logic.tick(backend),
+            AppHost::Shell(host) => host.tick(backend),
+        }
+    }
+
+    fn take_injected_events(&mut self) -> Vec<UiEvent> {
+        match self {
+            AppHost::Plain(logic) => logic.take_injected_events(),
+            AppHost::Shell(host) => host.take_injected_events(),
+        }
+    }
+
+    fn extra_tab_stops(&self, area: ()) -> Vec<(WidgetId, Rect)> {
+        match self {
+            AppHost::Plain(logic) => logic.extra_tab_stops(area),
+            AppHost::Shell(host) => host.extra_tab_stops(area),
+        }
+    }
+
+    fn frame_tree(&self, area: ()) -> quadraui::frame_tree::FrameTree {
+        match self {
+            AppHost::Plain(logic) => logic.frame_tree(area),
+            AppHost::Shell(host) => host.frame_tree(area),
+        }
+    }
+}
+
+impl WindowCloseHandling for AppHost {
+    fn has_window_close_handler(&self) -> bool {
+        self.logic().has_window_close_handler()
+    }
+}
+
+/// Rects, under shell chrome, that get their own node tree besides the main
+/// content.
+#[derive(Default)]
+struct ExtraRegions {
+    sidebar: Option<Rect>,
+    bottom_panel: Option<Rect>,
+    title_bar: Option<Rect>,
+    status_bar: Option<Rect>,
+}
+
+/// The [`ShellApp`] a shell-chrome [`QuiApp`] wraps: it paints the app's
+/// render callback into the shell's main content bounds, and forwards every
+/// event the chrome does not consume to the app's own handler.
+struct ShellContent(NodeAppLogic);
+
+impl ShellContent {
+    /// Calls `callback` with `event` converted to a JS value, recording any
+    /// failure as the session's pending error.
+    fn emit<T: Serialize>(
+        &self,
+        pick: impl FnOnce(&NodeAppLogic) -> Option<&NodeCallback>,
+        event: &T,
+    ) {
+        let (Some(callback), Some(env)) = (pick(&self.0), self.0.env.get()) else {
+            return;
+        };
+        let payload: Unknown<'static> = match env.to_js_value(event) {
+            Ok(value) => value,
+            Err(err) => return record_error(&self.0.pending_error, err),
+        };
+        match callback.borrow_back(&env) {
+            Ok(func) => {
+                if let Err(err) = func.call(payload) {
+                    record_error(&self.0.pending_error, err);
+                }
+            }
+            Err(err) => record_error(&self.0.pending_error, err),
+        }
+    }
+}
+
+impl ShellApp for ShellContent {
+    fn setup(&mut self, backend: &mut dyn Backend) {
+        self.0.setup(backend);
+    }
+
+    fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
+        let bottom_panel = layout.bottom_panel_bounds.map(|bounds| {
+            // The tab strip takes the panel's top row; the active tab's tree
+            // fills the rest.
+            let lh = backend.chrome_line_height();
+            let strip = if lh > 1.0 {
+                lh.max(backend.style().tab_height)
+            } else {
+                lh
+            };
+            Rect::new(
+                bounds.x,
+                bounds.y + strip,
+                bounds.width,
+                (bounds.height - strip).max(0.0),
+            )
+        });
+        let extras = ExtraRegions {
+            sidebar: layout.sidebar_content_bounds,
+            bottom_panel,
+            title_bar: layout.title_bar_bounds,
+            status_bar: layout.status_bar_bounds,
+        };
+        let main = layout.main_content_clear_of_grip(backend.chrome_line_height());
+        self.0.render_in(backend, main, &extras);
+    }
+
+    fn handle(
+        &mut self,
+        event: UiEvent,
+        backend: &mut dyn Backend,
+        _ctx: &ShellContext,
+    ) -> Reaction {
+        self.0.handle(event, backend)
+    }
+
+    fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
+        self.0.tick(backend)
+    }
+
+    fn extra_tab_stops(&self) -> Vec<(WidgetId, Rect)> {
+        self.0.engine.tab_stops()
+    }
+
+    fn take_requested_panel(&mut self) -> Option<WidgetId> {
+        self.0.shell_requests.borrow_mut().take_panel()
+    }
+
+    fn take_requested_bottom_panel_tab(&mut self) -> Option<WidgetId> {
+        self.0.shell_requests.borrow_mut().take_tab()
+    }
+
+    fn take_requested_shell_ops(&mut self) -> Vec<ShellRequest> {
+        self.0.shell_requests.borrow_mut().take_ops()
+    }
+
+    fn on_shell_event_ctx(&mut self, event: &ShellEvent, _ctx: &ShellContext) {
+        self.emit(|l| l.on_shell_event.as_ref(), event);
+    }
+
+    fn on_bottom_panel_event(&mut self, event: &BottomPanelEvent) {
+        self.emit(|l| l.on_bottom_panel_event.as_ref(), event);
+    }
 }
 
 impl NodeAppLogic {
+    /// Replaces [`Self::engine`]'s retained drag-role table
+    /// ([`InteractionEngine::set_drag_roles`]) from whatever
+    /// `draggable`/`drop_target`/`drag_payload_kind` keys this render's
+    /// decode(s) have recorded against [`Self::host`]'s
+    /// [`BindingHost::wire_diagnostics`] so far -- called once per
+    /// [`Self::render_in`] pass, alongside every [`render_overlays`]/
+    /// [`finish_tree_frame`] call the same way [`InteractionEngine::set_hits`]
+    /// is, per [`InteractionEngine::set_drag_roles`]'s own doc.
+    fn sync_drag_roles(&self) {
+        self.engine.set_drag_roles(drag_roles_by_widget_id(
+            &self.host.wire_diagnostics.drag_roles(),
+        ));
+    }
+
+    fn render_in(&self, backend: &mut dyn Backend, area: Rect, extras: &ExtraRegions) {
+        let mut hits = Vec::new();
+        let Some(callback) = self.render_callback.as_ref() else {
+            self.engine
+                .paint_with_widget_state(|| draw_bands(backend, &self.host.widgets, &mut hits));
+            // No render callback: nothing painted through `paint_layout`
+            // this frame, so there is no layout-tree leaf tooltip to
+            // resolve -- clears out anything a previously registered
+            // callback's tree may have left behind.
+            self.host.set_leaf_tooltips(HashMap::new());
+            self.sync_drag_roles();
+            render_overlays(&self.engine, backend, hits);
+            return;
+        };
+        let Some(env) = self.env.get() else {
+            // No live `Env` for this render pass -- every `QuiApp` method
+            // that can trigger one sets it first (see `Self::env`'s doc),
+            // so this is unreached in practice; treated the same as
+            // `render_output_from_callback`'s own failure path (skip
+            // painting this frame) rather than panicking with no caller
+            // around to catch it.
+            self.sync_drag_roles();
+            render_overlays(&self.engine, backend, hits);
+            return;
+        };
+        // The theme every `"class"` key in this frame's tree resolves its
+        // built-in sets against -- read once, before the callback runs, so
+        // every node in the tree resolves against the same palette.
+        let theme = backend.theme();
+        let styles = StyleContext::new(&self.host.style_sets, &theme);
+        // Installs `env`/`pending_error` into `CURRENT_SCRIPT_ENV` for the
+        // whole rest of this render, not just the callback call below --
+        // `paint_layout` below calls back into any `defineWidget` this
+        // callback registered, well after it has already returned. See
+        // the "Script widgets" module section's own doc.
+        let _script_scope = ScriptEnvScope::enter(env, self.pending_error.clone());
+        // Installs a fresh `RenderCtx` over `backend` for the span of the
+        // callback call below, so `getCurrentCtx()` (and whatever the
+        // `App` wrapper forwards positionally) answers from the live
+        // backend painting this exact frame -- see the `RenderCtx` module
+        // section's own doc. Dropped (invalidating the `RenderCtx`) right
+        // after the callback returns, before `backend` is used again below
+        // to actually paint this frame -- `RenderCtxScope`'s own doc
+        // explains why this must happen before, not after, that reuse.
+        let ctx_scope = RenderCtxScope::enter(&mut *backend);
+        let render_result = render_output_from_callback(
+            env,
+            callback,
+            &self.pending_error,
+            styles,
+            &self.host.wire_diagnostics,
+        );
+        drop(ctx_scope);
+        let mut leaf_tooltips = HashMap::new();
+        // The shell regions' trees are produced after the main
+        // view (their wire is staged during its render) and painted before
+        // it, so the main content's overlays land on top.
+        for (extra_callback, rect) in [
+            (self.sidebar_callback.as_ref(), extras.sidebar),
+            (self.bottom_panel_callback.as_ref(), extras.bottom_panel),
+            (self.title_bar_callback.as_ref(), extras.title_bar),
+            (self.status_bar_callback.as_ref(), extras.status_bar),
+        ] {
+            let (Some(extra_callback), Some(rect)) = (extra_callback, rect) else {
+                continue;
+            };
+            let styles = StyleContext::new(&self.host.style_sets, &theme);
+            let output = render_output_from_callback(
+                env,
+                extra_callback,
+                &self.pending_error,
+                styles,
+                &self.host.wire_diagnostics,
+            );
+            if let Some(RenderOutput::Tree(mut node)) = output {
+                paint_tree_region(
+                    &self.engine,
+                    backend,
+                    rect,
+                    &mut node,
+                    &mut hits,
+                    &mut leaf_tooltips,
+                );
+            }
+        }
+        match render_result {
+            Some(RenderOutput::Flat(frame)) => {
+                // Every widget paints from the state its own input
+                // handling walked (a list's cursor, a text input's caret).
+                self.engine
+                    .paint_with_widget_state(|| draw_bands(backend, &frame.widgets, &mut hits));
+                self.host.set_leaf_tooltips(leaf_tooltips);
+            }
+            Some(RenderOutput::Tree(mut node)) => {
+                paint_tree_region(
+                    &self.engine,
+                    backend,
+                    area,
+                    &mut node,
+                    &mut hits,
+                    &mut leaf_tooltips,
+                );
+                self.sync_drag_roles();
+                finish_tree_frame(&self.engine, &self.host, backend, hits, leaf_tooltips);
+                return;
+            }
+            None => {}
+        }
+        self.sync_drag_roles();
+        render_overlays(&self.engine, backend, hits);
+    }
+
     /// Drives [`Self::host`]'s hover-tooltip tracker for this dispatch —
     /// [`BindingHost::drive_hover_tooltip`] fed [`BindingHost::now_ms`]'s
     /// own real wall clock, or a test-pinned value once
@@ -1232,6 +1592,8 @@ impl ScriptWidget for NodeScriptWidget {
                 ScriptedInputEvent::Canvas(canvas_event) => {
                     serde_json::json!({ "Canvas": canvas_event })
                 }
+                ScriptedInputEvent::Pointer(pointer) => serde_json::json!({ "Pointer": pointer }),
+                ScriptedInputEvent::Wheel(wheel) => serde_json::json!({ "Wheel": wheel }),
                 ScriptedInputEvent::Key(key) => serde_json::json!({ "Key": key }),
                 // `ScriptedInputEvent` is `#[non_exhaustive]` -- a future
                 // variant with no dict shape of its own yet reports as
@@ -1268,6 +1630,24 @@ impl ScriptWidget for NodeScriptWidget {
             }))
         })
     }
+}
+
+/// Stores one `ChatEvent` the chat reported onto its `chat` descriptor and
+/// returns the updated descriptor -- [`quadraui_binding_core::chat_apply`].
+/// A module-level function: it needs no live [`QuiApp`], only the two JSON
+/// shapes. A `chat` is controlled by its app (it paints exactly the fields it
+/// is sent), so the app keeps the descriptor and runs every write-back event
+/// through this rather than copying what each event writes.
+#[cfg_attr(test, allow(dead_code))]
+#[napi(js_name = "chatApply")]
+pub fn chat_apply(env: Env, chat: Unknown<'_>, event: Unknown<'_>) -> Result<Unknown<'static>> {
+    let chat = to_descriptor_value(chat)
+        .map_err(|err| invalid_descriptor_error(format!("chatApply: {err}")))?;
+    let event = to_descriptor_value(event)
+        .map_err(|err| invalid_descriptor_error(format!("chatApply: {err}")))?;
+    let applied = quadraui_binding_core::chat_apply(chat, event)
+        .map_err(|err| invalid_descriptor_error(format!("chatApply: {err}")))?;
+    encode_via_json(env, "chatApply", &applied)
 }
 
 /// Wraps `measure`/`paint`/`onEvent`/`a11y` (plain JS functions -- see
@@ -1333,81 +1713,12 @@ impl AppLogic for NodeAppLogic {
     /// whatever flat/tree frame it returned, skipping [`Self::host`]
     /// entirely for this frame -- mirrors `quadraui-py`'s own `render`.
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
-        let mut hits = Vec::new();
-        let Some(callback) = self.render_callback.as_ref() else {
-            self.engine
-                .paint_with_widget_state(|| draw_bands(backend, &self.host.widgets, &mut hits));
-            // No render callback: nothing painted through `paint_layout`
-            // this frame, so there is no layout-tree leaf tooltip to
-            // resolve -- clears out anything a previously registered
-            // callback's tree may have left behind.
-            self.host.set_leaf_tooltips(HashMap::new());
-            render_overlays(&self.engine, backend, hits);
-            return;
-        };
-        let Some(env) = self.env.get() else {
-            // No live `Env` for this render pass -- every `QuiApp` method
-            // that can trigger one sets it first (see `Self::env`'s doc),
-            // so this is unreached in practice; treated the same as
-            // `render_output_from_callback`'s own failure path (skip
-            // painting this frame) rather than panicking with no caller
-            // around to catch it.
-            render_overlays(&self.engine, backend, hits);
-            return;
-        };
-        // The theme every `"class"` key in this frame's tree resolves its
-        // built-in sets against -- read once, before the callback runs, so
-        // every node in the tree resolves against the same palette.
-        let theme = backend.theme();
-        let styles = StyleContext::new(&self.host.style_sets, &theme);
-        // Installs `env`/`pending_error` into `CURRENT_SCRIPT_ENV` for the
-        // whole rest of this render, not just the callback call below --
-        // `paint_layout` below calls back into any `defineWidget` this
-        // callback registered, well after it has already returned. See
-        // the "Script widgets" module section's own doc.
-        let _script_scope = ScriptEnvScope::enter(env, self.pending_error.clone());
-        // Installs a fresh `RenderCtx` over `backend` for the span of the
-        // callback call below, so `getCurrentCtx()` (and whatever the
-        // `App` wrapper forwards positionally) answers from the live
-        // backend painting this exact frame -- see the `RenderCtx` module
-        // section's own doc. Dropped (invalidating the `RenderCtx`) right
-        // after the callback returns, before `backend` is used again below
-        // to actually paint this frame -- `RenderCtxScope`'s own doc
-        // explains why this must happen before, not after, that reuse.
-        let ctx_scope = RenderCtxScope::enter(&mut *backend);
-        let render_result = render_output_from_callback(
-            env,
-            callback,
-            &self.pending_error,
-            styles,
-            &self.host.wire_diagnostics,
+        let viewport = backend.viewport();
+        self.render_in(
+            backend,
+            Rect::new(0.0, 0.0, viewport.width, viewport.height),
+            &ExtraRegions::default(),
         );
-        drop(ctx_scope);
-        match render_result {
-            Some(RenderOutput::Flat(frame)) => {
-                // Every widget paints from the state its own input
-                // handling walked (a list's cursor, a text input's caret).
-                self.engine
-                    .paint_with_widget_state(|| draw_bands(backend, &frame.widgets, &mut hits));
-                self.host.set_leaf_tooltips(HashMap::new());
-            }
-            Some(RenderOutput::Tree(mut node)) => {
-                let viewport = backend.viewport();
-                let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
-                resolve_layout_node(&self.engine, backend, area, &mut node);
-                self.engine
-                    .paint_with_widget_state(|| paint_layout(backend, area, &node, &mut hits));
-                // Refreshed every render so a hovered layout-tree button's
-                // tooltip resolves against this frame's tree, keyed by
-                // each leaf's own tree-address id -- see
-                // `collect_leaf_tooltips`'s own doc.
-                let mut leaf_tooltips = HashMap::new();
-                collect_leaf_tooltips(&node, &mut leaf_tooltips);
-                self.host.set_leaf_tooltips(leaf_tooltips);
-            }
-            None => {}
-        }
-        render_overlays(&self.engine, backend, hits);
     }
 
     /// Delegates to [`InteractionEngine::tab_stops`], which derives this
@@ -1692,6 +2003,32 @@ impl EventSink for NodeEventSink<'_> {
             }
         }
     }
+
+    /// [`crate::engine::InteractionEngine::handle`]'s own drag-gesture
+    /// arm/continue/clear (see `quadraui_binding_core::drag::GestureDrag`'s
+    /// own doc) reaches here as an already wire-shaped
+    /// [`DragGestureWireEvent`] -- flat and tagged by its own `"kind"` key
+    /// (`drag_started`/`drag_over`/`dropped`/`drag_cancelled`) via its
+    /// `Serialize` impl, unlike every ordinary [`UiEvent`] this binding
+    /// converts through [`Self::dispatch`] (which wraps the variant name
+    /// around the payload instead). Delivered to the SAME registered
+    /// handler [`Self::dispatch`] calls -- `./js/app/runtime.ts`'s own
+    /// `App._dispatch` tells the two apart by checking for a top-level
+    /// `"kind"` key before falling back to the `{"<Variant>": ...}` shape.
+    /// No `hit_detail` ever accompanies this event (a drag gesture carries
+    /// no `HitDetail` of its own -- `indices`/`target_idx` already address
+    /// whatever row it landed on).
+    fn dispatch_drag_gesture(&mut self, event: DragGestureWireEvent) -> Reaction {
+        let payload: Unknown<'static> =
+            match encode_via_json(self.env, "dispatch_drag_gesture", &event) {
+                Ok(value) => value,
+                Err(err) => {
+                    record_error(self.pending_error, err);
+                    return Reaction::Exit;
+                }
+            };
+        self.call_handler(payload)
+    }
 }
 
 impl NodeEventSink<'_> {
@@ -1718,6 +2055,15 @@ impl NodeEventSink<'_> {
                 return Reaction::Exit;
             }
         };
+        self.call_handler(js_payload)
+    }
+
+    /// Calls the registered handler with an already-converted `payload` and
+    /// maps its return value the ordinary (non-`WindowClose`) way -- shared
+    /// by [`Self::dispatch_user`] and [`EventSink::dispatch_drag_gesture`],
+    /// neither of which can ever carry `UiEvent::WindowClose`'s own return
+    /// override.
+    fn call_handler(&self, payload: Unknown<'static>) -> Reaction {
         let func = match self.handler.borrow_back(&self.env) {
             Ok(func) => func,
             Err(err) => {
@@ -1725,7 +2071,7 @@ impl NodeEventSink<'_> {
                 return Reaction::Exit;
             }
         };
-        match func.call(js_payload) {
+        match func.call(payload) {
             Ok(result) => {
                 callback_reaction_for_render(bool_from_return(result), self.render_callback_present)
             }
@@ -2363,6 +2709,55 @@ struct DeferredDialog {
     callback: NodeCallback,
 }
 
+/// The handle [`QuiApp::shell_control`] returns. Every method only queues a
+/// request on state shared with the shell content, so it is safe from inside
+/// any callback.
+#[napi]
+pub struct QuiShellControl(Rc<RefCell<ShellRequests>>);
+
+#[napi]
+impl QuiShellControl {
+    /// Makes the sidebar panel `id` active.
+    #[napi(js_name = "showPanel")]
+    pub fn show_panel(&self, id: String) {
+        self.0.borrow_mut().request_panel(&id);
+    }
+
+    /// Makes the bottom-panel tab `id` active, showing the panel.
+    #[napi(js_name = "showBottomTab")]
+    pub fn show_bottom_tab(&self, id: String) {
+        self.0.borrow_mut().request_tab(&id);
+    }
+
+    /// Flips the sidebar between shown and hidden.
+    #[napi(js_name = "toggleSidebar")]
+    pub fn toggle_sidebar(&self) {
+        self.0.borrow_mut().push_op(ShellRequest::ToggleSidebar);
+    }
+
+    /// Shows or hides the sidebar.
+    #[napi(js_name = "setSidebarVisible")]
+    pub fn set_sidebar_visible(&self, visible: bool) {
+        self.0
+            .borrow_mut()
+            .push_op(ShellRequest::SetSidebarVisible(visible));
+    }
+
+    /// Flips the bottom panel between shown and hidden.
+    #[napi(js_name = "toggleBottomPanel")]
+    pub fn toggle_bottom_panel(&self) {
+        self.0.borrow_mut().push_op(ShellRequest::ToggleBottomPanel);
+    }
+
+    /// Shows or hides the bottom panel.
+    #[napi(js_name = "setBottomPanelVisible")]
+    pub fn set_bottom_panel_visible(&self, visible: bool) {
+        self.0
+            .borrow_mut()
+            .push_op(ShellRequest::SetBottomPanelVisible(visible));
+    }
+}
+
 /// A handle, returned by `QuiApp::actions()`, that queues a dialog/
 /// context-menu/toast/notification/file action for `flush_deferred_actions`
 /// (or, for a file/folder dialog, [`flush_deferred_dialogs`]) to apply
@@ -2829,7 +3224,7 @@ impl QuiAppWaker {
 /// action instead -- see [`QuiAppActions`]'s own doc.
 #[napi]
 pub struct QuiApp {
-    driver: TuiDriver<NodeAppLogic>,
+    driver: TuiDriver<AppHost>,
     /// Events queued by `pushKeyEvent`, drained one per `step`/`run` call
     /// (oldest first); a step ticks the app instead when this is empty.
     pending_events: VecDeque<UiEvent>,
@@ -2877,10 +3272,128 @@ pub struct QuiApp {
 impl QuiApp {
     /// Creates a new headless app on a `width`x`height` cell grid. Raises if
     /// either is zero.
+    ///
+    /// With a `shell` config (`runShell`'s shape: `title`, `panels`, an
+    /// optional `bottom_panel`, ...) the render callback paints into the main
+    /// content area of that shell chrome -- an activity bar, a sidebar and an
+    /// optional bottom panel -- instead of the whole viewport. Everything
+    /// else on the app (handler, overlays, `startTui`/`startNative`) behaves
+    /// as on a plain app; chrome events arrive through
+    /// [`Self::set_on_shell_event`] and [`Self::set_on_bottom_panel_event`].
     #[napi(constructor)]
-    pub fn new(width: u16, height: u16) -> Result<Self> {
+    pub fn new(width: u16, height: u16, shell: Option<Unknown>) -> Result<Self> {
+        let host = match shell {
+            None => AppHost::default(),
+            Some(config) => {
+                let diagnostics = quadraui_binding_core::DecodeDiagnostics::warn();
+                let shell_config = shell_config_from_descriptor(config, &diagnostics)?;
+                AppHost::Shell(shell_app_logic(
+                    ShellContent(NodeAppLogic::default()),
+                    shell_config,
+                ))
+            }
+        };
+        Self::with_host(width, height, host)
+    }
+
+    /// Registers `callback` for the shell chrome's `ShellEvent`s (panel
+    /// switch, sidebar and bottom-panel resize or hide). Replaces any earlier
+    /// callback. Only fires on an app built with [`Self::with_shell`].
+    #[napi(js_name = "setOnShellEvent")]
+    pub fn set_on_shell_event(
+        &mut self,
+        callback: Function<'_, Unknown<'static>, Unknown<'static>>,
+    ) -> Result<()> {
+        self.check_not_dispatching()?;
+        self.check_not_live()?;
+        self.driver.app_mut().logic_mut().on_shell_event = Some(callback.create_ref()?);
+        Ok(())
+    }
+
+    /// Registers `callback` for the shell bottom panel's `BottomPanelEvent`s.
+    /// Replaces any earlier callback.
+    #[napi(js_name = "setOnBottomPanelEvent")]
+    pub fn set_on_bottom_panel_event(
+        &mut self,
+        callback: Function<'_, Unknown<'static>, Unknown<'static>>,
+    ) -> Result<()> {
+        self.check_not_dispatching()?;
+        self.check_not_live()?;
+        self.driver.app_mut().logic_mut().on_bottom_panel_event = Some(callback.create_ref()?);
+        Ok(())
+    }
+
+    /// Registers `callback` as the render callback of the shell sidebar's
+    /// panel content: a layout tree painted into the sidebar body. Only
+    /// painted on an app built with a shell config.
+    #[napi(js_name = "setSidebarRender")]
+    pub fn set_sidebar_render(
+        &mut self,
+        callback: Function<'_, Unknown<'static>, Unknown<'static>>,
+    ) -> Result<()> {
+        self.check_not_dispatching()?;
+        self.check_not_live()?;
+        self.driver.app_mut().logic_mut().sidebar_callback = Some(callback.create_ref()?);
+        Ok(())
+    }
+
+    /// Registers `callback` as the render callback of the shell bottom
+    /// panel's active tab: a layout tree painted under the tab strip.
+    #[napi(js_name = "setBottomPanelRender")]
+    pub fn set_bottom_panel_render(
+        &mut self,
+        callback: Function<'_, Unknown<'static>, Unknown<'static>>,
+    ) -> Result<()> {
+        self.check_not_dispatching()?;
+        self.check_not_live()?;
+        self.driver.app_mut().logic_mut().bottom_panel_callback = Some(callback.create_ref()?);
+        Ok(())
+    }
+
+    /// Registers `callback` as the render callback of the shell's title bar:
+    /// a layout tree painted into the title-bar bounds. Needs
+    /// `has_title_bar` in the shell config.
+    #[napi(js_name = "setTitleBarRender")]
+    pub fn set_title_bar_render(
+        &mut self,
+        callback: Function<'_, Unknown<'static>, Unknown<'static>>,
+    ) -> Result<()> {
+        self.check_not_dispatching()?;
+        self.check_not_live()?;
+        self.driver.app_mut().logic_mut().title_bar_callback = Some(callback.create_ref()?);
+        Ok(())
+    }
+
+    /// Registers `callback` as the render callback of the shell's status
+    /// bar: a layout tree painted into the status-bar bounds. Needs
+    /// `has_status_bar` in the shell config.
+    #[napi(js_name = "setStatusBarRender")]
+    pub fn set_status_bar_render(
+        &mut self,
+        callback: Function<'_, Unknown<'static>, Unknown<'static>>,
+    ) -> Result<()> {
+        self.check_not_dispatching()?;
+        self.check_not_live()?;
+        self.driver.app_mut().logic_mut().status_bar_callback = Some(callback.create_ref()?);
+        Ok(())
+    }
+
+    /// A handle for changing the shell from app code: show or hide the
+    /// sidebar and bottom panel, switch the sidebar panel or bottom-panel
+    /// tab. Safe to call from any callback (like [`Self::actions`] it only
+    /// queues); the shell applies the changes at its next event or tick.
+    #[napi(js_name = "shellControl")]
+    pub fn shell_control(&self) -> Result<QuiShellControl> {
+        self.check_not_dispatching()?;
+        self.check_not_live()?;
+        Ok(QuiShellControl(Rc::clone(
+            &self.driver.app().logic().shell_requests,
+        )))
+    }
+
+    fn with_host(width: u16, height: u16, host: AppHost) -> Result<Self> {
         let (width, height) = checked_dimensions(width, height)?;
-        let driver = TuiDriver::new(NodeAppLogic::default(), width, height);
+        let driver = TuiDriver::new(host, width, height);
         let current_waker = Arc::new(Mutex::new(driver.backend().waker()));
         Ok(QuiApp {
             driver,
@@ -2990,7 +3503,7 @@ impl QuiApp {
         self.check_not_live()?;
         self.guarded(env, |app| {
             app.driver.render();
-            take_pending_error(app.driver.app_mut())?;
+            take_pending_error(app.driver.app_mut().logic_mut())?;
             Ok(app.driver.screen())
         })
     }
@@ -3003,7 +3516,7 @@ impl QuiApp {
         self.check_not_live()?;
         self.guarded(env, |app| {
             app.driver.render();
-            take_pending_error(app.driver.app_mut())?;
+            take_pending_error(app.driver.app_mut().logic_mut())?;
             Ok(app.driver.screen_contains(&needle))
         })
     }
@@ -3025,7 +3538,7 @@ impl QuiApp {
     ) -> Result<()> {
         self.check_not_dispatching()?;
         self.check_not_live()?;
-        self.driver.app_mut().handler = Some(handler.create_ref()?);
+        self.driver.app_mut().logic_mut().handler = Some(handler.create_ref()?);
         Ok(())
     }
 
@@ -3040,7 +3553,7 @@ impl QuiApp {
     ) -> Result<()> {
         self.check_not_dispatching()?;
         self.check_not_live()?;
-        self.driver.app_mut().on_tick = Some(handler.create_ref()?);
+        self.driver.app_mut().logic_mut().on_tick = Some(handler.create_ref()?);
         Ok(())
     }
 
@@ -3059,7 +3572,7 @@ impl QuiApp {
     ) -> Result<()> {
         self.check_not_dispatching()?;
         self.check_not_live()?;
-        self.driver.app_mut().render_callback = Some(callback.create_ref()?);
+        self.driver.app_mut().logic_mut().render_callback = Some(callback.create_ref()?);
         Ok(())
     }
 
@@ -3076,6 +3589,7 @@ impl QuiApp {
         self.check_not_live()?;
         self.driver
             .app_mut()
+            .logic_mut()
             .host
             .wire_diagnostics
             .set_strict(strict);
@@ -3098,7 +3612,7 @@ impl QuiApp {
         self.check_not_dispatching()?;
         self.check_not_live()?;
         let callback = callback.create_ref()?;
-        let app = self.driver.app_mut();
+        let app = self.driver.app_mut().logic_mut();
         let env = app.env.clone();
         let pending_error = app.pending_error.clone();
         app.host
@@ -3147,8 +3661,8 @@ impl QuiApp {
         self.check_not_dispatching()?;
         self.check_not_live()?;
         Ok(QuiAppActions {
-            queue: Rc::clone(&self.driver.app().deferred_actions),
-            dialogs: Rc::clone(&self.driver.app().deferred_dialogs),
+            queue: Rc::clone(&self.driver.app().logic().deferred_actions),
+            dialogs: Rc::clone(&self.driver.app().logic().deferred_dialogs),
         })
     }
 
@@ -3164,7 +3678,11 @@ impl QuiApp {
     #[napi(js_name = "setTestClockMs")]
     pub fn set_test_clock_ms(&mut self, env: Env, ms: Option<u32>) -> Result<()> {
         self.guarded(env, |app| {
-            app.driver.app().host.set_test_clock_ms(ms.map(u64::from));
+            app.driver
+                .app()
+                .logic()
+                .host
+                .set_test_clock_ms(ms.map(u64::from));
             Ok(())
         })
     }
@@ -3180,7 +3698,7 @@ impl QuiApp {
     /// it.
     #[napi(js_name = "widgetState")]
     pub fn widget_state(&self, env: Env, id: String) -> Result<Unknown<'static>> {
-        let snapshot = widget_state_snapshot(&self.driver.app().engine, WidgetId::new(id))
+        let snapshot = widget_state_snapshot(&self.driver.app().logic().engine, WidgetId::new(id))
             .map(WidgetStateJs::from);
         encode_via_json(env, "widgetState", &snapshot)
     }
@@ -3389,8 +3907,8 @@ impl QuiApp {
                 }
                 let app_logic = std::mem::take(app.driver.app_mut());
                 let state = NativeLiveState {
-                    env: app_logic.env.clone(),
-                    pending_error: app_logic.pending_error.clone(),
+                    env: app_logic.logic().env.clone(),
+                    pending_error: app_logic.logic().pending_error.clone(),
                 };
                 let defaults = quadraui::gtk::RunConfig::default();
                 let mut config = quadraui::gtk::RunConfig::new(
@@ -3437,8 +3955,8 @@ impl QuiApp {
                 }
                 let app_logic = std::mem::take(app.driver.app_mut());
                 let state = NativeLiveState {
-                    env: app_logic.env.clone(),
-                    pending_error: app_logic.pending_error.clone(),
+                    env: app_logic.logic().env.clone(),
+                    pending_error: app_logic.logic().pending_error.clone(),
                 };
                 // Cloned before `MacRunner::new_with` moves `app_logic`
                 // itself -- the same `Rc` `app_logic.setup()` writes into,
@@ -3448,7 +3966,7 @@ impl QuiApp {
                 // session's `MacBackend` will ever hand out, since nothing
                 // outside `MacRunner` can reach it again once this call
                 // returns.
-                let captured_waker = app_logic.captured_waker.clone();
+                let captured_waker = app_logic.logic().captured_waker.clone();
                 let exit_requested = Rc::new(Cell::new(false));
                 let config = quadraui::macos::RunConfig::new(
                     title.unwrap_or(quadraui::macos::RunConfig::default().title),
@@ -3506,8 +4024,8 @@ impl QuiApp {
                 let _ = (&app_id, &icon_name, single_instance);
                 let app_logic = std::mem::take(app.driver.app_mut());
                 let state = NativeLiveState {
-                    env: app_logic.env.clone(),
-                    pending_error: app_logic.pending_error.clone(),
+                    env: app_logic.logic().env.clone(),
+                    pending_error: app_logic.logic().pending_error.clone(),
                 };
                 // Cloned before `WinRunner::new_with` moves `app_logic`
                 // itself -- the same `Rc` `app_logic.setup()` writes into,
@@ -3517,7 +4035,7 @@ impl QuiApp {
                 // session's `WinBackend` will ever hand out, since nothing
                 // outside `WinRunner` can reach it again once this call
                 // returns.
-                let captured_waker = app_logic.captured_waker.clone();
+                let captured_waker = app_logic.logic().captured_waker.clone();
                 let defaults = quadraui::win::RunConfig::default();
                 let config = quadraui::win::RunConfig::new(title.unwrap_or(defaults.title));
                 // SAFETY: mirrors `quadraui-py`'s own `run_native`:
@@ -3785,7 +4303,7 @@ impl QuiApp {
     fn set_active_env(&mut self, env: Env) {
         match self.live.as_mut() {
             Some(live) => live.set_env(env),
-            None => self.driver.app_mut().env.set(Some(env)),
+            None => self.driver.app_mut().logic_mut().env.set(Some(env)),
         }
     }
 
@@ -3861,7 +4379,7 @@ impl QuiApp {
                 ));
             }
             let running = step_driver(&mut self.driver, &mut self.pending_events);
-            take_pending_error(self.driver.app_mut())?;
+            take_pending_error(self.driver.app_mut().logic_mut())?;
             return Ok(running);
         };
         let step_result = live.step();
@@ -4375,7 +4893,7 @@ impl QuiShellApp {
 
     /// Mirrors [`QuiApp::guarded`], stashing `env` on this app's shared
     /// [`ShellState`] (rather than on an `AppLogic` field reachable via
-    /// `driver.app_mut()`, which `Box<dyn ErasedShellDriver>` has no seam
+    /// `driver.app_mut().logic_mut()`, which `Box<dyn ErasedShellDriver>` has no seam
     /// for) before `body` runs, so a registered handler/tick/render
     /// callback `body` reaches has a live `Env` to call back into JS with.
     fn guarded<T>(&mut self, env: Env, body: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -4548,9 +5066,9 @@ mod tests {
     /// a driver that can never paint anything.
     #[test]
     fn new_rejects_zero_dimensions() {
-        assert!(QuiApp::new(0, 10).is_err());
-        assert!(QuiApp::new(10, 0).is_err());
-        assert!(QuiApp::new(0, 0).is_err());
+        assert!(QuiApp::new(0, 10, None).is_err());
+        assert!(QuiApp::new(10, 0, None).is_err());
+        assert!(QuiApp::new(0, 0, None).is_err());
     }
 
     /// A fresh app renders a blank screen of the requested size: `height`
@@ -4558,7 +5076,7 @@ mod tests {
     /// inserted into any slot yet.
     #[test]
     fn fresh_app_renders_blank_screen() {
-        let mut app = QuiApp::new(8, 3).expect("valid dimensions");
+        let mut app = QuiApp::new(8, 3, None).expect("valid dimensions");
         let screen = app
             .screen(null_env_for_test())
             .expect("render must not fail");
@@ -4576,7 +5094,7 @@ mod tests {
     /// no tick handler is registered to request exit.
     #[test]
     fn step_and_run_keep_running() {
-        let mut app = QuiApp::new(5, 5).expect("valid dimensions");
+        let mut app = QuiApp::new(5, 5, None).expect("valid dimensions");
         assert!(app.step(null_env_for_test()).expect("step must not fail"));
         assert!(app
             .run(null_env_for_test(), Some(3))
@@ -4587,7 +5105,7 @@ mod tests {
     /// value instead of queuing a malformed event.
     #[test]
     fn push_key_event_rejects_invalid_code_point() {
-        let mut app = QuiApp::new(5, 5).expect("valid dimensions");
+        let mut app = QuiApp::new(5, 5, None).expect("valid dimensions");
         assert!(app.push_key_event(0xD800).is_err());
     }
 
@@ -4597,7 +5115,7 @@ mod tests {
     /// `guarded_catches_panic_then_poisons`.
     #[test]
     fn guarded_catches_panic_then_poisons() {
-        let mut app = QuiApp::new(10, 10).expect("valid dimensions");
+        let mut app = QuiApp::new(10, 10, None).expect("valid dimensions");
 
         let panicked: Result<()> = app.guarded(null_env_for_test(), |_| panic!("boom"));
         assert!(panicked.is_err(), "a caught panic must surface as an error");
@@ -4644,7 +5162,7 @@ mod tests {
     /// instead.
     #[test]
     fn waker_post_from_a_background_thread_delivers_a_user_event() {
-        let mut app = QuiApp::new(10, 10).expect("valid dimensions");
+        let mut app = QuiApp::new(10, 10, None).expect("valid dimensions");
         let waker = app.waker().expect("app is not poisoned");
 
         thread::spawn(move || {
@@ -4669,7 +5187,7 @@ mod tests {
     /// `waker()` keeping that same promise is the contract this covers.
     #[test]
     fn waker_raises_poisoned_error_on_a_poisoned_app() {
-        let mut app = QuiApp::new(10, 10).expect("valid dimensions");
+        let mut app = QuiApp::new(10, 10, None).expect("valid dimensions");
         let panicked: Result<()> = app.guarded(null_env_for_test(), |_| panic!("boom"));
         assert!(panicked.is_err());
         assert!(app.poisoned);
@@ -4724,7 +5242,7 @@ mod tests {
     /// now-empty orphan.
     #[test]
     fn check_not_live_and_live_exited_behave_the_same_for_a_non_tui_live_runner() {
-        let mut app = QuiApp::new(5, 5).expect("valid dimensions");
+        let mut app = QuiApp::new(5, 5, None).expect("valid dimensions");
         app.live = Some(LiveRunner::Test(TestLiveRunner {
             state: NativeLiveState {
                 env: Rc::new(Cell::new(None)),
@@ -4797,7 +5315,7 @@ mod tests {
     /// drive, since [`Self::live_exited`] already refuses those.
     #[test]
     fn check_live_not_exited_refuses_a_second_start_after_a_session_has_ended() {
-        let app = QuiApp::new(5, 5).expect("valid dimensions");
+        let app = QuiApp::new(5, 5, None).expect("valid dimensions");
         assert!(
             app.check_live_not_exited().is_ok(),
             "a fresh app with no session having run yet must not be refused"
@@ -4818,7 +5336,7 @@ mod tests {
     /// native variant is safe to drive in an in-process `#[test]`.
     #[test]
     fn a_pending_error_recorded_through_native_live_state_surfaces_from_step() {
-        let mut app = QuiApp::new(5, 5).expect("valid dimensions");
+        let mut app = QuiApp::new(5, 5, None).expect("valid dimensions");
         let pending_error = Rc::new(RefCell::new(None));
         app.live = Some(LiveRunner::Test(TestLiveRunner {
             state: NativeLiveState {
@@ -5106,7 +5624,7 @@ mod tests {
     /// staleness guard firing once the scope has dropped.
     #[test]
     fn render_ctx_answers_from_a_real_tui_backend_and_goes_stale_after_the_scope_drops() {
-        let mut app = QuiApp::new(5, 5).expect("valid dimensions");
+        let mut app = QuiApp::new(5, 5, None).expect("valid dimensions");
         let (backend, _app_logic) = app.driver.parts_mut();
 
         let scope = RenderCtxScope::enter(backend);

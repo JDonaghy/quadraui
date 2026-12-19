@@ -836,6 +836,14 @@ impl Primitive for RichTextPopup {
         }
     }
 
+    /// The popup's drop shadow paints outside its box on a pixel
+    /// surface — the same `shadow_extent` + border bleed every other
+    /// elevated overlay (`ContextMenu`, `Toast`, `Palette`, `Tooltip`)
+    /// already reports.
+    fn paint_bleed(&self, style: &crate::Style) -> f32 {
+        crate::paint_surface::shadow_extent(style.shadow_elevation) + 1.0
+    }
+
     /// The shared pixel painter — the same
     /// [`native_surface_paint::paint`] the macOS and Windows
     /// `draw_rich_text_popup` wrappers call. GTK's own wrapper keeps a
@@ -850,7 +858,6 @@ impl Primitive for RichTextPopup {
     ) {
         let theme = env.theme();
         let style = env.style();
-        let _ = style;
         #[cfg(any(
             feature = "gtk",
             feature = "win",
@@ -861,7 +868,7 @@ impl Primitive for RichTextPopup {
             // it measured; this seam hit-tests through
             // `layout.link_hit_regions`, which `Self::layout` already
             // measured with the same backend's text measurer.
-            let _ = native_surface_paint::paint(self, &layout.layout, surface, theme);
+            let _ = native_surface_paint::paint(self, &layout.layout, surface, theme, style);
         }
         #[cfg(not(any(
             feature = "gtk",
@@ -869,7 +876,7 @@ impl Primitive for RichTextPopup {
             all(feature = "macos", target_os = "macos")
         )))]
         {
-            let _ = (layout, surface, theme);
+            let _ = (layout, surface, theme, style);
         }
     }
 
@@ -1228,7 +1235,9 @@ pub(crate) mod native_surface_paint {
     use super::{RichTextPopup, RichTextPopupLayout, TextSelection};
     use super::{SB_INSET, SB_WIDTH};
     use crate::paint_surface::PaintSurface;
+    use crate::style::Style;
     use crate::theme::Theme;
+    use crate::types::Color;
     use crate::{Point, Rect};
 
     /// Translate a `TextSelection` (char columns) into the byte range
@@ -1274,6 +1283,7 @@ pub(crate) mod native_surface_paint {
         layout: &RichTextPopupLayout,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
+        style: &Style,
     ) -> Vec<(Rect, String)> {
         let bounds = layout.bounds;
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
@@ -1288,6 +1298,17 @@ pub(crate) mod native_surface_paint {
             theme.hover_border
         };
 
+        // A drop shadow behind the popup's existing sharp-cornered
+        // panel — same elevation token `ContextMenu`/`Toast`/`Palette`/
+        // `Tooltip` already paint with, radius 0 to match this panel's
+        // own unrounded fill/stroke exactly (deliberately not switched
+        // to a rounded panel here).
+        surface.surface_draw_shadow(
+            bounds,
+            0.0,
+            style.shadow_elevation,
+            Color::rgba(0, 0, 0, 100),
+        );
         surface.surface_fill_rect(bounds, bg);
         surface.surface_stroke_rect(bounds, border, 1.0);
 
@@ -1451,6 +1472,20 @@ mod tests {
 
     fn vp() -> Rect {
         Rect::new(0.0, 0.0, 1000.0, 1000.0)
+    }
+
+    /// The popup's drop shadow reaches past its own box on a pixel
+    /// surface, so the widget-contract paint clip must be widened by
+    /// it — same shape as `ContextMenu`/`Toast`/`Palette`/`Tooltip`'s
+    /// own `paint_bleed`.
+    #[test]
+    fn paint_bleed_covers_the_drop_shadow() {
+        let popup = popup_with_scales(&[1.0]);
+        let style = crate::Style::default();
+        assert_eq!(
+            crate::primitive::Primitive::paint_bleed(&popup, &style),
+            crate::paint_surface::shadow_extent(style.shadow_elevation) + 1.0
+        );
     }
 
     #[test]

@@ -214,8 +214,8 @@ pub enum HitDetail {
     ScrollScrollbarThumb,
     /// Landed after a `Scroll`'s own scrollbar thumb (page-down/right zone).
     ScrollScrollbarTrackAfter,
-    /// Landed on row `index` of a `List`/`DataTable`/`TreeTable`. Built
-    /// only for drag gestures (via [`widget_row_at`]); [`hit_test_painted`]
+    /// Landed on row `index` of a `List`/`DataTable`/`TreeTable`/`TreeView`/`IconGrid`.
+    /// Built only for drag gestures (via [`widget_row_at`]); [`hit_test_painted`]
     /// still reports [`Self::WidgetBody`] for clicks and hover.
     Row {
         index: usize,
@@ -223,9 +223,11 @@ pub enum HitDetail {
 }
 
 /// The row the absolute `point` lands on in a `ListView`/`DataTable`/
-/// `TreeTable` painted at `area`, read from the widget's own
-/// `sub_regions` (which are widget-local, so `point` is shifted by
-/// `area`'s origin first); `None` for other widgets or non-row sub-parts.
+/// `TreeTable`/`TreeView`/`IconGrid` painted at `area`, read from the
+/// widget's own `sub_regions` (which are widget-local, so `point` is shifted
+/// by `area`'s origin first); `None` for other widgets or non-row sub-parts
+/// (e.g. a `TreeView`'s scrollbar, or an `IconGrid` point that misses every
+/// tile).
 pub fn widget_row_at(
     widget: &dyn DynWidget,
     layout: &dyn quadraui::primitive::PrimitiveLayout,
@@ -246,6 +248,12 @@ pub fn widget_row_at(
     } else if widget.downcast_ref::<quadraui::TreeTable>().is_some() {
         quadraui::primitives::tree_table::TreeTableSubPart::from_sub_target(sub)
             .and_then(quadraui::primitives::tree_table::TreeTableSubPart::row)
+    } else if widget.downcast_ref::<quadraui::TreeView>().is_some() {
+        quadraui::primitives::tree::TreeViewSubPart::from_sub_target(sub)
+            .and_then(quadraui::primitives::tree::TreeViewSubPart::row)
+    } else if widget.downcast_ref::<quadraui::IconGrid>().is_some() {
+        quadraui::primitives::icon_grid::IconGridSubPart::from_sub_target(sub)
+            .and_then(quadraui::primitives::icon_grid::IconGridSubPart::item)
     } else {
         None
     }
@@ -338,7 +346,7 @@ pub fn hit_test_painted(hit_map: &[PaintedHit], point: Point) -> Option<(WidgetI
 pub fn drag_roles_by_widget_id(roles: &HashMap<String, DragRole>) -> HashMap<WidgetId, DragRole> {
     roles
         .iter()
-        .map(|(id, role)| (WidgetId::new(id.clone()), *role))
+        .map(|(id, role)| (WidgetId::new(id.clone()), role.clone()))
         .collect()
 }
 
@@ -505,6 +513,7 @@ mod tests {
             DragRole {
                 draggable: true,
                 drop_target: false,
+                ..DragRole::default()
             },
         );
         roles.insert(
@@ -512,6 +521,7 @@ mod tests {
             DragRole {
                 draggable: false,
                 drop_target: true,
+                ..DragRole::default()
             },
         );
 
@@ -523,6 +533,7 @@ mod tests {
             Some(&DragRole {
                 draggable: true,
                 drop_target: false,
+                ..DragRole::default()
             })
         );
         assert_eq!(
@@ -530,6 +541,7 @@ mod tests {
             Some(&DragRole {
                 draggable: false,
                 drop_target: true,
+                ..DragRole::default()
             })
         );
     }
@@ -621,6 +633,69 @@ mod tests {
         )
     }
 
+    fn two_row_tree() -> quadraui::TreeView {
+        quadraui::TreeView {
+            id: WidgetId::new("tree:drag"),
+            rows: vec![
+                quadraui::TreeRow {
+                    path: vec![0],
+                    indent: 0,
+                    icon: None,
+                    text: StyledText::plain("alpha"),
+                    badge: None,
+                    is_expanded: None,
+                    decoration: Decoration::Normal,
+                    edit: None,
+                },
+                quadraui::TreeRow {
+                    path: vec![1],
+                    indent: 0,
+                    icon: None,
+                    text: StyledText::plain("beta"),
+                    badge: None,
+                    is_expanded: None,
+                    decoration: Decoration::Normal,
+                    edit: None,
+                },
+            ],
+            selection_mode: quadraui::SelectionMode::Single,
+            selected_path: None,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            style: quadraui::TreeStyle::default(),
+            has_focus: true,
+        }
+    }
+
+    fn two_item_icon_grid() -> quadraui::IconGrid {
+        quadraui::IconGrid {
+            id: WidgetId::new("grid:drag"),
+            items: vec![
+                quadraui::IconGridItem {
+                    id: WidgetId::new("grid:drag:item-0"),
+                    icon: quadraui::Icon::new("\u{f15b}", "F"),
+                    image: None,
+                    label: StyledText::plain("alpha"),
+                    detail: None,
+                    decoration: Decoration::Normal,
+                },
+                quadraui::IconGridItem {
+                    id: WidgetId::new("grid:drag:item-1"),
+                    icon: quadraui::Icon::new("\u{f15b}", "F"),
+                    image: None,
+                    label: StyledText::plain("beta"),
+                    detail: None,
+                    decoration: Decoration::Normal,
+                },
+            ],
+            selected_idx: 0,
+            has_focus: true,
+            scroll_offset: 0,
+            tile_size: None,
+        }
+    }
+
     /// The absolute center point of `widget`'s own row `index` sub-region,
     /// read back from [`DynWidget::sub_regions`] itself — never a
     /// hardcoded coordinate — so a layout change to any of these widgets'
@@ -709,6 +784,42 @@ mod tests {
                 quadraui::primitives::data_table::DataTableSubPart::Row(1),
             )
             .sub_target(),
+        );
+        assert_eq!(widget_row_at(widget, &layout, area, point), Some(1));
+    }
+
+    /// Same contract for a [`quadraui::TreeView`]: lands on
+    /// `TreeViewSubPart::Row`, decoded through that type's own `row()`.
+    #[test]
+    fn widget_row_at_resolves_a_tree_views_own_row() {
+        let tree = two_row_tree();
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let area = Rect::new(1.0, 2.0, 20.0, 10.0);
+        let layout = Primitive::layout(&tree, &ctx, area);
+        let widget: &dyn DynWidget = &tree;
+        let point = row_center(
+            widget,
+            &layout,
+            area,
+            quadraui::primitives::tree::TreeViewSubPart::Row(1).sub_target(),
+        );
+        assert_eq!(widget_row_at(widget, &layout, area, point), Some(1));
+    }
+
+    /// Same contract for a [`quadraui::IconGrid`]: lands on
+    /// `IconGridSubPart::Item`, decoded through that type's own `item()`.
+    #[test]
+    fn widget_row_at_resolves_an_icon_grids_own_item() {
+        let grid = two_item_icon_grid();
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let area = Rect::new(2.0, 3.0, 40.0, 10.0);
+        let layout = Primitive::layout(&grid, &ctx, area);
+        let widget: &dyn DynWidget = &grid;
+        let point = row_center(
+            widget,
+            &layout,
+            area,
+            quadraui::primitives::icon_grid::IconGridSubPart::Item(1).sub_target(),
         );
         assert_eq!(widget_row_at(widget, &layout, area, point), Some(1));
     }

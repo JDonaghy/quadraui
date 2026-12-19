@@ -122,6 +122,48 @@ use crate::event::Rect;
 use crate::types::{Modifiers, StyledText, WidgetId};
 use serde::{Deserialize, Serialize};
 
+/// The stepper hover and press feedback for the `NumberInput` fields a
+/// form embeds, resolved by [`Interactive::sub_regions`]' stepper regions
+/// and read back from [`crate::PaintEnv`].
+#[cfg_attr(
+    not(any(
+        feature = "tui",
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FormStepperFeedback {
+    pub(crate) hovered: Option<(WidgetId, crate::primitives::number_input::Stepper)>,
+    pub(crate) pressed: Option<(WidgetId, crate::primitives::number_input::Stepper)>,
+}
+
+#[cfg_attr(
+    not(any(
+        feature = "tui",
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )),
+    allow(dead_code)
+)]
+impl FormStepperFeedback {
+    /// The feedback for the field `id`'s own stepper, if any.
+    pub(crate) fn for_field(
+        &self,
+        id: &WidgetId,
+    ) -> crate::primitives::number_input::StepperFeedback {
+        let pick = |t: Option<(WidgetId, crate::primitives::number_input::Stepper)>| {
+            t.filter(|(f, _)| f == id).map(|(_, s)| s)
+        };
+        crate::primitives::number_input::StepperFeedback {
+            hovered: pick(self.hovered),
+            pressed: pick(self.pressed),
+        }
+    }
+}
 /// Declarative description of a `Form` widget.
 ///
 /// Note: `Eq` is not derivable because `FieldKind::Slider` carries
@@ -1168,7 +1210,7 @@ impl Form {
             {
                 options.len() as f32 + 1.0
             }
-            FieldKind::RadioGroup(group) => group.options.len().max(1) as f32,
+            FieldKind::RadioGroup(group) if !group.inline => group.options.len().max(1) as f32,
             _ => 1.0,
         };
         label_row + control_rows
@@ -1835,6 +1877,26 @@ mod native_surface_paint {
         theme: &Theme,
         origin: crate::Point,
     ) {
+        paint_with_feedback(
+            form,
+            flayout,
+            surface,
+            theme,
+            origin,
+            super::FormStepperFeedback::default(),
+        );
+    }
+
+    /// [`paint`] with `feedback` tinting the hovered or pressed stepper of
+    /// an embedded `NumberInput`.
+    pub(crate) fn paint_with_feedback(
+        form: &Form,
+        flayout: &FormLayout,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        origin: crate::Point,
+        feedback: super::FormStepperFeedback,
+    ) {
         let form_rect = Rect::new(
             origin.x,
             origin.y,
@@ -2382,10 +2444,42 @@ mod native_surface_paint {
                             let r = translate(item_rect, origin);
                             if r.width > 0.0 && r.height > 0.0 {
                                 let n_layout = number.layout(r);
-                                number_input::native_surface_paint::paint(
-                                    number, &n_layout, surface, theme,
+                                number_input::native_surface_paint::paint_with(
+                                    number,
+                                    &n_layout,
+                                    surface,
+                                    theme,
+                                    feedback.for_field(&field.id),
                                 );
                             }
+                        }
+                    }
+                    FieldKind::RadioGroup(group) if group.inline => {
+                        // One entry per option, already laid out side by
+                        // side by the measure arm: paint each through the
+                        // group's own painter at exactly those rects.
+                        let mut g = group.clone();
+                        g.focused = is_focused;
+                        let items: Vec<Rect> = vf
+                            .item_bounds
+                            .iter()
+                            .map(|(_, r)| translate(r, origin))
+                            .collect();
+                        let bounds = items.iter().fold(None::<Rect>, |acc, r| {
+                            Some(match acc {
+                                None => *r,
+                                Some(a) => {
+                                    let x0 = a.x.min(r.x);
+                                    let x1 = (a.x + a.width).max(r.x + r.width);
+                                    Rect::new(x0, a.y, x1 - x0, a.height)
+                                }
+                            })
+                        });
+                        if let Some(bounds) = bounds {
+                            let layout = radio_group::RadioGroupLayout { bounds, items };
+                            radio_group::native_surface_paint::paint_resolved(
+                                &g, &layout, surface, theme, None, None,
+                            );
                         }
                     }
                     FieldKind::RadioGroup(group) => {

@@ -9,6 +9,19 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+### Added
+
+- `Document(text, keymap, language=...)` and `CodeEditor(doc, ..., language=...)` now attach real tree-sitter highlighting (`quadraui_syntax`) instead of accepting and ignoring the argument: `Document.get_language`/`set_language` read and swap it directly, and `CodeEditor`'s `language` kwarg swaps it declaratively on render, the same way its `keymap` kwarg already does. An unknown language raises `ValueError` rather than silently painting plain text. The wheel now links every grammar `quadraui-syntax`'s default features ship (~20 languages), growing the extension module's size accordingly; there is no feature to opt into a smaller grammar set yet (#3487).
+- `Chat(model, ...)` node, `ChatModel` and `quadraui.chat_apply`: the chat panel (status strip, transcript, multi-line composer with Send/Stop) as a node. A chat paints exactly the fields it is sent, so `ChatModel` holds them and stores each write-back event (typing, scroll, focus, folded turns) through the library's own `Chat::apply`; the app handles `on_submit`/`on_stop`/`on_cancel`/`on_key`/`on_turn_click`/`on_change`. The wire schema now has a `chat` descriptor.
+
+- `ToolbarStrip()`: a standalone toolbar node that routes its clicks to `on_click(id, is_active)`, `on_group_select(group, id)`, `on_menu(id)` and `on_overflow(id)`, and takes `orientation`, `overflow`, `item_gap`, `focused_index` and `bg`. The existing `Toolbar()` helper is unchanged (it only feeds `SidebarPanel`'s `toolbar=` slot). The test harness's `toolbar.buttons` now lists the buttons inside a group (#3482).
+
+- `Table()` takes `row_height` and `cell_padding_x`, which set the `DataTable`'s row pitch (pixels; no effect on a terminal) and the horizontal padding inside every cell (pixels, or whole cells on a terminal) (#3377).
+
+- `Widget.on_event` now receives raw `{"Pointer": {"phase": "Down"|"Move"|"Up", "button", "x", "y", "mods"}}` and `{"Wheel": {"dx", "dy", "x", "y", "mods"}}` events, with `x`/`y` local to the widget. Returning `True` from a `Down` starts a drag: the widget then gets the moves and the release even outside its bounds. A consumed wheel turn does not reach what is behind the widget. The test harness gains `drag_at` and `scroll_at` (#3423).
+
+- `ShellApp` gains `shell={"title_bar_view": ..., "status_bar_view": ...}` (trees painted into the title and status bars) and an `app.shell` control (`show_panel`, `show_bottom_tab`, `toggle_sidebar`, `set_sidebar_visible`, `toggle_bottom_panel`, `set_bottom_panel_visible`) that changes the shell from any callback. `QuiApp` gains `set_title_bar_render`, `set_status_bar_render` and `shell_control` (#3476).
+- `quadraui.app.ShellApp`: an `App` wrapped in shell chrome (activity bar, sidebar, optional tabbed bottom panel). `view()` paints into the main content; `shell={"config": ..., "sidebar_view": ..., "bottom_panel_view": ..., "on_shell_event": ..., "on_bottom_panel_event": ...}` supplies the chrome and the other regions' node trees. `QuiApp` takes a matching `shell=` config and gains `set_sidebar_render`, `set_bottom_panel_render`, `set_on_shell_event` and `set_on_bottom_panel_event` (#3424).
 
 ## [0.20.0] - 2026-12-14
 ## [0.19.0] - 2026-12-13

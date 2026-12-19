@@ -370,8 +370,42 @@ class ChartEvent(TypedDict):
 # Chart visualisation kind.
 ChartKind = Literal['Sparkline', 'Line', 'Bar', 'BarGrouped']
 
+class Chat(TypedDict):
+    """A chat overlay: a 1-row status strip at the top, a scrollable transcript in the middle, an optional hint row and a multi-line input with a Send/Stop segment at the bottom."""
+    busy: NotRequired[bool]  # Whether a generation is in flight: shows the spinner and turns the Send segment into Stop.
+    collapsed_turns: NotRequired[List[int]]  # Transcript indices of the collapsed turns.
+    focused_turn: NotRequired[Optional[int]]  # The transcript's keyboard focus cursor: `Some(turn)` while `Tab` or a transcript click parked focus on a turn.
+    has_focus: NotRequired[bool]  # Whether this chat panel currently holds keyboard focus, distinct from `Self::input_has_focus` (which arbitrates focus *within* the panel, between the composer and a focused transcript turn).
+    hint: NotRequired[Optional[StyledText]]  # The persistent hint row above the input; `None` omits the row.
+    id: WidgetId
+    input_anchor: NotRequired[Optional[Tuple[int, int]]]  # The input selection's fixed end, if a selection is active.
+    input_cursor: NotRequired[Tuple[int, int]]  # The input caret, as a logical `(line, char column)`.
+    input_has_focus: NotRequired[bool]  # Whether the input shows its caret.
+    input_lines: NotRequired[List[str]]  # The input buffer's logical lines; never empty.
+    input_rows: NotRequired[Tuple[int, int]]  # The input box's auto-grow `(min, max)` visual row clamp.
+    input_scroll_offset: NotRequired[int]  # First visible visual row of the input box.
+    model_label: NotRequired[str]  # The model chip in the status strip; empty for none.
+    scrollbar_width: NotRequired[Optional[float]]  # Fixed scrollbar track width, or `None` for one line height.
+    spinner_frame: NotRequired[int]  # The spinner's animation frame.
+    status: NotRequired[StyledText]  # The status-strip context label (e.g.
+    stuck_to_bottom: NotRequired[bool]  # Whether the transcript follows its tail.
+    submit_on_enter: NotRequired[bool]  # Whether plain `Enter` submits (and `Shift+Enter` breaks the line).
+    transcript: NotRequired[List[ChatTurn]]  # The transcript, oldest turn first.
+    transcript_scroll_top: NotRequired[int]  # First visible wrapped transcript row, while not following the tail.
+    turn_summaries: NotRequired[Dict[str, Any]]  # Per-turn summary-line overrides, keyed by transcript index.
+
 # What a `Chat` reports.
 ChatEvent = Union[Literal['Cancelled', 'StopRequested'], _ChatEventDict]
+
+# Role of a chat participant.
+ChatRole = Literal['User', 'Assistant', 'System']
+
+class ChatTurn(TypedDict):
+    """A single turn in the chat transcript."""
+    line_scales: NotRequired[List[float]]  # Per-line font-scale factors, parallel to the logical lines in `text`.
+    role: ChatRole
+    text: StyledText
+    timestamp_unix: NotRequired[Optional[float]]  # Unix epoch seconds; `None` when not recorded.
 
 class Checkbox(TypedDict):
     """A standalone boolean toggle."""
@@ -631,14 +665,20 @@ class DiffViewEvent(TypedDict):
     Scrolled: NotRequired[_DiffViewEventScrolled]  # A wheel notch or PageUp/PageDown scrolled the view to `scroll_offset`, already clamped so the last line stays reachable.
     PaneFocused: NotRequired[_DiffViewEventPaneFocused]  # Tab or a click moved keyboard focus to `pane` (side-by-side mode).
 
-# Wire-shaped drag-gesture event `crate::engine::InteractionEngine::handle` dispatches through `crate::engine::EventSink::dispatch_drag_gesture`, a default method on that trait: it defaults to ignoring the event and reporting `quadraui::Reaction::Continue`, so every existing `crate::engine::EventSink` impl keeps compiling unchanged until a binding deliberately overrides it to thread this to its own callback. Derives `Serialize` only, not `Deserialize`: `HitDetail` — the shape every `*_detail` field below reuses rather than inventing a second drag-specific hit description — has no `Deserialize` of its own either, since neither type has a reverse (host -> engine) decode path.
-DragGestureWireEvent = Union[_DragGestureWireEventDragStarted, _DragGestureWireEventDragOver, _DragGestureWireEventDropped]
+# Wire-shaped drag-gesture event `crate::engine::InteractionEngine::handle` dispatches through `crate::engine::EventSink::dispatch_drag_gesture`, a default method on that trait: it defaults to ignoring the event and reporting `quadraui::Reaction::Continue`, so every existing `crate::engine::EventSink` impl keeps compiling unchanged until a binding deliberately overrides it to thread this to its own callback. `modifiers` is always `GestureDrag::modifiers`'s own frozen snapshot — the arming `MouseDown` is the only point in a gesture's lifetime a backend reports modifier state, so a continuation or ending event carries whatever was held down at the start, never a later change; on TUI that is only ever what SGR mouse reporting carries (Shift/Alt/Ctrl, never `cmd`). Derives `Serialize` only, not `Deserialize`: this crate has no reverse (host -> engine) decode path for it.
+DragGestureWireEvent = Union[_DragGestureWireEventDragStarted, _DragGestureWireEventDragOver, _DragGestureWireEventDropped, _DragGestureWireEventDragCancelled]
 
 # One drawing instruction. Coordinates are LOCAL to the canvas — see the module doc's "Coordinate frame" section.
 DrawOp = Union[Literal['PopClip'], _DrawOpDict]
 
 # Cardinal direction for a split drop.
 DropEdge = Literal['Left', 'Right', 'Top', 'Bottom']
+
+# The address scheme a leaf's (or `"sidebar_panel"` chrome's) `"drop_target"` wire key names: the bare legacy `true`/`false`, or `"rows"`/`"widget"` naming `crate::wire::value::DropTargetKind` explicitly. Mirrors `drag_role_from_leaf_value`'s own accepted shape.
+DropTargetKindValue = Literal['rows', 'widget']
+
+# See `DropTargetKindValue`.
+DropTargetValue = Union[bool, DropTargetKindValue]
 
 # What a `DualModePalette` reports. `DualModePalette::apply` stores the query, mode and highlight changes; the confirmations and the dismissal are the host's to act on.
 DualModePaletteAction = Union[Literal['Cancelled'], _DualModePaletteActionDict]
@@ -739,6 +779,11 @@ class EmptyBody(TypedDict):
 
 # The input variant carried by a `FormField`.
 FieldKind = Union[Literal['Label', 'Button'], _FieldKindDict]
+
+class FilesDroppedTargetWireEvent(TypedDict):
+    """Extra routing info a `quadraui::UiEvent::FilesDropped` resolves to when its drop position lands on a leaf whose `drag_roles` marks `crate::wire::DropTargetKind::Rows` — `InteractionEngine::handle` dispatches this through `EventSink::dispatch_files_dropped_target`, alongside (never instead of) the plain `FilesDropped` `EventSink::dispatch` call for the same drop. `quadraui::UiEvent::FilesDropped` carries no `target_id`/`target_idx` field of its own — adding one there would break every existing downstream `match` over `quadraui::UiEvent` (vimcode, coord-tui) — so this is reported as its own wire shape instead."""
+    target_id: WidgetId  # The leaf the drop landed on.
+    target_idx: NotRequired[Optional[int]]  # The row under the drop position within `Self::target_id`, or `None` when the drop landed on the leaf but not on a specific row (e.g.
 
 # Click target within the find/replace overlay. `FindReplacePanel::hit_test` resolves a native point to one of these, and the panel's own `crate::interactive::Interactive::handle` turns it into a `FindReplaceEvent`.
 FindReplaceClickTarget = Union[Literal['ToggleCase', 'ToggleWholeWord', 'ToggleRegex', 'PrevMatch', 'NextMatch', 'ToggleInSelection', 'Close', 'TogglePreserveCase', 'ReplaceCurrent', 'ReplaceAll', 'Chevron'], _FindReplaceClickTargetDict]
@@ -948,7 +993,7 @@ class Key(TypedDict):
     Named: NotRequired[NamedKey]  # Named non-printable key.
 
 # The key combination to bind.
-KeyBinding = Union[Literal['Save', 'Open', 'New', 'Close', 'Copy', 'Cut', 'Paste', 'Find', 'Replace', 'Quit', 'Undo', 'Redo', 'SelectAll'], _KeyBindingDict]
+KeyBinding = Union[Literal['Save', 'Open', 'New', 'Close', 'Copy', 'Cut', 'Paste', 'Find', 'Replace', 'Quit', 'Undo', 'Redo', 'SelectAll', 'Rename', 'MoveToTrash', 'Properties', 'NavigateBack', 'NavigateUp', 'OpenItem', 'Refresh', 'NewTab', 'CloseTab', 'NextTab', 'PrevTab', 'NewFolder', 'GoToLocation', 'ToggleHidden'], _KeyBindingDict]
 
 # Horizontal alignment of a `Left`-positioned label inside its label column. Only meaningful when the resolved `LabelPosition` is `Left` and a label column width is established (either an explicit `Form::label_width`/`FormField::label_width` or the backend's own widest-label measurement).
 LabelAlign = Literal['Start', 'Center', 'End']
@@ -1013,6 +1058,7 @@ LayoutLeafNode = TypedDict(
         "canvas": NotRequired[Canvas],
         "cell_grid": NotRequired[CellGrid],
         "chart": NotRequired[Chart],
+        "chat": NotRequired[Chat],
         "checkbox": NotRequired[Checkbox],
         "class": NotRequired[Optional[ClassValue]],
         "combo_box": NotRequired[ComboBox],
@@ -1022,8 +1068,9 @@ LayoutLeafNode = TypedDict(
         "data_table": NotRequired[DataTable],
         "date_picker": NotRequired[DatePicker],
         "diff_view": NotRequired[DiffView],
+        "drag_payload_kind": NotRequired[Optional[str]],  # An arbitrary string tag a binding reads back off the drag this leaf starts — see `crate::wire::value::DragRole::drag_payload_kind`.
         "draggable": NotRequired[Optional[bool]],
-        "drop_target": NotRequired[Optional[bool]],
+        "drop_target": NotRequired[Optional[DropTargetValue]],
         "editor": NotRequired[Editor],
         "find_replace": NotRequired[FindReplacePanel],
         "form": NotRequired[Form],
@@ -1131,8 +1178,9 @@ LayoutSidebarPanelNode = TypedDict(
 
 class LayoutSidebarPanelPayload(TypedDict):
     content: LayoutNode
+    drag_payload_kind: NotRequired[Optional[str]]  # Same `"drag_payload_kind"` key a leaf's `LeafCommon` carries.
     draggable: NotRequired[Optional[bool]]  # Same `"draggable"` flag a leaf's `LeafCommon` carries.
-    drop_target: NotRequired[Optional[bool]]  # Same `"drop_target"` flag a leaf's `LeafCommon` carries.
+    drop_target: NotRequired[Optional[DropTargetValue]]  # Same `"drop_target"` key a leaf's `LeafCommon` carries.
     id: str
     toolbar: NotRequired[Optional[Toolbar]]
     toolbar_height: NotRequired[Optional[float]]
@@ -1499,6 +1547,7 @@ class RadioGroup(TypedDict):
     """Declarative description of a standalone radio group."""
     focused: NotRequired[bool]  # Whether this group currently holds keyboard focus.
     id: WidgetId
+    inline: NotRequired[bool]  # Lay the options out on one row, left to right, instead of stacking them one per row — `( ) SQLite (•) Postgres ( ) MySQL`.
     options: List[RadioOption]
     selected: NotRequired[Optional[int]]  # Index into `RadioGroup::options` that is both the current selection and the keyboard cursor.
 
@@ -1524,6 +1573,7 @@ class RenderFrameDict(TypedDict):
     canvas: NotRequired[Optional[Canvas]]
     cell_grid: NotRequired[Optional[CellGrid]]
     chart: NotRequired[Optional[Chart]]
+    chat: NotRequired[Optional[Chat]]
     checkbox: NotRequired[Optional[Checkbox]]
     combo_box: NotRequired[Optional[ComboBox]]
     command_center: NotRequired[Optional[CommandCenter]]
@@ -2307,7 +2357,7 @@ Weekday = Literal['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Frida
 WidgetId = str
 
 # Every leaf widget kind key a layout-tree leaf node may carry.
-WidgetKind = Literal['activity_bar', 'board', 'breadcrumbs', 'button', 'canvas', 'cell_grid', 'chart', 'checkbox', 'combo_box', 'command_center', 'command_line', 'context_menu', 'data_table', 'date_picker', 'diff_view', 'editor', 'find_replace', 'form', 'icon_grid', 'image', 'list', 'markdown', 'menu_bar', 'message_list', 'minimap', 'multi_section_view', 'number_input', 'palette', 'password', 'pipeline_view', 'progress', 'radio_group', 'scripted_widget', 'scroll_view', 'scrollbar', 'select', 'slider', 'spinner', 'status_bar', 'switch', 'tab_bar', 'terminal', 'text_display', 'text_field', 'text_input', 'textarea', 'toolbar', 'tree', 'tree_table', 'tree_table_controller']
+WidgetKind = Literal['activity_bar', 'board', 'breadcrumbs', 'button', 'canvas', 'cell_grid', 'chart', 'chat', 'checkbox', 'combo_box', 'command_center', 'command_line', 'context_menu', 'data_table', 'date_picker', 'diff_view', 'editor', 'find_replace', 'form', 'icon_grid', 'image', 'list', 'markdown', 'menu_bar', 'message_list', 'minimap', 'multi_section_view', 'number_input', 'palette', 'password', 'pipeline_view', 'progress', 'radio_group', 'scripted_widget', 'scroll_view', 'scrollbar', 'select', 'slider', 'spinner', 'status_bar', 'switch', 'tab_bar', 'terminal', 'text_display', 'text_field', 'text_input', 'textarea', 'toolbar', 'tree', 'tree_table', 'tree_table_controller']
 
 class WidgetStateSnapshot(TypedDict):
     """What a binding's `widget_state(id)` reports for one id: the `quadraui::interactive::StateSummary` the widget painted under `id` keeps in its own state (selection, scroll, active tab, expansion), plus a `Split`'s divider ratio, which the host keeps."""
@@ -2558,27 +2608,32 @@ class _DiffViewEventPaneFocused(TypedDict):
 class _DiffViewEventScrolled(TypedDict):
     scroll_offset: int
 
+class _DragGestureWireEventDragCancelled(TypedDict):
+    """The gesture ended (`MouseUp`) with no valid drop target under the pointer — the counterpart of `Self::Dropped` for a drag released over nothing, so a host can clear whatever "dragging" affordance it painted for `id` without having to infer "no `Dropped` arrived" itself."""
+    id: WidgetId
+    kind: Literal['drag_cancelled']
+
 class _DragGestureWireEventDragOver(TypedDict):
-    """The pointer moved onto a NEW leaf `drag_roles` marks `crate::wire::DragRole::drop_target` while the gesture above is still armed — dispatched once per target change (including back to the same leaf under a different `HitDetail`, e.g. a different `List` row), never on every `MouseMoved` pixel that lands on the unchanged target."""
+    """The pointer moved onto a NEW leaf `drag_roles` marks `crate::wire::DragRole::drop_target` while the gesture above is still armed — dispatched once per target change (including back to the same leaf under a different row), never on every `MouseMoved` pixel that lands on the unchanged target. `target_idx` is the row under the pointer within `id`, or `None` when the hit has no row address (a `crate::wire::DropTargetKind::Widget` target, or any other non-row sub-part)."""
+    id: WidgetId
     kind: Literal['drag_over']
-    source: WidgetId
-    source_detail: HitDetail
-    target: WidgetId
-    target_detail: HitDetail
+    modifiers: Modifiers
+    target_idx: NotRequired[Optional[int]]
 
 class _DragGestureWireEventDragStarted(TypedDict):
-    """A `MouseDown` landed on a leaf `crate::engine::InteractionEngine::drag_roles` marks `crate::wire::DragRole::draggable` — the gesture's own arming moment. Dispatched before the leaf's own ordinary click/selection semantics (if any) also fire through `crate::engine::EventSink::dispatch` for the same `MouseDown` — the two are independent effects of one press, not alternatives."""
+    """A `MouseDown` landed on a leaf `crate::engine::InteractionEngine::drag_roles` marks `crate::wire::DragRole::draggable` — the gesture's own arming moment. Dispatched before the leaf's own ordinary click/selection semantics (if any) also fire through `crate::engine::EventSink::dispatch` for the same `MouseDown` — the two are independent effects of one press, not alternatives. `indices` is `id`'s full current multi-selection when the pressed row is already part of it, else just the pressed row — see `drag_source_indices`."""
+    id: WidgetId
+    indices: List[int]
     kind: Literal['drag_started']
-    source: WidgetId
-    source_detail: HitDetail
 
 class _DragGestureWireEventDropped(TypedDict):
-    """The gesture ended (`MouseUp`) while hovering a valid drop target — the host applies whatever mutation `source`/`source_detail` dropped onto `target`/`target_detail` stands for (e.g. reordering a `List`'s own backing collection from `source_detail`'s row index to `target_detail`'s). A `MouseUp` with no drop target under the pointer ends the gesture silently instead — no `Dropped` is dispatched at all."""
+    """The gesture ended (`MouseUp`) while hovering a valid drop target — the host applies whatever mutation `indices` (out of `source_id`) dropped onto `target_id`/`target_idx` stands for (e.g. reordering a `List`'s own backing collection). A `MouseUp` with no drop target under the pointer reports `Self::DragCancelled` instead."""
+    indices: List[int]
     kind: Literal['dropped']
-    source: WidgetId
-    source_detail: HitDetail
-    target: WidgetId
-    target_detail: HitDetail
+    modifiers: Modifiers
+    source_id: WidgetId
+    target_id: WidgetId
+    target_idx: NotRequired[Optional[int]]
 
 class _DrawOpArc(TypedDict):
     center: Point
@@ -2914,7 +2969,7 @@ class _HeaderHitDict(TypedDict):
     Action: str  # Right-aligned action button.
 
 class _HitDetailRow(TypedDict):
-    """Landed on row `index` of a `List`/`DataTable`/`TreeTable`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover."""
+    """Landed on row `index` of a `List`/`DataTable`/`TreeTable`/`TreeView`/`IconGrid`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover."""
     index: int
     kind: Literal['row']
 

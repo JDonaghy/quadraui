@@ -136,6 +136,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 use pyo3::types::{PyDict, PyList};
 
+use quadraui::shell::ShellRequest;
+use quadraui::shell_adapter::{shell_app_logic, ShellHost};
 use quadraui::tui::testing::{driver_with_shell, TuiDriver};
 use quadraui::tui::{RunConfig, StepOutcome, TuiBackend, TuiRunner};
 #[cfg(test)]
@@ -143,7 +145,6 @@ use quadraui::AcceleratorScope;
 use quadraui::DrawsPrimitives;
 #[cfg(test)]
 use quadraui::Key;
-#[cfg(test)]
 use quadraui::KeyBinding;
 #[cfg(test)]
 use quadraui::Modifiers;
@@ -168,23 +169,25 @@ use quadraui::{CanvasRegion, DrawOp};
 // bare names (rather than a `qbc::` path prefix) so this file's own call
 // sites, most of which predate the crate split, need no further change.
 use quadraui_binding_core::decode_style_overrides;
+use quadraui_binding_core::drag::DragGestureWireEvent;
+use quadraui_binding_core::hit::drag_roles_by_widget_id;
 use quadraui_binding_core::validate_style_set_name;
 #[cfg(any(feature = "gtk", feature = "macos", feature = "win"))]
 use quadraui_binding_core::NativeExitPolicy;
 use quadraui_binding_core::{
     add_recent_document, begin_drag_out, begin_power_save_block, callback_reaction, caret_shape,
-    clear_recent_documents, click_down_up_events, collect_leaf_tooltips, color_depth_name,
-    draw_bands, end_power_save_block, font_role, guarded as core_guarded,
+    clear_recent_documents, click_down_up_events, color_depth_name, draw_bands,
+    end_power_save_block, finish_tree_frame, font_role, guarded as core_guarded,
     is_default_protocol_client, key_pressed_event, login_item_enabled, menu_for_surface,
-    merge_overrides, paint_layout, pointer_shape, record_pending_error,
-    remove_as_default_protocol_client, render_overlays, resolve_app_path, resolve_layout_node,
+    merge_overrides, paint_tree_region, pointer_shape, record_pending_error,
+    remove_as_default_protocol_client, render_overlays, resolve_app_path,
     set_as_default_protocol_client, set_dock_menu, set_jump_list, set_login_item, step_driver,
     take_pending_error as core_take_pending_error, text_display_from_lines, theme_color_value,
     update_apply_on_quit, update_check_for_update, update_download_and_stage,
     widget_state_snapshot, window_close_reaction, with_tray, with_window, BindingHost, DecodeError,
     ErasedShellDriver, EventSink, GuardedFailure, HitDetail, InteractionEngine, LayoutLeaf,
-    LayoutNode, LeafDescriptor, OverrideError, RenderOutput, ServiceError, StyleContext,
-    UpdateInfoWire, WindowCloseHandling,
+    LayoutNode, LeafDescriptor, OverrideError, RenderOutput, ServiceError, ShellRequests,
+    StyleContext, UpdateInfoWire, WindowCloseHandling,
 };
 use quadraui_binding_core::{apply_deferred_action, decode_overlay, DeferredAction, DeferredError};
 use quadraui_binding_core::{
@@ -498,6 +501,25 @@ struct PyAppLogic {
     /// event loop, since the event handler that mutates that state cannot
     /// itself re-borrow this `QuiApp`.
     render_callback: Option<Py<PyAny>>,
+    /// Shell chrome only: called with no arguments for the sidebar panel's
+    /// layout tree, painted into the sidebar body.
+    sidebar_callback: Option<Py<PyAny>>,
+    /// Shell chrome only: called with no arguments for the active
+    /// bottom-panel tab's layout tree, painted under the tab strip.
+    bottom_panel_callback: Option<Py<PyAny>>,
+    /// Shell chrome only: called with no arguments for the title bar's
+    /// layout tree.
+    title_bar_callback: Option<Py<PyAny>>,
+    /// Shell chrome only: called with no arguments for the status bar's
+    /// layout tree.
+    status_bar_callback: Option<Py<PyAny>>,
+    /// Shell changes the app asked for, applied by the shell after the next
+    /// event or tick; shared with the [`QuiShellControl`] handle.
+    shell_requests: Rc<RefCell<ShellRequests>>,
+    /// Shell chrome only: receives each pythonized `ShellEvent`.
+    on_shell_event: Option<Py<PyAny>>,
+    /// Shell chrome only: receives each pythonized `BottomPanelEvent`.
+    on_bottom_panel_event: Option<Py<PyAny>>,
     /// Set by `handle`/`tick` when the Python callback they invoke raises.
     /// `step_once` takes this and re-raises it out of `step`/`run` instead
     /// of letting it vanish at the `AppLogic` boundary.
@@ -567,6 +589,337 @@ impl PyAppLogic {
             style.tooltip_delay_ms,
             style.tooltip_auto_dismiss_ms,
         )
+    }
+}
+
+/// Rects, under shell chrome, that get their own node tree besides the main
+/// content.
+#[derive(Default)]
+struct ExtraRegions {
+    sidebar: Option<Rect>,
+    bottom_panel: Option<Rect>,
+    title_bar: Option<Rect>,
+    status_bar: Option<Rect>,
+}
+
+impl PyAppLogic {
+    fn render_in(&self, backend: &mut dyn Backend, area: Rect, extras: &ExtraRegions) {
+        let mut hits = Vec::new();
+        let Some(callback) = self.render_callback.as_ref() else {
+            self.engine
+                .paint_with_widget_state(|| draw_bands(backend, &self.host.widgets, &mut hits));
+            // No render callback: nothing painted through `paint_layout`
+            // this frame, so there is no layout-tree leaf tooltip to
+            // resolve -- clears out anything a previously registered
+            // callback's tree may have left behind.
+            self.host.set_leaf_tooltips(HashMap::new());
+            render_overlays(&self.engine, backend, hits);
+            return;
+        };
+        // The theme every `"class"` key in this frame's tree resolves its
+        // built-in sets against -- read once, before the callback runs, so
+        // every node in the tree resolves against the same palette.
+        let theme = backend.theme();
+        let styles = StyleContext::new(&self.host.style_sets, &theme);
+        // Installs a fresh `RenderCtx` over `backend` for the span of the
+        // callback call below, so `quadraui.current_ctx()` (and the
+        // `App` wrapper's `view(ctx)`) can reach real text measurement and
+        // the live theme/style/surface facts -- see the `RenderCtx` module
+        // section's own doc. `&mut *backend` reborrows rather than moves:
+        // `backend` is still needed by `draw_bands`/`paint_layout` below,
+        // once this scope -- and the callback it wraps -- has returned.
+        // Construction failure (Python allocation failure, in practice)
+        // degrades to no ctx for this frame rather than skipping the
+        // render outright.
+        let ctx_scope = Python::attach(|py| RenderCtxScope::enter(py, &mut *backend))
+            .map_err(|err| record_error(&self.pending_error, err))
+            .ok();
+        let render_result = render_output_from_callback(
+            callback,
+            &self.pending_error,
+            styles,
+            &self.host.wire_diagnostics,
+        );
+        // Dropped before `backend` is touched again below -- see
+        // `RenderCtxScope`'s own doc for why this must happen before, not
+        // after, `draw_bands`/`paint_layout` resume using it directly.
+        drop(ctx_scope);
+        // Replaces this frame's retained draggable/drop-target roles with
+        // whatever this decode just recorded (cumulative across every
+        // decode this session, per `DecodeDiagnostics::drag_roles`'s own
+        // doc) -- so a `MouseDown`/`MouseMoved`/`MouseUp` the engine
+        // handles against this same frame's hit map can arm and continue a
+        // `GestureDrag` for a leaf this decode marked `draggable`/
+        // `drop_target`.
+        self.engine.set_drag_roles(drag_roles_by_widget_id(
+            &self.host.wire_diagnostics.drag_roles(),
+        ));
+        let mut leaf_tooltips = HashMap::new();
+        // The shell regions' trees are painted before the main
+        // view so its overlays land on top.
+        for (extra_callback, rect) in [
+            (self.sidebar_callback.as_ref(), extras.sidebar),
+            (self.bottom_panel_callback.as_ref(), extras.bottom_panel),
+            (self.title_bar_callback.as_ref(), extras.title_bar),
+            (self.status_bar_callback.as_ref(), extras.status_bar),
+        ] {
+            let (Some(extra_callback), Some(rect)) = (extra_callback, rect) else {
+                continue;
+            };
+            let styles = StyleContext::new(&self.host.style_sets, &theme);
+            let output = render_output_from_callback(
+                extra_callback,
+                &self.pending_error,
+                styles,
+                &self.host.wire_diagnostics,
+            );
+            self.engine.set_drag_roles(drag_roles_by_widget_id(
+                &self.host.wire_diagnostics.drag_roles(),
+            ));
+            if let Some(RenderOutput::Tree(mut node)) = output {
+                paint_tree_region(
+                    &self.engine,
+                    backend,
+                    rect,
+                    &mut node,
+                    &mut hits,
+                    &mut leaf_tooltips,
+                );
+            }
+        }
+        match render_result {
+            Some(RenderOutput::Flat(frame)) => {
+                // Every widget paints from the state its own input
+                // handling walked (a list's cursor, a text input's caret).
+                self.engine
+                    .paint_with_widget_state(|| draw_bands(backend, &frame.widgets, &mut hits));
+                self.host.set_leaf_tooltips(leaf_tooltips);
+            }
+            Some(RenderOutput::Tree(mut node)) => {
+                paint_tree_region(
+                    &self.engine,
+                    backend,
+                    area,
+                    &mut node,
+                    &mut hits,
+                    &mut leaf_tooltips,
+                );
+                finish_tree_frame(&self.engine, &self.host, backend, hits, leaf_tooltips);
+                return;
+            }
+            None => {}
+        }
+        render_overlays(&self.engine, backend, hits);
+    }
+}
+
+/// What a [`QuiApp`] drives: the plain app, or the same app inside shell
+/// chrome (activity bar, sidebar, bottom panel). Every callback, engine and
+/// queue field lives on the one [`PyAppLogic`] either way, reached through
+/// [`Self::logic`]/[`Self::logic_mut`].
+enum AppHost {
+    Plain(Box<PyAppLogic>),
+    Shell(Box<dyn ShellHost>),
+}
+
+impl Default for AppHost {
+    fn default() -> Self {
+        AppHost::Plain(Box::default())
+    }
+}
+
+impl AppHost {
+    fn logic(&self) -> &PyAppLogic {
+        match self {
+            AppHost::Plain(logic) => logic,
+            AppHost::Shell(host) => {
+                &host
+                    .app_any()
+                    .downcast_ref::<ShellContent>()
+                    .expect("a shell host always wraps a ShellContent")
+                    .0
+            }
+        }
+    }
+
+    fn logic_mut(&mut self) -> &mut PyAppLogic {
+        match self {
+            AppHost::Plain(logic) => logic,
+            AppHost::Shell(host) => {
+                &mut host
+                    .app_any_mut()
+                    .downcast_mut::<ShellContent>()
+                    .expect("a shell host always wraps a ShellContent")
+                    .0
+            }
+        }
+    }
+}
+
+impl AppLogic for AppHost {
+    type AreaId = ();
+
+    fn setup(&mut self, backend: &mut dyn Backend) {
+        match self {
+            AppHost::Plain(logic) => logic.setup(backend),
+            AppHost::Shell(host) => host.setup(backend),
+        }
+    }
+
+    fn render(&self, backend: &mut dyn Backend, area: ()) {
+        match self {
+            AppHost::Plain(logic) => logic.render(backend, area),
+            AppHost::Shell(host) => host.render(backend, area),
+        }
+    }
+
+    fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+        match self {
+            AppHost::Plain(logic) => logic.handle(event, backend),
+            AppHost::Shell(host) => host.handle(event, backend),
+        }
+    }
+
+    fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
+        match self {
+            AppHost::Plain(logic) => logic.tick(backend),
+            AppHost::Shell(host) => host.tick(backend),
+        }
+    }
+
+    fn take_injected_events(&mut self) -> Vec<UiEvent> {
+        match self {
+            AppHost::Plain(logic) => logic.take_injected_events(),
+            AppHost::Shell(host) => host.take_injected_events(),
+        }
+    }
+
+    fn extra_tab_stops(&self, area: ()) -> Vec<(WidgetId, Rect)> {
+        match self {
+            AppHost::Plain(logic) => logic.extra_tab_stops(area),
+            AppHost::Shell(host) => host.extra_tab_stops(area),
+        }
+    }
+
+    fn frame_tree(&self, area: ()) -> quadraui::frame_tree::FrameTree {
+        match self {
+            AppHost::Plain(logic) => logic.frame_tree(area),
+            AppHost::Shell(host) => host.frame_tree(area),
+        }
+    }
+}
+
+impl WindowCloseHandling for AppHost {
+    fn has_window_close_handler(&self) -> bool {
+        self.logic().has_window_close_handler()
+    }
+}
+
+/// The [`ShellApp`] a shell-chrome [`QuiApp`] wraps: it paints the app's
+/// render callback into the shell's main content bounds, and forwards every
+/// event the chrome does not consume to the app's own handler.
+struct ShellContent(PyAppLogic);
+
+impl ShellContent {
+    /// Calls `callback` with `event` pythonized, recording any failure as the
+    /// session's pending error.
+    fn emit<T: serde::Serialize>(
+        &self,
+        pick: impl FnOnce(&PyAppLogic) -> Option<&Py<PyAny>>,
+        event: &T,
+        what: &str,
+    ) {
+        let Some(callback) = pick(&self.0) else {
+            return;
+        };
+        Python::attach(|py| {
+            let payload = match pythonize::pythonize(py, event) {
+                Ok(value) => value,
+                Err(err) => {
+                    return record_error(
+                        &self.0.pending_error,
+                        InternalError::new_err(format!("failed to pythonize {what}: {err}")),
+                    );
+                }
+            };
+            if let Err(err) = callback.call1(py, (payload,)) {
+                record_error(&self.0.pending_error, err);
+            }
+        });
+    }
+}
+
+impl ShellApp for ShellContent {
+    fn setup(&mut self, backend: &mut dyn Backend) {
+        self.0.setup(backend);
+    }
+
+    fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
+        let bottom_panel = layout.bottom_panel_bounds.map(|bounds| {
+            // The tab strip takes the panel's top row; the active tab's tree
+            // fills the rest.
+            let lh = backend.chrome_line_height();
+            let strip = if lh > 1.0 {
+                lh.max(backend.style().tab_height)
+            } else {
+                lh
+            };
+            Rect::new(
+                bounds.x,
+                bounds.y + strip,
+                bounds.width,
+                (bounds.height - strip).max(0.0),
+            )
+        });
+        let extras = ExtraRegions {
+            sidebar: layout.sidebar_content_bounds,
+            bottom_panel,
+            title_bar: layout.title_bar_bounds,
+            status_bar: layout.status_bar_bounds,
+        };
+        let main = layout.main_content_clear_of_grip(backend.chrome_line_height());
+        self.0.render_in(backend, main, &extras);
+    }
+
+    fn handle(
+        &mut self,
+        event: UiEvent,
+        backend: &mut dyn Backend,
+        _ctx: &ShellContext,
+    ) -> Reaction {
+        self.0.handle(event, backend)
+    }
+
+    fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
+        self.0.tick(backend)
+    }
+
+    fn extra_tab_stops(&self) -> Vec<(WidgetId, Rect)> {
+        self.0.engine.tab_stops()
+    }
+
+    fn take_requested_panel(&mut self) -> Option<WidgetId> {
+        self.0.shell_requests.borrow_mut().take_panel()
+    }
+
+    fn take_requested_bottom_panel_tab(&mut self) -> Option<WidgetId> {
+        self.0.shell_requests.borrow_mut().take_tab()
+    }
+
+    fn take_requested_shell_ops(&mut self) -> Vec<ShellRequest> {
+        self.0.shell_requests.borrow_mut().take_ops()
+    }
+
+    fn on_shell_event_ctx(&mut self, event: &ShellEvent, _ctx: &ShellContext) {
+        self.emit(|l| l.on_shell_event.as_ref(), event, "shell event");
+    }
+
+    fn on_bottom_panel_event(&mut self, event: &BottomPanelEvent) {
+        self.emit(
+            |l| l.on_bottom_panel_event.as_ref(),
+            event,
+            "bottom-panel event",
+        );
     }
 }
 
@@ -1018,71 +1371,12 @@ impl AppLogic for PyAppLogic {
     }
 
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
-        let mut hits = Vec::new();
-        let Some(callback) = self.render_callback.as_ref() else {
-            self.engine
-                .paint_with_widget_state(|| draw_bands(backend, &self.host.widgets, &mut hits));
-            // No render callback: nothing painted through `paint_layout`
-            // this frame, so there is no layout-tree leaf tooltip to
-            // resolve -- clears out anything a previously registered
-            // callback's tree may have left behind.
-            self.host.set_leaf_tooltips(HashMap::new());
-            render_overlays(&self.engine, backend, hits);
-            return;
-        };
-        // The theme every `"class"` key in this frame's tree resolves its
-        // built-in sets against -- read once, before the callback runs, so
-        // every node in the tree resolves against the same palette.
-        let theme = backend.theme();
-        let styles = StyleContext::new(&self.host.style_sets, &theme);
-        // Installs a fresh `RenderCtx` over `backend` for the span of the
-        // callback call below, so `quadraui.current_ctx()` (and the
-        // `App` wrapper's `view(ctx)`) can reach real text measurement and
-        // the live theme/style/surface facts -- see the `RenderCtx` module
-        // section's own doc. `&mut *backend` reborrows rather than moves:
-        // `backend` is still needed by `draw_bands`/`paint_layout` below,
-        // once this scope -- and the callback it wraps -- has returned.
-        // Construction failure (Python allocation failure, in practice)
-        // degrades to no ctx for this frame rather than skipping the
-        // render outright.
-        let ctx_scope = Python::attach(|py| RenderCtxScope::enter(py, &mut *backend))
-            .map_err(|err| record_error(&self.pending_error, err))
-            .ok();
-        let render_result = render_output_from_callback(
-            callback,
-            &self.pending_error,
-            styles,
-            &self.host.wire_diagnostics,
+        let viewport = backend.viewport();
+        self.render_in(
+            backend,
+            Rect::new(0.0, 0.0, viewport.width, viewport.height),
+            &ExtraRegions::default(),
         );
-        // Dropped before `backend` is touched again below -- see
-        // `RenderCtxScope`'s own doc for why this must happen before, not
-        // after, `draw_bands`/`paint_layout` resume using it directly.
-        drop(ctx_scope);
-        match render_result {
-            Some(RenderOutput::Flat(frame)) => {
-                // Every widget paints from the state its own input
-                // handling walked (a list's cursor, a text input's caret).
-                self.engine
-                    .paint_with_widget_state(|| draw_bands(backend, &frame.widgets, &mut hits));
-                self.host.set_leaf_tooltips(HashMap::new());
-            }
-            Some(RenderOutput::Tree(mut node)) => {
-                let viewport = backend.viewport();
-                let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
-                resolve_layout_node(&self.engine, backend, area, &mut node);
-                self.engine
-                    .paint_with_widget_state(|| paint_layout(backend, area, &node, &mut hits));
-                // Refreshed every render so a hovered layout-tree button's
-                // tooltip resolves against this frame's tree, keyed by
-                // each leaf's own tree-address id -- see
-                // `collect_leaf_tooltips`'s own doc.
-                let mut leaf_tooltips = HashMap::new();
-                collect_leaf_tooltips(&node, &mut leaf_tooltips);
-                self.host.set_leaf_tooltips(leaf_tooltips);
-            }
-            None => {}
-        }
-        render_overlays(&self.engine, backend, hits);
     }
 
     /// Delegates to [`InteractionEngine::tab_stops`], which derives this
@@ -1274,6 +1568,82 @@ impl EventSink for PyEventSink<'_> {
             }
         })
     }
+
+    /// Pythonizes `event` (a [`DragGestureWireEvent`], already
+    /// `#[serde(tag = "kind")]`-tagged) and hands it to the same registered
+    /// handler [`Self::dispatch`] calls for every other event — so
+    /// `App._dispatch`'s own `kind`-tagged routing (`_dispatch_drag_gesture`)
+    /// sees `DragStarted`/`DragOver`/`Dropped`/`DragCancelled` exactly as
+    /// [`InteractionEngine::handle`]'s own `GestureDrag` arm/continue/clear
+    /// produced them, with no `"hit"` key to attach (this event carries no
+    /// [`HitDetail`] of its own).
+    fn dispatch_drag_gesture(&mut self, event: DragGestureWireEvent) -> Reaction {
+        Python::attach(|py| {
+            let payload = match pythonize::pythonize(py, &event) {
+                Ok(value) => value,
+                Err(err) => {
+                    record_error(
+                        self.pending_error,
+                        InternalError::new_err(format!("failed to pythonize drag event: {err}")),
+                    );
+                    return Reaction::Exit;
+                }
+            };
+            match self.handler.call1(py, (payload,)) {
+                Ok(result) => reaction_for_callback(result.bind(py), self.render_callback_present),
+                Err(err) => {
+                    record_error(self.pending_error, err);
+                    Reaction::Exit
+                }
+            }
+        })
+    }
+
+    /// Hands the handler a `{"kind": "drag_out", "id": ..., "indices":
+    /// [...]}` dict — the same flat `kind`-tagged shape
+    /// [`Self::dispatch_drag_gesture`] sends — and reads its return value
+    /// as the files to drag out: see [`drag_out_paths_from_return`]. `App`
+    /// answers with its `on_drag_out` callback's list; a raw handler that
+    /// returns anything but a list starts no drag-out. A raising handler
+    /// records its error for the run loop to re-raise and drags nothing.
+    fn drag_out_paths(&mut self, source: WidgetId, indices: &[usize]) -> Vec<PathBuf> {
+        Python::attach(|py| {
+            let payload = PyDict::new(py);
+            let built = payload
+                .set_item("kind", "drag_out")
+                .and_then(|()| payload.set_item("id", source.as_str()))
+                .and_then(|()| payload.set_item("indices", indices.to_vec()));
+            if let Err(err) = built {
+                record_error(self.pending_error, err);
+                return Vec::new();
+            }
+            match self.handler.call1(py, (payload,)) {
+                Ok(result) => match drag_out_paths_from_return(result.bind(py)) {
+                    Ok(paths) => paths,
+                    Err(err) => {
+                        record_error(self.pending_error, err);
+                        Vec::new()
+                    }
+                },
+                Err(err) => {
+                    record_error(self.pending_error, err);
+                    Vec::new()
+                }
+            }
+        })
+    }
+}
+
+/// The files a handler's answer to a `"drag_out"` event names: a `list` or
+/// `tuple` of `str`/`os.PathLike` becomes those paths; any other return
+/// (`None`, a `bool` reaction) means "no drag-out" and is an empty list.
+/// A list holding something that is not a path is a `TypeError`.
+fn drag_out_paths_from_return(result: &Bound<'_, PyAny>) -> PyResult<Vec<PathBuf>> {
+    if result.is_instance_of::<PyList>() || result.is_instance_of::<pyo3::types::PyTuple>() {
+        result.extract::<Vec<PathBuf>>()
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 // ── ShellApp / `QuiApp.run_shell` ──────────────────────────────────────────
@@ -1306,7 +1676,7 @@ impl EventSink for PyEventSink<'_> {
 // `ShellAdapter`'s own `app: A` field is `pub(crate)` to `quadraui` — not
 // reachable from this crate even through `TuiDriver::app_mut()` — so
 // `PyShellApp` cannot be reached back out through the driver the way
-// `QuiApp::set_handler` reaches `PyAppLogic` via `self.driver.app_mut()`.
+// `QuiApp::set_handler` reaches `PyAppLogic` via `self.driver.app_mut().logic_mut()`.
 // `ShellState` is the side-channel around that: `QuiShellApp` and the
 // `PyShellApp` moved into the driver each hold their own `Rc` clone of the
 // same `RefCell<ShellState>`, so `QuiShellApp::set_handler` et al. mutate
@@ -2168,6 +2538,18 @@ impl ScriptWidget for PyScriptWidget {
                         })?;
                         dict.set_item("Canvas", value)?;
                     }
+                    ScriptedInputEvent::Pointer(pointer) => {
+                        let value = pythonize::pythonize(py, pointer).map_err(|err| {
+                            InternalError::new_err(format!("script widget pointer event: {err}"))
+                        })?;
+                        dict.set_item("Pointer", value)?;
+                    }
+                    ScriptedInputEvent::Wheel(wheel) => {
+                        let value = pythonize::pythonize(py, wheel).map_err(|err| {
+                            InternalError::new_err(format!("script widget wheel event: {err}"))
+                        })?;
+                        dict.set_item("Wheel", value)?;
+                    }
                     ScriptedInputEvent::Key(key) => {
                         let value = pythonize::pythonize(py, key).map_err(|err| {
                             InternalError::new_err(format!("script widget key event: {err}"))
@@ -2263,7 +2645,7 @@ impl ScriptWidget for PyScriptWidget {
     ),
     allow(dead_code)
 )]
-type NativeAppLogic = NativeExitPolicy<PyAppLogic>;
+type NativeAppLogic = NativeExitPolicy<AppHost>;
 
 /// A headless quadraui app, driven entirely from Python.
 ///
@@ -2279,7 +2661,7 @@ type NativeAppLogic = NativeExitPolicy<PyAppLogic>;
 /// loop (see [`AssertUngil`]); that pinning is what makes doing so sound.
 #[pyclass(module = "quadraui", unsendable)]
 struct QuiApp {
-    driver: TuiDriver<PyAppLogic>,
+    driver: TuiDriver<AppHost>,
     /// Events queued by `push_event`/`push_key_event`, drained one per
     /// `step_once` call (oldest first); `step_once` ticks the app instead
     /// when this is empty.
@@ -2354,6 +2736,49 @@ struct QuiApp {
     /// plain `Py<PyAny>` callable directly and re-acquires the GIL (via
     /// `Python::attach`) each time it is called instead.
     wake_notify: WakeNotify,
+}
+
+/// The handle [`QuiApp::shell_control`] returns. Every method only queues a
+/// request on state shared with the shell content, so it is safe from inside
+/// any callback.
+#[pyclass(module = "quadraui", unsendable)]
+struct QuiShellControl(Rc<RefCell<ShellRequests>>);
+
+#[pymethods]
+impl QuiShellControl {
+    /// Makes the sidebar panel `id` active.
+    fn show_panel(&self, id: &str) {
+        self.0.borrow_mut().request_panel(id);
+    }
+
+    /// Makes the bottom-panel tab `id` active, showing the panel.
+    fn show_bottom_tab(&self, id: &str) {
+        self.0.borrow_mut().request_tab(id);
+    }
+
+    /// Flips the sidebar between shown and hidden.
+    fn toggle_sidebar(&self) {
+        self.0.borrow_mut().push_op(ShellRequest::ToggleSidebar);
+    }
+
+    /// Shows or hides the sidebar.
+    fn set_sidebar_visible(&self, visible: bool) {
+        self.0
+            .borrow_mut()
+            .push_op(ShellRequest::SetSidebarVisible(visible));
+    }
+
+    /// Flips the bottom panel between shown and hidden.
+    fn toggle_bottom_panel(&self) {
+        self.0.borrow_mut().push_op(ShellRequest::ToggleBottomPanel);
+    }
+
+    /// Shows or hides the bottom panel.
+    fn set_bottom_panel_visible(&self, visible: bool) {
+        self.0
+            .borrow_mut()
+            .push_op(ShellRequest::SetBottomPanelVisible(visible));
+    }
 }
 
 /// A thread-safe handle, returned by [`QuiApp::waker`], that a background
@@ -3123,7 +3548,7 @@ const FORCED_KITTY_GRAPHICS_CELL_PX: (u16, u16) = (8, 16);
 /// terminal: set the environment variable before constructing `QuiApp`,
 /// then read it back from [`QuiApp::backend_caps`]'s `"kitty_graphics"`
 /// key.
-fn apply_kitty_graphics_env_override(driver: &mut TuiDriver<PyAppLogic>) {
+fn apply_kitty_graphics_env_override(driver: &mut TuiDriver<AppHost>) {
     let forced = match std::env::var("QUADRAUI_TUI_GRAPHICS").as_deref() {
         Ok("off") => Some(false),
         Ok("kitty") => Some(true),
@@ -3156,7 +3581,7 @@ impl QuiApp {
     /// key is silently ignored" behaviour everywhere `on_unknown_key` is
     /// left unset.
     #[new]
-    #[pyo3(signature = (width, height, on_event=None, render=None, strict=false, on_unknown_key=None))]
+    #[pyo3(signature = (width, height, on_event=None, render=None, strict=false, on_unknown_key=None, shell=None))]
     fn new(
         width: u16,
         height: u16,
@@ -3164,6 +3589,7 @@ impl QuiApp {
         render: Option<Py<PyAny>>,
         strict: bool,
         on_unknown_key: Option<Py<PyAny>>,
+        shell: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         if width == 0 || height == 0 {
             return Err(InvalidDimensionsError::new_err(
@@ -3190,7 +3616,16 @@ impl QuiApp {
                     });
                 });
         }
-        let mut driver = TuiDriver::new(app_logic, width, height);
+        let host = match shell {
+            None => AppHost::Plain(Box::new(app_logic)),
+            Some(dict) => {
+                let diagnostics = quadraui_binding_core::DecodeDiagnostics::warn();
+                diagnostics.set_strict(strict);
+                let config = shell_config_from_dict(dict, &diagnostics)?;
+                AppHost::Shell(shell_app_logic(ShellContent(app_logic), config))
+            }
+        };
+        let mut driver = TuiDriver::new(host, width, height);
         apply_kitty_graphics_env_override(&mut driver);
         let current_waker = Arc::new(Mutex::new(driver.backend().waker()));
         Ok(QuiApp {
@@ -3315,14 +3750,14 @@ impl QuiApp {
     /// event payload) for every event drained by `step`/`run`. Replaces any
     /// previously registered handler.
     fn set_handler(&mut self, handler: Py<PyAny>) {
-        self.driver.app_mut().handler = Some(handler);
+        self.driver.app_mut().logic_mut().handler = Some(handler);
     }
 
     /// Registers `handler` as the no-argument callable invoked by
     /// `step`/`run` whenever it advances with no event queued. Replaces any
     /// previously registered tick handler.
     fn set_tick_handler(&mut self, handler: Py<PyAny>) {
-        self.driver.app_mut().on_tick = Some(handler);
+        self.driver.app_mut().logic_mut().on_tick = Some(handler);
     }
 
     /// Registers `callback` as the no-argument render callback invoked once
@@ -3332,7 +3767,54 @@ impl QuiApp {
     /// and must not call back into this `QuiApp` — it only returns data.
     /// Replaces any previously registered render callback.
     fn set_render(&mut self, callback: Py<PyAny>) {
-        self.driver.app_mut().render_callback = Some(callback);
+        self.driver.app_mut().logic_mut().render_callback = Some(callback);
+    }
+
+    /// Registers `callback` as the render callback of the shell's title bar:
+    /// a layout tree painted into the title-bar bounds. Needs
+    /// `has_title_bar` in the shell config.
+    fn set_title_bar_render(&mut self, callback: Py<PyAny>) {
+        self.driver.app_mut().logic_mut().title_bar_callback = Some(callback);
+    }
+
+    /// Registers `callback` as the render callback of the shell's status
+    /// bar: a layout tree painted into the status-bar bounds. Needs
+    /// `has_status_bar` in the shell config.
+    fn set_status_bar_render(&mut self, callback: Py<PyAny>) {
+        self.driver.app_mut().logic_mut().status_bar_callback = Some(callback);
+    }
+
+    /// A handle for changing the shell from app code: show or hide the
+    /// sidebar and bottom panel, switch the sidebar panel or bottom-panel
+    /// tab. Safe to call from any callback (like `actions()` it only
+    /// queues); the shell applies the changes at its next event or tick.
+    fn shell_control(&self) -> QuiShellControl {
+        QuiShellControl(self.driver.app().logic().shell_requests.clone())
+    }
+
+    /// Registers `callback` as the render callback of the shell sidebar's
+    /// panel content: it returns a layout tree painted into the sidebar
+    /// body. Only painted on an app built with `shell=`.
+    fn set_sidebar_render(&mut self, callback: Py<PyAny>) {
+        self.driver.app_mut().logic_mut().sidebar_callback = Some(callback);
+    }
+
+    /// Registers `callback` as the render callback of the shell bottom
+    /// panel's active tab: a layout tree painted under the tab strip.
+    fn set_bottom_panel_render(&mut self, callback: Py<PyAny>) {
+        self.driver.app_mut().logic_mut().bottom_panel_callback = Some(callback);
+    }
+
+    /// Registers `callback` for the shell's `ShellEvent`s (the pythonized
+    /// event is its one argument). Only fires on an app built with `shell=`.
+    fn set_on_shell_event(&mut self, callback: Py<PyAny>) {
+        self.driver.app_mut().logic_mut().on_shell_event = Some(callback);
+    }
+
+    /// Registers `callback` for the shell bottom panel's
+    /// `BottomPanelEvent`s.
+    fn set_on_bottom_panel_event(&mut self, callback: Py<PyAny>) {
+        self.driver.app_mut().logic_mut().on_bottom_panel_event = Some(callback);
     }
 
     /// Sets this app's unknown-optional-wire-key policy for every
@@ -3348,6 +3830,7 @@ impl QuiApp {
     fn set_strict(&mut self, strict: bool) {
         self.driver
             .app_mut()
+            .logic_mut()
             .host
             .wire_diagnostics
             .set_strict(strict);
@@ -3361,9 +3844,10 @@ impl QuiApp {
     /// registered hook, including the one `__init__`'s `on_unknown_key`
     /// argument may have registered.
     fn set_on_unknown_key(&mut self, callback: Py<PyAny>) {
-        let pending_error = self.driver.app().pending_error.clone();
+        let pending_error = self.driver.app().logic().pending_error.clone();
         self.driver
             .app_mut()
+            .logic_mut()
             .host
             .wire_diagnostics
             .set_hook(move |path: &str, key: &str| {
@@ -3487,7 +3971,7 @@ impl QuiApp {
             ));
         }
         Ok(QuiAppActions {
-            queue: self.driver.app().deferred_actions.clone(),
+            queue: self.driver.app().logic().deferred_actions.clone(),
             clipboard: self.clipboard.clone(),
         })
     }
@@ -3782,8 +4266,8 @@ impl QuiApp {
                 // `check_signals()` failure into — both are the same
                 // `Rc<RefCell<_>>` cell underneath, so either write is visible
                 // through either handle.
-                let native_error = app_logic.pending_error.clone();
-                let loop_error = app_logic.pending_error.clone();
+                let native_error = app_logic.logic().pending_error.clone();
+                let loop_error = app_logic.logic().pending_error.clone();
                 // `RunConfig::new` for the fields with a documented default
                 // (`app_id`/`title`), builder calls for the rest, rather than
                 // mixing direct field writes on a `default()` value with
@@ -3891,8 +4375,8 @@ impl QuiApp {
                 app.native_consumed = true;
 
                 let app_logic = std::mem::take(app.driver.app_mut());
-                let native_error = app_logic.pending_error.clone();
-                let loop_error = app_logic.pending_error.clone();
+                let native_error = app_logic.logic().pending_error.clone();
+                let loop_error = app_logic.logic().pending_error.clone();
                 // Cloned before `MacRunner::new_with` moves `app_logic`
                 // itself — the same `Rc` `app_logic.setup()` writes into,
                 // synchronously, inside that call (see
@@ -3901,7 +4385,7 @@ impl QuiApp {
                 // session's `MacBackend` will ever hand out, since nothing
                 // outside `MacRunner` can reach it again once this call
                 // returns.
-                let captured_waker = app_logic.captured_waker.clone();
+                let captured_waker = app_logic.logic().captured_waker.clone();
                 let config = quadraui::macos::RunConfig::new(
                     title.unwrap_or(quadraui::macos::RunConfig::default().title),
                 )
@@ -4033,8 +4517,8 @@ impl QuiApp {
                 app.native_consumed = true;
 
                 let app_logic = std::mem::take(app.driver.app_mut());
-                let native_error = app_logic.pending_error.clone();
-                let loop_error = app_logic.pending_error.clone();
+                let native_error = app_logic.logic().pending_error.clone();
+                let loop_error = app_logic.logic().pending_error.clone();
                 // Cloned before `WinRunner::new_with` moves `app_logic`
                 // itself — the same `Rc` `app_logic.setup()` writes into,
                 // synchronously, inside that call (see
@@ -4043,7 +4527,7 @@ impl QuiApp {
                 // session's `WinBackend` will ever hand out, since nothing
                 // outside `WinRunner` can reach it again once this call
                 // returns.
-                let captured_waker = app_logic.captured_waker.clone();
+                let captured_waker = app_logic.logic().captured_waker.clone();
                 let defaults = quadraui::win::RunConfig::default();
                 let config = quadraui::win::RunConfig::new(title.unwrap_or(defaults.title));
                 // SAFETY: `new_with`/`pump` require constructing and
@@ -4224,8 +4708,8 @@ impl QuiApp {
             // outside the `detach` closure for the caller to read back,
             // `loop_error` is the clone the loop writes a
             // `check_signals()` failure into.
-            let tui_error = app_logic.pending_error.clone();
-            let loop_error = app_logic.pending_error.clone();
+            let tui_error = app_logic.logic().pending_error.clone();
+            let loop_error = app_logic.logic().pending_error.clone();
             let config = if mouse {
                 RunConfig::default()
             } else {
@@ -4558,7 +5042,7 @@ impl QuiApp {
     fn screen(&mut self) -> PyResult<String> {
         self.guarded(|app| {
             app.driver.render();
-            take_pending_error(app.driver.app_mut())?;
+            take_pending_error(app.driver.app_mut().logic_mut())?;
             Ok(app.driver.screen())
         })
     }
@@ -4567,7 +5051,7 @@ impl QuiApp {
     fn screen_contains(&mut self, needle: &str) -> PyResult<bool> {
         self.guarded(|app| {
             app.driver.render();
-            take_pending_error(app.driver.app_mut())?;
+            take_pending_error(app.driver.app_mut().logic_mut())?;
             Ok(app.driver.screen_contains(needle))
         })
     }
@@ -4591,8 +5075,9 @@ impl QuiApp {
     fn widget_state(&mut self, py: Python<'_>, id: &str) -> PyResult<Option<Py<PyAny>>> {
         self.guarded(|app| {
             app.driver.render();
-            take_pending_error(app.driver.app_mut())?;
-            let snapshot = widget_state_snapshot(&app.driver.app().engine, WidgetId::new(id));
+            take_pending_error(app.driver.app_mut().logic_mut())?;
+            let snapshot =
+                widget_state_snapshot(&app.driver.app().logic().engine, WidgetId::new(id));
             snapshot
                 .map(|snapshot| {
                     pythonize::pythonize(py, &snapshot)
@@ -4765,7 +5250,8 @@ impl QuiApp {
     fn register_accelerator(&mut self, descriptor: &Bound<'_, PyDict>) -> PyResult<()> {
         self.guarded(|app| {
             let acc: Accelerator = decode("register_accelerator", descriptor)?;
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             backend.register_accelerator(&acc);
             app_logic.host.accelerators.insert(acc.id.clone(), acc);
             Ok(())
@@ -4778,7 +5264,8 @@ impl QuiApp {
     fn unregister_accelerator(&mut self, id: &str) -> PyResult<()> {
         self.guarded(|app| {
             let id = AcceleratorId::new(id);
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             backend.unregister_accelerator(&id);
             app_logic.host.accelerators.remove(&id);
             Ok(())
@@ -5056,7 +5543,8 @@ impl QuiApp {
         let mut this = guard_against_reentrant_call(&slf, py, "set_theme")?;
         let keys = dict_keys(overrides)?;
         this.guarded(|app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             let theme = merge_overrides(backend.theme(), keys, |key| {
                 let val = overrides
                     .get_item(key)
@@ -5092,7 +5580,8 @@ impl QuiApp {
     fn set_style(&mut self, overrides: &Bound<'_, PyDict>) -> PyResult<()> {
         let keys = dict_keys(overrides)?;
         self.guarded(|app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             let style = merge_overrides(backend.style(), keys, |key| {
                 let val = overrides
                     .get_item(key)
@@ -5160,7 +5649,8 @@ impl QuiApp {
             .map_err(|err| InvalidDescriptorError::new_err(format!("define_style: {err}")))?;
         let parsed = decode_style_overrides("define_style", &json).map_err(decode_error_to_py)?;
         this.guarded(|app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             app_logic.host.style_sets.define(name, parsed);
             backend.request_frame_in(Duration::ZERO);
             Ok(())
@@ -5174,6 +5664,7 @@ impl QuiApp {
             Ok(app
                 .driver
                 .app()
+                .logic()
                 .host
                 .style_sets
                 .names()
@@ -5189,7 +5680,8 @@ impl QuiApp {
     /// backend the same way `set_theme` is.
     fn set_nerd_fonts(&mut self, enabled: bool) -> PyResult<()> {
         self.guarded(|app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             backend.set_nerd_fonts(enabled);
             app_logic.host.nerd_fonts = Some(enabled);
             Ok(())
@@ -5210,7 +5702,8 @@ impl QuiApp {
     /// picks it up.
     fn set_editor_font(&mut self, family: &str, size_pt: f32) -> PyResult<()> {
         self.guarded(|app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             backend.set_editor_font(family, size_pt);
             app_logic.host.editor_font = Some((family.to_string(), size_pt));
             Ok(())
@@ -5222,7 +5715,8 @@ impl QuiApp {
     /// [`Self::set_editor_font`].
     fn set_ui_font(&mut self, font_desc: &str) -> PyResult<()> {
         self.guarded(|app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             backend.set_ui_font(font_desc);
             app_logic.host.ui_font = Some(font_desc.to_string());
             Ok(())
@@ -5238,7 +5732,8 @@ impl QuiApp {
     /// way `set_theme` is.
     fn register_font_from_memory(&mut self, bytes: Vec<u8>) -> PyResult<Option<Vec<String>>> {
         self.guarded(|app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             let families = backend.register_font_from_memory(&bytes);
             app_logic.host.registered_fonts.push(bytes);
             Ok(families)
@@ -5251,7 +5746,8 @@ impl QuiApp {
     /// [`Self::set_editor_font`].
     fn set_nerd_font_fallback(&mut self, family: &str) -> PyResult<()> {
         self.guarded(|app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             backend.set_nerd_font_fallback(family);
             app_logic.host.nerd_font_fallback = Some(family.to_string());
             Ok(())
@@ -5270,7 +5766,8 @@ impl QuiApp {
     #[pyo3(signature = (ms=None))]
     fn set_test_clock_ms(&mut self, ms: Option<u64>) -> PyResult<()> {
         self.guarded(|app| {
-            let (_backend, app_logic) = app.driver.parts_mut();
+            let (_backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             app_logic.host.set_test_clock_ms(ms);
             Ok(())
         })
@@ -5310,7 +5807,7 @@ impl QuiApp {
     fn cell_colors(&mut self, x: u16, y: u16) -> PyResult<Option<CellColors>> {
         self.guarded(|app| {
             app.driver.render();
-            take_pending_error(app.driver.app_mut())?;
+            take_pending_error(app.driver.app_mut().logic_mut())?;
             let Some(style) = app.driver.style_at(x, y) else {
                 return Ok(None);
             };
@@ -6101,10 +6598,11 @@ impl QuiApp {
         open: impl FnOnce(&mut dyn Backend, &mut PyAppLogic) -> PyResult<()>,
     ) -> PyResult<()> {
         self.guarded(|app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             open(backend, app_logic)?;
             app.driver.render();
-            take_pending_error(app.driver.app_mut())?;
+            take_pending_error(app.driver.app_mut().logic_mut())?;
             Ok(())
         })
     }
@@ -6118,11 +6616,12 @@ impl QuiApp {
         close: impl FnOnce(&mut dyn Backend, &mut PyAppLogic) -> bool,
     ) -> PyResult<bool> {
         self.guarded(|app| {
-            let (backend, app_logic) = app.driver.parts_mut();
+            let (backend, app_host) = app.driver.parts_mut();
+            let app_logic = app_host.logic_mut();
             let closed = close(backend, app_logic);
             if closed {
                 app.driver.render();
-                take_pending_error(app.driver.app_mut())?;
+                take_pending_error(app.driver.app_mut().logic_mut())?;
             }
             Ok(closed)
         })
@@ -6203,7 +6702,7 @@ impl QuiApp {
     /// they return, so `step_driver` above already repainted it if needed.
     fn step_once(&mut self) -> PyResult<bool> {
         let running = step_driver(&mut self.driver, &mut self.pending_events);
-        take_pending_error(self.driver.app_mut())?;
+        take_pending_error(self.driver.app_mut().logic_mut())?;
         Ok(running)
     }
 }
@@ -6222,6 +6721,29 @@ fn app_path(kind: &str) -> PyResult<String> {
     resolve_app_path(kind)
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|err| service_error_to_py("app_path", err))
+}
+
+/// Stores one `ChatEvent` the chat reported onto its `chat` descriptor and
+/// returns the updated descriptor --
+/// [`quadraui_binding_core::chat_apply`]. A `chat` is controlled by its app
+/// (it paints exactly the fields it is sent), so the app keeps the descriptor
+/// and runs every write-back event through this rather than copying what each
+/// event writes.
+#[pyfunction]
+fn chat_apply(
+    py: Python<'_>,
+    chat: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let decode = |what: &str, value: &Bound<'_, PyAny>| -> PyResult<serde_json::Value> {
+        pythonize::depythonize(value)
+            .map_err(|err| InvalidDescriptorError::new_err(format!("chat_apply: {what}: {err}")))
+    };
+    let applied = quadraui_binding_core::chat_apply(decode("chat", chat)?, decode("event", event)?)
+        .map_err(|err| InvalidDescriptorError::new_err(format!("chat_apply: {err}")))?;
+    pythonize::pythonize(py, &applied)
+        .map(Bound::unbind)
+        .map_err(|err| InvalidDescriptorError::new_err(format!("chat_apply: {err}")))
 }
 
 /// Sets the app identifier scoping [`app_path`]'s app-scoped kinds --
@@ -6246,6 +6768,21 @@ fn install_crash_handler(cfg: &Bound<'_, PyAny>) -> PyResult<()> {
     })?;
     quadraui_binding_core::install_crash_handler(cfg)
         .map_err(|err| service_error_to_py("install_crash_handler", err))
+}
+
+/// Short, platform-neutral English name for the action `binding`
+/// represents (`quadraui::accelerator::KeyBinding::describe`) -- e.g.
+/// `"Rename"`, `"Move to Trash"` -- for a command palette, verb list, or
+/// status-bar hint. `binding` is a `wire.KeyBinding` value: either one of
+/// the universal variant names (`"Save"`, `"Rename"`, …) or
+/// `{"Literal": "<combo>"}`. Returns `None` for a `Literal` binding, which
+/// has no universal verb name of its own.
+#[pyfunction]
+fn describe_key_binding(binding: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    let binding: KeyBinding = pythonize::depythonize(binding).map_err(|err| {
+        InvalidDescriptorError::new_err(format!("describe_key_binding: invalid binding: {err}"))
+    })?;
+    Ok(binding.describe().map(str::to_string))
 }
 
 /// The compiled extension module (`_quadraui`) that `python/quadraui/__init__.py`
@@ -6274,13 +6811,16 @@ fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<QuiApp>()?;
     m.add_class::<QuiAppWaker>()?;
     m.add_class::<QuiAppActions>()?;
+    m.add_class::<QuiShellControl>()?;
     m.add_class::<QuiShellApp>()?;
     m.add_class::<RenderCtx>()?;
     m.add_class::<code_editor::CodeEditorHandle>()?;
     m.add_function(wrap_pyfunction!(current_ctx, m)?)?;
     m.add_function(wrap_pyfunction!(app_path, m)?)?;
+    m.add_function(wrap_pyfunction!(chat_apply, m)?)?;
     m.add_function(wrap_pyfunction!(set_app_identifier, m)?)?;
     m.add_function(wrap_pyfunction!(install_crash_handler, m)?)?;
+    m.add_function(wrap_pyfunction!(describe_key_binding, m)?)?;
     let py = m.py();
     m.add("QuadrauiError", py.get_type::<QuadrauiError>())?;
     m.add(
@@ -6385,7 +6925,8 @@ mod tests {
     #[test]
     fn guarded_catches_panic_then_poisons() {
         Python::attach(|py| {
-            let mut app = QuiApp::new(10, 10, None, None, false, None).expect("valid dimensions");
+            let mut app =
+                QuiApp::new(10, 10, None, None, false, None, None).expect("valid dimensions");
 
             let panicked: PyResult<()> = app.guarded(|_| panic!("boom"));
             let err = panicked.expect_err("a caught panic must surface as an error");
@@ -6410,7 +6951,8 @@ mod tests {
     #[test]
     fn waker_raises_poisoned_error_on_a_poisoned_app() {
         Python::attach(|py| {
-            let mut app = QuiApp::new(10, 10, None, None, false, None).expect("valid dimensions");
+            let mut app =
+                QuiApp::new(10, 10, None, None, false, None, None).expect("valid dimensions");
 
             let panicked: PyResult<()> = app.guarded(|_| panic!("boom"));
             panicked.expect_err("a caught panic must surface as an error");
@@ -6449,7 +6991,7 @@ mod tests {
                 .unbind();
             (handler, locals.unbind())
         });
-        let mut app = QuiApp::new(10, 10, Some(handler), None, false, None)
+        let mut app = QuiApp::new(10, 10, Some(handler), None, false, None, None)
             .expect("valid width/height/handler");
         let waker = app.waker().expect("app is not poisoned");
 
@@ -6518,7 +7060,7 @@ mod tests {
                 .unbind();
             (handler, callback, locals.unbind())
         });
-        let mut app = QuiApp::new(10, 10, Some(handler), None, false, None)
+        let mut app = QuiApp::new(10, 10, Some(handler), None, false, None, None)
             .expect("valid width/height/handler");
         app.arm_wake_notify(callback);
         let waker = app.waker().expect("app is not poisoned");
@@ -6695,7 +7237,8 @@ mod tests {
     #[test]
     fn tick_handler_returning_false_exits_without_raising() {
         Python::attach(|py| {
-            let mut app = QuiApp::new(10, 10, None, None, false, None).expect("valid dimensions");
+            let mut app =
+                QuiApp::new(10, 10, None, None, false, None, None).expect("valid dimensions");
             let on_tick = py
                 .eval(c"lambda: False", None, None)
                 .expect("lambda literal")
@@ -7030,7 +7573,7 @@ def render():
             };
             let exit_requested = Rc::new(Cell::new(false));
             let logic = NativeAppLogic {
-                inner,
+                inner: AppHost::Plain(Box::new(inner)),
                 exit_requested: exit_requested.clone(),
             };
             let mut driver = TuiDriver::new(logic, 10, 10);
@@ -7069,7 +7612,7 @@ def render():
             };
             let exit_requested = Rc::new(Cell::new(false));
             let logic = NativeAppLogic {
-                inner,
+                inner: AppHost::Plain(Box::new(inner)),
                 exit_requested: exit_requested.clone(),
             };
             let mut driver = TuiDriver::new(logic, 10, 10);
@@ -7095,7 +7638,7 @@ def render():
     #[cfg(any(feature = "gtk", feature = "macos", feature = "win"))]
     fn native_app_logic_for_window_close(inner: PyAppLogic) -> NativeAppLogic {
         NativeAppLogic {
-            inner,
+            inner: AppHost::Plain(Box::new(inner)),
             #[cfg(all(feature = "macos", not(feature = "gtk")))]
             exit_requested: Rc::new(Cell::new(false)),
         }
@@ -7209,7 +7752,8 @@ def render():
     #[test]
     fn render_callback_row_places_children_side_by_side() {
         Python::attach(|py| {
-            let mut app = QuiApp::new(40, 20, None, None, false, None).expect("valid dimensions");
+            let mut app =
+                QuiApp::new(40, 20, None, None, false, None, None).expect("valid dimensions");
             let callback = py
                 .eval(
                     c"lambda: {\"row\": [\
@@ -7297,7 +7841,8 @@ def render():
     #[test]
     fn render_ctx_is_reachable_from_current_ctx_during_render() {
         Python::attach(|py| {
-            let mut app = QuiApp::new(40, 20, None, None, false, None).expect("valid dimensions");
+            let mut app =
+                QuiApp::new(40, 20, None, None, false, None, None).expect("valid dimensions");
             let locals = PyDict::new(py);
             bind_current_ctx(py, &locals);
             py.run(
@@ -7364,7 +7909,8 @@ def render():
     #[test]
     fn render_ctx_measure_methods_raise_once_stale() {
         Python::attach(|py| {
-            let mut app = QuiApp::new(40, 20, None, None, false, None).expect("valid dimensions");
+            let mut app =
+                QuiApp::new(40, 20, None, None, false, None, None).expect("valid dimensions");
             let locals = PyDict::new(py);
             bind_current_ctx(py, &locals);
             py.run(
@@ -7416,7 +7962,7 @@ def render():
             // plain `QuiApp` value every other test in this module uses.
             let app = Py::new(
                 py,
-                QuiApp::new(40, 20, None, None, false, None).expect("valid dimensions"),
+                QuiApp::new(40, 20, None, None, false, None, None).expect("valid dimensions"),
             )
             .expect("wrap QuiApp");
             let locals = PyDict::new(py);
@@ -7505,7 +8051,8 @@ def render():
     #[test]
     fn render_callback_style_key_scopes_an_override_to_its_own_subtree() {
         Python::attach(|py| {
-            let mut app = QuiApp::new(42, 3, None, None, false, None).expect("valid dimensions");
+            let mut app =
+                QuiApp::new(42, 3, None, None, false, None, None).expect("valid dimensions");
             let callback = py
                 .eval(
                     c"lambda: {\"row\": [\
@@ -7578,7 +8125,8 @@ def render():
     #[test]
     fn render_callback_style_key_surface_bg_is_the_alias_a_button_fill_actually_reads() {
         Python::attach(|py| {
-            let mut app = QuiApp::new(60, 3, None, None, false, None).expect("valid dimensions");
+            let mut app =
+                QuiApp::new(60, 3, None, None, false, None, None).expect("valid dimensions");
             let callback = py
                 .eval(
                     c"lambda: {\"row\": [\
@@ -7649,7 +8197,8 @@ def render():
     #[test]
     fn render_callback_row_supports_multiple_instances_of_the_same_kind() {
         Python::attach(|py| {
-            let mut app = QuiApp::new(60, 20, None, None, false, None).expect("valid dimensions");
+            let mut app =
+                QuiApp::new(60, 20, None, None, false, None, None).expect("valid dimensions");
             let callback = py
                 .eval(
                     c"lambda: {\"row\": [\
@@ -7734,7 +8283,7 @@ def handle(event):
                 .unbind();
 
             let width = 40u16;
-            let mut app = QuiApp::new(width, 20, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(width, 20, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
 
             assert!(
@@ -7833,7 +8382,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(60, 20, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(60, 20, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
 
             assert!(
@@ -7938,7 +8487,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("SrcDir")
@@ -8017,7 +8566,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("Item00")
@@ -8103,7 +8652,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 !app.screen_contains("Item00")
@@ -8168,7 +8717,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(60, 20, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(60, 20, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("Beta").expect("render must not raise"),
@@ -8211,7 +8760,8 @@ def handle(event):
     #[test]
     fn tabs_nested_in_split_form_a_tab_group_rendered_side_by_side() {
         Python::attach(|py| {
-            let mut app = QuiApp::new(60, 20, None, None, false, None).expect("valid dimensions");
+            let mut app =
+                QuiApp::new(60, 20, None, None, false, None, None).expect("valid dimensions");
             let callback = py
                 .eval(
                     c"lambda: {'split': {\
@@ -8330,8 +8880,8 @@ def render():
                 .expect("render must be defined")
                 .unbind();
 
-            let mut app =
-                QuiApp::new(60, 20, None, Some(render), false, None).expect("valid dimensions");
+            let mut app = QuiApp::new(60, 20, None, Some(render), false, None, None)
+                .expect("valid dimensions");
 
             assert!(
                 app.screen_contains("Alpha").expect("render must not raise"),
@@ -8385,7 +8935,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("OK").expect("render must not raise"),
@@ -8484,7 +9034,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             let bounds = app
                 .driver
@@ -8547,7 +9097,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("OK").expect("render must not raise"),
@@ -8701,7 +9251,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("OK").expect("render must not raise"),
@@ -8826,7 +9376,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(60, 20, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(60, 20, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("BetaTab")
@@ -8970,7 +9520,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 5, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(40, 5, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("Filter")
@@ -9131,7 +9681,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(60, 5, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(60, 5, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("Columns")
@@ -9269,8 +9819,8 @@ def render():
             // `[ Alpha ]` is 9 cells, `[ Beta ]` is 8 -- 10 cells of width
             // fits exactly one, so Clip would drop `Beta` entirely while
             // Wrap must place it on row 2.
-            let mut app =
-                QuiApp::new(10, 5, None, Some(render), false, None).expect("valid dimensions");
+            let mut app = QuiApp::new(10, 5, None, Some(render), false, None, None)
+                .expect("valid dimensions");
             assert!(
                 app.screen_contains("Alpha").expect("render must not raise"),
                 "the first button must stay on row 1"
@@ -9347,8 +9897,8 @@ def render():
             // drops the trailing-most button ("Drop") first; registering
             // "keep" at priority -1 (lower than "drop"'s default 0) must
             // flip that, dropping "Keep" instead.
-            let mut app =
-                QuiApp::new(14, 3, None, Some(render), false, None).expect("valid dimensions");
+            let mut app = QuiApp::new(14, 3, None, Some(render), false, None, None)
+                .expect("valid dimensions");
             assert!(
                 app.screen_contains("Drop").expect("render must not raise"),
                 "the lower-priority \"keep\" button must be dropped, leaving \"Drop\" painted"
@@ -9420,7 +9970,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("AlphaRow")
@@ -9564,7 +10114,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 20, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(40, 20, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             let screen = app.screen().expect("render must not raise");
             assert!(
@@ -9749,7 +10299,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("BetaRow")
@@ -9881,7 +10431,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("Beta").expect("render must not raise"),
@@ -9997,7 +10547,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("Alpha").expect("render must not raise"),
@@ -10117,7 +10667,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(40, 10, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("Beta").expect("render must not raise"),
@@ -10232,7 +10782,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(60, 20, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(60, 20, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
             assert!(
                 app.screen_contains("File").expect("render must not raise"),
@@ -10404,7 +10954,8 @@ def handle(event):
             .expect("dict lookup")
             .expect("handle must be defined")
             .unbind();
-        let app = QuiApp::new(40, 20, Some(handle), None, false, None).expect("valid dimensions");
+        let app =
+            QuiApp::new(40, 20, Some(handle), None, false, None, None).expect("valid dimensions");
         (app, locals)
     }
 
@@ -10677,7 +11228,7 @@ def handle(event):
                 .expect("handle must be defined")
                 .unbind();
 
-            let mut app = QuiApp::new(60, 20, Some(handle), Some(render), false, None)
+            let mut app = QuiApp::new(60, 20, Some(handle), Some(render), false, None, None)
                 .expect("valid dimensions");
 
             let bar_bounds = app
@@ -10825,7 +11376,8 @@ def handle(event):
     #[test]
     fn handler_queues_show_overlay_via_actions_handle_without_reentrant_borrow() {
         Python::attach(|py| {
-            let mut app = QuiApp::new(40, 20, None, None, false, None).expect("valid dimensions");
+            let mut app =
+                QuiApp::new(40, 20, None, None, false, None, None).expect("valid dimensions");
             let actions = app.actions().expect("app is not poisoned");
 
             let locals = PyDict::new(py);

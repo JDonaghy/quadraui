@@ -557,17 +557,28 @@ class Widget:
 
     @property
     def buttons(self) -> List[ToolbarButton]:
-        """Every action button of a toolbar strip (separators and spacers
-        are not buttons and are skipped)."""
+        """Every action button of a toolbar strip, including those inside a
+        group (separators and spacers are not buttons and are skipped)."""
         if not isinstance(self.descriptor, dict) or "buttons" not in self.descriptor:
             raise TypeError(f"a {self.role!r} widget has no buttons")
         out: List[ToolbarButton] = []
-        for i, entry in enumerate(self.descriptor["buttons"]):
+
+        # A `Group` holds its buttons in `items` (its own `label` names the
+        # group for assistive technology, it is not a button): descend into it.
+        def collect(entry: Any, top: int) -> None:
             if not isinstance(entry, dict):
-                continue
+                return
             for payload in entry.values():
-                if isinstance(payload, dict) and "label" in payload:
-                    out.append(ToolbarButton(self._harness, self.id, i, payload.get("id", ""), payload["label"]))
+                if not isinstance(payload, dict):
+                    continue
+                if isinstance(payload.get("items"), list):
+                    for child in payload["items"]:
+                        collect(child, top)
+                elif "label" in payload:
+                    out.append(ToolbarButton(self._harness, self.id, top, payload.get("id", ""), payload["label"]))
+
+        for i, entry in enumerate(self.descriptor["buttons"]):
+            collect(entry, i)
         return out
 
     @property
@@ -718,9 +729,23 @@ class Harness:
         """Stands in for the app's own render callback so every real paint
         hands this harness the wire tree the app just produced -- queries
         then read exactly what painted, with no second render pass."""
-        self._wire = self._render()
+        main = self._render()
+        # A shell app's sidebar and bottom-panel trees are staged by the same
+        # render; queries see them beside the main tree.
+        regions = [
+            wire
+            for wire in (
+                main,
+                getattr(self.app, "_title_bar_wire", None),
+                getattr(self.app, "_sidebar_wire", None),
+                getattr(self.app, "_bottom_panel_wire", None),
+                getattr(self.app, "_status_bar_wire", None),
+            )
+            if wire is not None
+        ]
+        self._wire = regions if len(regions) > 1 else main
         self._root = None
-        return self._wire
+        return main
 
     def _invalidate(self) -> None:
         self._wire = None
@@ -858,6 +883,22 @@ class Harness:
         position = {"x": float(x), "y": float(y)}
         self.dispatch({"MouseDown": {"button": "Left", "position": position, "modifiers": {}}})
         self.dispatch({"MouseUp": {"button": "Left", "position": position}})
+
+    def drag_at(self, start, end) -> None:
+        """Drags the left button from one cell to another: a press, a move
+        to the target, then the release. A widget that claims the press
+        sees every step; the engine delivers the move and release to it
+        wherever they land."""
+        sx, sy = float(start[0]), float(start[1])
+        ex, ey = float(end[0]), float(end[1])
+        self.dispatch({"MouseDown": {"button": "Left", "position": {"x": sx, "y": sy}, "modifiers": {}}})
+        self.dispatch({"MouseMoved": {"position": {"x": ex, "y": ey}, "buttons": {"left": True}}})
+        self.dispatch({"MouseUp": {"button": "Left", "position": {"x": ex, "y": ey}}})
+
+    def scroll_at(self, x: float, y: float, dy: float, dx: float = 0.0) -> None:
+        """Turns the scroll wheel over one cell; positive `dy` scrolls up,
+        as on every backend."""
+        self.dispatch({"Scroll": {"position": {"x": float(x), "y": float(y)}, "delta": {"x": float(dx), "y": float(dy)}}})
 
     def click_text(self, text: str, *, nth: int = 0) -> None:
         """Clicks the middle of where `text` painted on the frame -- the

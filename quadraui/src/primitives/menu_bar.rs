@@ -2315,7 +2315,7 @@ mod widget_contract_tests {
     /// through [`crate::a11y::route_widget_action`] opens the menu the
     /// cursor sits on — the same `UiEvent::MenuActivated` a pointer click
     /// on that item produces. The pointer leg (TuiDriver) asserts the
-    /// same event in `tests/widget_contract_menus_event_parity.rs`.
+    /// same event in `tests/tui_widgets_a/widget_contract_menus_event_parity.rs`.
     #[test]
     fn route_widget_action_click_matches_the_parity_event() {
         let bar = MenuBar {

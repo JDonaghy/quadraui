@@ -188,7 +188,7 @@ impl Demo for ComboBoxDemo {
         // `quadraui::FormEvent`'s own doc comments document for that
         // `ComboBox*` variant — the same one every `ComboBox` host
         // (`examples/common/form_combo_box.rs`,
-        // `tests/widget_contract_combo_box.rs`) applies.
+        // `tests/tui_widgets_a/widget_contract_combo_box.rs`) applies.
         match form_event.clone() {
             FormEvent::ComboBoxTextChanged { value, .. } => {
                 self.last_action = format!("typing {value:?}");

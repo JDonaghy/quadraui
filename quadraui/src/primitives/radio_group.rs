@@ -111,6 +111,13 @@ pub struct RadioGroup {
     /// to gate cursor movement.
     #[serde(default)]
     pub focused: bool,
+    /// Lay the options out on one row, left to right, instead of stacking
+    /// them one per row — `( ) SQLite  (•) Postgres  ( ) MySQL`. Each
+    /// option is as wide as its marker plus its label, separated by a
+    /// small gap; keyboard and pointer selection are unchanged. Default
+    /// `false` (the vertical stack).
+    #[serde(default)]
+    pub inline: bool,
 }
 
 impl RadioGroup {
@@ -125,6 +132,7 @@ impl RadioGroup {
             options,
             selected: None,
             focused: false,
+            inline: false,
         }
     }
 
@@ -262,13 +270,69 @@ impl RadioGroupLayout {
 // [`RadioGroup::handle_key`]/[`RadioGroup::select`] plus the per-option
 // keyboard focus [`crate::interactive::FocusSpec::Children`] declares.
 
+/// Gap between two inline options on a pixel surface, as a fraction of the
+/// row height.
+const INLINE_GAP_ROW_FRACTION: f32 = 0.75;
+/// Gap between two inline options on a cell grid, in columns.
+const INLINE_GAP_CELLS: f32 = 2.0;
+/// Gap between a pixel option's marker and its label — the offset
+/// [`native_surface_paint::paint_resolved`] places the label at.
+const MARKER_LABEL_GAP_PX: f32 = 6.0;
+/// Diameter of the round marker on a pixel surface for a row `row_height`
+/// tall: a compact ring (about two thirds of the row, at least 10px)
+/// rather than a row-high disc.
+pub(crate) fn pixel_marker_size(row_height: f32) -> f32 {
+    (row_height * 0.65).max(10.0).min(row_height.max(0.0))
+}
+
+/// Width of a cell option's `"(•) "` marker.
+const CELL_MARKER_COLS: f32 = 4.0;
+
+/// Lay `group`'s options out on one row, each `width_of(option)` wide and
+/// `height` tall, `gap` apart, starting at `bounds`'s top-left and clipped
+/// to its right edge.
+fn inline_layout(
+    group: &RadioGroup,
+    bounds: Rect,
+    height: f32,
+    gap: f32,
+    width_of: impl Fn(&RadioOption) -> f32,
+) -> RadioGroupLayout {
+    let mut items = Vec::with_capacity(group.options.len());
+    let mut x = bounds.x;
+    let right = bounds.x + bounds.width;
+    for option in &group.options {
+        let width = width_of(option).min((right - x).max(0.0));
+        items.push(Rect::new(
+            x,
+            bounds.y,
+            width,
+            height.min(bounds.height.max(0.0)),
+        ));
+        x += width_of(option) + gap;
+    }
+    RadioGroupLayout { bounds, items }
+}
+
 /// Resolve `group`'s layout for a pixel surface: one row per option,
-/// `row_height` tall (the caller's resolved chrome line height).
+/// `row_height` tall (the caller's resolved chrome line height) — or, for
+/// an [`RadioGroup::inline`] group, one row of options as wide as their
+/// marker plus `text_width(label)`.
 pub(crate) fn pixel_radio_group_layout(
     group: &RadioGroup,
     row_height: f32,
     rect: Rect,
+    text_width: &dyn Fn(&str) -> f32,
 ) -> RadioGroupLayout {
+    if group.inline {
+        return inline_layout(
+            group,
+            rect,
+            row_height,
+            row_height * INLINE_GAP_ROW_FRACTION,
+            |o| pixel_inline_option_width(o, row_height, text_width),
+        );
+    }
     group.layout(rect, |_option: &RadioOption| RadioOptionMeasure {
         width: rect.width,
         height: row_height,
@@ -276,12 +340,44 @@ pub(crate) fn pixel_radio_group_layout(
 }
 
 /// Resolve `group`'s layout for a cell grid: one whole-cell row per
-/// option — the cell-grid twin of [`pixel_radio_group_layout`].
+/// option — the cell-grid twin of [`pixel_radio_group_layout`]; an
+/// [`RadioGroup::inline`] group packs its `"(•) label"` options on one
+/// row, two columns apart.
 pub(crate) fn cell_radio_group_layout(group: &RadioGroup, rect: Rect) -> RadioGroupLayout {
+    if group.inline {
+        return inline_layout(group, rect, 1.0, INLINE_GAP_CELLS, cell_inline_option_width);
+    }
     group.layout(rect, |_option: &RadioOption| RadioOptionMeasure {
         width: rect.width,
         height: 1.0,
     })
+}
+
+/// Columns one inline option occupies on a cell grid: the `"(•) "` marker
+/// plus its label.
+pub(crate) fn cell_inline_option_width(option: &RadioOption) -> f32 {
+    CELL_MARKER_COLS + crate::text_util::display_width(&option.label) as f32
+}
+
+/// Pixel width one inline option occupies: the marker (a `row_height`
+/// square), the marker/label gap and the label.
+pub(crate) fn pixel_inline_option_width(
+    option: &RadioOption,
+    row_height: f32,
+    text_width: &dyn Fn(&str) -> f32,
+) -> f32 {
+    pixel_marker_size(row_height) + MARKER_LABEL_GAP_PX + text_width(&option.label)
+}
+
+/// Gap between inline options for a given pixel row height.
+pub(crate) fn pixel_inline_gap(row_height: f32) -> f32 {
+    row_height * INLINE_GAP_ROW_FRACTION
+}
+
+/// Gap between inline options on a cell grid.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub(crate) const fn cell_inline_gap() -> f32 {
+    INLINE_GAP_CELLS
 }
 
 impl crate::primitive::Primitive for RadioGroup {
@@ -317,6 +413,22 @@ impl crate::primitive::Primitive for RadioGroup {
             crate::primitive::Units::Cells => (1.0, 4.0),
             _ => (ctx.line_height, 1.5 * ctx.line_height),
         };
+        if self.inline {
+            let (gap, marker) = match ctx.units() {
+                crate::primitive::Units::Cells => (INLINE_GAP_CELLS, CELL_MARKER_COLS),
+                _ => (
+                    pixel_inline_gap(ctx.line_height),
+                    pixel_marker_size(ctx.line_height) + MARKER_LABEL_GAP_PX,
+                ),
+            };
+            let labels: f32 = self
+                .options
+                .iter()
+                .map(|opt| marker + ctx.text_width(&opt.label, crate::FontRole::Chrome))
+                .sum();
+            let gaps = gap * (self.options.len() - 1) as f32;
+            return crate::NaturalSize::new(Some(labels + gaps), Some(row_height));
+        }
         let widest_label = self
             .options
             .iter()
@@ -331,7 +443,9 @@ impl crate::primitive::Primitive for RadioGroup {
     fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> RadioGroupLayout {
         match ctx.units() {
             crate::primitive::Units::Cells => cell_radio_group_layout(self, rect),
-            _ => pixel_radio_group_layout(self, ctx.line_height, rect),
+            _ => pixel_radio_group_layout(self, ctx.line_height, rect, &|t| {
+                ctx.text_width(t, crate::FontRole::Chrome)
+            }),
         }
     }
 
@@ -622,7 +736,7 @@ pub(crate) mod cell_paint {
 ))]
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
-    use super::{RadioGroup, RadioGroupLayout, RadioOption, RadioOptionMeasure};
+    use super::{RadioGroup, RadioGroupLayout};
     use crate::backend::PressableVisual;
     use crate::event::Rect;
     use crate::paint_surface::PaintSurface;
@@ -646,9 +760,8 @@ pub(crate) mod native_surface_paint {
         hovered: Option<usize>,
         pressed: Option<usize>,
     ) -> RadioGroupLayout {
-        let layout = group.layout(rect, |_option: &RadioOption| RadioOptionMeasure {
-            width: rect.width,
-            height: row_height,
+        let layout = super::pixel_radio_group_layout(group, row_height, rect, &|t| {
+            surface.surface_measure_text(t).0
         });
         paint_resolved(group, &layout, surface, theme, hovered, pressed);
         layout
@@ -693,21 +806,29 @@ pub(crate) mod native_surface_paint {
                     PressableVisual::Resting => resting_marker,
                 }
             };
-            let marker_size = item.height.min(item.width).max(0.0);
-            let marker_rect = Rect::new(item.x, item.y, marker_size, marker_size);
+            // A compact ring centred in the row; a selected option adds an
+            // inner dot, the usual radio-button look.
+            let marker_size = super::pixel_marker_size(item.height).min(item.width);
+            let marker_rect = Rect::new(
+                item.x,
+                item.y + ((item.height - marker_size) / 2.0).max(0.0),
+                marker_size,
+                marker_size,
+            );
+            surface.surface_stroke_rounded_rect(marker_rect, marker_size / 2.0, marker_color, 1.5);
             if selected {
-                surface.surface_fill_rounded_rect(marker_rect, marker_size / 2.0, marker_color);
-            } else {
-                surface.surface_stroke_rounded_rect(
-                    marker_rect,
-                    marker_size / 2.0,
-                    marker_color,
-                    1.0,
+                let dot = (marker_size * 0.5).round();
+                let dot_rect = Rect::new(
+                    marker_rect.x + (marker_size - dot) / 2.0,
+                    marker_rect.y + (marker_size - dot) / 2.0,
+                    dot,
+                    dot,
                 );
+                surface.surface_fill_rounded_rect(dot_rect, dot / 2.0, marker_color);
             }
 
             if !option.label.is_empty() {
-                let label_x = item.x + marker_size + 4.0;
+                let label_x = item.x + marker_size + super::MARKER_LABEL_GAP_PX;
                 let label_rect = Rect::new(
                     label_x,
                     item.y,
@@ -729,6 +850,7 @@ pub(crate) mod native_surface_paint {
         use super::*;
         use crate::backend::ImagePaintResult;
         use crate::event::{Point, Viewport};
+        use crate::primitives::radio_group::{RadioOption, RadioOptionMeasure};
         use crate::types::{Color, WidgetId};
         use crate::Image;
 
@@ -987,6 +1109,49 @@ mod tests {
         assert_eq!(g.selected, None);
         assert!(!g.focused);
         assert_eq!(g.options.len(), 3);
+    }
+
+    /// An `inline` group on a cell grid packs its `"(•) label"` options
+    /// on one row, two columns apart, and a hit on each lands on its own
+    /// index.
+    #[test]
+    fn inline_cell_layout_packs_options_on_one_row() {
+        let mut g = RadioGroup::new(
+            WidgetId::new("g"),
+            vec![
+                RadioOption::new(WidgetId::new("a"), "SQLite"),
+                RadioOption::new(WidgetId::new("b"), "MySQL"),
+            ],
+        );
+        g.inline = true;
+        let layout = cell_radio_group_layout(&g, Rect::new(2.0, 1.0, 40.0, 1.0));
+        assert_eq!(layout.items[0], Rect::new(2.0, 1.0, 10.0, 1.0));
+        assert_eq!(layout.items[1], Rect::new(14.0, 1.0, 9.0, 1.0));
+        assert_eq!(
+            layout.hit_test(crate::event::Point::new(15.0, 1.0)),
+            RadioGroupHit::Option(1)
+        );
+    }
+
+    /// On a pixel surface each inline option is its marker (a row-height
+    /// square), the marker/label gap and the measured label.
+    #[test]
+    fn inline_pixel_layout_sizes_each_option_from_its_label() {
+        let mut g = RadioGroup::new(
+            WidgetId::new("g"),
+            vec![
+                RadioOption::new(WidgetId::new("a"), "ab"),
+                RadioOption::new(WidgetId::new("b"), "abcd"),
+            ],
+        );
+        g.inline = true;
+        let layout = pixel_radio_group_layout(&g, 20.0, Rect::new(0.0, 0.0, 400.0, 20.0), &|t| {
+            t.chars().count() as f32 * 8.0
+        });
+        let marker = pixel_marker_size(20.0) + MARKER_LABEL_GAP_PX;
+        assert_eq!(layout.items[0].width, marker + 16.0);
+        assert_eq!(layout.items[1].x, marker + 16.0 + 15.0);
+        assert_eq!(layout.items[1].width, marker + 32.0);
     }
 
     #[test]
@@ -1365,7 +1530,7 @@ mod contract_tests {
     /// routed through [`crate::a11y::route_widget_action`] produces the
     /// exact same [`crate::UiEvent`] a direct [`Interactive::handle`]
     /// call with the same `RoutedEvent::Action` does. The TUI
-    /// mouse-click leg lives in `tests/widget_contract_radio_group.rs`.
+    /// mouse-click leg lives in `tests/tui_widgets_b/widget_contract_radio_group.rs`.
     #[test]
     fn route_widget_action_click_matches_direct_interactive_handle() {
         let g = group();

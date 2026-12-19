@@ -112,11 +112,83 @@ pub enum KeyBinding {
     Replace,
     Quit,
 
+    // ── File-manager verbs (render platform-appropriately) ─────────────
+    /// Rename the selected item.
+    Rename,
+    /// Move the selected item to the trash/recycle bin (soft delete, not
+    /// permanent).
+    MoveToTrash,
+    /// Show the selected item's properties/info panel.
+    Properties,
+    /// Navigate to the previous location in history.
+    NavigateBack,
+    /// Navigate to the parent folder.
+    NavigateUp,
+    /// Open the selected item (enter a folder, launch a file).
+    OpenItem,
+    /// Reload the current view from disk.
+    Refresh,
+    /// Open a new tab.
+    NewTab,
+    /// Close the current tab.
+    CloseTab,
+    /// Switch to the next tab.
+    NextTab,
+    /// Switch to the previous tab.
+    PrevTab,
+    /// Create a new folder in the current location.
+    NewFolder,
+    /// Focus the address/location bar for direct path entry.
+    GoToLocation,
+    /// Show or hide hidden (dotfile) items.
+    ToggleHidden,
+
     /// App-specific binding. Parser accepts **both** vim-style
     /// (`<C-S-t>`) and plus-style (`Ctrl+Shift+T`) input; first character
     /// determines which parser runs. See
     /// [`parse_key_binding`] for the grammar.
     Literal(String),
+}
+
+impl KeyBinding {
+    /// Short, platform-neutral English name for the action a universal
+    /// binding represents — for a command palette, verb list, or
+    /// status-bar hint, never a key combo (use [`render_binding`] for
+    /// that). `None` for [`KeyBinding::Literal`], which has no universal
+    /// verb name: the app that chose the binding owns its own label (see
+    /// [`Accelerator::label`]).
+    pub fn describe(&self) -> Option<&'static str> {
+        match self {
+            KeyBinding::Save => Some("Save"),
+            KeyBinding::Open => Some("Open"),
+            KeyBinding::New => Some("New"),
+            KeyBinding::Close => Some("Close"),
+            KeyBinding::Copy => Some("Copy"),
+            KeyBinding::Cut => Some("Cut"),
+            KeyBinding::Paste => Some("Paste"),
+            KeyBinding::Undo => Some("Undo"),
+            KeyBinding::Redo => Some("Redo"),
+            KeyBinding::SelectAll => Some("Select All"),
+            KeyBinding::Find => Some("Find"),
+            KeyBinding::Replace => Some("Replace"),
+            KeyBinding::Quit => Some("Quit"),
+            KeyBinding::Rename => Some("Rename"),
+            KeyBinding::MoveToTrash => Some("Move to Trash"),
+            KeyBinding::Properties => Some("Properties"),
+            KeyBinding::NavigateBack => Some("Back"),
+            KeyBinding::NavigateUp => Some("Up a Folder"),
+            KeyBinding::OpenItem => Some("Open"),
+            KeyBinding::Refresh => Some("Refresh"),
+            KeyBinding::NewTab => Some("New Tab"),
+            KeyBinding::CloseTab => Some("Close Tab"),
+            KeyBinding::NextTab => Some("Next Tab"),
+            KeyBinding::PrevTab => Some("Previous Tab"),
+            KeyBinding::NewFolder => Some("New Folder"),
+            KeyBinding::GoToLocation => Some("Go to Location"),
+            KeyBinding::ToggleHidden => Some("Show Hidden Items"),
+            KeyBinding::Literal(_) => None,
+        }
+    }
 }
 
 /// A declared accelerator: its stable ID, the keys that trigger it, the
@@ -304,6 +376,20 @@ pub fn parse_binding(b: &KeyBinding) -> Option<ParsedBinding> {
         KeyBinding::Find => parse_key_binding("<C-f>"),
         KeyBinding::Replace => parse_key_binding("<C-h>"),
         KeyBinding::Quit => parse_key_binding("<C-q>"),
+        KeyBinding::Rename => parse_key_binding("<F2>"),
+        KeyBinding::MoveToTrash => parse_key_binding("<Delete>"),
+        KeyBinding::Properties => parse_key_binding("<A-Enter>"),
+        KeyBinding::NavigateBack => parse_key_binding("<A-Left>"),
+        KeyBinding::NavigateUp => parse_key_binding("<A-Up>"),
+        KeyBinding::OpenItem => parse_key_binding("<Enter>"),
+        KeyBinding::Refresh => parse_key_binding("<F5>"),
+        KeyBinding::NewTab => parse_key_binding("<C-t>"),
+        KeyBinding::CloseTab => parse_key_binding("<C-w>"),
+        KeyBinding::NextTab => parse_key_binding("<C-Tab>"),
+        KeyBinding::PrevTab => parse_key_binding("<C-S-Tab>"),
+        KeyBinding::NewFolder => parse_key_binding("<C-S-n>"),
+        KeyBinding::GoToLocation => parse_key_binding("<C-l>"),
+        KeyBinding::ToggleHidden => parse_key_binding("<C-h>"),
     }
 }
 
@@ -358,6 +444,20 @@ pub fn render_binding(b: &KeyBinding, platform: Platform) -> String {
         KeyBinding::Find => platform.fmt_mod_letter("Ctrl", "F"),
         KeyBinding::Replace => platform.fmt_mod_letter("Ctrl", "H"),
         KeyBinding::Quit => platform.fmt_mod_letter("Ctrl", "Q"),
+        KeyBinding::Rename => render_literal("<F2>", platform),
+        KeyBinding::MoveToTrash => render_literal("<Delete>", platform),
+        KeyBinding::Properties => render_literal("<A-Enter>", platform),
+        KeyBinding::NavigateBack => render_literal("<A-Left>", platform),
+        KeyBinding::NavigateUp => render_literal("<A-Up>", platform),
+        KeyBinding::OpenItem => render_literal("<Enter>", platform),
+        KeyBinding::Refresh => render_literal("<F5>", platform),
+        KeyBinding::NewTab => platform.fmt_mod_letter("Ctrl", "T"),
+        KeyBinding::CloseTab => platform.fmt_mod_letter("Ctrl", "W"),
+        KeyBinding::NextTab => platform.fmt_mod_letter("Ctrl", "Tab"),
+        KeyBinding::PrevTab => platform.fmt_mod_shift_letter("Ctrl", "Tab"),
+        KeyBinding::NewFolder => platform.fmt_mod_shift_letter("Ctrl", "N"),
+        KeyBinding::GoToLocation => platform.fmt_mod_letter("Ctrl", "L"),
+        KeyBinding::ToggleHidden => platform.fmt_mod_letter("Ctrl", "H"),
         KeyBinding::Literal(s) => render_literal(s, platform),
     }
 }
@@ -786,6 +886,107 @@ mod tests {
     #[test]
     fn parse_binding_empty_literal_is_none() {
         assert!(parse_binding(&KeyBinding::Literal(String::new())).is_none());
+    }
+
+    #[test]
+    fn file_manager_verbs_all_parse_to_a_binding() {
+        // Every new universal variant resolves to a real `ParsedBinding` —
+        // none of them should silently fall through to `None`, the way an
+        // unparseable `Literal` would.
+        for b in [
+            KeyBinding::Rename,
+            KeyBinding::MoveToTrash,
+            KeyBinding::Properties,
+            KeyBinding::NavigateBack,
+            KeyBinding::NavigateUp,
+            KeyBinding::OpenItem,
+            KeyBinding::Refresh,
+            KeyBinding::NewTab,
+            KeyBinding::CloseTab,
+            KeyBinding::NextTab,
+            KeyBinding::PrevTab,
+            KeyBinding::NewFolder,
+            KeyBinding::GoToLocation,
+            KeyBinding::ToggleHidden,
+        ] {
+            assert!(
+                parse_binding(&b).is_some(),
+                "{b:?} should resolve to a ParsedBinding"
+            );
+        }
+    }
+
+    #[test]
+    fn file_manager_verbs_resolve_to_their_documented_default() {
+        assert_eq!(
+            parse_binding(&KeyBinding::Rename),
+            parse_key_binding("<F2>")
+        );
+        assert_eq!(
+            parse_binding(&KeyBinding::MoveToTrash),
+            parse_key_binding("<Delete>")
+        );
+        assert_eq!(
+            parse_binding(&KeyBinding::NavigateUp),
+            parse_key_binding("<A-Up>")
+        );
+        assert_eq!(
+            parse_binding(&KeyBinding::NewFolder),
+            parse_key_binding("<C-S-n>")
+        );
+        assert_eq!(
+            parse_binding(&KeyBinding::ToggleHidden),
+            parse_key_binding("<C-h>")
+        );
+    }
+
+    #[test]
+    fn render_binding_renders_every_file_manager_verb_on_every_platform() {
+        // No variant should panic or fall through unrendered on any
+        // platform, macOS included (where `fmt_mod_letter`/
+        // `fmt_mod_shift_letter` swap in the Cmd glyph).
+        for b in [
+            KeyBinding::Rename,
+            KeyBinding::MoveToTrash,
+            KeyBinding::Properties,
+            KeyBinding::NavigateBack,
+            KeyBinding::NavigateUp,
+            KeyBinding::OpenItem,
+            KeyBinding::Refresh,
+            KeyBinding::NewTab,
+            KeyBinding::CloseTab,
+            KeyBinding::NextTab,
+            KeyBinding::PrevTab,
+            KeyBinding::NewFolder,
+            KeyBinding::GoToLocation,
+            KeyBinding::ToggleHidden,
+        ] {
+            for platform in [
+                Platform::Macos,
+                Platform::Windows,
+                Platform::Linux,
+                Platform::Tui,
+            ] {
+                assert!(!render_binding(&b, platform).is_empty());
+            }
+        }
+        assert_eq!(render_binding(&KeyBinding::Rename, Platform::Tui), "F2");
+        assert_eq!(
+            render_binding(&KeyBinding::NewFolder, Platform::Macos),
+            "⌘⇧N"
+        );
+        assert_eq!(
+            render_binding(&KeyBinding::NewFolder, Platform::Linux),
+            "Ctrl+Shift+N"
+        );
+    }
+
+    #[test]
+    fn describe_names_every_universal_variant_and_nothing_for_literal() {
+        assert_eq!(KeyBinding::Rename.describe(), Some("Rename"));
+        assert_eq!(KeyBinding::MoveToTrash.describe(), Some("Move to Trash"));
+        assert_eq!(KeyBinding::Save.describe(), Some("Save"));
+        assert_eq!(KeyBinding::Literal("<C-p>".into()).describe(), None);
     }
 
     #[test]

@@ -36,18 +36,24 @@
 mod cmdline;
 mod keys;
 
-use quadraui_editor::{execute_line, EditorHost, VimKeymap, VsCodeKeymap};
+use quadraui_editor::{execute_line, Document, EditorHost, VimKeymap, VsCodeKeymap};
 use quadraui_editor::{Editor as Session, ExState, Keymap, UndoKind, View as SessionView, ViewId};
+#[cfg(feature = "syntax")]
+use quadraui_syntax::{Syntax, SyntaxLanguage};
 use quadraui_text::{Edit, Effect, Pos, Range, Selection, Selections};
 
 use super::node::{widget, Node};
 use crate::behaviour::scroll::ensure_visible;
 use crate::event::{Key, NamedKey, Rect, UiEvent};
 use crate::interactive::PointerKind;
+#[cfg(feature = "syntax")]
+use crate::primitives::editor::Style;
 use crate::primitives::editor::{
     CursorPos, CursorShape, Editor, EditorCursor, EditorEvent, EditorHit, EditorLine,
     EditorSelection, EditorStyledSpan, SelectionKind,
 };
+#[cfg(feature = "syntax")]
+use crate::theme::Theme;
 use crate::types::Modifiers;
 use crate::types::WidgetId;
 
@@ -122,6 +128,13 @@ pub struct EditorWidget {
     /// separate semantic events (a `:w`-style "command" vs. this
     /// "host_command") tells them apart by which of the two it came from.
     host_commands: Vec<(String, Vec<String>)>,
+    /// The palette [`EditorWidget::with_language`] maps a
+    /// [`quadraui_syntax::Syntax`] scope name through, when the document
+    /// carries one and no [`EditorWidget::with_highlighter`] override is
+    /// set — see [`EditorWidget::with_theme`]. `Theme::default`'s dark
+    /// palette until an app sets its own.
+    #[cfg(feature = "syntax")]
+    theme: Theme,
 }
 
 /// One input for an [`EditorWidget`], reported by its
@@ -197,10 +210,43 @@ impl EditorHost for Host {
 }
 
 impl EditorWidget {
-    /// A session on `text` driven by `keymap`, addressed as `id`.
+    /// A session on `text` driven by `keymap`, addressed as `id`, with a
+    /// linear undo history (`u`/`<C-r>` only; a fresh edit after an undo
+    /// discards whatever was undone) — see
+    /// [`EditorWidget::new_with_undo_kind`] to pick
+    /// [`UndoKind::Tree`] instead.
     pub fn new(id: &str, text: &str, keymap: Box<dyn Keymap>) -> Self {
+        Self::new_with_undo_kind(id, text, keymap, UndoKind::Linear)
+    }
+
+    /// A session on `text` driven by `keymap`, addressed as `id`, with
+    /// `undo_kind` as the document's undo backend.
+    ///
+    /// [`UndoKind::Linear`] is [`EditorWidget::new`]'s default and stays
+    /// the right choice for most apps: `u`/`<C-r>` already behave the way
+    /// most editors do, and each step costs one buffer+marks snapshot —
+    /// the same cost either backend pays, just kept only for the live
+    /// branch instead of every branch ever committed. [`UndoKind::Tree`]
+    /// keeps every branch reachable (an edit made after undoing no longer
+    /// discards the undone future — see
+    /// [`quadraui_editor::Document::undo_tree_jump_to`], which the
+    /// built-in `:`-prompt's `:earlier`/`:later` step-count form is built
+    /// on), at the cost of one such snapshot per abandoned branch too,
+    /// retained for as long as the document stays open — worth it for an
+    /// app that wants that history, but on a very large buffer a reason
+    /// to stay with `Linear` unless the app actually uses it. `u`/`<C-r>`
+    /// (vim) and `Ctrl-Z`/`Ctrl-Y` (VS Code) behave identically under
+    /// either, since both route through [`quadraui_editor::Document::undo`]/
+    /// [`quadraui_editor::Document::redo`], which only differ in which
+    /// backend they step.
+    pub fn new_with_undo_kind(
+        id: &str,
+        text: &str,
+        keymap: Box<dyn Keymap>,
+        undo_kind: UndoKind,
+    ) -> Self {
         let mut session = Session::new();
-        let document = session.open_document(text, UndoKind::Linear);
+        let document = session.open_document(text, undo_kind);
         let view = session.new_view(document, keymap);
         Self::from_session(id, session, view)
     }
@@ -229,15 +275,53 @@ impl EditorWidget {
             search: None,
             auto_prompt: true,
             host_commands: Vec::new(),
+            #[cfg(feature = "syntax")]
+            theme: Theme::default(),
         }
     }
 
-    /// Sets the function that computes each line's syntax spans.
+    /// Sets the function that computes each line's syntax spans. Takes
+    /// precedence over [`EditorWidget::with_language`] when both are set —
+    /// an app with its own highlighter (LSP semantic tokens, say) is never
+    /// second-guessed by the tree-sitter one.
     pub fn with_highlighter(
         mut self,
         highlighter: impl Fn(usize, &str) -> Vec<EditorStyledSpan> + 'static,
     ) -> Self {
         self.highlighter = Some(Box::new(highlighter));
+        self
+    }
+
+    /// Attaches tree-sitter syntax highlighting for `language` to the
+    /// session's document (see [`quadraui_syntax::Syntax`]): every
+    /// [`EditorWidget::descriptor`] built afterwards carries that
+    /// document's own per-line highlight spans, each one's scope name
+    /// (`"keyword"`, `"string"`, …) mapped to a colour through
+    /// [`EditorWidget::with_theme`]'s [`Theme`] (see
+    /// [`syntax_scope_color`]) — never a literal colour. Edits, undo/redo
+    /// and [`EditorWidget::set_text`] keep the attached tree in sync
+    /// automatically; [`quadraui_editor::Document::attach_syntax`] (and
+    /// the sync `quadraui-editor` already wires into every edit path) does
+    /// the work, this only calls it. [`EditorWidget::with_highlighter`]
+    /// overrides this when both are set.
+    #[cfg(feature = "syntax")]
+    pub fn with_language(mut self, language: SyntaxLanguage) -> Self {
+        let doc_id = self.session.view(self.view).map(SessionView::document);
+        if let Some(doc_id) = doc_id {
+            if let Some(doc) = self.session.document_mut(doc_id) {
+                doc.attach_syntax(Syntax::new_for_language(language));
+            }
+        }
+        self
+    }
+
+    /// Sets the [`Theme`] [`EditorWidget::with_language`] maps syntax
+    /// scope names through (`Theme::default`'s dark palette until this is
+    /// called). Call again whenever the app's own theme changes — the
+    /// widget keeps no live link to it, only the last value passed here.
+    #[cfg(feature = "syntax")]
+    pub fn with_theme(mut self, theme: Theme) -> Self {
+        self.theme = theme;
         self
     }
 
@@ -402,8 +486,8 @@ impl EditorWidget {
                     self.scroll_to_cursor();
                     return Vec::new();
                 }
-                if let Some(undo) = self.history_step(&key, mods) {
-                    self.step_history(undo);
+                if let Some(undo) = self.vscode_history_step(&key, mods) {
+                    self.vscode_step_history(undo);
                     self.scroll_to_cursor();
                     return Vec::new();
                 }
@@ -431,33 +515,21 @@ impl EditorWidget {
         unhandled
     }
 
-    /// Whether `key` is the keymap's undo (`Some(true)`) or redo
-    /// (`Some(false)`) binding: `u`/`Ctrl-R` in vim's Normal mode,
-    /// `Ctrl-Z` and `Ctrl-Y`/`Ctrl-Shift-Z` in VS Code. Neither keymap's
-    /// grammar has these yet, so the widget runs them against the
-    /// document's own undo history.
-    ///
-    /// Vim's branch only fires when the engine isn't already mid
-    /// multi-key command or count prefix (`fu`'s `u` is the find target
-    /// for `f`, not a request to undo; `3u` is "undo 3 times" once the
-    /// grammar grows a count, not one undo with `3` discarded) — see
-    /// [`quadraui_editor::View::has_pending_normal_input`].
-    fn history_step(&self, key: &Key, mods: Modifiers) -> Option<bool> {
+    /// Whether `key` is VS Code's undo (`Some(true)`) or redo
+    /// (`Some(false)`) binding — `Ctrl-Z` and `Ctrl-Y`/`Ctrl-Shift-Z`.
+    /// `quadraui-edit`'s `EditEngine` has no undo/redo key of its own, so
+    /// the widget runs these straight against the document's own undo
+    /// history. Vim's `u`/`Ctrl-R`/`U` need no such seam: `VimEngine`
+    /// binds them itself and answers with `Effect::Undo`/`Effect::Redo`,
+    /// which `quadraui_editor::Editor::apply_effects` already handles —
+    /// this widget never sees them.
+    fn vscode_history_step(&self, key: &Key, mods: Modifiers) -> Option<bool> {
         let Key::Char(c) = key else {
             return None;
         };
         let c = c.to_ascii_lowercase();
-        let plain = !(mods.ctrl || mods.alt || mods.cmd);
         let ctrl = (mods.ctrl || mods.cmd) && !mods.alt;
-        let vim_pending = self
-            .session_view()
-            .is_some_and(|v| v.has_pending_normal_input());
         match self.keymap_name() {
-            "vim" if !vim_pending && matches!(self.mode_label(), "" | "Normal") => match c {
-                'u' if plain => Some(true),
-                'r' if ctrl && !mods.shift => Some(false),
-                _ => None,
-            },
             "vscode" => match c {
                 'z' if ctrl => Some(!mods.shift),
                 'y' if ctrl && !mods.shift => Some(false),
@@ -704,9 +776,52 @@ impl EditorWidget {
         self.search.as_ref().map(|(pattern, _)| pattern.clone())
     }
 
+    /// `doc`'s attached [`quadraui_syntax::Syntax`] highlights, one entry
+    /// per document line, each already mapped through [`Self::theme`] to
+    /// an [`EditorStyledSpan`] — or `None` when [`Self::with_highlighter`]
+    /// overrides it, no `Syntax` is attached, or the `syntax` feature is
+    /// off. See [`Self::descriptor`], the only caller — computed once per
+    /// descriptor build, not once per line (re-extracting a tree-sitter
+    /// capture set is whole-document work).
+    #[cfg(feature = "syntax")]
+    fn syntax_lines(&self, doc: &Document) -> Option<Vec<Vec<EditorStyledSpan>>> {
+        if self.highlighter.is_some() {
+            return None;
+        }
+        let syntax = doc.syntax()?;
+        Some(
+            syntax
+                .line_highlights()
+                .into_iter()
+                .map(|line| {
+                    line.into_iter()
+                        .map(|h| EditorStyledSpan {
+                            start_byte: h.start_byte,
+                            end_byte: h.end_byte,
+                            style: Style {
+                                fg: syntax_scope_color(&h.scope, &self.theme),
+                                bg: None,
+                                bold: false,
+                                italic: false,
+                                font_scale: 1.0,
+                            },
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+
+    #[cfg(not(feature = "syntax"))]
+    fn syntax_lines(&self, _doc: &Document) -> Option<Vec<Vec<EditorStyledSpan>>> {
+        None
+    }
+
     /// Undoes (`undo`) or redoes one step of the document's history and
-    /// pulls the selections back inside the restored text.
-    fn step_history(&mut self, undo: bool) {
+    /// pulls the selections back inside the restored text — VS Code's own
+    /// `Ctrl-Z`/`Ctrl-Y`/`Ctrl-Shift-Z` path; see
+    /// [`Self::vscode_history_step`].
+    fn vscode_step_history(&mut self, undo: bool) {
         let Some(doc_id) = self.session_view().map(|v| v.document()) else {
             return;
         };
@@ -872,7 +987,17 @@ impl EditorWidget {
     }
 
     fn scroll_by(&mut self, lines: isize) {
-        let last = self.line_count() - 1;
+        // `scroll_top` indexes the wrap/fold row plan, which has more
+        // rows than buffer lines once wrap is on, so the clamp has to
+        // use the plan's own length or the last wrapped rows are
+        // unreachable by wheel/scrollbar.
+        let Some(view) = self.session.view(self.view) else {
+            return;
+        };
+        let last = match self.session.document(view.document()) {
+            Some(doc) => view.visible_rows(doc).len().saturating_sub(1),
+            None => self.line_count().saturating_sub(1),
+        };
         if let Some(view) = self.session.view_mut(self.view) {
             let top = view.scroll_top().saturating_add_signed(lines).min(last);
             let left = view.scroll_left();
@@ -882,13 +1007,38 @@ impl EditorWidget {
 
     /// Scrolls just far enough to show the primary cursor.
     fn scroll_to_cursor(&mut self) {
-        let Some(view) = self.session.view_mut(self.view) else {
+        // `scroll_top` is an index into the wrap/fold row plan, not a
+        // buffer line, so the head has to be resolved through the same
+        // plan `descriptor`/`View::hit_test` use before comparing it
+        // against `scroll_top` — otherwise a wrapped line above the
+        // cursor pushes its visual row past the buffer-line count
+        // `ensure_visible` expects and the view stops following it.
+        let Some(view) = self.session.view(self.view) else {
+            return;
+        };
+        let Some(doc) = self.session.document(view.document()) else {
             return;
         };
         let head = view.selections().primary().head;
         let (rows, cols) = view.viewport_size();
-        let top = ensure_visible(view.scroll_top(), rows, head.line);
-        let left = ensure_visible(view.scroll_left(), cols, head.col);
+        let rows_plan = view.visible_rows(doc);
+        let head_row = quadraui_editor::view::row_index_for(&rows_plan, head.line, head.col);
+        let wrap = view.wrap();
+        let scroll_top = view.scroll_top();
+        let scroll_left = view.scroll_left();
+        let head_col = head.col;
+
+        let Some(view) = self.session.view_mut(self.view) else {
+            return;
+        };
+        let top = ensure_visible(scroll_top, rows, head_row);
+        // A wrapped row already fits the viewport's width, so there is
+        // nothing to scroll horizontally while wrap is on.
+        let left = if wrap {
+            0
+        } else {
+            ensure_visible(scroll_left, cols, head_col)
+        };
         view.set_scroll(top, left);
     }
 
@@ -901,68 +1051,61 @@ impl EditorWidget {
         let Some(doc) = self.session.document(view.document()) else {
             return editor;
         };
-        let total = doc.line_count().max(1);
-        let top = view.scroll_top().min(total - 1);
+        // The row plan this view's wrap/fold state resolves to — one
+        // entry per wrap segment of a visible line, or one entry
+        // standing in for a whole closed fold. With wrap off it's one
+        // row per buffer line, so `top`/`total_lines` below carry the
+        // same meaning they always did; with wrap on, [`CellSurface`]
+        // consumers get one [`EditorLine`] per visual row instead of
+        // silently losing every line past the first wrapped one.
+        let rows_plan = view.visible_rows(doc);
+        let total_rows = rows_plan.len().max(1);
+        let top = view.scroll_top().min(total_rows - 1);
         let (rows, _) = view.viewport_size();
         let primary = *view.selections().primary();
         let digits = self.gutter_cells().saturating_sub(1);
         // The open search prompt's own in-progress text, or the last
         // submitted search once it's closed — what every visible line's
-        // `spans` highlights alongside `self.highlighter`'s own, below.
+        // `spans` highlights alongside `self.highlighter`'s/the attached
+        // `Syntax`'s own, below.
         let search_pattern = self.highlight_pattern();
+        // Computed once for the whole visible range, not per line:
+        // `Syntax::line_highlights` re-extracts captures over the whole
+        // document's text every call, so calling it from inside the
+        // `map` below would make building this descriptor quadratic in
+        // line count. `None` when there's no attached `Syntax` (or the
+        // `syntax` feature is off), or an explicit `with_highlighter`
+        // overrides it.
+        let syntax_lines = self.syntax_lines(doc);
         // The view's viewport size is the last placed size an input
         // reported, and none has before the first one; the primitive
         // clips whatever falls past its rect, so a floor of rows keeps a
         // tall first frame full.
-        editor.lines = (top..total.min(top + rows.max(MIN_ROWS)))
-            .map(|idx| {
-                let raw = doc.line(idx).unwrap_or_default();
-                let text = raw.trim_end_matches('\n');
-                EditorLine {
-                    raw_text: text.to_string(),
-                    gutter_text: if self.line_numbers {
-                        format!("{:>digits$} ", idx + 1)
-                    } else {
-                        String::new()
-                    },
-                    spans: {
-                        let mut spans = self
-                            .highlighter
-                            .as_ref()
-                            .map_or_else(Vec::new, |h| h(idx, text));
-                        if let Some(pattern) = &search_pattern {
-                            spans.extend(cmdline::match_spans(quadraui_editor::line_matches(
-                                doc, idx, pattern,
-                            )));
-                        }
-                        spans
-                    },
-                    line_idx: idx,
-                    is_current_line: idx == primary.head.line,
-                    is_fold_header: false,
-                    folded_line_count: 0,
-                    git_diff: None,
-                    diff_status: None,
-                    diagnostics: Vec::new(),
-                    spell_errors: Vec::new(),
-                    is_breakpoint: false,
-                    is_conditional_bp: false,
-                    is_dap_current: false,
-                    is_wrap_continuation: false,
-                    segment_col_offset: 0,
-                    annotation: None,
-                    annotation_runs: Vec::new(),
-                    ghost_suffix: None,
-                    is_ghost_continuation: false,
-                    indent_guides: Vec::new(),
-                    colorcolumns: Vec::new(),
-                }
+        let end = total_rows.min(top + rows.max(MIN_ROWS));
+        editor.lines = rows_plan[top..end]
+            .iter()
+            .map(|row| {
+                self.editor_line_for_row(
+                    doc,
+                    row,
+                    digits,
+                    primary.head.line,
+                    &search_pattern,
+                    &syntax_lines,
+                )
             })
             .collect();
-        editor.total_lines = total;
+        editor.total_lines = total_rows;
         editor.scroll_top = top;
-        editor.scroll_left = view.scroll_left();
-        editor.max_col = (0..total).map(|l| self.line_len(l)).max().unwrap_or(0);
+        // A wrapped line has nothing to scroll horizontally — every
+        // visual row already fits the viewport's own width.
+        editor.scroll_left = if view.wrap() { 0 } else { view.scroll_left() };
+        editor.max_col = if view.wrap() {
+            0
+        } else {
+            let total = doc.line_count().max(1);
+            (0..total).map(|l| self.line_len(l)).max().unwrap_or(0)
+        };
         editor.gutter_char_width = self.gutter_cells();
         editor.is_active = true;
         editor.cursorline = true;
@@ -982,10 +1125,17 @@ impl EditorWidget {
         } else {
             CursorShape::Bar
         };
+        // Resolves a buffer position to the visual row showing it and
+        // its column within that row's own segment — the same lookup
+        // `SessionView::hit_test`/`move_visual_line` use, over the same
+        // plan, so a wrapped line's cursor/selection lands on the right
+        // visual row instead of the buffer line's first segment.
         let on_screen = |pos: Pos| {
-            (pos.line >= top && pos.line < top + editor.lines.len()).then(|| CursorPos {
-                view_line: pos.line - top,
-                col: pos.col,
+            let idx = quadraui_editor::view::row_index_for(&rows_plan, pos.line, pos.col);
+            let row = rows_plan.get(idx)?;
+            (idx >= top && idx < end).then(|| CursorPos {
+                view_line: idx - top,
+                col: pos.col.saturating_sub(row.seg_start),
             })
         };
         editor.cursor = on_screen(primary.head).map(|pos| EditorCursor {
@@ -1004,6 +1154,136 @@ impl EditorWidget {
                 .extend(selection_of(sel, visual, |l| self.line_len(l)));
         }
         editor
+    }
+
+    /// Builds one [`EditorLine`] for `row` of `doc`'s wrap/fold row plan:
+    /// a fold header shows its whole line standing in for the hidden
+    /// body below it, and a wrap segment shows just its own slice of the
+    /// buffer line's text, with the highlighter/syntax/search spans
+    /// computed over the full line clipped and shifted onto it.
+    fn editor_line_for_row(
+        &self,
+        doc: &Document,
+        row: &quadraui_editor::view::VisualRow,
+        digits: usize,
+        current_line: usize,
+        search_pattern: &Option<String>,
+        syntax_lines: &Option<Vec<Vec<EditorStyledSpan>>>,
+    ) -> EditorLine {
+        let raw = doc.line(row.line).unwrap_or_default();
+        let text = raw.trim_end_matches('\n');
+        let char_count = text.chars().count();
+        let seg_start = row.seg_start.min(char_count);
+        let seg_end = row.seg_end.clamp(seg_start, char_count);
+        let is_wrap_continuation = !row.is_fold_header && seg_start > 0;
+
+        let full_spans = {
+            let mut spans = self
+                .highlighter
+                .as_ref()
+                .map_or_else(Vec::new, |h| h(row.line, text));
+            if let Some(line_spans) = syntax_lines.as_ref().and_then(|lines| lines.get(row.line)) {
+                spans.extend(line_spans.iter().cloned());
+            }
+            if let Some(pattern) = search_pattern {
+                spans.extend(cmdline::match_spans(quadraui_editor::line_matches(
+                    doc, row.line, pattern,
+                )));
+            }
+            spans
+        };
+
+        let (segment_text, spans) = if seg_start == 0 && seg_end == char_count {
+            (text.to_string(), full_spans)
+        } else {
+            let char_bytes = char_byte_offsets(text);
+            let start_byte = char_bytes[seg_start];
+            let end_byte = char_bytes[seg_end];
+            let segment_text = text[start_byte..end_byte].to_string();
+            let spans = full_spans
+                .into_iter()
+                .filter_map(|span| {
+                    let start = span.start_byte.max(start_byte);
+                    let end = span.end_byte.min(end_byte);
+                    (start < end).then_some(EditorStyledSpan {
+                        start_byte: start - start_byte,
+                        end_byte: end - start_byte,
+                        style: span.style,
+                    })
+                })
+                .collect();
+            (segment_text, spans)
+        };
+
+        EditorLine {
+            raw_text: segment_text,
+            gutter_text: if self.line_numbers && !is_wrap_continuation {
+                format!("{:>digits$} ", row.line + 1)
+            } else {
+                String::new()
+            },
+            spans,
+            line_idx: row.line,
+            is_current_line: row.line == current_line,
+            is_fold_header: row.is_fold_header,
+            folded_line_count: row.folded_line_count,
+            git_diff: None,
+            diff_status: None,
+            diagnostics: Vec::new(),
+            spell_errors: Vec::new(),
+            is_breakpoint: false,
+            is_conditional_bp: false,
+            is_dap_current: false,
+            is_wrap_continuation,
+            segment_col_offset: seg_start,
+            annotation: None,
+            annotation_runs: Vec::new(),
+            ghost_suffix: None,
+            is_ghost_continuation: false,
+            indent_guides: Vec::new(),
+            colorcolumns: Vec::new(),
+        }
+    }
+}
+
+/// `text`'s char boundaries as byte offsets, one entry per char plus a
+/// final entry for `text.len()` — so char index `i` (up to and including
+/// `text.chars().count()`) maps to byte offset `offsets[i]` in O(1),
+/// letting a wrap segment's `[seg_start, seg_end)` char range slice
+/// `text` and translate byte-offset spans onto it without re-scanning.
+fn char_byte_offsets(text: &str) -> Vec<usize> {
+    let mut offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    offsets.push(text.len());
+    offsets
+}
+
+/// Maps a [`quadraui_syntax::Syntax`] highlight scope — the query's
+/// capture name (`"keyword"`, `"string"`, `"function.call"`, …; see
+/// `quadraui_syntax::SyntaxLanguage::query_source`) — to a colour on
+/// `theme`.
+///
+/// `quadraui::Theme` carries no per-token syntax field of its own (see
+/// [`Theme::from_vscode_json`]'s own doc for why: those stay app-side),
+/// so each scope picks the closest-fitting *generic* field rather than a
+/// literal colour — this is the "theme path" [`EditorWidget::with_language`]
+/// promises instead of [`EditorWidget::with_highlighter`]'s free-form
+/// per-span colour. Only the segment before a `.` matters (`"keyword.control"`
+/// -> `"keyword"`, `"function.call"` -> `"function"`): the query's finer
+/// sub-captures have no finer-grained `Theme` field to tell them apart
+/// from their base category. An unrecognised base falls back to
+/// `theme.foreground`, same as plain text.
+#[cfg(feature = "syntax")]
+fn syntax_scope_color(scope: &str, theme: &Theme) -> crate::types::Color {
+    match scope.split('.').next().unwrap_or(scope) {
+        "keyword" => theme.accent_fg,
+        "string" | "regex" => theme.match_fg,
+        "comment" => theme.muted_fg,
+        "number" | "boolean" | "constant" => theme.warning_fg,
+        "type" => theme.link_fg,
+        "function" | "macro" | "method" => theme.header_fg,
+        "attribute" | "lifetime" | "module" => theme.accent_fg,
+        "operator" | "punctuation" | "escape" => theme.muted_fg,
+        _ => theme.foreground,
     }
 }
 
@@ -1218,19 +1498,51 @@ mod tests {
     }
 
     #[test]
-    fn vim_count_prefix_is_not_stolen_as_undo() {
-        // A bare count prefix (`3`) must still reach the engine as part
-        // of the next command instead of being discarded by an
-        // intercepted `u`.
+    fn vim_count_prefix_reaches_the_engines_own_counted_undo() {
+        // A count prefix (`3`) reaches `VimEngine` as part of the next
+        // command rather than being discarded by some other interceptor
+        // — `u` is the engine's own binding, so `3u` really does ask for
+        // three undos, clamped at the oldest change already reached.
         let mut ed = EditorWidget::vim("e", "hello");
         ed.update(key('x'));
         assert_eq!(ed.text(), "ello");
         ed.update(key('3'));
         ed.update(key('u'));
-        // The vim grammar has no `u` motion of its own, so `3u` is simply
-        // an unrecognized Normal-mode command — the point is that the
-        // widget's undo binding did not fire and swallow the `x`.
-        assert_eq!(ed.text(), "ello", "3u must not undo the x");
+        assert_eq!(ed.text(), "hello", "3u undoes the x, clamped at the start");
+    }
+
+    #[test]
+    fn vim_h_reads_the_views_real_scroll_position_after_a_wheel_scroll() {
+        // A mouse wheel moves `View::scroll_top` outside any key the vim
+        // engine sees (`EditorWidget::scroll_by`). `H` must read that real
+        // position back, not whatever the engine last set for itself
+        // (which starts at `0`).
+        let text = (0..50)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut ed = EditorWidget::vim("e", &text);
+        ed.set_viewport_size(10, 80);
+        ed.scroll_by(20);
+        if let Some(view) = ed.session.view_mut(ed.view) {
+            view.set_selections(Selections::cursor(Pos::new(25, 0)));
+        }
+        assert_eq!(ed.session_view().unwrap().scroll_top(), 20);
+
+        ed.update(key('H'));
+        assert_eq!(
+            ed.selections().expect("view").primary().head.line,
+            20,
+            "H should land on the window's real top row"
+        );
+
+        // `zz` moves the engine's own viewport; the view's `scroll_top`
+        // must pick it up afterwards instead of staying frozen where the
+        // wheel last left it — centering line 20 in a 10-row window
+        // lands at 16.
+        ed.update(key('z'));
+        ed.update(key('z'));
+        assert_eq!(ed.session_view().unwrap().scroll_top(), 16);
     }
 
     #[test]
@@ -1245,6 +1557,97 @@ mod tests {
         assert_eq!((cursor.pos.view_line, cursor.pos.col), (0, 0));
         assert_eq!(cursor.shape, CursorShape::Bar);
         assert!(d.selection.is_none());
+    }
+
+    #[test]
+    fn descriptor_wraps_a_long_line_into_segments_when_wrap_is_on() {
+        let mut ed =
+            EditorWidget::vscode("e", "aaaaaaaaaabbbbbbbbbb\nshort").with_line_numbers(false);
+        let view_id = ed.view_id();
+        {
+            let view = ed.session_mut().view_mut(view_id).expect("view");
+            view.set_wrap(true);
+            view.set_viewport_size(50, 10);
+        }
+        let d = ed.descriptor(Rect::default());
+        // Line 0 wraps into two 10-char segments, then line 1 is its own row.
+        assert_eq!(d.lines.len(), 3);
+        assert_eq!(d.total_lines, 3);
+
+        assert_eq!(d.lines[0].raw_text, "aaaaaaaaaa");
+        assert_eq!(d.lines[0].line_idx, 0);
+        assert!(!d.lines[0].is_wrap_continuation);
+        assert_eq!(d.lines[0].segment_col_offset, 0);
+
+        assert_eq!(d.lines[1].raw_text, "bbbbbbbbbb");
+        assert_eq!(d.lines[1].line_idx, 0);
+        assert!(d.lines[1].is_wrap_continuation);
+        assert_eq!(d.lines[1].segment_col_offset, 10);
+        // The continuation row carries no line number of its own.
+        assert_eq!(d.lines[1].gutter_text, "");
+
+        assert_eq!(d.lines[2].raw_text, "short");
+        assert_eq!(d.lines[2].line_idx, 1);
+        assert!(!d.lines[2].is_wrap_continuation);
+    }
+
+    #[test]
+    fn descriptor_cursor_lands_on_the_segment_under_it_when_wrapped() {
+        let mut ed = EditorWidget::vscode("e", "aaaaaaaaaabbbbbbbbbb").with_line_numbers(false);
+        let view_id = ed.view_id();
+        {
+            let view = ed.session_mut().view_mut(view_id).expect("view");
+            view.set_wrap(true);
+            view.set_viewport_size(50, 10);
+            view.set_selections(Selections::cursor(Pos::new(0, 13)));
+        }
+        let d = ed.descriptor(Rect::default());
+        let cursor = d.cursor.expect("cursor");
+        // Buffer column 13 is 3 chars into the second visual segment.
+        assert_eq!((cursor.pos.view_line, cursor.pos.col), (1, 3));
+    }
+
+    #[test]
+    fn descriptor_does_not_wrap_when_wrap_is_off() {
+        let ed = EditorWidget::vscode("e", "aaaaaaaaaabbbbbbbbbb").with_line_numbers(false);
+        let d = ed.descriptor(Rect::default());
+        assert_eq!(d.lines.len(), 1);
+        assert_eq!(d.lines[0].raw_text, "aaaaaaaaaabbbbbbbbbb");
+        assert!(!d.lines[0].is_wrap_continuation);
+    }
+
+    #[test]
+    fn scroll_to_cursor_follows_a_wrapped_cursor_past_the_viewport_in_visual_rows() {
+        // Ten lines that each wrap into two rows: the cursor on buffer
+        // line 8 sits at visual row 16, well past a 10-row viewport
+        // measured in buffer lines. `scroll_to_cursor` has to resolve
+        // the cursor through the same row plan `descriptor` uses, or it
+        // compares a visual row against a buffer-line scroll_top and
+        // never scrolls.
+        let text = (0..10)
+            .map(|_| "a".repeat(20))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut ed = EditorWidget::vscode("e", &text).with_line_numbers(false);
+        let view_id = ed.view_id();
+        {
+            let view = ed.session_mut().view_mut(view_id).expect("view");
+            view.set_wrap(true);
+            view.set_viewport_size(10, 10);
+            view.set_selections(Selections::cursor(Pos::new(8, 0)));
+        }
+        ed.scroll_to_cursor();
+        let top = ed.session_view().unwrap().scroll_top();
+        assert_eq!(
+            top, 7,
+            "scroll_top should land the cursor's visual row (16) in the last row of a 10-row window"
+        );
+
+        let d = ed.descriptor(Rect::default());
+        assert!(
+            d.cursor.is_some(),
+            "the cursor must be on-screen after scroll_to_cursor, not clipped out of the window"
+        );
     }
 
     #[test]
@@ -1399,6 +1802,57 @@ mod tests {
     }
 
     #[test]
+    fn earlier_and_later_cross_an_abandoned_branch_under_tree_undo() {
+        let mut ed = EditorWidget::new_with_undo_kind(
+            "e",
+            "",
+            Box::new(VimKeymap::new(Default::default())),
+            UndoKind::Tree,
+        );
+        ed.update(key('i'));
+        ed.update(key('a'));
+        press(&mut ed, NamedKey::Escape);
+        assert_eq!(ed.text(), "a");
+
+        ed.update(key(':'));
+        type_str(&mut ed, "earlier 1");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.text(), "");
+
+        // A fresh edit from the shared root abandons the "a" branch.
+        ed.update(key('i'));
+        ed.update(key('b'));
+        press(&mut ed, NamedKey::Escape);
+        assert_eq!(ed.text(), "b");
+
+        // `:earlier 1` still crosses into "a" — the branch a plain `u`
+        // from "b" (whose tree parent is the shared root) cannot reach.
+        ed.update(key(':'));
+        type_str(&mut ed, "earlier 1");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.text(), "a");
+
+        ed.update(key(':'));
+        type_str(&mut ed, "later 1");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.text(), "b");
+    }
+
+    #[test]
+    fn linear_undo_kind_is_still_the_new_constructors_default() {
+        let vim = EditorWidget::vim("e", "hi");
+        let vscode = EditorWidget::vscode("e", "hi");
+        let plain = EditorWidget::new("e", "hi", Box::new(VimKeymap::new(Default::default())));
+        for ed in [vim, vscode, plain] {
+            let doc_id = ed.session_view().unwrap().document();
+            assert_eq!(
+                ed.session().document(doc_id).unwrap().undo_kind(),
+                UndoKind::Linear
+            );
+        }
+    }
+
+    #[test]
     fn escape_cancels_the_command_line_without_running_it() {
         let mut ed = EditorWidget::vim("e", "foo");
         ed.update(key(':'));
@@ -1539,5 +1993,96 @@ mod tests {
         assert_eq!(ed.prompt_kind(), None, "the built-in trigger is off");
         ed.open_command_line();
         assert_eq!(ed.prompt_kind(), Some(PromptKind::Command));
+    }
+
+    #[cfg(feature = "syntax")]
+    mod with_language {
+        use super::*;
+
+        const RUST_SAMPLE: &str = "fn main() {\n    let s = \"hi\";\n}\n";
+
+        fn rust_editor(text: &str) -> EditorWidget {
+            EditorWidget::vim("e", text).with_language(SyntaxLanguage::Rust)
+        }
+
+        #[test]
+        fn colours_keywords_and_strings_through_the_theme() {
+            let ed = rust_editor(RUST_SAMPLE);
+            let theme = Theme::default();
+            let d = ed.descriptor(Rect::default());
+
+            let fn_span = d.lines[0]
+                .spans
+                .iter()
+                .find(|s| (s.start_byte, s.end_byte) == (0, 2))
+                .expect("`fn` highlighted");
+            assert_eq!(fn_span.style.fg, theme.accent_fg, "keyword colour");
+
+            let let_span = d.lines[1]
+                .spans
+                .iter()
+                .find(|s| (s.start_byte, s.end_byte) == (4, 7))
+                .expect("`let` highlighted");
+            assert_eq!(let_span.style.fg, theme.accent_fg, "keyword colour");
+
+            // `    let s = "hi";` — the quoted string (with its quotes) is
+            // bytes 12..16.
+            let string_span = d.lines[1]
+                .spans
+                .iter()
+                .find(|s| (s.start_byte, s.end_byte) == (12, 16))
+                .expect("string literal highlighted");
+            assert_eq!(string_span.style.fg, theme.match_fg, "string colour");
+            assert_ne!(
+                string_span.style.fg, fn_span.style.fg,
+                "keyword and string are distinct colours"
+            );
+        }
+
+        #[test]
+        fn with_highlighter_overrides_the_attached_syntax() {
+            let ed = rust_editor(RUST_SAMPLE).with_highlighter(|_, _| Vec::new());
+            let d = ed.descriptor(Rect::default());
+            assert!(
+                d.lines[0].spans.is_empty(),
+                "an explicit highlighter wins over the attached Syntax"
+            );
+        }
+
+        #[test]
+        fn set_text_reparses_to_match_a_fresh_widget_on_the_same_text() {
+            let mut ed = rust_editor(RUST_SAMPLE);
+            let replaced = "fn other() -> i32 {\n    42\n}\n";
+            ed.set_text(replaced);
+            let after = ed.descriptor(Rect::default()).lines;
+            let fresh = rust_editor(replaced).descriptor(Rect::default()).lines;
+            assert_eq!(
+                after, fresh,
+                "set_text's reparse must match a from-scratch parse"
+            );
+        }
+
+        #[test]
+        fn typing_then_undo_restores_the_original_spans() {
+            let mut ed = rust_editor(RUST_SAMPLE);
+            let before = ed.descriptor(Rect::default()).lines;
+
+            for c in "ix".chars() {
+                ed.update(key(c));
+            }
+            ed.update(EditorInput::key(
+                Key::Named(NamedKey::Escape),
+                Modifiers::default(),
+            ));
+            assert_eq!(ed.text(), format!("x{RUST_SAMPLE}"));
+            ed.update(key('u'));
+            assert_eq!(ed.text(), RUST_SAMPLE);
+
+            let after = ed.descriptor(Rect::default()).lines;
+            assert_eq!(
+                before, after,
+                "undo must restore the original highlight spans, not just the text"
+            );
+        }
     }
 }

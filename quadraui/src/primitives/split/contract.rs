@@ -140,12 +140,26 @@ fn handle_drag(
                     None => Handled::Consumed,
                 },
                 None => {
-                    if let Some((_, direction)) = hit(point) {
-                        cx.set_cursor(resize_cursor(direction));
+                    // Off the divider (but still over this widget) the
+                    // resize hint must be taken back, or it sticks.
+                    match hit(point) {
+                        Some((_, direction)) => cx.set_cursor(resize_cursor(direction)),
+                        None => cx.set_cursor(PointerShape::Default),
                     }
                     Handled::Ignored
                 }
             }
+        }
+        RoutedEvent::Pointer {
+            kind: PointerKind::Leave,
+            ..
+        } => {
+            // The pointer left the widget: restore the arrow unless a
+            // drag still owns the cursor.
+            if dragging.is_none() {
+                cx.set_cursor(PointerShape::Default);
+            }
+            Handled::Ignored
         }
         RoutedEvent::Pointer {
             kind: PointerKind::Up(MouseButton::Left),

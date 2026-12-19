@@ -62,8 +62,8 @@ use quadraui::primitive::{DynWidget, LayoutCtx, Primitive, Size};
 use quadraui::primitives::canvas::native_surface_paint;
 use quadraui::{
     A11yChild, A11yInfo, A11yPrimitive, Canvas, CanvasEvent, CanvasHit, CanvasLayout, CanvasRegion,
-    CanvasState, DrawOp, EventCx, FocusSpec, Handled, Interactive, Key, KeyEvent, NaturalSize,
-    PaintSurface, Point, PointerKind, Rect, RoutedEvent, Theme, WidgetId,
+    CanvasState, DrawOp, EventCx, FocusSpec, Handled, Interactive, Key, KeyEvent, Modifiers,
+    MouseButton, NaturalSize, PaintSurface, Point, PointerKind, Rect, RoutedEvent, Theme, WidgetId,
 };
 
 /// The widget kind a `"scripted_widget"` layout-tree leaf names. Registered
@@ -260,8 +260,73 @@ pub struct ScriptedA11y {
 pub enum ScriptedInputEvent {
     /// A declared region was clicked or double-clicked.
     Canvas(CanvasEvent),
+    /// A raw pointer gesture inside the widget: a button going down, the
+    /// pointer moving while that gesture is held, or the button coming
+    /// up. See [`ScriptedPointer`] for how a drag is started.
+    Pointer(ScriptedPointer),
+    /// A scroll-wheel gesture over the widget.
+    Wheel(ScriptedWheel),
     /// A key was pressed while this widget held focus.
     Key(Key),
+}
+
+/// Which step of a pointer gesture a [`ScriptedPointer`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum ScriptedPointerPhase {
+    /// A button went down inside the widget.
+    Down,
+    /// The pointer moved while a drag this widget started is held.
+    Move,
+    /// The button of a drag this widget started was released.
+    Up,
+}
+
+/// The per-widget state of a [`ScriptedPrimitive`]: the canvas's hover
+/// state and whether the script owns the drag in progress.
+#[derive(Debug, Default, Clone)]
+pub struct ScriptedGesture {
+    canvas: CanvasState,
+    dragging: bool,
+}
+
+/// A raw pointer event delivered to [`ScriptWidget::on_event`], with `x`/`y`
+/// relative to the widget's top-left (the frame its display list is drawn
+/// in).
+///
+/// A `Down` is always delivered. When the script answers `true` the widget
+/// captures the pointer, so the following `Move`s and the final `Up`
+/// reach it even when the pointer leaves its bounds: that is how a script
+/// builds drag-to-pan. A `Move` or `Up` with no drag in progress is not
+/// delivered, and a script that answers `false` to `Down` sees no drag.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct ScriptedPointer {
+    /// Which step of the gesture this is.
+    pub phase: ScriptedPointerPhase,
+    /// The button that went down, moved with, or was released.
+    pub button: MouseButton,
+    /// Horizontal position inside the widget.
+    pub x: f32,
+    /// Vertical position inside the widget.
+    pub y: f32,
+    /// Modifier keys held during the gesture.
+    pub mods: Modifiers,
+}
+
+/// A scroll-wheel event delivered to [`ScriptWidget::on_event`]. Answering
+/// `true` consumes it, so the wheel does not also scroll a surface behind
+/// the widget.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct ScriptedWheel {
+    /// Horizontal scroll delta.
+    pub dx: f32,
+    /// Vertical scroll delta.
+    pub dy: f32,
+    /// Horizontal position of the cursor inside the widget.
+    pub x: f32,
+    /// Vertical position of the cursor inside the widget.
+    pub y: f32,
+    /// Modifier keys held during the gesture.
+    pub mods: Modifiers,
 }
 
 /// The script-side callback boundary [`ScriptedPrimitive`] wraps. A real
@@ -618,8 +683,10 @@ impl<W: ScriptWidget> Primitive for ScriptedPrimitive<W> {
 }
 
 impl<W: ScriptWidget + 'static> Interactive for ScriptedPrimitive<W> {
-    /// The painted canvas's own gesture state.
-    type State = CanvasState;
+    /// The painted canvas's own gesture state, plus whether the script
+    /// claimed the drag a press started. Kept per widget id by the runtime,
+    /// so it outlives the per-frame rebuild of this primitive.
+    type State = ScriptedGesture;
     /// The region event the painted canvas reports, delivered to the app
     /// as the same [`quadraui::UiEvent::Canvas`] a `Canvas` leaf produces.
     type Action = CanvasEvent;
@@ -643,6 +710,12 @@ impl<W: ScriptWidget + 'static> Interactive for ScriptedPrimitive<W> {
     ///   [`CanvasEvent::RegionDoubleClicked`] and hands that same event to
     ///   [`ScriptWidget::on_event`]; on bare canvas it is ignored and never
     ///   reaches the script.
+    /// - **Raw pointer**: a press is also delivered as a
+    ///   [`ScriptedPointer`] `Down`. If the script consumes it the widget
+    ///   captures the pointer and delivers the `Move`s and the `Up` of
+    ///   that drag; see [`ScriptedPointer`].
+    /// - **Wheel** is delivered as a [`ScriptedWheel`]; a consumed one
+    ///   stops there, an unconsumed one travels on.
     /// - **Hover** resolves through the same canvas, which reports
     ///   [`CanvasEvent::RegionHovered`] whenever the region under the
     ///   pointer changes. Hover never reaches the script.
@@ -653,25 +726,85 @@ impl<W: ScriptWidget + 'static> Interactive for ScriptedPrimitive<W> {
     /// Whenever the script reports an event consumed, the host repaints.
     fn handle(
         &self,
-        state: &mut CanvasState,
+        state: &mut ScriptedGesture,
         event: &RoutedEvent,
         layout: &ScriptedLayout,
         cx: &mut EventCx,
     ) -> Handled<CanvasEvent> {
         match event {
-            RoutedEvent::Pointer { kind, .. } => {
-                let Some((canvas, _)) = self.canvas() else {
-                    return Handled::Ignored;
+            RoutedEvent::Pointer {
+                kind, local, mods, ..
+            } => {
+                let raw = |phase, button| {
+                    ScriptedInputEvent::Pointer(ScriptedPointer {
+                        phase,
+                        button,
+                        x: local.x,
+                        y: local.y,
+                        mods: *mods,
+                    })
                 };
-                let canvas_layout = canvas.layout(layout.rect);
-                let handled = Interactive::handle(&canvas, state, event, &canvas_layout, cx);
-                let press = matches!(kind, PointerKind::Down(_) | PointerKind::DoubleClick(_));
-                if let (true, Handled::Event(region_event)) = (press, &handled) {
-                    if self.deliver(ScriptedInputEvent::Canvas(region_event.clone())) {
+                if state.dragging {
+                    match kind {
+                        PointerKind::Move => {
+                            if self.deliver(raw(ScriptedPointerPhase::Move, MouseButton::Left)) {
+                                cx.request_redraw();
+                            }
+                            return Handled::Consumed;
+                        }
+                        PointerKind::Up(button) => {
+                            state.dragging = false;
+                            cx.release_pointer();
+                            self.deliver(raw(ScriptedPointerPhase::Up, *button));
+                            cx.request_redraw();
+                            return Handled::Consumed;
+                        }
+                        _ => {}
+                    }
+                }
+                let mut handled = Handled::Ignored;
+                if let Some((canvas, _)) = self.canvas() {
+                    let canvas_layout = canvas.layout(layout.rect);
+                    handled =
+                        Interactive::handle(&canvas, &mut state.canvas, event, &canvas_layout, cx);
+                    let press = matches!(kind, PointerKind::Down(_) | PointerKind::DoubleClick(_));
+                    if let (true, Handled::Event(region_event)) = (press, &handled) {
+                        if self.deliver(ScriptedInputEvent::Canvas(region_event.clone())) {
+                            cx.request_redraw();
+                        }
+                    }
+                }
+                if let PointerKind::Down(button) = kind {
+                    if self.deliver(raw(ScriptedPointerPhase::Down, *button)) {
+                        state.dragging = true;
+                        cx.capture_pointer();
                         cx.request_redraw();
+                        if handled.is_ignored() {
+                            handled = Handled::Consumed;
+                        }
                     }
                 }
                 handled
+            }
+            RoutedEvent::Wheel {
+                dx,
+                dy,
+                local,
+                mods,
+            } => {
+                let consumed = self.deliver(ScriptedInputEvent::Wheel(ScriptedWheel {
+                    dx: *dx,
+                    dy: *dy,
+                    x: local.x,
+                    y: local.y,
+                    mods: *mods,
+                }));
+                if consumed {
+                    cx.request_redraw();
+                    Handled::Consumed
+                } else {
+                    Handled::Ignored
+                }
             }
             RoutedEvent::Key(KeyEvent { key, .. }) => {
                 if self.deliver(ScriptedInputEvent::Key(key.clone())) {
@@ -694,6 +827,7 @@ mod tests {
     #[derive(Default)]
     struct TestHost {
         redraw: bool,
+        captured: bool,
     }
 
     impl EventHost for TestHost {
@@ -710,8 +844,12 @@ mod tests {
             _sub: Option<quadraui::interactive::SubTarget>,
         ) {
         }
-        fn capture_pointer(&mut self, _id: &WidgetId) {}
-        fn release_pointer(&mut self) {}
+        fn capture_pointer(&mut self, _id: &WidgetId) {
+            self.captured = true;
+        }
+        fn release_pointer(&mut self) {
+            self.captured = false;
+        }
         fn set_cursor(&mut self, _cursor: quadraui::PointerShape) {}
         fn request_redraw(&mut self) {
             self.redraw = true;
@@ -901,7 +1039,7 @@ mod tests {
 
         let mut host = TestHost::default();
         let mut cx = EventCx::new(WidgetId::new("swatch"), &mut host);
-        let mut state = CanvasState::default();
+        let mut state = ScriptedGesture::default();
         let handled = Interactive::handle(
             &primitive,
             &mut state,
@@ -930,10 +1068,203 @@ mod tests {
         );
     }
 
-    /// A press on bare canvas, outside every declared region, is ignored
-    /// and never reaches the script.
+    /// Records every raw pointer/wheel event and consumes `Down` only when
+    /// `grab` is set, so a test can drive a whole drag through the seam.
+    struct Dragger {
+        grab: bool,
+        seen: Rc<RefCell<Vec<ScriptedInputEvent>>>,
+    }
+
+    impl ScriptWidget for Dragger {
+        fn measure(&self, _ctx: &LayoutCtx, _c: ScriptedConstraints) -> ScriptedSize {
+            ScriptedSize {
+                width: 10.0,
+                height: 4.0,
+            }
+        }
+        fn paint(&self, _ctx: &LayoutCtx, _props: &ScriptedProps, _rect: Rect) -> ScriptedPaint {
+            ScriptedPaint {
+                ops: Vec::new(),
+                regions: Vec::new(),
+            }
+        }
+        fn on_event(
+            &self,
+            event: &ScriptedInputEvent,
+            _props: &ScriptedProps,
+            _state: &ScriptedState,
+        ) -> bool {
+            self.seen.borrow_mut().push(event.clone());
+            match event {
+                ScriptedInputEvent::Pointer(p) => {
+                    p.phase != ScriptedPointerPhase::Down || self.grab
+                }
+                ScriptedInputEvent::Wheel(_) => true,
+                _ => false,
+            }
+        }
+    }
+
+    fn pointer(kind: PointerKind, x: f32, y: f32) -> RoutedEvent {
+        RoutedEvent::Pointer {
+            kind,
+            sub: None,
+            local: Point::new(x, y),
+            mods: Modifiers::default(),
+        }
+    }
+
     #[test]
-    fn a_press_outside_every_region_never_reaches_the_script() {
+    fn a_consumed_press_starts_a_drag_that_gets_moves_and_the_release() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let primitive = ScriptedPrimitive::new(
+            WidgetId::new("drag"),
+            Dragger {
+                grab: true,
+                seen: Rc::clone(&seen),
+            },
+            false,
+        );
+        let rect = Rect::new(0.0, 0.0, 10.0, 4.0);
+        let layout = Primitive::layout(&primitive, &ctx(), rect);
+        Primitive::paint(
+            &primitive,
+            &layout,
+            &mut RecordingSurface::default(),
+            &quadraui::PaintEnv::new(&Theme::default(), &Style::default()),
+        );
+        let mut host = TestHost::default();
+        let mut state = ScriptedGesture::default();
+        let mut send = |host: &mut TestHost, e: RoutedEvent| {
+            let mut cx = EventCx::new(WidgetId::new("drag"), host);
+            Interactive::handle(&primitive, &mut state, &e, &layout, &mut cx)
+        };
+
+        // A move before any press is hover, not a drag: the script never sees it.
+        let _ = send(&mut host, pointer(PointerKind::Move, 1.0, 1.0));
+        assert!(seen.borrow().is_empty());
+
+        let down = send(
+            &mut host,
+            pointer(PointerKind::Down(MouseButton::Left), 2.0, 1.0),
+        );
+        assert_eq!(down, Handled::Consumed);
+        assert!(host.captured, "a consumed press captures the pointer");
+
+        let moved = send(&mut host, pointer(PointerKind::Move, 5.0, 3.0));
+        assert_eq!(moved, Handled::Consumed);
+        let up = send(
+            &mut host,
+            pointer(PointerKind::Up(MouseButton::Left), 6.0, 3.0),
+        );
+        assert_eq!(up, Handled::Consumed);
+        assert!(!host.captured, "the release gives the pointer back");
+
+        let phases: Vec<_> = seen
+            .borrow()
+            .iter()
+            .map(|e| match e {
+                ScriptedInputEvent::Pointer(p) => (p.phase, p.x, p.y),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            vec![
+                (ScriptedPointerPhase::Down, 2.0, 1.0),
+                (ScriptedPointerPhase::Move, 5.0, 3.0),
+                (ScriptedPointerPhase::Up, 6.0, 3.0),
+            ]
+        );
+
+        // After the release a move is hover again.
+        let before = seen.borrow().len();
+        let _ = send(&mut host, pointer(PointerKind::Move, 1.0, 1.0));
+        assert_eq!(seen.borrow().len(), before);
+    }
+
+    #[test]
+    fn a_declined_press_starts_no_drag() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let primitive = ScriptedPrimitive::new(
+            WidgetId::new("drag"),
+            Dragger {
+                grab: false,
+                seen: Rc::clone(&seen),
+            },
+            false,
+        );
+        let rect = Rect::new(0.0, 0.0, 10.0, 4.0);
+        let layout = Primitive::layout(&primitive, &ctx(), rect);
+        let mut host = TestHost::default();
+        let mut state = ScriptedGesture::default();
+        let mut cx = EventCx::new(WidgetId::new("drag"), &mut host);
+        let down = Interactive::handle(
+            &primitive,
+            &mut state,
+            &pointer(PointerKind::Down(MouseButton::Left), 2.0, 1.0),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(down, Handled::Ignored);
+        let _ = Interactive::handle(
+            &primitive,
+            &mut state,
+            &pointer(PointerKind::Move, 3.0, 1.0),
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(seen.borrow().len(), 1, "only the press reached the script");
+        assert!(!host.captured);
+    }
+
+    #[test]
+    fn a_wheel_turn_reaches_the_script_and_is_consumed() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let primitive = ScriptedPrimitive::new(
+            WidgetId::new("drag"),
+            Dragger {
+                grab: false,
+                seen: Rc::clone(&seen),
+            },
+            false,
+        );
+        let rect = Rect::new(0.0, 0.0, 10.0, 4.0);
+        let layout = Primitive::layout(&primitive, &ctx(), rect);
+        let mut host = TestHost::default();
+        let mut state = ScriptedGesture::default();
+        let mut cx = EventCx::new(WidgetId::new("drag"), &mut host);
+        let handled = Interactive::handle(
+            &primitive,
+            &mut state,
+            &RoutedEvent::Wheel {
+                dx: 0.0,
+                dy: -2.0,
+                local: Point::new(4.0, 1.0),
+                mods: Modifiers::default(),
+            },
+            &layout,
+            &mut cx,
+        );
+        assert_eq!(handled, Handled::Consumed);
+        assert!(host.redraw);
+        assert_eq!(
+            seen.borrow()[0],
+            ScriptedInputEvent::Wheel(ScriptedWheel {
+                dx: 0.0,
+                dy: -2.0,
+                x: 4.0,
+                y: 1.0,
+                mods: Modifiers::default(),
+            })
+        );
+    }
+
+    /// A press on bare canvas, outside every declared region, is no region
+    /// click: the script sees only the raw `Down`, and a script that
+    /// declines it leaves the press ignored.
+    #[test]
+    fn a_press_outside_every_region_reaches_the_script_only_as_a_raw_down() {
         let primitive = swatch();
         let rect = Rect::new(0.0, 0.0, 10.0, 4.0);
         let layout = Primitive::layout(&primitive, &ctx(), rect);
@@ -948,7 +1279,7 @@ mod tests {
         let mut cx = EventCx::new(WidgetId::new("swatch"), &mut host);
         let handled = Interactive::handle(
             &primitive,
-            &mut CanvasState::default(),
+            &mut ScriptedGesture::default(),
             &RoutedEvent::Pointer {
                 kind: PointerKind::Down(MouseButton::Left),
                 sub: None,
@@ -959,7 +1290,8 @@ mod tests {
             &mut cx,
         );
         assert_eq!(handled, Handled::Ignored);
-        assert_eq!(primitive.call_count(), before);
+        assert_eq!(primitive.call_count(), before + 1, "the raw press only");
+        assert!(!host.captured);
     }
 
     /// The `"scripted_widget"` kind decodes through core's generic

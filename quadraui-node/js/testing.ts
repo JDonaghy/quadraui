@@ -522,24 +522,32 @@ export class Widget {
 
   // --- toolbar -------------------------------------------------------------
 
-  /** Every action button of a toolbar strip (separators and spacers are skipped). */
+  /** Every action button of a toolbar strip, including those inside a group (separators and spacers are skipped). */
   get buttons(): ToolbarButton[] {
     const entries = this.descriptor?.buttons;
     if (entries === undefined) {
       throw new TypeError(`a ${JSON.stringify(this.role)} widget has no buttons`);
     }
     const out: ToolbarButton[] = [];
-    entries.forEach((entry: unknown, i: number) => {
+    // A `Group` holds its buttons in `items` (its own `label` names the
+    // group for assistive technology, it is not a button): descend into it.
+    const collect = (entry: unknown, top: number): void => {
       if (typeof entry !== "object" || entry === null) {
         return;
       }
       for (const payload of Object.values(entry)) {
-        if (typeof payload === "object" && payload !== null && "label" in payload) {
-          const action = payload as { id?: string; label: string };
-          out.push(new ToolbarButton(this.harness, i, action.id ?? "", action.label));
+        if (typeof payload !== "object" || payload === null) {
+          continue;
+        }
+        const item = payload as { id?: string; label?: string; items?: unknown[] };
+        if (Array.isArray(item.items)) {
+          item.items.forEach((child) => collect(child, top));
+        } else if (item.label !== undefined) {
+          out.push(new ToolbarButton(this.harness, top, item.id ?? "", item.label));
         }
       }
-    });
+    };
+    entries.forEach((entry: unknown, i: number) => collect(entry, i));
     return out;
   }
 
@@ -716,9 +724,15 @@ export class Harness {
     // this harness the wire tree the app just produced -- queries then read
     // exactly what painted, with no second render pass.
     this.qui.setRender(() => {
-      this.wire = this.renderCallback();
+      const main = this.renderCallback();
+      // A shell app's sidebar and bottom-panel trees are staged by the same
+      // render; queries see them beside the main tree.
+      const regions = [main, app._titleBarWire, app._sidebarWire, app._bottomPanelWire, app._statusBarWire].filter(
+        (wire) => wire !== null && wire !== undefined,
+      );
+      this.wire = regions.length > 1 ? regions : main;
       this.rootWidget = null;
-      return this.wire;
+      return main;
     });
     this.refresh();
   }
@@ -841,6 +855,22 @@ export class Harness {
     const position = { x, y };
     this.dispatch({ MouseDown: { button: "Left", position, modifiers: {} } });
     this.dispatch({ MouseUp: { button: "Left", position } });
+  }
+
+  /**
+   * Drags the left button from one cell to another: a press, a move to the
+   * target, then the release. A widget that claims the press sees every
+   * step; the engine delivers the move and release to it wherever they land.
+   */
+  dragAt(from: [number, number], to: [number, number]): void {
+    this.dispatch({ MouseDown: { button: "Left", position: { x: from[0], y: from[1] }, modifiers: {} } });
+    this.dispatch({ MouseMoved: { position: { x: to[0], y: to[1] }, buttons: { left: true } } });
+    this.dispatch({ MouseUp: { button: "Left", position: { x: to[0], y: to[1] } } });
+  }
+
+  /** Turns the scroll wheel over one cell; positive `dy` scrolls up, as on every backend. */
+  scrollAt(x: number, y: number, dy: number, dx = 0): void {
+    this.dispatch({ Scroll: { position: { x, y }, delta: { x: dx, y: dy } } });
   }
 
   /** Clicks the middle of where `text` painted on the frame, with no coordinate in the test. */
