@@ -16,8 +16,34 @@ pub trait RegisterStore {
     /// `name`'s current content, or `None` if it has never been set.
     fn get_register(&self, name: char) -> Option<(String, bool)>;
 
-    /// Overwrites `name`'s content.
+    /// Overwrites `name`'s content. A store that also implements
+    /// [`set_register_blockwise`](Self::set_register_blockwise) clears
+    /// `name`'s blockwise flag here, so the flag always describes the
+    /// register's *current* content.
     fn set_register(&mut self, name: char, text: String, linewise: bool);
+
+    /// Overwrites `name` with blockwise content (`:h blockwise-register`,
+    /// a `Ctrl-V` yank/delete): `text` holds one block row per
+    /// `\n`-separated line, and a put re-threads those rows column by
+    /// column across consecutive buffer lines instead of inserting `text`
+    /// as one run.
+    ///
+    /// The default stores `text` as charwise through
+    /// [`set_register`](Self::set_register) and keeps no flag, so a store
+    /// that doesn't override this pair still holds the block's text — it
+    /// just pastes back charwise.
+    fn set_register_blockwise(&mut self, name: char, text: String) {
+        self.set_register(name, text, false);
+    }
+
+    /// Whether `name`'s current content was written by
+    /// [`set_register_blockwise`](Self::set_register_blockwise) (and not
+    /// overwritten by [`set_register`](Self::set_register) since). The
+    /// default is always `false`.
+    fn is_register_blockwise(&self, name: char) -> bool {
+        let _ = name;
+        false
+    }
 }
 
 #[cfg(test)]
@@ -49,5 +75,13 @@ mod tests {
         let mut store = MapStore::default();
         store.set_register('a', "hello\n".to_string(), true);
         assert_eq!(store.get_register('a'), Some(("hello\n".to_string(), true)));
+    }
+
+    #[test]
+    fn default_blockwise_write_falls_back_to_charwise_without_a_flag() {
+        let mut store = MapStore::default();
+        store.set_register_blockwise('a', "ab\ncd".to_string());
+        assert_eq!(store.get_register('a'), Some(("ab\ncd".to_string(), false)));
+        assert!(!store.is_register_blockwise('a'));
     }
 }
