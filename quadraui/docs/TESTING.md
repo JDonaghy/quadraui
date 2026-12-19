@@ -51,6 +51,23 @@ cd kubeui && cargo build
 cd kubeui-gtk && cargo build  # if GTK is available
 ```
 
+### Build size: `--tests` and debuginfo
+
+The workspace root `Cargo.toml` sets `[profile.dev] debug = "line-tables-only"`
+(`[profile.test]` inherits it). Panic locations and backtraces keep
+`file:line`; variable and type info is dropped, which only a debugger needs.
+When you need a debugger (lldb/gdb, `rust-lldb`), build with full debuginfo
+for that run, using a separate `CARGO_TARGET_DIR` so the shared cache is not
+polluted:
+
+```bash
+CARGO_PROFILE_DEV_DEBUG=2 CARGO_PROFILE_TEST_DEBUG=2 \
+    CARGO_TARGET_DIR=/tmp/qui-fulldebug cargo test -p quadraui --features tui <filter>
+```
+
+Run workspace-wide tests with `--tests` (as CI does): without it cargo also
+builds every example executable, which roughly doubles the target directory.
+
 ## CI matrix (`.github/workflows/`)
 
 The commands above are the local minimum; CI runs a wider matrix on every
