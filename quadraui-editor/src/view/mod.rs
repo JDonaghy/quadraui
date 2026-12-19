@@ -18,7 +18,7 @@ pub mod wrap;
 
 pub use editor::Editor;
 pub use folds::FoldRegion;
-pub use wrap::VisualRow;
+pub use wrap::{row_index_for, VisualRow};
 
 use quadraui_text::Selections;
 

@@ -1016,8 +1016,16 @@ impl EditorWidget {
         let Some(doc) = self.session.document(view.document()) else {
             return editor;
         };
-        let total = doc.line_count().max(1);
-        let top = view.scroll_top().min(total - 1);
+        // The row plan this view's wrap/fold state resolves to — one
+        // entry per wrap segment of a visible line, or one entry
+        // standing in for a whole closed fold. With wrap off it's one
+        // row per buffer line, so `top`/`total_lines` below carry the
+        // same meaning they always did; with wrap on, [`CellSurface`]
+        // consumers get one [`EditorLine`] per visual row instead of
+        // silently losing every line past the first wrapped one.
+        let rows_plan = view.visible_rows(doc);
+        let total_rows = rows_plan.len().max(1);
+        let top = view.scroll_top().min(total_rows - 1);
         let (rows, _) = view.viewport_size();
         let primary = *view.selections().primary();
         let digits = self.gutter_cells().saturating_sub(1);
@@ -1038,60 +1046,31 @@ impl EditorWidget {
         // reported, and none has before the first one; the primitive
         // clips whatever falls past its rect, so a floor of rows keeps a
         // tall first frame full.
-        editor.lines = (top..total.min(top + rows.max(MIN_ROWS)))
-            .map(|idx| {
-                let raw = doc.line(idx).unwrap_or_default();
-                let text = raw.trim_end_matches('\n');
-                EditorLine {
-                    raw_text: text.to_string(),
-                    gutter_text: if self.line_numbers {
-                        format!("{:>digits$} ", idx + 1)
-                    } else {
-                        String::new()
-                    },
-                    spans: {
-                        let mut spans = self
-                            .highlighter
-                            .as_ref()
-                            .map_or_else(Vec::new, |h| h(idx, text));
-                        if let Some(line_spans) =
-                            syntax_lines.as_ref().and_then(|lines| lines.get(idx))
-                        {
-                            spans.extend(line_spans.iter().cloned());
-                        }
-                        if let Some(pattern) = &search_pattern {
-                            spans.extend(cmdline::match_spans(quadraui_editor::line_matches(
-                                doc, idx, pattern,
-                            )));
-                        }
-                        spans
-                    },
-                    line_idx: idx,
-                    is_current_line: idx == primary.head.line,
-                    is_fold_header: false,
-                    folded_line_count: 0,
-                    git_diff: None,
-                    diff_status: None,
-                    diagnostics: Vec::new(),
-                    spell_errors: Vec::new(),
-                    is_breakpoint: false,
-                    is_conditional_bp: false,
-                    is_dap_current: false,
-                    is_wrap_continuation: false,
-                    segment_col_offset: 0,
-                    annotation: None,
-                    annotation_runs: Vec::new(),
-                    ghost_suffix: None,
-                    is_ghost_continuation: false,
-                    indent_guides: Vec::new(),
-                    colorcolumns: Vec::new(),
-                }
+        let end = total_rows.min(top + rows.max(MIN_ROWS));
+        editor.lines = rows_plan[top..end]
+            .iter()
+            .map(|row| {
+                self.editor_line_for_row(
+                    doc,
+                    row,
+                    digits,
+                    primary.head.line,
+                    &search_pattern,
+                    &syntax_lines,
+                )
             })
             .collect();
-        editor.total_lines = total;
+        editor.total_lines = total_rows;
         editor.scroll_top = top;
-        editor.scroll_left = view.scroll_left();
-        editor.max_col = (0..total).map(|l| self.line_len(l)).max().unwrap_or(0);
+        // A wrapped line has nothing to scroll horizontally — every
+        // visual row already fits the viewport's own width.
+        editor.scroll_left = if view.wrap() { 0 } else { view.scroll_left() };
+        editor.max_col = if view.wrap() {
+            0
+        } else {
+            let total = doc.line_count().max(1);
+            (0..total).map(|l| self.line_len(l)).max().unwrap_or(0)
+        };
         editor.gutter_char_width = self.gutter_cells();
         editor.is_active = true;
         editor.cursorline = true;
@@ -1111,10 +1090,17 @@ impl EditorWidget {
         } else {
             CursorShape::Bar
         };
+        // Resolves a buffer position to the visual row showing it and
+        // its column within that row's own segment — the same lookup
+        // `SessionView::hit_test`/`move_visual_line` use, over the same
+        // plan, so a wrapped line's cursor/selection lands on the right
+        // visual row instead of the buffer line's first segment.
         let on_screen = |pos: Pos| {
-            (pos.line >= top && pos.line < top + editor.lines.len()).then(|| CursorPos {
-                view_line: pos.line - top,
-                col: pos.col,
+            let idx = quadraui_editor::view::row_index_for(&rows_plan, pos.line, pos.col);
+            let row = rows_plan.get(idx)?;
+            (idx >= top && idx < end).then(|| CursorPos {
+                view_line: idx - top,
+                col: pos.col.saturating_sub(row.seg_start),
             })
         };
         editor.cursor = on_screen(primary.head).map(|pos| EditorCursor {
@@ -1134,6 +1120,106 @@ impl EditorWidget {
         }
         editor
     }
+
+    /// Builds one [`EditorLine`] for `row` of `doc`'s wrap/fold row plan:
+    /// a fold header shows its whole line standing in for the hidden
+    /// body below it, and a wrap segment shows just its own slice of the
+    /// buffer line's text, with the highlighter/syntax/search spans
+    /// computed over the full line clipped and shifted onto it.
+    fn editor_line_for_row(
+        &self,
+        doc: &Document,
+        row: &quadraui_editor::view::VisualRow,
+        digits: usize,
+        current_line: usize,
+        search_pattern: &Option<String>,
+        syntax_lines: &Option<Vec<Vec<EditorStyledSpan>>>,
+    ) -> EditorLine {
+        let raw = doc.line(row.line).unwrap_or_default();
+        let text = raw.trim_end_matches('\n');
+        let char_count = text.chars().count();
+        let seg_start = row.seg_start.min(char_count);
+        let seg_end = row.seg_end.clamp(seg_start, char_count);
+        let is_wrap_continuation = !row.is_fold_header && seg_start > 0;
+
+        let full_spans = {
+            let mut spans = self
+                .highlighter
+                .as_ref()
+                .map_or_else(Vec::new, |h| h(row.line, text));
+            if let Some(line_spans) = syntax_lines.as_ref().and_then(|lines| lines.get(row.line)) {
+                spans.extend(line_spans.iter().cloned());
+            }
+            if let Some(pattern) = search_pattern {
+                spans.extend(cmdline::match_spans(quadraui_editor::line_matches(
+                    doc, row.line, pattern,
+                )));
+            }
+            spans
+        };
+
+        let (segment_text, spans) = if seg_start == 0 && seg_end == char_count {
+            (text.to_string(), full_spans)
+        } else {
+            let char_bytes = char_byte_offsets(text);
+            let start_byte = char_bytes[seg_start];
+            let end_byte = char_bytes[seg_end];
+            let segment_text = text[start_byte..end_byte].to_string();
+            let spans = full_spans
+                .into_iter()
+                .filter_map(|span| {
+                    let start = span.start_byte.max(start_byte);
+                    let end = span.end_byte.min(end_byte);
+                    (start < end).then_some(EditorStyledSpan {
+                        start_byte: start - start_byte,
+                        end_byte: end - start_byte,
+                        style: span.style,
+                    })
+                })
+                .collect();
+            (segment_text, spans)
+        };
+
+        EditorLine {
+            raw_text: segment_text,
+            gutter_text: if self.line_numbers && !is_wrap_continuation {
+                format!("{:>digits$} ", row.line + 1)
+            } else {
+                String::new()
+            },
+            spans,
+            line_idx: row.line,
+            is_current_line: row.line == current_line,
+            is_fold_header: row.is_fold_header,
+            folded_line_count: row.folded_line_count,
+            git_diff: None,
+            diff_status: None,
+            diagnostics: Vec::new(),
+            spell_errors: Vec::new(),
+            is_breakpoint: false,
+            is_conditional_bp: false,
+            is_dap_current: false,
+            is_wrap_continuation,
+            segment_col_offset: seg_start,
+            annotation: None,
+            annotation_runs: Vec::new(),
+            ghost_suffix: None,
+            is_ghost_continuation: false,
+            indent_guides: Vec::new(),
+            colorcolumns: Vec::new(),
+        }
+    }
+}
+
+/// `text`'s char boundaries as byte offsets, one entry per char plus a
+/// final entry for `text.len()` — so char index `i` (up to and including
+/// `text.chars().count()`) maps to byte offset `offsets[i]` in O(1),
+/// letting a wrap segment's `[seg_start, seg_end)` char range slice
+/// `text` and translate byte-offset spans onto it without re-scanning.
+fn char_byte_offsets(text: &str) -> Vec<usize> {
+    let mut offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    offsets.push(text.len());
+    offsets
 }
 
 /// Maps a [`quadraui_syntax::Syntax`] highlight scope — the query's
@@ -1436,6 +1522,63 @@ mod tests {
         assert_eq!((cursor.pos.view_line, cursor.pos.col), (0, 0));
         assert_eq!(cursor.shape, CursorShape::Bar);
         assert!(d.selection.is_none());
+    }
+
+    #[test]
+    fn descriptor_wraps_a_long_line_into_segments_when_wrap_is_on() {
+        let mut ed =
+            EditorWidget::vscode("e", "aaaaaaaaaabbbbbbbbbb\nshort").with_line_numbers(false);
+        let view_id = ed.view_id();
+        {
+            let view = ed.session_mut().view_mut(view_id).expect("view");
+            view.set_wrap(true);
+            view.set_viewport_size(50, 10);
+        }
+        let d = ed.descriptor(Rect::default());
+        // Line 0 wraps into two 10-char segments, then line 1 is its own row.
+        assert_eq!(d.lines.len(), 3);
+        assert_eq!(d.total_lines, 3);
+
+        assert_eq!(d.lines[0].raw_text, "aaaaaaaaaa");
+        assert_eq!(d.lines[0].line_idx, 0);
+        assert!(!d.lines[0].is_wrap_continuation);
+        assert_eq!(d.lines[0].segment_col_offset, 0);
+
+        assert_eq!(d.lines[1].raw_text, "bbbbbbbbbb");
+        assert_eq!(d.lines[1].line_idx, 0);
+        assert!(d.lines[1].is_wrap_continuation);
+        assert_eq!(d.lines[1].segment_col_offset, 10);
+        // The continuation row carries no line number of its own.
+        assert_eq!(d.lines[1].gutter_text, "");
+
+        assert_eq!(d.lines[2].raw_text, "short");
+        assert_eq!(d.lines[2].line_idx, 1);
+        assert!(!d.lines[2].is_wrap_continuation);
+    }
+
+    #[test]
+    fn descriptor_cursor_lands_on_the_segment_under_it_when_wrapped() {
+        let mut ed = EditorWidget::vscode("e", "aaaaaaaaaabbbbbbbbbb").with_line_numbers(false);
+        let view_id = ed.view_id();
+        {
+            let view = ed.session_mut().view_mut(view_id).expect("view");
+            view.set_wrap(true);
+            view.set_viewport_size(50, 10);
+            view.set_selections(Selections::cursor(Pos::new(0, 13)));
+        }
+        let d = ed.descriptor(Rect::default());
+        let cursor = d.cursor.expect("cursor");
+        // Buffer column 13 is 3 chars into the second visual segment.
+        assert_eq!((cursor.pos.view_line, cursor.pos.col), (1, 3));
+    }
+
+    #[test]
+    fn descriptor_does_not_wrap_when_wrap_is_off() {
+        let ed = EditorWidget::vscode("e", "aaaaaaaaaabbbbbbbbbb").with_line_numbers(false);
+        let d = ed.descriptor(Rect::default());
+        assert_eq!(d.lines.len(), 1);
+        assert_eq!(d.lines[0].raw_text, "aaaaaaaaaabbbbbbbbbb");
+        assert!(!d.lines[0].is_wrap_continuation);
     }
 
     #[test]
