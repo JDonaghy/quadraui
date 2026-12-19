@@ -30,7 +30,7 @@ readme = "../README.md"
 # way to get cargo's default packaging to pick these files up; `cargo
 # package` resolves a symlink to its target's real content at pack time,
 # not a dangling link, so the shipped `.crate` carries the actual
-# license text. `tests/package_hygiene.rs` asserts both are present in
+# license text. `tests/source_guards/package_hygiene.rs` asserts both are present in
 # the packaged list.
 documentation = "https://docs.rs/quadraui"
 # crates.io caps this at 5 entries, each <= 20 bytes, lowercase ASCII +
@@ -146,7 +146,7 @@ rust-version = "1.92.0"
 # plus `docs/decisions/DECISIONS.md` and
 # `docs/decisions/BACKEND_TRAIT_PROPOSAL.md` are the `docs/` entries
 # `cargo package --list -p quadraui` prints with this exclude list in
-# place, and `tests/package_hygiene.rs`'s `--ignored` layer runs that
+# place, and `tests/source_guards/package_hygiene.rs`'s `--ignored` layer runs that
 # exact command and asserts it. None of the excluded files above are
 # reached by a rustdoc
 # `#[doc = include_str!(...)]` — confirmed by grepping `src/` for
@@ -168,7 +168,7 @@ rust-version = "1.92.0"
 # - the crate-root `BACKEND.md` (which ships) → `docs/UI_CRATE_DESIGN.md`
 #   (excluded above), twice.
 #
-# `tests/package_hygiene.rs` asserts this split two ways: a
+# `tests/source_guards/package_hygiene.rs` asserts this split two ways: a
 # `#[ignore]`d pair of tests runs the real `cargo package --list
 # -p quadraui` and checks both halves; a plain (always-run)
 # test parses this very `exclude` array and checks the same two lists
@@ -696,7 +696,7 @@ objc2-app-kit = { version = "0.3", optional = true, features = [
     # lights reserve in a client-side titlebar) is cfg'd
     # all(feature = "NSButton", feature = "NSControl", feature = "NSView")
     # because it returns an `NSButton`. Both are cfgs on the *method*, so
-    # tests/macos_appkit_features.rs's per-symbol map can't guard them —
+    # tests/source_guards/macos_appkit_features.rs's per-symbol map can't guard them —
     # do not drop "NSButton"/"NSControl" on the grounds that no import
     # names them.
     "NSAlert",
@@ -739,7 +739,7 @@ objc2-app-kit = { version = "0.3", optional = true, features = [
     # for high contrast.
     #
     # "NSAppearance" is load-bearing but guarded by NOTHING in
-    # tests/macos_appkit_features.rs — `src/macos/` imports no
+    # tests/source_guards/macos_appkit_features.rs — `src/macos/` imports no
     # `objc2_app_kit::NSAppearance*` symbol. Both methods `system_theme`
     # calls (`NSApplication::effectiveAppearance` and `NSAppearance::name`)
     # are *inherent* methods cfg-gated on this feature, reached through the
@@ -1016,7 +1016,7 @@ proptest = "1"
 # For isolated temp-directory creation in compose-controller tests
 # that touch the filesystem.
 tempfile = "3"
-# For `tests/backend_todo_gate.rs` (quadraui#923): parses each backend's
+# For `tests/source_guards/backend_todo_gate.rs` (quadraui#923): parses each backend's
 # source with a real Rust grammar instead of line-adjacency regex, so
 # `#[cfg(...)]` attribute-to-statement/item binding is resolved the way
 # rustc actually resolves it. "visit" for the `syn::visit::Visit` walker,

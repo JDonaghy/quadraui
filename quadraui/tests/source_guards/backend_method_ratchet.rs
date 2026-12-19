@@ -28,9 +28,7 @@ use std::path::PathBuf;
 
 use syn::{Item, ItemImpl, ItemTrait, TraitItem, Type};
 
-#[path = "common/syn_source.rs"]
-mod syn_source;
-use syn_source::{collect_rs_files, parse_rust_file};
+use crate::syn_source::{collect_rs_files, parse_rust_file};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

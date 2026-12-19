@@ -2103,7 +2103,7 @@ thread_local! {
     /// reach backend state through `Backend` methods alone) *and*
     /// readable from a shared `&TuiBackend`/`&GtkBackend` in a driver —
     /// two accessors, on a trait whose method count this repo ratchets
-    /// strictly downwards (`tests/backend_method_ratchet.rs`). And the
+    /// strictly downwards (`tests/source_guards/backend_method_ratchet.rs`). And the
     /// record is per-frame, per-painting-thread state with exactly one
     /// writer: every backend paints its own frames on the thread that
     /// owns its event loop, so thread-local storage is the same scope the

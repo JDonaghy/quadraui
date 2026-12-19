@@ -962,7 +962,7 @@ jobs:
         # `deprecated` is relaxed, every other lint stays denied.
         #
         # #829: this step is also the regenerate-and-diff-check gate for the
-        # generated terminal compatibility matrix — `quadraui/tests/terminal_matrix.rs`
+        # generated terminal compatibility matrix — `quadraui/tests/source_guards/terminal_matrix.rs`
         # is a plain `#[test]` target with no extra feature gate, so it rides
         # along here (and on every other `cargo test` leg) with no dedicated
         # step of its own. It regenerates the multiplexer/colour-depth/

@@ -28,9 +28,7 @@ use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
-#[path = "common/syn_source.rs"]
-mod syn_source;
-use syn_source::{collect_rs_files, is_cfg_test, parse_rust_file};
+use crate::syn_source::{collect_rs_files, is_cfg_test, parse_rust_file};
 
 /// Symbols the contract replaced. Every one of them is absent today; a
 /// symbol joins this list only once it is gone, so the test never

@@ -200,9 +200,9 @@ per-widget file, so adding a widget touches no backend and adding a
 backend touches no widget. When a widget needs a drawing operation no
 surface offers, the fix is a new backend-neutral `PaintSurface` or
 `CellSurface` verb that every backend implements.
-`tests/backend_method_ratchet.rs` pins the trait at its 66 platform
+`tests/source_guards/backend_method_ratchet.rs` pins the trait at its 66 platform
 methods and fails on any widget-shaped one, and
-`tests/per_backend_file_ratchet.rs` fails on a per-widget backend file.
+`tests/source_guards/per_backend_file_ratchet.rs` fails on a per-widget backend file.
 
 `BackendCaps` reports what the running backend can do. Where a terminal
 cannot do something (a tray icon, a native dialog) the backend degrades

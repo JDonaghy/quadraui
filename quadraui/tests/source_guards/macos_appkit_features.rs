@@ -292,7 +292,7 @@ fn every_app_kit_import_has_its_cargo_feature_enabled() {
             let Some((_, feature)) = REQUIRED_FEATURE.iter().find(|(s, _)| *s == symbol) else {
                 failures.push(format!(
                     "{rel}: `objc2_app_kit::{symbol}` is not registered in \
-                     tests/macos_appkit_features.rs::REQUIRED_FEATURE — look up its \
+                     tests/source_guards/macos_appkit_features.rs::REQUIRED_FEATURE — look up its \
                      `#[cfg(feature = \"…\")]` in objc2-app-kit's src/generated/mod.rs \
                      and add it (the feature is NOT reliably the symbol's own name)"
                 ));

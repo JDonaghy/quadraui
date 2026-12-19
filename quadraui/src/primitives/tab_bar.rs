@@ -38,7 +38,7 @@
 //! [`crate::primitive::Primitive::paint`]; TUI reaches `cell_paint::paint`
 //! through [`crate::primitive::Primitive::paint_cells`]. No backend
 //! carries a tab-bar rasteriser of its own, which
-//! `tests/backend_method_ratchet.rs` pins.
+//! `tests/source_guards/backend_method_ratchet.rs` pins.
 //!
 //! ## The `close_bounds` convention
 //!
