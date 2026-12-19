@@ -987,7 +987,17 @@ impl EditorWidget {
     }
 
     fn scroll_by(&mut self, lines: isize) {
-        let last = self.line_count() - 1;
+        // `scroll_top` indexes the wrap/fold row plan, which has more
+        // rows than buffer lines once wrap is on, so the clamp has to
+        // use the plan's own length or the last wrapped rows are
+        // unreachable by wheel/scrollbar.
+        let Some(view) = self.session.view(self.view) else {
+            return;
+        };
+        let last = match self.session.document(view.document()) {
+            Some(doc) => view.visible_rows(doc).len().saturating_sub(1),
+            None => self.line_count().saturating_sub(1),
+        };
         if let Some(view) = self.session.view_mut(self.view) {
             let top = view.scroll_top().saturating_add_signed(lines).min(last);
             let left = view.scroll_left();
@@ -997,13 +1007,38 @@ impl EditorWidget {
 
     /// Scrolls just far enough to show the primary cursor.
     fn scroll_to_cursor(&mut self) {
-        let Some(view) = self.session.view_mut(self.view) else {
+        // `scroll_top` is an index into the wrap/fold row plan, not a
+        // buffer line, so the head has to be resolved through the same
+        // plan `descriptor`/`View::hit_test` use before comparing it
+        // against `scroll_top` — otherwise a wrapped line above the
+        // cursor pushes its visual row past the buffer-line count
+        // `ensure_visible` expects and the view stops following it.
+        let Some(view) = self.session.view(self.view) else {
+            return;
+        };
+        let Some(doc) = self.session.document(view.document()) else {
             return;
         };
         let head = view.selections().primary().head;
         let (rows, cols) = view.viewport_size();
-        let top = ensure_visible(view.scroll_top(), rows, head.line);
-        let left = ensure_visible(view.scroll_left(), cols, head.col);
+        let rows_plan = view.visible_rows(doc);
+        let head_row = quadraui_editor::view::row_index_for(&rows_plan, head.line, head.col);
+        let wrap = view.wrap();
+        let scroll_top = view.scroll_top();
+        let scroll_left = view.scroll_left();
+        let head_col = head.col;
+
+        let Some(view) = self.session.view_mut(self.view) else {
+            return;
+        };
+        let top = ensure_visible(scroll_top, rows, head_row);
+        // A wrapped row already fits the viewport's width, so there is
+        // nothing to scroll horizontally while wrap is on.
+        let left = if wrap {
+            0
+        } else {
+            ensure_visible(scroll_left, cols, head_col)
+        };
         view.set_scroll(top, left);
     }
 
@@ -1579,6 +1614,40 @@ mod tests {
         assert_eq!(d.lines.len(), 1);
         assert_eq!(d.lines[0].raw_text, "aaaaaaaaaabbbbbbbbbb");
         assert!(!d.lines[0].is_wrap_continuation);
+    }
+
+    #[test]
+    fn scroll_to_cursor_follows_a_wrapped_cursor_past_the_viewport_in_visual_rows() {
+        // Ten lines that each wrap into two rows: the cursor on buffer
+        // line 8 sits at visual row 16, well past a 10-row viewport
+        // measured in buffer lines. `scroll_to_cursor` has to resolve
+        // the cursor through the same row plan `descriptor` uses, or it
+        // compares a visual row against a buffer-line scroll_top and
+        // never scrolls.
+        let text = (0..10)
+            .map(|_| "a".repeat(20))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut ed = EditorWidget::vscode("e", &text).with_line_numbers(false);
+        let view_id = ed.view_id();
+        {
+            let view = ed.session_mut().view_mut(view_id).expect("view");
+            view.set_wrap(true);
+            view.set_viewport_size(10, 10);
+            view.set_selections(Selections::cursor(Pos::new(8, 0)));
+        }
+        ed.scroll_to_cursor();
+        let top = ed.session_view().unwrap().scroll_top();
+        assert_eq!(
+            top, 7,
+            "scroll_top should land the cursor's visual row (16) in the last row of a 10-row window"
+        );
+
+        let d = ed.descriptor(Rect::default());
+        assert!(
+            d.cursor.is_some(),
+            "the cursor must be on-screen after scroll_to_cursor, not clipped out of the window"
+        );
     }
 
     #[test]
