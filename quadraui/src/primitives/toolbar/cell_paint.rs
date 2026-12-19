@@ -681,11 +681,13 @@ fn stacked_action_fallback_content(icon: Option<&str>, label: &str, content_w: u
 /// [`paint_stacked_action_content`]. `Toolbar::measure`'s cell-grid arm
 /// reports that extra row for any bar holding a `Group` with a `Large`
 /// child, the same way it already does for a captioned `Group`'s own
-/// caption row. A child narrower than two `content_rows` (no caller
-/// reserved the extra one, or this group's own caption claimed it)
-/// falls back to the single-row fit [`stacked_action_fallback_content`]
-/// also gives a top-level `Large` action with no second row to stack
-/// into.
+/// caption row — and three rows when a single `Group` has both, since
+/// [`group_caption_row`] then moves the caption below the stacked pair
+/// instead of onto its first row. A child narrower than two
+/// `content_rows` (no caller reserved the extra one, or this group's own
+/// caption took the only spare row) falls back to the single-row fit
+/// [`stacked_action_fallback_content`] also gives a top-level `Large`
+/// action with no second row to stack into.
 #[allow(clippy::too_many_arguments)]
 fn draw_group_horizontal(
     surface: &mut dyn CellSurface,
@@ -716,7 +718,14 @@ fn draw_group_horizontal(
     // cell (no alpha) reads the same relative tint.
     let group_bg = bar_bg.darken(0.15);
 
-    let caption_row = caption.and_then(|_| group_caption_row(text_row, &rows));
+    // A `Large` child's content is the stacked icon+label pair
+    // (`text_row`, `text_row + 1`), so a caption on a group that holds
+    // one lands two rows under `text_row` instead of one — see
+    // `group_caption_row`'s own doc.
+    let has_large_child = items
+        .iter()
+        .any(|item| matches!(item, ToolbarButton::Action { spec, .. } if is_large_action(spec)));
+    let caption_row = caption.and_then(|_| group_caption_row(text_row, &rows, has_large_child));
     let content_rows = caption_rows_excluding(&rows, text_row, caption_row);
 
     // The group's own leading/trailing bracket cells.
@@ -2068,6 +2077,50 @@ mod tests {
         }
     }
 
+    /// A captioned [`ToolbarButton::Group`] holding a `Large` child
+    /// carves the hit-test caption row the same way paint does: clicking
+    /// row 2 (the caption, below the stacked pair) hits nothing, while
+    /// clicking either row 0 (icon) or row 1 (label) of the `Large`
+    /// child's own slot resolves to that child — the stacked pair is one
+    /// clickable target spanning both its rows.
+    #[test]
+    fn clicking_the_caption_row_hits_nothing_with_a_large_group_child() {
+        let area = Rect::new(0, 0, 30, 3);
+        let mut buf = Buffer::empty(area);
+        let bar = captioned_group_with_large_child_bar();
+
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let row2 = row_text(&buf, 0, 2, area.width);
+        assert!(
+            row2.contains("File"),
+            "caption must paint on row 2, got {row2:?}"
+        );
+        for x in 0..area.width {
+            assert_eq!(
+                layout.hit_test(x as f32, 2.0),
+                ToolbarHit::Empty,
+                "clicking the caption's row (x={x}) must not hit a child"
+            );
+        }
+
+        let open_child = &layout.visible_items[0].group_children[0];
+        let hit_x = open_child.bounds.x + 1.0;
+        for y in [0.0_f32, 1.0] {
+            match layout.hit_test(hit_x, y) {
+                ToolbarHit::Button(id) => assert_eq!(id.as_str(), "open"),
+                other => panic!("row {y}: expected the \"open\" child's own id, got {other:?}"),
+            }
+        }
+    }
+
     /// An active child's `selected_bg` highlight must stop at the content
     /// row — the caption row stays `bar_bg` underneath `theme.muted_fg`
     /// text, never a `selected_bg` strip with a `bar_bg` hole cut where
@@ -2885,6 +2938,102 @@ mod tests {
         let cw = child.bounds.width.round() as u16;
         let slot: String = (cx..cx + cw).map(|x| cell_char(&buf, x, 0)).collect();
         assert!(slot.contains("Open"), "got slot {slot:?} in {row0:?}");
+    }
+
+    /// Builds [`group_with_large_child_bar`]'s own bar with a `caption`
+    /// added — an Excel-style boxed, captioned ribbon group whose `Large`
+    /// child still stacks icon over label.
+    fn captioned_group_with_large_child_bar() -> Toolbar {
+        let mut bar = group_with_large_child_bar();
+        let ToolbarButton::Group { caption, .. } = &mut bar.buttons[0] else {
+            unreachable!("group_with_large_child_bar always returns one Group button");
+        };
+        *caption = Some("File".to_string());
+        bar
+    }
+
+    /// A captioned [`ToolbarButton::Group`] holding a
+    /// [`crate::primitives::button::ButtonSize::Large`] child needs three
+    /// rows — icon, label, caption — and still stacks the child's icon
+    /// over its label, with the caption painting on its own row *below*
+    /// the stacked pair rather than displacing it. This is exactly the
+    /// three-row height [`Toolbar::measure`]'s cell-grid arm now reports
+    /// for this shape.
+    #[test]
+    fn group_caption_with_large_child_paints_below_the_stacked_pair() {
+        let area = Rect::new(0, 0, 30, 3);
+        let mut buf = Buffer::empty(area);
+        let bar = captioned_group_with_large_child_bar();
+
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let open_child = &layout.visible_items[0].group_children[0];
+        let cx = open_child.bounds.x.round() as u16;
+        let cw = open_child.bounds.width.round() as u16;
+        let row0: String = (cx..cx + cw).map(|x| cell_char(&buf, x, 0)).collect();
+        let row1: String = (cx..cx + cw).map(|x| cell_char(&buf, x, 1)).collect();
+        let row2 = row_text(&buf, 0, 2, area.width);
+        assert!(
+            row0.contains('\u{1F4C2}'),
+            "icon row must show the glyph, got {row0:?}"
+        );
+        assert!(
+            row1.contains("Open"),
+            "label row must show the label, got {row1:?}"
+        );
+        assert!(
+            row2.contains("File"),
+            "caption must paint on its own row below the stacked pair, got {row2:?}"
+        );
+        assert!(
+            !row0.contains("File") && !row1.contains("File"),
+            "caption must not land on either row of the stacked pair: {row0:?} / {row1:?}"
+        );
+    }
+
+    /// With only two rows — not enough for icon, label *and* caption —
+    /// the caption has nowhere to go and is skipped, but the `Large`
+    /// child still stacks: a caller that under-reserves degrades the
+    /// caption first, never the stacking this issue exists to fix.
+    #[test]
+    fn group_caption_with_large_child_is_skipped_without_three_rows() {
+        let area = Rect::new(0, 0, 30, 2);
+        let mut buf = Buffer::empty(area);
+        let bar = captioned_group_with_large_child_bar();
+
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        let open_child = &layout.visible_items[0].group_children[0];
+        let cx = open_child.bounds.x.round() as u16;
+        let cw = open_child.bounds.width.round() as u16;
+        let row0: String = (cx..cx + cw).map(|x| cell_char(&buf, x, 0)).collect();
+        let row1: String = (cx..cx + cw).map(|x| cell_char(&buf, x, 1)).collect();
+        assert!(
+            row0.contains('\u{1F4C2}'),
+            "the child still stacks its icon, got {row0:?}"
+        );
+        assert!(
+            row1.contains("Open"),
+            "the child still stacks its label, got {row1:?}"
+        );
+        assert!(
+            !row0.contains("File") && !row1.contains("File"),
+            "no spare row for the caption: {row0:?} / {row1:?}"
+        );
     }
 
     /// A [`crate::primitives::button::ButtonSize::Large`] action with no

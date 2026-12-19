@@ -172,10 +172,13 @@ impl Primitive for Toolbar {
     /// on a pixel surface), or — on a cell grid only,
     /// [`crate::primitives::button::ButtonSize::Large`] being TUI-only
     /// today — holds a [`crate::primitives::button::ButtonSize::Large`]
-    /// child (see that same function's own stacked-content row). A container that
-    /// stretches its children ignores this; one that sizes a toolbar to
-    /// its content gets a strip exactly as wide (and as tall) as the
-    /// buttons it holds need.
+    /// child (see that same function's own stacked-content row); three,
+    /// when a single `Group` both carries a `caption` and holds a `Large`
+    /// child, since the caption then needs its own row *below* the
+    /// stacked icon+label pair (see [`super::cell_layout::group_caption_row`]).
+    /// A container that stretches its children ignores this; one that
+    /// sizes a toolbar to its content gets a strip exactly as wide (and
+    /// as tall) as the buttons it holds need.
     fn measure(&self, ctx: &LayoutCtx, avail: Size) -> crate::NaturalSize {
         // Both arms are unit-agnostic code in the widget module: the
         // cell measurer is `cell_item_width` (which needs no terminal
@@ -208,7 +211,7 @@ impl Primitive for Toolbar {
         });
         // Cells-only: a `Large` child only stacks icon over label on a
         // cell grid (`ButtonSize::Large` has no pixel-backend story yet),
-        // so this never grows the `Units::Pixels` row.
+        // so neither of these ever grows the `Units::Pixels` row.
         let has_large_group_child = self.buttons.iter().any(|btn| {
             matches!(btn, ToolbarButton::Group { items, .. }
             if items.iter().any(|item| matches!(
@@ -216,9 +219,22 @@ impl Primitive for Toolbar {
                 ToolbarButton::Action { spec, .. } if super::is_large_action(spec)
             )))
         });
+        // A single `Group` carrying both a caption and a `Large` child
+        // needs a row for each: icon, label, caption — the caption can't
+        // share either of the stacked pair's rows (see
+        // `cell_layout::group_caption_row`).
+        let has_captioned_large_group_child = self.buttons.iter().any(|btn| {
+            matches!(btn, ToolbarButton::Group { caption: Some(_), items, .. }
+            if items.iter().any(|item| matches!(
+                item,
+                ToolbarButton::Action { spec, .. } if super::is_large_action(spec)
+            )))
+        });
         let row = match ctx.units() {
             Units::Cells => {
-                if has_group_caption || has_large_group_child {
+                if has_captioned_large_group_child {
+                    3.0
+                } else if has_group_caption || has_large_group_child {
                     2.0
                 } else {
                     1.0
@@ -1319,6 +1335,55 @@ mod tests {
             Primitive::measure(&with_large_child, &pixel_ctx, avail).height,
             Some(pixel_ctx.line_height),
             "Units::Pixels never grows for a Large group child"
+        );
+    }
+
+    /// [`Primitive::measure`]'s `Units::Cells` arm reports a 3-row
+    /// natural height when a single top-level [`ToolbarButton::Group`]
+    /// both carries a `caption` *and* holds a
+    /// [`crate::primitives::button::ButtonSize::Large`] child — one row
+    /// each for the stacked icon, the stacked label, and the caption
+    /// below them (see [`super::cell_layout::group_caption_row`]). Two
+    /// *separate* groups, one captioned and one with a `Large` child,
+    /// still only need 2 rows between them — the extra row is only for a
+    /// caption and a `Large` child sharing the same group.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn measure_grows_three_rows_for_a_group_with_both_a_caption_and_a_large_child() {
+        let both = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::Group {
+            id: WidgetId::new("tb:g"),
+            items: vec![large_action("tb:g0", "G0")],
+            exclusive: false,
+            label: None,
+            caption: Some("Caption".to_string()),
+        }]);
+        let separate = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![
+            ToolbarButton::Group {
+                id: WidgetId::new("tb:g1"),
+                items: vec![action("tb:g1a", "G1", true)],
+                exclusive: false,
+                label: None,
+                caption: Some("Caption".to_string()),
+            },
+            ToolbarButton::Group {
+                id: WidgetId::new("tb:g2"),
+                items: vec![large_action("tb:g2a", "G2")],
+                exclusive: false,
+                label: None,
+                caption: None,
+            },
+        ]);
+        let cells_ctx = LayoutCtx::new(1.0, 1.0, false);
+        let avail = Size::new(1000.0, 1000.0);
+        assert_eq!(
+            Primitive::measure(&both, &cells_ctx, avail).height,
+            Some(3.0),
+            "caption + Large child in one group needs 3 rows"
+        );
+        assert_eq!(
+            Primitive::measure(&separate, &cells_ctx, avail).height,
+            Some(2.0),
+            "a caption and a Large child in different groups still only need 2 rows"
         );
     }
 
