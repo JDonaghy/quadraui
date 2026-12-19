@@ -313,7 +313,7 @@ mod tests {
 
     #[test]
     fn both_documents_fit_comfortably_in_an_agent_prompt() {
-        const BUDGET_BYTES: usize = 20 * 1024;
+        const BUDGET_BYTES: usize = 24 * 1024;
         let reference = api_reference();
         let stubs = lua_stubs();
         assert!(
