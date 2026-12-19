@@ -14179,6 +14179,81 @@ fn editor_widget_click_on_a_wrapped_continuation_row_lands_on_the_right_buffer_l
 }
 
 #[test]
+fn editor_widget_paints_vim_visual_selections() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    let first = driver.find_bounds("fn main").expect("first line");
+    let (x, y) = (first.x as u16, first.y as u16);
+    let bg_at = |driver: &TuiDriver<_>, cx: u16, cy: u16| driver.style_at(cx, cy).expect("cell").bg;
+    // `main`, on the cursor's own line but never selected below: whatever
+    // background the cursor line paints without a selection.
+    let unselected = bg_at(&driver, x + 5, y);
+
+    // `vll` selects `fn ` inclusively and paints it with the selection
+    // background; `main` past it keeps the line's own background.
+    for c in "vll".chars() {
+        driver.type_char(c);
+    }
+    assert!(
+        driver.screen_contains("-- Visual --"),
+        "{}",
+        driver.screen()
+    );
+    let selected = bg_at(&driver, x, y);
+    assert_ne!(selected, unselected, "{}", driver.screen());
+    // Column 1 is inside the selection too; column 2 is its head, which
+    // paints as the block cursor on top of it.
+    assert_eq!(bg_at(&driver, x + 1, y), selected, "{}", driver.screen());
+    assert_eq!(bg_at(&driver, x + 5, y), unselected, "{}", driver.screen());
+
+    // `<Esc>` drops the selection back to Normal mode's own paint.
+    driver.press_named(NamedKey::Escape);
+    assert!(
+        driver.screen_contains("-- Normal --"),
+        "{}",
+        driver.screen()
+    );
+    assert_ne!(bg_at(&driver, x + 1, y), selected, "{}", driver.screen());
+
+    // `Vj` paints both whole lines, the second line's text included, and
+    // not the line after them.
+    driver.type_char('V');
+    driver.type_char('j');
+    assert!(
+        driver.screen_contains("-- VisualLine --"),
+        "{}",
+        driver.screen()
+    );
+    let second = driver.find_bounds("let greeting").expect("second line");
+    assert_eq!(
+        bg_at(&driver, second.x as u16 + 4, second.y as u16),
+        selected,
+        "{}",
+        driver.screen()
+    );
+    let third = driver.find_bounds("println").expect("third line");
+    assert_ne!(
+        bg_at(&driver, third.x as u16 + 1, third.y as u16),
+        selected,
+        "{}",
+        driver.screen()
+    );
+
+    // An operator on the selection applies to it and leaves Visual mode.
+    driver.type_char('d');
+    assert!(
+        !driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("-- Normal --"),
+        "{}",
+        driver.screen()
+    );
+}
+
+#[test]
 fn editor_widget_selects_with_a_drag_and_shift_arrows() {
     let mut driver = editor_driver();
     let line = driver.find_bounds("let greeting").expect("second line");

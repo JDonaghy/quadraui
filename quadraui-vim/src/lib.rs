@@ -89,6 +89,7 @@ mod scroll;
 mod search;
 pub mod textobj;
 pub mod vim_regex;
+mod visual;
 
 pub use engine::{
     default_autoindent, default_display_width, FoldQuery, HostContext, Mode, VimEngine, VisualKind,
