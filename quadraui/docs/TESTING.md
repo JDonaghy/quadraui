@@ -1360,7 +1360,7 @@ test result: ok. 1760 passed; 0 failed; ...           # lib unit tests
 test result: ok. 39 passed; 0 failed; ...              # C0 + C1, win burn-down column
      Running tests/win_example_driver.rs
 test result: ok. 5 passed; 0 failed; ...
-     Running tests/win_sxs_manifest.rs
+     Running tests/source_guards/main.rs
 test result: ok. 3 passed; 0 failed; ...
 ```
 

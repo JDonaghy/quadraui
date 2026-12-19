@@ -10,7 +10,7 @@
 //! check -p quadraui --features win` on the `win` leg only proves the
 //! `cfg(target_os = "windows")` arms parse, per this crate's own
 //! `CLAUDE.md` ("this is a TYPE-CHECK ... not a test"). Windows has no
-//! equivalent of `tests/macos_safety_docs.rs`, and unlike that test this
+//! equivalent of `macos_safety_docs.rs`, and unlike that test this
 //! one isn't riding on a pre-existing `clippy::missing_safety_doc` lint:
 //! `unsafe { }` blocks (as opposed to `pub unsafe fn` signatures) have no
 //! clippy lint requiring a safety comment at all, on any platform, ever.

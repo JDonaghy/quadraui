@@ -5,7 +5,7 @@
 //! `draw_*`/`*_layout` pair on the sealed `Backend` trait.
 //!
 //! Every test parses real source with [`syn`] rather than grepping line
-//! counts (mirrors `tests/backend_todo_gate.rs`'s approach):
+//! counts (mirrors `backend_todo_gate.rs`'s approach):
 //!
 //! 1. [`backend_trait_holds_exactly_the_platform_methods`] asserts the
 //!    trait-body method set equals [`BACKEND_PLATFORM_METHODS`], so the
