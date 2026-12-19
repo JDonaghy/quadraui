@@ -7,14 +7,13 @@
 //! verbatim as [`Effect::HostCommand`] since this crate owns no completion
 //! engine).
 //!
-//! A session's typed keys are recorded (see [`InsertState`]) for two
-//! things: the count given to its entry key (`3ix<Esc>` inserts `x` three
-//! times) and `.` ([`repeat_last_change`]), which replays the same keys,
-//! re-running the session's own [`EntryKind`] rather than always
-//! behaving like `i` — `o`/`O` open a fresh autoindented line before each
-//! repeat, `a`/`A` reposition relative to the new cursor. The count/`.`
-//! repeat is cancelled by an arrow key during the session — Vim can't
-//! safely re-expand a session whose cursor moved around inside it —
+//! A session's typed keys are recorded (see [`InsertState`]) for the count
+//! given to its entry key (`3ix<Esc>` inserts `x` three times) —
+//! `.`'s own repeat is a generic keystroke replay owned by
+//! [`crate::repeat`], which treats the whole entry key plus this session's
+//! typed keys plus `<Esc>` as one recorded command, the same as any other.
+//! The count repeat is cancelled by an arrow key during the session — Vim
+//! can't safely re-expand a session whose cursor moved around inside it —
 //! which also closes the session's undo group early
 //! ([`Effect::UndoGroupEnd`]) and opens a fresh one, so edits typed after
 //! the arrow still end up inside a group `<Esc>` can close.
@@ -147,16 +146,6 @@ impl InsertState {
             session_start,
         }
     }
-}
-
-/// The session replayed by `.` — what [`repeat_last_change`] needs: how
-/// it was entered, how many times it repeats, and the keys typed in it
-/// (everything after the entry key, up to but not including `<Esc>`).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct LastChange {
-    entry: SessionEntry,
-    count: usize,
-    keys: Vec<(Key, Modifiers)>,
 }
 
 /// Where `kind` positions the cursor for `i`/`I`/`a`/`A`, relative to
@@ -326,42 +315,11 @@ fn repeat_open_line<B: TextBuffer>(
     }
 }
 
-/// `.`'s re-entry: recomputes where the next pass starts from `pos`,
-/// performing `o`/`O`'s line-opening edit when that's the stored
-/// [`EntryKind`] — the same cursor logic a fresh entry key applies,
-/// rather than always behaving like `i` (`:h .`). Replace (`R`) always
-/// resumes exactly at the cursor, so it just returns `pos`.
-fn reenter<B: TextBuffer>(
-    engine: &mut VimEngine,
-    buf: &mut B,
-    ctx: &HostContext,
-    entry: SessionEntry,
-    pos: Pos,
-) -> (Pos, Option<(usize, String)>) {
-    let kind = match entry {
-        SessionEntry::Replace => return (pos, None),
-        SessionEntry::Insert(kind) => kind,
-    };
-    match kind {
-        EntryKind::O | EntryKind::UpperO => {
-            let below = kind == EntryKind::O;
-            match insert_open_line(engine, buf, ctx, pos.line, below) {
-                Some((new_line, indent)) => {
-                    let target = Pos::new(new_line, indent.chars().count());
-                    (target, Some((new_line, indent)))
-                }
-                None => (pos, None),
-            }
-        }
-        _ => (entry_target(buf, kind, pos), None),
-    }
-}
-
 /// Replays `keys` for `times - 1` more repeats beyond the one already
-/// applied (live, by the time `<Esc>` runs; or by [`reenter`], for `.`),
-/// reopening a new autoindented line before each one when `entry` is
-/// `o`/`O` — a plain `i`/`a`/`A` repeat instead just continues typing
-/// wherever the previous one left the cursor.
+/// applied (live, by the time `<Esc>` runs), reopening a new autoindented
+/// line before each one when `entry` is `o`/`O` — a plain `i`/`a`/`A`
+/// repeat instead just continues typing wherever the previous one left the
+/// cursor.
 fn replay_repeats<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -386,8 +344,33 @@ fn replay_repeats<B: TextBuffer>(
     }
 }
 
+/// Replays one recorded key for [`replay_repeats`]'s own further repeats
+/// (`3ix<Esc>`'s second and third pass), returning only the undo-group
+/// effects it produced (an arrow key's `UndoGroupEnd` + `UndoGroupBegin`
+/// split) so each pass keeps the same undo grouping the first one had.
+fn apply_typed_key<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    key: Key,
+    mods: Modifiers,
+    is_replace: bool,
+) -> Vec<Effect> {
+    let effects = if is_replace {
+        type_replace_key(engine, buf, ctx, key, mods)
+    } else {
+        type_insert_key(engine, buf, ctx, key, mods)
+    };
+    effects
+        .into_iter()
+        .filter(|e| matches!(e, Effect::UndoGroupBegin | Effect::UndoGroupEnd))
+        .collect()
+}
+
 // ---------------------------------------------------------------------
-// Per-key dispatch (live — records keys for the count/`.` repeat).
+// Per-key dispatch (live — records keys for the session's own count
+// repeat at `<Esc>`; `crate::engine::VimEngine::handle_key_mod_with_registers`
+// separately records every key for `.`, see `crate::repeat`).
 // ---------------------------------------------------------------------
 
 pub(crate) fn handle_insert_key<B: TextBuffer, R: RegisterStore>(
@@ -534,98 +517,11 @@ fn end_session<B: TextBuffer>(
         .map(|s| s.typed_text.clone())
         .unwrap_or_default();
     engine.last_insert_left_pos = Some(engine.primary_pos());
-    engine.last_change = Some(LastChange {
-        entry: state.entry,
-        count: repeats,
-        keys: state.recorded,
-    });
     engine.insert = None;
     engine.mode = Mode::Normal;
     engine.clamp_cursor_to_normal(buf);
     effects.push(Effect::ModeChanged(engine.mode.to_string()));
     effects
-}
-
-/// `.`: re-enters the last completed Insert/Replace session the same way
-/// its own [`EntryKind`] did — not always at the bare cursor like `i` —
-/// and replays its typed keys there, `count_override` times if given
-/// (otherwise the session's own recorded count).
-pub(crate) fn repeat_last_change<B: TextBuffer>(
-    engine: &mut VimEngine,
-    buf: &mut B,
-    ctx: &HostContext,
-    count_override: Option<usize>,
-) -> Vec<Effect> {
-    let Some(last) = engine.last_change.clone() else {
-        return Vec::new();
-    };
-    let times = count_override.unwrap_or(last.count).max(1);
-    let is_replace = last.entry.is_replace();
-    let pos = engine.primary_pos();
-    engine.mode = if is_replace {
-        Mode::Replace
-    } else {
-        Mode::Insert
-    };
-    let (target, autoindent) = reenter(engine, buf, ctx, last.entry, pos);
-    engine.insert = Some(InsertState::new(last.entry, times, target));
-    engine.set_primary_cursor(target);
-    if let Some((line, indent)) = autoindent {
-        if let Some(state) = engine.insert.as_mut() {
-            state.pending_autoindent = Some((line, indent));
-        }
-    }
-    let mut effects = vec![Effect::UndoGroupBegin];
-    for (key, mods) in &last.keys {
-        effects.extend(apply_typed_key(
-            engine,
-            buf,
-            ctx,
-            key.clone(),
-            *mods,
-            is_replace,
-        ));
-    }
-    replay_repeats(engine, buf, ctx, last.entry, times, &last.keys);
-    strip_stale_autoindent(engine, buf);
-    if let Some(state) = engine.insert.as_ref() {
-        if state.undo_group_open {
-            effects.push(Effect::UndoGroupEnd);
-        }
-    }
-    engine.last_inserted_text = engine
-        .insert
-        .as_ref()
-        .map(|s| s.typed_text.clone())
-        .unwrap_or_default();
-    engine.last_insert_left_pos = Some(engine.primary_pos());
-    engine.insert = None;
-    engine.mode = Mode::Normal;
-    engine.clamp_cursor_to_normal(buf);
-    effects.push(Effect::ModeChanged(engine.mode.to_string()));
-    effects
-}
-
-/// Replays one recorded key, returning only the undo-group effects it
-/// produced (an arrow key's `UndoGroupEnd` + `UndoGroupBegin` split), so a
-/// replayed session keeps the same undo grouping the typed one had.
-fn apply_typed_key<B: TextBuffer>(
-    engine: &mut VimEngine,
-    buf: &mut B,
-    ctx: &HostContext,
-    key: Key,
-    mods: Modifiers,
-    is_replace: bool,
-) -> Vec<Effect> {
-    let effects = if is_replace {
-        type_replace_key(engine, buf, ctx, key, mods)
-    } else {
-        type_insert_key(engine, buf, ctx, key, mods)
-    };
-    effects
-        .into_iter()
-        .filter(|e| matches!(e, Effect::UndoGroupBegin | Effect::UndoGroupEnd))
-        .collect()
 }
 
 // ---------------------------------------------------------------------
@@ -1606,6 +1502,12 @@ mod tests {
 
     #[test]
     fn dot_replays_an_arrow_keys_undo_group_split() {
+        // `.` (`crate::repeat`) replays the whole recorded command —
+        // including the `i` that opened this session — key by key through
+        // the engine's own public dispatch, so the replay's effects
+        // include `i`'s own `ModeChanged("Insert")` too, not just the
+        // session-internal undo-group split and the final return to
+        // Normal.
         let mut buf = VecBuffer::from_text("a");
         let ctx = HostContext::default();
         let mut engine = VimEngine::new();
@@ -1619,6 +1521,7 @@ mod tests {
             effects,
             vec![
                 quadraui_text::Effect::UndoGroupBegin,
+                quadraui_text::Effect::ModeChanged("Insert".to_string()),
                 quadraui_text::Effect::UndoGroupEnd,
                 quadraui_text::Effect::UndoGroupBegin,
                 quadraui_text::Effect::UndoGroupEnd,
