@@ -971,7 +971,28 @@ jobs:
         # `README.md` (between the `TERMINAL_MATRIX` markers) differs from
         # what it generates — the same guard shape `tests/readme_truth.rs`
         # (#798) uses for the rest of the README.
-        run: cargo test --features tui --workspace --exclude kubeui-gtk --exclude quadraui-py --exclude quadraui-ffi
+        #
+        # `--tests` skips the 108 `tui_*` example binaries that a bare
+        # `cargo test` also builds and links (no test runs an example
+        # binary except `tui_pty_smoke`, which builds its own below), and it
+        # skips doctests, which run in the next step. Examples keep a
+        # compile check in "Check examples (tui feature)".
+        run: cargo test --features tui --tests --workspace --exclude kubeui-gtk --exclude quadraui-py --exclude quadraui-ffi
+        env:
+          RUSTFLAGS: "-D warnings -A deprecated"
+      # `--tests` above does not run doctests. They are platform-neutral
+      # docs, so the Linux leg alone runs them; each one is a separate
+      # rustc + link, which is slow on the Windows leg.
+      - name: Doctests (tui feature)
+        if: runner.os == 'Linux'
+        run: cargo test --doc --features tui --workspace --exclude kubeui-gtk --exclude quadraui-py --exclude quadraui-ffi
+        env:
+          RUSTFLAGS: "-D warnings -A deprecated"
+      # A bare `cargo test` used to compile every example as a side effect.
+      # `check` keeps that compile gate without codegen or linking.
+      - name: Check examples (tui feature)
+        if: runner.os == 'Linux'
+        run: cargo check --features tui --workspace --examples --exclude kubeui-gtk --exclude quadraui-py --exclude quadraui-ffi
         env:
           RUSTFLAGS: "-D warnings -A deprecated"
       - name: Clippy (tui feature)
@@ -1282,6 +1303,17 @@ jobs:
       # operator-run tier. Scoped to `-p quadraui` since the harness only
       # exists there; `terminal` pulls in portable-pty/vt100 (already
       # workspace deps behind that feature, see quadraui/Cargo.toml).
+      # `tui_pty_smoke` spawns each example with `cargo run --example <name>
+      # --features tui` and waits at most 60s for its first frame, so the
+      # examples must already be built: the step above no longer builds every
+      # example as a side effect. Same package, features and (unset)
+      # RUSTFLAGS as the child's `cargo run`, so it reuses these artifacts.
+      - name: Build pty smoke examples (tui feature)
+        run: >-
+          cargo build -p quadraui --features tui
+          --example tui_appshell_demo --example tui_chat --example tui_embedded
+          --example tui_no_mouse --example tui_pipeline
+          --example tui_platform_seams --example tui_split
       - name: Test (pty smoke, tui + terminal features)
         run: cargo test -p quadraui --features tui,terminal --test tui_pty_smoke
       - name: Clippy (pty smoke, tui + terminal features)
@@ -1475,7 +1507,19 @@ jobs:
         # --workspace` compiles that target under this job's `gtk,tui`
         # features too. Only `deprecated` is relaxed; every other lint
         # stays denied.
-        run: cargo test --features gtk,tui --workspace --exclude kubeui --no-fail-fast --exclude quadraui-py --exclude quadraui-ffi
+        #
+        # `--tests` skips building and linking every example binary and
+        # skips doctests, which run in the next step; examples keep a
+        # compile check in "Check examples (gtk + tui features)".
+        run: cargo test --features gtk,tui --tests --workspace --exclude kubeui --no-fail-fast --exclude quadraui-py --exclude quadraui-ffi
+        env:
+          RUSTFLAGS: "-D warnings -A deprecated"
+      - name: Doctests (gtk + tui features)
+        run: cargo test --doc --features gtk,tui --workspace --exclude kubeui --exclude quadraui-py --exclude quadraui-ffi
+        env:
+          RUSTFLAGS: "-D warnings -A deprecated"
+      - name: Check examples (gtk + tui features)
+        run: cargo check --features gtk,tui --workspace --examples --exclude kubeui --exclude quadraui-py --exclude quadraui-ffi
         env:
           RUSTFLAGS: "-D warnings -A deprecated"
       - name: Clippy (gtk + tui features)
