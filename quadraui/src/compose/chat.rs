@@ -131,6 +131,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Role of a chat participant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ChatRole {
     /// A message from the end-user.
     User,
@@ -150,6 +151,7 @@ pub enum ChatRole {
 /// Collapsed/summary state lives on [`Chat`], keyed by transcript index,
 /// not here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ChatTurn {
     pub role: ChatRole,
     pub text: StyledText,
@@ -245,29 +247,48 @@ impl WidgetAction for ChatEvent {
 /// The input box's height is the wrapped visual row count, clamped to
 /// [`Self::input_rows`] (default `1..=8`); beyond the ceiling the box
 /// stops growing and the input scrolls inside it.
-#[derive(Debug, Clone)]
+///
+/// # Wire form
+///
+/// A binding sends a `Chat` as JSON. Only `id` is required; every other
+/// field defaults to what [`Chat::new`] gives, so an app names just the
+/// state it owns (the transcript, the status label, `busy`) and the widget
+/// keeps the rest (input text, scroll, focus, collapsed turns) in its own
+/// state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Chat {
     pub id: WidgetId,
     /// The transcript, oldest turn first.
+    #[serde(default)]
     pub transcript: Vec<ChatTurn>,
     /// The status-strip context label (e.g. `"Refining issue #N"`).
+    #[serde(default = "plain_empty_text")]
     pub status: StyledText,
     /// Whether a generation is in flight: shows the spinner and turns
     /// the Send segment into Stop.
+    #[serde(default)]
     pub busy: bool,
     /// The model chip in the status strip; empty for none.
+    #[serde(default)]
     pub model_label: String,
     /// The spinner's animation frame.
+    #[serde(default)]
     pub spinner_frame: usize,
     /// The input buffer's logical lines; never empty.
+    #[serde(default = "one_empty_line")]
     pub input_lines: Vec<String>,
     /// The input caret, as a logical `(line, char column)`.
+    #[serde(default)]
     pub input_cursor: Caret,
     /// The input selection's fixed end, if a selection is active.
+    #[serde(default)]
     pub input_anchor: Option<Caret>,
     /// First visible visual row of the input box.
+    #[serde(default)]
     pub input_scroll_offset: usize,
     /// Whether the input shows its caret.
+    #[serde(default = "default_true")]
     pub input_has_focus: bool,
     /// Whether this chat panel currently holds keyboard focus, distinct
     /// from [`Self::input_has_focus`] (which arbitrates focus *within*
@@ -278,27 +299,53 @@ pub struct Chat {
     /// `Ctrl-W`-style panel navigation — even while `input_has_focus` is
     /// still `true`. Set via [`Chat::new`]; a host updates it the same
     /// way it already tracks focus for other panels.
+    #[serde(default = "default_true")]
     pub has_focus: bool,
     /// The transcript's keyboard focus cursor: `Some(turn)` while `Tab`
     /// or a transcript click parked focus on a turn.
+    #[serde(default)]
     pub focused_turn: Option<usize>,
     /// Transcript indices of the collapsed turns.
+    #[serde(default)]
     pub collapsed_turns: BTreeSet<usize>,
     /// Per-turn summary-line overrides, keyed by transcript index.
+    #[serde(default)]
     pub turn_summaries: BTreeMap<usize, String>,
     /// First visible wrapped transcript row, while not following the tail.
+    #[serde(default)]
     pub transcript_scroll_top: usize,
     /// Whether the transcript follows its tail.
+    #[serde(default = "default_true")]
     pub stuck_to_bottom: bool,
     /// The input box's auto-grow `(min, max)` visual row clamp. `min` is
     /// floored to `1` and `max` to `min`.
+    #[serde(default = "default_input_rows")]
     pub input_rows: (usize, usize),
     /// Fixed scrollbar track width, or `None` for one line height.
+    #[serde(default)]
     pub scrollbar_width: Option<f32>,
     /// Whether plain `Enter` submits (and `Shift+Enter` breaks the line).
+    #[serde(default)]
     pub submit_on_enter: bool,
     /// The persistent hint row above the input; `None` omits the row.
+    #[serde(default)]
     pub hint: Option<StyledText>,
+}
+
+fn plain_empty_text() -> StyledText {
+    StyledText::plain("")
+}
+
+fn one_empty_line() -> Vec<String> {
+    vec![String::new()]
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_input_rows() -> (usize, usize) {
+    (1, 8)
 }
 
 impl Chat {

@@ -458,6 +458,17 @@ const CONTAINER_EVENT_MAP: Record<
     MenuRequested: ["on_menu", (p) => [p.id]],
     OverflowRequested: ["on_overflow", (p) => [p.id]],
   },
+  Chat: {
+    Submit: ["on_submit", (p) => [p.text]],
+    StopRequested: ["on_stop", () => []],
+    Cancelled: ["on_cancel", () => []],
+    KeyPressed: ["on_key", (p) => [p.key, p.modifiers]],
+    TurnClicked: ["on_turn_click", (p) => [p.turn_idx, p.row_in_turn]],
+    InputChanged: ["on_chat_state", (p) => [{ InputChanged: p }]],
+    TranscriptScrolled: ["on_chat_state", (p) => [{ TranscriptScrolled: p }]],
+    FocusedTurnChanged: ["on_chat_state", (p) => [{ FocusedTurnChanged: p }]],
+    TurnCollapsed: ["on_chat_state", (p) => [{ TurnCollapsed: p }]],
+  },
   Breadcrumbs: {
     CrumbClicked: ["on_click", (p) => [p.index]],
     EditRequested: ["on_edit_request", () => []],

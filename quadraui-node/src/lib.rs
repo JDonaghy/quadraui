@@ -1632,6 +1632,24 @@ impl ScriptWidget for NodeScriptWidget {
     }
 }
 
+/// Stores one `ChatEvent` the chat reported onto its `chat` descriptor and
+/// returns the updated descriptor -- [`quadraui_binding_core::chat_apply`].
+/// A module-level function: it needs no live [`QuiApp`], only the two JSON
+/// shapes. A `chat` is controlled by its app (it paints exactly the fields it
+/// is sent), so the app keeps the descriptor and runs every write-back event
+/// through this rather than copying what each event writes.
+#[cfg_attr(test, allow(dead_code))]
+#[napi(js_name = "chatApply")]
+pub fn chat_apply(env: Env, chat: Unknown<'_>, event: Unknown<'_>) -> Result<Unknown<'static>> {
+    let chat = to_descriptor_value(chat)
+        .map_err(|err| invalid_descriptor_error(format!("chatApply: {err}")))?;
+    let event = to_descriptor_value(event)
+        .map_err(|err| invalid_descriptor_error(format!("chatApply: {err}")))?;
+    let applied = quadraui_binding_core::chat_apply(chat, event)
+        .map_err(|err| invalid_descriptor_error(format!("chatApply: {err}")))?;
+    encode_via_json(env, "chatApply", &applied)
+}
+
 /// Wraps `measure`/`paint`/`onEvent`/`a11y` (plain JS functions -- see
 /// `quadraui-node/js/app/widget.ts`'s `defineWidget`) in a fresh
 /// [`NodeScriptWidget`]/[`ScriptedPrimitive`] and registers it against

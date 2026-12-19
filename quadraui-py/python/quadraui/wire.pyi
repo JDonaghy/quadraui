@@ -370,8 +370,42 @@ class ChartEvent(TypedDict):
 # Chart visualisation kind.
 ChartKind = Literal['Sparkline', 'Line', 'Bar', 'BarGrouped']
 
+class Chat(TypedDict):
+    """A chat overlay: a 1-row status strip at the top, a scrollable transcript in the middle, an optional hint row and a multi-line input with a Send/Stop segment at the bottom."""
+    busy: NotRequired[bool]  # Whether a generation is in flight: shows the spinner and turns the Send segment into Stop.
+    collapsed_turns: NotRequired[List[int]]  # Transcript indices of the collapsed turns.
+    focused_turn: NotRequired[Optional[int]]  # The transcript's keyboard focus cursor: `Some(turn)` while `Tab` or a transcript click parked focus on a turn.
+    has_focus: NotRequired[bool]  # Whether this chat panel currently holds keyboard focus, distinct from `Self::input_has_focus` (which arbitrates focus *within* the panel, between the composer and a focused transcript turn).
+    hint: NotRequired[Optional[StyledText]]  # The persistent hint row above the input; `None` omits the row.
+    id: WidgetId
+    input_anchor: NotRequired[Optional[Tuple[int, int]]]  # The input selection's fixed end, if a selection is active.
+    input_cursor: NotRequired[Tuple[int, int]]  # The input caret, as a logical `(line, char column)`.
+    input_has_focus: NotRequired[bool]  # Whether the input shows its caret.
+    input_lines: NotRequired[List[str]]  # The input buffer's logical lines; never empty.
+    input_rows: NotRequired[Tuple[int, int]]  # The input box's auto-grow `(min, max)` visual row clamp.
+    input_scroll_offset: NotRequired[int]  # First visible visual row of the input box.
+    model_label: NotRequired[str]  # The model chip in the status strip; empty for none.
+    scrollbar_width: NotRequired[Optional[float]]  # Fixed scrollbar track width, or `None` for one line height.
+    spinner_frame: NotRequired[int]  # The spinner's animation frame.
+    status: NotRequired[StyledText]  # The status-strip context label (e.g.
+    stuck_to_bottom: NotRequired[bool]  # Whether the transcript follows its tail.
+    submit_on_enter: NotRequired[bool]  # Whether plain `Enter` submits (and `Shift+Enter` breaks the line).
+    transcript: NotRequired[List[ChatTurn]]  # The transcript, oldest turn first.
+    transcript_scroll_top: NotRequired[int]  # First visible wrapped transcript row, while not following the tail.
+    turn_summaries: NotRequired[Dict[str, Any]]  # Per-turn summary-line overrides, keyed by transcript index.
+
 # What a `Chat` reports.
 ChatEvent = Union[Literal['Cancelled', 'StopRequested'], _ChatEventDict]
+
+# Role of a chat participant.
+ChatRole = Literal['User', 'Assistant', 'System']
+
+class ChatTurn(TypedDict):
+    """A single turn in the chat transcript."""
+    line_scales: NotRequired[List[float]]  # Per-line font-scale factors, parallel to the logical lines in `text`.
+    role: ChatRole
+    text: StyledText
+    timestamp_unix: NotRequired[Optional[float]]  # Unix epoch seconds; `None` when not recorded.
 
 class Checkbox(TypedDict):
     """A standalone boolean toggle."""
@@ -1024,6 +1058,7 @@ LayoutLeafNode = TypedDict(
         "canvas": NotRequired[Canvas],
         "cell_grid": NotRequired[CellGrid],
         "chart": NotRequired[Chart],
+        "chat": NotRequired[Chat],
         "checkbox": NotRequired[Checkbox],
         "class": NotRequired[Optional[ClassValue]],
         "combo_box": NotRequired[ComboBox],
@@ -1538,6 +1573,7 @@ class RenderFrameDict(TypedDict):
     canvas: NotRequired[Optional[Canvas]]
     cell_grid: NotRequired[Optional[CellGrid]]
     chart: NotRequired[Optional[Chart]]
+    chat: NotRequired[Optional[Chat]]
     checkbox: NotRequired[Optional[Checkbox]]
     combo_box: NotRequired[Optional[ComboBox]]
     command_center: NotRequired[Optional[CommandCenter]]
@@ -2321,7 +2357,7 @@ Weekday = Literal['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Frida
 WidgetId = str
 
 # Every leaf widget kind key a layout-tree leaf node may carry.
-WidgetKind = Literal['activity_bar', 'board', 'breadcrumbs', 'button', 'canvas', 'cell_grid', 'chart', 'checkbox', 'combo_box', 'command_center', 'command_line', 'context_menu', 'data_table', 'date_picker', 'diff_view', 'editor', 'find_replace', 'form', 'icon_grid', 'image', 'list', 'markdown', 'menu_bar', 'message_list', 'minimap', 'multi_section_view', 'number_input', 'palette', 'password', 'pipeline_view', 'progress', 'radio_group', 'scripted_widget', 'scroll_view', 'scrollbar', 'select', 'slider', 'spinner', 'status_bar', 'switch', 'tab_bar', 'terminal', 'text_display', 'text_field', 'text_input', 'textarea', 'toolbar', 'tree', 'tree_table', 'tree_table_controller']
+WidgetKind = Literal['activity_bar', 'board', 'breadcrumbs', 'button', 'canvas', 'cell_grid', 'chart', 'chat', 'checkbox', 'combo_box', 'command_center', 'command_line', 'context_menu', 'data_table', 'date_picker', 'diff_view', 'editor', 'find_replace', 'form', 'icon_grid', 'image', 'list', 'markdown', 'menu_bar', 'message_list', 'minimap', 'multi_section_view', 'number_input', 'palette', 'password', 'pipeline_view', 'progress', 'radio_group', 'scripted_widget', 'scroll_view', 'scrollbar', 'select', 'slider', 'spinner', 'status_bar', 'switch', 'tab_bar', 'terminal', 'text_display', 'text_field', 'text_input', 'textarea', 'toolbar', 'tree', 'tree_table', 'tree_table_controller']
 
 class WidgetStateSnapshot(TypedDict):
     """What a binding's `widget_state(id)` reports for one id: the `quadraui::interactive::StateSummary` the widget painted under `id` keeps in its own state (selection, scroll, active tab, expansion), plus a `Split`'s divider ratio, which the host keeps."""
