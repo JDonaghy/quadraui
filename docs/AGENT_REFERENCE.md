@@ -143,6 +143,13 @@ cargo test  -p quadraui --features win
 cargo fmt --all --check
 ```
 
+**Keep `--tests` on workspace-wide `cargo test` runs, locally too.** Without it
+cargo also builds every example executable, which roughly doubles the size of
+the shared build cache. The root `Cargo.toml` sets `[profile.dev] debug =
+"line-tables-only"` to shrink the rest; for a debugger session use
+`CARGO_PROFILE_DEV_DEBUG=2 CARGO_PROFILE_TEST_DEBUG=2` (see
+`quadraui/docs/TESTING.md`).
+
 **Do NOT substitute a bare `cargo test --features tui` at the workspace
 root.** It selects every member, so it drags in `kubeui-gtk` → `gtk4` →
 `glib-sys` → `pkg-config`, and on any machine without those system
