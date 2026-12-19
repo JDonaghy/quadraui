@@ -6837,7 +6837,7 @@ mod tests {
     /// The binding-host leg of `Terminal`'s event parity: one upward
     /// wheel notch over a `"terminal"` leaf resolves through
     /// [`InteractionEngine::handle`] to the same `Scroll { delta: -1 }`
-    /// the `TuiDriver` leg (`quadraui/tests/widget_contract_terminal.rs`)
+    /// the `TuiDriver` leg (`quadraui/tests/tui_widgets_b/widget_contract_terminal.rs`)
     /// and the `a11y::route_widget_action` leg produce.
     #[test]
     fn wheel_over_a_terminal_dispatches_terminal_scroll() {
@@ -6913,7 +6913,7 @@ mod tests {
     /// `MouseDown` on each part of a `"command_center"` leaf resolves
     /// through [`InteractionEngine::handle`] to the same
     /// `UiEvent::CommandCenterActivated` the `TuiDriver` leg
-    /// (`quadraui/tests/widget_contract_command_center.rs`) and the
+    /// (`quadraui/tests/tui_widgets_a/widget_contract_command_center.rs`) and the
     /// `a11y::route_widget_action` leg produce.
     #[test]
     fn click_on_a_command_center_part_dispatches_command_center_activated() {
@@ -7018,7 +7018,7 @@ mod tests {
     /// clickable segment of a `"status_bar"` leaf resolves through
     /// [`InteractionEngine::handle`] to the same
     /// `UiEvent::StatusBar(bar, SegmentClicked { .. })` the `TuiDriver`
-    /// leg (`quadraui/tests/widget_contract_status_bar.rs`) produces.
+    /// leg (`quadraui/tests/tui_widgets_b/widget_contract_status_bar.rs`) produces.
     /// `StatusBar` declares no a11y actions, so there is no
     /// `a11y::route_widget_action` leg.
     #[test]
@@ -7059,7 +7059,7 @@ mod tests {
     /// the first row of an `"activity_bar"` leaf resolves through
     /// [`InteractionEngine::handle`] to the same
     /// `UiEvent::ActivityBar(bar, ItemClicked { .. })` the `TuiDriver` leg
-    /// (`quadraui/tests/widget_contract_activity_bar.rs`) and the
+    /// (`quadraui/tests/tui_widgets_a/widget_contract_activity_bar.rs`) and the
     /// `a11y::route_widget_action` leg (`ActivityBar`'s own
     /// `widget_contract_tests`) produce.
     #[test]
@@ -10685,7 +10685,7 @@ mod tests {
     /// `SidebarPanel`'s own `Interactive` impl instead of staying a raw
     /// `MouseDown`. This is the binding-host leg of the three-way event
     /// parity whose `TuiDriver` and `a11y::route_widget_action` legs live
-    /// in `quadraui`'s `tests/widget_contract_sidebar_panel.rs` and
+    /// in `quadraui`'s `tests/tui_widgets_b/widget_contract_sidebar_panel.rs` and
     /// `primitives/sidebar_panel.rs`: all three resolve to the same event.
     #[test]
     fn clicking_a_sidebar_panel_toolbar_button_dispatches_a_toolbar_button_clicked_event() {
@@ -10849,7 +10849,7 @@ mod tests {
     /// The binding-host leg of the menu widgets' three-way event parity:
     /// a click on the first enabled button of a standalone `"toolbar"`
     /// leaf dispatches exactly the toolbar event the widget contract's own
-    /// TuiDriver leg (`quadraui/tests/widget_contract_menus_event_parity.rs`)
+    /// TuiDriver leg (`quadraui/tests/tui_widgets_a/widget_contract_menus_event_parity.rs`)
     /// and its `a11y::route_widget_action` leg resolve the same bar to.
     #[test]
     fn toolbar_click_matches_the_widget_contract_parity_event() {
@@ -10983,7 +10983,7 @@ mod tests {
     /// the app echoes, and a click on "Save" in the dropdown — a popup
     /// the binding host routes to its owner — activates it and closes the
     /// menu. The TuiDriver leg
-    /// (`quadraui/tests/widget_contract_menus_event_parity.rs`) drives the
+    /// (`quadraui/tests/tui_widgets_a/widget_contract_menus_event_parity.rs`) drives the
     /// same menu through the widget-contract runtime and asserts the same
     /// events.
     #[test]

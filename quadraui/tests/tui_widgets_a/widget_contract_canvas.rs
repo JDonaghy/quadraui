@@ -4,8 +4,7 @@
 //! the cell painter, and turns pointer gestures on its declared
 //! regions into `UiEvent::Canvas` events.
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{

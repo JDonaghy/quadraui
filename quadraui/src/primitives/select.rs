@@ -325,7 +325,7 @@ impl crate::interactive::Interactive for Select {
         // returns nothing for `layout.cells`), so `cell_paint`'s own
         // dropdown painter is the only option list this press can reach;
         // advancing to the next option in one step is how a TUI select
-        // has always worked (`tests/widget_contract_select.rs`). On a
+        // has always worked (`tests/tui_widgets_b/widget_contract_select.rs`). On a
         // pixel backend the popup is real, so a field press only toggles
         // `state.open` — the `ComboBox` field-press contract this slice
         // matches — and leaves the choice untouched until a row in the

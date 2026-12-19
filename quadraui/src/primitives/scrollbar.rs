@@ -1848,7 +1848,7 @@ mod tests {
 /// shape an out-of-process binding host takes when it calls
 /// `DynWidget::handle` itself, rather than through a backend's routing
 /// engine. The runtime leg of the same behaviour lives in
-/// `tests/widget_contract_scrollbar.rs`; both must resolve the same
+/// `tests/tui_widgets_b/widget_contract_scrollbar.rs`; both must resolve the same
 /// gesture to the same [`crate::UiEvent::ScrollbarMoved`] fraction.
 #[cfg(test)]
 mod interactive_tests {

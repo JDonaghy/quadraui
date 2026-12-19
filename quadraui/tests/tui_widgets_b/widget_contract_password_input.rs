@@ -4,8 +4,7 @@
 //! screen only ever shows the mask glyph, Enter commits, and a copy chord
 //! never puts the value on the clipboard.
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::{FormEvent, Key, Modifiers, NamedKey, PasswordInput, Rect, UiEvent, WidgetId};
 

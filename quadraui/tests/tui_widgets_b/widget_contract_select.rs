@@ -5,8 +5,7 @@
 //! app as the `FormEvent::DropdownChanged` it applies onto
 //! `Select::selected_idx`.
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::{FormEvent, NamedKey, Rect, Select, UiEvent, WidgetId};
 

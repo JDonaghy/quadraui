@@ -344,7 +344,7 @@ fn clicking_the_chip_toggles_it() {
 
 `tests/primitive_public_api.rs` holds the same proof for a paint-only
 `Primitive` drawn with `DrawsPrimitives::draw_primitive`, and
-`tests/widget_contract_button.rs` is the shortest built-in example.
+`tests/tui_widgets_a/widget_contract_button.rs` is the shortest built-in example.
 
 ## How a host paints, routes and tests a widget
 

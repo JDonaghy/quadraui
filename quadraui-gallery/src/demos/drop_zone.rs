@@ -14,7 +14,7 @@
 //! `TabGroup::drop_overlay` reads the active drag's zone out of its own
 //! `TabGroupState` and hands back the `DropOverlay` to paint — so this
 //! demo paints a real two-pane `TabGroup` and drags a tab across it,
-//! exactly the way `tests/widget_contract_drop_overlay.rs`'s
+//! exactly the way `tests/tui_widgets_a/widget_contract_drop_overlay.rs`'s
 //! `TabGroupApp` fixture does.
 //!
 //! Press and drag `overview.sql`: hover the right pane's open content
@@ -160,7 +160,7 @@ impl DropZoneDemo {
     /// The live overlay and zone description for a drag in progress,
     /// read from `TabGroup`'s own `TabGroupState` — `None` for both
     /// outside a drag. Mirrors
-    /// `tests/widget_contract_drop_overlay.rs`'s `TabGroupApp::render`.
+    /// `tests/tui_widgets_a/widget_contract_drop_overlay.rs`'s `TabGroupApp::render`.
     fn drag_status(
         group: &TabGroup,
         layout: &TabGroupPrimitiveLayout,

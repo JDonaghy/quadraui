@@ -6,8 +6,7 @@
 //! `at_bottom` for a host that follows the tail. `scroll_top` stays the
 //! app's (controlled mode).
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{

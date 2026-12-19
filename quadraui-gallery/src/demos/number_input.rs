@@ -4,7 +4,7 @@
 //! (`click`, `handle_key`, `handle_wheel`), never hand-rolled
 //! increment/decrement or draft-parsing logic — the host (this demo)
 //! only applies the `NumberInputEvent` those methods hand back, the same
-//! division of responsibility `tests/widget_contract_number_input.rs`
+//! division of responsibility `tests/tui_widgets_b/widget_contract_number_input.rs`
 //! and `tests/number_input_combo_box_driver.rs` exercise against the
 //! real primitive.
 //!
@@ -81,7 +81,7 @@ impl NumberInputDemo {
     }
 
     /// Apply `event` back onto the field it came from, same as
-    /// `tests/widget_contract_number_input.rs`'s `NumberApp::handle` and
+    /// `tests/tui_widgets_b/widget_contract_number_input.rs`'s `NumberApp::handle` and
     /// `tests/number_input_combo_box_driver.rs`'s `apply_number_event`.
     fn apply(&mut self, variant: usize, event: NumberInputEvent) {
         let idx = self.idx(variant);

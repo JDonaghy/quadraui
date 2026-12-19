@@ -3080,7 +3080,7 @@ mod widget_contract_tests {
     /// routed through [`crate::a11y::route_widget_action`] on a fresh rail
     /// (cursor on the first item) produces the same [`crate::UiEvent`] as
     /// a mouse click on the first row. The `TuiDriver` leg lives in
-    /// `tests/widget_contract_activity_bar.rs`, the binding-host leg in
+    /// `tests/tui_widgets_a/widget_contract_activity_bar.rs`, the binding-host leg in
     /// `quadraui-binding-core`'s engine tests.
     #[test]
     fn route_widget_action_click_matches_a_mouse_click_on_the_first_row() {

@@ -8,7 +8,7 @@
 //! click, Enter or Space — every gesture `Checkbox::handle` recognises
 //! (`quadraui/src/primitives/checkbox.rs`) — and a checked, disabled box
 //! that dims and ignores all three, the other state this primitive
-//! exists for (`tests/widget_contract_checkbox.rs`'s
+//! exists for (`tests/tui_widgets_a/widget_contract_checkbox.rs`'s
 //! `a_disabled_checkbox_ignores_a_click`).
 
 use quadraui::{

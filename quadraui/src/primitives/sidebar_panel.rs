@@ -1329,7 +1329,7 @@ mod tests {
     /// same [`crate::UiEvent`] as a direct [`Interactive::handle`] call
     /// with the same action, and as a mouse click on the first header
     /// button. The `TuiDriver` mouse leg lives in
-    /// `tests/widget_contract_sidebar_panel.rs`, the binding-host leg in
+    /// `tests/tui_widgets_b/widget_contract_sidebar_panel.rs`, the binding-host leg in
     /// `quadraui-binding-core`'s engine tests.
     #[test]
     fn route_widget_action_click_matches_a_direct_handle_and_a_mouse_click() {

@@ -1468,7 +1468,7 @@ mod contract_tests {
     /// through [`crate::a11y::route_widget_action`] produces the exact
     /// [`crate::UiEvent`] a direct [`Interactive::handle`] call with the
     /// same action does. The pointer legs (TuiDriver and the binding
-    /// host) live in `tests/widget_contract_command_center.rs` and
+    /// host) live in `tests/tui_widgets_a/widget_contract_command_center.rs` and
     /// `quadraui-binding-core`'s engine tests.
     #[test]
     fn route_widget_action_click_matches_direct_interactive_handle() {
