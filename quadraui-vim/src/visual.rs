@@ -31,10 +31,11 @@
 //! row at a time. `I`/`A`/`c` on a block open one Insert session on its
 //! first row (through the same `crate::insert`/`crate::operator_change`
 //! entry points Normal mode's `i`/`a`/`c` use) and replay the typed text
-//! onto the rest at `<Esc>` ([`VimEngine::block_insert_rows`]); a
-//! register's own blockwise shape isn't modelled (`crate::operator`'s own
-//! module doc already lists this), so a block yank/delete/paste's register
-//! content is the rows joined with `\n`, charwise.
+//! onto the rest at `<Esc>` ([`VimEngine::block_insert_rows`]). A block
+//! yank/delete/change writes its rows, joined with `\n`, as a blockwise
+//! register ([`register::Shape::Block`], through
+//! [`RegisterStore::set_register_blockwise`]), which `p`/`P` put back as a
+//! block through [`operator::put_blockwise`].
 
 use quadraui_text::{
     Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, RegisterStore, Selection, Selections,
@@ -331,7 +332,40 @@ fn dedent_block<B: TextBuffer>(
 // Main dispatch.
 // ---------------------------------------------------------------------
 
+/// Visual mode's key dispatcher. Whenever a key leaves the engine in a
+/// different mode than it found it, the effects end by reporting that mode
+/// through [`Effect::ModeChanged`] — an operator's own exit
+/// ([`exit_for_operator`]) changes mode without emitting one itself, and a
+/// host that tracks the mode from effects alone would otherwise stay on
+/// the Visual mode it last heard about.
 pub(crate) fn handle_visual_key<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    key: Key,
+    mods: Modifiers,
+) -> Vec<Effect> {
+    let before = engine.mode;
+    let mut effects = dispatch_visual_key(engine, buf, ctx, reg, key, mods);
+    if engine.mode != before {
+        let name = engine.mode.to_string();
+        let reported = effects
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Effect::ModeChanged(m) => Some(m == &name),
+                _ => None,
+            })
+            .unwrap_or(false);
+        if !reported {
+            effects.push(Effect::ModeChanged(name));
+        }
+    }
+    effects
+}
+
+fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
@@ -955,11 +989,12 @@ fn paste_over_selection<B: TextBuffer, R: RegisterStore>(
         _ => return Vec::new(),
     };
     let name = register.unwrap_or(crate::register::UNNAMED);
-    let Some((paste_text, paste_linewise)) =
-        crate::register::read(reg, name, &engine.last_inserted_text)
+    let Some((paste_text, paste_shape)) =
+        crate::register::read_shaped(reg, name, &engine.last_inserted_text)
     else {
         return Vec::new();
     };
+    let paste_linewise = paste_shape == register::Shape::Line;
 
     exit_for_operator(engine);
     let mut effects = vec![Effect::UndoGroupBegin];
@@ -998,17 +1033,28 @@ fn paste_over_selection<B: TextBuffer, R: RegisterStore>(
         (text, range.start)
     };
 
-    let deleted_linewise = kind == VisualKind::Line;
-    effects.extend(register::record_delete(
+    let deleted_shape = match kind {
+        VisualKind::Line => register::Shape::Line,
+        VisualKind::Block => register::Shape::Block,
+        VisualKind::Char => register::Shape::Char,
+    };
+    effects.extend(register::record_delete_shaped(
         reg,
         None,
         &deleted,
-        deleted_linewise,
-        deleted_linewise || deleted.contains('\n'),
+        deleted_shape,
+        deleted_shape == register::Shape::Line || deleted.contains('\n'),
     ));
 
     engine.curswant = None;
-    if paste_linewise {
+    if paste_shape == register::Shape::Block && kind != VisualKind::Line {
+        // `:h v_p`: a blockwise register over a charwise/blockwise
+        // selection puts back as a block, its top-left corner where the
+        // selection started. Over a linewise selection it falls through
+        // to the rows-as-their-own-lines arm below instead, Vim's
+        // `PUT_LINE` for that combination.
+        operator::put_blockwise(engine, buf, &paste_text, 1, start, false);
+    } else if paste_linewise {
         let mut text = paste_text;
         if !text.ends_with('\n') {
             text.push('\n');
@@ -1267,7 +1313,8 @@ fn block_operator<B: TextBuffer, R: RegisterStore>(
         // other `i`/`a`/`c`/… session, would never see its matching depth
         // return to zero) or close the session's own `Begin` early instead
         // — either way, `u` afterwards would be unable to ever undo again.
-        let mut effects = register::record_delete(reg, register, &text, false, multiline);
+        let mut effects =
+            register::record_delete_shaped(reg, register, &text, register::Shape::Block, multiline);
         for (line, l, r) in &rows {
             if l < r {
                 let _ = buf.apply(Edit::delete(Range::new(
@@ -1305,12 +1352,21 @@ fn block_operator<B: TextBuffer, R: RegisterStore>(
     let mut effects = vec![Effect::UndoGroupBegin];
     match op {
         Op::Yank => {
-            effects.extend(register::record_yank(reg, register, &text, false));
+            effects.extend(register::record_yank_shaped(
+                reg,
+                register,
+                &text,
+                register::Shape::Block,
+            ));
             engine.set_primary_cursor(operator::clamp_cursor_col(buf, Pos::new(top, left)));
         }
         Op::Delete => {
-            effects.extend(register::record_delete(
-                reg, register, &text, false, multiline,
+            effects.extend(register::record_delete_shaped(
+                reg,
+                register,
+                &text,
+                register::Shape::Block,
+                multiline,
             ));
             for (line, l, r) in &rows {
                 if l < r {
@@ -1521,7 +1577,15 @@ mod tests {
         assert_eq!(buf.text(), "d");
         assert_eq!(engine.mode(), Mode::Normal);
         assert_eq!(effects[0], Effect::UndoGroupBegin);
-        assert_eq!(*effects.last().unwrap(), Effect::UndoGroupEnd);
+        // The undo group closes over the edit, then the host hears that
+        // the operator left Visual mode.
+        assert_eq!(
+            effects[effects.len() - 2..],
+            [
+                Effect::UndoGroupEnd,
+                Effect::ModeChanged("Normal".to_string())
+            ]
+        );
         assert_eq!(
             effects
                 .iter()
@@ -1530,6 +1594,47 @@ mod tests {
             1,
             "vjd is one undo group, not one per internal edit"
         );
+    }
+
+    #[test]
+    fn block_yank_puts_back_as_a_block_in_one_undo_group() {
+        let mut buf = VecBuffer::from_text("ab\ncd\nxy");
+        let mut engine = VimEngine::new();
+        let mut history = UndoHistory::default();
+        for k in [ctrl('v'), key('j'), key('y'), key('G'), key('p')] {
+            drive(&mut engine, &mut buf, &mut history, k);
+        }
+        // Each row of the block lands on its own line, one column right of
+        // the cursor, and the buffer grows a padded row past its end.
+        assert_eq!(buf.text(), "ab\ncd\nxay\n c");
+        assert_eq!(engine.primary_pos(), Pos::new(2, 1));
+        assert_eq!(history.undo().as_deref(), Some("ab\ncd\nxy"));
+    }
+
+    #[test]
+    fn block_paste_over_a_block_swaps_the_replaced_block_into_the_register() {
+        let mut buf = VecBuffer::from_text("ab\ncd\nef\ngh");
+        let mut engine = VimEngine::new();
+        let mut history = UndoHistory::default();
+        for k in [
+            ctrl('v'),
+            key('j'),
+            key('y'),
+            key('2'),
+            key('j'),
+            ctrl('v'),
+            key('j'),
+            key('p'),
+        ] {
+            drive(&mut engine, &mut buf, &mut history, k);
+        }
+        assert_eq!(buf.text(), "ab\ncd\naf\nch");
+        // The replaced `e`/`g` block is now the unnamed register, still a
+        // block: `P` at the top-left corner threads it back across rows.
+        for k in [key('g'), key('g'), key('P')] {
+            drive(&mut engine, &mut buf, &mut history, k);
+        }
+        assert_eq!(buf.text(), "eab\ngcd\naf\nch");
     }
 
     #[test]

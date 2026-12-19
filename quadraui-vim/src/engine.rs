@@ -1484,10 +1484,18 @@ impl VimEngine {
             } else {
                 scroll::prev_visible_line(ctx, pos.line, count)
             };
-            self.set_primary_cursor(Pos::new(
-                line,
-                motion::col_for_display_col(buf, ctx, line, want),
-            ));
+            let mut col = motion::col_for_display_col(buf, ctx, line, want);
+            // Visual mode lets the cursor rest one past a line's last char
+            // (Vim's `coladvance` with `'selection'` inclusive), so a block
+            // keeps its column across a shorter row instead of collapsing
+            // onto that row's last char.
+            if matches!(self.mode, Mode::Visual(_)) {
+                let len = buf.line_len(line);
+                if col + 1 == len && motion::display_col(buf, ctx, Pos::new(line, len)) <= want {
+                    col = len;
+                }
+            }
+            self.set_primary_cursor(Pos::new(line, col));
         }
         self.curswant = Some(want);
     }
