@@ -124,7 +124,14 @@ pub fn visible_rows(doc: &Document, view: &View) -> Vec<VisualRow> {
 /// when `line` itself is hidden inside a fold body — the fold header row
 /// standing in for it. Returns `0` if `rows` is empty or nothing on or
 /// before `line` is found.
-fn row_index_for(rows: &[VisualRow], line: usize, col: usize) -> usize {
+///
+/// Public so a render path building a cursor or selection's `view_line`
+/// from its own already-computed [`visible_rows`] plan (e.g.
+/// `quadraui::app::EditorWidget::descriptor`) can resolve a buffer
+/// [`crate::document::Document`] position the same way [`View::hit_test`]
+/// and [`View::move_visual_line`] do, instead of recomputing the plan or
+/// re-deriving this search.
+pub fn row_index_for(rows: &[VisualRow], line: usize, col: usize) -> usize {
     let mut best = 0;
     for (i, row) in rows.iter().enumerate() {
         if row.line > line {

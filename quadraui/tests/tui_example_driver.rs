@@ -14101,6 +14101,84 @@ fn editor_widget_types_in_vim_insert_mode_and_undoes() {
 }
 
 #[test]
+fn editor_widget_f3_wraps_a_long_line_onto_the_row_below() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('o');
+    let long = "x".repeat(80);
+    for c in long.chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Escape);
+    assert!(
+        !driver.screen_contains(&long),
+        "unwrapped, the 80-char line should run off the 60-col viewport:\n{}",
+        driver.screen()
+    );
+
+    driver.press_named(NamedKey::F(3));
+    let wrapped = driver.screen();
+    assert!(wrapped.contains("[wrap]"), "{wrapped}");
+    let x_rows = wrapped.lines().filter(|l| l.contains("xxxxxxxxxx")).count();
+    assert!(
+        x_rows >= 2,
+        "wrapped, the long line's tail should paint on the row below \
+         instead of staying hidden off-screen:\n{wrapped}"
+    );
+
+    // F3 again turns it back off, collapsing the line to one row again.
+    driver.press_named(NamedKey::F(3));
+    let unwrapped = driver.screen();
+    assert!(!unwrapped.contains("[wrap]"), "{unwrapped}");
+    let x_rows = unwrapped
+        .lines()
+        .filter(|l| l.contains("xxxxxxxxxx"))
+        .count();
+    assert_eq!(x_rows, 1, "{unwrapped}");
+}
+
+#[test]
+fn editor_widget_click_on_a_wrapped_continuation_row_lands_on_the_right_buffer_line() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('o');
+    let long = "x".repeat(80);
+    for c in long.chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Escape);
+    driver.press_named(NamedKey::F(3));
+
+    let screen = driver.screen();
+    let mut x_rows = screen.lines().enumerate().filter(|(_, l)| l.contains('x'));
+    let (_, first_row) = x_rows.next().expect("the wrapped line's first row paints");
+    let (cont_y, cont_row) = x_rows
+        .next()
+        .expect("the wrapped line's continuation row paints below it");
+    let first_seg_len = first_row.chars().filter(|&c| c == 'x').count();
+    let cont_x = cont_row
+        .chars()
+        .position(|c| c == 'x')
+        .expect("continuation row has text") as f32;
+
+    // Clicks 5 characters into the continuation segment — a buggy
+    // `line = scroll_top + row` would land this on whatever buffer
+    // line happens to sit at that screen row instead of the wrapped
+    // line's own buffer index.
+    driver.click(cont_x + 5.0, cont_y as f32);
+    let sel = *driver.app().editor.selections().expect("view").primary();
+    assert_eq!(
+        sel.head.line, 1,
+        "a click on the wrapped line's continuation row must resolve to its own buffer line:\n{screen}"
+    );
+    assert_eq!(
+        sel.head.col,
+        first_seg_len + 5,
+        "the column must be relative to the whole buffer line, including the first segment's length:\n{screen}"
+    );
+}
+
+#[test]
 fn editor_widget_selects_with_a_drag_and_shift_arrows() {
     let mut driver = editor_driver();
     let line = driver.find_bounds("let greeting").expect("second line");

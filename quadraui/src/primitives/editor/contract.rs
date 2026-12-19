@@ -135,6 +135,14 @@ impl EditorLayout {
 
     /// The hit and text column at absolute `p`, the column measured
     /// through `text` and carried by a text-area hit too.
+    ///
+    /// [`EditorLayout::hit_test`] only knows geometry, so the `line`/
+    /// `line_idx` it returns is a view-row index: `editor.scroll_top` and
+    /// the row count it adds are both indices into the wrap/fold row
+    /// plan, not buffer lines. `resolve` has `editor.lines`, the plan
+    /// slice already resolved for this frame, so it rewrites that index
+    /// to the buffer line the row actually shows
+    /// (`editor.lines[row].line_idx`) before the hit reaches `update`.
     fn resolve(
         &self,
         editor: &Editor,
@@ -142,7 +150,22 @@ impl EditorLayout {
         text: Option<&mut dyn crate::PaintSurface>,
     ) -> (EditorHit, usize) {
         let mut hit = self.hit_test(p.x, p.y);
-        let col = self.col_at_x(editor, self.view_row_at(p.y), p.x, text);
+        let row = self.view_row_at(p.y);
+        let line_idx = editor.lines.get(row).map(|l| l.line_idx);
+        match &mut hit {
+            EditorHit::BufferPos { line, .. } => {
+                if let Some(idx) = line_idx {
+                    *line = idx;
+                }
+            }
+            EditorHit::Gutter { line_idx: gl, .. } => {
+                if let Some(idx) = line_idx {
+                    *gl = idx;
+                }
+            }
+            _ => {}
+        }
+        let col = self.col_at_x(editor, row, p.x, text);
         if let EditorHit::BufferPos { col: hit_col, .. } = &mut hit {
             *hit_col = col;
         }
