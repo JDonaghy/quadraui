@@ -144,6 +144,9 @@ fn has_safety_comment(lines: &[&str], idx: usize) -> bool {
 }
 
 #[test]
+// The ceiling is a ratchet constant that is currently 0; the comparisons
+// stay general so the test still reads right if it is ever non-zero.
+#[allow(clippy::absurd_extreme_comparisons)]
 fn undocumented_unsafe_blocks_in_win_may_only_decrease() {
     let mut total = 0usize;
     let mut undocumented: Vec<String> = Vec::new();
