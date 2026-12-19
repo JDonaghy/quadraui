@@ -827,16 +827,24 @@ impl VimEngine {
             || self.pending_command_line.is_some()
     }
 
-    /// Whether the next key in Normal mode would continue an in-progress
-    /// command rather than start a fresh one: a pending `f`/`g`/`:` chord
-    /// (`has_normal_pending`) or a count prefix already typed
-    /// (`3` before `u`). A host driving this engine through a key or two
-    /// of its own, outside [`Self::handle_key_mod`] — one that intercepts
-    /// specific keys before offering them to this engine — checks this
-    /// first: intercepting a key the engine was still waiting on (the `u`
-    /// in `fu`, or the `u` after a bare `3`) would both discard the
-    /// pending state and eat the key the engine needed next.
+    /// Whether the next key would continue an in-progress command rather
+    /// than start a fresh one: a pending `f`/`g`/`:` chord
+    /// (`has_normal_pending`) or a count prefix already typed (`3` before
+    /// `u`) in Normal mode, or (in Visual mode) a pending `f`/`r`/`i`/`a`/
+    /// `g` chord of its own (`engine.visual_pending`, `crate::visual::
+    /// Pending`) or a count typed before it. A host driving this engine
+    /// through a key or two of its own, outside [`Self::handle_key_mod`] —
+    /// one that intercepts specific keys before offering them to this
+    /// engine — checks this first: intercepting a key the engine was still
+    /// waiting on (the `u` in `fu`, the `u` after a bare `3`, or the `j` in
+    /// `vfj` meant as `f`'s own target) would both discard the pending
+    /// state and eat the key the engine needed next.
     pub fn has_pending_normal_input(&self) -> bool {
+        if matches!(self.mode, Mode::Visual(_)) {
+            return self.visual_pending != crate::visual::Pending::None
+                || self.pending_search.is_some()
+                || self.pending_count.is_some();
+        }
         self.has_normal_pending() || self.pending_count.is_some()
     }
 
@@ -1909,6 +1917,26 @@ mod tests {
 
         engine.handle_key(&mut buf, &ctx, Key::Char('x'));
         assert_eq!(buf.text(), "bcdef");
+    }
+
+    #[test]
+    fn has_pending_normal_input_sees_a_pending_visual_find() {
+        // `vf` leaves Visual mode waiting for `f`'s own target character —
+        // a host that intercepts keys mid-command must see this the same
+        // way it would see a Normal-mode `f` waiting for its target, so it
+        // never steals the character meant for `f` (otherwise the `j` in
+        // `vfj` would be read as a motion instead of `f`'s target).
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('v'));
+        assert!(!engine.has_pending_normal_input());
+        engine.handle_key(&mut buf, &ctx, Key::Char('f'));
+        assert!(engine.has_pending_normal_input());
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('c'));
+        assert!(!engine.has_pending_normal_input());
     }
 
     #[test]

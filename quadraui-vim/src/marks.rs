@@ -494,6 +494,34 @@ pub(crate) fn edit_bracket_marks(edit: &Edit, lens: Option<DeleteLineLens>) -> (
     }
 }
 
+/// Feeds a [`TrackedBuffer`]-recorded edit batch through `table` —
+/// [`MarkTable::notify_edit`] for every edit (shifting every mark this
+/// table holds, `` `[ ``/`` `] `` included, the same as any other edit) —
+/// then extends the span `` `[ ``/`` `] `` already name to end at this
+/// batch's own last edit, leaving `` `[ `` itself untouched.
+///
+/// For a second edit batch that continues the same logical change as an
+/// earlier one already recorded through [`MarkTable::record_edit`] in the
+/// same key (the blockwise `I`/`A`/`c` replay onto the rest of the block,
+/// once `<Esc>` closes the first row's own Insert session and
+/// [`crate::VimEngine::handle_key_mod_with_registers`]'s own dispatch has
+/// already set `` `[ `` at that session's start): `` `[ `` keeps naming
+/// the block's own top-left corner, `` `] ``/`.`/the change list move to
+/// wherever this batch's own last edit landed — the whole replay reads as
+/// one change spanning the block, not two.
+pub(crate) fn extend_edit_batch(table: &mut MarkTable, applied: &[(Edit, Option<DeleteLineLens>)]) {
+    let mut close = None;
+    for (edit, lens) in applied {
+        table.notify_edit(edit, *lens);
+        close = Some(edit_bracket_marks(edit, *lens).1);
+    }
+    if let Some(close) = close {
+        table.bracket_close = Some(close);
+        table.change_mark = Some(close);
+        table.record_change(close);
+    }
+}
+
 /// A [`TextBuffer`] decorator that forwards every read/write to `inner`,
 /// recording each successfully-applied [`Edit`] into `applied` — so
 /// [`crate::VimEngine::handle_key_mod_with_registers`] can shift

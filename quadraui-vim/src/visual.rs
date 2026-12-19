@@ -60,8 +60,9 @@ pub(crate) enum Pending {
     None,
     /// `f`/`F`/`t`/`T`, waiting for the character, with its count.
     Find(FindKind, usize),
-    /// `g`, waiting for the key that completes it.
-    G,
+    /// `g`, waiting for the key that completes it, with the count typed
+    /// before it (`2g<C-a>`'s own per-row step multiplier, `:h v_g_CTRL-A`).
+    G(usize),
     /// `"`, waiting for the register-name character.
     Register,
     /// `i`/`a`, waiting for the text-object key (`true` for `a`), with the
@@ -338,12 +339,22 @@ pub(crate) fn handle_visual_key<B: TextBuffer, R: RegisterStore>(
     key: Key,
     mods: Modifiers,
 ) -> Vec<Effect> {
-    if key == Key::Named(NamedKey::Escape) {
-        return leave(engine, buf);
-    }
-
+    // A pending incremental search absorbs every key, `<Esc>` included —
+    // `:h /<Esc>` cancels only the search and stays in Visual mode, so this
+    // must run before the plain `<Esc>` exit below ever sees the key.
     if let Some(pending) = engine.pending_search.take() {
         return crate::search::handle_pending_search_key(engine, buf, ctx, reg, pending, key);
+    }
+
+    if key == Key::Named(NamedKey::Escape) {
+        // A real exit (no pending search to cancel instead) drops every
+        // bit of in-progress Visual state — a half-typed `f`/`r`/`i`/`a`
+        // command, a typed count, a named register — so none of it leaks
+        // into the next Visual session (`:h Esc`, `:h i_CTRL-\_CTRL-N`).
+        engine.visual_pending = Pending::None;
+        engine.pending_count = None;
+        engine.pending_register = None;
+        return leave(engine, buf);
     }
 
     match std::mem::replace(&mut engine.visual_pending, Pending::None) {
@@ -358,7 +369,7 @@ pub(crate) fn handle_visual_key<B: TextBuffer, R: RegisterStore>(
             }
             return Vec::new();
         }
-        Pending::G => return handle_g_key(engine, buf, ctx, reg, key, mods),
+        Pending::G(count) => return handle_g_key(engine, buf, ctx, reg, key, mods, count),
         Pending::Register => {
             if let Key::Char(c) = key {
                 if register::is_valid_name(c) {
@@ -502,7 +513,7 @@ pub(crate) fn handle_visual_key<B: TextBuffer, R: RegisterStore>(
         Key::Char(c @ ('*' | '#')) => {
             return crate::search::search_word_under_cursor(engine, buf, ctx, c == '*', true, count)
         }
-        Key::Char('g') => engine.visual_pending = Pending::G,
+        Key::Char('g') => engine.visual_pending = Pending::G(count),
 
         // Text objects.
         Key::Char('i') => engine.visual_pending = Pending::TextObj(false, count),
@@ -577,12 +588,13 @@ fn handle_g_key<B: TextBuffer, R: RegisterStore>(
     reg: &mut R,
     key: Key,
     mods: Modifiers,
+    count: usize,
 ) -> Vec<Effect> {
     let pos = engine.primary_pos();
     if mods.ctrl {
         match key {
-            Key::Char('a') => return addsub_selection(engine, buf, ctx, 1, true),
-            Key::Char('x') => return addsub_selection(engine, buf, ctx, -1, true),
+            Key::Char('a') => return addsub_selection(engine, buf, ctx, count as i64, true),
+            Key::Char('x') => return addsub_selection(engine, buf, ctx, -(count as i64), true),
             _ => {}
         }
     }
@@ -1135,6 +1147,17 @@ fn block_insert<B: TextBuffer>(
 /// or it included a newline: `:h v_b_I`'s literal `<CR>` mid-session falls
 /// back to a plain, single-row Insert instead of replaying, so the cursor
 /// stays wherever that single-row split naturally left it too.
+///
+/// Applies through a [`crate::marks::TrackedBuffer`] of its own, same as
+/// every other edit path (`crate::marks::TrackedBuffer`'s own doc comment)
+/// — this replay happens after `handle_key_mod_with_registers`'s own
+/// dispatch (and its own `TrackedBuffer`) has already returned, so without
+/// this, user marks wouldn't move for rows 2..N, and `` `] ``/`.`/the
+/// change list would stay on the first row forever. Extends the session's
+/// own `` `[ ``/`` `] `` span ([`crate::marks::extend_edit_batch`]) rather
+/// than recording a fresh one, so `` `[ `` keeps naming the block's top-left
+/// corner (where `handle_key_mod_with_registers` already left it) and only
+/// `` `] `` moves, to this replay's own last edit.
 pub(crate) fn replay_block_insert<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -1147,16 +1170,19 @@ pub(crate) fn replay_block_insert<B: TextBuffer>(
     }
     let mut effects = Vec::new();
     if !text.is_empty() && !rows.is_empty() {
+        let mut applied = Vec::new();
+        let mut tracked = crate::marks::TrackedBuffer::new(buf, &mut applied);
         effects.push(Effect::UndoGroupBegin);
         for &target in rows {
-            let len = buf.line_len(target.line);
+            let len = tracked.line_len(target.line);
             if target.col > len {
                 let pad = " ".repeat(target.col - len);
-                let _ = buf.apply(Edit::insert(Pos::new(target.line, len), pad));
+                let _ = tracked.apply(Edit::insert(Pos::new(target.line, len), pad));
             }
-            let _ = buf.apply(Edit::insert(target, text.clone()));
+            let _ = tracked.apply(Edit::insert(target, text.clone()));
         }
         effects.push(Effect::UndoGroupEnd);
+        crate::marks::extend_edit_batch(&mut engine.marks, &applied);
     }
     // `:h v_b_I`/`:h v_b_A`: the cursor always lands on the block's own
     // top-left corner, never wherever the typed text ended up.
@@ -1250,9 +1276,15 @@ fn block_operator<B: TextBuffer, R: RegisterStore>(
                 )));
             }
         }
+        // `:h v_b_c` skips a row shorter than the block's left edge
+        // entirely, same as `:h v_b_I` — `block_rows` already clamped
+        // `l` to `left.min(line_len)`, so `l == left` is exactly the rows
+        // that weren't short (checked against each row's own pre-delete
+        // length, since the deletes just applied above have since
+        // shortened every row that *did* qualify).
         let rest: Vec<Pos> = rows[1..]
             .iter()
-            .filter(|(_, l, _)| *l <= left)
+            .filter(|(_, l, _)| *l == left)
             .map(|&(line, _, _)| Pos::new(line, left))
             .collect();
         engine.block_insert_rows = Some(rest);
@@ -1337,11 +1369,14 @@ fn addsub_selection<B: TextBuffer>(
         Mode::Visual(kind) => kind,
         _ => return Vec::new(),
     };
-    let block_anchor = if kind == VisualKind::Block {
+    // Every kind lands the cursor on the selection's own start afterwards
+    // (`:h v_CTRL-A`), not wherever the last row's own edit left it —
+    // Block's start is its top-left corner, Char/Line's is `lo`.
+    let start_pos = if kind == VisualKind::Block {
         let (top, _, left, _) = block_bounds(engine);
-        Some(Pos::new(top, left))
+        Pos::new(top, left)
     } else {
-        None
+        bounds(engine).0
     };
     let rows: Vec<(usize, usize, usize)> = if kind == VisualKind::Block {
         block_rows(buf, engine)
@@ -1380,13 +1415,9 @@ fn addsub_selection<B: TextBuffer>(
             multiplier += 1;
         }
     }
-    // A block's own `Ctrl-A`/`Ctrl-X` (plain or `g`-prefixed) lands on the
-    // block's top-left corner, the same as every other block operator —
     // `addsub_on_line`'s own per-row cursor move is for Normal mode's `g
     // Ctrl-A` sweeping a count of lines, not this.
-    if let Some(pos) = block_anchor {
-        engine.set_primary_cursor(operator::clamp_cursor_col(buf, pos));
-    }
+    engine.set_primary_cursor(operator::clamp_cursor_col(buf, start_pos));
     effects.push(Effect::UndoGroupEnd);
     effects
 }
@@ -1553,5 +1584,136 @@ mod tests {
         );
         buf = VecBuffer::from_text(&before);
         assert_eq!(buf.text(), "a\na\na");
+    }
+
+    #[test]
+    fn block_insert_replay_moves_bracket_marks_across_the_whole_block() {
+        // `<C-v>jjIfoo<Esc>` — the replay onto rows 2 and 3 goes through
+        // its own `TrackedBuffer`, so `` `] `` moves to the *last* row's
+        // own edit instead of staying wherever the first row's own Insert
+        // session left it, while `` `[ `` keeps naming the block's
+        // top-left corner.
+        let mut buf = VecBuffer::from_text("a\na\na");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+
+        for k in [
+            ctrl('v'),
+            key('j'),
+            key('j'),
+            key('I'),
+            key('f'),
+            key('o'),
+            key('o'),
+            esc(),
+        ] {
+            engine.handle_key_mod(&mut buf, &ctx, k.0, k.1);
+        }
+        assert_eq!(buf.text(), "fooa\nfooa\nfooa");
+
+        assert_eq!(
+            engine.resolve_mark('['),
+            Some(Pos::new(0, 0)),
+            "`[` still names the block's own top-left corner"
+        );
+        let close = engine.resolve_mark(']').expect("`]` set after an insert");
+        assert_eq!(
+            close.line, 2,
+            "`]` spans the whole block through the replay, not just the first row"
+        );
+    }
+
+    #[test]
+    fn escape_in_visual_mode_cancels_a_pending_search_but_stays_in_visual() {
+        // `:h /<Esc>`: cancelling a search mid-type from Visual mode only
+        // cancels the search — it does not also leave Visual, and it does
+        // not leave `pending_search` behind to swallow later keys.
+        let mut buf = VecBuffer::from_text("ab\ncd\nef");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('/'), Modifiers::default());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('a'), Modifiers::default());
+        assert!(engine.pending_search.is_some());
+
+        engine.handle_key_mod(
+            &mut buf,
+            &ctx,
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        );
+        assert_eq!(engine.mode(), Mode::Visual(VisualKind::Char));
+        assert!(engine.pending_search.is_none());
+
+        // The key right after cancelling the search is a plain motion
+        // again, not more search text.
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('j'), Modifiers::default());
+        assert_eq!(engine.primary_pos(), Pos::new(1, 0));
+    }
+
+    #[test]
+    fn escape_in_visual_mode_clears_pending_state_instead_of_leaking_it() {
+        // `vf<Esc>` must not leave `visual_pending = Find` behind for the
+        // next Visual session's first key to be eaten by, and `v3<Esc>j`
+        // must not let the stale count move `j` three lines.
+        let mut buf = VecBuffer::from_text("a\na\na\na\na");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('f'), Modifiers::default());
+        engine.handle_key_mod(
+            &mut buf,
+            &ctx,
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        );
+        assert_eq!(engine.mode(), Mode::Normal);
+        assert_eq!(engine.visual_pending, Pending::None);
+
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('3'), Modifiers::default());
+        engine.handle_key_mod(
+            &mut buf,
+            &ctx,
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        );
+        assert_eq!(engine.pending_count, None);
+
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('j'), Modifiers::default());
+        assert_eq!(
+            engine.primary_pos(),
+            Pos::new(1, 0),
+            "no leaked count from the cancelled v3<Esc> moves this j more than one line"
+        );
+    }
+
+    #[test]
+    fn visual_ctrl_a_lands_on_the_selections_own_start() {
+        // `Vjj<C-a>` on `1/1/1` — every kind lands the cursor back at the
+        // selection's own start (`:h v_CTRL-A`), not wherever the last
+        // row's own `addsub_on_line` call left it.
+        let mut buf = VecBuffer::from_text("1\n1\n1");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('V'), Modifiers::default());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('j'), Modifiers::default());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('j'), Modifiers::default());
+        engine.handle_key_mod(
+            &mut buf,
+            &ctx,
+            Key::Char('a'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+
+        assert_eq!(buf.text(), "2\n2\n2");
+        assert_eq!(engine.primary_pos(), Pos::new(0, 0));
     }
 }
