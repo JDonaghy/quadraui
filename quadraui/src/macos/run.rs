@@ -61,9 +61,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::rc::Rc;
-#[cfg(feature = "control")]
+// Unconditional (not `#[cfg(feature = "control")]` like the `control`
+// feature's own `MacBootstrap::waker`/`WinRunner::waker` fields): also
+// used unconditionally by `RunConfig::single_instance`'s
+// `spawn_single_instance_listener`, below.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -108,7 +113,7 @@ use super::tray::decode_ns_image;
 use crate::backend::Backend;
 #[cfg(feature = "control")]
 use crate::control::{self, ControlHandle};
-use crate::event::Viewport;
+use crate::event::{classify_open_args, Viewport};
 use crate::primitives::image::ImageSource;
 use crate::runner::{AppLogic, Reaction};
 // Re-exported so `quadraui::macos::run::StepOutcome` names the same type
@@ -2250,6 +2255,177 @@ fn ns_filenames_to_open_requested(filenames: &NSArray<NSString>) -> UiEvent {
     }
 }
 
+// ── Single-instance `argv` forwarding (`RunConfig::single_instance`) ───────
+//
+// AppKit has no `WM_COPYDATA`-style cross-process message a second launch
+// can rely on, so this mirrors `win::run`'s mutex-and-postback shape with
+// what macOS actually offers: a Unix-domain socket, bound exclusively by
+// whichever process gets there first, at a path keyed off `RunConfig::title`
+// (see `single_instance_identity`). The bind itself *is* the dedup lock —
+// the kernel refuses a second `bind` on a path already bound — so there is
+// no separate lock object the way Win's named mutex is one thing and its
+// window-class lookup is another.
+
+/// A deterministic identity derived from `RunConfig::title`, used to name
+/// the single-instance socket ([`single_instance_socket_path`]) — mirrors
+/// `win::run::instance_identity` exactly, including the reasoning for
+/// hashing rather than embedding `title` verbatim (a raw title could
+/// contain `/`, which a filesystem path treats as a hierarchy separator,
+/// or exceed `sockaddr_un`'s ~104-byte path limit).
+///
+/// `DefaultHasher`'s `SipHash` keys have been fixed (not
+/// process-randomized) since Rust 1.36, so this is deterministic across
+/// the two separate process launches that need to agree on it.
+fn single_instance_identity(title: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    title.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Filesystem path for `title`'s single-instance socket — see
+/// [`single_instance_identity`]. Rooted under [`std::env::temp_dir`] (not
+/// a per-user "app support" directory): every launch of the same binary
+/// agrees on `$TMPDIR` without either process needing to know the other's
+/// bundle/install location, matching the ephemeral, no-cleanup-required
+/// lifetime a `bind`-as-lock already gives this path.
+fn single_instance_socket_path(title: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "quadraui-single-instance-{:016x}.sock",
+        single_instance_identity(title)
+    ))
+}
+
+/// Outcome of [`claim_single_instance`]: who gets to open a window.
+enum SingleInstanceClaim {
+    /// This process is the primary instance for `title` and should
+    /// proceed to open a window. Carries the bound listener to install
+    /// via [`spawn_single_instance_listener`] — `None` only when the
+    /// bind itself failed for a reason *other* than "another instance
+    /// already owns this path" (e.g. `$TMPDIR` unwritable). That case
+    /// fails open, same posture as `win::run::is_primary_instance`'s
+    /// doc: behave like `single_instance: false` for this one launch
+    /// rather than refuse to start.
+    Primary(Option<UnixListener>),
+    /// Another live instance already owns `title`'s socket; this
+    /// process's own `argv` was forwarded to it (best-effort — see
+    /// [`forward_argv_to_existing_instance`]). The caller must return
+    /// without opening a window of its own.
+    Forwarded,
+}
+
+/// Single-instance gate for [`RunConfig::single_instance`]. Tries to
+/// `bind` the socket at [`single_instance_socket_path`]; a successful
+/// bind *is* the claim (the kernel's exclusivity on that path is the
+/// lock), so unlike `win::run::is_primary_instance` this needs no
+/// separate "who created it" check.
+///
+/// A bind failure is `AddrInUse` in exactly two cases: a live instance
+/// already has it bound, or a previous instance left the socket file
+/// behind without unbinding it (crash, `SIGKILL` — Unix domain sockets
+/// are not cleaned up by the kernel when their owning process dies,
+/// unlike Win32's named-mutex equivalent). [`forward_argv_to_existing_instance`]
+/// tells the two apart: a successful connect means a live instance is
+/// listening (forward and report `Forwarded`); a refused connect means
+/// the file is stale, so it's removed and the bind retried once.
+fn claim_single_instance(title: &str) -> SingleInstanceClaim {
+    let path = single_instance_socket_path(title);
+    match UnixListener::bind(&path) {
+        Ok(listener) => SingleInstanceClaim::Primary(Some(listener)),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            if forward_argv_to_existing_instance(&path) {
+                SingleInstanceClaim::Forwarded
+            } else {
+                // Stale socket file — nothing answered. Safe to remove:
+                // a `bind` on an existing path only succeeds once the
+                // path is gone, same as any other `AF_UNIX` server's
+                // startup cleanup of its own prior run.
+                let _ = std::fs::remove_file(&path);
+                SingleInstanceClaim::Primary(UnixListener::bind(&path).ok())
+            }
+        }
+        Err(_) => SingleInstanceClaim::Primary(None),
+    }
+}
+
+/// Forwards this process's own `argv` to the instance already listening
+/// on `path`. Returns `true` once connected — whether or not the write
+/// itself fully lands, there is nothing more for this short-lived
+/// forwarding process to do either way, matching
+/// `win::run::forward_argv_to_existing_instance`'s "best-effort past
+/// this point" posture. Returns `false` when nothing answers the
+/// connect at all, the signal [`claim_single_instance`] uses to tell a
+/// live owner apart from a stale socket file.
+fn forward_argv_to_existing_instance(path: &std::path::Path) -> bool {
+    let Ok(mut stream) = UnixStream::connect(path) else {
+        return false;
+    };
+    // `argv[0]` is this process's own executable path, not part of the
+    // open request — every other backend's argv-classification (see
+    // `classify_open_args`'s callers) skips it the same way.
+    //
+    // Joined on `'\0'`, not `'\n'`: a C-style `argv` entry can never
+    // contain an embedded NUL (it is itself NUL-terminated at the OS
+    // level), whereas `'\n'` is a legal, if unusual, path character —
+    // same rationale as `win::run::encode_copydata_argv`'s doc. The
+    // connection's own EOF (via `shutdown`) marks the end of the
+    // payload, so no length prefix is needed the way `WM_COPYDATA`'s
+    // fixed-size struct requires one.
+    let payload = std::env::args().skip(1).collect::<Vec<_>>().join("\0");
+    let _ = stream.write_all(payload.as_bytes());
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    true
+}
+
+/// Services `listener` for the lifetime of the app: accepts forwarded
+/// `argv` connections from later launches and dispatches each one as
+/// [`UiEvent::OpenRequested`] through `delegate`'s
+/// [`QuadraAppDelegate::dispatch_open_requested`] — the same entry point
+/// `application:openURLs:`/`application:openFiles:` use.
+///
+/// Runs the accept loop on a plain background thread (never joined —
+/// the process owns it for exactly as long as it runs, same posture as
+/// every other fire-and-forget listener thread in this crate) because
+/// `UnixListener::accept` blocks, and nothing here may block the AppKit
+/// main thread. `delegate` is `!Send` (an `NSObject` subclass), so it
+/// crosses onto that thread wrapped in `dispatch2::MainThreadBound` —
+/// the identical main-thread handoff `MacBackend::waker`'s doc
+/// justifies in full — and is only ever unwrapped back on the main
+/// thread, inside the `DispatchQueue::main().exec_async` closure below.
+fn spawn_single_instance_listener(
+    listener: UnixListener,
+    delegate: Retained<QuadraAppDelegate>,
+    mtm: MainThreadMarker,
+) {
+    let bound = Arc::new(dispatch2::MainThreadBound::new(delegate, mtm));
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else {
+                continue;
+            };
+            let mut payload = String::new();
+            if stream.read_to_string(&mut payload).is_err() || payload.is_empty() {
+                continue;
+            }
+            let args: Vec<String> = payload.split('\0').map(str::to_string).collect();
+            let bound = Arc::clone(&bound);
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                // SAFETY: `exec_async`'s closure is guaranteed by GCD's
+                // own contract to run on the main queue's thread — the
+                // real, OS-level main thread for a process that has a
+                // live `NSApplication`, which this closure can only ever
+                // be scheduled for: `listener` is installed solely from
+                // `run_with`, after `bootstrap` has already built one.
+                let mtm = unsafe { MainThreadMarker::new_unchecked() };
+                bound
+                    .get(mtm)
+                    .dispatch_open_requested(classify_open_args(args));
+            });
+        }
+    });
+}
+
 /// The veto rule `QuadraView::windowShouldClose:` applies to whatever
 /// [`Reaction`] the app's `UiEvent::WindowClose` handler returns: only
 /// `Reaction::Exit` lets AppKit's close proceed. Pulled out as a pure
@@ -2380,6 +2556,24 @@ impl ExitGate {
 /// always showing `"quadraui (macos)"` — mirrors `gtk::run::RunConfig` /
 /// `win::run::RunConfig`, minus the GTK-specific `app_id`/`icon_name`
 /// fields AppKit has no equivalent concept for.
+///
+/// ## Downstream impact (CLAUDE.md rule 8): `single_instance` field
+///
+/// `RunConfig` is a plain, all-`pub`-field struct with no
+/// `#[non_exhaustive]`, so adding [`Self::single_instance`] is only safe
+/// if no consumer builds one with an exhaustive struct literal. Blast
+/// radius, per CLAUDE.md's mandatory rule 1:
+///
+/// ```text
+/// $ grep -rn 'macos::run::RunConfig\|macos::RunConfig' ~/src/coord-tui/src ~/src/vimcode/src
+/// (no output — zero hits in both)
+/// ```
+///
+/// Both consumers reach this backend exclusively through
+/// `run_with_shell(app, ShellConfig)` (`shell_runner`), which builds its
+/// own `RunConfig` internally via [`Self::new`] — neither consumer
+/// constructs or names `macos::RunConfig` at all. Adding this field is a
+/// no-op for both.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunConfig {
     /// Window title shown by the titlebar, Mission Control, and the Dock.
@@ -2398,15 +2592,57 @@ pub struct RunConfig {
     /// this through [`crate::shell::ShellConfig::with_app_icon`] via
     /// `macos::shell_runner::run_with_shell`.
     pub app_icon: Option<ImageSource>,
+    /// Whether a second launch of this app is forwarded to the
+    /// already-running instance instead of opening a second window.
+    /// `false` (the default — see [`Self::default`]) reproduces every
+    /// pre-single-instance launch: one independent window per process,
+    /// same as before this field existed.
+    ///
+    /// AppKit's `application:openURLs:`/`application:openFiles:`
+    /// delegate methods (see [`ns_urls_to_open_requested`]) only fire
+    /// for a Launch-Services-mediated open (double-clicking a
+    /// registered document, `open -a`) — never for a second plain
+    /// terminal invocation of a non-bundled executable, which is a
+    /// brand new process with no relationship to the first. `run_with`
+    /// has no window-manager-level signal to detect that case on its
+    /// own, so this field opts into a userspace mechanism built for it:
+    /// a Unix-domain socket at a path keyed off [`Self::title`] (AppKit
+    /// has no `app_id` concept the way `gtk::RunConfig` does, so the
+    /// title doubles as this backend's stable app identity, same as
+    /// `win::run::RunConfig::single_instance`'s title-keyed mutex).
+    ///
+    /// When `true`, `run_with` tries to bind that socket before opening
+    /// a window. If the bind fails because another live instance
+    /// already owns it, this process instead connects to it, writes
+    /// its own `argv` (skipping `argv[0]`, the executable path) to the
+    /// socket, and exits without ever creating a window of its own —
+    /// never touching `app`. The receiving instance decodes the
+    /// forwarded `argv` the same way it decodes a Launch-Services open
+    /// — through [`crate::event::classify_open_args`] — and dispatches
+    /// the result as [`crate::UiEvent::OpenRequested`] via
+    /// [`QuadraAppDelegate::dispatch_open_requested`], from a
+    /// background thread marshalled onto the main thread through
+    /// `dispatch2::DispatchQueue::main().exec_async` (the same
+    /// main-thread handoff [`super::backend::MacBackend::waker`] uses).
+    ///
+    /// A stale socket file left behind by a previous instance that
+    /// didn't exit cleanly (crash, `SIGKILL`) is detected — a bind
+    /// failure with nothing actually listening — and removed before
+    /// this process claims the socket for itself and proceeds as the
+    /// primary instance. See [`claim_single_instance`]'s doc for the
+    /// full state machine, including the other "fail open" cases.
+    pub single_instance: bool,
 }
 
 impl RunConfig {
-    /// Build a config with the given window title.
+    /// Build a config with the given window title. Single-instance
+    /// forwarding is off — see [`Self::with_single_instance`] to opt in.
     pub fn new(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
             client_side_titlebar: false,
             app_icon: None,
+            single_instance: false,
         }
     }
 
@@ -2424,6 +2660,14 @@ impl RunConfig {
         self.app_icon = Some(icon);
         self
     }
+
+    /// Opt in/out of single-instance dedup + Unix-domain-socket `argv`
+    /// forwarding — see [`Self::single_instance`]'s doc for the full
+    /// contract. Defaults to `false`.
+    pub fn with_single_instance(mut self, single_instance: bool) -> Self {
+        self.single_instance = single_instance;
+        self
+    }
 }
 
 impl Default for RunConfig {
@@ -2435,6 +2679,7 @@ impl Default for RunConfig {
             title: "quadraui (macos)".to_string(),
             client_side_titlebar: false,
             app_icon: None,
+            single_instance: false,
         }
     }
 }
@@ -2524,7 +2769,28 @@ pub fn run<A: AppLogic + 'static>(app: A) -> Result<(), RunError> {
 pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), RunError> {
     let mtm =
         MainThreadMarker::new().expect("quadraui::macos::run must be called from the main thread");
+
+    // Checked before any AppKit setup / window creation — mirrors
+    // `win::run::run`'s identical mutex check ahead of `run_inner`. If
+    // another instance already owns this title's single-instance
+    // socket, this process's only job is to forward its own `argv` to
+    // it and get out of the way, never touching `app` (dropped unused)
+    // or opening a window of its own. See `RunConfig::single_instance`'s
+    // doc for the full contract.
+    let listener = if config.single_instance {
+        match claim_single_instance(&config.title) {
+            SingleInstanceClaim::Forwarded => return Ok(()),
+            SingleInstanceClaim::Primary(listener) => listener,
+        }
+    } else {
+        None
+    };
+
     let boot = bootstrap(app, config, mtm);
+
+    if let Some(listener) = listener {
+        spawn_single_instance_listener(listener, Retained::clone(&boot._delegate), mtm);
+    }
 
     // SAFETY: blocks on AppKit run loop; returns when the last
     // window closes or `[NSApp terminate:]` is invoked.
@@ -3040,6 +3306,14 @@ impl MacRunner {
     /// `NSApplicationWillFinishLaunching`/`DidFinishLaunching` pair
     /// posted to every observer in the process, re-triggering its own
     /// launch handlers.
+    ///
+    /// Does not act on `config.single_instance` — that check (and the
+    /// listener it installs) lives in [`run_with`] only, ahead of this
+    /// function's own `bootstrap` call, mirroring
+    /// `win::run::WinRunner::new_with`'s identical omission: a host
+    /// embedding this runner already owns process lifecycle and
+    /// argument handling, so forwarding `argv` to "the other instance"
+    /// is this function's caller's decision, not this type's.
     pub fn new_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Self {
         let mtm = MainThreadMarker::new()
             .expect("quadraui::macos::run::MacRunner must be built on the main thread");
@@ -3508,6 +3782,24 @@ mod run_config_tests {
     }
 
     #[test]
+    fn new_and_default_set_single_instance_to_false() {
+        assert!(
+            !RunConfig::new("kubeui").single_instance,
+            "single-instance forwarding defaults off — see RunConfig::single_instance's doc"
+        );
+        assert!(!RunConfig::default().single_instance);
+    }
+
+    /// `with_single_instance(true)` is how an app opts into the
+    /// Unix-domain-socket single-instance forwarding
+    /// [`RunConfig::single_instance`]'s doc describes.
+    #[test]
+    fn with_single_instance_overrides_the_default() {
+        let config = RunConfig::new("kubeui").with_single_instance(true);
+        assert!(config.single_instance);
+    }
+
+    #[test]
     fn with_client_side_titlebar_sets_the_flag() {
         let config = RunConfig::new("kubeui").with_client_side_titlebar(true);
         assert!(config.client_side_titlebar);
@@ -3587,6 +3879,108 @@ mod run_config_tests {
         assert!(mask.contains(NSWindowStyleMask::Closable));
         assert!(mask.contains(NSWindowStyleMask::Resizable));
         assert!(mask.contains(NSWindowStyleMask::Miniaturizable));
+    }
+}
+
+/// Coverage for [`RunConfig::single_instance`]'s state machine.
+///
+/// Exercises [`single_instance_identity`], [`single_instance_socket_path`],
+/// and [`claim_single_instance`] — all three are plain
+/// `std::os::unix::net` + filesystem logic with no AppKit/
+/// `NSApplication` dependency, unlike `spawn_single_instance_listener`
+/// (which needs a live main thread to hand `dispatch2::MainThreadBound`
+/// and is exercised by the operator-run smoke tier instead, same
+/// posture as `run_config_tests`'s doc for the AppKit-only half of
+/// `RunConfig`).
+#[cfg(test)]
+mod single_instance_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A title unique to this process and this call, so parallel test
+    /// threads — and a second `cargo test` invocation running at the
+    /// same time on the same machine — never fight over the same
+    /// socket path under `std::env::temp_dir()`.
+    fn unique_title(case: &str) -> String {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        format!(
+            "quadraui-single-instance-test-{case}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    #[test]
+    fn identity_is_deterministic_and_title_scoped() {
+        assert_eq!(
+            single_instance_identity("same"),
+            single_instance_identity("same")
+        );
+        assert_ne!(
+            single_instance_identity("one"),
+            single_instance_identity("other")
+        );
+    }
+
+    #[test]
+    fn socket_path_is_scoped_by_title_under_temp_dir() {
+        let a = single_instance_socket_path("a");
+        let b = single_instance_socket_path("b");
+        assert_ne!(a, b, "different titles must not collide on one socket");
+        assert!(
+            a.starts_with(std::env::temp_dir()),
+            "socket path must live under the process-wide temp dir, \
+             not a per-bundle location neither launch can agree on"
+        );
+        assert_eq!(a.extension().and_then(|e| e.to_str()), Some("sock"));
+    }
+
+    /// The full `claim_single_instance` state machine end to end: a
+    /// first claim becomes primary; a second claim against that still-
+    /// live primary forwards instead of stealing the socket; and once
+    /// the primary disappears without unlinking its socket file (the
+    /// same state a crashed/`SIGKILL`ed process leaves behind), a third
+    /// claim detects the stale file, recovers it, and becomes primary
+    /// itself.
+    #[test]
+    fn claim_single_instance_forwards_then_recovers_a_stale_socket() {
+        let title = unique_title("claim");
+        let path = single_instance_socket_path(&title);
+
+        let listener = match claim_single_instance(&title) {
+            SingleInstanceClaim::Primary(Some(listener)) => listener,
+            SingleInstanceClaim::Primary(None) => {
+                panic!("first claim on a fresh title must bind cleanly")
+            }
+            SingleInstanceClaim::Forwarded => {
+                panic!("first claim on a fresh title has nothing to forward to")
+            }
+        };
+
+        match claim_single_instance(&title) {
+            SingleInstanceClaim::Forwarded => {}
+            SingleInstanceClaim::Primary(_) => {
+                panic!("a second claim against a still-live primary must forward, not steal it")
+            }
+        }
+
+        // Drop the primary without unlinking its socket file — the
+        // same state a crashed/`SIGKILL`ed process leaves behind; the
+        // file lingers on disk even though nothing is listening on it
+        // anymore.
+        drop(listener);
+
+        match claim_single_instance(&title) {
+            SingleInstanceClaim::Primary(Some(_)) => {}
+            SingleInstanceClaim::Primary(None) => {
+                panic!("stale-socket recovery must successfully rebind, not fail open")
+            }
+            SingleInstanceClaim::Forwarded => {
+                panic!("a stale socket file must not be mistaken for a live primary")
+            }
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 }
 
