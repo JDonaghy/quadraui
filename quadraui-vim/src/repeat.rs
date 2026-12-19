@@ -272,6 +272,20 @@ mod tests {
     }
 
     #[test]
+    fn upper_a_semicolon_esc_dot_appends_on_the_next_line_too() {
+        let mut buf = VecBuffer::from_text("a\nb");
+        let c = ctx();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &c, Key::Char('A'));
+        engine.handle_key(&mut buf, &c, Key::Char(';'));
+        engine.handle_key(&mut buf, &c, Key::Named(NamedKey::Escape));
+        assert_eq!(buf.text(), "a;\nb");
+        engine.handle_key(&mut buf, &c, Key::Char('j'));
+        engine.handle_key(&mut buf, &c, Key::Char('.'));
+        assert_eq!(buf.text(), "a;\nb;");
+    }
+
+    #[test]
     fn a_shift_operator_is_repeated_by_dot() {
         let mut buf = VecBuffer::from_text("a\nb");
         let c = HostContext {
