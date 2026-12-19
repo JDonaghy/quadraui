@@ -119,7 +119,7 @@ These are the commands `.github/workflows/ci.yml` runs (the repo-lint
 # `cargo clippy -p quadraui-py --features pyo3/extension-module` step for
 # the cheap compile-only check that stands in for it here).
 cargo build  --features tui --workspace --exclude kubeui-gtk
-cargo test   --features tui --workspace --exclude kubeui-gtk
+cargo test   --features tui --tests --workspace --exclude kubeui-gtk
 cargo clippy --features tui --workspace --exclude kubeui-gtk -- -D warnings
 
 # gtk leg — kubeui (the TUI demo binary) is excluded instead. Needs
@@ -127,7 +127,7 @@ cargo clippy --features tui --workspace --exclude kubeui-gtk -- -D warnings
 # and let CI's gtk job cover it. Same `quadraui-py` exclusion as the tui
 # leg above.
 cargo build  --features gtk,tui --workspace --exclude kubeui
-cargo test   --features gtk,tui --workspace --exclude kubeui --no-fail-fast
+cargo test   --features gtk,tui --tests --workspace --exclude kubeui --no-fail-fast
 cargo clippy --features gtk,tui --workspace --exclude kubeui -- -D warnings
 
 # win leg — no GTK, no Windows host required. `src/win/` is compiled on

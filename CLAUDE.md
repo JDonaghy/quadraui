@@ -231,10 +231,10 @@ copy in `AGENT_REFERENCE.md`):
 
 ```bash
 cargo build  --features tui --workspace --exclude kubeui-gtk
-cargo test   --features tui --workspace --exclude kubeui-gtk
+cargo test   --features tui --tests --workspace --exclude kubeui-gtk
 cargo clippy --features tui --workspace --exclude kubeui-gtk -- -D warnings
 cargo build  --features gtk,tui --workspace --exclude kubeui
-cargo test   --features gtk,tui --workspace --exclude kubeui --no-fail-fast
+cargo test   --features gtk,tui --tests --workspace --exclude kubeui --no-fail-fast
 cargo clippy --features gtk,tui --workspace --exclude kubeui -- -D warnings
 cargo check -p quadraui --features win
 cargo test  -p quadraui --features win
