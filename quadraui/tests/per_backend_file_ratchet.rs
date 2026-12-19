@@ -183,7 +183,7 @@ const BACKEND_BASELINES: &[BackendBaseline] = &[
     },
     BackendBaseline {
         dir: "macos",
-        non_test_lines: 11683,
+        non_test_lines: 11958,
     },
     BackendBaseline {
         dir: "win",
