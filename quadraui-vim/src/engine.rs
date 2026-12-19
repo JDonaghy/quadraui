@@ -38,7 +38,7 @@ use quadraui_text::{
 };
 
 use crate::addsub;
-use crate::insert::{self, InsertState, LastChange};
+use crate::insert::{self, InsertState};
 use crate::marks::{self, MarkTable, ShiftPos};
 use crate::motion;
 use crate::operator;
@@ -47,6 +47,7 @@ use crate::operator_change;
 use crate::operator_shift_join;
 use crate::operator_textobj;
 use crate::register;
+use crate::repeat;
 use crate::scroll;
 
 /// Vim's editing mode. `#[non_exhaustive]`: a future mode (Replace,
@@ -286,7 +287,8 @@ pub struct VimEngine {
     pub(crate) last_find: Option<(motion::FindKind, char)>,
     /// The active Insert/Replace session's transient state — multi-key
     /// pending input (`Ctrl-V{char}`, `Ctrl-K{digraph}`, …), the keys typed
-    /// so far (for the count-at-`<Esc>` repeat and `.`), and whether an
+    /// so far (for the count-at-`<Esc>` repeat; `.`'s own repeat is a
+    /// separate, generic recording — see [`crate::repeat`]), and whether an
     /// arrow key has broken it. `None` outside [`Mode::Insert`]/
     /// [`Mode::Replace`].
     pub(crate) insert: Option<InsertState>,
@@ -297,8 +299,17 @@ pub struct VimEngine {
     /// `<Esc>`'s own leftward step) — Vim's `` `^ `` mark, what `gi` returns
     /// to.
     pub(crate) last_insert_left_pos: Option<Pos>,
-    /// The last completed Insert/Replace session, replayed by `.`.
-    pub(crate) last_change: Option<LastChange>,
+    /// The last dot-repeatable command, replayed by `.` — see
+    /// [`crate::repeat`].
+    pub(crate) last_change: Option<repeat::LastChange>,
+    /// The keystrokes of the dot-repeat candidate currently in progress
+    /// (from the last neutral moment to the next) — see
+    /// [`crate::repeat::record_keystroke`].
+    pub(crate) dot_scratch: Vec<(Key, Modifiers)>,
+    /// Whether any keystroke in [`Self::dot_scratch`] has edited the
+    /// buffer yet — [`crate::repeat::record_keystroke`] only finalizes a
+    /// candidate as the new [`Self::last_change`] once this is true.
+    pub(crate) dot_scratch_any_change: bool,
     /// `"x` typed in Normal mode: the register the next command (an
     /// operator, `x`/`X`/`D`/`Y`, or `p`/`P`/`gp`/`gP`) reads/writes
     /// instead of the unnamed one. Taken (and so cleared) by whichever
@@ -468,6 +479,8 @@ impl VimEngine {
             last_inserted_text: String::new(),
             last_insert_left_pos: None,
             last_change: None,
+            dot_scratch: Vec::new(),
+            dot_scratch_any_change: false,
             pending_register: None,
             pending_find_operator: None,
             pending_g_operator: None,
@@ -516,6 +529,8 @@ impl VimEngine {
             last_inserted_text: String::new(),
             last_insert_left_pos: None,
             last_change: None,
+            dot_scratch: Vec::new(),
+            dot_scratch_any_change: false,
             pending_register: None,
             pending_find_operator: None,
             pending_g_operator: None,
@@ -651,6 +666,17 @@ impl VimEngine {
         key: Key,
         mods: Modifiers,
     ) -> Vec<Effect> {
+        // `.` replays `self.last_change` through this same function, one
+        // keystroke at a time (`crate::repeat::take_dot_trigger`), rather
+        // than being dispatched as an ordinary key below — intercepted
+        // ahead of everything else (including the `scroll_top` clamp,
+        // which each replayed keystroke's own call does for itself) so a
+        // replay is indistinguishable from the host typing the same keys
+        // live.
+        if let Some(effects) = repeat::take_dot_trigger(self, buf, ctx, reg, &key, mods) {
+            return effects;
+        }
+        let dot_was_neutral = repeat::is_neutral(self);
         // Vim's own redraw-before-every-command: keeps `scroll_top`
         // minimally in view of the cursor before this key does anything,
         // the same way a plain cursor motion (`j`, `G`, …) in real Vim
@@ -661,6 +687,7 @@ impl VimEngine {
         self.scroll_top =
             scroll::clamp_scroll_top(buf, ctx, self.scroll_top, self.primary_pos().line);
         let was_insert_like = matches!(self.mode, Mode::Insert | Mode::Replace);
+        let dot_key = key.clone();
         let mut applied = Vec::new();
         let mut tracked = marks::TrackedBuffer::new(buf, &mut applied);
         let mut effects = match self.mode {
@@ -738,6 +765,12 @@ impl VimEngine {
                 effects.extend(crate::visual::replay_block_insert(self, buf, &rows));
             }
         }
+        // Folds this keystroke into the in-progress dot-repeat candidate
+        // (`crate::repeat::record_keystroke`'s own doc comment) — after
+        // everything above, so a keystroke that opens or closes an Insert
+        // session is recorded with the mark/block-insert bookkeeping that
+        // belongs to it already applied.
+        repeat::record_keystroke(self, &dot_key, mods, dot_was_neutral, !applied.is_empty());
         effects
     }
 
@@ -1298,7 +1331,6 @@ impl VimEngine {
             Key::Char('R') => return insert::enter_replace(self, buf, ctx, count),
             Key::Char('v') => return crate::visual::enter(self, buf, VisualKind::Char),
             Key::Char('V') => return crate::visual::enter(self, buf, VisualKind::Line),
-            Key::Char('.') => return insert::repeat_last_change(self, buf, ctx, explicit_count),
             _ => {}
         }
         Vec::new()
