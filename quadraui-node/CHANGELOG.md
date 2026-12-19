@@ -15,6 +15,8 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+
+## [0.21.0] - 2026-12-19
 ### Added
 
 - `Document(text, keymap, language)` and `CodeEditor(doc, { ..., language })` now attach real tree-sitter highlighting (`quadraui_syntax`) instead of accepting and ignoring the argument: `Document.getLanguage`/`setLanguage` read and swap it directly, and `CodeEditor`'s `language` option swaps it declaratively on render, the same way its `keymap` option already does. An unknown language throws rather than silently painting plain text. The native addon now links every grammar `quadraui-syntax`'s default features ship (~20 languages), growing its binary size accordingly; there is no feature to opt into a smaller grammar set yet (#3488).
