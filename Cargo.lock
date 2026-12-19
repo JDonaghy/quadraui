@@ -3625,7 +3625,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-editor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quadraui-edit",
  "quadraui-syntax",
@@ -3778,7 +3778,7 @@ version = "0.1.0"
 
 [[package]]
 name = "quadraui-vim"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fancy-regex 0.11.0",
  "quadraui-text",
