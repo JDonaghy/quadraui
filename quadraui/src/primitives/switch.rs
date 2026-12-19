@@ -972,7 +972,7 @@ mod contract_tests {
     /// produces the exact same [`crate::UiEvent`] a direct
     /// [`Interactive::handle`] call with the same `RoutedEvent::Action`
     /// does. The TUI mouse-click leg lives in
-    /// `tests/widget_contract_switch.rs`, which drives the real
+    /// `tests/tui_widgets_b/widget_contract_switch.rs`, which drives the real
     /// `event -> handle -> render` path `TuiDriver` exercises.
     #[test]
     fn route_widget_action_click_matches_direct_interactive_handle() {

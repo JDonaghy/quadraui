@@ -6,8 +6,7 @@
 //! `UiEvent::Board` actions this app records — the host answering each
 //! by writing `selected_card_id` back (controlled mode).
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{

@@ -2153,7 +2153,7 @@ mod tests {
 
 /// [`Interactive`] dispatch, driven directly the way an out-of-process
 /// binding host reaches a widget — the in-runtime leg is
-/// `tests/widget_contract_date_picker.rs`.
+/// `tests/tui_widgets_a/widget_contract_date_picker.rs`.
 #[cfg(test)]
 mod interactive_tests {
     use super::*;

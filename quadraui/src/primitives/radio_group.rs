@@ -1530,7 +1530,7 @@ mod contract_tests {
     /// routed through [`crate::a11y::route_widget_action`] produces the
     /// exact same [`crate::UiEvent`] a direct [`Interactive::handle`]
     /// call with the same `RoutedEvent::Action` does. The TUI
-    /// mouse-click leg lives in `tests/widget_contract_radio_group.rs`.
+    /// mouse-click leg lives in `tests/tui_widgets_b/widget_contract_radio_group.rs`.
     #[test]
     fn route_widget_action_click_matches_direct_interactive_handle() {
         let g = group();

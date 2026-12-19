@@ -5,8 +5,7 @@
 //! tracking it, and the keys step — each reaching this app as the
 //! `FormEvent::SliderChanged` it applies onto `Slider::value`.
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::{FormEvent, NamedKey, Rect, Slider, UiEvent, WidgetId};
 

@@ -5,8 +5,7 @@
 //! scrolls through the display's own `TextDisplayEvent::Scrolled`, which
 //! this app applies onto `Markdown::scroll_offset`.
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::{Markdown, Point, Rect, ScrollDelta, TextDisplayEvent, UiEvent, WidgetId};
 

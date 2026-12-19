@@ -32,7 +32,7 @@ use quadraui_editor::{
 use quadraui_editor::{Document, UndoKind};
 use quadraui_text::{Pos, Range};
 
-#[path = "support/editor_decorations_render.rs"]
+#[path = "../support/editor_decorations_render.rs"]
 mod render;
 
 const COLS: u16 = 30;

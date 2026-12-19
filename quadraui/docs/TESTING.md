@@ -467,7 +467,7 @@ fn tab_then_enter_activates_the_chip() {
 test, click-to-focus, pointer capture and `Interactive::handle` all run
 against it. A widget's focus stops join Tab cycling once its id appears
 in `extra_tab_stops`. For a widget in this crate the file is
-`tests/widget_contract_<widget>.rs`; `tests/widget_contract_button.rs`
+`tests/widget_contract_<widget>.rs`; `tests/tui_widgets_a/widget_contract_button.rs`
 is the minimal model.
 
 ### 3. Sub-parts, hover and press

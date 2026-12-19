@@ -6,8 +6,7 @@
 //! `DataPointHovered` back onto `Chart::hovered_point`, and the marker
 //! follows.
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{Chart, ChartEvent, ChartKind, NamedKey, Rect, Series, UiEvent, WidgetId};

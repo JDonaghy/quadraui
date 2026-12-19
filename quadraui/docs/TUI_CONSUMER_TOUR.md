@@ -225,7 +225,7 @@ the demo above; search it for `wide_tab_bar_demo_`:
 When a label alone cannot identify a target (every tab paints the same
 close glyph), `TuiDriver::tab_center` and `tab_close_center` look the
 part up by widget id in the frame's record of painted widgets.
-[`tests/widget_contract_combo_box.rs`](../tests/widget_contract_combo_box.rs)
+[`tests/tui_widgets_a/widget_contract_combo_box.rs`](../tests/tui_widgets_a/widget_contract_combo_box.rs)
 is the same kind of test for a widget with a popup.
 
 A widget's `handle` can also be unit-tested on its own with a small

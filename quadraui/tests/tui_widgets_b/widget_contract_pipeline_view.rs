@@ -5,8 +5,7 @@
 //! route through `Interactive::handle` back out as `UiEvent::PipelineView`
 //! — `focused_stage` staying the app's (controlled mode).
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{

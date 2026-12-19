@@ -4,8 +4,7 @@
 //! reach this app as `FormEvent::TextInputChanged`, and the area paints
 //! its `visible_rows` rows.
 
-#[path = "common/one_widget.rs"]
-mod one_widget;
+use crate::one_widget;
 
 use quadraui::{FormEvent, NamedKey, Rect, TextArea, UiEvent, WidgetId};
 
