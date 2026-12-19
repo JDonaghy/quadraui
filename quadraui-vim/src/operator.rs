@@ -388,6 +388,7 @@ pub(crate) fn apply_linewise<B: TextBuffer, R: RegisterStore>(
             start_line,
             end_line,
             pending.op == Op::ShiftRight,
+            1,
         ),
         Op::HostIndent => crate::operator_shift_join::host_indent(start_line, end_line),
     }
@@ -980,7 +981,7 @@ pub(crate) enum PutSide {
 
 /// One char past the end of `text` (which may contain `\n`) once inserted
 /// at `at` — where typing `text` would leave the cursor.
-fn end_of_insert(at: Pos, text: &str) -> Pos {
+pub(crate) fn end_of_insert(at: Pos, text: &str) -> Pos {
     match text.rfind('\n') {
         Some(idx) => {
             let lines_crossed = text[..idx].matches('\n').count() + 1;
@@ -1045,6 +1046,13 @@ fn put_charwise<B: TextBuffer>(
     let end = end_of_insert(at, &repeated);
     let landing = if leave_after {
         end
+    } else if repeated.contains('\n') {
+        // A charwise register can still hold an embedded newline (a
+        // Visual charwise yank spanning more than one line, `:h v_y`) —
+        // unlike a plain single-line charwise paste, which lands on its
+        // own last character, this one lands right back on `at`, Vim's
+        // own (if unintuitive) rule for this shape.
+        at
     } else {
         Pos::new(end.line, end.col.saturating_sub(1))
     };
