@@ -390,6 +390,30 @@ pub struct VimEngine {
     /// unrelated edit set them to, same as real Vim recording no change
     /// for it.
     pub(crate) insert_session_edited: bool,
+    /// A multi-key Visual-mode command waiting for its next key (`f`/`g`/
+    /// `"`/`r`/`m`/`` ` ``/`'`/an `i`/`a` text object) — [`crate::visual`]'s
+    /// own pending state, the Visual-mode analogue of [`Pending`].
+    pub(crate) visual_pending: crate::visual::Pending,
+    /// Which [`VisualKind`] `gv` reselects — the kind of the most recently
+    /// *left* Visual selection (`<Esc>`, an operator, toggling the same
+    /// kind off). The selection's own bounds don't need a copy here: they
+    /// live in `` `< ``/`` `> `` ([`MarkTable::set_visual`]), which already
+    /// shift with every edit the same way every other mark does, so `gv`
+    /// after a delete still reselects the right (now-shifted) span.
+    pub(crate) last_visual_kind: Option<VisualKind>,
+    /// A blockwise `I`/`A`/`c` session's other rows, waiting for the
+    /// Insert session already open on the first one to end — the typed
+    /// text (or the deleted range's replacement, for `c`) replays onto
+    /// each at `<Esc>`, same column, padding a short line with spaces
+    /// first (`:h v_b_I`/`:h v_b_A`). `None` outside such a session, and
+    /// never touched by a plain (non-blockwise) Insert session.
+    pub(crate) block_insert_rows: Option<Vec<Pos>>,
+    /// Where a blockwise `I`/`A`/`c` session lands the cursor once
+    /// [`Self::block_insert_rows`]'s replay finishes — always the block's
+    /// *own* top-left corner, never wherever the typed text ended up
+    /// (`:h v_b_I`/`:h v_b_A`/`:h v_b_c`: "the cursor is put on the first
+    /// character of the block"). `None` outside such a session.
+    pub(crate) block_insert_anchor: Option<Pos>,
 }
 
 /// A Normal-mode command prefix waiting for the key that completes it.
@@ -460,6 +484,10 @@ impl VimEngine {
             remembered_scroll: None,
             insert_session_open: None,
             insert_session_edited: false,
+            visual_pending: crate::visual::Pending::None,
+            last_visual_kind: None,
+            block_insert_rows: None,
+            block_insert_anchor: None,
         }
     }
 
@@ -504,6 +532,10 @@ impl VimEngine {
             remembered_scroll: None,
             insert_session_open: None,
             insert_session_edited: false,
+            visual_pending: crate::visual::Pending::None,
+            last_visual_kind: None,
+            block_insert_rows: None,
+            block_insert_anchor: None,
         }
     }
 
@@ -631,13 +663,13 @@ impl VimEngine {
         let was_insert_like = matches!(self.mode, Mode::Insert | Mode::Replace);
         let mut applied = Vec::new();
         let mut tracked = marks::TrackedBuffer::new(buf, &mut applied);
-        let effects = match self.mode {
+        let mut effects = match self.mode {
             Mode::Normal => self.handle_normal_key(&mut tracked, ctx, reg, key, mods),
             Mode::Insert => insert::handle_insert_key(self, &mut tracked, ctx, reg, key, mods),
             Mode::Replace => insert::handle_replace_key(self, &mut tracked, ctx, reg, key, mods),
-            // Entering/operating in Visual mode isn't part of this
-            // crate's current minimal grammar yet.
-            Mode::Visual(_) => Vec::new(),
+            Mode::Visual(_) => {
+                crate::visual::handle_visual_key(self, &mut tracked, ctx, reg, key, mods)
+            }
         };
         let is_insert_like = matches!(self.mode, Mode::Insert | Mode::Replace);
         if !was_insert_like && is_insert_like {
@@ -699,6 +731,12 @@ impl VimEngine {
                     self.marks.set_bracket_open(open);
                 }
             }
+            // A blockwise `I`/`A`/`c` session just closed on its first
+            // row — replay what it typed onto the rest of the block
+            // (`crate::visual::block_insert`'s own doc comment).
+            if let Some(rows) = self.block_insert_rows.take() {
+                effects.extend(crate::visual::replay_block_insert(self, buf, &rows));
+            }
         }
         effects
     }
@@ -756,13 +794,24 @@ impl VimEngine {
         self.selections.primary().head
     }
 
-    /// Replaces every selection with a single collapsed cursor at `pos`.
-    /// Correct as long as this crate's grammar never holds more than one
-    /// selection or a Visual anchor — true of the current minimal
-    /// grammar; a future operator/Visual-mode story that needs to keep an
-    /// anchor or extra cursors will need a less blunt setter.
+    /// Lands the cursor/Visual head at `pos`: a plain collapsed cursor in
+    /// every mode but [`Mode::Visual`], where it instead moves `head`
+    /// alone, keeping `anchor` where Visual mode was entered — every
+    /// motion in this module (`move_to`, `move_v`, `line_jump_to`, …)
+    /// bottoms out here, so [`crate::visual`]'s own key dispatch reuses
+    /// them unchanged for Visual mode's motions instead of re-deriving
+    /// cursor placement itself; only an operator or an explicit mode exit
+    /// (which this module and [`crate::visual`] both always do before
+    /// calling anything that lands a cursor through here) ever calls this
+    /// while leaving Visual mode, so the two behaviours never collide on
+    /// the same keystroke.
     pub(crate) fn set_primary_cursor(&mut self, pos: Pos) {
-        self.selections = Selections::cursor(pos);
+        if let Mode::Visual(_) = self.mode {
+            let anchor = self.selections.primary().anchor;
+            self.selections = Selections::single(Selection::new(anchor, pos));
+        } else {
+            self.selections = Selections::cursor(pos);
+        }
     }
 
     /// Whether a Normal-mode multi-key command (`f`, `g`, `"`, an operator
@@ -1002,6 +1051,7 @@ impl VimEngine {
                     self.pending = Pending::CtrlW;
                     return Vec::new();
                 }
+                Key::Char('v') => return crate::visual::enter(self, buf, VisualKind::Block),
                 _ => {}
             }
         }
@@ -1238,6 +1288,8 @@ impl VimEngine {
                 return insert::enter_insert(self, buf, ctx, insert::EntryKind::UpperO, count)
             }
             Key::Char('R') => return insert::enter_replace(self, buf, ctx, count),
+            Key::Char('v') => return crate::visual::enter(self, buf, VisualKind::Char),
+            Key::Char('V') => return crate::visual::enter(self, buf, VisualKind::Line),
             Key::Char('.') => return insert::repeat_last_change(self, buf, ctx, explicit_count),
             _ => {}
         }
@@ -1331,6 +1383,7 @@ impl VimEngine {
             // host is the only side that can interpret the motion key
             // after it anyway.
             Key::Char('@') => self.pending = Pending::OperatorFunc,
+            Key::Char('v') => return crate::visual::reselect(self, buf),
             _ => {}
         }
         Vec::new()
@@ -1356,14 +1409,14 @@ impl VimEngine {
 
     /// The remembered display column `j`/`k` aim for: the one a vertical
     /// motion left behind, otherwise the cursor's own.
-    fn curswant<B: TextBuffer>(&self, buf: &B, ctx: &HostContext) -> usize {
+    pub(crate) fn curswant<B: TextBuffer>(&self, buf: &B, ctx: &HostContext) -> usize {
         self.curswant
             .unwrap_or_else(|| motion::display_col(buf, ctx, self.primary_pos()))
     }
 
     /// Moves the cursor for a motion that resets `curswant` to wherever it
     /// lands (every motion but `j`/`k`, `$` and the line-wise jumps).
-    fn move_to(&mut self, pos: Pos) {
+    pub(crate) fn move_to(&mut self, pos: Pos) {
         self.set_primary_cursor(pos);
         self.curswant = None;
     }
@@ -1372,7 +1425,7 @@ impl VimEngine {
     /// `'startofline'` it lands on the remembered display column `want`,
     /// which it keeps even when the line is too short to reach it; with
     /// it, on the first non-blank, which resets it.
-    fn line_jump_to(&mut self, ctx: &HostContext, pos: Pos, want: usize) {
+    pub(crate) fn line_jump_to(&mut self, ctx: &HostContext, pos: Pos, want: usize) {
         if ctx.startofline {
             self.move_to(pos);
         } else {
@@ -1383,7 +1436,13 @@ impl VimEngine {
 
     /// `_`/`+`/`<CR>` (`down`) and `-`: `count` lines down/up, onto the
     /// first non-blank. No move when already on the last/first line.
-    fn move_to_line_start<B: TextBuffer>(&mut self, buf: &B, pos: Pos, count: usize, down: bool) {
+    pub(crate) fn move_to_line_start<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        pos: Pos,
+        count: usize,
+        down: bool,
+    ) {
         if let Some(line) = motion::line_offset(buf, pos.line, count, down) {
             self.move_to(motion::first_non_blank(buf, line));
         }
@@ -1615,7 +1674,12 @@ impl VimEngine {
     /// the same way a lowercase mark does, but a host tracking more than
     /// one document gets the chance to override that with its own
     /// cross-document mark store.
-    fn jump_to_mark<B: TextBuffer>(&mut self, buf: &B, name: char, exact: bool) -> Vec<Effect> {
+    pub(crate) fn jump_to_mark<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        name: char,
+        exact: bool,
+    ) -> Vec<Effect> {
         let Some(target) = self.resolve_mark(name) else {
             return Vec::new();
         };
@@ -1643,7 +1707,7 @@ impl VimEngine {
     /// [`MarkTable::get`] owns, plus `^` — [`Self::last_insert_left_pos`],
     /// which this engine already tracks for `gi` and so doesn't duplicate
     /// into [`MarkTable`].
-    fn resolve_mark(&self, name: char) -> Option<Pos> {
+    pub(crate) fn resolve_mark(&self, name: char) -> Option<Pos> {
         if name == '^' {
             return self.last_insert_left_pos;
         }
@@ -1655,7 +1719,7 @@ impl VimEngine {
     /// longer has (the line was deleted outright rather than just
     /// shifted, say), the same defensive clamp every other line-wise jump
     /// in this module already applies.
-    fn clamp_to_buffer<B: TextBuffer>(&self, buf: &B, pos: Pos) -> Pos {
+    pub(crate) fn clamp_to_buffer<B: TextBuffer>(&self, buf: &B, pos: Pos) -> Pos {
         let line = pos.line.min(buf.line_count().saturating_sub(1));
         let col = pos.col.min(buf.line_len(line).saturating_sub(1));
         Pos::new(line, col)
