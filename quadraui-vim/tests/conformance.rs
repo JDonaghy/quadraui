@@ -506,20 +506,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // corpus, not a new one.
     // ---------------------------------------------------------------
 
-    // A block yank/put's register content is the rows joined with `\n`,
-    // charwise (`crate::visual`'s own module doc, and `crate::operator`'s
-    // before it) — not Vim's real blockwise register shape, which a put
-    // re-threads column-by-column across existing rows and *extends* the
-    // buffer with new rows past the end, instead of inserting the joined
-    // text as one run. A blockwise flag on `quadraui_text::RegisterStore`
-    // is a breaking, cross-crate change outside this issue's scope.
-    ("vb", "vb:jy then Gp"),
-    ("vb", "vb:jy then P"),
-    ("vb", "vb:jjy p at eol"),
-    ("vb", "vb:jjy p on shorter"),
-    ("vb", "vb:jly then p"),
-    ("vb", "vb:jjp block over block"),
-    ("vb", "vb:vb yank then p linewise reg? P"),
     // `.` repeating a blockwise `d`/`r`/`c` — dot-repeat for Normal-mode
     // commands is its own later issue (#1941), same gap as
     // `op:gUiw then w .`/`to:ci' then .` above; a blockwise `I`'s own `.`

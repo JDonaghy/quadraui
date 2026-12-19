@@ -26,7 +26,7 @@ rust-version = "1.92.0"
 exclude = ["tests/"]
 
 [dependencies]
-quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
+quadraui-text = { version = "0.1.1", path = "../quadraui-text" }
 # `vim_regex`'s look-around and backreference support needs real
 # backtracking, which `regex`'s linear-time automaton deliberately doesn't
 # provide; `fancy-regex` layers backtracking on top of it only for the

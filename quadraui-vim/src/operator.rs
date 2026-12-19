@@ -15,9 +15,11 @@
 //! through; [`apply_charwise`] also makes the one adjustment
 //! `:h exclusive-linewise` describes on top of a plain exclusive range.
 //!
-//! `v`/`V`/`Ctrl-V` forcing a pending operator's motion mode (`:h o_v`) and
-//! a blockwise register's own put aren't implemented yet — see
-//! `KNOWN_DEVIATIONS` in `tests/conformance.rs`.
+//! `v`/`V`/`Ctrl-V` forcing a pending operator's motion mode (`:h o_v`)
+//! isn't implemented yet — see `KNOWN_DEVIATIONS` in
+//! `tests/conformance.rs`. A blockwise register (a `Ctrl-V` yank/delete,
+//! [`register::Shape::Block`]) puts back as a block through
+//! [`put_blockwise`].
 //!
 //! `c` (change), `g~`/`gu`/`gU`/`g?` (case) and `<`/`>`/`=` (shift/indent)
 //! are later operators (`crate::operator_change`, `crate::operator_case`,
@@ -32,7 +34,7 @@ use quadraui_text::{Edit, EditError, Effect, Key, Pos, Range, RegisterStore, Tex
 
 use crate::engine::{HostContext, VimEngine};
 use crate::motion::{self, FindKind};
-use crate::register;
+use crate::register::{self, Shape};
 
 /// Every charwise/linewise operator this crate implements, each combined
 /// with a motion through the same dispatch ([`handle_operator_motion`] and
@@ -1006,7 +1008,7 @@ pub(crate) fn put<B: TextBuffer, R: RegisterStore>(
     leave_after: bool,
 ) -> Vec<Effect> {
     let name = register.unwrap_or(crate::register::UNNAMED);
-    let Some((text, linewise)) = crate::register::read(reg, name, &engine.last_inserted_text)
+    let Some((text, shape)) = crate::register::read_shaped(reg, name, &engine.last_inserted_text)
     else {
         return Vec::new();
     };
@@ -1016,10 +1018,24 @@ pub(crate) fn put<B: TextBuffer, R: RegisterStore>(
     engine.curswant = None;
     let pos = engine.primary_pos();
     let mut effects = vec![Effect::UndoGroupBegin];
-    if linewise {
-        put_linewise(engine, buf, &text, count, pos, side, leave_after);
-    } else {
-        put_charwise(engine, buf, &text, count, pos, side, leave_after);
+    match shape {
+        Shape::Line => put_linewise(engine, buf, &text, count, pos, side, leave_after),
+        Shape::Char => put_charwise(engine, buf, &text, count, pos, side, leave_after),
+        Shape::Block => {
+            let col = match side {
+                PutSide::Before => pos.col,
+                PutSide::After if buf.line_len(pos.line) == 0 => pos.col,
+                PutSide::After => pos.col + 1,
+            };
+            put_blockwise(
+                engine,
+                buf,
+                &text,
+                count,
+                Pos::new(pos.line, col),
+                leave_after,
+            );
+        }
     }
     effects.push(Effect::UndoGroupEnd);
     effects
@@ -1055,6 +1071,68 @@ fn put_charwise<B: TextBuffer>(
         at
     } else {
         Pos::new(end.line, end.col.saturating_sub(1))
+    };
+    engine.set_primary_cursor(landing);
+}
+
+/// Puts a blockwise register's `text` (`:h blockwise-register`) with its
+/// top-left corner at `at`: row `i` of the block (`count` times over, side
+/// by side) goes into line `at.line + i` at column `at.col`, appending new
+/// lines past the buffer's end. A row that would land past its line's end
+/// is padded with spaces up to `at.col` first; a row with text after it is
+/// padded with trailing spaces to the block's width, so the text after it
+/// stays aligned (`:h p`'s blockwise case, Vim's `do_put`). Columns count
+/// chars, the same as every other block column in this crate.
+///
+/// The cursor lands on the block's top-left corner, or (`leave_after`,
+/// `gp`/`gP`) just past the last row's pasted text.
+pub(crate) fn put_blockwise<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    text: &str,
+    count: usize,
+    at: Pos,
+    leave_after: bool,
+) {
+    let count = count.max(1);
+    let rows: Vec<&str> = text.split('\n').collect();
+    let width = rows.iter().map(|r| r.chars().count()).max().unwrap_or(0);
+    let mut end = at;
+    for (i, row) in rows.iter().enumerate() {
+        let line = at.line + i;
+        while line >= buf.line_count() {
+            let last = buf.line_count().saturating_sub(1);
+            let eol = Pos::new(last, buf.line_len(last));
+            if buf.apply(Edit::insert(eol, "\n".to_string())).is_err() {
+                return;
+            }
+        }
+        let line_len = buf.line_len(line);
+        // At or past the line's end there's nothing to keep aligned, so no
+        // trailing padding after the last copy.
+        let shortline = line_len <= at.col;
+        let row_len = row.chars().count();
+        let mut inserted = String::new();
+        if line_len < at.col {
+            inserted.extend(std::iter::repeat_n(' ', at.col - line_len));
+        }
+        for k in 0..count {
+            inserted.push_str(row);
+            if k + 1 < count || !shortline {
+                inserted.extend(std::iter::repeat_n(' ', width - row_len));
+            }
+        }
+        let insert_at = Pos::new(line, at.col.min(line_len));
+        let inserted_len = inserted.chars().count();
+        if buf.apply(Edit::insert(insert_at, inserted)).is_err() {
+            return;
+        }
+        end = Pos::new(line, insert_at.col + inserted_len);
+    }
+    let landing = if leave_after {
+        end
+    } else {
+        clamp_cursor_col(buf, at)
     };
     engine.set_primary_cursor(landing);
 }
