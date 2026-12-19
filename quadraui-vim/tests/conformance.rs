@@ -371,20 +371,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("num", "num:C-a ."),
     ("num", "num:3C-a ."),
     ("num", "num:3C-a 2."),
-    // `V`/`v`/`Ctrl-V` entering Visual mode, and `g<C-a>` progressive
-    // increment — `addsub::addsub_on_line`'s `sel` parameter exists so the
-    // Visual-mode slice that implements these can drive it per line
-    // without duplicating the number search; some combinations of these
-    // still deviate.
-    ("num", "num:V C-a"),
-    ("num", "num:V g C-a"),
-    ("num", "num:V 2g C-a"),
-    ("num", "num:V C-x"),
-    ("num", "num:V g C-x"),
-    ("num", "num:v C-a partial"),
-    ("num", "num:V C-a skips lines without numbers"),
-    ("num", "num:V C-a only first number per line"),
-    ("num", "num:V C-a cursor"),
     // ---------------------------------------------------------------
     // `mark`: marks, the jump list and the change list (this issue's own
     // area). Every failure here falls into a gap this crate already
