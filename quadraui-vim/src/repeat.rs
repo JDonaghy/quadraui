@@ -65,6 +65,17 @@ pub(crate) fn take_dot_trigger<B: TextBuffer, R: RegisterStore>(
         return None;
     }
     let count_override = engine.pending_count.take();
+    // A count typed just before `.` (`3.`) was folded into `pending_count`
+    // above, but `record_keystroke` also buffered its digit key(s) into
+    // `dot_scratch` to survive as a prefix for whatever command follows it
+    // (the same path `2dd` relies on). `.` *is* that command, consuming the
+    // count itself, so the buffered digits must not also replay as part of
+    // it — otherwise `replay`'s own keystrokes land on top of the stale
+    // scratch and get recorded as a new `LastChange` with the digits
+    // doubled (`3.` followed by another `.` would redo `33` of the command
+    // instead of `3`).
+    engine.dot_scratch.clear();
+    engine.dot_scratch_any_change = false;
     Some(replay(engine, buf, ctx, reg, count_override))
 }
 
@@ -252,6 +263,25 @@ mod tests {
         engine.handle_key(&mut buf, &c, Key::Char('3'));
         engine.handle_key(&mut buf, &c, Key::Char('.'));
         assert_eq!(buf.text(), "f");
+    }
+
+    #[test]
+    fn a_count_before_dot_does_not_leak_into_the_next_dot() {
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm");
+        let c = ctx();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &c, Key::Char('2'));
+        engine.handle_key(&mut buf, &c, Key::Char('d'));
+        engine.handle_key(&mut buf, &c, Key::Char('d'));
+        assert_eq!(buf.text(), "c\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm");
+        engine.handle_key(&mut buf, &c, Key::Char('3'));
+        engine.handle_key(&mut buf, &c, Key::Char('.'));
+        assert_eq!(buf.text(), "f\ng\nh\ni\nj\nk\nl\nm");
+        // The `3.` above must not leave its digit buffered for the next
+        // bare `.`: that one should still delete 3 lines (the overridden
+        // count persists as the new `LastChange::count`), not 33.
+        engine.handle_key(&mut buf, &c, Key::Char('.'));
+        assert_eq!(buf.text(), "i\nj\nk\nl\nm");
     }
 
     #[test]
