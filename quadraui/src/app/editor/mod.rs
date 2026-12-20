@@ -1117,16 +1117,20 @@ impl EditorWidget {
     /// clipboard (see [`quadraui_editor::Editor::clipboard`]) —
     /// independent of the active keymap: the same text a keymap-driven
     /// `Ctrl-C`/vim `y` would leave there, reachable with no key to
-    /// synthesize. Acts on the primary selection only — folding several
-    /// selections' text into one clipboard entry the way VS Code's own
-    /// `Ctrl+C` does is that keymap's own grammar, not this neutral path's.
-    /// `false` (a no-op) if the primary selection is a bare cursor, so
-    /// there is nothing selected to copy.
+    /// synthesize. In vim's Visual modes this is the exact text the
+    /// engine's own `y` would yank (see [`Self::selected_text`]), not
+    /// [`Selection::range`]'s half-open span, which is one character
+    /// short of a Visual-mode selection's inclusive `head`. Acts on the
+    /// primary selection only — folding several selections' text into
+    /// one clipboard entry the way VS Code's own `Ctrl+C` does is that
+    /// keymap's own grammar, not this neutral path's. `false` (a no-op)
+    /// if the primary selection is a bare cursor, so there is nothing
+    /// selected to copy.
     pub fn copy(&mut self) -> bool {
-        let Some(text) = self.selected_text() else {
+        let Some((text, linewise)) = self.selected_text() else {
             return false;
         };
-        self.session.borrow_mut().set_clipboard(text, false);
+        self.session.borrow_mut().set_clipboard(text, linewise);
         true
     }
 
@@ -1134,24 +1138,37 @@ impl EditorWidget {
     /// Code's own `Ctrl+X`, reachable with no key to synthesize. `false`
     /// (a no-op) under the same condition as [`Self::copy`].
     pub fn cut(&mut self) -> bool {
-        let Some(text) = self.selected_text() else {
+        let Some((text, linewise)) = self.selected_text() else {
             return false;
         };
-        let Some((doc_id, range)) = self
-            .session_view()
-            .map(|v| (v.document(), v.selections().primary().range()))
-        else {
+        let Some(view) = self.session_view() else {
             return false;
         };
-        if let Some(mut doc) = self.doc_mut(doc_id) {
-            if doc.apply(Edit::delete(range)).is_err() {
-                return false;
+        let doc_id = view.document();
+        let ranges = self.visual_edit_ranges(&view);
+        drop(view);
+        let Some(start) = ranges.first().map(|r| r.start) else {
+            return false;
+        };
+        let deleted = if let Some(mut doc) = self.doc_mut(doc_id) {
+            doc.begin_undo_group();
+            let mut ok = true;
+            for range in &ranges {
+                if doc.apply(Edit::delete(*range)).is_err() {
+                    ok = false;
+                    break;
+                }
             }
+            doc.end_undo_group();
+            ok
         } else {
+            false
+        };
+        if !deleted {
             return false;
         }
-        self.session.borrow_mut().set_clipboard(text, false);
-        self.jump_to(range.start);
+        self.session.borrow_mut().set_clipboard(text, linewise);
+        self.jump_to(start);
         self.scroll_to_cursor();
         true
     }
@@ -1160,9 +1177,12 @@ impl EditorWidget {
     /// cursor, replacing the primary selection first if it isn't a bare
     /// cursor, as one undo step — VS Code's own `Ctrl+V`, reachable with
     /// no key to synthesize, and the counterpart of [`Self::copy`]/
-    /// [`Self::cut`]. `false` (a no-op) if the clipboard is empty —
-    /// nothing has been copied or cut yet, through this path or a
-    /// keymap's own, in the session's lifetime.
+    /// [`Self::cut`]. The selection it replaces is computed the same way
+    /// [`Self::cut`]'s deletion is, so pasting over a vim Visual-mode
+    /// selection clears the whole thing, inclusive `head` and all, rather
+    /// than leaving its last character behind. `false` (a no-op) if the
+    /// clipboard is empty — nothing has been copied or cut yet, through
+    /// this path or a keymap's own, in the session's lifetime.
     pub fn paste(&mut self) -> bool {
         let Some((text, _linewise)) = self.session.borrow().clipboard() else {
             return false;
@@ -1170,16 +1190,25 @@ impl EditorWidget {
         if text.is_empty() {
             return false;
         }
-        let Some((doc_id, range)) = self
-            .session_view()
-            .map(|v| (v.document(), v.selections().primary().range()))
-        else {
+        let Some(view) = self.session_view() else {
+            return false;
+        };
+        let doc_id = view.document();
+        let ranges = self.visual_edit_ranges(&view);
+        drop(view);
+        let Some(start) = ranges.first().map(|r| r.start) else {
             return false;
         };
         let inserted = if let Some(mut doc) = self.doc_mut(doc_id) {
             doc.begin_undo_group();
-            let deleted = range.start == range.end || doc.apply(Edit::delete(range)).is_ok();
-            let inserted = deleted && doc.apply(Edit::insert(range.start, text.as_str())).is_ok();
+            let mut deleted = true;
+            for range in &ranges {
+                if range.start != range.end && doc.apply(Edit::delete(*range)).is_err() {
+                    deleted = false;
+                    break;
+                }
+            }
+            let inserted = deleted && doc.apply(Edit::insert(start, text.as_str())).is_ok();
             doc.end_undo_group();
             inserted
         } else {
@@ -1188,26 +1217,133 @@ impl EditorWidget {
         if !inserted {
             return false;
         }
-        self.jump_to(insert_end_pos(range.start, &text));
+        self.jump_to(insert_end_pos(start, &text));
         self.scroll_to_cursor();
         true
     }
 
-    /// The primary selection's text — `None` if it's a bare cursor, so
-    /// there's nothing to copy/cut.
-    fn selected_text(&self) -> Option<String> {
-        let range = self.selections()?.primary().range();
-        if range.start == range.end {
-            return None;
+    /// The primary selection's text, and whether it is vim's line-wise
+    /// shape (for [`Self::copy`]/[`Self::cut`] to pass straight to
+    /// [`quadraui_editor::Editor::set_clipboard`]) — `None` if it's a bare
+    /// cursor, so there's nothing to copy/cut.
+    ///
+    /// Outside vim's Visual modes this is exactly [`Selection::range`]'s
+    /// half-open span. In Visual/Visual-line/Visual-block mode it instead
+    /// matches what the vim engine's own `y` would put in a register
+    /// (`quadraui_vim::visual`'s own doc: "`head` names the *last*
+    /// selected character, not one past it"): Char includes the
+    /// selection's inclusive `head`; Visual-line always returns every
+    /// selected line in full, each ending in `\n` even when the selection
+    /// stops mid-line or the last selected line is the buffer's own last
+    /// (vim's linewise register convention, `:h linewise`); Visual-block
+    /// returns each row's own inclusive-column slice, newline-joined —
+    /// its characters, not a register shape a flat clipboard can carry
+    /// back as a column on paste.
+    fn selected_text(&self) -> Option<(String, bool)> {
+        let view = self.session_view()?;
+        let kind = visual_kind(&view);
+        let sel = *view.selections().primary();
+        drop(view);
+        match kind {
+            None => {
+                let range = sel.range();
+                if range.start == range.end {
+                    return None;
+                }
+                Some((self.text_of_range(range), false))
+            }
+            Some(SelectionKind::Char) => {
+                let (lo, hi) = ordered(sel);
+                let end_col = (hi.col + 1).min(self.line_len(hi.line));
+                let range = Range::new(lo, Pos::new(hi.line, end_col));
+                if range.start == range.end {
+                    return None;
+                }
+                Some((self.text_of_range(range), false))
+            }
+            Some(SelectionKind::Line) => {
+                let (lo, hi) = ordered(sel);
+                let mut out = String::new();
+                for line in lo.line..=hi.line {
+                    out.push_str(&self.line_text(line));
+                    out.push('\n');
+                }
+                Some((out, true))
+            }
+            Some(SelectionKind::Block) => {
+                let (lo, hi) = ordered(sel);
+                let (lo_col, hi_col) = (lo.col.min(hi.col), lo.col.max(hi.col));
+                let rows: Vec<String> = (lo.line..=hi.line)
+                    .map(|line| {
+                        let len = self.line_len(line);
+                        let start = lo_col.min(len);
+                        let end = (hi_col + 1).min(len).max(start);
+                        self.text_of_range(Range::new(Pos::new(line, start), Pos::new(line, end)))
+                    })
+                    .collect();
+                Some((rows.join("\n"), false))
+            }
         }
+    }
+
+    /// The buffer range(s) [`Self::cut`]/[`Self::paste`] edit for `view`'s
+    /// current primary selection — [`Self::selected_text`]'s own
+    /// per-[`SelectionKind`] span, minus the text, since an edit needs a
+    /// [`Range`] rather than a copy of what it covers. Always at least one
+    /// range; a Visual-block selection returns one per row, each on its
+    /// own line, so deleting them in any order never moves another's
+    /// `Pos`.
+    fn visual_edit_ranges(&self, view: &SessionView) -> Vec<Range> {
+        let sel = *view.selections().primary();
+        let Some(kind) = visual_kind(view) else {
+            return vec![sel.range()];
+        };
+        let (lo, hi) = ordered(sel);
+        match kind {
+            SelectionKind::Char => {
+                let end_col = (hi.col + 1).min(self.line_len(hi.line));
+                vec![Range::new(lo, Pos::new(hi.line, end_col))]
+            }
+            SelectionKind::Line => {
+                let last = self.line_count().saturating_sub(1);
+                let range = if hi.line < last {
+                    Range::new(Pos::new(lo.line, 0), Pos::new(hi.line + 1, 0))
+                } else if lo.line > 0 {
+                    Range::new(
+                        Pos::new(lo.line - 1, self.line_len(lo.line - 1)),
+                        Pos::new(hi.line, self.line_len(hi.line)),
+                    )
+                } else {
+                    Range::new(
+                        Pos::new(lo.line, 0),
+                        Pos::new(hi.line, self.line_len(hi.line)),
+                    )
+                };
+                vec![range]
+            }
+            SelectionKind::Block => {
+                let (lo_col, hi_col) = (lo.col.min(hi.col), lo.col.max(hi.col));
+                (lo.line..=hi.line)
+                    .map(|line| {
+                        let len = self.line_len(line);
+                        let start = lo_col.min(len);
+                        let end = (hi_col + 1).min(len).max(start);
+                        Range::new(Pos::new(line, start), Pos::new(line, end))
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// The text a half-open [`Range`] spans, lines joined with `\n`.
+    fn text_of_range(&self, range: Range) -> String {
         if range.start.line == range.end.line {
             let line = self.line_text(range.start.line);
-            return Some(
-                line.chars()
-                    .skip(range.start.col)
-                    .take(range.end.col - range.start.col)
-                    .collect(),
-            );
+            return line
+                .chars()
+                .skip(range.start.col)
+                .take(range.end.col - range.start.col)
+                .collect();
         }
         let mut out: String = self
             .line_text(range.start.line)
@@ -1220,7 +1356,7 @@ impl EditorWidget {
         }
         out.push('\n');
         out.extend(self.line_text(range.end.line).chars().take(range.end.col));
-        Some(out)
+        out
     }
 
     /// Sets the view's known viewport size directly — for a host that
@@ -1830,6 +1966,18 @@ fn visual_kind(view: &SessionView) -> Option<SelectionKind> {
     }
 }
 
+/// `sel`'s endpoints sorted so the first `Pos` returned is never after the
+/// second — vim's own Visual-selection convention, where `head` can land
+/// on either side of `anchor` (unlike [`Selection::range`]'s fixed
+/// anchor-then-head order).
+fn ordered(sel: Selection) -> (Pos, Pos) {
+    if sel.anchor <= sel.head {
+        (sel.anchor, sel.head)
+    } else {
+        (sel.head, sel.anchor)
+    }
+}
+
 /// The primitive's inclusive selection for `sel`, or `None` for a bare
 /// cursor outside vim's Visual modes.
 fn selection_of(
@@ -1837,11 +1985,7 @@ fn selection_of(
     visual: Option<SelectionKind>,
     line_len: impl Fn(usize) -> usize,
 ) -> Option<EditorSelection> {
-    let (start, end) = if sel.anchor <= sel.head {
-        (sel.anchor, sel.head)
-    } else {
-        (sel.head, sel.anchor)
-    };
+    let (start, end) = ordered(*sel);
     if let Some(kind) = visual {
         let (start_col, end_col) = match kind {
             SelectionKind::Block => (start.col.min(end.col), start.col.max(end.col)),
@@ -2646,6 +2790,81 @@ mod tests {
         );
         assert!(ed.undo(), "the delete and insert undo together");
         assert_eq!(ed.text(), " two");
+    }
+
+    #[test]
+    fn copy_cut_use_vim_visual_minds_inclusive_head() {
+        // `v` then `4l` over "hello" selects every character of it: the
+        // engine's `head` lands on the final `o`, inclusive — not one
+        // column short of it the way `Selection::range`'s half-open
+        // convention would read it.
+        let mut ed = EditorWidget::vim("e", "hello");
+        for c in "v4l".chars() {
+            ed.update(key(c));
+        }
+        assert_eq!(ed.mode_label(), "Visual");
+        assert!(ed.copy());
+        assert_eq!(
+            ed.session().clipboard(),
+            Some(("hello".to_string(), false)),
+            "copy must include the inclusive head's own character"
+        );
+        assert!(ed.cut());
+        assert_eq!(
+            ed.text(),
+            "",
+            "cut must remove the inclusive head's own character too"
+        );
+    }
+
+    #[test]
+    fn copy_cut_use_vim_visual_lines_whole_line_span() {
+        // `V` selects line 0 in full as soon as it's pressed — Visual-line
+        // mode, whose span is always whole lines, never a partial one.
+        let mut ed = EditorWidget::vim("e", "one\ntwo\nthree");
+        ed.update(key('V'));
+        assert_eq!(ed.mode_label(), "VisualLine");
+        assert!(ed.copy());
+        assert_eq!(
+            ed.session().clipboard(),
+            Some(("one\n".to_string(), true)),
+            "a linewise copy always ends in \\n, vim's own register convention"
+        );
+        assert!(ed.cut());
+        assert_eq!(
+            ed.text(),
+            "two\nthree",
+            "cut removes the whole line, not a partial one"
+        );
+    }
+
+    #[test]
+    fn copy_cut_use_vim_visual_blocks_per_row_columns() {
+        // Ctrl-V enters Visual-block at (0, 0); `j` extends it down one
+        // row, keeping the column — a one-column, two-row block over the
+        // first character of each of the first two lines.
+        let mut ed = EditorWidget::vim("e", "ab\ncd\nef");
+        ed.update(EditorInput::key(
+            Key::Char('v'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        ));
+        ed.update(key('j'));
+        assert_eq!(ed.mode_label(), "VisualBlock");
+        assert!(ed.copy());
+        assert_eq!(
+            ed.session().clipboard(),
+            Some(("a\nc".to_string(), false)),
+            "each row's own inclusive-column slice, newline-joined"
+        );
+        assert!(ed.cut());
+        assert_eq!(
+            ed.text(),
+            "b\nd\nef",
+            "cut removes each row's own selected column, not the whole row"
+        );
     }
 
     #[test]
