@@ -655,7 +655,9 @@ fn column_align(table: &DataTable, col_idx: usize) -> ColumnAlign {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::primitives::data_table::{Column, ColumnWidth, DataRow, DataTable, DataTableHit};
+    use crate::primitives::data_table::{
+        Column, ColumnAlign, ColumnWidth, DataRow, DataTable, DataTableHit, SortDirection,
+    };
     use crate::tui::ratatui_color;
     use crate::types::{Decoration, StyledText, WidgetId};
     use ratatui::buffer::Buffer;
@@ -1897,20 +1899,20 @@ mod tests {
             "integer click x=14 sits on c1's painted left edge at h_scroll=15.6"
         );
 
-        // The pre-fix bug: adding the *un-rounded* 15.6 back would put
-        // this at content x=29.6, inside c0's [0,30) — never c1's.
+        // Adding the *un-rounded* 15.6 back would put this at content
+        // x=29.6, inside c0's [0,30) — never c1's.
         assert_ne!(layout.column_hit(14.0), Some(0));
 
         // The header branch of `hit_test` sits at the exact same screen
-        // x, but content x=30 lands precisely on the c0/c1 divider's
-        // grab zone (`DIVIDER_GRAB_PX = 3.0`), so per the review's own
-        // analysis it resolves to `HeaderDivider` rather than either
-        // header — never the *wrong* header (`Header { col: 0 }`, the
-        // original defect this fix closes).
+        // x and agrees with `column_hit`: content x=30 is c1's own first
+        // cell, one past the single cell the c0/c1 divider's grab zone
+        // claims on a cell-granular backend (`content x` in `[29, 30)`,
+        // screen x=13), so it resolves to c1's header — never c0's, and
+        // never a divider grab that would swallow the click instead of
+        // naming a column at all.
         assert_eq!(
             layout.hit_test(14.0, 0.0, 0, table.rows.len()),
-            DataTableHit::HeaderDivider { col: 0 },
-            "residual at an exact boundary falls in the pre-existing divider grab zone"
+            DataTableHit::Header { col: 1 },
         );
         assert_ne!(
             layout.hit_test(14.0, 0.0, 0, table.rows.len()),
@@ -1944,9 +1946,9 @@ mod tests {
 
     #[test]
     fn raw_integer_header_click_at_fractional_h_scroll_does_not_silently_arm_a_resize_drag() {
-        // At fractional offsets whose fractional part is >= 0.5, the residual always
-        // falls inside DIVIDER_GRAB_PX of some boundary, so the header click resolves
-        // to `HeaderDivider` rather than a wrong `Header` column.
+        // Whatever an integer pointer `x` resolves to at a fractional
+        // `h_scroll`, a `Header { col }` result must name the column the
+        // renderer actually paints there — never a neighbour.
         let area = Rect::new(0, 0, 60, 3);
         for h_scroll in [15.6_f32, 45.7, 75.9] {
             let mut table = make_wide_hscroll_table();
@@ -2246,6 +2248,96 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    /// A file-manager-shaped table — a wide `Flex` name column followed by
+    /// two short right- and left-aligned ones, the exact proportions a
+    /// narrow divider grab zone needs to not eat into. Every painted
+    /// header label's first cell, centre and last cell must all resolve
+    /// to that label's own column — not the divider before it, and not
+    /// the column before *that*.
+    #[test]
+    fn header_label_click_resolves_to_its_own_column_at_every_cell() {
+        let table = DataTable {
+            selection_mode: Default::default(),
+            selected_indices: Vec::new(),
+            id: WidgetId::new("fm"),
+            columns: vec![
+                Column {
+                    title: "Name".into(),
+                    width: ColumnWidth::Flex(2.0),
+                    align: ColumnAlign::Left,
+                },
+                Column {
+                    title: "Size".into(),
+                    width: ColumnWidth::Native(6.0),
+                    align: ColumnAlign::Right,
+                },
+                Column {
+                    title: "Modified".into(),
+                    width: ColumnWidth::Native(10.0),
+                    align: ColumnAlign::Left,
+                },
+            ],
+            rows: vec![DataRow {
+                cells: vec![
+                    StyledText::plain("file.txt"),
+                    StyledText::plain("12K"),
+                    StyledText::plain("2024-01-01"),
+                ],
+                decoration: Decoration::Normal,
+            }],
+            selected_idx: None,
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            sort: None,
+            has_focus: true,
+            show_scrollbar: false,
+            min_total_width: None,
+            h_scroll: 0.0,
+            column_overrides: Vec::new(),
+            footer: None,
+            bordered: true,
+            striped: false,
+            glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
+        };
+        let area = Rect::new(0, 0, 50, 10);
+        let mut buf = Buffer::empty(area);
+        let layout = paint_hovered(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &table,
+            &Theme::default(),
+            None,
+        );
+
+        // Row 0 of the painted buffer is the border; the header sits at
+        // row 1.
+        let header_y = 1u16;
+        let header: String = (0..area.width)
+            .map(|x| buf[(x, header_y)].symbol().chars().next().unwrap_or(' '))
+            .collect();
+
+        for (col_idx, col) in table.columns.iter().enumerate() {
+            let pos = find_char_pos(&header, &col.title).unwrap_or_else(|| {
+                panic!(
+                    "{:?} should be fully painted in header {header:?}",
+                    col.title
+                )
+            });
+            let len = col.title.chars().count();
+            for x in [pos, pos + len / 2, pos + len - 1] {
+                assert_eq!(
+                    layout.hit_test(x as f32 + 0.5, header_y as f32 + 0.5, 0, table.rows.len()),
+                    DataTableHit::Header { col: col_idx },
+                    "cell {x} paints {:?} but hit-tests elsewhere\nheader: {header:?}",
+                    col.title
+                );
+            }
+        }
     }
 }
 
