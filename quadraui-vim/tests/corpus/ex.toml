@@ -1,0 +1,4845 @@
+# Vim-behaviour corpus: ex :s / :g / ex
+# Generated from tests/nvim_conformance.rs's CATEGORIES by `export_vim_corpus`
+# against Neovim — do not edit by hand. Format: tests/corpus/README.md.
+
+[[case]]
+label = "sub:basic"
+lines = ["a a"]
+keys = ":s/a/b/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:g"
+lines = ["a a"]
+keys = ":s/a/b/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:gdefault makes plain sub global"
+lines = ["a a a"]
+keys = ":set gdefault<CR>:s/a/x/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x x x"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:gdefault g flag toggles back to first-only"
+lines = ["a a a"]
+keys = ":set gdefault<CR>:s/a/x/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x a a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:%"
+lines = ["a", "a", "a"]
+keys = ":%s/a/b/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "b", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "sub:%g cursor"
+lines = ["a a", "b", "a a"]
+keys = ":%s/a/x/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["x x", "b", "x x"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "sub:2,3"
+lines = ["a", "a", "a", "a"]
+keys = ":2,3s/a/b/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "sub:.,+1"
+lines = ["a", "a", "a", "a"]
+keys = ":.,+1s/a/b/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "sub:.,$"
+lines = ["a", "a", "a", "a"]
+keys = ":.,$s/a/b/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["a", "a", "b", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "sub:'a,'b"
+lines = ["a", "a", "a", "a"]
+keys = "majjmbgg:'a,'bs/a/b/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "b", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "sub:'<,'> auto"
+lines = ["a", "a", "a", "a"]
+keys = "Vj:s/a/b/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "sub:'<,'> explicit"
+lines = ["a", "a", "a", "a"]
+keys = "Vj<Esc>:'<,'>s/a/b/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "sub:i flag"
+lines = ["A a"]
+keys = ":s/a/b/gi<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:I flag with ic"
+lines = ["A a"]
+keys = ":set ic<CR>:s/a/b/gI<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["A b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:ic applies"
+lines = ["A a"]
+keys = ":set ic<CR>:s/a/b/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:n flag"
+lines = ["a a"]
+keys = ":s/a/b/gn<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:e flag"
+lines = ["a"]
+keys = ":s/z/b/e<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:& flag"
+lines = ["a a", "a a"]
+keys = ":s/a/b/g<CR>j:s/a/c/&<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b b", "c c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "sub:&&"
+lines = ["a a", "a a"]
+keys = ":s/a/b/g<CR>j:&&<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b b", "b b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "sub:& cmd"
+lines = ["a a", "a a"]
+keys = ":s/a/b/g<CR>j:&<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b b", "b a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "sub:backrefs"
+lines = ["ab"]
+keys = ":s/\\(a\\)\\(b\\)/\\2\\1/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ba"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\v groups"
+lines = ["ab"]
+keys = ":s/\\v(a)(b)/\\2\\1/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ba"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:pattern backref"
+lines = ["xx aa yy"]
+keys = ":s/\\(a\\)\\1/X/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["xx X yy"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:pattern backref no match"
+lines = ["xx ab yy"]
+keys = ":s/\\(a\\)\\1/X/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["xx ab yy"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:& in replacement"
+lines = ["foo"]
+keys = ":s/foo/[&]/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["[foo]"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\0"
+lines = ["foo"]
+keys = ":s/foo/[\\0]/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["[foo]"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\U&"
+lines = ["foo"]
+keys = ":s/foo/\\U&/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["FOO"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\u&"
+lines = ["foo"]
+keys = ":s/foo/\\u&/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["Foo"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\L"
+lines = ["FOO"]
+keys = ":s/FOO/\\L&/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["foo"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\U..\\E"
+lines = ["foo bar"]
+keys = ":s/foo/\\U&\\E-x/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["FOO-x bar"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\r newline"
+lines = ["a,b"]
+keys = ":s/,/\\r/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "sub:\\t"
+lines = ["a b"]
+keys = ":s/ /\\t/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a\tb"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:alternation"
+lines = ["a b c"]
+keys = ":s/a\\|c/x/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x b x"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\zs"
+lines = ["foobar"]
+keys = ":s/foo\\zsbar/X/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fooX"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\ze"
+lines = ["foobar"]
+keys = ":s/foo\\zebar/X/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["Xbar"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\@= lookahead"
+lines = ["foobar foobaz"]
+keys = ":s/foo\\(bar\\)\\@=/X/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["Xbar foobaz"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\_s spans lines"
+lines = ["foo", "bar"]
+keys = ":s/foo\\_sbar/X/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["X"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:~ prev replacement"
+lines = ["a b"]
+keys = ":s/a/x/<CR>:s/b/~y/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x xy"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:# delimiter"
+lines = ["a/b"]
+keys = ":s#/#-#<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a-b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:empty replacement"
+lines = ["abc"]
+keys = ":s/b//<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ac"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:no trailing slash"
+lines = ["abc"]
+keys = ":s/b/X<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["aXc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:no replacement"
+lines = ["abc"]
+keys = ":s/b<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ac"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:empty pattern last search"
+lines = ["foo bar foo"]
+keys = "/foo<CR>:s//X/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["X bar X"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:count"
+lines = ["a", "a", "a", "a"]
+keys = ":s/a/b/ 2<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "b", "a", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "sub:range + count"
+lines = ["a", "a", "a", "a"]
+keys = ":2s/a/b/ 2<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "sub:trailing ws"
+lines = ["a  ", "b "]
+keys = ":%s/\\s\\+$//e<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "sub:^ anchor"
+lines = ["ab", "cd"]
+keys = ":%s/^/> /<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["> ab", "> cd"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "sub:$ anchor"
+lines = ["ab", "cd"]
+keys = ":%s/$/;/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ab;", "cd;"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "sub:.*"
+lines = ["abc"]
+keys = ":s/.*/[&]/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["[abc]"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:literal dot"
+lines = ["a.b.c"]
+keys = ":s/\\./,/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a,b,c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:bar chain"
+lines = ["a b"]
+keys = ":s/a/x/|s/b/y/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x y"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:cursor after"
+lines = ["x", "a b a"]
+keys = ":2s/a/y/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x", "y b a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "sub:no match keeps buffer"
+lines = ["abc"]
+keys = ":s/z/y/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["abc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\n multiline"
+lines = ["a", "b"]
+keys = ":%s/a\\nb/X/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["X"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\{2}"
+lines = ["aaa"]
+keys = ":s/a\\{2}/X/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["Xa"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:[] class"
+lines = ["abc"]
+keys = ":s/[ac]/X/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["XbX"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\w\\+"
+lines = ["foo bar"]
+keys = ":s/\\w\\+/X/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["X X"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\< \\>"
+lines = ["foo foobar"]
+keys = ":s/\\<foo\\>/X/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["X foobar"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\{-}"
+lines = ["aaa"]
+keys = ":s/a\\{-1,}/X/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["Xaa"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\u\\1 swap words"
+lines = ["foo bar"]
+keys = ":s/\\(\\w\\+\\) \\(\\w\\+\\)/\\u\\2 \\u\\1/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["Bar Foo"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:%s cursor at end"
+lines = ["a", "b", "a"]
+keys = ":%s/a/x/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x", "b", "x"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "sub:s on empty match ^"
+lines = ["abc"]
+keys = ":s/^/x/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["xabc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\= not vimscript skip"
+lines = ["a"]
+keys = "l"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:$ anchor g"
+lines = ["ab"]
+keys = ":s/$/;/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ab;"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:x* g on empty"
+lines = ["abc"]
+keys = ":s/x*/-/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["-a-b-c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:& with \\n in pattern"
+lines = ["a", "b", "c"]
+keys = ":%s/\\n//<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["abc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 2 }
+head = { line = 0, col = 2 }
+
+[[case]]
+label = "sub:\\r in middle then cursor"
+lines = ["abc"]
+keys = ":s/b/\\r/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "sub:\\= escaped slash"
+lines = ["a/b"]
+keys = ":s/\\//-/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a-b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:\\/ in replacement"
+lines = ["a-b"]
+keys = ":s/-/\\//<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a/b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:& literal via \\&"
+lines = ["foo"]
+keys = ":s/foo/\\&/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["&"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:~ literal via \\~"
+lines = ["a"]
+keys = ":s/a/\\~/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["~"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:whole line"
+lines = ["hello world"]
+keys = ":s/\\v(\\w+) (\\w+)/\\2 \\1/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["world hello"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:c y n y y"
+lines = ["a", "a", "a", "a"]
+keys = ":%s/a/x/gc<CR>ynyy"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x", "a", "x", "x"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "sub:c decline all"
+lines = ["a", "a", "a", "a"]
+keys = ":%s/a/x/gc<CR>nnnn"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "a", "a", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "sub:c quit early"
+lines = ["a", "a", "a", "a"]
+keys = ":%s/a/x/gc<CR>y<Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x", "a", "a", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "sub:c 'a' fills remaining"
+lines = ["a", "a", "a", "a"]
+keys = ":%s/a/x/gc<CR>na"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "x", "x", "x"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "sub:c 'l' replaces then quits"
+lines = ["a", "a", "a", "a"]
+keys = ":%s/a/x/gc<CR>yl"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x", "x", "a", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "g:d"
+lines = ["a", "b", "a", "c"]
+keys = ":g/a/d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "g:s"
+lines = ["a x", "b x", "a x"]
+keys = ":g/a/s/x/y/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a y", "b x", "a y"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "g:!"
+lines = ["a", "b", "a", "c"]
+keys = ":g!/a/d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "g:v"
+lines = ["a", "b", "a", "c"]
+keys = ":v/a/d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "g:normal"
+lines = ["a", "b", "a"]
+keys = ":g/a/normal Ax<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ax", "b", "ax"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 1 }
+head = { line = 2, col = 1 }
+
+[[case]]
+label = "g:m0 reverse"
+lines = ["1", "2", "3"]
+keys = ":g/^/m0<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["3", "2", "1"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "g:^$ d"
+lines = ["a", "", "b", "", ""]
+keys = ":g/^$/d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "g:t$"
+lines = ["a", "b"]
+keys = ":g/a/t$<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "g:cursor after"
+lines = ["a", "b", "a", "c"]
+keys = ":g/a/s/a/x/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x", "b", "x", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "g:j"
+lines = ["a", "b", "a", "b"]
+keys = ":g/a/j<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a b", "a b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "g:range"
+lines = ["a", "a", "a"]
+keys = ":2,3g/a/s/a/b/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "g:delimiter"
+lines = ["a", "b"]
+keys = ":g#a#d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "g:normal dd"
+lines = ["a", "b", "a", "c"]
+keys = ":g/a/normal dd<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "g:+1d"
+lines = ["a", "x", "a", "y"]
+keys = ":g/a/+1d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "g:s// reuse pattern"
+lines = ["a", "b", "a"]
+keys = ":g/a/s//x/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x", "b", "x"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "g:normal with count"
+lines = ["ab", "cd"]
+keys = ":g/./normal 2x<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["", ""]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "g:copy to end reversed order"
+lines = ["a", "b"]
+keys = ":g/./t.<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "a", "b", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "g:d with count"
+lines = ["a", "1", "2", "b", "3", "4"]
+keys = ":g/[ab]/d 2<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["2", "4"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "g:normal @a"
+lines = ["a", "b", "a"]
+keys = "qaAx<Esc>qu:g/a/normal @a<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ax", "b", "ax"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 1 }
+head = { line = 2, col = 1 }
+
+[[case]]
+label = "g:.,+1j"
+lines = ["a", "b", "c", "d"]
+keys = ":g/a\\|c/.,+1j<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a b", "c d"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:t."
+lines = ["a", "b"]
+keys = ":t.<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:t0"
+lines = ["a", "b"]
+keys = ":t0<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["b", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:t$"
+lines = ["a", "b"]
+keys = ":t$<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:2t0"
+lines = ["a", "b", "c"]
+keys = ":2t0<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:m0"
+lines = ["a", "b", "c"]
+keys = ":m0<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["c", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:m$"
+lines = ["a", "b", "c"]
+keys = ":m$<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "c", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:m+1"
+lines = ["a", "b", "c"]
+keys = ":m+1<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "a", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:m-2"
+lines = ["a", "b", "c"]
+keys = ":m-2<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["a", "c", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:2,3m0"
+lines = ["a", "b", "c", "d"]
+keys = ":2,3m0<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "c", "a", "d"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:2,3m$"
+lines = ["a", "b", "c", "d"]
+keys = ":2,3m$<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "d", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "ex:1,2t$"
+lines = ["a", "b", "c"]
+keys = ":1,2t$<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 4, col = 0 }
+head = { line = 4, col = 0 }
+
+[[case]]
+label = "ex:1co$"
+lines = ["a", "b"]
+keys = ":1co$<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:d"
+lines = ["a", "b", "c"]
+keys = ":d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:2d"
+lines = ["a", "b", "c"]
+keys = ":2d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:2,3d"
+lines = ["a", "b", "c"]
+keys = ":2,3d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:d a then \"ap"
+lines = ["a", "b", "c"]
+keys = ":2d a<CR>\"ap"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "c", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:d 2"
+lines = ["a", "b", "c"]
+keys = ":d 2<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:2,3y p"
+lines = ["a", "b", "c"]
+keys = ":2,3y<CR>p"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:y a"
+lines = ["a", "b"]
+keys = ":y a<CR>j\"ap"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:pu"
+lines = ["a", "b"]
+keys = "yy:pu<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:pu!"
+lines = ["a", "b"]
+keys = "yy:pu!<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:put a"
+lines = ["a", "b"]
+keys = "\"ayy:put a<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:2put"
+lines = ["a", "b", "c"]
+keys = "yy:2put<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "a", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:0put"
+lines = ["a", "b"]
+keys = "yy:0put<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["b", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:put charwise reg"
+lines = ["ab", "c"]
+keys = "yl:put<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ab", "a", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:j"
+lines = ["a", "b", "c"]
+keys = ":j<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:1,3j"
+lines = ["a", "b", "c"]
+keys = ":1,3j<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a b c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:j!"
+lines = ["a", "  b"]
+keys = ":j!<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a  b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:j 3"
+lines = ["a", "b", "c", "d"]
+keys = ":j 3<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a b c", "d"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:delete"
+lines = ["a", "b", "c"]
+keys = ":delete<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:move0"
+lines = ["a", "b", "c"]
+keys = ":move0<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["c", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:copy$"
+lines = ["a", "b"]
+keys = ":copy$<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:join"
+lines = ["a", "b", "c"]
+keys = ":join<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:yank a"
+lines = ["a", "b"]
+keys = ":yank a<CR>j\"ap"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:>"
+lines = ["a"]
+keys = ":><CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["    a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[[case]]
+label = "ex:>>"
+lines = ["a"]
+keys = ":>><CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["        a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 8 }
+head = { line = 0, col = 8 }
+
+[[case]]
+label = "ex:2,3>"
+lines = ["a", "b", "c"]
+keys = ":2,3><CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "    b", "    c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 4 }
+head = { line = 2, col = 4 }
+
+[[case]]
+label = "ex:<"
+lines = ["        a"]
+keys = ":<<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["    a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[[case]]
+label = "ex:> 2"
+lines = ["a", "b", "c"]
+keys = ":> 2<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["    a", "    b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 4 }
+head = { line = 1, col = 4 }
+
+[[case]]
+label = "ex:sort"
+lines = ["c", "a", "b"]
+keys = ":sort<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:sort!"
+lines = ["c", "a", "b"]
+keys = ":sort!<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["c", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:sort n"
+lines = ["10", "9", "100"]
+keys = ":sort n<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["9", "10", "100"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:sort u"
+lines = ["b", "a", "b"]
+keys = ":sort u<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:sort i"
+lines = ["b", "A", "a"]
+keys = ":sort i<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["A", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:sort mixed case"
+lines = ["b", "A", "a", "B"]
+keys = ":sort<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["A", "B", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:2,3sort"
+lines = ["c", "b", "a"]
+keys = ":2,3sort<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["c", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:sort /pat/"
+lines = ["x2 b", "x1 a"]
+keys = ":sort /x\\d /<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x1 a", "x2 b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:sort /pat/ r"
+lines = ["b 2", "a 1"]
+keys = ":sort /\\d/ r<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a 1", "b 2"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:sort n non-numbers first"
+lines = ["b", "2", "a", "1"]
+keys = ":sort n<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "a", "1", "2"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:sort cursor"
+lines = ["c", "a", "b"]
+keys = ":sort<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:retab"
+lines = ["\ta"]
+keys = ":set ts=4<CR>:retab<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["    a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 3 }
+head = { line = 0, col = 3 }
+
+[[case]]
+label = "ex:retab!"
+lines = ["    a"]
+keys = ":set noet ts=4<CR>:retab!<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["\ta"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:retab 2"
+lines = ["\ta"]
+keys = ":set ts=4<CR>:retab 2<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["    a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 3 }
+head = { line = 0, col = 3 }
+
+[[case]]
+label = "ex:undo"
+lines = ["ab"]
+keys = "x:undo<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ab"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:undo redo"
+lines = ["ab"]
+keys = "x:undo<CR>:redo<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:5"
+lines = ["1", "2", "3", "4", "5", "6"]
+keys = ":5<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["1", "2", "3", "4", "5", "6"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 4, col = 0 }
+head = { line = 4, col = 0 }
+
+[[case]]
+label = "ex:$"
+lines = ["1", "2", "3"]
+keys = ":$<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["1", "2", "3"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:+2"
+lines = ["1", "2", "3", "4"]
+keys = ":+2<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["1", "2", "3", "4"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:-1"
+lines = ["1", "2", "3"]
+keys = ":-1<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["1", "2", "3"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:/foo/"
+lines = ["a", "b", "foo"]
+keys = ":/foo/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "foo"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:?a?"
+lines = ["a", "b", "c"]
+keys = ":?a?<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:/foo/+1"
+lines = ["a", "foo", "b"]
+keys = ":/foo/+1<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "foo", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:/foo/d"
+lines = ["a", "foo", "b"]
+keys = ":/foo/d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:/a/,/b/d"
+lines = ["x", "a", "y", "b", "z"]
+keys = ":/a/,/b/d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x", "z"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:.,/foo/d"
+lines = ["a", "b", "foo", "c"]
+keys = ":.,/foo/d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:%d"
+lines = ["a", "b"]
+keys = ":%d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = [""]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:%j"
+lines = ["a", "b", "c"]
+keys = ":%j<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a b c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:2ka 'a"
+lines = ["a", "b", "c"]
+keys = ":2ka<CR>'a"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:2mark a"
+lines = ["a", "b", "c"]
+keys = ":2mark a<CR>'a"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:le"
+lines = ["    a"]
+keys = ":le<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:le 4"
+lines = ["a"]
+keys = ":le 4<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["    a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[[case]]
+label = "ex:ri 10"
+lines = ["a"]
+keys = ":ri 10<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["         a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 9 }
+head = { line = 0, col = 9 }
+
+[[case]]
+label = "ex:ce 10"
+lines = ["a"]
+keys = ":ce 10<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["    a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[[case]]
+label = "ex:normal Ax"
+lines = ["a", "b"]
+keys = ":normal Ax<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ax", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[[case]]
+label = "ex:%normal Ax"
+lines = ["a", "b"]
+keys = ":%normal Ax<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ax", "bx"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 1 }
+head = { line = 1, col = 1 }
+
+[[case]]
+label = "ex:2,3normal I-"
+lines = ["a", "b", "c"]
+keys = ":2,3normal I-<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "-b", "-c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:normal 2x"
+lines = ["abcd"]
+keys = ":normal 2x<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["cd"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:normal! Ax"
+lines = ["a"]
+keys = ":normal! Ax<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ax"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[[case]]
+label = "ex:normal incomplete"
+lines = ["ab"]
+keys = ":normal d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ab"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:normal cursor"
+lines = ["abc", "def"]
+keys = ":2normal $<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["abc", "def"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 2 }
+head = { line = 1, col = 2 }
+
+[[case]]
+label = "ex:r !echo"
+lines = ["a"]
+keys = ":r !echo hi<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "hi"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:%!sort"
+lines = ["b", "a"]
+keys = ":%!sort<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:2;+1d"
+lines = ["a", "b", "c", "d"]
+keys = ":2;+1d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "d"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:2,+1d"
+lines = ["a", "b", "c", "d"]
+keys = ":2,+1d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "c", "d"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:$-1d"
+lines = ["a", "b", "c"]
+keys = ":$-1d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:.+2"
+lines = ["1", "2", "3", "4"]
+keys = ":.+2<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["1", "2", "3", "4"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:cursor after :t$"
+lines = ["a", "b"]
+keys = ":t$<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:cursor after :m0"
+lines = ["a", "b", "c"]
+keys = ":m0<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["c", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:cursor after :2d"
+lines = ["a", "b", "c"]
+keys = ":2d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:cursor after :>"
+lines = ["  a"]
+keys = ":><CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[case.expect]
+lines = ["      a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 6 }
+head = { line = 0, col = 6 }
+
+[[case]]
+label = "ex:cursor after :j"
+lines = ["a", "b", "c"]
+keys = ":j<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:cursor after :%normal"
+lines = ["a", "b", "c"]
+keys = ":%normal Ax<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ax", "bx", "cx"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 1 }
+head = { line = 2, col = 1 }
+
+[[case]]
+label = "ex:cursor after :g/d"
+lines = ["a", "b", "a", "c"]
+keys = ":g/a/d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:1,2co0"
+lines = ["a", "b", "c"]
+keys = ":1,2co0<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:%y then P"
+lines = ["a", "b"]
+keys = ":%y<CR>P"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "a", "b", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:d _"
+lines = ["a", "b"]
+keys = "yyj:d _<CR>p"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:y A append"
+lines = ["a", "b"]
+keys = ":y a<CR>j:y A<CR>\"ap"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:.,.+1d"
+lines = ["a", "b", "c"]
+keys = ":.,.+1d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:'<,'>d after v"
+lines = ["a", "b", "c"]
+keys = "vj<Esc>:'<,'>d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:*d after visual"
+lines = ["a", "b", "c"]
+keys = "Vj<Esc>:*d<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:g/pat/normal cgn? skip"
+lines = ["a"]
+keys = "l"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:s with c flag skipped"
+lines = ["a"]
+keys = "l"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:3 goes col firstnonblank"
+lines = ["a", "b", "  c"]
+keys = ":3<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "  c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:0"
+lines = ["a", "b", "c"]
+keys = ":0<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:%s then n"
+lines = ["a", "b", "a"]
+keys = ":%s/a/x/<CR>ggn"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x", "b", "x"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:s sets last search for n"
+lines = ["a", "b", "a"]
+keys = ":s/a/x/<CR>n"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["x", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:s cursor col"
+lines = ["xx a"]
+keys = ":s/a/b/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 3 }
+head = { line = 0, col = 3 }
+
+[case.expect]
+lines = ["xx b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:%s/x/y/g with \\r cursor"
+lines = ["a,b,c"]
+keys = ":s/,/\\r/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:noh no effect"
+lines = ["a"]
+keys = "/a<CR>:noh<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:norm Ax"
+lines = ["a", "b"]
+keys = ":norm Ax<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ax", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[[case]]
+label = "ex:nohlsearch no effect"
+lines = ["a"]
+keys = "/a<CR>:nohlsearch<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:ma x"
+lines = ["a", "b", "c"]
+keys = ":ma x<CR>gg'x"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:2>3? shift count"
+lines = ["a", "b", "c", "d"]
+keys = ":2> 2<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "    b", "    c", "d"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 4 }
+head = { line = 2, col = 4 }
+
+[[case]]
+label = "ex:< 2"
+lines = ["    a", "    b", "    c"]
+keys = ":< 2<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "    c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:>>> 3 levels"
+lines = ["a"]
+keys = ":>>><CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["            a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 12 }
+head = { line = 0, col = 12 }
+
+[[case]]
+label = "ex:j with range and count"
+lines = ["a", "b", "c", "d", "e"]
+keys = ":2j 3<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b c d", "e"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:d x then \"xP"
+lines = ["a", "b"]
+keys = ":d x<CR>\"xP"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:m with 0 on first"
+lines = ["a", "b"]
+keys = ":m0<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:m to self"
+lines = ["a", "b"]
+keys = ":m2<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:t with range dest ."
+lines = ["a", "b", "c"]
+keys = ":1,2t.<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c", "a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 4, col = 0 }
+head = { line = 4, col = 0 }
+
+[[case]]
+label = "ex:s on visual block ranges"
+lines = ["a a", "a a", "a a"]
+keys = "<C-v>j:s/a/b/<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b a", "b a", "a a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "sub:c y accepts each prompted match (g)"
+lines = ["abc abc", "abc", "xyz abc"]
+keys = ":%s/abc/def/gc<CR>yyyy"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["def def", "def", "xyz def"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "sub:c n skips each prompted match (g)"
+lines = ["abc abc", "abc", "xyz abc"]
+keys = ":%s/abc/def/gc<CR>nnnn"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["abc abc", "abc", "xyz abc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 4 }
+head = { line = 2, col = 4 }
+
+[[case]]
+label = "sub:c a accepts this and all remaining (g)"
+lines = ["abc abc", "abc", "xyz abc"]
+keys = ":%s/abc/def/gc<CR>a"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["def def", "def", "xyz def"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "sub:c q quits after partial replace (g)"
+lines = ["abc abc", "abc", "xyz abc"]
+keys = ":%s/abc/def/gc<CR>yq"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["def abc", "abc", "xyz abc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[[case]]
+label = "sub:c l replaces then quits (g)"
+lines = ["abc abc", "abc", "xyz abc"]
+keys = ":%s/abc/def/gc<CR>yl"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["def def", "abc", "xyz abc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "sub:c Esc quits after partial replace (g)"
+lines = ["abc abc", "abc", "xyz abc"]
+keys = ":%s/abc/def/gc<CR>y<Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["def abc", "abc", "xyz abc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[[case]]
+label = "sub:c q quits before any replace, cursor at match (g)"
+lines = ["xxx abc abc", "abc", "xyz abc"]
+keys = ":%s/abc/def/gc<CR>q"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["xxx abc abc", "abc", "xyz abc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[[case]]
+label = "sub:c Esc quits before any replace, cursor at match (g)"
+lines = ["xxx abc abc", "abc", "xyz abc"]
+keys = ":%s/abc/def/gc<CR><Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["xxx abc abc", "abc", "xyz abc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[[case]]
+label = "sub:c y accepts first match per line (no g)"
+lines = ["abc abc", "abc", "xyz abc"]
+keys = ":%s/abc/def/c<CR>yyy"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["def abc", "def", "xyz def"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "sub:c n then y across lines (no g)"
+lines = ["abc abc", "abc", "xyz abc"]
+keys = ":%s/abc/def/c<CR>nyy"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["abc abc", "def", "xyz def"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "sub:c skip counted correctly across buffer (g)"
+lines = ["abc", "abc", "abc", "abc"]
+keys = ":%s/abc/def/gc<CR>ynyy"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["def", "abc", "def", "def"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[[case]]
+label = "sub:c plain :s unaffected by confirm gate (regression guard)"
+lines = ["abc abc", "abc", "xyz abc"]
+keys = ":%s/abc/def/g<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["def def", "def", "xyz def"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "ex:cc on empty quickfix list"
+lines = ["a", "b", "c"]
+keys = ":cc<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:cnext on empty quickfix list errors"
+lines = ["a", "b", "c"]
+keys = ":cn<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:cprevious on empty quickfix list errors"
+lines = ["a", "b", "c"]
+keys = ":cp<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:cfirst on empty quickfix list errors"
+lines = ["a", "b", "c"]
+keys = ":cfirst<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:clast on empty quickfix list errors"
+lines = ["a", "b", "c"]
+keys = ":clast<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:clist on empty quickfix list errors"
+lines = ["a", "b", "c"]
+keys = ":clist<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:colder at the bottom of an empty quickfix stack errors"
+lines = ["a", "b", "c"]
+keys = ":colder<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:cnewer at the top of an empty quickfix stack errors"
+lines = ["a", "b", "c"]
+keys = ":cnewer<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:cdo with no argument errors"
+lines = ["a", "b", "c"]
+keys = ":cdo<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:cfdo with no argument errors"
+lines = ["a", "b", "c"]
+keys = ":cfdo<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:cclose noop with no quickfix window open"
+lines = ["a", "b", "c"]
+keys = ":cclose<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:lnext without a location list errors"
+lines = ["a", "b", "c"]
+keys = ":lnext<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:lprevious without a location list errors"
+lines = ["a", "b", "c"]
+keys = ":lprevious<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:lfirst without a location list errors"
+lines = ["a", "b", "c"]
+keys = ":lfirst<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:ll without a location list errors"
+lines = ["a", "b", "c"]
+keys = ":ll<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:llast without a location list errors"
+lines = ["a", "b", "c"]
+keys = ":llast<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:llist without a location list errors"
+lines = ["a", "b", "c"]
+keys = ":llist<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:ldo with no argument errors"
+lines = ["a", "b", "c"]
+keys = ":ldo<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:lfdo with no argument errors"
+lines = ["a", "b", "c"]
+keys = ":lfdo<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:lclose noop with no location-list window open"
+lines = ["a", "b", "c"]
+keys = ":lclose<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:tabonly noop with one tab"
+lines = ["a", "b"]
+keys = ":tabonly<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:tabfirst noop with one tab"
+lines = ["a", "b"]
+keys = ":tabfirst<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:tablast noop with one tab"
+lines = ["a", "b"]
+keys = ":tablast<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:bfirst noop with one buffer"
+lines = ["a", "b"]
+keys = ":bfirst<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:blast noop with one buffer"
+lines = ["a", "b"]
+keys = ":blast<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:hide refuses to close the last window"
+lines = ["a", "b"]
+keys = ":hide<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:bw refuses on a dirty buffer without a bang"
+lines = ["ab", "c"]
+keys = "x:bw<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:bwipeout refuses on a dirty buffer without a bang"
+lines = ["ab", "c"]
+keys = "x:bwipeout<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:enew abandons a dirty buffer by default ('hidden' is on)"
+lines = ["ab", "c"]
+keys = "x:enew<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = [""]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:enew! forces past a dirty buffer"
+lines = ["ab", "c"]
+keys = "x:enew!<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = [""]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:enew refuses on a dirty buffer with 'nohidden' and no bang"
+lines = ["ab", "c"]
+keys = "x:enew<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true\nvim.o.hidden=false"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:delmarks a"
+lines = ["a", "b", "c"]
+keys = "ma:delmarks a<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:delm a (abbreviation)"
+lines = ["a", "b", "c"]
+keys = "ma:delm a<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "ex:undolist is a no-op on the buffer"
+lines = ["abc"]
+keys = "x:undolist<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["bc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:earlier 1 undoes one step"
+lines = ["abc"]
+keys = "x:earlier 1<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["abc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:earlier then later round-trips"
+lines = ["abc"]
+keys = "x:earlier 1<CR>:later 1<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["bc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:undojoin with no previous change errors, doesn't touch the buffer"
+lines = ["abc"]
+keys = ":undojoin<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["abc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ex:startinsert then type"
+lines = ["ab"]
+keys = ":startinsert<CR>XY<Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["XYab"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[[case]]
+label = "ex:stopinsert noop when already Normal"
+lines = ["ab"]
+keys = ":stopinsert<CR>x"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
