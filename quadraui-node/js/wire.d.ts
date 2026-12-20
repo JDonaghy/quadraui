@@ -282,6 +282,9 @@ export type CellAlign = "Left" | "Center" | "Right" | "General";
 /** One column's width in `CellGrid::col_sizes` — a fixed portable size, or a proportional share of the pane's leftover width, the CSS Grid `fr` track convention (`Fr(1.0)` is `"1fr"`): a Name/Value/Description table gives its last two columns `Fr(1.0)` each to split whatever width is left over evenly, the way Bruno or VS Code's own property grids stretch to the pane instead of truncating at a fixed pixel count. */
 export type CellColumnWidth = { Fixed: number; } | { Fr: number; };
 
+/** Which `Keymap` `super::CellGrid::edit_keymap` drives the inline editor through, when configured — `None` (the default) keeps the grid's own bespoke single-line editor (`crate::behaviour::text_edit::handle_flat_edit_event`) exactly as it was. */
+export type CellEditKeymap = "Vim" | "VsCode";
+
 /** Which spreadsheet keyboard mode an active `CellGrid::editing` edit runs in — see the module doc's "Edit modes" section for what each one does with Left/Right/Home/End. */
 export type CellEditMode = "Enter" | "Edit";
 
@@ -306,6 +309,7 @@ export interface CellGrid {
   cursor?: [number, number]; // The active cell, as an absolute `(row, col)`.
   default_col_width?: number; // Column width in **surface-native** units for any column with no `Self::col_widths`/`Self::col_sizes` entry.
   default_row_height?: number; // Row height in **surface-native** units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry.
+  edit_keymap?: CellEditKeymap | null; // Drives an active `Self::editing` edit through a `quadraui-editor` `crate::primitives::cell_grid::CellEditKeymap` (single line, no wrap) instead of the grid's own bespoke editor — see `keymap_edit`'s module doc.
   edit_mode?: CellEditMode; // Which keyboard mode an active `Self::editing` edit runs in — see the module doc's "Edit modes" section.
   edit_on_click?: boolean; // A single left click on an editable (non-`CellKind::Checkbox`) cell starts its inline edit there, caret placed at the clicked position — the Bruno/VS Code form-table convention, rather than this grid's own default spreadsheet convention of click-to- navigate-only.
   editing?: CellEditState | null; // Active inline edit of `Self::cursor`, if any.

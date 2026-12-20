@@ -40,6 +40,10 @@ mod widget_contract_cell_grid;
 mod widget_contract_cell_grid_editing;
 
 #[cfg(feature = "tui")]
+#[path = "tui_widgets_a/widget_contract_cell_grid_keymap_edit.rs"]
+mod widget_contract_cell_grid_keymap_edit;
+
+#[cfg(feature = "tui")]
 #[path = "tui_widgets_a/widget_contract_chart.rs"]
 mod widget_contract_chart;
 

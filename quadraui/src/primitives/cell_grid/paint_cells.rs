@@ -502,6 +502,7 @@ mod tests {
             show_scrollbar: false,
             editing: None,
             edit_mode: CellEditMode::Enter,
+            edit_keymap: None,
             column_separators: false,
             striped: false,
             edit_on_click: false,

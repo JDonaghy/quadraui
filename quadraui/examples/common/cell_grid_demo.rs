@@ -73,7 +73,7 @@ use std::collections::HashMap;
 use quadraui::interactive::SubTarget;
 use quadraui::primitive::{LayoutCtx, Primitive, Units};
 use quadraui::primitives::cell_grid::{
-    column_letters, Cell, CellAlign, CellEditMode, CellEditState, CellStyle,
+    column_letters, Cell, CellAlign, CellEditKeymap, CellEditMode, CellEditState, CellStyle,
 };
 use quadraui::{
     AppLogic, Backend, ButtonMask, CellGrid, CellGridEvent, CellGridPrimitiveLayout, CellGridState,
@@ -246,7 +246,19 @@ impl CellGridDemo {
             sheets: SHEET_NAMES
                 .iter()
                 .enumerate()
-                .map(|(i, name)| Sheet::new(&format!("sheet-{i}-{name}")))
+                .map(|(i, name)| {
+                    let mut sheet = Sheet::new(&format!("sheet-{i}-{name}"));
+                    // "Notes" exercises `edit_keymap`: its inline editor
+                    // runs through `quadraui-editor`'s vim `Keymap`
+                    // instead of this grid's own bespoke editor — `i`/`a`
+                    // insert, `Esc` returns to Normal (a second `Esc`
+                    // cancels), `cw`/`u`/`.` and friends all work the
+                    // same as a real vim buffer, single line, no wrap.
+                    if *name == "Notes" {
+                        sheet.grid.edit_keymap = Some(CellEditKeymap::Vim);
+                    }
+                    sheet
+                })
                 .collect(),
             active_sheet: 0,
             formula_focused: false,

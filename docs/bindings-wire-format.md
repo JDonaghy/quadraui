@@ -492,6 +492,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`Cell`](#wire-cell)
 - [`CellAlign`](#wire-cellalign)
 - [`CellColumnWidth`](#wire-cellcolumnwidth)
+- [`CellEditKeymap`](#wire-celleditkeymap)
 - [`CellEditMode`](#wire-celleditmode)
 - [`CellEditState`](#wire-celleditstate)
 - [`CellGrid`](#wire-cellgrid)
@@ -1551,6 +1552,13 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `Fixed` | `number` | Fixed width in portable units — `1.0` is one character's advance on every backend, the same convention `CellGrid::col_width` uses. |
 | `Fr` | `number` | A share of the width left over once every `CellColumnWidth::Fixed` column (plus every column with no `CellGrid::col_sizes` entry, at its own resolved default/override width) and the row-header/ scrollbar chrome are subtracted. |
 
+<a id="wire-celleditkeymap"></a>
+#### `CellEditKeymap`
+
+Which `Keymap` `super::CellGrid::edit_keymap` drives the inline editor through, when configured — `None` (the default) keeps the grid's own bespoke single-line editor (`crate::behaviour::text_edit::handle_flat_edit_event`) exactly as it was.
+
+Alias for `"Vim" | "VsCode"`.
+
 <a id="wire-celleditmode"></a>
 #### `CellEditMode`
 
@@ -1588,6 +1596,7 @@ Declarative description of a `CellGrid` widget.
 | `cursor` | `[number, number]` | no | The active cell, as an absolute `(row, col)`. |
 | `default_col_width` | `number` | no | Column width in **surface-native** units for any column with no `Self::col_widths`/`Self::col_sizes` entry. |
 | `default_row_height` | `number` | no | Row height in **surface-native** units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry. |
+| `edit_keymap` | `CellEditKeymap \| null` | no | Drives an active `Self::editing` edit through a `quadraui-editor` `crate::primitives::cell_grid::CellEditKeymap` (single line, no wrap) instead of the grid's own bespoke editor — see `keymap_edit`'s module doc. |
 | `edit_mode` | `CellEditMode` | no | Which keyboard mode an active `Self::editing` edit runs in — see the module doc's "Edit modes" section. |
 | `edit_on_click` | `boolean` | no | A single left click on an editable (non-`CellKind::Checkbox`) cell starts its inline edit there, caret placed at the clicked position — the Bruno/VS Code form-table convention, rather than this grid's own default spreadsheet convention of click-to- navigate-only. |
 | `editing` | `CellEditState \| null` | no | Active inline edit of `Self::cursor`, if any. |
