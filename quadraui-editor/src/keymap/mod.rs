@@ -119,6 +119,83 @@ pub trait Keymap {
     }
 }
 
+/// The [`Keymap::name`] of [`VimKeymap`], and the value `keymap.set` /
+/// `:set keymap=` take to select it.
+pub const VIM_KEYMAP_NAME: &str = "vim";
+
+/// Command id that flips between the vim keymap and the app's default one.
+/// Takes no argument.
+pub const KEYMAP_TOGGLE_COMMAND: &str = "keymap.toggle";
+
+/// Command id that selects a keymap by name: `vim`, or the app's own
+/// default (`vscode`, `excel`, …). With no argument it asks the host to
+/// report the current keymap instead.
+pub const KEYMAP_SET_COMMAND: &str = "keymap.set";
+
+/// The settings key under which an app persists its startup keymap (value:
+/// a keymap name as accepted by [`KEYMAP_SET_COMMAND`]). A runtime switch
+/// through [`KeymapCommand`] changes the session only and never writes it.
+pub const KEYMAP_SETTING_KEY: &str = "editor.keymap";
+
+/// A keymap switch request, as reached through [`KEYMAP_TOGGLE_COMMAND`] /
+/// [`KEYMAP_SET_COMMAND`] from a palette or menu, or through the ex form
+/// `:set keymap=<name>` / `:set keymap!` / `:set keymap?`, which
+/// [`crate::execute_line`] surfaces as the same command ids in an
+/// [`Effect::HostCommand`].
+///
+/// This crate does not build the target keymap itself: the non-vim value is
+/// app-defined, so the host maps the name [`Self::target`] resolves to onto
+/// a `Box<dyn Keymap>` and hands it to [`crate::Editor::set_keymap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeymapCommand {
+    /// Flip between [`VIM_KEYMAP_NAME`] and the app's default keymap.
+    Toggle,
+    /// Switch to the keymap with this name.
+    Set(String),
+    /// Report the current keymap's name (`keymap=<name>`) without switching.
+    Query,
+}
+
+impl KeymapCommand {
+    /// Parses a command id and its arguments — an
+    /// [`Effect::HostCommand`]'s payload, or a palette/menu binding's id.
+    /// `None` when `name` is not one of the keymap command ids, or when the
+    /// arguments don't fit it (`keymap.toggle` with an argument, or
+    /// `keymap.set` with more than one).
+    pub fn from_command(name: &str, args: &[String]) -> Option<Self> {
+        match (name, args) {
+            (KEYMAP_TOGGLE_COMMAND, []) => Some(Self::Toggle),
+            (KEYMAP_SET_COMMAND, []) => Some(Self::Query),
+            (KEYMAP_SET_COMMAND, [value]) if !value.is_empty() => Some(Self::Set(value.clone())),
+            _ => None,
+        }
+    }
+
+    /// The `(command id, args)` pair [`Self::from_command`] parses back to
+    /// this value.
+    pub fn to_command(&self) -> (&'static str, Vec<String>) {
+        match self {
+            Self::Toggle => (KEYMAP_TOGGLE_COMMAND, Vec::new()),
+            Self::Set(name) => (KEYMAP_SET_COMMAND, vec![name.clone()]),
+            Self::Query => (KEYMAP_SET_COMMAND, Vec::new()),
+        }
+    }
+
+    /// The keymap name this command switches to, given the [`Keymap::name`]
+    /// currently driving the view and the app's default (non-vim) keymap
+    /// name. `None` for [`Self::Query`], which switches nothing.
+    /// [`Self::Toggle`] goes to `default` from vim and to vim from anything
+    /// else.
+    pub fn target<'a>(&'a self, current: &str, default: &'a str) -> Option<&'a str> {
+        match self {
+            Self::Toggle if current == VIM_KEYMAP_NAME => Some(default),
+            Self::Toggle => Some(VIM_KEYMAP_NAME),
+            Self::Set(name) => Some(name.as_str()),
+            Self::Query => None,
+        }
+    }
+}
+
 /// Adapts `quadraui-edit`'s [`EditEngine`] to [`Keymap`]. Every call is a
 /// direct pass-through: `EditEngine` already takes the host's `Selections`
 /// by reference and owns no selection state of its own.
@@ -199,7 +276,7 @@ impl VimKeymap {
 
 impl Keymap for VimKeymap {
     fn name(&self) -> &'static str {
-        "vim"
+        VIM_KEYMAP_NAME
     }
 
     fn handle_key(
@@ -363,5 +440,34 @@ mod tests {
         );
         assert_eq!(sel.primary().head, Pos::new(0, 6));
         assert_eq!(vim.mode(), quadraui_vim::Mode::Normal);
+    }
+
+    #[test]
+    fn keymap_commands_round_trip_through_their_command_ids() {
+        for cmd in [
+            KeymapCommand::Toggle,
+            KeymapCommand::Set("excel".to_string()),
+            KeymapCommand::Query,
+        ] {
+            let (name, args) = cmd.to_command();
+            assert_eq!(KeymapCommand::from_command(name, &args), Some(cmd));
+        }
+        assert_eq!(
+            KeymapCommand::from_command(KEYMAP_TOGGLE_COMMAND, &["vim".to_string()]),
+            None
+        );
+        assert_eq!(KeymapCommand::from_command("w", &[]), None);
+    }
+
+    #[test]
+    fn toggle_flips_between_vim_and_the_apps_default() {
+        let toggle = KeymapCommand::Toggle;
+        assert_eq!(toggle.target("vim", "excel"), Some("excel"));
+        assert_eq!(toggle.target("excel", "excel"), Some("vim"));
+        assert_eq!(
+            KeymapCommand::Set("vscode".into()).target("vim", "vscode"),
+            Some("vscode")
+        );
+        assert_eq!(KeymapCommand::Query.target("vim", "vscode"), None);
     }
 }

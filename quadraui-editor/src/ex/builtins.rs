@@ -6,6 +6,7 @@ use quadraui_text::{Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, Selectio
 use quadraui_vim::{vim_regex, HostContext, VimEngine};
 
 use crate::document::Document;
+use crate::keymap::KeymapCommand;
 
 use super::command;
 use super::range::{self, LineRange};
@@ -183,9 +184,24 @@ pub fn earlier_later(doc: &mut Document, args: &str, earlier: bool) -> Result<Ve
 /// `:se[t] {option}[={value}] ...` — one or more space-separated option
 /// assignments/queries/toggles against [`HostContext`], the same struct a
 /// [`crate::keymap::VimKeymap`] drives its engine with.
+///
+/// `keymap` (alias `km`) is the one option that is not a [`HostContext`]
+/// field: which keymap drives a view belongs to the host, so each `keymap`
+/// token surfaces in order as an [`Effect::HostCommand`] carrying a
+/// [`KeymapCommand`]'s id — see [`keymap_token`].
 pub fn set_option(ctx: &mut HostContext, args: &str) -> Vec<Effect> {
     let mut effects = Vec::new();
     for token in args.split_whitespace() {
+        if let Some(result) = keymap_token(token) {
+            effects.push(match result {
+                Ok(cmd) => {
+                    let (name, args) = cmd.to_command();
+                    Effect::HostCommand(name.to_string(), args)
+                }
+                Err(message) => Effect::Message(message),
+            });
+            continue;
+        }
         match apply_set_token(ctx, token) {
             Ok(Some(message)) => effects.push(Effect::Message(message)),
             Ok(None) => {}
@@ -224,6 +240,29 @@ fn classify_token(token: &str) -> (&str, SetAction<'_>) {
         return (&token[..eq], SetAction::Assign(&token[eq + 1..]));
     }
     (token, SetAction::Default)
+}
+
+/// Maps one `:set` token naming the `keymap` option onto the
+/// [`KeymapCommand`] it requests; `None` when the token names some other
+/// option.
+///
+/// - `keymap=<name>` → [`KeymapCommand::Set`] (`vim`, or the app's default
+///   keymap name such as `vscode`/`excel`).
+/// - `keymap!` / `invkeymap` → [`KeymapCommand::Toggle`].
+/// - `keymap?` / bare `keymap` → [`KeymapCommand::Query`].
+/// - `keymap=` (empty value) and `nokeymap` are `E474`.
+fn keymap_token(token: &str) -> Option<Result<KeymapCommand, String>> {
+    let (name, action) = classify_token(token);
+    if !matches!(name, "keymap" | "km") {
+        return None;
+    }
+    Some(match action {
+        SetAction::Assign("") => Err("E474: Invalid argument: keymap=".to_string()),
+        SetAction::Assign(value) => Ok(KeymapCommand::Set(value.to_string())),
+        SetAction::Toggle => Ok(KeymapCommand::Toggle),
+        SetAction::Query | SetAction::Default => Ok(KeymapCommand::Query),
+        SetAction::SetBool(_) => Err("E474: Invalid argument: nokeymap".to_string()),
+    })
 }
 
 fn canonical_option_name(name: &str) -> Option<&'static str> {
@@ -608,6 +647,63 @@ mod tests {
 
         let effects = set_option(&mut ctx, "sw?");
         assert_eq!(effects, vec![Effect::Message("shiftwidth=2".to_string())]);
+    }
+
+    fn host(name: &str, args: &[&str]) -> Effect {
+        Effect::HostCommand(
+            name.to_string(),
+            args.iter().map(|a| a.to_string()).collect(),
+        )
+    }
+
+    #[test]
+    fn set_keymap_surfaces_the_keymap_command_ids() {
+        let mut ctx = HostContext::default();
+        assert_eq!(
+            set_option(&mut ctx, "keymap=vim"),
+            vec![host("keymap.set", &["vim"])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "km=excel"),
+            vec![host("keymap.set", &["excel"])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "keymap!"),
+            vec![host("keymap.toggle", &[])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "invkeymap"),
+            vec![host("keymap.toggle", &[])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "keymap?"),
+            vec![host("keymap.set", &[])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "keymap"),
+            vec![host("keymap.set", &[])]
+        );
+    }
+
+    #[test]
+    fn set_keymap_rejects_an_empty_value_and_the_no_form() {
+        let mut ctx = HostContext::default();
+        for token in ["keymap=", "nokeymap"] {
+            let effects = set_option(&mut ctx, token);
+            assert!(
+                matches!(effects.as_slice(), [Effect::Message(m)] if m.starts_with("E474")),
+                "{token}: {effects:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_keymap_mixes_with_ordinary_options_in_one_line() {
+        let mut ctx = HostContext::default();
+        let effects = set_option(&mut ctx, "sw=3 keymap=vim et");
+        assert_eq!(effects, vec![host("keymap.set", &["vim"])]);
+        assert_eq!(ctx.shiftwidth, 3);
+        assert!(ctx.expandtab);
     }
 
     #[test]

@@ -12,7 +12,9 @@
 //! command).
 //!
 //! Built-ins: `:s` (via `quadraui-vim`'s `vim_regex`), `:g`/`:v`, `:noh`,
-//! `:set` (the options [`quadraui_vim::HostContext`] exposes), a bare
+//! `:set` (the options [`quadraui_vim::HostContext`] exposes, plus
+//! `keymap`, which surfaces as a [`crate::keymap::KeymapCommand`] id in an
+//! [`quadraui_text::Effect::HostCommand`] for the host to apply), a bare
 //! `:<n>` (jump to line `n`), `:d`, `:m`, `:t`/`:co`, `:norm`, and
 //! `:earlier`/`:later` (step-count form only). An app
 //! that wants fewer of them — a small SQL box accepting only `:w`/`:q`,
