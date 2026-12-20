@@ -32,6 +32,15 @@
 //! `"Command"`/`"Search"` while either is open, so a status line built
 //! from it (see `examples/common/editor_widget.rs`) reflects the prompt
 //! with no special-casing of its own.
+//!
+//! [`EditorWidget::undo`]/[`EditorWidget::redo`]/[`EditorWidget::cut`]/
+//! [`EditorWidget::copy`]/[`EditorWidget::paste`]/
+//! [`EditorWidget::select_all`] act on the document and primary selection
+//! directly, independent of either keymap's own grammar for the same
+//! operation — a menu item or toolbar button calls one of these with no
+//! key to synthesize, where driving [`EditorWidget::update`] would need
+//! one that means the right thing in whichever keymap happens to be
+//! active.
 
 mod cmdline;
 mod keys;
@@ -611,7 +620,7 @@ impl EditorWidget {
                     return Vec::new();
                 }
                 if let Some(undo) = self.vscode_history_step(&key, mods) {
-                    self.vscode_step_history(undo);
+                    self.step_history(undo);
                     self.scroll_to_cursor();
                     return Vec::new();
                 }
@@ -959,16 +968,18 @@ impl EditorWidget {
     }
 
     /// Undoes (`undo`) or redoes one step of the document's history and
-    /// pulls the selections back inside the restored text — VS Code's own
-    /// `Ctrl-Z`/`Ctrl-Y`/`Ctrl-Shift-Z` path; see
-    /// [`Self::vscode_history_step`].
-    fn vscode_step_history(&mut self, undo: bool) {
+    /// pulls the selections back inside the restored text, reporting
+    /// whether there was a step to take — shared by
+    /// [`Self::vscode_history_step`]'s own key-driven `Ctrl-Z`/`Ctrl-Y`/
+    /// `Ctrl-Shift-Z` path and the keymap-neutral [`Self::undo`]/
+    /// [`Self::redo`].
+    fn step_history(&mut self, undo: bool) -> bool {
         let Some(doc_id) = self.session_view().map(|v| v.document()) else {
-            return;
+            return false;
         };
         let changed = {
             let Some(mut doc) = self.doc_mut(doc_id) else {
-                return;
+                return false;
             };
             if undo {
                 doc.undo()
@@ -982,7 +993,7 @@ impl EditorWidget {
             } else {
                 "Already at newest change".into()
             });
-            return;
+            return false;
         }
         let last = self.line_count() - 1;
         let lens: Vec<usize> = (0..=last).map(|l| self.line_len(l)).collect();
@@ -995,6 +1006,7 @@ impl EditorWidget {
             sels.map(|sel| Selection::cursor(clamp(sel.head)));
             view.set_selections(sels);
         }
+        true
     }
 
     /// The gutter's width in cells: the line numbers plus one space.
@@ -1050,6 +1062,165 @@ impl EditorWidget {
             return 0;
         };
         (0..head.line).map(|l| self.line_len(l) + 1).sum::<usize>() + head.col
+    }
+
+    /// Undoes one step of the document's history, independent of the
+    /// active keymap — the same [`Document::undo`] vim's `u`/`Ctrl-R` and
+    /// VS Code's `Ctrl-Z` already reach (the latter through
+    /// [`Self::vscode_history_step`]'s own key-driven call into
+    /// [`Self::step_history`]), callable directly for a host's own
+    /// menu/toolbar with no key to synthesize. Returns whether there was
+    /// anything to undo; see [`Self::can_undo`] to check first.
+    pub fn undo(&mut self) -> bool {
+        let changed = self.step_history(true);
+        self.scroll_to_cursor();
+        changed
+    }
+
+    /// [`Self::undo`]'s counterpart; see [`Self::can_redo`] to check
+    /// first.
+    pub fn redo(&mut self) -> bool {
+        let changed = self.step_history(false);
+        self.scroll_to_cursor();
+        changed
+    }
+
+    /// Whether [`Self::undo`] has a step to take right now — for a host's
+    /// menu/toolbar to grey the action out instead of calling it and
+    /// getting a no-op (with its own "Already at oldest change" message).
+    pub fn can_undo(&self) -> bool {
+        self.session_view()
+            .and_then(|v| self.doc(v.document()))
+            .is_some_and(|d| d.can_undo())
+    }
+
+    /// [`Self::can_undo`]'s counterpart.
+    pub fn can_redo(&self) -> bool {
+        self.session_view()
+            .and_then(|v| self.doc(v.document()))
+            .is_some_and(|d| d.can_redo())
+    }
+
+    /// Replaces every selection with one spanning the whole document,
+    /// from its very start to its very end — independent of either
+    /// keymap's own "select all" grammar (VS Code's `Ctrl+A`; vim has
+    /// none built in), reachable with no key to synthesize.
+    pub fn select_all(&mut self) {
+        let last = self.line_count().saturating_sub(1);
+        let end = Pos::new(last, self.line_len(last));
+        if let Some(mut view) = self.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(Pos::new(0, 0), end)));
+        }
+    }
+
+    /// Copies the primary selection's text onto the session's in-process
+    /// clipboard (see [`quadraui_editor::Editor::clipboard`]) —
+    /// independent of the active keymap: the same text a keymap-driven
+    /// `Ctrl-C`/vim `y` would leave there, reachable with no key to
+    /// synthesize. Acts on the primary selection only — folding several
+    /// selections' text into one clipboard entry the way VS Code's own
+    /// `Ctrl+C` does is that keymap's own grammar, not this neutral path's.
+    /// `false` (a no-op) if the primary selection is a bare cursor, so
+    /// there is nothing selected to copy.
+    pub fn copy(&mut self) -> bool {
+        let Some(text) = self.selected_text() else {
+            return false;
+        };
+        self.session.borrow_mut().set_clipboard(text, false);
+        true
+    }
+
+    /// [`Self::copy`]'s text, then deletes it as one undo step — VS
+    /// Code's own `Ctrl+X`, reachable with no key to synthesize. `false`
+    /// (a no-op) under the same condition as [`Self::copy`].
+    pub fn cut(&mut self) -> bool {
+        let Some(text) = self.selected_text() else {
+            return false;
+        };
+        let Some((doc_id, range)) = self
+            .session_view()
+            .map(|v| (v.document(), v.selections().primary().range()))
+        else {
+            return false;
+        };
+        if let Some(mut doc) = self.doc_mut(doc_id) {
+            if doc.apply(Edit::delete(range)).is_err() {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        self.session.borrow_mut().set_clipboard(text, false);
+        self.jump_to(range.start);
+        self.scroll_to_cursor();
+        true
+    }
+
+    /// Inserts the session's in-process clipboard text at the primary
+    /// cursor, replacing the primary selection first if it isn't a bare
+    /// cursor, as one undo step — VS Code's own `Ctrl+V`, reachable with
+    /// no key to synthesize, and the counterpart of [`Self::copy`]/
+    /// [`Self::cut`]. `false` (a no-op) if the clipboard is empty —
+    /// nothing has been copied or cut yet, through this path or a
+    /// keymap's own, in the session's lifetime.
+    pub fn paste(&mut self) -> bool {
+        let Some((text, _linewise)) = self.session.borrow().clipboard() else {
+            return false;
+        };
+        if text.is_empty() {
+            return false;
+        }
+        let Some((doc_id, range)) = self
+            .session_view()
+            .map(|v| (v.document(), v.selections().primary().range()))
+        else {
+            return false;
+        };
+        let inserted = if let Some(mut doc) = self.doc_mut(doc_id) {
+            doc.begin_undo_group();
+            let deleted = range.start == range.end || doc.apply(Edit::delete(range)).is_ok();
+            let inserted = deleted && doc.apply(Edit::insert(range.start, text.as_str())).is_ok();
+            doc.end_undo_group();
+            inserted
+        } else {
+            false
+        };
+        if !inserted {
+            return false;
+        }
+        self.jump_to(insert_end_pos(range.start, &text));
+        self.scroll_to_cursor();
+        true
+    }
+
+    /// The primary selection's text — `None` if it's a bare cursor, so
+    /// there's nothing to copy/cut.
+    fn selected_text(&self) -> Option<String> {
+        let range = self.selections()?.primary().range();
+        if range.start == range.end {
+            return None;
+        }
+        if range.start.line == range.end.line {
+            let line = self.line_text(range.start.line);
+            return Some(
+                line.chars()
+                    .skip(range.start.col)
+                    .take(range.end.col - range.start.col)
+                    .collect(),
+            );
+        }
+        let mut out: String = self
+            .line_text(range.start.line)
+            .chars()
+            .skip(range.start.col)
+            .collect();
+        for line in (range.start.line + 1)..range.end.line {
+            out.push('\n');
+            out.push_str(&self.line_text(line));
+        }
+        out.push('\n');
+        out.extend(self.line_text(range.end.line).chars().take(range.end.col));
+        Some(out)
     }
 
     /// Sets the view's known viewport size directly — for a host that
@@ -1599,6 +1770,18 @@ enum CharClass {
     Word,
     Space,
     Other,
+}
+
+/// Where the cursor lands after inserting `text` at `pos` — the end of
+/// the inserted text itself, used by [`EditorWidget::paste`] since
+/// applying an [`Edit::insert`] moves nothing but the buffer: past
+/// `text`'s last `'\n'` the column starts fresh at `0` on the new line
+/// that newline opened; with none, it continues from `pos.col`.
+fn insert_end_pos(pos: Pos, text: &str) -> Pos {
+    match text.rsplit_once('\n') {
+        Some((_, after)) => Pos::new(pos.line + text.matches('\n').count(), after.chars().count()),
+        None => Pos::new(pos.line, pos.col + text.chars().count()),
+    }
 }
 
 fn char_class(c: char) -> CharClass {
@@ -2351,6 +2534,118 @@ mod tests {
         // A plain keymap-driven key with no unknown command produces none.
         ed.update(key('x'));
         assert_eq!(ed.take_host_commands(), Vec::new());
+    }
+
+    #[test]
+    fn select_all_spans_the_whole_document_regardless_of_keymap() {
+        for mut ed in [
+            EditorWidget::vim("e", "ab\ncde"),
+            EditorWidget::vscode("e", "ab\ncde"),
+        ] {
+            ed.select_all();
+            let primary = *ed.selections().expect("view").primary();
+            assert_eq!(primary.anchor, Pos::new(0, 0));
+            assert_eq!(primary.head, Pos::new(1, 3));
+        }
+    }
+
+    #[test]
+    fn undo_redo_act_without_either_keymaps_own_binding() {
+        let mut ed = EditorWidget::vscode("e", "hello");
+        assert!(!ed.can_undo());
+        ed.place_cursor(0, 5, false);
+        ed.update(EditorInput::key(Key::Char('x'), Modifiers::default()));
+        assert_eq!(ed.text(), "hellox");
+        assert!(ed.can_undo());
+        assert!(!ed.can_redo());
+
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "hello");
+        assert!(!ed.can_undo());
+        assert!(ed.can_redo());
+
+        assert!(ed.redo());
+        assert_eq!(ed.text(), "hellox");
+        assert!(!ed.can_redo(), "already at the newest change");
+    }
+
+    #[test]
+    fn undo_with_nothing_to_undo_is_a_reported_no_op() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        assert!(!ed.can_undo());
+        assert!(!ed.undo(), "nothing to undo yet");
+        assert_eq!(ed.text(), "hello");
+    }
+
+    #[test]
+    fn copy_cut_paste_round_trip_the_primary_selection_through_the_menu_actions() {
+        let mut ed = EditorWidget::vscode("e", "hello world");
+        // A bare cursor has nothing to copy or cut.
+        assert!(!ed.copy());
+        assert!(!ed.cut());
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 5),
+            )));
+        }
+        assert!(ed.copy());
+        assert_eq!(ed.text(), "hello world", "copy never mutates the buffer");
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 6),
+                Pos::new(0, 11),
+            )));
+        }
+        assert!(ed.cut());
+        assert_eq!(
+            ed.text(),
+            "hello ",
+            "cut removes the selection, overwriting the earlier copy's clipboard entry"
+        );
+
+        assert!(ed.paste());
+        assert_eq!(
+            ed.text(),
+            "hello world",
+            "paste inserts the clipboard text cut left behind"
+        );
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(
+            primary.head,
+            Pos::new(0, "hello world".len()),
+            "the cursor lands right after the pasted text"
+        );
+    }
+
+    #[test]
+    fn paste_replaces_an_active_selection_as_one_undo_step() {
+        let mut ed = EditorWidget::vim("e", "one two");
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 3),
+            )));
+        }
+        assert!(ed.cut());
+        assert_eq!(ed.text(), " two");
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 1),
+                Pos::new(0, 4),
+            )));
+        }
+        assert!(ed.paste());
+        assert_eq!(
+            ed.text(),
+            " one",
+            "paste deletes the selection before inserting"
+        );
+        assert!(ed.undo(), "the delete and insert undo together");
+        assert_eq!(ed.text(), " two");
     }
 
     #[test]
