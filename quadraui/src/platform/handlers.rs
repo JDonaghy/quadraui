@@ -275,6 +275,66 @@ pub(crate) fn open_with(
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────
+// choose_handler
+// ─────────────────────────────────────────────────────────────────────
+
+/// `PlatformServices::choose_handler`'s default: an "Open With…"
+/// message dialog over `services.list_handlers(path)`'s answer, one
+/// button per handler app (the default handler's button is the dialog's
+/// default) plus a trailing "Cancel".
+///
+/// Composes the two services every backend already has —
+/// `list_handlers` for the data and `show_message_dialog` for the picker
+/// — so a backend whose `list_handlers` answers gets a working chooser
+/// with no override of its own. Propagates `list_handlers`'s own `Err`
+/// unchanged (there is nothing to choose among without it); resolves to
+/// `None` when the dialog is dismissed or its Cancel button is pressed.
+pub(crate) fn choose_handler_via_message_dialog<S>(
+    services: &S,
+    path: &std::path::Path,
+) -> crate::backend::ServiceResult<Option<crate::backend::HandlerApp>>
+where
+    S: crate::backend::PlatformServices + ?Sized,
+{
+    use crate::backend::{MessageDialogButton, MessageDialogOptions};
+    use crate::types::WidgetId;
+
+    let handlers = services.list_handlers(path)?;
+    let ids: Vec<WidgetId> = (0..handlers.len())
+        .map(|i| WidgetId::new(format!("choose-handler:{i}")))
+        .collect();
+    let mut buttons: Vec<MessageDialogButton> = handlers
+        .iter()
+        .zip(&ids)
+        .map(|(handler, id)| MessageDialogButton {
+            id: *id,
+            label: handler.name.clone(),
+            is_default: handler.is_default,
+            is_cancel: false,
+            spec: None,
+        })
+        .collect();
+    buttons.push(MessageDialogButton {
+        id: WidgetId::new("choose-handler:cancel"),
+        label: "Cancel".to_string(),
+        is_default: false,
+        is_cancel: true,
+        spec: None,
+    });
+    let chosen = services.show_message_dialog(MessageDialogOptions {
+        title: "Open With…".to_string(),
+        body: path.display().to_string(),
+        buttons,
+        severity: None,
+    });
+    Ok(chosen.and_then(|chosen| {
+        ids.iter()
+            .position(|id| *id == chosen)
+            .map(|i| handlers[i].clone())
+    }))
+}
+
 #[cfg(all(test, feature = "tui", unix, not(target_os = "macos")))]
 mod tests {
     use super::*;

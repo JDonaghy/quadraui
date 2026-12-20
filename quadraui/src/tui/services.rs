@@ -323,9 +323,8 @@ use std::rc::Rc;
 
 use crate::backend::DrawsPrimitives;
 use crate::backend::{
-    Backend, BackendError, Clipboard, Display, FileDialogOptions, HandlerApp, MessageDialogButton,
-    MessageDialogChoice, MessageDialogOptions, Notification, PlatformServices, ServiceResult,
-    SystemTheme, TrashItem,
+    Backend, BackendError, Clipboard, Display, FileDialogOptions, HandlerApp, MessageDialogChoice,
+    MessageDialogOptions, Notification, PlatformServices, ServiceResult, SystemTheme, TrashItem,
 };
 use crate::compose::{
     FilePicker, FilePickerMode, FolderPicker, Handled, MessageDialog, MessageDialogState,
@@ -335,7 +334,6 @@ use crate::diagnostics;
 use crate::event::{Point, Rect, UiEvent};
 use crate::tui::backend::TuiBackend;
 use crate::tui::kitty_graphics::{base64_encode, tmux_passthrough_wrap};
-use crate::types::WidgetId;
 use crate::update::{StagedUpdate, UpdateInfo, UpdateService};
 use crate::{Key, Modifiers, NamedKey};
 
@@ -2204,60 +2202,6 @@ impl PlatformServices for TuiPlatformServices {
     /// Windows under a terminal — see that function's own doc.
     fn list_handlers(&self, path: &Path) -> ServiceResult<Vec<HandlerApp>> {
         crate::desktop::list_handlers(path)
-    }
-
-    /// Nested draw-and-read loop over a [`crate::compose::MessageDialog`]
-    /// built from [`Self::list_handlers`]'s own answer, one button per
-    /// handler app plus a trailing "Cancel" — see
-    /// [`Self::show_message_dialog`]'s doc for the shared nested-loop
-    /// shape. Propagates [`Self::list_handlers`]'s own `Err` unchanged
-    /// (there is nothing to choose among without it); resolves to `None`
-    /// on Escape, on the dialog's own dismissal, or on the Cancel button.
-    fn choose_handler(&self, path: &Path) -> ServiceResult<Option<HandlerApp>> {
-        let handlers = self.list_handlers(path)?;
-        let entries: Vec<(WidgetId, HandlerApp)> = handlers
-            .into_iter()
-            .enumerate()
-            .map(|(i, handler)| (WidgetId::new(format!("choose-handler:{i}")), handler))
-            .collect();
-        let cancel_id = WidgetId::new("choose-handler:cancel");
-        let mut buttons: Vec<MessageDialogButton> = entries
-            .iter()
-            .map(|(id, handler)| MessageDialogButton {
-                id: *id,
-                label: handler.name.clone(),
-                is_default: handler.is_default,
-                is_cancel: false,
-                spec: None,
-            })
-            .collect();
-        buttons.push(MessageDialogButton {
-            id: cancel_id,
-            label: "Cancel".to_string(),
-            is_default: false,
-            is_cancel: true,
-            spec: None,
-        });
-        let opts = MessageDialogOptions {
-            title: "Open With…".to_string(),
-            body: path.display().to_string(),
-            buttons,
-            severity: None,
-        };
-        let (dialog, mut state) = (MessageDialog::new(opts), MessageDialogState::default());
-        let resolved = self.run_nested_dialog_loop(
-            |backend, viewport| _ = backend.draw_dyn(viewport, &dialog, &()),
-            |event, backend, _viewport| match dialog.handle_event(&mut state, event, backend) {
-                Handled::Event(id) => NestedDialogStep::Resolved(id),
-                Handled::Consumed | Handled::Ignored => NestedDialogStep::Continue,
-            },
-        );
-        Ok(resolved.and_then(|chosen| {
-            entries
-                .into_iter()
-                .find(|(id, _)| *id == chosen)
-                .map(|(_, handler)| handler)
-        }))
     }
 
     /// [`crate::desktop::open_with`] — same targets as [`Self::list_handlers`].

@@ -3344,19 +3344,19 @@ pub trait PlatformServices {
     /// Show the platform's "Open With… Other…" picker for `path` (blocking)
     /// and return the app the user chose, or `None` if they cancelled.
     ///
-    /// Default: `Err(BackendError::Unsupported)`, same placeholder
-    /// reasoning as [`Self::reveal_in_file_manager`]. TUI overrides this
-    /// everywhere [`Self::list_handlers`] answers for real: it drives a
-    /// nested [`crate::compose::MessageDialog`] draw-and-read loop — the
-    /// same shape [`Self::show_message_dialog`]'s own TUI override uses —
-    /// with one button per handler [`Self::list_handlers`] returned. GTK,
-    /// macOS, and Win-GUI each have a genuine native equivalent (GNOME's
-    /// `GtkAppChooserDialog`, macOS's `NSOpenPanel` configured for
-    /// applications, Windows' `SHOpenWithDialog`) that is follow-on work,
-    /// same as [`Self::list_handlers`]'s per-backend adoption note.
+    /// Default: an "Open With…" [`Self::show_message_dialog`] with one
+    /// button per handler [`Self::list_handlers`] returned (the default
+    /// handler's button is the dialog's default) plus a trailing
+    /// "Cancel", so every backend whose `list_handlers` answers gets a
+    /// working chooser — TUI's nested `MessageDialog` loop included.
+    /// Propagates `list_handlers`'s `Err` unchanged (so it is
+    /// `Unsupported` wherever `list_handlers` is); `None` on dismissal or
+    /// Cancel. GTK, macOS, and Win-GUI each have a genuine native
+    /// equivalent (GNOME's `GtkAppChooserDialog`, macOS's `NSOpenPanel`
+    /// configured for applications, Windows' `SHOpenWithDialog`) they may
+    /// override this with.
     fn choose_handler(&self, path: &Path) -> ServiceResult<Option<HandlerApp>> {
-        let _ = path;
-        Err(BackendError::Unsupported)
+        crate::platform::handlers::choose_handler_via_message_dialog(self, path)
     }
 
     /// Open `path` with a specific handler app — [`Self::list_handlers`]'s
