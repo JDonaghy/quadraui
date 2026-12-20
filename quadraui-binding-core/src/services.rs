@@ -428,19 +428,26 @@ fn image_source_bytes(what: &str, source: ImageSource) -> Result<Vec<u8>, Servic
 }
 
 /// The OS's own by-type icon for `path`, as PNG bytes —
-/// [`PlatformServices::icon_for_path`]. `Unsupported` collapses to
-/// `Ok(None)` rather than an error: "this backend has no icon for this
-/// file" is this seam's own ordinary, expected outcome (every backend
-/// defaults to it until a real per-platform lookup lands), not a
-/// failure a caller needs to handle differently from "found, here it
-/// is". A genuine [`ServiceError::Failure`]/`InvalidArgument` still
+/// [`quadraui::file_icons::icon_for_path`]. A free function, like
+/// [`resolve_app_path`]/[`install_crash_handler`]: no live app or
+/// [`PlatformServices`] is needed, because every backend that implements
+/// [`PlatformServices::icon_for_path`] today (`quadraui::tui`,
+/// `quadraui::macos`, `quadraui::gtk`) forwards straight through to this
+/// exact lookup with no backend-specific state — see that module's own
+/// doc. That matters beyond style: a binding's live app/backend handle is
+/// usually thread-confined (PyO3's `unsendable` `QuiApp`, napi's
+/// per-environment class instance), so a binding that wants to run this
+/// blocking, shell-out-backed lookup off its UI thread needs an entry
+/// point that touches no such handle at all — this is that entry point.
+///
+/// `Unsupported` collapses to `Ok(None)` rather than an error: "this
+/// platform has no icon for this file" is this seam's own ordinary,
+/// expected outcome (Windows has no implementation yet on any backend),
+/// not a failure a caller needs to handle differently from "found, here
+/// it is". A genuine [`ServiceError::Failure`]/`InvalidArgument` still
 /// propagates as `Err`.
-pub fn icon_for_path(
-    services: &dyn PlatformServices,
-    path: &str,
-    size_px: u32,
-) -> Result<Option<Vec<u8>>, ServiceError> {
-    match services.icon_for_path(Path::new(path), size_px) {
+pub fn icon_for_path(path: &str, size_px: u32) -> Result<Option<Vec<u8>>, ServiceError> {
+    match quadraui::file_icons::icon_for_path(Path::new(path), size_px) {
         Ok(source) => Ok(Some(image_source_bytes("icon_for_path", source)?)),
         Err(BackendError::Unsupported) => Ok(None),
         Err(err) => Err(err.into()),
@@ -448,17 +455,13 @@ pub fn icon_for_path(
 }
 
 /// A content preview of `path`, as PNG bytes —
-/// [`PlatformServices::thumbnail_for_path`]. Same `Unsupported` ->
-/// `Ok(None)` collapse as [`icon_for_path`], and for the same reason:
-/// "no thumbnail available for this file" is this seam's ordinary
-/// outcome (no thumbnailer has ever run over it, the backend has no
-/// thumbnail generator at all), not a failure.
-pub fn thumbnail_for_path(
-    services: &dyn PlatformServices,
-    path: &str,
-    size_px: u32,
-) -> Result<Option<Vec<u8>>, ServiceError> {
-    match services.thumbnail_for_path(Path::new(path), size_px) {
+/// [`quadraui::file_icons::thumbnail_for_path`]. Same free-function,
+/// no-live-app shape as [`icon_for_path`], and the same `Unsupported` ->
+/// `Ok(None)` collapse: "no thumbnail available for this file" is this
+/// seam's ordinary outcome (no thumbnailer has ever run over it, the
+/// platform has no thumbnail generator at all), not a failure.
+pub fn thumbnail_for_path(path: &str, size_px: u32) -> Result<Option<Vec<u8>>, ServiceError> {
+    match quadraui::file_icons::thumbnail_for_path(Path::new(path), size_px) {
         Ok(source) => Ok(Some(image_source_bytes("thumbnail_for_path", source)?)),
         Err(BackendError::Unsupported) => Ok(None),
         Err(err) => Err(err.into()),
@@ -522,34 +525,11 @@ mod tests {
     #[derive(Default)]
     struct FakePlatformServices {
         clipboard: FakeClipboard,
-        icon_bytes: Option<Vec<u8>>,
-        thumbnail_failure: bool,
     }
 
     impl PlatformServices for FakePlatformServices {
         fn clipboard(&self) -> &dyn Clipboard {
             &self.clipboard
-        }
-
-        fn icon_for_path(&self, _path: &std::path::Path, _size: u32) -> ServiceResult<ImageSource> {
-            match &self.icon_bytes {
-                Some(bytes) => Ok(ImageSource::Bytes(bytes.clone())),
-                None => Err(BackendError::Unsupported),
-            }
-        }
-
-        fn thumbnail_for_path(
-            &self,
-            _path: &std::path::Path,
-            _size: u32,
-        ) -> ServiceResult<ImageSource> {
-            if self.thumbnail_failure {
-                Err(BackendError::PlatformFailure {
-                    context: "fake thumbnailer exploded".to_string(),
-                })
-            } else {
-                Err(BackendError::Unsupported)
-            }
         }
 
         fn show_file_open_dialog(&self, _opts: FileDialogOptions) -> Option<std::path::PathBuf> {
@@ -790,45 +770,61 @@ mod tests {
     }
 
     // ── File icons / thumbnails ─────────────────────────────────────────
+    //
+    // `icon_for_path`/`thumbnail_for_path` take no `&dyn PlatformServices`
+    // — they call straight through to `quadraui::file_icons`'s own free
+    // functions (see that module's own doc for why), so there is no
+    // backend to stub here, unlike every other seam in this file. These
+    // exercise the real lookup against real paths, the same way
+    // `resolve_app_path`/`install_crash_handler` do above; the
+    // `Unsupported` -> `Ok(None)` collapse this wrapper itself adds is
+    // what every one of them checks.
 
     #[test]
-    fn icon_for_path_defaults_to_none_rather_than_an_error() {
-        let services = FakePlatformServices::default();
-        assert_eq!(icon_for_path(&services, "/tmp/report.pdf", 32), Ok(None));
-    }
-
-    #[test]
-    fn icon_for_path_returns_the_backends_real_bytes() {
-        let services = FakePlatformServices {
-            icon_bytes: Some(vec![1, 2, 3, 4]),
-            ..Default::default()
-        };
+    fn icon_for_path_answers_none_rather_than_an_error_for_a_nonexistent_path() {
         assert_eq!(
-            icon_for_path(&services, "/tmp/report.pdf", 32),
-            Ok(Some(vec![1, 2, 3, 4]))
-        );
-    }
-
-    #[test]
-    fn thumbnail_for_path_defaults_to_none_rather_than_an_error() {
-        let services = FakePlatformServices::default();
-        assert_eq!(
-            thumbnail_for_path(&services, "/tmp/photo.jpg", 128),
+            icon_for_path("/nonexistent/qbc-services-icon-test-path", 32),
             Ok(None)
         );
     }
 
     #[test]
-    fn thumbnail_for_path_propagates_a_genuine_backend_failure() {
-        let services = FakePlatformServices {
-            thumbnail_failure: true,
-            ..Default::default()
-        };
+    fn thumbnail_for_path_answers_none_rather_than_an_error_for_a_nonexistent_path() {
         assert_eq!(
-            thumbnail_for_path(&services, "/tmp/photo.jpg", 128),
-            Err(ServiceError::Failure(
-                "fake thumbnailer exploded".to_string()
-            ))
+            thumbnail_for_path("/nonexistent/qbc-services-thumbnail-test-path", 32),
+            Ok(None)
         );
+    }
+
+    #[test]
+    fn icon_for_path_returns_none_or_real_nonempty_bytes_for_a_real_file() {
+        let dir =
+            std::env::temp_dir().join(format!("qbc-services-icon-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("report.txt");
+        std::fs::write(&file, b"hello, file icons").unwrap();
+        match icon_for_path(file.to_str().unwrap(), 32) {
+            Ok(None) => {}
+            Ok(Some(bytes)) => assert!(!bytes.is_empty()),
+            Err(err) => panic!("unexpected error: {err:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnail_for_path_returns_none_or_real_nonempty_bytes_for_a_real_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "qbc-services-thumbnail-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("photo.txt");
+        std::fs::write(&file, b"hello, file thumbnails").unwrap();
+        match thumbnail_for_path(file.to_str().unwrap(), 32) {
+            Ok(None) => {}
+            Ok(Some(bytes)) => assert!(!bytes.is_empty()),
+            Err(err) => panic!("unexpected error: {err:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

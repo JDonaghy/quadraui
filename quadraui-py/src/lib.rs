@@ -177,13 +177,13 @@ use quadraui_binding_core::NativeExitPolicy;
 use quadraui_binding_core::{
     add_recent_document, begin_drag_out, begin_power_save_block, callback_reaction, caret_shape,
     clear_recent_documents, click_down_up_events, color_depth_name, draw_bands,
-    end_power_save_block, finish_tree_frame, font_role, guarded as core_guarded, icon_for_path,
+    end_power_save_block, finish_tree_frame, font_role, guarded as core_guarded,
     is_default_protocol_client, key_pressed_event, login_item_enabled, menu_for_surface,
     merge_overrides, paint_tree_region, pointer_shape, record_pending_error,
     remove_as_default_protocol_client, render_overlays, resolve_app_path,
     set_as_default_protocol_client, set_dock_menu, set_jump_list, set_login_item, step_driver,
     take_pending_error as core_take_pending_error, text_display_from_lines, theme_color_value,
-    thumbnail_for_path, update_apply_on_quit, update_check_for_update, update_download_and_stage,
+    update_apply_on_quit, update_check_for_update, update_download_and_stage,
     widget_state_snapshot, window_close_reaction, with_tray, with_window, BindingHost, DecodeError,
     ErasedShellDriver, EventSink, GuardedFailure, HitDetail, InteractionEngine, LayoutLeaf,
     LayoutNode, LeafDescriptor, OverrideError, RenderOutput, ServiceError, ShellRequests,
@@ -6515,35 +6515,6 @@ impl QuiApp {
                 .map_err(|err| service_error_to_py("set_jump_list", err))
         })
     }
-
-    /// The OS's own by-type icon for `path`, as PNG bytes, square edge
-    /// length `size_px` device-independent pixels — [`quadraui_binding_core::
-    /// services::icon_for_path`]. Returns `None` rather than raising
-    /// [`UnsupportedError`] when this backend has no icon for the file:
-    /// "nothing to show" is this call's ordinary outcome, not a failure a
-    /// caller needs to catch separately from "here it is".
-    ///
-    /// Blocking: on macOS and Linux this shells out to `qlmanage`/`gio`
-    /// and may touch disk, so a caller on a latency-sensitive UI thread
-    /// should run it off that thread (a worker thread, `asyncio`'s
-    /// executor, …) rather than calling it inline from an event handler.
-    fn icon_for_path(&mut self, path: &str, size_px: u32) -> PyResult<Option<Vec<u8>>> {
-        self.guarded(|app| {
-            icon_for_path(app.driver.backend().services(), path, size_px)
-                .map_err(|err| service_error_to_py("icon_for_path", err))
-        })
-    }
-
-    /// A content preview of `path`, as PNG bytes — [`quadraui_binding_core::
-    /// services::thumbnail_for_path`]. Same `None`-on-"nothing available"
-    /// shape as [`Self::icon_for_path`], and the same blocking caution:
-    /// call it off the UI thread.
-    fn thumbnail_for_path(&mut self, path: &str, size_px: u32) -> PyResult<Option<Vec<u8>>> {
-        self.guarded(|app| {
-            thumbnail_for_path(app.driver.backend().services(), path, size_px)
-                .map_err(|err| service_error_to_py("thumbnail_for_path", err))
-        })
-    }
 }
 
 /// Converts an arbitrary Python value into a [`serde_json::Value`] via
@@ -6848,6 +6819,42 @@ fn app_path(kind: &str) -> PyResult<String> {
         .map_err(|err| service_error_to_py("app_path", err))
 }
 
+/// The OS's own by-type icon for `path`, as PNG bytes, square edge length
+/// `size_px` device-independent pixels — [`quadraui_binding_core::
+/// icon_for_path`]. Returns `None` rather than raising `UnsupportedError`
+/// when this platform has no icon for the file: "nothing to show" is this
+/// call's ordinary outcome, not a failure a caller needs to catch
+/// separately from "here it is".
+///
+/// A module-level function, not a [`QuiApp`] method: on macOS and Linux
+/// this shells out to `qlmanage`/`gio` and may touch disk, and a `QuiApp`
+/// instance is thread-confined (PyO3's `unsendable`), so a method on it
+/// could only ever run on the thread that owns the app — exactly the
+/// UI thread a blocking shell-out should stay off of. This needs no live
+/// app at all (see [`quadraui::file_icons`]'s own doc for why), so it runs
+/// here with the GIL released ([`Python::detach`]): call it from a
+/// worker thread or `asyncio`'s executor to keep it off the UI thread,
+/// same as [`app_path`]/[`install_crash_handler`] need no live app for a
+/// different reason.
+#[pyfunction]
+fn icon_for_path(py: Python<'_>, path: &str, size_px: u32) -> PyResult<Option<Vec<u8>>> {
+    py.detach(|| {
+        quadraui_binding_core::icon_for_path(path, size_px)
+            .map_err(|err| service_error_to_py("icon_for_path", err))
+    })
+}
+
+/// A content preview of `path`, as PNG bytes — [`quadraui_binding_core::
+/// thumbnail_for_path`]. Same `None`-on-"nothing available" shape, same
+/// module-level/GIL-released reasoning, as [`icon_for_path`].
+#[pyfunction]
+fn thumbnail_for_path(py: Python<'_>, path: &str, size_px: u32) -> PyResult<Option<Vec<u8>>> {
+    py.detach(|| {
+        quadraui_binding_core::thumbnail_for_path(path, size_px)
+            .map_err(|err| service_error_to_py("thumbnail_for_path", err))
+    })
+}
+
 /// Stores one `ChatEvent` the chat reported onto its `chat` descriptor and
 /// returns the updated descriptor --
 /// [`quadraui_binding_core::chat_apply`]. A `chat` is controlled by its app
@@ -6942,6 +6949,8 @@ fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<code_editor::CodeEditorHandle>()?;
     m.add_function(wrap_pyfunction!(current_ctx, m)?)?;
     m.add_function(wrap_pyfunction!(app_path, m)?)?;
+    m.add_function(wrap_pyfunction!(icon_for_path, m)?)?;
+    m.add_function(wrap_pyfunction!(thumbnail_for_path, m)?)?;
     m.add_function(wrap_pyfunction!(chat_apply, m)?)?;
     m.add_function(wrap_pyfunction!(set_app_identifier, m)?)?;
     m.add_function(wrap_pyfunction!(install_crash_handler, m)?)?;

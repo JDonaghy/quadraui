@@ -7,8 +7,8 @@
 // `removeAsDefaultProtocolClient`), drag-out (`beginDragOut`), recent
 // docs/dock menu/jump list (`addRecentDocument`/`clearRecentDocuments`/
 // `setDockMenu`/`setJumpList`) methods, their `QuiAppActions` mirrors, and
-// the three module-level, app-less functions (`appPath`, `setAppIdentifier`,
-// `installCrashHandler`) -- a port of
+// the five module-level, app-less functions (`appPath`, `setAppIdentifier`,
+// `installCrashHandler`, `iconForPath`, `thumbnailForPath`) -- a port of
 // `quadraui-py/tests/test_platform_parity.py`.
 //
 // Plus the three surfaces only `quadraui-py` had before this file: the tray
@@ -44,6 +44,8 @@ const {
   appPath,
   setAppIdentifier,
   installCrashHandler,
+  iconForPath,
+  thumbnailForPath,
 } = require("@quadraui/node");
 
 // ─── Auto-update ────────────────────────────────────────────────────────────
@@ -234,6 +236,48 @@ test("installCrashHandler rejects a malformed config", () => {
     () => installCrashHandler("not an object"),
     (err: unknown) => err instanceof InvalidDescriptorError,
   );
+});
+
+// ─── File icons / thumbnails (module-level, Promise-returning) ─────────────
+//
+// `iconForPath`/`thumbnailForPath` take no `QuiApp` at all, unlike every
+// other surface in this file -- a napi class instance belongs to its own
+// JS environment and can't be handed to `worker_threads`, so there is no
+// app-bound way to run this blocking, shell-out-backed lookup off Node's
+// event-loop thread. Both return a real `Promise`, resolved off napi's own
+// libuv thread pool (`AsyncTask`), rather than blocking the caller inline.
+
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+test("iconForPath and thumbnailForPath return a Promise", () => {
+  const iconResult = iconForPath("/nonexistent/parity-test-path", 32);
+  const thumbnailResult = thumbnailForPath("/nonexistent/parity-test-path", 32);
+  assert.ok(iconResult instanceof Promise);
+  assert.ok(thumbnailResult instanceof Promise);
+});
+
+test("iconForPath resolves to null or real bytes for a real file", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "quadraui-node-icon-test-"));
+  const file = path.join(dir, "report.txt");
+  fs.writeFileSync(file, "hello, file icons");
+
+  const result = await iconForPath(file, 32);
+  assert.ok(result === null || (Buffer.isBuffer(result) && result.length > 0));
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("thumbnailForPath resolves to null or real bytes for a real file", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "quadraui-node-thumbnail-test-"));
+  const file = path.join(dir, "photo.txt");
+  fs.writeFileSync(file, "hello, file thumbnails");
+
+  const result = await thumbnailForPath(file, 32);
+  assert.ok(result === null || (Buffer.isBuffer(result) && result.length > 0));
+
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 // ─── QuiAppActions mirrors ───────────────────────────────────────────────────

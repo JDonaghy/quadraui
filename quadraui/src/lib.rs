@@ -438,6 +438,15 @@ pub mod crash;
 // backend feature; see `update`'s module doc.
 pub mod update;
 
+// File icon/thumbnail lookup seam: `icon_for_path`/`thumbnail_for_path` as
+// standalone free functions, not reached off `PlatformServices` — every
+// backend that implements the trait methods (`tui`, `macos`, `gtk`)
+// forwards straight through to these with no backend-specific state, so a
+// caller with no live app/backend instance (a binding running this
+// blocking lookup off its UI thread) can call them directly. See
+// `file_icons`'s own module doc.
+pub mod file_icons;
+
 // Unified `run`/`run_with` return type — the seam every backend's
 // `run.rs`/`shell_runner.rs` converges on, one per-backend issue at a
 // time. Compiled unconditionally, like `crash`/`update`/`power`: the

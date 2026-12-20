@@ -7,9 +7,13 @@
 //! straight over [`quadraui::PlatformServices`]/`quadraui_binding_core::services`/
 //! [`quadraui::WindowControl`]/[`quadraui::backend::TrayService`]/
 //! [`Backend::set_cursor`], the napi-rs analog of `quadraui-py`'s own
-//! platform-services methods on `QuiApp`. Also owns three module-level,
-//! app-less free functions: [`app_path`], [`set_app_identifier_js`], and
-//! [`install_crash_handler_js`].
+//! platform-services methods on `QuiApp`. Also owns five module-level,
+//! app-less free functions: [`app_path`], [`set_app_identifier_js`],
+//! [`install_crash_handler_js`], and the by-type file icon/thumbnail
+//! lookup [`icon_for_path_js`]/[`thumbnail_for_path_js`] -- the latter two
+//! return an [`AsyncTask`] rather than running inline, since they shell
+//! out and need to stay off Node's event-loop thread (see
+//! [`icon_for_path_js`]'s own doc).
 //!
 //! Every method resolves its service surface off `self.driver.backend()`,
 //! this app's own headless `TuiBackend`, and so calls
@@ -630,49 +634,6 @@ impl QuiApp {
         })
     }
 
-    /// The OS's own by-type icon for `path`, as PNG bytes, square edge
-    /// length `sizePx` device-independent pixels --
-    /// [`quadraui_binding_core::services::icon_for_path`]. Returns `null`
-    /// rather than throwing when this backend has no icon for the file:
-    /// "nothing to show" is this call's ordinary outcome, not an error a
-    /// caller needs to catch separately from "here it is".
-    ///
-    /// Blocking: on macOS and Linux this shells out to `qlmanage`/`gio`
-    /// and may touch disk, so a caller on Node's event loop should run
-    /// it from a worker thread (`worker_threads`, a thread-pool task)
-    /// rather than calling it inline from a UI-driving handler.
-    #[napi(js_name = "iconForPath")]
-    pub fn icon_for_path(
-        &mut self,
-        env: Env,
-        path: String,
-        size_px: u32,
-    ) -> Result<Option<Vec<u8>>> {
-        self.check_not_live()?;
-        self.guarded(env, |app| {
-            icon_for_path(app.driver.backend().services(), &path, size_px)
-                .map_err(|err| service_error_to_napi("iconForPath", err))
-        })
-    }
-
-    /// A content preview of `path`, as PNG bytes --
-    /// [`quadraui_binding_core::services::thumbnail_for_path`]. Same
-    /// `null`-on-"nothing available" shape as [`Self::icon_for_path`],
-    /// and the same blocking caution: run it off Node's event loop.
-    #[napi(js_name = "thumbnailForPath")]
-    pub fn thumbnail_for_path(
-        &mut self,
-        env: Env,
-        path: String,
-        size_px: u32,
-    ) -> Result<Option<Vec<u8>>> {
-        self.check_not_live()?;
-        self.guarded(env, |app| {
-            thumbnail_for_path(app.driver.backend().services(), &path, size_px)
-                .map_err(|err| service_error_to_napi("thumbnailForPath", err))
-        })
-    }
-
     // ─── Window document state, tray & pointer cursor ───────────────────
     //
     // Every method below resolves `WindowControl`/`TrayService` off this
@@ -877,6 +838,85 @@ pub fn install_crash_handler_js(cfg: Unknown) -> Result<()> {
     let cfg = to_descriptor_value(cfg)
         .map_err(|detail| invalid_descriptor_error(format!("installCrashHandler: {detail}")))?;
     install_crash_handler(cfg).map_err(|err| service_error_to_napi("installCrashHandler", err))
+}
+
+/// [`IconForPathTask`]'s `compute` leg, run on a libuv thread-pool thread
+/// rather than Node's event-loop thread -- see that struct's own doc for
+/// why this needs to be a `Task`, not a plain `#[napi]` method.
+pub struct IconForPathTask {
+    path: String,
+    size_px: u32,
+}
+
+impl Task for IconForPathTask {
+    type Output = Option<Vec<u8>>;
+    type JsValue = Option<Buffer>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        icon_for_path(&self.path, self.size_px)
+            .map_err(|err| service_error_to_napi("iconForPath", err))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output.map(Buffer::from))
+    }
+}
+
+/// The OS's own by-type icon for `path`, as PNG bytes, square edge length
+/// `sizePx` device-independent pixels -- [`quadraui_binding_core::
+/// icon_for_path`]. Resolves to `null` rather than throwing when this
+/// platform has no icon for the file: "nothing to show" is this call's
+/// ordinary outcome, not an error a caller needs to catch separately from
+/// "here it is".
+///
+/// A module-level function returning an [`AsyncTask`], not a [`QuiApp`]
+/// method: on macOS and Linux this shells out to `qlmanage`/`gio` and may
+/// touch disk, and there is no app-less way to run a `#[napi]` instance
+/// method off Node's event-loop thread from JS -- a napi class instance
+/// belongs to its own JS environment and cannot be handed to
+/// `worker_threads`. [`quadraui_binding_core::icon_for_path`] needs no
+/// live app/backend to begin with (every backend that implements
+/// `PlatformServices::icon_for_path` forwards straight through to the
+/// same lookup -- see `quadraui::file_icons`'s own doc), so
+/// [`IconForPathTask::compute`] runs it on napi's own libuv thread pool
+/// instead, returning a real JS `Promise` that resolves once it is done,
+/// rather than blocking the event-loop thread for the duration of the
+/// shell-out. Same `#[cfg_attr(test, allow(dead_code))]` story as
+/// [`app_path`]'s own doc.
+#[cfg_attr(test, allow(dead_code))]
+#[napi(js_name = "iconForPath")]
+pub fn icon_for_path_js(path: String, size_px: u32) -> AsyncTask<IconForPathTask> {
+    AsyncTask::new(IconForPathTask { path, size_px })
+}
+
+/// [`ThumbnailForPathTask`]'s `compute` leg -- see [`IconForPathTask`]'s
+/// own doc for why this is a `Task` rather than a plain `#[napi]` method.
+pub struct ThumbnailForPathTask {
+    path: String,
+    size_px: u32,
+}
+
+impl Task for ThumbnailForPathTask {
+    type Output = Option<Vec<u8>>;
+    type JsValue = Option<Buffer>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        thumbnail_for_path(&self.path, self.size_px)
+            .map_err(|err| service_error_to_napi("thumbnailForPath", err))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output.map(Buffer::from))
+    }
+}
+
+/// A content preview of `path`, as PNG bytes -- [`quadraui_binding_core::
+/// thumbnail_for_path`]. Same `null`-on-"nothing available" shape and the
+/// same app-less `AsyncTask` reasoning as [`icon_for_path_js`].
+#[cfg_attr(test, allow(dead_code))]
+#[napi(js_name = "thumbnailForPath")]
+pub fn thumbnail_for_path_js(path: String, size_px: u32) -> AsyncTask<ThumbnailForPathTask> {
+    AsyncTask::new(ThumbnailForPathTask { path, size_px })
 }
 
 #[napi]
