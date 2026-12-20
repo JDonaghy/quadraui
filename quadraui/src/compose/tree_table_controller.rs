@@ -791,6 +791,7 @@ impl TreeTableController {
         extend: bool,
     ) -> TreeTableControllerEvent {
         let rows = self.navigable_rows();
+        self.sync_selection_core(&rows);
         self.sync_nav_selection(&rows);
         let outcome = self
             .state
@@ -808,6 +809,7 @@ impl TreeTableController {
         extend: bool,
     ) -> TreeTableControllerEvent {
         let rows = self.navigable_rows();
+        self.sync_selection_core(&rows);
         self.sync_nav_selection(&rows);
         let outcome = self
             .state
@@ -1011,6 +1013,47 @@ impl TreeTableController {
     }
 
     // ── Internal: id/path translation, flatten, hit dispatch ─────────
+
+    /// Adopt [`Self::selected_ids`] into `self.state.table.selection`
+    /// before resolving a keyboard move — the id-based counterpart of
+    /// [`crate::primitives::tree_table::TreeTable::handle_key`]'s
+    /// `SelectionCore::sync_painted` call. An app that changes the
+    /// selection (or the rows themselves) between two keyboard moves must
+    /// win over a stale `selection`/`anchor`/keyboard cursor left over
+    /// from the previous move, not the other way around. A no-op when
+    /// the painted set hasn't changed since the last call, so an app
+    /// that leaves `selected_ids` alone (or simply echoes
+    /// [`Self::current_idx`]'s own last report back) never resets an
+    /// in-progress gesture. Resets the anchor and the keyboard cursor
+    /// when the adopted set no longer contains them.
+    fn sync_selection_core(&mut self, rows: &[FlatRow]) {
+        let painted: Vec<usize> = self
+            .selected_ids
+            .iter()
+            .filter_map(|id| rows.iter().position(|r| &r.id == id))
+            .collect();
+        if self.state.table.selection.painted == painted {
+            return;
+        }
+        self.state.table.selection.sync_painted(&painted);
+        let anchor_stale = self
+            .state
+            .table
+            .selection
+            .anchor
+            .is_some_and(|a| !self.state.table.selection.selected.contains(&a));
+        if anchor_stale {
+            self.state.table.selection.anchor = None;
+        }
+        let cursor_stale = self
+            .state
+            .table
+            .cursor
+            .is_some_and(|c| !self.state.table.selection.selected.contains(&c));
+        if cursor_stale {
+            self.state.table.cursor = None;
+        }
+    }
 
     /// Point [`TreeNavCore`]'s own selection at [`Self::current_idx`]'s
     /// row — `None` if it doesn't resolve there (the node was removed, or
@@ -1931,6 +1974,74 @@ mod tests {
         let ev = c.move_selection_by(1, 10, false);
         assert_eq!(ev, TreeTableControllerEvent::RowSelected { id: "d".into() });
         assert_eq!(c.selected_ids(), ["d".to_string()]);
+    }
+
+    #[test]
+    fn an_app_driven_selection_change_between_two_shift_moves_wins_over_the_stale_anchor() {
+        let mut c = controller(vec![
+            leaf("a", "a"),
+            leaf("b", "b"),
+            leaf("c", "c"),
+            leaf("d", "d"),
+        ]);
+        c.set_selection_mode(SelectionMode::Multi);
+        c.set_selected_id(Some("b".to_string()));
+        c.move_selection_by(1, 10, true);
+        c.move_selection_by(1, 10, true);
+        assert_eq!(
+            c.selected_ids(),
+            ["b".to_string(), "c".to_string(), "d".to_string()]
+        );
+
+        // The app swaps in a new tree and a fresh single-row selection —
+        // e.g. navigating into another directory — between the two
+        // `Shift`+`Down` presses above and the next one.
+        c.set_nodes(vec![leaf("x", "x"), leaf("y", "y"), leaf("z", "z")]);
+        c.set_selected_id(Some("x".to_string()));
+        c.set_selected_ids(vec!["x".to_string()]);
+
+        // `Shift`+`Down` must grow the range from the app's own row
+        // (`x`), not from the stale anchor the old tree's selection left
+        // behind.
+        let ev = c.move_selection_by(1, 10, true);
+        assert_eq!(
+            ev,
+            TreeTableControllerEvent::SelectionSet {
+                ids: vec!["x".into(), "y".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn an_app_driven_single_row_selection_stops_an_edge_clamped_move_reporting_a_spurious_row_selected(
+    ) {
+        let mut c = controller(vec![
+            leaf("a", "a"),
+            leaf("b", "b"),
+            leaf("c", "c"),
+            leaf("d", "d"),
+        ]);
+        c.set_selection_mode(SelectionMode::Multi);
+        c.set_selected_id(Some("b".to_string()));
+        c.move_selection_by(1, 10, true);
+        c.move_selection_by(1, 10, true);
+        assert_eq!(
+            c.selected_ids(),
+            ["b".to_string(), "c".to_string(), "d".to_string()]
+        );
+
+        // The app collapses the selection to a single row at the last
+        // row, between this move and the next.
+        c.set_selected_id(Some("d".to_string()));
+        c.set_selected_ids(vec!["d".to_string()]);
+
+        // `Down` can't move past the last row: with the stale 3-row
+        // selection, this would wrongly report `RowSelected` as if it
+        // were still collapsing a live multi-selection onto the cursor.
+        // With the app's own single-row selection adopted first, it's
+        // just consumed.
+        let ev = c.move_selection_by(1, 10, false);
+        assert_eq!(ev, TreeTableControllerEvent::Consumed);
     }
 
     #[test]

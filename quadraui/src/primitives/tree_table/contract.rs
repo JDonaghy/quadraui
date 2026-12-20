@@ -401,6 +401,36 @@ impl TreeTable {
         }
     }
 
+    /// Adopt whatever the app last painted into `selected_indices` before
+    /// resolving a keyboard move, mirroring
+    /// [`crate::primitives::data_table::DataTable::handle_key`]'s own
+    /// `SelectionCore::sync_painted` call: an app that changes the
+    /// selection (or the rows) between two keyboard moves must win over
+    /// a stale `selection`/`anchor`/keyboard `cursor` left over from the
+    /// previous move, not the other way around. A no-op when the painted
+    /// set hasn't changed since the last call, so an app that leaves
+    /// `selected_indices` alone (or simply echoes [`Self::current_idx`]'s
+    /// own last report back) never resets an in-progress gesture.
+    fn sync_selection_from_app(&self, state: &mut TreeTableState) {
+        let painted = &self.table.selected_indices;
+        if &state.table.selection.painted == painted {
+            return;
+        }
+        state.table.selection.sync_painted(painted);
+        let selected = &state.table.selection.selected;
+        if state
+            .table
+            .selection
+            .anchor
+            .is_some_and(|a| !selected.contains(&a))
+        {
+            state.table.selection.anchor = None;
+        }
+        if state.table.cursor.is_some_and(|c| !selected.contains(&c)) {
+            state.table.cursor = None;
+        }
+    }
+
     /// Select row `idx` and bring it into view, reporting the scroll move
     /// alongside the selection — a `Shift`-extended move (`extend`, in
     /// [`SelectionMode::Multi`]) grows the multi-selection by range from
@@ -490,6 +520,7 @@ impl TreeTable {
     ) -> Handled<TreeTableEvent> {
         let rows = self.nav_rows();
         let before = state.nav.scroll_offset();
+        self.sync_selection_from_app(state);
         // A keyboard move continues from `current_idx`'s cursor-aware row
         // rather than `sync`'s descriptor-only `selected_idx`, which
         // can't by itself carry a growing multi-selection's far end.
@@ -1135,6 +1166,60 @@ mod tests {
                 paths: vec![vec![1], vec![2]],
             })
         );
+    }
+
+    #[test]
+    fn an_app_driven_selection_change_between_two_shift_moves_wins_over_the_stale_anchor() {
+        let mut tt = tree_table(7);
+        tt.table.selection_mode = SelectionMode::Multi;
+        tt.table.selected_idx = Some(2);
+        let mut state = TreeTableState::default();
+        let _ = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        let _ = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        assert_eq!(state.table.selection.selected, vec![2, 3, 4]);
+
+        // The app paints a fresh single-row selection between this move
+        // and the next — e.g. the user opened another directory — rather
+        // than the widget growing its own range.
+        tt.table.selected_idx = Some(5);
+        tt.table.selected_indices = vec![5];
+
+        // `Shift`+`Down` must grow the range from the app's own row
+        // (`5`), not from the stale anchor the previous range left
+        // behind.
+        let (handled, _) = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        assert_eq!(
+            handled,
+            Handled::Event(TreeTableEvent::SelectionSet {
+                indices: vec![5, 6],
+                paths: vec![vec![4], vec![5]],
+            })
+        );
+    }
+
+    #[test]
+    fn an_app_driven_single_row_selection_stops_an_edge_clamped_move_reporting_a_spurious_row_selected(
+    ) {
+        let mut tt = tree_table(7);
+        tt.table.selection_mode = SelectionMode::Multi;
+        tt.table.selected_idx = Some(2);
+        let mut state = TreeTableState::default();
+        let _ = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        let _ = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        assert_eq!(state.table.selection.selected, vec![2, 3, 4]);
+
+        // The app collapses the selection to a single row at the last
+        // navigable row, between this move and the next.
+        tt.table.selected_idx = Some(6);
+        tt.table.selected_indices = vec![6];
+
+        // `Down` can't move past the last row: with the stale 3-row
+        // selection, this would wrongly report `RowSelected` as if it
+        // were still collapsing a live multi-selection onto the cursor.
+        // With the app's own single-row selection adopted first, it's
+        // just consumed.
+        let (handled, _) = run(&tt, &mut state, key(Key::Named(NamedKey::Down)), 10.0);
+        assert_eq!(handled, Handled::Consumed);
     }
 
     #[test]
