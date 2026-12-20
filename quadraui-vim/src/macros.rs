@@ -290,6 +290,8 @@ fn decode_one(c: char) -> (Key, Modifiers) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use quadraui_text::{NamedKey, VecBuffer};
 
     use super::*;
@@ -309,6 +311,34 @@ mod tests {
     fn feed<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, c: &HostContext, keys: &str) {
         for ch in keys.chars() {
             engine.handle_key(buf, c, Key::Char(ch));
+        }
+    }
+
+    /// A bare `HashMap`-backed [`RegisterStore`], so a test can read back
+    /// what a recording actually wrote rather than only observing its
+    /// replay's effect on the buffer.
+    #[derive(Default)]
+    struct MapStore(HashMap<char, (String, bool)>);
+
+    impl RegisterStore for MapStore {
+        fn get_register(&self, name: char) -> Option<(String, bool)> {
+            self.0.get(&name).cloned()
+        }
+
+        fn set_register(&mut self, name: char, text: String, linewise: bool) {
+            self.0.insert(name, (text, linewise));
+        }
+    }
+
+    fn feed_with_registers<B: TextBuffer>(
+        engine: &mut VimEngine,
+        buf: &mut B,
+        c: &HostContext,
+        reg: &mut MapStore,
+        keys: &str,
+    ) {
+        for ch in keys.chars() {
+            engine.handle_key_mod_with_registers(buf, c, reg, Key::Char(ch), Modifiers::default());
         }
     }
 
@@ -379,6 +409,23 @@ mod tests {
         feed(&mut engine, &mut buf, &c, "qAjq");
         feed(&mut engine, &mut buf, &c, "@a");
         assert_eq!(buf.text(), "b\nd\nef");
+    }
+
+    #[test]
+    fn playing_a_macro_while_recording_another_records_only_the_play_keys() {
+        // `a = "x"`; recording `b` plays `@a` (appending `j`) — the
+        // recorded text for `b` must be exactly the `@aj` keystrokes
+        // typed, not `@a`'s own expansion (`x`) folded in too.
+        let mut buf = VecBuffer::from_text("ab\ncd\nef");
+        let c = ctx();
+        let mut engine = VimEngine::new();
+        let mut reg = MapStore::default();
+        feed_with_registers(&mut engine, &mut buf, &c, &mut reg, "qaxq");
+        feed_with_registers(&mut engine, &mut buf, &c, &mut reg, "qb@ajq");
+        assert_eq!(
+            reg.get_register('b').map(|(text, _)| text).as_deref(),
+            Some("@aj")
+        );
     }
 
     #[test]
