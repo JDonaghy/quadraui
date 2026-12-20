@@ -166,8 +166,16 @@ fn choose_group_tier(bar: &Toolbar, width: f32) -> GroupDegradeTier {
 /// everything fits, otherwise degraded per [`choose_group_tier`], with
 /// [`Toolbar::focused_index`] and [`Toolbar::hovered_index`] both
 /// remapped to match (or cleared, for a flattened `Group`'s own
-/// now-nonexistent slot — a `Group` was never a keyboard focus target to
-/// begin with, see [`Toolbar::focused_index`]'s doc).
+/// now-nonexistent slot).
+///
+/// [`Toolbar::focused_group_child`] and [`Toolbar::hovered_group_child`]
+/// need no remapping at [`GroupDegradeTier::Full`] or `IconOnly` — a
+/// `Group`'s own top-level index and its children's order are both
+/// unchanged by either tier, only a child's label/icon content shrinks.
+/// At [`GroupDegradeTier::Flat`] every `Group` splices its children into
+/// the bar as ordinary top-level items, so the `(item, child)` pair names
+/// a nonexistent slot; both are cleared, same as a flattened `Group`'s own
+/// `focused_index`/`hovered_index` slot above.
 fn tui_toolbar_effective(bar: &Toolbar, width: f32) -> Toolbar {
     if !bar
         .buttons
@@ -186,6 +194,10 @@ fn tui_toolbar_effective(bar: &Toolbar, width: f32) -> Toolbar {
     effective.buttons = buttons;
     effective.focused_index = remap(bar.focused_index);
     effective.hovered_index = remap(bar.hovered_index);
+    if tier == GroupDegradeTier::Flat {
+        effective.focused_group_child = None;
+        effective.hovered_group_child = None;
+    }
     effective
 }
 
