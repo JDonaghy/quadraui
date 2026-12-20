@@ -264,7 +264,11 @@ impl EditorInput {
 /// It also answers the keymap's `Effect::ClipboardGet`/`ClipboardSet`
 /// through the widget's own clipboard, so a key-driven copy and the
 /// keymap-neutral [`EditorWidget::copy`]/[`EditorWidget::paste`] read
-/// and write one shared entry.
+/// and write one shared entry. The keymap reaches that entry only through
+/// those effects: VS Code's `Ctrl+C`/`Ctrl+X`/`Ctrl+V` do, while vim's
+/// plain `y`/`d`/`p` use the engine's own unnamed register and only its
+/// `"+`/`"*` yanks write here — so in vim the menu clipboard plays the
+/// system clipboard's part, not the unnamed register's.
 #[derive(Default)]
 struct Host {
     message: Option<String>,
@@ -275,6 +279,34 @@ struct Host {
 /// The widget's in-process clipboard entry: text plus whether it is
 /// vim's line-wise shape.
 type Clipboard = Rc<RefCell<Option<(String, bool)>>>;
+
+thread_local! {
+    /// One clipboard per live session `Rc`, so every widget aliasing a
+    /// session through [`EditorWidget::from_shared_session`] reads and
+    /// writes the same entry — the way they share the session's
+    /// registers. Keyed by a `Weak`, so a dropped session's entry is
+    /// pruned rather than kept alive. `Rc` is `!Send`, so every widget
+    /// over one session lives on one thread and this per-thread table
+    /// always sees all of them.
+    static SESSION_CLIPBOARDS: RefCell<Vec<(std::rc::Weak<RefCell<Session>>, Clipboard)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// The clipboard every widget over `session` shares, created on first
+/// use.
+fn session_clipboard(session: &Rc<RefCell<Session>>) -> Clipboard {
+    SESSION_CLIPBOARDS.with(|table| {
+        let mut table = table.borrow_mut();
+        table.retain(|(weak, _)| weak.strong_count() > 0);
+        let weak = Rc::downgrade(session);
+        if let Some((_, clip)) = table.iter().find(|(w, _)| w.ptr_eq(&weak)) {
+            return Rc::clone(clip);
+        }
+        let clip = Clipboard::default();
+        table.push((weak, Rc::clone(&clip)));
+        clip
+    })
+}
 
 impl EditorHost for Host {
     fn clipboard_get(&mut self) -> Option<(String, bool)> {
@@ -360,7 +392,8 @@ impl EditorWidget {
     /// own — the shared/Rc-based counterpart to
     /// [`EditorWidget::from_session`]. Get `session` from an existing
     /// widget's own [`EditorWidget::shared_session`] to build a second
-    /// widget over the same documents, registers and global marks: open
+    /// widget over the same documents, registers, global marks and
+    /// [`EditorWidget::clipboard`] entry: open
     /// a new [`quadraui_editor::Editor::new_view`] on the document the
     /// first widget already shows (a split view of one buffer) or pass
     /// the exact same [`ViewId`] back (two widgets rendering, and
@@ -376,8 +409,8 @@ impl EditorWidget {
     pub fn from_shared_session(id: &str, session: Rc<RefCell<Session>>, view: ViewId) -> Self {
         Self {
             id: WidgetId::new(id),
+            clipboard: session_clipboard(&session),
             session,
-            clipboard: Clipboard::default(),
             view,
             highlighter: None,
             line_numbers: true,
@@ -1218,11 +1251,17 @@ impl EditorWidget {
     /// [`Self::cut`]. The selection it replaces is computed the same way
     /// [`Self::cut`]'s deletion is, so pasting over a vim Visual-mode
     /// selection clears the whole thing, inclusive `head` and all, rather
-    /// than leaving its last character behind. `false` (a no-op) if the
-    /// clipboard is empty — nothing has been copied or cut yet, through
-    /// this path or a keymap's own, in the session's lifetime.
+    /// than leaving its last character behind. Over a vim Visual-line
+    /// selection it replaces the selected lines' content in place, as
+    /// vim's own `Vp` does: the pasted text takes their place as whole
+    /// lines (a line-wise entry's own trailing `\n` dropped, since the
+    /// replaced lines' line break stays), so neither the line after the
+    /// selection nor the one before it is joined onto the paste. `false`
+    /// (a no-op) if the clipboard is empty — nothing has been copied or
+    /// cut yet, through this path or a keymap's own, in the session's
+    /// lifetime.
     pub fn paste(&mut self) -> bool {
-        let Some((text, _linewise)) = self.clipboard() else {
+        let Some((text, linewise)) = self.clipboard() else {
             return false;
         };
         if text.is_empty() {
@@ -1232,8 +1271,20 @@ impl EditorWidget {
             return false;
         };
         let doc_id = view.document();
-        let ranges = self.visual_edit_ranges(&view);
+        let line_kind = visual_kind(&view) == Some(SelectionKind::Line);
+        let (lo, hi) = ordered(*view.selections().primary());
+        let mut ranges = self.visual_edit_ranges(&view);
         drop(view);
+        let mut insert = text.as_str();
+        if line_kind {
+            ranges = vec![Range::new(
+                Pos::new(lo.line, 0),
+                Pos::new(hi.line, self.line_len(hi.line)),
+            )];
+            if linewise {
+                insert = insert.strip_suffix('\n').unwrap_or(insert);
+            }
+        }
         let Some(start) = ranges.first().map(|r| r.start) else {
             return false;
         };
@@ -1246,7 +1297,8 @@ impl EditorWidget {
                     break;
                 }
             }
-            let inserted = deleted && doc.apply(Edit::insert(start, text.as_str())).is_ok();
+            let inserted =
+                deleted && (insert.is_empty() || doc.apply(Edit::insert(start, insert)).is_ok());
             doc.end_undo_group();
             inserted
         } else {
@@ -1255,7 +1307,11 @@ impl EditorWidget {
         if !inserted {
             return false;
         }
-        self.jump_to(insert_end_pos(start, &text));
+        self.jump_to(if line_kind {
+            start
+        } else {
+            insert_end_pos(start, insert)
+        });
         self.scroll_to_cursor();
         true
     }
@@ -1280,48 +1336,22 @@ impl EditorWidget {
     fn selected_text(&self) -> Option<(String, bool)> {
         let view = self.session_view()?;
         let kind = visual_kind(&view);
-        let sel = *view.selections().primary();
+        let (lo, hi) = ordered(*view.selections().primary());
+        let ranges = self.visual_edit_ranges(&view);
         drop(view);
-        match kind {
-            None => {
-                let range = sel.range();
-                if range.start == range.end {
-                    return None;
-                }
-                Some((self.text_of_range(range), false))
+        if kind == Some(SelectionKind::Line) {
+            let mut out = String::new();
+            for line in lo.line..=hi.line {
+                out.push_str(&self.line_text(line));
+                out.push('\n');
             }
-            Some(SelectionKind::Char) => {
-                let (lo, hi) = ordered(sel);
-                let end_col = (hi.col + 1).min(self.line_len(hi.line));
-                let range = Range::new(lo, Pos::new(hi.line, end_col));
-                if range.start == range.end {
-                    return None;
-                }
-                Some((self.text_of_range(range), false))
-            }
-            Some(SelectionKind::Line) => {
-                let (lo, hi) = ordered(sel);
-                let mut out = String::new();
-                for line in lo.line..=hi.line {
-                    out.push_str(&self.line_text(line));
-                    out.push('\n');
-                }
-                Some((out, true))
-            }
-            Some(SelectionKind::Block) => {
-                let (lo, hi) = ordered(sel);
-                let (lo_col, hi_col) = (lo.col.min(hi.col), lo.col.max(hi.col));
-                let rows: Vec<String> = (lo.line..=hi.line)
-                    .map(|line| {
-                        let len = self.line_len(line);
-                        let start = lo_col.min(len);
-                        let end = (hi_col + 1).min(len).max(start);
-                        self.text_of_range(Range::new(Pos::new(line, start), Pos::new(line, end)))
-                    })
-                    .collect();
-                Some((rows.join("\n"), false))
-            }
+            return Some((out, true));
         }
+        if ranges.iter().all(|r| r.start == r.end) && kind != Some(SelectionKind::Block) {
+            return None;
+        }
+        let rows: Vec<String> = ranges.iter().map(|r| self.text_of_range(*r)).collect();
+        Some((rows.join("\n"), false))
     }
 
     /// The buffer range(s) [`Self::cut`]/[`Self::paste`] edit for `view`'s
@@ -2910,6 +2940,113 @@ mod tests {
             "two\nthree",
             "cut removes the whole line, not a partial one"
         );
+    }
+
+    /// A vim widget over `text` with line `line` selected by real `j`/`V`
+    /// keys and `clip` on its clipboard.
+    fn vim_line_selected(text: &str, line: usize, clip: (&str, bool)) -> EditorWidget {
+        let mut ed = EditorWidget::vim("e", text);
+        *ed.clipboard.borrow_mut() = Some((clip.0.to_string(), clip.1));
+        for _ in 0..line {
+            ed.update(key('j'));
+        }
+        ed.update(key('V'));
+        assert_eq!(ed.mode_label(), "VisualLine");
+        ed
+    }
+
+    #[test]
+    fn paste_charwise_over_visual_line_replaces_the_line_in_place() {
+        let mut ed = vim_line_selected("one\ntwo\nthree", 1, ("X", false));
+        assert!(ed.paste());
+        assert_eq!(ed.text(), "one\nX\nthree", "middle line");
+
+        let mut ed = vim_line_selected("one\ntwo", 1, ("X", false));
+        assert!(ed.paste());
+        assert_eq!(ed.text(), "one\nX", "last line");
+    }
+
+    #[test]
+    fn paste_linewise_over_visual_line_replaces_the_line_in_place() {
+        let mut ed = vim_line_selected("one\ntwo\nthree", 1, ("x\n", true));
+        assert!(ed.paste());
+        assert_eq!(ed.text(), "one\nx\nthree", "middle line");
+
+        let mut ed = vim_line_selected("one\ntwo", 1, ("x\n", true));
+        assert!(ed.paste());
+        assert_eq!(ed.text(), "one\nx", "last line");
+        assert!(ed.undo(), "the replace undoes as one step");
+        assert_eq!(ed.text(), "one\ntwo");
+    }
+
+    #[test]
+    fn copy_in_visual_line_then_paste_over_another_line() {
+        // A menu Copy in `V` followed by a menu Paste over another `V`
+        // line — the flow that stores a line-wise entry and reads it back.
+        let mut ed = EditorWidget::vim("e", "one\ntwo");
+        ed.update(key('V'));
+        assert!(ed.copy());
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        ));
+        ed.update(key('j'));
+        ed.update(key('V'));
+        assert!(ed.paste());
+        assert_eq!(ed.text(), "one\none");
+    }
+
+    #[test]
+    fn aliased_widgets_share_one_clipboard() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut a = EditorWidget::vscode("a", "x y");
+        let shared = a.shared_session();
+        let doc_id = a.session_view().unwrap().document();
+        let view_b = shared
+            .borrow_mut()
+            .new_view(doc_id, Box::new(VsCodeKeymap::new(Default::default())));
+        let mut b = EditorWidget::from_shared_session("b", shared, view_b);
+
+        // Copy "x" in a, then "y" in b, through the keymaps' own Ctrl+C.
+        if let Some(mut view) = a.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 1),
+            )));
+        }
+        a.update(EditorInput::key(Key::Char('c'), ctrl));
+        if let Some(mut view) = b.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 2),
+                Pos::new(0, 3),
+            )));
+        }
+        b.update(EditorInput::key(Key::Char('c'), ctrl));
+        assert_eq!(a.clipboard(), Some(("y".to_string(), false)));
+
+        // Ctrl+V in a pastes b's newer copy.
+        a.place_cursor(0, 0, false);
+        a.update(EditorInput::key(Key::Char('v'), ctrl));
+        assert_eq!(a.text(), "yx y");
+
+        // The menu path shares it too: a's copy() feeds b's paste().
+        if let Some(mut view) = a.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 1),
+                Pos::new(0, 2),
+            )));
+        }
+        assert!(a.copy());
+        b.place_cursor(0, 0, false);
+        assert!(b.paste());
+        assert_eq!(b.text(), "xyx y");
+
+        // A separate session keeps its own clipboard.
+        let c = EditorWidget::vscode("c", "");
+        assert_eq!(c.clipboard(), None);
     }
 
     #[test]
