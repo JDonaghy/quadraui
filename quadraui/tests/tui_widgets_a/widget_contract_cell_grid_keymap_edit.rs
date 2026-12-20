@@ -40,6 +40,13 @@ impl KeymapGridApp {
         grid.row_count = 4;
         grid.col_count = 2;
         grid.default_col_width = 10.0;
+        // No headers, so every cell's screen rect is exact arithmetic
+        // (`col * 10`, `row * 1`) — the stale-session/paste/click
+        // regression tests below click a specific character inside the
+        // cell being edited and need its on-screen column to start at
+        // exactly `col * default_col_width`.
+        grid.show_row_headers = false;
+        grid.show_col_headers = false;
         grid.cells = vec![
             vec![Cell::plain("hello"), Cell::plain("b0")],
             vec![Cell::plain("a1"), Cell::plain("b1")],
@@ -197,6 +204,206 @@ fn cw_changes_a_word_inside_the_cell_through_the_real_routing_engine() {
     driver.press_named(NamedKey::Enter);
 
     assert_eq!(driver.app().grid.cells[0][0].text, "hi");
+}
+
+// ── Stale-session regressions ───────────────────────────────────────
+
+/// Reproduces the exact corruption scenario a stale [`KeymapEditSlot`]
+/// allowed: the host reverts a buffer on its own (a cancel it drove
+/// itself, not through [`CellGridEvent::CellEditCancelled`]), leaving the
+/// vim session for that cell alive and still mid-Insert with the
+/// *old*, longer buffer. The very next key must not resurrect that old
+/// buffer — it must see the host's reverted text instead.
+#[test]
+fn a_hosts_own_revert_is_not_overwritten_by_the_stale_session() {
+    let mut driver = TuiDriver::new(KeymapGridApp::new(), 60, 15);
+    let (x, y) = driver.find("hello").expect("cell (0,0) visible");
+    driver.click(x, y);
+    driver.press_named(NamedKey::F(2));
+
+    // `a` appends after the caret, then "abc" — the vim session is now
+    // mid-Insert with "helloabc".
+    driver.type_char('a');
+    driver.type_char('a');
+    driver.type_char('b');
+    driver.type_char('c');
+    assert_eq!(
+        driver.app().grid.editing.as_ref().map(|e| e.text.as_str()),
+        Some("helloabc")
+    );
+
+    // The host reverts the edit by itself — no `CellEditCancelled`/
+    // `CellEditChanged` ever reaches this widget, so its own commit/
+    // cancel arms never run. `Self::editing` is the app's to set at any
+    // time (the module doc says so); the stale vim session has no way
+    // to find out.
+    driver.app_mut().grid.editing = Some(CellEditState {
+        text: "hello".to_string(),
+        cursor: 5,
+        selection_anchor: None,
+        placeholder: None,
+    });
+
+    // The next key must operate on the host's "hello", not resurrect the
+    // stale session's "helloabc".
+    driver.press_named(NamedKey::Escape);
+    assert_eq!(
+        driver.app().grid.editing.as_ref().map(|e| e.text.as_str()),
+        Some("hello"),
+        "a stale vim session must not overwrite the host's own revert"
+    );
+}
+
+/// A commit ends the edit, so a later `F2` on the *same* cell must start
+/// a fresh vim session — not resume whatever mode the previous edit's
+/// session was left in.
+#[test]
+fn committing_then_reediting_the_same_cell_starts_a_fresh_vim_session() {
+    let mut driver = TuiDriver::new(KeymapGridApp::new(), 60, 15);
+    let (x, y) = driver.find("hello").expect("cell (0,0) visible");
+    driver.click(x, y);
+    driver.press_named(NamedKey::F(2));
+
+    // `a!` then Enter: commits "hello!" and moves to (1, 0), leaving the
+    // (0, 0) session — pre-fix — alive in Insert.
+    driver.type_char('a');
+    driver.type_char('!');
+    driver.press_named(NamedKey::Enter);
+    assert_eq!(driver.app().grid.cells[0][0].text, "hello!");
+
+    driver.press_named(NamedKey::Up);
+    driver.press_named(NamedKey::F(2));
+    assert_eq!(
+        driver.app().grid.editing.as_ref().map(|e| e.text.as_str()),
+        Some("hello!")
+    );
+
+    // A fresh session starts in Normal: `i` enters Insert rather than
+    // typing a literal `i`, so only the `x` that follows lands in the
+    // buffer.
+    driver.type_char('i');
+    driver.type_char('x');
+    driver.press_named(NamedKey::Escape);
+    assert_eq!(
+        driver.app().grid.editing.as_ref().map(|e| e.text.as_str()),
+        Some("hello!x"),
+        "a stale Insert-mode session would type the `i` literally instead of entering Insert"
+    );
+}
+
+/// A pasted [`UiEvent::ClipboardPaste`] reaches this widget as a
+/// [`RoutedEvent::Text`] (`compose/widget_host.rs`'s translation — see
+/// `handle_event`'s own doc), which goes through the grid's bespoke
+/// flat-value editor, not the vim session. Driven by direct
+/// `CellGrid::handle` calls, the same "hand-rolled dispatch" pattern as
+/// [`a_host_intercepted_key_leaves_the_vim_engine_consistent`], since
+/// `TuiDriver`'s own routing never delivers a raw `ClipboardPaste` to a
+/// widget that (like this one) doesn't go through the `quadraui::app`
+/// layer. The next vim key must still see the pasted text, not the
+/// session's buffer from before the paste.
+#[test]
+fn a_pasted_clipboard_text_survives_the_next_vim_key() {
+    let id = WidgetId::new("grid:paste");
+    let mut grid = CellGrid::new(id);
+    grid.row_count = 1;
+    grid.col_count = 1;
+    grid.cells = vec![vec![Cell::plain("hello")]];
+    grid.edit_keymap = Some(CellEditKeymap::Vim);
+    grid.has_focus = true;
+    grid.edit_mode = CellEditMode::Edit;
+    grid.editing = Some(CellEditState {
+        text: "hello".to_string(),
+        cursor: 5,
+        selection_anchor: None,
+        placeholder: None,
+    });
+
+    let mut state = CellGridState::default();
+    let ctx = LayoutCtx::new(16.0, 8.0, false);
+    let layout = Primitive::layout(&grid, &ctx, GRID_RECT);
+
+    let send = |grid: &CellGrid,
+                state: &mut CellGridState,
+                event: RoutedEvent|
+     -> Handled<CellGridEvent> {
+        let mut host = NullHost {
+            emitted: Vec::new(),
+        };
+        let mut cx = EventCx::new(grid.id, &mut host);
+        grid.handle(state, &event, &layout, &mut cx)
+    };
+    let send_key = |grid: &CellGrid, state: &mut CellGridState, key: Key| {
+        send(
+            grid,
+            state,
+            RoutedEvent::Key(quadraui::KeyEvent {
+                key,
+                modifiers: Modifiers::default(),
+                repeat: false,
+            }),
+        )
+    };
+
+    // `0`: Normal mode, caret to column 0 — opens the vim session.
+    if let Handled::Event(CellGridEvent::CellEditChanged { edit, .. }) =
+        send_key(&grid, &mut state, Key::Char('0'))
+    {
+        grid.editing = Some(edit);
+    }
+
+    // The paste — not a vim key at all — goes through the bespoke editor.
+    if let Handled::Event(CellGridEvent::CellEditChanged { edit, .. }) =
+        send(&grid, &mut state, RoutedEvent::Text("XY".to_string()))
+    {
+        grid.editing = Some(edit);
+    } else {
+        panic!("expected the paste to report a changed edit");
+    }
+    assert_eq!(grid.editing.as_ref().unwrap().text, "XYhello");
+
+    // `x` deletes the character under the caret — the one right after
+    // the pasted "XY", if the vim session resynced to the paste.
+    if let Handled::Event(CellGridEvent::CellEditChanged { edit, .. }) =
+        send_key(&grid, &mut state, Key::Char('x'))
+    {
+        grid.editing = Some(edit);
+    }
+    assert_eq!(
+        grid.editing.as_ref().unwrap().text,
+        "XYello",
+        "a stale vim session ignoring the paste would delete the pasted text's own first character instead"
+    );
+}
+
+/// A pointer click inside the cell being edited places the caret through
+/// the same bespoke editor the paste above goes through — the next vim
+/// key must honor that caret, not the vim session's own last-known one.
+#[test]
+fn a_click_placed_caret_is_honored_by_the_next_vim_key() {
+    let mut driver = TuiDriver::new(KeymapGridApp::new(), 60, 15);
+    let (x, y) = driver.find("hello").expect("cell (0,0) visible");
+    driver.click(x, y);
+    driver.press_named(NamedKey::F(2));
+
+    // `0`: Normal mode, caret to column 0 — opens the vim session there.
+    driver.type_char('0');
+
+    // Column 0 starts at local x = 0 (headers are off — see
+    // `KeymapGridApp::new`); clicking at x = 3.5 lands the caret at
+    // character offset 3, the second `l` of "hello".
+    driver.click(3.5, 0.5);
+    assert_eq!(
+        driver.app().grid.editing.as_ref().map(|e| e.cursor),
+        Some(3)
+    );
+
+    // `x` deletes the character under the caret.
+    driver.type_char('x');
+    assert_eq!(
+        driver.app().grid.editing.as_ref().map(|e| e.text.as_str()),
+        Some("helo"),
+        "a stale vim session ignoring the click would delete at column 0 instead, giving \"ello\""
+    );
 }
 
 // ── Host key-intercept contract ───────────────────────────────────────
