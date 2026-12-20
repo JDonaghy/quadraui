@@ -287,6 +287,30 @@ mod tests {
     }
 
     #[test]
+    fn map_falls_through_to_the_host_when_its_builtin_is_disabled() {
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut state = ExState {
+            builtins: BuiltinSet::ALL.without(BuiltinSet::MAP),
+            ..ExState::new()
+        };
+        let effects = execute_line("map n K :d", &mut doc, &mut state);
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand(
+                "map".to_string(),
+                vec!["n".to_string(), "K".to_string(), ":d".to_string()]
+            )]
+        );
+        assert!(
+            state
+                .mappings
+                .get(crate::keymap::mapping::MapMode::Normal, "K")
+                .is_none(),
+            "disabled, :map should never reach the table"
+        );
+    }
+
+    #[test]
     fn an_empty_builtin_set_passes_every_command_through() {
         let mut doc = Document::from_text("a\nb", UndoKind::Linear);
         let mut state = ExState {

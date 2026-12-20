@@ -50,9 +50,12 @@ use std::rc::Rc;
 
 use quadraui_editor::{execute_line, Document, DocumentId, EditorHost, VimKeymap, VsCodeKeymap};
 use quadraui_editor::{Editor as Session, ExState, Keymap, UndoKind, View as SessionView, ViewId};
+use quadraui_editor::{MapMode, Resolution, Rhs};
 #[cfg(feature = "syntax")]
 use quadraui_syntax::{Syntax, SyntaxLanguage};
-use quadraui_text::{Edit, Effect, Pos, Range, Selection, Selections};
+use quadraui_text::{
+    Edit, Effect, Key as TextKey, Modifiers as TextModifiers, Pos, Range, Selection, Selections,
+};
 
 use super::node::{widget, Node};
 use crate::behaviour::scroll::ensure_visible;
@@ -132,6 +135,11 @@ pub struct EditorWidget {
     /// leaves collecting a command line and wiring its result back into
     /// the session view's selections to the host; this is that wiring.
     ex_state: ExState,
+    /// A chord of [`ExState::mappings`]-candidate keys buffered across
+    /// calls while [`quadraui_editor::Resolution::Pending`] keeps it open
+    /// (a multi-key lhs like `gcc`) — see [`EditorWidget::dispatch_key`].
+    /// Empty the rest of the time.
+    pending_mapping_keys: Vec<(TextKey, TextModifiers)>,
     /// The pattern and direction the open or last-submitted `/`/`?`
     /// search used: what `n`/`N` repeat, and what keeps matches
     /// highlighted once the prompt has closed (vim's own `'hlsearch'`)
@@ -438,6 +446,7 @@ impl EditorWidget {
             message: None,
             prompt: None,
             ex_state: ExState::new(),
+            pending_mapping_keys: Vec::new(),
             search: None,
             auto_prompt: true,
             host_commands: Vec::new(),
@@ -766,31 +775,27 @@ impl EditorWidget {
         let unhandled = match input.kind {
             InputKind::Key { key, mods } => {
                 if self.prompt.is_some() {
+                    self.pending_mapping_keys.clear();
                     return self.update_prompt(key, mods);
                 }
                 if let Some(kind) = self.prompt_trigger(&key, mods) {
+                    self.pending_mapping_keys.clear();
                     self.prompt = Some(Prompt::new(kind));
                     return Vec::new();
                 }
                 if let Some(forward) = self.repeat_search_key(&key, mods) {
+                    self.pending_mapping_keys.clear();
                     self.jump_to_match(forward);
                     self.scroll_to_cursor();
                     return Vec::new();
                 }
                 if let Some(undo) = self.vscode_history_step(&key, mods) {
+                    self.pending_mapping_keys.clear();
                     self.step_history(undo);
                     self.scroll_to_cursor();
                     return Vec::new();
                 }
-                let mut host = self.new_host();
-                let effects = self.session.borrow_mut().handle_key(
-                    &mut host,
-                    self.view,
-                    key.into(),
-                    mods.into(),
-                );
-                self.take_host(host);
-                effects
+                self.dispatch_key(key, mods)
             }
             InputKind::Place { line, col, extend } => {
                 self.place_cursor(line, col, extend);
@@ -830,6 +835,91 @@ impl EditorWidget {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// Which [`MapMode`] a key press resolves against right now. Only a
+    /// vim-keymap session has the Normal/Insert/Visual states
+    /// `n`/`i`/`v` distinguish between: `VsCodeKeymap` never reports a
+    /// mode at all, so every key under it resolves against
+    /// [`MapMode::Any`] — the mode letter a non-modal mapping is meant to
+    /// use (see [`quadraui_editor::keymap::mapping`]'s own module doc).
+    /// Under vim, an empty [`EditorWidget::mode_label`] means the engine
+    /// hasn't reported one yet (a fresh session, before its first key) —
+    /// the same case [`EditorWidget::prompt_trigger`]/
+    /// [`EditorWidget::repeat_search_key`] already treat as Normal —
+    /// and `"Replace"` counts as Insert, vim's own `:map`/`:imap`
+    /// convention not distinguishing the two.
+    fn active_map_mode(&self) -> MapMode {
+        if self.keymap_name() != "vim" {
+            return MapMode::Any;
+        }
+        match self.mode_label().as_str() {
+            "" | "Normal" => MapMode::Normal,
+            "Insert" | "Replace" => MapMode::Insert,
+            label if label.starts_with("Visual") => MapMode::Visual,
+            _ => MapMode::Any,
+        }
+    }
+
+    /// Routes one key not already claimed by
+    /// [`EditorWidget::prompt_trigger`]/[`EditorWidget::repeat_search_key`]/
+    /// [`EditorWidget::vscode_history_step`]: resolves it against
+    /// [`ExState::mappings`] first, buffering a growing chord across
+    /// calls in [`Self::pending_mapping_keys`] while
+    /// [`Resolution::Pending`] keeps it open (a multi-key lhs like
+    /// `gcc`). [`Resolution::None`] replays the whole buffered sequence
+    /// straight through [`EditorWidget::dispatch_key_to_keymap`] — the
+    /// same keys the keymap would have seen one at a time had no table
+    /// ever been in the way — so a key with no mapping at all still
+    /// reaches it. [`Resolution::Matched`] runs the mapping instead of
+    /// touching the keymap directly.
+    fn dispatch_key(&mut self, key: Key, mods: Modifiers) -> Vec<Effect> {
+        let mode = self.active_map_mode();
+        let mut keys = std::mem::take(&mut self.pending_mapping_keys);
+        keys.push((key.into(), mods.into()));
+        match self.ex_state.mappings.resolve(mode, &keys) {
+            Resolution::None => keys
+                .into_iter()
+                .flat_map(|(key, mods)| self.dispatch_key_to_keymap(key, mods))
+                .collect(),
+            Resolution::Pending => {
+                self.pending_mapping_keys = keys;
+                Vec::new()
+            }
+            Resolution::Matched(rhs) => self.run_mapping_rhs(&rhs),
+        }
+    }
+
+    /// Runs one key straight through the session's active keymap,
+    /// bypassing [`ExState::mappings`] entirely — the one path
+    /// [`EditorWidget::dispatch_key`] and [`EditorWidget::run_mapping_rhs`]'s
+    /// own [`Rhs::Keys`] replay both use, so a mapping's `Keys` rhs can
+    /// never resolve into a second mapping (see
+    /// [`quadraui_editor::keymap::mapping`]'s own module doc for why
+    /// that's the rule every mapping here follows).
+    fn dispatch_key_to_keymap(&mut self, key: TextKey, mods: TextModifiers) -> Vec<Effect> {
+        let mut host = self.new_host();
+        let effects = self
+            .session
+            .borrow_mut()
+            .handle_key(&mut host, self.view, key, mods);
+        self.take_host(host);
+        effects
+    }
+
+    /// Carries out one [`Resolution::Matched`] mapping's rhs: an
+    /// [`Rhs::Ex`] line runs through [`EditorWidget::run_command_line`]
+    /// exactly as if the user had typed it at the `:` prompt; an
+    /// [`Rhs::Keys`] sequence replays through
+    /// [`EditorWidget::dispatch_key_to_keymap`], one key at a time.
+    fn run_mapping_rhs(&mut self, rhs: &Rhs) -> Vec<Effect> {
+        match rhs {
+            Rhs::Ex(line) => self.run_command_line(line),
+            Rhs::Keys(keys) => keys
+                .iter()
+                .flat_map(|(key, mods)| self.dispatch_key_to_keymap(key.clone(), *mods))
+                .collect(),
         }
     }
 
