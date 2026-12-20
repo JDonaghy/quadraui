@@ -52,6 +52,11 @@
 //! - [`Ribbon`] — a [`crate::TabBar`] stacked over a per-tab
 //!   [`crate::Toolbar`], the Office-style tab-strip-plus-command-strip
 //!   chrome shape.
+//! - [`WhichKeyPopup`] / [`PendingKeysDisplay`] / [`HintLine`] — learner
+//!   widgets for an app with a modal keymap: a floating next-key popup
+//!   (over [`crate::Completions`]), a pending-chord ("showcmd") strip and
+//!   a per-mode hint strip (each over [`crate::StatusBar`]), all off by
+//!   default.
 //!
 //! [`crate::ScrollView`] is a `primitives` type, not a controller here —
 //! it is the generic seam for a host that scrolls content it lays out
@@ -73,6 +78,7 @@ pub mod form_dialog;
 mod handled;
 pub mod help_layer;
 pub mod hover_tooltip_tracker;
+pub mod learner_aids;
 pub mod markdown;
 pub mod message_dialog;
 pub mod notification;
@@ -121,6 +127,10 @@ pub use help_layer::{
     HelpOverlayAction, HelpOverlayLayout, HelpOverlayState, HelpRegistry, ViewHelp,
 };
 pub use hover_tooltip_tracker::HoverTooltipTracker;
+pub use learner_aids::{
+    HintLine, HintLineLayout, KeyHint, PendingKeysDisplay, PendingKeysDisplayLayout, WhichKeyPopup,
+    WhichKeyPopupLayout, WhichKeyTable,
+};
 pub use markdown::{render_markdown_to_styled_wrapped, CodeBlockRange, RenderedMarkdown};
 pub use message_dialog::{MessageDialog, MessageDialogState};
 pub use notification::notify_or_toast;

@@ -1678,6 +1678,16 @@ path = "examples/gtk_help_layer.rs"
 required-features = ["gtk"]
 
 [[example]]
+name = "tui_learner_aids"
+path = "examples/tui_learner_aids.rs"
+required-features = ["tui"]
+
+[[example]]
+name = "gtk_learner_aids"
+path = "examples/gtk_learner_aids.rs"
+required-features = ["gtk"]
+
+[[example]]
 name = "tui_frame_demo"
 path = "examples/tui_frame_demo.rs"
 required-features = ["tui"]
