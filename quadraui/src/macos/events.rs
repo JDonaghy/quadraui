@@ -385,62 +385,29 @@ pub fn ns_keycode_to_named_key(key_code: u16) -> Option<NamedKey> {
     })
 }
 
-/// Map a macOS hardware key code (`kVK_ANSI_*` from
-/// `<Carbon/HIToolbox/Events.h>`) for a Latin letter key to that letter,
-/// independent of the active keyboard layout.
-///
-/// `NSEvent.keyCode()` identifies a physical key by its position on an
-/// ANSI US keyboard, not by what it types — layout and modifier state
-/// (Option composes a different character per key, e.g. Option+M is `µ`
-/// on a US layout) only affect `NSEvent.characters()`, which [`ns_key_to_uievent`]
-/// uses for `Key::Char`. A chord that must stay the same physical key
-/// across every layout (a default like the vim-keymap toggle, Option+M)
-/// compares `key_code` against this table instead of the composed
-/// character. Returns `None` for any code that isn't one of the 26
-/// letter positions.
+/// `kVK_ANSI_A..=kVK_ANSI_Z` from `<Carbon/HIToolbox/Events.h>`, indexed
+/// by `letter - 'a'`.
+const ANSI_LETTER_KEYCODES: [u16; 26] = [
+    0x00, 0x0B, 0x08, 0x02, 0x0E, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, 0x2E, //
+    0x2D, 0x1F, 0x23, 0x0C, 0x0F, 0x01, 0x11, 0x20, 0x09, 0x0D, 0x07, 0x10, 0x06,
+];
+
+/// Map a macOS hardware key code for a Latin letter key to that letter,
+/// independent of the active keyboard layout. `NSEvent.keyCode()` names a
+/// physical key by its ANSI US position; layout and Option composition
+/// (Option+M is `µ` on a US layout) only affect `NSEvent.characters()`,
+/// which [`ns_key_to_uievent`] uses for `Key::Char`. Returns `None` for
+/// any code that isn't one of the 26 letter positions.
 pub fn ns_keycode_to_physical_letter(key_code: u16) -> Option<char> {
-    Some(match key_code {
-        0x00 => 'a',
-        0x0B => 'b',
-        0x08 => 'c',
-        0x02 => 'd',
-        0x0E => 'e',
-        0x03 => 'f',
-        0x05 => 'g',
-        0x04 => 'h',
-        0x22 => 'i',
-        0x26 => 'j',
-        0x28 => 'k',
-        0x25 => 'l',
-        0x2E => 'm',
-        0x2D => 'n',
-        0x1F => 'o',
-        0x23 => 'p',
-        0x0C => 'q',
-        0x0F => 'r',
-        0x01 => 's',
-        0x11 => 't',
-        0x20 => 'u',
-        0x09 => 'v',
-        0x0D => 'w',
-        0x07 => 'x',
-        0x10 => 'y',
-        0x06 => 'z',
-        _ => return None,
-    })
+    let i = ANSI_LETTER_KEYCODES.iter().position(|&c| c == key_code)?;
+    Some((b'a' + i as u8) as char)
 }
 
 /// True when a `keyDown:`'s raw `key_code`/`flags` is the physical
-/// Option+`letter` chord — Option held, and `key_code` is the ANSI
-/// position of `letter` per [`ns_keycode_to_physical_letter`] — regardless
-/// of what composed character the active keyboard layout produces for
-/// that key. `letter` must be lowercase ASCII (`'a'..='z'`); any other
-/// value never matches.
-///
-/// A default binding that needs to survive every keyboard layout (the
-/// vim-keymap toggle's Option+M, per decision D-039) should match on
-/// this rather than on `UiEvent::KeyPressed`'s `Key::Char`, which carries
-/// the IME-composed character instead of the physical key.
+/// Option+`letter` chord (`letter` lowercase ASCII), whatever character the
+/// active layout composes for it. A default binding that must survive every
+/// layout (the vim-keymap toggle's Option+M) matches on this rather than on
+/// `UiEvent::KeyPressed`'s composed `Key::Char`.
 pub fn ns_option_letter_chord(key_code: u16, flags: usize, letter: char) -> bool {
     ns_modifier_flags_to_quadraui(flags).alt
         && ns_keycode_to_physical_letter(key_code) == Some(letter)
