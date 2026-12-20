@@ -85,6 +85,24 @@ impl Editor {
         &mut self.global_marks
     }
 
+    /// The in-process clipboard's current contents, if any — the same
+    /// fallback [`Self::handle_key`]'s own `Effect::ClipboardGet` handling
+    /// reads when a host's [`EditorHost::clipboard_get`] answers `None`.
+    /// A caller driving copy/cut/paste directly rather than through a
+    /// keymap's key grammar (`quadraui::app::EditorWidget`'s own
+    /// keymap-neutral `copy`/`cut`/`paste`) reads and writes through this
+    /// pair instead of synthesizing the key a keymap would see.
+    pub fn clipboard(&self) -> Option<(String, bool)> {
+        self.local_clipboard.clone()
+    }
+
+    /// Sets the in-process clipboard directly — the write half of
+    /// [`Self::clipboard`]. The same effect handling [`Self::handle_key`]
+    /// runs sets this same field for a key-driven copy/cut.
+    pub fn set_clipboard(&mut self, text: String, linewise: bool) {
+        self.local_clipboard = Some((text, linewise));
+    }
+
     /// Persists `view`'s document through `host` — a host's own save
     /// shortcut calls this directly; no `Effect` triggers it (see
     /// [`crate::EditorHost::save`]).
@@ -508,6 +526,35 @@ mod tests {
         editor.handle_key(&mut host, a, Key::Char('v'), ctrl());
 
         assert_eq!(editor.document(doc).unwrap().text(), "hello worldhello");
+    }
+
+    #[test]
+    fn clipboard_accessor_reads_a_key_driven_copy_and_feeds_a_direct_paste() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hello world", UndoKind::Linear);
+        let a = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        let mut host = NullHost;
+        editor
+            .view_mut(a)
+            .unwrap()
+            .set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 5),
+            )));
+        // A key-driven `Ctrl+C` fills the same clipboard `Editor::clipboard`
+        // reads directly — a caller bypassing the keymap (undo/redo/cut/
+        // copy/paste called straight through this API instead of a
+        // synthesized key) sees exactly what a keymap-driven copy left.
+        editor.handle_key(&mut host, a, Key::Char('c'), ctrl());
+        assert_eq!(editor.clipboard(), Some(("hello".to_string(), false)));
+
+        // `Editor::set_clipboard` is the other direction: a caller setting
+        // the clipboard directly is visible to a later key-driven paste.
+        editor.set_clipboard("bye".to_string(), false);
+        assert_eq!(editor.clipboard(), Some(("bye".to_string(), false)));
     }
 
     #[test]
