@@ -23,65 +23,11 @@ pub fn substitute(
     doc: &mut Document,
 ) -> Result<Vec<Effect>, String> {
     let _ = bang;
-    let trimmed = args.trim_start();
-    let starts_bare = trimmed
-        .chars()
-        .next()
-        .map(|c| c.is_alphanumeric())
-        .unwrap_or(true);
-
-    let (pattern, replacement, flags_and_count) = if starts_bare {
-        let (pattern, replacement, _) = state
-            .last_substitution
-            .clone()
-            .ok_or_else(|| "E33: No previous substitute regular expression".to_string())?;
-        (pattern, replacement, trimmed.to_string())
-    } else {
-        let delim = trimmed.chars().next().expect("checked non-empty above");
-        let body = &trimmed[delim.len_utf8()..];
-        let parts = split_delimited(body, delim, 3);
-        let pattern = parts.first().cloned().unwrap_or_default();
-        let pattern = if pattern.is_empty() {
-            state
-                .last_pattern
-                .clone()
-                .ok_or_else(|| "E35: No previous regular expression".to_string())?
-        } else {
-            pattern
-        };
-        let replacement = parts.get(1).cloned().unwrap_or_default();
-        let flags_and_count = parts.get(2).cloned().unwrap_or_default();
-        (pattern, replacement, flags_and_count)
-    };
-
-    let (letters, count) = parse_flags_and_count(&flags_and_count, state)?;
-    validate_flags(&letters)?;
-
-    // Captured before it's overwritten below — `~` in this call's own
-    // `replacement` expands to the *previous* call's replacement string.
-    let previous_replacement = state.last_substitution.as_ref().map(|(_, r, _)| r.clone());
-
-    state.last_pattern = Some(pattern.clone());
-    state.last_substitution = Some((pattern.clone(), replacement.clone(), letters.clone()));
-
-    let global = letters.contains('g');
-    let ignorecase = letters.contains('i') && !letters.contains('I');
-    let no_error = letters.contains('e');
-
-    let compiled = vim_regex::compile_with_keyword_class(
-        &pattern,
-        ignorecase,
-        false,
-        false,
-        "",
-        None,
-        ("0-9A-Za-z_", "A-Za-z_"),
-        true,
-    )?;
+    let plan = SubstitutePlan::parse(args, state)?;
 
     let (start, end) =
         range::resolve_range(range, (state.current_line, state.current_line), state, doc)?;
-    let (start, end) = match count {
+    let (start, end) = match plan.count {
         // `[count]` restarts the range at the *last* line of whatever was
         // given (the cursor line when none was), running `count` lines
         // from there — vim's own `:h :s_flags` "[count]" paragraph.
@@ -92,23 +38,9 @@ pub fn substitute(
         _ => (start, end),
     };
 
-    if letters.contains('n') {
-        let mut matches = 0usize;
-        let mut lines_matched = 0usize;
-        for line in start..=end {
-            if let Some(text) = doc.line(line) {
-                let n = count_matches(&compiled, &text, global);
-                if n > 0 {
-                    matches += n;
-                    lines_matched += 1;
-                }
-            }
-        }
-        return Ok(vec![Effect::Message(format!(
-            "{matches} match{} on {lines_matched} line{}",
-            if matches == 1 { "" } else { "es" },
-            if lines_matched == 1 { "" } else { "s" },
-        ))]);
+    if plan.count_only {
+        let texts = (start..=end).filter_map(|line| doc.line(line).map(|t| t.into_owned()));
+        return Ok(plan.count_report(texts));
     }
 
     let mut last_matched: Option<usize> = None;
@@ -121,13 +53,7 @@ pub fn substitute(
             continue;
         };
         let text = text.into_owned();
-        let Some(new_text) = apply_substitution(
-            &compiled,
-            &text,
-            &replacement,
-            global,
-            previous_replacement.as_deref(),
-        ) else {
+        let Some(new_text) = plan.apply(&text) else {
             continue;
         };
         // The loop runs in descending order, but vim leaves the cursor on
@@ -149,10 +75,137 @@ pub fn substitute(
             state.current_line = line.min(doc.line_count().saturating_sub(1));
             Ok(Vec::new())
         }
-        None if no_error => Ok(Vec::new()),
-        None => Ok(vec![Effect::Message(format!(
-            "E486: Pattern not found: {pattern}"
-        ))]),
+        None => Ok(plan.not_found()),
+    }
+}
+
+/// One `:s` call's arguments, parsed and compiled, independent of what
+/// the substitution runs over — a [`Document`]'s lines ([`substitute`])
+/// or a host domain's cells ([`super::domain`]). Parsing also records the
+/// call in [`ExState::last_pattern`]/[`ExState::last_substitution`], the
+/// same as vim does before touching any text.
+pub(super) struct SubstitutePlan {
+    compiled: Compiled,
+    pattern: String,
+    replacement: String,
+    /// The previous call's replacement, which `~` expands to.
+    previous_replacement: Option<String>,
+    global: bool,
+    no_error: bool,
+    /// The `n` flag: report the match count instead of substituting.
+    pub count_only: bool,
+    /// The trailing `[count]`, if given.
+    pub count: Option<usize>,
+}
+
+impl SubstitutePlan {
+    pub(super) fn parse(args: &str, state: &mut ExState) -> Result<Self, String> {
+        let trimmed = args.trim_start();
+        let starts_bare = trimmed
+            .chars()
+            .next()
+            .map(|c| c.is_alphanumeric())
+            .unwrap_or(true);
+
+        let (pattern, replacement, flags_and_count) = if starts_bare {
+            let (pattern, replacement, _) = state
+                .last_substitution
+                .clone()
+                .ok_or_else(|| "E33: No previous substitute regular expression".to_string())?;
+            (pattern, replacement, trimmed.to_string())
+        } else {
+            let delim = trimmed.chars().next().expect("checked non-empty above");
+            let body = &trimmed[delim.len_utf8()..];
+            let parts = split_delimited(body, delim, 3);
+            let pattern = parts.first().cloned().unwrap_or_default();
+            let pattern = if pattern.is_empty() {
+                state
+                    .last_pattern
+                    .clone()
+                    .ok_or_else(|| "E35: No previous regular expression".to_string())?
+            } else {
+                pattern
+            };
+            let replacement = parts.get(1).cloned().unwrap_or_default();
+            let flags_and_count = parts.get(2).cloned().unwrap_or_default();
+            (pattern, replacement, flags_and_count)
+        };
+
+        let (letters, count) = parse_flags_and_count(&flags_and_count, state)?;
+        validate_flags(&letters)?;
+
+        // Captured before it's overwritten below — `~` in this call's own
+        // `replacement` expands to the *previous* call's replacement string.
+        let previous_replacement = state.last_substitution.as_ref().map(|(_, r, _)| r.clone());
+
+        state.last_pattern = Some(pattern.clone());
+        state.last_substitution = Some((pattern.clone(), replacement.clone(), letters.clone()));
+
+        let ignorecase = letters.contains('i') && !letters.contains('I');
+        let compiled = vim_regex::compile_with_keyword_class(
+            &pattern,
+            ignorecase,
+            false,
+            false,
+            "",
+            None,
+            ("0-9A-Za-z_", "A-Za-z_"),
+            true,
+        )?;
+
+        Ok(Self {
+            compiled,
+            pattern,
+            replacement,
+            previous_replacement,
+            global: letters.contains('g'),
+            no_error: letters.contains('e'),
+            count_only: letters.contains('n'),
+            count,
+        })
+    }
+
+    /// `text` with this call's substitution applied, or `None` if the
+    /// pattern never matched it.
+    pub(super) fn apply(&self, text: &str) -> Option<String> {
+        apply_substitution(
+            &self.compiled,
+            text,
+            &self.replacement,
+            self.global,
+            self.previous_replacement.as_deref(),
+        )
+    }
+
+    /// The `n` flag's report over `texts` (one per line or cell).
+    pub(super) fn count_report(&self, texts: impl Iterator<Item = String>) -> Vec<Effect> {
+        let mut matches = 0usize;
+        let mut lines_matched = 0usize;
+        for text in texts {
+            let n = count_matches(&self.compiled, &text, self.global);
+            if n > 0 {
+                matches += n;
+                lines_matched += 1;
+            }
+        }
+        vec![Effect::Message(format!(
+            "{matches} match{} on {lines_matched} line{}",
+            if matches == 1 { "" } else { "es" },
+            if lines_matched == 1 { "" } else { "s" },
+        ))]
+    }
+
+    /// What a call that matched nothing reports: nothing under the `e`
+    /// flag, `E486` otherwise.
+    pub(super) fn not_found(&self) -> Vec<Effect> {
+        if self.no_error {
+            Vec::new()
+        } else {
+            vec![Effect::Message(format!(
+                "E486: Pattern not found: {}",
+                self.pattern
+            ))]
+        }
     }
 }
 

@@ -1,13 +1,20 @@
 //! Ex command-line range syntax: `%`, `.`, `$`, `'<`/`'>`, `/pat/`, `?pat?`,
 //! `n`, `n,m`, and `+`/`-` offsets on any address (`.+3`, `$-1`).
 //!
-//! This module only parses and resolves ranges to 0-based, inclusive line
-//! indices into a [`crate::Document`] — it never mutates anything.
+//! This module only parses and resolves ranges — it never mutates
+//! anything. The grammar and the resolver are generic over an
+//! [`AddressSpace`]: [`parse_range`]/[`resolve_range`] are the line
+//! instance over a [`crate::Document`], and [`super::domain`] runs the same
+//! code over a host-supplied address type (spreadsheet cells, say), where
+//! the host may also contribute its own address spelling (`A1`).
+
+use std::convert::Infallible;
 
 use quadraui_vim::vim_regex;
 
 use crate::document::Document;
 
+use super::domain::{AddressSpace, DomainAddress, DomainRange, DomainRef};
 use super::ExState;
 
 /// One address within a range — the part of the grammar before any
@@ -65,34 +72,58 @@ pub enum LineRange {
 /// [`LineRange::Default`] if `input` starts with no range syntax at all)
 /// and whatever text follows it unconsumed.
 pub fn parse_range(input: &str) -> (LineRange, &str) {
+    let (range, rest) = parse_range_with::<Infallible>(input, None);
+    (line_range_from(range), rest)
+}
+
+/// A host's own address parser: given the remaining command line, the
+/// address it spells at the front (if any) and the text after it.
+pub(crate) type HostParser<'p, A> = &'p dyn for<'s> Fn(&'s str) -> Option<(A, &'s str)>;
+
+/// The range grammar, generic over a host address type. `host`, when
+/// given, is tried at every address position before the built-in syntax
+/// (`.`, `$`, `n`, `'x`, `/pat/`, `?pat?`), and also enables `:` as a
+/// pair separator (`A1:C10`) alongside `,`/`;` — the line instance passes
+/// `None`, so its grammar is exactly vim's.
+pub(crate) fn parse_range_with<'s, A>(
+    input: &'s str,
+    host: Option<HostParser<'_, A>>,
+) -> (DomainRange<A>, &'s str) {
     if let Some(rest) = input.strip_prefix('%') {
-        let whole = LineRange::Pair(
-            Address {
-                base: LineRef::Number(1),
+        let whole = DomainRange::Pair(
+            DomainAddress {
+                base: DomainRef::Line(LineRef::Number(1)),
                 offset: 0,
             },
-            Address {
-                base: LineRef::Last,
+            DomainAddress {
+                base: DomainRef::Line(LineRef::Last),
                 offset: 0,
             },
             false,
         );
         return (whole, rest);
     }
-    let (first, rest) = parse_address(input);
+    let (first, rest) = parse_address_with(input, host);
     let Some(first) = first else {
-        return (LineRange::Default, input);
+        return (DomainRange::Default, input);
     };
+    if host.is_some() {
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            if let (Some(second), rest2) = parse_address_with(after_colon, host) {
+                return (DomainRange::Pair(first, second, false), rest2);
+            }
+        }
+    }
     let semicolon = rest.starts_with(';');
     if let Some(after_sep) = rest.strip_prefix(',').or_else(|| rest.strip_prefix(';')) {
-        let (second, rest2) = parse_address(after_sep);
-        let second = second.unwrap_or(Address {
-            base: LineRef::Current,
+        let (second, rest2) = parse_address_with(after_sep, host);
+        let second = second.unwrap_or(DomainAddress {
+            base: DomainRef::Line(LineRef::Current),
             offset: 0,
         });
-        (LineRange::Pair(first, second, semicolon), rest2)
+        (DomainRange::Pair(first, second, semicolon), rest2)
     } else {
-        (LineRange::Single(first), rest)
+        (DomainRange::Single(first), rest)
     }
 }
 
@@ -101,13 +132,77 @@ pub fn parse_range(input: &str) -> (LineRange, &str) {
 /// — the caller then knows the range is over and `input` is the command
 /// name.
 pub(crate) fn parse_address(input: &str) -> (Option<Address>, &str) {
+    let (addr, rest) = parse_address_with::<Infallible>(input, None);
+    (addr.map(line_address_from), rest)
+}
+
+fn parse_address_with<'s, A>(
+    input: &'s str,
+    host: Option<HostParser<'_, A>>,
+) -> (Option<DomainAddress<A>>, &'s str) {
+    if let Some((addr, rest)) = host.and_then(|parse| parse(input)) {
+        let (offset, rest) = parse_offset(rest);
+        return (
+            Some(DomainAddress {
+                base: DomainRef::Host(addr),
+                offset,
+            }),
+            rest,
+        );
+    }
     let (base, rest) = parse_base(input);
     let (offset, rest) = parse_offset(rest);
     if base.is_none() && offset == 0 && rest.len() == input.len() {
         return (None, input);
     }
     let base = base.unwrap_or(LineRef::Current);
-    (Some(Address { base, offset }), rest)
+    (
+        Some(DomainAddress {
+            base: DomainRef::Line(base),
+            offset,
+        }),
+        rest,
+    )
+}
+
+fn line_address_from(addr: DomainAddress<Infallible>) -> Address {
+    let base = match addr.base {
+        DomainRef::Line(base) => base,
+        DomainRef::Host(never) => match never {},
+    };
+    Address {
+        base,
+        offset: addr.offset,
+    }
+}
+
+fn line_range_from(range: DomainRange<Infallible>) -> LineRange {
+    match range {
+        DomainRange::Default => LineRange::Default,
+        DomainRange::Single(a) => LineRange::Single(line_address_from(a)),
+        DomainRange::Pair(a, b, semicolon) => {
+            LineRange::Pair(line_address_from(a), line_address_from(b), semicolon)
+        }
+    }
+}
+
+/// A line address lifted into the generic shape the shared resolver
+/// takes.
+fn domain_address_from<A>(addr: &Address) -> DomainAddress<A> {
+    DomainAddress {
+        base: DomainRef::Line(addr.base.clone()),
+        offset: addr.offset,
+    }
+}
+
+fn domain_range_from<A>(range: &LineRange) -> DomainRange<A> {
+    match range {
+        LineRange::Default => DomainRange::Default,
+        LineRange::Single(a) => DomainRange::Single(domain_address_from(a)),
+        LineRange::Pair(a, b, semicolon) => {
+            DomainRange::Pair(domain_address_from(a), domain_address_from(b), *semicolon)
+        }
+    }
 }
 
 fn parse_base(input: &str) -> (Option<LineRef>, &str) {
@@ -188,28 +283,80 @@ fn parse_offset(mut input: &str) -> (i64, &str) {
     (total, input)
 }
 
+/// A [`Document`] seen as an [`AddressSpace`] of 0-based line indices,
+/// with `.` and `'<`/`'>` read from an [`ExState`].
+struct LineSpace<'a> {
+    doc: &'a Document,
+    state: &'a ExState,
+}
+
+impl AddressSpace for LineSpace<'_> {
+    type Addr = usize;
+
+    fn current(&self) -> usize {
+        self.state.current_line
+    }
+
+    fn last(&self) -> usize {
+        self.doc.line_count().saturating_sub(1)
+    }
+
+    fn row_addr(&self, row: usize) -> usize {
+        row
+    }
+
+    fn mark(&self, mark: char) -> Result<usize, String> {
+        match mark {
+            '<' => self
+                .state
+                .visual_range
+                .map(|(start, _)| start)
+                .ok_or_else(|| "E20: Mark not set".to_string()),
+            '>' => self
+                .state
+                .visual_range
+                .map(|(_, end)| end)
+                .ok_or_else(|| "E20: Mark not set".to_string()),
+            c => Err(format!("E20: Mark not set: '{c}")),
+        }
+    }
+
+    fn offset(&self, addr: usize, rows: i64) -> usize {
+        let last = self.last() as i64;
+        (addr as i64 + rows).clamp(0, last) as usize
+    }
+
+    fn row_of(&self, addr: &usize) -> usize {
+        *addr
+    }
+
+    fn row_count(&self) -> usize {
+        self.doc.line_count()
+    }
+
+    fn row_text(&self, row: usize) -> Option<String> {
+        self.doc.line(row).map(|text| text.into_owned())
+    }
+
+    fn normalize(&self, a: usize, b: usize) -> (usize, usize) {
+        if a <= b {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+}
+
 /// Resolves `addr` to a 0-based line index, clamped into the document's
 /// current bounds.
 pub fn resolve_address(addr: &Address, state: &ExState, doc: &Document) -> Result<usize, String> {
-    let base = match &addr.base {
-        LineRef::Current => state.current_line,
-        LineRef::Last => doc.line_count().saturating_sub(1),
-        LineRef::Number(n) => n.saturating_sub(1),
-        LineRef::Mark('<') => state
-            .visual_range
-            .map(|(start, _)| start)
-            .ok_or_else(|| "E20: Mark not set".to_string())?,
-        LineRef::Mark('>') => state
-            .visual_range
-            .map(|(_, end)| end)
-            .ok_or_else(|| "E20: Mark not set".to_string())?,
-        LineRef::Mark(c) => return Err(format!("E20: Mark not set: '{c}")),
-        LineRef::SearchForward(pat) => search_line(doc, state, pat, true)?,
-        LineRef::SearchBackward(pat) => search_line(doc, state, pat, false)?,
-    };
-    let last = doc.line_count().saturating_sub(1) as i64;
-    let resolved = (base as i64 + addr.offset).clamp(0, last);
-    Ok(resolved as usize)
+    let space = LineSpace { doc, state };
+    resolve_address_in(
+        &domain_address_from(addr),
+        &state.current_line,
+        &space,
+        state.last_pattern.as_deref(),
+    )
 }
 
 /// Resolves `range` to an inclusive `(start, end)` 0-based pair, swapping
@@ -222,41 +369,81 @@ pub fn resolve_range(
     state: &ExState,
     doc: &Document,
 ) -> Result<(usize, usize), String> {
-    let (start, end) = match range {
-        LineRange::Default => return Ok(default),
-        LineRange::Single(a) => {
-            let line = resolve_address(a, state, doc)?;
-            (line, line)
+    let space = LineSpace { doc, state };
+    resolve_range_in(
+        &domain_range_from(range),
+        default,
+        &space,
+        state.last_pattern.as_deref(),
+    )
+}
+
+/// Resolves one address against `space`, with `.` meaning `current`.
+/// `last_pattern` is what an empty `//`/`??` search reuses.
+pub(crate) fn resolve_address_in<S: AddressSpace + ?Sized>(
+    addr: &DomainAddress<S::Addr>,
+    current: &S::Addr,
+    space: &S,
+    last_pattern: Option<&str>,
+) -> Result<S::Addr, String> {
+    let base = match &addr.base {
+        DomainRef::Host(a) => a.clone(),
+        DomainRef::Line(LineRef::Current) => current.clone(),
+        DomainRef::Line(LineRef::Last) => space.last(),
+        DomainRef::Line(LineRef::Number(n)) => space.row_addr(n.saturating_sub(1)),
+        DomainRef::Line(LineRef::Mark(c)) => space.mark(*c)?,
+        DomainRef::Line(LineRef::SearchForward(pat)) => {
+            let from = space.row_of(current);
+            space.row_addr(search_row(space, from, last_pattern, pat, true)?)
         }
-        LineRange::Pair(a, b, semicolon) => {
-            let first = resolve_address(a, state, doc)?;
-            let second = if *semicolon {
-                let moved = ExState {
-                    current_line: first,
-                    ..state.clone()
-                };
-                resolve_address(b, &moved, doc)?
-            } else {
-                resolve_address(b, state, doc)?
-            };
+        DomainRef::Line(LineRef::SearchBackward(pat)) => {
+            let from = space.row_of(current);
+            space.row_addr(search_row(space, from, last_pattern, pat, false)?)
+        }
+    };
+    Ok(space.offset(base, addr.offset))
+}
+
+/// Resolves `range` against `space` to an ordered `(start, end)` pair
+/// (ordered by [`AddressSpace::normalize`]). `default` is what
+/// [`DomainRange::Default`] resolves to. A `;` pair resolves its second
+/// address with `.` moved to wherever the first landed; a `,` (or `:`)
+/// pair resolves both against [`AddressSpace::current`].
+pub(crate) fn resolve_range_in<S: AddressSpace + ?Sized>(
+    range: &DomainRange<S::Addr>,
+    default: (S::Addr, S::Addr),
+    space: &S,
+    last_pattern: Option<&str>,
+) -> Result<(S::Addr, S::Addr), String> {
+    let current = space.current();
+    let (start, end) = match range {
+        DomainRange::Default => return Ok(default),
+        DomainRange::Single(a) => {
+            let addr = resolve_address_in(a, &current, space, last_pattern)?;
+            (addr.clone(), addr)
+        }
+        DomainRange::Pair(a, b, semicolon) => {
+            let first = resolve_address_in(a, &current, space, last_pattern)?;
+            let from = if *semicolon { &first } else { &current };
+            let second = resolve_address_in(b, from, space, last_pattern)?;
             (first, second)
         }
     };
-    Ok(if start <= end {
-        (start, end)
-    } else {
-        (end, start)
-    })
+    Ok(space.normalize(start, end))
 }
 
-/// The next line (wrapping) matching `pat`, searching forward or backward
-/// from [`ExState::current_line`]. An empty `pat` reuses
-/// [`ExState::last_pattern`].
-fn search_line(doc: &Document, state: &ExState, pat: &str, forward: bool) -> Result<usize, String> {
+/// The next row (wrapping) whose text matches `pat`, searching forward or
+/// backward from row `from`. An empty `pat` reuses `last_pattern`.
+fn search_row<S: AddressSpace + ?Sized>(
+    space: &S,
+    from: usize,
+    last_pattern: Option<&str>,
+    pat: &str,
+    forward: bool,
+) -> Result<usize, String> {
     let pattern = if pat.is_empty() {
-        state
-            .last_pattern
-            .clone()
+        last_pattern
+            .map(str::to_string)
             .ok_or_else(|| "E35: No previous regular expression".to_string())?
     } else {
         pat.to_string()
@@ -271,18 +458,16 @@ fn search_line(doc: &Document, state: &ExState, pat: &str, forward: bool) -> Res
         ("0-9A-Za-z_", "A-Za-z_"),
         true,
     )?;
-    let n = doc.line_count();
+    let n = space.row_count();
     let order: Vec<usize> = if forward {
-        (0..n).map(|i| (state.current_line + 1 + i) % n).collect()
+        (0..n).map(|i| (from + 1 + i) % n).collect()
     } else {
-        (0..n)
-            .map(|i| (state.current_line + n - 1 - i) % n)
-            .collect()
+        (0..n).map(|i| (from + n - 1 - i) % n).collect()
     };
-    for line in order {
-        if let Some(text) = doc.line(line) {
+    for row in order {
+        if let Some(text) = space.row_text(row) {
             if compiled.is_match(&text) {
-                return Ok(line);
+                return Ok(row);
             }
         }
     }

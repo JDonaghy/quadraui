@@ -3,7 +3,8 @@
 //! `:earlier`/`:later`.
 
 use quadraui_text::{Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, Selections, TextBuffer};
-use quadraui_vim::{vim_regex, HostContext, VimEngine};
+use quadraui_vim::vim_regex::{self, Compiled};
+use quadraui_vim::{HostContext, VimEngine};
 
 use crate::document::Document;
 use crate::keymap::KeymapCommand;
@@ -29,38 +30,8 @@ pub fn global(
     state: &mut ExState,
     doc: &mut Document,
 ) -> Result<Vec<Effect>, String> {
-    let trimmed = args.trim_start();
-    let delim = trimmed
-        .chars()
-        .next()
-        .filter(|c| !c.is_alphanumeric())
-        .ok_or_else(|| "E148: Regular expression missing from global".to_string())?;
-    let body = &trimmed[delim.len_utf8()..];
-    let parts = split_delimited(body, delim, 2);
-    let pattern = parts.first().cloned().unwrap_or_default();
-    let subcmd = parts.get(1).cloned().unwrap_or_default();
-    let subcmd = subcmd.trim();
-
-    let pattern = if pattern.is_empty() {
-        state
-            .last_pattern
-            .clone()
-            .ok_or_else(|| "E35: No previous regular expression".to_string())?
-    } else {
-        pattern
-    };
-    state.last_pattern = Some(pattern.clone());
-
-    let compiled = vim_regex::compile_with_keyword_class(
-        &pattern,
-        false,
-        false,
-        false,
-        "",
-        None,
-        ("0-9A-Za-z_", "A-Za-z_"),
-        true,
-    )?;
+    let (compiled, subcmd) = parse_global(args, state)?;
+    let subcmd = subcmd.as_str();
 
     let whole_file = (0, doc.line_count().saturating_sub(1));
     let (start, end) = range::resolve_range(range, whole_file, state, doc)?;
@@ -102,6 +73,45 @@ pub fn global(
         effects.extend(sub_effects);
     }
     Ok(effects)
+}
+
+/// Parses `:g`/`:v`'s `/pattern/[cmd]` argument into the compiled pattern
+/// and the (trimmed) sub-command, recording the pattern as
+/// [`ExState::last_pattern`] — shared by the line ([`global`]) and host
+/// domain ([`super::domain`]) versions.
+pub(super) fn parse_global(args: &str, state: &mut ExState) -> Result<(Compiled, String), String> {
+    let trimmed = args.trim_start();
+    let delim = trimmed
+        .chars()
+        .next()
+        .filter(|c| !c.is_alphanumeric())
+        .ok_or_else(|| "E148: Regular expression missing from global".to_string())?;
+    let body = &trimmed[delim.len_utf8()..];
+    let parts = split_delimited(body, delim, 2);
+    let pattern = parts.first().cloned().unwrap_or_default();
+    let subcmd = parts.get(1).cloned().unwrap_or_default();
+
+    let pattern = if pattern.is_empty() {
+        state
+            .last_pattern
+            .clone()
+            .ok_or_else(|| "E35: No previous regular expression".to_string())?
+    } else {
+        pattern
+    };
+    state.last_pattern = Some(pattern.clone());
+
+    let compiled = vim_regex::compile_with_keyword_class(
+        &pattern,
+        false,
+        false,
+        false,
+        "",
+        None,
+        ("0-9A-Za-z_", "A-Za-z_"),
+        true,
+    )?;
+    Ok((compiled, subcmd.trim().to_string()))
 }
 
 /// `:noh[lsearch]` — clears the temporary "last search" highlight. This
