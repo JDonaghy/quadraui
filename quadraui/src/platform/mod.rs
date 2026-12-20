@@ -145,9 +145,10 @@ pub(crate) mod window_drag;
 // below import nothing, which is by design, not a leftover.
 #[allow(unused_imports)]
 pub(crate) use clipboard::*;
+#[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
+pub(crate) use file_icons::*;
 #[allow(unused_imports)]
 pub(crate) use handlers::*;
-pub(crate) use file_icons::*;
 #[allow(unused_imports)]
 pub(crate) use modal_pump::*;
 #[allow(unused_imports)]
