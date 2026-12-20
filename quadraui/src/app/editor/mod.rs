@@ -378,6 +378,26 @@ impl EditorWidget {
         Self::new(id, text, Box::new(VsCodeKeymap::new(Default::default())))
     }
 
+    /// A session on `text`, starting with the vim keys
+    /// ([`Self::vim`]) when `startup_keymap` is
+    /// [`quadraui_editor::keymap::VIM_KEYMAP_NAME`] and with VS Code keys
+    /// ([`Self::vscode`]) for anything else — the shape an app resolves
+    /// its persisted [`quadraui_editor::keymap::KEYMAP_SETTING_KEY`]
+    /// setting into once at launch (an app whose own default keymap
+    /// isn't `"vscode"` passes that default's resolved name here the same
+    /// way, falling back to it instead of `vscode` for an unrecognised
+    /// value). A later runtime switch through
+    /// [`Self::apply_keymap_command`] (or [`Self::set_keymap`] directly)
+    /// only ever changes this session: it never writes the setting back,
+    /// so the next launch reads the same persisted value again.
+    pub fn new_with_startup_keymap(id: &str, text: &str, startup_keymap: &str) -> Self {
+        if startup_keymap == quadraui_editor::keymap::VIM_KEYMAP_NAME {
+            Self::vim(id, text)
+        } else {
+            Self::vscode(id, text)
+        }
+    }
+
     /// Shows `view` of an existing `session`, addressed as `id`. The
     /// widget owns `session` outright; see
     /// [`EditorWidget::from_shared_session`] for a second widget that
@@ -651,6 +671,52 @@ impl EditorWidget {
             .borrow_mut()
             .set_keymap(&mut host, self.view, keymap);
         self.take_host(host);
+    }
+
+    /// Applies a `keymap.toggle` / `keymap.set` [`Effect::HostCommand`] to
+    /// this widget's own session, switching between the two keymaps this
+    /// crate ships (`"vim"` and `"vscode"`) through [`Self::set_keymap`] —
+    /// the reference integration decision D-039 asks every app wiring
+    /// `quadraui_editor::keymap::KeymapCommand` to copy. `name`/`args` are
+    /// the command id and arguments from [`Self::take_host_commands`], or
+    /// from an unhandled [`Effect::HostCommand`] [`Self::update`]/a
+    /// submitted `:` command line returned (the `:set keymap=` ex form
+    /// surfaces as the same command id — see
+    /// [`quadraui_editor::keymap::KeymapCommand::from_command`]).
+    ///
+    /// Returns the keymap now driving the view: switched for
+    /// [`quadraui_editor::keymap::KeymapCommand::Toggle`]/`Set`, unchanged
+    /// for `Query`. Returns `None` when `name`/`args` isn't a keymap
+    /// command at all, or names a keymap this widget has no built-in for
+    /// (an app with its own third keymap, e.g. `"excel"`, parses
+    /// `name`/`args` with `KeymapCommand::from_command` itself and builds
+    /// its own `Box<dyn Keymap>` instead of calling this method).
+    ///
+    /// This only ever switches the running session — it never reads or
+    /// writes the persisted startup setting
+    /// ([`quadraui_editor::keymap::KEYMAP_SETTING_KEY`]), which an app
+    /// applies once at launch through [`Self::new_with_startup_keymap`].
+    pub fn apply_keymap_command(&mut self, name: &str, args: &[String]) -> Option<&'static str> {
+        use quadraui_editor::keymap::{KeymapCommand, VIM_KEYMAP_NAME};
+        const DEFAULT_KEYMAP: &str = "vscode";
+        let cmd = KeymapCommand::from_command(name, args)?;
+        let current = self.keymap_name();
+        let Some(target) = cmd.target(current, DEFAULT_KEYMAP) else {
+            // `KeymapCommand::Query`: report the current keymap, switching
+            // nothing.
+            return Some(current);
+        };
+        match target {
+            VIM_KEYMAP_NAME => {
+                self.set_keymap(Box::new(VimKeymap::new(Default::default())));
+                Some(VIM_KEYMAP_NAME)
+            }
+            DEFAULT_KEYMAP => {
+                self.set_keymap(Box::new(VsCodeKeymap::new(Default::default())));
+                Some(DEFAULT_KEYMAP)
+            }
+            _ => None,
+        }
     }
 
     /// The node showing this editor. `message` wraps each input it
@@ -3076,6 +3142,65 @@ mod tests {
             "b\nd\nef",
             "cut removes each row's own selected column, not the whole row"
         );
+    }
+
+    #[test]
+    fn new_with_startup_keymap_resolves_vim_and_falls_back_to_vscode() {
+        let vim = EditorWidget::new_with_startup_keymap("e", "hi", "vim");
+        assert_eq!(vim.keymap_name(), "vim");
+
+        let vscode = EditorWidget::new_with_startup_keymap("e", "hi", "vscode");
+        assert_eq!(vscode.keymap_name(), "vscode");
+
+        // An unrecognised/unset value falls back to the app's default
+        // (`vscode`, this method's built-in one) rather than vim.
+        let unset = EditorWidget::new_with_startup_keymap("e", "hi", "");
+        assert_eq!(unset.keymap_name(), "vscode");
+    }
+
+    #[test]
+    fn apply_keymap_command_toggles_between_vim_and_vscode() {
+        let mut ed = EditorWidget::vim("e", "hi");
+        assert_eq!(
+            ed.apply_keymap_command("keymap.toggle", &[]),
+            Some("vscode")
+        );
+        assert_eq!(ed.keymap_name(), "vscode");
+        assert_eq!(ed.apply_keymap_command("keymap.toggle", &[]), Some("vim"));
+        assert_eq!(ed.keymap_name(), "vim");
+    }
+
+    #[test]
+    fn apply_keymap_command_sets_by_name_and_queries_without_switching() {
+        let mut ed = EditorWidget::vim("e", "hi");
+        assert_eq!(
+            ed.apply_keymap_command("keymap.set", &["vscode".to_string()]),
+            Some("vscode")
+        );
+        assert_eq!(ed.keymap_name(), "vscode");
+        assert_eq!(
+            ed.apply_keymap_command("keymap.set", &[]),
+            Some("vscode"),
+            "a bare keymap.set queries the current keymap without switching"
+        );
+        assert_eq!(ed.keymap_name(), "vscode", "query never switches");
+    }
+
+    #[test]
+    fn apply_keymap_command_defers_an_unknown_keymap_name_to_the_app() {
+        let mut ed = EditorWidget::vim("e", "hi");
+        assert_eq!(
+            ed.apply_keymap_command("keymap.set", &["excel".to_string()]),
+            None,
+            "a third keymap name isn't one of this widget's built-ins"
+        );
+        assert_eq!(ed.keymap_name(), "vim", "nothing switched");
+    }
+
+    #[test]
+    fn apply_keymap_command_ignores_a_non_keymap_command() {
+        let mut ed = EditorWidget::vim("e", "hi");
+        assert_eq!(ed.apply_keymap_command("w", &[]), None);
     }
 
     #[test]

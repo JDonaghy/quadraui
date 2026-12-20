@@ -1,11 +1,18 @@
 //! A text editor app on the app layer: one [`EditorWidget`] above a
 //! status line.
 //!
-//! The editor starts with vim keys; F2 switches between vim and VS Code
-//! keys over the same text and cursor. F3 toggles soft word-wrap. Click
-//! the editor (or Tab to it) to give it keyboard focus. Undo is `u` in
-//! vim's Normal mode and Ctrl-Z in VS Code. Ctrl-Q quits. Rust keywords
-//! are highlighted through the widget's highlighter hook.
+//! The editor starts with vim keys unless [`STARTUP_KEYMAP_ENV`] names a
+//! different one — the pattern an app resolving its own persisted
+//! `quadraui_editor::keymap::KEYMAP_SETTING_KEY` setting once at launch
+//! copies, this demo's stand-in for a settings file. F2, `keymap.toggle`
+//! applied through [`EditorWidget::apply_keymap_command`], switches
+//! between vim and VS Code keys over the same text and cursor for the
+//! rest of the session only — it never touches [`STARTUP_KEYMAP_ENV`], the
+//! same way a real app's runtime toggle never rewrites its persisted
+//! setting. F3 toggles soft word-wrap. Click the editor (or Tab to it) to
+//! give it keyboard focus. Undo is `u` in vim's Normal mode and Ctrl-Z in
+//! VS Code. Ctrl-Q quits. Rust keywords are highlighted through the
+//! widget's highlighter hook.
 
 use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::prelude::*;
@@ -17,6 +24,12 @@ pub const EDITOR_ID: &str = "editor";
 /// The text the editor opens with.
 pub const SAMPLE: &str =
     "fn main() {\n    let greeting = \"hello\";\n    println!(\"{greeting}\");\n}\n";
+
+/// The environment variable this demo reads its startup keymap from, in
+/// place of a real app's persisted setting — see
+/// [`EditorWidget::new_with_startup_keymap`]. Unset (the common case)
+/// starts with vim, this demo's own default.
+pub const STARTUP_KEYMAP_ENV: &str = "QUADRAUI_EDITOR_DEMO_KEYMAP";
 
 const KEYWORDS: &[&str] = &["fn", "let", "mut", "pub", "struct", "impl", "use", "return"];
 
@@ -37,8 +50,12 @@ impl Default for EditorDemo {
 
 impl EditorDemo {
     pub fn new() -> Self {
+        let startup_keymap = std::env::var(STARTUP_KEYMAP_ENV).unwrap_or_else(|_| {
+            quadraui::app::quadraui_editor::keymap::VIM_KEYMAP_NAME.to_string()
+        });
         Self {
-            editor: EditorWidget::vim(EDITOR_ID, SAMPLE).with_highlighter(highlight_keywords),
+            editor: EditorWidget::new_with_startup_keymap(EDITOR_ID, SAMPLE, &startup_keymap)
+                .with_highlighter(highlight_keywords),
         }
     }
 
@@ -80,18 +97,14 @@ impl EditorDemo {
             .is_some_and(|v| v.wrap())
     }
 
+    /// F2's binding: the same `keymap.toggle` command id a palette/menu
+    /// item or `:set keymap!` reaches [`EditorWidget::apply_keymap_command`]
+    /// through — see this module's own doc comment.
     fn toggle_keymap(&mut self) {
-        if self.editor.keymap_name() == "vim" {
-            self.editor
-                .set_keymap(Box::new(quadraui::app::quadraui_editor::VsCodeKeymap::new(
-                    Default::default(),
-                )));
-        } else {
-            self.editor
-                .set_keymap(Box::new(quadraui::app::quadraui_editor::VimKeymap::new(
-                    Default::default(),
-                )));
-        }
+        self.editor.apply_keymap_command(
+            quadraui::app::quadraui_editor::keymap::KEYMAP_TOGGLE_COMMAND,
+            &[],
+        );
     }
 
     fn toggle_wrap(&mut self) {
