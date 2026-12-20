@@ -140,21 +140,61 @@ fn tui_tiered_buttons(
     (out, map)
 }
 
+/// `items`' total contribution to the bar's width at
+/// [`GroupDegradeTier::Full`] vs. [`GroupDegradeTier::IconOnly`] — the same
+/// arithmetic [`super::cell_item_width`]'s own `Group` arm and
+/// [`tui_tiered_buttons`]'s `IconOnly` branch use, pulled out here so
+/// [`choose_group_tiers`] can tell whether stepping a *particular* group to
+/// `IconOnly` would actually shrink it, without materialising a whole
+/// [`ToolbarButton::Group`] (or a whole bar) just to measure it.
+///
+/// An icon-less child has no label to drop, so `IconOnly` is a no-op for a
+/// group whose children are all icon-less — this returns equal widths for
+/// `Full` and `IconOnly` in that case, which [`choose_group_tiers`] reads
+/// as "don't bother stepping this group; it buys nothing".
+fn group_full_and_icon_only_width(items: &[ToolbarButton]) -> (f32, f32) {
+    let full: f32 = items.iter().map(tui_item_width).sum();
+    let icon_only: f32 = items
+        .iter()
+        .map(tui_group_child_icon_only)
+        .map(|b| tui_item_width(&b))
+        .sum();
+    let chrome = items.len() as f32 + 1.0;
+    (full + chrome, icon_only + chrome)
+}
+
 /// Pick the narrowest-fitting [`GroupDegradeTier`] for each top-level item
 /// in `bar.buttons` (one entry per index; a non-`Group` item's own entry is
 /// always [`GroupDegradeTier::Full`] and never read by
 /// [`tui_tiered_buttons`]) so the whole bar fits inside `width` cells,
 /// degrading as few groups as little as possible.
 ///
-/// Groups are walked right-to-left — the stable order every other
-/// overflow/priority rule in this widget already uses for "degrade the
-/// trailing item first" — and each one is stepped down its own
-/// `Full → IconOnly → Flat` ladder in turn: a group keeps `Full` unless a
-/// *later* (farther-right) group's own full ladder wasn't enough to make
-/// the bar fit on its own. So a bar that fits once exactly one group drops
-/// to `IconOnly` leaves every other group at `Full` — captions and `Large`
-/// stacking survive on every group that doesn't itself need to shrink,
-/// rather than the whole bar dropping together.
+/// Two passes, each walking groups right-to-left — the stable order every
+/// other overflow/priority rule in this widget already uses for "degrade
+/// the trailing item first":
+///
+/// 1. Step every group that [`group_full_and_icon_only_width`] says
+///    actually gets narrower at [`GroupDegradeTier::IconOnly`] to that
+///    tier, stopping as soon as the bar fits. A group whose children are
+///    all icon-less (so the step would be a no-op) is left at `Full`
+///    rather than relabelled `IconOnly` for no visual change.
+/// 2. Only if the bar still doesn't fit once every such group has made
+///    that step: step every remaining group to [`GroupDegradeTier::Flat`]
+///    in turn, right-to-left, unconditionally — `Flat` keeps every
+///    child's full label and only drops the group's own shared
+///    `[`/`]`/divider chrome, so for a group whose children have icons to
+///    fall back to it is typically *wider* than `IconOnly`, not narrower;
+///    it's still the last tier available once step 1 has spent every
+///    group's cheaper option and the bar remains too wide.
+///
+/// Running every group's step 1 before any group's step 2 matters: since
+/// `Flat` isn't always narrower than `IconOnly`, stepping the trailing
+/// group straight to `Flat` before trying `IconOnly` on the others could
+/// make the bar *wider* and overflow it instead of fitting. A bar that
+/// fits once exactly one group drops to `IconOnly` leaves every other
+/// group at `Full` — captions and `Large` stacking survive on every group
+/// that doesn't itself need to shrink, rather than the whole bar dropping
+/// together.
 fn choose_group_tiers(bar: &Toolbar, width: f32) -> Vec<GroupDegradeTier> {
     let total_width =
         |buttons: &[ToolbarButton]| -> f32 { buttons.iter().map(tui_item_width).sum() };
@@ -174,12 +214,25 @@ fn choose_group_tiers(bar: &Toolbar, width: f32) -> Vec<GroupDegradeTier> {
         .map(|(i, _)| i)
         .rev()
         .collect();
-    for idx in group_indices {
-        for tier in [GroupDegradeTier::IconOnly, GroupDegradeTier::Flat] {
-            tiers[idx] = tier;
+    for &idx in &group_indices {
+        let ToolbarButton::Group { items, .. } = &bar.buttons[idx] else {
+            continue;
+        };
+        let (full, icon_only) = group_full_and_icon_only_width(items);
+        if icon_only < full {
+            tiers[idx] = GroupDegradeTier::IconOnly;
             if fits(&tiers) {
                 return tiers;
             }
+        }
+    }
+    for &idx in &group_indices {
+        if !matches!(bar.buttons[idx], ToolbarButton::Group { .. }) {
+            continue;
+        }
+        tiers[idx] = GroupDegradeTier::Flat;
+        if fits(&tiers) {
+            return tiers;
         }
     }
     tiers
@@ -642,10 +695,43 @@ mod tests {
         );
     }
 
+    /// With 3 nav-style groups (`Full = 26`, `IconOnly = 13`, `Flat = 23`
+    /// each), a width where two groups must shrink needs every group's
+    /// `IconOnly` step tried, right-to-left, before any group's `Flat`
+    /// step: `Flat` is *wider* than `IconOnly` for a group whose children
+    /// have icons, so stepping the rightmost group straight to `Flat`
+    /// before trying `IconOnly` on the next one would make the bar wider,
+    /// not narrower, and leave it unable to fit without flattening every
+    /// group. [`choose_group_tiers`] must instead step every group to
+    /// `IconOnly` first (`26 + 13 + 13 = 52`, which fits at `width = 55`)
+    /// and never reach `Flat` here at all.
+    #[test]
+    fn two_groups_degrading_never_passes_through_flat_first() {
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![mk_nav_group("g1"), mk_nav_group("g2"), mk_nav_group("g3")],
+            ..Default::default()
+        };
+        let tiers = choose_group_tiers(&bar, 55.0);
+        assert_eq!(
+            tiers,
+            vec![
+                GroupDegradeTier::Full,
+                GroupDegradeTier::IconOnly,
+                GroupDegradeTier::IconOnly,
+            ],
+            "g1 should stay Full, g2 and g3 should stop at IconOnly — \
+             never all three at Flat: {tiers:?}"
+        );
+        assert!(
+            !tiers.contains(&GroupDegradeTier::Flat),
+            "no group should ever reach Flat at this width: {tiers:?}"
+        );
+    }
+
     /// Every group already fits — [`choose_group_tiers`] leaves every
-    /// entry at `Full`, and [`tui_toolbar_effective`] returns `bar`
-    /// unchanged (not even a clone with identical content — the same
-    /// object).
+    /// entry at `Full`, and [`tui_toolbar_effective`] returns a value
+    /// equal to `bar` (short-circuiting before cloning and remapping it).
     #[test]
     fn every_group_fitting_stays_full() {
         let bar = Toolbar {
