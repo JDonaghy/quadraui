@@ -2157,7 +2157,9 @@ class Toolbar(TypedDict):
     """Declarative description of a horizontal toolbar."""
     bg: NotRequired[Optional[Color]]  # Optional background colour.
     buttons: List[ToolbarButton]
+    focused_group_child: NotRequired[Optional[Tuple[int, int]]]  # Group-child counterpart of `Self::focused_index`: which child of a top-level `ToolbarButton::Group` a host wants painted with the keyboard-focus highlight, in the same `(item, child)` shape as `Self::hovered_group_child`.
     focused_index: NotRequired[Optional[int]]  # Index of the keyboard-focused button within `Self::buttons`.
+    hovered_group_child: NotRequired[Optional[Tuple[int, int]]]  # Group-child counterpart of `Self::hovered_index`: which child of a top-level `ToolbarButton::Group` a host wants painted hovered, named `(group's own index in `Self::buttons`, child's index in that group's own `items`)` — the same `(item, child)` pair `crate::primitives::toolbar::contract::ToolbarSubPart::GroupChild` already addresses a group child by.
     hovered_index: NotRequired[Optional[int]]  # Index of the button within `Self::buttons` a host wants painted hovered, for a host that drives this widget directly rather than through `crate::interactive::Interactive`/`AppLogic::frame_tree` routing (so the ambient `crate::PaintEnv::hovered_sub` never sees a pointer position for this bar at all).
     id: WidgetId
     item_gap: NotRequired[float]  # Fixed blank space inserted between each pair of adjacent top-level `Self::buttons` along the main axis — the un-grouped-items counterpart of `crate::Dialog`'s own footer `button_gap`.

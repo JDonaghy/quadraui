@@ -211,6 +211,8 @@ pub fn draw_toolbar_with_options(
             hover_fg,
             active_bg,
             focus_bg,
+            effective.hovered_group_child,
+            effective.focused_group_child,
         );
     }
 
@@ -224,6 +226,8 @@ pub fn draw_toolbar_with_options(
 /// where the label/key-hint text lands. `item_focused`/`item_hovered` are
 /// precomputed by the caller, since the two callers compare `vis.item_idx`
 /// against two different focus/[`Toolbar::hovered_index`] sources.
+/// `hovered_group_child`/`focused_group_child` are forwarded unchanged to
+/// [`draw_group_horizontal`] when `btn` is a [`ToolbarButton::Group`].
 #[allow(clippy::too_many_arguments)]
 fn draw_toolbar_item(
     surface: &mut dyn CellSurface,
@@ -243,6 +247,8 @@ fn draw_toolbar_item(
     hover_fg: Color,
     active_bg: Color,
     focus_bg: Color,
+    hovered_group_child: Option<(usize, usize)>,
+    focused_group_child: Option<(usize, usize)>,
 ) {
     let item_x = vis.bounds.x.round() as u16;
     let item_w = vis.bounds.width.round() as u16;
@@ -406,6 +412,9 @@ fn draw_toolbar_item(
                 hover_bg,
                 hover_fg,
                 active_bg,
+                focus_bg,
+                hovered_group_child,
+                focused_group_child,
                 caption.as_deref(),
             );
         }
@@ -652,10 +661,13 @@ fn stacked_action_fallback_content(icon: Option<&str>, label: &str, content_w: u
 /// `vis.group_children`'s bounds already reserve exactly these gaps (see
 /// [`super::cell_item_width`]'s `Group` arm), so this paints into them rather
 /// than re-deriving positions. Each child keeps the per-state colouring
-/// priority order (`enabled`/`is_active`/`hovered`)
-/// [`ToolbarButton::Action`]'s own arm above uses, scoped to
-/// `child.action_id` instead of `bar.focused_index` (a `Group` child is
-/// never a keyboard focus target today).
+/// priority order (`enabled`/`is_active`/`hovered`/`focused`)
+/// [`ToolbarButton::Action`]'s own arm above uses: hover/press match by
+/// `child.action_id` against the ambient `hovered_id`/`pressed_id`, same
+/// as a top-level button, with `hovered_group_child`/`focused_group_child`
+/// (`vis.item_idx`, `child.item_idx`) as the [`Toolbar::hovered_index`]/
+/// [`Toolbar::focused_index`] counterpart for a host that drives this
+/// widget directly — either source naming the child is enough.
 ///
 /// `caption` is the group's own visible caption (see
 /// [`ToolbarButton::Group`]'s `caption` field) — painted in
@@ -703,6 +715,9 @@ fn draw_group_horizontal(
     hover_bg: Color,
     hover_fg: Color,
     active_bg: Color,
+    focus_bg: Color,
+    hovered_group_child: Option<(usize, usize)>,
+    focused_group_child: Option<(usize, usize)>,
     caption: Option<&str>,
 ) {
     let item_x = vis.bounds.x.round() as u16;
@@ -779,14 +794,19 @@ fn draw_group_horizontal(
             _ => continue,
         };
 
-        let is_hovered = enabled && child.action_id.as_ref() == hovered_id;
+        let this_child = (vis.item_idx, child.item_idx);
+        let is_hovered = enabled
+            && (child.action_id.as_ref() == hovered_id || hovered_group_child == Some(this_child));
         let is_pressed = enabled && child.action_id.as_ref() == pressed_id;
+        let is_focused = enabled && focused_group_child == Some(this_child);
         let (cell_fg, cell_bg) = if !enabled {
             (muted, group_bg)
         } else if is_pressed || child.is_active {
             (fg, active_bg)
         } else if is_hovered {
             (hover_fg, hover_bg)
+        } else if is_focused {
+            (fg, focus_bg)
         } else {
             (fg, group_bg)
         };
@@ -1064,6 +1084,9 @@ pub fn draw_toolbar_oriented(
                     hover_bg,
                     hover_fg,
                     active_bg,
+                    focus_bg,
+                    bar.hovered_group_child,
+                    bar.focused_group_child,
                     caption.as_deref(),
                 );
             }
@@ -1197,8 +1220,25 @@ pub fn draw_toolbar_with_overflow(
         let is_hovered = overflow_btn.is_none() && bar.hovered_index == Some(vis.item_idx);
 
         draw_toolbar_item(
-            surface, rows, text_row, vis, btn, is_focused, is_hovered, theme, hovered_id,
-            pressed_id, bar_bg, fg, muted, hover_bg, hover_fg, active_bg, focus_bg,
+            surface,
+            rows,
+            text_row,
+            vis,
+            btn,
+            is_focused,
+            is_hovered,
+            theme,
+            hovered_id,
+            pressed_id,
+            bar_bg,
+            fg,
+            muted,
+            hover_bg,
+            hover_fg,
+            active_bg,
+            focus_bg,
+            bar.hovered_group_child,
+            bar.focused_group_child,
         );
     }
 
@@ -1821,6 +1861,96 @@ mod tests {
             qc(theme.selected_bg),
             "the active grouped child must keep painting theme.selected_bg, \
              not the group's resting-state tint"
+        );
+    }
+
+    /// [`Toolbar::hovered_group_child`] and [`Toolbar::focused_group_child`]
+    /// name a `Group` child by `(group's own top-level index, child's
+    /// index within the group)`, the same shape
+    /// [`Toolbar::hovered_index`]/[`Toolbar::focused_index`] use for a
+    /// top-level button — a host that drives this widget directly (no
+    /// ambient `hovered_id`/`pressed_id`, no `Interactive` routing) can
+    /// still paint a grouped button hovered or keyboard-focused.
+    #[test]
+    fn hovered_and_focused_group_child_paint_through_the_plain_fields() {
+        let area = Rect::new(0, 0, 40, 1);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![mk_group(
+                "view",
+                false,
+                vec![
+                    mk_action("icons", "Icons", true),
+                    mk_action("list", "List", true),
+                ],
+            )],
+            bg: None,
+            hovered_group_child: Some((0, 0)),
+            focused_group_child: Some((0, 1)),
+            ..Default::default()
+        };
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &theme,
+            None,
+            None,
+        );
+
+        let icons = &layout.visible_items[0].group_children[0];
+        let list = &layout.visible_items[0].group_children[1];
+        assert_eq!(
+            cell_bg(&buf, icons.bounds.x.round() as u16, 0),
+            qc(theme.hover_bg),
+            "hovered_group_child must paint the named child hovered with \
+             no ambient hovered_id at all"
+        );
+        assert_eq!(
+            cell_bg(&buf, list.bounds.x.round() as u16, 0),
+            qc(theme.accent_bg),
+            "focused_group_child must paint the named child's focus tint"
+        );
+    }
+
+    /// A [`Toolbar::hovered_group_child`]/[`Toolbar::focused_group_child`]
+    /// naming a different `Group`'s index than the one actually holding
+    /// `child.item_idx` paints nothing — the pair addresses one specific
+    /// group, not any group's child at that position.
+    #[test]
+    fn group_child_paint_state_does_not_leak_across_groups() {
+        let area = Rect::new(0, 0, 40, 1);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![
+                mk_group("view", false, vec![mk_action("icons", "Icons", true)]),
+                mk_group("edit", false, vec![mk_action("undo", "Undo", true)]),
+            ],
+            bg: None,
+            // Names child 0 of group 0 ("view"/"icons"); group 1
+            // ("edit"/"undo") also has a child at index 0, but must stay
+            // unpainted since the pair's first element doesn't match it.
+            hovered_group_child: Some((0, 0)),
+            ..Default::default()
+        };
+        let layout = draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &theme,
+            None,
+            None,
+        );
+
+        let undo = &layout.visible_items[1].group_children[0];
+        assert_ne!(
+            cell_bg(&buf, undo.bounds.x.round() as u16, 0),
+            qc(theme.hover_bg),
+            "hovered_group_child must not match a same-positioned child in another group"
         );
     }
 
