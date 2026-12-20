@@ -1243,13 +1243,9 @@ impl EditorWidget {
         line_height: f32,
     ) -> Editor {
         let mut editor = Editor::new(self.id, rect);
-        let Some(view) = self.session_view() else {
+        let Some((view_rows, view_cols)) = self.session_view().map(|v| v.viewport_size()) else {
             return editor;
         };
-        let Some(doc) = self.doc(view.document()) else {
-            return editor;
-        };
-        let (view_rows, view_cols) = view.viewport_size();
         let has_bounds = rect.width > 0.0 && rect.height > 0.0;
         let rows = if has_bounds {
             ((rect.height / line_height.max(1.0)).floor() as usize).max(1)
@@ -1273,8 +1269,35 @@ impl EditorWidget {
         //
         // Wraps at `cols` — `rect`'s own width when given one, not
         // necessarily `view`'s last-reported [`View::viewport_size`] —
-        // see this method's own doc comment.
-        let rows_plan = view.visible_rows_at(&doc, cols);
+        // see this method's own doc comment. `View::visible_rows` reads
+        // its wrap width from the view's own viewport size, so a `cols`
+        // that differs is set on the view only for the duration of the
+        // plan's build and restored right after; the view's reported
+        // size is unchanged once this method returns.
+        let resized = cols != view_cols;
+        if resized {
+            if let Some(mut view) = self.session_view_mut() {
+                view.set_viewport_size(view_rows, cols);
+            }
+        }
+        let plan = self.session_view().and_then(|view| {
+            let doc = self.doc(view.document())?;
+            Some(view.visible_rows(&doc))
+        });
+        if resized {
+            if let Some(mut view) = self.session_view_mut() {
+                view.set_viewport_size(view_rows, view_cols);
+            }
+        }
+        let Some(rows_plan) = plan else {
+            return editor;
+        };
+        let Some(view) = self.session_view() else {
+            return editor;
+        };
+        let Some(doc) = self.doc(view.document()) else {
+            return editor;
+        };
         let total_rows = rows_plan.len().max(1);
         let top = view.scroll_top().min(total_rows - 1);
         let primary = *view.selections().primary();
@@ -1880,6 +1903,12 @@ mod tests {
         assert_eq!(d.lines[1].raw_text, "bbbbbbbbbb");
         assert!(d.lines[1].is_wrap_continuation);
         assert_eq!(d.lines[2].raw_text, "short");
+        // Wrapping at `rect`'s width leaves the view's own reported
+        // viewport size where it was.
+        assert_eq!(
+            ed.session().view(view_id).expect("view").viewport_size().1,
+            80
+        );
 
         // A zero-size rect (`EditorWidget::node`'s own call, before the
         // widget tree has assigned it a real size) falls back to the

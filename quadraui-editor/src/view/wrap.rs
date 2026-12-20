@@ -72,11 +72,9 @@ pub struct VisualRow {
 }
 
 /// Builds the ordered row plan for `doc` under `view`'s current fold and
-/// wrap state, at `view`'s own last-reported [`View::viewport_size`]: one
-/// entry per fold header (never wrapped — its "N lines" marker stands for
-/// the whole hidden body) and one entry per wrap segment of every other
-/// visible line. [`visible_rows_at`] is the same plan at a caller-given
-/// width.
+/// wrap state: one entry per fold header (never wrapped — its "N lines"
+/// marker stands for the whole hidden body) and one entry per wrap
+/// segment of every other visible line.
 ///
 /// Walks every buffer line once, so it's `O(line count)` — fine for
 /// picking a wrap point or finding a fold to skip, the same cost vimcode's
@@ -85,15 +83,6 @@ pub struct VisualRow {
 /// invalidate on edits/fold or wrap changes rather than rebuild it per
 /// frame.
 pub fn visible_rows(doc: &Document, view: &View) -> Vec<VisualRow> {
-    visible_rows_at(doc, view, view.viewport_cols)
-}
-
-/// [`visible_rows`], wrapping at `cols` columns when [`View::wrap`] is on
-/// rather than at `view`'s own [`View::viewport_size`] — for a caller that
-/// already knows the bounds it's about to render at (the first frame, or
-/// the one right after a resize, before `view`'s cached size catches up
-/// through a round trip) and would otherwise wrap at a stale width.
-pub fn visible_rows_at(doc: &Document, view: &View, cols: usize) -> Vec<VisualRow> {
     let mut rows = Vec::new();
     let total = doc.line_count();
     let mut line = 0;
@@ -112,7 +101,7 @@ pub fn visible_rows_at(doc: &Document, view: &View, cols: usize) -> Vec<VisualRo
         }
         let text = doc.line(line).unwrap_or_default();
         let segments = if view.wrap {
-            wrap_segments(&text, cols, view.linebreak)
+            wrap_segments(&text, view.viewport_cols, view.linebreak)
         } else {
             vec![(0, text.chars().count())]
         };
@@ -189,20 +178,10 @@ impl View {
         self.linebreak = linebreak;
     }
 
-    /// `doc`'s row plan under this view's current fold/wrap state, at
-    /// this view's own last-reported [`Self::viewport_size`] — see
+    /// `doc`'s row plan under this view's current fold/wrap state — see
     /// [`visible_rows`].
     pub fn visible_rows(&self, doc: &Document) -> Vec<VisualRow> {
         visible_rows(doc, self)
-    }
-
-    /// `doc`'s row plan as if the viewport were `cols` columns wide,
-    /// without touching [`Self::viewport_size`] — for a caller building a
-    /// frame at bounds it already knows (the first frame, or the one
-    /// right after a resize) that would otherwise wrap at whatever
-    /// [`Self::set_viewport_size`] last reported, one frame stale.
-    pub fn visible_rows_at(&self, doc: &Document, cols: usize) -> Vec<VisualRow> {
-        visible_rows_at(doc, self, cols)
     }
 
     /// Maps a screen cell — `screen_row` rows below this view's first
