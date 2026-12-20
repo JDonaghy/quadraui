@@ -116,6 +116,10 @@ pub struct EditorWidget {
     /// [`EditorWidget::new`]/[`EditorWidget::from_session`]) just holds
     /// the only `Rc` there is.
     session: Rc<RefCell<Session>>,
+    /// The clipboard entry [`EditorWidget::copy`]/[`EditorWidget::cut`]
+    /// write and [`EditorWidget::paste`] reads; the keymap's own
+    /// clipboard effects reach the same entry through [`Host`].
+    clipboard: Clipboard,
     view: ViewId,
     highlighter: Option<Highlighter>,
     line_numbers: bool,
@@ -256,13 +260,31 @@ impl EditorInput {
 /// Collects the session's status messages and whatever `Effect::HostCommand`
 /// the keymap sent straight to the host rather than through the `:`
 /// command line.
+///
+/// It also answers the keymap's `Effect::ClipboardGet`/`ClipboardSet`
+/// through the widget's own clipboard, so a key-driven copy and the
+/// keymap-neutral [`EditorWidget::copy`]/[`EditorWidget::paste`] read
+/// and write one shared entry.
 #[derive(Default)]
 struct Host {
     message: Option<String>,
     host_commands: Vec<(String, Vec<String>)>,
+    clipboard: Clipboard,
 }
 
+/// The widget's in-process clipboard entry: text plus whether it is
+/// vim's line-wise shape.
+type Clipboard = Rc<RefCell<Option<(String, bool)>>>;
+
 impl EditorHost for Host {
+    fn clipboard_get(&mut self) -> Option<(String, bool)> {
+        self.clipboard.borrow().clone()
+    }
+
+    fn clipboard_set(&mut self, text: String, linewise: bool) {
+        *self.clipboard.borrow_mut() = Some((text, linewise));
+    }
+
     fn message(&mut self, text: String) {
         self.message = Some(text);
     }
@@ -355,6 +377,7 @@ impl EditorWidget {
         Self {
             id: WidgetId::new(id),
             session,
+            clipboard: Clipboard::default(),
             view,
             highlighter: None,
             line_numbers: true,
@@ -367,6 +390,21 @@ impl EditorWidget {
             #[cfg(feature = "syntax")]
             theme: Theme::default(),
         }
+    }
+
+    /// A [`Host`] wired to this widget's clipboard.
+    fn new_host(&self) -> Host {
+        Host {
+            clipboard: Rc::clone(&self.clipboard),
+            ..Host::default()
+        }
+    }
+
+    /// The widget's clipboard entry — the text [`Self::copy`]/[`Self::cut`]
+    /// (or the keymap's own copy/cut keys) last stored, and whether it is
+    /// vim's line-wise shape. `None` until something has been copied.
+    pub fn clipboard(&self) -> Option<(String, bool)> {
+        self.clipboard.borrow().clone()
     }
 
     /// A clone of this widget's session handle, to alias from a second
@@ -575,7 +613,7 @@ impl EditorWidget {
     /// Swaps the keymap, keeping the selections and closing whatever the
     /// outgoing keymap left open (a vim Insert session's undo group).
     pub fn set_keymap(&mut self, keymap: Box<dyn Keymap>) {
-        let mut host = Host::default();
+        let mut host = self.new_host();
         self.session
             .borrow_mut()
             .set_keymap(&mut host, self.view, keymap);
@@ -624,7 +662,7 @@ impl EditorWidget {
                     self.scroll_to_cursor();
                     return Vec::new();
                 }
-                let mut host = Host::default();
+                let mut host = self.new_host();
                 let effects = self.session.borrow_mut().handle_key(
                     &mut host,
                     self.view,
@@ -1114,7 +1152,7 @@ impl EditorWidget {
     }
 
     /// Copies the primary selection's text onto the session's in-process
-    /// clipboard (see [`quadraui_editor::Editor::clipboard`]) —
+    /// clipboard (see [`Self::clipboard`]) —
     /// independent of the active keymap: the same text a keymap-driven
     /// `Ctrl-C`/vim `y` would leave there, reachable with no key to
     /// synthesize. In vim's Visual modes this is the exact text the
@@ -1130,7 +1168,7 @@ impl EditorWidget {
         let Some((text, linewise)) = self.selected_text() else {
             return false;
         };
-        self.session.borrow_mut().set_clipboard(text, linewise);
+        *self.clipboard.borrow_mut() = Some((text, linewise));
         true
     }
 
@@ -1167,13 +1205,13 @@ impl EditorWidget {
         if !deleted {
             return false;
         }
-        self.session.borrow_mut().set_clipboard(text, linewise);
+        *self.clipboard.borrow_mut() = Some((text, linewise));
         self.jump_to(start);
         self.scroll_to_cursor();
         true
     }
 
-    /// Inserts the session's in-process clipboard text at the primary
+    /// Inserts the widget's clipboard text (see [`Self::clipboard`]) at the primary
     /// cursor, replacing the primary selection first if it isn't a bare
     /// cursor, as one undo step — VS Code's own `Ctrl+V`, reachable with
     /// no key to synthesize, and the counterpart of [`Self::copy`]/
@@ -1184,7 +1222,7 @@ impl EditorWidget {
     /// clipboard is empty — nothing has been copied or cut yet, through
     /// this path or a keymap's own, in the session's lifetime.
     pub fn paste(&mut self) -> bool {
-        let Some((text, _linewise)) = self.session.borrow().clipboard() else {
+        let Some((text, _linewise)) = self.clipboard() else {
             return false;
         };
         if text.is_empty() {
@@ -1224,7 +1262,7 @@ impl EditorWidget {
 
     /// The primary selection's text, and whether it is vim's line-wise
     /// shape (for [`Self::copy`]/[`Self::cut`] to pass straight to
-    /// [`quadraui_editor::Editor::set_clipboard`]) — `None` if it's a bare
+    /// [`Self::clipboard`]) — `None` if it's a bare
     /// cursor, so there's nothing to copy/cut.
     ///
     /// Outside vim's Visual modes this is exactly [`Selection::range`]'s
@@ -2765,6 +2803,42 @@ mod tests {
     }
 
     #[test]
+    fn menu_actions_and_keymap_clipboard_keys_share_one_clipboard() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut ed = EditorWidget::vscode("e", "hello world");
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 5),
+            )));
+        }
+        ed.update(EditorInput::key(Key::Char('c'), ctrl));
+        assert_eq!(
+            ed.clipboard(),
+            Some(("hello".to_string(), false)),
+            "a key-driven Ctrl+C lands in the widget's clipboard"
+        );
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 6),
+                Pos::new(0, 11),
+            )));
+        }
+        assert!(ed.copy());
+        ed.place_cursor(0, 0, false);
+        ed.update(EditorInput::key(Key::Char('v'), ctrl));
+        assert_eq!(
+            ed.text(),
+            "worldhello world",
+            "a key-driven Ctrl+V pastes what the menu's copy stored"
+        );
+    }
+
+    #[test]
     fn paste_replaces_an_active_selection_as_one_undo_step() {
         let mut ed = EditorWidget::vim("e", "one two");
         if let Some(mut view) = ed.session_view_mut() {
@@ -2805,7 +2879,7 @@ mod tests {
         assert_eq!(ed.mode_label(), "Visual");
         assert!(ed.copy());
         assert_eq!(
-            ed.session().clipboard(),
+            ed.clipboard(),
             Some(("hello".to_string(), false)),
             "copy must include the inclusive head's own character"
         );
@@ -2826,7 +2900,7 @@ mod tests {
         assert_eq!(ed.mode_label(), "VisualLine");
         assert!(ed.copy());
         assert_eq!(
-            ed.session().clipboard(),
+            ed.clipboard(),
             Some(("one\n".to_string(), true)),
             "a linewise copy always ends in \\n, vim's own register convention"
         );
@@ -2855,7 +2929,7 @@ mod tests {
         assert_eq!(ed.mode_label(), "VisualBlock");
         assert!(ed.copy());
         assert_eq!(
-            ed.session().clipboard(),
+            ed.clipboard(),
             Some(("a\nc".to_string(), false)),
             "each row's own inclusive-column slice, newline-joined"
         );
