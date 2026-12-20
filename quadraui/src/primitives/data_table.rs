@@ -683,8 +683,9 @@ impl DataTableLayout {
     /// hairline. On a cell-granular backend (TUI) a pointer can only ever
     /// land on a whole cell, and the `│` separator glyph
     /// [`crate::primitives::data_table::paint_cells::draw_band`] paints
-    /// is always the column's own *last* cell — so the grab zone there is
-    /// exactly that one cell, never reaching into the next column's
+    /// is always the column's own *last* cell (its right edge rounded to
+    /// the cell grid, minus one) — so the grab zone there is exactly that
+    /// one cell, never reaching into the next column's
     /// first (painted-label) cell the way a multi-cell pixel-sized window
     /// would once `DIVIDER_GRAB_PX` is read as whole cells instead of
     /// pixels.
@@ -692,7 +693,8 @@ impl DataTableLayout {
         if self.row_height > 1.5 {
             (cx - right_edge).abs() <= DIVIDER_GRAB_PX
         } else {
-            cx >= right_edge - 1.0 && cx < right_edge
+            let edge = right_edge.round();
+            cx >= edge - 1.0 && cx < edge
         }
     }
 

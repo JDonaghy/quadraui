@@ -4943,7 +4943,9 @@ fn data_table_divider_before_last_column_resizes_in_drag_direction() {
     // for both drags before the table overflows into h-scroll.
     let layout = driver.app().table_layout(driver.backend());
     let age = layout.columns[2];
-    let divider_x = age.x + age.width;
+    // The `│` separator — and the TUI divider grab zone — is Age's own
+    // last painted cell: its right edge rounded to the cell grid, minus one.
+    let divider_x = (age.x + age.width).round() - 1.0;
     let divider_y = 0.5;
     driver.drag(divider_x, divider_y, divider_x + 3.0, divider_y);
 
@@ -4956,18 +4958,19 @@ fn data_table_divider_before_last_column_resizes_in_drag_direction() {
 
     // Age's right edge (= Restarts' left edge) moved with the widen
     // above, so this divider's x must be re-read from the *current*
-    // layout, not the `divider_x` captured before the first drag. A
-    // second `mouse_down` at the exact same point the first drag ended
-    // would fold into a synthetic `DoubleClick` (`DoubleClickDetector`,
-    // `DOUBLE_CLICK_RADIUS` = 1.5) instead of a fresh resize-drag start,
-    // so nudge the down-click 2 units off (still within
-    // `DIVIDER_GRAB_PX` = 3.0's hit-test tolerance) — the resize amount
-    // itself comes from the *move* target below, not the down position,
-    // so this doesn't affect what's being measured.
+    // layout, not the `divider_x` captured before the first drag. The
+    // widen moved the separator 3 cells away from the first drag's
+    // down-click, outside `DOUBLE_CLICK_RADIUS` (1.5), so this second
+    // `mouse_down` starts a fresh resize drag rather than folding into a
+    // synthetic `DoubleClick`.
     let layout2 = driver.app().table_layout(driver.backend());
     let age2 = layout2.columns[2];
-    let divider_x2 = age2.x + age2.width;
-    driver.drag(divider_x2 + 2.0, divider_y, divider_x2 - 5.0, divider_y);
+    let divider_x2 = (age2.x + age2.width).round() - 1.0;
+    assert!(
+        (divider_x2 - divider_x).abs() > 1.5,
+        "the widened separator must sit outside the double-click radius of the first down-click"
+    );
+    driver.drag(divider_x2, divider_y, divider_x2 - 5.0, divider_y);
 
     let narrowed = driver.app().resolved_column_widths(driver.backend())[2];
     assert!(
@@ -15365,11 +15368,11 @@ fn dragging_a_results_table_divider_resizes_only_that_column() {
     let name_w_before = email_x_before - name_x_before;
     let email_w_before = created_x_before - email_x_before;
 
-    // The divider between `NAME` and `EMAIL` sits exactly at `EMAIL`'s
-    // own left edge — one cell before where its padded label text
-    // starts — comfortably inside `data_table.rs`'s own 3.0-cell
-    // `DIVIDER_GRAB_PX` hit-test tolerance.
-    let divider_x = email_x_before - 1.0;
+    // `EMAIL`'s column starts one cell before its padded label text, and
+    // the `│` separator between `NAME` and `EMAIL` is `NAME`'s own last
+    // cell, one further left — the single cell the TUI divider grab zone
+    // claims.
+    let divider_x = email_x_before - 2.0;
 
     // Widen by 3 cells — clear of the 4.0-cell resize floor for a
     // 120-column layout, where each of the 4 equal-share columns starts
