@@ -21,6 +21,12 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- `item_search`: runs `vim_regex` pattern matching over a host-owned flat
+  sequence of non-text items (spreadsheet cells, table rows, tree labels)
+  instead of a `TextBuffer`'s lines -- `ItemMatcher` for `\c`/`\C` and
+  `'ignorecase'`/`'smartcase'`, `find_item_match` for wrapping
+  `n`/`N`-style next/previous search, and `pattern_for_item_text` for
+  `*`/`#`'s own "search for the current item's text" (#3578).
 - Published to crates.io: `readme` (pointing at this crate's own
   `README.md`, unlike the sibling editor-layer crates which point above
   their crate dir at the repo-root README), `documentation`, `keywords`,
