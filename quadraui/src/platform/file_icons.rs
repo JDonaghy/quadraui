@@ -789,9 +789,9 @@ mod tests {
         }
     }
 
-    /// Whether any installed icon theme under [`icon_theme_base_dirs`]
-    /// has a PNG named after one of `names` anywhere in its tree — a
-    /// generic check that ignores which theme is active, used only to
+    /// Whether a theme [`themed_icon_png`] would search (the active
+    /// theme, its `Inherits=` chain and hicolor) has a PNG named after
+    /// one of `names` anywhere in its tree, used only to
     /// tell a genuinely icon-less host (no `gio`, or a minimal container
     /// with no icon theme data installed at all) apart from a host that
     /// *does* have the data but [`themed_icon_png`]'s theme/inheritance
@@ -822,9 +822,13 @@ mod tests {
             false
         }
 
-        icon_theme_base_dirs()
+        let base_dirs = icon_theme_base_dirs();
+        let start = active_icon_theme_name().unwrap_or_else(|| "hicolor".to_string());
+        let chain = icon_theme_search_chain(&base_dirs, &start);
+        base_dirs
             .iter()
-            .any(|base| walk(base, names, 0))
+            .any(|base| chain.iter().any(|theme| walk(&base.join(theme), names, 0)))
+            || walk(Path::new("/usr/share/pixmaps"), names, 0)
     }
 
     /// Real end-to-end exercise of the `gio info` + active-icon-theme
