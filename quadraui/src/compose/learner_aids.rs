@@ -48,7 +48,7 @@ use crate::primitives::completions::{
     CompletionItem, CompletionItemMeasure, Completions, CompletionsPrimitiveLayout,
 };
 use crate::primitives::status_bar::{StatusBar, StatusBarPrimitiveLayout, StatusBarSegment};
-use crate::types::{Color, StyledText, WidgetId};
+use crate::types::{Color, Icon, StyledText, WidgetId};
 
 // ── Data model ──────────────────────────────────────────────────────────
 
@@ -162,7 +162,9 @@ impl WhichKeyPopup {
                     detail: Some(StyledText::plain(hint.description.clone())),
                     documentation: None,
                     kind: Default::default(),
-                    icon: None,
+                    // A key hint has no completion kind: an empty glyph
+                    // suppresses the kind badge on every painter.
+                    icon: Some(Icon::new("", "")),
                 })
                 .collect(),
             selected_idx: 0,
@@ -607,6 +609,15 @@ mod tests {
             completions.items[0].detail,
             Some(StyledText::plain("go to first line".to_string()))
         );
+    }
+
+    #[test]
+    fn completions_items_paint_no_kind_badge() {
+        let mut popup = WhichKeyPopup::new("whichkey");
+        popup.hints = vec![KeyHint::new("gg", "go to first line")];
+        let icon = popup.completions().items[0].resolved_icon();
+        assert!(icon.glyph.is_empty());
+        assert!(icon.fallback.is_empty());
     }
 
     #[test]
