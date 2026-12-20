@@ -26,8 +26,16 @@
 ///   linked `gio` crate — shelling out keeps one implementation for both
 ///   the TUI degrade, which has no `gio` to link, and the native GTK
 ///   backend, same reasoning [`super::reveal::reveal_in_file_manager`]'s
-///   D-Bus leg gives) and searches the on-disk `hicolor` icon theme for
-///   a matching PNG. `thumbnail_for_path` reads the freedesktop.org
+///   D-Bus leg gives) and searches the user's *active* GTK icon theme
+///   (`gsettings get org.gnome.desktop.interface icon-theme`) for a
+///   matching PNG, walking that theme's `index.theme` `Inherits=` chain
+///   down to `hicolor` — the one theme every freedesktop-compliant
+///   desktop ships, used as the final fallback when the active theme is
+///   unknown or doesn't resolve. Each theme's own `index.theme`
+///   `Directories=` list drives which subdirectories are searched (not a
+///   hard-coded `NxN/<context>` layout), because a theme like Mint-X
+///   nests by `<context>/<size>/` rather than hicolor's `<size>/<context>/`.
+///   `thumbnail_for_path` reads the freedesktop.org
 ///   thumbnail cache (`~/.cache/thumbnails/{large,normal}/
 ///   <md5(file://URI)>.png`) directly, falling back to GIO's own
 ///   `thumbnail::path` attribute in case some other component already
@@ -48,6 +56,12 @@
 /// directory each time.
 #[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 use std::collections::HashMap;
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    any(feature = "tui", feature = "gtk", feature = "macos")
+))]
+use std::collections::HashSet;
 #[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 use std::path::{Path, PathBuf};
 #[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
@@ -172,7 +186,7 @@ fn scratch_dir(tag: &str) -> PathBuf {
     any(feature = "tui", feature = "macos", feature = "gtk")
 ))]
 fn generate_icon(path: &Path, size: u32) -> Option<Vec<u8>> {
-    qlmanage_thumbnail(path, size)
+    qlmanage_thumbnail(path, size, true)
 }
 
 #[cfg(all(
@@ -180,29 +194,39 @@ fn generate_icon(path: &Path, size: u32) -> Option<Vec<u8>> {
     any(feature = "tui", feature = "macos", feature = "gtk")
 ))]
 fn generate_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
-    qlmanage_thumbnail(path, size)
+    qlmanage_thumbnail(path, size, false)
 }
 
-/// `qlmanage -t -s <size> -o <scratch dir> <path>` — Quick Look's CLI
-/// thumbnail generator, which doubles as macOS's by-type icon view for a
-/// file with no richer preview. Writes `<scratch dir>/<file name>.png`
-/// (`qlmanage`'s own naming convention: original file name, `.png`
-/// appended); read back and the scratch directory removed either way.
+/// `qlmanage -t [-i] -s <size> -o <scratch dir> -- <path>` — Quick
+/// Look's CLI thumbnail generator. `icon_only` adds `-i`, which asks for
+/// the file type's icon rather than a content preview — what
+/// [`generate_icon`] wants, as distinct from [`generate_thumbnail`]'s
+/// real content preview; without it `qlmanage` renders the file's actual
+/// contents when it can, which is the wrong picture for a by-type icon
+/// lookup. Writes `<scratch dir>/<file name>.png` (`qlmanage`'s own
+/// naming convention: original file name, `.png` appended); read back
+/// and the scratch directory removed either way.
 #[cfg(all(
     target_os = "macos",
     any(feature = "tui", feature = "macos", feature = "gtk")
 ))]
-fn qlmanage_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
+fn qlmanage_thumbnail(path: &Path, size: u32, icon_only: bool) -> Option<Vec<u8>> {
     let dir = scratch_dir("qlthumb");
     std::fs::create_dir_all(&dir).ok()?;
 
-    let status = std::process::Command::new("qlmanage")
-        .arg("-t")
+    let mut command = std::process::Command::new("qlmanage");
+    command.arg("-t");
+    if icon_only {
+        command.arg("-i");
+    }
+    command
         .arg("-s")
         .arg(size.max(1).to_string())
         .arg("-o")
         .arg(&dir)
-        .arg(path)
+        .arg("--")
+        .arg(path);
+    let status = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -253,14 +277,22 @@ fn wait_with_deadline(mut child: std::process::Child) -> Option<std::process::Ex
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    any(feature = "tui", feature = "gtk", feature = "macos")
+))]
 fn generate_icon(path: &Path, size: u32) -> Option<Vec<u8>> {
     let raw = gio_info_attribute(path, "standard::icon")?;
     let names = themed_icon_candidate_names(&raw);
-    hicolor_icon_png(&names, size)
+    themed_icon_png(&names, size)
 }
 
-#[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    any(feature = "tui", feature = "gtk", feature = "macos")
+))]
 fn generate_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
     if let Some(cached) = freedesktop_cached_thumbnail(path, size) {
         return Some(cached);
@@ -277,12 +309,17 @@ fn generate_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
 /// doc) and parses the `<attribute>: <value>` line out of its output.
 /// `None` on a missing attribute, a missing `gio` binary, or a non-zero
 /// exit (e.g. the path doesn't exist).
-#[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    any(feature = "tui", feature = "gtk", feature = "macos")
+))]
 fn gio_info_attribute(path: &Path, attribute: &str) -> Option<String> {
     let output = std::process::Command::new("gio")
         .arg("info")
         .arg("-a")
         .arg(attribute)
+        .arg("--")
         .arg(path)
         .output()
         .ok()?;
@@ -301,7 +338,11 @@ fn gio_info_attribute(path: &Path, attribute: &str) -> Option<String> {
 /// `"text-x-generic, text-x-generic-symbolic"`) into concrete candidate
 /// names, dropping any glob-shaped fallback entry GLib renders with a
 /// `*` (there is no file on disk literally named `text-*.png`).
-#[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    any(feature = "tui", feature = "gtk", feature = "macos")
+))]
 fn themed_icon_candidate_names(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(str::trim)
@@ -310,36 +351,193 @@ fn themed_icon_candidate_names(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Searches the on-disk `hicolor` icon theme (the one theme every
-/// freedesktop-compliant desktop ships, per the icon theme
-/// specification's own fallback rule) for a PNG matching one of `names`,
-/// preferring the bucket size closest to `size`. Only PNG is considered:
-/// an SVG-only hit would need a rasterizer this crate doesn't carry, so
-/// it is skipped in favor of the caller's own `Unsupported` degrade
-/// rather than silently returning nothing better explained.
-#[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
-fn hicolor_icon_png(names: &[String], size: u32) -> Option<Vec<u8>> {
+/// The base directories a freedesktop icon theme is looked up under, in
+/// the icon theme specification's own search order: the user's own
+/// `$HOME/.icons` and `.local/share/icons` ahead of the system-wide
+/// `/usr/local/share/icons` and `/usr/share/icons`.
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    any(feature = "tui", feature = "gtk", feature = "macos")
+))]
+fn icon_theme_base_dirs() -> Vec<PathBuf> {
+    let mut base_dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        base_dirs.push(home.join(".icons"));
+        base_dirs.push(home.join(".local/share/icons"));
+    }
+    base_dirs.push(PathBuf::from("/usr/local/share/icons"));
+    base_dirs.push(PathBuf::from("/usr/share/icons"));
+    base_dirs
+}
+
+/// The user's active GTK icon theme name (`gsettings get
+/// org.gnome.desktop.interface icon-theme`), unquoted. `None` when
+/// `gsettings` is missing, fails, or the desktop simply doesn't use it
+/// (not every freedesktop session is GNOME-derived) — the caller falls
+/// back to `hicolor` either way.
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    any(feature = "tui", feature = "gtk", feature = "macos")
+))]
+fn active_icon_theme_name() -> Option<String> {
+    let output = std::process::Command::new("gsettings")
+        .arg("get")
+        .arg("org.gnome.desktop.interface")
+        .arg("icon-theme")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let name = text.trim().trim_matches('\'').trim_matches('"').trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// `index.theme`'s content for `theme`, read from the first `base_dirs`
+/// entry that has it — a theme's own files are expected to live under
+/// one base dir, so the first hit is authoritative.
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    any(feature = "tui", feature = "gtk", feature = "macos")
+))]
+fn read_theme_index(base_dirs: &[PathBuf], theme: &str) -> Option<String> {
+    base_dirs
+        .iter()
+        .find_map(|base| std::fs::read_to_string(base.join(theme).join("index.theme")).ok())
+}
+
+/// The value of `key=` inside `index.theme` text's `[section]` block, the
+/// minimal bit of the desktop entry / INI format this module's lookups
+/// need (`Inherits=` from `[Icon Theme]`, `Size=`/`Context=` from each
+/// directory's own section).
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    any(feature = "tui", feature = "gtk", feature = "macos")
+))]
+fn index_theme_value(index_text: &str, section: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    let mut in_section = false;
+    for line in index_text.lines() {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_section = name == section;
+            continue;
+        }
+        if in_section {
+            if let Some(value) = line.strip_prefix(&prefix) {
+                return Some(value.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The theme's own search chain, per the icon theme specification's
+/// inheritance rule: `theme` first, then each theme named in its
+/// `Inherits=` line (recursively), skipping a theme already visited so a
+/// cyclic `Inherits=` can't loop forever. `hicolor` — the one theme every
+/// freedesktop-compliant desktop ships — is appended at the end when the
+/// chain doesn't already reach it, so a theme with no (or an unresolved)
+/// `Inherits=` still falls back to it.
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    any(feature = "tui", feature = "gtk", feature = "macos")
+))]
+fn icon_theme_search_chain(base_dirs: &[PathBuf], start: &str) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![start.to_string()];
+    while let Some(theme) = stack.pop() {
+        if !seen.insert(theme.clone()) {
+            continue;
+        }
+        chain.push(theme.clone());
+        if let Some(index_text) = read_theme_index(base_dirs, &theme) {
+            if let Some(inherits) = index_theme_value(&index_text, "Icon Theme", "Inherits") {
+                let parents: Vec<String> = inherits
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                // Pushed in reverse so the first-listed parent is popped
+                // (and therefore searched) first.
+                for parent in parents.into_iter().rev() {
+                    stack.push(parent);
+                }
+            }
+        }
+    }
+    if !chain.iter().any(|theme| theme == "hicolor") {
+        chain.push("hicolor".to_string());
+    }
+    chain
+}
+
+/// `theme`'s own `Directories=` list from its `index.theme`, each paired
+/// with that subdirectory's own `Size=` — the layout a theme actually
+/// declares (hicolor nests `<size>/<context>/`, Mint-X nests
+/// `<context>/<size>/`; both are just entries in this list) rather than a
+/// layout this module assumes. Sorted by distance from `size` so the
+/// closest bucket is tried first.
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    any(feature = "tui", feature = "gtk", feature = "macos")
+))]
+fn theme_directories_by_distance(index_text: &str, size: u32) -> Vec<String> {
+    let Some(directories) = index_theme_value(index_text, "Icon Theme", "Directories") else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(String, u32)> = directories
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .filter_map(|name| {
+            let dir_size = index_theme_value(index_text, name, "Size")?
+                .parse::<u32>()
+                .ok()?;
+            Some((name.to_string(), dir_size))
+        })
+        .collect();
+    entries.sort_by_key(|(_, dir_size)| (i64::from(*dir_size) - i64::from(size)).abs());
+    entries.into_iter().map(|(name, _)| name).collect()
+}
+
+/// Searches the user's active icon theme — and, failing that, every
+/// theme it inherits from down to `hicolor` — for a PNG matching one of
+/// `names`, per the icon theme specification's lookup algorithm. Only
+/// PNG is considered: an SVG-only hit would need a rasterizer this crate
+/// doesn't carry, so it is skipped in favor of the caller's own
+/// `Unsupported` degrade rather than silently returning nothing better
+/// explained.
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    any(feature = "tui", feature = "gtk", feature = "macos")
+))]
+fn themed_icon_png(names: &[String], size: u32) -> Option<Vec<u8>> {
     if names.is_empty() {
         return None;
     }
 
-    let mut base_dirs = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        base_dirs.push(PathBuf::from(home).join(".local/share/icons"));
-    }
-    base_dirs.push(PathBuf::from("/usr/local/share/icons"));
-    base_dirs.push(PathBuf::from("/usr/share/icons"));
-
-    let mut sizes = [16u32, 22, 24, 32, 48, 64, 96, 128, 256];
-    sizes.sort_by_key(|&candidate| (i64::from(candidate) - i64::from(size)).abs());
-
-    for base in &base_dirs {
-        let theme_dir = base.join("hicolor");
-        for candidate_size in sizes {
-            for context in ["mimetypes", "places", "devices", "apps"] {
-                let dir = theme_dir
-                    .join(format!("{candidate_size}x{candidate_size}"))
-                    .join(context);
+    let base_dirs = icon_theme_base_dirs();
+    let start = active_icon_theme_name().unwrap_or_else(|| "hicolor".to_string());
+    for theme in icon_theme_search_chain(&base_dirs, &start) {
+        let Some(index_text) = read_theme_index(&base_dirs, &theme) else {
+            continue;
+        };
+        let directories = theme_directories_by_distance(&index_text, size);
+        for base in &base_dirs {
+            for directory in &directories {
+                let dir = base.join(&theme).join(directory);
                 for name in names {
                     if let Ok(bytes) = std::fs::read(dir.join(format!("{name}.png"))) {
                         if !bytes.is_empty() {
@@ -371,7 +569,11 @@ fn hicolor_icon_png(names: &[String], size: u32) -> Option<Vec<u8>> {
 /// cache miss here means "nothing has thumbnailed this file yet", not
 /// "this file has no thumbnail" — the caller's secondary `gio info` leg
 /// and, failing that, an honest `Unsupported` cover that case.
-#[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    any(feature = "tui", feature = "gtk", feature = "macos")
+))]
 fn freedesktop_cached_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
     let uri = super::reveal::path_to_file_uri(path)?;
     let digest = md5_hex(uri.as_bytes());
@@ -393,7 +595,11 @@ fn freedesktop_cached_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
 /// [`super::reveal::path_to_file_uri`]'s percent-encoding is: a small,
 /// fully-specified, easily test-vector-checked algorithm, same posture
 /// as that function's own doc.
-#[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    any(feature = "tui", feature = "gtk", feature = "macos")
+))]
 fn md5_hex(input: &[u8]) -> String {
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
@@ -501,8 +707,40 @@ mod tests {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
-    fn hicolor_icon_png_returns_none_for_no_candidate_names() {
-        assert_eq!(hicolor_icon_png(&[], 32), None);
+    fn themed_icon_png_returns_none_for_no_candidate_names() {
+        assert_eq!(themed_icon_png(&[], 32), None);
+    }
+
+    /// `icon_theme_search_chain` always reaches `hicolor`, even for a
+    /// theme name that resolves to no `index.theme` at all (an
+    /// unconfigured desktop, or a theme name this host doesn't have
+    /// installed) — the specification's required final fallback.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn icon_theme_search_chain_always_reaches_hicolor() {
+        let base_dirs = icon_theme_base_dirs();
+        let chain = icon_theme_search_chain(&base_dirs, "quadraui-3103-no-such-theme");
+        assert_eq!(chain.last().map(String::as_str), Some("hicolor"));
+    }
+
+    /// `index_theme_value` reads a specific `[section]`'s `key=value`
+    /// line and ignores same-named keys in other sections — the exact
+    /// shape `icon_theme_search_chain`/`theme_directories_by_distance`
+    /// depend on to not confuse `[Icon Theme]`'s `Inherits=` with some
+    /// directory section's own unrelated keys.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn index_theme_value_reads_only_the_named_section() {
+        let text = "[Icon Theme]\nInherits=Adwaita,hicolor\n\n[16x16/mimetypes]\nSize=16\nContext=MimeTypes\n";
+        assert_eq!(
+            index_theme_value(text, "Icon Theme", "Inherits").as_deref(),
+            Some("Adwaita,hicolor")
+        );
+        assert_eq!(
+            index_theme_value(text, "16x16/mimetypes", "Size").as_deref(),
+            Some("16")
+        );
+        assert_eq!(index_theme_value(text, "16x16/mimetypes", "Inherits"), None);
     }
 
     /// Real end-to-end exercise of the `qlmanage` leg. Quick Look needs a
@@ -551,16 +789,54 @@ mod tests {
         }
     }
 
-    /// Real end-to-end exercise of the `gio info` + on-disk `hicolor`
-    /// theme leg, the Linux/BSD counterpart to
+    /// Whether any installed icon theme under [`icon_theme_base_dirs`]
+    /// has a PNG named after one of `names` anywhere in its tree — a
+    /// generic check that ignores which theme is active, used only to
+    /// tell a genuinely icon-less host (no `gio`, or a minimal container
+    /// with no icon theme data installed at all) apart from a host that
+    /// *does* have the data but [`themed_icon_png`]'s theme/inheritance
+    /// walk failed to find it, which is the bug this test guards against.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn any_installed_theme_has_icon(names: &[String]) -> bool {
+        fn walk(dir: &Path, names: &[String], depth: u32) -> bool {
+            if depth > 4 {
+                return false;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if walk(&path, names, depth + 1) {
+                        return true;
+                    }
+                } else if path.extension().is_some_and(|ext| ext == "png") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if names.iter().any(|name| name == stem) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+
+        icon_theme_base_dirs()
+            .iter()
+            .any(|base| walk(base, names, 0))
+    }
+
+    /// Real end-to-end exercise of the `gio info` + active-icon-theme
+    /// leg, the Linux/BSD counterpart to
     /// [`icon_for_path_of_a_txt_file_returns_real_nonempty_png_bytes`]
-    /// above. Whether a bare `.txt` file resolves to a themed icon
-    /// depends on the `gio` CLI tool and a populated `hicolor` theme
-    /// both being present on the host — true on a desktop-flavored CI
-    /// image, not guaranteed on a minimal container — so a miss skips
-    /// rather than fails, the same posture
-    /// `gtk::services::clipboard_image_html_file_list_and_clear_round_trip`
-    /// takes for a headless display session.
+    /// above. A host with no `gio` CLI tool and no icon theme data at
+    /// all (a minimal container) has nothing to test against, so that
+    /// case skips. But once `gio` reports themed-icon candidate names
+    /// *and* one of them exists as a PNG somewhere under an installed
+    /// theme, [`icon_for_path`] must find it — an `Unsupported` result
+    /// in that case is a real miss in the theme/inheritance walk, not an
+    /// environment gap, so it fails rather than skips.
     #[cfg(all(unix, not(target_os = "macos")))]
     #[allow(clippy::print_stderr)]
     #[test]
@@ -569,12 +845,24 @@ mod tests {
         let file = dir.path().join("quadraui-3103-c.txt");
         std::fs::write(&file, b"hello, file icons").expect("write fixture");
 
+        let Some(raw) = gio_info_attribute(&file, "standard::icon") else {
+            eprintln!("skipping: no `gio` CLI tool in this environment");
+            return;
+        };
+        let names = themed_icon_candidate_names(&raw);
+        let icon_installed = any_installed_theme_has_icon(&names);
+
         match icon_for_path(&file, 64) {
             Ok(ImageSource::Bytes(bytes)) => {
                 assert!(!bytes.is_empty(), "expected non-empty themed PNG bytes")
             }
-            Err(BackendError::Unsupported) => eprintln!(
-                "skipping: no `gio` CLI tool or no matching hicolor icon in this environment"
+            Err(BackendError::Unsupported) if !icon_installed => {
+                eprintln!("skipping: no installed icon theme has any of {names:?} on this host")
+            }
+            Err(BackendError::Unsupported) => panic!(
+                "gio reported candidate names {names:?} and an installed theme has one of \
+                 them, but icon_for_path still returned Unsupported — the active theme's \
+                 index.theme Directories=/Inherits= walk missed it"
             ),
             other => panic!("unexpected result: {other:?}"),
         }

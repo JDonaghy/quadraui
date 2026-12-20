@@ -76,9 +76,10 @@
 //!   note.
 //! - **`icon_for_path`/`thumbnail_for_path`** → both delegate to
 //!   [`crate::desktop::icon_for_path`]/[`crate::desktop::
-//!   thumbnail_for_path`] — `qlmanage -t`, Quick Look's CLI front end,
-//!   the same call `tui::services`'s degrade makes. See that function's
-//!   own doc for the full story and the Windows gap.
+//!   thumbnail_for_path`] — `qlmanage -t`, Quick Look's CLI front end
+//!   (with `-i` for the type-icon case), the same calls `tui::services`'s
+//!   degrade makes. See that function's own doc for the full story and
+//!   the Windows gap.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -982,16 +983,18 @@ impl PlatformServices for MacPlatformServices {
         Ok(Point::new(p.x as f32, p.y as f32))
     }
 
-    /// [`crate::desktop::icon_for_path`] — `qlmanage -t`, Quick Look's
-    /// CLI front end, the same call `tui::services`'s degrade makes. See
-    /// that function's own doc for the full story and the Windows gap.
+    /// [`crate::desktop::icon_for_path`] — `qlmanage -t -i`, Quick
+    /// Look's CLI front end asked for the file type's icon rather than a
+    /// content preview, the same call `tui::services`'s degrade makes.
+    /// See that function's own doc for the full story and the Windows
+    /// gap.
     fn icon_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
         crate::desktop::icon_for_path(path, size)
     }
 
-    /// [`crate::desktop::thumbnail_for_path`] — `qlmanage -t` (content
-    /// and type icon are the same Quick Look call). See that function's
-    /// own doc for the full story and the Windows gap.
+    /// [`crate::desktop::thumbnail_for_path`] — `qlmanage -t`, Quick
+    /// Look's CLI front end asked for a real content preview. See that
+    /// function's own doc for the full story and the Windows gap.
     fn thumbnail_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
         crate::desktop::thumbnail_for_path(path, size)
     }

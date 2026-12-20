@@ -23,10 +23,10 @@
 //! `icon_for_path`/`thumbnail_for_path` delegate to
 //! [`crate::desktop::icon_for_path`]/[`crate::desktop::
 //! thumbnail_for_path`] — the `gio` CLI tool's themed-icon-name
-//! resolution against the on-disk `hicolor` icon theme, and the
-//! freedesktop.org thumbnail cache, the same calls `tui::services`'s
-//! degrade makes. See that function's own doc for the full story and
-//! the Windows gap.
+//! resolution against the active GTK icon theme (walking its inherited
+//! themes down to `hicolor`), and the freedesktop.org thumbnail cache,
+//! the same calls `tui::services`'s degrade makes. See that function's
+//! own doc for the full story and the Windows gap.
 //!
 //! ## Notifications
 //!
@@ -750,9 +750,10 @@ impl PlatformServices for GtkPlatformServices {
     }
 
     /// [`crate::desktop::icon_for_path`] — the `gio` CLI tool's
-    /// themed-icon-name resolution against the on-disk `hicolor` icon
-    /// theme, the same call `tui::services`'s degrade makes. See that
-    /// function's own doc for the full story and the Windows gap.
+    /// themed-icon-name resolution against the active GTK icon theme
+    /// (walking its inherited themes down to `hicolor`), the same call
+    /// `tui::services`'s degrade makes. See that function's own doc for
+    /// the full story and the Windows gap.
     fn icon_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
         crate::desktop::icon_for_path(path, size)
     }

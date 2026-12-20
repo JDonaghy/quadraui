@@ -110,8 +110,9 @@
 //! [`panic_report`] (caught-panic reporting dedup for the two backends
 //! that hand Rust callbacks to a non-unwinding C ABI), and
 //! [`file_icons`] (`icon_for_path`/`thumbnail_for_path` — Quick Look's
-//! CLI front end on macOS, `gio`/the on-disk `hicolor` icon theme and
-//! the freedesktop thumbnail cache on Linux/BSD).
+//! CLI front end on macOS, `gio`/the user's active GTK icon theme (and
+//! the themes it inherits from, down to `hicolor`) and the freedesktop
+//! thumbnail cache on Linux/BSD).
 //!
 //! [`crate::desktop`] re-exports every `pub(crate)` item here at its
 //! historical `crate::desktop::X` path, so every existing call site
