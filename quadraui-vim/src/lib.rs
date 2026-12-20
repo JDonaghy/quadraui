@@ -77,6 +77,7 @@ mod addsub;
 pub mod digraphs;
 mod engine;
 mod insert;
+mod macros;
 mod marks;
 pub mod motion;
 mod operator;

@@ -120,9 +120,8 @@ const AREAS: &[(&str, &str)] = &[
 /// wholesale rather than silently. An area leaves this list once enough of
 /// its grammar exists for the fixtures to run; [`KNOWN_DEVIATIONS`] then
 /// covers whatever still deviates.
-const EXPECTED_UNSUPPORTED_AREAS: &[&str] = &[
-    "abbrev", "bool_opt", "ex", "fold", "mac", "map", "misc", "opt",
-];
+const EXPECTED_UNSUPPORTED_AREAS: &[&str] =
+    &["abbrev", "bool_opt", "ex", "fold", "map", "misc", "opt"];
 
 /// Individual cases run (and must pass) despite their area being on
 /// [`EXPECTED_UNSUPPORTED_AREAS`] — verified by hand against this crate's
@@ -347,6 +346,16 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // corpus, not a new one.
     // ---------------------------------------------------------------
     // ---------------------------------------------------------------
+    // `mac`: macros (`q`/`@`/`@@`, this issue's own area).
+    // ---------------------------------------------------------------
+
+    // A macro containing `:s/a/b/<CR>` — this crate forwards `:`-command
+    // text verbatim as `Effect::HostCommand` rather than running an ex
+    // layer (`:h :s`), same gap as `undo:u after :%s cursor`; nothing
+    // substitutes either live or replayed from a macro.
+    ("mac", "mac:macro with :s"),
+    // ---------------------------------------------------------------
+    // ---------------------------------------------------------------
     // `mark`: marks, the jump list and the change list (this issue's own
     // area). Every failure here falls into a gap this crate already
     // deviates on elsewhere in the corpus, not a new one.
@@ -464,10 +473,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // verbatim as `Effect::HostCommand` rather than running an ex layer
     // (`:h :s`), so nothing happens for `u` to undo.
     ("undo", "undo:u after :%s cursor"),
-    // Macros (`q`/`@`) — the `mac` area above is still unimplemented; `u`
-    // only ever sees whichever edit (if any) a macro replay would
-    // otherwise have made.
-    ("undo", "undo:u after macro"),
     // `g-`/`g+` (undo-tree time travel) are a different pair of commands
     // from `u`/`Ctrl-R`/`U` this issue lists, and need the branching
     // undo tree `quadraui_editor::document::undo` doesn't build yet — a
