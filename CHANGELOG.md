@@ -61,6 +61,122 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-20
+### Added
+- `quadraui_text::RegisterStore` gains `set_register_blockwise` and
+  `is_register_blockwise`, default methods that fall back to a charwise
+  write and no flag, so existing stores keep compiling (#1942).
+  `quadraui-vim` uses them for Visual mode: a `Ctrl-V` yank/delete/change
+  records a blockwise register, and `p`/`P` (Normal and over a Visual
+  selection) put it back as a block, padding short rows and growing the
+  buffer past its end. Visual operators now report `Effect::ModeChanged`
+  when they leave Visual mode, and `j`/`k` in Visual mode can rest one past
+  a shorter line's last character so a block keeps its column.
+- `PlatformServices::icon_for_path`/`thumbnail_for_path` (#3103): the TUI,
+  macOS and GTK backends now answer both for real instead of the trait's
+  default `Unsupported` — `qlmanage -t` on macOS (Quick Look's CLI
+  thumbnail/icon generator), the `gio` CLI tool plus the user's active
+  GTK icon theme (walking its `index.theme` `Inherits=` chain down to
+  `hicolor`) and the freedesktop.org thumbnail cache on Linux/BSD, cached
+  per `(path, size, mtime)`. Exposed as module-level, app-less functions —
+  Python's `quadraui.icon_for_path`/`thumbnail_for_path` (returning
+  `bytes | None`, releasing the GIL) and Node's `iconForPath`/
+  `thumbnailForPath` (returning a `Promise<Buffer | null>`, run on napi's
+  libuv thread pool) — rather than `QuiApp` methods, since the lookup
+  needs no live app/backend and a binding's app handle is thread-confined;
+  both call straight through to the new `quadraui::file_icons` free
+  functions via `quadraui-binding-core::icon_for_path`/`thumbnail_for_path`.
+  Windows (`SHGetFileInfoW`/`IShellItemImageFactory`) remains a follow-on —
+  that FFI needs a correctness check against a real Windows host this
+  crate's non-Windows CI can't give.
+- `quadraui-vim` gains macros: `q{reg}` records keystrokes into a register
+  (`q{A-Z}` appends), `q` stops, `@{reg}` replays it and `@@` repeats
+  whichever register was last played, both with a count (#3495). A
+  macro's register holds its keys as plain text — a raw control byte for
+  Escape/Enter/Tab/Backspace/Delete and a private-use-area sentinel for
+  the arrows/Home/End/Page Up/Page Down — so `"ap` pastes a recorded
+  macro's literal keys and a host's own `:let @a = "..."` plays back the
+  same way. A macro invocation (including a recursive or self-modifying
+  one) aborts the rest of itself and any outstanding count the moment a
+  replayed key fails to do anything, the same way Vim's own
+  bell-on-failure does.
+- `macos::run::RunConfig::single_instance` (#3529): opt in via
+  `with_single_instance(true)` to forward a second plain-terminal launch's
+  `argv` to the already-running instance instead of opening a second
+  window. Mirrors `win::run::RunConfig::single_instance`'s `WM_COPYDATA`
+  shape with what macOS offers instead: a Unix-domain socket bound
+  exclusively at a path keyed off `RunConfig::title`, decoded on the
+  receiving end through `classify_open_args` and dispatched as
+  `UiEvent::OpenRequested` via `QuadraAppDelegate::dispatch_open_requested`.
+  Defaults to `false`, reproducing every pre-existing launch unchanged.
+- `EditorInput::place`, `EditorInput::select_word`, and `EditorInput::scroll`
+  construct pointer/wheel editor inputs directly, for a host with no
+  `View`/`FrameTree` of its own that drives `EditorWidget::update` from its
+  own pointer handling instead of `EditorWidget::node`'s `UiEvent` routing
+  (#3536).
+- `PlatformServices::list_handlers`/`choose_handler`/`open_with` (#3554):
+  enumerate the OS's registered handler apps for a file's type (default
+  first), show a native "Open With…" picker for one, and open a file with
+  a specific handler by id — the seam a file manager's "Open With ▸"
+  submenu needs. Real on TUI for freedesktop.org-Unix (Linux/BSD), via the
+  `xdg-mime`/`gio` CLIs; `Err(BackendError::Unsupported)` on macOS and
+  Windows under a terminal, and on every other in-tree backend, until a
+  native handler-registry lookup lands there too.
+- `EditorWidget::from_shared_session`/`EditorWidget::shared_session` (#3556):
+  a shared/Rc-based constructor so two widgets can alias one
+  `quadraui_editor::Editor` session (and so the same documents, registers
+  and global marks) instead of each owning a separate one — e.g. a split
+  view of one buffer, or a minimap pane next to its main editor. Backing
+  change: `EditorWidget::session`/`session_mut` now return
+  `Ref`/`RefMut` guards (from `std::cell`) instead of plain references,
+  and `EditorWidget::selections`/`mode_label` change shape to match
+  (`selections` returns `Option<Ref<'_, Selections>>`; `mode_label`
+  returns an owned `String`) — a caller chaining straight into a method
+  on the result is unaffected; one binding both sides of a borrow and a
+  mutation needs to drop the guard first.
+- `Toolbar::hovered_group_child`/`Toolbar::focused_group_child` let a host
+  that drives this widget directly (no `Interactive` routing) name a
+  `ToolbarButton::Group` child by `(group's own index, child's index)` and
+  have it paint hovered or keyboard-focused, on both the TUI cell painter
+  and the GTK/macOS/Win-GUI pixel painters (#3557).
+- `PlatformServices::icon_for_path`/`thumbnail_for_path` (#3568): Win-GUI
+  now answers both for real too, closing out the last backend still on
+  the trait's default `Unsupported` — `SHGetFileInfoW(SHGFI_ICON)` for
+  the generic by-type icon, `IShellItemImageFactory::GetImage
+  (SIIGBF_THUMBNAILONLY)` for a real content preview via whichever
+  `IThumbnailProvider` is registered for that content type, both decoded
+  from the returned `HICON`/`HBITMAP` to RGBA through GDI's
+  `GetIconInfo`/`GetDIBits` and PNG-encoded with the `image` crate.
+  `crate::file_icons::icon_for_path`/`thumbnail_for_path` — the entry
+  point `quadraui-binding-core`'s off-UI-thread Python/Node path actually
+  calls — now forward to these on Windows too, instead of only on
+  `tui`/`macos`/`gtk`.
+
+### Changed
+- `TreeTableController::move_selection_by`/`move_selection_to_edge` take a new
+  `extend: bool` argument (#3510): `Shift`+arrow in `SelectionMode::Multi` now
+  grows the multi-selection by range instead of replacing it, reported as
+  `TreeTableControllerEvent::SelectionSet`, and a plain arrow with an active
+  multi-selection collapses it onto the cursor instead of reporting nothing.
+  The same fix applies to `TreeTable`'s own keyboard handling driven through
+  `TreeTableController::handle`.
+
+### Fixed
+- `EditorWidget::descriptor` now wraps at the `Rect` bounds it's given when
+  that `Rect` carries a real, nonzero size, instead of always falling back
+  to the view's last-reported viewport width (#3563): a TUI host that
+  already knows the character-cell bounds it's about to render at — the
+  first frame, or the one right after a resize, before the usual
+  `EditorWidget::update`/`EditorWidget::set_viewport_size` round trip
+  reports the new size back — no longer wraps one frame late at the view's
+  stale or default 80-column width. A `Rect::default()`
+  (`EditorWidget::node`'s own call, which has no size to give yet) keeps
+  falling back to the view's own reported size exactly as before. Added
+  `EditorWidget::descriptor_at`, the same fix for a GTK/macOS/Win host,
+  where `Editor::rect` is pixel-space: it takes the backend's own
+  `cell_width`/`line_height` and converts the pixel rect to rows/columns
+  before wrapping, instead of treating pixels as cells.
+
 ## [0.21.0] - 2026-12-19
 ### Added
 - `quadraui-vim` now implements the `[count]["x]operator[count]motion`

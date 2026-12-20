@@ -9,6 +9,8 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+
+## [0.22.0] - 2026-12-20
 ### Added
 
 - `QuiApp`/`QuiAppActions` gain `list_handlers(path)`, `choose_handler(path)` and `open_with(path, handler_id)`: enumerate the OS's registered handler apps for a file's type (default first, as `{"id": str, "name": str, "is_default": bool}` dicts), show a native "Open With…" picker for one, and open a file with a specific handler by id. Real on the headless `TuiBackend` for freedesktop.org-Unix (Linux/BSD) via the `xdg-mime`/`gio` CLIs; raises `InternalError` wrapping `Unsupported` on macOS and Windows (#3554).
