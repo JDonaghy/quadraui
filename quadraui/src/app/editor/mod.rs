@@ -693,7 +693,12 @@ impl EditorWidget {
 
     /// Swaps the keymap, keeping the selections and closing whatever the
     /// outgoing keymap left open (a vim Insert session's undo group).
+    /// Drops any chord [`Self::pending_mapping_keys`] is mid-way through
+    /// buffering: it was resolved against the outgoing keymap's modes, and
+    /// replaying it through the new keymap would run keys it never saw
+    /// pressed.
     pub fn set_keymap(&mut self, keymap: Box<dyn Keymap>) {
+        self.pending_mapping_keys.clear();
         let mut host = self.new_host();
         self.session
             .borrow_mut()
@@ -798,14 +803,17 @@ impl EditorWidget {
                 self.dispatch_key(key, mods)
             }
             InputKind::Place { line, col, extend } => {
+                self.pending_mapping_keys.clear();
                 self.place_cursor(line, col, extend);
                 Vec::new()
             }
             InputKind::SelectWord { line, col, extend } => {
+                self.pending_mapping_keys.clear();
                 self.select_word(line, col, extend);
                 Vec::new()
             }
             InputKind::Scroll { lines } => {
+                self.pending_mapping_keys.clear();
                 self.scroll_by(lines);
                 return Vec::new();
             }
@@ -3332,6 +3340,53 @@ mod tests {
         assert_eq!(ed.prompt_kind(), None, "the built-in trigger is off");
         ed.open_command_line();
         assert_eq!(ed.prompt_kind(), Some(PromptKind::Command));
+    }
+
+    #[test]
+    fn a_click_between_a_mappings_keys_drops_the_pending_chord() {
+        // `gw` is mapped to `:d` (delete the cursor's line). Pressing `g`
+        // alone leaves it a strict prefix -- `Resolution::Pending` -- so
+        // it never reaches the vim engine at all; it only sits in
+        // `EditorWidget::pending_mapping_keys` waiting for a second key.
+        let mut ed = EditorWidget::vim("e", "line one\nline two");
+        ed.run_command_line(":map n gw :d");
+        ed.update(key('g'));
+        assert_eq!(
+            ed.text(),
+            "line one\nline two",
+            "g alone must not have run anything yet"
+        );
+
+        // A click moves the cursor to the second line without ever
+        // going through `dispatch_key`. It must drop the buffered `g`:
+        // completing it with `w` afterwards is two unrelated key
+        // presses with a pointer action in between, not the `gw` chord.
+        ed.update(EditorInput::place(1, 0, false));
+        ed.update(key('w'));
+        assert_eq!(
+            ed.text(),
+            "line one\nline two",
+            "the stale g must not combine with the later w to run :d \
+             against whatever line the click landed on"
+        );
+    }
+
+    #[test]
+    fn switching_keymap_mid_chord_drops_the_pending_chord() {
+        // Same `gw` mapping, but the chord is interrupted by a keymap
+        // switch instead of a click: the buffered `g` was resolved
+        // against vim's own Normal mode, and must not survive into a
+        // keymap that never saw it pressed.
+        let mut ed = EditorWidget::vim("e", "line one\nline two");
+        ed.run_command_line(":map n gw :d");
+        ed.update(key('g'));
+        ed.set_keymap(Box::new(VimKeymap::new(Default::default())));
+        ed.update(key('w'));
+        assert_eq!(
+            ed.text(),
+            "line one\nline two",
+            "the stale g must not combine with w across a keymap swap"
+        );
     }
 
     #[cfg(feature = "syntax")]
