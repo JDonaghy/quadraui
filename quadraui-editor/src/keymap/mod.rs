@@ -15,6 +15,8 @@
 //! view's own `Selections` (not either engine's) is what survives the
 //! swap.
 
+pub mod mapping;
+
 use quadraui_edit::EditEngine;
 use quadraui_text::{Effect, Key, Modifiers, Selections};
 use quadraui_vim::VimEngine;
