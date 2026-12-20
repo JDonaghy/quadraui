@@ -652,9 +652,9 @@ pub use primitives::canvas::{
     Canvas, CanvasCursor, CanvasHit, CanvasLayout, CanvasRegion, CanvasState, DrawOp,
 };
 pub use primitives::cell_grid::{
-    column_letters, Cell, CellAlign, CellColumnWidth, CellEditMode, CellGrid, CellGridEvent,
-    CellGridHit, CellGridLayout, CellGridPrimitiveLayout, CellGridState, CellKind, CellStyle,
-    CellsWindow, ResolvedSpan,
+    column_letters, Cell, CellAlign, CellColumnWidth, CellEditKeymap, CellEditMode, CellGrid,
+    CellGridEvent, CellGridHit, CellGridLayout, CellGridPrimitiveLayout, CellGridState, CellKind,
+    CellStyle, CellsWindow, ResolvedSpan,
 };
 pub use primitives::chart::{
     Chart, ChartEvent, ChartHit, ChartKind, ChartLayout, ChartMeasure, ChartPrimitiveLayout,
