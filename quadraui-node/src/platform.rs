@@ -630,6 +630,43 @@ impl QuiApp {
         })
     }
 
+    /// The OS's own by-type icon for `path`, as PNG bytes, square edge
+    /// length `sizePx` device-independent pixels --
+    /// [`quadraui_binding_core::services::icon_for_path`]. Returns `null`
+    /// rather than throwing when this backend has no icon for the file:
+    /// "nothing to show" is this call's ordinary outcome, not an error a
+    /// caller needs to catch separately from "here it is".
+    #[napi(js_name = "iconForPath")]
+    pub fn icon_for_path(
+        &mut self,
+        env: Env,
+        path: String,
+        size_px: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        self.check_not_live()?;
+        self.guarded(env, |app| {
+            icon_for_path(app.driver.backend().services(), &path, size_px)
+                .map_err(|err| service_error_to_napi("iconForPath", err))
+        })
+    }
+
+    /// A content preview of `path`, as PNG bytes --
+    /// [`quadraui_binding_core::services::thumbnail_for_path`]. Same
+    /// `null`-on-"nothing available" shape as [`Self::icon_for_path`].
+    #[napi(js_name = "thumbnailForPath")]
+    pub fn thumbnail_for_path(
+        &mut self,
+        env: Env,
+        path: String,
+        size_px: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        self.check_not_live()?;
+        self.guarded(env, |app| {
+            thumbnail_for_path(app.driver.backend().services(), &path, size_px)
+                .map_err(|err| service_error_to_napi("thumbnailForPath", err))
+        })
+    }
+
     // ─── Window document state, tray & pointer cursor ───────────────────
     //
     // Every method below resolves `WindowControl`/`TrayService` off this
