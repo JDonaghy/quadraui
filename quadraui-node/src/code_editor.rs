@@ -26,6 +26,8 @@
 //! acceptance bar (type, undo, Alt-M mode switch, `:s`, `:w`) is
 //! keyboard-only, so this binding is too.
 
+use std::cell::RefMut;
+
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use serde_json::{json, Value as JsonValue};
@@ -114,9 +116,9 @@ fn doc_id_of(widget: &EditorWidget) -> Option<DocumentId> {
 
 /// The document `widget`'s session view shows, mutably — see
 /// [`doc_id_of`] for when this is `None`.
-fn document_mut(widget: &mut EditorWidget) -> Option<&mut Document> {
+fn document_mut(widget: &mut EditorWidget) -> Option<RefMut<'_, Document>> {
     let doc_id = doc_id_of(widget)?;
-    widget.session_mut().document_mut(doc_id)
+    RefMut::filter_map(widget.session_mut(), |s| s.document_mut(doc_id)).ok()
 }
 
 /// The LSP-style language id (`"rust"`, `"sql"`, …) of whatever
@@ -227,7 +229,7 @@ impl CodeEditorHandle {
     #[napi(js_name = "setLanguage")]
     pub fn set_language(&mut self, language: Option<String>) -> Result<()> {
         let resolved = language.as_deref().map(resolve_language).transpose()?;
-        let Some(doc) = document_mut(&mut self.widget) else {
+        let Some(mut doc) = document_mut(&mut self.widget) else {
             return Ok(());
         };
         let current = doc.syntax().map(|syntax| syntax.language());
@@ -409,11 +411,10 @@ mod tests {
         handle
             .set_language(Some("py".to_string()))
             .expect("py is a known alias");
-        let full_parses_after_first = document_mut(&mut handle.widget)
-            .and_then(|doc| doc.syntax())
-            .expect("attach_syntax ran")
-            .stats()
-            .full_parses;
+        let full_parses_after_first = {
+            let doc = document_mut(&mut handle.widget).expect("doc still open");
+            doc.syntax().expect("attach_syntax ran").stats().full_parses
+        };
         assert_eq!(
             full_parses_after_first, 1,
             "the first set_language call attaches a fresh Syntax, so exactly one full parse"
@@ -422,11 +423,13 @@ mod tests {
         handle
             .set_language(Some("python".to_string()))
             .expect("python is py's canonical id");
-        let full_parses_after_second = document_mut(&mut handle.widget)
-            .and_then(|doc| doc.syntax())
-            .expect("syntax is still attached")
-            .stats()
-            .full_parses;
+        let full_parses_after_second = {
+            let doc = document_mut(&mut handle.widget).expect("doc still open");
+            doc.syntax()
+                .expect("syntax is still attached")
+                .stats()
+                .full_parses
+        };
         assert_eq!(
             full_parses_after_second, full_parses_after_first,
             "a second call naming an equivalent alias for the same resolved language must not \
@@ -439,13 +442,14 @@ mod tests {
         handle
             .set_language(Some("sql".to_string()))
             .expect("sql is a known language");
-        let syntax_after_switch = document_mut(&mut handle.widget)
-            .and_then(|doc| doc.syntax())
-            .expect("syntax is still attached");
-        assert_eq!(syntax_after_switch.language(), SyntaxLanguage::Sql);
+        let (language_after_switch, full_parses_after_switch) = {
+            let doc = document_mut(&mut handle.widget).expect("doc still open");
+            let syntax = doc.syntax().expect("syntax is still attached");
+            (syntax.language(), syntax.stats().full_parses)
+        };
+        assert_eq!(language_after_switch, SyntaxLanguage::Sql);
         assert_eq!(
-            syntax_after_switch.stats().full_parses,
-            1,
+            full_parses_after_switch, 1,
             "switching to a different language attaches a fresh Syntax with one full parse"
         );
     }
