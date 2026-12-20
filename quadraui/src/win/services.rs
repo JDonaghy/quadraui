@@ -2719,11 +2719,24 @@ fn wants_large_icon(size: u32) -> bool {
 /// every backend. `path` must exist: unlike `SHGFI_USEFILEATTRIBUTES`'s
 /// synthetic-attributes mode, a real lookup needs the file on disk to
 /// pick its actual registered handler.
+///
+/// `SHGetFileInfoW`'s own remarks require COM to be initialized on the
+/// calling thread first — shell icon handlers can rely on it being up —
+/// so this calls [`ensure_com_initialized`] before anything else, same as
+/// [`win_thumbnail_for_path`] and the file-dialog/message-dialog calls
+/// elsewhere in this module. `crate::file_icons::icon_for_path` calls this
+/// from a worker thread spawned fresh for the call (see that module's own
+/// doc), which otherwise never initializes COM at all.
+///
+/// `pub(crate)`, not private: `crate::file_icons::icon_for_path` calls
+/// this directly on Windows — see that module's own doc for why it needs
+/// no live [`WinPlatformServices`] instance to do so.
 #[cfg(target_os = "windows")]
-fn win_icon_for_path(path: &Path, size: u32) -> ServiceResult<ImageSource> {
+pub(crate) fn win_icon_for_path(path: &Path, size: u32) -> ServiceResult<ImageSource> {
     if !path.exists() {
         return Err(BackendError::Unsupported);
     }
+    ensure_com_initialized();
     let wide = wide_nul_terminated(&path.to_string_lossy());
     let flags = SHGFI_ICON
         | if wants_large_icon(size) {
@@ -2772,8 +2785,12 @@ fn win_icon_for_path(path: &Path, size: u32) -> ServiceResult<ImageSource> {
 /// by-type icon — a file type with no registered thumbnail handler
 /// honestly reports [`BackendError::Unsupported`] instead of handing
 /// back the generic glyph twice under two different method names.
+///
+/// `pub(crate)`, not private: `crate::file_icons::thumbnail_for_path`
+/// calls this directly on Windows — see that module's own doc for why it
+/// needs no live [`WinPlatformServices`] instance to do so.
 #[cfg(target_os = "windows")]
-fn win_thumbnail_for_path(path: &Path, size: u32) -> ServiceResult<ImageSource> {
+pub(crate) fn win_thumbnail_for_path(path: &Path, size: u32) -> ServiceResult<ImageSource> {
     if !path.exists() {
         return Err(BackendError::Unsupported);
     }
@@ -2812,9 +2829,10 @@ fn win_thumbnail_for_path(path: &Path, size: u32) -> ServiceResult<ImageSource> 
     unsafe {
         let _ = DeleteObject(hbitmap.into());
     }
-    let image = image.ok_or_else(|| BackendError::PlatformFailure {
+    let mut image = image.ok_or_else(|| BackendError::PlatformFailure {
         context: "GetDIBits".to_string(),
     })?;
+    normalize_thumbnail_alpha(&mut image);
     Ok(ImageSource::Bytes(encode_png(&image)))
 }
 
@@ -2942,6 +2960,52 @@ fn hbitmap_to_rgba(hbitmap: HBITMAP) -> Option<RgbaImage> {
         height,
         pixels,
     })
+}
+
+/// Reverse premultiplied-alpha scaling on one channel:
+/// `round(c * 255 / a)`, clamped to `255` (premultiplication rounding can
+/// otherwise push the result a hair over). Only meaningful for `a` in
+/// `1..=254` — a caller leaves `a == 0` (colour is already forced `0` by
+/// premultiplication; there's nothing to recover) and `a == 255` (already
+/// the straight-alpha value) alone, same as [`normalize_thumbnail_alpha`]
+/// does.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn unpremultiply_channel(c: u8, a: u8) -> u8 {
+    (((c as u32) * 255 + (a as u32) / 2) / (a as u32)).min(255) as u8
+}
+
+/// [`win_thumbnail_for_path`]'s fix-up for [`hbitmap_to_rgba`]'s raw
+/// decode of an `IShellItemImageFactory::GetImage` bitmap:
+///
+/// - If every pixel's alpha byte is `0`, the bitmap carries no real alpha
+///   channel at all — the common case for an opaque `WTSAT_RGB` thumbnail
+///   provider (JPEG, PNG-without-alpha, …), whose 4th byte `GetDIBits`
+///   still reads back as `0`. Read as-is, every pixel would be fully
+///   transparent; this forces the whole image opaque instead, the same
+///   "no alpha data, assume opaque" fallback [`hicon_to_rgba`] applies to
+///   its own color bitmap.
+/// - Otherwise the bitmap has a real alpha channel, which `GetImage`
+///   documents as premultiplied (the shape `AlphaBlend` consumes directly)
+///   — but [`RgbaImage`] is a straight-alpha format, so every partially
+///   transparent pixel (`0 < a < 255`) has its R/G/B channels scaled back
+///   up via [`unpremultiply_channel`]. Fully opaque (`a == 255`) and fully
+///   transparent (`a == 0`) pixels need no scaling either way.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn normalize_thumbnail_alpha(image: &mut RgbaImage) {
+    if image.pixels.chunks_exact(4).all(|px| px[3] == 0) {
+        for px in image.pixels.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        return;
+    }
+    for px in image.pixels.chunks_exact_mut(4) {
+        let a = px[3];
+        if a != 0 && a != 255 {
+            px[0] = unpremultiply_channel(px[0], a);
+            px[1] = unpremultiply_channel(px[1], a);
+            px[2] = unpremultiply_channel(px[2], a);
+        }
+    }
 }
 
 /// Encode a decoded [`RgbaImage`] as PNG bytes — the
@@ -3090,6 +3154,64 @@ mod tests {
     #[test]
     fn extract_channel_zero_mask_is_zero() {
         assert_eq!(extract_channel(0xFFFF_FFFF, 0), 0);
+    }
+
+    // ── normalize_thumbnail_alpha / unpremultiply_channel ───────────────
+
+    #[test]
+    fn unpremultiply_channel_recovers_the_straight_alpha_value() {
+        // A straight-alpha (200, 100, 50) pixel at alpha=128, premultiplied
+        // down to (round(200*128/255), round(100*128/255), round(50*128/255))
+        // = (100, 50, 25), should scale back up to something that round-trips
+        // within rounding error of the original.
+        assert_eq!(unpremultiply_channel(100, 128), 199);
+        assert_eq!(unpremultiply_channel(50, 128), 100);
+        assert_eq!(unpremultiply_channel(25, 128), 50);
+    }
+
+    #[test]
+    fn unpremultiply_channel_never_overflows_past_255() {
+        // Premultiplication rounding can push `c` a hair above what `a`
+        // alone would justify; the `min(255)` clamp in
+        // `unpremultiply_channel` catches that rather than wrapping or
+        // panicking on an out-of-range `u8` cast.
+        assert_eq!(unpremultiply_channel(255, 1), 255);
+    }
+
+    #[test]
+    fn normalize_thumbnail_alpha_forces_opaque_when_every_alpha_byte_is_zero() {
+        // The common "opaque RGB thumbnail provider leaves the 4th byte
+        // untouched" case `GetDIBits` hands back — every pixel would
+        // paint fully transparent without this fallback.
+        let mut image = RgbaImage {
+            width: 2,
+            height: 1,
+            pixels: vec![10, 20, 30, 0, 40, 50, 60, 0],
+        };
+        normalize_thumbnail_alpha(&mut image);
+        assert_eq!(image.pixels, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn normalize_thumbnail_alpha_unpremultiplies_a_real_alpha_channel() {
+        // One fully opaque pixel (untouched), one half-transparent
+        // premultiplied pixel (scaled back up to straight alpha), and one
+        // fully transparent pixel (left at (0, 0, 0, 0) — nothing to
+        // recover once premultiplication has zeroed the color channels).
+        let mut image = RgbaImage {
+            width: 3,
+            height: 1,
+            pixels: vec![
+                10, 20, 30, 255, // opaque: untouched
+                100, 50, 25, 128, // half-alpha, premultiplied
+                0, 0, 0, 0, // fully transparent
+            ],
+        };
+        normalize_thumbnail_alpha(&mut image);
+        assert_eq!(
+            image.pixels,
+            vec![10, 20, 30, 255, 199, 100, 50, 128, 0, 0, 0, 0,]
+        );
     }
 
     // ── decode_dib / encode_dibv5 ────────────────────────────────────────
