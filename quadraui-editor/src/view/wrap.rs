@@ -194,7 +194,7 @@ impl View {
     }
 
     /// `doc`'s row plan as if the viewport were `cols` columns wide,
-    /// without touching [`Self::viewport_cols`] — for a caller building a
+    /// without touching [`Self::viewport_size`] — for a caller building a
     /// frame at bounds it already knows (the first frame, or the one
     /// right after a resize) that would otherwise wrap at whatever
     /// [`Self::set_viewport_size`] last reported, one frame stale.
