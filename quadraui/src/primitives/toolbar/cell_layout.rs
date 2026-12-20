@@ -47,7 +47,8 @@ pub(crate) use super::cell_item_width as tui_item_width;
 
 /// How a horizontal [`ToolbarButton::Group`] degrades when the bar is too
 /// narrow to paint it at full size — tried in this order by
-/// [`choose_group_tier`]:
+/// [`choose_group_tiers`], independently per group (see that function's
+/// own doc):
 ///
 /// 1. [`Self::Full`]: every child keeps its icon, label and key hint.
 /// 2. [`Self::IconOnly`]: child labels/key-hints drop, icons stay — same
@@ -92,90 +93,114 @@ fn tui_group_child_icon_only(btn: &ToolbarButton) -> ToolbarButton {
     }
 }
 
-/// Build `bar.buttons` as it paints at `tier`, plus a map from each
-/// original top-level index to its new index (`None` when that index no
-/// longer names a single item — only possible for a flattened `Group`,
-/// which has no slot of its own once its children splice into the bar).
+/// Build `bar.buttons` as it paints with each top-level item at its own
+/// `tiers[i]` (one entry per `buttons` index — a non-`Group` item's own
+/// tier is ignored, so a caller may leave it at [`GroupDegradeTier::Full`]
+/// unconditionally), plus a map from each original top-level index to its
+/// new index (`None` when that index doesn't name a single item — only
+/// possible for a flattened `Group`, which has no slot of its own once its
+/// children splice into the bar).
 fn tui_tiered_buttons(
     buttons: &[ToolbarButton],
-    tier: GroupDegradeTier,
+    tiers: &[GroupDegradeTier],
 ) -> (Vec<ToolbarButton>, Vec<Option<usize>>) {
-    match tier {
-        GroupDegradeTier::Full => (buttons.to_vec(), (0..buttons.len()).map(Some).collect()),
-        GroupDegradeTier::IconOnly => {
-            let out = buttons
-                .iter()
-                .map(|b| match b {
-                    ToolbarButton::Group {
-                        id,
-                        items,
-                        exclusive,
-                        label,
-                        caption,
-                    } => ToolbarButton::Group {
-                        id: *id,
-                        items: items.iter().map(tui_group_child_icon_only).collect(),
-                        exclusive: *exclusive,
-                        label: label.clone(),
-                        caption: caption.clone(),
-                    },
-                    other => other.clone(),
-                })
-                .collect();
-            (out, (0..buttons.len()).map(Some).collect())
-        }
-        GroupDegradeTier::Flat => {
-            let mut out = Vec::with_capacity(buttons.len());
-            let mut map = Vec::with_capacity(buttons.len());
-            for b in buttons {
-                match b {
-                    ToolbarButton::Group { items, .. } => {
-                        map.push(None);
-                        out.extend(items.iter().cloned());
-                    }
-                    other => {
-                        map.push(Some(out.len()));
-                        out.push(other.clone());
-                    }
-                }
+    let mut out = Vec::with_capacity(buttons.len());
+    let mut map = Vec::with_capacity(buttons.len());
+    for (b, tier) in buttons.iter().zip(tiers.iter()) {
+        match (b, tier) {
+            (
+                ToolbarButton::Group {
+                    id,
+                    items,
+                    exclusive,
+                    label,
+                    caption,
+                },
+                GroupDegradeTier::IconOnly,
+            ) => {
+                map.push(Some(out.len()));
+                out.push(ToolbarButton::Group {
+                    id: *id,
+                    items: items.iter().map(tui_group_child_icon_only).collect(),
+                    exclusive: *exclusive,
+                    label: label.clone(),
+                    caption: caption.clone(),
+                });
             }
-            (out, map)
+            (ToolbarButton::Group { items, .. }, GroupDegradeTier::Flat) => {
+                map.push(None);
+                out.extend(items.iter().cloned());
+            }
+            (other, _) => {
+                map.push(Some(out.len()));
+                out.push(other.clone());
+            }
         }
     }
+    (out, map)
 }
 
-/// Pick the narrowest-fitting [`GroupDegradeTier`] for `bar` inside
-/// `width` cells — [`GroupDegradeTier::Full`] when it already fits,
-/// otherwise [`GroupDegradeTier::IconOnly`], otherwise
-/// [`GroupDegradeTier::Flat`]. A bar with no [`ToolbarButton::Group`]
-/// is always [`GroupDegradeTier::Full`] (nothing to degrade).
-fn choose_group_tier(bar: &Toolbar, width: f32) -> GroupDegradeTier {
+/// Pick the narrowest-fitting [`GroupDegradeTier`] for each top-level item
+/// in `bar.buttons` (one entry per index; a non-`Group` item's own entry is
+/// always [`GroupDegradeTier::Full`] and never read by
+/// [`tui_tiered_buttons`]) so the whole bar fits inside `width` cells,
+/// degrading as few groups as little as possible.
+///
+/// Groups are walked right-to-left — the stable order every other
+/// overflow/priority rule in this widget already uses for "degrade the
+/// trailing item first" — and each one is stepped down its own
+/// `Full → IconOnly → Flat` ladder in turn: a group keeps `Full` unless a
+/// *later* (farther-right) group's own full ladder wasn't enough to make
+/// the bar fit on its own. So a bar that fits once exactly one group drops
+/// to `IconOnly` leaves every other group at `Full` — captions and `Large`
+/// stacking survive on every group that doesn't itself need to shrink,
+/// rather than the whole bar dropping together.
+fn choose_group_tiers(bar: &Toolbar, width: f32) -> Vec<GroupDegradeTier> {
     let total_width =
         |buttons: &[ToolbarButton]| -> f32 { buttons.iter().map(tui_item_width).sum() };
-    if total_width(&bar.buttons) <= width {
-        return GroupDegradeTier::Full;
+    let mut tiers = vec![GroupDegradeTier::Full; bar.buttons.len()];
+    let fits = |tiers: &[GroupDegradeTier]| -> bool {
+        let (tiered, _) = tui_tiered_buttons(&bar.buttons, tiers);
+        total_width(&tiered) <= width
+    };
+    if fits(&tiers) {
+        return tiers;
     }
-    let (icon_only, _) = tui_tiered_buttons(&bar.buttons, GroupDegradeTier::IconOnly);
-    if total_width(&icon_only) <= width {
-        return GroupDegradeTier::IconOnly;
+    let group_indices: Vec<usize> = bar
+        .buttons
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| matches!(b, ToolbarButton::Group { .. }))
+        .map(|(i, _)| i)
+        .rev()
+        .collect();
+    for idx in group_indices {
+        for tier in [GroupDegradeTier::IconOnly, GroupDegradeTier::Flat] {
+            tiers[idx] = tier;
+            if fits(&tiers) {
+                return tiers;
+            }
+        }
     }
-    GroupDegradeTier::Flat
+    tiers
 }
 
 /// `bar` as it actually paints inside `width` cells: unchanged when
-/// everything fits, otherwise degraded per [`choose_group_tier`], with
-/// [`Toolbar::focused_index`] and [`Toolbar::hovered_index`] both
-/// remapped to match (or cleared, for a flattened `Group`'s own
-/// now-nonexistent slot).
+/// everything fits, otherwise degraded per-group per
+/// [`choose_group_tiers`], with [`Toolbar::focused_index`] and
+/// [`Toolbar::hovered_index`] both remapped to match (or cleared, for a
+/// flattened `Group`'s own now-nonexistent slot).
 ///
 /// [`Toolbar::focused_group_child`] and [`Toolbar::hovered_group_child`]
-/// need no remapping at [`GroupDegradeTier::Full`] or `IconOnly` — a
-/// `Group`'s own top-level index and its children's order are both
-/// unchanged by either tier, only a child's label/icon content shrinks.
-/// At [`GroupDegradeTier::Flat`] every `Group` splices its children into
-/// the bar as ordinary top-level items, so the `(item, child)` pair names
-/// a nonexistent slot; both are cleared, same as a flattened `Group`'s own
-/// `focused_index`/`hovered_index` slot above.
+/// name their group by its index in [`Toolbar::buttons`] — the same index
+/// space [`Toolbar::focused_index`]/[`Toolbar::hovered_index`] use — so
+/// their `item` half is remapped through the same `index_map` those two
+/// fields use: unchanged for a group still at [`GroupDegradeTier::Full`]
+/// or `IconOnly` (only shifted if an earlier, now-flattened group spliced
+/// extra items in front of it), and cleared when the pair's own group
+/// flattened to [`GroupDegradeTier::Flat`] and so has no slot of its own
+/// — same as that group's own `focused_index`/`hovered_index` slot
+/// above.
 fn tui_toolbar_effective(bar: &Toolbar, width: f32) -> Toolbar {
     if !bar
         .buttons
@@ -184,20 +209,21 @@ fn tui_toolbar_effective(bar: &Toolbar, width: f32) -> Toolbar {
     {
         return bar.clone();
     }
-    let tier = choose_group_tier(bar, width);
-    if tier == GroupDegradeTier::Full {
+    let tiers = choose_group_tiers(bar, width);
+    if tiers.iter().all(|t| *t == GroupDegradeTier::Full) {
         return bar.clone();
     }
-    let (buttons, index_map) = tui_tiered_buttons(&bar.buttons, tier);
+    let (buttons, index_map) = tui_tiered_buttons(&bar.buttons, &tiers);
     let remap = |i: Option<usize>| i.and_then(|i| index_map.get(i).copied().flatten());
+    let remap_group_child = |pair: Option<(usize, usize)>| {
+        pair.and_then(|(item, child)| remap(Some(item)).map(|item| (item, child)))
+    };
     let mut effective = bar.clone();
     effective.buttons = buttons;
     effective.focused_index = remap(bar.focused_index);
     effective.hovered_index = remap(bar.hovered_index);
-    if tier == GroupDegradeTier::Flat {
-        effective.focused_group_child = None;
-        effective.hovered_group_child = None;
-    }
+    effective.focused_group_child = remap_group_child(bar.focused_group_child);
+    effective.hovered_group_child = remap_group_child(bar.hovered_group_child);
     effective
 }
 
@@ -513,4 +539,180 @@ pub(super) fn tui_toolbar_effective_layout_with_overflow(
     layout.demote_lines_past(options, area.y as f32 + area.height as f32);
 
     (bar.clone(), layout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::WidgetId;
+
+    fn mk_action(id: &str, label: &str) -> ToolbarButton {
+        ToolbarButton::Action {
+            id: WidgetId::new(id),
+            label: label.to_string(),
+            icon: None,
+            key_hint: None,
+            enabled: true,
+            is_active: false,
+            tooltip: String::new(),
+            spec: None,
+        }
+    }
+
+    fn mk_action_with_icon(id: &str, label: &str, icon: &str) -> ToolbarButton {
+        ToolbarButton::Action {
+            id: WidgetId::new(id),
+            label: label.to_string(),
+            icon: Some(icon.to_string()),
+            key_hint: None,
+            enabled: true,
+            is_active: false,
+            tooltip: String::new(),
+            spec: None,
+        }
+    }
+
+    fn mk_group(id: &str, items: Vec<ToolbarButton>) -> ToolbarButton {
+        ToolbarButton::Group {
+            id: WidgetId::new(id),
+            exclusive: false,
+            label: None,
+            caption: None,
+            items,
+        }
+    }
+
+    /// A nav-style group: 2 icon+label children, 26 cells at
+    /// [`GroupDegradeTier::Full`], 13 at [`GroupDegradeTier::IconOnly`] —
+    /// the same shape and numbers [`super::super::cell_paint::tests::narrow_group_degrades_icon_only_then_flat`]
+    /// exercises for a single group.
+    fn mk_nav_group(id: &str) -> ToolbarButton {
+        mk_group(
+            id,
+            vec![
+                mk_action_with_icon("back", "Back", "◀"),
+                mk_action_with_icon("forward", "Forward", "▶"),
+            ],
+        )
+    }
+
+    /// 3 nav-style groups, each 26 cells at `Full`/13 at `IconOnly`, fit
+    /// at `width = 70`: `Full` alone needs `78` (too wide), but stepping
+    /// only the rightmost group to `IconOnly` (`26 + 26 + 13 = 65`)
+    /// already fits — so the other two groups must stay at `Full`, not
+    /// drop together with it.
+    #[test]
+    fn exactly_one_group_degrades_the_other_two_stay_full() {
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![mk_nav_group("g1"), mk_nav_group("g2"), mk_nav_group("g3")],
+            ..Default::default()
+        };
+        let tiers = choose_group_tiers(&bar, 70.0);
+        assert_eq!(
+            tiers,
+            vec![
+                GroupDegradeTier::Full,
+                GroupDegradeTier::Full,
+                GroupDegradeTier::IconOnly,
+            ],
+            "only the rightmost group should have degraded: {tiers:?}"
+        );
+
+        let effective = tui_toolbar_effective(&bar, 70.0);
+        let ToolbarButton::Group {
+            items: g1_items, ..
+        } = &effective.buttons[0]
+        else {
+            panic!("expected a group at index 0");
+        };
+        let ToolbarButton::Group {
+            items: g3_items, ..
+        } = &effective.buttons[2]
+        else {
+            panic!("expected a group at index 2");
+        };
+        assert!(
+            matches!(&g1_items[0], ToolbarButton::Action { label, .. } if label == "Back"),
+            "the untouched group keeps its child labels: {g1_items:?}"
+        );
+        assert!(
+            matches!(&g3_items[0], ToolbarButton::Action { label, .. } if label.is_empty()),
+            "the degraded group drops its child labels: {g3_items:?}"
+        );
+    }
+
+    /// Every group already fits — [`choose_group_tiers`] leaves every
+    /// entry at `Full`, and [`tui_toolbar_effective`] returns `bar`
+    /// unchanged (not even a clone with identical content — the same
+    /// object).
+    #[test]
+    fn every_group_fitting_stays_full() {
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![mk_nav_group("g1"), mk_nav_group("g2")],
+            ..Default::default()
+        };
+        let tiers = choose_group_tiers(&bar, 200.0);
+        assert_eq!(tiers, vec![GroupDegradeTier::Full, GroupDegradeTier::Full]);
+        assert_eq!(tui_toolbar_effective(&bar, 200.0), bar);
+    }
+
+    /// Mixed tiers remap [`Toolbar::focused_index`]/[`Toolbar::hovered_index`]
+    /// and the `(item, child)` pairs correctly: a group with no icon on
+    /// its children can't shrink at [`GroupDegradeTier::IconOnly`] (that
+    /// tier is a no-op for it), so it's forced all the way to `Flat` to
+    /// fit — while an earlier group that already fits on its own stays
+    /// `Full`, and a trailing plain `Action`'s index shifts by however
+    /// many extra slots the flattened group's children added.
+    #[test]
+    fn mixed_tiers_remap_indices_and_group_child_pairs() {
+        let g1 = mk_group("g1", vec![mk_action("x", "X")]);
+        let g2 = mk_group("g2", vec![mk_action("c1", "C1"), mk_action("c2", "C2")]);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![g1, g2, mk_action("d", "D")],
+            hovered_index: Some(2),
+            focused_group_child: Some((0, 0)),
+            hovered_group_child: Some((1, 1)),
+            ..Default::default()
+        };
+
+        // Full (27) doesn't fit; `g2`'s children have no icon so
+        // `IconOnly` can't shrink it either (still 27) — only `Flat`
+        // (24) does.
+        let tiers = choose_group_tiers(&bar, 25.0);
+        assert_eq!(
+            tiers,
+            vec![
+                GroupDegradeTier::Full,
+                GroupDegradeTier::Flat,
+                GroupDegradeTier::Full,
+            ],
+            "g1 untouched, g2 forced to Flat, nothing to do for a non-group slot: {tiers:?}"
+        );
+
+        let effective = tui_toolbar_effective(&bar, 25.0);
+        // g1 (1 item) + g2's 2 spliced children + the trailing D = 4.
+        assert_eq!(effective.buttons.len(), 4);
+        assert!(matches!(&effective.buttons[0], ToolbarButton::Group { .. }));
+        assert!(matches!(
+            &effective.buttons[3],
+            ToolbarButton::Action { label, .. } if label == "D"
+        ));
+        assert_eq!(
+            effective.hovered_index,
+            Some(3),
+            "D shifts from slot 2 to slot 3 once g2's single slot becomes 2"
+        );
+        assert_eq!(
+            effective.focused_group_child,
+            Some((0, 0)),
+            "g1's own pair is untouched — nothing before it moved"
+        );
+        assert_eq!(
+            effective.hovered_group_child, None,
+            "g2's own pair is cleared — it has no slot once flattened"
+        );
+    }
 }
