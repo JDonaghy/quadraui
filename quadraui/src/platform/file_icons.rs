@@ -42,12 +42,12 @@
 ///   generated one outside that path. Neither leg *generates* a fresh
 ///   content thumbnail (no thumbnailer daemon is spawned) — a cache
 ///   miss is reported honestly as `Unsupported` rather than faked.
-/// - **Windows**: not yet implemented on any backend —
-///   `SHGetFileInfoW`/`IShellItemImageFactory` need a correctness check
-///   against a real Windows host this crate's non-Windows CI can't give
-///   (see `AGENT_REFERENCE.md`'s win-GUI testing note); both fall
-///   through to the trait's own `Unsupported` default until that
-///   follow-on lands.
+/// - **Windows**: not handled by this shared module at all — Win-GUI
+///   has no desktop session underneath it to shell a CLI tool out to,
+///   so `win::services::win_icon_for_path`/`win_thumbnail_for_path`
+///   call `SHGetFileInfoW`/`IShellItemImageFactory::GetImage` directly
+///   instead, decoding the returned `HICON`/`HBITMAP` via GDI's
+///   `GetDIBits` (see those functions' own docs).
 ///
 /// Every platform's generator is wrapped by [`cached`] with a
 /// `(path, size, kind, mtime)` cache: a repeat call for the same file at

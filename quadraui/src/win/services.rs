@@ -135,6 +135,7 @@ use crate::backend::{
 use crate::event::{Point, Rect, UiEvent};
 #[cfg(target_os = "windows")]
 use crate::primitives::dialog::DialogSeverity;
+use crate::primitives::image::ImageSource;
 use crate::types::Color;
 #[cfg(target_os = "windows")]
 use crate::types::WidgetId;
@@ -156,12 +157,16 @@ use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{
-    GlobalFree, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM,
+    GlobalFree, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, SIZE, WPARAM,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, ReleaseDC,
+    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HMONITOR,
+    MONITORINFOEXW,
 };
+#[cfg(target_os = "windows")]
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IBindCtx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -201,14 +206,16 @@ use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
 use windows::Win32::UI::Shell::{
     DragQueryFileW, FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog,
     ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILRemoveLastID, IShellItem,
-    SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, Shell_NotifyIconW, FOS_PICKFOLDERS,
-    HDROP, NIF_ICON, NIF_INFO, NIIF_ERROR, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW, SIGDN_FILESYSPATH,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW,
+    SHOpenFolderAndSelectItems, Shell_NotifyIconW, FOS_PICKFOLDERS, HDROP, NIF_ICON, NIF_INFO,
+    NIIF_ERROR, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW,
+    SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SIGDN_FILESYSPATH, SIIGBF_RESIZETOFIT,
+    SIIGBF_THUMBNAILONLY,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, LoadIconW, PostMessageW, SystemParametersInfoW, HICON, IDI_ERROR,
-    IDI_INFORMATION, MB_OK, MONITORINFOF_PRIMARY, SPI_GETCLIENTAREAANIMATION,
+    DestroyIcon, GetCursorPos, GetIconInfo, LoadIconW, PostMessageW, SystemParametersInfoW, HICON,
+    ICONINFO, IDI_ERROR, IDI_INFORMATION, MB_OK, MONITORINFOF_PRIMARY, SPI_GETCLIENTAREAANIMATION,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, USER_DEFAULT_SCREEN_DPI,
 };
 // WinRT (not Win32) — `system_theme`. `UISettings` is the
@@ -769,6 +776,35 @@ impl PlatformServices for WinPlatformServices {
         }
         #[cfg(not(target_os = "windows"))]
         {
+            Err(BackendError::Unsupported)
+        }
+    }
+
+    /// [`win_icon_for_path`] — `SHGetFileInfoW(SHGFI_ICON)`, the generic
+    /// by-type icon Explorer's own shell-icon cache holds for `path`.
+    fn icon_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
+        #[cfg(target_os = "windows")]
+        {
+            win_icon_for_path(path, size)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (path, size);
+            Err(BackendError::Unsupported)
+        }
+    }
+
+    /// [`win_thumbnail_for_path`] — `IShellItemImageFactory::GetImage`,
+    /// the modern per-item front door onto whichever `IThumbnailProvider`
+    /// is registered for `path`'s content type.
+    fn thumbnail_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
+        #[cfg(target_os = "windows")]
+        {
+            win_thumbnail_for_path(path, size)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (path, size);
             Err(BackendError::Unsupported)
         }
     }
@@ -2660,6 +2696,271 @@ fn display_from_monitor_rects(
     }
 }
 
+// ─── File icon / thumbnail ──────────────────────────────────────────────
+
+/// `true` picks `SHGFI_LARGEICON` (32px), `false` picks `SHGFI_SMALLICON`
+/// (16px) — Explorer's shell-icon cache only ever keeps those two sizes,
+/// so this is the nearest-size rounding [`win_icon_for_path`]'s own doc
+/// mentions, split out as a pure function so the threshold is
+/// unit-testable without a live `SHGetFileInfoW` call.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn wants_large_icon(size: u32) -> bool {
+    size > 24
+}
+
+/// `SHGetFileInfoW(SHGFI_ICON | SHGFI_LARGEICON/SHGFI_SMALLICON)` — the
+/// generic by-type icon Explorer's shell-icon cache holds for `path`'s
+/// registered handler (every `.txt` file gets the same glyph). `size`
+/// picks between the two sizes that cache actually keeps (16px "small",
+/// 32px "large" — there is no arbitrary-size cache to interpolate from
+/// on this API, see [`wants_large_icon`]), the same "nearest size the
+/// platform actually has" latitude
+/// [`crate::backend::PlatformServices::icon_for_path`]'s own doc gives
+/// every backend. `path` must exist: unlike `SHGFI_USEFILEATTRIBUTES`'s
+/// synthetic-attributes mode, a real lookup needs the file on disk to
+/// pick its actual registered handler.
+#[cfg(target_os = "windows")]
+fn win_icon_for_path(path: &Path, size: u32) -> ServiceResult<ImageSource> {
+    if !path.exists() {
+        return Err(BackendError::Unsupported);
+    }
+    let wide = wide_nul_terminated(&path.to_string_lossy());
+    let flags = SHGFI_ICON
+        | if wants_large_icon(size) {
+            SHGFI_LARGEICON
+        } else {
+            SHGFI_SMALLICON
+        };
+    let mut info = SHFILEINFOW::default();
+    // SAFETY: `wide` is a live nul-terminated buffer for the duration of
+    // this single call; `info` is a plain stack struct `SHGetFileInfoW`
+    // writes its result (`hIcon`) into.
+    let result = unsafe {
+        SHGetFileInfoW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES::default(),
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            flags,
+        )
+    };
+    if result == 0 || info.hIcon.is_invalid() {
+        return Err(BackendError::PlatformFailure {
+            context: "SHGetFileInfoW".to_string(),
+        });
+    }
+    let image = hicon_to_rgba(info.hIcon);
+    // SAFETY: `SHGFI_ICON` hands the caller real ownership of `hIcon` —
+    // unlike `SHGFI_SYSICONINDEX`'s shared-cache index, this handle is
+    // this call's own and must be destroyed once done with it.
+    unsafe {
+        let _ = DestroyIcon(info.hIcon);
+    }
+    let image = image.ok_or_else(|| BackendError::PlatformFailure {
+        context: "GetIconInfo/GetDIBits".to_string(),
+    })?;
+    Ok(ImageSource::Bytes(encode_png(&image)))
+}
+
+/// `IShellItemImageFactory::GetImage(SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT)`
+/// — the modern per-item front door onto whichever `IThumbnailProvider`
+/// is registered for `path`'s content type, the by-*content* preview
+/// [`crate::backend::PlatformServices::thumbnail_for_path`]'s own doc
+/// distinguishes from [`win_icon_for_path`]'s by-*type* glyph.
+/// `SIIGBF_THUMBNAILONLY` is the documented way to ask for a real
+/// content preview without ever silently falling back to that same
+/// by-type icon — a file type with no registered thumbnail handler
+/// honestly reports [`BackendError::Unsupported`] instead of handing
+/// back the generic glyph twice under two different method names.
+#[cfg(target_os = "windows")]
+fn win_thumbnail_for_path(path: &Path, size: u32) -> ServiceResult<ImageSource> {
+    if !path.exists() {
+        return Err(BackendError::Unsupported);
+    }
+    ensure_com_initialized();
+    let wide = wide_nul_terminated(&path.to_string_lossy());
+    // SAFETY: `wide` is a live nul-terminated buffer for the duration of
+    // this call; the returned interface is released when `factory` drops.
+    let factory: IShellItemImageFactory = unsafe {
+        SHCreateItemFromParsingName::<_, Option<&IBindCtx>, IShellItemImageFactory>(
+            PCWSTR::from_raw(wide.as_ptr()),
+            None,
+        )
+    }
+    .map_err(|e| BackendError::PlatformFailure {
+        context: format!("SHCreateItemFromParsingName: {e}"),
+    })?;
+    let edge = size.min(i32::MAX as u32) as i32;
+    // SAFETY: `factory` is the live COM interface obtained above;
+    // `GetImage` is an ordinary synchronous COM call through it.
+    let hbitmap = unsafe {
+        factory.GetImage(
+            SIZE { cx: edge, cy: edge },
+            SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT,
+        )
+    }
+    // No registered thumbnail handler for this content type (or a
+    // handler that declined) is the ordinary "no preview" case, not a
+    // platform malfunction — reported as `Unsupported`, matching every
+    // other backend's own cache-miss posture for this seam.
+    .map_err(|_| BackendError::Unsupported)?;
+    let image = hbitmap_to_rgba(hbitmap);
+    // SAFETY: `GetImage`'s own contract ("the calling application is
+    // responsible for releasing this HBITMAP resource... with the
+    // DeleteObject function") makes `hbitmap` this call's own handle to
+    // free, on both the success and failure path below.
+    unsafe {
+        let _ = DeleteObject(hbitmap.into());
+    }
+    let image = image.ok_or_else(|| BackendError::PlatformFailure {
+        context: "GetDIBits".to_string(),
+    })?;
+    Ok(ImageSource::Bytes(encode_png(&image)))
+}
+
+/// Extract the pixels behind a live `HICON` as straight (non-premultiplied)
+/// RGBA. `GetIconInfo` splits it into a color bitmap and a 1bpp AND
+/// mask; a modern (XP+) 32bpp icon carries its own alpha channel in the
+/// color bitmap directly (detected below as any pixel's alpha byte being
+/// nonzero), with the AND mask used as a fallback — opaque where its bit
+/// is `0`, transparent where it's `1`, the legacy pre-alpha convention —
+/// only when the color bitmap carries no alpha of its own.
+#[cfg(target_os = "windows")]
+fn hicon_to_rgba(hicon: HICON) -> Option<RgbaImage> {
+    let mut icon_info = ICONINFO::default();
+    // SAFETY: `hicon` is a live icon handle owned by this call's caller
+    // for its duration; `icon_info` is a plain stack struct `GetIconInfo`
+    // writes its two bitmap handles into.
+    unsafe { GetIconInfo(hicon, &mut icon_info) }.ok()?;
+    let color = hbitmap_to_rgba(icon_info.hbmColor);
+    let mask = hbitmap_to_rgba(icon_info.hbmMask);
+    // SAFETY: both bitmaps are this call's own copies per `GetIconInfo`'s
+    // documented contract ("the calling application must manage the
+    // bitmaps... and delete them when they are no longer necessary") —
+    // freed here regardless of whether the decode above succeeded.
+    unsafe {
+        let _ = DeleteObject(icon_info.hbmColor.into());
+        let _ = DeleteObject(icon_info.hbmMask.into());
+    }
+    let mut image = color?;
+    if !image.pixels.chunks_exact(4).any(|px| px[3] != 0) {
+        match mask {
+            Some(mask) if mask.width == image.width && mask.height == image.height => {
+                for (px, mask_px) in image
+                    .pixels
+                    .chunks_exact_mut(4)
+                    .zip(mask.pixels.chunks_exact(4))
+                {
+                    px[3] = if mask_px[0] == 0 { 255 } else { 0 };
+                }
+            }
+            _ => {
+                for px in image.pixels.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+        }
+    }
+    Some(image)
+}
+
+/// Read a device-independent snapshot of `hbitmap`'s pixels as straight
+/// RGBA, via `GetDIBits` requesting a top-down, 32bpp `BI_RGB` buffer
+/// regardless of the bitmap's own native format — the documented way
+/// `GetDIBits` performs that conversion itself, rather than this
+/// function inspecting `hbitmap`'s native bit depth first. Alpha is read
+/// as-is from the 4th byte (meaningful for a 32bpp ARGB source, always
+/// zero for anything shallower); a caller that needs a mask-based
+/// fallback for the all-zero case applies it itself, same as
+/// [`hicon_to_rgba`] does for its color bitmap.
+#[cfg(target_os = "windows")]
+fn hbitmap_to_rgba(hbitmap: HBITMAP) -> Option<RgbaImage> {
+    let mut bitmap = BITMAP::default();
+    // SAFETY: `hbitmap` is a live bitmap handle owned by this call's
+    // caller for its duration; `bitmap` is a plain stack struct sized
+    // exactly for `GetObjectW`'s `BITMAP` shape.
+    let written = unsafe {
+        GetObjectW(
+            hbitmap.into(),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bitmap as *mut BITMAP as *mut core::ffi::c_void),
+        )
+    };
+    if written == 0 || bitmap.bmWidth <= 0 || bitmap.bmHeight == 0 {
+        return None;
+    }
+    let width = bitmap.bmWidth as u32;
+    let height = bitmap.bmHeight.unsigned_abs();
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            // Negative: a top-down buffer, so the pixels this function
+            // hands back are already row 0 = top, matching
+            // [`RgbaImage`]'s own documented row order with no separate
+            // flip step.
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    // SAFETY: `None` asks for the screen's own DC — `GetDIBits` only
+    // needs a DC to drive its pixel-format conversion (MSDN: it "does
+    // not have to be the DC used to create the bitmap"), not one
+    // `hbitmap` is selected into; released immediately after.
+    let hdc = unsafe { GetDC(None) };
+    // SAFETY: `hdc` is the live DC obtained above; `pixels` is sized to
+    // exactly `width * height * 4` bytes above, matching the 32bpp,
+    // `height`-scanline request `bmi` describes.
+    let lines = unsafe {
+        GetDIBits(
+            hdc,
+            hbitmap,
+            0,
+            height,
+            Some(pixels.as_mut_ptr() as *mut core::ffi::c_void),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    // SAFETY: `hdc` is the handle obtained above and not used again.
+    unsafe {
+        ReleaseDC(None, hdc);
+    }
+    if lines == 0 {
+        return None;
+    }
+    for chunk in pixels.chunks_exact_mut(4) {
+        chunk.swap(0, 2); // BGRA -> RGBA (B and R swap; G/A stay put).
+    }
+    Some(RgbaImage {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Encode a decoded [`RgbaImage`] as PNG bytes — the
+/// [`ImageSource::Bytes`] wire shape every backend's `icon_for_path`/
+/// `thumbnail_for_path` returns, decoded back by whichever backend's
+/// `Image` primitive paints it. Host-independent (pure `image`-crate
+/// encode, no WinAPI), so it's unit-tested below on every host rather
+/// than only on Windows.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn encode_png(image: &RgbaImage) -> Vec<u8> {
+    let buffer = image::RgbaImage::from_raw(image.width, image.height, image.pixels.clone())
+        .expect("RgbaImage's own invariant: pixels.len() == width * height * 4");
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(buffer)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("encoding a decoded RGBA buffer as PNG cannot fail");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3057,6 +3358,17 @@ mod tests {
         // off it.
         assert_eq!(svc.displays(), Err(BackendError::Unsupported));
         assert_eq!(svc.cursor_screen_point(), Err(BackendError::Unsupported));
+        // `icon_for_path`/`thumbnail_for_path`: fully implemented on real
+        // Windows (`win_icon_for_path`/`win_thumbnail_for_path`), same
+        // honest off-Windows degrade as every other pair above.
+        assert_eq!(
+            svc.icon_for_path(scratch, 32),
+            Err(BackendError::Unsupported)
+        );
+        assert_eq!(
+            svc.thumbnail_for_path(scratch, 128),
+            Err(BackendError::Unsupported)
+        );
     }
 
     /// `open_url_result` runs `crate::desktop::validate_open_url` before
@@ -3390,5 +3702,29 @@ mod tests {
         unsafe {
             let _ = RegCloseKey(hkey);
         }
+    }
+
+    // ── wants_large_icon / encode_png ───────────────────────────────────
+
+    #[test]
+    fn wants_large_icon_picks_the_nearest_shell_icon_cache_size() {
+        assert!(!wants_large_icon(16));
+        assert!(!wants_large_icon(24));
+        assert!(wants_large_icon(25));
+        assert!(wants_large_icon(32));
+    }
+
+    #[test]
+    fn encode_png_round_trips_through_the_image_crate_decoder() {
+        let image = sample_image();
+        let bytes = encode_png(&image);
+        // A real PNG, not a stub: starts with the 8-byte PNG signature.
+        assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        let decoded = image::load_from_memory(&bytes)
+            .expect("encode_png's own output decodes back")
+            .to_rgba8();
+        assert_eq!(decoded.width(), image.width);
+        assert_eq!(decoded.height(), image.height);
+        assert_eq!(decoded.into_raw(), image.pixels);
     }
 }

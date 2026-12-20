@@ -3929,20 +3929,16 @@ pub trait PlatformServices {
     /// by-*content* preview (two different photos get two different
     /// thumbnails).
     ///
-    /// Default: [`BackendError::Unsupported`] — no in-tree backend owns a
-    /// real per-platform icon lookup yet. A genuine implementation needs
-    /// a native facility this seam deliberately doesn't guess at: GTK's
-    /// `gio::File::query_info("standard::icon")` plus `gtk4::IconTheme`
-    /// lookup, macOS's `NSWorkspace::iconForFile(_:)`, and Windows'
-    /// `SHGetFileInfoW(SHGFI_ICON)` each return a different native
-    /// handle with a different lifetime/threading contract, so wiring
-    /// one is a separate, backend-specific follow-on — this method only
-    /// has to give it a contract to implement against. TUI has no icon
-    /// cache of its own, but the desktop session underneath the terminal
-    /// does (the same reasoning [`Self::reveal_in_file_manager`]'s doc
-    /// gives for shelling out to it); a TUI override that queries the
-    /// host desktop's icon theme is a legitimate future follow-on too,
-    /// not a backend this method rules out by its own shape.
+    /// Default: [`BackendError::Unsupported`] — a genuine implementation
+    /// needs a native facility this seam deliberately doesn't guess at.
+    /// Every in-tree backend overrides it: the TUI degrade, native GTK
+    /// and native macOS all delegate to the shared
+    /// [`crate::platform::file_icons::icon_for_path`] (`gio`'s CLI front
+    /// end onto `gtk4::IconTheme` on Linux/BSD, `qlmanage`'s CLI front
+    /// end onto `NSWorkspace`/Quick Look on macOS — see that function's
+    /// own doc), and Win-GUI's `win::services::win_icon_for_path` calls
+    /// `SHGetFileInfoW(SHGFI_ICON)` directly, since it has no desktop
+    /// session underneath it to shell a CLI tool out to.
     fn icon_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
         let _ = (path, size);
         Err(BackendError::Unsupported)
@@ -3954,15 +3950,17 @@ pub trait PlatformServices {
     /// returns. `size` and the returned [`ImageSource::Bytes`] shape
     /// mirror that method's exactly.
     ///
-    /// Default: [`BackendError::Unsupported`] — same placeholder
-    /// reasoning as [`Self::icon_for_path`]'s own doc. A real
-    /// implementation differs by platform and by content type (macOS's
-    /// QuickLook thumbnail generation, the freedesktop.org thumbnail
-    /// spec on Linux, `IThumbnailProvider` on Windows), so it is a
-    /// separate, backend-specific follow-on rather than something this
-    /// seam can honestly fake with a generic image decode — a `.docx` or
+    /// Default: [`BackendError::Unsupported`] — same per-backend-override
+    /// posture as [`Self::icon_for_path`]'s own doc, since a `.docx` or
     /// `.mov` thumbnail needs the platform's own content-aware generator,
-    /// not just a raster decoder.
+    /// not just a raster decoder: the TUI degrade, native GTK and native
+    /// macOS delegate to the shared
+    /// [`crate::platform::file_icons::thumbnail_for_path`] (the
+    /// freedesktop.org thumbnail cache on Linux/BSD, `qlmanage -t` on
+    /// macOS), and Win-GUI's `win::services::win_thumbnail_for_path`
+    /// calls `IShellItemImageFactory::GetImage(SIIGBF_THUMBNAILONLY)`,
+    /// the modern front door onto whichever `IThumbnailProvider` is
+    /// registered for that content type.
     fn thumbnail_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
         let _ = (path, size);
         Err(BackendError::Unsupported)

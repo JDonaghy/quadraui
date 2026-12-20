@@ -416,12 +416,19 @@ gtk = [
 # `dep:trash` / `dep:keyring` / `dep:directories`
 # (issue #1781): see the `tui` feature's comments above — same crates,
 # same reasons.
+# `dep:image`: `icon_for_path`/`thumbnail_for_path` decode a live
+# `HICON`/`HBITMAP` into an [`RgbaImage`] (GDI `GetDIBits`) and then need
+# to hand the caller back encoded bytes (`ImageSource::Bytes`), same as
+# every other backend's own file-icon seam — `image`'s PNG encoder is
+# the same crate `tui-images`/`gtk`/`macos` already carry for the
+# equivalent decode direction, not a second image-encoding dependency.
 win = [
     "dep:windows",
     "dep:windows-numerics",
     "dep:trash",
     "dep:keyring",
     "dep:directories",
+    "dep:image",
 ]
 
 # Public macOS rasterisers in `quadraui::macos` (AppKit + Core Graphics + Core Text).
@@ -612,7 +619,11 @@ accesskit = { version = "0.25", optional = true }
 # `gtk`/`macos`) still gets it, with a `features` list limited to
 # exactly the four source formats the issue asks for rather than
 # `image`'s whole default format matrix (bmp/ico/tiff/tga/dds/hdr/
-# farbfeld/openexr/qoi).
+# farbfeld/openexr/qoi). The `win` feature (above) pulls this same crate
+# in too, for its PNG *encoder* — `win::services::encode_png` turns a
+# decoded `GetDIBits` buffer into the `ImageSource::Bytes` wire shape
+# `icon_for_path`/`thumbnail_for_path` return, the one direction `tui`'s
+# own use of this crate never needed.
 image = { version = "0.25", default-features = false, features = [
     "png",
     "jpeg",
@@ -929,6 +940,13 @@ windows = { version = "0.62", optional = true, features = [
     "Win32_UI_Shell",
     # `COMDLG_FILTERSPEC` (file-type filters for `IFileDialog::SetFileTypes`).
     "Win32_UI_Shell_Common",
+    # `FILE_FLAGS_AND_ATTRIBUTES`: `SHGetFileInfoW`'s `dwFileAttributes`
+    # parameter type, for `icon_for_path`'s by-type icon lookup
+    # (`win_icon_for_path`). Always passed as `0` here (the call queries
+    # a real on-disk path, not `SHGFI_USEFILEATTRIBUTES`'s synthetic
+    # attributes-only mode), but the parameter's declared type still
+    # needs this feature to name.
+    "Win32_Storage_FileSystem",
     # `TaskDialogIndirect`/`TASKDIALOGCONFIG`/`TASKDIALOG_BUTTON`:
     # `show_message_dialog`'s native alert. This is the module gate the
     # `windows` crate puts around all of `Win32::UI::Controls` (see that
