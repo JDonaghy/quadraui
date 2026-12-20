@@ -2,36 +2,44 @@
 // icon_for_path / thumbnail_for_path
 // ─────────────────────────────────────────────────────────────────────
 
-/// The TUI degrade for `PlatformServices::icon_for_path` /
-/// `thumbnail_for_path`. Neither is a silent `Unsupported`: the desktop
-/// session underneath a terminal keeps its own icon theme and thumbnail
-/// cache, the same reasoning [`super::reveal::reveal_in_file_manager`]'s
-/// doc gives for shelling out to that session instead of returning a
-/// blanket placeholder.
+/// The shared implementation behind `PlatformServices::icon_for_path` /
+/// `thumbnail_for_path` on every backend that has one: the TUI degrade
+/// (the desktop session underneath a terminal keeps its own icon theme
+/// and thumbnail cache, the same reasoning
+/// [`super::reveal::reveal_in_file_manager`]'s doc gives for shelling out
+/// to that session instead of returning a blanket placeholder) and the
+/// native macOS (`macos::services::MacPlatformServices`) and GTK
+/// (`gtk::services::GtkPlatformServices`) backends, which call through to
+/// the exact same functions rather than re-deriving the lookup.
 ///
 /// - **macOS**: both resolve through [`qlmanage_thumbnail`] — Quick
 ///   Look's command-line front end (`qlmanage -t`), the CLI door onto
-///   the same `QLThumbnailGenerator`/`NSWorkspace` icon machinery TUI
-///   has no AppKit to link against for directly (same "reach for the
-///   CLI door instead of linking a framework" trade
-///   [`super::reveal::reveal_in_file_manager`]'s own macOS leg makes).
+///   the same `QLThumbnailGenerator`/`NSWorkspace` icon machinery used
+///   here instead of linking AppKit directly (same "reach for the CLI
+///   door instead of linking a framework" trade
+///   [`super::reveal::reveal_in_file_manager`]'s own macOS leg makes —
+///   true for the TUI degrade, and kept for the native macOS backend
+///   too rather than giving it a second, AppKit-linked implementation of
+///   the same lookup).
 /// - **Linux/BSD**: `icon_for_path` resolves a by-type themed icon name
 ///   via `gio info -a standard::icon` (the `gio` CLI tool, not the
-///   linked `gio` crate — TUI has no `gio` to link, same reasoning
-///   [`super::reveal::reveal_in_file_manager`]'s D-Bus leg gives) and
-///   searches the on-disk `hicolor` icon theme for a matching PNG.
-///   `thumbnail_for_path` reads the freedesktop.org thumbnail cache
-///   (`~/.cache/thumbnails/{large,normal}/<md5(file://URI)>.png`)
-///   directly, falling back to GIO's own `thumbnail::path` attribute in
-///   case some other component already generated one outside that path.
-///   Neither leg *generates* a fresh content thumbnail (no thumbnailer
-///   daemon is spawned) — a cache miss is reported honestly as
-///   `Unsupported` rather than faked.
-/// - **Windows**: not yet implemented — `SHGetFileInfoW`/
-///   `IShellItemImageFactory` need a correctness check against a real
-///   Windows host this crate's non-Windows CI can't give (see
-///   `AGENT_REFERENCE.md`'s win-GUI testing note); both fall through to
-///   the trait's own `Unsupported` default until that follow-on lands.
+///   linked `gio` crate — shelling out keeps one implementation for both
+///   the TUI degrade, which has no `gio` to link, and the native GTK
+///   backend, same reasoning [`super::reveal::reveal_in_file_manager`]'s
+///   D-Bus leg gives) and searches the on-disk `hicolor` icon theme for
+///   a matching PNG. `thumbnail_for_path` reads the freedesktop.org
+///   thumbnail cache (`~/.cache/thumbnails/{large,normal}/
+///   <md5(file://URI)>.png`) directly, falling back to GIO's own
+///   `thumbnail::path` attribute in case some other component already
+///   generated one outside that path. Neither leg *generates* a fresh
+///   content thumbnail (no thumbnailer daemon is spawned) — a cache
+///   miss is reported honestly as `Unsupported` rather than faked.
+/// - **Windows**: not yet implemented on any backend —
+///   `SHGetFileInfoW`/`IShellItemImageFactory` need a correctness check
+///   against a real Windows host this crate's non-Windows CI can't give
+///   (see `AGENT_REFERENCE.md`'s win-GUI testing note); both fall
+///   through to the trait's own `Unsupported` default until that
+///   follow-on lands.
 ///
 /// Every platform's generator is wrapped by [`cached`] with a
 /// `(path, size, kind, mtime)` cache: a repeat call for the same file at
@@ -43,46 +51,47 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 use crate::backend::{BackendError, ServiceResult};
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 use crate::primitives::image::ImageSource;
 
 /// Which of the two seams a cache entry belongs to — a by-type icon and
 /// a by-content thumbnail for the same path/size are never the same
 /// bytes, so they key separately even though they share one cache map.
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
     Icon,
     Thumbnail,
 }
 
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 struct CacheEntry {
     mtime: Option<SystemTime>,
     bytes: Vec<u8>,
 }
 
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 type CacheKey = (PathBuf, u32, Kind);
 
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 fn cache_store() -> &'static Mutex<HashMap<CacheKey, CacheEntry>> {
     static CACHE: OnceLock<Mutex<HashMap<CacheKey, CacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The OS's own by-type icon for `path` — [`PlatformServices::
-/// icon_for_path`]'s TUI degrade.
-#[cfg(feature = "tui")]
+/// The OS's own by-type icon for `path` — backs
+/// `PlatformServices::icon_for_path` on the TUI, macOS and GTK backends.
+#[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 pub(crate) fn icon_for_path(path: &Path, size: u32) -> ServiceResult<ImageSource> {
     cached(path, size, Kind::Icon, generate_icon)
 }
 
-/// A content preview of `path` — [`PlatformServices::
-/// thumbnail_for_path`]'s TUI degrade.
-#[cfg(feature = "tui")]
+/// A content preview of `path` — backs
+/// `PlatformServices::thumbnail_for_path` on the TUI, macOS and GTK
+/// backends.
+#[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 pub(crate) fn thumbnail_for_path(path: &Path, size: u32) -> ServiceResult<ImageSource> {
     cached(path, size, Kind::Thumbnail, generate_thumbnail)
 }
@@ -93,7 +102,7 @@ pub(crate) fn thumbnail_for_path(path: &Path, size: u32) -> ServiceResult<ImageS
 /// entry. `generate` returning `None` (platform has no leg, or every
 /// leg came up empty) is reported as [`BackendError::Unsupported`] —
 /// never a fabricated success.
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 fn cached(
     path: &Path,
     size: u32,
@@ -142,7 +151,10 @@ fn cached(
 /// [`qlmanage_thumbnail`]'s own output directory, built the same
 /// `pid`-plus-nanoseconds way `crash.rs`'s test fixtures build theirs so
 /// two concurrent calls (or two calls in quick succession) never collide.
-#[cfg(all(target_os = "macos", feature = "tui"))]
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "tui", feature = "macos", feature = "gtk")
+))]
 fn scratch_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -151,12 +163,18 @@ fn scratch_dir(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("quadraui-{tag}-{}-{nanos}", std::process::id()))
 }
 
-#[cfg(all(target_os = "macos", feature = "tui"))]
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "tui", feature = "macos", feature = "gtk")
+))]
 fn generate_icon(path: &Path, size: u32) -> Option<Vec<u8>> {
     qlmanage_thumbnail(path, size)
 }
 
-#[cfg(all(target_os = "macos", feature = "tui"))]
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "tui", feature = "macos", feature = "gtk")
+))]
 fn generate_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
     qlmanage_thumbnail(path, size)
 }
@@ -166,7 +184,10 @@ fn generate_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
 /// file with no richer preview. Writes `<scratch dir>/<file name>.png`
 /// (`qlmanage`'s own naming convention: original file name, `.png`
 /// appended); read back and the scratch directory removed either way.
-#[cfg(all(target_os = "macos", feature = "tui"))]
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "tui", feature = "macos", feature = "gtk")
+))]
 fn qlmanage_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
     let dir = scratch_dir("qlthumb");
     std::fs::create_dir_all(&dir).ok()?;
@@ -193,14 +214,14 @@ fn qlmanage_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
     bytes
 }
 
-#[cfg(all(unix, not(target_os = "macos"), feature = "tui"))]
+#[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
 fn generate_icon(path: &Path, size: u32) -> Option<Vec<u8>> {
     let raw = gio_info_attribute(path, "standard::icon")?;
     let names = themed_icon_candidate_names(&raw);
     hicolor_icon_png(&names, size)
 }
 
-#[cfg(all(unix, not(target_os = "macos"), feature = "tui"))]
+#[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
 fn generate_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
     if let Some(cached) = freedesktop_cached_thumbnail(path, size) {
         return Some(cached);
@@ -217,7 +238,7 @@ fn generate_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
 /// doc) and parses the `<attribute>: <value>` line out of its output.
 /// `None` on a missing attribute, a missing `gio` binary, or a non-zero
 /// exit (e.g. the path doesn't exist).
-#[cfg(all(unix, not(target_os = "macos"), feature = "tui"))]
+#[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
 fn gio_info_attribute(path: &Path, attribute: &str) -> Option<String> {
     let output = std::process::Command::new("gio")
         .arg("info")
@@ -241,7 +262,7 @@ fn gio_info_attribute(path: &Path, attribute: &str) -> Option<String> {
 /// `"text-x-generic, text-x-generic-symbolic"`) into concrete candidate
 /// names, dropping any glob-shaped fallback entry GLib renders with a
 /// `*` (there is no file on disk literally named `text-*.png`).
-#[cfg(all(unix, not(target_os = "macos"), feature = "tui"))]
+#[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
 fn themed_icon_candidate_names(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(str::trim)
@@ -257,7 +278,7 @@ fn themed_icon_candidate_names(raw: &str) -> Vec<String> {
 /// an SVG-only hit would need a rasterizer this crate doesn't carry, so
 /// it is skipped in favor of the caller's own `Unsupported` degrade
 /// rather than silently returning nothing better explained.
-#[cfg(all(unix, not(target_os = "macos"), feature = "tui"))]
+#[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
 fn hicolor_icon_png(names: &[String], size: u32) -> Option<Vec<u8>> {
     if names.is_empty() {
         return None;
@@ -311,7 +332,7 @@ fn hicolor_icon_png(names: &[String], size: u32) -> Option<Vec<u8>> {
 /// cache miss here means "nothing has thumbnailed this file yet", not
 /// "this file has no thumbnail" — the caller's secondary `gio info` leg
 /// and, failing that, an honest `Unsupported` cover that case.
-#[cfg(all(unix, not(target_os = "macos"), feature = "tui"))]
+#[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
 fn freedesktop_cached_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
     let uri = super::reveal::path_to_file_uri(path)?;
     let digest = md5_hex(uri.as_bytes());
@@ -333,7 +354,7 @@ fn freedesktop_cached_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
 /// [`super::reveal::path_to_file_uri`]'s percent-encoding is: a small,
 /// fully-specified, easily test-vector-checked algorithm, same posture
 /// as that function's own doc.
-#[cfg(all(unix, not(target_os = "macos"), feature = "tui"))]
+#[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
 fn md5_hex(input: &[u8]) -> String {
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
@@ -405,17 +426,17 @@ fn md5_hex(input: &[u8]) -> String {
     out
 }
 
-#[cfg(all(not(unix), feature = "tui"))]
+#[cfg(all(not(unix), any(feature = "tui", feature = "macos", feature = "gtk")))]
 fn generate_icon(_path: &Path, _size: u32) -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(all(not(unix), feature = "tui"))]
+#[cfg(all(not(unix), any(feature = "tui", feature = "macos", feature = "gtk")))]
 fn generate_thumbnail(_path: &Path, _size: u32) -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(all(test, feature = "tui"))]
+#[cfg(all(test, any(feature = "tui", feature = "macos", feature = "gtk")))]
 mod tests {
     use super::*;
 
@@ -475,6 +496,70 @@ mod tests {
             ),
             other => panic!("expected real thumbnail bytes on macOS, got {other:?}"),
         }
+    }
+
+    /// Real end-to-end exercise of the `gio info` + on-disk `hicolor`
+    /// theme leg, the Linux/BSD counterpart to
+    /// [`icon_for_path_of_a_txt_file_returns_real_nonempty_png_bytes`]
+    /// above. Whether a bare `.txt` file resolves to a themed icon
+    /// depends on the `gio` CLI tool and a populated `hicolor` theme
+    /// both being present on the host — true on a desktop-flavored CI
+    /// image, not guaranteed on a minimal container — so a miss skips
+    /// rather than fails, the same posture
+    /// `gtk::services::clipboard_image_html_file_list_and_clear_round_trip`
+    /// takes for a headless display session.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[allow(clippy::print_stderr)]
+    #[test]
+    fn icon_for_path_of_a_txt_file_returns_real_nonempty_png_bytes_when_available() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("quadraui-3103-c.txt");
+        std::fs::write(&file, b"hello, file icons").expect("write fixture");
+
+        match icon_for_path(&file, 64) {
+            Ok(ImageSource::Bytes(bytes)) => {
+                assert!(!bytes.is_empty(), "expected non-empty themed PNG bytes")
+            }
+            Err(BackendError::Unsupported) => eprintln!(
+                "skipping: no `gio` CLI tool or no matching hicolor icon in this environment"
+            ),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    /// Real end-to-end exercise of [`freedesktop_cached_thumbnail`]:
+    /// writes a PNG at the exact path the freedesktop.org thumbnail
+    /// spec names for this test's own fixture file (`md5(file://URI)`,
+    /// under the real `$HOME` the test process already runs with — no
+    /// env var mutated, so this is safe alongside other tests running in
+    /// parallel), then checks [`thumbnail_for_path`] reads it back
+    /// rather than falling through to the `gio info` secondary leg or
+    /// `Unsupported`.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[allow(clippy::print_stderr)]
+    #[test]
+    fn thumbnail_for_path_reads_an_existing_freedesktop_cache_entry() {
+        let Some(home) = std::env::var_os("HOME") else {
+            eprintln!("skipping: no $HOME in this environment");
+            return;
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("quadraui-3103-d.txt");
+        std::fs::write(&file, b"hello, file thumbnails").expect("write fixture");
+
+        let uri = super::super::reveal::path_to_file_uri(&file).expect("file uri");
+        let digest = md5_hex(uri.as_bytes());
+        let cache_dir = PathBuf::from(home).join(".cache/thumbnails/normal");
+        std::fs::create_dir_all(&cache_dir).expect("thumbnail cache dir");
+        let cache_entry = cache_dir.join(format!("{digest}.png"));
+        let fake_png = b"\x89PNG\r\n\x1a\nquadraui-3103-fixture".to_vec();
+        std::fs::write(&cache_entry, &fake_png).expect("write cache entry");
+
+        let result = thumbnail_for_path(&file, 64);
+        let _ = std::fs::remove_file(&cache_entry);
+
+        assert_eq!(result, Ok(ImageSource::Bytes(fake_png)));
     }
 
     #[test]
