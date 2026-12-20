@@ -814,7 +814,8 @@ fn readme_compose_section() -> String {
 /// either shape — because their primary type is named for what it is
 /// rather than its file (`app_shell` -> `ShellView`), because they expose
 /// more than one primary type
-/// (`help_layer` -> `HelpRegistry` + `HelpOverlay`), or because
+/// (`help_layer` -> `HelpRegistry` + `HelpOverlay`, `learner_aids` ->
+/// `WhichKeyPopup` + `PendingKeysDisplay` + `HintLine`), or because
 /// they're a utility rather than a stateful controller (`markdown`,
 /// `notification`) — and are listed here explicitly instead of guessed at.
 /// Adding a *conventionally-named* module needs no change here: the
@@ -835,6 +836,11 @@ fn expected_compose_type_names(stem: &str) -> Vec<String> {
     match stem {
         "app_shell" => vec!["ShellView".to_string()],
         "help_layer" => vec!["HelpRegistry".to_string(), "HelpOverlay".to_string()],
+        "learner_aids" => vec![
+            "WhichKeyPopup".to_string(),
+            "PendingKeysDisplay".to_string(),
+            "HintLine".to_string(),
+        ],
         // Utility modules, not stateful controllers — the README's prose
         // after the table names them without wrapping a type name in
         // backticks, so these two are matched as plain substrings by

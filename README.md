@@ -477,6 +477,7 @@ widget's own input handling lives in its `Interactive` impl, not here:
 | `MessageDialog` | Message and confirmation boxes. |
 | `ToastStackController` | Keyboard focus for actionable notifications. |
 | `HelpOverlay` | A context-sensitive key-binding help overlay. |
+| `WhichKeyPopup` / `PendingKeysDisplay` / `HintLine` | Opt-in learner aids for a modal keymap: the valid next keys after a pending prefix, the chord typed so far, and a per-mode hint line. |
 | `StatusBarInteraction` / `ToolbarHoverTracker` | Hover and press state for status-bar segments and toolbar buttons. |
 | `HoverTooltipTracker` | When a hover tooltip shows: hover delay, dismiss and auto-dismiss. |
 
