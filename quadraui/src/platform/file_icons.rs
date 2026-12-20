@@ -203,10 +203,12 @@ fn qlmanage_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
         .arg("-o")
         .arg(&dir)
         .arg(path)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .ok();
+        .spawn()
+        .ok()
+        .and_then(wait_with_deadline);
 
     let bytes = status.filter(|s| s.success()).and_then(|_| {
         let mut out_name = path.file_name()?.to_os_string();
@@ -216,6 +218,39 @@ fn qlmanage_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
 
     let _ = std::fs::remove_dir_all(&dir);
     bytes
+}
+
+/// How long [`qlmanage_thumbnail`] waits for `qlmanage` before giving up.
+/// Without a login session (a launchd daemon, an ssh shell with no
+/// WindowServer access) Quick Look can stall instead of exiting, and a
+/// stalled icon lookup must degrade to `Unsupported`, not block the UI.
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "tui", feature = "macos", feature = "gtk")
+))]
+const QLMANAGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits for `child` up to [`QLMANAGE_DEADLINE`], killing it past that.
+/// `None` when it timed out or its status could not be read.
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "tui", feature = "macos", feature = "gtk")
+))]
+fn wait_with_deadline(mut child: std::process::Child) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + QLMANAGE_DEADLINE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos"), any(feature = "tui", feature = "gtk")))]
@@ -470,7 +505,12 @@ mod tests {
         assert_eq!(hicolor_icon_png(&[], 32), None);
     }
 
+    /// Real end-to-end exercise of the `qlmanage` leg. Quick Look needs a
+    /// login session; a headless runner (launchd daemon, ssh shell with
+    /// no WindowServer access) gets no output, so a miss skips rather
+    /// than fails, the same posture the Linux/BSD `gio` test below takes.
     #[cfg(target_os = "macos")]
+    #[allow(clippy::print_stderr)]
     #[test]
     fn icon_for_path_of_a_txt_file_returns_real_nonempty_png_bytes() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -482,11 +522,17 @@ mod tests {
                 !bytes.is_empty(),
                 "expected non-empty PNG bytes from qlmanage"
             ),
-            other => panic!("expected real icon bytes on macOS, got {other:?}"),
+            Err(BackendError::Unsupported) => {
+                eprintln!("skipping: qlmanage produced no icon in this session")
+            }
+            other => panic!("unexpected result: {other:?}"),
         }
     }
 
+    /// See [`icon_for_path_of_a_txt_file_returns_real_nonempty_png_bytes`]
+    /// for why a `qlmanage` miss skips rather than fails.
     #[cfg(target_os = "macos")]
+    #[allow(clippy::print_stderr)]
     #[test]
     fn thumbnail_for_path_of_a_txt_file_returns_real_nonempty_png_bytes() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -498,7 +544,10 @@ mod tests {
                 !bytes.is_empty(),
                 "expected non-empty PNG bytes from qlmanage"
             ),
-            other => panic!("expected real thumbnail bytes on macOS, got {other:?}"),
+            Err(BackendError::Unsupported) => {
+                eprintln!("skipping: qlmanage produced no thumbnail in this session")
+            }
+            other => panic!("unexpected result: {other:?}"),
         }
     }
 
