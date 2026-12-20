@@ -185,7 +185,7 @@ pub fn resolve_domain_range<S: AddressSpace + ?Sized>(
 /// line (leading `:` optional) against `domain`. Errors come back as a
 /// single [`Effect::Message`]; the whole line's edits sit inside one
 /// [`ExDomain::begin_undo_group`]/[`ExDomain::end_undo_group`] pair.
-pub fn execute_domain_line<D: ExDomain + ?Sized>(
+pub fn execute_domain_line<D: ExDomain>(
     line: &str,
     domain: &mut D,
     state: &mut ExState,
@@ -200,7 +200,7 @@ pub fn execute_domain_line<D: ExDomain + ?Sized>(
     }
 }
 
-fn execute_inner<D: ExDomain + ?Sized>(
+fn execute_inner<D: ExDomain>(
     line: &str,
     domain: &mut D,
     state: &mut ExState,
@@ -239,7 +239,7 @@ fn current_pair<S: AddressSpace + ?Sized>(space: &S) -> (S::Addr, S::Addr) {
 
 /// A bare range moves the cursor to its end — a no-op when
 /// [`super::BuiltinSet::GOTO_LINE`] is off.
-fn goto<D: ExDomain + ?Sized>(
+fn goto<D: ExDomain>(
     range: &DomainRange<D::Addr>,
     domain: &mut D,
     state: &ExState,
@@ -258,7 +258,7 @@ fn goto<D: ExDomain + ?Sized>(
 /// `:s` over every address in the range, the cursor landing on the last
 /// one substituted. A `[count]` restarts the range at its end and runs
 /// `count` rows from there.
-fn substitute<D: ExDomain + ?Sized>(
+fn substitute<D: ExDomain>(
     range: &DomainRange<D::Addr>,
     args: &str,
     domain: &mut D,
@@ -302,10 +302,13 @@ fn substitute<D: ExDomain + ?Sized>(
 
 /// `:g`/`:v` over rows: runs the sub-command once per row whose
 /// [`AddressSpace::row_text`] matches (or, `invert`, doesn't), with the
-/// cursor on that row. Defaults to every row. A sub-command that changes
-/// the row count is assumed to do so at or after its own row (`:d`), so
-/// later matched rows shift by the same amount.
-fn global<D: ExDomain + ?Sized>(
+/// cursor on that row. Defaults to every row. Every row a sub-command
+/// deletes is recorded (through [`RecordingDomain`]), so a later matched
+/// row that a deletion already swallowed is skipped — never run on
+/// whatever row took its place — and every surviving later row shifts by
+/// the number of rows actually deleted before it, not just the running
+/// total.
+fn global<D: ExDomain>(
     range: &DomainRange<D::Addr>,
     args: &str,
     invert: bool,
@@ -323,31 +326,153 @@ fn global<D: ExDomain + ?Sized>(
         })
         .collect();
 
+    let mut recording: RecordingDomain<'_, D::Addr> = RecordingDomain {
+        inner: domain,
+        deleted_spans: Vec::new(),
+    };
     let mut effects = Vec::new();
+    // The net shift applied so far (always <= 0: only deletions change
+    // the row count within this loop). `deleted` holds every row span a
+    // sub-command deleted, translated back into the original matched-row
+    // numbering, so a later matched row can be checked against it.
     let mut shift = 0i64;
+    let mut deleted: Vec<(usize, usize)> = Vec::new();
     for row in matched {
-        let row = row as i64 + shift;
-        if row < 0 || row as usize >= domain.row_count() {
+        if deleted.iter().any(|&(lo, hi)| row >= lo && row <= hi) {
             continue;
         }
-        let row = row as usize;
+        let current_row = row as i64 + shift;
+        if current_row < 0 || current_row as usize >= recording.row_count() {
+            continue;
+        }
+        let current_row = current_row as usize;
         if subcmd.is_empty() {
-            if let Some(text) = domain.row_text(row) {
+            if let Some(text) = recording.row_text(current_row) {
                 effects.push(Effect::Message(text));
             }
             continue;
         }
-        let before = domain.row_count() as i64;
-        domain.set_current(domain.offset(domain.row_addr(row), 0));
-        effects.extend(execute_inner(&subcmd, domain, state)?);
-        shift += domain.row_count() as i64 - before;
+        let before = recording.row_count() as i64;
+        recording.set_current(recording.offset(recording.row_addr(current_row), 0));
+        let spans_before = recording.deleted_spans.len();
+        effects.extend(execute_inner(&subcmd, &mut recording, state)?);
+        for &(first, last) in &recording.deleted_spans[spans_before..] {
+            // `first`/`last` are in the row numbering just before this
+            // sub-command ran (original numbering plus `shift`); undo
+            // that shift to land back in the original matched-row space.
+            let orig_first = (first as i64 - shift).max(0) as usize;
+            let orig_last = (last as i64 - shift).max(0) as usize;
+            deleted.push((orig_first, orig_last));
+        }
+        shift += recording.row_count() as i64 - before;
     }
     Ok(effects)
 }
 
+/// Wraps a domain, recording the row span of every [`ExDomain::delete_rows`]
+/// call so [`global`] can tell which rows a sub-command actually removed.
+/// Forwards everything else unchanged.
+///
+/// Holds the inner domain as a type-erased `dyn ExDomain<Addr = A>` rather
+/// than a generic `D`: [`global`]'s sub-command dispatch goes back through
+/// [`execute_inner`], which can itself call `global` again (a nested
+/// `:g`) over this very wrapper. A generic `RecordingDomain<D>` would then
+/// have to wrap itself (`RecordingDomain<RecordingDomain<D>>`,
+/// `RecordingDomain<RecordingDomain<RecordingDomain<D>>>`, …), an infinite
+/// family of monomorphized types. Fixing the wrapped type at the address
+/// type `A` (shared by every domain in one call tree) keeps the recursion
+/// to one concrete type no matter how deeply `:g` nests.
+struct RecordingDomain<'a, A> {
+    inner: &'a mut dyn ExDomain<Addr = A>,
+    deleted_spans: Vec<(usize, usize)>,
+}
+
+impl<A: Clone + Debug> AddressSpace for RecordingDomain<'_, A> {
+    type Addr = A;
+
+    fn parse_address<'s>(&self, input: &'s str) -> Option<(Self::Addr, &'s str)> {
+        self.inner.parse_address(input)
+    }
+
+    fn current(&self) -> Self::Addr {
+        self.inner.current()
+    }
+
+    fn last(&self) -> Self::Addr {
+        self.inner.last()
+    }
+
+    fn row_addr(&self, row: usize) -> Self::Addr {
+        self.inner.row_addr(row)
+    }
+
+    fn mark(&self, mark: char) -> Result<Self::Addr, String> {
+        self.inner.mark(mark)
+    }
+
+    fn offset(&self, addr: Self::Addr, rows: i64) -> Self::Addr {
+        self.inner.offset(addr, rows)
+    }
+
+    fn row_of(&self, addr: &Self::Addr) -> usize {
+        self.inner.row_of(addr)
+    }
+
+    fn row_count(&self) -> usize {
+        self.inner.row_count()
+    }
+
+    fn row_text(&self, row: usize) -> Option<String> {
+        self.inner.row_text(row)
+    }
+
+    fn normalize(&self, a: Self::Addr, b: Self::Addr) -> (Self::Addr, Self::Addr) {
+        self.inner.normalize(a, b)
+    }
+}
+
+impl<A: Clone + Debug> ExDomain for RecordingDomain<'_, A> {
+    fn addresses(&self, start: &Self::Addr, end: &Self::Addr) -> Vec<Self::Addr> {
+        self.inner.addresses(start, end)
+    }
+
+    fn text(&self, addr: &Self::Addr) -> Option<String> {
+        self.inner.text(addr)
+    }
+
+    fn set_text(&mut self, addr: &Self::Addr, text: String) -> Result<(), String> {
+        self.inner.set_text(addr, text)
+    }
+
+    fn delete_rows(&mut self, first: usize, last: usize) -> Result<(), String> {
+        self.deleted_spans.push((first, last));
+        self.inner.delete_rows(first, last)
+    }
+
+    fn set_current(&mut self, addr: Self::Addr) {
+        self.inner.set_current(addr)
+    }
+
+    fn jump_pos(&self, addr: &Self::Addr) -> Pos {
+        self.inner.jump_pos(addr)
+    }
+
+    fn host_range(&mut self, range: Option<(Self::Addr, Self::Addr)>) {
+        self.inner.host_range(range)
+    }
+
+    fn begin_undo_group(&mut self) {
+        self.inner.begin_undo_group()
+    }
+
+    fn end_undo_group(&mut self) {
+        self.inner.end_undo_group()
+    }
+}
+
 /// `:d` — deletes every row the range touches, leaving the cursor on the
 /// row that took the first deleted row's place.
-fn delete<D: ExDomain + ?Sized>(
+fn delete<D: ExDomain>(
     range: &DomainRange<D::Addr>,
     domain: &mut D,
     state: &ExState,

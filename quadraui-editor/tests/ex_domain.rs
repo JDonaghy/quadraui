@@ -255,6 +255,31 @@ fn global_deletes_every_matching_row() {
 }
 
 #[test]
+fn global_with_a_forward_deleting_subcommand_does_not_eat_an_unmatched_row() {
+    // Rows: a, foo, foo, b. Matched rows are 1 and 2. Row 1's `.,+1d`
+    // deletes rows 1..=2 (itself and the second match), so the second
+    // match must be skipped rather than re-run on whatever row shifted
+    // into its place (here, the unmatched "a"/"b" survivors).
+    let mut s = Sheet::new(&[&["a"], &["foo"], &["foo"], &["b"]]);
+    let mut state = ExState::new();
+    execute_domain_line("g/foo/.,+1d", &mut s, &mut state);
+    assert_eq!(s.grid(), vec![vec!["a"], vec!["b"]]);
+}
+
+#[test]
+fn global_with_a_backward_deleting_subcommand_still_tracks_the_shift() {
+    // Rows: a, foo, foo, b. Matched rows are 1 and 2. Row 1's `.,-1d`
+    // deletes rows 0..=1 ("a" and the first match), leaving the second
+    // match at row 0. Its own `.,-1d` then clamps to row 0 (there is no
+    // row before the first), deleting just that row. Same result as
+    // real vim on this buffer.
+    let mut s = Sheet::new(&[&["a"], &["foo"], &["foo"], &["b"]]);
+    let mut state = ExState::new();
+    execute_domain_line("g/foo/.,-1d", &mut s, &mut state);
+    assert_eq!(s.grid(), vec![vec!["b"]]);
+}
+
+#[test]
 fn vglobal_deletes_every_non_matching_row() {
     let mut s = sheet();
     let mut state = ExState::new();
