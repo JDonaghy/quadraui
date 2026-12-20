@@ -18,6 +18,13 @@ calling the matching `QuiApp` clipboard method directly from inside a
 handler raises PyO3's raw `RuntimeError: Already borrowed` instead (no
 `ReentrantCallError` guard covers those, unlike `show_overlay`/...).
 
+`choose_handler` is a second exception, in the opposite direction: a
+chosen handler app is a value the queuing call itself cannot hand back
+(there is no caller left by the time it applies), so its resolution
+instead reaches the same registered handler as a second, synthetic
+`"ChooseHandlerResolved"` dispatch rather than a queued action's usual
+fire-and-forget apply.
+
 Run against a built wheel/extension, e.g.:
 
     maturin develop
@@ -33,6 +40,26 @@ def _key_char(ch):
     return {
         "KeyPressed": {
             "key": {"Char": ch},
+            "modifiers": {"shift": False, "ctrl": False, "alt": False, "cmd": False},
+            "repeat": False,
+        }
+    }
+
+
+def _key_enter():
+    return {
+        "KeyPressed": {
+            "key": {"Named": "Enter"},
+            "modifiers": {"shift": False, "ctrl": False, "alt": False, "cmd": False},
+            "repeat": False,
+        }
+    }
+
+
+def _key_escape():
+    return {
+        "KeyPressed": {
+            "key": {"Named": "Escape"},
             "modifiers": {"shift": False, "ctrl": False, "alt": False, "cmd": False},
             "repeat": False,
         }
@@ -350,6 +377,74 @@ def test_open_with_queued_from_a_handler_delegates_to_the_stubbed_launcher(
     app.set_handler(on_event)
     app.push_key_event(ord("a"))
     app.run(1)  # must not raise
+
+
+def test_choose_handler_queued_from_a_handler_delivers_the_resolution_to_the_handler(
+    tmp_path, monkeypatch
+):
+    # Unlike every other method here, `choose_handler` needs a value back
+    # -- there is no caller left by the time the queued path applies to
+    # hand the chosen app to, so the result instead reaches the same
+    # registered handler as a second, synthetic dispatch.
+    bin_dir, data_dir = _write_stub_handler_tools(tmp_path)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("XDG_DATA_DIRS", str(data_dir))
+    scratch = tmp_path / "scratch.txt"
+    scratch.write_text("hi")
+
+    app = QuiApp(40, 20)
+    actions = app.actions()
+    events = []
+
+    def on_event(event):
+        events.append(event)
+        if "KeyPressed" in event:
+            actions.choose_handler(str(scratch))
+
+    app.set_handler(on_event)
+    app.queue_dialog_events([_key_enter()])
+    app.push_key_event(ord("a"))
+    app.run(1)  # must not raise -- a direct `app.choose_handler(...)` call
+    # from inside `on_event` would raise `ReentrantCallError` instead.
+
+    resolved = [event for event in events if "ChooseHandlerResolved" in event]
+    assert resolved == [
+        {
+            "ChooseHandlerResolved": {
+                "path": str(scratch),
+                "handler": {
+                    "id": "stub-editor.desktop",
+                    "name": "Stub Editor",
+                    "is_default": True,
+                },
+            }
+        }
+    ]
+
+
+def test_choose_handler_escape_resolves_the_handler_to_none(tmp_path, monkeypatch):
+    bin_dir, data_dir = _write_stub_handler_tools(tmp_path)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("XDG_DATA_DIRS", str(data_dir))
+    scratch = tmp_path / "scratch.txt"
+    scratch.write_text("hi")
+
+    app = QuiApp(40, 20)
+    actions = app.actions()
+    events = []
+
+    def on_event(event):
+        events.append(event)
+        if "KeyPressed" in event:
+            actions.choose_handler(str(scratch))
+
+    app.set_handler(on_event)
+    app.queue_dialog_events([_key_escape()])
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+    resolved = [event for event in events if "ChooseHandlerResolved" in event]
+    assert resolved == [{"ChooseHandlerResolved": {"path": str(scratch), "handler": None}}]
 
 
 def test_run_in_terminal_queued_from_a_handler_raises_when_headless():
