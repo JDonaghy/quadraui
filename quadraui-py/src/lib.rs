@@ -3079,6 +3079,30 @@ impl QuiAppActions {
         Ok(())
     }
 
+    /// Queues a [`DeferredAction::OpenWith`] — same arguments as
+    /// `QuiApp::open_with`.
+    fn open_with(&self, path: &str, handler_id: &str) -> PyResult<()> {
+        self.queue.borrow_mut().push_back(DeferredAction::OpenWith(
+            PathBuf::from(path),
+            handler_id.to_string(),
+        ));
+        Ok(())
+    }
+
+    /// Lists the OS's registered handler apps for `path`'s file type,
+    /// default first — same shape as `QuiApp::list_handlers`. A query
+    /// with a value to hand back immediately, not a command to queue —
+    /// same exception [`Self::list_trash`]'s own doc already names.
+    fn list_handlers(&self, py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
+        let handlers = with_clipboard_backend(&self.clipboard, |backend| {
+            backend.services().list_handlers(Path::new(path))
+        })
+        .map_err(|err| InternalError::new_err(format!("list_handlers: {err:?}")))?;
+        pythonize::pythonize(py, &handlers)
+            .map(|v| v.unbind())
+            .map_err(|err| InternalError::new_err(format!("list_handlers: {err}")))
+    }
+
     /// Queues a [`DeferredAction::RunInTerminal`] — same argument as
     /// `QuiApp::run_in_terminal`. This is the one most call sites want:
     /// `QuiApp::run_in_terminal` only works outside a running handler
@@ -5935,6 +5959,30 @@ impl QuiApp {
         })
     }
 
+    /// Opens the platform's "Open With… Other…" picker for `path`
+    /// (blocking) -- [`quadraui::PlatformServices::choose_handler`].
+    /// Returns the chosen app as a `{"id": str, "name": str, "is_default":
+    /// bool}` dict, or `None` on cancel. On the headless `TuiBackend` this
+    /// drives a nested [`quadraui::compose::MessageDialog`] loop fed by
+    /// [`Self::queue_dialog_events`] (or Escape immediately, with nothing
+    /// queued) -- same nested-loop/`queue_dialog_events` story as
+    /// [`Self::show_file_open_dialog`], one button per
+    /// [`Self::list_handlers`] entry plus a trailing Cancel. Raises
+    /// `InternalError` when [`Self::list_handlers`] itself would.
+    fn choose_handler(&mut self, py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
+        self.guarded(|app| {
+            let chosen = app
+                .driver
+                .backend()
+                .services()
+                .choose_handler(Path::new(path))
+                .map_err(|err| InternalError::new_err(format!("choose_handler: {err:?}")))?;
+            pythonize::pythonize(py, &chosen)
+                .map(|v| v.unbind())
+                .map_err(|err| InternalError::new_err(format!("choose_handler: {err}")))
+        })
+    }
+
     /// Dispatches a system notification --
     /// [`quadraui::PlatformServices::send_notification`]. On the headless
     /// `TuiBackend` this is a genuine best-effort degrade (an OSC 9/777
@@ -6071,6 +6119,54 @@ impl QuiApp {
                 .services()
                 .restore_from_trash(Path::new(path))
                 .map_err(|err| InternalError::new_err(format!("restore_from_trash: {err:?}")))
+        })
+    }
+
+    /// Lists the OS's registered handler apps for `path`'s file type,
+    /// default first -- [`quadraui::PlatformServices::list_handlers`], the
+    /// data [`Self::choose_handler`]'s picker and an "Open With ▸" submenu
+    /// both need. Real only on freedesktop.org-Unix (shells out to
+    /// `xdg-mime`/`gio` -- see `quadraui::platform::handlers`'s doc);
+    /// raises `InternalError` wrapping `Unsupported` everywhere else,
+    /// including on a headless `TuiBackend` with no such tooling
+    /// installed.
+    ///
+    /// Same handler restriction as `reveal_in_file_manager` -- call
+    /// [`QuiAppActions::list_handlers`] (via [`QuiApp::actions`]) from a
+    /// handler instead.
+    fn list_handlers(slf: Py<Self>, py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
+        let mut this = guard_against_reentrant_call(&slf, py, "list_handlers")?;
+        this.guarded(|app| {
+            let handlers = app
+                .driver
+                .backend()
+                .services()
+                .list_handlers(Path::new(path))
+                .map_err(|err| InternalError::new_err(format!("list_handlers: {err:?}")))?;
+            pythonize::pythonize(py, &handlers)
+                .map(|v| v.unbind())
+                .map_err(|err| InternalError::new_err(format!("list_handlers: {err}")))
+        })
+    }
+
+    /// Opens `path` with a specific handler app, by id --
+    /// [`quadraui::PlatformServices::open_with`], [`Self::list_handlers`]'s
+    /// write side. Distinct from [`Self::open_path`]: that always opens
+    /// the *default* handler; `handler_id` here is typically one
+    /// [`Self::list_handlers`] or [`Self::choose_handler`] just reported.
+    /// Raises `InternalError` when no launcher reaches it.
+    ///
+    /// Same handler restriction as `reveal_in_file_manager` -- call
+    /// [`QuiAppActions::open_with`] (via [`QuiApp::actions`]) from a
+    /// handler instead.
+    fn open_with(slf: Py<Self>, py: Python<'_>, path: &str, handler_id: &str) -> PyResult<()> {
+        let mut this = guard_against_reentrant_call(&slf, py, "open_with")?;
+        this.guarded(|app| {
+            app.driver
+                .backend()
+                .services()
+                .open_with(Path::new(path), handler_id)
+                .map_err(|err| InternalError::new_err(format!("open_with: {err:?}")))
         })
     }
 
@@ -6723,6 +6819,42 @@ fn app_path(kind: &str) -> PyResult<String> {
         .map_err(|err| service_error_to_py("app_path", err))
 }
 
+/// The OS's own by-type icon for `path`, as PNG bytes, square edge length
+/// `size_px` device-independent pixels — [`quadraui_binding_core::
+/// icon_for_path`]. Returns `None` rather than raising `UnsupportedError`
+/// when this platform has no icon for the file: "nothing to show" is this
+/// call's ordinary outcome, not a failure a caller needs to catch
+/// separately from "here it is".
+///
+/// A module-level function, not a [`QuiApp`] method: on macOS and Linux
+/// this shells out to `qlmanage`/`gio` and may touch disk, and a `QuiApp`
+/// instance is thread-confined (PyO3's `unsendable`), so a method on it
+/// could only ever run on the thread that owns the app — exactly the
+/// UI thread a blocking shell-out should stay off of. This needs no live
+/// app at all (see [`quadraui::file_icons`]'s own doc for why), so it runs
+/// here with the GIL released ([`Python::detach`]): call it from a
+/// worker thread or `asyncio`'s executor to keep it off the UI thread,
+/// same as [`app_path`]/[`install_crash_handler`] need no live app for a
+/// different reason.
+#[pyfunction]
+fn icon_for_path(py: Python<'_>, path: &str, size_px: u32) -> PyResult<Option<Vec<u8>>> {
+    py.detach(|| {
+        quadraui_binding_core::icon_for_path(path, size_px)
+            .map_err(|err| service_error_to_py("icon_for_path", err))
+    })
+}
+
+/// A content preview of `path`, as PNG bytes — [`quadraui_binding_core::
+/// thumbnail_for_path`]. Same `None`-on-"nothing available" shape, same
+/// module-level/GIL-released reasoning, as [`icon_for_path`].
+#[pyfunction]
+fn thumbnail_for_path(py: Python<'_>, path: &str, size_px: u32) -> PyResult<Option<Vec<u8>>> {
+    py.detach(|| {
+        quadraui_binding_core::thumbnail_for_path(path, size_px)
+            .map_err(|err| service_error_to_py("thumbnail_for_path", err))
+    })
+}
+
 /// Stores one `ChatEvent` the chat reported onto its `chat` descriptor and
 /// returns the updated descriptor --
 /// [`quadraui_binding_core::chat_apply`]. A `chat` is controlled by its app
@@ -6817,6 +6949,8 @@ fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<code_editor::CodeEditorHandle>()?;
     m.add_function(wrap_pyfunction!(current_ctx, m)?)?;
     m.add_function(wrap_pyfunction!(app_path, m)?)?;
+    m.add_function(wrap_pyfunction!(icon_for_path, m)?)?;
+    m.add_function(wrap_pyfunction!(thumbnail_for_path, m)?)?;
     m.add_function(wrap_pyfunction!(chat_apply, m)?)?;
     m.add_function(wrap_pyfunction!(set_app_identifier, m)?)?;
     m.add_function(wrap_pyfunction!(install_crash_handler, m)?)?;

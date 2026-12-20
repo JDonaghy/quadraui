@@ -71,7 +71,7 @@ all four backends:
   runner instantiates.
 
 `Backend` is `pub` but sealed: no implementation outside this crate
-(D-013), and `tests/backend_method_ratchet.rs` pins its body to an exact
+(D-013), and `tests/source_guards/backend_method_ratchet.rs` pins its body to an exact
 list of platform-service methods. A new widget never adds a `Backend`
 method or a file under a backend directory; if a painter needs something no surface can do, the
 new verb goes on `PaintSurface` or `CellSurface` for every backend.

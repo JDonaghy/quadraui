@@ -187,6 +187,27 @@ pub struct Toolbar {
     /// hovered is enough: the two are not additive.
     #[serde(default)]
     pub hovered_index: Option<usize>,
+    /// Group-child counterpart of [`Self::hovered_index`]: which child of
+    /// a top-level [`ToolbarButton::Group`] a host wants painted hovered,
+    /// named `(group's own index in `Self::buttons`, child's index in
+    /// that group's own `items`)` — the same `(item, child)` pair
+    /// [`crate::primitives::toolbar::contract::ToolbarSubPart::GroupChild`]
+    /// already addresses a group child by.
+    ///
+    /// `None` (the default) names nothing; same "either source painting
+    /// hovered is enough" rule [`Self::hovered_index`]'s own doc
+    /// describes applies once this also names a child the ambient hover
+    /// doesn't.
+    #[serde(default)]
+    pub hovered_group_child: Option<(usize, usize)>,
+    /// Group-child counterpart of [`Self::focused_index`]: which child of
+    /// a top-level [`ToolbarButton::Group`] a host wants painted with the
+    /// keyboard-focus highlight, in the same `(item, child)` shape as
+    /// [`Self::hovered_group_child`].
+    ///
+    /// `None` (the default) names nothing.
+    #[serde(default)]
+    pub focused_group_child: Option<(usize, usize)>,
     /// Main-axis direction the buttons flow along. See
     /// [`ToolbarOrientation`].
     ///
@@ -1757,6 +1778,8 @@ impl Toolbar {
             bg: None,
             focused_index: None,
             hovered_index: None,
+            hovered_group_child: None,
+            focused_group_child: None,
             orientation: ToolbarOrientation::default(),
             overflow: ToolbarOverflow::default(),
             pin_trailing_overflow_to_origin: false,
@@ -1796,6 +1819,22 @@ impl Toolbar {
     #[must_use]
     pub fn with_hovered_index(mut self, hovered_index: Option<usize>) -> Self {
         self.hovered_index = hovered_index;
+        self
+    }
+
+    /// Set [`Self::hovered_group_child`]. Takes the `(item, child)` pair
+    /// directly, same `Option`-forwarding shape as [`Self::with_hovered_index`].
+    #[must_use]
+    pub fn with_hovered_group_child(mut self, hovered_group_child: Option<(usize, usize)>) -> Self {
+        self.hovered_group_child = hovered_group_child;
+        self
+    }
+
+    /// Set [`Self::focused_group_child`]. Takes the `(item, child)` pair
+    /// directly, same `Option`-forwarding shape as [`Self::with_focused_index`].
+    #[must_use]
+    pub fn with_focused_group_child(mut self, focused_group_child: Option<(usize, usize)>) -> Self {
+        self.focused_group_child = focused_group_child;
         self
     }
 
@@ -2970,6 +3009,7 @@ pub(crate) mod native_surface_paint {
                 ToolbarButton::Spacer => {}
                 ToolbarButton::Group { items, caption, .. } => {
                     paint_group(
+                        vis.item_idx,
                         item,
                         &vis.group_children,
                         items,
@@ -2978,6 +3018,8 @@ pub(crate) mod native_surface_paint {
                         style,
                         hovered_id,
                         pressed_id,
+                        bar.hovered_group_child,
+                        bar.focused_group_child,
                         options,
                         caption.as_deref(),
                     );
@@ -3127,6 +3169,7 @@ pub(crate) mod native_surface_paint {
     /// child's bounds fill `item` exactly, and this paints no caption.
     #[allow(clippy::too_many_arguments)]
     fn paint_group(
+        group_item_idx: usize,
         item: Rect,
         group_children: &[GroupChildBounds],
         items: &[ToolbarButton],
@@ -3135,6 +3178,8 @@ pub(crate) mod native_surface_paint {
         style: &Style,
         hovered_id: Option<&WidgetId>,
         pressed_id: Option<&WidgetId>,
+        hovered_group_child: Option<(usize, usize)>,
+        focused_group_child: Option<(usize, usize)>,
         options: ToolbarPaintOptions,
         caption: Option<&str>,
     ) {
@@ -3169,17 +3214,20 @@ pub(crate) mod native_surface_paint {
             let Some(child_btn) = items.get(child.item_idx) else {
                 continue;
             };
-            let is_hovered = child.clickable && hovered_id == child.action_id.as_ref();
+            let this_child = (group_item_idx, child.item_idx);
+            let is_hovered = child.clickable
+                && (hovered_id == child.action_id.as_ref()
+                    || hovered_group_child == Some(this_child));
             let is_pressed = child.clickable && pressed_id == child.action_id.as_ref();
+            let is_focused = child.clickable && focused_group_child == Some(this_child);
 
             // Same `spec: Some(..)` override the top-level `Action` arm
             // in `paint` honours, just scoped to this one child's slot
             // instead of the whole bar: a grouped button with a
             // `ButtonSpec` gets the real filled/bordered pill chrome,
-            // not the flat highlight below. `is_focused` has no
-            // group-child equivalent of `bar.focused_index` to read, so
-            // it stays `false` here, same as the group painting no
-            // focus ring for any child today.
+            // not the flat highlight below. `is_focused` folds into
+            // `to_button`'s own focus ring, same as a top-level `Action`
+            // with a `spec`.
             if let ToolbarButton::Action {
                 id,
                 enabled,
@@ -3190,7 +3238,7 @@ pub(crate) mod native_surface_paint {
             {
                 let mut resolved = spec.clone();
                 resolved.disabled = resolved.disabled || !*enabled;
-                let resolved_button = resolved.to_button(*id, false);
+                let resolved_button = resolved.to_button(*id, is_focused);
                 button::native_surface_paint::paint(
                     &resolved_button,
                     surface,
@@ -3212,6 +3260,19 @@ pub(crate) mod native_surface_paint {
             };
             if let Some(bg) = highlight {
                 surface.surface_fill_rect(r, bg);
+            }
+
+            // Focus ring: only when not already visually dominated by
+            // hover / pressed / active — same precedence
+            // [`paint`]'s own top-level `Action` arm uses.
+            if is_focused && !is_hovered && !is_pressed && !child.is_active {
+                let ring = Rect::new(
+                    r.x + 1.5,
+                    r.y + 1.5,
+                    (r.width - 3.0).max(0.0),
+                    (r.height - 3.0).max(0.0),
+                );
+                surface.surface_stroke_rect(ring, theme.accent_fg, 1.0);
             }
 
             let (text, fg): (String, Color) = match child_btn {
@@ -3927,6 +3988,99 @@ pub(crate) mod native_surface_paint {
             assert!(
                 labels.iter().any(|t| t.contains("List")),
                 "the inactive child's own label must still paint: {labels:?}"
+            );
+        }
+
+        /// [`Toolbar::focused_group_child`]/[`Toolbar::hovered_group_child`]
+        /// let a host that drives this widget directly (no ambient
+        /// `hovered_id`, no `Interactive` routing) paint a `Group`
+        /// child's own hover fill and keyboard-focus ring — the pixel
+        /// backend's counterpart of
+        /// [`super::cell_paint`]'s `hovered_and_focused_group_child_paint_through_the_plain_fields`.
+        #[test]
+        fn focused_and_hovered_group_child_paint_through_the_plain_fields() {
+            let bar = Toolbar {
+                id: WidgetId::new("tb"),
+                buttons: vec![ToolbarButton::Group {
+                    id: WidgetId::new("view"),
+                    exclusive: false,
+                    label: None,
+                    caption: None,
+                    items: vec![
+                        ToolbarButton::Action {
+                            spec: None,
+                            id: WidgetId::new("icons"),
+                            label: "Icons".to_string(),
+                            icon: None,
+                            key_hint: None,
+                            enabled: true,
+                            is_active: false,
+                            tooltip: String::new(),
+                        },
+                        ToolbarButton::Action {
+                            spec: None,
+                            id: WidgetId::new("list"),
+                            label: "List".to_string(),
+                            icon: None,
+                            key_hint: None,
+                            enabled: true,
+                            is_active: false,
+                            tooltip: String::new(),
+                        },
+                    ],
+                }],
+                bg: None,
+                focused_index: None,
+                hovered_group_child: Some((0, 0)),
+                focused_group_child: Some((0, 1)),
+                ..Default::default()
+            };
+            let measure = |btn: &ToolbarButton| {
+                ToolbarItemMeasure::new(match btn {
+                    ToolbarButton::Action { label, .. } => label.chars().count() as f32 * 7.0 + 8.0,
+                    ToolbarButton::Group { items, .. } => {
+                        let inner_measure = |b: &ToolbarButton| match b {
+                            ToolbarButton::Action { label, .. } => {
+                                label.chars().count() as f32 * 7.0 + 8.0
+                            }
+                            _ => 0.0,
+                        };
+                        items.iter().map(inner_measure).sum::<f32>()
+                            + crate::primitives::toolbar::GROUP_CHROME_PX
+                                * (items.len() as f32 + 1.0)
+                    }
+                    _ => 0.0,
+                })
+            };
+            let layout = bar.layout(0.0, 0.0, 200.0, 1.0, measure);
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                None,
+                None,
+                ToolbarPaintOptions::default(),
+            );
+
+            assert!(
+                surface.fills.iter().any(|(_, c)| *c == theme.hover_bg),
+                "hovered_group_child must fill the named child with theme.hover_bg; \
+                 fills were {:?}",
+                surface.fills,
+            );
+            assert!(
+                surface
+                    .strokes
+                    .iter()
+                    .any(|(_, c, _)| *c == theme.accent_fg),
+                "focused_group_child must stroke the named child's focus ring \
+                 in theme.accent_fg; strokes were {:?}",
+                surface.strokes,
             );
         }
 
@@ -5155,7 +5309,7 @@ mod tests {
     }
 
     /// Chaining every `with_*` builder reaches exactly the values the
-    /// exhaustive literal in `tests/downstream_struct_literals.rs` sets
+    /// exhaustive literal in `tests/source_guards/downstream_struct_literals.rs` sets
     /// field-for-field, without writing a struct literal at all.
     #[test]
     fn with_builders_reach_every_field_a_struct_literal_can_set() {
@@ -5163,7 +5317,9 @@ mod tests {
             .with_buttons(vec![mk_action("sidebar:refresh", "Refresh", true)])
             .with_bg(Color::rgb(10, 20, 30))
             .with_focused_index(Some(0))
-            .with_hovered_index(Some(1));
+            .with_hovered_index(Some(1))
+            .with_hovered_group_child(Some((2, 0)))
+            .with_focused_group_child(Some((2, 1)));
 
         assert_eq!(
             bar,
@@ -5173,6 +5329,8 @@ mod tests {
                 bg: Some(Color::rgb(10, 20, 30)),
                 focused_index: Some(0),
                 hovered_index: Some(1),
+                hovered_group_child: Some((2, 0)),
+                focused_group_child: Some((2, 1)),
                 ..Default::default()
             }
         );
@@ -5196,6 +5354,24 @@ mod tests {
         let bar = Toolbar::new(WidgetId::new("bar")).with_hovered_index(Some(2));
         assert_eq!(bar.hovered_index, Some(2));
         assert_eq!(bar.with_hovered_index(None).hovered_index, None);
+    }
+
+    /// `with_focused_group_child(None)`/`with_hovered_group_child(None)`
+    /// clear them back to the `new()` default — same `Option`-forwarding
+    /// shape as [`with_focused_index_accepts_none`]/
+    /// [`with_hovered_index_accepts_none`], one level deeper.
+    #[test]
+    fn with_group_child_builders_accept_none() {
+        let bar = Toolbar::new(WidgetId::new("bar"))
+            .with_focused_group_child(Some((1, 2)))
+            .with_hovered_group_child(Some((1, 3)));
+        assert_eq!(bar.focused_group_child, Some((1, 2)));
+        assert_eq!(bar.hovered_group_child, Some((1, 3)));
+        let cleared = bar
+            .with_focused_group_child(None)
+            .with_hovered_group_child(None);
+        assert_eq!(cleared.focused_group_child, None);
+        assert_eq!(cleared.hovered_group_child, None);
     }
 
     /// `click` on an enabled `Action` reports the matched id with

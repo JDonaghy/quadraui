@@ -289,6 +289,16 @@ impl MarkTable {
         self.record_change(close);
     }
 
+    /// `v`/`V`/`Ctrl-V` leaving Visual mode (`<Esc>`, an operator applied to
+    /// the selection, toggling the same kind off): records the selection's
+    /// sorted bounds as `` `< ``/`` `> `` — `gv`'s reselect target, and
+    /// what a `'<,'>` ex-command range would read (this crate forwards the
+    /// text verbatim; a host's own ex layer resolves the marks).
+    pub(crate) fn set_visual(&mut self, start: Pos, end: Pos) {
+        self.visual_start = Some(start);
+        self.visual_end = Some(end);
+    }
+
     /// Overrides `` `[ `` alone, leaving `` `] ``/`.`/the change list as
     /// whatever the most recent [`Self::record_edit`] already set. An
     /// Insert/Replace session spans several [`Self::record_edit`] calls,
@@ -481,6 +491,34 @@ pub(crate) fn edit_bracket_marks(edit: &Edit, lens: Option<DeleteLineLens>) -> (
             (open, open)
         }
         _ => (Pos::default(), Pos::default()),
+    }
+}
+
+/// Feeds a [`TrackedBuffer`]-recorded edit batch through `table` —
+/// [`MarkTable::notify_edit`] for every edit (shifting every mark this
+/// table holds, `` `[ ``/`` `] `` included, the same as any other edit) —
+/// then extends the span `` `[ ``/`` `] `` already name to end at this
+/// batch's own last edit, leaving `` `[ `` itself untouched.
+///
+/// For a second edit batch that continues the same logical change as an
+/// earlier one already recorded through [`MarkTable::record_edit`] in the
+/// same key (the blockwise `I`/`A`/`c` replay onto the rest of the block,
+/// once `<Esc>` closes the first row's own Insert session and
+/// [`crate::VimEngine::handle_key_mod_with_registers`]'s own dispatch has
+/// already set `` `[ `` at that session's start): `` `[ `` keeps naming
+/// the block's own top-left corner, `` `] ``/`.`/the change list move to
+/// wherever this batch's own last edit landed — the whole replay reads as
+/// one change spanning the block, not two.
+pub(crate) fn extend_edit_batch(table: &mut MarkTable, applied: &[(Edit, Option<DeleteLineLens>)]) {
+    let mut close = None;
+    for (edit, lens) in applied {
+        table.notify_edit(edit, *lens);
+        close = Some(edit_bracket_marks(edit, *lens).1);
+    }
+    if let Some(close) = close {
+        table.bracket_close = Some(close);
+        table.change_mark = Some(close);
+        table.record_change(close);
     }
 }
 

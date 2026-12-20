@@ -23,6 +23,11 @@ use crate::motion;
 /// `op`'s arm (for [`crate::operator::Op::ShiftLeft`]/[`Op::ShiftRight`])
 /// in both [`crate::operator::apply_charwise`] (already coerced to a line
 /// span by the time it gets here) and [`crate::operator::apply_linewise`].
+/// `times` repeats the whole shift that many `'shiftwidth'`s in one undo
+/// group — Normal mode's own `<<`/`>>` always pass `1` (its own count
+/// means "this many *lines*", already folded into `start_line..=end_line`
+/// by the caller); only Visual's counted `<`/`>` means "this many
+/// `'shiftwidth'`s" (`:h v_<`) and passes anything else.
 pub(crate) fn shift_lines<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -30,6 +35,7 @@ pub(crate) fn shift_lines<B: TextBuffer>(
     start_line: usize,
     end_line: usize,
     right: bool,
+    times: usize,
 ) -> Vec<Effect> {
     if start_line > end_line {
         return Vec::new();
@@ -40,11 +46,15 @@ pub(crate) fn shift_lines<B: TextBuffer>(
     let target_vcol = motion::display_col(buf, ctx, pos);
 
     let mut effects = vec![Effect::UndoGroupBegin];
-    let changed = if right {
-        indent_lines(buf, ctx, start_line, end_line, sw, ts)
-    } else {
-        dedent_lines(buf, ctx, start_line, end_line, sw, ts)
-    };
+    let mut changed = false;
+    for _ in 0..times.max(1) {
+        let this_pass = if right {
+            indent_lines(buf, ctx, start_line, end_line, sw, ts)
+        } else {
+            dedent_lines(buf, ctx, start_line, end_line, sw, ts)
+        };
+        changed = changed || this_pass;
+    }
     if changed {
         engine.curswant = None;
         let line = start_line.min(buf.line_count().saturating_sub(1));
@@ -83,7 +93,7 @@ fn leading_indent<B: TextBuffer + ?Sized>(buf: &B, line: usize, ts: usize) -> (u
     (cols, chars)
 }
 
-fn build_indent(cols: usize, ts: usize, expand: bool) -> String {
+pub(crate) fn build_indent(cols: usize, ts: usize, expand: bool) -> String {
     if expand {
         " ".repeat(cols)
     } else {
@@ -328,7 +338,7 @@ mod tests {
             ..HostContext::default()
         };
         let mut engine = VimEngine::new();
-        shift_lines(&mut engine, &mut buf, &ctx, 0, 0, true);
+        shift_lines(&mut engine, &mut buf, &ctx, 0, 0, true, 1);
         assert_eq!(buf.text(), "  foo");
     }
 
@@ -341,7 +351,7 @@ mod tests {
             ..HostContext::default()
         };
         let mut engine = VimEngine::new();
-        shift_lines(&mut engine, &mut buf, &ctx, 0, 0, false);
+        shift_lines(&mut engine, &mut buf, &ctx, 0, 0, false, 1);
         assert_eq!(buf.text(), "    foo");
     }
 
@@ -354,7 +364,7 @@ mod tests {
             ..HostContext::default()
         };
         let mut engine = VimEngine::new();
-        shift_lines(&mut engine, &mut buf, &ctx, 0, 2, true);
+        shift_lines(&mut engine, &mut buf, &ctx, 0, 2, true, 1);
         assert_eq!(buf.text(), "  foo\n\n  bar");
     }
 

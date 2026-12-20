@@ -143,6 +143,13 @@ cargo test  -p quadraui --features win
 cargo fmt --all --check
 ```
 
+**Keep `--tests` on workspace-wide `cargo test` runs, locally too.** Without it
+cargo also builds every example executable, which roughly doubles the size of
+the shared build cache. The root `Cargo.toml` sets `[profile.dev] debug =
+"line-tables-only"` to shrink the rest; for a debugger session use
+`CARGO_PROFILE_DEV_DEBUG=2 CARGO_PROFILE_TEST_DEBUG=2` (see
+`quadraui/docs/TESTING.md`).
+
 **Do NOT substitute a bare `cargo test --features tui` at the workspace
 root.** It selects every member, so it drags in `kubeui-gtk` → `gtk4` →
 `glib-sys` → `pkg-config`, and on any machine without those system
@@ -197,8 +204,8 @@ operator-run.
 widget paints through `PaintSurface`, which `quadraui/src/win/surface.rs`
 implements over Direct2D. A Win-only paint bug is fixed in that surface (or in
 the widget itself, for every backend at once), never by adding a per-widget
-method to `src/win/backend.rs` — `tests/backend_method_ratchet.rs` and
-`tests/per_backend_file_ratchet.rs` reject both.
+method to `src/win/backend.rs` — `tests/source_guards/backend_method_ratchet.rs` and
+`tests/source_guards/per_backend_file_ratchet.rs` reject both.
 
 ## Reference consumer: vimcode — where each pattern was prototyped
 

@@ -273,6 +273,85 @@ def test_restore_from_trash_queued_from_a_handler_actually_restores_the_file(
     assert victim.read_text() == "bye"
 
 
+def _write_stub_handler_tools(tmp_path):
+    """Stubs `xdg-mime`/`gio` under `tmp_path` to answer a single
+    deterministic handler app ("Stub Editor"), the same technique
+    `test_platform_services.py`'s own helper of this name uses. Returns
+    `(bin_dir, data_dir)` for the caller to point `$PATH`/`$XDG_DATA_DIRS`
+    at via `monkeypatch`.
+    """
+    import stat
+
+    apps_dir = tmp_path / "applications"
+    apps_dir.mkdir()
+    (apps_dir / "stub-editor.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Stub Editor\nExec=stub-editor %F\n"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "xdg-mime").write_text("#!/bin/sh\necho text/plain\n")
+    (bin_dir / "gio").write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "mime" ]; then\n'
+        "  printf 'Default application for \u2018%s\u2019: stub-editor.desktop\\n' \"$2\"\n"
+        "  printf 'Registered applications:\\n'\n"
+        "  printf '\\tstub-editor.desktop\\n'\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    for name in ("xdg-mime", "gio"):
+        path = bin_dir / name
+        path.chmod(path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    return bin_dir, tmp_path
+
+
+def test_list_handlers_from_a_handler_matches_the_direct_result(tmp_path, monkeypatch):
+    # `list_handlers` is a query with a value to hand back immediately,
+    # not a command to queue -- same exception
+    # `test_clipboard_read_file_list_from_a_handler_matches_the_direct_result`
+    # above already names for the clipboard methods.
+    bin_dir, data_dir = _write_stub_handler_tools(tmp_path)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("XDG_DATA_DIRS", str(data_dir))
+    scratch = tmp_path / "scratch.txt"
+    scratch.write_text("hi")
+
+    app = QuiApp(40, 20)
+    actions = app.actions()
+    results = []
+
+    def on_event(_event):
+        results.append(actions.list_handlers(str(scratch)))
+
+    app.set_handler(on_event)
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+    expected = [{"id": "stub-editor.desktop", "name": "Stub Editor", "is_default": True}]
+    assert results == [expected]
+    assert app.list_handlers(str(scratch)) == expected
+
+
+def test_open_with_queued_from_a_handler_delegates_to_the_stubbed_launcher(
+    tmp_path, monkeypatch
+):
+    bin_dir, data_dir = _write_stub_handler_tools(tmp_path)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("XDG_DATA_DIRS", str(data_dir))
+    scratch = tmp_path / "scratch.txt"
+    scratch.write_text("hi")
+
+    app = QuiApp(40, 20)
+    actions = app.actions()
+
+    def on_event(_event):
+        actions.open_with(str(scratch), "stub-editor.desktop")
+
+    app.set_handler(on_event)
+    app.push_key_event(ord("a"))
+    app.run(1)  # must not raise
+
+
 def test_run_in_terminal_queued_from_a_handler_raises_when_headless():
     # Same headless-degrade contract as the direct `QuiApp.run_in_terminal`
     # call (`test_platform_services.py`): no `run_tui` session means no

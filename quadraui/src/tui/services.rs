@@ -323,7 +323,7 @@ use std::rc::Rc;
 
 use crate::backend::DrawsPrimitives;
 use crate::backend::{
-    Backend, BackendError, Clipboard, Display, FileDialogOptions, MessageDialogChoice,
+    Backend, BackendError, Clipboard, Display, FileDialogOptions, HandlerApp, MessageDialogChoice,
     MessageDialogOptions, Notification, PlatformServices, ServiceResult, SystemTheme, TrashItem,
 };
 use crate::compose::{
@@ -332,6 +332,7 @@ use crate::compose::{
 };
 use crate::diagnostics;
 use crate::event::{Point, Rect, UiEvent};
+use crate::primitives::image::ImageSource;
 use crate::tui::backend::TuiBackend;
 use crate::tui::kitty_graphics::{base64_encode, tmux_passthrough_wrap};
 use crate::update::{StagedUpdate, UpdateInfo, UpdateService};
@@ -2197,6 +2198,18 @@ impl PlatformServices for TuiPlatformServices {
         crate::desktop::list_trash()
     }
 
+    /// [`crate::desktop::list_handlers`] — real on freedesktop.org-Unix
+    /// only (shells out to `xdg-mime`/`gio`), `Unsupported` on macOS and
+    /// Windows under a terminal — see that function's own doc.
+    fn list_handlers(&self, path: &Path) -> ServiceResult<Vec<HandlerApp>> {
+        crate::desktop::list_handlers(path)
+    }
+
+    /// [`crate::desktop::open_with`] — same targets as [`Self::list_handlers`].
+    fn open_with(&self, path: &Path, handler_id: &str) -> ServiceResult<()> {
+        crate::desktop::open_with(path, handler_id)
+    }
+
     /// BEL (`\x07`), written to both stdout and (Unix) `/dev/tty` for the
     /// same reliability reason [`TuiClipboard::write_text`]'s OSC 52 leg
     /// writes to both: stdout may be redirected away from
@@ -2299,6 +2312,23 @@ impl PlatformServices for TuiPlatformServices {
     // why a terminal has no honest "success" value for any of the three.
     // Left unoverridden (rather than restated here) so that default is
     // the one place this behavior lives.
+
+    /// Delegates to [`crate::desktop::icon_for_path`] — `qlmanage -t -i`
+    /// on macOS, `gio info`'s themed icon name resolved against the
+    /// active GTK icon theme (walking its inherited themes down to
+    /// `hicolor`) on Linux/BSD. See that function's own doc for the full
+    /// per-platform story and the Windows gap.
+    fn icon_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
+        crate::desktop::icon_for_path(path, size)
+    }
+
+    /// Delegates to [`crate::desktop::thumbnail_for_path`] — `qlmanage
+    /// -t` on macOS, the freedesktop.org thumbnail cache on Linux/BSD.
+    /// See that function's own doc for the full per-platform story and
+    /// the Windows gap.
+    fn thumbnail_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
+        crate::desktop::thumbnail_for_path(path, size)
+    }
 
     fn platform_name(&self) -> &'static str {
         "tui"
@@ -2929,6 +2959,143 @@ mod dialog_tests {
         assert_eq!(
             services.show_message_dialog(opts),
             Some(WidgetId::new("cancel"))
+        );
+    }
+
+    /// RAII guard restoring one process-wide environment variable this
+    /// test module's `$PATH`/`XDG_DATA_DIRS` stubbing overrides, even on
+    /// panic-unwind — same always-restore, drop-guard posture
+    /// `crate::platform::open_with`'s own `RestorePath` uses.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    struct RestoreEnv {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    impl RestoreEnv {
+        fn capture(name: &'static str) -> Self {
+            Self {
+                name,
+                previous: std::env::var_os(name),
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    /// Stubs `xdg-mime`/`gio` (the same `$PATH`-override technique
+    /// [`crate::platform::handlers`]'s own tests use) to answer a single
+    /// deterministic handler app ("Stub Editor"), regardless of what
+    /// desktop tooling the host running this test actually has, and
+    /// writes the backing `.desktop` file [`crate::platform::handlers::list_handlers`]
+    /// resolves its display name from under `XDG_DATA_DIRS`. Returns the
+    /// temp dir and the two restore guards (keep all three alive — the
+    /// temp dir owns the stub scripts and the `.desktop` file, and
+    /// dropping either guard early restores the override while the test
+    /// still needs it) and a scratch path to pass to `choose_handler`.
+    /// Caller must hold [`crate::platform::open_with::PATH_OVERRIDE_TEST_LOCK`]
+    /// for the duration, same as every other `$PATH`-stubbing test in this
+    /// crate.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn stub_handler_tools() -> (
+        tempfile::TempDir,
+        RestoreEnv,
+        RestoreEnv,
+        std::path::PathBuf,
+    ) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let apps_dir = tmp.path().join("applications");
+        std::fs::create_dir_all(&apps_dir).expect("create applications dir");
+        std::fs::write(
+            apps_dir.join("stub-editor.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Stub Editor\nExec=stub-editor %F\n",
+        )
+        .expect("write stub desktop entry");
+
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+        std::fs::write(bin_dir.join("xdg-mime"), "#!/bin/sh\necho text/plain\n")
+            .expect("write xdg-mime stub");
+        std::fs::write(
+            bin_dir.join("gio"),
+            "#!/bin/sh\n\
+if [ \"$1\" = \"mime\" ]; then\n\
+  printf 'Default application for \u{2018}%s\u{2019}: stub-editor.desktop\\n' \"$2\"\n\
+  printf 'Registered applications:\\n'\n\
+  printf '\\tstub-editor.desktop\\n'\n\
+  exit 0\n\
+fi\n\
+exit 0\n",
+        )
+        .expect("write gio stub");
+        for name in ["xdg-mime", "gio"] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin_dir.join(name), std::fs::Permissions::from_mode(0o755))
+                .expect("chmod +x stub");
+        }
+        let restore_path = RestoreEnv::capture("PATH");
+        std::env::set_var("PATH", &bin_dir);
+        let restore_data_dirs = RestoreEnv::capture("XDG_DATA_DIRS");
+        std::env::set_var("XDG_DATA_DIRS", tmp.path());
+
+        let scratch = tmp.path().join("scratch.txt");
+        std::fs::write(&scratch, b"hi").expect("write scratch file");
+        (tmp, restore_path, restore_data_dirs, scratch)
+    }
+
+    /// Acceptance bar: `choose_handler`'s nested `MessageDialog` loop
+    /// genuinely resolves to the handler [`stub_handler_tools`] stubbed,
+    /// not merely to *some* `Ok` — Enter activates the default button,
+    /// which `choose_handler` builds with `is_default` set from
+    /// [`crate::backend::HandlerApp::is_default`].
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn choose_handler_resolves_the_chosen_app() {
+        let _guard = crate::platform::open_with::PATH_OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (_tmp, _restore_path, _restore_data_dirs, scratch) = stub_handler_tools();
+
+        let services = wired_services(60, 20);
+        services.queue_dialog_events(vec![key_named(NamedKey::Enter)]);
+        let chosen = services
+            .choose_handler(&scratch)
+            .expect("the stubbed tools must answer")
+            .expect("Enter must confirm the default button, not cancel");
+        assert_eq!(chosen.id, "stub-editor.desktop");
+        assert_eq!(chosen.name, "Stub Editor");
+        assert!(chosen.is_default);
+    }
+
+    /// Escape resolves `choose_handler` to `None`, the same cancel shape
+    /// [`show_message_dialog_escape_resolves_cancel_button`] already pins
+    /// for the plain `MessageDialog` case — `choose_handler`'s trailing
+    /// Cancel button is `is_cancel: true`, so this never confuses "the
+    /// user cancelled" with "there was nothing to choose among".
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn choose_handler_escape_resolves_to_none() {
+        let _guard = crate::platform::open_with::PATH_OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (_tmp, _restore_path, _restore_data_dirs, scratch) = stub_handler_tools();
+
+        let services = wired_services(60, 20);
+        services.queue_dialog_events(vec![key_named(NamedKey::Escape)]);
+        assert_eq!(
+            services
+                .choose_handler(&scratch)
+                .expect("stubbed tools must answer"),
+            None
         );
     }
 

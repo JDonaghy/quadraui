@@ -58,6 +58,16 @@ keys (``"app_version"``, ``"upload_endpoint"``, ``"metadata"``,
 English verb name (``"Rename"``, ``"Move to Trash"``, ...) for a universal
 ``wire.KeyBinding`` value, or ``None`` for a ``{"Literal": ...}`` binding,
 which has no universal verb name of its own.
+``quadraui.icon_for_path(path, size_px)``/``thumbnail_for_path(path, size_px)``
+return the OS's own by-type icon / a content preview for a file, as PNG
+bytes, or ``None`` if nothing is available. Both are module-level
+functions, not ``QuiApp`` methods, and both release the GIL while they
+run: on macOS and Linux they shell out to ``qlmanage``/``gio`` and may
+touch disk, so call them from a worker thread or ``asyncio``'s executor to
+keep that blocking work off the thread driving your UI -- a ``QuiApp``
+instance is pinned to the thread that created it (see ``QuiApp.waker()``'s
+own doc above), so there is no app-bound way to do this off-thread, which
+is why these take no ``QuiApp`` argument at all.
 
 ``QuiApp.viewport()``, ``line_height()``, ``char_width()``,
 ``chrome_line_height()``, ``scales_text_rows()``, ``snap_height(h)``, ``measure_text(text, role)``,
@@ -175,8 +185,10 @@ from ._quadraui import (
     chat_apply,
     current_ctx,
     describe_key_binding,
+    icon_for_path,
     install_crash_handler,
     set_app_identifier,
+    thumbnail_for_path,
 )
 
 _quadraui = _ext.ext
@@ -249,4 +261,6 @@ __all__ = [
     "set_app_identifier",
     "install_crash_handler",
     "describe_key_binding",
+    "icon_for_path",
+    "thumbnail_for_path",
 ]

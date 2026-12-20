@@ -40,3 +40,13 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/JDonaghy/quadraui"
 
+
+# Debuginfo is the bulk of every debug build and test executable, so the
+# shared build caches fill with it. `line-tables-only` keeps file:line in
+# panic locations and backtraces and drops variable/type info, which only a
+# debugger needs. `[profile.test]` inherits from `dev`. For a debugger session
+# set `CARGO_PROFILE_DEV_DEBUG=2` (and `CARGO_PROFILE_TEST_DEBUG=2`); see
+# `quadraui/docs/TESTING.md`. Profiles in a workspace root apply only to this
+# workspace's own builds, never to consumers of the published crates.
+[profile.dev]
+debug = "line-tables-only"

@@ -48,7 +48,7 @@ fn rot13_char(c: char) -> char {
     }
 }
 
-fn transform(op: Op, s: &str) -> String {
+pub(crate) fn transform(op: Op, s: &str) -> String {
     s.chars().map(|c| map_char(op, c)).collect()
 }
 

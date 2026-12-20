@@ -1783,7 +1783,7 @@ mod tests {
     }
 
     /// Chaining every `with_*` builder reaches exactly the values the
-    /// exhaustive literal in `tests/downstream_struct_literals.rs` sets
+    /// exhaustive literal in `tests/source_guards/downstream_struct_literals.rs` sets
     /// field-for-field, without writing a struct literal at all.
     #[test]
     fn with_builders_reach_every_field_a_struct_literal_can_set() {

@@ -120,9 +120,8 @@ const AREAS: &[(&str, &str)] = &[
 /// wholesale rather than silently. An area leaves this list once enough of
 /// its grammar exists for the fixtures to run; [`KNOWN_DEVIATIONS`] then
 /// covers whatever still deviates.
-const EXPECTED_UNSUPPORTED_AREAS: &[&str] = &[
-    "abbrev", "bool_opt", "dot", "ex", "fold", "mac", "map", "misc", "opt", "vb", "vis",
-];
+const EXPECTED_UNSUPPORTED_AREAS: &[&str] =
+    &["abbrev", "bool_opt", "ex", "fold", "map", "misc", "opt"];
 
 /// Individual cases run (and must pass) despite their area being on
 /// [`EXPECTED_UNSUPPORTED_AREAS`] — verified by hand against this crate's
@@ -237,11 +236,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // none is `d`/`y`/`c`/`p`/`P` or a text object itself.
     // ---------------------------------------------------------------
 
-    // `.` repeating a Normal-mode operator + text-object command
-    // (`gUiw` then `w` then `.`) — `.` only replays a completed
-    // Insert/Replace session's own `LastChange`, not an arbitrary
-    // Normal-mode command.
-    ("op", "op:gUiw then w ."),
     // Mark motions (`` ` ``, `'`) as an operator's target — a different
     // motion family from the search motions (`/`, `?`, `n`, `N`) this
     // crate's operator-pending grammar now also composes with.
@@ -256,8 +250,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // Visual mode (`v`/`V`/`Ctrl-V`) — including forcing a pending
     // operator's motion type onto a different kind (`:h o_v`) and a
     // blockwise register's own put — not part of this issue.
-    ("op", "op:p charwise multiline"),
-    ("op", "op:P charwise multiline"),
     ("op", "op:dvj charwise force"),
     ("op", "op:dVw linewise force"),
     ("op", "op:dVj linewise force"),
@@ -268,11 +260,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `p`/`P`.
     ("op", "op:]p"),
     ("op", "op:[p"),
-    // `>`/`<`/`=` (shift/reindent) — dot-repeat/Visual forcing are out of
-    // scope for this issue, same as the `d`/`y` cases above.
-    ("op", "op:>> then ."),
-    ("op", "op:V2>"),
-    ("op", "op:3>> j ."),
     // These fixtures drive `:set <option>=<value><CR>` to change
     // 'tabstop'/'expandtab'/'shiftwidth'/'shiftround' at runtime before
     // shifting; `:`-commands are swallowed verbatim (not parsed) until
@@ -335,75 +322,39 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("reg", "reg:i C-r \""),
     ("reg", "reg:i C-r 0"),
     ("reg", "reg:i C-r a linewise"),
-    // Visual mode operators/put (`"ayy`, `viw`, `"_dP`, a visual `dd`
-    // shifting the numbered ring, `"0` after a visual yank) — not part of
-    // this issue; `d`/`y`/`p`/`P` are Normal-mode only here.
+    // `"ayy "ap` (a count on a visual-block-style named-register paste) —
+    // not part of this issue.
     ("reg", "reg:\"ayy \"ap count in visual"),
-    ("reg", "reg:yiw viwp swaps"),
-    ("reg", "reg:viw\"_dP"),
-    ("reg", "reg:\"0 after visual y"),
-    ("reg", "reg:\"1p shifted by dd in visual"),
     // `:normal` — this crate has no command line.
     ("reg", "reg:\"a in :normal"),
     // The expression register `"=` — needs an expression evaluator this
     // crate doesn't have.
     ("reg", "reg:\"= expr"),
     ("reg", "reg:C-r = in insert"),
-    // Fills the register with a visual-mode `y` (`vjy2p`) — same visual-mode
-    // gap as the `reg:"ayy ...`/`reg:yiw ...` group above.
-    ("reg", "reg:paste count charwise multiline"),
     // ---------------------------------------------------------------
     // `to`: operator + text-object composition (this issue's own area).
     // Every failure here falls into a gap this crate already deviates on
     // elsewhere in the corpus, not a new one.
     // ---------------------------------------------------------------
 
-    // `vip` (Visual select-inner-paragraph) then `J` — Visual mode isn't
-    // implemented yet, same gap as the `op:p charwise multiline`/`op:dvj
-    // charwise force`/… group above.
-    ("to", "to:vipJ"),
     // `=ip` — `=` has no real indenter (`:h v_ib`'s formatter), same
     // permanent deviation as `op:=ip flat` above.
     ("to", "to:=ip"),
-    // `ci'X<Esc>4l.` — `.` replays a completed Insert session's own typed
-    // keys at the new cursor (`crate::insert::repeat_last_change`), not
-    // the `c` + text-object command that opened it; re-running `ci'`
-    // itself on `.` needs dot-repeat for Normal-mode operators (#1941),
-    // same gap as `op:gUiw then w .` above.
-    ("to", "to:ci' then ."),
     // ---------------------------------------------------------------
     // `num`: `Ctrl-A`/`Ctrl-X` (this issue's own area). Every failure here
     // falls into a gap this crate already deviates on elsewhere in the
     // corpus, not a new one.
     // ---------------------------------------------------------------
+    // ---------------------------------------------------------------
+    // `mac`: macros (`q`/`@`/`@@`, this issue's own area).
+    // ---------------------------------------------------------------
 
-    // `.` after `<C-a>`/`<C-x>` — dot-repeat only replays a completed
-    // Insert/Replace session's own typed keys
-    // (`crate::insert::repeat_last_change`), not an arbitrary Normal-mode
-    // command; repeating `<C-a>`/`<C-x>` itself needs dot-repeat for
-    // Normal-mode commands in general (#1941), same gap as
-    // `op:gUiw then w .`/`to:ci' then .` above.
-    ("num", "num:C-a ."),
-    ("num", "num:3C-a ."),
-    ("num", "num:3C-a 2."),
-    // `V`/`v`/`Ctrl-V` entering Visual mode, and `g<C-a>` progressive
-    // increment — Visual mode isn't implemented yet (`Mode::Visual(_) =>
-    // Vec::new()` in `VimEngine::handle_key_mod_with_registers`), same gap
-    // as the `op:p charwise multiline`/`op:dvj charwise force`/… group
-    // above. `addsub::addsub_on_line`'s `sel` parameter exists so the
-    // Visual-mode slice that implements these can drive it per line
-    // without duplicating the number search.
-    ("num", "num:V C-a"),
-    ("num", "num:V g C-a"),
-    ("num", "num:V 2g C-a"),
-    ("num", "num:V C-x"),
-    ("num", "num:V g C-x"),
-    ("num", "num:v C-a partial"),
-    ("num", "num:C-v block C-a"),
-    ("num", "num:V C-a skips lines without numbers"),
-    ("num", "num:V C-a only first number per line"),
-    ("num", "num:V C-a cursor"),
-    ("num", "num:v C-a on -5 in visual (no minus)"),
+    // A macro containing `:s/a/b/<CR>` — this crate forwards `:`-command
+    // text verbatim as `Effect::HostCommand` rather than running an ex
+    // layer (`:h :s`), same gap as `undo:u after :%s cursor`; nothing
+    // substitutes either live or replayed from a macro.
+    ("mac", "mac:macro with :s"),
+    // ---------------------------------------------------------------
     // ---------------------------------------------------------------
     // `mark`: marks, the jump list and the change list (this issue's own
     // area). Every failure here falls into a gap this crate already
@@ -415,14 +366,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `marks::TrackedBuffer` to see; `` `[ ``/`` `] `` only update from an
     // edit-producing command (a put, an operator, …) here.
     ("mark", "mark:`] after yank"),
-    // `V`/`v` entering Visual mode to set `` `< ``/`` `> `` — Visual mode
-    // isn't implemented yet (`Mode::Visual(_) => Vec::new()`), same gap
-    // as the `op:p charwise multiline`/`op:dvj charwise force`/… group.
-    ("mark", "mark:'> after V"),
-    ("mark", "mark:`< after v"),
-    ("mark", "mark:'< after v"),
-    // `gv` reselects the last Visual selection — same Visual-mode gap.
-    ("mark", "mark:`> after gv"),
     // `d'a`/`` c`a ``/`y'a` — marks aren't an operator's motion target
     // yet, same gap as `op:d'a`/`` op:d`a ``/`` op:y`a cursor `` already
     // on the `op` list; `y'a` additionally falls through to a bare `a`
@@ -530,20 +473,56 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // verbatim as `Effect::HostCommand` rather than running an ex layer
     // (`:h :s`), so nothing happens for `u` to undo.
     ("undo", "undo:u after :%s cursor"),
-    // Visual mode (`v`/`V`/`Ctrl-V`), dot-repeat (`.`) and macros
-    // (`q`/`@`) — `Mode::Visual(_) => Vec::new()` and the `vis`/`dot`/
-    // `mac` areas above are all still unimplemented; `u` only ever sees
-    // whichever edit (if any) one of these would otherwise have made.
-    ("undo", "undo:u after visual d"),
-    ("undo", "undo:u after macro"),
-    ("undo", "undo:u after ."),
-    ("undo", "undo:u after <C-v>I"),
     // `g-`/`g+` (undo-tree time travel) are a different pair of commands
     // from `u`/`Ctrl-R`/`U` this issue lists, and need the branching
     // undo tree `quadraui_editor::document::undo` doesn't build yet — a
     // linear `UndoStack` has no abandoned branch for them to cross.
     ("undo", "undo:g- crosses a branch abandoned by u then edit"),
     ("undo", "undo:g+ crosses a branch abandoned by u then edit"),
+    // ---------------------------------------------------------------
+    // `vis`: charwise/linewise Visual (this issue's own area). Every
+    // failure here falls into a gap this crate already deviates on
+    // elsewhere in the corpus, not a new one.
+    // ---------------------------------------------------------------
+
+    // `:normal` and a bare `:`-range-then-command — this crate has no
+    // command line, same gap as every `ins:C-o :s`-style fixture above.
+    ("vis", "vis:Vj:normal"),
+    ("vis", "vis:vj: shows range then s"),
+    // `=` has no real indenter (`:h v_ib`'s formatter), same permanent
+    // deviation as `op:=ip flat` above.
+    ("vis", "vis:Vj="),
+    // `gq` (format) — not `d`/`y`/`c`/a text object, same gap as
+    // `op:gqq tw20`/… above.
+    ("vis", "vis:vjgq"),
+    // ---------------------------------------------------------------
+    // `dot`: `.` for every operator/motion/text-object/Insert command,
+    // with counts (this issue's own area). Every failure here falls into
+    // a gap this crate already deviates on elsewhere in the corpus, not a
+    // new one.
+    // ---------------------------------------------------------------
+
+    // `:s`/`&`/`g&`/`@:` — this crate has no ex-command grammar (`:s`
+    // never actually substitutes, so there's nothing for `&`/`g&` to
+    // repeat and nothing for `@:` to re-run), same gap as every
+    // `ins:C-o :s`-style fixture above.
+    ("dot", "dot:& repeat sub"),
+    ("dot", "dot:g&"),
+    ("dot", "dot:@:"),
+    // `:h redo-register`: repeating a numbered-register paste (`"1p . .`)
+    // advances to the next register (1, then 2, then 3, …) each time `.`
+    // runs — a register-store behaviour `crate::repeat` doesn't special-
+    // case, so a bare `.` here just re-pastes register 1 every time.
+    ("dot", "dot:\"1p . . increments"),
+    // `i<C-w>X<Esc>j$.` from an initial column one past the last
+    // character of a 5-character line — out of bounds for a Normal-mode
+    // cursor (real Vim's Normal-mode column never exceeds the last
+    // character's), so Neovim's own cursor was already clamped one
+    // column left of what this fixture's initial selection records by
+    // the time it actually ran `i`, landing `<C-w>` one word-character
+    // short of where this crate's literal, unclamped `VimEngine::from_state`
+    // puts it.
+    ("dot", "dot:i<C-w> ."),
 ];
 
 // ---------------------------------------------------------------------

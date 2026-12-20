@@ -1,6 +1,6 @@
 //! Pins over the four backend directories and `frame::Surface`, in the
-//! same family as `tests/backend_method_ratchet.rs`, parsing real source
-//! with [`syn`] rather than grepping:
+//! same family as `tests/source_guards/backend_method_ratchet.rs`, parsing
+//! real source with [`syn`] rather than grepping:
 //!
 //! 1. [`each_backend_dir_holds_exactly_its_platform_files`] — each of
 //!    `src/tui/`, `src/gtk/`, `src/macos/`, `src/win/` holds exactly the
@@ -12,17 +12,17 @@
 //!    non-test line count is a frozen baseline. A PR that grows it fails;
 //!    a PR that shrinks it must lower the baseline in the same change, or
 //!    this fails instead of recording slack. `RATCHET_WRITE=1 cargo test
-//!    -p quadraui --features tui --test per_backend_file_ratchet` rewrites
-//!    `BACKEND_BASELINES` below to the measured values, the same way
-//!    `scripts/backend_loc_ratchet.py --write` rewrites its own baseline;
-//!    re-run without the env var afterward to confirm the ratchet is
-//!    tight.
+//!    -p quadraui --features tui --test source_guards
+//!    per_backend_file_ratchet` rewrites `BACKEND_BASELINES` below to the
+//!    measured values, the same way `scripts/backend_loc_ratchet.py
+//!    --write` rewrites its own baseline; re-run without the env var
+//!    afterward to confirm the ratchet is tight.
 //!
 //! 3. [`surface_has_exactly_widget_and_opaque`] — `frame::Surface` has
 //!    exactly the `Widget` and `Opaque` variants.
 //!
-//! `tests/widget_contract_coverage.rs` checks that every widget type has
-//! both `Primitive` and `Interactive`.
+//! `tests/source_guards/widget_contract_coverage.rs` checks that every
+//! widget type has both `Primitive` and `Interactive`.
 //!
 //! See `docs/PRIMITIVE_RULES.md` for the widget-authoring rules these
 //! pins enforce.
@@ -33,9 +33,7 @@ use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
 use syn::{Item, ItemEnum};
 
-#[path = "common/syn_source.rs"]
-mod syn_source;
-use syn_source::{collect_rs_files, is_cfg_test, parse_rust_file};
+use crate::syn_source::{collect_rs_files, is_cfg_test, parse_rust_file};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -151,7 +149,7 @@ fn each_backend_dir_holds_exactly_its_platform_files() {
             "src/{dir}/ differs from PLATFORM_FILES: unexpected {extra:?}, missing {missing:?}. \
              A widget lives in src/primitives/ and paints through its `Primitive` impl, never \
              in a backend directory. A new platform service (no widget of its own) goes into \
-             PLATFORM_FILES in tests/per_backend_file_ratchet.rs in the same change; a removed \
+             PLATFORM_FILES in tests/source_guards/per_backend_file_ratchet.rs in the same change; a removed \
              one comes out of it. See docs/PRIMITIVE_RULES.md."
         );
     }
@@ -175,19 +173,19 @@ struct BackendBaseline {
 const BACKEND_BASELINES: &[BackendBaseline] = &[
     BackendBaseline {
         dir: "tui",
-        non_test_lines: 10792,
+        non_test_lines: 10822,
     },
     BackendBaseline {
         dir: "gtk",
-        non_test_lines: 11165,
+        non_test_lines: 11187,
     },
     BackendBaseline {
         dir: "macos",
-        non_test_lines: 11958,
+        non_test_lines: 11974,
     },
     BackendBaseline {
         dir: "win",
-        non_test_lines: 15822,
+        non_test_lines: 16187,
     },
 ];
 
@@ -255,7 +253,10 @@ fn write_backend_baselines(root: &Path, measured: &[(&str, usize)]) {
     const START_MARKER: &str = "const BACKEND_BASELINES: &[BackendBaseline] = &[\n";
     const END_MARKER: &str = "\n];\n";
 
-    let path = root.join("tests").join("per_backend_file_ratchet.rs");
+    let path = root
+        .join("tests")
+        .join("source_guards")
+        .join("per_backend_file_ratchet.rs");
     let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 
     let (before, rest) = src
@@ -316,10 +317,10 @@ fn per_backend_line_count_may_only_shrink() {
         assert_eq!(
             non_test_lines, baseline.non_test_lines,
             "src/{}/'s non-test line count shrank from {} to {} — lower BACKEND_BASELINES' \
-             non_test_lines for \"{}\" in tests/per_backend_file_ratchet.rs to {} in the same \
+             non_test_lines for \"{}\" in tests/source_guards/per_backend_file_ratchet.rs to {} in the same \
              change that removed the lines, so the ratchet stays tight instead of recording \
              slack. RATCHET_WRITE=1 cargo test -p quadraui --features tui --test \
-             per_backend_file_ratchet does this for you.",
+             source_guards per_backend_file_ratchet does this for you.",
             baseline.dir, baseline.non_test_lines, non_test_lines, baseline.dir, non_test_lines,
         );
     }

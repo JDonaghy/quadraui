@@ -7,8 +7,9 @@ registration (`set_as_default_protocol_client`/`is_default_protocol_client`/
 `remove_as_default_protocol_client`), drag-out (`begin_drag_out`), recent
 docs/dock menu/jump list (`add_recent_document`/`clear_recent_documents`/
 `set_dock_menu`/`set_jump_list`) methods, their `QuiAppActions` mirrors, and
-the three module-level, app-less functions (`quadraui.app_path`,
-`quadraui.set_app_identifier`, `quadraui.install_crash_handler`).
+the five module-level, app-less functions (`quadraui.app_path`,
+`quadraui.set_app_identifier`, `quadraui.install_crash_handler`,
+`quadraui.icon_for_path`, `quadraui.thumbnail_for_path`).
 
 Every `QuiApp` method here resolves `quadraui::PlatformServices` off this
 app's own headless `TuiBackend`, which implements none of them: a terminal
@@ -200,6 +201,66 @@ def test_install_crash_handler_rejects_a_malformed_config():
 
     with pytest.raises(InvalidDescriptorError):
         quadraui.install_crash_handler("not a dict")
+
+
+def test_icon_for_path_and_thumbnail_for_path_are_module_level_not_app_methods():
+    """`icon_for_path`/`thumbnail_for_path` take no live `QuiApp` -- unlike
+    every other seam in this file, which calls through a `QuiApp`/
+    `QuiAppActions` instance -- because the underlying lookup is the same
+    on every backend with no app state to resolve it against. That is
+    also what lets a caller run them off the GIL (see `quadraui/
+    __init__.py`'s own doc): a `QuiApp` instance is thread-confined, so a
+    method on it could never be called from a worker thread the way these
+    two free functions can.
+    """
+    import quadraui
+
+    assert not hasattr(QuiApp, "icon_for_path")
+    assert not hasattr(QuiApp, "thumbnail_for_path")
+    assert callable(quadraui.icon_for_path)
+    assert callable(quadraui.thumbnail_for_path)
+
+
+def test_icon_for_path_returns_none_or_real_bytes_for_a_real_file(tmp_path):
+    import quadraui
+
+    target = tmp_path / "report.txt"
+    target.write_text("hello, file icons")
+
+    result = quadraui.icon_for_path(str(target), 32)
+    assert result is None or (isinstance(result, bytes) and len(result) > 0)
+
+
+def test_thumbnail_for_path_returns_none_or_real_bytes_for_a_real_file(tmp_path):
+    import quadraui
+
+    target = tmp_path / "photo.txt"
+    target.write_text("hello, file thumbnails")
+
+    result = quadraui.thumbnail_for_path(str(target), 32)
+    assert result is None or (isinstance(result, bytes) and len(result) > 0)
+
+
+def test_icon_for_path_is_callable_from_a_worker_thread():
+    """The whole point of being a module-level function instead of a
+    `QuiApp` method: it can run on a thread that never touched any
+    `QuiApp` instance at all, releasing the GIL for the duration.
+    """
+    import threading
+
+    import quadraui
+
+    result = {}
+
+    def worker():
+        result["value"] = quadraui.icon_for_path("/nonexistent/parity-test-path", 32)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join(timeout=10)
+
+    assert not thread.is_alive()
+    assert result.get("value") is None
 
 
 # ─── QuiAppActions mirrors ───────────────────────────────────────────────────

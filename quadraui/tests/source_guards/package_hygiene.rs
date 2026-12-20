@@ -27,7 +27,7 @@
 //!   this crate's other unit tests. Run explicitly:
 //!
 //!   ```sh
-//!   cargo test -p quadraui --test package_hygiene -- --ignored
+//!   cargo test -p quadraui --test source_guards -- --ignored
 //!   ```
 //!
 //!   [`license_symlinks_resolve_to_real_license_text`] is a third, cheap

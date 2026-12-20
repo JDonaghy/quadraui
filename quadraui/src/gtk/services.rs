@@ -20,6 +20,11 @@
 //! [`crate::desktop::move_to_trash`] — the cross-platform `trash` crate,
 //! not a hand-rolled `gio::File::trash` — see that function's doc for why
 //! every backend shares it. `beep` is `gdk::Display::beep`.
+//! `icon_for_path`/`thumbnail_for_path` delegate to the shared
+//! [`crate::desktop::icon_for_path`]/[`crate::desktop::thumbnail_for_path`]
+//! (`gio` icon names resolved against the active GTK icon theme and its
+//! inherited themes, plus the freedesktop.org thumbnail cache), the same
+//! calls `tui::services`'s degrade makes.
 //!
 //! ## Notifications
 //!
@@ -740,6 +745,23 @@ impl PlatformServices for GtkPlatformServices {
     /// binding. `Err(BackendError::Unsupported)` is the correct answer.
     fn cursor_screen_point(&self) -> ServiceResult<Point> {
         Err(BackendError::Unsupported)
+    }
+
+    /// [`crate::desktop::icon_for_path`] — the `gio` CLI tool's
+    /// themed-icon-name resolution against the active GTK icon theme
+    /// (walking its inherited themes down to `hicolor`), the same call
+    /// `tui::services`'s degrade makes. See that function's own doc for
+    /// the full story and the Windows gap.
+    fn icon_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
+        crate::desktop::icon_for_path(path, size)
+    }
+
+    /// [`crate::desktop::thumbnail_for_path`] — the freedesktop.org
+    /// thumbnail cache, falling back to GIO's own `thumbnail::path`
+    /// attribute. See that function's own doc for the full story and
+    /// the Windows gap.
+    fn thumbnail_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
+        crate::desktop::thumbnail_for_path(path, size)
     }
 
     fn platform_name(&self) -> &'static str {

@@ -434,13 +434,13 @@ wrapNativeErrors(native.RenderCtx.prototype);
 
 // ─── Module-level platform-services functions ──────────────────────────
 //
-// The three app-less seams `quadraui_binding_core::services` exposes with
-// no live app needed at all -- mirrors `quadraui-py`'s own module-level
-// `app_path`/`set_app_identifier`/`install_crash_handler` functions.
-// `wrapNativeErrors` only reaches object prototypes, not these bare
-// `native.*` functions, so each gets its own `toQuadrauiError` wrapper
-// here, the same shape the `QuiApp` constructor above needs for the same
-// reason.
+// The five app-less seams `quadraui_binding_core` exposes with no live app
+// needed at all -- mirrors `quadraui-py`'s own module-level `app_path`/
+// `set_app_identifier`/`install_crash_handler`/`icon_for_path`/
+// `thumbnail_for_path` functions. `wrapNativeErrors` only reaches object
+// prototypes, not these bare `native.*` functions, so each gets its own
+// `toQuadrauiError` wrapper here, the same shape the `QuiApp` constructor
+// above needs for the same reason.
 
 /**
  * The standard, per-app filesystem location named by `kind` (one of
@@ -484,6 +484,47 @@ export function setAppIdentifier(identifier: string): void {
 export function installCrashHandler(cfg: unknown): void {
   try {
     native.installCrashHandler(cfg);
+  } catch (err) {
+    throw toQuadrauiError(err);
+  }
+}
+
+/**
+ * The OS's own by-type icon for `path`, as PNG bytes, square edge length
+ * `sizePx` device-independent pixels. Resolves to `null` rather than
+ * rejecting when this platform has no icon for the file: "nothing to
+ * show" is this call's ordinary outcome, not an error a caller needs to
+ * catch separately from "here it is".
+ *
+ * No live `QuiApp` is needed, and unlike every other function here this
+ * returns a `Promise`, resolved off napi's own libuv thread pool rather
+ * than blocking the calling thread: on macOS and Linux this shells out to
+ * `qlmanage`/`gio` and may touch disk, and there is no app-bound way to
+ * run that off Node's event-loop thread (a napi class instance belongs to
+ * its own JS environment and can't be handed to `worker_threads`).
+ */
+export async function iconForPath(
+  path: string,
+  sizePx: number,
+): Promise<Buffer | null> {
+  try {
+    return (await native.iconForPath(path, sizePx)) as Buffer | null;
+  } catch (err) {
+    throw toQuadrauiError(err);
+  }
+}
+
+/**
+ * A content preview of `path`, as PNG bytes. Same `null`-on-"nothing
+ * available" shape and the same app-less, `Promise`-returning story as
+ * {@link iconForPath}.
+ */
+export async function thumbnailForPath(
+  path: string,
+  sizePx: number,
+): Promise<Buffer | null> {
+  try {
+    return (await native.thumbnailForPath(path, sizePx)) as Buffer | null;
   } catch (err) {
     throw toQuadrauiError(err);
   }

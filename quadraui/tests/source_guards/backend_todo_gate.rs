@@ -89,9 +89,7 @@ use syn::{
     ItemImpl, ItemMod, Local, Macro, Meta, StmtMacro,
 };
 
-#[path = "common/syn_source.rs"]
-mod syn_source;
-use syn_source::{collect_rs_files, parse_rust_file};
+use crate::syn_source::{collect_rs_files, parse_rust_file};
 
 /// `(source subdirectory, this backend's native `target_os`)`. `None` means
 /// the backend has no OS split to reason about (gtk/tui ship cross-platform
@@ -579,7 +577,7 @@ fn no_unclassifiable_cfg_guards_a_todo_in_a_backend() {
          #[cfg_attr(...)] this checker refuses to evaluate rather than \
          silently guessing which way it resolves:\n{}\n\n\
          Either teach `classify_cfg`/`combine` in \
-         tests/backend_todo_gate.rs the new spelling, or rewrite the \
+         tests/source_guards/backend_todo_gate.rs the new spelling, or rewrite the \
          backend source to use one of the recognised forms documented in \
          this test's module doc.",
         unclassifiable

@@ -114,7 +114,7 @@
 //!
 //! ## Status
 //!
-//! `0.21.x` — pre-1.0, published on crates.io. Breaking changes are
+//! `0.22.x` — pre-1.0, published on crates.io. Breaking changes are
 //! grouped into scheduled minor releases and recorded in `CHANGELOG.md`;
 //! what a `0.x` release may change is D-019 in
 //! `quadraui/docs/decisions/DECISIONS.md`. 60 primitive modules
@@ -437,6 +437,15 @@ pub mod crash;
 // unconditionally — the contract and its `Unsupported` default need no
 // backend feature; see `update`'s module doc.
 pub mod update;
+
+// File icon/thumbnail lookup seam: `icon_for_path`/`thumbnail_for_path` as
+// standalone free functions, not reached off `PlatformServices` — every
+// backend that implements the trait methods (`tui`, `macos`, `gtk`)
+// forwards straight through to these with no backend-specific state, so a
+// caller with no live app/backend instance (a binding running this
+// blocking lookup off its UI thread) can call them directly. See
+// `file_icons`'s own module doc.
+pub mod file_icons;
 
 // Unified `run`/`run_with` return type — the seam every backend's
 // `run.rs`/`shell_runner.rs` converges on, one per-backend issue at a

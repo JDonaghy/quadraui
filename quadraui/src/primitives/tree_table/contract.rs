@@ -21,7 +21,7 @@ use crate::primitives::data_table::{
     DataTableEvent, DataTableHit, DataTablePaintState, DataTablePrimitiveLayout, DataTableState,
     DataTableSubPart, SortDirection,
 };
-use crate::types::{SelectionGesture, TreePath, WidgetId};
+use crate::types::{SelectionGesture, SelectionMode, TreePath, WidgetId};
 use crate::{Handled, PaintEnv, PointerShape, UiEvent};
 
 /// [`Primitive::Layout`] for [`TreeTable`]: the resolved
@@ -386,21 +386,67 @@ impl TreeTable {
         }
     }
 
+    /// The keyboard cursor row before this move: `state.table.cursor`
+    /// while it is still inside the live multi-selection (so a
+    /// `Shift`-extend or a collapsing plain move continues from where the
+    /// keyboard last landed), else the descriptor's own `selected_idx`.
+    /// Mirrors [`crate::primitives::data_table::DataTable`]'s own cursor
+    /// resolution.
+    fn current_idx(&self, state: &TreeTableState) -> Option<usize> {
+        let selected = self.table.selected_idx;
+        let in_set = selected.is_some_and(|idx| state.table.selection.selected.contains(&idx));
+        match state.table.cursor {
+            Some(cursor) if in_set && cursor < self.table.rows.len() => Some(cursor),
+            _ => selected,
+        }
+    }
+
+    /// Adopt whatever the app last painted into `selected_indices` before
+    /// resolving a keyboard move, mirroring
+    /// [`crate::primitives::data_table::DataTable::handle_key`]'s own
+    /// `SelectionCore::sync_painted` call: an app that changes the
+    /// selection (or the rows) between two keyboard moves must win over
+    /// a stale `selection`/`anchor`/keyboard `cursor` left over from the
+    /// previous move, not the other way around. A no-op when the painted
+    /// set hasn't changed since the last call, so an app that leaves
+    /// `selected_indices` alone (or simply echoes [`Self::current_idx`]'s
+    /// own last report back) never resets an in-progress gesture.
+    fn sync_selection_from_app(&self, state: &mut TreeTableState) {
+        let painted = &self.table.selected_indices;
+        if &state.table.selection.painted == painted {
+            return;
+        }
+        state.table.selection.sync_painted(painted);
+        let selected = &state.table.selection.selected;
+        if state
+            .table
+            .selection
+            .anchor
+            .is_some_and(|a| !selected.contains(&a))
+        {
+            state.table.selection.anchor = None;
+        }
+        if state.table.cursor.is_some_and(|c| !selected.contains(&c)) {
+            state.table.cursor = None;
+        }
+    }
+
     /// Select row `idx` and bring it into view, reporting the scroll move
-    /// alongside the selection.
+    /// alongside the selection — a `Shift`-extended move (`extend`, in
+    /// [`SelectionMode::Multi`]) grows the multi-selection by range from
+    /// [`Self::current_idx`] instead of replacing it, matching
+    /// [`crate::primitives::data_table::DataTable::move_cursor`].
     fn select_idx(
         &self,
         state: &mut TreeTableState,
         idx: usize,
+        extend: bool,
         layout: &TreeTablePrimitiveLayout,
         cx: &mut EventCx,
     ) -> Handled<TreeTableEvent> {
         let path = self.path_of(idx);
+        let current = self.current_idx(state);
         state.nav.set_selected_path(Some(path.clone()));
-        state
-            .table
-            .selection
-            .on_gesture(Some(idx), idx, SelectionGesture::Replace);
         state.table.cursor = Some(idx);
         let scroll_offset = crate::behaviour::scroll::ensure_visible(
             self.table.scroll_offset,
@@ -411,7 +457,23 @@ impl TreeTable {
         if scroll_offset != self.table.scroll_offset {
             cx.emit(TreeTableEvent::ScrollChanged { scroll_offset }.into_ui_event(self.table.id));
         }
-        if self.table.selected_idx == Some(idx) {
+        // A windowed table's selection set could span the whole
+        // collection, so an extending move over one moves only the
+        // cursor.
+        if extend && self.table.items_window.is_none() {
+            let indices = state
+                .table
+                .selection
+                .on_gesture(current, idx, SelectionGesture::Range);
+            let paths = indices.iter().map(|&i| self.path_of(i)).collect();
+            return Handled::Event(TreeTableEvent::SelectionSet { indices, paths });
+        }
+        let was_single = state.table.selection.selected.len() <= 1;
+        state
+            .table
+            .selection
+            .on_gesture(Some(idx), idx, SelectionGesture::Replace);
+        if self.table.selected_idx == Some(idx) && was_single {
             Handled::Consumed
         } else {
             Handled::Event(TreeTableEvent::RowSelected { idx, path })
@@ -458,6 +520,15 @@ impl TreeTable {
     ) -> Handled<TreeTableEvent> {
         let rows = self.nav_rows();
         let before = state.nav.scroll_offset();
+        self.sync_selection_from_app(state);
+        // A keyboard move continues from `current_idx`'s cursor-aware row
+        // rather than `sync`'s descriptor-only `selected_idx`, which
+        // can't by itself carry a growing multi-selection's far end.
+        if let Some(path) = self.current_idx(state).map(|idx| self.path_of(idx)) {
+            state.nav.set_selected_path(Some(path));
+        }
+        let extend =
+            event.modifiers.shift && self.table.live_selection_mode() == SelectionMode::Multi;
         match state
             .nav
             .handle_key(&rows, event, layout.visible_rows(), self.vim_keys)
@@ -467,11 +538,22 @@ impl TreeTable {
                 // `select_idx` scrolls against the real row index.
                 state.nav.set_scroll_offset(before);
                 match self.index_of(&path) {
-                    Some(idx) => self.select_idx(state, idx, layout, cx),
+                    Some(idx) => self.select_idx(state, idx, extend, layout, cx),
                     None => Handled::Ignored,
                 }
             }
-            TreeKey::Moved(NavOutcome::Unchanged) => Handled::Consumed,
+            // The cursor is already at the clamped edge: a plain move
+            // still collapses an active multi-selection onto it instead
+            // of reporting nothing, the same `RowSelected` a move that
+            // did change the cursor would report.
+            TreeKey::Moved(NavOutcome::Unchanged) => {
+                if !extend && state.table.selection.selected.len() > 1 {
+                    if let Some(idx) = self.current_idx(state) {
+                        return self.select_idx(state, idx, false, layout, cx);
+                    }
+                }
+                Handled::Consumed
+            }
             TreeKey::Moved(NavOutcome::Empty) => Handled::Ignored,
             TreeKey::Horizontal(HorizontalNav::Collapse(path)) => {
                 self.toggle(state, path, false, cx)
@@ -480,7 +562,7 @@ impl TreeTable {
             TreeKey::Horizontal(
                 HorizontalNav::SelectParent(path) | HorizontalNav::SelectFirstChild(path),
             ) => match self.index_of(&path) {
-                Some(idx) => self.select_idx(state, idx, layout, cx),
+                Some(idx) => self.select_idx(state, idx, false, layout, cx),
                 None => Handled::Ignored,
             },
             TreeKey::Horizontal(HorizontalNav::None) => Handled::Consumed,
@@ -845,7 +927,7 @@ mod tests {
     use crate::event::{Key, NamedKey, Point};
     use crate::primitives::data_table::{Column, ColumnAlign, ColumnWidth, DataRow, DataTable};
     use crate::primitives::tree_table::TreeTableNode;
-    use crate::types::{Decoration, Modifiers, StyledText};
+    use crate::types::{Decoration, Modifiers, SelectionMode, StyledText};
 
     #[derive(Default)]
     struct MockHost {
@@ -962,6 +1044,17 @@ mod tests {
         })
     }
 
+    fn shift_key(key: Key) -> RoutedEvent {
+        RoutedEvent::Key(KeyEvent {
+            key,
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            repeat: false,
+        })
+    }
+
     fn press(x: f32, y: f32) -> RoutedEvent {
         RoutedEvent::Pointer {
             kind: PointerKind::Down(crate::event::MouseButton::Left),
@@ -1035,6 +1128,146 @@ mod tests {
                 path: vec![1],
             })
         );
+    }
+
+    #[test]
+    fn shift_down_grows_the_multi_selection_by_range_instead_of_replacing() {
+        let mut tt = tree_table(5);
+        tt.table.selection_mode = SelectionMode::Multi;
+        tt.table.selected_idx = Some(2);
+        let mut state = TreeTableState::default();
+
+        let (handled, _) = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        assert_eq!(
+            handled,
+            Handled::Event(TreeTableEvent::SelectionSet {
+                indices: vec![2, 3],
+                paths: vec![vec![1], vec![2]],
+            })
+        );
+
+        // A second `Shift`+`Down` keeps growing the same range from the
+        // first press's anchor rather than restarting it from `idx: 2`.
+        let (handled, _) = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        assert_eq!(
+            handled,
+            Handled::Event(TreeTableEvent::SelectionSet {
+                indices: vec![2, 3, 4],
+                paths: vec![vec![1], vec![2], vec![3]],
+            })
+        );
+
+        // `Shift`+`Up` shrinks the same range back from its moving end.
+        let (handled, _) = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Up)), 10.0);
+        assert_eq!(
+            handled,
+            Handled::Event(TreeTableEvent::SelectionSet {
+                indices: vec![2, 3],
+                paths: vec![vec![1], vec![2]],
+            })
+        );
+    }
+
+    #[test]
+    fn an_app_driven_selection_change_between_two_shift_moves_wins_over_the_stale_anchor() {
+        let mut tt = tree_table(7);
+        tt.table.selection_mode = SelectionMode::Multi;
+        tt.table.selected_idx = Some(2);
+        let mut state = TreeTableState::default();
+        let _ = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        let _ = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        assert_eq!(state.table.selection.selected, vec![2, 3, 4]);
+
+        // The app paints a fresh single-row selection between this move
+        // and the next — e.g. the user opened another directory — rather
+        // than the widget growing its own range.
+        tt.table.selected_idx = Some(5);
+        tt.table.selected_indices = vec![5];
+
+        // `Shift`+`Down` must grow the range from the app's own row
+        // (`5`), not from the stale anchor the previous range left
+        // behind.
+        let (handled, _) = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        assert_eq!(
+            handled,
+            Handled::Event(TreeTableEvent::SelectionSet {
+                indices: vec![5, 6],
+                paths: vec![vec![4], vec![5]],
+            })
+        );
+    }
+
+    #[test]
+    fn an_app_driven_single_row_selection_stops_an_edge_clamped_move_reporting_a_spurious_row_selected(
+    ) {
+        let mut tt = tree_table(7);
+        tt.table.selection_mode = SelectionMode::Multi;
+        tt.table.selected_idx = Some(2);
+        let mut state = TreeTableState::default();
+        let _ = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        let _ = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        assert_eq!(state.table.selection.selected, vec![2, 3, 4]);
+
+        // The app collapses the selection to a single row at the last
+        // navigable row, between this move and the next.
+        tt.table.selected_idx = Some(6);
+        tt.table.selected_indices = vec![6];
+
+        // `Down` can't move past the last row: with the stale 3-row
+        // selection, this would wrongly report `RowSelected` as if it
+        // were still collapsing a live multi-selection onto the cursor.
+        // With the app's own single-row selection adopted first, it's
+        // just consumed.
+        let (handled, _) = run(&tt, &mut state, key(Key::Named(NamedKey::Down)), 10.0);
+        assert_eq!(handled, Handled::Consumed);
+    }
+
+    #[test]
+    fn a_plain_move_collapses_an_active_multi_selection_onto_the_cursor() {
+        let mut tt = tree_table(5);
+        tt.table.selection_mode = SelectionMode::Multi;
+        tt.table.selected_idx = Some(2);
+        let mut state = TreeTableState::default();
+        let _ = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        assert_eq!(state.table.selection.selected, vec![2, 3]);
+
+        // A plain `Down` (no `Shift`) with that multi-selection still
+        // active collapses it onto the row it moves to, rather than
+        // leaving the multi-selection stranded and reporting nothing.
+        let (handled, _) = run(&tt, &mut state, key(Key::Named(NamedKey::Down)), 10.0);
+        assert_eq!(
+            handled,
+            Handled::Event(TreeTableEvent::RowSelected {
+                idx: 4,
+                path: vec![3],
+            })
+        );
+        assert_eq!(state.table.selection.selected, vec![4]);
+    }
+
+    #[test]
+    fn a_plain_move_clamped_at_the_edge_still_collapses_the_multi_selection() {
+        let mut tt = tree_table(5);
+        tt.table.selection_mode = SelectionMode::Multi;
+        tt.table.selected_idx = Some(2);
+        let mut state = TreeTableState::default();
+        let _ = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        let _ = run(&tt, &mut state, shift_key(Key::Named(NamedKey::Down)), 10.0);
+        assert_eq!(state.table.selection.selected, vec![2, 3, 4]);
+
+        // The cursor is already on the last row (`item4`, `idx: 4`): a
+        // plain `Down` can't move it further, but the multi-selection is
+        // still collapsed onto it instead of the event being swallowed as
+        // `Consumed`.
+        let (handled, _) = run(&tt, &mut state, key(Key::Named(NamedKey::Down)), 10.0);
+        assert_eq!(
+            handled,
+            Handled::Event(TreeTableEvent::RowSelected {
+                idx: 4,
+                path: vec![3],
+            })
+        );
+        assert_eq!(state.table.selection.selected, vec![4]);
     }
 
     #[test]

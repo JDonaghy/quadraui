@@ -18,7 +18,7 @@
 //! comment), so a paste from `+`/`*` sees the clipboard as of the last
 //! write this engine made to it, not a concurrent external change.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use quadraui_text::{Effect, RegisterStore};
 
@@ -61,32 +61,88 @@ pub(crate) fn is_valid_name(c: char) -> bool {
 /// [`crate::VimEngine::handle_key_mod_with_registers`] instead of relying on
 /// this default.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct EngineRegisters(HashMap<char, (String, bool)>);
+pub(crate) struct EngineRegisters {
+    contents: HashMap<char, (String, bool)>,
+    blockwise: HashSet<char>,
+}
 
 impl RegisterStore for EngineRegisters {
     fn get_register(&self, name: char) -> Option<(String, bool)> {
-        self.0.get(&name).cloned()
+        self.contents.get(&name).cloned()
     }
 
     fn set_register(&mut self, name: char, text: String, linewise: bool) {
-        self.0.insert(name, (text, linewise));
+        self.blockwise.remove(&name);
+        self.contents.insert(name, (text, linewise));
+    }
+
+    fn set_register_blockwise(&mut self, name: char, text: String) {
+        self.contents.insert(name, (text, false));
+        self.blockwise.insert(name);
+    }
+
+    fn is_register_blockwise(&self, name: char) -> bool {
+        self.blockwise.contains(&name)
+    }
+}
+
+/// A register's content shape (`:h registers`'s three put behaviours):
+/// charwise text pastes inline, linewise text pastes as whole lines, and
+/// blockwise text (a `Ctrl-V` yank/delete) re-threads its `\n`-separated
+/// rows column by column across consecutive lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shape {
+    Char,
+    Line,
+    Block,
+}
+
+impl Shape {
+    fn from_linewise(linewise: bool) -> Self {
+        if linewise {
+            Shape::Line
+        } else {
+            Shape::Char
+        }
+    }
+}
+
+/// Reads `name`'s content with its [`Shape`].
+fn get_shaped(store: &impl RegisterStore, name: char) -> Option<(String, Shape)> {
+    let (text, linewise) = store.get_register(name)?;
+    let shape = if linewise {
+        Shape::Line
+    } else if store.is_register_blockwise(name) {
+        Shape::Block
+    } else {
+        Shape::Char
+    };
+    Some((text, shape))
+}
+
+/// Writes `name`'s content with its [`Shape`].
+fn set_shaped(store: &mut impl RegisterStore, name: char, text: String, shape: Shape) {
+    match shape {
+        Shape::Block => store.set_register_blockwise(name, text),
+        other => store.set_register(name, text, other == Shape::Line),
     }
 }
 
 /// `name`'s content for a read this crate's grammar can resolve entirely
 /// from [`RegisterStore`] plus the two special cases that aren't backed by
-/// it ([`INSERTED`], [`FILENAME`]) — what `p`/`P`/`gp`/`gP`/`Ctrl-R{reg}`
-/// all read through. `None` for an empty/unknown register, which every
-/// caller treats as "nothing to paste".
-pub(crate) fn read(
+/// it ([`INSERTED`], [`FILENAME`]), with its [`Shape`] — what
+/// `p`/`P`/`gp`/`gP` (Normal and Visual) read through. `None` for an
+/// empty/unknown register, which every caller treats as "nothing to
+/// paste".
+pub(crate) fn read_shaped(
     store: &impl RegisterStore,
     name: char,
     last_inserted: &str,
-) -> Option<(String, bool)> {
+) -> Option<(String, Shape)> {
     match name {
-        INSERTED => (!last_inserted.is_empty()).then(|| (last_inserted.to_string(), false)),
+        INSERTED => (!last_inserted.is_empty()).then(|| (last_inserted.to_string(), Shape::Char)),
         FILENAME | BLACKHOLE => None,
-        other => store.get_register(other),
+        other => get_shaped(store, other),
     }
 }
 
@@ -100,15 +156,26 @@ pub(crate) fn record_yank(
     text: &str,
     linewise: bool,
 ) -> Vec<Effect> {
+    record_yank_shaped(store, named, text, Shape::from_linewise(linewise))
+}
+
+/// [`record_yank`] with an explicit [`Shape`] — a blockwise Visual yank's
+/// entry point.
+pub(crate) fn record_yank_shaped(
+    store: &mut impl RegisterStore,
+    named: Option<char>,
+    text: &str,
+    shape: Shape,
+) -> Vec<Effect> {
     if named == Some(BLACKHOLE) {
         return Vec::new();
     }
     // `""` explicitly names the unnamed register, which Vim treats the same
     // as not naming one at all (`:h quote_quote`).
     let named = named.filter(|&c| c != UNNAMED);
-    let effects = write_named(store, named, text, linewise);
+    let effects = write_named(store, named, text, shape);
     if named.is_none() {
-        store.set_register(YANK, text.to_string(), linewise);
+        set_shaped(store, YANK, text.to_string(), shape);
     }
     effects
 }
@@ -126,17 +193,42 @@ pub(crate) fn record_delete(
     linewise: bool,
     multiline: bool,
 ) -> Vec<Effect> {
+    record_delete_shaped(
+        store,
+        named,
+        text,
+        Shape::from_linewise(linewise),
+        multiline,
+    )
+}
+
+/// [`record_delete`] with an explicit [`Shape`] — a blockwise Visual
+/// delete/change's entry point.
+pub(crate) fn record_delete_shaped(
+    store: &mut impl RegisterStore,
+    named: Option<char>,
+    text: &str,
+    shape: Shape,
+    multiline: bool,
+) -> Vec<Effect> {
     if named == Some(BLACKHOLE) {
         return Vec::new();
     }
     // `""` explicitly names the unnamed register, which Vim treats the same
     // as not naming one at all (`:h quote_quote`).
     let named = named.filter(|&c| c != UNNAMED);
-    let effects = write_named(store, named, text, linewise);
+    let effects = write_named(store, named, text, shape);
     if multiline {
-        shift_numbered(store, text, linewise);
+        shift_numbered(store, text, shape);
     } else if named.is_none() {
-        store.set_register(SMALL_DELETE, text.to_string(), false);
+        // `"-` only ever holds a less-than-one-line delete; a one-row
+        // block is still a block (`:h quote_-` keeps the shape).
+        let small_shape = if shape == Shape::Block {
+            Shape::Block
+        } else {
+            Shape::Char
+        };
+        set_shaped(store, SMALL_DELETE, text.to_string(), small_shape);
     }
     effects
 }
@@ -146,34 +238,51 @@ pub(crate) fn record_delete(
 /// one's lowercase target — `:h quote_alpha`), then mirrors the same result
 /// into the unnamed register, since `""` always reflects the most recent
 /// yank/delete/change regardless of which other register was named.
+///
+/// An uppercase append is linewise if either side is; otherwise a block
+/// appended to a block stays a block, its rows added below the existing
+/// ones, and any other charwise/blockwise mix concatenates as charwise.
 fn write_named(
     store: &mut impl RegisterStore,
     named: Option<char>,
     text: &str,
-    linewise: bool,
+    shape: Shape,
 ) -> Vec<Effect> {
-    let (target, final_text, final_linewise) = match named {
+    let (target, final_text, final_shape) = match named {
         Some(c) if c.is_ascii_uppercase() => {
             let lower = c.to_ascii_lowercase();
-            let (mut combined, prev_linewise) = store.get_register(lower).unwrap_or_default();
-            let result_linewise = prev_linewise || linewise;
-            if linewise && !combined.is_empty() && !combined.ends_with('\n') {
+            let (mut combined, prev_shape) =
+                get_shaped(store, lower).unwrap_or((String::new(), Shape::Char));
+            let had_content = !combined.is_empty();
+            let result_shape = if prev_shape == Shape::Line || shape == Shape::Line {
+                Shape::Line
+            } else if shape == Shape::Block && (prev_shape == Shape::Block || !had_content) {
+                Shape::Block
+            } else {
+                Shape::Char
+            };
+            let needs_row_break = match result_shape {
+                Shape::Line => shape == Shape::Line,
+                Shape::Block => true,
+                Shape::Char => false,
+            };
+            if needs_row_break && had_content && !combined.ends_with('\n') {
                 combined.push('\n');
             }
             combined.push_str(text);
-            (lower, combined, result_linewise)
+            (lower, combined, result_shape)
         }
-        Some(c) => (c, text.to_string(), linewise),
-        None => (UNNAMED, text.to_string(), linewise),
+        Some(c) => (c, text.to_string(), shape),
+        None => (UNNAMED, text.to_string(), shape),
     };
-    store.set_register(target, final_text.clone(), final_linewise);
+    set_shaped(store, target, final_text.clone(), final_shape);
     if target != UNNAMED {
-        store.set_register(UNNAMED, final_text.clone(), final_linewise);
+        set_shaped(store, UNNAMED, final_text.clone(), final_shape);
     }
     if matches!(target, '+' | '*') {
         return vec![Effect::ClipboardSet {
             text: final_text,
-            linewise: final_linewise,
+            linewise: final_shape == Shape::Line,
         }];
     }
     Vec::new()
@@ -182,15 +291,15 @@ fn write_named(
 /// Shifts `"1`-`"8` down into `"2`-`"9` and writes `text` into `"1` —
 /// `:h quote_number`'s ring for a linewise or multi-line delete/change with
 /// no register named.
-fn shift_numbered(store: &mut impl RegisterStore, text: &str, linewise: bool) {
+fn shift_numbered(store: &mut impl RegisterStore, text: &str, shape: Shape) {
     for n in (2..=9u8).rev() {
         let from = (b'0' + n - 1) as char;
         let to = (b'0' + n) as char;
-        if let Some((t, l)) = store.get_register(from) {
-            store.set_register(to, t, l);
+        if let Some((t, s)) = get_shaped(store, from) {
+            set_shaped(store, to, t, s);
         }
     }
-    store.set_register('1', text.to_string(), linewise);
+    set_shaped(store, '1', text.to_string(), shape);
 }
 
 #[cfg(test)]
@@ -302,22 +411,73 @@ mod tests {
             store.get_register(UNNAMED),
             Some(("prior".to_string(), false))
         );
-        assert_eq!(read(&store, BLACKHOLE, ""), None);
+        assert_eq!(read_shaped(&store, BLACKHOLE, ""), None);
     }
 
     #[test]
     fn insert_register_reads_back_the_last_inserted_text() {
         let store = MapStore::default();
         assert_eq!(
-            read(&store, INSERTED, "typed"),
-            Some(("typed".to_string(), false))
+            read_shaped(&store, INSERTED, "typed"),
+            Some(("typed".to_string(), Shape::Char))
         );
     }
 
     #[test]
     fn filename_register_is_always_empty() {
         let store = MapStore::default();
-        assert_eq!(read(&store, FILENAME, ""), None);
+        assert_eq!(read_shaped(&store, FILENAME, ""), None);
+    }
+
+    #[test]
+    fn block_yank_keeps_its_shape_in_the_unnamed_and_yank_registers() {
+        let mut store = EngineRegisters::default();
+        record_yank_shaped(&mut store, None, "a\nc", Shape::Block);
+        assert_eq!(
+            read_shaped(&store, UNNAMED, ""),
+            Some(("a\nc".to_string(), Shape::Block))
+        );
+        assert_eq!(
+            read_shaped(&store, YANK, ""),
+            Some(("a\nc".to_string(), Shape::Block))
+        );
+    }
+
+    #[test]
+    fn a_charwise_write_clears_a_registers_block_shape() {
+        let mut store = EngineRegisters::default();
+        record_yank_shaped(&mut store, None, "a\nc", Shape::Block);
+        record_yank(&mut store, None, "x", false);
+        assert_eq!(
+            read_shaped(&store, UNNAMED, ""),
+            Some(("x".to_string(), Shape::Char))
+        );
+    }
+
+    #[test]
+    fn block_delete_shifts_the_numbered_ring_with_its_shape() {
+        let mut store = EngineRegisters::default();
+        record_delete_shaped(&mut store, None, "a\nc", Shape::Block, true);
+        record_delete(&mut store, None, "l\n", true, true);
+        assert_eq!(
+            read_shaped(&store, '2', ""),
+            Some(("a\nc".to_string(), Shape::Block))
+        );
+        assert_eq!(
+            read_shaped(&store, '1', ""),
+            Some(("l\n".to_string(), Shape::Line))
+        );
+    }
+
+    #[test]
+    fn appending_a_block_to_a_block_adds_rows() {
+        let mut store = EngineRegisters::default();
+        record_yank_shaped(&mut store, Some('a'), "a\nc", Shape::Block);
+        record_yank_shaped(&mut store, Some('A'), "e", Shape::Block);
+        assert_eq!(
+            read_shaped(&store, 'a', ""),
+            Some(("a\nc\ne".to_string(), Shape::Block))
+        );
     }
 
     #[test]

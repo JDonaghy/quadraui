@@ -77,6 +77,7 @@ mod addsub;
 pub mod digraphs;
 mod engine;
 mod insert;
+mod macros;
 mod marks;
 pub mod motion;
 mod operator;
@@ -85,10 +86,12 @@ mod operator_change;
 mod operator_shift_join;
 mod operator_textobj;
 mod register;
+mod repeat;
 mod scroll;
 mod search;
 pub mod textobj;
 pub mod vim_regex;
+mod visual;
 
 pub use engine::{
     default_autoindent, default_display_width, FoldQuery, HostContext, Mode, VimEngine, VisualKind,

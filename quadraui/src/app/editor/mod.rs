@@ -36,7 +36,10 @@
 mod cmdline;
 mod keys;
 
-use quadraui_editor::{execute_line, Document, EditorHost, VimKeymap, VsCodeKeymap};
+use std::cell::{Ref, RefCell, RefMut};
+use std::rc::Rc;
+
+use quadraui_editor::{execute_line, Document, DocumentId, EditorHost, VimKeymap, VsCodeKeymap};
 use quadraui_editor::{Editor as Session, ExState, Keymap, UndoKind, View as SessionView, ViewId};
 #[cfg(feature = "syntax")]
 use quadraui_syntax::{Syntax, SyntaxLanguage};
@@ -96,7 +99,14 @@ pub type Highlighter = Box<dyn Fn(usize, &str) -> Vec<EditorStyledSpan>>;
 /// ```
 pub struct EditorWidget {
     id: WidgetId,
-    session: Session,
+    /// Shared so [`EditorWidget::from_shared_session`] can build a second
+    /// widget that aliases the same [`quadraui_editor::Editor`] (and
+    /// through it the same documents, registers and global marks) rather
+    /// than owning a separate one — see [`EditorWidget::shared_session`].
+    /// A single-widget session (the common case, built by
+    /// [`EditorWidget::new`]/[`EditorWidget::from_session`]) just holds
+    /// the only `Rc` there is.
+    session: Rc<RefCell<Session>>,
     view: ViewId,
     highlighter: Option<Highlighter>,
     line_numbers: bool,
@@ -188,6 +198,50 @@ impl EditorInput {
             _ => None,
         }
     }
+
+    /// A pointer press or drag that places the primary cursor at
+    /// `line`/`col` (0-indexed), extending the current selection to it
+    /// instead of replacing it when `extend` is set (a held Shift, or a
+    /// drag after the initial press).
+    ///
+    /// [`EditorWidget::node`] already builds this from the
+    /// [`crate::primitives::editor::EditorEvent::Pointer`] a view's
+    /// `FrameTree` routing reports; this constructor is for a host that
+    /// places the cursor from its own pointer handling instead — one
+    /// with no [`super::View`]/`FrameTree` of its own, translating a
+    /// native pointer event straight into an [`EditorInput`]. Pair with
+    /// [`EditorWidget::set_viewport_size`], since this carries no
+    /// viewport of its own.
+    pub fn place(line: usize, col: usize, extend: bool) -> Self {
+        Self {
+            kind: InputKind::Place { line, col, extend },
+            viewport: None,
+        }
+    }
+
+    /// A double-click that selects the word (or the run of whitespace or
+    /// punctuation) at `line`/`col` (0-indexed). `extend` keeps the
+    /// current anchor and grows the selection to the far edge of that
+    /// run instead of replacing it (a held Shift).
+    ///
+    /// See [`EditorInput::place`] for who this is for.
+    pub fn select_word(line: usize, col: usize, extend: bool) -> Self {
+        Self {
+            kind: InputKind::SelectWord { line, col, extend },
+            viewport: None,
+        }
+    }
+
+    /// A wheel scroll of `lines` (negative scrolls up/back, positive
+    /// scrolls down/forward).
+    ///
+    /// See [`EditorInput::place`] for who this is for.
+    pub fn scroll(lines: isize) -> Self {
+        Self {
+            kind: InputKind::Scroll { lines },
+            viewport: None,
+        }
+    }
 }
 
 /// Collects the session's status messages and whatever `Effect::HostCommand`
@@ -261,8 +315,34 @@ impl EditorWidget {
         Self::new(id, text, Box::new(VsCodeKeymap::new(Default::default())))
     }
 
-    /// Shows `view` of an existing `session`, addressed as `id`.
+    /// Shows `view` of an existing `session`, addressed as `id`. The
+    /// widget owns `session` outright; see
+    /// [`EditorWidget::from_shared_session`] for a second widget that
+    /// aliases another widget's own session instead of taking ownership
+    /// of a new one.
     pub fn from_session(id: &str, session: Session, view: ViewId) -> Self {
+        Self::from_shared_session(id, Rc::new(RefCell::new(session)), view)
+    }
+
+    /// Shows `view` of `session`, addressed as `id`, aliasing whatever
+    /// else already holds `session` rather than owning a session of its
+    /// own — the shared/Rc-based counterpart to
+    /// [`EditorWidget::from_session`]. Get `session` from an existing
+    /// widget's own [`EditorWidget::shared_session`] to build a second
+    /// widget over the same documents, registers and global marks: open
+    /// a new [`quadraui_editor::Editor::new_view`] on the document the
+    /// first widget already shows (a split view of one buffer) or pass
+    /// the exact same [`ViewId`] back (two widgets rendering, and
+    /// routing input for, the identical view — e.g. a minimap pane next
+    /// to the main editor). An edit applied through either widget's
+    /// [`EditorWidget::update`] (or any other mutating method) is visible
+    /// from the other immediately, since both now hold the same
+    /// `Rc<RefCell<Editor>>` — exactly the consistency
+    /// [`quadraui_editor::Editor::new_view`]'s own multi-view support
+    /// already keeps for several views of one document inside a single
+    /// `Editor`; this only lets two widgets share that one `Editor`
+    /// instance instead of each requiring its own.
+    pub fn from_shared_session(id: &str, session: Rc<RefCell<Session>>, view: ViewId) -> Self {
         Self {
             id: WidgetId::new(id),
             session,
@@ -278,6 +358,14 @@ impl EditorWidget {
             #[cfg(feature = "syntax")]
             theme: Theme::default(),
         }
+    }
+
+    /// A clone of this widget's session handle, to alias from a second
+    /// [`EditorWidget`] via [`EditorWidget::from_shared_session`] — see
+    /// that constructor's own doc for what sharing it means. Cheap: it
+    /// clones the `Rc`, not the session itself.
+    pub fn shared_session(&self) -> Rc<RefCell<Session>> {
+        Rc::clone(&self.session)
     }
 
     /// Sets the function that computes each line's syntax spans. Takes
@@ -305,10 +393,10 @@ impl EditorWidget {
     /// the work, this only calls it. [`EditorWidget::with_highlighter`]
     /// overrides this when both are set.
     #[cfg(feature = "syntax")]
-    pub fn with_language(mut self, language: SyntaxLanguage) -> Self {
-        let doc_id = self.session.view(self.view).map(SessionView::document);
+    pub fn with_language(self, language: SyntaxLanguage) -> Self {
+        let doc_id = self.session_view().map(|v| v.document());
         if let Some(doc_id) = doc_id {
-            if let Some(doc) = self.session.document_mut(doc_id) {
+            if let Some(mut doc) = self.doc_mut(doc_id) {
                 doc.attach_syntax(Syntax::new_for_language(language));
             }
         }
@@ -348,14 +436,22 @@ impl EditorWidget {
         self.id
     }
 
-    /// The editing session.
-    pub fn session(&self) -> &Session {
-        &self.session
+    /// The editing session, borrowed through the `Rc<RefCell<_>>`
+    /// [`EditorWidget::from_shared_session`] lets two widgets share — see
+    /// that constructor's own doc. Drop the returned guard (end the
+    /// statement/block holding it) before calling any `&mut self`
+    /// [`EditorWidget`] method, including on a second widget aliasing the
+    /// same session: holding it across one panics the same way a second
+    /// `RefCell::borrow_mut` on an outstanding borrow always does.
+    pub fn session(&self) -> Ref<'_, Session> {
+        self.session.borrow()
     }
 
-    /// The editing session, for a change this widget has no method for.
-    pub fn session_mut(&mut self) -> &mut Session {
-        &mut self.session
+    /// The editing session, mutably, for a change this widget has no
+    /// method for — see [`EditorWidget::session`]'s own doc for the
+    /// guard's lifetime.
+    pub fn session_mut(&mut self) -> RefMut<'_, Session> {
+        self.session.borrow_mut()
     }
 
     /// The id of the session view this widget shows.
@@ -363,21 +459,41 @@ impl EditorWidget {
         self.view
     }
 
-    fn session_view(&self) -> Option<&SessionView> {
-        self.session.view(self.view)
+    /// This widget's own view, if `self.view` is still open on the
+    /// session — borrowed, not copied, so every field read goes through
+    /// the one [`RefCell::borrow`] this makes; see [`EditorWidget::doc`]
+    /// for the document a view names.
+    fn session_view(&self) -> Option<Ref<'_, SessionView>> {
+        Ref::filter_map(self.session.borrow(), |s| s.view(self.view)).ok()
+    }
+
+    /// The mutable counterpart of [`EditorWidget::session_view`].
+    fn session_view_mut(&self) -> Option<RefMut<'_, SessionView>> {
+        RefMut::filter_map(self.session.borrow_mut(), |s| s.view_mut(self.view)).ok()
+    }
+
+    /// `id`'s document, if it's still open on the session.
+    fn doc(&self, id: DocumentId) -> Option<Ref<'_, Document>> {
+        Ref::filter_map(self.session.borrow(), |s| s.document(id)).ok()
+    }
+
+    /// The mutable counterpart of [`EditorWidget::doc`].
+    fn doc_mut(&self, id: DocumentId) -> Option<RefMut<'_, Document>> {
+        RefMut::filter_map(self.session.borrow_mut(), |s| s.document_mut(id)).ok()
     }
 
     /// The document's whole text.
     pub fn text(&self) -> String {
         self.session_view()
-            .and_then(|v| self.session.document(v.document()))
+            .and_then(|v| self.doc(v.document()))
             .map(|d| d.text())
             .unwrap_or_default()
     }
 
     /// The view's selections; the primary one holds the cursor.
-    pub fn selections(&self) -> Option<&Selections> {
-        self.session_view().map(|v| v.selections())
+    pub fn selections(&self) -> Option<Ref<'_, Selections>> {
+        self.session_view()
+            .map(|view| Ref::map(view, SessionView::selections))
     }
 
     /// The keymap's name for its current mode (`"Normal"`, `"Insert"`, …);
@@ -386,12 +502,18 @@ impl EditorWidget {
     /// instead of whatever the keymap itself is in — a status line built
     /// from this one method (the pattern
     /// `quadraui::examples::common::editor_widget`'s own demo uses)
-    /// reflects the prompt with no special-casing of its own.
-    pub fn mode_label(&self) -> &str {
+    /// reflects the prompt with no special-casing of its own. Owned
+    /// rather than borrowed: the session's own mode label lives behind
+    /// the `RefCell` [`EditorWidget::from_shared_session`] lets two
+    /// widgets share, so it can't be returned as a reference tied to
+    /// `&self` the way the `"Command"`/`"Search"` arms can.
+    pub fn mode_label(&self) -> String {
         match self.prompt.as_ref().map(|p| p.kind) {
-            Some(PromptKind::Command) => "Command",
-            Some(PromptKind::SearchForward | PromptKind::SearchBackward) => "Search",
-            None => self.session_view().map_or("", |v| v.mode_label()),
+            Some(PromptKind::Command) => "Command".to_string(),
+            Some(PromptKind::SearchForward | PromptKind::SearchBackward) => "Search".to_string(),
+            None => self
+                .session_view()
+                .map_or_else(String::new, |v| v.mode_label().to_string()),
         }
     }
 
@@ -445,7 +567,9 @@ impl EditorWidget {
     /// outgoing keymap left open (a vim Insert session's undo group).
     pub fn set_keymap(&mut self, keymap: Box<dyn Keymap>) {
         let mut host = Host::default();
-        self.session.set_keymap(&mut host, self.view, keymap);
+        self.session
+            .borrow_mut()
+            .set_keymap(&mut host, self.view, keymap);
         self.take_host(host);
     }
 
@@ -468,7 +592,7 @@ impl EditorWidget {
     pub fn update(&mut self, input: EditorInput) -> Vec<Effect> {
         if let Some((rows, cols)) = input.viewport {
             let cols = cols.saturating_sub(self.gutter_cells());
-            if let Some(view) = self.session.view_mut(self.view) {
+            if let Some(mut view) = self.session_view_mut() {
                 view.set_viewport_size(rows.max(1), cols.max(1));
             }
         }
@@ -492,9 +616,12 @@ impl EditorWidget {
                     return Vec::new();
                 }
                 let mut host = Host::default();
-                let effects =
-                    self.session
-                        .handle_key(&mut host, self.view, key.into(), mods.into());
+                let effects = self.session.borrow_mut().handle_key(
+                    &mut host,
+                    self.view,
+                    key.into(),
+                    mods.into(),
+                );
                 self.take_host(host);
                 effects
             }
@@ -553,7 +680,7 @@ impl EditorWidget {
             || mods.ctrl
             || mods.alt
             || mods.cmd
-            || !matches!(self.mode_label(), "" | "Normal")
+            || !matches!(self.mode_label().as_str(), "" | "Normal")
         {
             return None;
         }
@@ -581,7 +708,7 @@ impl EditorWidget {
             || mods.ctrl
             || mods.alt
             || mods.cmd
-            || !matches!(self.mode_label(), "" | "Normal")
+            || !matches!(self.mode_label().as_str(), "" | "Normal")
         {
             return None;
         }
@@ -677,20 +804,31 @@ impl EditorWidget {
         if Self::is_nohlsearch_command(line) {
             self.search = None;
         }
-        let Some(view) = self.session_view() else {
+        let Some((doc_id, primary)) = self
+            .session_view()
+            .map(|view| (view.document(), *view.selections().primary()))
+        else {
             return Vec::new();
         };
-        let doc_id = view.document();
-        let primary = *view.selections().primary();
         self.ex_state.current_line = primary.head.line;
         if !primary.is_cursor() {
             let (a, b) = (primary.anchor.line, primary.head.line);
             self.ex_state.visual_range = Some((a.min(b), a.max(b)));
         }
-        let Some(doc) = self.session.document_mut(doc_id) else {
-            return Vec::new();
+        // `ex_state` moves out to a local for the duration of the
+        // `document_mut` borrow below: both are otherwise fields of
+        // `self`, and `document_mut`'s `&self` receiver (needed so a
+        // shared session can still be mutated through a widget that
+        // only holds `&EditorWidget`) borrows the whole widget opaquely,
+        // so holding its `RefMut` and writing `self.ex_state` at the
+        // same time doesn't borrow-check the way two plain disjoint
+        // field accesses would.
+        let mut ex_state = std::mem::take(&mut self.ex_state);
+        let effects = match self.doc_mut(doc_id) {
+            Some(mut doc) => execute_line(line, &mut doc, &mut ex_state),
+            None => Vec::new(),
         };
-        let effects = execute_line(line, doc, &mut self.ex_state);
+        self.ex_state = ex_state;
         self.apply_ex_effects(effects)
     }
 
@@ -715,7 +853,7 @@ impl EditorWidget {
     /// selection — the "stay in this document" half of [`Effect::Jump`],
     /// also used by a bare `:<n>` range and a `/`/`?` search match.
     fn jump_to(&mut self, pos: Pos) {
-        if let Some(view) = self.session.view_mut(self.view) {
+        if let Some(mut view) = self.session_view_mut() {
             view.set_selections(Selections::cursor(pos));
         }
     }
@@ -752,13 +890,16 @@ impl EditorWidget {
         let Some(from) = self.selections().map(|s| s.primary().head) else {
             return;
         };
-        let Some(view) = self.session_view() else {
-            return;
+        let pos = {
+            let Some(view) = self.session_view() else {
+                return;
+            };
+            let Some(doc) = self.doc(view.document()) else {
+                return;
+            };
+            quadraui_editor::find_match(&doc, from, &pattern, forward)
         };
-        let Some(doc) = self.session.document(view.document()) else {
-            return;
-        };
-        match quadraui_editor::find_match(doc, from, &pattern, forward) {
+        match pos {
             Some(pos) => self.jump_to(pos),
             None => self.message = Some(format!("E486: Pattern not found: {pattern}")),
         }
@@ -825,10 +966,16 @@ impl EditorWidget {
         let Some(doc_id) = self.session_view().map(|v| v.document()) else {
             return;
         };
-        let Some(doc) = self.session.document_mut(doc_id) else {
-            return;
+        let changed = {
+            let Some(mut doc) = self.doc_mut(doc_id) else {
+                return;
+            };
+            if undo {
+                doc.undo()
+            } else {
+                doc.redo()
+            }
         };
-        let changed = if undo { doc.undo() } else { doc.redo() };
         if !changed {
             self.message = Some(if undo {
                 "Already at oldest change".into()
@@ -843,7 +990,7 @@ impl EditorWidget {
             let line = pos.line.min(last);
             Pos::new(line, pos.col.min(lens[line]))
         };
-        if let Some(view) = self.session.view_mut(self.view) {
+        if let Some(mut view) = self.session_view_mut() {
             let mut sels = view.selections().clone();
             sels.map(|sel| Selection::cursor(clamp(sel.head)));
             view.set_selections(sels);
@@ -885,7 +1032,7 @@ impl EditorWidget {
         };
         let last = self.line_count().saturating_sub(1);
         let end = Pos::new(last, self.line_len(last));
-        if let Some(doc) = self.session.document_mut(doc_id) {
+        if let Some(mut doc) = self.doc_mut(doc_id) {
             doc.begin_undo_group();
             let _ = doc.apply(Edit::delete(Range::new(Pos::new(0, 0), end)));
             let _ = doc.apply(Edit::insert(Pos::new(0, 0), text));
@@ -913,20 +1060,20 @@ impl EditorWidget {
     /// behaviour to track the real rendered size.
     pub fn set_viewport_size(&mut self, rows: usize, cols: usize) {
         let cols = cols.saturating_sub(self.gutter_cells());
-        if let Some(view) = self.session.view_mut(self.view) {
+        if let Some(mut view) = self.session_view_mut() {
             view.set_viewport_size(rows.max(1), cols.max(1));
         }
     }
 
     fn line_count(&self) -> usize {
         self.session_view()
-            .and_then(|v| self.session.document(v.document()))
+            .and_then(|v| self.doc(v.document()))
             .map_or(1, |d| d.line_count().max(1))
     }
 
     fn line_len(&self, line: usize) -> usize {
         self.session_view()
-            .and_then(|v| self.session.document(v.document()))
+            .and_then(|v| self.doc(v.document()))
             .and_then(|d| {
                 d.line(line)
                     .map(|l| l.trim_end_matches('\n').chars().count())
@@ -937,7 +1084,7 @@ impl EditorWidget {
     fn place_cursor(&mut self, line: usize, col: usize, extend: bool) {
         let line = line.min(self.line_count() - 1);
         let pos = Pos::new(line, col.min(self.line_len(line)));
-        let Some(view) = self.session.view_mut(self.view) else {
+        let Some(mut view) = self.session_view_mut() else {
             return;
         };
         let anchor = if extend {
@@ -951,7 +1098,7 @@ impl EditorWidget {
     /// A line's text, with no trailing newline.
     fn line_text(&self, line: usize) -> String {
         self.session_view()
-            .and_then(|v| self.session.document(v.document()))
+            .and_then(|v| self.doc(v.document()))
             .and_then(|d| {
                 d.line(line)
                     .map(|l| l.trim_end_matches(['\n', '\r']).to_string())
@@ -967,7 +1114,7 @@ impl EditorWidget {
         let line = line.min(self.line_count() - 1);
         let text = self.line_text(line);
         let (start, end) = word_bounds(&text, col);
-        let Some(view) = self.session.view_mut(self.view) else {
+        let Some(mut view) = self.session_view_mut() else {
             return;
         };
         let word_start = Pos::new(line, start);
@@ -990,15 +1137,19 @@ impl EditorWidget {
         // `scroll_top` indexes the wrap/fold row plan, which has more
         // rows than buffer lines once wrap is on, so the clamp has to
         // use the plan's own length or the last wrapped rows are
-        // unreachable by wheel/scrollbar.
-        let Some(view) = self.session.view(self.view) else {
-            return;
+        // unreachable by wheel/scrollbar. Scoped so the shared `view`/
+        // `doc` borrows below end before `session_view_mut` needs the
+        // session exclusively.
+        let last = {
+            let Some(view) = self.session_view() else {
+                return;
+            };
+            match self.doc(view.document()) {
+                Some(doc) => view.visible_rows(&doc).len().saturating_sub(1),
+                None => self.line_count().saturating_sub(1),
+            }
         };
-        let last = match self.session.document(view.document()) {
-            Some(doc) => view.visible_rows(doc).len().saturating_sub(1),
-            None => self.line_count().saturating_sub(1),
-        };
-        if let Some(view) = self.session.view_mut(self.view) {
+        if let Some(mut view) = self.session_view_mut() {
             let top = view.scroll_top().saturating_add_signed(lines).min(last);
             let left = view.scroll_left();
             view.set_scroll(top, left);
@@ -1013,43 +1164,100 @@ impl EditorWidget {
         // against `scroll_top` — otherwise a wrapped line above the
         // cursor pushes its visual row past the buffer-line count
         // `ensure_visible` expects and the view stops following it.
-        let Some(view) = self.session.view(self.view) else {
-            return;
-        };
-        let Some(doc) = self.session.document(view.document()) else {
-            return;
-        };
-        let head = view.selections().primary().head;
-        let (rows, cols) = view.viewport_size();
-        let rows_plan = view.visible_rows(doc);
-        let head_row = quadraui_editor::view::row_index_for(&rows_plan, head.line, head.col);
-        let wrap = view.wrap();
-        let scroll_top = view.scroll_top();
-        let scroll_left = view.scroll_left();
-        let head_col = head.col;
+        // The shared `view`/`doc` borrows this needs are scoped to end
+        // before `session_view_mut` takes the session exclusively below.
+        let (top, left) = {
+            let Some(view) = self.session_view() else {
+                return;
+            };
+            let Some(doc) = self.doc(view.document()) else {
+                return;
+            };
+            let head = view.selections().primary().head;
+            let (rows, cols) = view.viewport_size();
+            let rows_plan = view.visible_rows(&doc);
+            let head_row = quadraui_editor::view::row_index_for(&rows_plan, head.line, head.col);
+            let wrap = view.wrap();
+            let scroll_top = view.scroll_top();
+            let scroll_left = view.scroll_left();
+            let head_col = head.col;
 
-        let Some(view) = self.session.view_mut(self.view) else {
-            return;
+            let top = ensure_visible(scroll_top, rows, head_row);
+            // A wrapped row already fits the viewport's width, so there
+            // is nothing to scroll horizontally while wrap is on.
+            let left = if wrap {
+                0
+            } else {
+                ensure_visible(scroll_left, cols, head_col)
+            };
+            (top, left)
         };
-        let top = ensure_visible(scroll_top, rows, head_row);
-        // A wrapped row already fits the viewport's width, so there is
-        // nothing to scroll horizontally while wrap is on.
-        let left = if wrap {
-            0
-        } else {
-            ensure_visible(scroll_left, cols, head_col)
-        };
-        view.set_scroll(top, left);
+        if let Some(mut view) = self.session_view_mut() {
+            view.set_scroll(top, left);
+        }
     }
 
-    /// The [`crate::Editor`] descriptor for the current state, at `rect`.
+    /// The [`crate::Editor`] descriptor for the current state, at `rect`
+    /// in character rows/columns — the same unit the TUI backend paints
+    /// in, and the unit [`Self::set_viewport_size`] takes. Pixel
+    /// backends (GTK, macOS, Win), where [`Editor::rect`] is pixel-space,
+    /// must call [`Self::descriptor_at`] instead, which converts a pixel
+    /// rect to rows/columns before building the row plan; calling this
+    /// method with a pixel rect wraps hundreds of columns too wide.
+    ///
+    /// `rect` is the row plan's own wrap width/height when it carries a
+    /// real size (both dimensions positive), not just the field this
+    /// descriptor's `rect` ends up at: the view's own
+    /// [`quadraui_editor::View::viewport_size`] only updates when a host
+    /// round-trips a rendered size back through [`Self::update`]/
+    /// [`Self::set_viewport_size`], which lags one frame behind on the
+    /// very first frame (still at its `80`-column default) and the frame
+    /// right after a resize (still at the pre-resize size). A `rect` of
+    /// `Rect::default()` — [`Self::node`]'s own call, which has no size
+    /// to give yet — falls back to the view's last-reported size exactly
+    /// as before.
     pub fn descriptor(&self, rect: Rect) -> Editor {
+        self.descriptor_with_cell_metrics(rect, 1.0, 1.0)
+    }
+
+    /// The [`crate::Editor`] descriptor for the current state, at the
+    /// pixel-space rect `rect`, converting it to rows/columns with
+    /// `cell_width`/`line_height` before building the row plan — the
+    /// same `rect / cell_width`/`rect / line_height` conversion the
+    /// runtime applies when it reports `EditorInput::viewport` through
+    /// the usual [`Self::node`]/[`Self::update`] round trip. A GTK/macOS/
+    /// Win host that already knows the pixel bounds it is about to paint
+    /// at (the first frame, or the one right after a resize, before that
+    /// round trip reports the new size back) calls this instead of
+    /// [`Self::descriptor`] to avoid wrapping one frame late at the
+    /// view's stale or default width. TUI, where a cell already is the
+    /// unit [`Self::descriptor`] takes, has no need for this.
+    pub fn descriptor_at(&self, rect: Rect, cell_width: f32, line_height: f32) -> Editor {
+        self.descriptor_with_cell_metrics(rect, cell_width, line_height)
+    }
+
+    fn descriptor_with_cell_metrics(
+        &self,
+        rect: Rect,
+        cell_width: f32,
+        line_height: f32,
+    ) -> Editor {
         let mut editor = Editor::new(self.id, rect);
-        let Some(view) = self.session_view() else {
+        let Some((view_rows, view_cols)) = self.session_view().map(|v| v.viewport_size()) else {
             return editor;
         };
-        let Some(doc) = self.session.document(view.document()) else {
-            return editor;
+        let has_bounds = rect.width > 0.0 && rect.height > 0.0;
+        let rows = if has_bounds {
+            ((rect.height / line_height.max(1.0)).floor() as usize).max(1)
+        } else {
+            view_rows
+        };
+        let cols = if has_bounds {
+            ((rect.width / cell_width.max(1.0)).floor() as usize)
+                .saturating_sub(self.gutter_cells())
+                .max(1)
+        } else {
+            view_cols
         };
         // The row plan this view's wrap/fold state resolves to — one
         // entry per wrap segment of a visible line, or one entry
@@ -1058,10 +1266,40 @@ impl EditorWidget {
         // same meaning they always did; with wrap on, [`CellSurface`]
         // consumers get one [`EditorLine`] per visual row instead of
         // silently losing every line past the first wrapped one.
-        let rows_plan = view.visible_rows(doc);
+        //
+        // Wraps at `cols` — `rect`'s own width when given one, not
+        // necessarily `view`'s last-reported [`View::viewport_size`] —
+        // see this method's own doc comment. `View::visible_rows` reads
+        // its wrap width from the view's own viewport size, so a `cols`
+        // that differs is set on the view only for the duration of the
+        // plan's build and restored right after; the view's reported
+        // size is unchanged once this method returns.
+        let resized = cols != view_cols;
+        if resized {
+            if let Some(mut view) = self.session_view_mut() {
+                view.set_viewport_size(view_rows, cols);
+            }
+        }
+        let plan = self.session_view().and_then(|view| {
+            let doc = self.doc(view.document())?;
+            Some(view.visible_rows(&doc))
+        });
+        if resized {
+            if let Some(mut view) = self.session_view_mut() {
+                view.set_viewport_size(view_rows, view_cols);
+            }
+        }
+        let Some(rows_plan) = plan else {
+            return editor;
+        };
+        let Some(view) = self.session_view() else {
+            return editor;
+        };
+        let Some(doc) = self.doc(view.document()) else {
+            return editor;
+        };
         let total_rows = rows_plan.len().max(1);
         let top = view.scroll_top().min(total_rows - 1);
-        let (rows, _) = view.viewport_size();
         let primary = *view.selections().primary();
         let digits = self.gutter_cells().saturating_sub(1);
         // The open search prompt's own in-progress text, or the last
@@ -1076,17 +1314,16 @@ impl EditorWidget {
         // line count. `None` when there's no attached `Syntax` (or the
         // `syntax` feature is off), or an explicit `with_highlighter`
         // overrides it.
-        let syntax_lines = self.syntax_lines(doc);
-        // The view's viewport size is the last placed size an input
-        // reported, and none has before the first one; the primitive
-        // clips whatever falls past its rect, so a floor of rows keeps a
-        // tall first frame full.
+        let syntax_lines = self.syntax_lines(&doc);
+        // `rows` floors at `MIN_ROWS`: a tall first frame with no
+        // reported size yet (and no `rect` to fall back to either) still
+        // gets a full page instead of clipping to nothing.
         let end = total_rows.min(top + rows.max(MIN_ROWS));
         editor.lines = rows_plan[top..end]
             .iter()
             .map(|row| {
                 self.editor_line_for_row(
-                    doc,
+                    &doc,
                     row,
                     digits,
                     primary.head.line,
@@ -1110,7 +1347,7 @@ impl EditorWidget {
         editor.is_active = true;
         editor.cursorline = true;
 
-        let visual = visual_kind(view);
+        let visual = visual_kind(&view);
         // vim's own cursor shape per mode: a bar in Insert, an underline
         // mid-Replace (`R`'s own convention — it's about to overwrite
         // the character under it, not push text in before it), a block
@@ -1464,6 +1701,41 @@ mod tests {
     }
 
     #[test]
+    fn from_shared_session_lets_two_widgets_alias_one_document() {
+        let mut a = EditorWidget::vim("a", "hello");
+        let shared = a.shared_session();
+        let doc_id = a.session_view().unwrap().document();
+        let view_b = shared
+            .borrow_mut()
+            .new_view(doc_id, Box::new(VimKeymap::new(Default::default())));
+        let mut b = EditorWidget::from_shared_session("b", shared, view_b);
+
+        // An edit through `a` is visible through `b` immediately: both
+        // widgets hold the same `Rc<RefCell<Editor>>`, so there is only
+        // ever one document to read.
+        a.update(key('x'));
+        assert_eq!(a.text(), "ello");
+        assert_eq!(
+            b.text(),
+            "ello",
+            "b must see a's edit through the shared session"
+        );
+
+        // An edit through the other widget hits the same document too.
+        b.update(key('x'));
+        assert_eq!(a.text(), "llo");
+        assert_eq!(b.text(), "llo");
+
+        // Each widget still has its own view (and so its own cursor):
+        // vim's `x` never advances the cursor, so both land back at the
+        // document start — but they got there through two independent
+        // Normal-mode sessions on the one shared document, not one
+        // session driven twice.
+        assert_eq!(a.selections().unwrap().primary().head, Pos::new(0, 0));
+        assert_eq!(b.selections().unwrap().primary().head, Pos::new(0, 0));
+    }
+
+    #[test]
     fn vim_keys_edit_the_document_and_undo() {
         let mut ed = EditorWidget::vim("e", "hello");
         for c in "ixy".chars() {
@@ -1524,7 +1796,7 @@ mod tests {
         let mut ed = EditorWidget::vim("e", &text);
         ed.set_viewport_size(10, 80);
         ed.scroll_by(20);
-        if let Some(view) = ed.session.view_mut(ed.view) {
+        if let Some(mut view) = ed.session_view_mut() {
             view.set_selections(Selections::cursor(Pos::new(25, 0)));
         }
         assert_eq!(ed.session_view().unwrap().scroll_top(), 20);
@@ -1565,7 +1837,8 @@ mod tests {
             EditorWidget::vscode("e", "aaaaaaaaaabbbbbbbbbb\nshort").with_line_numbers(false);
         let view_id = ed.view_id();
         {
-            let view = ed.session_mut().view_mut(view_id).expect("view");
+            let mut session = ed.session_mut();
+            let view = session.view_mut(view_id).expect("view");
             view.set_wrap(true);
             view.set_viewport_size(50, 10);
         }
@@ -1596,7 +1869,8 @@ mod tests {
         let mut ed = EditorWidget::vscode("e", "aaaaaaaaaabbbbbbbbbb").with_line_numbers(false);
         let view_id = ed.view_id();
         {
-            let view = ed.session_mut().view_mut(view_id).expect("view");
+            let mut session = ed.session_mut();
+            let view = session.view_mut(view_id).expect("view");
             view.set_wrap(true);
             view.set_viewport_size(50, 10);
             view.set_selections(Selections::cursor(Pos::new(0, 13)));
@@ -1605,6 +1879,85 @@ mod tests {
         let cursor = d.cursor.expect("cursor");
         // Buffer column 13 is 3 chars into the second visual segment.
         assert_eq!((cursor.pos.view_line, cursor.pos.col), (1, 3));
+    }
+
+    #[test]
+    fn descriptor_wraps_at_the_given_rect_before_any_viewport_size_is_reported() {
+        // No `set_viewport_size` call here: the view's own viewport is
+        // still at `View::new`'s `80`-column default, the exact state a
+        // freshly built widget's first frame (and the frame right after
+        // a resize, before the next round trip reports the new size)
+        // is in. A `rect` with a real, much narrower width must still
+        // wrap at that width rather than the stale 80.
+        let mut ed =
+            EditorWidget::vscode("e", "aaaaaaaaaabbbbbbbbbb\nshort").with_line_numbers(false);
+        let view_id = ed.view_id();
+        {
+            let mut session = ed.session_mut();
+            let view = session.view_mut(view_id).expect("view");
+            view.set_wrap(true);
+        }
+        let d = ed.descriptor(Rect::new(0.0, 0.0, 10.0, 50.0));
+        assert_eq!(d.lines.len(), 3);
+        assert_eq!(d.lines[0].raw_text, "aaaaaaaaaa");
+        assert_eq!(d.lines[1].raw_text, "bbbbbbbbbb");
+        assert!(d.lines[1].is_wrap_continuation);
+        assert_eq!(d.lines[2].raw_text, "short");
+        // Wrapping at `rect`'s width leaves the view's own reported
+        // viewport size where it was.
+        assert_eq!(
+            ed.session().view(view_id).expect("view").viewport_size().1,
+            80
+        );
+
+        // A zero-size rect (`EditorWidget::node`'s own call, before the
+        // widget tree has assigned it a real size) falls back to the
+        // view's last-reported width exactly as before — still the
+        // 80-column default here, so the long line stays unwrapped.
+        let d = ed.descriptor(Rect::default());
+        assert_eq!(d.lines.len(), 2);
+        assert_eq!(d.lines[0].raw_text, "aaaaaaaaaabbbbbbbbbb");
+    }
+
+    #[test]
+    fn descriptor_at_converts_a_pixel_rect_to_cells_before_wrapping() {
+        // A GTK/macOS/Win host passes `Editor::rect` in pixels (its own
+        // serde fixture is `Rect::new(0.0, 0.0, 800.0, 600.0)`), not
+        // character columns/rows. `descriptor_at` must divide that rect
+        // by the backend's own cell metrics before wrapping — calling
+        // `descriptor` directly with the same pixel rect would wrap at
+        // hundreds of columns instead of 10.
+        let mut ed =
+            EditorWidget::vscode("e", "aaaaaaaaaabbbbbbbbbb\nshort").with_line_numbers(false);
+        let view_id = ed.view_id();
+        {
+            let mut session = ed.session_mut();
+            let view = session.view_mut(view_id).expect("view");
+            view.set_wrap(true);
+        }
+        // 100px wide / 10px per cell = 10 columns; 500px tall / 10px per
+        // row = 50 rows — the same cell counts the cell-unit test above
+        // uses, confirming the two methods agree once converted.
+        let d = ed.descriptor_at(Rect::new(0.0, 0.0, 100.0, 500.0), 10.0, 10.0);
+        assert_eq!(d.lines.len(), 3);
+        assert_eq!(d.lines[0].raw_text, "aaaaaaaaaa");
+        assert_eq!(d.lines[1].raw_text, "bbbbbbbbbb");
+        assert!(d.lines[1].is_wrap_continuation);
+        assert_eq!(d.lines[2].raw_text, "short");
+
+        // The pixel rect itself, not the cell count it converts to,
+        // lands on `Editor::rect` — GTK/Win paint from that pixel-space
+        // field directly.
+        assert_eq!(d.rect, Rect::new(0.0, 0.0, 100.0, 500.0));
+
+        // The wide-but-unconverted call a GUI host must not make: the
+        // same pixel rect passed straight to `descriptor` wraps at its
+        // raw pixel width (100) instead of 10 columns, so the 20-char
+        // first line never wraps.
+        let wrong = ed.descriptor(Rect::new(0.0, 0.0, 100.0, 500.0));
+        assert_eq!(wrong.lines.len(), 2);
+        assert_eq!(wrong.lines[0].raw_text, "aaaaaaaaaabbbbbbbbbb");
+        assert!(!wrong.lines[0].is_wrap_continuation);
     }
 
     #[test]
@@ -1631,7 +1984,8 @@ mod tests {
         let mut ed = EditorWidget::vscode("e", &text).with_line_numbers(false);
         let view_id = ed.view_id();
         {
-            let view = ed.session_mut().view_mut(view_id).expect("view");
+            let mut session = ed.session_mut();
+            let view = session.view_mut(view_id).expect("view");
             view.set_wrap(true);
             view.set_viewport_size(10, 10);
             view.set_selections(Selections::cursor(Pos::new(8, 0)));
@@ -1679,16 +2033,8 @@ mod tests {
     #[test]
     fn place_extends_from_the_anchor() {
         let mut ed = EditorWidget::vscode("e", "hello world");
-        let place = |col, extend| EditorInput {
-            kind: InputKind::Place {
-                line: 0,
-                col,
-                extend,
-            },
-            viewport: None,
-        };
-        ed.update(place(2, false));
-        ed.update(place(99, true));
+        ed.update(EditorInput::place(0, 2, false));
+        ed.update(EditorInput::place(0, 99, true));
         let primary = *ed.selections().expect("view").primary();
         assert_eq!(primary.anchor, Pos::new(0, 2));
         assert_eq!(primary.head, Pos::new(0, 11));
@@ -1706,14 +2052,7 @@ mod tests {
     #[test]
     fn double_click_selects_the_word() {
         let mut ed = EditorWidget::vscode("e", "hello world");
-        ed.update(EditorInput {
-            kind: InputKind::SelectWord {
-                line: 0,
-                col: 7,
-                extend: false,
-            },
-            viewport: None,
-        });
+        ed.update(EditorInput::select_word(0, 7, false));
         let primary = *ed.selections().expect("view").primary();
         assert_eq!(primary.anchor, Pos::new(0, 6));
         assert_eq!(primary.head, Pos::new(0, 11));
@@ -1722,25 +2061,53 @@ mod tests {
     #[test]
     fn shift_double_click_extends_to_the_word_far_edge() {
         let mut ed = EditorWidget::vscode("e", "hello world");
-        ed.update(EditorInput {
-            kind: InputKind::Place {
-                line: 0,
-                col: 2,
-                extend: false,
-            },
-            viewport: None,
-        });
-        ed.update(EditorInput {
-            kind: InputKind::SelectWord {
-                line: 0,
-                col: 7,
-                extend: true,
-            },
-            viewport: None,
-        });
+        ed.update(EditorInput::place(0, 2, false));
+        ed.update(EditorInput::select_word(0, 7, true));
         let primary = *ed.selections().expect("view").primary();
         assert_eq!(primary.anchor, Pos::new(0, 2));
         assert_eq!(primary.head, Pos::new(0, 11));
+    }
+
+    #[test]
+    fn scroll_constructor_moves_the_views_scroll_top() {
+        let text = (0..50)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut ed = EditorWidget::vscode("e", &text);
+        ed.set_viewport_size(10, 80);
+        ed.update(EditorInput::scroll(20));
+        assert_eq!(ed.session_view().expect("view").scroll_top(), 20);
+        ed.update(EditorInput::scroll(-5));
+        assert_eq!(ed.session_view().expect("view").scroll_top(), 15);
+    }
+
+    /// Exercises the public pointer/wheel constructors the way a host
+    /// with no [`super::View`]/`FrameTree` would: build each
+    /// [`EditorInput`] directly from its own pointer/wheel handling
+    /// (never through [`EditorWidget::node`]'s `UiEvent` routing), set
+    /// the viewport once up front with
+    /// [`EditorWidget::set_viewport_size`], and apply them with
+    /// [`EditorWidget::update`].
+    #[test]
+    fn non_view_host_drives_pointer_and_wheel_input_directly() {
+        let mut ed = EditorWidget::vscode("e", "hello world\nsecond line");
+        ed.set_viewport_size(10, 40);
+
+        ed.update(EditorInput::place(0, 2, false));
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(primary.anchor, Pos::new(0, 2));
+        assert_eq!(primary.head, Pos::new(0, 2));
+
+        ed.update(EditorInput::select_word(1, 7, false));
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(primary.anchor, Pos::new(1, 7));
+        assert_eq!(primary.head, Pos::new(1, 11));
+
+        // A non-View host's wheel input is accepted the same way; the
+        // session is left to clamp it to the document's own bounds.
+        ed.update(EditorInput::scroll(1));
+        ed.update(EditorInput::scroll(-1));
     }
 
     #[test]
@@ -1787,7 +2154,7 @@ mod tests {
         press(&mut ed, NamedKey::Enter);
         assert_eq!(ed.text(), "baz bar");
         assert_eq!(ed.prompt_kind(), None, "the prompt closes on submit");
-        assert!(matches!(ed.mode_label(), "" | "Normal"));
+        assert!(matches!(ed.mode_label().as_str(), "" | "Normal"));
     }
 
     #[test]
@@ -1882,7 +2249,7 @@ mod tests {
         let d = ed.descriptor(Rect::default());
         assert_eq!(d.lines[0].spans.len(), 2, "{:?}", d.lines[0].spans);
         press(&mut ed, NamedKey::Enter);
-        assert!(matches!(ed.mode_label(), "" | "Normal"));
+        assert!(matches!(ed.mode_label().as_str(), "" | "Normal"));
         let primary = *ed.selections().expect("view").primary();
         assert_eq!(primary.head, Pos::new(0, 8), "jumps past the first match");
     }

@@ -38,7 +38,8 @@ use quadraui_text::{
 };
 
 use crate::addsub;
-use crate::insert::{self, InsertState, LastChange};
+use crate::insert::{self, InsertState};
+use crate::macros;
 use crate::marks::{self, MarkTable, ShiftPos};
 use crate::motion;
 use crate::operator;
@@ -47,6 +48,7 @@ use crate::operator_change;
 use crate::operator_shift_join;
 use crate::operator_textobj;
 use crate::register;
+use crate::repeat;
 use crate::scroll;
 
 /// Vim's editing mode. `#[non_exhaustive]`: a future mode (Replace,
@@ -286,7 +288,8 @@ pub struct VimEngine {
     pub(crate) last_find: Option<(motion::FindKind, char)>,
     /// The active Insert/Replace session's transient state — multi-key
     /// pending input (`Ctrl-V{char}`, `Ctrl-K{digraph}`, …), the keys typed
-    /// so far (for the count-at-`<Esc>` repeat and `.`), and whether an
+    /// so far (for the count-at-`<Esc>` repeat; `.`'s own repeat is a
+    /// separate, generic recording — see [`crate::repeat`]), and whether an
     /// arrow key has broken it. `None` outside [`Mode::Insert`]/
     /// [`Mode::Replace`].
     pub(crate) insert: Option<InsertState>,
@@ -297,8 +300,17 @@ pub struct VimEngine {
     /// `<Esc>`'s own leftward step) — Vim's `` `^ `` mark, what `gi` returns
     /// to.
     pub(crate) last_insert_left_pos: Option<Pos>,
-    /// The last completed Insert/Replace session, replayed by `.`.
-    pub(crate) last_change: Option<LastChange>,
+    /// The last dot-repeatable command, replayed by `.` — see
+    /// [`crate::repeat`].
+    pub(crate) last_change: Option<repeat::LastChange>,
+    /// The keystrokes of the dot-repeat candidate currently in progress
+    /// (from the last neutral moment to the next) — see
+    /// [`crate::repeat::record_keystroke`].
+    pub(crate) dot_scratch: Vec<(Key, Modifiers)>,
+    /// Whether any keystroke in [`Self::dot_scratch`] has edited the
+    /// buffer yet — [`crate::repeat::record_keystroke`] only finalizes a
+    /// candidate as the new [`Self::last_change`] once this is true.
+    pub(crate) dot_scratch_any_change: bool,
     /// `"x` typed in Normal mode: the register the next command (an
     /// operator, `x`/`X`/`D`/`Y`, or `p`/`P`/`gp`/`gP`) reads/writes
     /// instead of the unnamed one. Taken (and so cleared) by whichever
@@ -390,6 +402,48 @@ pub struct VimEngine {
     /// unrelated edit set them to, same as real Vim recording no change
     /// for it.
     pub(crate) insert_session_edited: bool,
+    /// A multi-key Visual-mode command waiting for its next key (`f`/`g`/
+    /// `"`/`r`/`m`/`` ` ``/`'`/an `i`/`a` text object) — [`crate::visual`]'s
+    /// own pending state, the Visual-mode analogue of [`Pending`].
+    pub(crate) visual_pending: crate::visual::Pending,
+    /// Which [`VisualKind`] `gv` reselects — the kind of the most recently
+    /// *left* Visual selection (`<Esc>`, an operator, toggling the same
+    /// kind off). The selection's own bounds don't need a copy here: they
+    /// live in `` `< ``/`` `> `` ([`MarkTable::set_visual`]), which already
+    /// shift with every edit the same way every other mark does, so `gv`
+    /// after a delete still reselects the right (now-shifted) span.
+    pub(crate) last_visual_kind: Option<VisualKind>,
+    /// A blockwise `I`/`A`/`c` session's other rows, waiting for the
+    /// Insert session already open on the first one to end — the typed
+    /// text (or the deleted range's replacement, for `c`) replays onto
+    /// each at `<Esc>`, same column, padding a short line with spaces
+    /// first (`:h v_b_I`/`:h v_b_A`). `None` outside such a session, and
+    /// never touched by a plain (non-blockwise) Insert session.
+    pub(crate) block_insert_rows: Option<Vec<Pos>>,
+    /// Where a blockwise `I`/`A`/`c` session lands the cursor once
+    /// [`Self::block_insert_rows`]'s replay finishes — always the block's
+    /// *own* top-left corner, never wherever the typed text ended up
+    /// (`:h v_b_I`/`:h v_b_A`/`:h v_b_c`: "the cursor is put on the first
+    /// character of the block"). `None` outside such a session.
+    pub(crate) block_insert_anchor: Option<Pos>,
+    /// `q{reg}`'s in-progress recording — `None` outside one. See
+    /// [`crate::macros::Recording`].
+    pub(crate) recording: Option<macros::Recording>,
+    /// The register `@@` repeats — whichever register `@{reg}`/`@@` most
+    /// recently played, independent of [`Self::recording`].
+    pub(crate) last_macro_register: Option<char>,
+    /// Whether the most recently dispatched key failed to do anything (a
+    /// `f`/`F`/`t`/`T` target not found, `j`/`k` already at the buffer's
+    /// last/first line, …) — reset at the top of every
+    /// [`Self::handle_key_mod_with_registers`] call, read back by
+    /// [`crate::macros::play`] to abort the rest of a macro invocation
+    /// the same way Vim's own bell-on-failure does.
+    pub(crate) command_failed: bool,
+    /// `@{reg}` nesting depth — incremented for the duration of each
+    /// [`crate::macros::play`] call, so a self-referential or mutually
+    /// recursive macro is capped rather than recursing (and growing this
+    /// engine's own Rust call stack) forever.
+    pub(crate) macro_depth: usize,
 }
 
 /// A Normal-mode command prefix waiting for the key that completes it.
@@ -422,6 +476,11 @@ enum Pending {
     /// `true` for an exact (`` ` ``) jump, `false` for a linewise (`'`)
     /// one onto the mark's line's first non-blank.
     JumpMark(bool),
+    /// `q`, waiting for the register-name character (`:h q`).
+    MacroRecord,
+    /// `@`, waiting for the register-name character (or `@`), with the
+    /// count typed before it.
+    MacroPlay(usize),
 }
 
 impl Default for VimEngine {
@@ -444,6 +503,8 @@ impl VimEngine {
             last_inserted_text: String::new(),
             last_insert_left_pos: None,
             last_change: None,
+            dot_scratch: Vec::new(),
+            dot_scratch_any_change: false,
             pending_register: None,
             pending_find_operator: None,
             pending_g_operator: None,
@@ -460,6 +521,14 @@ impl VimEngine {
             remembered_scroll: None,
             insert_session_open: None,
             insert_session_edited: false,
+            visual_pending: crate::visual::Pending::None,
+            last_visual_kind: None,
+            block_insert_rows: None,
+            block_insert_anchor: None,
+            recording: None,
+            last_macro_register: None,
+            command_failed: false,
+            macro_depth: 0,
         }
     }
 
@@ -488,6 +557,8 @@ impl VimEngine {
             last_inserted_text: String::new(),
             last_insert_left_pos: None,
             last_change: None,
+            dot_scratch: Vec::new(),
+            dot_scratch_any_change: false,
             pending_register: None,
             pending_find_operator: None,
             pending_g_operator: None,
@@ -504,6 +575,14 @@ impl VimEngine {
             remembered_scroll: None,
             insert_session_open: None,
             insert_session_edited: false,
+            visual_pending: crate::visual::Pending::None,
+            last_visual_kind: None,
+            block_insert_rows: None,
+            block_insert_anchor: None,
+            recording: None,
+            last_macro_register: None,
+            command_failed: false,
+            macro_depth: 0,
         }
     }
 
@@ -619,6 +698,96 @@ impl VimEngine {
         key: Key,
         mods: Modifiers,
     ) -> Vec<Effect> {
+        // Reset ahead of this key's own dispatch — `crate::macros::play`
+        // reads this back after each replayed keystroke to abort the
+        // rest of a macro invocation the same way Vim's own
+        // bell-on-failure does.
+        self.command_failed = false;
+        // Captured *before* dispatch, so the `q`/register-name pair that
+        // starts a fresh recording (recording is still `None` for both)
+        // and the `q` that stops one (dispatch below clears it before
+        // the append at the bottom of this function runs) are both
+        // excluded from the recorded text the same way — only a key
+        // dispatched while a recording was *already* running gets
+        // folded into it.
+        let was_recording = self.recording.is_some();
+        // `.` replays `self.last_change` through this same function, one
+        // keystroke at a time (`crate::repeat::take_dot_trigger`), rather
+        // than being dispatched as an ordinary key below — intercepted
+        // ahead of everything else (including the `scroll_top` clamp,
+        // which each replayed keystroke's own call does for itself) so a
+        // replay is indistinguishable from the host typing the same keys
+        // live. Its own nested replay of the underlying keys must not be
+        // recorded a second time (`qax.jq` would record the deletion
+        // twice instead of recording the literal `.`), so recording is
+        // hidden for the replay's duration — mirroring
+        // `repeat::take_dot_trigger`'s own trigger condition rather than
+        // reaching into its replay loop, since only that condition, not
+        // the replay itself, needs repeating here.
+        //
+        // `@{reg}`'s own replay (`crate::macros::play`, below) needs the
+        // same hiding for the same reason: it re-dispatches through this
+        // function for every key the macro plays, and without hiding
+        // `self.recording` across that, a `q{reg}` in progress when a
+        // nested `@{reg}` plays would record the macro's whole expansion
+        // in addition to the `@{reg}` keystroke itself (`qb@ajq` would
+        // store `@xaj` instead of `@aj` for `a = "x"`) — only the `@`
+        // chord's own keys belong in the outer recording, not what it
+        // plays.
+        let is_dot_trigger =
+            mods == Modifiers::default() && key == Key::Char('.') && repeat::is_neutral(self);
+        let is_macro_play = matches!(self.pending, Pending::MacroPlay(_));
+        let saved_recording = if is_dot_trigger || is_macro_play {
+            self.recording.take()
+        } else {
+            None
+        };
+        if let Some(effects) = repeat::take_dot_trigger(self, buf, ctx, reg, &key, mods) {
+            if self.recording.is_none() {
+                self.recording = saved_recording;
+            }
+            if was_recording {
+                macros::record_keystroke(self, &key, mods);
+            }
+            return effects;
+        }
+        debug_assert!(
+            !is_dot_trigger,
+            "is_dot_trigger mirrors take_dot_trigger's own guard"
+        );
+        // `@{reg}`'s completion key (the register name after a bare `@`)
+        // is intercepted here too, ahead of `marks::TrackedBuffer`'s own
+        // wrapping below: `crate::macros::play` re-dispatches through
+        // this same function for every key the macro replays, and each
+        // of *those* calls wraps `buf` again — nesting a `@a` inside
+        // itself (a recursive macro) would otherwise grow
+        // `TrackedBuffer<TrackedBuffer<...>>` one layer per call and blow
+        // the compiler's monomorphization limit, the same reason `.`'s
+        // own replay above runs before any wrapping. `self.pending` is
+        // taken (not just read) so the replayed keys below start from a
+        // clean prefix state, same as any other completed chord; the
+        // `@`/register-name pair itself is never a dot-repeatable command
+        // (`:h .` repeats the macro's *own* last change, not the `@`
+        // that ran it), so whatever was accumulated for it — a count
+        // prefix included — is dropped rather than left to dangle in
+        // front of the macro's own fresh tracking.
+        if let Pending::MacroPlay(count) = self.pending {
+            self.pending = Pending::None;
+            self.dot_scratch.clear();
+            self.dot_scratch_any_change = false;
+            let effects = match key {
+                Key::Char(name) => macros::handle_play_key(self, buf, ctx, reg, name, count),
+                _ => Vec::new(),
+            };
+            if self.recording.is_none() {
+                self.recording = saved_recording;
+            }
+            if was_recording {
+                macros::record_keystroke(self, &key, mods);
+            }
+            return effects;
+        }
+        let dot_was_neutral = repeat::is_neutral(self);
         // Vim's own redraw-before-every-command: keeps `scroll_top`
         // minimally in view of the cursor before this key does anything,
         // the same way a plain cursor motion (`j`, `G`, …) in real Vim
@@ -629,15 +798,16 @@ impl VimEngine {
         self.scroll_top =
             scroll::clamp_scroll_top(buf, ctx, self.scroll_top, self.primary_pos().line);
         let was_insert_like = matches!(self.mode, Mode::Insert | Mode::Replace);
+        let dot_key = key.clone();
         let mut applied = Vec::new();
         let mut tracked = marks::TrackedBuffer::new(buf, &mut applied);
-        let effects = match self.mode {
+        let mut effects = match self.mode {
             Mode::Normal => self.handle_normal_key(&mut tracked, ctx, reg, key, mods),
             Mode::Insert => insert::handle_insert_key(self, &mut tracked, ctx, reg, key, mods),
             Mode::Replace => insert::handle_replace_key(self, &mut tracked, ctx, reg, key, mods),
-            // Entering/operating in Visual mode isn't part of this
-            // crate's current minimal grammar yet.
-            Mode::Visual(_) => Vec::new(),
+            Mode::Visual(_) => {
+                crate::visual::handle_visual_key(self, &mut tracked, ctx, reg, key, mods)
+            }
         };
         let is_insert_like = matches!(self.mode, Mode::Insert | Mode::Replace);
         if !was_insert_like && is_insert_like {
@@ -699,6 +869,21 @@ impl VimEngine {
                     self.marks.set_bracket_open(open);
                 }
             }
+            // A blockwise `I`/`A`/`c` session just closed on its first
+            // row — replay what it typed onto the rest of the block
+            // (`crate::visual::block_insert`'s own doc comment).
+            if let Some(rows) = self.block_insert_rows.take() {
+                effects.extend(crate::visual::replay_block_insert(self, buf, &rows));
+            }
+        }
+        // Folds this keystroke into the in-progress dot-repeat candidate
+        // (`crate::repeat::record_keystroke`'s own doc comment) — after
+        // everything above, so a keystroke that opens or closes an Insert
+        // session is recorded with the mark/block-insert bookkeeping that
+        // belongs to it already applied.
+        repeat::record_keystroke(self, &dot_key, mods, dot_was_neutral, !applied.is_empty());
+        if was_recording {
+            macros::record_keystroke(self, &dot_key, mods);
         }
         effects
     }
@@ -756,13 +941,24 @@ impl VimEngine {
         self.selections.primary().head
     }
 
-    /// Replaces every selection with a single collapsed cursor at `pos`.
-    /// Correct as long as this crate's grammar never holds more than one
-    /// selection or a Visual anchor — true of the current minimal
-    /// grammar; a future operator/Visual-mode story that needs to keep an
-    /// anchor or extra cursors will need a less blunt setter.
+    /// Lands the cursor/Visual head at `pos`: a plain collapsed cursor in
+    /// every mode but [`Mode::Visual`], where it instead moves `head`
+    /// alone, keeping `anchor` where Visual mode was entered — every
+    /// motion in this module (`move_to`, `move_v`, `line_jump_to`, …)
+    /// bottoms out here, so [`crate::visual`]'s own key dispatch reuses
+    /// them unchanged for Visual mode's motions instead of re-deriving
+    /// cursor placement itself; only an operator or an explicit mode exit
+    /// (which this module and [`crate::visual`] both always do before
+    /// calling anything that lands a cursor through here) ever calls this
+    /// while leaving Visual mode, so the two behaviours never collide on
+    /// the same keystroke.
     pub(crate) fn set_primary_cursor(&mut self, pos: Pos) {
-        self.selections = Selections::cursor(pos);
+        if let Mode::Visual(_) = self.mode {
+            let anchor = self.selections.primary().anchor;
+            self.selections = Selections::single(Selection::new(anchor, pos));
+        } else {
+            self.selections = Selections::cursor(pos);
+        }
     }
 
     /// Whether a Normal-mode multi-key command (`f`, `g`, `"`, an operator
@@ -778,16 +974,24 @@ impl VimEngine {
             || self.pending_command_line.is_some()
     }
 
-    /// Whether the next key in Normal mode would continue an in-progress
-    /// command rather than start a fresh one: a pending `f`/`g`/`:` chord
-    /// (`has_normal_pending`) or a count prefix already typed
-    /// (`3` before `u`). A host driving this engine through a key or two
-    /// of its own, outside [`Self::handle_key_mod`] — one that intercepts
-    /// specific keys before offering them to this engine — checks this
-    /// first: intercepting a key the engine was still waiting on (the `u`
-    /// in `fu`, or the `u` after a bare `3`) would both discard the
-    /// pending state and eat the key the engine needed next.
+    /// Whether the next key would continue an in-progress command rather
+    /// than start a fresh one: a pending `f`/`g`/`:` chord
+    /// (`has_normal_pending`) or a count prefix already typed (`3` before
+    /// `u`) in Normal mode, or (in Visual mode) a pending `f`/`r`/`i`/`a`/
+    /// `g` chord of its own (`engine.visual_pending`, `crate::visual::
+    /// Pending`) or a count typed before it. A host driving this engine
+    /// through a key or two of its own, outside [`Self::handle_key_mod`] —
+    /// one that intercepts specific keys before offering them to this
+    /// engine — checks this first: intercepting a key the engine was still
+    /// waiting on (the `u` in `fu`, the `u` after a bare `3`, or the `j` in
+    /// `vfj` meant as `f`'s own target) would both discard the pending
+    /// state and eat the key the engine needed next.
     pub fn has_pending_normal_input(&self) -> bool {
+        if matches!(self.mode, Mode::Visual(_)) {
+            return self.visual_pending != crate::visual::Pending::None
+                || self.pending_search.is_some()
+                || self.pending_count.is_some();
+        }
         self.has_normal_pending() || self.pending_count.is_some()
     }
 
@@ -871,8 +1075,11 @@ impl VimEngine {
                 if let Key::Char(target) = key {
                     self.last_find = Some((kind, target));
                     let pos = self.primary_pos();
-                    if let Some(to) = motion::find_char(buf, pos, kind, target, count, false) {
-                        self.move_to(to);
+                    match motion::find_char(buf, pos, kind, target, count, false) {
+                        Some(to) => self.move_to(to),
+                        // Target not found — Vim's own bell-on-failure, read
+                        // back by a macro replay to abort (`crate::macros`).
+                        None => self.command_failed = true,
                     }
                 }
                 return Vec::new();
@@ -925,6 +1132,19 @@ impl VimEngine {
                 }
                 return Vec::new();
             }
+            Pending::MacroRecord => {
+                if let Key::Char(name) = key {
+                    macros::start_recording(self, name);
+                }
+                return Vec::new();
+            }
+            // Never actually reached: `Self::handle_key_mod_with_registers`
+            // consumes `Pending::MacroPlay` itself, ahead of
+            // `marks::TrackedBuffer`'s wrapping, before this function is
+            // ever called with it still pending — see that function's own
+            // doc comment for why. Kept only so this match stays
+            // exhaustive over every `Pending` variant.
+            Pending::MacroPlay(_) => return Vec::new(),
         }
 
         if let Key::Char(c) = key {
@@ -1002,6 +1222,7 @@ impl VimEngine {
                     self.pending = Pending::CtrlW;
                     return Vec::new();
                 }
+                Key::Char('v') => return crate::visual::enter(self, buf, VisualKind::Block),
                 _ => {}
             }
         }
@@ -1045,8 +1266,9 @@ impl VimEngine {
             Key::Char(c @ (';' | ',')) => {
                 if let Some((kind, target)) = self.last_find {
                     let kind = if c == ',' { kind.reversed() } else { kind };
-                    if let Some(to) = motion::find_char(buf, pos, kind, target, count, true) {
-                        self.move_to(to);
+                    match motion::find_char(buf, pos, kind, target, count, true) {
+                        Some(to) => self.move_to(to),
+                        None => self.command_failed = true,
                     }
                 }
             }
@@ -1108,6 +1330,14 @@ impl VimEngine {
             Key::Char('m') => self.pending = Pending::Mark,
             Key::Char('`') => self.pending = Pending::JumpMark(true),
             Key::Char('\'') => self.pending = Pending::JumpMark(false),
+            Key::Char('q') => {
+                if self.recording.is_some() {
+                    macros::stop_recording(self, reg);
+                } else {
+                    self.pending = Pending::MacroRecord;
+                }
+            }
+            Key::Char('@') => self.pending = Pending::MacroPlay(count),
             Key::Char(c @ ('/' | '?')) => {
                 self.pending_search = Some(crate::search::PendingSearch::new(c == '/', count));
             }
@@ -1238,7 +1468,8 @@ impl VimEngine {
                 return insert::enter_insert(self, buf, ctx, insert::EntryKind::UpperO, count)
             }
             Key::Char('R') => return insert::enter_replace(self, buf, ctx, count),
-            Key::Char('.') => return insert::repeat_last_change(self, buf, ctx, explicit_count),
+            Key::Char('v') => return crate::visual::enter(self, buf, VisualKind::Char),
+            Key::Char('V') => return crate::visual::enter(self, buf, VisualKind::Line),
             _ => {}
         }
         Vec::new()
@@ -1331,6 +1562,7 @@ impl VimEngine {
             // host is the only side that can interpret the motion key
             // after it anyway.
             Key::Char('@') => self.pending = Pending::OperatorFunc,
+            Key::Char('v') => return crate::visual::reselect(self, buf),
             _ => {}
         }
         Vec::new()
@@ -1356,14 +1588,14 @@ impl VimEngine {
 
     /// The remembered display column `j`/`k` aim for: the one a vertical
     /// motion left behind, otherwise the cursor's own.
-    fn curswant<B: TextBuffer>(&self, buf: &B, ctx: &HostContext) -> usize {
+    pub(crate) fn curswant<B: TextBuffer>(&self, buf: &B, ctx: &HostContext) -> usize {
         self.curswant
             .unwrap_or_else(|| motion::display_col(buf, ctx, self.primary_pos()))
     }
 
     /// Moves the cursor for a motion that resets `curswant` to wherever it
     /// lands (every motion but `j`/`k`, `$` and the line-wise jumps).
-    fn move_to(&mut self, pos: Pos) {
+    pub(crate) fn move_to(&mut self, pos: Pos) {
         self.set_primary_cursor(pos);
         self.curswant = None;
     }
@@ -1372,7 +1604,7 @@ impl VimEngine {
     /// `'startofline'` it lands on the remembered display column `want`,
     /// which it keeps even when the line is too short to reach it; with
     /// it, on the first non-blank, which resets it.
-    fn line_jump_to(&mut self, ctx: &HostContext, pos: Pos, want: usize) {
+    pub(crate) fn line_jump_to(&mut self, ctx: &HostContext, pos: Pos, want: usize) {
         if ctx.startofline {
             self.move_to(pos);
         } else {
@@ -1383,7 +1615,13 @@ impl VimEngine {
 
     /// `_`/`+`/`<CR>` (`down`) and `-`: `count` lines down/up, onto the
     /// first non-blank. No move when already on the last/first line.
-    fn move_to_line_start<B: TextBuffer>(&mut self, buf: &B, pos: Pos, count: usize, down: bool) {
+    pub(crate) fn move_to_line_start<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        pos: Pos,
+        count: usize,
+        down: bool,
+    ) {
         if let Some(line) = motion::line_offset(buf, pos.line, count, down) {
             self.move_to(motion::first_non_blank(buf, line));
         }
@@ -1417,10 +1655,25 @@ impl VimEngine {
             } else {
                 scroll::prev_visible_line(ctx, pos.line, count)
             };
-            self.set_primary_cursor(Pos::new(
-                line,
-                motion::col_for_display_col(buf, ctx, line, want),
-            ));
+            let mut col = motion::col_for_display_col(buf, ctx, line, want);
+            // Visual mode lets the cursor rest one past a line's last char
+            // (Vim's `coladvance` with `'selection'` inclusive), so a block
+            // keeps its column across a shorter row instead of collapsing
+            // onto that row's last char.
+            if matches!(self.mode, Mode::Visual(_)) {
+                let len = buf.line_len(line);
+                if col + 1 == len && motion::display_col(buf, ctx, Pos::new(line, len)) <= want {
+                    col = len;
+                }
+            }
+            self.set_primary_cursor(Pos::new(line, col));
+        } else {
+            // Already at the buffer's last/first line — Vim's own
+            // bell-on-failure, read back by a macro replay to abort
+            // (`crate::macros`); this is what stops a self-referential
+            // `j @a`-style recursive macro at a buffer edge instead of
+            // recursing forever.
+            self.command_failed = true;
         }
         self.curswant = Some(want);
     }
@@ -1615,7 +1868,12 @@ impl VimEngine {
     /// the same way a lowercase mark does, but a host tracking more than
     /// one document gets the chance to override that with its own
     /// cross-document mark store.
-    fn jump_to_mark<B: TextBuffer>(&mut self, buf: &B, name: char, exact: bool) -> Vec<Effect> {
+    pub(crate) fn jump_to_mark<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        name: char,
+        exact: bool,
+    ) -> Vec<Effect> {
         let Some(target) = self.resolve_mark(name) else {
             return Vec::new();
         };
@@ -1643,7 +1901,7 @@ impl VimEngine {
     /// [`MarkTable::get`] owns, plus `^` — [`Self::last_insert_left_pos`],
     /// which this engine already tracks for `gi` and so doesn't duplicate
     /// into [`MarkTable`].
-    fn resolve_mark(&self, name: char) -> Option<Pos> {
+    pub(crate) fn resolve_mark(&self, name: char) -> Option<Pos> {
         if name == '^' {
             return self.last_insert_left_pos;
         }
@@ -1655,7 +1913,7 @@ impl VimEngine {
     /// longer has (the line was deleted outright rather than just
     /// shifted, say), the same defensive clamp every other line-wise jump
     /// in this module already applies.
-    fn clamp_to_buffer<B: TextBuffer>(&self, buf: &B, pos: Pos) -> Pos {
+    pub(crate) fn clamp_to_buffer<B: TextBuffer>(&self, buf: &B, pos: Pos) -> Pos {
         let line = pos.line.min(buf.line_count().saturating_sub(1));
         let col = pos.col.min(buf.line_len(line).saturating_sub(1));
         Pos::new(line, col)
@@ -1845,6 +2103,26 @@ mod tests {
 
         engine.handle_key(&mut buf, &ctx, Key::Char('x'));
         assert_eq!(buf.text(), "bcdef");
+    }
+
+    #[test]
+    fn has_pending_normal_input_sees_a_pending_visual_find() {
+        // `vf` leaves Visual mode waiting for `f`'s own target character —
+        // a host that intercepts keys mid-command must see this the same
+        // way it would see a Normal-mode `f` waiting for its target, so it
+        // never steals the character meant for `f` (otherwise the `j` in
+        // `vfj` would be read as a motion instead of `f`'s target).
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('v'));
+        assert!(!engine.has_pending_normal_input());
+        engine.handle_key(&mut buf, &ctx, Key::Char('f'));
+        assert!(engine.has_pending_normal_input());
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('c'));
+        assert!(!engine.has_pending_normal_input());
     }
 
     #[test]

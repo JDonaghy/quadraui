@@ -872,6 +872,13 @@ pub const PLATFORM_SERVICE_CONTRACTS: &[(&str, ServiceHonesty)] = &[
     // `list_trash` returns `ServiceResult<Vec<TrashItem>>` directly — same
     // always-real-`Result` shape as `restore_from_trash` just above.
     ("list_trash", ServiceHonesty::AlwaysReal),
+    // `list_handlers`/`choose_handler`/`open_with` all return
+    // `ServiceResult<...>` directly and default to
+    // `Err(BackendError::Unsupported)` — same always-real-`Result` shape
+    // as `list_trash` just above.
+    ("list_handlers", ServiceHonesty::AlwaysReal),
+    ("choose_handler", ServiceHonesty::AlwaysReal),
+    ("open_with", ServiceHonesty::AlwaysReal),
     ("beep", ServiceHonesty::AlwaysReal),
     // `system_theme` returns `ServiceResult<SystemTheme>`
     // directly — same reasoning as `open_url_result` just above: the

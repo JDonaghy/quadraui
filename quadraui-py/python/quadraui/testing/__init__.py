@@ -99,8 +99,31 @@ _CONTAINER_ROLES = frozenset({"row", "column", "split", "tabs", "sidebar_panel",
 # is the top-level-only sibling key `quadraui.app.runtime.App` now stamps
 # onto every tree it renders (see that module's own doc) -- harmless to
 # treat as meta on every node, since no primitive/container role is ever
-# itself named "wire_version".
-_META_KEYS = frozenset({"id", "padding", "margin", "gap", "size", "min", "max", "wire_version"})
+# itself named "wire_version". `style`/`class` are `quadraui-binding-core`'s
+# `NodeCommon`, flattened onto every node kind including leaves. `draggable`/
+# `drop_target`/`drag_payload_kind` (`DRAG_ROLE_KEYS`) and `title_bar`/`a11y`
+# are `LeafCommon`'s own leaf-only siblings (`quadraui-binding-core/src/wire/
+# value.rs`, `wire/layout.rs`) -- a leaf with any of these set alongside its
+# one role key must still resolve to exactly one candidate role.
+_META_KEYS = frozenset(
+    {
+        "id",
+        "padding",
+        "margin",
+        "gap",
+        "size",
+        "min",
+        "max",
+        "wire_version",
+        "style",
+        "class",
+        "draggable",
+        "drop_target",
+        "drag_payload_kind",
+        "title_bar",
+        "a11y",
+    }
+)
 
 # Descriptor fields whose string values are text a user can read. `glyph` and
 # `fallback` (an icon and its ASCII stand-in) are deliberately absent: they are

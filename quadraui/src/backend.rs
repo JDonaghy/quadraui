@@ -1096,7 +1096,7 @@ pub struct ScreenshotRun {
 ///
 /// A new widget should implement [`crate::Primitive`] and reach every
 /// backend through [`DrawsPrimitives::draw_primitive`], not add a new
-/// `draw_*`/`*_layout` pair here — `tests/backend_method_ratchet.rs`
+/// `draw_*`/`*_layout` pair here — `tests/source_guards/backend_method_ratchet.rs`
 /// enforces that this trait's method count only ever shrinks.
 ///
 /// # Sealed — no implementations outside this crate
@@ -2991,6 +2991,10 @@ pub enum ServiceKind {
     MoveToTrash,
     /// Guards [`PlatformServices::restore_from_trash`].
     RestoreFromTrash,
+    /// Guards the [`PlatformServices::list_handlers`] /
+    /// [`PlatformServices::choose_handler`] / [`PlatformServices::open_with`]
+    /// trio.
+    ListHandlers,
     /// Guards [`PlatformServices::beep`].
     Beep,
     /// Guards [`PlatformServices::system_theme`].
@@ -3314,6 +3318,59 @@ pub trait PlatformServices {
     /// freedesktop.org-Unix support and the identical macOS gap — see that
     /// method's doc for why.
     fn list_trash(&self) -> ServiceResult<Vec<TrashItem>> {
+        Err(BackendError::Unsupported)
+    }
+
+    /// List the OS's registered handler apps for `path`'s file type,
+    /// default handler first — the data a file manager's "Open With ▸"
+    /// submenu needs to populate itself, and [`Self::choose_handler`]'s
+    /// own data source.
+    ///
+    /// Default: `Err(BackendError::Unsupported)`, same placeholder
+    /// reasoning as [`Self::reveal_in_file_manager`]. TUI overrides this on
+    /// freedesktop.org-Unix (Linux/BSD) via [`crate::desktop::list_handlers`]
+    /// — the same real-filesystem-and-shell-out story
+    /// [`Self::open_path`]'s TUI override already has — and keeps the
+    /// default `Unsupported` on macOS and Windows under a terminal, where
+    /// there is no equivalent CLI handler registry to query. GTK, macOS,
+    /// and Win-GUI adopting a native handler-app registry lookup of their
+    /// own is follow-on work, same as [`Self::supports`]'s per-backend
+    /// truthfulness.
+    fn list_handlers(&self, path: &Path) -> ServiceResult<Vec<HandlerApp>> {
+        let _ = path;
+        Err(BackendError::Unsupported)
+    }
+
+    /// Show the platform's "Open With… Other…" picker for `path` (blocking)
+    /// and return the app the user chose, or `None` if they cancelled.
+    ///
+    /// Default: an "Open With…" [`Self::show_message_dialog`] with one
+    /// button per handler [`Self::list_handlers`] returned (the default
+    /// handler's button is the dialog's default) plus a trailing
+    /// "Cancel", so every backend whose `list_handlers` answers gets a
+    /// working chooser — TUI's nested `MessageDialog` loop included.
+    /// Propagates `list_handlers`'s `Err` unchanged (so it is
+    /// `Unsupported` wherever `list_handlers` is); `None` on dismissal or
+    /// Cancel. GTK, macOS, and Win-GUI each have a genuine native
+    /// equivalent (GNOME's `GtkAppChooserDialog`, macOS's `NSOpenPanel`
+    /// configured for applications, Windows' `SHOpenWithDialog`) they may
+    /// override this with.
+    fn choose_handler(&self, path: &Path) -> ServiceResult<Option<HandlerApp>> {
+        crate::platform::handlers::choose_handler_via_message_dialog(self, path)
+    }
+
+    /// Open `path` with a specific handler app — [`Self::list_handlers`]'s
+    /// write side, by [`HandlerApp::id`]. Distinct from [`Self::open_path`]:
+    /// that always launches the *default* handler; this launches the one
+    /// the caller names (typically one [`Self::list_handlers`] or
+    /// [`Self::choose_handler`] just reported).
+    ///
+    /// Default: `Err(BackendError::Unsupported)`, same placeholder
+    /// reasoning as [`Self::reveal_in_file_manager`]. TUI overrides this
+    /// everywhere [`Self::list_handlers`] answers for real, via
+    /// [`crate::desktop::open_with`].
+    fn open_with(&self, path: &Path, handler_id: &str) -> ServiceResult<()> {
+        let _ = (path, handler_id);
         Err(BackendError::Unsupported)
     }
 
@@ -3872,20 +3929,16 @@ pub trait PlatformServices {
     /// by-*content* preview (two different photos get two different
     /// thumbnails).
     ///
-    /// Default: [`BackendError::Unsupported`] — no in-tree backend owns a
-    /// real per-platform icon lookup yet. A genuine implementation needs
-    /// a native facility this seam deliberately doesn't guess at: GTK's
-    /// `gio::File::query_info("standard::icon")` plus `gtk4::IconTheme`
-    /// lookup, macOS's `NSWorkspace::iconForFile(_:)`, and Windows'
-    /// `SHGetFileInfoW(SHGFI_ICON)` each return a different native
-    /// handle with a different lifetime/threading contract, so wiring
-    /// one is a separate, backend-specific follow-on — this method only
-    /// has to give it a contract to implement against. TUI has no icon
-    /// cache of its own, but the desktop session underneath the terminal
-    /// does (the same reasoning [`Self::reveal_in_file_manager`]'s doc
-    /// gives for shelling out to it); a TUI override that queries the
-    /// host desktop's icon theme is a legitimate future follow-on too,
-    /// not a backend this method rules out by its own shape.
+    /// Default: [`BackendError::Unsupported`] — a genuine implementation
+    /// needs a native facility this seam deliberately doesn't guess at.
+    /// Every in-tree backend overrides it: the TUI degrade, native GTK
+    /// and native macOS all delegate to the shared
+    /// [`crate::platform::file_icons::icon_for_path`] (`gio`'s CLI front
+    /// end onto `gtk4::IconTheme` on Linux/BSD, `qlmanage`'s CLI front
+    /// end onto `NSWorkspace`/Quick Look on macOS — see that function's
+    /// own doc), and Win-GUI's `win::services::win_icon_for_path` calls
+    /// `SHGetFileInfoW(SHGFI_ICON)` directly, since it has no desktop
+    /// session underneath it to shell a CLI tool out to.
     fn icon_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
         let _ = (path, size);
         Err(BackendError::Unsupported)
@@ -3897,15 +3950,17 @@ pub trait PlatformServices {
     /// returns. `size` and the returned [`ImageSource::Bytes`] shape
     /// mirror that method's exactly.
     ///
-    /// Default: [`BackendError::Unsupported`] — same placeholder
-    /// reasoning as [`Self::icon_for_path`]'s own doc. A real
-    /// implementation differs by platform and by content type (macOS's
-    /// QuickLook thumbnail generation, the freedesktop.org thumbnail
-    /// spec on Linux, `IThumbnailProvider` on Windows), so it is a
-    /// separate, backend-specific follow-on rather than something this
-    /// seam can honestly fake with a generic image decode — a `.docx` or
+    /// Default: [`BackendError::Unsupported`] — same per-backend-override
+    /// posture as [`Self::icon_for_path`]'s own doc, since a `.docx` or
     /// `.mov` thumbnail needs the platform's own content-aware generator,
-    /// not just a raster decoder.
+    /// not just a raster decoder: the TUI degrade, native GTK and native
+    /// macOS delegate to the shared
+    /// [`crate::platform::file_icons::thumbnail_for_path`] (the
+    /// freedesktop.org thumbnail cache on Linux/BSD, `qlmanage -t` on
+    /// macOS), and Win-GUI's `win::services::win_thumbnail_for_path`
+    /// calls `IShellItemImageFactory::GetImage(SIIGBF_THUMBNAILONLY)`,
+    /// the modern front door onto whichever `IThumbnailProvider` is
+    /// registered for that content type.
     fn thumbnail_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
         let _ = (path, size);
         Err(BackendError::Unsupported)
@@ -4239,6 +4294,30 @@ pub struct TrashItem {
     /// `trash::TrashItem::time_deleted`, the same field a "Put Back" list
     /// sorts by to show the most recently deleted item first.
     pub time_deleted: i64,
+}
+
+/// One OS-registered handler app for a file's type — what
+/// [`PlatformServices::list_handlers`]/[`PlatformServices::choose_handler`]
+/// report and [`PlatformServices::open_with`] consumes by [`Self::id`].
+///
+/// `Serialize` only, same reasoning as [`TrashItem`]'s own doc: this
+/// exists so the Python/Node bindings can hand a query result straight to
+/// their own serializer without a bespoke wire struct of their own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HandlerApp {
+    /// This app's platform-specific identifier — on the one backend this
+    /// is real on today (`tui::services`, freedesktop.org-Unix only), a
+    /// desktop id (`"org.gnome.gedit.desktop"`), the same string
+    /// `PlatformServices::open_with` expects back.
+    pub id: String,
+    /// The app's display name (a `.desktop` file's `Name=` key), for a
+    /// menu/picker to show instead of the raw [`Self::id`].
+    pub name: String,
+    /// Whether this is the file type's current default handler — the one
+    /// [`PlatformServices::open_path`] itself would launch. The default,
+    /// when there is one, is always the first entry
+    /// [`PlatformServices::list_handlers`] reports.
+    pub is_default: bool,
 }
 
 /// Decoded RGBA8 pixel buffer for a clipboard image round-trip

@@ -331,7 +331,7 @@ jobs:
           echo "${output}"
           set -e
           if [ "${status}" -ne 0 ]; then
-            if echo "${output}" | grep -qE 'no matching package named `(quadraui-text|quadraui-edit|quadraui-vim|quadraui-syntax)` found|failed to select a version for the requirement `quadraui-(vim|editor) = "\^[0-9.]+"`'; then
+            if echo "${output}" | grep -qE 'no matching package named `(quadraui-text|quadraui-edit|quadraui-vim|quadraui-syntax)` found|failed to select a version for the requirement `quadraui-(text|vim|editor) = "\^[0-9.]+"`'; then
               echo "::notice::a sibling editor-layer crate has never been published to crates.io yet (#3392) -- expected until this group's first real release, not a regression. Tolerating."
             else
               exit "${status}"
@@ -349,7 +349,7 @@ jobs:
           echo "${output}"
           set -e
           if [ "${status}" -ne 0 ]; then
-            if echo "${output}" | grep -qE 'no matching package named `(quadraui-text|quadraui-editor)` found|failed to select a version for the requirement `quadraui-(vim|editor) = "\^[0-9.]+"`'; then
+            if echo "${output}" | grep -qE 'no matching package named `(quadraui-text|quadraui-editor)` found|failed to select a version for the requirement `quadraui-(text|vim|editor) = "\^[0-9.]+"`'; then
               echo "::notice::a sibling editor-layer crate has never been published to crates.io yet (#3392) -- expected until this group's first real release, not a regression. Tolerating."
             else
               exit "${status}"
@@ -962,7 +962,7 @@ jobs:
         # `deprecated` is relaxed, every other lint stays denied.
         #
         # #829: this step is also the regenerate-and-diff-check gate for the
-        # generated terminal compatibility matrix — `quadraui/tests/terminal_matrix.rs`
+        # generated terminal compatibility matrix — `quadraui/tests/source_guards/terminal_matrix.rs`
         # is a plain `#[test]` target with no extra feature gate, so it rides
         # along here (and on every other `cargo test` leg) with no dedicated
         # step of its own. It regenerates the multiplexer/colour-depth/

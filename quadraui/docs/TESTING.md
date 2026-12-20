@@ -51,6 +51,23 @@ cd kubeui && cargo build
 cd kubeui-gtk && cargo build  # if GTK is available
 ```
 
+### Build size: `--tests` and debuginfo
+
+The workspace root `Cargo.toml` sets `[profile.dev] debug = "line-tables-only"`
+(`[profile.test]` inherits it). Panic locations and backtraces keep
+`file:line`; variable and type info is dropped, which only a debugger needs.
+When you need a debugger (lldb/gdb, `rust-lldb`), build with full debuginfo
+for that run, using a separate `CARGO_TARGET_DIR` so the shared cache is not
+polluted:
+
+```bash
+CARGO_PROFILE_DEV_DEBUG=2 CARGO_PROFILE_TEST_DEBUG=2 \
+    CARGO_TARGET_DIR=/tmp/qui-fulldebug cargo test -p quadraui --features tui <filter>
+```
+
+Run workspace-wide tests with `--tests` (as CI does): without it cargo also
+builds every example executable, which roughly doubles the target directory.
+
 ## CI matrix (`.github/workflows/`)
 
 The commands above are the local minimum; CI runs a wider matrix on every
@@ -1185,10 +1202,10 @@ per-backend widget code fails locally before review.
 
 | Test | What it pins |
 |---|---|
-| `tests/backend_method_ratchet.rs` | `trait Backend` declares exactly the 66 platform methods in `BACKEND_PLATFORM_METHODS`; no trait method is named `draw_*` (other than `draw_focus_ring`) or ends in `_layout`; no `Primitive` type in `src/primitives/` has a bespoke `draw_<stem>`/`<stem>_layout` pair on the trait |
-| `tests/per_backend_file_ratchet.rs` | each of `src/{tui,gtk,macos,win}/` holds exactly the platform files `PLATFORM_FILES` names; each directory's non-test line count may only shrink (`RATCHET_WRITE=1` re-derives `BACKEND_BASELINES`); `frame::Surface` has exactly `Widget` and `Opaque` |
-| `tests/widget_contract_coverage.rs` | every type in the `widget_kinds!` table and every non-test `impl Primitive` also has `impl Interactive` or `non_interactive!` |
-| `tests/duplicate_symbols_deny_list.rs` | symbols the contract replaced stay gone from the non-test source (comments included) of `quadraui`, `quadraui-binding-core`, `quadraui-py/src` and `quadraui-node/src`; `trait Backend` declares none of the removed widget methods; no backend file is named after a widget |
+| `tests/source_guards/backend_method_ratchet.rs` | `trait Backend` declares exactly the 66 platform methods in `BACKEND_PLATFORM_METHODS`; no trait method is named `draw_*` (other than `draw_focus_ring`) or ends in `_layout`; no `Primitive` type in `src/primitives/` has a bespoke `draw_<stem>`/`<stem>_layout` pair on the trait |
+| `tests/source_guards/per_backend_file_ratchet.rs` | each of `src/{tui,gtk,macos,win}/` holds exactly the platform files `PLATFORM_FILES` names; each directory's non-test line count may only shrink (`RATCHET_WRITE=1` re-derives `BACKEND_BASELINES`); `frame::Surface` has exactly `Widget` and `Opaque` |
+| `tests/source_guards/widget_contract_coverage.rs` | every type in the `widget_kinds!` table and every non-test `impl Primitive` also has `impl Interactive` or `non_interactive!` |
+| `tests/source_guards/duplicate_symbols_deny_list.rs` | symbols the contract replaced stay gone from the non-test source (comments included) of `quadraui`, `quadraui-binding-core`, `quadraui-py/src` and `quadraui-node/src`; `trait Backend` declares none of the removed widget methods; no backend file is named after a widget |
 | `scripts/backend_loc_ratchet.py` (CI job `Backend line-count ratchet`) | the non-test line counts of the four backend directories and `quadraui-binding-core/src` against `scripts/backend_loc_baseline.json`; growth past a small allowance and any shrink both fail, and `--write` lowers shrunk entries |
 
 A widget that needs a drawing operation no surface verb offers adds a
@@ -1208,7 +1225,7 @@ widget defined outside both crates.
 
 ## Backend `todo!()` gate (quadraui#923)
 
-`tests/backend_todo_gate.rs` guards against a specific latent-abort
+`tests/source_guards/backend_todo_gate.rs` guards against a specific latent-abort
 shape: an un-cfg-gated `todo!()`/`unimplemented!()` inside one of the
 four real per-platform `Backend` impls (`TuiBackend`, `GtkBackend`,
 `MacBackend`, `WinBackend`) that is reachable when that backend is
@@ -1360,7 +1377,7 @@ test result: ok. 1760 passed; 0 failed; ...           # lib unit tests
 test result: ok. 39 passed; 0 failed; ...              # C0 + C1, win burn-down column
      Running tests/win_example_driver.rs
 test result: ok. 5 passed; 0 failed; ...
-     Running tests/win_sxs_manifest.rs
+     Running tests/source_guards/main.rs
 test result: ok. 3 passed; 0 failed; ...
 ```
 

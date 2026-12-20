@@ -810,7 +810,7 @@ pub trait ShellApp {
     /// This is a separate hook rather than a field on [`ShellLayout`]
     /// deliberately: `ShellLayout` is an all-`pub`-field struct a real
     /// downstream consumer builds with an exhaustive struct literal (see
-    /// that struct's doc and `quadraui/tests/downstream_struct_literals.rs`),
+    /// that struct's doc and `quadraui/tests/source_guards/downstream_struct_literals.rs`),
     /// so growing its field list breaks that call site. A new trait method
     /// with a default (no-op) implementation is additive instead — see
     /// `docs/PRIMITIVE_RULES.md` rule 8.

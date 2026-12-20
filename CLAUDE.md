@@ -75,8 +75,8 @@ to write a widget: `quadraui/docs/PRIMITIVE_RULES.md`. Non-negotiable:
    `paint_cells()` draws it through `&mut dyn CellSurface` for TUI. Hosts reach
    it through `DrawsPrimitives::draw_dyn` (or `Surface::Widget` in a
    `ScreenLayout`), never a widget-named `draw_*`. `Backend` is sealed;
-   `tests/backend_method_ratchet.rs` pins it to its platform methods and
-   `tests/per_backend_file_ratchet.rs` pins each backend directory to its
+   `tests/source_guards/backend_method_ratchet.rs` pins it to its platform methods and
+   `tests/source_guards/per_backend_file_ratchet.rs` pins each backend directory to its
    platform modules, so neither grows for a widget.
 2. **Input routes through `FrameTree`.** An app returns its widgets from
    `AppLogic::frame_tree`; the runtime hit-tests, focuses, and calls

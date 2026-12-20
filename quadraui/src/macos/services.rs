@@ -74,6 +74,9 @@
 //!   `cursor_screen_point` reads `NSEvent::mouseLocation()`. See each
 //!   method's own doc for the exact field mapping and coordinate-system
 //!   note.
+//! - **`icon_for_path`/`thumbnail_for_path`** → the shared
+//!   [`crate::desktop::icon_for_path`]/[`crate::desktop::thumbnail_for_path`]
+//!   (`qlmanage -t`, with `-i` for the type icon), as `tui::services` does.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -975,6 +978,19 @@ impl PlatformServices for MacPlatformServices {
     fn cursor_screen_point(&self) -> ServiceResult<Point> {
         let p = NSEvent::mouseLocation();
         Ok(Point::new(p.x as f32, p.y as f32))
+    }
+
+    /// [`crate::desktop::icon_for_path`] — `qlmanage -t -i`, Quick Look
+    /// asked for the file type's icon rather than a content preview.
+    fn icon_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
+        crate::desktop::icon_for_path(path, size)
+    }
+
+    /// [`crate::desktop::thumbnail_for_path`] — `qlmanage -t`, Quick
+    /// Look's CLI front end asked for a real content preview. See that
+    /// function's own doc for the full story and the Windows gap.
+    fn thumbnail_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
+        crate::desktop::thumbnail_for_path(path, size)
     }
 
     fn platform_name(&self) -> &'static str {

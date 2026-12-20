@@ -49,7 +49,8 @@ impl EditorDemo {
         if let (Some(kind), Some(input)) = (self.editor.prompt_kind(), self.editor.prompt_input()) {
             return format!(" {}{input}", kind.glyph());
         }
-        let mode = match self.editor.mode_label() {
+        let mode = self.editor.mode_label();
+        let mode = match mode.as_str() {
             "" => "Normal",
             mode => mode,
         };
