@@ -198,6 +198,50 @@ impl EditorInput {
             _ => None,
         }
     }
+
+    /// A pointer press or drag that places the primary cursor at
+    /// `line`/`col` (0-indexed), extending the current selection to it
+    /// instead of replacing it when `extend` is set (a held Shift, or a
+    /// drag after the initial press).
+    ///
+    /// [`EditorWidget::node`] already builds this from the
+    /// [`crate::primitives::editor::EditorEvent::Pointer`] a view's
+    /// `FrameTree` routing reports; this constructor is for a host that
+    /// places the cursor from its own pointer handling instead — one
+    /// with no [`super::View`]/`FrameTree` of its own, translating a
+    /// native pointer event straight into an [`EditorInput`]. Pair with
+    /// [`EditorWidget::set_viewport_size`], since this carries no
+    /// viewport of its own.
+    pub fn place(line: usize, col: usize, extend: bool) -> Self {
+        Self {
+            kind: InputKind::Place { line, col, extend },
+            viewport: None,
+        }
+    }
+
+    /// A double-click that selects the word (or the run of whitespace or
+    /// punctuation) at `line`/`col` (0-indexed). `extend` keeps the
+    /// current anchor and grows the selection to the far edge of that
+    /// run instead of replacing it (a held Shift).
+    ///
+    /// See [`EditorInput::place`] for who this is for.
+    pub fn select_word(line: usize, col: usize, extend: bool) -> Self {
+        Self {
+            kind: InputKind::SelectWord { line, col, extend },
+            viewport: None,
+        }
+    }
+
+    /// A wheel scroll of `lines` (negative scrolls up/back, positive
+    /// scrolls down/forward).
+    ///
+    /// See [`EditorInput::place`] for who this is for.
+    pub fn scroll(lines: isize) -> Self {
+        Self {
+            kind: InputKind::Scroll { lines },
+            viewport: None,
+        }
+    }
 }
 
 /// Collects the session's status messages and whatever `Effect::HostCommand`
@@ -1828,16 +1872,8 @@ mod tests {
     #[test]
     fn place_extends_from_the_anchor() {
         let mut ed = EditorWidget::vscode("e", "hello world");
-        let place = |col, extend| EditorInput {
-            kind: InputKind::Place {
-                line: 0,
-                col,
-                extend,
-            },
-            viewport: None,
-        };
-        ed.update(place(2, false));
-        ed.update(place(99, true));
+        ed.update(EditorInput::place(0, 2, false));
+        ed.update(EditorInput::place(0, 99, true));
         let primary = *ed.selections().expect("view").primary();
         assert_eq!(primary.anchor, Pos::new(0, 2));
         assert_eq!(primary.head, Pos::new(0, 11));
@@ -1855,14 +1891,7 @@ mod tests {
     #[test]
     fn double_click_selects_the_word() {
         let mut ed = EditorWidget::vscode("e", "hello world");
-        ed.update(EditorInput {
-            kind: InputKind::SelectWord {
-                line: 0,
-                col: 7,
-                extend: false,
-            },
-            viewport: None,
-        });
+        ed.update(EditorInput::select_word(0, 7, false));
         let primary = *ed.selections().expect("view").primary();
         assert_eq!(primary.anchor, Pos::new(0, 6));
         assert_eq!(primary.head, Pos::new(0, 11));
@@ -1871,25 +1900,53 @@ mod tests {
     #[test]
     fn shift_double_click_extends_to_the_word_far_edge() {
         let mut ed = EditorWidget::vscode("e", "hello world");
-        ed.update(EditorInput {
-            kind: InputKind::Place {
-                line: 0,
-                col: 2,
-                extend: false,
-            },
-            viewport: None,
-        });
-        ed.update(EditorInput {
-            kind: InputKind::SelectWord {
-                line: 0,
-                col: 7,
-                extend: true,
-            },
-            viewport: None,
-        });
+        ed.update(EditorInput::place(0, 2, false));
+        ed.update(EditorInput::select_word(0, 7, true));
         let primary = *ed.selections().expect("view").primary();
         assert_eq!(primary.anchor, Pos::new(0, 2));
         assert_eq!(primary.head, Pos::new(0, 11));
+    }
+
+    #[test]
+    fn scroll_constructor_moves_the_views_scroll_top() {
+        let text = (0..50)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut ed = EditorWidget::vscode("e", &text);
+        ed.set_viewport_size(10, 80);
+        ed.update(EditorInput::scroll(20));
+        assert_eq!(ed.session_view().expect("view").scroll_top(), 20);
+        ed.update(EditorInput::scroll(-5));
+        assert_eq!(ed.session_view().expect("view").scroll_top(), 15);
+    }
+
+    /// Exercises the public pointer/wheel constructors the way a host
+    /// with no [`super::View`]/`FrameTree` would: build each
+    /// [`EditorInput`] directly from its own pointer/wheel handling
+    /// (never through [`EditorWidget::node`]'s `UiEvent` routing), set
+    /// the viewport once up front with
+    /// [`EditorWidget::set_viewport_size`], and apply them with
+    /// [`EditorWidget::update`].
+    #[test]
+    fn non_view_host_drives_pointer_and_wheel_input_directly() {
+        let mut ed = EditorWidget::vscode("e", "hello world\nsecond line");
+        ed.set_viewport_size(10, 40);
+
+        ed.update(EditorInput::place(0, 2, false));
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(primary.anchor, Pos::new(0, 2));
+        assert_eq!(primary.head, Pos::new(0, 2));
+
+        ed.update(EditorInput::select_word(1, 7, false));
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(primary.anchor, Pos::new(1, 7));
+        assert_eq!(primary.head, Pos::new(1, 11));
+
+        // A non-View host's wheel input is accepted the same way; the
+        // session is left to clamp it to the document's own bounds.
+        ed.update(EditorInput::scroll(1));
+        ed.update(EditorInput::scroll(-1));
     }
 
     #[test]
