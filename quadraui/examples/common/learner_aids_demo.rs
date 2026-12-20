@@ -140,9 +140,19 @@ impl AppLogic for LearnerAidsDemo {
             let anchor_x = cw * 2.0;
             let anchor_y = lh * 2.0;
             let clamp = Rect::new(0.0, lh * 2.0, viewport.width, viewport.height - lh * 3.0);
+            // Wide enough for the longest "key  description" row plus
+            // borders and padding, so no description is dropped.
+            let widest = self
+                .which_key
+                .hints
+                .iter()
+                .map(|h| h.key.chars().count() + h.description.chars().count())
+                .max()
+                .unwrap_or(0);
+            let width = cw * (widest as f32 + 6.0);
             let rect = self
                 .which_key
-                .place(anchor_x, anchor_y, lh, clamp, cw * 28.0, lh * 6.0);
+                .place(anchor_x, anchor_y, lh, clamp, width, lh * 6.0);
             backend.draw_dyn(rect, &self.which_key, &());
         }
     }

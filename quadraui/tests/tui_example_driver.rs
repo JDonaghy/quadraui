@@ -180,6 +180,9 @@ mod hscroll_editor;
 mod image_app;
 #[path = "../examples/common/indicators_app.rs"]
 mod indicators_app;
+#[path = "../examples/common/learner_aids_demo.rs"]
+mod learner_aids_demo;
+use learner_aids_demo::LearnerAidsDemo;
 #[path = "../examples/common/markdown_demo.rs"]
 mod markdown_demo;
 #[path = "../examples/common/menu_bar_app.rs"]
@@ -16953,4 +16956,52 @@ fn injected_events_that_requeue_themselves_are_bounded() {
         (2..=20).contains(&handled),
         "the injected key must be delivered, and the loop must stop: handled {handled}"
     );
+}
+
+// ── tui_learner_aids ────────────────────────────────────────────────────
+
+/// `g` shows the pending-keys strip and the which-key popup listing the
+/// registered continuations; the second key runs the chord and clears
+/// both learner aids again.
+#[test]
+fn tui_learner_aids_which_key_round_trip() {
+    let mut d = TuiDriver::new(LearnerAidsDemo::new(), 80, 20);
+    d.render();
+    assert!(d.screen_contains("g = go-to prefix"), "hint line missing");
+    assert!(
+        !d.screen_contains("go to first line"),
+        "popup visible before prefix"
+    );
+
+    d.type_char('g');
+    d.render();
+    assert!(
+        d.screen_contains("go to first line"),
+        "which-key popup missing"
+    );
+    assert!(d.screen_contains("go to last non-blank"), "{}", d.screen());
+    assert!(!d.screen_contains("tx gg"), "kind badge painted");
+
+    d.type_char('_');
+    d.render();
+    assert!(d.screen_contains("Ran g_: go to last non-blank"));
+    assert!(!d.screen_contains("go to first line"), "popup not cleared");
+}
+
+/// `Esc` clears a pending prefix without running anything; a second `Esc`
+/// with nothing pending exits.
+#[test]
+fn tui_learner_aids_escape_clears_prefix() {
+    let mut d = TuiDriver::new(LearnerAidsDemo::new(), 80, 20);
+    d.render();
+    d.type_char('g');
+    d.render();
+    assert!(d.screen_contains("go to first line"));
+    d.press_named(NamedKey::Escape);
+    d.render();
+    assert!(!d.screen_contains("go to first line"));
+    assert!(!d.screen_contains("Ran "));
+    assert!(!d.exited());
+    d.press_named(NamedKey::Escape);
+    assert!(d.exited());
 }
