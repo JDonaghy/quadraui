@@ -163,6 +163,39 @@ def test_a_hidden_tab_is_invisible_to_a_query_until_asked_for():
     assert [tab.title for tab in ui.find(role="tabs").tabs] == ["one", "two"]
 
 
+def test_find_does_not_drop_a_drag_armed_node():
+    """A leaf that sets any of `LeafCommon`'s drag-role sibling keys
+    (`draggable`/`drop_target`/`drag_payload_kind`) alongside its one role
+    key still resolves to that one role, so a drag-armed `DataTable` and a
+    `drop_target` `Tree` both stay reachable through `find`/`find_all`."""
+
+    def view():
+        return Column(
+            Table(
+                columns=[{"title": "Name"}],
+                rows=[_table_row("a1.txt"), _table_row("b2.txt")],
+                id="d:table",
+                draggable=True,
+                drag_payload_kind="file",
+            ),
+            Tree(
+                [_tree_row([0], "rows")],
+                id="d:tree",
+                drop_target="rows",
+            ),
+        )
+
+    ui = harness(App(60, 20, view=view))
+
+    table = ui.find(role="data_table")
+    assert table.id == "d:table"
+    assert [row.cells for row in table.rows] == [["a1.txt"], ["b2.txt"]]
+
+    tree = ui.find(role="tree")
+    assert tree.id == "d:tree"
+    assert tree.row_texts == ["rows"]
+
+
 # --- acting ------------------------------------------------------------------
 
 
