@@ -2313,19 +2313,19 @@ impl PlatformServices for TuiPlatformServices {
     // Left unoverridden (rather than restated here) so that default is
     // the one place this behavior lives.
 
-    /// Delegates to [`crate::desktop::icon_for_path`] — `qlmanage -t` on
-    /// macOS, `gio info`'s themed icon name resolved against the on-disk
-    /// `hicolor` icon theme on Linux/BSD. See that function's own doc
-    /// for the full per-platform story and the Windows gap.
+    /// Delegates to [`crate::desktop::icon_for_path`] — `qlmanage -t -i`
+    /// on macOS, `gio info`'s themed icon name resolved against the
+    /// active GTK icon theme (walking its inherited themes down to
+    /// `hicolor`) on Linux/BSD. See that function's own doc for the full
+    /// per-platform story and the Windows gap.
     fn icon_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
         crate::desktop::icon_for_path(path, size)
     }
 
     /// Delegates to [`crate::desktop::thumbnail_for_path`] — `qlmanage
-    /// -t` on macOS (content and type icon are the same Quick Look
-    /// call), the freedesktop.org thumbnail cache on Linux/BSD. See that
-    /// function's own doc for the full per-platform story and the
-    /// Windows gap.
+    /// -t` on macOS, the freedesktop.org thumbnail cache on Linux/BSD.
+    /// See that function's own doc for the full per-platform story and
+    /// the Windows gap.
     fn thumbnail_for_path(&self, path: &Path, size: u32) -> ServiceResult<ImageSource> {
         crate::desktop::thumbnail_for_path(path, size)
     }

@@ -412,12 +412,13 @@ pub fn set_jump_list(
 // ─── File icons / thumbnails ────────────────────────────────────────────
 
 /// Reads `source`'s encoded bytes — [`ImageSource::Bytes`] directly,
-/// [`ImageSource::Path`] by reading the file it names. [`icon_for_path`]/
-/// [`thumbnail_for_path`]'s only current backend ([`quadraui::tui`])
-/// always answers with `Bytes`, but a future native backend's own
-/// `icon_for_path`/`thumbnail_for_path` is free to hand back a `Path`
-/// into its own icon cache instead, so this collapses either shape to
-/// the plain `Vec<u8>` a binding leaf hands its host language.
+/// [`ImageSource::Path`] by reading the file it names. Every current
+/// backend's [`icon_for_path`]/[`thumbnail_for_path`] (`quadraui::tui`,
+/// `quadraui::macos`, `quadraui::gtk`) always answers with `Bytes`, but a
+/// native backend's own `icon_for_path`/`thumbnail_for_path` is free to
+/// hand back a `Path` into its own icon cache instead, so this collapses
+/// either shape to the plain `Vec<u8>` a binding leaf hands its host
+/// language.
 fn image_source_bytes(what: &str, source: ImageSource) -> Result<Vec<u8>, ServiceError> {
     match source {
         ImageSource::Bytes(bytes) => Ok(bytes),
