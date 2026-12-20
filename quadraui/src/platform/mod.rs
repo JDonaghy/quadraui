@@ -121,8 +121,8 @@
 //! surface.
 
 pub(crate) mod clipboard;
-pub(crate) mod handlers;
 pub(crate) mod file_icons;
+pub(crate) mod handlers;
 pub(crate) mod modal_pump;
 pub(crate) mod notifications;
 pub(crate) mod open_url;
