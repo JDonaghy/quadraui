@@ -308,11 +308,11 @@ pub use scripted::{
 };
 pub use services::{
     add_recent_document, app_identifier, begin_drag_out, begin_power_save_block,
-    clear_recent_documents, end_power_save_block, install_crash_handler,
+    clear_recent_documents, end_power_save_block, icon_for_path, install_crash_handler,
     is_default_protocol_client, login_item_enabled, remove_as_default_protocol_client,
     resolve_app_path, set_app_identifier, set_as_default_protocol_client, set_dock_menu,
-    set_jump_list, set_login_item, update_apply_on_quit, update_check_for_update,
-    update_download_and_stage, ServiceError, UpdateInfoWire,
+    set_jump_list, set_login_item, thumbnail_for_path, update_apply_on_quit,
+    update_check_for_update, update_download_and_stage, ServiceError, UpdateInfoWire,
 };
 pub use widget_kinds::{
     chat_apply, register_widget_kind, register_widget_kind_with_schema, widget_leaf_kinds,

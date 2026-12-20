@@ -106,9 +106,12 @@
 //! notification-icon materializer), [`clipboard`] (`arboard::Error`
 //! mapping), [`smoke`] (headless smoke-mode config/predicates),
 //! [`paste`] (the clipboard-paste keypress predicate), [`pointer_shape`]
-//! (the `ResizeEdge`/`PointerShape` enum-walk scaffold), and
+//! (the `ResizeEdge`/`PointerShape` enum-walk scaffold),
 //! [`panic_report`] (caught-panic reporting dedup for the two backends
-//! that hand Rust callbacks to a non-unwinding C ABI).
+//! that hand Rust callbacks to a non-unwinding C ABI), and
+//! [`file_icons`] (`icon_for_path`/`thumbnail_for_path` — Quick Look's
+//! CLI front end on macOS, `gio`/the on-disk `hicolor` icon theme and
+//! the freedesktop thumbnail cache on Linux/BSD).
 //!
 //! [`crate::desktop`] re-exports every `pub(crate)` item here at its
 //! historical `crate::desktop::X` path, so every existing call site
@@ -118,6 +121,7 @@
 
 pub(crate) mod clipboard;
 pub(crate) mod handlers;
+pub(crate) mod file_icons;
 pub(crate) mod modal_pump;
 pub(crate) mod notifications;
 pub(crate) mod open_url;
@@ -143,6 +147,7 @@ pub(crate) mod window_drag;
 pub(crate) use clipboard::*;
 #[allow(unused_imports)]
 pub(crate) use handlers::*;
+pub(crate) use file_icons::*;
 #[allow(unused_imports)]
 pub(crate) use modal_pump::*;
 #[allow(unused_imports)]

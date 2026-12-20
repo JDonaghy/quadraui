@@ -177,13 +177,13 @@ use quadraui_binding_core::NativeExitPolicy;
 use quadraui_binding_core::{
     add_recent_document, begin_drag_out, begin_power_save_block, callback_reaction, caret_shape,
     clear_recent_documents, click_down_up_events, color_depth_name, draw_bands,
-    end_power_save_block, finish_tree_frame, font_role, guarded as core_guarded,
+    end_power_save_block, finish_tree_frame, font_role, guarded as core_guarded, icon_for_path,
     is_default_protocol_client, key_pressed_event, login_item_enabled, menu_for_surface,
     merge_overrides, paint_tree_region, pointer_shape, record_pending_error,
     remove_as_default_protocol_client, render_overlays, resolve_app_path,
     set_as_default_protocol_client, set_dock_menu, set_jump_list, set_login_item, step_driver,
     take_pending_error as core_take_pending_error, text_display_from_lines, theme_color_value,
-    update_apply_on_quit, update_check_for_update, update_download_and_stage,
+    thumbnail_for_path, update_apply_on_quit, update_check_for_update, update_download_and_stage,
     widget_state_snapshot, window_close_reaction, with_tray, with_window, BindingHost, DecodeError,
     ErasedShellDriver, EventSink, GuardedFailure, HitDetail, InteractionEngine, LayoutLeaf,
     LayoutNode, LeafDescriptor, OverrideError, RenderOutput, ServiceError, ShellRequests,
@@ -6513,6 +6513,29 @@ impl QuiApp {
         this.guarded(|app| {
             set_jump_list(app.driver.backend().services(), items)
                 .map_err(|err| service_error_to_py("set_jump_list", err))
+        })
+    }
+
+    /// The OS's own by-type icon for `path`, as PNG bytes, square edge
+    /// length `size_px` device-independent pixels — [`quadraui_binding_core::
+    /// services::icon_for_path`]. Returns `None` rather than raising
+    /// [`UnsupportedError`] when this backend has no icon for the file:
+    /// "nothing to show" is this call's ordinary outcome, not a failure a
+    /// caller needs to catch separately from "here it is".
+    fn icon_for_path(&mut self, path: &str, size_px: u32) -> PyResult<Option<Vec<u8>>> {
+        self.guarded(|app| {
+            icon_for_path(app.driver.backend().services(), path, size_px)
+                .map_err(|err| service_error_to_py("icon_for_path", err))
+        })
+    }
+
+    /// A content preview of `path`, as PNG bytes — [`quadraui_binding_core::
+    /// services::thumbnail_for_path`]. Same `None`-on-"nothing available"
+    /// shape as [`Self::icon_for_path`].
+    fn thumbnail_for_path(&mut self, path: &str, size_px: u32) -> PyResult<Option<Vec<u8>>> {
+        self.guarded(|app| {
+            thumbnail_for_path(app.driver.backend().services(), path, size_px)
+                .map_err(|err| service_error_to_py("thumbnail_for_path", err))
         })
     }
 }

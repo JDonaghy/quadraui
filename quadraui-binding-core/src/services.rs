@@ -41,8 +41,8 @@ use serde::{Deserialize, Serialize};
 
 use quadraui::backend::JumpListItem;
 use quadraui::{
-    BackendError, BlockerId, ContextMenuItem, DragOutPayload, LoginItemOptions, PlatformServices,
-    StagedUpdate, UpdateFeed, UpdateInfo, WidgetId,
+    BackendError, BlockerId, ContextMenuItem, DragOutPayload, ImageSource, LoginItemOptions,
+    PlatformServices, StagedUpdate, UpdateFeed, UpdateInfo, WidgetId,
 };
 
 use crate::host::{app_path_kind, menu_for_surface, power_save_kind};
@@ -409,6 +409,61 @@ pub fn set_jump_list(
     Ok(services.set_jump_list(&items)?)
 }
 
+// ─── File icons / thumbnails ────────────────────────────────────────────
+
+/// Reads `source`'s encoded bytes — [`ImageSource::Bytes`] directly,
+/// [`ImageSource::Path`] by reading the file it names. [`icon_for_path`]/
+/// [`thumbnail_for_path`]'s only current backend ([`quadraui::tui`])
+/// always answers with `Bytes`, but a future native backend's own
+/// `icon_for_path`/`thumbnail_for_path` is free to hand back a `Path`
+/// into its own icon cache instead, so this collapses either shape to
+/// the plain `Vec<u8>` a binding leaf hands its host language.
+fn image_source_bytes(what: &str, source: ImageSource) -> Result<Vec<u8>, ServiceError> {
+    match source {
+        ImageSource::Bytes(bytes) => Ok(bytes),
+        ImageSource::Path(path) => std::fs::read(&path)
+            .map_err(|err| ServiceError::Failure(format!("{what}: reading {path:?}: {err}"))),
+    }
+}
+
+/// The OS's own by-type icon for `path`, as PNG bytes —
+/// [`PlatformServices::icon_for_path`]. `Unsupported` collapses to
+/// `Ok(None)` rather than an error: "this backend has no icon for this
+/// file" is this seam's own ordinary, expected outcome (every backend
+/// defaults to it until a real per-platform lookup lands), not a
+/// failure a caller needs to handle differently from "found, here it
+/// is". A genuine [`ServiceError::Failure`]/`InvalidArgument` still
+/// propagates as `Err`.
+pub fn icon_for_path(
+    services: &dyn PlatformServices,
+    path: &str,
+    size_px: u32,
+) -> Result<Option<Vec<u8>>, ServiceError> {
+    match services.icon_for_path(Path::new(path), size_px) {
+        Ok(source) => Ok(Some(image_source_bytes("icon_for_path", source)?)),
+        Err(BackendError::Unsupported) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// A content preview of `path`, as PNG bytes —
+/// [`PlatformServices::thumbnail_for_path`]. Same `Unsupported` ->
+/// `Ok(None)` collapse as [`icon_for_path`], and for the same reason:
+/// "no thumbnail available for this file" is this seam's ordinary
+/// outcome (no thumbnailer has ever run over it, the backend has no
+/// thumbnail generator at all), not a failure.
+pub fn thumbnail_for_path(
+    services: &dyn PlatformServices,
+    path: &str,
+    size_px: u32,
+) -> Result<Option<Vec<u8>>, ServiceError> {
+    match services.thumbnail_for_path(Path::new(path), size_px) {
+        Ok(source) => Ok(Some(image_source_bytes("thumbnail_for_path", source)?)),
+        Err(BackendError::Unsupported) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,11 +521,34 @@ mod tests {
     #[derive(Default)]
     struct FakePlatformServices {
         clipboard: FakeClipboard,
+        icon_bytes: Option<Vec<u8>>,
+        thumbnail_failure: bool,
     }
 
     impl PlatformServices for FakePlatformServices {
         fn clipboard(&self) -> &dyn Clipboard {
             &self.clipboard
+        }
+
+        fn icon_for_path(&self, _path: &std::path::Path, _size: u32) -> ServiceResult<ImageSource> {
+            match &self.icon_bytes {
+                Some(bytes) => Ok(ImageSource::Bytes(bytes.clone())),
+                None => Err(BackendError::Unsupported),
+            }
+        }
+
+        fn thumbnail_for_path(
+            &self,
+            _path: &std::path::Path,
+            _size: u32,
+        ) -> ServiceResult<ImageSource> {
+            if self.thumbnail_failure {
+                Err(BackendError::PlatformFailure {
+                    context: "fake thumbnailer exploded".to_string(),
+                })
+            } else {
+                Err(BackendError::Unsupported)
+            }
         }
 
         fn show_file_open_dialog(&self, _opts: FileDialogOptions) -> Option<std::path::PathBuf> {
@@ -708,5 +786,48 @@ mod tests {
         let services = FakePlatformServices::default();
         let err = set_jump_list(&services, serde_json::json!("not a list")).unwrap_err();
         assert!(matches!(err, ServiceError::InvalidArgument(_)));
+    }
+
+    // ── File icons / thumbnails ─────────────────────────────────────────
+
+    #[test]
+    fn icon_for_path_defaults_to_none_rather_than_an_error() {
+        let services = FakePlatformServices::default();
+        assert_eq!(icon_for_path(&services, "/tmp/report.pdf", 32), Ok(None));
+    }
+
+    #[test]
+    fn icon_for_path_returns_the_backends_real_bytes() {
+        let services = FakePlatformServices {
+            icon_bytes: Some(vec![1, 2, 3, 4]),
+            ..Default::default()
+        };
+        assert_eq!(
+            icon_for_path(&services, "/tmp/report.pdf", 32),
+            Ok(Some(vec![1, 2, 3, 4]))
+        );
+    }
+
+    #[test]
+    fn thumbnail_for_path_defaults_to_none_rather_than_an_error() {
+        let services = FakePlatformServices::default();
+        assert_eq!(
+            thumbnail_for_path(&services, "/tmp/photo.jpg", 128),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn thumbnail_for_path_propagates_a_genuine_backend_failure() {
+        let services = FakePlatformServices {
+            thumbnail_failure: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            thumbnail_for_path(&services, "/tmp/photo.jpg", 128),
+            Err(ServiceError::Failure(
+                "fake thumbnailer exploded".to_string()
+            ))
+        );
     }
 }
