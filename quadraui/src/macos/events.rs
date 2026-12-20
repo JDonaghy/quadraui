@@ -385,6 +385,67 @@ pub fn ns_keycode_to_named_key(key_code: u16) -> Option<NamedKey> {
     })
 }
 
+/// Map a macOS hardware key code (`kVK_ANSI_*` from
+/// `<Carbon/HIToolbox/Events.h>`) for a Latin letter key to that letter,
+/// independent of the active keyboard layout.
+///
+/// `NSEvent.keyCode()` identifies a physical key by its position on an
+/// ANSI US keyboard, not by what it types — layout and modifier state
+/// (Option composes a different character per key, e.g. Option+M is `µ`
+/// on a US layout) only affect `NSEvent.characters()`, which [`ns_key_to_uievent`]
+/// uses for `Key::Char`. A chord that must stay the same physical key
+/// across every layout (a default like the vim-keymap toggle, Option+M)
+/// compares `key_code` against this table instead of the composed
+/// character. Returns `None` for any code that isn't one of the 26
+/// letter positions.
+pub fn ns_keycode_to_physical_letter(key_code: u16) -> Option<char> {
+    Some(match key_code {
+        0x00 => 'a',
+        0x0B => 'b',
+        0x08 => 'c',
+        0x02 => 'd',
+        0x0E => 'e',
+        0x03 => 'f',
+        0x05 => 'g',
+        0x04 => 'h',
+        0x22 => 'i',
+        0x26 => 'j',
+        0x28 => 'k',
+        0x25 => 'l',
+        0x2E => 'm',
+        0x2D => 'n',
+        0x1F => 'o',
+        0x23 => 'p',
+        0x0C => 'q',
+        0x0F => 'r',
+        0x01 => 's',
+        0x11 => 't',
+        0x20 => 'u',
+        0x09 => 'v',
+        0x0D => 'w',
+        0x07 => 'x',
+        0x10 => 'y',
+        0x06 => 'z',
+        _ => return None,
+    })
+}
+
+/// True when a `keyDown:`'s raw `key_code`/`flags` is the physical
+/// Option+`letter` chord — Option held, and `key_code` is the ANSI
+/// position of `letter` per [`ns_keycode_to_physical_letter`] — regardless
+/// of what composed character the active keyboard layout produces for
+/// that key. `letter` must be lowercase ASCII (`'a'..='z'`); any other
+/// value never matches.
+///
+/// A default binding that needs to survive every keyboard layout (the
+/// vim-keymap toggle's Option+M, per decision D-039) should match on
+/// this rather than on `UiEvent::KeyPressed`'s `Key::Char`, which carries
+/// the IME-composed character instead of the physical key.
+pub fn ns_option_letter_chord(key_code: u16, flags: usize, letter: char) -> bool {
+    ns_modifier_flags_to_quadraui(flags).alt
+        && ns_keycode_to_physical_letter(key_code) == Some(letter)
+}
+
 /// Build a [`UiEvent::WindowResized`] from a resize notification.
 /// `width` / `height` are window content size in points; `scale` is the
 /// `backingScaleFactor`. Called from `macos::run`'s
@@ -946,6 +1007,56 @@ mod tests {
             Some(UiEvent::KeyPressed { repeat, .. }) => assert!(repeat),
             _ => panic!(),
         }
+    }
+
+    // ── Physical-key chord matching ─────────────────────────────────
+
+    #[test]
+    fn physical_letter_table_covers_all_26() {
+        for c in 'a'..='z' {
+            let code = (0u16..=0xFF)
+                .find(|&code| ns_keycode_to_physical_letter(code) == Some(c))
+                .unwrap_or_else(|| panic!("no keycode maps to '{c}'"));
+            // Round-trips: the code we just found maps back to the same letter.
+            assert_eq!(ns_keycode_to_physical_letter(code), Some(c));
+        }
+    }
+
+    #[test]
+    fn physical_letter_unknown_code_is_none() {
+        // Tab's keycode (0x30) is not one of the 26 letter positions.
+        assert_eq!(ns_keycode_to_physical_letter(0x30), None);
+    }
+
+    #[test]
+    fn option_m_chord_matches_by_keycode_regardless_of_composed_character() {
+        // Option+M's `key_code` (0x2E) is layout-independent even though
+        // `NSEvent.characters()` composes a different glyph per layout
+        // (`µ` on US, something else elsewhere) — the matcher must not
+        // need `characters` at all.
+        assert!(ns_option_letter_chord(0x2E, NS_FLAG_OPTION, 'm'));
+    }
+
+    #[test]
+    fn option_letter_chord_requires_option_modifier() {
+        // Same physical key, no Option held — must not match.
+        assert!(!ns_option_letter_chord(0x2E, 0, 'm'));
+    }
+
+    #[test]
+    fn option_letter_chord_requires_matching_letter() {
+        assert!(!ns_option_letter_chord(0x2E, NS_FLAG_OPTION, 'n'));
+    }
+
+    #[test]
+    fn option_letter_chord_other_modifiers_dont_prevent_match() {
+        // Option+Shift+M is still the physical Option+M chord; extra
+        // modifiers besides the ones the caller cares about don't block it.
+        assert!(ns_option_letter_chord(
+            0x2E,
+            NS_FLAG_OPTION | NS_FLAG_SHIFT,
+            'm'
+        ));
     }
 
     // ── Window event translators ──────────────────────────────────
