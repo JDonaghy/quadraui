@@ -154,7 +154,10 @@ pub enum DomainRange<A> {
     /// One address.
     Single(DomainAddress<A>),
     /// Two addresses separated by `,`, `:` (`A1:C10`) or `;` (`true`:
-    /// resolve the second with `.` moved to the first).
+    /// resolve the second with `.` moved to the first). `:` only parses
+    /// as a separator when a host address parser is present
+    /// ([`parse_domain_range`]); the line instance's own range parser
+    /// never passes one, so its grammar never accepts `:`.
     Pair(DomainAddress<A>, DomainAddress<A>, bool),
 }
 
