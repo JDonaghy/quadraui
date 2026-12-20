@@ -724,9 +724,20 @@ impl VimEngine {
         // `repeat::take_dot_trigger`'s own trigger condition rather than
         // reaching into its replay loop, since only that condition, not
         // the replay itself, needs repeating here.
+        //
+        // `@{reg}`'s own replay (`crate::macros::play`, below) needs the
+        // same hiding for the same reason: it re-dispatches through this
+        // function for every key the macro plays, and without hiding
+        // `self.recording` across that, a `q{reg}` in progress when a
+        // nested `@{reg}` plays would record the macro's whole expansion
+        // in addition to the `@{reg}` keystroke itself (`qb@ajq` would
+        // store `@xaj` instead of `@aj` for `a = "x"`) — only the `@`
+        // chord's own keys belong in the outer recording, not what it
+        // plays.
         let is_dot_trigger =
             mods == Modifiers::default() && key == Key::Char('.') && repeat::is_neutral(self);
-        let saved_recording = if is_dot_trigger {
+        let is_macro_play = matches!(self.pending, Pending::MacroPlay(_));
+        let saved_recording = if is_dot_trigger || is_macro_play {
             self.recording.take()
         } else {
             None
@@ -768,6 +779,9 @@ impl VimEngine {
                 Key::Char(name) => macros::handle_play_key(self, buf, ctx, reg, name, count),
                 _ => Vec::new(),
             };
+            if self.recording.is_none() {
+                self.recording = saved_recording;
+            }
             if was_recording {
                 macros::record_keystroke(self, &key, mods);
             }
