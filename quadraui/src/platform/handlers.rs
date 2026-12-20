@@ -201,6 +201,56 @@ fn linux_application_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
+/// Resolves a freedesktop.org desktop id (e.g. `"gedit.desktop"`, or
+/// `"org.gnome.gedit.desktop"` for one nested under a nested
+/// `applications/org.gnome/` subdirectory, where the spec says a desktop id's
+/// `-` stands for the path separator between that subdirectory and the file)
+/// to the absolute `.desktop` file [`open_with`] must hand `gio launch` —
+/// `gio launch` loads its argument as a path
+/// (`g_desktop_app_info_new_from_filename`), not an id, so passing the bare
+/// id back to it fails every time. Searches [`linux_application_dirs`] in
+/// order, each walked recursively, and returns the first file whose path
+/// relative to its search root (joined with `-`, the same rule in reverse)
+/// matches `id` exactly. `None` when nothing matches, which callers turn into
+/// an honest `Err` rather than silently launching nothing.
+#[cfg(all(feature = "tui", unix, not(target_os = "macos")))]
+fn linux_resolve_desktop_file(id: &str) -> Option<std::path::PathBuf> {
+    for dir in linux_application_dirs() {
+        if let Some(path) = find_desktop_file(&dir, "", id) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Recursive helper for [`linux_resolve_desktop_file`]: walks `dir`,
+/// building up each entry's desktop id as `prefix` (the path from the search
+/// root so far, with `/` already folded into `-`) plus its own file/directory
+/// name, and returns the first `.desktop` file whose computed id equals
+/// `id`. Ignores unreadable subdirectories rather than failing the whole
+/// search over one bad entry.
+#[cfg(all(feature = "tui", unix, not(target_os = "macos")))]
+fn find_desktop_file(dir: &std::path::Path, prefix: &str, id: &str) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            let child_prefix = format!("{prefix}{name}-");
+            if let Some(found) = find_desktop_file(&path, &child_prefix, id) {
+                return Some(found);
+            }
+        } else if name.ends_with(".desktop") {
+            let candidate_id = format!("{prefix}{name}");
+            if candidate_id == id {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 /// The `Name=` value under a `.desktop` file's `[Desktop Entry]` section —
 /// ignores every other section (`[Desktop Action ...]`, say) and every
 /// localized `Name[xx]=` variant, since this crate has no locale
@@ -234,14 +284,20 @@ fn parse_desktop_entry_name(contents: &str) -> Option<String> {
 /// [`list_handlers`].
 ///
 /// Real only on freedesktop.org-Unix (Linux/BSD), via `gio launch
-/// <handler_id> <path>` — the same `gio` CLI [`linux_list_handlers_for_mime`]
-/// already shells out to, which resolves a desktop id to its `Exec=` line
-/// (including the `%f`/`%u`/`%F`/`%U` field-code substitution the Desktop
-/// Entry Specification defines) and launches it, so this crate does not
-/// need its own copy of that substitution logic. Fire-and-forget, exactly
-/// like [`super::open_with::try_open_with_default`]: reports `Err` only
-/// when the spawn itself fails (the `gio` binary missing), not when the
-/// launched app later exits nonzero.
+/// <desktop-file> <path>` — the same `gio` CLI [`linux_list_handlers_for_mime`]
+/// already shells out to. `gio launch`'s own usage line is `gio launch
+/// DESKTOP-FILE [FILE-ARG …]`: it loads its first argument with
+/// `g_desktop_app_info_new_from_filename`, a *path* to a `.desktop` file,
+/// not a bare desktop id, so `handler_id` is first resolved to one via
+/// [`linux_resolve_desktop_file`]. Once given that path, `gio` itself reads
+/// the file's `Exec=` line (including the `%f`/`%u`/`%F`/`%U` field-code
+/// substitution the Desktop Entry Specification defines) and launches it, so
+/// this crate does not need its own copy of that substitution logic.
+/// Fire-and-forget, exactly like
+/// [`super::open_with::try_open_with_default`]: reports `Err` only when no
+/// installed `.desktop` file matches `handler_id`, or the spawn itself fails
+/// (the `gio` binary missing) — never when the launched app later exits
+/// nonzero.
 #[cfg(feature = "tui")]
 pub(crate) fn open_with(
     path: &std::path::Path,
@@ -249,9 +305,14 @@ pub(crate) fn open_with(
 ) -> crate::backend::ServiceResult<()> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let desktop_file = linux_resolve_desktop_file(handler_id).ok_or_else(|| {
+            crate::backend::BackendError::PlatformFailure {
+                context: format!("open_with: no installed handler matches {handler_id:?}"),
+            }
+        })?;
         let spawned = std::process::Command::new("gio")
             .arg("launch")
-            .arg(handler_id)
+            .arg(&desktop_file)
             .arg(path)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -262,7 +323,8 @@ pub(crate) fn open_with(
         } else {
             Err(crate::backend::BackendError::PlatformFailure {
                 context: format!(
-                    "open_with: no launcher reached {handler_id:?} for {}",
+                    "open_with: no launcher reached {} for {}",
+                    desktop_file.display(),
                     path.display()
                 ),
             })
@@ -415,6 +477,11 @@ if [ \"$1\" = \"mime\" ]; then\n\
   exit 0\n\
 fi\n\
 if [ \"$1\" = \"launch\" ]; then\n\
+  case \"$2\" in\n\
+    /*) : ;;\n\
+    *) exit 1 ;;\n\
+  esac\n\
+  [ -f \"$2\" ] || exit 1\n\
   exit 0\n\
 fi\n\
 exit 1\n",
@@ -455,6 +522,61 @@ exit 1\n",
         let scratch = empty_dir.path().join("scratch.txt");
         std::fs::write(&scratch, b"hi").expect("write scratch file");
         assert_eq!(list_handlers(&scratch), Err(BackendError::Unsupported));
+    }
+
+    /// Pins the bug the real `gio launch` check caught: without resolving
+    /// `handler_id` to an absolute `.desktop` path first, `open_with` would
+    /// hand `gio` a bare id it can't load and still report `Ok(())` because
+    /// only the spawn result (not the launched process's exit) was checked.
+    /// No matching `.desktop` file installed must now surface as an honest
+    /// `Err`, not a silent no-op.
+    #[test]
+    fn open_with_reports_platform_failure_when_no_handler_matches() {
+        let _guard = crate::platform::open_with::PATH_OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _restore_data_dirs = RestoreEnv::capture("XDG_DATA_DIRS");
+        std::env::set_var("XDG_DATA_DIRS", tmp.path());
+
+        let scratch = tmp.path().join("scratch.txt");
+        std::fs::write(&scratch, b"hi").expect("write scratch file");
+
+        let err = open_with(&scratch, "no-such-handler.desktop")
+            .expect_err("a handler id with no installed .desktop file must not resolve to Ok");
+        assert!(
+            matches!(err, BackendError::PlatformFailure { .. }),
+            "unresolved handler ids report PlatformFailure, not a silent Ok: {err:?}"
+        );
+    }
+
+    /// The freedesktop.org desktop-id rule: a `-` in the id stands for the
+    /// path separator between an `applications/` subdirectory and the file
+    /// — [`linux_resolve_desktop_file`] must walk into `org.gnome/` to find
+    /// `org.gnome-gedit.desktop`, not just look for that literal filename at
+    /// the top level.
+    #[test]
+    fn linux_resolve_desktop_file_finds_a_nested_subdirectory_id() {
+        let _guard = crate::platform::open_with::PATH_OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let nested_dir = tmp.path().join("applications").join("org.gnome");
+        std::fs::create_dir_all(&nested_dir).expect("create nested applications dir");
+        std::fs::write(
+            nested_dir.join("gedit.desktop"),
+            "[Desktop Entry]\nType=Application\nName=gedit\nExec=gedit %F\n",
+        )
+        .expect("write nested desktop entry");
+
+        let _restore_data_dirs = RestoreEnv::capture("XDG_DATA_DIRS");
+        std::env::set_var("XDG_DATA_DIRS", tmp.path());
+
+        assert_eq!(
+            linux_resolve_desktop_file("org.gnome-gedit.desktop"),
+            Some(nested_dir.join("gedit.desktop"))
+        );
+        assert_eq!(linux_resolve_desktop_file("no-such-id.desktop"), None);
     }
 
     /// RAII guard restoring one process-wide environment variable this
