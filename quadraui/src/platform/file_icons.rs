@@ -46,9 +46,13 @@
 /// the same size reuses the previous bytes as long as the file's mtime
 /// hasn't moved, rather than re-shelling-out or re-reading the cache
 /// directory each time.
+#[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 use std::collections::HashMap;
+#[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 use std::path::{Path, PathBuf};
+#[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 use std::sync::{Mutex, OnceLock};
+#[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
 use std::time::SystemTime;
 
 #[cfg(any(feature = "tui", feature = "macos", feature = "gtk"))]
