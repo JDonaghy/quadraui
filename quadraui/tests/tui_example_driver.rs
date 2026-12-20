@@ -1193,6 +1193,114 @@ fn platform_seams_demo_escape_exits() {
     assert!(driver.exited(), "Escape should exit the demo");
 }
 
+/// `list_handlers`/`choose_handler`/`open_with` are real only on
+/// freedesktop.org-Unix, via the `xdg-mime`/`gio` CLIs — see
+/// `quadraui::platform::handlers`'s own doc. Stubs both (the same
+/// `$PATH`-override technique that crate's own unit tests use) so this
+/// end-to-end run through the shipping example is deterministic
+/// regardless of what desktop tooling the host running this test
+/// actually has installed, rather than asserting a host-dependent
+/// `Unsupported`.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn platform_seams_demo_list_handlers_choose_handler_and_open_with_delegate_through_a_stub() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    // Guards every env-var override below against this test file's own
+    // other tests running concurrently in the same process — mirrors
+    // `quadraui::platform::open_with`'s in-crate `PATH_OVERRIDE_TEST_LOCK`,
+    // which this external integration-test binary can't reach directly
+    // (it's `pub(crate)`).
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    struct RestoreEnv {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl RestoreEnv {
+        fn capture(name: &'static str) -> Self {
+            Self {
+                name,
+                previous: std::env::var_os(name),
+            }
+        }
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let apps_dir = tmp.path().join("applications");
+    std::fs::create_dir_all(&apps_dir).expect("create applications dir");
+    std::fs::write(
+        apps_dir.join("stub-editor.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Stub Editor\nExec=stub-editor %F\n",
+    )
+    .expect("write stub desktop entry");
+
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    std::fs::write(bin_dir.join("xdg-mime"), "#!/bin/sh\necho text/plain\n")
+        .expect("write xdg-mime stub");
+    std::fs::write(
+        bin_dir.join("gio"),
+        "#!/bin/sh\nif [ \"$1\" = \"mime\" ]; then\n  printf 'Default application for \u{2018}%s\u{2019}: stub-editor.desktop\\n' \"$2\"\n  printf 'Registered applications:\\n'\n  printf '\\tstub-editor.desktop\\n'\nfi\nexit 0\n",
+    )
+    .expect("write gio stub");
+    for name in ["xdg-mime", "gio"] {
+        std::fs::set_permissions(bin_dir.join(name), std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x stub");
+    }
+
+    let _restore_path = RestoreEnv::capture("PATH");
+    std::env::set_var("PATH", &bin_dir);
+    let _restore_data_dirs = RestoreEnv::capture("XDG_DATA_DIRS");
+    std::env::set_var("XDG_DATA_DIRS", tmp.path());
+
+    // Wide enough that the status bar's priority-drop layout never has to
+    // truncate the full `{:?}`-formatted `ServiceResult<HandlerApp>` text
+    // this test asserts against in full.
+    let mut driver = TuiDriver::new(PlatformSeamsDemo::new(), 220, 20);
+
+    driver.type_char('h');
+    assert!(
+        driver.screen_contains("list_handlers: [HandlerApp"),
+        "the stubbed xdg-mime/gio tools must answer a real handler list:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("Stub Editor"),
+        "the listed handler's name must come from the stubbed .desktop file:\n{}",
+        driver.screen()
+    );
+
+    driver.queue_dialog_events(vec![UiEvent::KeyPressed {
+        key: Key::Named(NamedKey::Enter),
+        modifiers: Modifiers::default(),
+        repeat: false,
+    }]);
+    driver.type_char('H');
+    assert!(
+        driver.screen_contains("choose_handler: Some(HandlerApp"),
+        "Enter must confirm the one (default) handler the stub offers:\n{}",
+        driver.screen()
+    );
+
+    driver.type_char('W');
+    assert!(
+        driver.screen_contains("open_with: ()"),
+        "open_with must delegate to the stubbed `gio launch`:\n{}",
+        driver.screen()
+    );
+}
+
 // ─── CaretShapeDemo: `Backend::set_caret_shape` ────────────────────────────
 //
 // The DECSCUSR write itself lands on real `std::io::stdout()`, so there is

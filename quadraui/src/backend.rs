@@ -2991,6 +2991,10 @@ pub enum ServiceKind {
     MoveToTrash,
     /// Guards [`PlatformServices::restore_from_trash`].
     RestoreFromTrash,
+    /// Guards the [`PlatformServices::list_handlers`] /
+    /// [`PlatformServices::choose_handler`] / [`PlatformServices::open_with`]
+    /// trio.
+    ListHandlers,
     /// Guards [`PlatformServices::beep`].
     Beep,
     /// Guards [`PlatformServices::system_theme`].
@@ -3314,6 +3318,59 @@ pub trait PlatformServices {
     /// freedesktop.org-Unix support and the identical macOS gap — see that
     /// method's doc for why.
     fn list_trash(&self) -> ServiceResult<Vec<TrashItem>> {
+        Err(BackendError::Unsupported)
+    }
+
+    /// List the OS's registered handler apps for `path`'s file type,
+    /// default handler first — the data a file manager's "Open With ▸"
+    /// submenu needs to populate itself, and [`Self::choose_handler`]'s
+    /// own data source.
+    ///
+    /// Default: `Err(BackendError::Unsupported)`, same placeholder
+    /// reasoning as [`Self::reveal_in_file_manager`]. TUI overrides this on
+    /// freedesktop.org-Unix (Linux/BSD) via [`crate::desktop::list_handlers`]
+    /// — the same real-filesystem-and-shell-out story
+    /// [`Self::open_path`]'s TUI override already has — and keeps the
+    /// default `Unsupported` on macOS and Windows under a terminal, where
+    /// there is no equivalent CLI handler registry to query. GTK, macOS,
+    /// and Win-GUI adopting a native handler-app registry lookup of their
+    /// own is follow-on work, same as [`Self::supports`]'s per-backend
+    /// truthfulness.
+    fn list_handlers(&self, path: &Path) -> ServiceResult<Vec<HandlerApp>> {
+        let _ = path;
+        Err(BackendError::Unsupported)
+    }
+
+    /// Show the platform's "Open With… Other…" picker for `path` (blocking)
+    /// and return the app the user chose, or `None` if they cancelled.
+    ///
+    /// Default: `Err(BackendError::Unsupported)`, same placeholder
+    /// reasoning as [`Self::reveal_in_file_manager`]. TUI overrides this
+    /// everywhere [`Self::list_handlers`] answers for real: it drives a
+    /// nested [`crate::compose::MessageDialog`] draw-and-read loop — the
+    /// same shape [`Self::show_message_dialog`]'s own TUI override uses —
+    /// with one button per handler [`Self::list_handlers`] returned. GTK,
+    /// macOS, and Win-GUI each have a genuine native equivalent (GNOME's
+    /// `GtkAppChooserDialog`, macOS's `NSOpenPanel` configured for
+    /// applications, Windows' `SHOpenWithDialog`) that is follow-on work,
+    /// same as [`Self::list_handlers`]'s per-backend adoption note.
+    fn choose_handler(&self, path: &Path) -> ServiceResult<Option<HandlerApp>> {
+        let _ = path;
+        Err(BackendError::Unsupported)
+    }
+
+    /// Open `path` with a specific handler app — [`Self::list_handlers`]'s
+    /// write side, by [`HandlerApp::id`]. Distinct from [`Self::open_path`]:
+    /// that always launches the *default* handler; this launches the one
+    /// the caller names (typically one [`Self::list_handlers`] or
+    /// [`Self::choose_handler`] just reported).
+    ///
+    /// Default: `Err(BackendError::Unsupported)`, same placeholder
+    /// reasoning as [`Self::reveal_in_file_manager`]. TUI overrides this
+    /// everywhere [`Self::list_handlers`] answers for real, via
+    /// [`crate::desktop::open_with`].
+    fn open_with(&self, path: &Path, handler_id: &str) -> ServiceResult<()> {
+        let _ = (path, handler_id);
         Err(BackendError::Unsupported)
     }
 
@@ -4239,6 +4296,30 @@ pub struct TrashItem {
     /// `trash::TrashItem::time_deleted`, the same field a "Put Back" list
     /// sorts by to show the most recently deleted item first.
     pub time_deleted: i64,
+}
+
+/// One OS-registered handler app for a file's type — what
+/// [`PlatformServices::list_handlers`]/[`PlatformServices::choose_handler`]
+/// report and [`PlatformServices::open_with`] consumes by [`Self::id`].
+///
+/// `Serialize` only, same reasoning as [`TrashItem`]'s own doc: this
+/// exists so the Python/Node bindings can hand a query result straight to
+/// their own serializer without a bespoke wire struct of their own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HandlerApp {
+    /// This app's platform-specific identifier — on the one backend this
+    /// is real on today (`tui::services`, freedesktop.org-Unix only), a
+    /// desktop id (`"org.gnome.gedit.desktop"`), the same string
+    /// `PlatformServices::open_with` expects back.
+    pub id: String,
+    /// The app's display name (a `.desktop` file's `Name=` key), for a
+    /// menu/picker to show instead of the raw [`Self::id`].
+    pub name: String,
+    /// Whether this is the file type's current default handler — the one
+    /// [`PlatformServices::open_path`] itself would launch. The default,
+    /// when there is one, is always the first entry
+    /// [`PlatformServices::list_handlers`] reports.
+    pub is_default: bool,
 }
 
 /// Decoded RGBA8 pixel buffer for a clipboard image round-trip

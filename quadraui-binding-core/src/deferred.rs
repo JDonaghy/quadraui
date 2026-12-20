@@ -55,6 +55,11 @@ pub enum DeferredAction {
     RevealInFileManager(PathBuf),
     MoveToTrash(PathBuf),
     RestoreFromTrash(PathBuf),
+    /// `(path, handler_id)` — see
+    /// [`quadraui::PlatformServices::open_with`]'s doc. `handler_id` is a
+    /// [`quadraui::HandlerApp::id`], typically one `list_handlers`/
+    /// `choose_handler` already reported.
+    OpenWith(PathBuf, String),
     /// `argv[0]` with `argv[1..]` as its arguments — see
     /// [`quadraui::PlatformServices::run_in_terminal`]'s doc.
     RunInTerminal(Vec<String>),
@@ -432,6 +437,10 @@ pub fn apply_deferred_action(
         DeferredAction::RestoreFromTrash(path) => backend_call(
             "restore_from_trash",
             backend.services().restore_from_trash(&path),
+        )?,
+        DeferredAction::OpenWith(path, handler_id) => backend_call(
+            "open_with",
+            backend.services().open_with(&path, &handler_id),
         )?,
         DeferredAction::RunInTerminal(argv) => {
             backend_call("run_in_terminal", backend.services().run_in_terminal(&argv))?

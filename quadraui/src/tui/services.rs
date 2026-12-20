@@ -323,8 +323,9 @@ use std::rc::Rc;
 
 use crate::backend::DrawsPrimitives;
 use crate::backend::{
-    Backend, BackendError, Clipboard, Display, FileDialogOptions, MessageDialogChoice,
-    MessageDialogOptions, Notification, PlatformServices, ServiceResult, SystemTheme, TrashItem,
+    Backend, BackendError, Clipboard, Display, FileDialogOptions, HandlerApp, MessageDialogButton,
+    MessageDialogChoice, MessageDialogOptions, Notification, PlatformServices, ServiceResult,
+    SystemTheme, TrashItem,
 };
 use crate::compose::{
     FilePicker, FilePickerMode, FolderPicker, Handled, MessageDialog, MessageDialogState,
@@ -334,6 +335,7 @@ use crate::diagnostics;
 use crate::event::{Point, Rect, UiEvent};
 use crate::tui::backend::TuiBackend;
 use crate::tui::kitty_graphics::{base64_encode, tmux_passthrough_wrap};
+use crate::types::WidgetId;
 use crate::update::{StagedUpdate, UpdateInfo, UpdateService};
 use crate::{Key, Modifiers, NamedKey};
 
@@ -2197,6 +2199,72 @@ impl PlatformServices for TuiPlatformServices {
         crate::desktop::list_trash()
     }
 
+    /// [`crate::desktop::list_handlers`] — real on freedesktop.org-Unix
+    /// only (shells out to `xdg-mime`/`gio`), `Unsupported` on macOS and
+    /// Windows under a terminal — see that function's own doc.
+    fn list_handlers(&self, path: &Path) -> ServiceResult<Vec<HandlerApp>> {
+        crate::desktop::list_handlers(path)
+    }
+
+    /// Nested draw-and-read loop over a [`crate::compose::MessageDialog`]
+    /// built from [`Self::list_handlers`]'s own answer, one button per
+    /// handler app plus a trailing "Cancel" — see
+    /// [`Self::show_message_dialog`]'s doc for the shared nested-loop
+    /// shape. Propagates [`Self::list_handlers`]'s own `Err` unchanged
+    /// (there is nothing to choose among without it); resolves to `None`
+    /// on Escape, on the dialog's own dismissal, or on the Cancel button.
+    fn choose_handler(&self, path: &Path) -> ServiceResult<Option<HandlerApp>> {
+        let handlers = self.list_handlers(path)?;
+        let entries: Vec<(WidgetId, HandlerApp)> = handlers
+            .into_iter()
+            .enumerate()
+            .map(|(i, handler)| (WidgetId::new(format!("choose-handler:{i}")), handler))
+            .collect();
+        let cancel_id = WidgetId::new("choose-handler:cancel");
+        let mut buttons: Vec<MessageDialogButton> = entries
+            .iter()
+            .map(|(id, handler)| MessageDialogButton {
+                id: *id,
+                label: handler.name.clone(),
+                is_default: handler.is_default,
+                is_cancel: false,
+                spec: None,
+            })
+            .collect();
+        buttons.push(MessageDialogButton {
+            id: cancel_id,
+            label: "Cancel".to_string(),
+            is_default: false,
+            is_cancel: true,
+            spec: None,
+        });
+        let opts = MessageDialogOptions {
+            title: "Open With…".to_string(),
+            body: path.display().to_string(),
+            buttons,
+            severity: None,
+        };
+        let (dialog, mut state) = (MessageDialog::new(opts), MessageDialogState::default());
+        let resolved = self.run_nested_dialog_loop(
+            |backend, viewport| _ = backend.draw_dyn(viewport, &dialog, &()),
+            |event, backend, _viewport| match dialog.handle_event(&mut state, event, backend) {
+                Handled::Event(id) => NestedDialogStep::Resolved(id),
+                Handled::Consumed | Handled::Ignored => NestedDialogStep::Continue,
+            },
+        );
+        Ok(resolved.and_then(|chosen| {
+            entries
+                .into_iter()
+                .find(|(id, _)| *id == chosen)
+                .map(|(_, handler)| handler)
+        }))
+    }
+
+    /// [`crate::desktop::open_with`] — same targets as [`Self::list_handlers`].
+    fn open_with(&self, path: &Path, handler_id: &str) -> ServiceResult<()> {
+        crate::desktop::open_with(path, handler_id)
+    }
+
     /// BEL (`\x07`), written to both stdout and (Unix) `/dev/tty` for the
     /// same reliability reason [`TuiClipboard::write_text`]'s OSC 52 leg
     /// writes to both: stdout may be redirected away from
@@ -2929,6 +2997,143 @@ mod dialog_tests {
         assert_eq!(
             services.show_message_dialog(opts),
             Some(WidgetId::new("cancel"))
+        );
+    }
+
+    /// RAII guard restoring one process-wide environment variable this
+    /// test module's `$PATH`/`XDG_DATA_DIRS` stubbing overrides, even on
+    /// panic-unwind — same always-restore, drop-guard posture
+    /// `crate::platform::open_with`'s own `RestorePath` uses.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    struct RestoreEnv {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    impl RestoreEnv {
+        fn capture(name: &'static str) -> Self {
+            Self {
+                name,
+                previous: std::env::var_os(name),
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    /// Stubs `xdg-mime`/`gio` (the same `$PATH`-override technique
+    /// [`crate::platform::handlers`]'s own tests use) to answer a single
+    /// deterministic handler app ("Stub Editor"), regardless of what
+    /// desktop tooling the host running this test actually has, and
+    /// writes the backing `.desktop` file [`crate::platform::handlers::list_handlers`]
+    /// resolves its display name from under `XDG_DATA_DIRS`. Returns the
+    /// temp dir and the two restore guards (keep all three alive — the
+    /// temp dir owns the stub scripts and the `.desktop` file, and
+    /// dropping either guard early restores the override while the test
+    /// still needs it) and a scratch path to pass to `choose_handler`.
+    /// Caller must hold [`crate::platform::open_with::PATH_OVERRIDE_TEST_LOCK`]
+    /// for the duration, same as every other `$PATH`-stubbing test in this
+    /// crate.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn stub_handler_tools() -> (
+        tempfile::TempDir,
+        RestoreEnv,
+        RestoreEnv,
+        std::path::PathBuf,
+    ) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let apps_dir = tmp.path().join("applications");
+        std::fs::create_dir_all(&apps_dir).expect("create applications dir");
+        std::fs::write(
+            apps_dir.join("stub-editor.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Stub Editor\nExec=stub-editor %F\n",
+        )
+        .expect("write stub desktop entry");
+
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+        std::fs::write(bin_dir.join("xdg-mime"), "#!/bin/sh\necho text/plain\n")
+            .expect("write xdg-mime stub");
+        std::fs::write(
+            bin_dir.join("gio"),
+            "#!/bin/sh\n\
+if [ \"$1\" = \"mime\" ]; then\n\
+  printf 'Default application for \u{2018}%s\u{2019}: stub-editor.desktop\\n' \"$2\"\n\
+  printf 'Registered applications:\\n'\n\
+  printf '\\tstub-editor.desktop\\n'\n\
+  exit 0\n\
+fi\n\
+exit 0\n",
+        )
+        .expect("write gio stub");
+        for name in ["xdg-mime", "gio"] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin_dir.join(name), std::fs::Permissions::from_mode(0o755))
+                .expect("chmod +x stub");
+        }
+        let restore_path = RestoreEnv::capture("PATH");
+        std::env::set_var("PATH", &bin_dir);
+        let restore_data_dirs = RestoreEnv::capture("XDG_DATA_DIRS");
+        std::env::set_var("XDG_DATA_DIRS", tmp.path());
+
+        let scratch = tmp.path().join("scratch.txt");
+        std::fs::write(&scratch, b"hi").expect("write scratch file");
+        (tmp, restore_path, restore_data_dirs, scratch)
+    }
+
+    /// Acceptance bar: `choose_handler`'s nested `MessageDialog` loop
+    /// genuinely resolves to the handler [`stub_handler_tools`] stubbed,
+    /// not merely to *some* `Ok` — Enter activates the default button,
+    /// which `choose_handler` builds with `is_default` set from
+    /// [`crate::backend::HandlerApp::is_default`].
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn choose_handler_resolves_the_chosen_app() {
+        let _guard = crate::platform::open_with::PATH_OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (_tmp, _restore_path, _restore_data_dirs, scratch) = stub_handler_tools();
+
+        let services = wired_services(60, 20);
+        services.queue_dialog_events(vec![key_named(NamedKey::Enter)]);
+        let chosen = services
+            .choose_handler(&scratch)
+            .expect("the stubbed tools must answer")
+            .expect("Enter must confirm the default button, not cancel");
+        assert_eq!(chosen.id, "stub-editor.desktop");
+        assert_eq!(chosen.name, "Stub Editor");
+        assert!(chosen.is_default);
+    }
+
+    /// Escape resolves `choose_handler` to `None`, the same cancel shape
+    /// [`show_message_dialog_escape_resolves_cancel_button`] already pins
+    /// for the plain `MessageDialog` case — `choose_handler`'s trailing
+    /// Cancel button is `is_cancel: true`, so this never confuses "the
+    /// user cancelled" with "there was nothing to choose among".
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn choose_handler_escape_resolves_to_none() {
+        let _guard = crate::platform::open_with::PATH_OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (_tmp, _restore_path, _restore_data_dirs, scratch) = stub_handler_tools();
+
+        let services = wired_services(60, 20);
+        services.queue_dialog_events(vec![key_named(NamedKey::Escape)]);
+        assert_eq!(
+            services
+                .choose_handler(&scratch)
+                .expect("stubbed tools must answer"),
+            None
         );
     }
 

@@ -29,7 +29,13 @@
 //! add_recent_document, `c` clear_recent_documents, `k` set_dock_menu, `j`
 //! set_jump_list, `u` update_service().download_and_stage, `x`
 //! run_in_terminal (suspends the real terminal for a short shell command
-//! and returns — on TUI; `Unsupported` elsewhere). Esc quits.
+//! and returns — on TUI; `Unsupported` elsewhere). `h`/`H`/`W`
+//! list_handlers/choose_handler/open_with: real on freedesktop.org-Unix
+//! (shells out to `xdg-mime`/`gio`), `Unsupported` on macOS/Windows under
+//! a terminal — `H` drives a real nested `MessageDialog` loop one button
+//! per handler app when the host has handlers to list, `W` chains
+//! `list_handlers` into `open_with` on the first (default) one it finds.
+//! Esc quits.
 
 use quadraui::DrawsPrimitives;
 use std::fmt::Debug;
@@ -37,10 +43,10 @@ use std::path::PathBuf;
 
 use quadraui::backend::JumpListItem;
 use quadraui::{
-    Accelerator, AcceleratorId, AcceleratorScope, AppLogic, AppPathKind, Backend, Color,
-    ContextMenu, ContextMenuPlacement, DragOutPayload, Key, KeyBinding, LoginItemOptions, NamedKey,
-    PowerSaveKind, Reaction, Rect, ServiceResult, StatusBar, StatusBarSegment, UiEvent, UpdateInfo,
-    WidgetId,
+    Accelerator, AcceleratorId, AcceleratorScope, AppLogic, AppPathKind, Backend, BackendError,
+    Color, ContextMenu, ContextMenuPlacement, DragOutPayload, Key, KeyBinding, LoginItemOptions,
+    NamedKey, PowerSaveKind, Reaction, Rect, ServiceResult, StatusBar, StatusBarSegment, UiEvent,
+    UpdateInfo, WidgetId,
 };
 
 pub struct PlatformSeamsDemo {
@@ -68,6 +74,9 @@ impl PlatformSeamsDemo {
                 "j=jump-list".to_string(),
                 "u=update".to_string(),
                 "x=run-in-terminal".to_string(),
+                "h=list-handlers".to_string(),
+                "H=choose-handler".to_string(),
+                "W=open-with".to_string(),
                 "p=path".to_string(),
             ],
         }
@@ -285,6 +294,39 @@ impl AppLogic for PlatformSeamsDemo {
                 };
                 let result = backend.services().run_in_terminal(&argv);
                 self.status = vec![Self::describe("run_in_terminal", result)];
+                Reaction::Redraw
+            }
+            UiEvent::KeyPressed {
+                key: Key::Char('h'),
+                ..
+            } => {
+                let path = PathBuf::from("/tmp/platform-seams-demo.txt");
+                let result = backend.services().list_handlers(&path);
+                self.status = vec![Self::describe("list_handlers", result)];
+                Reaction::Redraw
+            }
+            UiEvent::KeyPressed {
+                key: Key::Char('H'),
+                ..
+            } => {
+                let path = PathBuf::from("/tmp/platform-seams-demo.txt");
+                let result = backend.services().choose_handler(&path);
+                self.status = vec![Self::describe("choose_handler", result)];
+                Reaction::Redraw
+            }
+            UiEvent::KeyPressed {
+                key: Key::Char('W'),
+                ..
+            } => {
+                let path = PathBuf::from("/tmp/platform-seams-demo.txt");
+                let result = match backend.services().list_handlers(&path) {
+                    Ok(handlers) => match handlers.first() {
+                        Some(handler) => backend.services().open_with(&path, &handler.id),
+                        None => Err(BackendError::Unsupported),
+                    },
+                    Err(e) => Err(e),
+                };
+                self.status = vec![Self::describe("open_with", result)];
                 Reaction::Redraw
             }
             UiEvent::WindowResized { .. } => Reaction::Redraw,

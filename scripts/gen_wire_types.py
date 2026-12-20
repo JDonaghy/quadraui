@@ -1180,6 +1180,9 @@ RETURN_OVERRIDES: Dict[Tuple[str, str], str] = {
     ("QuiApp", "check_for_update"): "Optional[Mapping[str, Any]]",
     ("QuiApp", "list_trash"): "List[Mapping[str, Any]]",
     ("QuiAppActions", "list_trash"): "List[Mapping[str, Any]]",
+    ("QuiApp", "list_handlers"): "List[Mapping[str, Any]]",
+    ("QuiAppActions", "list_handlers"): "List[Mapping[str, Any]]",
+    ("QuiApp", "choose_handler"): "Optional[Mapping[str, Any]]",
 }
 
 

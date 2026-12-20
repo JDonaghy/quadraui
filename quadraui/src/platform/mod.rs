@@ -97,6 +97,8 @@
 //! [`trash`] (move/restore via the `trash` crate), [`open_with`] (the
 //! cross-platform "open with the default handler" opener, plus the
 //! shared UTF-16 wide-string framing Win32 callers need),
+//! [`handlers`] (enumerating and launching a *non*-default handler app
+//! for a file, on freedesktop.org-Unix only),
 //! [`open_url`] (the scheme/extension allowlist every opener validates
 //! a URL against first), [`reveal`] (reveal-in-file-manager and the
 //! `file://` URI builder it and [`crate::drag`] share), [`notifications`]
@@ -115,6 +117,7 @@
 //! surface.
 
 pub(crate) mod clipboard;
+pub(crate) mod handlers;
 pub(crate) mod modal_pump;
 pub(crate) mod notifications;
 pub(crate) mod open_url;
@@ -138,6 +141,8 @@ pub(crate) mod window_drag;
 // below import nothing, which is by design, not a leftover.
 #[allow(unused_imports)]
 pub(crate) use clipboard::*;
+#[allow(unused_imports)]
+pub(crate) use handlers::*;
 #[allow(unused_imports)]
 pub(crate) use modal_pump::*;
 #[allow(unused_imports)]
