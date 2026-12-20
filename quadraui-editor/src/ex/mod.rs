@@ -29,6 +29,12 @@
 //! are the host's own job to set from whatever cursor/selection it's
 //! driving before calling [`execute_line`].
 //!
+//! [`domain`] runs the same range grammar and dispatcher over a
+//! host-defined address domain instead of a document's lines — a grid's
+//! cells (`:A1:C10s/a/b/`, `:2,5d`, `:'<,'>sort`) — via
+//! [`execute_domain_line`]; the host supplies the address type and how
+//! `.`/`$`/`'<`/`'>` resolve.
+//!
 //! [`search`] is the companion piece for a `/`/`?`-style host prompt
 //! rather than a `:` command line: column-level (not just line-level,
 //! unlike [`range::LineRef::SearchForward`]) matching and wrapping
@@ -39,11 +45,15 @@ mod builtins;
 mod command;
 #[cfg(test)]
 mod corpus;
+pub mod domain;
 mod range;
 pub mod search;
 mod substitute;
 
 pub use command::execute_line;
+pub use domain::{
+    execute_domain_line, AddressSpace, DomainAddress, DomainRange, DomainRef, ExDomain,
+};
 pub use range::{Address, LineRange, LineRef};
 pub use search::{find_match, line_matches};
 
