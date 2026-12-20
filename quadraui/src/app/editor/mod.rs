@@ -1197,7 +1197,13 @@ impl EditorWidget {
         }
     }
 
-    /// The [`crate::Editor`] descriptor for the current state, at `rect`.
+    /// The [`crate::Editor`] descriptor for the current state, at `rect`
+    /// in character rows/columns — the same unit the TUI backend paints
+    /// in, and the unit [`Self::set_viewport_size`] takes. Pixel
+    /// backends (GTK, macOS, Win), where [`Editor::rect`] is pixel-space,
+    /// must call [`Self::descriptor_at`] instead, which converts a pixel
+    /// rect to rows/columns before building the row plan; calling this
+    /// method with a pixel rect wraps hundreds of columns too wide.
     ///
     /// `rect` is the row plan's own wrap width/height when it carries a
     /// real size (both dimensions positive), not just the field this
@@ -1211,6 +1217,31 @@ impl EditorWidget {
     /// to give yet — falls back to the view's last-reported size exactly
     /// as before.
     pub fn descriptor(&self, rect: Rect) -> Editor {
+        self.descriptor_with_cell_metrics(rect, 1.0, 1.0)
+    }
+
+    /// The [`crate::Editor`] descriptor for the current state, at the
+    /// pixel-space rect `rect`, converting it to rows/columns with
+    /// `cell_width`/`line_height` before building the row plan — the
+    /// same `rect / cell_width`/`rect / line_height` conversion the
+    /// runtime applies when it reports `EditorInput::viewport` through
+    /// the usual [`Self::node`]/[`Self::update`] round trip. A GTK/macOS/
+    /// Win host that already knows the pixel bounds it is about to paint
+    /// at (the first frame, or the one right after a resize, before that
+    /// round trip reports the new size back) calls this instead of
+    /// [`Self::descriptor`] to avoid wrapping one frame late at the
+    /// view's stale or default width. TUI, where a cell already is the
+    /// unit [`Self::descriptor`] takes, has no need for this.
+    pub fn descriptor_at(&self, rect: Rect, cell_width: f32, line_height: f32) -> Editor {
+        self.descriptor_with_cell_metrics(rect, cell_width, line_height)
+    }
+
+    fn descriptor_with_cell_metrics(
+        &self,
+        rect: Rect,
+        cell_width: f32,
+        line_height: f32,
+    ) -> Editor {
         let mut editor = Editor::new(self.id, rect);
         let Some(view) = self.session_view() else {
             return editor;
@@ -1221,12 +1252,12 @@ impl EditorWidget {
         let (view_rows, view_cols) = view.viewport_size();
         let has_bounds = rect.width > 0.0 && rect.height > 0.0;
         let rows = if has_bounds {
-            (rect.height as usize).max(1)
+            ((rect.height / line_height.max(1.0)).floor() as usize).max(1)
         } else {
             view_rows
         };
         let cols = if has_bounds {
-            (rect.width as usize)
+            ((rect.width / cell_width.max(1.0)).floor() as usize)
                 .saturating_sub(self.gutter_cells())
                 .max(1)
         } else {
@@ -1857,6 +1888,47 @@ mod tests {
         let d = ed.descriptor(Rect::default());
         assert_eq!(d.lines.len(), 2);
         assert_eq!(d.lines[0].raw_text, "aaaaaaaaaabbbbbbbbbb");
+    }
+
+    #[test]
+    fn descriptor_at_converts_a_pixel_rect_to_cells_before_wrapping() {
+        // A GTK/macOS/Win host passes `Editor::rect` in pixels (its own
+        // serde fixture is `Rect::new(0.0, 0.0, 800.0, 600.0)`), not
+        // character columns/rows. `descriptor_at` must divide that rect
+        // by the backend's own cell metrics before wrapping — calling
+        // `descriptor` directly with the same pixel rect would wrap at
+        // hundreds of columns instead of 10.
+        let mut ed =
+            EditorWidget::vscode("e", "aaaaaaaaaabbbbbbbbbb\nshort").with_line_numbers(false);
+        let view_id = ed.view_id();
+        {
+            let mut session = ed.session_mut();
+            let view = session.view_mut(view_id).expect("view");
+            view.set_wrap(true);
+        }
+        // 100px wide / 10px per cell = 10 columns; 500px tall / 10px per
+        // row = 50 rows — the same cell counts the cell-unit test above
+        // uses, confirming the two methods agree once converted.
+        let d = ed.descriptor_at(Rect::new(0.0, 0.0, 100.0, 500.0), 10.0, 10.0);
+        assert_eq!(d.lines.len(), 3);
+        assert_eq!(d.lines[0].raw_text, "aaaaaaaaaa");
+        assert_eq!(d.lines[1].raw_text, "bbbbbbbbbb");
+        assert!(d.lines[1].is_wrap_continuation);
+        assert_eq!(d.lines[2].raw_text, "short");
+
+        // The pixel rect itself, not the cell count it converts to,
+        // lands on `Editor::rect` — GTK/Win paint from that pixel-space
+        // field directly.
+        assert_eq!(d.rect, Rect::new(0.0, 0.0, 100.0, 500.0));
+
+        // The wide-but-unconverted call a GUI host must not make: the
+        // same pixel rect passed straight to `descriptor` wraps at its
+        // raw pixel width (100) instead of 10 columns, so the 20-char
+        // first line never wraps.
+        let wrong = ed.descriptor(Rect::new(0.0, 0.0, 100.0, 500.0));
+        assert_eq!(wrong.lines.len(), 2);
+        assert_eq!(wrong.lines[0].raw_text, "aaaaaaaaaabbbbbbbbbb");
+        assert!(!wrong.lines[0].is_wrap_continuation);
     }
 
     #[test]
