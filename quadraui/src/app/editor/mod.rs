@@ -1198,6 +1198,18 @@ impl EditorWidget {
     }
 
     /// The [`crate::Editor`] descriptor for the current state, at `rect`.
+    ///
+    /// `rect` is the row plan's own wrap width/height when it carries a
+    /// real size (both dimensions positive), not just the field this
+    /// descriptor's `rect` ends up at: the view's own
+    /// [`quadraui_editor::View::viewport_size`] only updates when a host
+    /// round-trips a rendered size back through [`Self::update`]/
+    /// [`Self::set_viewport_size`], which lags one frame behind on the
+    /// very first frame (still at its `80`-column default) and the frame
+    /// right after a resize (still at the pre-resize size). A `rect` of
+    /// `Rect::default()` — [`Self::node`]'s own call, which has no size
+    /// to give yet — falls back to the view's last-reported size exactly
+    /// as before.
     pub fn descriptor(&self, rect: Rect) -> Editor {
         let mut editor = Editor::new(self.id, rect);
         let Some(view) = self.session_view() else {
@@ -1206,6 +1218,20 @@ impl EditorWidget {
         let Some(doc) = self.doc(view.document()) else {
             return editor;
         };
+        let (view_rows, view_cols) = view.viewport_size();
+        let has_bounds = rect.width > 0.0 && rect.height > 0.0;
+        let rows = if has_bounds {
+            (rect.height as usize).max(1)
+        } else {
+            view_rows
+        };
+        let cols = if has_bounds {
+            (rect.width as usize)
+                .saturating_sub(self.gutter_cells())
+                .max(1)
+        } else {
+            view_cols
+        };
         // The row plan this view's wrap/fold state resolves to — one
         // entry per wrap segment of a visible line, or one entry
         // standing in for a whole closed fold. With wrap off it's one
@@ -1213,10 +1239,13 @@ impl EditorWidget {
         // same meaning they always did; with wrap on, [`CellSurface`]
         // consumers get one [`EditorLine`] per visual row instead of
         // silently losing every line past the first wrapped one.
-        let rows_plan = view.visible_rows(&doc);
+        //
+        // Wraps at `cols` — `rect`'s own width when given one, not
+        // necessarily `view`'s last-reported [`View::viewport_size`] —
+        // see this method's own doc comment.
+        let rows_plan = view.visible_rows_at(&doc, cols);
         let total_rows = rows_plan.len().max(1);
         let top = view.scroll_top().min(total_rows - 1);
-        let (rows, _) = view.viewport_size();
         let primary = *view.selections().primary();
         let digits = self.gutter_cells().saturating_sub(1);
         // The open search prompt's own in-progress text, or the last
@@ -1232,10 +1261,9 @@ impl EditorWidget {
         // `syntax` feature is off), or an explicit `with_highlighter`
         // overrides it.
         let syntax_lines = self.syntax_lines(&doc);
-        // The view's viewport size is the last placed size an input
-        // reported, and none has before the first one; the primitive
-        // clips whatever falls past its rect, so a floor of rows keeps a
-        // tall first frame full.
+        // `rows` floors at `MIN_ROWS`: a tall first frame with no
+        // reported size yet (and no `rect` to fall back to either) still
+        // gets a full page instead of clipping to nothing.
         let end = total_rows.min(top + rows.max(MIN_ROWS));
         editor.lines = rows_plan[top..end]
             .iter()
@@ -1797,6 +1825,38 @@ mod tests {
         let cursor = d.cursor.expect("cursor");
         // Buffer column 13 is 3 chars into the second visual segment.
         assert_eq!((cursor.pos.view_line, cursor.pos.col), (1, 3));
+    }
+
+    #[test]
+    fn descriptor_wraps_at_the_given_rect_before_any_viewport_size_is_reported() {
+        // No `set_viewport_size` call here: the view's own viewport is
+        // still at `View::new`'s `80`-column default, the exact state a
+        // freshly built widget's first frame (and the frame right after
+        // a resize, before the next round trip reports the new size)
+        // is in. A `rect` with a real, much narrower width must still
+        // wrap at that width rather than the stale 80.
+        let mut ed =
+            EditorWidget::vscode("e", "aaaaaaaaaabbbbbbbbbb\nshort").with_line_numbers(false);
+        let view_id = ed.view_id();
+        {
+            let mut session = ed.session_mut();
+            let view = session.view_mut(view_id).expect("view");
+            view.set_wrap(true);
+        }
+        let d = ed.descriptor(Rect::new(0.0, 0.0, 10.0, 50.0));
+        assert_eq!(d.lines.len(), 3);
+        assert_eq!(d.lines[0].raw_text, "aaaaaaaaaa");
+        assert_eq!(d.lines[1].raw_text, "bbbbbbbbbb");
+        assert!(d.lines[1].is_wrap_continuation);
+        assert_eq!(d.lines[2].raw_text, "short");
+
+        // A zero-size rect (`EditorWidget::node`'s own call, before the
+        // widget tree has assigned it a real size) falls back to the
+        // view's last-reported width exactly as before — still the
+        // 80-column default here, so the long line stays unwrapped.
+        let d = ed.descriptor(Rect::default());
+        assert_eq!(d.lines.len(), 2);
+        assert_eq!(d.lines[0].raw_text, "aaaaaaaaaabbbbbbbbbb");
     }
 
     #[test]
