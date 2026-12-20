@@ -1,0 +1,795 @@
+# Vim-behaviour corpus: undo undo/redo
+# Generated from tests/nvim_conformance.rs's CATEGORIES by `export_vim_corpus`
+# against Neovim — do not edit by hand. Format: tests/corpus/README.md.
+
+[[case]]
+label = "undo:ifoo u"
+lines = ["ab"]
+keys = "ifoo<Esc>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ab"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:two inserts u"
+lines = ["ab"]
+keys = "ifoo<Esc>ibar<Esc>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fooab"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 2 }
+head = { line = 0, col = 2 }
+
+[[case]]
+label = "undo:xxx u"
+lines = ["abcdef"]
+keys = "xxxu"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["cdef"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:xxx uu"
+lines = ["abcdef"]
+keys = "xxxuu"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["bcdef"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:xxx uu C-r"
+lines = ["abcdef"]
+keys = "xxxuu<C-r>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["cdef"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:xxxx 3u"
+lines = ["abcdef"]
+keys = "xxxx3u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["bcdef"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:dw u cursor"
+lines = ["foo bar baz"]
+keys = "dwu"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[case.expect]
+lines = ["foo bar baz"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[[case]]
+label = "undo:dd u cursor"
+lines = ["a", "b", "c"]
+keys = "ddu"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "undo:G dd u cursor"
+lines = ["a", "b", "c"]
+keys = "Gddu"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "undo:U"
+lines = ["abcdef"]
+keys = "xxxU"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = [""]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:UU"
+lines = ["abcdef"]
+keys = "xxxUU"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["def"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:insert with CR is one undo"
+lines = ["ab"]
+keys = "ihello<CR>world<Esc>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ab"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:A xyz u cursor"
+lines = ["abc"]
+keys = "A xyz<Esc>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["abc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 2 }
+head = { line = 0, col = 2 }
+
+[[case]]
+label = "undo:cw u cursor"
+lines = ["foo bar"]
+keys = "cwX<Esc>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[case.expect]
+lines = ["foo bar"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[[case]]
+label = "undo:C-g u splits"
+lines = ["ab"]
+keys = "ifoo<C-g>ubar<Esc>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fooab"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 3 }
+head = { line = 0, col = 3 }
+
+[[case]]
+label = "undo:arrow breaks undo"
+lines = ["ab"]
+keys = "ifoo<Left>bar<Esc>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["fooab"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 2 }
+head = { line = 0, col = 2 }
+
+[[case]]
+label = "undo:u after p"
+lines = ["a", "b"]
+keys = "yyjpu"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "undo:u after J"
+lines = ["a", "b"]
+keys = "Ju"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:u after >>"
+lines = ["a"]
+keys = ">>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:u after :s"
+lines = ["a a"]
+keys = ":s/a/b/g<CR>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:u after :%s cursor"
+lines = ["a", "a", "a"]
+keys = ":%s/a/b/<CR>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["a", "a", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:u after visual d"
+lines = ["abcdef"]
+keys = "vlldu"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[case.expect]
+lines = ["abcdef"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[[case]]
+label = "undo:u after macro"
+lines = ["a", "b", "c"]
+keys = "qaddq@au"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:u after ."
+lines = ["abcdef"]
+keys = "x.u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["bcdef"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:C-r after new change noop"
+lines = ["abcdef"]
+keys = "xxuux<C-r>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["bcdef"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:u after o cursor"
+lines = ["a", "b"]
+keys = "ox<Esc>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:u on unchanged"
+lines = ["a"]
+keys = "u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:r u"
+lines = ["abc"]
+keys = "rxu"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[case.expect]
+lines = ["abc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[[case]]
+label = "undo:3rx u"
+lines = ["abcdef"]
+keys = "3rxu"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[case.expect]
+lines = ["abcdef"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[[case]]
+label = "undo:u restores cursor after :g"
+lines = ["a", "b", "a"]
+keys = ":g/a/d<CR>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:cc u cursor"
+lines = ["  foo", "bar"]
+keys = "ccX<Esc>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 2 }
+head = { line = 0, col = 2 }
+
+[case.expect]
+lines = ["  foo", "bar"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 2 }
+head = { line = 0, col = 2 }
+
+[[case]]
+label = "undo:u after R"
+lines = ["abcdef"]
+keys = "Rxyz<Esc>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[case.expect]
+lines = ["abcdef"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[[case]]
+label = "undo:u after ~"
+lines = ["abc"]
+keys = "~u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["abc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:u after C-a"
+lines = ["5"]
+keys = "<C-a>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["5"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:u after <C-v>I"
+lines = ["ab", "ab"]
+keys = "<C-v>jIx<Esc>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ab", "ab"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:2u after insert ×3"
+lines = ["a"]
+keys = "Ax<Esc>Ay<Esc>Az<Esc>2u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ax"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 1 }
+head = { line = 0, col = 1 }
+
+[[case]]
+label = "undo:u after dd on last line cursor"
+lines = ["a", "b", "c"]
+keys = "ddu"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "undo:C-r cursor"
+lines = ["a", "b", "c"]
+keys = "ddu<C-r>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["a", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "undo:undo insert then cursor col"
+lines = ["hello"]
+keys = "ixyz<Esc>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 2 }
+head = { line = 0, col = 2 }
+
+[case.expect]
+lines = ["hello"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 2 }
+head = { line = 0, col = 2 }
+
+[[case]]
+label = "undo:u after :m"
+lines = ["a", "b", "c"]
+keys = ":m$<CR>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:u after :t"
+lines = ["a", "b"]
+keys = ":t$<CR>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:u after :normal"
+lines = ["a", "b"]
+keys = ":%normal Ax<CR>u"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "b"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:g- crosses a branch abandoned by u then edit"
+lines = ["a"]
+keys = "ihello<Esc>uiworld<Esc>g-g-"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "undo:g+ crosses a branch abandoned by u then edit"
+lines = ["a"]
+keys = "ihello<Esc>uiworld<Esc>g-g-g+"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["helloa"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }

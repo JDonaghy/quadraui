@@ -1,0 +1,183 @@
+# Vim-behaviour corpus: abbrev :abbreviate / :iabbrev / :cabbrev (#1152)
+# Generated from tests/nvim_conformance.rs's CATEGORIES by `export_vim_corpus`
+# against Neovim — do not edit by hand. Format: tests/corpus/README.md.
+
+[[case]]
+label = "abbrev:full-id expands on trigger char"
+lines = [""]
+keys = ":iabbrev teh the<CR>iteh <Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["the "]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 3 }
+head = { line = 0, col = 3 }
+
+[[case]]
+label = "abbrev:end-id expands on trigger char"
+lines = [""]
+keys = ":iabbrev #i #include<CR>i#i <Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["#include "]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 8 }
+head = { line = 0, col = 8 }
+
+[[case]]
+label = "abbrev:C-v before trigger suppresses expansion"
+lines = [""]
+keys = ":iabbrev teh the<CR>iteh<C-v> <Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["teh "]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 3 }
+head = { line = 0, col = 3 }
+
+[[case]]
+label = "abbrev:does not fire mid-word"
+lines = [""]
+keys = ":iabbrev teh the<CR>iateh <Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ateh "]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[[case]]
+label = "abbrev:expands on Esc with nothing typed after"
+lines = [""]
+keys = ":iabbrev teh the<CR>iteh<Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["the"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 2 }
+head = { line = 0, col = 2 }
+
+[[case]]
+label = "abbrev:expands on CR"
+lines = [""]
+keys = ":iabbrev teh the<CR>iteh<CR><Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["the", ""]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "abbrev:cabbrev on the command line runs the expanded command"
+lines = ["foo"]
+keys = ":cabbrev X %s/foo/bar/<CR>:X<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["bar"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "abbrev:iabbrev does not apply on the command line"
+lines = ["H"]
+keys = ":iabbrev H help<CR>:H<CR>x"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = [""]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "abbrev:2-char :ia prefix defines an iabbrev"
+lines = [""]
+keys = ":ia teh the<CR>iteh <Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["the "]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 3 }
+head = { line = 0, col = 3 }
+
+[[case]]
+label = "abbrev:2-char :ca prefix defines a cabbrev"
+lines = ["foo"]
+keys = ":ca X %s/foo/bar/<CR>:X<CR>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["bar"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }

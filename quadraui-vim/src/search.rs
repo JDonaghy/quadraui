@@ -1,0 +1,883 @@
+//! Search motions on top of [`crate::vim_regex`]: `/`, `?`, `n`, `N`, `*`,
+//! `#`, `g*`, `g#`, search offsets (`/pat/e+1`, `:h search-offset`), and
+//! `d`/`y`/`c`/… composed with any of these as an operator's motion
+//! (`d/pat<CR>`, `dn`).
+//!
+//! `/` and `?` collect their pattern a key at a time in Normal mode
+//! ([`PendingSearch`], driven by [`handle_pending_search_key`]) ended by
+//! `<CR>`/`<Esc>`, the same way [`crate::engine::VimEngine`]'s other
+//! multi-key chords (`f`, `g`, an operator's own `i`/`a` text object, …) do.
+//! A host with its own command-line UI — a prompt widget that already
+//! collects the typed pattern — skips that and calls
+//! [`crate::engine::VimEngine::submit_search`] directly with the finished
+//! text instead of replaying it key by key.
+//!
+//! Every search command shares one last-pattern/offset/direction state on
+//! [`crate::engine::VimEngine`] (`last_search_*`), which `n`/`N` read and
+//! every other command here writes — Vim's own single "last search
+//! pattern" (`:h quote/`). `*`/`#`/`g*`/`g#` build their own pattern from
+//! the word under the cursor, word-bounded (`\<word\>`) for `*`/`#`, bare
+//! for `g*`/`g#` (`:h star`), and never consult `'smartcase'` even when a
+//! typed `/`/`?` pattern does (`:h 'smartcase'`).
+//!
+//! An operator composed with a search motion (`d/pat<CR>`, `dn`) always
+//! shifts the numbered register (`:h registers`, like `%`), funnels through
+//! the same [`crate::operator::apply_charwise`]/
+//! [`crate::operator::apply_linewise`] every other operator range does, and
+//! an `e[+-N]` search offset makes the range inclusive of the match's last
+//! character instead of the usual exclusive motion.
+
+use quadraui_text::{Effect, Key, NamedKey, Pos, Range, RegisterStore, TextBuffer};
+
+use crate::engine::{HostContext, VimEngine};
+use crate::motion;
+use crate::operator;
+use crate::vim_regex;
+
+/// `/` or `?` waiting for the rest of its pattern, one key at a time.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PendingSearch {
+    forward: bool,
+    text: String,
+    /// The operator this search is `d`/`y`/`c`/…'s own motion for
+    /// (`d/pat<CR>`) — `None` for a plain `/`/`?` jump.
+    operator: Option<operator::Pending>,
+    /// The count typed before `/`/`?` (`3/pat<CR>`) or before the operator
+    /// that owns this search (`2d/pat<CR>`) — how many times the search
+    /// itself repeats once submitted (`:h count-search`), not a multiplier
+    /// on the pattern.
+    count: usize,
+}
+
+impl PendingSearch {
+    pub(crate) fn new(forward: bool, count: usize) -> Self {
+        Self {
+            forward,
+            text: String::new(),
+            operator: None,
+            count: count.max(1),
+        }
+    }
+
+    pub(crate) fn for_operator(forward: bool, operator: operator::Pending, count: usize) -> Self {
+        Self {
+            forward,
+            text: String::new(),
+            operator: Some(operator),
+            count: count.max(1),
+        }
+    }
+
+    /// A pending search whose pattern is already fully typed — a host's
+    /// own command-line UI handing the finished text straight to
+    /// [`crate::engine::VimEngine::submit_search`] instead of replaying it
+    /// key by key into [`handle_pending_search_key`].
+    pub(crate) fn with_text(forward: bool, text: &str, count: usize) -> Self {
+        Self {
+            forward,
+            text: text.to_string(),
+            operator: None,
+            count: count.max(1),
+        }
+    }
+}
+
+/// The key after `/`/`?` while [`PendingSearch`] is collecting its pattern —
+/// [`crate::engine::VimEngine::handle_normal_key`]'s dispatch once
+/// [`crate::engine::VimEngine::pending_search`] is waiting.
+pub(crate) fn handle_pending_search_key<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    mut pending: PendingSearch,
+    key: Key,
+) -> Vec<Effect> {
+    match key {
+        Key::Named(NamedKey::Enter) => submit(engine, buf, ctx, reg, pending),
+        Key::Named(NamedKey::Escape) => Vec::new(),
+        Key::Named(NamedKey::Backspace) => {
+            if pending.text.is_empty() {
+                return Vec::new();
+            }
+            pending.text.pop();
+            engine.pending_search = Some(pending);
+            Vec::new()
+        }
+        Key::Char(c) => {
+            pending.text.push(c);
+            engine.pending_search = Some(pending);
+            Vec::new()
+        }
+        _ => {
+            engine.pending_search = Some(pending);
+            Vec::new()
+        }
+    }
+}
+
+/// Finishes a search: parses `pending`'s typed text into pattern/offset/
+/// chained-search (`:h //;`), records it as the engine's last search,
+/// repeats the jump `pending.count` times, and — when `pending.operator` is
+/// set — applies that operator over the motion from wherever the cursor
+/// started to wherever the search landed.
+pub(crate) fn submit<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    pending: PendingSearch,
+) -> Vec<Effect> {
+    let delim = if pending.forward { '/' } else { '?' };
+    let parsed = split_search_cmdline(&pending.text, delim);
+    let pattern = if parsed.pattern.is_empty() {
+        // A bare `/<CR>`/`?<CR>` (or `//`/`??`) reuses the last pattern.
+        engine.last_search_pattern.clone()
+    } else {
+        parsed.pattern
+    };
+    if pattern.is_empty() {
+        return vec![Effect::Message(
+            "E35: No previous regular expression".to_string(),
+        )];
+    }
+
+    let start = engine.primary_pos();
+    engine.last_search_pattern = pattern;
+    engine.last_search_offset = parsed.offset;
+    engine.last_search_smartcase_applies = true;
+    engine.last_search_forward = pending.forward;
+
+    let mut effects = step(engine, buf, ctx, pending.forward, pending.count);
+
+    if let Some(op) = pending.operator {
+        let end = engine.primary_pos();
+        let offset = engine.last_search_offset.clone();
+        effects.extend(apply_operator_over_motion(
+            engine, buf, ctx, reg, op, start, end, &offset,
+        ));
+    }
+
+    if let Some((forward, rest)) = parsed.chained {
+        let next = PendingSearch::with_text(forward, &rest, 1);
+        effects.extend(submit(engine, buf, ctx, reg, next));
+    }
+
+    effects
+}
+
+/// `n` (`forward == true` already folds in whether the last search itself
+/// went forward) / `N`, repeated `count` times — shared by the plain
+/// Normal-mode motion and `*`/`#`/`g*`/`g#`'s own first jump.
+pub(crate) fn step<B: TextBuffer + ?Sized>(
+    engine: &mut VimEngine,
+    buf: &B,
+    ctx: &HostContext,
+    forward: bool,
+    count: usize,
+) -> Vec<Effect> {
+    if engine.last_search_pattern.is_empty() {
+        return Vec::new();
+    }
+    let pattern = engine.last_search_pattern.clone();
+    let offset = engine.last_search_offset.clone();
+    let smartcase_applies = engine.last_search_smartcase_applies;
+    let original = engine.primary_pos();
+    let mut pos = original;
+    let mut effects = Vec::new();
+    for _ in 0..count.max(1) {
+        match find_next(buf, ctx, &pattern, smartcase_applies, pos, forward) {
+            Ok(Hit::Found {
+                start,
+                end,
+                wrapped,
+            }) => {
+                if wrapped {
+                    effects.push(Effect::Message(wrap_message(forward)));
+                }
+                let landing = offset_cursor(buf, &offset, start, end).unwrap_or(start);
+                pos = operator::clamp_cursor_col(buf, landing);
+            }
+            Ok(Hit::NoMatchInDirection) => {
+                effects.push(Effect::Message(no_match_in_direction_message(
+                    forward, &pattern,
+                )));
+                break;
+            }
+            Ok(Hit::NoMatchAtAll) => {
+                effects.push(Effect::Message(format!(
+                    "E486: Pattern not found: {pattern}"
+                )));
+                break;
+            }
+            Err(msg) => {
+                effects.push(Effect::Message(msg));
+                break;
+            }
+        }
+    }
+    // `/`, `?`, `n`, `N`, `*`, `#` all set the pcmark and push a jump-list
+    // entry once per command, regardless of `count` (`:h jumplist`) — a
+    // no-op when the search failed outright (`pos` never moved) or landed
+    // on the same line it started from.
+    engine.marks.record_jump(original, pos.line);
+    engine.set_primary_cursor(pos);
+    engine.curswant = None;
+    effects
+}
+
+/// `*`/`#` (`whole_word`) or `g*`/`g#` (not) — builds a pattern from the
+/// word nearest the cursor (`:h star`) and jumps to it `count` times, the
+/// same as submitting that pattern through `/`/`?` would.
+pub(crate) fn search_word_under_cursor<B: TextBuffer + ?Sized>(
+    engine: &mut VimEngine,
+    buf: &B,
+    ctx: &HostContext,
+    forward: bool,
+    whole_word: bool,
+    count: usize,
+) -> Vec<Effect> {
+    let pos = engine.primary_pos();
+    let Some((word, start)) = star_word_under_cursor(buf, ctx, pos) else {
+        return vec![Effect::Message("E348: No string under cursor".to_string())];
+    };
+    // Vim places the cursor on the identified word's start first, so the
+    // search finds the *next* occurrence rather than this one.
+    engine.set_primary_cursor(start);
+    engine.curswant = None;
+    let escaped = vim_regex::escape_vim_literal(&word, true);
+    engine.last_search_pattern = if whole_word {
+        format!("\\<{escaped}\\>")
+    } else {
+        escaped
+    };
+    engine.last_search_offset.clear();
+    engine.last_search_smartcase_applies = false;
+    engine.last_search_forward = forward;
+    step(engine, buf, ctx, forward, count)
+}
+
+/// `dn`/`dN`/`cn`/`cN`/`yn`/`yN`: repeats the last search `count` times and
+/// applies `pending`'s operator over the jump, the same way a fresh
+/// `d/pat<CR>` would.
+pub(crate) fn apply_operator_over_repeat<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    pending: operator::Pending,
+    forward: bool,
+    count: usize,
+) -> Vec<Effect> {
+    let start = engine.primary_pos();
+    let mut effects = step(engine, buf, ctx, forward, count);
+    let end = engine.primary_pos();
+    let offset = engine.last_search_offset.clone();
+    effects.extend(apply_operator_over_motion(
+        engine, buf, ctx, reg, pending, start, end, &offset,
+    ));
+    effects
+}
+
+/// Applies `pending`'s operator over the motion from `start` (wherever the
+/// cursor sat before the search) to `end` (wherever it landed) —
+/// `d/pat<CR>`, `dn`/`dN`'s shared tail. Linewise exactly when the active
+/// search offset is a line offset (`/pat/+1`); an `e[+-N]` offset makes an
+/// otherwise-exclusive charwise motion inclusive of the match's last
+/// character instead (`:h search-offset`). Always shifts the numbered
+/// register, even when the motion stays on one line (`:h registers`, same
+/// as `%`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_operator_over_motion<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    pending: operator::Pending,
+    start: Pos,
+    end: Pos,
+    offset: &str,
+) -> Vec<Effect> {
+    // The column a linewise `y`'s cursor restores to is read from wherever
+    // the engine's cursor sits when `apply_linewise` runs — put it back to
+    // where the motion started (the search already moved it to `end`).
+    engine.set_primary_cursor(start);
+    if start == end {
+        return Vec::new();
+    }
+    let (lo, hi) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    if search_offset_is_linewise(offset) {
+        return operator::apply_linewise(engine, buf, ctx, reg, pending, lo.line, hi.line);
+    }
+    if offset.trim().starts_with('e') {
+        let hi_stepped = operator::step_right(buf, hi);
+        return operator::apply_charwise(
+            engine,
+            buf,
+            ctx,
+            reg,
+            pending,
+            Range::new(lo, hi_stepped),
+            true,
+            true,
+        );
+    }
+    operator::apply_charwise(
+        engine,
+        buf,
+        ctx,
+        reg,
+        pending,
+        Range::new(lo, hi),
+        false,
+        true,
+    )
+}
+
+// ---------------------------------------------------------------------
+// Matching: `vim_regex` over the whole buffer, converted to `Pos`.
+// ---------------------------------------------------------------------
+
+/// One search attempt's outcome: a landing match (`wrapped` when it only
+/// exists because `'wrapscan'` let the search continue from the other end
+/// of the buffer), every match existing but none in the requested
+/// direction without wrapping, or no match anywhere at all.
+enum Hit {
+    Found { start: Pos, end: Pos, wrapped: bool },
+    NoMatchInDirection,
+    NoMatchAtAll,
+}
+
+/// The next/previous match of `pattern` from `from`, honouring
+/// `'wrapscan'`. `Err` is a pattern compile error (an invalid regex), not a
+/// missing match.
+fn find_next<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    pattern: &str,
+    smartcase_applies: bool,
+    from: Pos,
+    forward: bool,
+) -> Result<Hit, String> {
+    let matches = find_matches(buf, ctx, pattern, smartcase_applies)?;
+    if matches.is_empty() {
+        return Ok(Hit::NoMatchAtAll);
+    }
+    if forward {
+        if let Some(&(start, end)) = matches.iter().find(|(start, _)| *start > from) {
+            return Ok(Hit::Found {
+                start,
+                end,
+                wrapped: false,
+            });
+        }
+        if ctx.wrapscan {
+            let (start, end) = matches[0];
+            return Ok(Hit::Found {
+                start,
+                end,
+                wrapped: true,
+            });
+        }
+    } else {
+        if let Some(&(start, end)) = matches.iter().rev().find(|(start, _)| *start < from) {
+            return Ok(Hit::Found {
+                start,
+                end,
+                wrapped: false,
+            });
+        }
+        if ctx.wrapscan {
+            let &(start, end) = matches.last().expect("checked non-empty above");
+            return Ok(Hit::Found {
+                start,
+                end,
+                wrapped: true,
+            });
+        }
+    }
+    Ok(Hit::NoMatchInDirection)
+}
+
+/// Every non-overlapping match of `pattern` over the whole buffer, as
+/// `(start, end)` [`Pos`] pairs — [`quadraui_text::TextBuffer::text`] joined
+/// with `vim_regex`'s own byte-offset matches converted back through
+/// [`ByteToPosConverter`].
+///
+/// [`vim_regex::CompiledRegex::match_spans`] reports matches in ascending,
+/// non-overlapping byte order, so every start/end pair this walks is
+/// non-decreasing end to end. [`ByteToPosConverter`] exploits that to convert
+/// the whole list in one forward pass over `text` rather than rescanning from
+/// byte 0 for every offset — the naive approach was O(buffer_len ×
+/// match_count), which made `/`, `n`, `N` and `*` hang on a large buffer with
+/// many matches.
+fn find_matches<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    pattern: &str,
+    smartcase_applies: bool,
+) -> Result<Vec<(Pos, Pos)>, String> {
+    let keyword = motion::Keyword::parse(&ctx.iskeyword);
+    let (class, class_no_digits) = keyword.regex_class_bodies();
+    let compiled = vim_regex::compile_with_keyword_class(
+        pattern,
+        ctx.ignorecase,
+        ctx.smartcase,
+        smartcase_applies,
+        "",
+        None,
+        (&class, &class_no_digits),
+        true,
+    )?;
+    let text = buf.text();
+    let mut converter = ByteToPosConverter::new(&text);
+    Ok(compiled
+        .match_spans(&text)
+        .into_iter()
+        .map(|(start, end)| (converter.convert(start), converter.convert(end)))
+        .collect())
+}
+
+/// Converts a non-decreasing sequence of byte offsets into `text` (as
+/// [`quadraui_text::TextBuffer::text`] builds it: lines joined with `\n`)
+/// into the [`Pos`] (line, `char` column) each names, in one forward pass.
+///
+/// [`Self::convert`] must be called with byte offsets in non-decreasing
+/// order — it resumes scanning from wherever the previous call left off
+/// rather than rescanning `text` from byte 0, so the whole sequence costs
+/// O(`text.len()`) total instead of O(`text.len()` × calls).
+struct ByteToPosConverter<'a> {
+    text: &'a str,
+    byte: usize,
+    line: usize,
+    col: usize,
+}
+
+impl<'a> ByteToPosConverter<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            byte: 0,
+            line: 0,
+            col: 0,
+        }
+    }
+
+    fn convert(&mut self, target: usize) -> Pos {
+        let bytes = self.text.as_bytes();
+        let target = target.min(bytes.len());
+        while self.byte < target {
+            let b = bytes[self.byte];
+            if b == b'\n' {
+                self.line += 1;
+                self.col = 0;
+            } else if (b & 0xC0) != 0x80 {
+                // Count a char at its leading byte; continuation bytes
+                // (`10xxxxxx`) belong to the char already counted.
+                self.col += 1;
+            }
+            self.byte += 1;
+        }
+        Pos::new(self.line, self.col)
+    }
+}
+
+// ---------------------------------------------------------------------
+// Search offsets (`:h search-offset`).
+// ---------------------------------------------------------------------
+
+/// Whether `offset` (`self.last_search_offset`/a just-parsed one) is a
+/// *line* offset (`/pat/+1`, `/pat/-1`, `/pat/0`) rather than an `e`/`s`/`b`
+/// character offset — a line offset makes an operator's search motion
+/// linewise instead of charwise (`:h search-offset`).
+pub(crate) fn search_offset_is_linewise(offset: &str) -> bool {
+    let off = offset.trim();
+    !off.is_empty() && !off.starts_with(['e', 's', 'b'])
+}
+
+/// Resolves `offset` against a match span into a final cursor [`Pos`], or
+/// `None` when there is no offset (land on the match's own start).
+fn offset_cursor<B: TextBuffer + ?Sized>(
+    buf: &B,
+    offset: &str,
+    start: Pos,
+    end: Pos,
+) -> Option<Pos> {
+    let off = offset.trim();
+    if off.is_empty() {
+        return None;
+    }
+    let (kind, num_str) = match off.chars().next() {
+        Some(c @ ('e' | 's' | 'b')) => (c, &off[1..]),
+        _ => ('l', off),
+    };
+    let num = parse_offset_num(num_str);
+    if kind == 'l' {
+        let max = buf.line_count().saturating_sub(1) as isize;
+        let line = (start.line as isize + num).clamp(0, max.max(0)) as usize;
+        return Some(motion::first_non_blank(buf, line));
+    }
+    let base = if kind == 'e' {
+        let end_idx = pos_to_char_index(buf, end);
+        let start_idx = pos_to_char_index(buf, start);
+        end_idx.saturating_sub(1).max(start_idx)
+    } else {
+        pos_to_char_index(buf, start)
+    };
+    let total = total_chars(buf);
+    let target = (base as isize + num).clamp(0, total as isize) as usize;
+    Some(char_index_to_pos(buf, target))
+}
+
+fn parse_offset_num(num_str: &str) -> isize {
+    if num_str.is_empty() {
+        0
+    } else if num_str == "+" {
+        1
+    } else if num_str == "-" {
+        -1
+    } else {
+        let cleaned = num_str.strip_prefix('+').unwrap_or(num_str);
+        cleaned.parse().unwrap_or(0)
+    }
+}
+
+/// `pos`'s index in the buffer's flattened `char` stream (every line's
+/// `char`s plus one for each `\n` between lines) — what an `e`/`s`/`b`
+/// search offset's character count steps by.
+fn pos_to_char_index<B: TextBuffer + ?Sized>(buf: &B, pos: Pos) -> usize {
+    let mut idx = 0;
+    for line in 0..pos.line {
+        idx += buf.line_len(line) + 1;
+    }
+    idx + pos.col
+}
+
+/// The inverse of [`pos_to_char_index`], clamped to the buffer's last
+/// position if `idx` overruns it.
+fn char_index_to_pos<B: TextBuffer + ?Sized>(buf: &B, mut idx: usize) -> Pos {
+    for line in 0..buf.line_count() {
+        let len = buf.line_len(line);
+        if idx <= len {
+            return Pos::new(line, idx);
+        }
+        idx -= len + 1;
+    }
+    let last = buf.line_count().saturating_sub(1);
+    Pos::new(last, buf.line_len(last))
+}
+
+/// The buffer's total flattened `char` count (see [`pos_to_char_index`]).
+fn total_chars<B: TextBuffer + ?Sized>(buf: &B) -> usize {
+    let mut n = 0;
+    let lines = buf.line_count();
+    for line in 0..lines {
+        n += buf.line_len(line);
+        if line + 1 < lines {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn wrap_message(forward: bool) -> String {
+    if forward {
+        "search hit BOTTOM, continuing at TOP".to_string()
+    } else {
+        "search hit TOP, continuing at BOTTOM".to_string()
+    }
+}
+
+fn no_match_in_direction_message(forward: bool, pattern: &str) -> String {
+    if forward {
+        format!("E385: search hit BOTTOM without match for: {pattern}")
+    } else {
+        format!("E384: search hit TOP without match for: {pattern}")
+    }
+}
+
+// ---------------------------------------------------------------------
+// Command-line text: pattern / offset / chained search (`:h //;`).
+// ---------------------------------------------------------------------
+
+struct SearchCmdline {
+    pattern: String,
+    offset: String,
+    /// A `;/next` or `;?next` tail (`:h //;`) — the direction for the next
+    /// search plus everything after that second delimiter.
+    chained: Option<(bool, String)>,
+}
+
+/// Splits the text typed after a `/`/`?` (not including that leading
+/// delimiter) into its pattern, trailing offset and any `;`-chained second
+/// search. `delim` is which of `/`/`?` is the active one, so an escaped
+/// `\/` inside a `?`-search pattern (or vice versa) isn't mistaken for the
+/// close.
+fn split_search_cmdline(raw: &str, delim: char) -> SearchCmdline {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut pattern = String::new();
+    let mut i = 0;
+    let mut closed = false;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            pattern.push(chars[i]);
+            pattern.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if chars[i] == delim {
+            closed = true;
+            i += 1;
+            break;
+        }
+        pattern.push(chars[i]);
+        i += 1;
+    }
+
+    let mut offset = String::new();
+    if closed {
+        while i < chars.len() && matches!(chars[i], 'e' | 's' | 'b' | '+' | '-' | '0'..='9') {
+            offset.push(chars[i]);
+            i += 1;
+        }
+    }
+
+    let mut chained = None;
+    if i < chars.len() && chars[i] == ';' {
+        if let Some(&next) = chars.get(i + 1) {
+            let dir = match next {
+                '/' => Some(true),
+                '?' => Some(false),
+                _ => None,
+            };
+            if let Some(forward) = dir {
+                chained = Some((forward, chars[i + 2..].iter().collect::<String>()));
+            }
+        }
+    }
+
+    SearchCmdline {
+        pattern,
+        offset,
+        chained,
+    }
+}
+
+// ---------------------------------------------------------------------
+// `*`/`#`/`g*`/`g#`'s own word-under-cursor.
+// ---------------------------------------------------------------------
+
+/// The word `*`/`#`/`g*`/`g#` act on: Vim's `nv_ident` doesn't require the
+/// cursor to already sit on a keyword character — when it doesn't, it scans
+/// forward on the current line for the first one before giving up. Returns
+/// the word plus the [`Pos`] of its first character.
+fn star_word_under_cursor<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    pos: Pos,
+) -> Option<(String, Pos)> {
+    let keyword = motion::Keyword::parse(&ctx.iskeyword);
+    let line = buf.line(pos.line)?;
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = pos.col;
+    while i < chars.len() && !keyword.contains(chars[i]) {
+        i += 1;
+    }
+    if i >= chars.len() {
+        return None;
+    }
+    let start = (0..=i)
+        .rev()
+        .take_while(|&j| keyword.contains(chars[j]))
+        .last()
+        .unwrap_or(i);
+    let end = (i..chars.len())
+        .take_while(|&j| keyword.contains(chars[j]))
+        .last()
+        .map(|j| j + 1)
+        .unwrap_or(i + 1);
+    Some((
+        chars[start..end].iter().collect(),
+        Pos::new(pos.line, start),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quadraui_text::VecBuffer;
+
+    #[test]
+    fn star_wraps_and_reports_it_via_message() {
+        // Only two "foo"s on the line; starting from the last one, `*` has
+        // nowhere forward to go without wrapping.
+        let mut buf = VecBuffer::from_text("foo bar foo");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 8));
+
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('*'));
+
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Message(m) if m.contains("search hit BOTTOM"))),
+            "expected a wrap message, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn d_search_motion_is_exclusive_and_one_undo_group() {
+        let mut buf = VecBuffer::from_text("foo bar baz");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        let mut effects = engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        effects.extend(engine.handle_key(&mut buf, &ctx, Key::Char('/')));
+        for c in "baz".chars() {
+            effects.extend(engine.handle_key(&mut buf, &ctx, Key::Char(c)));
+        }
+        effects.extend(engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Enter)));
+
+        assert_eq!(buf.text(), "baz");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|e| matches!(e, Effect::UndoGroupBegin))
+                .count(),
+            1,
+            "expected exactly one UndoGroupBegin: {effects:?}"
+        );
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|e| matches!(e, Effect::UndoGroupEnd))
+                .count(),
+            1,
+            "expected exactly one UndoGroupEnd: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn slash_pattern_with_e_offset_lands_on_the_last_matched_character() {
+        let mut buf = VecBuffer::from_text("foo bar");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        for c in "/bar/e".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Enter));
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 6));
+    }
+
+    #[test]
+    fn n_repeats_the_last_search_direction() {
+        let mut buf = VecBuffer::from_text("foo x foo x foo");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        for c in "/foo".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Enter));
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 6));
+        engine.handle_key(&mut buf, &ctx, Key::Char('n'));
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 12));
+    }
+
+    #[test]
+    fn nowrapscan_stays_put_without_a_match_in_direction() {
+        let mut buf = VecBuffer::from_text("foo\nx");
+        let ctx = HostContext {
+            wrapscan: false,
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        let effects = engine.submit_search(&mut buf, &ctx, "foo", true, 1);
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Message(m) if m.starts_with("E385"))),
+            "expected an E385 message, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn find_matches_is_linear_in_buffer_size_not_buffer_size_times_match_count() {
+        // A few hundred KB with a match on every line is enough to turn an
+        // O(buffer_len * match_count) byte_to_pos into a multi-second (or
+        // worse) search; a linear conversion finishes well under that.
+        let line_count = 20_000;
+        let text = "aaaaaaaaaaaaaaaaaaaa e\n".repeat(line_count);
+        let mut buf = VecBuffer::from_text(&text);
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        let start = std::time::Instant::now();
+        let effects = engine.submit_search(&mut buf, &ctx, "e", true, 1);
+        let elapsed = start.elapsed();
+
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::Message(m) if m.starts_with("E486"))),
+            "expected a match, got {effects:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "search over {line_count} lines took {elapsed:?}; byte_to_pos conversion is no longer O(n)"
+        );
+    }
+
+    #[test]
+    fn find_matches_is_linear_on_one_long_line_with_many_matches() {
+        // Every match on the same line: a column recount from the line start
+        // per match would be O(line_len * match_count) here.
+        let text = "e ".repeat(200_000);
+        let buf = VecBuffer::from_text(&text);
+        let ctx = HostContext::default();
+
+        let start = std::time::Instant::now();
+        let matches = find_matches(&buf, &ctx, "e", true).expect("valid pattern");
+        let elapsed = start.elapsed();
+
+        assert_eq!(matches.len(), 200_000);
+        assert_eq!(matches[199_999].0, Pos::new(0, 399_998));
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "search over one long line took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn find_matches_counts_columns_in_chars_across_multibyte_text() {
+        let buf = VecBuffer::from_text("é foo\nüü foo");
+        let ctx = HostContext::default();
+        let matches = find_matches(&buf, &ctx, "foo", true).expect("valid pattern");
+        assert_eq!(
+            matches,
+            vec![
+                (Pos::new(0, 2), Pos::new(0, 5)),
+                (Pos::new(1, 3), Pos::new(1, 6)),
+            ]
+        );
+    }
+
+    #[test]
+    fn ignorecase_matches_regardless_of_case() {
+        let mut buf = VecBuffer::from_text("x FOO foo");
+        let ctx = HostContext {
+            ignorecase: true,
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        engine.submit_search(&mut buf, &ctx, "foo", true, 1);
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 2));
+    }
+}
