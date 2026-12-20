@@ -57,7 +57,7 @@ pub enum DeferredAction {
     RestoreFromTrash(PathBuf),
     /// `(path, handler_id)` — see
     /// [`quadraui::PlatformServices::open_with`]'s doc. `handler_id` is a
-    /// [`quadraui::HandlerApp::id`], typically one `list_handlers`/
+    /// [`quadraui::backend::HandlerApp::id`], typically one `list_handlers`/
     /// `choose_handler` already reported.
     OpenWith(PathBuf, String),
     /// `argv[0]` with `argv[1..]` as its arguments — see
