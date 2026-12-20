@@ -22,6 +22,8 @@ Run against a built wheel/extension, e.g.:
     pytest quadraui-py/tests/test_platform_services.py
 """
 
+import stat
+
 import pytest
 
 from quadraui import QuiApp
@@ -229,3 +231,111 @@ def test_run_in_terminal_rejects_empty_argv():
 
     with pytest.raises(Exception):
         app.run_in_terminal([])
+
+
+# ─── list_handlers / choose_handler / open_with ──────────────────────────
+#
+# Real only on freedesktop.org-Unix, via the `xdg-mime`/`gio` CLIs -- see
+# `quadraui::platform::handlers`'s own doc. `$PATH`/`$XDG_DATA_DIRS` are
+# stubbed through `monkeypatch` (auto-restored after each test, same as
+# `test_system_theme_reports_dark_from_colorfgbg`'s `$COLORFGBG` override
+# above) so these assertions are deterministic regardless of what desktop
+# tooling the host running this test actually has installed.
+
+
+def _write_stub_handler_tools(tmp_path):
+    """Stubs `xdg-mime`/`gio` under `tmp_path` to answer a single
+    deterministic handler app ("Stub Editor"). Returns `(bin_dir,
+    data_dir)` for the caller to point `$PATH`/`$XDG_DATA_DIRS` at.
+    """
+    apps_dir = tmp_path / "applications"
+    apps_dir.mkdir()
+    (apps_dir / "stub-editor.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Stub Editor\nExec=stub-editor %F\n"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "xdg-mime").write_text("#!/bin/sh\necho text/plain\n")
+    (bin_dir / "gio").write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "mime" ]; then\n'
+        "  printf 'Default application for \u2018%s\u2019: stub-editor.desktop\\n' \"$2\"\n"
+        "  printf 'Registered applications:\\n'\n"
+        "  printf '\\tstub-editor.desktop\\n'\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    for name in ("xdg-mime", "gio"):
+        path = bin_dir / name
+        path.chmod(path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    return bin_dir, tmp_path
+
+
+def test_list_handlers_reports_a_real_handler_through_a_path_stub(tmp_path, monkeypatch):
+    bin_dir, data_dir = _write_stub_handler_tools(tmp_path)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("XDG_DATA_DIRS", str(data_dir))
+    scratch = tmp_path / "scratch.txt"
+    scratch.write_text("hi")
+
+    app = QuiApp(10, 10)
+
+    assert app.list_handlers(str(scratch)) == [
+        {"id": "stub-editor.desktop", "name": "Stub Editor", "is_default": True}
+    ]
+
+
+def test_choose_handler_confirms_the_default_app_through_a_path_stub(tmp_path, monkeypatch):
+    bin_dir, data_dir = _write_stub_handler_tools(tmp_path)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("XDG_DATA_DIRS", str(data_dir))
+    scratch = tmp_path / "scratch.txt"
+    scratch.write_text("hi")
+
+    app = QuiApp(10, 10)
+    app.queue_dialog_events([_key_enter()])
+
+    assert app.choose_handler(str(scratch)) == {
+        "id": "stub-editor.desktop",
+        "name": "Stub Editor",
+        "is_default": True,
+    }
+
+
+def test_choose_handler_escape_resolves_to_none(tmp_path, monkeypatch):
+    bin_dir, data_dir = _write_stub_handler_tools(tmp_path)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("XDG_DATA_DIRS", str(data_dir))
+    scratch = tmp_path / "scratch.txt"
+    scratch.write_text("hi")
+
+    app = QuiApp(10, 10)
+    app.queue_dialog_events([_key_escape()])
+
+    assert app.choose_handler(str(scratch)) is None
+
+
+def test_open_with_delegates_to_the_stubbed_launcher(tmp_path, monkeypatch):
+    # Fire-and-forget, like `open_path`/`beep` above -- this only proves
+    # it's callable and doesn't raise against the stub.
+    bin_dir, data_dir = _write_stub_handler_tools(tmp_path)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("XDG_DATA_DIRS", str(data_dir))
+    scratch = tmp_path / "scratch.txt"
+    scratch.write_text("hi")
+
+    app = QuiApp(10, 10)
+    app.open_with(str(scratch), "stub-editor.desktop")
+
+
+def test_list_handlers_raises_when_no_opener_tool_is_installed(tmp_path, monkeypatch):
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+    scratch = tmp_path / "scratch.txt"
+    scratch.write_text("hi")
+
+    app = QuiApp(10, 10)
+
+    with pytest.raises(Exception):
+        app.list_handlers(str(scratch))
