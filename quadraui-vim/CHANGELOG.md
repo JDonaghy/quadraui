@@ -26,7 +26,13 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   instead of a `TextBuffer`'s lines -- `ItemMatcher` for `\c`/`\C` and
   `'ignorecase'`/`'smartcase'`, `find_item_match` for wrapping
   `n`/`N`-style next/previous search, and `pattern_for_item_text` for
-  `*`/`#`'s own "search for the current item's text" (#3578).
+  `*`/`#`'s own "search for the current item's text" -- the word-bounded
+  form only adds `\<`/`\>` on the side of the item's text that is itself a
+  keyword char, so it still matches cells like `"$100"` or `"40%"` whose
+  text starts or ends on punctuation. `ItemMatch::to_char_range` and
+  `ItemMatcher::item_matches_chars` convert `vim_regex`'s byte-offset
+  matches into the `char`-column units a `RangeLayer` decoration needs
+  (#3578).
 - Published to crates.io: `readme` (pointing at this crate's own
   `README.md`, unlike the sibling editor-layer crates which point above
   their crate dir at the repo-root README), `documentation`, `keywords`,
