@@ -636,6 +636,11 @@ impl QuiApp {
     /// rather than throwing when this backend has no icon for the file:
     /// "nothing to show" is this call's ordinary outcome, not an error a
     /// caller needs to catch separately from "here it is".
+    ///
+    /// Blocking: on macOS and Linux this shells out to `qlmanage`/`gio`
+    /// and may touch disk, so a caller on Node's event loop should run
+    /// it from a worker thread (`worker_threads`, a thread-pool task)
+    /// rather than calling it inline from a UI-driving handler.
     #[napi(js_name = "iconForPath")]
     pub fn icon_for_path(
         &mut self,
@@ -652,7 +657,8 @@ impl QuiApp {
 
     /// A content preview of `path`, as PNG bytes --
     /// [`quadraui_binding_core::services::thumbnail_for_path`]. Same
-    /// `null`-on-"nothing available" shape as [`Self::icon_for_path`].
+    /// `null`-on-"nothing available" shape as [`Self::icon_for_path`],
+    /// and the same blocking caution: run it off Node's event loop.
     #[napi(js_name = "thumbnailForPath")]
     pub fn thumbnail_for_path(
         &mut self,

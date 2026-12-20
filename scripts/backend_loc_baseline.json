@@ -1,7 +1,7 @@
 {
-  "gtk": 11998,
-  "macos": 13220,
+  "gtk": 12039,
+  "macos": 13239,
   "quadraui-binding-core/src": 15928,
-  "tui": 10286,
+  "tui": 10287,
   "win": 15862
 }

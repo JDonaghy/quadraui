@@ -6522,6 +6522,11 @@ impl QuiApp {
     /// [`UnsupportedError`] when this backend has no icon for the file:
     /// "nothing to show" is this call's ordinary outcome, not a failure a
     /// caller needs to catch separately from "here it is".
+    ///
+    /// Blocking: on macOS and Linux this shells out to `qlmanage`/`gio`
+    /// and may touch disk, so a caller on a latency-sensitive UI thread
+    /// should run it off that thread (a worker thread, `asyncio`'s
+    /// executor, …) rather than calling it inline from an event handler.
     fn icon_for_path(&mut self, path: &str, size_px: u32) -> PyResult<Option<Vec<u8>>> {
         self.guarded(|app| {
             icon_for_path(app.driver.backend().services(), path, size_px)
@@ -6531,7 +6536,8 @@ impl QuiApp {
 
     /// A content preview of `path`, as PNG bytes — [`quadraui_binding_core::
     /// services::thumbnail_for_path`]. Same `None`-on-"nothing available"
-    /// shape as [`Self::icon_for_path`].
+    /// shape as [`Self::icon_for_path`], and the same blocking caution:
+    /// call it off the UI thread.
     fn thumbnail_for_path(&mut self, path: &str, size_px: u32) -> PyResult<Option<Vec<u8>>> {
         self.guarded(|app| {
             thumbnail_for_path(app.driver.backend().services(), path, size_px)
