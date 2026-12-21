@@ -9,6 +9,8 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+
+## [0.23.0] - 2026-12-21
 ### Added
 
 - `QuiAppActions.choose_handler(path)`: the reentrant-safe, queued counterpart to `QuiApp.choose_handler`, usable from inside a registered event handler where that blocking call raises "already borrowed". Resolves the native "Open With… Other…" picker against the live backend right after the dispatch that queued it returns, and delivers the chosen handler app (or `None` on cancel) to the registered handler as a `{"ChooseHandlerResolved": {"path": str, "handler": {"id": str, "name": str, "is_default": bool} | None}}` event. Same per-backend support matrix as `list_handlers`/`open_with` (#3597).
