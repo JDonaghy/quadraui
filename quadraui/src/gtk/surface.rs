@@ -504,45 +504,16 @@ impl PaintSurface for CairoSurface<'_> {
 
 pub(crate) mod image {
     //! GTK rasteriser for [`crate::Image`]: decodes `image.source` via
-    //! `gdk_pixbuf` and paints it into a [`Context`] through
-    //! [`gdk::prelude::GdkCairoContextExt::set_source_pixbuf`], honoring
-    //! `image.fit`'s already-resolved target rect ([`Image::layout`]).
+    //! `gdk_pixbuf` and paints it, clipped to its bounds, at `image.fit`'s
+    //! resolved target rect ([`Image::layout_with_decoded_size`]).
     //!
-    //! Painting is always clipped to the caller's `(x, y, w, h)` rect — the
-    //! only [`ImageFit`] variants that can extend past it are `Cover` and
-    //! `None`, and neither should bleed into whatever the host paints next
-    //! to it.
-    //!
-    //! # Decode cache
-    //!
-    //! [`paint_image`] is `pub` (re-exported as `quadraui::gtk::paint_image`).
-    //! To keep its signature stable, decoding and scaling are cached in the
-    //! sibling crate-internal [`draw_image_cached`] that
-    //! the backend's `PaintSurface::surface_draw_image` calls
-    //! instead. The cached value is the already-scaled [`Pixbuf`] for a given
-    //! `(source, target size, DPI scale)`, not just the raw decode — a cache
-    //! hit skips the decode entirely, not just a post-decode scale. See
-    //! [`crate::image_cache`]'s module doc for the shared cache shape every
-    //! pixel backend plugs into.
-    //!
-    //! # Decoding at the target size
-    //!
-    //! [`decode_at`] decodes straight to the resolved pixel size
-    //! (`Pixbuf::from_file_at_scale`/`from_stream_at_scale`) instead of
-    //! decoding at the source's full resolution and shrinking the result
-    //! with `scale_simple` afterwards: for a source much larger than its
-    //! painted size (a 12-megapixel photo in a thumbnail grid cell), the
-    //! scale-on-decode path is a codec-level downscale (JPEG's DCT scaling,
-    //! for example) and is far cheaper than materialising every one of the
-    //! source's pixels just to throw most of them away a moment later.
-    //! [`natural_size_probe`] applies the same idea to the aspect-ratio
-    //! lookup `Contain`/`Cover` need when [`Image::intrinsic_size`] is
-    //! `None`: a `Path` source reads only the file header
-    //! ([`Pixbuf::file_info`]), and a `Bytes` source — which has no
-    //! equivalent header-only probe in this crate's API — decodes at a
-    //! small bounded size instead of full resolution, since only the
-    //! aspect ratio the probe preserves is ever used, never its absolute
-    //! magnitude.
+    //! Decodes go through [`crate::image_cache`], keyed by `(source, target
+    //! size, DPI scale)`, and decode straight to the target pixel size
+    //! (`from_file_at_scale`/`from_stream_at_scale`, a codec-level
+    //! downscale) rather than at full resolution followed by a shrink. Only
+    //! `ImageFit::None` needs a full-resolution decode. The aspect ratio
+    //! `Contain`/`Cover` need without `intrinsic_size` comes from the file
+    //! header for a `Path` and from a small bounded decode for `Bytes`.
 
     use gtk4::cairo::Context;
     use gtk4::gdk::prelude::GdkCairoContextExt;
@@ -555,16 +526,8 @@ pub(crate) mod image {
     use crate::image_cache::ImageCache;
     use crate::primitives::image::{Image, ImageFit, ImageSource};
 
-    /// Decode `source` at full resolution into a [`Pixbuf`], or `None` on
-    /// any failure (missing file, unreadable bytes, unsupported format —
-    /// `gdk_pixbuf` reports all of these the same way, as an `Err`, and
-    /// this rasteriser collapses them to `None` rather than distinguishing
-    /// further; see
-    /// [`Backend::paint_image`](crate::backend::Backend::paint_image)'s doc
-    /// comment for why that collapses to [`ImagePaintResult::Unsupported`]
-    /// rather than propagating a typed error). Only [`ImageFit::None`]
-    /// needs this — painted unscaled at the source's real pixel size, so
-    /// every pixel is needed regardless of the paint target's size.
+    /// Decode `source` at full resolution, or `None` on any failure
+    /// (collapsed to [`ImagePaintResult::Unsupported`] by the caller).
     pub(super) fn load_pixbuf(source: &ImageSource) -> Option<Pixbuf> {
         match source {
             ImageSource::Path(path) => Pixbuf::from_file(path).ok(),
@@ -574,73 +537,41 @@ pub(crate) mod image {
         }
     }
 
-    /// Decode `source` straight to `width`x`height`, or `None` on failure —
-    /// see the module docs' "Decoding at the target size" section.
-    /// `preserve_aspect_ratio` false forces the exact box (what a painted
-    /// target size, already resolved from `image.fit`, needs); true is for
-    /// [`natural_size_probe`]'s aspect-only lookup.
-    fn decode_at(
-        source: &ImageSource,
-        width: i32,
-        height: i32,
-        preserve_aspect_ratio: bool,
-    ) -> Option<Pixbuf> {
+    /// Decode `source` straight to `w`x`h` (`keep_aspect` fits inside that
+    /// box instead of filling it exactly), or `None` on failure.
+    fn decode_at(source: &ImageSource, w: i32, h: i32, keep_aspect: bool) -> Option<Pixbuf> {
         match source {
-            ImageSource::Path(path) => {
-                Pixbuf::from_file_at_scale(path, width, height, preserve_aspect_ratio).ok()
-            }
+            ImageSource::Path(path) => Pixbuf::from_file_at_scale(path, w, h, keep_aspect).ok(),
             ImageSource::Bytes(bytes) => {
                 let stream = MemoryInputStream::from_bytes(&GBytes::from(bytes.as_slice()));
-                Pixbuf::from_stream_at_scale(
-                    &stream,
-                    width,
-                    height,
-                    preserve_aspect_ratio,
-                    None::<&Cancellable>,
-                )
-                .ok()
+                Pixbuf::from_stream_at_scale(&stream, w, h, keep_aspect, None::<&Cancellable>).ok()
             }
         }
     }
 
-    /// Bounded probe size for [`natural_size_probe`]'s `Bytes` fallback —
-    /// large enough that rounding a real photo's aspect ratio to this grid
-    /// is visually exact, small enough that decoding it costs nothing
-    /// next to a full-resolution decode.
-    const NATURAL_SIZE_PROBE_MAX: i32 = 256;
+    /// Box the `Bytes` aspect-ratio probe decodes into.
+    const PROBE_MAX: u32 = 256;
 
-    /// The aspect ratio [`Image::layout_with_decoded_size`] needs for
-    /// `Contain`/`Cover` when [`Image::intrinsic_size`] is `None` — see the
-    /// module docs' "Decoding at the target size" section for why this
-    /// deliberately doesn't decode at full resolution to get it. Caches its
-    /// `Bytes` fallback decode through `cache` like any other entry, so a
-    /// repeated probe for the same source is itself a cache hit.
+    /// The source's aspect ratio (as a size), without a full decode.
     fn natural_size_probe(
         source: &ImageSource,
         cache: &mut ImageCache<Pixbuf>,
         dpi_scale: f32,
     ) -> Option<(u32, u32)> {
         if let ImageSource::Path(path) = source {
-            if let Some((_, w, h)) = Pixbuf::file_info(path) {
-                if w > 0 && h > 0 {
-                    return Some((w as u32, h as u32));
-                }
+            if let Some((_, w, h)) = Pixbuf::file_info(path).filter(|i| i.1 > 0 && i.2 > 0) {
+                return Some((w as u32, h as u32));
             }
         }
+        let max = PROBE_MAX as i32;
         cache
-            .get_or_decode(
-                source,
-                NATURAL_SIZE_PROBE_MAX as u32,
-                NATURAL_SIZE_PROBE_MAX as u32,
-                dpi_scale,
-                || decode_at(source, NATURAL_SIZE_PROBE_MAX, NATURAL_SIZE_PROBE_MAX, true),
-            )
+            .get_or_decode(source, PROBE_MAX, PROBE_MAX, dpi_scale, || {
+                decode_at(source, max, max, true)
+            })
             .map(|p| (p.width() as u32, p.height() as u32))
     }
 
-    /// Clip to `bounds` and paint `scaled` at `target`'s origin — the shared
-    /// tail end of both [`paint_image`] and [`draw_image_cached`], factored out
-    /// to avoid duplicating the save/clip/paint/restore dance.
+    /// Clip to `bounds` and paint `scaled` at `target`'s origin.
     pub(super) fn paint_scaled(
         cr: &Context,
         bounds: QRect,
@@ -663,31 +594,8 @@ pub(crate) mod image {
         ImagePaintResult::Painted
     }
 
-    /// Paint `image` into `(x, y, w, h)`, decoding `image.source` fresh on
-    /// every call — see the module docs' "Decode cache" section for why this
-    /// public entry point deliberately does *not* cache, and
-    /// [`draw_image_cached`] for the crate-internal one that does.
-    #[cfg(test)]
-    pub fn paint_image(
-        cr: &Context,
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-        image: &Image,
-    ) -> ImagePaintResult {
-        let bounds = QRect::new(x as f32, y as f32, w as f32, h as f32);
-        draw_image_cached(cr, bounds, image, &mut ImageCache::with_capacity(1), 1.0)
-    }
-
-    /// Paint `image` into `bounds`, decoding through `cache` — see
-    /// the module docs. `dpi_scale` is folded into the cache key so a live
-    /// DPI change doesn't paint a stale bitmap rasterised for a
-    /// different scale. Crate-internal: the backend's
-    /// [`crate::PaintSurface::surface_draw_image`] is the only caller, so this can take whatever shape is convenient (a
-    /// [`QRect`] instead of four `f64`s, an [`ImageCache`] reference) without
-    /// worrying about breaking an external caller the way changing
-    /// [`paint_image`]'s signature would.
+    /// Paint `image` into `bounds`, decoding through `cache`; `dpi_scale`
+    /// is part of the cache key so a DPI change never paints a stale bitmap.
     pub(crate) fn draw_image_cached(
         cr: &Context,
         bounds: QRect,
@@ -698,26 +606,18 @@ pub(crate) mod image {
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
             return ImagePaintResult::Unsupported;
         }
-
         let source = &image.source;
-
         if image.intrinsic_size.is_none() && matches!(image.fit, ImageFit::None) {
-            // Painted unscaled at the source's real pixel size: a full
-            // decode is unavoidable, and since the target size *is* that
-            // decode's own size, it doubles as the painted pixbuf with no
-            // separate scaled decode.
-            let natural = cache.get_or_decode(source, 0, 0, dpi_scale, || load_pixbuf(source));
-            let Some(natural) = natural else {
+            // Painted at the source's own size: the full decode is the paint.
+            let Some(natural) =
+                cache.get_or_decode(source, 0, 0, dpi_scale, || load_pixbuf(source))
+            else {
                 return ImagePaintResult::Unsupported;
             };
             let size = (natural.width() as u32, natural.height() as u32);
             let target = image.layout_with_decoded_size(bounds, Some(size)).bounds;
             return paint_scaled(cr, bounds, target, natural);
         }
-
-        // `Fill` always targets `bounds` outright; `Contain`/`Cover` need
-        // the aspect ratio only when `intrinsic_size` doesn't already
-        // supply it.
         let natural = (image.intrinsic_size.is_none()
             && matches!(image.fit, ImageFit::Contain | ImageFit::Cover))
         .then(|| natural_size_probe(source, cache, dpi_scale))
@@ -725,14 +625,12 @@ pub(crate) mod image {
         let target = image.layout_with_decoded_size(bounds, natural).bounds;
         let tw = (target.width.round() as i32).max(1);
         let th = (target.height.round() as i32).max(1);
-
         let scaled = cache.get_or_decode(source, tw as u32, th as u32, dpi_scale, || {
             decode_at(source, tw, th, false)
         });
         let Some(scaled) = scaled else {
             return ImagePaintResult::Unsupported;
         };
-
         paint_scaled(cr, bounds, target, scaled)
     }
 }
@@ -2366,6 +2264,19 @@ mod image_tests {
     use crate::types::WidgetId;
     use gtk4::cairo::{Context as CairoContext, Format, ImageSurface};
     use gtk4::gdk_pixbuf::{Colorspace, Pixbuf};
+
+    /// Paint `image` into `(x, y, w, h)` with a throwaway cache.
+    fn paint_image(
+        cr: &CairoContext,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        image: &Image,
+    ) -> ImagePaintResult {
+        let bounds = QRect::new(x as f32, y as f32, w as f32, h as f32);
+        draw_image_cached(cr, bounds, image, &mut ImageCache::with_capacity(1), 1.0)
+    }
 
     fn surface() -> CairoContext {
         let surface = ImageSurface::create(Format::ARgb32, 200, 200).expect("create ImageSurface");
