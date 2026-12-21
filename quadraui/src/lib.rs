@@ -405,6 +405,8 @@ pub mod backend;
 // see `drag`'s module doc.
 pub mod drag;
 pub mod event;
+// Hardware key position → US-ANSI letter, behind `UiEvent::PhysicalKey`.
+pub mod physical_key;
 
 // Power monitor + sleep-blocker seam: the `PowerSaveKind`/`BlockerId`/
 // `ThermalState`/`PowerEventKind` types `PlatformServices`'
