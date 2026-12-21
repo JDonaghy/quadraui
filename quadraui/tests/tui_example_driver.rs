@@ -14448,6 +14448,73 @@ fn editor_widget_switches_keymap_and_keeps_editing() {
     assert!(driver.exited(), "Ctrl-Q quits");
 }
 
+/// Types `:` + `command` + Enter into the focused vim editor.
+fn run_ex_command(
+    driver: &mut TuiDriver<quadraui::app::Run<editor_widget_ex::EditorDemo>>,
+    command: &str,
+) {
+    driver.type_char(':');
+    for c in command.chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Enter);
+}
+
+#[test]
+fn editor_widget_set_keymap_ex_command_switches_and_the_status_line_shows_it() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    assert!(
+        driver.screen_contains("[vim] -- Normal --"),
+        "{}",
+        driver.screen()
+    );
+    run_ex_command(&mut driver, "set keymap=vscode");
+    assert_eq!(driver.app().editor.keymap_name(), "vscode");
+    assert!(driver.screen_contains("[vscode]"), "{}", driver.screen());
+    // VS Code keys type straight away.
+    driver.type_char('X');
+    assert!(driver.app().editor.text().contains('X'));
+}
+
+#[test]
+fn editor_widget_set_keymap_toggle_and_query_through_the_ex_prompt() {
+    let mut driver = TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::new()),
+        120,
+        12,
+    );
+    focus_editor(&mut driver);
+    run_ex_command(&mut driver, "set keymap?");
+    assert_eq!(
+        driver.app().editor.keymap_name(),
+        "vim",
+        "query never switches"
+    );
+    assert!(driver.screen_contains("keymap=vim"), "{}", driver.screen());
+    run_ex_command(&mut driver, "set keymap!");
+    assert_eq!(driver.app().editor.keymap_name(), "vscode");
+    assert!(driver.screen_contains("[vscode]"), "{}", driver.screen());
+}
+
+#[test]
+fn editor_widget_starts_with_the_resolved_startup_keymap() {
+    let mut driver = TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::with_startup_keymap("vscode")),
+        60,
+        12,
+    );
+    assert!(driver.screen_contains("[vscode]"), "{}", driver.screen());
+    // A runtime switch changes this session only.
+    focus_editor(&mut driver);
+    driver.press_named(NamedKey::F(2));
+    assert!(
+        driver.screen_contains("[vim] -- Normal --"),
+        "{}",
+        driver.screen()
+    );
+}
+
 // ─── DbClientApp: Beekeeper-Studio-shaped SQL client showcase ──────────────
 //
 // One end-to-end pass over the shape the showcase exists to prove: the

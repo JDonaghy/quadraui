@@ -3323,8 +3323,9 @@ keys follow the same rules in all three languages.
 ## D-039 — Switching keymaps: `:set keymap=`, two command ids, no default TUI chord (issue #3580)
 
 **Status:** Decided; the ex form and command ids shipped 2026-12-20 in
-`quadraui-editor`. The user mapping table, status-bar indicator and
-persisted startup keymap are separate follow-ups.
+`quadraui-editor`. The status-bar indicator, the persisted startup
+keymap and the app-layer routing shipped 2026-12-20 in `quadraui`'s
+`app::EditorWidget`. The user mapping table is a separate follow-up.
 
 **Date:** 2026-12-20.
 
@@ -3352,6 +3353,20 @@ What is the shared spelling, and which route works on every backend?
 - **Persisted startup keymap.** Settings key `editor.keymap`
   (`KEYMAP_SETTING_KEY`), value a keymap name. A runtime switch is
   session-only and never rewrites it.
+  `EditorWidget::new_with_startup_keymap` applies the resolved value
+  once at launch (`vim`, or VS Code keys for anything else); an app with
+  another default keymap resolves the setting itself.
+- **Host routing.** The host passes every `Effect::HostCommand` that
+  `EditorWidget::update` returns, plus everything
+  `EditorWidget::take_host_commands` drains, to
+  `EditorWidget::apply_keymap_command`. That method switches between
+  `vim` and `vscode`, and answers a query by setting the widget's
+  message to `keymap=<name>`. `examples/common/editor_widget.rs` is the
+  reference integration.
+- **Status-bar indicator.** A status bar shows the active keymap's name
+  in brackets, followed for a modal keymap by its mode between dashes:
+  `[vim] -- Insert --`, `[vscode]`. `EditorWidget::keymap_indicator`
+  returns that segment, so a switch from any route is visible at once.
 - **Mode letters** for user key mappings: `n` normal, `i` insert, `v`
   visual, `c` command line, and `a` for any keymap, so a mapping such as
   `a <A-m> :set keymap!` also works from the default keymap.

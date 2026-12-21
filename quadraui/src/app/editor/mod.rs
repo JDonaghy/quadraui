@@ -383,10 +383,11 @@ impl EditorWidget {
     /// [`quadraui_editor::keymap::VIM_KEYMAP_NAME`] and with VS Code keys
     /// ([`Self::vscode`]) for anything else — the shape an app resolves
     /// its persisted [`quadraui_editor::keymap::KEYMAP_SETTING_KEY`]
-    /// setting into once at launch (an app whose own default keymap
-    /// isn't `"vscode"` passes that default's resolved name here the same
-    /// way, falling back to it instead of `vscode` for an unrecognised
-    /// value). A later runtime switch through
+    /// setting into once at launch. Any value other than `"vim"`
+    /// (including an unset or misspelt one) starts with VS Code keys; an
+    /// app with a different default keymap (e.g. `"excel"`) resolves the
+    /// setting itself and builds its own `Box<dyn Keymap>` with
+    /// [`Self::new`]. A later runtime switch through
     /// [`Self::apply_keymap_command`] (or [`Self::set_keymap`] directly)
     /// only ever changes this session: it never writes the setting back,
     /// so the next launch reads the same persisted value again.
@@ -658,6 +659,24 @@ impl EditorWidget {
         self.session_view().map_or("", |v| v.keymap_name())
     }
 
+    /// The status-bar keymap indicator: the active keymap's name in
+    /// brackets, followed for a modal keymap by its mode between dashes —
+    /// `"[vim] -- Insert --"`, `"[vscode]"`. This is the mode-indicator
+    /// convention decision D-039 names: an app with a status bar shows
+    /// this segment (or its own rendering of [`Self::keymap_name`] and
+    /// [`Self::mode_label`] in the same shape), so a keymap switch through
+    /// [`Self::apply_keymap_command`] is visible at once. vim's empty
+    /// Normal-mode label reads `Normal`.
+    pub fn keymap_indicator(&self) -> String {
+        let name = self.keymap_name();
+        if name != quadraui_editor::keymap::VIM_KEYMAP_NAME {
+            return format!("[{name}]");
+        }
+        let mode = self.mode_label();
+        let mode = if mode.is_empty() { "Normal" } else { &mode };
+        format!("[{name}] -- {mode} --")
+    }
+
     /// The last status message the keymap reported.
     pub fn message(&self) -> Option<&str> {
         self.message.as_deref()
@@ -686,7 +705,8 @@ impl EditorWidget {
     ///
     /// Returns the keymap now driving the view: switched for
     /// [`quadraui_editor::keymap::KeymapCommand::Toggle`]/`Set`, unchanged
-    /// for `Query`. Returns `None` when `name`/`args` isn't a keymap
+    /// for `Query` (which also sets [`Self::message`] to
+    /// `keymap=<name>`, the report `:set keymap?` shows). Returns `None` when `name`/`args` isn't a keymap
     /// command at all, or names a keymap this widget has no built-in for
     /// (an app with its own third keymap, e.g. `"excel"`, parses
     /// `name`/`args` with `KeymapCommand::from_command` itself and builds
@@ -702,8 +722,9 @@ impl EditorWidget {
         let cmd = KeymapCommand::from_command(name, args)?;
         let current = self.keymap_name();
         let Some(target) = cmd.target(current, DEFAULT_KEYMAP) else {
-            // `KeymapCommand::Query`: report the current keymap, switching
-            // nothing.
+            // `KeymapCommand::Query`: report the current keymap as a
+            // status message, switching nothing.
+            self.message = Some(format!("keymap={current}"));
             return Some(current);
         };
         match target {
@@ -3184,6 +3205,17 @@ mod tests {
             "a bare keymap.set queries the current keymap without switching"
         );
         assert_eq!(ed.keymap_name(), "vscode", "query never switches");
+        assert_eq!(ed.message(), Some("keymap=vscode"), "query reports");
+    }
+
+    #[test]
+    fn keymap_indicator_shows_the_keymap_and_vim_mode() {
+        let mut ed = EditorWidget::vim("e", "hi");
+        assert_eq!(ed.keymap_indicator(), "[vim] -- Normal --");
+        ed.update(key('i'));
+        assert_eq!(ed.keymap_indicator(), "[vim] -- Insert --");
+        let ed = EditorWidget::vscode("e", "hi");
+        assert_eq!(ed.keymap_indicator(), "[vscode]");
     }
 
     #[test]
