@@ -233,6 +233,10 @@ const TOOLBAR_BG: Color = { r: 45, g: 45, b: 45, a: 255 };
 /** `Style::toolbar_height`'s default, in portable pixels. */
 const TOOLBAR_PX_HEIGHT = 35;
 
+/** Initial native window size, in pixels: roomy enough for the sidebar, editor and results grid side by side. */
+const DB_CLIENT_NATIVE_WIDTH = 1280;
+const DB_CLIENT_NATIVE_HEIGHT = 800;
+
 /** Ctrl+letter shortcuts the menus advertise, mapped to the menu item each one stands for. */
 const CTRL_SHORTCUTS: Record<string, string> = {
   t: "menu:file:new-query",
@@ -2644,7 +2648,14 @@ if (require.main === module) {
   if (flags.has("--tui")) {
     db.enableNerdFontsGuess().app.runTui();
   } else if (flags.has("--native")) {
-    db.app.runNative("quadraui db client");
+    db.app.runNative(
+      "quadraui db client",
+      undefined,
+      undefined,
+      undefined,
+      DB_CLIENT_NATIVE_WIDTH,
+      DB_CLIENT_NATIVE_HEIGHT,
+    );
   } else {
     runHeadless(db);
   }

@@ -1919,8 +1919,21 @@ export class App {
     this._live = true;
   }
 
-  startNative(title?: string, appId?: string, iconName?: string, singleInstance?: boolean): void {
-    this.qui.startNative(title, appId, iconName, singleInstance);
+  /**
+   * Opens a real native window. `width`/`height` request its initial size
+   * in the runner's native units: pass both or neither (one alone raises
+   * `InvalidDimensionsError`), and a zero in either keeps the runner's
+   * default size.
+   */
+  startNative(
+    title?: string,
+    appId?: string,
+    iconName?: string,
+    singleInstance?: boolean,
+    width?: number,
+    height?: number,
+  ): void {
+    this.qui.startNative(title, appId, iconName, singleInstance, width, height);
     this._live = true;
   }
 
@@ -1941,10 +1954,18 @@ export class App {
   /**
    * `runTui`'s `startNative` counterpart -- same non-blocking, wake-driven
    * loop, but polled at {@link NATIVE_INPUT_POLL_MS} since native input
-   * arrives only on that fallback timer.
+   * arrives only on that fallback timer. `width`/`height` are
+   * {@link startNative}'s initial window size.
    */
-  runNative(title?: string, appId?: string, iconName?: string, singleInstance?: boolean): RunHandle {
-    this.startNative(title, appId, iconName, singleInstance);
+  runNative(
+    title?: string,
+    appId?: string,
+    iconName?: string,
+    singleInstance?: boolean,
+    width?: number,
+    height?: number,
+  ): RunHandle {
+    this.startNative(title, appId, iconName, singleInstance, width, height);
     return run(this, NATIVE_INPUT_POLL_MS);
   }
 

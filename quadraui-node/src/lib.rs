@@ -2388,6 +2388,25 @@ fn invalid_dimensions_error(detail: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("InvalidDimensionsError: {detail}"))
 }
 
+/// Resolves `startNative`'s optional `width`/`height` into the initial
+/// window size a native runner opens at. Both omitted, or either one zero,
+/// resolves to `None` -- the runner keeps its own default size, matching
+/// the "zero ignored" contract of the runners' `with_initial_size`
+/// builders. Exactly one of the two given raises `InvalidDimensionsError`,
+/// since there is no meaningful way to pair a lone dimension with a
+/// runner-specific default for the other.
+fn native_initial_size(width: Option<u32>, height: Option<u32>) -> Result<Option<(u32, u32)>> {
+    match (width, height) {
+        (None, None) => Ok(None),
+        (Some(w), Some(h)) if w == 0 || h == 0 => Ok(None),
+        (Some(w), Some(h)) => Ok(Some((w, h))),
+        (Some(_), None) | (None, Some(_)) => Err(invalid_dimensions_error(format!(
+            "startNative takes width and height together (got width={width:?}, \
+             height={height:?})"
+        ))),
+    }
+}
+
 /// Mirrors [`invalid_descriptor_error`] for a `role` string that isn't one
 /// of [`font_role`]'s recognized names -- [`QuiApp::measure_text`]'s own
 /// check -- the napi-rs analog of `quadraui-py`'s `InvalidFontRoleError`
@@ -3822,6 +3841,14 @@ impl QuiApp {
     /// since neither `MacRunner::new_with` nor this binding's own
     /// `WinRunner::new_with` call wires it).
     ///
+    /// `width`/`height` request the window's initial size in the runner's
+    /// native units, resolved by [`native_initial_size`]: both or neither,
+    /// and a zero in either keeps the runner's default. Exactly one of the
+    /// two raises `InvalidDimensionsError` before any takeover attempt.
+    /// No native `RunConfig` in the `quadraui` dependency takes an initial
+    /// size, so a valid request is accepted and the window still opens at
+    /// that runner's default size.
+    ///
     /// On the `macos` feature without `gtk` also enabled,
     /// [`NativeExitPolicy`] downgrades any other `Reaction::Exit` to a
     /// sticky `exit_requested` flag instead of letting it reach AppKit's
@@ -3892,6 +3919,7 @@ impl QuiApp {
     /// `startNative` call after an earlier session on this app has already
     /// ended -- see [`Self::start_tui`]'s own doc for why.
     #[napi(js_name = "startNative")]
+    #[allow(clippy::too_many_arguments)]
     pub fn start_native(
         &mut self,
         env: Env,
@@ -3899,9 +3927,17 @@ impl QuiApp {
         app_id: Option<String>,
         icon_name: Option<String>,
         single_instance: Option<bool>,
+        width: Option<u32>,
+        height: Option<u32>,
     ) -> Result<()> {
         self.check_not_live()?;
         self.check_live_not_exited()?;
+        // Validated before any arm moves this app's `NodeAppLogic` out, so
+        // a malformed size leaves the app exactly as configured. None of
+        // `gtk::RunConfig`/`macos::RunConfig`/`win::RunConfig` exposes an
+        // initial-size setter on this crate's `quadraui` dependency, so
+        // every arm opens at its runner's default size.
+        let _initial_size = native_initial_size(width, height)?;
         self.guarded(env, |app| {
             #[cfg(feature = "gtk")]
             {
@@ -5079,6 +5115,50 @@ mod tests {
     /// `napi_env` would be undefined behaviour.
     fn null_env_for_test() -> Env {
         Env::from_raw(std::ptr::null_mut())
+    }
+
+    /// `startNative`'s `width`/`height` resolve to the runner's initial
+    /// size only when both are given and non-zero; omitted or zero keeps
+    /// the runner's default.
+    #[test]
+    fn native_initial_size_pairs_width_and_height() {
+        assert_eq!(native_initial_size(None, None).unwrap(), None);
+        assert_eq!(
+            native_initial_size(Some(1280), Some(800)).unwrap(),
+            Some((1280, 800))
+        );
+        assert_eq!(native_initial_size(Some(0), Some(800)).unwrap(), None);
+        assert_eq!(native_initial_size(Some(1280), Some(0)).unwrap(), None);
+    }
+
+    /// A lone `width` or `height` is an `InvalidDimensionsError`, not a
+    /// silent fallback to the runner's default for the missing one.
+    #[test]
+    fn native_initial_size_rejects_a_lone_dimension() {
+        for (w, h) in [(Some(1280), None), (None, Some(800))] {
+            let err = native_initial_size(w, h).unwrap_err();
+            assert!(
+                err.reason.starts_with("InvalidDimensionsError:"),
+                "{}",
+                err.reason
+            );
+        }
+    }
+
+    /// A malformed size is rejected by `startNative` itself, before any
+    /// native arm runs, so the app stays usable headlessly afterwards.
+    #[test]
+    fn start_native_rejects_a_lone_dimension_before_takeover() {
+        let mut app = QuiApp::new(20, 5, None).unwrap();
+        let err = app
+            .start_native(null_env_for_test(), None, None, None, None, Some(640), None)
+            .unwrap_err();
+        assert!(
+            err.reason.starts_with("InvalidDimensionsError:"),
+            "{}",
+            err.reason
+        );
+        assert!(app.live.is_none());
     }
 
     /// `QuiApp::new` rejects a zero `width`/`height` instead of constructing
