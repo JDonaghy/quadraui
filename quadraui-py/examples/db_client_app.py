@@ -105,6 +105,9 @@ APP_THEME = {
     "separator": "#3a3a3a",
 }
 
+CARD_BG = "#1f1f1f"
+SEPARATOR = "#3a3a3a"
+SIDEBAR_HEADER_PX_HEIGHT = 30
 TOOLBAR_PX_HEIGHT = 35
 COMMAND_CENTER_PX_HEIGHT = 34
 
@@ -859,13 +862,21 @@ def shell_config(pixel_host: bool) -> Dict[str, Any]:
         "has_status_bar": True,
         "title": "quadraui SQL",
         "panels": [
-            {"id": PANEL_CONNECTIONS, "icon": "D", "tooltip": "Database Explorer", "title": "EXPLORER"},
-            {"id": PANEL_SEARCH, "icon": "F", "tooltip": "Search", "title": "SEARCH"},
-            {"id": PANEL_HISTORY, "icon": "H", "tooltip": "Query History", "title": "QUERY HISTORY"},
-            {"id": PANEL_EXTENSIONS, "icon": "E", "tooltip": "Extensions", "title": "EXTENSIONS"},
-            {"id": PANEL_AI, "icon": "A", "tooltip": "AI Assistant", "title": "AI ASSISTANT"},
+            {"id": PANEL_CONNECTIONS, "icon": {"codicon": "database", "fallback": "D"},
+             "tooltip": "Database Explorer", "title": "EXPLORER"},
+            {"id": PANEL_AI, "icon": {"codicon": "sparkle", "fallback": "A"},
+             "tooltip": "AI Assistant", "title": "AI ASSISTANT"},
+            {"id": PANEL_SEARCH, "icon": {"codicon": "search", "fallback": "F"},
+             "tooltip": "Search", "title": "SEARCH"},
+            {"id": PANEL_HISTORY, "icon": {"codicon": "history", "fallback": "H"},
+             "tooltip": "Query History", "title": "QUERY HISTORY"},
+            {"id": PANEL_EXTENSIONS, "icon": {"codicon": "extensions", "fallback": "E"},
+             "tooltip": "Extensions", "title": "EXTENSIONS"},
         ],
-        "bottom_items": [{"id": SETTINGS_ITEM, "icon": "S", "tooltip": "Settings", "title": "SETTINGS"}],
+        "bottom_items": [
+            {"id": SETTINGS_ITEM, "icon": {"codicon": "settings-gear", "fallback": "S"},
+             "tooltip": "Settings", "title": "SETTINGS"},
+        ],
         "bottom_panel": {
             "tabs": [
                 {"id": BOTTOM_OUTPUT_TAB, "label": "OUTPUT"},
@@ -1154,7 +1165,7 @@ class DbClientApp:
             },
             "Separator",
             action("db:new-conn", "New Conn", "Add a connection"),
-            action("db:export", "Export", "Export the results"),
+            action("db:export", "Export", "Export the results", icon={"codicon": "arrow-down", "fallback": "v"}),
         ]
         return ToolbarStrip(
             buttons,
@@ -1266,6 +1277,29 @@ class DbClientApp:
         self.connections.append(Connection(label, CONNECTION_TYPE_LABELS[d.type_idx], "public", [], d.ssl))
         self.select_connection(label)
 
+    def dialog_card(self, title: str, description: str, body: Node, buttons: List[Node], *, width: int = 440,
+                    height: int = 380) -> Node:
+        """A modal-style card centred in the main content: title bar, one
+        description line, the body, and a footer with right-aligned buttons.
+        The app layer has no dialog node, so this is an in-tree card rather
+        than an overlay; see the GAP note in `new_connection_view`."""
+        px = self.pixel_host
+        footer = Row(Row(size=None), *buttons, gap=8 if px else 1, padding=8 if px else 0,
+                     size=48 if px else "content")
+        card = Column(
+            Text(f" {title}", size=36 if px else "content"),
+            Text(f" {description}", size=36 if px else "content"),
+            body,
+            footer,
+            size=width,
+        )
+        card.layout["style"] = {"bg": CARD_BG, "border": SEPARATOR}
+        return Column(
+            Text("", size=None),
+            Row(Text("", size=None), card, Text("", size=None), size=height if px else "content"),
+            Text("", size=None),
+        )
+
     def new_connection_view(self) -> Node:
         d = self.new_conn
         # GAP: no RadioGroup or NumberInput field constructors, and the form
@@ -1294,20 +1328,25 @@ class DbClientApp:
                 radio,
                 TextInputField(d.host, id="db:newconn:host", label="Host", on_change=lambda v: setattr(d, "host", v)),
                 port,
-                TextInputField(d.user, id="db:newconn:user", label="User", on_change=lambda v: setattr(d, "user", v)),
+                TextInputField(d.user, id="db:newconn:user", label="User", placeholder="postgres",
+                               on_change=lambda v: setattr(d, "user", v)),
                 PasswordField(d.password, id="db:newconn:password", label="Password",
                               on_change=lambda v: setattr(d, "password", v)),
-                ToggleField(d.ssl, id="db:newconn:ssl", label="SSL", on_change=lambda v: setattr(d, "ssl", v)),
+                ToggleField(d.ssl, id="db:newconn:ssl", label="Use SSL", on_change=lambda v: setattr(d, "ssl", v)),
             ],
             id="db:newconn:form",
             has_focus=True,
-        )
-        buttons = Row(
-            Button("Connect", id="db:newconn:connect", on_click=self.connect_new_connection, size="content"),
-            Button("Cancel", id="db:newconn:cancel", on_click=self.close_pane, size="content"),
+            label_position="Left",
+            label_align="End",
+            label_width=96 if self.pixel_host else 10,
             size="content",
         )
-        return Column(form, buttons)
+        buttons = [
+            Button("Cancel", id="db:newconn:cancel", variant="Secondary", on_click=self.close_pane, size="content"),
+            Button("Connect", id="db:newconn:connect", variant="Primary", on_click=self.connect_new_connection,
+                   size="content"),
+        ]
+        return self.dialog_card("New Connection", "Configure a new database connection.", form, buttons)
 
     def on_new_connection_form_event(self, activation: Dict[str, Any]) -> None:
         if "RadioChanged" in activation:
@@ -1632,14 +1671,23 @@ class DbClientApp:
         return Column(*[Text(f" {line}") for line in lines])
 
     def connections_sidebar(self) -> Node:
-        toggle = Row(
-            Button("List", id="db:sidebar:view:tree",
-                   variant="Primary" if self.sidebar_view_mode == "Tree" else "Secondary",
-                   on_click=lambda: setattr(self, "sidebar_view_mode", "Tree")),
-            Button("Grid", id="db:sidebar:view:grid",
-                   variant="Primary" if self.sidebar_view_mode == "Grid" else "Secondary",
-                   on_click=lambda: setattr(self, "sidebar_view_mode", "Grid")),
-            size="content",
+        px = self.pixel_host
+
+        def view_button(mode: str, id: str, label: str, icon: "Icon", tooltip: str) -> Node:
+            # Icon-only on a pixel host; a terminal keeps a text label (icons need a Nerd Font).
+            return Button("" if px else label, id=id, icon=icon, tooltip=tooltip, size="content",
+                          variant="Primary" if self.sidebar_view_mode == mode else "Secondary",
+                          on_click=lambda: setattr(self, "sidebar_view_mode", mode))
+
+        buttons = [
+            view_button("Tree", "db:sidebar:view:tree", "List", {"codicon": "list-unordered", "fallback": "L"}, "List view"),
+            view_button("Grid", "db:sidebar:view:grid", "Grid", {"codicon": "table", "fallback": "G"}, "Grid view"),
+        ]
+        # The label and the two view toggles share one row on a pixel host, as in the reference.
+        toggle = (
+            Row(Text(" CONNECTIONS", size=None), *buttons, size=SIDEBAR_HEADER_PX_HEIGHT)
+            if px
+            else Column(Text(" CONNECTIONS"), Row(*buttons, size="content"))
         )
         if self.sidebar_view_mode == "Grid":
             grid = IconGrid(
@@ -1660,7 +1708,7 @@ class DbClientApp:
                 on_select=lambda i: self.select_connection(self.connections[i].name),
                 on_activate=lambda i: self.select_connection(self.connections[i].name),
             )
-            return Column(toggle, Text(" CONNECTIONS"), grid)
+            return Column(toggle, grid)
 
         rows, targets = self.rows()
         combo = ComboBox(
@@ -1702,7 +1750,7 @@ class DbClientApp:
             on_activate=self.open_table_at_path,
             on_context_menu=on_context_menu,
         )
-        return Column(toggle, combo, Text(" CONNECTIONS"), tree)
+        return Column(combo, toggle, tree)
 
     def on_combo_text(self, text: str) -> None:
         self.combo_text = text
@@ -1759,7 +1807,7 @@ class DbClientApp:
         editor_and_results = Split(
             self.editor_view(), self.results_view(), id="db:body-split", orientation="vertical", ratio=0.4
         )
-        return Column(self.toolbar_view(), self.tab_bar_view(), editor_and_results)
+        return Column(self.tab_bar_view(), self.toolbar_view(), editor_and_results)
 
     def view(self) -> Node:
         builders = self.pane_builders()
@@ -2095,9 +2143,13 @@ def _run_headless(db: DbClientApp) -> None:
 if __name__ == "__main__":
     flags = set(sys.argv[1:])
     db = DbClientApp(pixel_host="--native" in flags)
+    # `--open=<pane>` starts on a pane (new_connection, settings, export, ...), handy for screenshots.
+    for flag in flags:
+        if flag.startswith("--open="):
+            db.open_pane(flag.split("=", 1)[1])
     if "--tui" in flags:
         db.enable_nerd_fonts_guess().app.run_tui()
     elif "--native" in flags:
-        db.app.run_native(title="quadraui db client")
+        db.app.run_native(title="quadraui db client", width=1360, height=860)
     else:
         _run_headless(db)
