@@ -1037,6 +1037,20 @@ pub enum UiEvent {
         widget: WidgetId,
     },
 
+    /// A press landed on a clickable container's own area
+    /// ([`crate::frame_tree::FrameTree::push_container`], or an app-layer
+    /// `column`/`row` given an id or a click handler) and no widget
+    /// inside it claimed the press: it fell in the container's padding
+    /// or gaps, or on passive content such as a plain label. The
+    /// innermost such container containing the press reports it.
+    /// `double_click` is `true` for the second press of a double click,
+    /// which arrives after the first press's own report.
+    ContainerClicked {
+        container: WidgetId,
+        button: MouseButton,
+        double_click: bool,
+    },
+
     /// A [`crate::CommandCenter`]'s back arrow, forward arrow or search
     /// box was activated — a left press on that part, or an
     /// assistive-technology `Click` (which activates the search box).
