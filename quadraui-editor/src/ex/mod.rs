@@ -15,8 +15,10 @@
 //! `:set` (the options [`quadraui_vim::HostContext`] exposes, plus
 //! `keymap`, which surfaces as a [`crate::keymap::KeymapCommand`] id in an
 //! [`quadraui_text::Effect::HostCommand`] for the host to apply), a bare
-//! `:<n>` (jump to line `n`), `:d`, `:m`, `:t`/`:co`, `:norm`, and
-//! `:earlier`/`:later` (step-count form only). An app
+//! `:<n>` (jump to line `n`), `:d`, `:m`, `:t`/`:co`, `:norm`,
+//! `:earlier`/`:later` (step-count form only), and `:map`/`:unmap`/
+//! `:Keymaps` (see [`crate::keymap::mapping`] for the mapping table these
+//! three read and write — [`ExState::mappings`]). An app
 //! that wants fewer of them — a small SQL box accepting only `:w`/`:q`,
 //! say — shrinks [`ExState::builtins`] down from its default
 //! [`BuiltinSet::ALL`]; anything turned off falls through to
@@ -59,6 +61,8 @@ pub use search::{find_match, line_matches};
 
 use quadraui_vim::HostContext;
 
+use crate::keymap::mapping::MappingTable;
+
 /// Which of this crate's ex built-ins [`ExState`] will dispatch to.
 /// Anything not in the set falls through to [`crate::EditorHost`] exactly
 /// as an unrecognised command would — so an app embedding a narrow
@@ -94,6 +98,8 @@ impl BuiltinSet {
     /// module doc explains why the `[smhd]` wall-clock suffix and
     /// undofile persistence are out of scope).
     pub const UNDO_NAV: BuiltinSet = BuiltinSet(1 << 9);
+    /// `:map`/`:unmap`/`:Keymaps` — see [`crate::keymap::mapping`].
+    pub const MAP: BuiltinSet = BuiltinSet(1 << 10);
 
     /// Every built-in this crate implements — [`ExState`]'s default.
     pub const ALL: BuiltinSet = BuiltinSet(
@@ -106,7 +112,8 @@ impl BuiltinSet {
             | Self::MOVE.0
             | Self::COPY.0
             | Self::NORMAL.0
-            | Self::UNDO_NAV.0,
+            | Self::UNDO_NAV.0
+            | Self::MAP.0,
     );
     /// No built-ins at all — every ex command line surfaces to the host
     /// unexecuted (a bare range still just jumps nowhere and reports
@@ -166,6 +173,13 @@ pub struct ExState {
     /// Which built-ins [`execute_line`] will run — see [`BuiltinSet`].
     /// Defaults to [`BuiltinSet::ALL`].
     pub builtins: BuiltinSet,
+    /// The `:map`/`:unmap`/`:Keymaps`-maintained table of user key
+    /// mappings — see [`crate::keymap::mapping`]. Resolving a pressed key
+    /// against it (and, for a [`crate::keymap::mapping::Rhs::Keys`]
+    /// mapping, replaying its keys through the active keymap) is a
+    /// host's own job: this crate stores and edits the table, it doesn't
+    /// intercept input itself.
+    pub mappings: MappingTable,
 }
 
 impl ExState {

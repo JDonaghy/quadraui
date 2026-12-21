@@ -136,6 +136,9 @@ pub(super) enum Verb {
     Normal,
     Earlier,
     Later,
+    Map,
+    Unmap,
+    Keymaps,
 }
 
 impl Verb {
@@ -151,6 +154,7 @@ impl Verb {
             Verb::Copy => BuiltinSet::COPY,
             Verb::Normal => BuiltinSet::NORMAL,
             Verb::Earlier | Verb::Later => BuiltinSet::UNDO_NAV,
+            Verb::Map | Verb::Unmap | Verb::Keymaps => BuiltinSet::MAP,
         }
     }
 }
@@ -180,6 +184,12 @@ pub(super) fn classify(name: &str) -> Option<Verb> {
         Some(Verb::Earlier)
     } else if name == "later" {
         Some(Verb::Later)
+    } else if name == "map" {
+        Some(Verb::Map)
+    } else if name == "unmap" {
+        Some(Verb::Unmap)
+    } else if name == "Keymaps" {
+        Some(Verb::Keymaps)
     } else {
         None
     }
@@ -213,6 +223,12 @@ pub(super) fn dispatch(
         Some(Verb::Normal) => builtins::normal(range, args, bang, state, doc),
         Some(Verb::Earlier) => builtins::earlier_later(doc, args, true),
         Some(Verb::Later) => builtins::earlier_later(doc, args, false),
+        Some(Verb::Map) => state.mappings.map_command(args),
+        Some(Verb::Unmap) => state.mappings.unmap_command(args),
+        Some(Verb::Keymaps) => Ok(vec![Effect::HostCommand(
+            crate::keymap::mapping::KEYMAPS_EDIT_COMMAND.to_string(),
+            Vec::new(),
+        )]),
         None => Ok(passthrough(name, bang, args)),
     }
 }
