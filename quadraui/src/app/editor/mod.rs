@@ -529,6 +529,18 @@ impl EditorWidget {
         self
     }
 
+    /// Shows or hides the line-number gutter on a widget already in use —
+    /// the non-consuming form of [`EditorWidget::with_line_numbers`], for
+    /// a host that toggles the gutter from a setting at runtime.
+    pub fn set_line_numbers(&mut self, line_numbers: bool) {
+        self.line_numbers = line_numbers;
+    }
+
+    /// Whether the line-number gutter is shown.
+    pub fn line_numbers(&self) -> bool {
+        self.line_numbers
+    }
+
     /// Turns the built-in `:`/`/`/`?` Normal-mode trigger on (the
     /// default) or off. An app that wants its own trigger key — or none
     /// at all, e.g. a VS Code-keymap host with no vim-style `:`-command
@@ -2446,6 +2458,26 @@ mod tests {
         assert_eq!((cursor.pos.view_line, cursor.pos.col), (0, 0));
         assert_eq!(cursor.shape, CursorShape::Bar);
         assert!(d.selection.is_none());
+    }
+
+    #[test]
+    fn set_line_numbers_toggles_the_gutter_in_place() {
+        let mut ed = EditorWidget::vscode("e", "one\ntwo");
+        assert!(ed.line_numbers());
+        let shown = ed.descriptor(Rect::default());
+        assert_eq!(shown.lines[1].gutter_text, "2 ");
+        assert_eq!(shown.gutter_char_width, 2);
+
+        ed.set_line_numbers(false);
+        assert!(!ed.line_numbers());
+        let hidden = ed.descriptor(Rect::default());
+        assert!(hidden.lines.iter().all(|l| l.gutter_text.is_empty()));
+        assert_eq!(hidden.gutter_char_width, 0);
+
+        ed.set_line_numbers(true);
+        let again = ed.descriptor(Rect::default());
+        assert_eq!(again.lines[0].gutter_text, "1 ");
+        assert_eq!(again.gutter_char_width, 2);
     }
 
     #[test]
