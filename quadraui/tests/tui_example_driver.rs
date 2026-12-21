@@ -14515,6 +14515,22 @@ fn editor_widget_starts_with_the_resolved_startup_keymap() {
     );
 }
 
+/// Presses `key` the way a real terminal reports an uppercase letter —
+/// `shift: true` alongside the already-uppercase glyph, per
+/// `quadraui::tui::events::normalise_char_shift` — rather than
+/// `TuiDriver::type_char`'s bare "no modifiers" press, which no real
+/// backend ever sends for an uppercase letter.
+fn press_shifted_char<D: quadraui::testing::DriverInput>(driver: &mut D, key: char) -> Reaction {
+    driver.dispatch(UiEvent::KeyPressed {
+        key: Key::Char(key),
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+        repeat: false,
+    })
+}
+
 #[test]
 fn editor_widget_user_mapping_runs_a_command_and_unmap_clears_it() {
     let mut driver = editor_driver();
@@ -14529,7 +14545,10 @@ fn editor_widget_user_mapping_runs_a_command_and_unmap_clears_it() {
     }
     driver.press_named(NamedKey::Enter);
 
-    driver.type_char('Q');
+    // Pressed as a real terminal reports uppercase `Q` — `shift: true`
+    // alongside the glyph — not `type_char`'s unmodified press, which
+    // would miss the lhs/pressed-key shift mismatch this guards against.
+    press_shifted_char(&mut driver, 'Q');
     assert!(
         !driver.screen_contains("fn main"),
         "the mapped key should run `:d` on the cursor's line:\n{}",
@@ -14550,7 +14569,7 @@ fn editor_widget_user_mapping_runs_a_command_and_unmap_clears_it() {
     }
     driver.press_named(NamedKey::Enter);
 
-    driver.type_char('Q');
+    press_shifted_char(&mut driver, 'Q');
     assert_eq!(
         driver.app().editor.text(),
         before_unmap,
