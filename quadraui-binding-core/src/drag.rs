@@ -340,8 +340,9 @@ pub(crate) fn drag_target_idx(
 /// back out of `states` through [`quadraui::WidgetStateStore::get`] —
 /// read-only, so calling this never seeds a default state for a widget
 /// that has never handled an event — and only [`ListViewState`],
-/// [`DataTableState`], [`TreeViewState`] and [`TreeTableState`] (via its
-/// own wrapped [`DataTableState`]) carry a multi-selection; every other
+/// [`DataTableState`], [`TreeViewState`], [`TreeTableState`] (via its own
+/// wrapped [`DataTableState`]) and [`TreeTableModelState`] (via its own
+/// wrapped [`TreeTableState`]) carry a multi-selection; every other
 /// widget's own state (an `IconGrid`'s single tile, a `TabBar`'s single
 /// active tab) has none, so `row` alone is always the answer there.
 ///
@@ -349,6 +350,7 @@ pub(crate) fn drag_target_idx(
 /// [`DataTableState`]: quadraui::primitives::data_table::DataTableState
 /// [`TreeViewState`]: quadraui::primitives::tree::TreeViewState
 /// [`TreeTableState`]: quadraui::primitives::tree_table::TreeTableState
+/// [`TreeTableModelState`]: quadraui::TreeTableModelState
 pub fn drag_source_indices(
     states: &quadraui::WidgetStateStore,
     id: WidgetId,
@@ -376,6 +378,7 @@ fn selected_rows_in_state(state: &dyn std::any::Any) -> Option<&[usize]> {
     use quadraui::primitives::list::ListViewState;
     use quadraui::primitives::tree::TreeViewState;
     use quadraui::primitives::tree_table::TreeTableState;
+    use quadraui::TreeTableModelState;
 
     if let Some(s) = state.downcast_ref::<ListViewState>() {
         return Some(&s.selection.selected);
@@ -388,6 +391,9 @@ fn selected_rows_in_state(state: &dyn std::any::Any) -> Option<&[usize]> {
     }
     if let Some(s) = state.downcast_ref::<TreeTableState>() {
         return Some(&s.table.selection.selected);
+    }
+    if let Some(s) = state.downcast_ref::<TreeTableModelState>() {
+        return Some(s.selected_rows());
     }
     None
 }
