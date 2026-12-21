@@ -9,20 +9,18 @@
 // `quadraui-node/src/lib.rs`'s "Script widgets" module section for the
 // full contract that native call relies on.
 //
-// **Local state, the `Component` way.** Unlike `quadraui-py`'s `Widget`
-// (whose own `state` is just a plain dict the *app* has to persist
-// itself, re-passed in on every `view()` call -- see that class's own
-// doc), the object `defineWidget`'s returned factory builds satisfies
+// **Local state, the `Component` way.** The object `defineWidget`'s
+// returned factory builds satisfies
 // `./nodes.ts`'s `ComponentLike` shape: `./runtime.ts`'s `walk` already
 // knows how to key a `ComponentLike`'s state by its `key`/tree position
 // and thread the very same object back in on every later render (see that
 // module's own doc). A widget's `onEvent(event, props, state)` mutates
 // `state` in place -- no return value needed -- and that mutation
 // survives to the next render exactly like a `Component`'s own `view`
-// callback mutating `state` does. This state is separate from (and,
-// unlike `quadraui-py`'s wrapped `ScriptedPrimitive`, never round-tripped
-// through) the lower-level `props`/`state` fields `ScriptedPrimitive`
-// itself carries: `build` below closes over this frame's `props`/`state`
+// callback mutating `state` does (`quadraui-py`'s `Widget` keeps the
+// same per-id slot in its own `App`). This state is separate from (and
+// never round-tripped through) the lower-level `props`/`state` fields
+// `ScriptedPrimitive` itself carries: `build` below closes over this frame's `props`/`state`
 // directly in the four callbacks it hands to `registerScriptedWidget`,
 // so there is nothing for that lower seam's own `props`/`state` arguments
 // to add.
