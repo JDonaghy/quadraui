@@ -928,6 +928,7 @@ class DbClientApp:
         # Schema diff, performance, ER diagram, terminal.
         self.diff_scroll_offset = 0
         self.diff_focused_pane = "Left"
+        self.last_run_ms = 13
         self.perf_runs = [PerfRun(i + 1, ms) for i, ms in enumerate(PERF_INITIAL_RUN_MS)]
         self.er = ErView()
         self.terminal_lines: List[Tuple[str, bool]] = []  # (text, is_command)
@@ -1123,6 +1124,7 @@ class DbClientApp:
 
     def run_query(self) -> None:
         if self.selected_table is not None:
+            self.last_run_ms = mock_next_run_ms(self.perf_runs)
             self.message = f"ran query against {self.selected_table} ({len(self.query_rows)} rows)"
 
     def on_editor_change(self, _text: str) -> None:
@@ -1141,11 +1143,14 @@ class DbClientApp:
         separator, then New Conn and Export; folds into a menu when narrow."""
 
         def action(id: str, label: str, tooltip: str, *, variant: str = "Ghost", icon: Optional["Icon"] = None, **extra: Any) -> Dict[str, Any]:
+            # GAP: the toolbar has no spacing between items, so on a pixel host the
+            # label carries its own padding. A terminal draws brackets and needs none.
+            shown = f"  {label}  " if self.pixel_host else label
             # The icon rides on the spec: a spec-backed action paints from the spec alone.
-            spec: Dict[str, Any] = {"label": label, "variant": variant}
+            spec: Dict[str, Any] = {"label": shown, "variant": variant}
             if icon is not None:
                 spec["icon"] = icon
-            return {"Action": {"id": id, "label": label, "tooltip": tooltip, "spec": spec, **extra}}
+            return {"Action": {"id": id, "label": shown, "tooltip": tooltip, "spec": spec, **extra}}
 
         buttons = [
             {
@@ -1631,14 +1636,18 @@ class DbClientApp:
     def title_bar_view(self) -> Node:
         return Column(self.menu_bar_view(), self.command_center_view())
 
+    def cursor_line_col(self) -> Tuple[int, int]:
+        """The editor caret as 1-based (line, column)."""
+        before = self.doc.get_text()[: self.doc.get_cursor_offset()]
+        return before.count("\n") + 1, len(before) - (before.rfind("\n") + 1) + 1
+
     def status_bar_view(self) -> Node:
-        left = [
-            status_segment(f" {self.connection.name} ", accent=True),
-            status_segment(f" {self.selected_table or 'no table'} "),
-        ]
+        left = [status_segment(f" {self.connection.name} ", accent=True)]
         if self.message:
             left.append(status_segment(f" {self.message} ", muted=True))
-        return StatusBar(left, [status_segment(f" {len(self.query_rows)} rows ")], id="db:status")
+        line, col = self.cursor_line_col()
+        right = [status_segment(f" {len(self.query_rows)} rows | {self.last_run_ms}ms | Ln {line}, Col {col} ")]
+        return StatusBar(left, right, id="db:status")
 
     def on_shell_event(self, event: Dict[str, Any]) -> None:
         if "PanelChanged" in event:
@@ -1803,9 +1812,23 @@ class DbClientApp:
             on_context_menu=on_context_menu,
         )
 
+    def columns_view(self) -> Node:
+        """The Columns inspector: the active table's column names and types."""
+        columns = columns_for(self.selected_table) if self.selected_table else []
+        return Table(
+            [{"title": "COLUMNS", "width": {"Flex": 1.0}}, {"title": "", "width": {"Flex": 1.0}}],
+            [{"cells": [plain(name), plain(ty)]} for name, ty in columns],
+            id="db:columns",
+            row_height=28,
+            cell_padding_x=8 if self.pixel_host else 1,
+        )
+
     def query_tab_view(self) -> Node:
+        results = Split(
+            self.results_view(), self.columns_view(), id="db:results-split", orientation="horizontal", ratio=0.78
+        )
         editor_and_results = Split(
-            self.editor_view(), self.results_view(), id="db:body-split", orientation="vertical", ratio=0.4
+            self.editor_view(), results, id="db:body-split", orientation="vertical", ratio=0.4
         )
         return Column(self.tab_bar_view(), self.toolbar_view(), editor_and_results)
 
