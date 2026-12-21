@@ -15,8 +15,9 @@
 //! run here: `:s` (over every address [`ExDomain::addresses`] lists for
 //! the range), `:g`/`:v` (matching each row's [`AddressSpace::row_text`]),
 //! `:d` (whole rows), `:noh`, `:set`, and a bare range (jump). The
-//! text-buffer verbs `:m`, `:t`/`:co`, `:norm` and `:earlier`/`:later`
-//! have no domain-neutral meaning, so they surface to the host as
+//! text-buffer verbs `:m`, `:t`/`:co`, `:norm`, `:earlier`/`:later` and
+//! `:map`/`:unmap`/`:Keymaps` have no domain-neutral meaning, so they
+//! surface to the host as
 //! [`Effect::HostCommand`] — as does every verb the host owns itself
 //! (`:sort`, `:fmt`, `:w`). Before any `HostCommand`, the resolved range
 //! is handed to [`ExDomain::host_range`] so the host knows what `:sort`
@@ -219,7 +220,17 @@ fn execute_inner<D: ExDomain>(
         Some(Verb::NoHlSearch) => Ok(builtins::noh()),
         Some(Verb::Set) => Ok(builtins::set_option(&mut state.ctx, args)),
         Some(Verb::Delete) => delete(&range, domain, state),
-        Some(Verb::Move | Verb::Copy | Verb::Normal | Verb::Earlier | Verb::Later) | None => {
+        Some(
+            Verb::Move
+            | Verb::Copy
+            | Verb::Normal
+            | Verb::Earlier
+            | Verb::Later
+            | Verb::Map
+            | Verb::Unmap
+            | Verb::Keymaps,
+        )
+        | None => {
             let resolved = match range {
                 DomainRange::Default => None,
                 _ => Some(resolve_domain_range(
