@@ -111,13 +111,13 @@ def _walk(
     if isinstance(value, Node):
         node_id = value.id if value.id is not None else _auto_id(path)
         if isinstance(value, Widget):
-            state_key = ("widget", _type_key(value), node_id)
-            state = new_states.get(state_key)
+            widget_key = ("widget", _type_key(value), node_id)
+            state = new_states.get(widget_key)
             if state is None:
-                state = old_states.get(state_key)
+                state = old_states.get(widget_key)
                 if state is None:
                     state = value.state
-                new_states[state_key] = state
+                new_states[widget_key] = state
             value.state = state
         children_wire = {
             slot: _walk(child, path + (slot,), registry, old_states, new_states, migrate)
