@@ -432,6 +432,39 @@ fn wheel_scrolls_an_overflowing_grid_and_bubbles_at_the_limit() {
 }
 
 #[test]
+fn a_forward_wheel_notch_never_moves_the_view_up_from_an_out_of_range_scroll() {
+    // The app pinned `scroll_offset` past the row that keeps the
+    // viewport full (3 rows of content, a 2-row viewport: the pure
+    // layout only clamps to `total_rows - 1` == 2, not to the 1 that
+    // `max_scroll_row` allows). A forward wheel notch from there must
+    // bubble rather than clamp the view *back up* to row 1 — the row a
+    // forward notch's own target (row 3, clamped to row 1) would land on
+    // too, which must not read as "moved".
+    let mut g = grid(10);
+    g.scroll_offset = 2;
+    let mut state = IconGridState::default();
+    let mut host = Host::default();
+    let at = Point::new(5.0, 5.0);
+
+    assert_eq!(
+        layout_at(&g, scroll_area()).layout.resolved_scroll_offset,
+        2,
+        "the pure layout clamps to total_rows - 1, not to the viewport-fitting max"
+    );
+
+    assert_eq!(
+        handle_at(&g, &mut state, &mut host, scroll_area(), wheel(at, -1.0)),
+        Handled::Ignored
+    );
+    assert_eq!(
+        g.live(Some(&state)).scroll_offset,
+        2,
+        "an out-of-range scroll the app pinned must not move backwards"
+    );
+    assert!(host.emitted.is_empty());
+}
+
+#[test]
 fn scrollbar_track_press_pages_and_thumb_drag_scrolls_continuously() {
     let g = grid(10);
     let mut state = IconGridState::default();
@@ -637,6 +670,29 @@ fn tui_wheel_scrolls_the_grid_into_and_back_out_of_view() {
     assert!(
         driver.find("juliet").is_none(),
         "a backward wheel notch must scroll it back out of view: {}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn an_app_set_selection_off_screen_scrolls_into_view_without_a_grid_move() {
+    // The app itself moves `selected_idx` to a tile outside the current
+    // viewport (selecting a renamed/newly created file, type-to-find) —
+    // not a move the grid's own keys/clicks made. `Interactive::settle`
+    // must still scroll it into view on the very next render, the same
+    // as `arrow_keys_scroll_an_off_screen_selection_into_view` covers
+    // for a grid-made move.
+    let mut driver = tui_driver_scrollable();
+    assert!(
+        driver.find("juliet").is_none(),
+        "the last tile starts scrolled out of view: {}",
+        driver.screen()
+    );
+    driver.app_mut().grid.selected_idx = 9; // "juliet", the last item.
+    driver.render();
+    assert!(
+        driver.find("juliet").is_some(),
+        "an app-moved selection outside the viewport must scroll into view: {}",
         driver.screen()
     );
 }
