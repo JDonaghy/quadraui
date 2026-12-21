@@ -556,6 +556,13 @@ struct PyAppLogic {
     /// [`Self::handler`] to deliver the result, and `apply_deferred_action`
     /// is backend-generic with no binding-specific callback to reach.
     choose_handler_queue: Rc<RefCell<VecDeque<PathBuf>>>,
+    /// File/folder pickers queued by [`QuiAppActions::show_folder_dialog`]/
+    /// [`QuiAppActions::show_file_open_dialog`]/
+    /// [`QuiAppActions::show_file_save_dialog`], drained by
+    /// [`flush_dialog_requests`]. Separate from [`Self::deferred_actions`]
+    /// for the same reason as [`Self::choose_handler_queue`]: each request
+    /// carries a Python `on_result` callback to hand the picked path to.
+    dialog_queue: Rc<RefCell<VecDeque<DialogRequest>>>,
     /// Captured by [`AppLogic::setup`] off the live `backend` every runner
     /// hands it exactly once, synchronously, before returning
     /// (`TuiRunner::new`/`GtkRunner::new_with`/`MacRunner::new_with`/
@@ -1449,9 +1456,8 @@ impl AppLogic for PyAppLogic {
             }
         };
         let reaction = reaction.merge(self.drive_hover_tooltip(backend));
-        let applied = flush_deferred_actions(backend, self);
-        let applied_handler_choice = flush_choose_handler_requests(backend, self);
-        reaction.merge(if applied || applied_handler_choice {
+        let applied = flush_queued_requests(backend, self);
+        reaction.merge(if applied {
             Reaction::Redraw
         } else {
             Reaction::Continue
@@ -1478,9 +1484,8 @@ impl AppLogic for PyAppLogic {
             }
         };
         let reaction = reaction.merge(self.drive_hover_tooltip(backend));
-        let applied = flush_deferred_actions(backend, self);
-        let applied_handler_choice = flush_choose_handler_requests(backend, self);
-        reaction.merge(if applied || applied_handler_choice {
+        let applied = flush_queued_requests(backend, self);
+        reaction.merge(if applied {
             Reaction::Redraw
         } else {
             Reaction::Continue
@@ -3011,6 +3016,34 @@ struct QuiAppActions {
     /// Shares [`PyAppLogic::choose_handler_queue`] — see
     /// [`Self::choose_handler`]'s own doc.
     choose_handler_queue: Rc<RefCell<VecDeque<PathBuf>>>,
+    /// Shares [`PyAppLogic::dialog_queue`] — see
+    /// [`Self::show_folder_dialog`]'s own doc.
+    dialog_queue: Rc<RefCell<VecDeque<DialogRequest>>>,
+}
+
+impl QuiAppActions {
+    /// Validates `on_result` and queues one picker request for
+    /// [`flush_dialog_requests`].
+    fn queue_dialog(
+        &self,
+        py: Python<'_>,
+        method: &str,
+        kind: DialogKind,
+        options: FileDialogOptions,
+        on_result: Py<PyAny>,
+    ) -> PyResult<()> {
+        if !on_result.bind(py).is_callable() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "{method}: on_result must be callable"
+            )));
+        }
+        self.dialog_queue.borrow_mut().push_back(DialogRequest {
+            kind,
+            options,
+            on_result,
+        });
+        Ok(())
+    }
 }
 
 #[pymethods]
@@ -3166,6 +3199,98 @@ impl QuiAppActions {
             .borrow_mut()
             .push_back(PathBuf::from(path));
         Ok(())
+    }
+
+    /// Queues a directory picker -- reentrant-safe counterpart to
+    /// `QuiApp::show_folder_dialog`, usable from inside a registered
+    /// handler (a button's click) where that blocking call raises
+    /// [`ReentrantCallError`]. Same `title`/`initial_dir` arguments.
+    ///
+    /// Returns immediately. Right after the dispatch that queued it
+    /// returns, [`flush_dialog_requests`] opens the picker on the live
+    /// backend (the native dialog under `run_native`, the
+    /// [`quadraui::compose::FolderPicker`] degrade on a terminal) and calls
+    /// `on_result(path)` with the chosen directory as a `str`, or
+    /// `on_result(None)` on cancel. Actions `on_result` itself queues apply
+    /// in the same flush, and the app repaints afterwards. An exception
+    /// raised by `on_result` propagates out of the `step`/`run` call that
+    /// opened the picker. Raises `TypeError` when `on_result` is not
+    /// callable.
+    #[pyo3(signature = (on_result, title=None, initial_dir=None))]
+    fn show_folder_dialog(
+        &self,
+        py: Python<'_>,
+        on_result: Py<PyAny>,
+        title: Option<String>,
+        initial_dir: Option<String>,
+    ) -> PyResult<()> {
+        self.queue_dialog(
+            py,
+            "show_folder_dialog",
+            DialogKind::Folder,
+            FileDialogOptions {
+                title,
+                initial_dir: initial_dir.map(PathBuf::from),
+                initial_filename: None,
+                filters: Vec::new(),
+            },
+            on_result,
+        )
+    }
+
+    /// Queues a file-open picker -- reentrant-safe counterpart to
+    /// `QuiApp::show_file_open_dialog`, same arguments plus `on_result`.
+    /// Same queue-then-`on_result(path_or_None)` contract as
+    /// [`Self::show_folder_dialog`].
+    #[pyo3(signature = (on_result, title=None, initial_dir=None, filters=None))]
+    fn show_file_open_dialog(
+        &self,
+        py: Python<'_>,
+        on_result: Py<PyAny>,
+        title: Option<String>,
+        initial_dir: Option<String>,
+        filters: Option<Vec<(String, Vec<String>)>>,
+    ) -> PyResult<()> {
+        self.queue_dialog(
+            py,
+            "show_file_open_dialog",
+            DialogKind::FileOpen,
+            FileDialogOptions {
+                title,
+                initial_dir: initial_dir.map(PathBuf::from),
+                initial_filename: None,
+                filters: filters.unwrap_or_default(),
+            },
+            on_result,
+        )
+    }
+
+    /// Queues a file-save picker -- reentrant-safe counterpart to
+    /// `QuiApp::show_file_save_dialog`, same arguments plus `on_result`.
+    /// Same queue-then-`on_result(path_or_None)` contract as
+    /// [`Self::show_folder_dialog`].
+    #[pyo3(signature = (on_result, title=None, initial_dir=None, initial_filename=None, filters=None))]
+    fn show_file_save_dialog(
+        &self,
+        py: Python<'_>,
+        on_result: Py<PyAny>,
+        title: Option<String>,
+        initial_dir: Option<String>,
+        initial_filename: Option<String>,
+        filters: Option<Vec<(String, Vec<String>)>>,
+    ) -> PyResult<()> {
+        self.queue_dialog(
+            py,
+            "show_file_save_dialog",
+            DialogKind::FileSave,
+            FileDialogOptions {
+                title,
+                initial_dir: initial_dir.map(PathBuf::from),
+                initial_filename,
+                filters: filters.unwrap_or_default(),
+            },
+            on_result,
+        )
     }
 
     /// Lists the OS's registered handler apps for `path`'s file type,
@@ -3662,6 +3787,80 @@ fn flush_choose_handler_requests(backend: &mut dyn Backend, app_logic: &mut PyAp
     applied
 }
 
+/// Which [`quadraui::PlatformServices`] picker a [`DialogRequest`] opens.
+enum DialogKind {
+    FileOpen,
+    FileSave,
+    Folder,
+}
+
+/// One picker queued by a [`QuiAppActions`] dialog method: the options to
+/// open it with and the Python callable that receives the result.
+struct DialogRequest {
+    kind: DialogKind,
+    options: FileDialogOptions,
+    on_result: Py<PyAny>,
+}
+
+/// Opens every picker [`QuiAppActions::show_folder_dialog`]/
+/// [`QuiAppActions::show_file_open_dialog`]/
+/// [`QuiAppActions::show_file_save_dialog`] queued, through `backend`'s own
+/// [`quadraui::PlatformServices`], and calls each request's `on_result`
+/// with the chosen path as a `str`, or `None` on cancel. An exception
+/// `on_result` raises is recorded on `app_logic.pending_error`, the same
+/// way [`flush_choose_handler_requests`] reports a failing delivery.
+///
+/// Returns whether any picker was opened.
+fn flush_dialog_requests(backend: &mut dyn Backend, app_logic: &mut PyAppLogic) -> bool {
+    let mut applied = false;
+    loop {
+        let request = app_logic.dialog_queue.borrow_mut().pop_front();
+        let Some(request) = request else { break };
+        applied = true;
+        let services = backend.services();
+        let chosen = match request.kind {
+            DialogKind::FileOpen => services.show_file_open_dialog(request.options),
+            DialogKind::FileSave => services.show_file_save_dialog(request.options),
+            DialogKind::Folder => services.show_folder_open_dialog(request.options),
+        };
+        let chosen = chosen.map(|path| path.display().to_string());
+        Python::attach(|py| {
+            if let Err(err) = request.on_result.call1(py, (chosen,)) {
+                record_error(&app_logic.pending_error, err);
+            }
+        });
+    }
+    applied
+}
+
+/// Upper bound on [`flush_queued_requests`]'s rounds, so a result callback
+/// that keeps queuing another request cannot spin one dispatch forever;
+/// whatever is still queued past it applies after the next dispatch.
+const MAX_FLUSH_ROUNDS: usize = 32;
+
+/// Drains [`flush_deferred_actions`], [`flush_choose_handler_requests`] and
+/// [`flush_dialog_requests`] until none of them has anything left, so an
+/// action queued by a callback one of them runs (a toast from a picker's
+/// `on_result`, say) applies in the same dispatch instead of waiting for
+/// the next event. Stops early once an error is pending, so it surfaces
+/// from the current `step`/`run` call. Returns whether anything applied.
+fn flush_queued_requests(backend: &mut dyn Backend, app_logic: &mut PyAppLogic) -> bool {
+    let mut applied = false;
+    for _ in 0..MAX_FLUSH_ROUNDS {
+        let deferred = flush_deferred_actions(backend, app_logic);
+        let handler_choice = flush_choose_handler_requests(backend, app_logic);
+        let dialogs = flush_dialog_requests(backend, app_logic);
+        if !(deferred || handler_choice || dialogs) {
+            break;
+        }
+        applied = true;
+        if app_logic.pending_error.borrow().is_some() {
+            break;
+        }
+    }
+    applied
+}
+
 /// Maps a queued action's [`DeferredError`] onto this binding's exception
 /// taxonomy: a descriptor decode error as its `InvalidDescriptorError`
 /// subclass, a backend call as `InternalError`, a service helper through
@@ -4149,6 +4348,7 @@ impl QuiApp {
             queue: self.driver.app().logic().deferred_actions.clone(),
             clipboard: self.clipboard.clone(),
             choose_handler_queue: self.driver.app().logic().choose_handler_queue.clone(),
+            dialog_queue: self.driver.app().logic().dialog_queue.clone(),
         })
     }
 
@@ -6033,14 +6233,21 @@ impl QuiApp {
     /// immediately, with nothing queued). Returns the confirmed path, or
     /// `None` on cancel. `filters` is a list of `(label, [ext, ...])`
     /// pairs, e.g. `[("Rust", ["rs"])]`.
+    ///
+    /// Blocking, so only callable from top-level script code: from inside
+    /// a handler it raises [`ReentrantCallError`] -- call
+    /// [`QuiAppActions::show_file_open_dialog`] (via [`QuiApp::actions`])
+    /// there instead.
     #[pyo3(signature = (title=None, initial_dir=None, filters=None))]
     fn show_file_open_dialog(
-        &mut self,
+        slf: Py<Self>,
+        py: Python<'_>,
         title: Option<String>,
         initial_dir: Option<String>,
         filters: Option<Vec<(String, Vec<String>)>>,
     ) -> PyResult<Option<String>> {
-        self.guarded(|app| {
+        let mut this = guard_against_reentrant_call(&slf, py, "show_file_open_dialog")?;
+        this.guarded(|app| {
             let opts = FileDialogOptions {
                 title,
                 initial_dir: initial_dir.map(PathBuf::from),
@@ -6059,16 +6266,20 @@ impl QuiApp {
     /// Opens a file-save picker -- [`quadraui::PlatformServices::show_file_save_dialog`].
     /// Same nested-loop/`queue_dialog_events` story as
     /// [`Self::show_file_open_dialog`]; `initial_filename` seeds the
-    /// picker's query field.
+    /// picker's query field. Same handler restriction as
+    /// [`Self::show_file_open_dialog`] -- use
+    /// [`QuiAppActions::show_file_save_dialog`] from a handler.
     #[pyo3(signature = (title=None, initial_dir=None, initial_filename=None, filters=None))]
     fn show_file_save_dialog(
-        &mut self,
+        slf: Py<Self>,
+        py: Python<'_>,
         title: Option<String>,
         initial_dir: Option<String>,
         initial_filename: Option<String>,
         filters: Option<Vec<(String, Vec<String>)>>,
     ) -> PyResult<Option<String>> {
-        self.guarded(|app| {
+        let mut this = guard_against_reentrant_call(&slf, py, "show_file_save_dialog")?;
+        this.guarded(|app| {
             let opts = FileDialogOptions {
                 title,
                 initial_dir: initial_dir.map(PathBuf::from),
@@ -6088,14 +6299,18 @@ impl QuiApp {
     /// Same nested-loop/`queue_dialog_events` story as
     /// [`Self::show_file_open_dialog`], but drives
     /// [`quadraui::compose::FolderPicker`] instead of
-    /// `FilePicker`.
+    /// `FilePicker`. Same handler restriction as
+    /// [`Self::show_file_open_dialog`] -- use
+    /// [`QuiAppActions::show_folder_dialog`] from a handler.
     #[pyo3(signature = (title=None, initial_dir=None))]
     fn show_folder_dialog(
-        &mut self,
+        slf: Py<Self>,
+        py: Python<'_>,
         title: Option<String>,
         initial_dir: Option<String>,
     ) -> PyResult<Option<String>> {
-        self.guarded(|app| {
+        let mut this = guard_against_reentrant_call(&slf, py, "show_folder_dialog")?;
+        this.guarded(|app| {
             let opts = FileDialogOptions {
                 title,
                 initial_dir: initial_dir.map(PathBuf::from),
@@ -7762,6 +7977,7 @@ def render():
                 queue: app_logic.deferred_actions.clone(),
                 clipboard: Rc::new(RefCell::new(None)),
                 choose_handler_queue: app_logic.choose_handler_queue.clone(),
+                dialog_queue: app_logic.dialog_queue.clone(),
             };
             let locals = PyDict::new(py);
             locals
@@ -11760,5 +11976,178 @@ def handle(event):
                 "dismiss_overlay must not dispatch MessageDialogResolved"
             );
         });
+    }
+
+    fn key_event(key: Key) -> UiEvent {
+        UiEvent::KeyPressed {
+            key,
+            modifiers: Modifiers::default(),
+            repeat: false,
+        }
+    }
+
+    /// A scratch directory holding one `targetdir` subdirectory, unique per
+    /// test so parallel tests never share one.
+    fn folder_dialog_scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "quadraui-py-folder-dialog-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("targetdir")).expect("create scratch dir");
+        root
+    }
+
+    /// Builds a `QuiApp` whose handler runs `handler_body` (Python source
+    /// for the body of `def handle(event):`) with `actions`, `results` and
+    /// `root` in scope, and returns it with those locals.
+    fn app_with_dialog_handler(handler_body: &str, root: &Path) -> (QuiApp, Py<PyDict>) {
+        let mut app = QuiApp::new(60, 20, None, None, false, None, None).expect("valid dimensions");
+        let actions = app.actions().expect("app is not poisoned");
+        let (handler, locals) = Python::attach(|py| {
+            let locals = PyDict::new(py);
+            locals
+                .set_item("actions", Py::new(py, actions).expect("wrap QuiAppActions"))
+                .expect("set actions");
+            locals
+                .set_item("results", PyList::empty(py))
+                .expect("set results");
+            locals
+                .set_item("root", root.display().to_string())
+                .expect("set root");
+            let source = format!("def handle(event):\n{handler_body}\n");
+            let source = std::ffi::CString::new(source).expect("no NUL in source");
+            py.run(&source, Some(&locals), Some(&locals))
+                .expect("python source must execute");
+            let handler: Py<PyAny> = locals
+                .get_item("handle")
+                .expect("dict lookup")
+                .expect("handle must be defined")
+                .unbind();
+            (handler, locals.unbind())
+        });
+        app.set_handler(handler);
+        (app, locals)
+    }
+
+    fn results_of(locals: &Py<PyDict>) -> Vec<Option<String>> {
+        Python::attach(|py| {
+            locals
+                .bind(py)
+                .get_item("results")
+                .expect("results key lookup")
+                .expect("results must be set")
+                .extract()
+                .expect("results must be a list of str/None")
+        })
+    }
+
+    /// `QuiAppActions::show_folder_dialog` called from inside a handler
+    /// opens the picker once that dispatch returns and hands the confirmed
+    /// directory to `on_result`.
+    #[test]
+    fn actions_show_folder_dialog_delivers_the_chosen_path_to_on_result() {
+        let root = folder_dialog_scratch("confirm");
+        let (mut app, locals) = app_with_dialog_handler(
+            "    if 'KeyPressed' in event:\n        actions.show_folder_dialog(on_result=results.append, initial_dir=root)",
+            &root,
+        );
+        app.driver.queue_dialog_events(
+            ['t', 'a', 'r', 'g']
+                .into_iter()
+                .map(|ch| key_event(Key::Char(ch)))
+                .chain([key_event(Key::Named(NamedKey::Enter))]),
+        );
+        app.push_key_event(u32::from('x')).expect("push key");
+        app.step().expect("step must not raise");
+
+        assert_eq!(
+            results_of(&locals),
+            vec![Some(root.join("targetdir").display().to_string())]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A cancelled picker calls `on_result(None)`, and an action
+    /// `on_result` queues applies within the same `step`.
+    #[test]
+    fn actions_show_folder_dialog_cancel_passes_none_and_flushes_follow_up_actions() {
+        let root = folder_dialog_scratch("cancel");
+        let (mut app, locals) = app_with_dialog_handler(
+            "    if 'KeyPressed' in event:\n        def done(path):\n            results.append(path)\n            actions.show_overlay('message_dialog', {'title': 'Picked', 'body': str(path), 'buttons': [{'id': 'ok', 'label': 'OK'}]})\n        actions.show_folder_dialog(on_result=done, initial_dir=root)",
+            &root,
+        );
+        app.driver
+            .queue_dialog_events([key_event(Key::Named(NamedKey::Escape))]);
+        app.push_key_event(u32::from('x')).expect("push key");
+        app.step().expect("step must not raise");
+
+        assert_eq!(results_of(&locals), vec![None]);
+        assert!(
+            app.driver.app().logic().engine.dialog_open(),
+            "the dialog on_result queued must be applied in the same step"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The file-open and file-save variants share the queue and deliver
+    /// their paths in the order they were queued.
+    #[test]
+    fn actions_file_dialogs_deliver_results_in_queue_order() {
+        let root = folder_dialog_scratch("files");
+        std::fs::write(root.join("report.txt"), "hi").expect("write report");
+        let (mut app, locals) = app_with_dialog_handler(
+            "    if 'KeyPressed' in event:\n        actions.show_file_open_dialog(on_result=results.append, initial_dir=root)\n        actions.show_file_save_dialog(on_result=results.append, initial_dir=root, initial_filename='out.csv')",
+            &root,
+        );
+        app.driver
+            .queue_dialog_events("report".chars().map(|ch| key_event(Key::Char(ch))).chain([
+                key_event(Key::Named(NamedKey::Enter)),
+                key_event(Key::Named(NamedKey::Enter)),
+            ]));
+        app.push_key_event(u32::from('x')).expect("push key");
+        app.step().expect("step must not raise");
+
+        assert_eq!(
+            results_of(&locals),
+            vec![
+                Some(root.join("report.txt").display().to_string()),
+                Some(root.join("out.csv").display().to_string()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A non-callable `on_result` raises `TypeError` from the queuing call
+    /// itself rather than failing later inside the flush.
+    #[test]
+    fn actions_show_folder_dialog_rejects_a_non_callable_on_result() {
+        let app = QuiApp::new(10, 10, None, None, false, None, None).expect("valid dimensions");
+        let actions = app.actions().expect("app is not poisoned");
+        Python::attach(|py| {
+            let not_callable = 5_i32.into_pyobject(py).expect("int").into_any().unbind();
+            let err = actions
+                .show_folder_dialog(py, not_callable, None, None)
+                .expect_err("a non-callable on_result must be rejected");
+            assert!(err.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+        });
+        assert!(app.driver.app().logic().dialog_queue.borrow().is_empty());
+    }
+
+    /// An exception raised by `on_result` surfaces from the `step` that
+    /// opened the picker.
+    #[test]
+    fn actions_show_folder_dialog_on_result_error_raises_from_step() {
+        let root = folder_dialog_scratch("error");
+        let (mut app, _locals) = app_with_dialog_handler(
+            "    if 'KeyPressed' in event:\n        def boom(_path):\n            raise ValueError('on_result failed')\n        actions.show_folder_dialog(on_result=boom, initial_dir=root)",
+            &root,
+        );
+        app.push_key_event(u32::from('x')).expect("push key");
+        let err = app.step().expect_err("on_result's exception must surface");
+        Python::attach(|py| {
+            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

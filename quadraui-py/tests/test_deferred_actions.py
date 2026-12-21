@@ -447,6 +447,115 @@ def test_choose_handler_escape_resolves_the_handler_to_none(tmp_path, monkeypatc
     assert resolved == [{"ChooseHandlerResolved": {"path": str(scratch), "handler": None}}]
 
 
+def test_show_folder_dialog_queued_from_a_handler_calls_on_result_with_the_chosen_dir(tmp_path):
+    # A direct `app.show_folder_dialog(...)` call from inside `on_event`
+    # raises `ReentrantCallError`; the actions handle queues the picker
+    # and hands the result to `on_result` once the dispatch returns.
+    (tmp_path / "targetdir").mkdir()
+    app = QuiApp(60, 20)
+    actions = app.actions()
+    results = []
+
+    def on_event(event):
+        if "KeyPressed" in event:
+            actions.show_folder_dialog(on_result=results.append, initial_dir=str(tmp_path))
+
+    app.set_handler(on_event)
+    app.queue_dialog_events(
+        [_key_char("t"), _key_char("a"), _key_char("r"), _key_char("g"), _key_enter()]
+    )
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+    assert results == [str(tmp_path / "targetdir")]
+
+
+def test_show_folder_dialog_cancelled_from_a_handler_calls_on_result_with_none(tmp_path):
+    app = QuiApp(60, 20)
+    actions = app.actions()
+    results = []
+
+    def on_event(event):
+        if "KeyPressed" in event:
+            actions.show_folder_dialog(on_result=results.append, initial_dir=str(tmp_path))
+
+    app.set_handler(on_event)
+    app.queue_dialog_events([_key_escape()])
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+    assert results == [None]
+
+
+def test_show_file_open_and_save_dialogs_queued_from_a_handler_report_in_order(tmp_path):
+    (tmp_path / "report.txt").write_text("hi")
+    app = QuiApp(60, 20)
+    actions = app.actions()
+    results = []
+
+    def on_event(event):
+        if "KeyPressed" in event:
+            actions.show_file_open_dialog(on_result=results.append, initial_dir=str(tmp_path))
+            actions.show_file_save_dialog(
+                on_result=results.append,
+                initial_dir=str(tmp_path),
+                initial_filename="out.csv",
+            )
+
+    app.set_handler(on_event)
+    app.queue_dialog_events([_key_char(ch) for ch in "report"] + [_key_enter(), _key_enter()])
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+    assert results == [str(tmp_path / "report.txt"), str(tmp_path / "out.csv")]
+
+
+def test_show_folder_dialog_on_result_can_queue_a_follow_up_action(tmp_path):
+    # An action queued by `on_result` applies in the same step, so a
+    # "picked X" dialog shows without waiting for another event.
+    app = QuiApp(60, 20)
+    actions = app.actions()
+
+    def done(path):
+        actions.show_overlay(
+            "message_dialog",
+            {"title": "Picked", "body": str(path), "buttons": [{"id": "ok", "label": "OK"}]},
+        )
+
+    def on_event(event):
+        if "KeyPressed" in event:
+            actions.show_folder_dialog(on_result=done, initial_dir=str(tmp_path))
+
+    app.set_handler(on_event)
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+    assert app.screen_contains("Picked")
+
+
+def test_show_folder_dialog_rejects_a_non_callable_on_result():
+    app = QuiApp(10, 10)
+    with pytest.raises(TypeError):
+        app.actions().show_folder_dialog(on_result=5)
+
+
+def test_show_folder_dialog_on_result_exception_raises_from_step(tmp_path):
+    app = QuiApp(60, 20)
+    actions = app.actions()
+
+    def boom(_path):
+        raise ValueError("on_result failed")
+
+    def on_event(event):
+        if "KeyPressed" in event:
+            actions.show_folder_dialog(on_result=boom, initial_dir=str(tmp_path))
+
+    app.set_handler(on_event)
+    app.push_key_event(ord("a"))
+    with pytest.raises(ValueError, match="on_result failed"):
+        app.run(1)
+
+
 def test_run_in_terminal_queued_from_a_handler_raises_when_headless():
     # Same headless-degrade contract as the direct `QuiApp.run_in_terminal`
     # call (`test_platform_services.py`): no `run_tui` session means no

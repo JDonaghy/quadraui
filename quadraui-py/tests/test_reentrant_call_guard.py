@@ -72,6 +72,9 @@ def _key_char(ch):
         ("begin_drag_out", (["/tmp/does-not-exist-quadraui-test"],)),
         ("end_power_save_block", (1,)),
         ("apply_on_quit", (1,)),
+        ("show_folder_dialog", ()),
+        ("show_file_open_dialog", ()),
+        ("show_file_save_dialog", ()),
     ],
 )
 def test_restricted_method_called_from_a_handler_raises_reentrant_call_error(method, args):

@@ -744,6 +744,101 @@ class App:
         self._registry.update(registry)
         return wire
 
+    # --- file / folder pickers -------------------------------------------------
+
+    def show_folder_dialog(
+        self,
+        title: Optional[str] = None,
+        initial_dir: Optional[str] = None,
+        *,
+        on_result: Optional[Callable[[Optional[str]], Any]] = None,
+    ) -> "Optional[asyncio.Future[Optional[str]]]":
+        """Opens the platform's directory picker (a `FolderPicker` overlay on
+        a terminal) and reports the chosen directory, or `None` on cancel.
+
+        Queues through `self.actions`, so it is safe from inside a node
+        callback (a `Button`'s `on_click`): the picker opens once that
+        callback returns. `on_result` is called with the result and may be
+        `async def`, the same shapes `confirm`'s `on_resolve` takes; with
+        `on_result` omitted this returns an `asyncio.Future` resolving to
+        the result instead (needs a running asyncio loop)."""
+        return self._queue_dialog(
+            lambda deliver: self.actions.show_folder_dialog(
+                on_result=deliver, title=title, initial_dir=initial_dir
+            ),
+            on_result,
+        )
+
+    def show_file_open_dialog(
+        self,
+        title: Optional[str] = None,
+        initial_dir: Optional[str] = None,
+        filters: Optional[Sequence[Tuple[str, Sequence[str]]]] = None,
+        *,
+        on_result: Optional[Callable[[Optional[str]], Any]] = None,
+    ) -> "Optional[asyncio.Future[Optional[str]]]":
+        """`show_folder_dialog` for picking an existing file. `filters` is a
+        list of `(label, [ext, ...])` pairs, e.g. `[("CSV", ["csv"])]`."""
+        return self._queue_dialog(
+            lambda deliver: self.actions.show_file_open_dialog(
+                on_result=deliver, title=title, initial_dir=initial_dir, filters=filters
+            ),
+            on_result,
+        )
+
+    def show_file_save_dialog(
+        self,
+        title: Optional[str] = None,
+        initial_dir: Optional[str] = None,
+        initial_filename: Optional[str] = None,
+        filters: Optional[Sequence[Tuple[str, Sequence[str]]]] = None,
+        *,
+        on_result: Optional[Callable[[Optional[str]], Any]] = None,
+    ) -> "Optional[asyncio.Future[Optional[str]]]":
+        """`show_folder_dialog` for picking a file to write;
+        `initial_filename` seeds the name field."""
+        return self._queue_dialog(
+            lambda deliver: self.actions.show_file_save_dialog(
+                on_result=deliver,
+                title=title,
+                initial_dir=initial_dir,
+                initial_filename=initial_filename,
+                filters=filters,
+            ),
+            on_result,
+        )
+
+    def _queue_dialog(
+        self,
+        queue: Callable[[Callable[[Optional[str]], None]], None],
+        on_result: Optional[Callable[[Optional[str]], Any]],
+    ) -> "Optional[asyncio.Future[Optional[str]]]":
+        """Shared tail of the three picker methods: `queue` hands a
+        delivery callback to the matching `QuiAppActions` method, which
+        either forwards to `on_result` (scheduled when `async def`) or
+        resolves the returned future."""
+        if on_result is not None:
+            callback = on_result
+
+            def _deliver(path: Optional[str]) -> None:
+                from quadraui import aio as _aio  # local import: avoids a cycle
+
+                task = _aio.schedule_callback(self._waker, callback, path)
+                if task is not None:
+                    self._track_pending(task)
+
+            queue(_deliver)
+            return None
+
+        future: "asyncio.Future[Optional[str]]" = asyncio.get_running_loop().create_future()
+
+        def _resolve_future(path: Optional[str]) -> None:
+            if not future.done():
+                future.set_result(path)
+
+        queue(_resolve_future)
+        return future
+
     # --- hot reload -----------------------------------------------------------
 
     def enable_hot_reload(
