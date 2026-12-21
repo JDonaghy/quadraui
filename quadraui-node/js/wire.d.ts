@@ -1455,11 +1455,14 @@ export interface PalettePreview {
 
 /** One `run_shell` activity-bar panel entry. */
 export interface PanelDefinitionDescriptor {
-  icon?: string | null;
+  icon?: PanelIconValue | null;
   id: string;
   title?: string | null;
   tooltip?: string | null;
 }
+
+/** A panel's activity-bar icon: a plain glyph/letter string, or an `Icon` dict such as `{"codicon": "database", "fallback": "D"}`. */
+export type PanelIconValue = string | Icon;
 
 /** A standalone masked single-line input. The value is held in plaintext; only painting masks it. */
 export interface PasswordInput {

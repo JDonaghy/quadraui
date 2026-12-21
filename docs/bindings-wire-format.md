@@ -648,6 +648,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`PaletteMode`](#wire-palettemode)
 - [`PalettePreview`](#wire-palettepreview)
 - [`PanelDefinitionDescriptor`](#wire-paneldefinitiondescriptor)
+- [`PanelIconValue`](#wire-paneliconvalue)
 - [`PasswordInput`](#wire-passwordinput)
 - [`PathPickerAction`](#wire-pathpickeraction)
 - [`PipelineEvent`](#wire-pipelineevent)
@@ -3472,10 +3473,17 @@ One `run_shell` activity-bar panel entry.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `icon` | `string \| null` | no |  |
+| `icon` | `PanelIconValue \| null` | no |  |
 | `id` | `string` | yes |  |
 | `title` | `string \| null` | no |  |
 | `tooltip` | `string \| null` | no |  |
+
+<a id="wire-paneliconvalue"></a>
+#### `PanelIconValue`
+
+A panel's activity-bar icon: a plain glyph/letter string, or an `Icon` dict such as `{"codicon": "database", "fallback": "D"}`.
+
+Alias for `string | Icon`.
 
 <a id="wire-passwordinput"></a>
 #### `PasswordInput`
