@@ -279,14 +279,16 @@ impl Document {
 
     /// Whether the committed history behind [`Self::undo`] isn't empty.
     /// Stays accurate while a [`Self::begin_undo_group`] is open: closing
-    /// a group only ever adds to this history, never removes from it, so
-    /// `true` here already guarantees [`Self::undo`] will succeed once
-    /// whatever's open closes.
+    /// a group only ever adds to this history, so `true` here already
+    /// guarantees [`Self::undo`] will succeed once the group closes.
     pub fn can_undo(&self) -> bool {
         self.undo.can_undo()
     }
 
-    /// [`Self::can_undo`]'s counterpart.
+    /// [`Self::can_undo`]'s counterpart. Unlike it, this can go stale
+    /// while a [`Self::begin_undo_group`] is open: if the group has
+    /// already edited the text, closing it records a new undo step, which
+    /// discards the redo history this reports on.
     pub fn can_redo(&self) -> bool {
         self.undo.can_redo()
     }
