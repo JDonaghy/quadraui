@@ -1258,13 +1258,17 @@ class DbClientApp:
             ],
             id="db:settings:form",
             has_focus=True,
-        )
-        buttons = Row(
-            Button("Save", id="db:settings:save", on_click=self.save_settings, size="content"),
-            Button("Cancel", id="db:settings:cancel", on_click=self.cancel_settings, size="content"),
+            label_position="Left",
+            label_align="End",
+            label_width=170 if self.pixel_host else 22,
             size="content",
         )
-        return Column(form, buttons)
+        buttons = [
+            Button("Cancel", id="db:settings:cancel", variant="Secondary", on_click=self.cancel_settings,
+                   size="content"),
+            Button("Save", id="db:settings:save", variant="Primary", on_click=self.save_settings, size="content"),
+        ]
+        return self.dialog_card("Settings", "Editor and results preferences.", form, buttons, width=560, height=340)
 
     # --- new connection ----------------------------------------------------------------
 
@@ -1405,7 +1409,13 @@ class DbClientApp:
             return StatusBar([status_segment(text, **kwargs)], [], id=id, size="content")
 
         def buttons(*specs: Tuple[str, str, Callable[[], None]]) -> Node:
-            return Row(*[Button(label, id=id, on_click=fn, size="content") for label, id, fn in specs], size="content")
+            last = len(specs) - 1
+            return Row(
+                *[Button(label, id=id, on_click=fn, size="content", variant="Primary" if i == last else "Secondary")
+                  for i, (label, id, fn) in enumerate(specs)],
+                gap=8 if self.pixel_host else 1,
+                size="content",
+            )
 
         def go(step: str) -> Callable[[], None]:
             return lambda: setattr(ex, "step", step)
@@ -1447,7 +1457,8 @@ class DbClientApp:
                          {"value": ex.progress_pct / 100, "label": f"Exporting... {ex.progress_pct}%"}),
             ]
             actions = buttons(("Done" if ex.progress_pct >= 100 else "Exporting...", "db:export:finish", self.finish_export))
-        return Column(line(" Export results ", "db:export:title", accent=True), *body, actions)
+        return self.dialog_card("Export results", "Write the current results to a file.", Column(*body),
+                                [actions], width=520, height=300)
 
     # --- menu bar, command center, palette ----------------------------------------
 
