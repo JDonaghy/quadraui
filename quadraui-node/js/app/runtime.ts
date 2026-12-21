@@ -1920,9 +1920,10 @@ export class App {
   }
 
   /**
-   * Opens a real native window. `width`/`height` request its initial size
-   * in the runner's native units: pass both or neither (one alone raises
-   * `InvalidDimensionsError`), and a zero in either keeps the runner's
+   * Opens a real native window. `width`/`height` are validated -- pass
+   * both or neither (one alone raises `InvalidDimensionsError`) -- but are
+   * not yet applied: no native runner (gtk, macOS, win) exposes an
+   * initial-size setter, so the window always opens at the runner's
    * default size.
    */
   startNative(

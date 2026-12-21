@@ -233,7 +233,12 @@ const TOOLBAR_BG: Color = { r: 45, g: 45, b: 45, a: 255 };
 /** `Style::toolbar_height`'s default, in portable pixels. */
 const TOOLBAR_PX_HEIGHT = 35;
 
-/** Initial native window size, in pixels: roomy enough for the sidebar, editor and results grid side by side. */
+/**
+ * Requested native window size, in pixels: roomy enough for the sidebar,
+ * editor and results grid side by side. `runNative` validates it but does
+ * not apply it yet -- no native runner takes an initial size -- so the
+ * window still opens at the runner's default size.
+ */
 const DB_CLIENT_NATIVE_WIDTH = 1280;
 const DB_CLIENT_NATIVE_HEIGHT = 800;
 
