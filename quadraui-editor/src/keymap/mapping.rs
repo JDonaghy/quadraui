@@ -298,6 +298,23 @@ impl MappingTable {
     /// (`gcc`) keeps extending `keys` while this returns
     /// [`Resolution::Pending`] and stops at [`Resolution::Matched`] or
     /// [`Resolution::None`].
+    ///
+    /// Compares each key press through [`shift_bit_matters`], not raw
+    /// equality: a real key press hands this a `shift` bit a backend has
+    /// already baked into the glyph (`K`, `#`, …), while an lhs parsed
+    /// from `"K"` has none, so comparing the bits verbatim would make an
+    /// uppercase-letter or shifted-symbol mapping unmatchable on every
+    /// real backend. See [`shift_bit_matters`]'s own doc.
+    ///
+    /// An exact match returns [`Resolution::Matched`] immediately, even
+    /// when some other entry's longer lhs also starts with `keys` (`g`
+    /// mapped exactly alongside `gcc` mapped separately): this never
+    /// waits to see whether the longer chord is about to complete the
+    /// way vim's own `timeoutlen` would. Which of several same-length
+    /// exact matches wins is moot — [`Self::add`] never leaves two
+    /// entries with the same `mode`+`lhs` — but when `keys` matches one
+    /// entry exactly while only prefixing another, the exact one wins
+    /// unconditionally regardless of scan order.
     pub fn resolve(&self, mode: MapMode, keys: &[(Key, Modifiers)]) -> Resolution {
         if keys.is_empty() {
             return Resolution::None;
@@ -307,10 +324,10 @@ impl MappingTable {
             if mapping.mode != mode && mapping.mode != MapMode::Any {
                 continue;
             }
-            if mapping.lhs == keys {
+            if key_sequences_match(&mapping.lhs, keys) {
                 return Resolution::Matched(mapping.rhs.clone());
             }
-            if mapping.lhs.len() > keys.len() && mapping.lhs[..keys.len()] == *keys {
+            if mapping.lhs.len() > keys.len() && key_sequence_starts_with(&mapping.lhs, keys) {
                 pending = true;
             }
         }
@@ -320,6 +337,58 @@ impl MappingTable {
             Resolution::None
         }
     }
+}
+
+/// Whether `mods.shift` on `key` carries information a real backend
+/// doesn't already fold into the glyph. TUI's own `normalise_char_shift`
+/// (`quadraui::tui::events`) sets `shift: true` on every uppercase
+/// letter by design, and GTK's `gdk_modifiers_to_quadraui` passes the
+/// physical Shift key straight through for every printable `Key::Char`
+/// (`#`, `$`, an uppercase letter, …) — in every one of those cases the
+/// character itself already says "this was typed with Shift", so the bit
+/// is redundant. It keeps meaning something when Ctrl/Alt/Cmd is also
+/// held (`<C-S-z>` redo needs to stay distinct from `<C-z>` undo) or on a
+/// non-printable [`Key::Named`] ([`NamedKey::Tab`] + shift is a chord a
+/// backend reports as its own `BackTab` key, not folded into a glyph).
+fn shift_bit_matters(key: &Key, mods: &Modifiers) -> bool {
+    !(matches!(key, Key::Char(_)) && !(mods.ctrl || mods.alt || mods.cmd))
+}
+
+/// `(key, mods)` equality for the purpose of matching a pressed key
+/// against a mapping's lhs: exact on everything except a redundant
+/// `shift` bit (see [`shift_bit_matters`]), which this ignores rather
+/// than compares, so `K` (lhs, parsed with `shift: false`) matches a
+/// real uppercase-`K` press (`shift: true`) and vice versa.
+fn key_press_matches(lhs: &(Key, Modifiers), pressed: &(Key, Modifiers)) -> bool {
+    if lhs.0 != pressed.0 {
+        return false;
+    }
+    let relevant = |mods: &Modifiers| Modifiers {
+        shift: shift_bit_matters(&lhs.0, mods) && mods.shift,
+        ..*mods
+    };
+    relevant(&lhs.1) == relevant(&pressed.1)
+}
+
+/// Whether `lhs` and `pressed` are the same length and
+/// [`key_press_matches`] on every position.
+fn key_sequences_match(lhs: &[(Key, Modifiers)], pressed: &[(Key, Modifiers)]) -> bool {
+    lhs.len() == pressed.len()
+        && lhs
+            .iter()
+            .zip(pressed)
+            .all(|(l, p)| key_press_matches(l, p))
+}
+
+/// Whether `pressed` is a (possibly equal-length) prefix of `lhs` under
+/// [`key_press_matches`] — [`MappingTable::resolve`]'s "still waiting for
+/// a longer chord" check.
+fn key_sequence_starts_with(lhs: &[(Key, Modifiers)], pressed: &[(Key, Modifiers)]) -> bool {
+    lhs.len() >= pressed.len()
+        && lhs
+            .iter()
+            .zip(pressed)
+            .all(|(l, p)| key_press_matches(l, p))
 }
 
 fn parse_table_line(line: &str) -> Result<Mapping, String> {
@@ -596,6 +665,83 @@ mod tests {
                 Resolution::Matched(Rhs::Ex("Keymaps".to_string()))
             );
         }
+    }
+
+    #[test]
+    fn an_uppercase_letter_lhs_matches_a_real_shifted_key_press() {
+        // `"n K :d"` parses its lhs as `(Char('K'), shift: false)` --
+        // there is no modifier notation in plain "K". A real backend
+        // (TUI's `normalise_char_shift`, GTK's `gdk_modifiers_to_quadraui`)
+        // reports an actual uppercase-K press as `(Char('K'), shift:
+        // true)`, and `resolve` must still match it.
+        let mut table = MappingTable::new();
+        table.add(MapMode::Normal, "K", ":d").unwrap();
+        let pressed = [(
+            Key::Char('K'),
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        )];
+        assert_eq!(
+            table.resolve(MapMode::Normal, &pressed),
+            Resolution::Matched(Rhs::Ex("d".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_shifted_symbol_lhs_matches_a_real_shifted_key_press() {
+        // Same shape as the uppercase-letter case, but for a symbol a
+        // US layout only produces with Shift held (`#`) -- GTK reports
+        // that keypress with `SHIFT_MASK` set even though the character
+        // itself already encodes it.
+        let mut table = MappingTable::new();
+        table.add(MapMode::Normal, "#", ":d").unwrap();
+        let pressed = [(
+            Key::Char('#'),
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        )];
+        assert_eq!(
+            table.resolve(MapMode::Normal, &pressed),
+            Resolution::Matched(Rhs::Ex("d".to_string()))
+        );
+    }
+
+    #[test]
+    fn shift_still_distinguishes_a_chord_that_also_holds_ctrl() {
+        // The redundant-shift rule only applies to a bare printable
+        // `Key::Char`: once Ctrl is also held, shift is the only thing
+        // telling `<C-S-z>` apart from `<C-z>`, so it must still compare
+        // exactly rather than being ignored.
+        let mut table = MappingTable::new();
+        table.add(MapMode::Normal, "<C-z>", ":undo").unwrap();
+        table.add(MapMode::Normal, "<C-S-z>", ":redo").unwrap();
+        let plain_ctrl_z = [(
+            Key::Char('z'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        )];
+        let ctrl_shift_z = [(
+            Key::Char('z'),
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+        )];
+        assert_eq!(
+            table.resolve(MapMode::Normal, &plain_ctrl_z),
+            Resolution::Matched(Rhs::Ex("undo".to_string()))
+        );
+        assert_eq!(
+            table.resolve(MapMode::Normal, &ctrl_shift_z),
+            Resolution::Matched(Rhs::Ex("redo".to_string()))
+        );
     }
 
     #[test]
