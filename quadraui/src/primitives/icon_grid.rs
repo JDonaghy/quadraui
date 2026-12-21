@@ -1253,6 +1253,13 @@ impl IconGrid {
     ) -> crate::Handled<IconGridEvent> {
         let target = target.min(self.max_scroll_row(layout));
         if target != layout.layout.resolved_scroll_offset {
+            // The selection this scroll moves away from was on screen
+            // when the user scrolled, so it is already followed: without
+            // this, a state first created by this scroll (a host keeps no
+            // state for a widget whose first `settle` changed nothing)
+            // would read the descriptor selection as app-moved on the
+            // next paint and `settle` would scroll straight back to it.
+            state.followed_selection = Some(self.selected_idx);
             state.scroll.set(&self.scroll_offset, target);
             cx.emit(crate::UiEvent::ScrollOffsetChanged {
                 widget: self.id,

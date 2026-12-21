@@ -431,6 +431,36 @@ fn wheel_scrolls_an_overflowing_grid_and_bubbles_at_the_limit() {
     assert_eq!(g.live(Some(&state)).scroll_offset, 0);
 }
 
+/// A host keeps no state for a widget whose first-frame `settle` changed
+/// nothing, so the state a wheel notch writes into is fresh. The next
+/// paint's `settle` must not mistake the untouched descriptor selection
+/// for one the app just moved and scroll back to it.
+#[test]
+fn settle_after_a_wheel_scroll_on_fresh_state_keeps_the_scroll() {
+    let g = grid(10);
+    let mut state = IconGridState::default();
+    let mut host = Host::default();
+    assert_eq!(
+        handle_at(
+            &g,
+            &mut state,
+            &mut host,
+            scroll_area(),
+            wheel(Point::new(5.0, 5.0), -1.0)
+        ),
+        Handled::Consumed
+    );
+    assert_eq!(g.live(Some(&state)).scroll_offset, 1);
+    let live = g.live(Some(&state)).into_owned();
+    let layout = layout_at(&live, scroll_area());
+    assert!(!Interactive::settle(&g, &mut state, &layout));
+    assert_eq!(
+        g.live(Some(&state)).scroll_offset,
+        1,
+        "the wheel's scroll must survive the next paint's settle"
+    );
+}
+
 #[test]
 fn a_forward_wheel_notch_never_moves_the_view_up_from_an_out_of_range_scroll() {
     // The app pinned `scroll_offset` past the row that keeps the
