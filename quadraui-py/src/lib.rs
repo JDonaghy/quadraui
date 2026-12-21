@@ -546,6 +546,13 @@ struct PyAppLogic {
     /// a queued action must be applied as a direct Rust call rather than
     /// through another `QuiApp` method call.
     deferred_actions: Rc<RefCell<VecDeque<DeferredAction>>>,
+    /// Paths queued by [`QuiAppActions::choose_handler`], drained by
+    /// [`flush_choose_handler_requests`] right after [`flush_deferred_actions`].
+    /// Kept separate from [`Self::deferred_actions`] rather than becoming
+    /// another [`DeferredAction`] variant: resolving a queued path needs
+    /// [`Self::handler`] to deliver the result, and `apply_deferred_action`
+    /// is backend-generic with no binding-specific callback to reach.
+    choose_handler_queue: Rc<RefCell<VecDeque<PathBuf>>>,
     /// Captured by [`AppLogic::setup`] off the live `backend` every runner
     /// hands it exactly once, synchronously, before returning
     /// (`TuiRunner::new`/`GtkRunner::new_with`/`MacRunner::new_with`/
@@ -1402,12 +1409,14 @@ impl AppLogic for PyAppLogic {
     /// `None` only for a `PyAppLogic` built outside that wrapper.
     ///
     /// Drains [`QuiAppActions`]'s deferred queue via
-    /// [`flush_deferred_actions`] right after dispatch, against this same
-    /// `backend` — whichever live [`Backend`] the caller (headless driver,
-    /// `run_tui`'s terminal, or `run_native`'s window) is driving — and
-    /// folds the result into the returned [`Reaction`] via [`Reaction::merge`]
-    /// so a queued action that actually applied something still gets its
-    /// repaint even when the handler itself returned `Continue`.
+    /// [`flush_deferred_actions`], then [`QuiAppActions::choose_handler`]'s
+    /// own queue via [`flush_choose_handler_requests`], right after
+    /// dispatch, against this same `backend` — whichever live [`Backend`]
+    /// the caller (headless driver, `run_tui`'s terminal, or `run_native`'s
+    /// window) is driving — and folds the result into the returned
+    /// [`Reaction`] via [`Reaction::merge`] so a queued action that
+    /// actually applied something still gets its repaint even when the
+    /// handler itself returned `Continue`.
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
         let reaction = match self.handler.as_ref() {
             None => Reaction::Continue,
@@ -1422,17 +1431,19 @@ impl AppLogic for PyAppLogic {
         };
         let reaction = reaction.merge(self.drive_hover_tooltip(backend));
         let applied = flush_deferred_actions(backend, self);
-        reaction.merge(if applied {
+        let applied_handler_choice = flush_choose_handler_requests(backend, self);
+        reaction.merge(if applied || applied_handler_choice {
             Reaction::Redraw
         } else {
             Reaction::Continue
         })
     }
 
-    /// Same [`flush_deferred_actions`] drain as [`Self::handle`] — a
-    /// deferred action can be queued from a `tick` callback too, since
-    /// `QuiApp::actions()` is obtained once and shared with whatever
-    /// callback the app registers, not just the event handler.
+    /// Same [`flush_deferred_actions`]/[`flush_choose_handler_requests`]
+    /// drain as [`Self::handle`] — a deferred action can be queued from a
+    /// `tick` callback too, since `QuiApp::actions()` is obtained once and
+    /// shared with whatever callback the app registers, not just the event
+    /// handler.
     fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
         let reaction = match self.on_tick.as_ref() {
             None => Reaction::Continue,
@@ -1449,7 +1460,8 @@ impl AppLogic for PyAppLogic {
         };
         let reaction = reaction.merge(self.drive_hover_tooltip(backend));
         let applied = flush_deferred_actions(backend, self);
-        reaction.merge(if applied {
+        let applied_handler_choice = flush_choose_handler_requests(backend, self);
+        reaction.merge(if applied || applied_handler_choice {
             Reaction::Redraw
         } else {
             Reaction::Continue
@@ -2977,6 +2989,9 @@ struct QuiAppActions {
     /// see that field's doc comment on [`QuiApp`] for why clipboard access
     /// never needs to go through `queue`.
     clipboard: Rc<RefCell<Option<TuiBackend>>>,
+    /// Shares [`PyAppLogic::choose_handler_queue`] — see
+    /// [`Self::choose_handler`]'s own doc.
+    choose_handler_queue: Rc<RefCell<VecDeque<PathBuf>>>,
 }
 
 #[pymethods]
@@ -3086,6 +3101,31 @@ impl QuiAppActions {
             PathBuf::from(path),
             handler_id.to_string(),
         ));
+        Ok(())
+    }
+
+    /// Queues `path` for the platform's "Open With… Other…" picker --
+    /// reentrant-safe counterpart to `QuiApp::choose_handler`, usable from
+    /// inside a registered handler where that blocking call raises the
+    /// "already borrowed" error [`QuiAppActions`]'s own doc describes.
+    ///
+    /// Returns immediately; unlike every other method here, the queued
+    /// path's result cannot be folded into [`flush_deferred_actions`]'s
+    /// own fire-and-forget [`DeferredAction`] application, since there is
+    /// no caller left by the time it applies to hand the chosen app back
+    /// to. Instead [`flush_choose_handler_requests`] resolves it against
+    /// the live backend right after this dispatch returns and delivers
+    /// the result to the registered handler itself, as a
+    /// `{"ChooseHandlerResolved": {"path": str, "handler": {"id": str,
+    /// "name": str, "is_default": bool} | None}}` event — `None` for
+    /// `handler` on cancel, same as `QuiApp::choose_handler`'s own `None`
+    /// return. A failing resolve (same failure modes as
+    /// [`Self::list_handlers`]) raises out of the `step`/`run` call that
+    /// triggers it instead of delivering an event for that path.
+    fn choose_handler(&self, path: &str) -> PyResult<()> {
+        self.choose_handler_queue
+            .borrow_mut()
+            .push_back(PathBuf::from(path));
         Ok(())
     }
 
@@ -3507,6 +3547,78 @@ fn flush_deferred_actions(backend: &mut dyn Backend, app_logic: &mut PyAppLogic)
         ) {
             record_error(&app_logic.pending_error, deferred_error_to_py(err));
         }
+    }
+    applied
+}
+
+/// Applies every path [`QuiAppActions::choose_handler`] queued: calls the
+/// blocking [`quadraui::PlatformServices::choose_handler`] against
+/// `backend` and delivers the result to `app_logic.handler`, if one is
+/// registered, as a `{"ChooseHandlerResolved": {"path": str, "handler":
+/// dict | None}}` event — the "next `step()`" that method's own doc
+/// promises, since this runs right after [`flush_deferred_actions`] in
+/// [`PyAppLogic::handle`]/[`PyAppLogic::tick`], themselves called from
+/// `step`/`run`/the `run_tui`/`run_native` pump loop.
+///
+/// Kept separate from [`flush_deferred_actions`]/[`DeferredAction`]
+/// because resolving a path needs `app_logic.handler` to deliver the
+/// result to, and `apply_deferred_action` is backend-generic with no
+/// binding-specific callback to reach — see
+/// [`PyAppLogic::choose_handler_queue`]'s own doc.
+///
+/// A failing [`quadraui::PlatformServices::choose_handler`] call, or a
+/// failure pythonizing/delivering its result, records an `InternalError`
+/// on `app_logic.pending_error` instead of delivering anything for that
+/// path, the same way [`flush_deferred_actions`] reports a failing
+/// backend/service call.
+///
+/// Returns whether anything was applied, so the caller can fold that into
+/// the [`Reaction`] it returns, the same way [`flush_deferred_actions`]'s
+/// return is.
+fn flush_choose_handler_requests(backend: &mut dyn Backend, app_logic: &mut PyAppLogic) -> bool {
+    let mut applied = false;
+    loop {
+        let path = app_logic.choose_handler_queue.borrow_mut().pop_front();
+        let Some(path) = path else { break };
+        applied = true;
+        let chosen = backend.services().choose_handler(&path);
+        Python::attach(|py| {
+            let chosen = match chosen {
+                Ok(chosen) => chosen,
+                Err(err) => {
+                    return record_error(
+                        &app_logic.pending_error,
+                        InternalError::new_err(format!("choose_handler: {err:?}")),
+                    );
+                }
+            };
+            let handler_value = match pythonize::pythonize(py, &chosen) {
+                Ok(value) => value,
+                Err(err) => {
+                    return record_error(
+                        &app_logic.pending_error,
+                        InternalError::new_err(format!("choose_handler: {err}")),
+                    );
+                }
+            };
+            let payload = PyDict::new(py);
+            let set = payload
+                .set_item("path", path.display().to_string())
+                .and_then(|()| payload.set_item("handler", handler_value));
+            if let Err(err) = set {
+                return record_error(&app_logic.pending_error, err);
+            }
+            let dict = PyDict::new(py);
+            if let Err(err) = dict.set_item("ChooseHandlerResolved", payload) {
+                return record_error(&app_logic.pending_error, err);
+            }
+            let Some(handler) = app_logic.handler.as_ref() else {
+                return;
+            };
+            if let Err(err) = handler.call1(py, (dict,)) {
+                record_error(&app_logic.pending_error, err);
+            }
+        });
     }
     applied
 }
@@ -3997,6 +4109,7 @@ impl QuiApp {
         Ok(QuiAppActions {
             queue: self.driver.app().logic().deferred_actions.clone(),
             clipboard: self.clipboard.clone(),
+            choose_handler_queue: self.driver.app().logic().choose_handler_queue.clone(),
         })
     }
 
@@ -7609,6 +7722,7 @@ def render():
             let actions = QuiAppActions {
                 queue: app_logic.deferred_actions.clone(),
                 clipboard: Rc::new(RefCell::new(None)),
+                choose_handler_queue: app_logic.choose_handler_queue.clone(),
             };
             let locals = PyDict::new(py);
             locals

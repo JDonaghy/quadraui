@@ -214,20 +214,22 @@ pub enum HitDetail {
     ScrollScrollbarThumb,
     /// Landed after a `Scroll`'s own scrollbar thumb (page-down/right zone).
     ScrollScrollbarTrackAfter,
-    /// Landed on row `index` of a `List`/`DataTable`/`TreeTable`/`TreeView`/`IconGrid`.
-    /// Built only for drag gestures (via [`widget_row_at`]); [`hit_test_painted`]
-    /// still reports [`Self::WidgetBody`] for clicks and hover.
+    /// Landed on row `index` of a
+    /// `List`/`DataTable`/`TreeTable`/`TreeTableModel`/`TreeView`/`IconGrid`.
+    /// Built only for drag gestures (via [`widget_row_at`]);
+    /// [`hit_test_painted`] still reports [`Self::WidgetBody`] for clicks
+    /// and hover.
     Row {
         index: usize,
     },
 }
 
-/// The row the absolute `point` lands on in a `ListView`/`DataTable`/
-/// `TreeTable`/`TreeView`/`IconGrid` painted at `area`, read from the
-/// widget's own `sub_regions` (which are widget-local, so `point` is shifted
-/// by `area`'s origin first); `None` for other widgets or non-row sub-parts
-/// (e.g. a `TreeView`'s scrollbar, or an `IconGrid` point that misses every
-/// tile).
+/// The row the absolute `point` lands on in a
+/// `ListView`/`DataTable`/`TreeTable`/`TreeTableModel`/`TreeView`/`IconGrid`
+/// painted at `area`, read from the widget's own `sub_regions` (which are
+/// widget-local, so `point` is shifted by `area`'s origin first); `None`
+/// for other widgets or non-row sub-parts (e.g. a `TreeView`'s scrollbar,
+/// or an `IconGrid` point that misses every tile).
 pub fn widget_row_at(
     widget: &dyn DynWidget,
     layout: &dyn quadraui::primitive::PrimitiveLayout,
@@ -245,7 +247,13 @@ pub fn widget_row_at(
     } else if widget.downcast_ref::<quadraui::DataTable>().is_some() {
         quadraui::primitives::data_table::DataTableSubPart::from_sub_target(sub)
             .and_then(quadraui::primitives::data_table::DataTableSubPart::row)
-    } else if widget.downcast_ref::<quadraui::TreeTable>().is_some() {
+    } else if widget.downcast_ref::<quadraui::TreeTable>().is_some()
+        || widget.downcast_ref::<quadraui::TreeTableModel>().is_some()
+    {
+        // `TreeTableModel::sub_regions` forwards straight to its
+        // flattened `TreeTable`'s own (`Interactive::sub_regions` in
+        // `compose::tree_table_controller`), so `sub` is encoded the
+        // identical way for either kind.
         quadraui::primitives::tree_table::TreeTableSubPart::from_sub_target(sub)
             .and_then(quadraui::primitives::tree_table::TreeTableSubPart::row)
     } else if widget.downcast_ref::<quadraui::TreeView>().is_some() {
@@ -633,6 +641,34 @@ mod tests {
         )
     }
 
+    fn two_row_tree_table_model() -> quadraui::TreeTableModel {
+        quadraui::TreeTableModel {
+            id: WidgetId::new("tree_table_model:drag"),
+            columns: vec![Column {
+                title: "Name".into(),
+                width: ColumnWidth::Flex(1.0),
+                align: ColumnAlign::Left,
+            }],
+            nodes: vec![
+                quadraui::TreeTableNodeData::leaf("alpha", vec![StyledText::plain("alpha")]),
+                quadraui::TreeTableNodeData::leaf("beta", vec![StyledText::plain("beta")]),
+            ],
+            selected_id: None,
+            selection_mode: Default::default(),
+            selected_ids: Vec::new(),
+            expanded: Vec::new(),
+            has_focus: true,
+            show_scrollbar: false,
+            bordered: false,
+            striped: false,
+            folders_first: false,
+            vim_keys: true,
+            sort: None,
+            sort_override: false,
+            items_window: None,
+        }
+    }
+
     fn two_row_tree() -> quadraui::TreeView {
         quadraui::TreeView {
             id: WidgetId::new("tree:drag"),
@@ -776,6 +812,31 @@ mod tests {
         let area = Rect::new(2.0, 7.0, 30.0, 10.0);
         let layout = Primitive::layout(&tree_table, &ctx, area);
         let widget: &dyn DynWidget = &tree_table;
+        let point = row_center(
+            widget,
+            &layout,
+            area,
+            quadraui::primitives::tree_table::TreeTableSubPart::Table(
+                quadraui::primitives::data_table::DataTableSubPart::Row(1),
+            )
+            .sub_target(),
+        );
+        assert_eq!(widget_row_at(widget, &layout, area, point), Some(1));
+    }
+
+    /// Same contract for a [`quadraui::TreeTableModel`] (the
+    /// `"tree_table_controller"` wire kind): its `sub_regions` forwards
+    /// straight to the `TreeTable` it flattens to, so the same
+    /// `TreeTableSubPart` decoding resolves a row on it too — this is the
+    /// kind every `quadraui.app.TreeTable()` node actually decodes into,
+    /// not [`TreeTable`] itself.
+    #[test]
+    fn widget_row_at_resolves_a_tree_table_models_own_row() {
+        let model = two_row_tree_table_model();
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let area = Rect::new(2.0, 7.0, 30.0, 10.0);
+        let layout = Primitive::layout(&model, &ctx, area);
+        let widget: &dyn DynWidget = &model;
         let point = row_center(
             widget,
             &layout,

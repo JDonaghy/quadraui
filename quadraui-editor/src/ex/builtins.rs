@@ -2,10 +2,13 @@
 //! `:g`/`:v`, `:noh`, `:set`, `:d`, `:m`, `:t`/`:co`, `:norm`, and
 //! `:earlier`/`:later`.
 
-use quadraui_text::{Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, Selections, TextBuffer};
-use quadraui_vim::{vim_regex, HostContext, VimEngine};
+use quadraui_text::{Edit, Effect, Pos, Range, Selections, TextBuffer};
+use quadraui_vim::vim_regex::{self, Compiled};
+use quadraui_vim::{HostContext, VimEngine};
 
 use crate::document::Document;
+use crate::keymap::mapping::parse_key_sequence;
+use crate::keymap::KeymapCommand;
 
 use super::command;
 use super::range::{self, LineRange};
@@ -28,38 +31,8 @@ pub fn global(
     state: &mut ExState,
     doc: &mut Document,
 ) -> Result<Vec<Effect>, String> {
-    let trimmed = args.trim_start();
-    let delim = trimmed
-        .chars()
-        .next()
-        .filter(|c| !c.is_alphanumeric())
-        .ok_or_else(|| "E148: Regular expression missing from global".to_string())?;
-    let body = &trimmed[delim.len_utf8()..];
-    let parts = split_delimited(body, delim, 2);
-    let pattern = parts.first().cloned().unwrap_or_default();
-    let subcmd = parts.get(1).cloned().unwrap_or_default();
-    let subcmd = subcmd.trim();
-
-    let pattern = if pattern.is_empty() {
-        state
-            .last_pattern
-            .clone()
-            .ok_or_else(|| "E35: No previous regular expression".to_string())?
-    } else {
-        pattern
-    };
-    state.last_pattern = Some(pattern.clone());
-
-    let compiled = vim_regex::compile_with_keyword_class(
-        &pattern,
-        false,
-        false,
-        false,
-        "",
-        None,
-        ("0-9A-Za-z_", "A-Za-z_"),
-        true,
-    )?;
+    let (compiled, subcmd) = parse_global(args, state)?;
+    let subcmd = subcmd.as_str();
 
     let whole_file = (0, doc.line_count().saturating_sub(1));
     let (start, end) = range::resolve_range(range, whole_file, state, doc)?;
@@ -101,6 +74,45 @@ pub fn global(
         effects.extend(sub_effects);
     }
     Ok(effects)
+}
+
+/// Parses `:g`/`:v`'s `/pattern/[cmd]` argument into the compiled pattern
+/// and the (trimmed) sub-command, recording the pattern as
+/// [`ExState::last_pattern`] — shared by the line ([`global`]) and host
+/// domain ([`super::domain`]) versions.
+pub(super) fn parse_global(args: &str, state: &mut ExState) -> Result<(Compiled, String), String> {
+    let trimmed = args.trim_start();
+    let delim = trimmed
+        .chars()
+        .next()
+        .filter(|c| !c.is_alphanumeric())
+        .ok_or_else(|| "E148: Regular expression missing from global".to_string())?;
+    let body = &trimmed[delim.len_utf8()..];
+    let parts = split_delimited(body, delim, 2);
+    let pattern = parts.first().cloned().unwrap_or_default();
+    let subcmd = parts.get(1).cloned().unwrap_or_default();
+
+    let pattern = if pattern.is_empty() {
+        state
+            .last_pattern
+            .clone()
+            .ok_or_else(|| "E35: No previous regular expression".to_string())?
+    } else {
+        pattern
+    };
+    state.last_pattern = Some(pattern.clone());
+
+    let compiled = vim_regex::compile_with_keyword_class(
+        &pattern,
+        false,
+        false,
+        false,
+        "",
+        None,
+        ("0-9A-Za-z_", "A-Za-z_"),
+        true,
+    )?;
+    Ok((compiled, subcmd.trim().to_string()))
 }
 
 /// `:noh[lsearch]` — clears the temporary "last search" highlight. This
@@ -183,9 +195,24 @@ pub fn earlier_later(doc: &mut Document, args: &str, earlier: bool) -> Result<Ve
 /// `:se[t] {option}[={value}] ...` — one or more space-separated option
 /// assignments/queries/toggles against [`HostContext`], the same struct a
 /// [`crate::keymap::VimKeymap`] drives its engine with.
+///
+/// `keymap` (alias `km`) is the one option that is not a [`HostContext`]
+/// field: which keymap drives a view belongs to the host, so each `keymap`
+/// token surfaces in order as an [`Effect::HostCommand`] carrying a
+/// [`KeymapCommand`]'s id — see [`keymap_token`].
 pub fn set_option(ctx: &mut HostContext, args: &str) -> Vec<Effect> {
     let mut effects = Vec::new();
     for token in args.split_whitespace() {
+        if let Some(result) = keymap_token(token) {
+            effects.push(match result {
+                Ok(cmd) => {
+                    let (name, args) = cmd.to_command();
+                    Effect::HostCommand(name.to_string(), args)
+                }
+                Err(message) => Effect::Message(message),
+            });
+            continue;
+        }
         match apply_set_token(ctx, token) {
             Ok(Some(message)) => effects.push(Effect::Message(message)),
             Ok(None) => {}
@@ -224,6 +251,29 @@ fn classify_token(token: &str) -> (&str, SetAction<'_>) {
         return (&token[..eq], SetAction::Assign(&token[eq + 1..]));
     }
     (token, SetAction::Default)
+}
+
+/// Maps one `:set` token naming the `keymap` option onto the
+/// [`KeymapCommand`] it requests; `None` when the token names some other
+/// option.
+///
+/// - `keymap=<name>` → [`KeymapCommand::Set`] (`vim`, or the app's default
+///   keymap name such as `vscode`/`excel`).
+/// - `keymap!` / `invkeymap` → [`KeymapCommand::Toggle`].
+/// - `keymap?` / bare `keymap` → [`KeymapCommand::Query`].
+/// - `keymap=` (empty value) and `nokeymap` are `E474`.
+fn keymap_token(token: &str) -> Option<Result<KeymapCommand, String>> {
+    let (name, action) = classify_token(token);
+    if !matches!(name, "keymap" | "km") {
+        return None;
+    }
+    Some(match action {
+        SetAction::Assign("") => Err("E474: Invalid argument: keymap=".to_string()),
+        SetAction::Assign(value) => Ok(KeymapCommand::Set(value.to_string())),
+        SetAction::Toggle => Ok(KeymapCommand::Toggle),
+        SetAction::Query | SetAction::Default => Ok(KeymapCommand::Query),
+        SetAction::SetBool(_) => Err("E474: Invalid argument: nokeymap".to_string()),
+    })
 }
 
 fn canonical_option_name(name: &str) -> Option<&'static str> {
@@ -397,8 +447,9 @@ fn last_line_of_block(dest: i64, span: i64) -> i64 {
 /// `:norm[al][!] {keys}` — replays `keys` as Normal-mode input, once per
 /// line in `range` (the current line alone when no range is given), each
 /// time starting a fresh [`VimEngine`] with the cursor at that line's
-/// column 0. `<Esc>`/`<CR>`/… angle-bracket notation is recognised for a
-/// small set of named keys; everything else is a literal character.
+/// column 0. Uses the same vim key notation as [`crate::keymap::mapping`]'s
+/// mapping lhs/rhs (`<Esc>`, `<C-r>`, …) — see
+/// [`crate::keymap::mapping::parse_key_sequence`].
 pub fn normal(
     range: &LineRange,
     args: &str,
@@ -443,42 +494,6 @@ pub fn normal(
     }
     doc.end_undo_group();
     Ok(effects)
-}
-
-fn parse_key_sequence(s: &str) -> Vec<(Key, Modifiers)> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '<' {
-            if let Some(offset) = chars[i..].iter().position(|&c| c == '>') {
-                let token: String = chars[i + 1..i + offset].iter().collect();
-                if let Some(named) = named_key(&token) {
-                    out.push((Key::Named(named), Modifiers::default()));
-                    i += offset + 1;
-                    continue;
-                }
-            }
-        }
-        out.push((Key::Char(chars[i]), Modifiers::default()));
-        i += 1;
-    }
-    out
-}
-
-fn named_key(token: &str) -> Option<NamedKey> {
-    match token.to_ascii_lowercase().as_str() {
-        "esc" | "escape" => Some(NamedKey::Escape),
-        "cr" | "enter" | "return" => Some(NamedKey::Enter),
-        "tab" => Some(NamedKey::Tab),
-        "bs" | "backspace" => Some(NamedKey::Backspace),
-        "del" | "delete" => Some(NamedKey::Delete),
-        "up" => Some(NamedKey::Up),
-        "down" => Some(NamedKey::Down),
-        "left" => Some(NamedKey::Left),
-        "right" => Some(NamedKey::Right),
-        _ => None,
-    }
 }
 
 /// Parses a `:m`/`:t` destination address — the same address grammar as a
@@ -608,6 +623,63 @@ mod tests {
 
         let effects = set_option(&mut ctx, "sw?");
         assert_eq!(effects, vec![Effect::Message("shiftwidth=2".to_string())]);
+    }
+
+    fn host(name: &str, args: &[&str]) -> Effect {
+        Effect::HostCommand(
+            name.to_string(),
+            args.iter().map(|a| a.to_string()).collect(),
+        )
+    }
+
+    #[test]
+    fn set_keymap_surfaces_the_keymap_command_ids() {
+        let mut ctx = HostContext::default();
+        assert_eq!(
+            set_option(&mut ctx, "keymap=vim"),
+            vec![host("keymap.set", &["vim"])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "km=excel"),
+            vec![host("keymap.set", &["excel"])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "keymap!"),
+            vec![host("keymap.toggle", &[])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "invkeymap"),
+            vec![host("keymap.toggle", &[])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "keymap?"),
+            vec![host("keymap.set", &[])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "keymap"),
+            vec![host("keymap.set", &[])]
+        );
+    }
+
+    #[test]
+    fn set_keymap_rejects_an_empty_value_and_the_no_form() {
+        let mut ctx = HostContext::default();
+        for token in ["keymap=", "nokeymap"] {
+            let effects = set_option(&mut ctx, token);
+            assert!(
+                matches!(effects.as_slice(), [Effect::Message(m)] if m.starts_with("E474")),
+                "{token}: {effects:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_keymap_mixes_with_ordinary_options_in_one_line() {
+        let mut ctx = HostContext::default();
+        let effects = set_option(&mut ctx, "sw=3 keymap=vim et");
+        assert_eq!(effects, vec![host("keymap.set", &["vim"])]);
+        assert_eq!(ctx.shiftwidth, 3);
+        assert!(ctx.expandtab);
     }
 
     #[test]

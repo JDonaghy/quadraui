@@ -629,6 +629,40 @@ reference.
 
 ---
 
+## `WhichKeyPopup` / `PendingKeysDisplay` / `HintLine` — `src/compose/learner_aids.rs`
+
+**Owns:** three display-only learner aids for an app with a modal keymap.
+`WhichKeyPopup` lists the valid next keys after a pending prefix (painted
+through `Completions`, never focused); `PendingKeysDisplay` shows the chord
+typed so far ("showcmd"); `HintLine` shows a one-line hint for the current
+mode (each a single-segment `StatusBar`). None interprets a keymap: the host
+looks hints up in its own `WhichKeyTable` (prefix → `KeyHint`s) and hands
+them over. Every widget is `enabled: false` by default.
+
+**Widget:** all three are `non_interactive!` — they emit no events. Paint each
+with `draw_dyn`; `visible()` says whether there is anything to show, and
+`WhichKeyPopup::place(...)` resolves the popup's cursor-anchored rect.
+
+**Smallest wiring:**
+
+```rust,ignore
+let mut table = WhichKeyTable::new();
+table.register("g", vec![KeyHint::new("gg", "go to first line")]);
+let mut which_key = WhichKeyPopup::new("whichkey");
+which_key.enabled = true;
+// after the host's own keymap sees a pending prefix:
+which_key.hints = table.hints_for(&pending).to_vec();
+if which_key.visible() {
+    let rect = which_key.place(anchor_x, anchor_y, lh, viewport, cw * 28.0, lh * 6.0);
+    backend.draw_dyn(rect, &which_key, &());
+}
+```
+
+**Example:** `examples/tui_learner_aids.rs` / `examples/gtk_learner_aids.rs`
+(`examples/common/learner_aids_demo.rs`).
+
+---
+
 ## Markdown → `StyledText` — `src/compose/markdown.rs`
 
 Not stateful: a conversion function, `render_markdown_to_styled(source,

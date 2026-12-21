@@ -3319,3 +3319,70 @@ keys follow the same rules in all three languages.
   `update`, not in any descriptor.
 - `AppLogic` stays for apps that need their own layout or hit-testing;
   `View` is a layer over it, not a replacement.
+
+## D-039 — Switching keymaps: `:set keymap=`, two command ids, no default TUI chord (issue #3580)
+
+**Status:** Decided; the ex form and command ids shipped 2026-12-20 in
+`quadraui-editor`. The status-bar indicator, the persisted startup
+keymap and the app-layer routing shipped 2026-12-20 in `quadraui`'s
+`app::EditorWidget`. The user mapping table is a separate follow-up.
+
+**Date:** 2026-12-20.
+
+### Question
+
+Apps that offer both a vim keymap and a default one (vimcode, quadpad,
+quadracalc) each switched in their own way, usually through one chord.
+What is the shared spelling, and which route works on every backend?
+
+### Decision
+
+- **Command ids.** `keymap.toggle` (no argument) flips between `vim` and
+  the app's default keymap. `keymap.set <name>` selects a keymap by name:
+  `vim`, or the app-defined default (`vscode`, `excel`, …). `keymap.set`
+  with no argument asks the host to report the current keymap. Apps put
+  both in the command palette and a View or Settings menu item.
+  `quadraui_editor::keymap::KeymapCommand` parses and resolves them; the
+  host builds the target `Box<dyn Keymap>` and calls `Editor::set_keymap`.
+- **Ex form.** `:set keymap=<name>` (alias `km`), toggle as `:set keymap!`
+  or `:set invkeymap`, query as `:set keymap?` or a bare `:set keymap`.
+  `quadraui-editor`'s `:set` built-in turns each into an
+  `Effect::HostCommand` carrying the command id above, so the ex form and
+  the palette reach the same code. `keymap=` (empty) and `nokeymap` are
+  `E474`.
+- **Persisted startup keymap.** Settings key `editor.keymap`
+  (`KEYMAP_SETTING_KEY`), value a keymap name. A runtime switch is
+  session-only and never rewrites it.
+  `EditorWidget::new_with_startup_keymap` applies the resolved value
+  once at launch (`vim`, or VS Code keys for anything else); an app with
+  another default keymap resolves the setting itself.
+- **Host routing.** The host passes every `Effect::HostCommand` that
+  `EditorWidget::update` returns, plus everything
+  `EditorWidget::take_host_commands` drains, to
+  `EditorWidget::apply_keymap_command`. That method switches between
+  `vim` and `vscode`, and answers a query by setting the widget's
+  message to `keymap=<name>`. `examples/common/editor_widget.rs` is the
+  reference integration.
+- **Status-bar indicator.** A status bar shows the active keymap's name
+  in brackets, followed for a modal keymap by its mode between dashes:
+  `[vim] -- Insert --`, `[vscode]`. `EditorWidget::keymap_indicator`
+  returns that segment, so a switch from any route is visible at once.
+- **Mode letters** for user key mappings: `n` normal, `i` insert, `v`
+  visual, `c` command line, and `a` for any keymap, so a mapping such as
+  `a <A-m> :set keymap!` also works from the default keymap.
+- **Default chord.** None on TUI. Any other default chord is an ordinary
+  mapping the user can unmap or replace, never the only route.
+
+### Why
+
+- On a terminal, Alt+m arrives as `Esc` then `m`, told apart only by
+  timing. In vim, `Esc` followed quickly by `m` (set a mark) is a normal
+  sequence, and SSH batching can merge the two into a spurious Alt+m that
+  flips the keymap. No default TUI binding may begin with `Esc`; the `:`
+  form is the reliable route there.
+- macOS Option composes characters (Option+M is `µ` on a US layout), and
+  Windows reports AltGr as Ctrl+Alt, so neither Option- nor Ctrl+Alt-based
+  defaults are portable. Excel-style apps must also avoid F4, F9 and F12.
+- Routing the ex form through the command ids keeps one implementation:
+  the keymap a view uses belongs to the host, not to the ex layer, which
+  only sees a `Document`.

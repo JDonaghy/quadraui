@@ -187,7 +187,7 @@ how to build from a clone to follow unreleased work.
   current backend can do. Where a terminal cannot do something (a tray
   icon, a native dialog) the backend degrades and says so, rather than
   silently doing nothing.
-- **Heavily tested.** Around 9,200 tests, including headless
+- **Heavily tested.** Around 9,300 tests, including headless
   paint-then-click round trips on all four backends, an end-to-end
   `TuiDriver` that drives real example apps through the event loop, and
   benchmarks for 100k-row tables and trees and a 4k-line editor.
@@ -215,7 +215,7 @@ TypeScript, by people comfortable with a pre-1.0 API.
 
 ## Status
 
-`0.22.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI and
+`0.23.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI and
 `@quadraui/node` on npm at the same minor version. The docs site tracks
 `develop`. Breaking changes are grouped
 into scheduled minor releases and recorded in `CHANGELOG.md`. What a `0.x`
@@ -261,7 +261,7 @@ tracker.
 
 ```toml
 [dependencies]
-quadraui = { version = "0.22", features = ["tui", "gtk"] }
+quadraui = { version = "0.23", features = ["tui", "gtk"] }
 ```
 
 **Python and Node.js** — `pip install quadraui` and
@@ -477,6 +477,7 @@ widget's own input handling lives in its `Interactive` impl, not here:
 | `MessageDialog` | Message and confirmation boxes. |
 | `ToastStackController` | Keyboard focus for actionable notifications. |
 | `HelpOverlay` | A context-sensitive key-binding help overlay. |
+| `WhichKeyPopup` / `PendingKeysDisplay` / `HintLine` | Opt-in learner aids for a modal keymap: the valid next keys after a pending prefix, the chord typed so far, and a per-mode hint line. |
 | `StatusBarInteraction` / `ToolbarHoverTracker` | Hover and press state for status-bar segments and toolbar buttons. |
 | `HoverTooltipTracker` | When a hover tooltip shows: hover delay, dismiss and auto-dismiss. |
 

@@ -39,7 +39,11 @@
 //! [`vim_regex`] and [`digraphs`] are self-contained utility modules ported
 //! from vimcode: Vim-pattern → Rust-`regex` translation and the Neovim
 //! default digraph table, neither of which needs [`VimEngine`] to be unit
-//! tested.
+//! tested. [`item_search`] is a third: the same `vim_regex` pattern
+//! semantics run over a host-owned flat sequence of non-text items
+//! (spreadsheet cells, table rows, tree labels) instead of a
+//! [`quadraui_text::TextBuffer`]'s lines, for a host with no buffer to
+//! plug into [`VimEngine`] at all.
 //!
 //! `/` and `?` collect their pattern a key at a time in Normal mode (ended
 //! by `<CR>`/`<Esc>`) in `search` (private), which also owns `n`/`N`/`*`/
@@ -77,6 +81,7 @@ mod addsub;
 pub mod digraphs;
 mod engine;
 mod insert;
+pub mod item_search;
 mod macros;
 mod marks;
 pub mod motion;

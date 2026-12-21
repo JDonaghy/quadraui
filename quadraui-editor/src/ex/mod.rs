@@ -12,9 +12,13 @@
 //! command).
 //!
 //! Built-ins: `:s` (via `quadraui-vim`'s `vim_regex`), `:g`/`:v`, `:noh`,
-//! `:set` (the options [`quadraui_vim::HostContext`] exposes), a bare
-//! `:<n>` (jump to line `n`), `:d`, `:m`, `:t`/`:co`, `:norm`, and
-//! `:earlier`/`:later` (step-count form only). An app
+//! `:set` (the options [`quadraui_vim::HostContext`] exposes, plus
+//! `keymap`, which surfaces as a [`crate::keymap::KeymapCommand`] id in an
+//! [`quadraui_text::Effect::HostCommand`] for the host to apply), a bare
+//! `:<n>` (jump to line `n`), `:d`, `:m`, `:t`/`:co`, `:norm`,
+//! `:earlier`/`:later` (step-count form only), and `:map`/`:unmap`/
+//! `:Keymaps` (see [`crate::keymap::mapping`] for the mapping table these
+//! three read and write — [`ExState::mappings`]). An app
 //! that wants fewer of them — a small SQL box accepting only `:w`/`:q`,
 //! say — shrinks [`ExState::builtins`] down from its default
 //! [`BuiltinSet::ALL`]; anything turned off falls through to
@@ -27,6 +31,12 @@
 //! are the host's own job to set from whatever cursor/selection it's
 //! driving before calling [`execute_line`].
 //!
+//! [`domain`] runs the same range grammar and dispatcher over a
+//! host-defined address domain instead of a document's lines — a grid's
+//! cells (`:A1:C10s/a/b/`, `:2,5d`, `:'<,'>sort`) — via
+//! [`execute_domain_line`]; the host supplies the address type and how
+//! `.`/`$`/`'<`/`'>` resolve.
+//!
 //! [`search`] is the companion piece for a `/`/`?`-style host prompt
 //! rather than a `:` command line: column-level (not just line-level,
 //! unlike [`range::LineRef::SearchForward`]) matching and wrapping
@@ -37,15 +47,21 @@ mod builtins;
 mod command;
 #[cfg(test)]
 mod corpus;
+pub mod domain;
 mod range;
 pub mod search;
 mod substitute;
 
 pub use command::execute_line;
+pub use domain::{
+    execute_domain_line, AddressSpace, DomainAddress, DomainRange, DomainRef, ExDomain,
+};
 pub use range::{Address, LineRange, LineRef};
 pub use search::{find_match, line_matches};
 
 use quadraui_vim::HostContext;
+
+use crate::keymap::mapping::MappingTable;
 
 /// Which of this crate's ex built-ins [`ExState`] will dispatch to.
 /// Anything not in the set falls through to [`crate::EditorHost`] exactly
@@ -82,6 +98,8 @@ impl BuiltinSet {
     /// module doc explains why the `[smhd]` wall-clock suffix and
     /// undofile persistence are out of scope).
     pub const UNDO_NAV: BuiltinSet = BuiltinSet(1 << 9);
+    /// `:map`/`:unmap`/`:Keymaps` — see [`crate::keymap::mapping`].
+    pub const MAP: BuiltinSet = BuiltinSet(1 << 10);
 
     /// Every built-in this crate implements — [`ExState`]'s default.
     pub const ALL: BuiltinSet = BuiltinSet(
@@ -94,7 +112,8 @@ impl BuiltinSet {
             | Self::MOVE.0
             | Self::COPY.0
             | Self::NORMAL.0
-            | Self::UNDO_NAV.0,
+            | Self::UNDO_NAV.0
+            | Self::MAP.0,
     );
     /// No built-ins at all — every ex command line surfaces to the host
     /// unexecuted (a bare range still just jumps nowhere and reports
@@ -154,6 +173,13 @@ pub struct ExState {
     /// Which built-ins [`execute_line`] will run — see [`BuiltinSet`].
     /// Defaults to [`BuiltinSet::ALL`].
     pub builtins: BuiltinSet,
+    /// The `:map`/`:unmap`/`:Keymaps`-maintained table of user key
+    /// mappings — see [`crate::keymap::mapping`]. Resolving a pressed key
+    /// against it (and, for a [`crate::keymap::mapping::Rhs::Keys`]
+    /// mapping, replaying its keys through the active keymap) is a
+    /// host's own job: this crate stores and edits the table, it doesn't
+    /// intercept input itself.
+    pub mappings: MappingTable,
 }
 
 impl ExState {
@@ -258,6 +284,30 @@ mod tests {
         // Substitute is still enabled, and unaffected by disabling delete.
         execute_line("s/a/x/", &mut doc, &mut state);
         assert_eq!(doc.text(), "x\nb");
+    }
+
+    #[test]
+    fn map_falls_through_to_the_host_when_its_builtin_is_disabled() {
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut state = ExState {
+            builtins: BuiltinSet::ALL.without(BuiltinSet::MAP),
+            ..ExState::new()
+        };
+        let effects = execute_line("map n K :d", &mut doc, &mut state);
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand(
+                "map".to_string(),
+                vec!["n".to_string(), "K".to_string(), ":d".to_string()]
+            )]
+        );
+        assert!(
+            state
+                .mappings
+                .get(crate::keymap::mapping::MapMode::Normal, "K")
+                .is_none(),
+            "disabled, :map should never reach the table"
+        );
     }
 
     #[test]

@@ -25,6 +25,11 @@
 //! - Click a sheet tab to switch to it — each tab is its own
 //!   independent sheet with its own cursor, selection, scroll position
 //!   and edits.
+//! - The "Notes" tab's inline editor runs through `quadraui-editor`'s
+//!   vim `Keymap` (`CellGrid::edit_keymap`) instead of the other tabs'
+//!   bespoke editor: F2 opens the cell in Normal mode, `i`/`a` insert,
+//!   `Esc` returns to Normal (a second `Esc` cancels), `cw`/`u`/`.` and
+//!   counts all work the same as a real vim buffer, single line.
 //! - The status bar reports the selection in A1 notation, plus the sum
 //!   of its numeric cells when the selection is small enough to be
 //!   worth adding up every frame.

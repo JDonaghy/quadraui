@@ -32,6 +32,15 @@
 //! `"Command"`/`"Search"` while either is open, so a status line built
 //! from it (see `examples/common/editor_widget.rs`) reflects the prompt
 //! with no special-casing of its own.
+//!
+//! [`EditorWidget::undo`]/[`EditorWidget::redo`]/[`EditorWidget::cut`]/
+//! [`EditorWidget::copy`]/[`EditorWidget::paste`]/
+//! [`EditorWidget::select_all`] act on the document and primary selection
+//! directly, independent of either keymap's own grammar for the same
+//! operation — a menu item or toolbar button calls one of these with no
+//! key to synthesize, where driving [`EditorWidget::update`] would need
+//! one that means the right thing in whichever keymap happens to be
+//! active.
 
 mod cmdline;
 mod keys;
@@ -41,9 +50,12 @@ use std::rc::Rc;
 
 use quadraui_editor::{execute_line, Document, DocumentId, EditorHost, VimKeymap, VsCodeKeymap};
 use quadraui_editor::{Editor as Session, ExState, Keymap, UndoKind, View as SessionView, ViewId};
+use quadraui_editor::{MapMode, Resolution, Rhs};
 #[cfg(feature = "syntax")]
 use quadraui_syntax::{Syntax, SyntaxLanguage};
-use quadraui_text::{Edit, Effect, Pos, Range, Selection, Selections};
+use quadraui_text::{
+    Edit, Effect, Key as TextKey, Modifiers as TextModifiers, Pos, Range, Selection, Selections,
+};
 
 use super::node::{widget, Node};
 use crate::behaviour::scroll::ensure_visible;
@@ -107,6 +119,10 @@ pub struct EditorWidget {
     /// [`EditorWidget::new`]/[`EditorWidget::from_session`]) just holds
     /// the only `Rc` there is.
     session: Rc<RefCell<Session>>,
+    /// The clipboard entry [`EditorWidget::copy`]/[`EditorWidget::cut`]
+    /// write and [`EditorWidget::paste`] reads; the keymap's own
+    /// clipboard effects reach the same entry through [`Host`].
+    clipboard: Clipboard,
     view: ViewId,
     highlighter: Option<Highlighter>,
     line_numbers: bool,
@@ -119,6 +135,11 @@ pub struct EditorWidget {
     /// leaves collecting a command line and wiring its result back into
     /// the session view's selections to the host; this is that wiring.
     ex_state: ExState,
+    /// A chord of [`ExState::mappings`]-candidate keys buffered across
+    /// calls while [`quadraui_editor::Resolution::Pending`] keeps it open
+    /// (a multi-key lhs like `gcc`) — see [`EditorWidget::dispatch_key`].
+    /// Empty the rest of the time.
+    pending_mapping_keys: Vec<(TextKey, TextModifiers)>,
     /// The pattern and direction the open or last-submitted `/`/`?`
     /// search used: what `n`/`N` repeat, and what keeps matches
     /// highlighted once the prompt has closed (vim's own `'hlsearch'`)
@@ -247,13 +268,63 @@ impl EditorInput {
 /// Collects the session's status messages and whatever `Effect::HostCommand`
 /// the keymap sent straight to the host rather than through the `:`
 /// command line.
+///
+/// It also answers the keymap's `Effect::ClipboardGet`/`ClipboardSet`
+/// through the widget's own clipboard, so a key-driven copy and the
+/// keymap-neutral [`EditorWidget::copy`]/[`EditorWidget::paste`] read
+/// and write one shared entry. The keymap reaches that entry only through
+/// those effects: VS Code's `Ctrl+C`/`Ctrl+X`/`Ctrl+V` do, while vim's
+/// plain `y`/`d`/`p` use the engine's own unnamed register and only its
+/// `"+`/`"*` yanks write here — so in vim the menu clipboard plays the
+/// system clipboard's part, not the unnamed register's.
 #[derive(Default)]
 struct Host {
     message: Option<String>,
     host_commands: Vec<(String, Vec<String>)>,
+    clipboard: Clipboard,
+}
+
+/// The widget's in-process clipboard entry: text plus whether it is
+/// vim's line-wise shape.
+type Clipboard = Rc<RefCell<Option<(String, bool)>>>;
+
+thread_local! {
+    /// One clipboard per live session `Rc`, so every widget aliasing a
+    /// session through [`EditorWidget::from_shared_session`] reads and
+    /// writes the same entry — the way they share the session's
+    /// registers. Keyed by a `Weak`, so a dropped session's entry is
+    /// pruned rather than kept alive. `Rc` is `!Send`, so every widget
+    /// over one session lives on one thread and this per-thread table
+    /// always sees all of them.
+    static SESSION_CLIPBOARDS: RefCell<Vec<(std::rc::Weak<RefCell<Session>>, Clipboard)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// The clipboard every widget over `session` shares, created on first
+/// use.
+fn session_clipboard(session: &Rc<RefCell<Session>>) -> Clipboard {
+    SESSION_CLIPBOARDS.with(|table| {
+        let mut table = table.borrow_mut();
+        table.retain(|(weak, _)| weak.strong_count() > 0);
+        let weak = Rc::downgrade(session);
+        if let Some((_, clip)) = table.iter().find(|(w, _)| w.ptr_eq(&weak)) {
+            return Rc::clone(clip);
+        }
+        let clip = Clipboard::default();
+        table.push((weak, Rc::clone(&clip)));
+        clip
+    })
 }
 
 impl EditorHost for Host {
+    fn clipboard_get(&mut self) -> Option<(String, bool)> {
+        self.clipboard.borrow().clone()
+    }
+
+    fn clipboard_set(&mut self, text: String, linewise: bool) {
+        *self.clipboard.borrow_mut() = Some((text, linewise));
+    }
+
     fn message(&mut self, text: String) {
         self.message = Some(text);
     }
@@ -315,6 +386,27 @@ impl EditorWidget {
         Self::new(id, text, Box::new(VsCodeKeymap::new(Default::default())))
     }
 
+    /// A session on `text`, starting with the vim keys
+    /// ([`Self::vim`]) when `startup_keymap` is
+    /// [`quadraui_editor::keymap::VIM_KEYMAP_NAME`] and with VS Code keys
+    /// ([`Self::vscode`]) for anything else — the shape an app resolves
+    /// its persisted [`quadraui_editor::keymap::KEYMAP_SETTING_KEY`]
+    /// setting into once at launch. Any value other than `"vim"`
+    /// (including an unset or misspelt one) starts with VS Code keys; an
+    /// app with a different default keymap (e.g. `"excel"`) resolves the
+    /// setting itself and builds its own `Box<dyn Keymap>` with
+    /// [`Self::new`]. A later runtime switch through
+    /// [`Self::apply_keymap_command`] (or [`Self::set_keymap`] directly)
+    /// only ever changes this session: it never writes the setting back,
+    /// so the next launch reads the same persisted value again.
+    pub fn new_with_startup_keymap(id: &str, text: &str, startup_keymap: &str) -> Self {
+        if startup_keymap == quadraui_editor::keymap::VIM_KEYMAP_NAME {
+            Self::vim(id, text)
+        } else {
+            Self::vscode(id, text)
+        }
+    }
+
     /// Shows `view` of an existing `session`, addressed as `id`. The
     /// widget owns `session` outright; see
     /// [`EditorWidget::from_shared_session`] for a second widget that
@@ -329,7 +421,8 @@ impl EditorWidget {
     /// own — the shared/Rc-based counterpart to
     /// [`EditorWidget::from_session`]. Get `session` from an existing
     /// widget's own [`EditorWidget::shared_session`] to build a second
-    /// widget over the same documents, registers and global marks: open
+    /// widget over the same documents, registers, global marks and
+    /// [`EditorWidget::clipboard`] entry: open
     /// a new [`quadraui_editor::Editor::new_view`] on the document the
     /// first widget already shows (a split view of one buffer) or pass
     /// the exact same [`ViewId`] back (two widgets rendering, and
@@ -345,6 +438,7 @@ impl EditorWidget {
     pub fn from_shared_session(id: &str, session: Rc<RefCell<Session>>, view: ViewId) -> Self {
         Self {
             id: WidgetId::new(id),
+            clipboard: session_clipboard(&session),
             session,
             view,
             highlighter: None,
@@ -352,12 +446,28 @@ impl EditorWidget {
             message: None,
             prompt: None,
             ex_state: ExState::new(),
+            pending_mapping_keys: Vec::new(),
             search: None,
             auto_prompt: true,
             host_commands: Vec::new(),
             #[cfg(feature = "syntax")]
             theme: Theme::default(),
         }
+    }
+
+    /// A [`Host`] wired to this widget's clipboard.
+    fn new_host(&self) -> Host {
+        Host {
+            clipboard: Rc::clone(&self.clipboard),
+            ..Host::default()
+        }
+    }
+
+    /// The widget's clipboard entry — the text [`Self::copy`]/[`Self::cut`]
+    /// (or the keymap's own copy/cut keys) last stored, and whether it is
+    /// vim's line-wise shape. `None` until something has been copied.
+    pub fn clipboard(&self) -> Option<(String, bool)> {
+        self.clipboard.borrow().clone()
     }
 
     /// A clone of this widget's session handle, to alias from a second
@@ -558,6 +668,24 @@ impl EditorWidget {
         self.session_view().map_or("", |v| v.keymap_name())
     }
 
+    /// The status-bar keymap indicator: the active keymap's name in
+    /// brackets, followed for a modal keymap by its mode between dashes —
+    /// `"[vim] -- Insert --"`, `"[vscode]"`. This is the mode-indicator
+    /// convention decision D-039 names: an app with a status bar shows
+    /// this segment (or its own rendering of [`Self::keymap_name`] and
+    /// [`Self::mode_label`] in the same shape), so a keymap switch through
+    /// [`Self::apply_keymap_command`] is visible at once. vim's empty
+    /// Normal-mode label reads `Normal`.
+    pub fn keymap_indicator(&self) -> String {
+        let name = self.keymap_name();
+        if name != quadraui_editor::keymap::VIM_KEYMAP_NAME {
+            return format!("[{name}]");
+        }
+        let mode = self.mode_label();
+        let mode = if mode.is_empty() { "Normal" } else { &mode };
+        format!("[{name}] -- {mode} --")
+    }
+
     /// The last status message the keymap reported.
     pub fn message(&self) -> Option<&str> {
         self.message.as_deref()
@@ -565,12 +693,95 @@ impl EditorWidget {
 
     /// Swaps the keymap, keeping the selections and closing whatever the
     /// outgoing keymap left open (a vim Insert session's undo group).
+    /// Drops any chord [`Self::pending_mapping_keys`] is mid-way through
+    /// buffering: it was resolved against the outgoing keymap's modes, and
+    /// replaying it through the new keymap would run keys it never saw
+    /// pressed.
     pub fn set_keymap(&mut self, keymap: Box<dyn Keymap>) {
-        let mut host = Host::default();
+        self.pending_mapping_keys.clear();
+        let mut host = self.new_host();
         self.session
             .borrow_mut()
             .set_keymap(&mut host, self.view, keymap);
         self.take_host(host);
+    }
+
+    /// Whether the active keymap is holding a document undo group open
+    /// across `handle_key` calls: only a vim Insert/Replace session does,
+    /// until its `<Esc>`. VS Code's keymap and any other keymap commit
+    /// each edit as it makes it.
+    fn has_open_insert_session(&self) -> bool {
+        self.keymap_name() == quadraui_editor::keymap::VIM_KEYMAP_NAME
+            && matches!(self.mode_label().as_str(), "Insert" | "Replace")
+    }
+
+    /// Closes an open vim Insert/Replace session
+    /// ([`Self::has_open_insert_session`]) so [`Document::undo`]/
+    /// [`Document::redo`], which both refuse while its undo group is
+    /// open, can act. It sends the session's own `<Esc>` straight to the
+    /// keymap, bypassing [`ExState::mappings`], so the same keymap
+    /// instance ends the session the way a user's `<Esc>` would: the
+    /// engine's registers, marks, search pattern, macros, `.` repeat and
+    /// host context all carry on, and the mode reads `"Normal"` again.
+    /// Any chord buffered in [`Self::pending_mapping_keys`] is dropped.
+    /// In every other state this does nothing at all.
+    fn close_open_group(&mut self) {
+        if !self.has_open_insert_session() {
+            return;
+        }
+        self.pending_mapping_keys.clear();
+        self.dispatch_key_to_keymap(
+            TextKey::Named(quadraui_text::NamedKey::Escape),
+            TextModifiers::default(),
+        );
+    }
+
+    /// Applies a `keymap.toggle` / `keymap.set` [`Effect::HostCommand`] to
+    /// this widget's own session, switching between the two keymaps this
+    /// crate ships (`"vim"` and `"vscode"`) through [`Self::set_keymap`] —
+    /// the reference integration decision D-039 asks every app wiring
+    /// `quadraui_editor::keymap::KeymapCommand` to copy. `name`/`args` are
+    /// the command id and arguments from [`Self::take_host_commands`], or
+    /// from an unhandled [`Effect::HostCommand`] [`Self::update`]/a
+    /// submitted `:` command line returned (the `:set keymap=` ex form
+    /// surfaces as the same command id — see
+    /// [`quadraui_editor::keymap::KeymapCommand::from_command`]).
+    ///
+    /// Returns the keymap now driving the view: switched for
+    /// [`quadraui_editor::keymap::KeymapCommand::Toggle`]/`Set`, unchanged
+    /// for `Query` (which also sets [`Self::message`] to
+    /// `keymap=<name>`, the report `:set keymap?` shows). Returns `None` when `name`/`args` isn't a keymap
+    /// command at all, or names a keymap this widget has no built-in for
+    /// (an app with its own third keymap, e.g. `"excel"`, parses
+    /// `name`/`args` with `KeymapCommand::from_command` itself and builds
+    /// its own `Box<dyn Keymap>` instead of calling this method).
+    ///
+    /// This only ever switches the running session — it never reads or
+    /// writes the persisted startup setting
+    /// ([`quadraui_editor::keymap::KEYMAP_SETTING_KEY`]), which an app
+    /// applies once at launch through [`Self::new_with_startup_keymap`].
+    pub fn apply_keymap_command(&mut self, name: &str, args: &[String]) -> Option<&'static str> {
+        use quadraui_editor::keymap::{KeymapCommand, VIM_KEYMAP_NAME};
+        const DEFAULT_KEYMAP: &str = "vscode";
+        let cmd = KeymapCommand::from_command(name, args)?;
+        let current = self.keymap_name();
+        let Some(target) = cmd.target(current, DEFAULT_KEYMAP) else {
+            // `KeymapCommand::Query`: report the current keymap as a
+            // status message, switching nothing.
+            self.message = Some(format!("keymap={current}"));
+            return Some(current);
+        };
+        match target {
+            VIM_KEYMAP_NAME => {
+                self.set_keymap(Box::new(VimKeymap::new(Default::default())));
+                Some(VIM_KEYMAP_NAME)
+            }
+            DEFAULT_KEYMAP => {
+                self.set_keymap(Box::new(VsCodeKeymap::new(Default::default())));
+                Some(DEFAULT_KEYMAP)
+            }
+            _ => None,
+        }
     }
 
     /// The node showing this editor. `message` wraps each input it
@@ -599,41 +810,40 @@ impl EditorWidget {
         let unhandled = match input.kind {
             InputKind::Key { key, mods } => {
                 if self.prompt.is_some() {
+                    self.pending_mapping_keys.clear();
                     return self.update_prompt(key, mods);
                 }
                 if let Some(kind) = self.prompt_trigger(&key, mods) {
+                    self.pending_mapping_keys.clear();
                     self.prompt = Some(Prompt::new(kind));
                     return Vec::new();
                 }
                 if let Some(forward) = self.repeat_search_key(&key, mods) {
+                    self.pending_mapping_keys.clear();
                     self.jump_to_match(forward);
                     self.scroll_to_cursor();
                     return Vec::new();
                 }
                 if let Some(undo) = self.vscode_history_step(&key, mods) {
-                    self.vscode_step_history(undo);
+                    self.pending_mapping_keys.clear();
+                    self.step_history(undo);
                     self.scroll_to_cursor();
                     return Vec::new();
                 }
-                let mut host = Host::default();
-                let effects = self.session.borrow_mut().handle_key(
-                    &mut host,
-                    self.view,
-                    key.into(),
-                    mods.into(),
-                );
-                self.take_host(host);
-                effects
+                self.dispatch_key(key, mods)
             }
             InputKind::Place { line, col, extend } => {
+                self.pending_mapping_keys.clear();
                 self.place_cursor(line, col, extend);
                 Vec::new()
             }
             InputKind::SelectWord { line, col, extend } => {
+                self.pending_mapping_keys.clear();
                 self.select_word(line, col, extend);
                 Vec::new()
             }
             InputKind::Scroll { lines } => {
+                self.pending_mapping_keys.clear();
                 self.scroll_by(lines);
                 return Vec::new();
             }
@@ -663,6 +873,91 @@ impl EditorWidget {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// Which [`MapMode`] a key press resolves against right now. Only a
+    /// vim-keymap session has the Normal/Insert/Visual states
+    /// `n`/`i`/`v` distinguish between: `VsCodeKeymap` never reports a
+    /// mode at all, so every key under it resolves against
+    /// [`MapMode::Any`] — the mode letter a non-modal mapping is meant to
+    /// use (see [`quadraui_editor::keymap::mapping`]'s own module doc).
+    /// Under vim, an empty [`EditorWidget::mode_label`] means the engine
+    /// hasn't reported one yet (a fresh session, before its first key) —
+    /// the same case [`EditorWidget::prompt_trigger`]/
+    /// [`EditorWidget::repeat_search_key`] already treat as Normal —
+    /// and `"Replace"` counts as Insert, vim's own `:map`/`:imap`
+    /// convention not distinguishing the two.
+    fn active_map_mode(&self) -> MapMode {
+        if self.keymap_name() != "vim" {
+            return MapMode::Any;
+        }
+        match self.mode_label().as_str() {
+            "" | "Normal" => MapMode::Normal,
+            "Insert" | "Replace" => MapMode::Insert,
+            label if label.starts_with("Visual") => MapMode::Visual,
+            _ => MapMode::Any,
+        }
+    }
+
+    /// Routes one key not already claimed by
+    /// [`EditorWidget::prompt_trigger`]/[`EditorWidget::repeat_search_key`]/
+    /// [`EditorWidget::vscode_history_step`]: resolves it against
+    /// [`ExState::mappings`] first, buffering a growing chord across
+    /// calls in [`Self::pending_mapping_keys`] while
+    /// [`Resolution::Pending`] keeps it open (a multi-key lhs like
+    /// `gcc`). [`Resolution::None`] replays the whole buffered sequence
+    /// straight through [`EditorWidget::dispatch_key_to_keymap`] — the
+    /// same keys the keymap would have seen one at a time had no table
+    /// ever been in the way — so a key with no mapping at all still
+    /// reaches it. [`Resolution::Matched`] runs the mapping instead of
+    /// touching the keymap directly.
+    fn dispatch_key(&mut self, key: Key, mods: Modifiers) -> Vec<Effect> {
+        let mode = self.active_map_mode();
+        let mut keys = std::mem::take(&mut self.pending_mapping_keys);
+        keys.push((key.into(), mods.into()));
+        match self.ex_state.mappings.resolve(mode, &keys) {
+            Resolution::None => keys
+                .into_iter()
+                .flat_map(|(key, mods)| self.dispatch_key_to_keymap(key, mods))
+                .collect(),
+            Resolution::Pending => {
+                self.pending_mapping_keys = keys;
+                Vec::new()
+            }
+            Resolution::Matched(rhs) => self.run_mapping_rhs(&rhs),
+        }
+    }
+
+    /// Runs one key straight through the session's active keymap,
+    /// bypassing [`ExState::mappings`] entirely — the one path
+    /// [`EditorWidget::dispatch_key`] and [`EditorWidget::run_mapping_rhs`]'s
+    /// own [`Rhs::Keys`] replay both use, so a mapping's `Keys` rhs can
+    /// never resolve into a second mapping (see
+    /// [`quadraui_editor::keymap::mapping`]'s own module doc for why
+    /// that's the rule every mapping here follows).
+    fn dispatch_key_to_keymap(&mut self, key: TextKey, mods: TextModifiers) -> Vec<Effect> {
+        let mut host = self.new_host();
+        let effects = self
+            .session
+            .borrow_mut()
+            .handle_key(&mut host, self.view, key, mods);
+        self.take_host(host);
+        effects
+    }
+
+    /// Carries out one [`Resolution::Matched`] mapping's rhs: an
+    /// [`Rhs::Ex`] line runs through [`EditorWidget::run_command_line`]
+    /// exactly as if the user had typed it at the `:` prompt; an
+    /// [`Rhs::Keys`] sequence replays through
+    /// [`EditorWidget::dispatch_key_to_keymap`], one key at a time.
+    fn run_mapping_rhs(&mut self, rhs: &Rhs) -> Vec<Effect> {
+        match rhs {
+            Rhs::Ex(line) => self.run_command_line(line),
+            Rhs::Keys(keys) => keys
+                .iter()
+                .flat_map(|(key, mods)| self.dispatch_key_to_keymap(key.clone(), *mods))
+                .collect(),
         }
     }
 
@@ -959,16 +1254,21 @@ impl EditorWidget {
     }
 
     /// Undoes (`undo`) or redoes one step of the document's history and
-    /// pulls the selections back inside the restored text — VS Code's own
-    /// `Ctrl-Z`/`Ctrl-Y`/`Ctrl-Shift-Z` path; see
-    /// [`Self::vscode_history_step`].
-    fn vscode_step_history(&mut self, undo: bool) {
+    /// pulls the selections back inside the restored text, reporting
+    /// whether there was a step to take — shared by
+    /// [`Self::vscode_history_step`]'s own key-driven `Ctrl-Z`/`Ctrl-Y`/
+    /// `Ctrl-Shift-Z` path and the keymap-neutral [`Self::undo`]/
+    /// [`Self::redo`]. Closes an open vim Insert/Replace session first
+    /// ([`Self::close_open_group`]), since [`Document::undo`]/
+    /// [`Document::redo`] both refuse while its undo group is open.
+    fn step_history(&mut self, undo: bool) -> bool {
         let Some(doc_id) = self.session_view().map(|v| v.document()) else {
-            return;
+            return false;
         };
+        self.close_open_group();
         let changed = {
             let Some(mut doc) = self.doc_mut(doc_id) else {
-                return;
+                return false;
             };
             if undo {
                 doc.undo()
@@ -982,7 +1282,7 @@ impl EditorWidget {
             } else {
                 "Already at newest change".into()
             });
-            return;
+            return false;
         }
         let last = self.line_count() - 1;
         let lens: Vec<usize> = (0..=last).map(|l| self.line_len(l)).collect();
@@ -995,6 +1295,7 @@ impl EditorWidget {
             sels.map(|sel| Selection::cursor(clamp(sel.head)));
             view.set_selections(sels);
         }
+        true
     }
 
     /// The gutter's width in cells: the line numbers plus one space.
@@ -1050,6 +1351,302 @@ impl EditorWidget {
             return 0;
         };
         (0..head.line).map(|l| self.line_len(l) + 1).sum::<usize>() + head.col
+    }
+
+    /// Undoes one step of the document's history, independent of the
+    /// active keymap — the same [`Document::undo`] vim's `u`/`Ctrl-R` and
+    /// VS Code's `Ctrl-Z` already reach (the latter through
+    /// [`Self::vscode_history_step`]'s own key-driven call into
+    /// [`Self::step_history`]), callable directly for a host's own
+    /// menu/toolbar with no key to synthesize. Returns whether there was
+    /// anything to undo; see [`Self::can_undo`] to check first.
+    pub fn undo(&mut self) -> bool {
+        let changed = self.step_history(true);
+        self.scroll_to_cursor();
+        changed
+    }
+
+    /// [`Self::undo`]'s counterpart; see [`Self::can_redo`] to check
+    /// first.
+    pub fn redo(&mut self) -> bool {
+        let changed = self.step_history(false);
+        self.scroll_to_cursor();
+        changed
+    }
+
+    /// Whether [`Self::undo`] has a step to take right now — for a host's
+    /// menu/toolbar to grey the action out instead of calling it and
+    /// getting a no-op (with its own "Already at oldest change" message).
+    pub fn can_undo(&self) -> bool {
+        self.session_view()
+            .and_then(|v| self.doc(v.document()))
+            .is_some_and(|d| d.can_undo())
+    }
+
+    /// [`Self::can_undo`]'s counterpart. While a vim Insert/Replace
+    /// session that has already edited the text is open, this can answer
+    /// `true` for a redo that [`Self::redo`] then reports as a no-op:
+    /// closing that session commits its edits as a new undo step, which
+    /// discards the redo history.
+    pub fn can_redo(&self) -> bool {
+        self.session_view()
+            .and_then(|v| self.doc(v.document()))
+            .is_some_and(|d| d.can_redo())
+    }
+
+    /// Replaces every selection with one spanning the whole document,
+    /// from its very start to its very end — independent of either
+    /// keymap's own "select all" grammar (VS Code's `Ctrl+A`; vim has
+    /// none built in), reachable with no key to synthesize.
+    pub fn select_all(&mut self) {
+        let last = self.line_count().saturating_sub(1);
+        let end = Pos::new(last, self.line_len(last));
+        if let Some(mut view) = self.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(Pos::new(0, 0), end)));
+        }
+    }
+
+    /// Copies the primary selection's text onto the session's in-process
+    /// clipboard (see [`Self::clipboard`]) —
+    /// independent of the active keymap: the same text a keymap-driven
+    /// `Ctrl-C`/vim `y` would leave there, reachable with no key to
+    /// synthesize. In vim's Visual modes this is the exact text the
+    /// engine's own `y` would yank (see [`Self::selected_text`]), not
+    /// [`Selection::range`]'s half-open span, which is one character
+    /// short of a Visual-mode selection's inclusive `head`. Acts on the
+    /// primary selection only — folding several selections' text into
+    /// one clipboard entry the way VS Code's own `Ctrl+C` does is that
+    /// keymap's own grammar, not this neutral path's. `false` (a no-op)
+    /// if the primary selection is a bare cursor, so there is nothing
+    /// selected to copy.
+    pub fn copy(&mut self) -> bool {
+        let Some((text, linewise)) = self.selected_text() else {
+            return false;
+        };
+        *self.clipboard.borrow_mut() = Some((text, linewise));
+        true
+    }
+
+    /// [`Self::copy`]'s text, then deletes it as one undo step — VS
+    /// Code's own `Ctrl+X`, reachable with no key to synthesize. `false`
+    /// (a no-op) under the same condition as [`Self::copy`].
+    pub fn cut(&mut self) -> bool {
+        let Some((text, linewise)) = self.selected_text() else {
+            return false;
+        };
+        let Some(view) = self.session_view() else {
+            return false;
+        };
+        let doc_id = view.document();
+        let ranges = self.visual_edit_ranges(&view);
+        drop(view);
+        let Some(start) = ranges.first().map(|r| r.start) else {
+            return false;
+        };
+        let deleted = if let Some(mut doc) = self.doc_mut(doc_id) {
+            doc.begin_undo_group();
+            let mut ok = true;
+            for range in &ranges {
+                if doc.apply(Edit::delete(*range)).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            doc.end_undo_group();
+            ok
+        } else {
+            false
+        };
+        if !deleted {
+            return false;
+        }
+        *self.clipboard.borrow_mut() = Some((text, linewise));
+        self.jump_to(start);
+        self.scroll_to_cursor();
+        true
+    }
+
+    /// Inserts the widget's clipboard text (see [`Self::clipboard`]) at the primary
+    /// cursor, replacing the primary selection first if it isn't a bare
+    /// cursor, as one undo step — VS Code's own `Ctrl+V`, reachable with
+    /// no key to synthesize, and the counterpart of [`Self::copy`]/
+    /// [`Self::cut`]. The selection it replaces is computed the same way
+    /// [`Self::cut`]'s deletion is, so pasting over a vim Visual-mode
+    /// selection clears the whole thing, inclusive `head` and all, rather
+    /// than leaving its last character behind. Over a vim Visual-line
+    /// selection it replaces the selected lines' content in place, as
+    /// vim's own `Vp` does: the pasted text takes their place as whole
+    /// lines (a line-wise entry's own trailing `\n` dropped, since the
+    /// replaced lines' line break stays), so neither the line after the
+    /// selection nor the one before it is joined onto the paste. `false`
+    /// (a no-op) if the clipboard is empty — nothing has been copied or
+    /// cut yet, through this path or a keymap's own, in the session's
+    /// lifetime.
+    pub fn paste(&mut self) -> bool {
+        let Some((text, linewise)) = self.clipboard() else {
+            return false;
+        };
+        if text.is_empty() {
+            return false;
+        }
+        let Some(view) = self.session_view() else {
+            return false;
+        };
+        let doc_id = view.document();
+        let line_kind = visual_kind(&view) == Some(SelectionKind::Line);
+        let (lo, hi) = ordered(*view.selections().primary());
+        let mut ranges = self.visual_edit_ranges(&view);
+        drop(view);
+        let mut insert = text.as_str();
+        if line_kind {
+            ranges = vec![Range::new(
+                Pos::new(lo.line, 0),
+                Pos::new(hi.line, self.line_len(hi.line)),
+            )];
+            if linewise {
+                insert = insert.strip_suffix('\n').unwrap_or(insert);
+            }
+        }
+        let Some(start) = ranges.first().map(|r| r.start) else {
+            return false;
+        };
+        let inserted = if let Some(mut doc) = self.doc_mut(doc_id) {
+            doc.begin_undo_group();
+            let mut deleted = true;
+            for range in &ranges {
+                if range.start != range.end && doc.apply(Edit::delete(*range)).is_err() {
+                    deleted = false;
+                    break;
+                }
+            }
+            let inserted =
+                deleted && (insert.is_empty() || doc.apply(Edit::insert(start, insert)).is_ok());
+            doc.end_undo_group();
+            inserted
+        } else {
+            false
+        };
+        if !inserted {
+            return false;
+        }
+        self.jump_to(if line_kind {
+            start
+        } else {
+            insert_end_pos(start, insert)
+        });
+        self.scroll_to_cursor();
+        true
+    }
+
+    /// The primary selection's text, and whether it is vim's line-wise
+    /// shape (for [`Self::copy`]/[`Self::cut`] to pass straight to
+    /// [`Self::clipboard`]) — `None` if it's a bare
+    /// cursor, so there's nothing to copy/cut.
+    ///
+    /// Outside vim's Visual modes this is exactly [`Selection::range`]'s
+    /// half-open span. In Visual/Visual-line/Visual-block mode it instead
+    /// matches what the vim engine's own `y` would put in a register
+    /// (`quadraui_vim::visual`'s own doc: "`head` names the *last*
+    /// selected character, not one past it"): Char includes the
+    /// selection's inclusive `head`; Visual-line always returns every
+    /// selected line in full, each ending in `\n` even when the selection
+    /// stops mid-line or the last selected line is the buffer's own last
+    /// (vim's linewise register convention, `:h linewise`); Visual-block
+    /// returns each row's own inclusive-column slice, newline-joined —
+    /// its characters, not a register shape a flat clipboard can carry
+    /// back as a column on paste.
+    fn selected_text(&self) -> Option<(String, bool)> {
+        let view = self.session_view()?;
+        let kind = visual_kind(&view);
+        let (lo, hi) = ordered(*view.selections().primary());
+        let ranges = self.visual_edit_ranges(&view);
+        drop(view);
+        if kind == Some(SelectionKind::Line) {
+            let mut out = String::new();
+            for line in lo.line..=hi.line {
+                out.push_str(&self.line_text(line));
+                out.push('\n');
+            }
+            return Some((out, true));
+        }
+        if ranges.iter().all(|r| r.start == r.end) && kind != Some(SelectionKind::Block) {
+            return None;
+        }
+        let rows: Vec<String> = ranges.iter().map(|r| self.text_of_range(*r)).collect();
+        Some((rows.join("\n"), false))
+    }
+
+    /// The buffer range(s) [`Self::cut`]/[`Self::paste`] edit for `view`'s
+    /// current primary selection — [`Self::selected_text`]'s own
+    /// per-[`SelectionKind`] span, minus the text, since an edit needs a
+    /// [`Range`] rather than a copy of what it covers. Always at least one
+    /// range; a Visual-block selection returns one per row, each on its
+    /// own line, so deleting them in any order never moves another's
+    /// `Pos`.
+    fn visual_edit_ranges(&self, view: &SessionView) -> Vec<Range> {
+        let sel = *view.selections().primary();
+        let Some(kind) = visual_kind(view) else {
+            return vec![sel.range()];
+        };
+        let (lo, hi) = ordered(sel);
+        match kind {
+            SelectionKind::Char => {
+                let end_col = (hi.col + 1).min(self.line_len(hi.line));
+                vec![Range::new(lo, Pos::new(hi.line, end_col))]
+            }
+            SelectionKind::Line => {
+                let last = self.line_count().saturating_sub(1);
+                let range = if hi.line < last {
+                    Range::new(Pos::new(lo.line, 0), Pos::new(hi.line + 1, 0))
+                } else if lo.line > 0 {
+                    Range::new(
+                        Pos::new(lo.line - 1, self.line_len(lo.line - 1)),
+                        Pos::new(hi.line, self.line_len(hi.line)),
+                    )
+                } else {
+                    Range::new(
+                        Pos::new(lo.line, 0),
+                        Pos::new(hi.line, self.line_len(hi.line)),
+                    )
+                };
+                vec![range]
+            }
+            SelectionKind::Block => {
+                let (lo_col, hi_col) = (lo.col.min(hi.col), lo.col.max(hi.col));
+                (lo.line..=hi.line)
+                    .map(|line| {
+                        let len = self.line_len(line);
+                        let start = lo_col.min(len);
+                        let end = (hi_col + 1).min(len).max(start);
+                        Range::new(Pos::new(line, start), Pos::new(line, end))
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// The text a half-open [`Range`] spans, lines joined with `\n`.
+    fn text_of_range(&self, range: Range) -> String {
+        if range.start.line == range.end.line {
+            let line = self.line_text(range.start.line);
+            return line
+                .chars()
+                .skip(range.start.col)
+                .take(range.end.col - range.start.col)
+                .collect();
+        }
+        let mut out: String = self
+            .line_text(range.start.line)
+            .chars()
+            .skip(range.start.col)
+            .collect();
+        for line in (range.start.line + 1)..range.end.line {
+            out.push('\n');
+            out.push_str(&self.line_text(line));
+        }
+        out.push('\n');
+        out.extend(self.line_text(range.end.line).chars().take(range.end.col));
+        out
     }
 
     /// Sets the view's known viewport size directly — for a host that
@@ -1601,6 +2198,18 @@ enum CharClass {
     Other,
 }
 
+/// Where the cursor lands after inserting `text` at `pos` — the end of
+/// the inserted text itself, used by [`EditorWidget::paste`] since
+/// applying an [`Edit::insert`] moves nothing but the buffer: past
+/// `text`'s last `'\n'` the column starts fresh at `0` on the new line
+/// that newline opened; with none, it continues from `pos.col`.
+fn insert_end_pos(pos: Pos, text: &str) -> Pos {
+    match text.rsplit_once('\n') {
+        Some((_, after)) => Pos::new(pos.line + text.matches('\n').count(), after.chars().count()),
+        None => Pos::new(pos.line, pos.col + text.chars().count()),
+    }
+}
+
 fn char_class(c: char) -> CharClass {
     if c.is_whitespace() {
         CharClass::Space
@@ -1647,6 +2256,18 @@ fn visual_kind(view: &SessionView) -> Option<SelectionKind> {
     }
 }
 
+/// `sel`'s endpoints sorted so the first `Pos` returned is never after the
+/// second — vim's own Visual-selection convention, where `head` can land
+/// on either side of `anchor` (unlike [`Selection::range`]'s fixed
+/// anchor-then-head order).
+fn ordered(sel: Selection) -> (Pos, Pos) {
+    if sel.anchor <= sel.head {
+        (sel.anchor, sel.head)
+    } else {
+        (sel.head, sel.anchor)
+    }
+}
+
 /// The primitive's inclusive selection for `sel`, or `None` for a bare
 /// cursor outside vim's Visual modes.
 fn selection_of(
@@ -1654,11 +2275,7 @@ fn selection_of(
     visual: Option<SelectionKind>,
     line_len: impl Fn(usize) -> usize,
 ) -> Option<EditorSelection> {
-    let (start, end) = if sel.anchor <= sel.head {
-        (sel.anchor, sel.head)
-    } else {
-        (sel.head, sel.anchor)
-    };
+    let (start, end) = ordered(*sel);
     if let Some(kind) = visual {
         let (start_col, end_col) = match kind {
             SelectionKind::Block => (start.col.min(end.col), start.col.max(end.col)),
@@ -2354,12 +2971,594 @@ mod tests {
     }
 
     #[test]
+    fn select_all_spans_the_whole_document_regardless_of_keymap() {
+        for mut ed in [
+            EditorWidget::vim("e", "ab\ncde"),
+            EditorWidget::vscode("e", "ab\ncde"),
+        ] {
+            ed.select_all();
+            let primary = *ed.selections().expect("view").primary();
+            assert_eq!(primary.anchor, Pos::new(0, 0));
+            assert_eq!(primary.head, Pos::new(1, 3));
+        }
+    }
+
+    #[test]
+    fn undo_redo_act_without_either_keymaps_own_binding() {
+        let mut ed = EditorWidget::vscode("e", "hello");
+        assert!(!ed.can_undo());
+        ed.place_cursor(0, 5, false);
+        ed.update(EditorInput::key(Key::Char('x'), Modifiers::default()));
+        assert_eq!(ed.text(), "hellox");
+        assert!(ed.can_undo());
+        assert!(!ed.can_redo());
+
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "hello");
+        assert!(!ed.can_undo());
+        assert!(ed.can_redo());
+
+        assert!(ed.redo());
+        assert_eq!(ed.text(), "hellox");
+        assert!(!ed.can_redo(), "already at the newest change");
+    }
+
+    #[test]
+    fn undo_with_nothing_to_undo_is_a_reported_no_op() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        assert!(!ed.can_undo());
+        assert!(!ed.undo(), "nothing to undo yet");
+        assert_eq!(ed.text(), "hello");
+    }
+
+    #[test]
+    fn undo_closes_an_open_vim_insert_session_instead_of_no_opping() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.update(EditorInput::key(Key::Char('i'), Modifiers::default()));
+        ed.update(EditorInput::key(Key::Char('x'), Modifiers::default()));
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        ));
+        assert_eq!(ed.text(), "xhello");
+        assert_eq!(ed.mode_label(), "Normal");
+
+        // Re-opening the session leaves the first edit's undo step already
+        // committed, so `can_undo` answering `true` here is accurate: the
+        // open session itself never removes history, only `undo` without
+        // this fix would still refuse to act on it.
+        ed.update(EditorInput::key(Key::Char('i'), Modifiers::default()));
+        assert_eq!(ed.mode_label(), "Insert", "a second session is open");
+        assert!(ed.can_undo());
+
+        assert!(ed.undo(), "undo closes the open group itself first");
+        assert_eq!(ed.text(), "hello");
+        assert_eq!(
+            ed.mode_label(),
+            "Normal",
+            "the session ends through the keymap's own <Esc>"
+        );
+        assert_eq!(ed.keymap_indicator(), "[vim] -- Normal --");
+
+        assert!(ed.redo());
+        assert_eq!(ed.text(), "xhello");
+    }
+
+    #[test]
+    fn redo_closes_an_open_vim_insert_session_instead_of_no_opping() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.update(EditorInput::key(Key::Char('i'), Modifiers::default()));
+        ed.update(EditorInput::key(Key::Char('z'), Modifiers::default()));
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        ));
+        assert_eq!(ed.text(), "zhello");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "hello");
+
+        // Same as the undo case, but for the redo side: the still-pending
+        // redo step predates this freshly opened session, so `can_redo`
+        // stays accurate through it.
+        ed.update(EditorInput::key(Key::Char('i'), Modifiers::default()));
+        assert_eq!(ed.mode_label(), "Insert");
+        assert!(ed.can_redo());
+
+        assert!(ed.redo(), "redo closes the newly open group itself first");
+        assert_eq!(ed.text(), "zhello");
+    }
+
+    #[test]
+    fn undo_closing_an_edited_vim_insert_session_keeps_its_dot_repeat() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.update(EditorInput::key(Key::Char('i'), Modifiers::default()));
+        ed.update(EditorInput::key(Key::Char('x'), Modifiers::default()));
+        assert_eq!(ed.text(), "xhello");
+
+        // The menu Undo commits the open session's `x` and undoes it.
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "hello");
+        assert_eq!(ed.mode_label(), "Normal");
+
+        // The same engine ended the session, so `.` repeats its insert.
+        ed.update(key('.'));
+        assert_eq!(ed.text(), "xhello");
+    }
+
+    #[test]
+    fn undo_in_vim_normal_mode_keeps_the_engines_registers_and_dot_repeat() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.update(key('x'));
+        assert_eq!(ed.text(), "ello");
+
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "hello");
+
+        ed.update(key('.'));
+        assert_eq!(ed.text(), "ello", "`.` still repeats the last change");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "hello");
+
+        ed.update(key('p'));
+        assert_eq!(ed.text(), "hhello", "`x`'s register survives the undo");
+    }
+
+    #[test]
+    fn undo_in_vim_normal_mode_keeps_the_hosts_keymap_context() {
+        let mut ctx = quadraui_editor::keymap::VimHostContext::default();
+        ctx.shiftwidth = 2;
+        ctx.expandtab = true;
+        let mut ed = EditorWidget::new("e", "a", Box::new(VimKeymap::new(ctx)));
+        ed.update(key('>'));
+        ed.update(key('>'));
+        assert_eq!(ed.text(), "  a");
+
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "a");
+        assert!(ed.redo());
+        assert!(ed.undo());
+
+        ed.update(key('>'));
+        ed.update(key('>'));
+        assert_eq!(ed.text(), "  a", "shiftwidth 2 survives undo/redo");
+    }
+
+    #[test]
+    fn vscode_ctrl_z_keeps_the_hosts_keymap_context() {
+        let mut ctx = quadraui_editor::keymap::VsCodeHostContext::default();
+        ctx.indent_size = 2;
+        ctx.insert_spaces = true;
+        let mut ed = EditorWidget::new("e", "a", Box::new(VsCodeKeymap::new(ctx)));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        ed.update(EditorInput::key(Key::Char(']'), ctrl));
+        assert_eq!(ed.text(), "  a");
+
+        ed.update(EditorInput::key(Key::Char('z'), ctrl));
+        assert_eq!(ed.text(), "a");
+        assert!(ed.redo());
+        assert!(ed.undo());
+        assert_eq!(ed.keymap_name(), "vscode");
+
+        ed.update(EditorInput::key(Key::Char(']'), ctrl));
+        assert_eq!(ed.text(), "  a", "indent_size 2 survives Ctrl-Z");
+    }
+
+    #[test]
+    fn copy_cut_paste_round_trip_the_primary_selection_through_the_menu_actions() {
+        let mut ed = EditorWidget::vscode("e", "hello world");
+        // A bare cursor has nothing to copy or cut.
+        assert!(!ed.copy());
+        assert!(!ed.cut());
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 5),
+            )));
+        }
+        assert!(ed.copy());
+        assert_eq!(ed.text(), "hello world", "copy never mutates the buffer");
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 6),
+                Pos::new(0, 11),
+            )));
+        }
+        assert!(ed.cut());
+        assert_eq!(
+            ed.text(),
+            "hello ",
+            "cut removes the selection, overwriting the earlier copy's clipboard entry"
+        );
+
+        assert!(ed.paste());
+        assert_eq!(
+            ed.text(),
+            "hello world",
+            "paste inserts the clipboard text cut left behind"
+        );
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(
+            primary.head,
+            Pos::new(0, "hello world".len()),
+            "the cursor lands right after the pasted text"
+        );
+    }
+
+    #[test]
+    fn menu_actions_and_keymap_clipboard_keys_share_one_clipboard() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut ed = EditorWidget::vscode("e", "hello world");
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 5),
+            )));
+        }
+        ed.update(EditorInput::key(Key::Char('c'), ctrl));
+        assert_eq!(
+            ed.clipboard(),
+            Some(("hello".to_string(), false)),
+            "a key-driven Ctrl+C lands in the widget's clipboard"
+        );
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 6),
+                Pos::new(0, 11),
+            )));
+        }
+        assert!(ed.copy());
+        ed.place_cursor(0, 0, false);
+        ed.update(EditorInput::key(Key::Char('v'), ctrl));
+        assert_eq!(
+            ed.text(),
+            "worldhello world",
+            "a key-driven Ctrl+V pastes what the menu's copy stored"
+        );
+    }
+
+    #[test]
+    fn paste_replaces_an_active_selection_as_one_undo_step() {
+        let mut ed = EditorWidget::vim("e", "one two");
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 3),
+            )));
+        }
+        assert!(ed.cut());
+        assert_eq!(ed.text(), " two");
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 1),
+                Pos::new(0, 4),
+            )));
+        }
+        assert!(ed.paste());
+        assert_eq!(
+            ed.text(),
+            " one",
+            "paste deletes the selection before inserting"
+        );
+        assert!(ed.undo(), "the delete and insert undo together");
+        assert_eq!(ed.text(), " two");
+    }
+
+    #[test]
+    fn copy_cut_use_vim_visual_minds_inclusive_head() {
+        // `v` then `4l` over "hello" selects every character of it: the
+        // engine's `head` lands on the final `o`, inclusive — not one
+        // column short of it the way `Selection::range`'s half-open
+        // convention would read it.
+        let mut ed = EditorWidget::vim("e", "hello");
+        for c in "v4l".chars() {
+            ed.update(key(c));
+        }
+        assert_eq!(ed.mode_label(), "Visual");
+        assert!(ed.copy());
+        assert_eq!(
+            ed.clipboard(),
+            Some(("hello".to_string(), false)),
+            "copy must include the inclusive head's own character"
+        );
+        assert!(ed.cut());
+        assert_eq!(
+            ed.text(),
+            "",
+            "cut must remove the inclusive head's own character too"
+        );
+    }
+
+    #[test]
+    fn copy_cut_use_vim_visual_lines_whole_line_span() {
+        // `V` selects line 0 in full as soon as it's pressed — Visual-line
+        // mode, whose span is always whole lines, never a partial one.
+        let mut ed = EditorWidget::vim("e", "one\ntwo\nthree");
+        ed.update(key('V'));
+        assert_eq!(ed.mode_label(), "VisualLine");
+        assert!(ed.copy());
+        assert_eq!(
+            ed.clipboard(),
+            Some(("one\n".to_string(), true)),
+            "a linewise copy always ends in \\n, vim's own register convention"
+        );
+        assert!(ed.cut());
+        assert_eq!(
+            ed.text(),
+            "two\nthree",
+            "cut removes the whole line, not a partial one"
+        );
+    }
+
+    /// A vim widget over `text` with line `line` selected by real `j`/`V`
+    /// keys and `clip` on its clipboard.
+    fn vim_line_selected(text: &str, line: usize, clip: (&str, bool)) -> EditorWidget {
+        let mut ed = EditorWidget::vim("e", text);
+        *ed.clipboard.borrow_mut() = Some((clip.0.to_string(), clip.1));
+        for _ in 0..line {
+            ed.update(key('j'));
+        }
+        ed.update(key('V'));
+        assert_eq!(ed.mode_label(), "VisualLine");
+        ed
+    }
+
+    #[test]
+    fn paste_charwise_over_visual_line_replaces_the_line_in_place() {
+        let mut ed = vim_line_selected("one\ntwo\nthree", 1, ("X", false));
+        assert!(ed.paste());
+        assert_eq!(ed.text(), "one\nX\nthree", "middle line");
+
+        let mut ed = vim_line_selected("one\ntwo", 1, ("X", false));
+        assert!(ed.paste());
+        assert_eq!(ed.text(), "one\nX", "last line");
+    }
+
+    #[test]
+    fn paste_linewise_over_visual_line_replaces_the_line_in_place() {
+        let mut ed = vim_line_selected("one\ntwo\nthree", 1, ("x\n", true));
+        assert!(ed.paste());
+        assert_eq!(ed.text(), "one\nx\nthree", "middle line");
+
+        let mut ed = vim_line_selected("one\ntwo", 1, ("x\n", true));
+        assert!(ed.paste());
+        assert_eq!(ed.text(), "one\nx", "last line");
+        assert!(ed.undo(), "the replace undoes as one step");
+        assert_eq!(ed.text(), "one\ntwo");
+    }
+
+    #[test]
+    fn copy_in_visual_line_then_paste_over_another_line() {
+        // A menu Copy in `V` followed by a menu Paste over another `V`
+        // line — the flow that stores a line-wise entry and reads it back.
+        let mut ed = EditorWidget::vim("e", "one\ntwo");
+        ed.update(key('V'));
+        assert!(ed.copy());
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        ));
+        ed.update(key('j'));
+        ed.update(key('V'));
+        assert!(ed.paste());
+        assert_eq!(ed.text(), "one\none");
+    }
+
+    #[test]
+    fn aliased_widgets_share_one_clipboard() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut a = EditorWidget::vscode("a", "x y");
+        let shared = a.shared_session();
+        let doc_id = a.session_view().unwrap().document();
+        let view_b = shared
+            .borrow_mut()
+            .new_view(doc_id, Box::new(VsCodeKeymap::new(Default::default())));
+        let mut b = EditorWidget::from_shared_session("b", shared, view_b);
+
+        // Copy "x" in a, then "y" in b, through the keymaps' own Ctrl+C.
+        if let Some(mut view) = a.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 1),
+            )));
+        }
+        a.update(EditorInput::key(Key::Char('c'), ctrl));
+        if let Some(mut view) = b.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 2),
+                Pos::new(0, 3),
+            )));
+        }
+        b.update(EditorInput::key(Key::Char('c'), ctrl));
+        assert_eq!(a.clipboard(), Some(("y".to_string(), false)));
+
+        // Ctrl+V in a pastes b's newer copy.
+        a.place_cursor(0, 0, false);
+        a.update(EditorInput::key(Key::Char('v'), ctrl));
+        assert_eq!(a.text(), "yx y");
+
+        // The menu path shares it too: a's copy() feeds b's paste().
+        if let Some(mut view) = a.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 1),
+                Pos::new(0, 2),
+            )));
+        }
+        assert!(a.copy());
+        b.place_cursor(0, 0, false);
+        assert!(b.paste());
+        assert_eq!(b.text(), "xyx y");
+
+        // A separate session keeps its own clipboard.
+        let c = EditorWidget::vscode("c", "");
+        assert_eq!(c.clipboard(), None);
+    }
+
+    #[test]
+    fn copy_cut_use_vim_visual_blocks_per_row_columns() {
+        // Ctrl-V enters Visual-block at (0, 0); `j` extends it down one
+        // row, keeping the column — a one-column, two-row block over the
+        // first character of each of the first two lines.
+        let mut ed = EditorWidget::vim("e", "ab\ncd\nef");
+        ed.update(EditorInput::key(
+            Key::Char('v'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        ));
+        ed.update(key('j'));
+        assert_eq!(ed.mode_label(), "VisualBlock");
+        assert!(ed.copy());
+        assert_eq!(
+            ed.clipboard(),
+            Some(("a\nc".to_string(), false)),
+            "each row's own inclusive-column slice, newline-joined"
+        );
+        assert!(ed.cut());
+        assert_eq!(
+            ed.text(),
+            "b\nd\nef",
+            "cut removes each row's own selected column, not the whole row"
+        );
+    }
+
+    #[test]
+    fn new_with_startup_keymap_resolves_vim_and_falls_back_to_vscode() {
+        let vim = EditorWidget::new_with_startup_keymap("e", "hi", "vim");
+        assert_eq!(vim.keymap_name(), "vim");
+
+        let vscode = EditorWidget::new_with_startup_keymap("e", "hi", "vscode");
+        assert_eq!(vscode.keymap_name(), "vscode");
+
+        // An unrecognised/unset value falls back to the app's default
+        // (`vscode`, this method's built-in one) rather than vim.
+        let unset = EditorWidget::new_with_startup_keymap("e", "hi", "");
+        assert_eq!(unset.keymap_name(), "vscode");
+    }
+
+    #[test]
+    fn apply_keymap_command_toggles_between_vim_and_vscode() {
+        let mut ed = EditorWidget::vim("e", "hi");
+        assert_eq!(
+            ed.apply_keymap_command("keymap.toggle", &[]),
+            Some("vscode")
+        );
+        assert_eq!(ed.keymap_name(), "vscode");
+        assert_eq!(ed.apply_keymap_command("keymap.toggle", &[]), Some("vim"));
+        assert_eq!(ed.keymap_name(), "vim");
+    }
+
+    #[test]
+    fn apply_keymap_command_sets_by_name_and_queries_without_switching() {
+        let mut ed = EditorWidget::vim("e", "hi");
+        assert_eq!(
+            ed.apply_keymap_command("keymap.set", &["vscode".to_string()]),
+            Some("vscode")
+        );
+        assert_eq!(ed.keymap_name(), "vscode");
+        assert_eq!(
+            ed.apply_keymap_command("keymap.set", &[]),
+            Some("vscode"),
+            "a bare keymap.set queries the current keymap without switching"
+        );
+        assert_eq!(ed.keymap_name(), "vscode", "query never switches");
+        assert_eq!(ed.message(), Some("keymap=vscode"), "query reports");
+    }
+
+    #[test]
+    fn keymap_indicator_shows_the_keymap_and_vim_mode() {
+        let mut ed = EditorWidget::vim("e", "hi");
+        assert_eq!(ed.keymap_indicator(), "[vim] -- Normal --");
+        ed.update(key('i'));
+        assert_eq!(ed.keymap_indicator(), "[vim] -- Insert --");
+        let ed = EditorWidget::vscode("e", "hi");
+        assert_eq!(ed.keymap_indicator(), "[vscode]");
+    }
+
+    #[test]
+    fn apply_keymap_command_defers_an_unknown_keymap_name_to_the_app() {
+        let mut ed = EditorWidget::vim("e", "hi");
+        assert_eq!(
+            ed.apply_keymap_command("keymap.set", &["excel".to_string()]),
+            None,
+            "a third keymap name isn't one of this widget's built-ins"
+        );
+        assert_eq!(ed.keymap_name(), "vim", "nothing switched");
+    }
+
+    #[test]
+    fn apply_keymap_command_ignores_a_non_keymap_command() {
+        let mut ed = EditorWidget::vim("e", "hi");
+        assert_eq!(ed.apply_keymap_command("w", &[]), None);
+    }
+
+    #[test]
     fn with_command_line_false_disables_the_auto_trigger_but_not_the_api() {
         let mut ed = EditorWidget::vim("e", "foo").with_command_line(false);
         ed.update(key(':'));
         assert_eq!(ed.prompt_kind(), None, "the built-in trigger is off");
         ed.open_command_line();
         assert_eq!(ed.prompt_kind(), Some(PromptKind::Command));
+    }
+
+    #[test]
+    fn a_click_between_a_mappings_keys_drops_the_pending_chord() {
+        // `gw` is mapped to `:d` (delete the cursor's line). Pressing `g`
+        // alone leaves it a strict prefix -- `Resolution::Pending` -- so
+        // it never reaches the vim engine at all; it only sits in
+        // `EditorWidget::pending_mapping_keys` waiting for a second key.
+        let mut ed = EditorWidget::vim("e", "line one\nline two");
+        ed.run_command_line(":map n gw :d");
+        ed.update(key('g'));
+        assert_eq!(
+            ed.text(),
+            "line one\nline two",
+            "g alone must not have run anything yet"
+        );
+
+        // A click moves the cursor to the second line without ever
+        // going through `dispatch_key`. It must drop the buffered `g`:
+        // completing it with `w` afterwards is two unrelated key
+        // presses with a pointer action in between, not the `gw` chord.
+        ed.update(EditorInput::place(1, 0, false));
+        ed.update(key('w'));
+        assert_eq!(
+            ed.text(),
+            "line one\nline two",
+            "the stale g must not combine with the later w to run :d \
+             against whatever line the click landed on"
+        );
+    }
+
+    #[test]
+    fn switching_keymap_mid_chord_drops_the_pending_chord() {
+        // Same `gw` mapping, but the chord is interrupted by a keymap
+        // switch instead of a click: the buffered `g` was resolved
+        // against vim's own Normal mode, and must not survive into a
+        // keymap that never saw it pressed.
+        let mut ed = EditorWidget::vim("e", "line one\nline two");
+        ed.run_command_line(":map n gw :d");
+        ed.update(key('g'));
+        ed.set_keymap(Box::new(VimKeymap::new(Default::default())));
+        ed.update(key('w'));
+        assert_eq!(
+            ed.text(),
+            "line one\nline two",
+            "the stale g must not combine with w across a keymap swap"
+        );
     }
 
     #[cfg(feature = "syntax")]

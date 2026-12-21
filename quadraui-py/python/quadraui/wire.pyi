@@ -273,6 +273,9 @@ class CellColumnWidth(TypedDict):
     Fixed: NotRequired[float]  # Fixed width in portable units — `1.0` is one character's advance on every backend, the same convention `CellGrid::col_width` uses.
     Fr: NotRequired[float]  # A share of the width left over once every `CellColumnWidth::Fixed` column (plus every column with no `CellGrid::col_sizes` entry, at its own resolved default/override width) and the row-header/ scrollbar chrome are subtracted.
 
+# Which `Keymap` `super::CellGrid::edit_keymap` drives the inline editor through, when configured — `None` (the default) keeps the grid's own bespoke single-line editor (`crate::behaviour::text_edit::handle_flat_edit_event`) exactly as it was.
+CellEditKeymap = Literal['Vim', 'VsCode']
+
 # Which spreadsheet keyboard mode an active `CellGrid::editing` edit runs in — see the module doc's "Edit modes" section for what each one does with Left/Right/Home/End.
 CellEditMode = Literal['Enter', 'Edit']
 
@@ -296,6 +299,7 @@ class CellGrid(TypedDict):
     cursor: NotRequired[Tuple[int, int]]  # The active cell, as an absolute `(row, col)`.
     default_col_width: NotRequired[float]  # Column width in **surface-native** units for any column with no `Self::col_widths`/`Self::col_sizes` entry.
     default_row_height: NotRequired[float]  # Row height in **surface-native** units (cells on TUI, pixels on a pixel backend) for any row with no `Self::row_heights` entry.
+    edit_keymap: NotRequired[Optional[CellEditKeymap]]  # Drives an active `Self::editing` edit through a `quadraui-editor` `crate::primitives::cell_grid::CellEditKeymap` (single line, no wrap) instead of the grid's own bespoke editor — see `keymap_edit`'s module doc.
     edit_mode: NotRequired[CellEditMode]  # Which keyboard mode an active `Self::editing` edit runs in — see the module doc's "Edit modes" section.
     edit_on_click: NotRequired[bool]  # A single left click on an editable (non-`CellKind::Checkbox`) cell starts its inline edit there, caret placed at the clicked position — the Bruno/VS Code form-table convention, rather than this grid's own default spreadsheet convention of click-to- navigate-only.
     editing: NotRequired[Optional[CellEditState]]  # Active inline edit of `Self::cursor`, if any.
@@ -2971,7 +2975,7 @@ class _HeaderHitDict(TypedDict):
     Action: str  # Right-aligned action button.
 
 class _HitDetailRow(TypedDict):
-    """Landed on row `index` of a `List`/`DataTable`/`TreeTable`/`TreeView`/`IconGrid`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover."""
+    """Landed on row `index` of a `List`/`DataTable`/`TreeTable`/`TreeTableModel`/`TreeView`/`IconGrid`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover."""
     index: int
     kind: Literal['row']
 
@@ -3622,6 +3626,7 @@ class _UiEventDict(TypedDict):
     Accelerator: NotRequired[Tuple[AcceleratorId, Modifiers]]  # A declared accelerator fired.
     GlobalShortcut: NotRequired[GlobalShortcutId]  # The OS delivered a global shortcut — a key combination registered through `PlatformServices::register_global_shortcut` that fires regardless of whether this app's window has focus.
     KeyPressed: NotRequired[_UiEventKeyPressed]  # A raw key was pressed.
+    PhysicalKey: NotRequired[_UiEventPhysicalKey]  # A key was pressed, identified by its **physical** hardware position (the key's US-ANSI label) rather than the character the active keyboard layout composed for it.
     CharTyped: NotRequired[str]  # An IME **committed** the composed text for one character.
     MouseDown: NotRequired[_UiEventMouseDown]
     MouseUp: NotRequired[_UiEventMouseUp]
@@ -3740,6 +3745,11 @@ class _UiEventNotificationActivated(TypedDict):
 class _UiEventOpenRequested(TypedDict):
     files: List[str]
     urls: List[str]
+
+class _UiEventPhysicalKey(TypedDict):
+    letter: str
+    modifiers: Modifiers
+    repeat: bool
 
 class _UiEventPowerStateChanged(TypedDict):
     kind: PowerEventKind

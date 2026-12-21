@@ -114,7 +114,7 @@
 //!
 //! ## Status
 //!
-//! `0.22.x` — pre-1.0, published on crates.io. Breaking changes are
+//! `0.23.x` — pre-1.0, published on crates.io. Breaking changes are
 //! grouped into scheduled minor releases and recorded in `CHANGELOG.md`;
 //! what a `0.x` release may change is D-019 in
 //! `quadraui/docs/decisions/DECISIONS.md`. 60 primitive modules
@@ -405,6 +405,8 @@ pub mod backend;
 // see `drag`'s module doc.
 pub mod drag;
 pub mod event;
+// Hardware key position → US-ANSI letter, behind `UiEvent::PhysicalKey`.
+pub mod physical_key;
 
 // Power monitor + sleep-blocker seam: the `PowerSaveKind`/`BlockerId`/
 // `ThermalState`/`PowerEventKind` types `PlatformServices`'
@@ -652,9 +654,9 @@ pub use primitives::canvas::{
     Canvas, CanvasCursor, CanvasHit, CanvasLayout, CanvasRegion, CanvasState, DrawOp,
 };
 pub use primitives::cell_grid::{
-    column_letters, Cell, CellAlign, CellColumnWidth, CellEditMode, CellGrid, CellGridEvent,
-    CellGridHit, CellGridLayout, CellGridPrimitiveLayout, CellGridState, CellKind, CellStyle,
-    CellsWindow, ResolvedSpan,
+    column_letters, Cell, CellAlign, CellColumnWidth, CellEditKeymap, CellEditMode, CellGrid,
+    CellGridEvent, CellGridHit, CellGridLayout, CellGridPrimitiveLayout, CellGridState, CellKind,
+    CellStyle, CellsWindow, ResolvedSpan,
 };
 pub use primitives::chart::{
     Chart, ChartEvent, ChartHit, ChartKind, ChartLayout, ChartMeasure, ChartPrimitiveLayout,
@@ -1019,14 +1021,16 @@ pub use compose::{
     BottomPanelState, BottomPanelTab, Chat, ChatEvent, ChatLayout, ChatRole, ChatState, ChatTurn,
     ChatZones, ContextMenuController, ContextMenuOutcome, DualModePaletteAction, Edge,
     FilePickerMode, FormDialogAction, GroupLayout, Handled, HelpAction, HelpNote,
-    HelpOverlayAction, HelpRegistry, MenuDef, NavigationMode, PanelDefinition, PathPickerAction,
-    Ribbon, RibbonAction, RibbonLayout, RibbonState, SectionKind, ShellDrag, ShellEvent,
-    ShellLayout, ShellPosition, ShellRegion, ShellView, ShellViewLayout, ShellViewState, Sidebar,
-    SidebarAction, SidebarBody, SidebarPanelBody, SidebarPanelBodyLayout, SidebarPanelChrome,
-    SidebarSection, SidebarSectionDef, StatusBarInteraction, TabGroup, TabGroupEvent, TabGroupPane,
+    HelpOverlayAction, HelpRegistry, HintLine, HintLineLayout, KeyHint, MenuDef, NavigationMode,
+    PanelDefinition, PathPickerAction, PendingKeysDisplay, PendingKeysDisplayLayout, Ribbon,
+    RibbonAction, RibbonLayout, RibbonState, SectionKind, ShellDrag, ShellEvent, ShellLayout,
+    ShellPosition, ShellRegion, ShellView, ShellViewLayout, ShellViewState, Sidebar, SidebarAction,
+    SidebarBody, SidebarPanelBody, SidebarPanelBodyLayout, SidebarPanelChrome, SidebarSection,
+    SidebarSectionDef, StatusBarInteraction, TabGroup, TabGroupEvent, TabGroupPane,
     TabGroupPaneLayout, TabGroupPrimitiveLayout, TabGroupState, TabGroupSubPart, TabGroupTab,
-    ToastStackAction, ToastStackController, ToolbarHoverTracker, ViewHelp, Workspace, WorkspaceDoc,
-    WorkspaceEvent, WorkspacePrimitiveLayout, WorkspaceState, PALETTE_CHROME_ROWS,
+    ToastStackAction, ToastStackController, ToolbarHoverTracker, ViewHelp, WhichKeyPopup,
+    WhichKeyPopupLayout, WhichKeyTable, Workspace, WorkspaceDoc, WorkspaceEvent,
+    WorkspacePrimitiveLayout, WorkspaceState, PALETTE_CHROME_ROWS,
 };
 pub use compose::{
     AppMenu, AppMenuEvent, AppMenuState, AppMenuView, DualModePalette, DualModePaletteState,

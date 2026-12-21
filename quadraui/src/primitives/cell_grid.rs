@@ -97,6 +97,9 @@ use std::collections::BTreeMap;
 #[cfg(feature = "tui")]
 pub(crate) mod paint_cells;
 
+mod keymap_edit;
+pub use keymap_edit::{CellEditKeymap, KeymapEditSlot};
+
 fn default_true() -> bool {
     true
 }
@@ -513,6 +516,14 @@ pub struct CellGrid {
     /// plain key press. Ignored while `editing` is `None`.
     #[serde(default)]
     pub edit_mode: CellEditMode,
+    /// Drives an active [`Self::editing`] edit through a
+    /// `quadraui-editor` [`crate::primitives::cell_grid::CellEditKeymap`]
+    /// (single line, no wrap) instead of the grid's own bespoke editor —
+    /// see `keymap_edit`'s module doc. `None` (the default) is exactly
+    /// today's editor, with no behaviour change. Ignored while `editing`
+    /// is `None`.
+    #[serde(default)]
+    pub edit_keymap: Option<CellEditKeymap>,
     /// Paint a `theme.separator` column divider at every body/header
     /// column's right-edge cell on TUI — the same reservation
     /// [`crate::tui::data_table`]'s own `usable_width` makes for
@@ -630,6 +641,7 @@ impl CellGrid {
             show_scrollbar: false,
             editing: None,
             edit_mode: CellEditMode::Enter,
+            edit_keymap: None,
             column_separators: false,
             striped: false,
             edit_on_click: false,
@@ -649,6 +661,14 @@ impl CellGrid {
     #[must_use]
     pub fn with_striped(mut self, on: bool) -> Self {
         self.striped = on;
+        self
+    }
+
+    /// Sets [`Self::edit_keymap`] — builder form for a caller that
+    /// chains construction rather than setting the field directly.
+    #[must_use]
+    pub fn with_edit_keymap(mut self, keymap: Option<CellEditKeymap>) -> Self {
+        self.edit_keymap = keymap;
         self
     }
 
@@ -2287,7 +2307,14 @@ impl WidgetAction for CellGridEvent {
 
 /// [`Interactive::State`] for [`CellGrid`] — see this section's module
 /// doc for why it carries only the in-progress drags.
+///
+/// `#[non_exhaustive]`: every consumer already builds this through
+/// [`Default::default`] (there is no other way to get a [`crate::WidgetId`]-
+/// keyed one started) rather than an exhaustive literal, so a future
+/// field add here — like [`Self::keymap_edit`] — stays additive. See
+/// `CLAUDE.md`'s *Downstream consumers* section.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct CellGridState {
     /// The selection's fixed corner for an in-progress mouse drag, set on
     /// a press and cleared on release — `None` whenever no drag is
@@ -2302,6 +2329,12 @@ pub struct CellGridState {
     /// Whether a left press on the inline editor's text is still held,
     /// so pointer moves extend the edit's text selection.
     pub edit_drag: bool,
+    /// Live [`keymap_edit::KeymapEditSession`] backing the active
+    /// [`CellGrid::editing`] edit when [`CellGrid::edit_keymap`] is
+    /// configured — see that module's doc. `None` whenever no such edit
+    /// is in progress; rebuilt whenever the edit moves to a different
+    /// cell.
+    pub keymap_edit: KeymapEditSlot,
 }
 
 impl CellGrid {
@@ -2745,32 +2778,59 @@ impl CellGrid {
         // mode added later to this `#[non_exhaustive]` enum keeps the
         // committing default until it says otherwise.
         let caret_moves_in_text = matches!(self.edit_mode, CellEditMode::Edit);
-        let mut commit_and = |nav: Handled<CellGridEvent>| -> Handled<CellGridEvent> {
-            if let Handled::Event(navigated) = nav {
-                cx.emit(navigated.into_ui_event(cx.id));
-            }
-            Handled::Event(CellGridEvent::CellEditCommitted {
-                row,
-                col,
-                text: edit.text.clone(),
-            })
-        };
+        let mut commit_and =
+            |nav: Handled<CellGridEvent>, state: &mut CellGridState| -> Handled<CellGridEvent> {
+                if let Handled::Event(navigated) = nav {
+                    cx.emit(navigated.into_ui_event(cx.id));
+                }
+                // The commit ends this cell's edit, so the keymap session
+                // backing it (if any) must not outlive it — otherwise a later
+                // `F2` on the *same* cell would resume mid-chord or mid-mode
+                // instead of starting fresh. See `keymap_session`'s own doc
+                // for the second line of defence this takes if some other
+                // commit/cancel path the grid doesn't own ends the edit
+                // first.
+                state.keymap_edit.0 = None;
+                Handled::Event(CellGridEvent::CellEditCommitted {
+                    row,
+                    col,
+                    text: edit.text.clone(),
+                })
+            };
 
         match key {
+            // With `edit_keymap` configured and an active session not
+            // already in its base mode (vim's Insert/Visual, say),
+            // Escape goes to the keymap first so it can step back to
+            // Normal — only a *second* Escape (the session now reports
+            // `is_base_mode`) cancels. With no keymap, or a session
+            // already at rest, Escape cancels immediately, exactly as it
+            // always has.
+            Key::Named(NamedKey::Escape)
+                if self.edit_keymap.is_some()
+                    && state
+                        .keymap_edit
+                        .0
+                        .as_ref()
+                        .is_some_and(|s| s.cell() == (row, col) && !s.is_base_mode()) =>
+            {
+                self.keymap_edit_event(edit, key, modifiers, state)
+            }
             Key::Named(NamedKey::Escape) => {
+                state.keymap_edit.0 = None;
                 Handled::Event(CellGridEvent::CellEditCancelled { row, col })
             }
             Key::Named(NamedKey::Enter) => {
-                commit_and(self.navigate_enter(!modifiers.shift, layout))
+                commit_and(self.navigate_enter(!modifiers.shift, layout), state)
             }
             Key::Named(NamedKey::Tab) if !modifiers.shift => {
-                commit_and(self.navigate_tab(true, layout))
+                commit_and(self.navigate_tab(true, layout), state)
             }
             Key::Named(NamedKey::Tab) | Key::Named(NamedKey::BackTab) => {
-                commit_and(self.navigate_tab(false, layout))
+                commit_and(self.navigate_tab(false, layout), state)
             }
-            Key::Named(NamedKey::Up) => commit_and(self.navigate_by(-1, 0, false, layout)),
-            Key::Named(NamedKey::Down) => commit_and(self.navigate_by(1, 0, false, layout)),
+            Key::Named(NamedKey::Up) => commit_and(self.navigate_by(-1, 0, false, layout), state),
+            Key::Named(NamedKey::Down) => commit_and(self.navigate_by(1, 0, false, layout), state),
             // Left/Right commit and move the grid cursor in
             // `CellEditMode::Enter`; in `CellEditMode::Edit` they fall
             // through to the text editor below instead, so the caret
@@ -2778,10 +2838,10 @@ impl CellGrid {
             // selection. Home/End reach that editor in both modes
             // already, having no arm of their own here.
             Key::Named(NamedKey::Left) if !caret_moves_in_text => {
-                commit_and(self.navigate_by(0, -1, false, layout))
+                commit_and(self.navigate_by(0, -1, false, layout), state)
             }
             Key::Named(NamedKey::Right) if !caret_moves_in_text => {
-                commit_and(self.navigate_by(0, 1, false, layout))
+                commit_and(self.navigate_by(0, 1, false, layout), state)
             }
 
             // Switching edit mode is the host's decision, not the grid's,
@@ -2792,17 +2852,21 @@ impl CellGrid {
             // An Alt chord (a menu accelerator) is not this widget's to
             // claim; AltGr arrives as Ctrl+Alt and still types.
             Key::Char(_) if modifiers.alt && !modifiers.ctrl => Handled::Ignored,
-            _ => match self.edit_event(
-                edit,
-                &RoutedEvent::Key(KeyEvent {
-                    key: key.clone(),
-                    modifiers: *modifiers,
-                    repeat: false,
-                }),
-                &|_| None,
-                state,
-                cx,
-            ) {
+            _ => match if self.edit_keymap.is_some() {
+                self.keymap_edit_event(edit, key, modifiers, state)
+            } else {
+                self.edit_event(
+                    edit,
+                    &RoutedEvent::Key(KeyEvent {
+                        key: key.clone(),
+                        modifiers: *modifiers,
+                        repeat: false,
+                    }),
+                    &|_| None,
+                    state,
+                    cx,
+                )
+            } {
                 // A key the editor does not interpret (F-keys, a bare
                 // Ctrl/Cmd chord) bubbles when chorded so the app's
                 // accelerators still see it; any other key stays inside
@@ -2811,6 +2875,158 @@ impl CellGrid {
                 other => other,
             },
         }
+    }
+
+    /// The live [`keymap_edit::KeymapEditSession`] for the cell currently
+    /// being edited, creating a fresh one seeded from `edit` if `state`
+    /// doesn't already hold one for this exact cell — [`Self::edit_keymap`]
+    /// must already be `Some`. A session is never reused across a
+    /// different cell: the app may seed a *new* [`Self::editing`] at any
+    /// time (an app-driven edit, not just this grid's own), and a stale
+    /// session's engine state (mode, pending count, `.` register) has
+    /// nothing to do with a different cell's text.
+    ///
+    /// A session for the *same* cell is also rebuilt, rather than reused,
+    /// when its own [`keymap_edit::KeymapEditSession::text`]/
+    /// [`keymap_edit::KeymapEditSession::cursor_and_anchor`] disagree with
+    /// `edit`. `edit` is the app's own copy of [`Self::editing`], and the
+    /// app owns it: it can end an edit (a commit or cancel it drove
+    /// itself, a tab switch that dropped `editing` to `None` then seeded
+    /// it again), reformat a just-committed value, or feed a paste/caret
+    /// click through the grid's own bespoke editor rather than this
+    /// session (see `handle_event`'s `RoutedEvent::Text`/`Pointer` arms
+    /// while `editing` is active) — all without this widget's own commit
+    /// arms (see `handle_key_editing`'s `commit_and`) running to clear the
+    /// slot first. A mismatch here is exactly that kind of staleness;
+    /// rebuilding from `edit` is the only way back in sync, even though
+    /// it loses whatever mode/pending-count/`.` register state the stale
+    /// session held, exactly as a brand-new edit on this cell would.
+    fn keymap_session<'a>(
+        &self,
+        edit: &CellEditState,
+        state: &'a mut CellGridState,
+    ) -> &'a mut keymap_edit::KeymapEditSession {
+        let cell = self.cursor;
+        let stale = match &state.keymap_edit.0 {
+            None => true,
+            Some(s) if s.cell() != cell => true,
+            Some(s) => {
+                s.text() != edit.text
+                    || s.cursor_and_anchor() != (edit.cursor, edit.selection_anchor)
+            }
+        };
+        if stale {
+            let kind = self
+                .edit_keymap
+                .expect("caller only calls this with edit_keymap set");
+            state.keymap_edit.0 = Some(keymap_edit::KeymapEditSession::new(
+                cell,
+                &edit.text,
+                edit.cursor,
+                edit.selection_anchor,
+                kind.build(),
+            ));
+        }
+        state
+            .keymap_edit
+            .0
+            .as_mut()
+            .expect("just set to Some above")
+    }
+
+    /// Feeds one key to the [`Self::edit_keymap`]-driven session for the
+    /// cell being edited (creating it first if needed — see
+    /// [`Self::keymap_session`]), reporting the resulting buffer as
+    /// [`CellGridEvent::CellEditChanged`]. A Ctrl/Cmd chord the keymap
+    /// left the buffer and caret exactly as they were bubbles instead, the
+    /// same convention [`Self::edit_event`] follows for its own editor.
+    fn keymap_edit_event(
+        &self,
+        edit: &CellEditState,
+        key: &Key,
+        modifiers: &Modifiers,
+        state: &mut CellGridState,
+    ) -> Handled<CellGridEvent> {
+        let (row, col) = self.cursor;
+        let session = self.keymap_session(edit, state);
+        let before = (session.text(), session.cursor_and_anchor());
+        session.handle_key(key.clone(), *modifiers);
+        let text = session.text();
+        let (cursor, selection_anchor) = session.cursor_and_anchor();
+        if (modifiers.ctrl || modifiers.cmd) && (text.clone(), (cursor, selection_anchor)) == before
+        {
+            return Handled::Ignored;
+        }
+        Handled::Event(CellGridEvent::CellEditChanged {
+            row,
+            col,
+            edit: CellEditState {
+                text,
+                cursor,
+                selection_anchor,
+                placeholder: edit.placeholder.clone(),
+            },
+        })
+    }
+
+    /// Whether the [`Self::edit_keymap`]-driven session for `edit`'s
+    /// cell is mid-chord or mid-count (vim's `d` waiting for its motion,
+    /// a pending count) — see `keymap_edit`'s module doc, "Host
+    /// key-intercept contract". A host that wants to act on the *next*
+    /// key itself (skip giving it to this widget's own `handle` at all)
+    /// must check this first and not do so while it answers `true`;
+    /// `false` with no `edit_keymap` configured or no session yet, since
+    /// there is nothing pending to disturb either way.
+    #[must_use]
+    pub fn edit_keymap_has_pending_input(&self, state: &CellGridState) -> bool {
+        state
+            .keymap_edit
+            .0
+            .as_ref()
+            .is_some_and(|s| s.cell() == self.cursor && s.has_pending_normal_input())
+    }
+
+    /// A host's own edit into the active [`Self::edit_keymap`]-driven
+    /// session, made *without* going through its `Keymap` at all — see
+    /// `keymap_edit`'s module doc, "Host key-intercept contract". `text`
+    /// replaces the session's active selection if any, else is inserted
+    /// at its caret; the caret lands right after it.
+    ///
+    /// For a host driving this widget through [`Interactive::handle`]
+    /// itself (the "hand-rolled dispatch" pattern — see
+    /// `examples/common/cell_grid_demo.rs`) rather than the generic
+    /// [`crate::frame_tree::FrameTree`] routing engine, which owns
+    /// [`Self::State`] itself and so has no way to reach it between
+    /// events.
+    ///
+    /// Returns the resulting buffer as [`CellGridEvent::CellEditChanged`]
+    /// — apply it to [`Self::editing`] exactly as a normal `handle` call's
+    /// result — or [`Handled::Ignored`] when [`Self::edit_keymap`] isn't
+    /// configured.
+    pub fn insert_bypassing_keymap(
+        &self,
+        edit: &CellEditState,
+        text: &str,
+        state: &mut CellGridState,
+    ) -> Handled<CellGridEvent> {
+        if self.edit_keymap.is_none() {
+            return Handled::Ignored;
+        }
+        let (row, col) = self.cursor;
+        let session = self.keymap_session(edit, state);
+        session.insert_at_cursor(text);
+        let new_text = session.text();
+        let (cursor, selection_anchor) = session.cursor_and_anchor();
+        Handled::Event(CellGridEvent::CellEditChanged {
+            row,
+            col,
+            edit: CellEditState {
+                text: new_text,
+                cursor,
+                selection_anchor,
+                placeholder: edit.placeholder.clone(),
+            },
+        })
     }
 
     /// The byte offset into `text` under screen x `p.x`, given the
@@ -3123,6 +3339,18 @@ impl CellGrid {
             // pointer only reaches the editor itself: a press on the
             // cursor cell places the caret, and a drag from there selects
             // text. A press anywhere else is inert.
+            //
+            // `Text` (committed IME input, and a pasted
+            // `UiEvent::ClipboardPaste`) and the pointer arms below always
+            // go through `edit_event` — the grid's own bespoke flat-value
+            // editor — even with `Self::edit_keymap` configured: there is
+            // no keymap concept of "insert this string at an arbitrary
+            // caret" or "place the caret at this click point" to route it
+            // through instead. The resulting `CellEditChanged` still
+            // carries the right text/cursor; `keymap_session`'s own
+            // mismatch check rebuilds the keymap session from it the next
+            // time a key reaches the keymap, so neither path can leave
+            // the other holding a stale buffer.
             let offset_at = |p: Point| self.edit_offset_at(edit, layout, p);
             return match event {
                 RoutedEvent::Key(KeyEvent { key, modifiers, .. }) => {
@@ -3256,6 +3484,7 @@ mod tests {
             show_scrollbar: false,
             editing: None,
             edit_mode: CellEditMode::Enter,
+            edit_keymap: None,
             column_separators: false,
             striped: false,
             edit_on_click: false,
@@ -4032,6 +4261,7 @@ mod interactive_tests {
             show_scrollbar: false,
             editing: None,
             edit_mode: CellEditMode::Enter,
+            edit_keymap: None,
             column_separators: false,
             striped: false,
             edit_on_click: false,
@@ -5013,6 +5243,7 @@ mod a11y_tests {
             show_scrollbar: false,
             editing: None,
             edit_mode: CellEditMode::Enter,
+            edit_keymap: None,
             column_separators: false,
             striped: false,
             edit_on_click: false,
@@ -5162,6 +5393,7 @@ mod range_as_tsv_tests {
             show_scrollbar: false,
             editing: None,
             edit_mode: CellEditMode::Enter,
+            edit_keymap: None,
             column_separators: false,
             striped: false,
             edit_on_click: false,
@@ -5391,6 +5623,7 @@ mod native_surface_paint_tests {
             show_scrollbar: false,
             editing: None,
             edit_mode: CellEditMode::Enter,
+            edit_keymap: None,
             column_separators: false,
             striped: false,
             edit_on_click: false,

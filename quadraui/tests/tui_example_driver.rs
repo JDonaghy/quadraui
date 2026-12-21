@@ -180,6 +180,9 @@ mod hscroll_editor;
 mod image_app;
 #[path = "../examples/common/indicators_app.rs"]
 mod indicators_app;
+#[path = "../examples/common/learner_aids_demo.rs"]
+mod learner_aids_demo;
+use learner_aids_demo::LearnerAidsDemo;
 #[path = "../examples/common/markdown_demo.rs"]
 mod markdown_demo;
 #[path = "../examples/common/menu_bar_app.rs"]
@@ -4940,7 +4943,9 @@ fn data_table_divider_before_last_column_resizes_in_drag_direction() {
     // for both drags before the table overflows into h-scroll.
     let layout = driver.app().table_layout(driver.backend());
     let age = layout.columns[2];
-    let divider_x = age.x + age.width;
+    // The `│` separator — and the TUI divider grab zone — is Age's own
+    // last painted cell: its right edge rounded to the cell grid, minus one.
+    let divider_x = (age.x + age.width).round() - 1.0;
     let divider_y = 0.5;
     driver.drag(divider_x, divider_y, divider_x + 3.0, divider_y);
 
@@ -4953,18 +4958,19 @@ fn data_table_divider_before_last_column_resizes_in_drag_direction() {
 
     // Age's right edge (= Restarts' left edge) moved with the widen
     // above, so this divider's x must be re-read from the *current*
-    // layout, not the `divider_x` captured before the first drag. A
-    // second `mouse_down` at the exact same point the first drag ended
-    // would fold into a synthetic `DoubleClick` (`DoubleClickDetector`,
-    // `DOUBLE_CLICK_RADIUS` = 1.5) instead of a fresh resize-drag start,
-    // so nudge the down-click 2 units off (still within
-    // `DIVIDER_GRAB_PX` = 3.0's hit-test tolerance) — the resize amount
-    // itself comes from the *move* target below, not the down position,
-    // so this doesn't affect what's being measured.
+    // layout, not the `divider_x` captured before the first drag. The
+    // widen moved the separator 3 cells away from the first drag's
+    // down-click, outside `DOUBLE_CLICK_RADIUS` (1.5), so this second
+    // `mouse_down` starts a fresh resize drag rather than folding into a
+    // synthetic `DoubleClick`.
     let layout2 = driver.app().table_layout(driver.backend());
     let age2 = layout2.columns[2];
-    let divider_x2 = age2.x + age2.width;
-    driver.drag(divider_x2 + 2.0, divider_y, divider_x2 - 5.0, divider_y);
+    let divider_x2 = (age2.x + age2.width).round() - 1.0;
+    assert!(
+        (divider_x2 - divider_x).abs() > 1.5,
+        "the widened separator must sit outside the double-click radius of the first down-click"
+    );
+    driver.drag(divider_x2, divider_y, divider_x2 - 5.0, divider_y);
 
     let narrowed = driver.app().resolved_column_widths(driver.backend())[2];
     assert!(
@@ -14445,6 +14451,135 @@ fn editor_widget_switches_keymap_and_keeps_editing() {
     assert!(driver.exited(), "Ctrl-Q quits");
 }
 
+/// Types `:` + `command` + Enter into the focused vim editor.
+fn run_ex_command(
+    driver: &mut TuiDriver<quadraui::app::Run<editor_widget_ex::EditorDemo>>,
+    command: &str,
+) {
+    driver.type_char(':');
+    for c in command.chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Enter);
+}
+
+#[test]
+fn editor_widget_set_keymap_ex_command_switches_and_the_status_line_shows_it() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    assert!(
+        driver.screen_contains("[vim] -- Normal --"),
+        "{}",
+        driver.screen()
+    );
+    run_ex_command(&mut driver, "set keymap=vscode");
+    assert_eq!(driver.app().editor.keymap_name(), "vscode");
+    assert!(driver.screen_contains("[vscode]"), "{}", driver.screen());
+    // VS Code keys type straight away.
+    driver.type_char('X');
+    assert!(driver.app().editor.text().contains('X'));
+}
+
+#[test]
+fn editor_widget_set_keymap_toggle_and_query_through_the_ex_prompt() {
+    let mut driver = TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::new()),
+        120,
+        12,
+    );
+    focus_editor(&mut driver);
+    run_ex_command(&mut driver, "set keymap?");
+    assert_eq!(
+        driver.app().editor.keymap_name(),
+        "vim",
+        "query never switches"
+    );
+    assert!(driver.screen_contains("keymap=vim"), "{}", driver.screen());
+    run_ex_command(&mut driver, "set keymap!");
+    assert_eq!(driver.app().editor.keymap_name(), "vscode");
+    assert!(driver.screen_contains("[vscode]"), "{}", driver.screen());
+}
+
+#[test]
+fn editor_widget_starts_with_the_resolved_startup_keymap() {
+    let mut driver = TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::with_startup_keymap("vscode")),
+        60,
+        12,
+    );
+    assert!(driver.screen_contains("[vscode]"), "{}", driver.screen());
+    // A runtime switch changes this session only.
+    focus_editor(&mut driver);
+    driver.press_named(NamedKey::F(2));
+    assert!(
+        driver.screen_contains("[vim] -- Normal --"),
+        "{}",
+        driver.screen()
+    );
+}
+
+/// Presses `key` the way a real terminal reports an uppercase letter —
+/// `shift: true` alongside the already-uppercase glyph, per
+/// `quadraui::tui::events::normalise_char_shift` — rather than
+/// `TuiDriver::type_char`'s bare "no modifiers" press, which no real
+/// backend ever sends for an uppercase letter.
+fn press_shifted_char<D: quadraui::testing::DriverInput>(driver: &mut D, key: char) -> Reaction {
+    driver.dispatch(UiEvent::KeyPressed {
+        key: Key::Char(key),
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+        repeat: false,
+    })
+}
+
+#[test]
+fn editor_widget_user_mapping_runs_a_command_and_unmap_clears_it() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    assert!(driver.screen_contains("fn main"), "{}", driver.screen());
+
+    // `:map n Q :d` binds `Q` — a key `quadraui-vim`'s own Normal-mode
+    // grammar has no binding for — to delete the cursor's line.
+    driver.type_char(':');
+    for c in "map n Q :d".chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Enter);
+
+    // Pressed as a real terminal reports uppercase `Q` — `shift: true`
+    // alongside the glyph — not `type_char`'s unmodified press, which
+    // would miss the lhs/pressed-key shift mismatch this guards against.
+    press_shifted_char(&mut driver, 'Q');
+    assert!(
+        !driver.screen_contains("fn main"),
+        "the mapped key should run `:d` on the cursor's line:\n{}",
+        driver.screen()
+    );
+    assert!(
+        !driver.app().editor.text().contains("fn main"),
+        "{}",
+        driver.app().editor.text()
+    );
+
+    // `:unmap n Q` removes the binding; pressing the now-unmapped `Q`
+    // again is a no-op rather than falling through to `:d` a second time.
+    let before_unmap = driver.app().editor.text();
+    driver.type_char(':');
+    for c in "unmap n Q".chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Enter);
+
+    press_shifted_char(&mut driver, 'Q');
+    assert_eq!(
+        driver.app().editor.text(),
+        before_unmap,
+        "an unmapped Q should change nothing"
+    );
+}
+
 // ─── DbClientApp: Beekeeper-Studio-shaped SQL client showcase ──────────────
 //
 // One end-to-end pass over the shape the showcase exists to prove: the
@@ -15233,11 +15368,11 @@ fn dragging_a_results_table_divider_resizes_only_that_column() {
     let name_w_before = email_x_before - name_x_before;
     let email_w_before = created_x_before - email_x_before;
 
-    // The divider between `NAME` and `EMAIL` sits exactly at `EMAIL`'s
-    // own left edge — one cell before where its padded label text
-    // starts — comfortably inside `data_table.rs`'s own 3.0-cell
-    // `DIVIDER_GRAB_PX` hit-test tolerance.
-    let divider_x = email_x_before - 1.0;
+    // `EMAIL`'s column starts one cell before its padded label text, and
+    // the `│` separator between `NAME` and `EMAIL` is `NAME`'s own last
+    // cell, one further left — the single cell the TUI divider grab zone
+    // claims.
+    let divider_x = email_x_before - 2.0;
 
     // Widen by 3 cells — clear of the 4.0-cell resize floor for a
     // 120-column layout, where each of the 4 equal-share columns starts
@@ -16953,4 +17088,52 @@ fn injected_events_that_requeue_themselves_are_bounded() {
         (2..=20).contains(&handled),
         "the injected key must be delivered, and the loop must stop: handled {handled}"
     );
+}
+
+// ── tui_learner_aids ────────────────────────────────────────────────────
+
+/// `g` shows the pending-keys strip and the which-key popup listing the
+/// registered continuations; the second key runs the chord and clears
+/// both learner aids again.
+#[test]
+fn tui_learner_aids_which_key_round_trip() {
+    let mut d = TuiDriver::new(LearnerAidsDemo::new(), 80, 20);
+    d.render();
+    assert!(d.screen_contains("g = go-to prefix"), "hint line missing");
+    assert!(
+        !d.screen_contains("go to first line"),
+        "popup visible before prefix"
+    );
+
+    d.type_char('g');
+    d.render();
+    assert!(
+        d.screen_contains("go to first line"),
+        "which-key popup missing"
+    );
+    assert!(d.screen_contains("go to last non-blank"), "{}", d.screen());
+    assert!(!d.screen_contains("tx gg"), "kind badge painted");
+
+    d.type_char('_');
+    d.render();
+    assert!(d.screen_contains("Ran g_: go to last non-blank"));
+    assert!(!d.screen_contains("go to first line"), "popup not cleared");
+}
+
+/// `Esc` clears a pending prefix without running anything; a second `Esc`
+/// with nothing pending exits.
+#[test]
+fn tui_learner_aids_escape_clears_prefix() {
+    let mut d = TuiDriver::new(LearnerAidsDemo::new(), 80, 20);
+    d.render();
+    d.type_char('g');
+    d.render();
+    assert!(d.screen_contains("go to first line"));
+    d.press_named(NamedKey::Escape);
+    d.render();
+    assert!(!d.screen_contains("go to first line"));
+    assert!(!d.screen_contains("Ran "));
+    assert!(!d.exited());
+    d.press_named(NamedKey::Escape);
+    assert!(d.exited());
 }

@@ -2516,9 +2516,12 @@ mod tests {
                     align: crate::ColumnAlign::Left,
                 },
             ];
-            // Column 0's divider sits at its resolved width.
+            // On this cell-granular layout, column 0's divider grab zone
+            // is the one cell its `│` glyph paints at — the last cell of
+            // its own resolved width, i.e. `[9, 10)`, not `10.0` itself
+            // (column 1's own first cell).
             let ev = c.handle(
-                &mouse_down(10.0, 0.0),
+                &mouse_down(9.0, 0.0),
                 &mut backend,
                 rect,
                 two_columns.clone(),
@@ -3012,10 +3015,14 @@ mod tests {
                 },
             ];
             let mut state = TreeTableModelState::default();
+            // On this cell-granular layout, column 0's divider grab zone
+            // is the one cell its `│` glyph paints at — the last cell of
+            // its own resolved width, i.e. `[9, 10)`, not `10.0` itself
+            // (column 1's own first cell).
             let press = RoutedEvent::Pointer {
                 kind: PointerKind::Down(crate::event::MouseButton::Left),
                 sub: None,
-                local: Point::new(10.0, 0.0),
+                local: Point::new(9.0, 0.0),
                 mods: Modifiers::default(),
             };
             assert_eq!(run(&m, &mut state, press), Handled::Consumed);

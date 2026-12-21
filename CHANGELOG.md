@@ -61,6 +61,112 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-21
+### Added
+- `quadraui-editor`'s ex layer runs over host-defined address domains
+  (#3577): implement `ex::AddressSpace` + `ex::ExDomain` (address type,
+  how `.`/`$`/`'<`/`'>`/a row number/`+n` resolve, an optional own
+  spelling such as `A1`) and call `ex::execute_domain_line` to get
+  `:A1:C10s/a/b/`, `:2,5d`, `:g/pat/d` and a bare-range jump over cells;
+  host verbs (`:'<,'>sort`, `:fmt`, `:w`) come back as
+  `Effect::HostCommand` with their resolved range handed to
+  `ExDomain::host_range`, and `BuiltinSet` narrows the set as before. The
+  line instance (`execute_line`) shares the same range parser/resolver and
+  behaves exactly as before.
+- `CellGrid::edit_keymap` (#3579): runs the inline editor through a
+  `quadraui-editor` `Keymap` (`CellEditKeymap::Vim`/`VsCode`) in single-line
+  configuration instead of the grid's own bespoke editor, so vim
+  insert/normal editing (`i`, `a`, `cw`, `0`, `$`, `.`, undo) works inside a
+  cell; `None` (the default) is unchanged behaviour. `CellGrid::insert_bypassing_keymap`/
+  `CellGrid::edit_keymap_has_pending_input` are the host key-intercept
+  contract a formula-point-mode host uses to act on a key itself without
+  desyncing the keymap's mode, count or `.` register.
+- `quadraui-editor`: `:set keymap=<name>` / `:set keymap!` / `:set keymap?`
+  ex forms and the `keymap.toggle` / `keymap.set` command ids, parsed by
+  `keymap::KeymapCommand`; the ex forms surface as `Effect::HostCommand`
+  carrying those ids for the host to apply through `Editor::set_keymap`.
+  `keymap::KEYMAP_SETTING_KEY` (`editor.keymap`) names the persisted
+  startup-keymap setting (decision D-039).
+- `compose::{WhichKeyPopup, PendingKeysDisplay, HintLine}` — learner
+  widgets for an app with a modal keymap: a floating next-key popup for a
+  pending prefix (built on `Completions`), a pending-chord ("showcmd")
+  strip and a per-mode hint strip (each built on `StatusBar`). All three
+  are off by default; the host's own keymap engine supplies the key
+  table, pending chord and hint text (#3581).
+- `EditorWidget` now exposes keymap-neutral `undo`/`redo`/`can_undo`/
+  `can_redo`/`cut`/`copy`/`paste`/`select_all` methods (#3582): a menu item
+  or toolbar button calls one of these directly instead of synthesizing
+  the key either the vim or VS Code keymap would need to see. They share
+  one clipboard with VS Code's own copy/paste keys and vim's `"+`/`"*`
+  registers (not vim's unnamed register), readable through the new
+  `EditorWidget::clipboard`; widgets aliasing one session share it.
+- `quadraui-editor`: a user key-mapping table (`keymap::mapping::MappingTable`,
+  `ExState::mappings`) and the `:map`/`:unmap`/`:Keymaps` ex commands that
+  read and write it, generalised from vimcode's `settings.keymaps` shape
+  (one line per mapping: `"mode lhs rhs"`). A mapping's right-hand side is
+  either a `:`-prefixed ex command or a literal key sequence replayed
+  through the active keymap (`keymap::mapping::replay_keys`); a replayed
+  sequence never recurses into a second mapping (`nnoremap`-style, with
+  no separate `:noremap` to opt out of it). Five mode letters —
+  `n`/`i`/`v`/`c` plus `a` ("any keymap") — settle which keymap/mode a
+  mapping fires in. `:Keymaps` surfaces as `Effect::HostCommand`
+  (`keymap::mapping::KEYMAPS_EDIT_COMMAND`) for a host to open
+  `MappingTable::to_text` as an editable buffer and save it back through
+  `MappingTable::load_from_text`, the same division of labour
+  `keymap::KeymapCommand` already draws for building a keymap.
+- `quadraui`: `app::EditorWidget` resolves every key press against
+  `ExState::mappings` before offering it to the active keymap, buffering a
+  growing chord while a longer mapping might still complete — the host-side
+  wiring that makes `:map`/`:unmap` have an observable effect on a key
+  press rather than only editing the table.
+- `quadraui`'s `app::EditorWidget` gains `apply_keymap_command` (applies a
+  `keymap.toggle` / `keymap.set` `Effect::HostCommand` — including the one
+  `:set keymap=` surfaces — by switching the session through
+  `set_keymap`, and reports `:set keymap?` as the `keymap=<name>`
+  message), `new_with_startup_keymap` (starts the session with vim or
+  VS Code keys from a resolved `quadraui_editor::keymap::KEYMAP_SETTING_KEY`
+  value, applied once at launch and never rewritten by a later runtime
+  switch) and `keymap_indicator` (the status-bar segment
+  `[vim] -- Insert --` / `[vscode]`). The `tui_editor_widget` demo routes
+  `:set keymap=` through them and reads its startup keymap from
+  `QUADRAUI_EDITOR_DEMO_KEYMAP` (decision D-039).
+- `UiEvent::PhysicalKey` reports an Option+letter chord by its physical
+  `NSEvent.keyCode()` position (US-ANSI letter) instead of the
+  layout-composed character (Option+M types `µ` on a US layout), so an
+  app can bind a default chord like the vim-keymap toggle to the same
+  physical key across keyboard layouts. The macOS backend dispatches it
+  (via `quadraui::physical_key::mac_option_letter_physical_key`)
+  immediately before `KeyPressed` for the same keystroke; other backends
+  don't emit it yet (#3595).
+
+### Changed
+Bump `quadraui-editor` to 0.1.2: it gains the `keymap` command/setting constants the `app` layer now uses.
+
+### Fixed
+- `Toolbar`'s TUI cell-grid layout now degrades each `GroupDegradeTier`
+  independently per `Group` instead of picking one tier for the whole bar
+  (#3573): a bar with several captioned groups keeps captions and `Large`
+  icon-over-label stacking on every group that still fits at
+  `GroupDegradeTier::Full`, only stepping the groups that don't, right-to-left,
+  to `IconOnly` first and only as far as `Flat` if the bar still doesn't fit
+  once every group has taken its cheaper `IconOnly` step.
+- `Table`/`TreeTable` header clicks on a terminal backend now resolve to
+  the column the click actually landed on (#3585): the divider grab zone
+  `DataTable`'s header hit-test checks before a header click is at most
+  one whole cell wide on a cell-granular backend (TUI) — the single cell
+  its `│` separator glyph paints at — instead of the pixel-backend's
+  generous multi-cell window, which used to swallow most of a short
+  column's own label and silently arm a resize drag. Header and cell
+  column membership (`DataTableLayout::hit_test`, `column_hit`) also
+  uses the same rounded column edges the TUI painter draws, so the first
+  cell of a `Flex` column with a fractional origin no longer resolves to
+  the column before it.
+- `EditorWidget::undo`/`redo` no longer silently no-op while a vim
+  Insert/Replace session is open: they end the session through the vim
+  keymap's own `<Esc>` first (keeping its registers, `.` repeat and host
+  context), then step the document's history. Other keymaps and vim's
+  other modes are left untouched.
+
 ## [0.22.0] - 2026-12-20
 ### Added
 - `quadraui_text::RegisterStore` gains `set_register_blockwise` and

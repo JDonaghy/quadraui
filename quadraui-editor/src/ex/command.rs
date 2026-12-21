@@ -81,7 +81,7 @@ fn goto_range(
 /// follows, and everything after that — unparsed, since each built-in's
 /// own argument grammar differs (`:s`'s delimiter, `:set`'s
 /// space-separated tokens, `:norm`'s raw keys, …).
-fn split_command(rest: &str) -> (&str, bool, &str) {
+pub(super) fn split_command(rest: &str) -> (&str, bool, &str) {
     let end = rest
         .find(|c: char| !c.is_ascii_alphabetic())
         .unwrap_or(rest.len());
@@ -107,7 +107,7 @@ fn matches_abbrev(name: &str, full: &str, min_len: usize) -> bool {
 /// only caller.
 #[cfg(test)]
 pub(super) fn is_global_name(name: &str) -> bool {
-    matches_abbrev(name, "global", 1) || matches_abbrev(name, "vglobal", 1)
+    matches!(classify(name), Some(Verb::Global { .. }))
 }
 
 /// Does `name` name one of this crate's ex built-ins at all — regardless
@@ -117,17 +117,92 @@ pub(super) fn is_global_name(name: &str) -> bool {
 /// is this function's only caller.
 #[cfg(test)]
 pub(super) fn is_known_builtin(name: &str) -> bool {
-    matches_abbrev(name, "substitute", 1)
-        || is_global_name(name)
-        || matches_abbrev(name, "nohlsearch", 3)
-        || matches_abbrev(name, "set", 2)
-        || matches_abbrev(name, "delete", 1)
-        || matches_abbrev(name, "move", 1)
-        || matches_abbrev(name, "copy", 2)
-        || name == "t"
-        || matches_abbrev(name, "normal", 4)
-        || name == "earlier"
-        || name == "later"
+    classify(name).is_some()
+}
+
+/// One built-in verb, as named on a command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Verb {
+    Substitute,
+    /// `:g` (`vglobal: false`) or `:v` (`vglobal: true`).
+    Global {
+        vglobal: bool,
+    },
+    NoHlSearch,
+    Set,
+    Delete,
+    Move,
+    Copy,
+    Normal,
+    Earlier,
+    Later,
+    /// `:map`.
+    Map,
+    /// `:unmap`.
+    Unmap,
+    /// `:Keymaps`.
+    Keymaps,
+}
+
+impl Verb {
+    /// The [`BuiltinSet`] flag that turns this verb on.
+    pub(super) fn flag(self) -> BuiltinSet {
+        match self {
+            Verb::Substitute => BuiltinSet::SUBSTITUTE,
+            Verb::Global { .. } => BuiltinSet::GLOBAL,
+            Verb::NoHlSearch => BuiltinSet::NOHLSEARCH,
+            Verb::Set => BuiltinSet::SET,
+            Verb::Delete => BuiltinSet::DELETE,
+            Verb::Move => BuiltinSet::MOVE,
+            Verb::Copy => BuiltinSet::COPY,
+            Verb::Normal => BuiltinSet::NORMAL,
+            Verb::Earlier | Verb::Later => BuiltinSet::UNDO_NAV,
+            Verb::Map | Verb::Unmap | Verb::Keymaps => BuiltinSet::MAP,
+        }
+    }
+}
+
+/// Which built-in `name` spells under vim's abbreviation rules, if any —
+/// regardless of whether it is enabled.
+pub(super) fn classify(name: &str) -> Option<Verb> {
+    if matches_abbrev(name, "substitute", 1) {
+        Some(Verb::Substitute)
+    } else if matches_abbrev(name, "global", 1) {
+        Some(Verb::Global { vglobal: false })
+    } else if matches_abbrev(name, "vglobal", 1) {
+        Some(Verb::Global { vglobal: true })
+    } else if matches_abbrev(name, "nohlsearch", 3) {
+        Some(Verb::NoHlSearch)
+    } else if matches_abbrev(name, "set", 2) {
+        Some(Verb::Set)
+    } else if matches_abbrev(name, "delete", 1) {
+        Some(Verb::Delete)
+    } else if matches_abbrev(name, "move", 1) {
+        Some(Verb::Move)
+    } else if matches_abbrev(name, "copy", 2) || name == "t" {
+        Some(Verb::Copy)
+    } else if matches_abbrev(name, "normal", 4) {
+        Some(Verb::Normal)
+    } else if name == "earlier" {
+        Some(Verb::Earlier)
+    } else if name == "later" {
+        Some(Verb::Later)
+    } else if name == "map" {
+        Some(Verb::Map)
+    } else if name == "unmap" {
+        Some(Verb::Unmap)
+    } else if name == "Keymaps" {
+        Some(Verb::Keymaps)
+    } else {
+        None
+    }
+}
+
+/// [`classify`], narrowed to the verbs `builtins` has turned on — a
+/// disabled verb is `None`, so it falls through to the host like any
+/// unrecognised command.
+pub(super) fn enabled_verb(name: &str, builtins: BuiltinSet) -> Option<Verb> {
+    classify(name).filter(|verb| builtins.contains(verb.flag()))
 }
 
 pub(super) fn dispatch(
@@ -138,34 +213,26 @@ pub(super) fn dispatch(
     doc: &mut Document,
     state: &mut ExState,
 ) -> Result<Vec<Effect>, String> {
-    if matches_abbrev(name, "substitute", 1) && state.builtins.contains(BuiltinSet::SUBSTITUTE) {
-        substitute::substitute(range, args, bang, state, doc)
-    } else if matches_abbrev(name, "global", 1) && state.builtins.contains(BuiltinSet::GLOBAL) {
-        builtins::global(range, args, bang, state, doc)
-    } else if matches_abbrev(name, "vglobal", 1) && state.builtins.contains(BuiltinSet::GLOBAL) {
-        builtins::global(range, args, true, state, doc)
-    } else if matches_abbrev(name, "nohlsearch", 3)
-        && state.builtins.contains(BuiltinSet::NOHLSEARCH)
-    {
-        Ok(builtins::noh())
-    } else if matches_abbrev(name, "set", 2) && state.builtins.contains(BuiltinSet::SET) {
-        Ok(builtins::set_option(&mut state.ctx, args))
-    } else if matches_abbrev(name, "delete", 1) && state.builtins.contains(BuiltinSet::DELETE) {
-        builtins::delete(range, state, doc)
-    } else if matches_abbrev(name, "move", 1) && state.builtins.contains(BuiltinSet::MOVE) {
-        builtins::move_lines(range, args, state, doc)
-    } else if (matches_abbrev(name, "copy", 2) || name == "t")
-        && state.builtins.contains(BuiltinSet::COPY)
-    {
-        builtins::copy(range, args, state, doc)
-    } else if matches_abbrev(name, "normal", 4) && state.builtins.contains(BuiltinSet::NORMAL) {
-        builtins::normal(range, args, bang, state, doc)
-    } else if name == "earlier" && state.builtins.contains(BuiltinSet::UNDO_NAV) {
-        builtins::earlier_later(doc, args, true)
-    } else if name == "later" && state.builtins.contains(BuiltinSet::UNDO_NAV) {
-        builtins::earlier_later(doc, args, false)
-    } else {
-        Ok(passthrough(name, bang, args))
+    match enabled_verb(name, state.builtins) {
+        Some(Verb::Substitute) => substitute::substitute(range, args, bang, state, doc),
+        Some(Verb::Global { vglobal }) => {
+            builtins::global(range, args, bang || vglobal, state, doc)
+        }
+        Some(Verb::NoHlSearch) => Ok(builtins::noh()),
+        Some(Verb::Set) => Ok(builtins::set_option(&mut state.ctx, args)),
+        Some(Verb::Delete) => builtins::delete(range, state, doc),
+        Some(Verb::Move) => builtins::move_lines(range, args, state, doc),
+        Some(Verb::Copy) => builtins::copy(range, args, state, doc),
+        Some(Verb::Normal) => builtins::normal(range, args, bang, state, doc),
+        Some(Verb::Earlier) => builtins::earlier_later(doc, args, true),
+        Some(Verb::Later) => builtins::earlier_later(doc, args, false),
+        Some(Verb::Map) => state.mappings.map_command(args),
+        Some(Verb::Unmap) => state.mappings.unmap_command(args),
+        Some(Verb::Keymaps) => Ok(vec![Effect::HostCommand(
+            crate::keymap::mapping::KEYMAPS_EDIT_COMMAND.to_string(),
+            Vec::new(),
+        )]),
+        None => Ok(passthrough(name, bang, args)),
     }
 }
 
@@ -175,7 +242,7 @@ pub(super) fn dispatch(
 /// `args` is split on whitespace into positional arguments; a built-in
 /// with its own argument grammar (`:s`'s delimiter syntax, say) is
 /// matched before this fallback ever sees it.
-fn passthrough(name: &str, bang: bool, args: &str) -> Vec<Effect> {
+pub(super) fn passthrough(name: &str, bang: bool, args: &str) -> Vec<Effect> {
     let name = if bang {
         format!("{name}!")
     } else {
