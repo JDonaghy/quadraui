@@ -60,15 +60,23 @@ class Widget(Node):
 
     A fresh instance is normally built every frame, the same as any other
     node constructor -- keep this class itself stateless and put whatever
-    the widget needs to remember in `props`/`state` (read back from the
-    app's own model each render) rather than on `self`, the same
-    `Component`/MVU discipline every other node in this layer follows.
+    the widget needs to remember in `props`/`state` rather than on
+    `self`, the same `Component`/MVU discipline every other node in this
+    layer follows.
 
     `props` is read back by `paint`/`on_event`/`a11y` every frame exactly
-    as passed in here -- pass whatever the view needs to draw itself.
-    `state` is separate, script-tracked state (e.g. a drag in progress)
-    threaded through `on_event` only, matching the Rust-side
-    `ScriptWidget` contract this wraps.
+    as passed in here -- pass whatever the view needs to draw itself, from
+    the app's own model.
+
+    `state` is the widget's own local state (e.g. the last pointer
+    position of a drag in progress), kept by `quadraui.app.App` in a slot
+    keyed by this widget's class and wire id, exactly like a `Component`'s
+    state: the `state=` passed here seeds that slot the first time the id
+    is rendered and is ignored afterwards. `on_event` receives the slot's
+    live dict -- mutate it in place and the change is there on the next
+    event and every later render (where `self.state` is the same dict, so
+    `paint`/`a11y` can read it too). The slot is dropped once a render no
+    longer builds this widget.
     """
 
     def __init__(
@@ -119,7 +127,9 @@ class Widget(Node):
         the `Move`s and the `Up` even outside its bounds); `{"Wheel":
         {"dx", "dy", "x", "y", "mods"}}` for a scroll-wheel turn (return
         `True` to consume it); or `{"Key": <Key>}` for a key pressed while
-        this widget holds focus. Returns whether this widget consumed it; an
+        this widget holds focus. `state` is this widget's live state dict
+        (see the class doc): a mutation persists to the next event and
+        render. Returns whether this widget consumed it; an
         app-level `on_*` callback stored on `self` (not `props`/`state`)
         is the usual way to also notify the surrounding app -- see
         `quadraui-py/examples/rating.py`. The default consumes nothing."""
@@ -136,7 +146,7 @@ class Widget(Node):
 
     def _build(self, node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
         _PENDING[node_id] = {
-            "widget": self,
+            "widget": _LiveState(self),
             "props": self.props,
             "state": self.state,
             "focusable": self.focusable,
@@ -145,3 +155,28 @@ class Widget(Node):
             "id": node_id,
             "canvas": {"id": node_id, "ops": [], "regions": [], "focusable": self.focusable},
         }
+
+
+class _LiveState:
+    """What the native extension calls back into for one built `Widget`.
+    The extension hands `on_event` a converted copy of `state`; this
+    forwards every call to the widget unchanged except that `on_event`
+    gets the widget's own live `state` dict instead, so an in-place
+    mutation is kept."""
+
+    __slots__ = ("_widget",)
+
+    def __init__(self, widget: Widget) -> None:
+        self._widget = widget
+
+    def measure(self, ctx: Dict[str, Any], constraints: Dict[str, Any]) -> Dict[str, float]:
+        return self._widget.measure(ctx, constraints)
+
+    def paint(self, ctx: Dict[str, Any], props: Dict[str, Any], rect: Dict[str, float]) -> Dict[str, Any]:
+        return self._widget.paint(ctx, props, rect)
+
+    def on_event(self, event: Dict[str, Any], props: Dict[str, Any], _state: Any) -> bool:
+        return self._widget.on_event(event, props, self._widget.state)
+
+    def a11y(self, props: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        return self._widget.a11y(props)

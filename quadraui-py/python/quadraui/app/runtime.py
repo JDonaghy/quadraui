@@ -9,7 +9,9 @@ the node's position in the tree -- see `_auto_id`), expands every
 `Component` into whatever its own `view(state)` returns (creating that
 component's state slot from `initial_state()` the first time its
 `key`/position is seen, and threading the *same* dict back in on every
-later render), and records each node's `callbacks` into a fresh
+later render), gives every `Widget` the same kind of slot keyed by its
+class and wire id (seeded from the `state=` it was built with the first
+time that id is seen), and records each node's `callbacks` into a fresh
 id -> {event_name: callable} registry. `App._handle` looks a dispatched
 event's own widget id up in that registry (rebuilt by the render this
 event's own `step()` just triggered) and calls whichever callback matches
@@ -45,6 +47,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from . import hot_reload as _hr
 from .component import Component
 from .nodes import Node, _menu_views_var
+from .widget import Widget
 
 __all__ = ["App", "WIRE_VERSION", "key_name"]
 
@@ -73,11 +76,11 @@ def _auto_id(path: Tuple[Any, ...]) -> str:
     return "auto:" + ".".join(str(part) for part in path)
 
 
-def _component_type_key(component: Component) -> str:
-    """The type half of a component's state key: the class's qualified
-    name rather than the class object, so the class a hot reload replaces
-    still maps to the state slot its predecessor filled."""
-    cls = type(component)
+def _type_key(value: Any) -> str:
+    """The type half of a component's or widget's state key: the class's
+    qualified name rather than the class object, so the class a hot reload
+    replaces still maps to the state slot its predecessor filled."""
+    cls = type(value)
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
@@ -94,7 +97,7 @@ def _walk(
     if isinstance(value, list):
         return [_walk(item, path + (i,), registry, old_states, new_states, migrate) for i, item in enumerate(value)]
     if isinstance(value, Component):
-        state_key = (_component_type_key(value), value.key if value.key is not None else path)
+        state_key = (_type_key(value), value.key if value.key is not None else path)
         state = new_states.get(state_key)
         if state is None:
             state = old_states.get(state_key)
@@ -107,6 +110,15 @@ def _walk(
         return _walk(child, path + ("component",), registry, old_states, new_states, migrate)
     if isinstance(value, Node):
         node_id = value.id if value.id is not None else _auto_id(path)
+        if isinstance(value, Widget):
+            state_key = ("widget", _type_key(value), node_id)
+            state = new_states.get(state_key)
+            if state is None:
+                state = old_states.get(state_key)
+                if state is None:
+                    state = value.state
+                new_states[state_key] = state
+            value.state = state
         children_wire = {
             slot: _walk(child, path + (slot,), registry, old_states, new_states, migrate)
             for slot, child in value.children.items()
