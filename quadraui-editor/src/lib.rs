@@ -72,6 +72,7 @@ pub use decorations::{
 pub use document::{Document, MarkId, MarkSet, RopeBuffer, UndoKind};
 pub use ex::{execute_line, find_match, line_matches, ExState};
 pub use host::EditorHost;
+pub use keymap::mapping::{MapMode, Mapping, MappingTable, Resolution, Rhs};
 pub use keymap::{Keymap, VimKeymap, VsCodeKeymap};
 pub use registers::{GlobalMarks, Registers};
 pub use view::{DocumentId, Editor, View, ViewId};

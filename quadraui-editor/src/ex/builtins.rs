@@ -2,11 +2,12 @@
 //! `:g`/`:v`, `:noh`, `:set`, `:d`, `:m`, `:t`/`:co`, `:norm`, and
 //! `:earlier`/`:later`.
 
-use quadraui_text::{Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, Selections, TextBuffer};
+use quadraui_text::{Edit, Effect, Pos, Range, Selections, TextBuffer};
 use quadraui_vim::vim_regex::{self, Compiled};
 use quadraui_vim::{HostContext, VimEngine};
 
 use crate::document::Document;
+use crate::keymap::mapping::parse_key_sequence;
 use crate::keymap::KeymapCommand;
 
 use super::command;
@@ -446,8 +447,9 @@ fn last_line_of_block(dest: i64, span: i64) -> i64 {
 /// `:norm[al][!] {keys}` — replays `keys` as Normal-mode input, once per
 /// line in `range` (the current line alone when no range is given), each
 /// time starting a fresh [`VimEngine`] with the cursor at that line's
-/// column 0. `<Esc>`/`<CR>`/… angle-bracket notation is recognised for a
-/// small set of named keys; everything else is a literal character.
+/// column 0. Uses the same vim key notation as [`crate::keymap::mapping`]'s
+/// mapping lhs/rhs (`<Esc>`, `<C-r>`, …) — see
+/// [`crate::keymap::mapping::parse_key_sequence`].
 pub fn normal(
     range: &LineRange,
     args: &str,
@@ -492,42 +494,6 @@ pub fn normal(
     }
     doc.end_undo_group();
     Ok(effects)
-}
-
-fn parse_key_sequence(s: &str) -> Vec<(Key, Modifiers)> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '<' {
-            if let Some(offset) = chars[i..].iter().position(|&c| c == '>') {
-                let token: String = chars[i + 1..i + offset].iter().collect();
-                if let Some(named) = named_key(&token) {
-                    out.push((Key::Named(named), Modifiers::default()));
-                    i += offset + 1;
-                    continue;
-                }
-            }
-        }
-        out.push((Key::Char(chars[i]), Modifiers::default()));
-        i += 1;
-    }
-    out
-}
-
-fn named_key(token: &str) -> Option<NamedKey> {
-    match token.to_ascii_lowercase().as_str() {
-        "esc" | "escape" => Some(NamedKey::Escape),
-        "cr" | "enter" | "return" => Some(NamedKey::Enter),
-        "tab" => Some(NamedKey::Tab),
-        "bs" | "backspace" => Some(NamedKey::Backspace),
-        "del" | "delete" => Some(NamedKey::Delete),
-        "up" => Some(NamedKey::Up),
-        "down" => Some(NamedKey::Down),
-        "left" => Some(NamedKey::Left),
-        "right" => Some(NamedKey::Right),
-        _ => None,
-    }
 }
 
 /// Parses a `:m`/`:t` destination address — the same address grammar as a

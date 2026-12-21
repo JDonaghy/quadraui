@@ -102,8 +102,8 @@ use objc2_foundation::{
 use super::backend::{mac_cursor_for_shape, MacBackend};
 use super::events::{
     ease_out_cubic, fold_wheel_momentum_remaining, ns_files_dropped, ns_key_to_uievent,
-    ns_mouse_down, ns_mouse_up, route_wheel_event, wheel_momentum_quantized_target, WheelRouting,
-    WHEEL_MOMENTUM_DURATION, WHEEL_MOMENTUM_TICK,
+    ns_modifier_flags_to_quadraui, ns_mouse_down, ns_mouse_up, route_wheel_event,
+    wheel_momentum_quantized_target, WheelRouting, WHEEL_MOMENTUM_DURATION, WHEEL_MOMENTUM_TICK,
 };
 use super::text::make_font;
 // Reuses the tray icon's AppKit-decoder for the Dock/app-switcher
@@ -114,6 +114,7 @@ use crate::backend::Backend;
 #[cfg(feature = "control")]
 use crate::control::{self, ControlHandle};
 use crate::event::{classify_open_args, Viewport};
+use crate::physical_key::mac_option_letter_physical_key;
 use crate::primitives::image::ImageSource;
 use crate::runner::{AppLogic, Reaction};
 // Re-exported so `quadraui::macos::run::StepOutcome` names the same type
@@ -993,6 +994,12 @@ define_class!(
             let flags = event.modifierFlags().0;
             let key_code = event.keyCode();
             let repeat = event.isARepeat();
+            // Dispatched before the composed `KeyPressed` so a
+            // layout-independent Option+letter chord is matchable.
+            let mods = ns_modifier_flags_to_quadraui(flags);
+            if let Some(physical) = mac_option_letter_physical_key(key_code, mods, repeat) {
+                self.dispatch(physical);
+            }
             let chars_ns = event.characters();
             let chars_str = chars_ns.as_ref().map(|s| s.to_string());
             if let Some(ev) = ns_key_to_uievent(chars_str.as_deref(), key_code, flags, repeat) {

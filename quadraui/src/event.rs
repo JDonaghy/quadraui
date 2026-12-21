@@ -619,6 +619,33 @@ pub enum UiEvent {
         repeat: bool,
     },
 
+    /// A key was pressed, identified by its **physical** hardware
+    /// position (the key's US-ANSI label) rather than the character the
+    /// active keyboard layout composed for it. A backend that detects
+    /// this for a given keystroke dispatches it immediately before
+    /// [`Self::KeyPressed`] for the same keystroke, so apps handling both
+    /// see this one first. Routes to the focused widget, same as
+    /// `KeyPressed`.
+    ///
+    /// This exists for a default binding that must survive every
+    /// keyboard layout — e.g. an Option+letter chord on macOS, where
+    /// Option composes a different (often non-ASCII) character per
+    /// layout and `KeyPressed`'s `Key::Char` alone can't match it
+    /// reliably. `modifiers` carries the full snapshot, so a caller
+    /// wanting an exact combination (not just "Option held, anything
+    /// else allowed") checks it directly, e.g. rejecting
+    /// Cmd+Option+`letter`.
+    ///
+    /// **Optional capability**, like [`Self::MouseEntered`]: only the
+    /// macOS backend emits this today, and only for a letter key
+    /// (`letter` is lowercase ASCII `a`-`z`); a backend that never emits
+    /// it is fully conformant.
+    PhysicalKey {
+        letter: char,
+        modifiers: Modifiers,
+        repeat: bool,
+    },
+
     /// An IME **committed** the composed text for one character. Routes
     /// to the focused text-input widget, same as [`Self::KeyPressed`].
     ///

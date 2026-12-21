@@ -14515,6 +14515,68 @@ fn editor_widget_starts_with_the_resolved_startup_keymap() {
     );
 }
 
+/// Presses `key` the way a real terminal reports an uppercase letter —
+/// `shift: true` alongside the already-uppercase glyph, per
+/// `quadraui::tui::events::normalise_char_shift` — rather than
+/// `TuiDriver::type_char`'s bare "no modifiers" press, which no real
+/// backend ever sends for an uppercase letter.
+fn press_shifted_char<D: quadraui::testing::DriverInput>(driver: &mut D, key: char) -> Reaction {
+    driver.dispatch(UiEvent::KeyPressed {
+        key: Key::Char(key),
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+        repeat: false,
+    })
+}
+
+#[test]
+fn editor_widget_user_mapping_runs_a_command_and_unmap_clears_it() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    assert!(driver.screen_contains("fn main"), "{}", driver.screen());
+
+    // `:map n Q :d` binds `Q` — a key `quadraui-vim`'s own Normal-mode
+    // grammar has no binding for — to delete the cursor's line.
+    driver.type_char(':');
+    for c in "map n Q :d".chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Enter);
+
+    // Pressed as a real terminal reports uppercase `Q` — `shift: true`
+    // alongside the glyph — not `type_char`'s unmodified press, which
+    // would miss the lhs/pressed-key shift mismatch this guards against.
+    press_shifted_char(&mut driver, 'Q');
+    assert!(
+        !driver.screen_contains("fn main"),
+        "the mapped key should run `:d` on the cursor's line:\n{}",
+        driver.screen()
+    );
+    assert!(
+        !driver.app().editor.text().contains("fn main"),
+        "{}",
+        driver.app().editor.text()
+    );
+
+    // `:unmap n Q` removes the binding; pressing the now-unmapped `Q`
+    // again is a no-op rather than falling through to `:d` a second time.
+    let before_unmap = driver.app().editor.text();
+    driver.type_char(':');
+    for c in "unmap n Q".chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Enter);
+
+    press_shifted_char(&mut driver, 'Q');
+    assert_eq!(
+        driver.app().editor.text(),
+        before_unmap,
+        "an unmapped Q should change nothing"
+    );
+}
+
 // ─── DbClientApp: Beekeeper-Studio-shaped SQL client showcase ──────────────
 //
 // One end-to-end pass over the shape the showcase exists to prove: the

@@ -3626,6 +3626,7 @@ class _UiEventDict(TypedDict):
     Accelerator: NotRequired[Tuple[AcceleratorId, Modifiers]]  # A declared accelerator fired.
     GlobalShortcut: NotRequired[GlobalShortcutId]  # The OS delivered a global shortcut — a key combination registered through `PlatformServices::register_global_shortcut` that fires regardless of whether this app's window has focus.
     KeyPressed: NotRequired[_UiEventKeyPressed]  # A raw key was pressed.
+    PhysicalKey: NotRequired[_UiEventPhysicalKey]  # A key was pressed, identified by its **physical** hardware position (the key's US-ANSI label) rather than the character the active keyboard layout composed for it.
     CharTyped: NotRequired[str]  # An IME **committed** the composed text for one character.
     MouseDown: NotRequired[_UiEventMouseDown]
     MouseUp: NotRequired[_UiEventMouseUp]
@@ -3744,6 +3745,11 @@ class _UiEventNotificationActivated(TypedDict):
 class _UiEventOpenRequested(TypedDict):
     files: List[str]
     urls: List[str]
+
+class _UiEventPhysicalKey(TypedDict):
+    letter: str
+    modifiers: Modifiers
+    repeat: bool
 
 class _UiEventPowerStateChanged(TypedDict):
     kind: PowerEventKind
