@@ -460,6 +460,23 @@ impl TreeTableController {
         self.selected_ids = ids;
     }
 
+    /// [`Self::selected_ids`] resolved to the flattened row positions a
+    /// row-addressed hit (a click, or a binding resolving a drag gesture's
+    /// source indices) counts by — the row-positional counterpart of the
+    /// id-keyed [`Self::selected_ids`], kept in sync with it on every
+    /// click/key path through the private `apply`, which mirrors the
+    /// wrapped [`TreeTable`]'s own [`DataTableState`] selection back into
+    /// `selected_ids` and vice versa. A binding resolving a drag gesture's
+    /// source indices reads this to widen a press on an already-selected
+    /// row to the whole multi-selection, the same as
+    /// [`crate::primitives::list::ListViewState`]/
+    /// [`crate::primitives::tree::TreeViewState`] already let it.
+    ///
+    /// [`DataTableState`]: crate::primitives::data_table::DataTableState
+    pub fn selected_rows(&self) -> &[usize] {
+        &self.state.table.selection.selected
+    }
+
     pub fn selection_mode(&self) -> SelectionMode {
         self.selection_mode
     }
@@ -1320,6 +1337,19 @@ pub struct TreeTableModelState {
 }
 
 impl TreeTableModelState {
+    /// [`TreeTableController::selected_rows`]'s own answer, or an empty
+    /// slice before the first event has created [`Self::controller`] — a
+    /// binding reading this on a widget that has never handled an event
+    /// (a press arming a drag gesture is itself the first event, so this
+    /// only ever sees that empty case before the widget has painted at
+    /// all) sees no selection rather than panicking.
+    pub fn selected_rows(&self) -> &[usize] {
+        self.controller
+            .as_ref()
+            .map(TreeTableController::selected_rows)
+            .unwrap_or(&[])
+    }
+
     /// The controller, brought up to date with `model`: its nodes (sorted
     /// by the current header sort unless the app sorts them), its flags,
     /// a changed `selected_id`/`expanded`/`sort`, and the pending child

@@ -4737,6 +4737,90 @@ mod tests {
         );
     }
 
+    /// Ctrl-clicking two rows of a [`quadraui::SelectionMode::Multi`]
+    /// `"tree_table_controller"` builds a multi-selection in its own
+    /// [`quadraui::TreeTableModelState`] (wrapping a
+    /// [`quadraui::TreeTableController`]); pressing (plain, no Ctrl) one
+    /// of those already-selected rows to arm a drag reports the WHOLE
+    /// selection as `DragStarted`'s `indices`, not just the pressed row —
+    /// the `"tree_table_controller"` counterpart of
+    /// `drag_started_on_a_row_already_in_a_multi_selection_carries_the_whole_selection`
+    /// below, exercising [`crate::drag::drag_source_indices`]'s
+    /// [`quadraui::TreeTableModelState`] branch.
+    #[test]
+    fn drag_started_on_a_tree_table_row_already_in_a_multi_selection_carries_the_whole_selection() {
+        use crate::wire::DragRole;
+
+        let mut driver = TuiDriver::new(
+            TreeTableModelLogic::with_model(serde_json::json!({
+                "id": "tt",
+                "columns": [{"title": "Name", "width": {"Flex": 1.0}}],
+                "nodes": [
+                    {"id": "a", "cells": [{"spans": [{"text": "a"}]}]},
+                    {"id": "b", "cells": [{"spans": [{"text": "b"}]}]},
+                    {"id": "c", "cells": [{"spans": [{"text": "c"}]}]},
+                    {"id": "d", "cells": [{"spans": [{"text": "d"}]}]},
+                ],
+                "selection_mode": "Multi",
+            })),
+            20,
+            10,
+        );
+        driver.render();
+        driver.app().engine.set_drag_roles(HashMap::from([(
+            WidgetId::new("tt"),
+            DragRole {
+                draggable: true,
+                drop_target: false,
+                ..DragRole::default()
+            },
+        )]));
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let (xb, yb) = driver.find("b").expect("row b is painted");
+        driver.dispatch(UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: Point::new(xb, yb),
+            modifiers: ctrl,
+        });
+        driver.mouse_up(xb, yb);
+        let (xd, yd) = driver.find("d").expect("row d is painted");
+        driver.dispatch(UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: Point::new(xd, yd),
+            modifiers: ctrl,
+        });
+        driver.mouse_up(xd, yd);
+
+        // Rows b and d are now both selected (a Ctrl-click toggles
+        // membership rather than replacing it) -- clear any `DragStarted`
+        // the two presses above already recorded before the press this
+        // test actually asserts on.
+        driver
+            .app()
+            .sink
+            .borrow_mut()
+            .drag_gesture_dispatched
+            .clear();
+
+        driver.mouse_down(xb, yb);
+
+        let dispatched = &driver.app().sink.borrow().drag_gesture_dispatched;
+        assert_eq!(
+            dispatched.first(),
+            Some(&DragGestureWireEvent::DragStarted {
+                id: WidgetId::new("tt"),
+                indices: vec![1, 3],
+            }),
+            "expected the whole multi-selection, not just the pressed row: {dispatched:?}"
+        );
+    }
+
     /// Mirrors [`TreeTableModelLogic`], for the generic
     /// [`crate::widget_kinds::WIDGET_KINDS`] seam's `"cell_grid"` member
     /// instead: `self.grid` is the single
