@@ -1057,6 +1057,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_UiEventMouseUp`](#wire-_uieventmouseup)
 - [`_UiEventNotificationActivated`](#wire-_uieventnotificationactivated)
 - [`_UiEventOpenRequested`](#wire-_uieventopenrequested)
+- [`_UiEventPhysicalKey`](#wire-_uieventphysicalkey)
 - [`_UiEventPowerStateChanged`](#wire-_uieventpowerstatechanged)
 - [`_UiEventRadioGroupSelectionChanged`](#wire-_uieventradiogroupselectionchanged)
 - [`_UiEventRowsRequested`](#wire-_uieventrowsrequested)
@@ -7365,6 +7366,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `Accelerator` | `[AcceleratorId, Modifiers]` | A declared accelerator fired. |
 | `GlobalShortcut` | `GlobalShortcutId` | The OS delivered a global shortcut — a key combination registered through `PlatformServices::register_global_shortcut` that fires regardless of whether this app's window has focus. |
 | `KeyPressed` | `_UiEventKeyPressed` | A raw key was pressed. |
+| `PhysicalKey` | `_UiEventPhysicalKey` | A key was pressed, identified by its **physical** hardware position (the key's US-ANSI label) rather than the character the active keyboard layout composed for it. |
 | `CharTyped` | `string` | An IME **committed** the composed text for one character. |
 | `MouseDown` | `_UiEventMouseDown` |  |
 | `MouseUp` | `_UiEventMouseUp` |  |
@@ -7523,6 +7525,15 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `files` | `string[]` | yes |  |
 | `urls` | `string[]` | yes |  |
+
+<a id="wire-_uieventphysicalkey"></a>
+#### `_UiEventPhysicalKey`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `letter` | `string` | yes |  |
+| `modifiers` | `Modifiers` | yes |  |
+| `repeat` | `boolean` | yes |  |
 
 <a id="wire-_uieventpowerstatechanged"></a>
 #### `_UiEventPowerStateChanged`

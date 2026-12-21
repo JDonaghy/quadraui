@@ -102,8 +102,8 @@ use objc2_foundation::{
 use super::backend::{mac_cursor_for_shape, MacBackend};
 use super::events::{
     ease_out_cubic, fold_wheel_momentum_remaining, ns_files_dropped, ns_key_to_uievent,
-    ns_mouse_down, ns_mouse_up, route_wheel_event, wheel_momentum_quantized_target, WheelRouting,
-    WHEEL_MOMENTUM_DURATION, WHEEL_MOMENTUM_TICK,
+    ns_mouse_down, ns_mouse_up, ns_option_letter_physical_key, route_wheel_event,
+    wheel_momentum_quantized_target, WheelRouting, WHEEL_MOMENTUM_DURATION, WHEEL_MOMENTUM_TICK,
 };
 use super::text::make_font;
 // Reuses the tray icon's AppKit-decoder for the Dock/app-switcher
@@ -993,6 +993,14 @@ define_class!(
             let flags = event.modifierFlags().0;
             let key_code = event.keyCode();
             let repeat = event.isARepeat();
+            // Dispatched before the composed `KeyPressed` below so an app
+            // matching a layout-independent Option+letter chord (the
+            // vim-keymap toggle's default Option+M) sees it first — see
+            // `ns_option_letter_physical_key`'s doc for why this needs its
+            // own event rather than `KeyPressed`'s composed `Key::Char`.
+            if let Some(physical) = ns_option_letter_physical_key(key_code, flags, repeat) {
+                self.dispatch(physical);
+            }
             let chars_ns = event.characters();
             let chars_str = chars_ns.as_ref().map(|s| s.to_string());
             if let Some(ev) = ns_key_to_uievent(chars_str.as_deref(), key_code, flags, repeat) {
