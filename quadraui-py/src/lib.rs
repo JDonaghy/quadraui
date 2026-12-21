@@ -4354,7 +4354,9 @@ impl QuiApp {
         app_id=None,
         icon_name=None,
         single_instance=false,
-        client_side_titlebar=false
+        client_side_titlebar=false,
+        width=None,
+        height=None
     ))]
     fn run_native(
         &mut self,
@@ -4364,7 +4366,12 @@ impl QuiApp {
         icon_name: Option<String>,
         single_instance: bool,
         client_side_titlebar: bool,
+        width: Option<u32>,
+        height: Option<u32>,
     ) -> PyResult<()> {
+        // Only the macOS runner has an initial-size option so far.
+        #[cfg(not(feature = "macos"))]
+        let _ = (width, height);
         self.guarded(|app| {
             if app.native_consumed {
                 return Err(NativeAlreadyRunError::new_err(
@@ -4526,7 +4533,8 @@ impl QuiApp {
                 let config = quadraui::macos::RunConfig::new(
                     title.unwrap_or(quadraui::macos::RunConfig::default().title),
                 )
-                .with_client_side_titlebar(client_side_titlebar);
+                .with_client_side_titlebar(client_side_titlebar)
+                .with_initial_size(width.unwrap_or(0), height.unwrap_or(0));
                 // Built before `py.detach` below (not inside its closure)
                 // specifically so this call can read `captured_waker` back
                 // and swap it onto `app.current_waker` for the pump loop's
