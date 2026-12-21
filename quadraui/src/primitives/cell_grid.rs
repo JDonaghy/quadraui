@@ -3012,21 +3012,80 @@ impl CellGrid {
         if self.edit_keymap.is_none() {
             return Handled::Ignored;
         }
-        let (row, col) = self.cursor;
         let session = self.keymap_session(edit, state);
         session.insert_at_cursor(text);
-        let new_text = session.text();
+        self.keymap_edit_changed_event(session, edit)
+    }
+
+    /// A host's own replace of an explicit *byte* `range` of `edit.text`
+    /// in the active [`Self::edit_keymap`]-driven session, made *without*
+    /// going through its `Keymap` at all — see `keymap_edit`'s module
+    /// doc, "Host key-intercept contract". Unlike
+    /// [`Self::insert_bypassing_keymap`], which always acts on the
+    /// session's current selection, `range` can name any span of
+    /// `edit.text` — quadracalc's point mode extending a cell reference
+    /// it inserted earlier, say, once the caret has moved past it. The
+    /// caret lands right after the replacement, any selection collapsed.
+    ///
+    /// Returns the resulting buffer as [`CellGridEvent::CellEditChanged`]
+    /// — apply it to [`Self::editing`] exactly as a normal `handle` call's
+    /// result — or [`Handled::Ignored`] when [`Self::edit_keymap`] isn't
+    /// configured.
+    pub fn replace_range_bypassing_keymap(
+        &self,
+        edit: &CellEditState,
+        range: std::ops::Range<usize>,
+        text: &str,
+        state: &mut CellGridState,
+    ) -> Handled<CellGridEvent> {
+        if self.edit_keymap.is_none() {
+            return Handled::Ignored;
+        }
+        let session = self.keymap_session(edit, state);
+        session.replace_range(range, text);
+        self.keymap_edit_changed_event(session, edit)
+    }
+
+    /// The [`CellGridEvent::CellEditChanged`] for `edit`'s cell once a
+    /// bypassing-keymap edit ([`Self::insert_bypassing_keymap`]/
+    /// [`Self::replace_range_bypassing_keymap`]) has already been applied
+    /// to `session` — shared so the two don't each re-derive the same
+    /// event shape from the session's post-edit buffer and caret.
+    fn keymap_edit_changed_event(
+        &self,
+        session: &keymap_edit::KeymapEditSession,
+        edit: &CellEditState,
+    ) -> Handled<CellGridEvent> {
+        let (row, col) = self.cursor;
         let (cursor, selection_anchor) = session.cursor_and_anchor();
         Handled::Event(CellGridEvent::CellEditChanged {
             row,
             col,
             edit: CellEditState {
-                text: new_text,
+                text: session.text(),
                 cursor,
                 selection_anchor,
                 placeholder: edit.placeholder.clone(),
             },
         })
+    }
+
+    /// The [`Self::edit_keymap`]-driven session's own mode name for
+    /// `edit`'s cell — `""` with no `edit_keymap` configured, no session
+    /// yet, or a non-modal keymap that hasn't reported one — e.g.
+    /// quadracalc's formula bar showing "Insert"/"Normal" next to it
+    /// while a vim-keymap edit is open. See
+    /// [`keymap_edit::KeymapEditSession::mode_label`], which this exposes
+    /// since that type itself is crate-private.
+    #[must_use]
+    pub fn edit_keymap_mode_label<'a>(&self, state: &'a CellGridState) -> &'a str {
+        state
+            .keymap_edit
+            .0
+            .as_ref()
+            .filter(|s| s.cell() == self.cursor)
+            .map(keymap_edit::KeymapEditSession::mode_label)
+            .unwrap_or("")
     }
 
     /// The byte offset into `text` under screen x `p.x`, given the
