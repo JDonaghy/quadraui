@@ -177,7 +177,7 @@ const BACKEND_BASELINES: &[BackendBaseline] = &[
     },
     BackendBaseline {
         dir: "gtk",
-        non_test_lines: 11187,
+        non_test_lines: 11183,
     },
     BackendBaseline {
         dir: "macos",

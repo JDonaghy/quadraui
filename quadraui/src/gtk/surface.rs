@@ -589,32 +589,8 @@ pub(crate) mod image {
         h: f64,
         image: &Image,
     ) -> ImagePaintResult {
-        if w <= 0.0 || h <= 0.0 {
-            return ImagePaintResult::Unsupported;
-        }
-        let Some(pixbuf) = load_pixbuf(&image.source) else {
-            return ImagePaintResult::Unsupported;
-        };
-
         let bounds = QRect::new(x as f32, y as f32, w as f32, h as f32);
-        // `pixbuf` is already decoded above, so its real dimensions are
-        // free to pass as the decoded-size fallback: `Contain`/`Cover`
-        // still preserve the aspect ratio when `image.intrinsic_size` is
-        // `None`, instead of `layout` alone stretching to `bounds`.
-        let target = image
-            .layout_with_decoded_size(
-                bounds,
-                Some((pixbuf.width() as u32, pixbuf.height() as u32)),
-            )
-            .bounds;
-        let tw = (target.width.round() as i32).max(1);
-        let th = (target.height.round() as i32).max(1);
-
-        let Some(scaled) = pixbuf.scale_simple(tw, th, InterpType::Bilinear) else {
-            return ImagePaintResult::Unsupported;
-        };
-
-        paint_scaled(cr, bounds, target, &scaled)
+        draw_image_cached(cr, bounds, image, &mut ImageCache::with_capacity(1), 1.0)
     }
 
     /// Paint `image` into `bounds`, decoding through `cache` — see
@@ -637,40 +613,23 @@ pub(crate) mod image {
         }
 
         let source = &image.source;
-        // `Image::layout` alone would fill `bounds` regardless of `fit`
-        // when `image.intrinsic_size` is `None` — it never decodes. Learn
-        // the real size from the decoded asset instead, cached under a
-        // `(0, 0)` sentinel key (a size no real fitted target ever rounds
-        // to: `tw`/`th` below are `.max(1)`) so a repeat paint at the same
-        // bounds doesn't redecode just to learn the size again. `Pixbuf`
-        // is a GObject reference, so cloning it out of the cache slot is
-        // a cheap refcount bump, not a pixel copy.
-        let decoded_size = if image.intrinsic_size.is_none() {
-            let natural = cache.get_or_decode(source, 0, 0, dpi_scale, || load_pixbuf(source));
-            match natural {
-                Some(p) => Some(p.clone()),
-                None => return ImagePaintResult::Unsupported,
-            }
-        } else {
-            None
-        };
-
-        let target = image
-            .layout_with_decoded_size(
-                bounds,
-                decoded_size
-                    .as_ref()
-                    .map(|p| (p.width() as u32, p.height() as u32)),
-            )
-            .bounds;
+        // With no `intrinsic_size`, the natural decode (cached at 0x0) supplies the aspect ratio.
+        let natural = (image.intrinsic_size.is_none())
+            .then(|| {
+                cache
+                    .get_or_decode(source, 0, 0, dpi_scale, || load_pixbuf(source))
+                    .cloned()
+            })
+            .flatten();
+        let size = natural
+            .as_ref()
+            .map(|p| (p.width() as u32, p.height() as u32));
+        let target = image.layout_with_decoded_size(bounds, size).bounds;
         let tw = (target.width.round() as i32).max(1);
         let th = (target.height.round() as i32).max(1);
 
         let scaled = cache.get_or_decode(source, tw as u32, th as u32, dpi_scale, || {
-            let pixbuf = match &decoded_size {
-                Some(p) => p.clone(),
-                None => load_pixbuf(source)?,
-            };
+            let pixbuf = natural.or_else(|| load_pixbuf(source))?;
             pixbuf.scale_simple(tw, th, InterpType::Bilinear)
         });
         let Some(scaled) = scaled else {

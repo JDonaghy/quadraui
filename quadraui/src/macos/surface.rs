@@ -478,9 +478,8 @@ pub(crate) mod image {
     /// `headless::BitmapSurface::new`), and `CGContextDrawImage` has no
     /// matrix-setter equivalent to compensate for that the way text does —
     /// the caller has to re-flip the CTM locally around the draw itself.
-    /// Reuses [`super::super::backend::ns_push_clip`]/[`super::super::backend::ns_pop_clip`]
-    /// — the same save/clip/restore pair every other clipping rasteriser in
-    /// `macos::` uses — rather than hand-rolling a third clip helper.
+    /// Reuses [`super::super::backend::ns_push_clip`]/[`super::super::backend::ns_pop_clip`],
+    /// the save/clip/restore pair every other clipping rasteriser in `macos::` uses.
     ///
     /// # Safety
     /// `ctx` must be a valid, live `CGContextRef` for the duration of the
@@ -496,17 +495,8 @@ pub(crate) mod image {
             "macos::image: about to paint a decoded image with a null CGContextRef",
         );
 
-        // `Image::layout` alone would fill `rect` regardless of `fit` when
-        // `image.intrinsic_size` is `None` — it never decodes. `cg_image`
-        // is already decoded here, so its real pixel dimensions are free
-        // to pass as the decoded-size fallback: `Contain`/`Cover` still
-        // preserve the aspect ratio instead of stretching to `rect`.
-        let dest = image
-            .layout_with_decoded_size(
-                rect,
-                Some((cg_image.width() as u32, cg_image.height() as u32)),
-            )
-            .bounds;
+        let size = (cg_image.width() as u32, cg_image.height() as u32);
+        let dest = image.layout_with_decoded_size(rect, Some(size)).bounds;
 
         // SAFETY: `ctx` is valid per this function's own contract; `cg_image`
         // is a live, owned `CGImage` for the duration of this call.

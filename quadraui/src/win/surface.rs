@@ -314,16 +314,14 @@ pub(crate) mod image {
         unsafe { target.CreateBitmapFromWicBitmap(&converter, None) }.ok()
     }
 
-    /// Paint `image` within `rect` (DIPs, target-relative), honoring
-    /// `image.fit`, decoding afresh on every call. See the module docs.
+    /// Paint `image` in `rect` (DIPs, target-relative) per `image.fit`, decoding afresh each call.
     #[cfg(test)]
     pub fn paint_image(target: &ID2D1RenderTarget, rect: Rect, image: &Image) -> ImagePaintResult {
         draw_image_cached(target, rect, image, &mut ImageCache::with_capacity(1))
     }
 
-    /// [`paint_image`], decoding through `cache` — see the module docs'
-    /// "Decode cache". The bitmap is decoded at its own size and stretched at
-    /// paint time, so the cache key's size and scale stay constant.
+    /// [`paint_image`], decoding through `cache` (module docs' "Decode cache"). The bitmap
+    /// is decoded at its own size, which also feeds `fit`, and stretched at paint time.
     pub(crate) fn draw_image_cached(
         target: &ID2D1RenderTarget,
         rect: Rect,
@@ -338,18 +336,10 @@ pub(crate) mod image {
         else {
             return ImagePaintResult::Unsupported;
         };
-        // `Image::layout` alone would fill `rect` regardless of `fit`
-        // when `image.intrinsic_size` is `None` — it never decodes.
-        // `bitmap` is already decoded here, so its real pixel dimensions
-        // are free to pass as the decoded-size fallback: `Contain`/`Cover`
-        // still preserve the aspect ratio instead of stretching to `rect`.
-        //
-        // SAFETY: `bitmap` is the live decoded bitmap the cache lookup
-        // above returned.
-        let pixel_size = unsafe { bitmap.GetPixelSize() };
-        let dest = image
-            .layout_with_decoded_size(rect, Some((pixel_size.width, pixel_size.height)))
-            .bounds;
+        // SAFETY: `bitmap` is the live decoded bitmap the cache lookup above returned.
+        let px = unsafe { bitmap.GetPixelSize() };
+        let size = (px.width, px.height);
+        let dest = image.layout_with_decoded_size(rect, Some(size)).bounds;
         let dest_f = D2D_RECT_F {
             left: dest.x,
             top: dest.y,
@@ -357,9 +347,8 @@ pub(crate) mod image {
             bottom: dest.y + dest.height,
         };
         push_clip(target, rect);
-        // SAFETY: `target` is the caller's live render target, and `bitmap`
-        // is bound to it (see the module doc's "Decode cache"); `dest_f` is a
-        // stack struct borrowed for the duration of this call.
+        // SAFETY: `target` is the caller's live render target, `bitmap` is bound to it (module
+        // doc's "Decode cache"), and `dest_f` is a stack struct borrowed for this call.
         unsafe {
             target.DrawBitmap(
                 bitmap,
