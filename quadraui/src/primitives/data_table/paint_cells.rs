@@ -1945,7 +1945,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_integer_header_click_at_fractional_h_scroll_does_not_silently_arm_a_resize_drag() {
+    fn raw_integer_header_click_at_fractional_h_scroll_resolves_to_the_painted_column() {
         // Whatever an integer pointer `x` resolves to at a fractional
         // `h_scroll`, a `Header { col }` result must name the column the
         // renderer actually paints there — never a neighbour.
