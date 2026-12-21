@@ -698,6 +698,28 @@ impl DataTableLayout {
         }
     }
 
+    /// Which column owns content-space `cx`, with no clamping.
+    ///
+    /// On a pixel backend (see [`Self::in_divider_grab_zone`] for the
+    /// threshold) membership is the raw `[x, x + width)` range. On a
+    /// cell-granular backend the painter
+    /// ([`crate::primitives::data_table::paint_cells`]) draws each column
+    /// from `x.round()` to `(x + width).round()`, so membership uses those
+    /// same rounded edges: a `Flex` column whose resolved `x` is
+    /// fractional owns exactly the cells painted as its own, including
+    /// the first character of its label.
+    fn column_at_content_x(&self, cx: f32) -> Option<usize> {
+        if self.row_height > 1.5 {
+            self.columns
+                .iter()
+                .position(|c| cx >= c.x && cx < c.x + c.width)
+        } else {
+            self.columns
+                .iter()
+                .position(|c| cx >= c.x.round() && cx < (c.x + c.width).round())
+        }
+    }
+
     /// Convert a pointer `x` in **viewport space** into the **content
     /// space** [`ResolvedColumn::x`] is expressed in, undoing the same
     /// `- h_scroll` shift the renderer applies when painting.
@@ -798,11 +820,7 @@ impl DataTableLayout {
             // No clamping: a `cx` before the first column's left edge or
             // past the last column's right edge is genuinely *no* column,
             // not column 0 and not the last column.
-            let col = self
-                .columns
-                .iter()
-                .position(|c| cx >= c.x && cx < c.x + c.width);
-            return match col {
+            return match self.column_at_content_x(cx) {
                 Some(col) => DataTableHit::Header { col },
                 None => DataTableHit::Empty,
             };
@@ -847,10 +865,7 @@ impl DataTableLayout {
         if self.in_v_scrollbar_strip(x) {
             return None;
         }
-        let cx = self.content_x(x);
-        self.columns
-            .iter()
-            .position(|c| cx >= c.x && cx < c.x + c.width)
+        self.column_at_content_x(self.content_x(x))
     }
 
     /// Compute the `column_overrides` for a divider drag.
@@ -4914,7 +4929,7 @@ mod tests {
                     return DataTableHit::HeaderDivider { col: i };
                 }
             }
-            return match l.columns.iter().position(|c| x >= c.x && x < c.x + c.width) {
+            return match l.column_at_content_x(x) {
                 Some(col) => DataTableHit::Header { col },
                 None => DataTableHit::Empty,
             };
@@ -5233,10 +5248,7 @@ mod tests {
                     }
                     assert_eq!(
                         layout.column_hit(x),
-                        layout
-                            .columns
-                            .iter()
-                            .position(|c| x >= c.x && x < c.x + c.width),
+                        layout.column_at_content_x(x),
                         "shape {i}: column_hit({x}) must match the pre-#550 algorithm exactly"
                     );
                 }
