@@ -1971,10 +1971,9 @@ mod tests {
                     // `x + h_off` (the rounded offset baked into
                     // `layout.h_scroll`).
                     let content_x = x as f32 + h_off;
-                    let painted = layout
-                        .columns
-                        .iter()
-                        .position(|rc| content_x >= rc.x && content_x < rc.x + rc.width);
+                    let painted = layout.columns.iter().position(|rc| {
+                        content_x >= rc.x.round() && content_x < (rc.x + rc.width).round()
+                    });
                     assert_eq!(
                         painted,
                         Some(col),
@@ -2256,26 +2255,26 @@ mod tests {
     /// header label's first cell, centre and last cell must all resolve
     /// to that label's own column — not the divider before it, and not
     /// the column before *that*.
-    #[test]
-    fn header_label_click_resolves_to_its_own_column_at_every_cell() {
-        let table = DataTable {
+    /// A bordered file-manager-shaped table (Name / Size / Modified).
+    fn file_manager_table(widths: [ColumnWidth; 3]) -> DataTable {
+        DataTable {
             selection_mode: Default::default(),
             selected_indices: Vec::new(),
             id: WidgetId::new("fm"),
             columns: vec![
                 Column {
                     title: "Name".into(),
-                    width: ColumnWidth::Flex(2.0),
+                    width: widths[0],
                     align: ColumnAlign::Left,
                 },
                 Column {
                     title: "Size".into(),
-                    width: ColumnWidth::Native(6.0),
+                    width: widths[1],
                     align: ColumnAlign::Right,
                 },
                 Column {
                     title: "Modified".into(),
-                    width: ColumnWidth::Native(10.0),
+                    width: widths[2],
                     align: ColumnAlign::Left,
                 },
             ],
@@ -2303,7 +2302,16 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
-        };
+        }
+    }
+
+    #[test]
+    fn header_label_click_resolves_to_its_own_column_at_every_cell() {
+        let table = file_manager_table([
+            ColumnWidth::Flex(2.0),
+            ColumnWidth::Native(6.0),
+            ColumnWidth::Native(10.0),
+        ]);
         let area = Rect::new(0, 0, 50, 10);
         let mut buf = Buffer::empty(area);
         let layout = paint_hovered(
@@ -2337,6 +2345,78 @@ mod tests {
                     col.title
                 );
             }
+        }
+    }
+
+    #[test]
+    fn header_click_on_fractional_flex_columns_resolves_to_the_painted_column() {
+        // Three equal `Flex` columns over a 35-cell interior resolve to
+        // fractional origins (0, 11.67, 23.33); the painter rounds each
+        // column's edges onto the cell grid, so every integer pointer cell
+        // must hit-test to the column painted there.
+        let table = file_manager_table([ColumnWidth::Flex(1.0); 3]);
+        let area = Rect::new(0, 0, 37, 10);
+        let mut buf = Buffer::empty(area);
+        let layout = paint_hovered(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &table,
+            &Theme::default(),
+            None,
+        );
+        assert!(
+            layout.columns.iter().any(|rc| rc.x.fract() != 0.0),
+            "fixture must exercise fractional column origins: {:?}",
+            layout.columns
+        );
+
+        let header_y = 1u16;
+        let header: String = (0..area.width)
+            .map(|x| buf[(x, header_y)].symbol().chars().next().unwrap_or(' '))
+            .collect();
+
+        // Every painted label character resolves to its own column.
+        for (col_idx, col) in table.columns.iter().enumerate() {
+            let pos = find_char_pos(&header, &col.title).unwrap_or_else(|| {
+                panic!(
+                    "{:?} should be fully painted in header {header:?}",
+                    col.title
+                )
+            });
+            for x in pos..pos + col.title.chars().count() {
+                assert_eq!(
+                    layout.hit_test(x as f32, header_y as f32, 0, table.rows.len()),
+                    DataTableHit::Header { col: col_idx },
+                    "cell {x} paints {:?} but hit-tests elsewhere\nheader: {header:?}",
+                    col.title
+                );
+            }
+        }
+
+        // Every interior header cell resolves to the column whose rounded
+        // painted range holds it, or to the divider of that column when
+        // it is the column's last (separator) cell.
+        let inset = layout.inset_x;
+        for x in inset as u16..(area.width - inset as u16) {
+            let cx = layout.content_x(x as f32);
+            let painted = layout
+                .columns
+                .iter()
+                .position(|rc| cx >= rc.x.round() && cx < (rc.x + rc.width).round())
+                .expect("every interior cell is painted by some column");
+            let rc = &layout.columns[painted];
+            let is_separator =
+                painted + 1 < layout.columns.len() && cx == (rc.x + rc.width).round() - 1.0;
+            let expected = if is_separator {
+                DataTableHit::HeaderDivider { col: painted }
+            } else {
+                DataTableHit::Header { col: painted }
+            };
+            assert_eq!(
+                layout.hit_test(x as f32, header_y as f32, 0, table.rows.len()),
+                expected,
+                "cell {x}\nheader: {header:?}"
+            );
         }
     }
 }
