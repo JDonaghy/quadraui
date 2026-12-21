@@ -968,7 +968,7 @@ pub use interactive::{
 };
 // The widget-contract routing engine's two public types — see
 // `frame_tree`/`widget_state`'s own module docs.
-pub use frame_tree::{FrameHit, FrameTree, FrameTreeNode};
+pub use frame_tree::{FrameHit, FrameTree, FrameTreeContainer, FrameTreeNode};
 pub use widget_state::{
     lend_widget_state, with_widget_states, WidgetRoutingState, WidgetStateStore,
 };

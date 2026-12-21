@@ -3622,6 +3622,11 @@ class _UiEventCommandCenterActivated(TypedDict):
     target: CommandCenterTarget
     widget: WidgetId
 
+class _UiEventContainerClicked(TypedDict):
+    button: MouseButton
+    container: WidgetId
+    double_click: bool
+
 class _UiEventDict(TypedDict):
     Accelerator: NotRequired[Tuple[AcceleratorId, Modifiers]]  # A declared accelerator fired.
     GlobalShortcut: NotRequired[GlobalShortcutId]  # The OS delivered a global shortcut — a key combination registered through `PlatformServices::register_global_shortcut` that fires regardless of whether this app's window has focus.
@@ -3652,6 +3657,7 @@ class _UiEventDict(TypedDict):
     SwitchToggled: NotRequired[_UiEventSwitchToggled]  # A standalone `crate::Switch` flipped, via `crate::Switch::handle_key` (`Enter`/`Space` while focused) or `crate::Switch::click` (a left click, regardless of focus).
     RadioGroupSelectionChanged: NotRequired[_UiEventRadioGroupSelectionChanged]  # A standalone `crate::RadioGroup`'s selection changed, via `crate::RadioGroup::handle_key` (arrow-key cursor movement) or `crate::RadioGroup::select` (a click on a specific option).
     ButtonActivated: NotRequired[_UiEventButtonActivated]  # A standalone `crate::Button` activated, via `crate::Button::handle_key` (`Enter`/`Space` while focused) or `crate::Button::click` (a left click, regardless of focus).
+    ContainerClicked: NotRequired[_UiEventContainerClicked]  # A press landed on a clickable container's own area (`crate::frame_tree::FrameTree::push_container`, or an app-layer `column`/`row` given an id or a click handler) and no widget inside it claimed the press: it fell in the container's padding or gaps, or on passive content such as a plain label.
     CommandCenterActivated: NotRequired[_UiEventCommandCenterActivated]  # A `crate::CommandCenter`'s back arrow, forward arrow or search box was activated — a left press on that part, or an assistive-technology `Click` (which activates the search box).
     TextSelectionChanged: NotRequired[_UiEventTextSelectionChanged]  # A mouse text-selection drag extended or finalised its range.
     SplitDividerDragged: NotRequired[_UiEventSplitDividerDragged]  # A `crate::SplitTree` — or `crate::Split` — divider drag moved.

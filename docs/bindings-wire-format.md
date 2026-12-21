@@ -1046,6 +1046,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TreeTableEventToggleExpanded`](#wire-_treetableeventtoggleexpanded)
 - [`_UiEventButtonActivated`](#wire-_uieventbuttonactivated)
 - [`_UiEventCommandCenterActivated`](#wire-_uieventcommandcenteractivated)
+- [`_UiEventContainerClicked`](#wire-_uieventcontainerclicked)
 - [`_UiEventDict`](#wire-_uieventdict)
 - [`_UiEventDoubleClick`](#wire-_uieventdoubleclick)
 - [`_UiEventFilesDropped`](#wire-_uieventfilesdropped)
@@ -7356,6 +7357,15 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `target` | `CommandCenterTarget` | yes |  |
 | `widget` | `WidgetId` | yes |  |
 
+<a id="wire-_uieventcontainerclicked"></a>
+#### `_UiEventContainerClicked`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `button` | `MouseButton` | yes |  |
+| `container` | `WidgetId` | yes |  |
+| `double_click` | `boolean` | yes |  |
+
 <a id="wire-_uieventdict"></a>
 #### `_UiEventDict`
 
@@ -7392,6 +7402,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `SwitchToggled` | `_UiEventSwitchToggled` | A standalone `crate::Switch` flipped, via `crate::Switch::handle_key` (`Enter`/`Space` while focused) or `crate::Switch::click` (a left click, regardless of focus). |
 | `RadioGroupSelectionChanged` | `_UiEventRadioGroupSelectionChanged` | A standalone `crate::RadioGroup`'s selection changed, via `crate::RadioGroup::handle_key` (arrow-key cursor movement) or `crate::RadioGroup::select` (a click on a specific option). |
 | `ButtonActivated` | `_UiEventButtonActivated` | A standalone `crate::Button` activated, via `crate::Button::handle_key` (`Enter`/`Space` while focused) or `crate::Button::click` (a left click, regardless of focus). |
+| `ContainerClicked` | `_UiEventContainerClicked` | A press landed on a clickable container's own area (`crate::frame_tree::FrameTree::push_container`, or an app-layer `column`/`row` given an id or a click handler) and no widget inside it claimed the press: it fell in the container's padding or gaps, or on passive content such as a plain label. |
 | `CommandCenterActivated` | `_UiEventCommandCenterActivated` | A `crate::CommandCenter`'s back arrow, forward arrow or search box was activated — a left press on that part, or an assistive-technology `Click` (which activates the search box). |
 | `TextSelectionChanged` | `_UiEventTextSelectionChanged` | A mouse text-selection drag extended or finalised its range. |
 | `SplitDividerDragged` | `_UiEventSplitDividerDragged` | A `crate::SplitTree` — or `crate::Split` — divider drag moved. |

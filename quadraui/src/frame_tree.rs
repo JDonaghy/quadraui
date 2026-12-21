@@ -72,6 +72,19 @@ pub struct FrameTreeNode {
 pub struct FrameTree {
     nodes: Vec<FrameTreeNode>,
     popups: Vec<OpenPopup>,
+    containers: Vec<FrameTreeContainer>,
+}
+
+/// A clickable container's current-frame placement: an id and the area
+/// it encloses, with no widget of its own. A press inside it that no node
+/// claims is reported as [`crate::UiEvent::ContainerClicked`]; see
+/// [`FrameTree::push_container`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameTreeContainer {
+    /// The id the container's clicks are reported under.
+    pub id: WidgetId,
+    /// The area the container encloses, in the backend's native units.
+    pub rect: Rect,
 }
 
 /// What [`FrameTree::hit`] found under a point.
@@ -102,6 +115,33 @@ impl FrameTree {
     /// and key as one already here replaces it.
     pub fn push_popup(&mut self, popup: OpenPopup) {
         crate::popup::insert_by_z(&mut self.popups, popup);
+    }
+
+    /// Add one clickable container: an area, usually enclosing some of
+    /// this tree's nodes, that answers a press no node inside it claims.
+    /// Push an outer container before the containers nested in it, so
+    /// the innermost one containing a point is the last pushed match —
+    /// the order a depth-first walk of a view tree produces.
+    ///
+    /// A container is never a focus stop and never receives a
+    /// [`crate::interactive::RoutedEvent`]; the routing engine reports a
+    /// press it claims as [`crate::UiEvent::ContainerClicked`].
+    pub fn push_container(&mut self, id: WidgetId, rect: Rect) {
+        self.containers.push(FrameTreeContainer { id, rect });
+    }
+
+    /// Every clickable container, in push (outer-to-inner) order.
+    pub fn containers(&self) -> &[FrameTreeContainer] {
+        &self.containers
+    }
+
+    /// The innermost clickable container whose rect contains `point`:
+    /// the last-pushed match. `None` when no container contains it.
+    pub fn container_at(&self, point: Point) -> Option<&FrameTreeContainer> {
+        self.containers
+            .iter()
+            .rev()
+            .find(|container| container.rect.contains(point))
     }
 
     /// Every open popup, in paint (back-to-front) order.
@@ -278,6 +318,21 @@ mod tests {
 
         tree.push_popup(open_popup("late", area, 2));
         assert_eq!(at(&tree), WidgetId::new("late"));
+    }
+
+    #[test]
+    fn container_at_finds_the_innermost_container_containing_the_point() {
+        let mut tree = FrameTree::new();
+        tree.push_container(WidgetId::new("outer"), Rect::new(0.0, 0.0, 20.0, 20.0));
+        tree.push_container(WidgetId::new("inner"), Rect::new(5.0, 5.0, 5.0, 5.0));
+        assert_eq!(tree.containers().len(), 2);
+        assert!(tree.is_empty(), "containers are not nodes");
+
+        let at = |x, y| tree.container_at(Point::new(x, y)).map(|c| c.id);
+        assert_eq!(at(6.0, 6.0), Some(WidgetId::new("inner")));
+        assert_eq!(at(1.0, 1.0), Some(WidgetId::new("outer")));
+        assert_eq!(at(50.0, 50.0), None);
+        assert!(tree.hit_test(Point::new(6.0, 6.0)).is_none());
     }
 
     #[test]

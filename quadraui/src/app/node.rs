@@ -12,6 +12,13 @@
 //! (`on_click`, `on_select`, …) turn the semantic [`UiEvent`]s that widget
 //! emits into the app's own message type `M`.
 //!
+//! A container given an id ([`Node::id`]) or a handler ([`Node::on_click`],
+//! [`Node::on`]) is clickable: a press inside it that no widget in it
+//! claims — one on its padding or gaps, or on passive content such as a
+//! [`text`] label — is reported as [`UiEvent::ContainerClicked`] under its
+//! id, so a composite tile (an image above a caption) answers one click
+//! as a whole.
+//!
 //! # Sizes
 //!
 //! A child's main-axis size is a [`SectionSize`] (equal share by default,
@@ -127,9 +134,9 @@ impl<W: Leaf> ErasedLeaf for W {
 /// Maps a semantic event to a message, given the leaf it is attached to.
 pub(crate) type Handler<M> = Box<dyn Fn(&LeafCx, &UiEvent) -> Option<M>>;
 
-/// The leaf a [`Handler`] runs for, as of the frame the event routes
-/// through: its id, whether it holds keyboard focus, and where it was
-/// placed.
+/// The node a [`Handler`] runs for, as of the frame the event routes
+/// through: its id, whether it holds keyboard focus (never, for a
+/// container), and where it was placed.
 pub(crate) struct LeafCx {
     pub id: WidgetId,
     pub focused: bool,
@@ -168,6 +175,9 @@ pub(crate) enum Kind<M> {
         children: Vec<Node<M>>,
         style: StackStyle,
         spacing: Spacing,
+        /// The id the app named this container with [`Node::id`].
+        id: Option<WidgetId>,
+        handlers: Vec<Handler<M>>,
     },
 }
 
@@ -188,6 +198,8 @@ fn stack<M>(horizontal: bool, children: impl IntoIterator<Item = Node<M>>) -> No
         children: children.into_iter().collect(),
         style: StackStyle::default(),
         spacing: Spacing::default(),
+        id: None,
+        handlers: Vec::new(),
     })
 }
 
@@ -397,20 +409,26 @@ impl<M> Node<M> {
 
     // ── Leaf ────────────────────────────────────────────────────────────
 
-    /// Names this leaf: the id its events carry, focus and widget state
+    /// Names this node: the id its events carry, focus and widget state
     /// are kept under, and tests find it by. A leaf left unnamed gets an
-    /// id from its position in the tree. No effect on a container.
+    /// id from its position in the tree. A named container is clickable
+    /// (see the module doc) and reports its clicks under this id.
     pub fn id(mut self, id: &str) -> Self {
-        if let Kind::Leaf { widget, named, .. } = &mut self.kind {
-            widget.set_id_dyn(WidgetId::new(id));
-            *named = true;
+        match &mut self.kind {
+            Kind::Leaf { widget, named, .. } => {
+                widget.set_id_dyn(WidgetId::new(id));
+                *named = true;
+            }
+            Kind::Stack { id: name, .. } => *name = Some(WidgetId::new(id)),
         }
         self
     }
 
-    /// Maps any event to a message, given this leaf's id: the general
-    /// form of [`Self::on_click`]/[`Self::on_select`]. No effect on a
-    /// container.
+    /// Maps any event to a message, given this node's id: the general
+    /// form of [`Self::on_click`]/[`Self::on_select`]. On a container it
+    /// makes the container clickable and sees its
+    /// [`UiEvent::ContainerClicked`] reports, including the
+    /// `double_click` ones [`Self::on_click`] leaves out.
     pub fn on(self, handler: impl Fn(WidgetId, &UiEvent) -> Option<M> + 'static) -> Self {
         self.on_leaf(move |cx, event| handler(cx.id, event))
     }
@@ -439,19 +457,29 @@ impl<M> Node<M> {
         mut self,
         handler: impl Fn(&LeafCx, &UiEvent) -> Option<M> + 'static,
     ) -> Self {
-        if let Kind::Leaf { handlers, .. } = &mut self.kind {
-            handlers.push(Box::new(handler));
+        match &mut self.kind {
+            Kind::Leaf { handlers, .. } | Kind::Stack { handlers, .. } => {
+                handlers.push(Box::new(handler));
+            }
         }
         self
     }
 
-    /// The message for activating this button (click, Enter or Space).
+    /// The message for activating this button (click, Enter or Space),
+    /// or for a left click on this container (see the module doc). A
+    /// container given no [`Self::id`] is addressed by its position in
+    /// the tree.
     pub fn on_click(self, message: M) -> Self
     where
         M: Clone + 'static,
     {
         self.on(move |id, event| match event {
             UiEvent::ButtonActivated { widget } if *widget == id => Some(message.clone()),
+            UiEvent::ContainerClicked {
+                container,
+                button: crate::event::MouseButton::Left,
+                double_click: false,
+            } if *container == id => Some(message.clone()),
             _ => None,
         })
     }
@@ -592,17 +620,35 @@ pub(crate) struct Placed<M> {
     pub handlers: Vec<Handler<M>>,
 }
 
+/// A clickable container placed by a layout pass: its id, its box inside
+/// its margin (padding included) and its handlers.
+pub(crate) struct PlacedContainer<M> {
+    pub id: WidgetId,
+    pub rect: Rect,
+    pub handlers: Vec<Handler<M>>,
+}
+
+/// What a layout pass places: the leaves in paint order, and the
+/// clickable containers outer before inner.
+pub(crate) struct Placement<M> {
+    pub leaves: Vec<Placed<M>>,
+    pub containers: Vec<PlacedContainer<M>>,
+}
+
 impl<M> Node<M> {
     /// Lays this tree out in `metrics.area` and returns its leaves in
-    /// paint order. An unnamed leaf is named by its child-index path from
-    /// the root (`"view.0.1"`).
-    pub(crate) fn place(self, metrics: &Metrics) -> Vec<Placed<M>> {
-        let mut out = Vec::new();
+    /// paint order plus its clickable containers. An unnamed node is
+    /// named by its child-index path from the root (`"view.0.1"`).
+    pub(crate) fn place(self, metrics: &Metrics) -> Placement<M> {
+        let mut out = Placement {
+            leaves: Vec::new(),
+            containers: Vec::new(),
+        };
         self.place_in(metrics.area, metrics, &mut String::from("view"), &mut out);
         out
     }
 
-    fn place_in(self, area: Rect, m: &Metrics, path: &mut String, out: &mut Vec<Placed<M>>) {
+    fn place_in(self, area: Rect, m: &Metrics, path: &mut String, out: &mut Placement<M>) {
         match self.kind {
             Kind::Leaf {
                 mut widget,
@@ -612,7 +658,7 @@ impl<M> Node<M> {
                 if !named {
                     widget.set_id_dyn(WidgetId::new(path.as_str()));
                 }
-                out.push(Placed {
+                out.leaves.push(Placed {
                     rect: area,
                     widget,
                     handlers,
@@ -623,7 +669,20 @@ impl<M> Node<M> {
                 children,
                 style,
                 spacing,
+                id,
+                handlers,
             } => {
+                if id.is_some() || !handlers.is_empty() {
+                    let border_box = Spacing {
+                        padding: EdgeInsets::default(),
+                        ..spacing
+                    };
+                    out.containers.push(PlacedContainer {
+                        id: id.unwrap_or_else(|| WidgetId::new(path.as_str())),
+                        rect: border_box.inset(area, m.char_width, m.line_height),
+                        handlers,
+                    });
+                }
                 let area = spacing.inset(area, m.char_width, m.line_height);
                 let sizing: Vec<StackChild> = children.iter().map(|c| c.sizing).collect();
                 let ctx = m.ctx();
@@ -660,6 +719,7 @@ impl<M> Node<M> {
                 children,
                 style,
                 spacing,
+                ..
             } => {
                 let gap = if *horizontal {
                     quantise_spacing_horizontal(style.gap, m.char_width)
@@ -688,12 +748,61 @@ impl<M> std::fmt::Debug for Node<M> {
             Kind::Stack {
                 horizontal,
                 children,
+                id,
                 ..
             } => f
                 .debug_struct(if *horizontal { "Row" } else { "Column" })
+                .field("id", id)
                 .field("children", children)
                 .field("sizing", &self.sizing)
                 .finish(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metrics() -> Metrics {
+        Metrics {
+            area: Rect::new(0.0, 0.0, 20.0, 10.0),
+            char_width: 1.0,
+            line_height: 1.0,
+            nerd_fonts: false,
+        }
+    }
+
+    #[test]
+    fn only_named_or_handled_containers_are_placed_as_clickable() {
+        let tree: Node<u8> = column([
+            row([text("a")]).id("named"),
+            row([text("b")]).on_click(1),
+            row([text("c")]),
+        ]);
+        let ids: Vec<_> = tree
+            .place(&metrics())
+            .containers
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, [WidgetId::new("named"), WidgetId::new("view.1")]);
+    }
+
+    #[test]
+    fn a_container_is_placed_outer_first_over_its_padded_box() {
+        let tree: Node<u8> = column([column([text("x")]).id("inner").padding(16.0)]).id("outer");
+        let placement = tree.place(&metrics());
+        let rects: Vec<_> = placement
+            .containers
+            .iter()
+            .map(|c| (c.id, c.rect))
+            .collect();
+        assert_eq!(rects[0], (WidgetId::new("outer"), metrics().area));
+        assert_eq!(rects[1].0, WidgetId::new("inner"));
+        assert_eq!(rects[1].1, metrics().area, "padding is inside the box");
+        let leaf = &placement.leaves[0];
+        assert!(rects[1].1.contains(crate::event::Point::new(0.0, 0.0)));
+        assert!(leaf.rect.x > 0.0, "the leaf sits inside the padding");
     }
 }
