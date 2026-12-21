@@ -57,6 +57,24 @@ __all__ = ["App", "WIRE_VERSION", "key_name"]
 QUIT_WAKE = "quadraui.app:quit"
 
 
+# `App.show_dialog`'s own fixed `layout_dialog` chrome id (passed as the
+# `dialog.id` wire key) and `_walk` path prefix: there is only ever one
+# `show_dialog`-opened dialog at a time (the same single-slot contract
+# `confirm`/`alert` already document), so a fixed id/path, rather than one
+# derived per call, is enough to keep every render's re-walk of
+# `App._dialog_content` resolving the same node ids as the original
+# `show_overlay` call that painted it. Dismissing it (`close_dialog`) uses
+# the `"layout_dialog"` *kind* sentinel instead -- `dismiss_overlay`'s own
+# id vocabulary is the six fixed per-kind sentinels for every content-free
+# overlay kind, not a popover's/layout-dialog's own chrome id (that id is
+# only `show_overlay`'s *return* value, for a caller that wants to tell
+# two of its own popovers apart -- not meaningful here, with only one
+# `show_dialog` dialog ever open at a time).
+_DIALOG_ID = "dialog:app"
+_DIALOG_KIND = "layout_dialog"
+_DIALOG_PATH: Tuple[Any, ...] = ("dialog",)
+
+
 # Mirrors `quadraui_binding_core::WIRE_VERSION` -- every tree
 # this layer renders carries it as a `"wire_version"` sibling key (see
 # `_render_once`), so the host's own version gate
@@ -411,7 +429,11 @@ class App:
     `MessageDialogResolved` into a single call that reports the clicked
     button's id back to the caller, either through an `on_resolve` callback
     (sync or `async def`) or, when `on_resolve` is omitted, an awaitable
-    future -- see `confirm`'s own doc for the full contract.
+    future -- see `confirm`'s own doc for the full contract. `show_dialog`
+    is their counterpart for an arbitrary `Node`/`Component` tree instead
+    of a fixed message: it wraps `show_overlay("layout_dialog", ...)`,
+    reporting a chrome button's id back through `on_close` the same way
+    `confirm`'s `on_resolve` does -- see its own doc.
 
     `view` may declare an optional `ctx` parameter (`def view(ctx):` or
     `def view(ctx=None):`) to receive this frame's `quadraui.RenderCtx` --
@@ -451,6 +473,7 @@ class App:
         self._menu_views: Dict[str, Dict[str, Any]] = {}
         self._focused_id: Optional[str] = None
         self._pending_dialog_resolve: Optional[Callable[[str], None]] = None
+        self._dialog_content: Optional[Node] = None
         self._watcher: Optional[_hr.ModuleWatcher] = None
         self._poller: Optional[_hr._PollThread] = None
         self._on_reload: Optional[Callable[["App"], None]] = None
@@ -615,6 +638,94 @@ class App:
             severity,
             on_resolve=on_resolve,
         )
+
+    def show_dialog(
+        self,
+        content: Node,
+        *,
+        title: str,
+        buttons: Sequence[Mapping[str, Any]] = (),
+        on_close: Optional[Callable[[str], Any]] = None,
+    ) -> None:
+        """Opens `content` -- any `Node`/`Component` tree, typically a
+        `Form` -- as a modal dialog (`show_overlay("layout_dialog", ...)`
+        under the hood): the same focus trap, Tab/Shift-Tab cycling among
+        `content`'s own stops and the dialog's buttons, and Escape/
+        default-button behaviour `confirm`/`alert` already give a fixed
+        message, with `content` painted into the dialog's own body
+        instead.
+
+        `content` goes through the same `_walk` pass as the main tree,
+        both right now (to build the wire this opens the overlay with)
+        and on every later render (see `_render_once`'s own dialog-content
+        branch), so a typed node's own callbacks -- a `Form` field's
+        `on_change`, a footer `Button`'s `on_click` -- are registered and
+        dispatched exactly like one in the main tree, for as long as the
+        dialog stays open. There is no live "replace this dialog's
+        painted content" call in this binding yet, so only the registry
+        (not what is visually painted) picks up a closure `content`
+        captured after this call.
+
+        `buttons` are the dialog chrome's own row, `confirm`'s own shape
+        (`id`/`label`/`is_default`/`is_cancel`): a click, or Enter/Escape
+        activating the default/cancel one, closes the dialog and calls
+        `on_close(button_id)` -- sync or `async def`, same as `confirm`'s
+        own `on_resolve`. `content` supplying its own footer `Button`s
+        (e.g. a `Form`'s own Save/Cancel row) can pass `buttons=()` and
+        call `close_dialog()` from one of those instead.
+
+        Shares `confirm`/`alert`'s single-dialog-at-a-time slot: opening
+        this while `confirm`/`alert`'s dialog (or an earlier
+        `show_dialog` call's) is still open replaces it silently,
+        abandoning whatever `on_resolve`/`on_close` the earlier call was
+        waiting on -- the same "replaces any dialog already open"
+        behaviour `show_overlay("layout_dialog", ...)` itself documents.
+        """
+        self._dialog_content = content
+        descriptor: Dict[str, Any] = {
+            "dialog": {"id": _DIALOG_ID, "title": title, "buttons": list(buttons)},
+            "content": self._build_dialog_wire(content),
+        }
+
+        def _resolve(button_id: str) -> None:
+            self._dialog_content = None
+            if on_close is not None:
+                self._invoke_callback(on_close, button_id)
+
+        self._pending_dialog_resolve = _resolve
+        self.actions.show_overlay("layout_dialog", descriptor, None)
+
+    def close_dialog(self) -> None:
+        """Closes a dialog opened by `show_dialog`, without calling
+        `on_close` -- the imperative counterpart to a click on one of its
+        own `buttons` (which does call it). A no-op if no
+        `show_dialog`-opened dialog is currently open (including one
+        `confirm`/`alert` opened instead). Queues through `self.actions`,
+        so it is safe to call from inside a node callback (`content`'s own
+        footer `Button`, say) as well as from top-level script code."""
+        if self._dialog_content is None:
+            return
+        self._dialog_content = None
+        self._pending_dialog_resolve = None
+        self.actions.dismiss_overlay(_DIALOG_KIND)
+
+    def _build_dialog_wire(self, content: Node) -> Any:
+        """`show_dialog`'s own one-shot `_walk` of `content`: builds the
+        wire tree its `show_overlay` call opens the dialog with, and
+        registers `content`'s callbacks into `self._registry` immediately
+        -- not just at the next `_render_once` -- so an event dispatched
+        before that next render (`show_dialog` called from top-level
+        script code, with no render having happened yet) still finds
+        them. Any `Component` state this walk creates is thrown away
+        rather than merged into `self._component_states`: the next
+        `_render_once` walks the same `content` object again (see its own
+        dialog-content branch) and creates the real, persisted slot then,
+        identically, since nothing can have mutated it in between."""
+        registry: Dict[str, Dict[str, Callable[..., None]]] = {}
+        throwaway_states: Dict[Any, Dict[str, Any]] = {}
+        wire = _walk(content, _DIALOG_PATH, registry, self._component_states, throwaway_states, False)
+        self._registry.update(registry)
+        return wire
 
     # --- hot reload -----------------------------------------------------------
 
@@ -853,6 +964,17 @@ class App:
                         _walk(self._call_region(self._bottom_panel_view, ctx), ("bottom",), registry,
                               self._component_states, new_states, migrate)
                     )
+                # A `show_dialog`-opened dialog's own content: re-walked
+                # every render (not just once, at `show_dialog`'s own
+                # call) so its callbacks stay in `registry` -- which fully
+                # replaces `self._registry` below -- for as long as the
+                # dialog stays open. The wire this produces is unused: the
+                # overlay was already painted once, at `show_dialog`'s own
+                # `show_overlay` call, and there is no live
+                # "replace this dialog's painted content" call in this
+                # binding yet.
+                if self._dialog_content is not None:
+                    _walk(self._dialog_content, _DIALOG_PATH, registry, self._component_states, new_states, migrate)
             finally:
                 _menu_views_var.reset(menu_views_token)
         except BaseException:

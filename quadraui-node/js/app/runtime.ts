@@ -374,6 +374,28 @@ function isQuitKey(event: unknown): boolean {
 const QUIT_WAKE = "quadraui.app:quit";
 
 /**
+ * {@link App.showDialog}'s own fixed `layout_dialog` chrome id (passed as
+ * the `dialog.id` wire key) and `walk` path prefix: there is only ever one
+ * `showDialog`-opened dialog at a time (the same single-slot contract
+ * `confirm`/`alert` already document), so a fixed id/path, rather than one
+ * derived per call, is enough to keep every render's re-walk of
+ * `App._dialogContent` resolving the same node ids as the original
+ * `showOverlay` call that painted it.
+ */
+const DIALOG_ID = "dialog:app";
+
+/**
+ * {@link App.closeDialog}'s own dismiss id: `showOverlay`/`dismissOverlay`'s
+ * `"layout_dialog"` *kind* sentinel, not a popover's/layout-dialog's own
+ * chrome id (that id is only `showOverlay`'s *return* value, for a caller
+ * that wants to tell two of its own popovers apart -- not meaningful here,
+ * with only one `showDialog` dialog ever open at a time).
+ */
+const DIALOG_KIND = "layout_dialog";
+
+const DIALOG_PATH: ReadonlyArray<string | number> = ["dialog"];
+
+/**
  * The `User` payload `App._invokeCallback` posts once an `async` node
  * callback's returned promise settles, so a live `runTui()`/`runNative()`
  * session (driven by `../index.ts`'s own wake-driven `run`) re-steps and
@@ -683,6 +705,12 @@ export class App {
    */
   private _pendingDialogResolve: ((id: string) => void) | null = null;
   /**
+   * The content tree {@link showDialog} last opened, or `null` when no
+   * `showDialog`-opened dialog is currently open -- see that method's own
+   * doc for why `_renderOnce` re-walks it every render.
+   */
+  private _dialogContent: Renderable = null;
+  /**
    * The promise an `async` node callback (`onClick`, `onActivate`, ...)
    * returned, for every one still outstanding -- see
    * {@link _invokeCallback}'s own doc. {@link drain} waits on exactly
@@ -867,6 +895,96 @@ export class App {
       [{ id, label: options.label ?? "OK", is_default: true, is_cancel: true }],
       options.severity,
     );
+  }
+
+  /**
+   * Opens `content` -- any `Node`/`ComponentLike` tree, typically a
+   * `Form` -- as a modal dialog (`showOverlay("layout_dialog", ...)`
+   * under the hood): the same focus trap, Tab/Shift-Tab cycling among
+   * `content`'s own stops and the dialog's buttons, and Escape/
+   * default-button behaviour `confirm`/`alert` already give a fixed
+   * message, with `content` painted into the dialog's own body instead.
+   *
+   * `content` goes through the same `walk` pass as the main tree, both
+   * right now (to build the wire this opens the overlay with) and on
+   * every later render (see `_renderOnce`'s own dialog-content branch),
+   * so a typed node's own callbacks -- a `Form` field's `onChange`, a
+   * footer `Button`'s `onClick` -- are registered and dispatched exactly
+   * like one in the main tree, for as long as the dialog stays open.
+   * There is no live "replace this dialog's painted content" call in
+   * this binding yet, so only the registry (not what is visually
+   * painted) picks up a closure `content` captured after this call.
+   *
+   * `options.buttons` are the dialog chrome's own row, `confirm`'s own
+   * shape (`id`/`label`/`is_default`/`is_cancel`): a click, or
+   * Enter/Escape activating the default/cancel one, closes the dialog
+   * and calls `options.onClose(buttonId)`. `content` supplying its own
+   * footer `Button`s (e.g. a `Form`'s own Save/Cancel row) can omit
+   * `buttons` and call `closeDialog()` from one of those instead.
+   *
+   * Shares `confirm`/`alert`'s single-dialog-at-a-time slot: opening
+   * this while `confirm`/`alert`'s dialog (or an earlier `showDialog`
+   * call's) is still open replaces it silently, abandoning whatever
+   * promise/`onClose` the earlier call was waiting on -- the same
+   * "replaces any dialog already open" behaviour
+   * `showOverlay("layout_dialog", ...)` itself documents.
+   */
+  showDialog(
+    content: Renderable,
+    options: { title: string; buttons?: ReadonlyArray<DialogButton>; onClose?: (id: string) => unknown },
+  ): void {
+    this._dialogContent = content;
+    const descriptor: Record<string, unknown> = {
+      dialog: { id: DIALOG_ID, title: options.title, buttons: options.buttons ?? [] },
+      content: this._buildDialogWire(content),
+    };
+    const onClose = options.onClose;
+    this._pendingDialogResolve = (buttonId: string): void => {
+      this._dialogContent = null;
+      if (onClose !== undefined) {
+        this._invokeCallback(onClose as AnyCallback, buttonId);
+      }
+    };
+    this.actions.showOverlay("layout_dialog", descriptor, null);
+  }
+
+  /**
+   * Closes a dialog opened by `showDialog`, without calling `onClose` --
+   * the imperative counterpart to a click on one of its own `buttons`
+   * (which does call it). A no-op if no `showDialog`-opened dialog is
+   * currently open (including one `confirm`/`alert` opened instead).
+   * Queues through `actions`, so it is safe to call from inside a node
+   * callback (`content`'s own footer `Button`, say) as well as from
+   * top-level script code.
+   */
+  closeDialog(): void {
+    if (this._dialogContent === null || this._dialogContent === undefined) {
+      return;
+    }
+    this._dialogContent = null;
+    this._pendingDialogResolve = null;
+    this.actions.dismissOverlay(DIALOG_KIND);
+  }
+
+  /**
+   * `showDialog`'s own one-shot `walk` of `content`: builds the wire
+   * tree its `showOverlay` call opens the dialog with, and registers
+   * `content`'s callbacks into `_registry` immediately -- not just at
+   * the next `_renderOnce` -- so an event dispatched before that next
+   * render (`showDialog` called from top-level script code, with no
+   * render having happened yet) still finds them. Any `ComponentLike`
+   * state this walk creates is thrown away rather than merged into
+   * `_componentStates`: the next `_renderOnce` walks the same `content`
+   * value again (see its own dialog-content branch) and creates the
+   * real, persisted slot then, identically, since nothing can have
+   * mutated it in between.
+   */
+  private _buildDialogWire(content: Renderable): unknown {
+    const registry: Registry = {};
+    const throwawayStates: ComponentStates = new Map();
+    const wire = walk(content, DIALOG_PATH, registry, this._componentStates, throwawayStates, false);
+    Object.assign(this._registry, registry);
+    return wire;
   }
 
   // --- hot reload -----------------------------------------------------------
@@ -1110,6 +1228,17 @@ export class App {
           this._statusBarWire = stampVersion(
             walk(this._statusBarView(ctx), ["status"], registry, this._componentStates, newStates, migrate),
           );
+        }
+        // A `showDialog`-opened dialog's own content: re-walked every
+        // render (not just once, at `showDialog`'s own call) so its
+        // callbacks stay in `registry` -- which fully replaces
+        // `_registry` below -- for as long as the dialog stays open. The
+        // wire this produces is unused: the overlay was already painted
+        // once, at `showDialog`'s own `showOverlay` call, and there is
+        // no live "replace this dialog's painted content" call in this
+        // binding yet.
+        if (this._dialogContent !== null && this._dialogContent !== undefined) {
+          walk(this._dialogContent, DIALOG_PATH, registry, this._componentStates, newStates, migrate);
         }
       } finally {
         _setCurrentMenuViews(null);
