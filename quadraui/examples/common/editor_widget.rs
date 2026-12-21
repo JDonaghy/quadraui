@@ -1,11 +1,22 @@
 //! A text editor app on the app layer: one [`EditorWidget`] above a
 //! status line.
 //!
-//! The editor starts with vim keys; F2 switches between vim and VS Code
-//! keys over the same text and cursor. F3 toggles soft word-wrap. Click
-//! the editor (or Tab to it) to give it keyboard focus. Undo is `u` in
-//! vim's Normal mode and Ctrl-Z in VS Code. Ctrl-Q quits. Rust keywords
-//! are highlighted through the widget's highlighter hook.
+//! The editor starts with vim keys unless the example's
+//! `QUADRAUI_EDITOR_DEMO_KEYMAP` environment variable names a
+//! different one — the pattern an app resolving its own persisted
+//! `quadraui_editor::keymap::KEYMAP_SETTING_KEY` setting once at launch
+//! copies, this demo's stand-in for a settings file. F2, `keymap.toggle`
+//! applied through [`EditorWidget::apply_keymap_command`], switches
+//! between vim and VS Code keys over the same text and cursor for the
+//! rest of the session only — it never touches that variable, the
+//! same way a real app's runtime toggle never rewrites its persisted
+//! setting. Typing `:set keymap=vscode`, `:set keymap!` or `:set keymap?`
+//! in vim's `:` prompt reaches the same method, and the status line shows
+//! the result through [`EditorWidget::keymap_indicator`]. F3 toggles
+//! soft word-wrap. Click the editor (or Tab to it) to give it keyboard
+//! focus. Undo is `u` in vim's Normal mode and Ctrl-Z in
+//! VS Code. Ctrl-Q quits. Rust keywords are highlighted through the
+//! widget's highlighter hook.
 
 use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::prelude::*;
@@ -36,38 +47,45 @@ impl Default for EditorDemo {
 }
 
 impl EditorDemo {
+    /// The demo starting with vim keys, its own default.
     pub fn new() -> Self {
+        Self::with_startup_keymap(quadraui::app::quadraui_editor::keymap::VIM_KEYMAP_NAME)
+    }
+
+    /// The demo starting with `startup_keymap` resolved through
+    /// [`EditorWidget::new_with_startup_keymap`]: `"vim"` starts with vim
+    /// keys, any other value with VS Code keys.
+    pub fn with_startup_keymap(startup_keymap: &str) -> Self {
         Self {
-            editor: EditorWidget::vim(EDITOR_ID, SAMPLE).with_highlighter(highlight_keywords),
+            editor: EditorWidget::new_with_startup_keymap(EDITOR_ID, SAMPLE, startup_keymap)
+                .with_highlighter(highlight_keywords),
         }
     }
 
-    /// The status line: keymap, mode, cursor position and key hints —
-    /// or, while the built-in `:`/`/`/`?` prompt is open, the prompt's
-    /// own line (its glyph plus whatever's been typed so far).
+    /// The status line: the keymap indicator
+    /// ([`EditorWidget::keymap_indicator`], e.g. `[vim] -- Insert --`),
+    /// cursor position, key hints and the last editor message (such as
+    /// `keymap=vim` for `:set keymap?`) — or, while the built-in `:`/`/`/`?`
+    /// prompt is open, the prompt's own line (its glyph plus whatever's
+    /// been typed so far).
     pub fn status(&self) -> String {
         if let (Some(kind), Some(input)) = (self.editor.prompt_kind(), self.editor.prompt_input()) {
             return format!(" {}{input}", kind.glyph());
         }
-        let mode = self.editor.mode_label();
-        let mode = match mode.as_str() {
-            "" => "Normal",
-            mode => mode,
-        };
         let pos = self
             .editor
             .selections()
             .map(|s| s.primary().head)
             .unwrap_or_default();
-        let mode = if self.editor.keymap_name() == "vim" {
-            format!(" -- {mode} --")
-        } else {
-            String::new()
-        };
         let wrap = if self.wrap() { " [wrap]" } else { "" };
+        let message = self
+            .editor
+            .message()
+            .map(|m| format!("  {m}"))
+            .unwrap_or_default();
         format!(
-            " [{}]{mode}{wrap}  Ln {}, Col {}   F2 keymap  F3 wrap  Ctrl-Q quit",
-            self.editor.keymap_name(),
+            " {}{wrap}  Ln {}, Col {}   F2 keymap  F3 wrap  Ctrl-Q quit{message}",
+            self.editor.keymap_indicator(),
             pos.line + 1,
             pos.col + 1,
         )
@@ -80,18 +98,31 @@ impl EditorDemo {
             .is_some_and(|v| v.wrap())
     }
 
-    fn toggle_keymap(&mut self) {
-        if self.editor.keymap_name() == "vim" {
-            self.editor
-                .set_keymap(Box::new(quadraui::app::quadraui_editor::VsCodeKeymap::new(
-                    Default::default(),
-                )));
-        } else {
-            self.editor
-                .set_keymap(Box::new(quadraui::app::quadraui_editor::VimKeymap::new(
-                    Default::default(),
-                )));
+    /// Routes every `Effect::HostCommand` the editor left for the host —
+    /// the ones [`EditorWidget::update`] returns (a submitted `:set
+    /// keymap=vscode`, `:set keymap!`, `:set keymap?`) and the ones the
+    /// keymap sent straight to the host ([`EditorWidget::take_host_commands`])
+    /// — through [`EditorWidget::apply_keymap_command`]. Anything that isn't
+    /// a keymap command is ignored: this demo has no other host commands.
+    fn route_host_commands(&mut self, effects: Vec<quadraui_text::Effect>) {
+        let returned = effects.into_iter().filter_map(|effect| match effect {
+            quadraui_text::Effect::HostCommand(name, args) => Some((name, args)),
+            _ => None,
+        });
+        let commands: Vec<_> = returned.chain(self.editor.take_host_commands()).collect();
+        for (name, args) in commands {
+            self.editor.apply_keymap_command(&name, &args);
         }
+    }
+
+    /// F2's binding: the same `keymap.toggle` command id `:set keymap!`
+    /// surfaces, applied through [`EditorWidget::apply_keymap_command`]
+    /// just as [`Self::route_host_commands`] applies the ex form.
+    fn toggle_keymap(&mut self) {
+        self.editor.apply_keymap_command(
+            quadraui::app::quadraui_editor::keymap::KEYMAP_TOGGLE_COMMAND,
+            &[],
+        );
     }
 
     fn toggle_wrap(&mut self) {
@@ -127,7 +158,8 @@ impl View for EditorDemo {
             }
             _ => {}
         }
-        self.editor.update(input);
+        let effects = self.editor.update(input);
+        self.route_host_commands(effects);
         Command::None
     }
 }

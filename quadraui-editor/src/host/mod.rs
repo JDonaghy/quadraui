@@ -122,7 +122,15 @@ pub trait EditorHost {
 
     /// An engine command this crate has no built-in meaning for —
     /// [`quadraui_text::Effect::HostCommand`], e.g. an unrecognised vim
-    /// `:`-command or VS Code's `"goToLine"`.
+    /// `:`-command or VS Code's `"goToLine"`. This is also how
+    /// [`crate::keymap::KEYMAP_TOGGLE_COMMAND`]/
+    /// [`crate::keymap::KEYMAP_SET_COMMAND`] reach a host, whether from a
+    /// palette/menu binding or from the `:set keymap=` ex form — a host
+    /// parses `name`/`args` with
+    /// [`crate::keymap::KeymapCommand::from_command`] and switches through
+    /// [`crate::Editor::set_keymap`] (quadraui's `app` layer does this in
+    /// `EditorWidget::apply_keymap_command`, the reference other hosts
+    /// copy).
     fn unknown_command(&mut self, name: String, args: Vec<String>) {
         let _ = (name, args);
     }
