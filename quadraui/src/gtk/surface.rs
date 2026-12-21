@@ -597,7 +597,16 @@ pub(crate) mod image {
         };
 
         let bounds = QRect::new(x as f32, y as f32, w as f32, h as f32);
-        let target = image.layout(bounds).bounds;
+        // `pixbuf` is already decoded above, so its real dimensions are
+        // free to pass as the decoded-size fallback: `Contain`/`Cover`
+        // still preserve the aspect ratio when `image.intrinsic_size` is
+        // `None`, instead of `layout` alone stretching to `bounds`.
+        let target = image
+            .layout_with_decoded_size(
+                bounds,
+                Some((pixbuf.width() as u32, pixbuf.height() as u32)),
+            )
+            .bounds;
         let tw = (target.width.round() as i32).max(1);
         let th = (target.height.round() as i32).max(1);
 
@@ -627,13 +636,41 @@ pub(crate) mod image {
             return ImagePaintResult::Unsupported;
         }
 
-        let target = image.layout(bounds).bounds;
+        let source = &image.source;
+        // `Image::layout` alone would fill `bounds` regardless of `fit`
+        // when `image.intrinsic_size` is `None` — it never decodes. Learn
+        // the real size from the decoded asset instead, cached under a
+        // `(0, 0)` sentinel key (a size no real fitted target ever rounds
+        // to: `tw`/`th` below are `.max(1)`) so a repeat paint at the same
+        // bounds doesn't redecode just to learn the size again. `Pixbuf`
+        // is a GObject reference, so cloning it out of the cache slot is
+        // a cheap refcount bump, not a pixel copy.
+        let decoded_size = if image.intrinsic_size.is_none() {
+            let natural = cache.get_or_decode(source, 0, 0, dpi_scale, || load_pixbuf(source));
+            match natural {
+                Some(p) => Some(p.clone()),
+                None => return ImagePaintResult::Unsupported,
+            }
+        } else {
+            None
+        };
+
+        let target = image
+            .layout_with_decoded_size(
+                bounds,
+                decoded_size
+                    .as_ref()
+                    .map(|p| (p.width() as u32, p.height() as u32)),
+            )
+            .bounds;
         let tw = (target.width.round() as i32).max(1);
         let th = (target.height.round() as i32).max(1);
 
-        let source = &image.source;
         let scaled = cache.get_or_decode(source, tw as u32, th as u32, dpi_scale, || {
-            let pixbuf = load_pixbuf(source)?;
+            let pixbuf = match &decoded_size {
+                Some(p) => p.clone(),
+                None => load_pixbuf(source)?,
+            };
             pixbuf.scale_simple(tw, th, InterpType::Bilinear)
         });
         let Some(scaled) = scaled else {
@@ -2438,5 +2475,63 @@ mod image_tests {
         let cr2 = surface();
         let second = draw_image_cached(&cr2, bounds(80.0, 80.0), &img, &mut shared_cache, 1.0);
         assert_eq!(second, ImagePaintResult::Painted);
+    }
+
+    /// A tiny solid-colour, non-square (2:1) PNG — `Contain`/`Cover` only
+    /// diverge from `Fill` when the image isn't square, so the square
+    /// [`tiny_png_bytes`] fixture can't catch a stretch regression here.
+    fn wide_png_bytes() -> Vec<u8> {
+        let pixbuf = Pixbuf::new(Colorspace::Rgb, false, 8, 8, 4).expect("Pixbuf::new");
+        pixbuf.fill(0xff0000ff); // opaque red
+        pixbuf
+            .save_to_bufferv("png", &[])
+            .expect("Pixbuf::save_to_bufferv")
+    }
+
+    /// Black-box proof that [`draw_image_cached`] learns the decoded
+    /// asset's real size when `intrinsic_size` is `None`: a 2:1 image fit
+    /// `Contain` into a 40x40 square must letterbox to a centered 40x20
+    /// band, not stretch to fill the whole square the way `Image::layout`
+    /// alone would (it never decodes, so it has no aspect ratio to go
+    /// on). Reads the rendered pixels' alpha channel directly rather than
+    /// trusting `ImagePaintResult::Painted` alone, since that result
+    /// doesn't say where the pixels landed.
+    #[test]
+    fn draw_image_cached_without_intrinsic_size_preserves_aspect_ratio_for_contain() {
+        let mut cairo_surface =
+            ImageSurface::create(Format::ARgb32, 40, 40).expect("create ImageSurface");
+        {
+            let cr = CairoContext::new(&cairo_surface).expect("Context::new");
+            let img = Image {
+                id: WidgetId::new("logo"),
+                source: ImageSource::Bytes(wide_png_bytes()),
+                intrinsic_size: None,
+                fit: ImageFit::Contain,
+                fallback_text: "[LOGO]".into(),
+            };
+            let result = draw_image_cached(&cr, bounds(40.0, 40.0), &img, &mut cache(), 1.0);
+            assert_eq!(result, ImagePaintResult::Painted);
+        }
+
+        cairo_surface.flush();
+        let stride = cairo_surface.stride() as usize;
+        let data = cairo_surface.data().expect("surface data");
+        let alpha_at = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+
+        assert_eq!(
+            alpha_at(20, 2),
+            0,
+            "letterboxed strip above the fitted image must stay transparent"
+        );
+        assert_eq!(
+            alpha_at(20, 20),
+            0xff,
+            "the fitted image band must be painted opaque"
+        );
+        assert_eq!(
+            alpha_at(20, 37),
+            0,
+            "letterboxed strip below the fitted image must stay transparent"
+        );
     }
 }
