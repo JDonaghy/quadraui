@@ -1711,6 +1711,7 @@ def IconGrid(
     *,
     id: Optional[str] = None,
     selected: Optional[int] = None,
+    scroll_offset: Optional[int] = None,
     tile_size: Optional[_Tuple[float, float]] = None,
     has_focus: bool = False,
     on_select: Optional[Callable[[int], None]] = None,
@@ -1742,10 +1743,16 @@ def IconGrid(
     uncontrolled-unless-pinned shape `List`'s own `selected` follows: while
     it stays `0` the host owns and advances the cursor on its own (clicks,
     arrow keys), and once a non-zero `selected` is sent it latches as
-    controlled for this widget id and does not go back. `tile_size` is an
-    optional `(width, height)` hint, in the layout caller's native units
-    (cells on TUI, pixels on GUI); omitted, the widget picks its own
-    default. `KeyPressed` falls through to `on_event`.
+    controlled for this widget id and does not go back. `scroll_offset`
+    is the same uncontrolled-unless-pinned shape, but for the first
+    visible tile-row: a mouse wheel notch or a scrollbar drag/track click
+    moves it on its own and reports the new value as a `ScrollOffsetChanged`
+    event, falling through to `on_event` the same way `KeyPressed` does
+    above, the same way `TabBar`'s own `scrollOffset` works. `tile_size`
+    is an optional `(width, height)`
+    hint, in the layout caller's native units (cells on TUI, pixels on
+    GUI); omitted, the widget picks its own default. `KeyPressed` falls
+    through to `on_event`.
 
     `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
     `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
@@ -1759,6 +1766,8 @@ def IconGrid(
             "selected_idx": selected if selected is not None else 0,
             "has_focus": has_focus,
         }
+        if scroll_offset is not None:
+            payload["scroll_offset"] = scroll_offset
         if tile_size is not None:
             payload["tile_size"] = list(tile_size)
         wire: Dict[str, Any] = {"id": node_id, "icon_grid": payload}

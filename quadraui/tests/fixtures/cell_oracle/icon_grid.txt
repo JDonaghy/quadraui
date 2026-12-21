@@ -70,12 +70,14 @@ area 0 0 40 9
 8 0..40 fg=Reset bg=Reset mod=NONE ul=Reset
 == one_row
 area 0 0 30 1
-| item-0     a-much-lo…      |
+| item-0     a-much-lo…     █|
 0 0..12 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 0 12..24 fg=Rgb(220, 220, 220) bg=Rgb(50, 60, 90) mod=NONE ul=Reset
-0 24..30 fg=Reset bg=Reset mod=NONE ul=Reset
+0 24..29 fg=Reset bg=Reset mod=NONE ul=Reset
+0 29..30 fg=Rgb(110, 115, 130) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 == unfocused
 area 0 0 30 1
-|F item-0    F a-much-lo…      |
+|F item-0    F a-much-lo…     █|
 0 0..24 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-0 24..30 fg=Reset bg=Reset mod=NONE ul=Reset
+0 24..29 fg=Reset bg=Reset mod=NONE ul=Reset
+0 29..30 fg=Rgb(110, 115, 130) bg=Rgb(20, 22, 30) mod=NONE ul=Reset

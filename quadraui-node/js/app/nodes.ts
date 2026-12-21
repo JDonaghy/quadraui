@@ -1043,6 +1043,15 @@ export interface IconGridOptions extends LayoutOptions, DragRoleOptions {
    */
   selected?: number;
   /**
+   * The first visible tile-row -- the same uncontrolled-unless-pinned
+   * shape as `selected` above, but for scroll position: a mouse wheel
+   * notch or a scrollbar drag/track click moves it on its own and
+   * reports the new value as a `ScrollOffsetChanged` event, falling
+   * through to `onEvent` the same way `KeyPressed` does, the same way
+   * {@link FormOptions}' own `scrollOffset` works.
+   */
+  scrollOffset?: number;
+  /**
    * Optional `[width, height]` tile size hint, in the layout caller's
    * native units (cells on TUI, pixels on a pixel backend). Omitted, the
    * widget picks its own default.
@@ -1069,7 +1078,8 @@ export interface IconGridOptions extends LayoutOptions, DragRoleOptions {
  * {@link DragRoleOptions}.
  */
 export function IconGrid(items: IconGridItemDescriptor[], options: IconGridOptions = {}): Node {
-  const { id = null, selected, tileSize, hasFocus = false, onSelect, onActivate, onContextMenu } = options;
+  const { id = null, selected, scrollOffset, tileSize, hasFocus = false, onSelect, onActivate, onContextMenu } =
+    options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = {
@@ -1078,6 +1088,7 @@ export function IconGrid(items: IconGridItemDescriptor[], options: IconGridOptio
       selected_idx: selected ?? 0,
       has_focus: hasFocus,
     };
+    if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
     if (tileSize !== undefined) payload.tile_size = tileSize;
     const wire: Record<string, unknown> = { id: nodeId, icon_grid: payload };
     dragRoleWire(wire, options);
