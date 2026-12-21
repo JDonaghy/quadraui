@@ -706,6 +706,36 @@ impl EditorWidget {
         self.take_host(host);
     }
 
+    /// Whether the active keymap is holding a document undo group open
+    /// across `handle_key` calls: only a vim Insert/Replace session does,
+    /// until its `<Esc>`. VS Code's keymap and any other keymap commit
+    /// each edit as it makes it.
+    fn has_open_insert_session(&self) -> bool {
+        self.keymap_name() == quadraui_editor::keymap::VIM_KEYMAP_NAME
+            && matches!(self.mode_label().as_str(), "Insert" | "Replace")
+    }
+
+    /// Closes an open vim Insert/Replace session
+    /// ([`Self::has_open_insert_session`]) so [`Document::undo`]/
+    /// [`Document::redo`], which both refuse while its undo group is
+    /// open, can act. It sends the session's own `<Esc>` straight to the
+    /// keymap, bypassing [`ExState::mappings`], so the same keymap
+    /// instance ends the session the way a user's `<Esc>` would: the
+    /// engine's registers, marks, search pattern, macros, `.` repeat and
+    /// host context all carry on, and the mode reads `"Normal"` again.
+    /// Any chord buffered in [`Self::pending_mapping_keys`] is dropped.
+    /// In every other state this does nothing at all.
+    fn close_open_group(&mut self) {
+        if !self.has_open_insert_session() {
+            return;
+        }
+        self.pending_mapping_keys.clear();
+        self.dispatch_key_to_keymap(
+            TextKey::Named(quadraui_text::NamedKey::Escape),
+            TextModifiers::default(),
+        );
+    }
+
     /// Applies a `keymap.toggle` / `keymap.set` [`Effect::HostCommand`] to
     /// this widget's own session, switching between the two keymaps this
     /// crate ships (`"vim"` and `"vscode"`) through [`Self::set_keymap`] —
@@ -1228,11 +1258,14 @@ impl EditorWidget {
     /// whether there was a step to take — shared by
     /// [`Self::vscode_history_step`]'s own key-driven `Ctrl-Z`/`Ctrl-Y`/
     /// `Ctrl-Shift-Z` path and the keymap-neutral [`Self::undo`]/
-    /// [`Self::redo`].
+    /// [`Self::redo`]. Closes an open vim Insert/Replace session first
+    /// ([`Self::close_open_group`]), since [`Document::undo`]/
+    /// [`Document::redo`] both refuse while its undo group is open.
     fn step_history(&mut self, undo: bool) -> bool {
         let Some(doc_id) = self.session_view().map(|v| v.document()) else {
             return false;
         };
+        self.close_open_group();
         let changed = {
             let Some(mut doc) = self.doc_mut(doc_id) else {
                 return false;
@@ -1350,7 +1383,11 @@ impl EditorWidget {
             .is_some_and(|d| d.can_undo())
     }
 
-    /// [`Self::can_undo`]'s counterpart.
+    /// [`Self::can_undo`]'s counterpart. While a vim Insert/Replace
+    /// session that has already edited the text is open, this can answer
+    /// `true` for a redo that [`Self::redo`] then reports as a no-op:
+    /// closing that session commits its edits as a new undo step, which
+    /// discards the redo history.
     pub fn can_redo(&self) -> bool {
         self.session_view()
             .and_then(|v| self.doc(v.document()))
@@ -2972,6 +3009,141 @@ mod tests {
         assert!(!ed.can_undo());
         assert!(!ed.undo(), "nothing to undo yet");
         assert_eq!(ed.text(), "hello");
+    }
+
+    #[test]
+    fn undo_closes_an_open_vim_insert_session_instead_of_no_opping() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.update(EditorInput::key(Key::Char('i'), Modifiers::default()));
+        ed.update(EditorInput::key(Key::Char('x'), Modifiers::default()));
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        ));
+        assert_eq!(ed.text(), "xhello");
+        assert_eq!(ed.mode_label(), "Normal");
+
+        // Re-opening the session leaves the first edit's undo step already
+        // committed, so `can_undo` answering `true` here is accurate: the
+        // open session itself never removes history, only `undo` without
+        // this fix would still refuse to act on it.
+        ed.update(EditorInput::key(Key::Char('i'), Modifiers::default()));
+        assert_eq!(ed.mode_label(), "Insert", "a second session is open");
+        assert!(ed.can_undo());
+
+        assert!(ed.undo(), "undo closes the open group itself first");
+        assert_eq!(ed.text(), "hello");
+        assert_eq!(
+            ed.mode_label(),
+            "Normal",
+            "the session ends through the keymap's own <Esc>"
+        );
+        assert_eq!(ed.keymap_indicator(), "[vim] -- Normal --");
+
+        assert!(ed.redo());
+        assert_eq!(ed.text(), "xhello");
+    }
+
+    #[test]
+    fn redo_closes_an_open_vim_insert_session_instead_of_no_opping() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.update(EditorInput::key(Key::Char('i'), Modifiers::default()));
+        ed.update(EditorInput::key(Key::Char('z'), Modifiers::default()));
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        ));
+        assert_eq!(ed.text(), "zhello");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "hello");
+
+        // Same as the undo case, but for the redo side: the still-pending
+        // redo step predates this freshly opened session, so `can_redo`
+        // stays accurate through it.
+        ed.update(EditorInput::key(Key::Char('i'), Modifiers::default()));
+        assert_eq!(ed.mode_label(), "Insert");
+        assert!(ed.can_redo());
+
+        assert!(ed.redo(), "redo closes the newly open group itself first");
+        assert_eq!(ed.text(), "zhello");
+    }
+
+    #[test]
+    fn undo_closing_an_edited_vim_insert_session_keeps_its_dot_repeat() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.update(EditorInput::key(Key::Char('i'), Modifiers::default()));
+        ed.update(EditorInput::key(Key::Char('x'), Modifiers::default()));
+        assert_eq!(ed.text(), "xhello");
+
+        // The menu Undo commits the open session's `x` and undoes it.
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "hello");
+        assert_eq!(ed.mode_label(), "Normal");
+
+        // The same engine ended the session, so `.` repeats its insert.
+        ed.update(key('.'));
+        assert_eq!(ed.text(), "xhello");
+    }
+
+    #[test]
+    fn undo_in_vim_normal_mode_keeps_the_engines_registers_and_dot_repeat() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.update(key('x'));
+        assert_eq!(ed.text(), "ello");
+
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "hello");
+
+        ed.update(key('.'));
+        assert_eq!(ed.text(), "ello", "`.` still repeats the last change");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "hello");
+
+        ed.update(key('p'));
+        assert_eq!(ed.text(), "hhello", "`x`'s register survives the undo");
+    }
+
+    #[test]
+    fn undo_in_vim_normal_mode_keeps_the_hosts_keymap_context() {
+        let mut ctx = quadraui_editor::keymap::VimHostContext::default();
+        ctx.shiftwidth = 2;
+        ctx.expandtab = true;
+        let mut ed = EditorWidget::new("e", "a", Box::new(VimKeymap::new(ctx)));
+        ed.update(key('>'));
+        ed.update(key('>'));
+        assert_eq!(ed.text(), "  a");
+
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "a");
+        assert!(ed.redo());
+        assert!(ed.undo());
+
+        ed.update(key('>'));
+        ed.update(key('>'));
+        assert_eq!(ed.text(), "  a", "shiftwidth 2 survives undo/redo");
+    }
+
+    #[test]
+    fn vscode_ctrl_z_keeps_the_hosts_keymap_context() {
+        let mut ctx = quadraui_editor::keymap::VsCodeHostContext::default();
+        ctx.indent_size = 2;
+        ctx.insert_spaces = true;
+        let mut ed = EditorWidget::new("e", "a", Box::new(VsCodeKeymap::new(ctx)));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        ed.update(EditorInput::key(Key::Char(']'), ctrl));
+        assert_eq!(ed.text(), "  a");
+
+        ed.update(EditorInput::key(Key::Char('z'), ctrl));
+        assert_eq!(ed.text(), "a");
+        assert!(ed.redo());
+        assert!(ed.undo());
+        assert_eq!(ed.keymap_name(), "vscode");
+
+        ed.update(EditorInput::key(Key::Char(']'), ctrl));
+        assert_eq!(ed.text(), "  a", "indent_size 2 survives Ctrl-Z");
     }
 
     #[test]
