@@ -281,8 +281,7 @@ impl Document {
     /// Stays accurate while a [`Self::begin_undo_group`] is open: closing
     /// a group only ever adds to this history, never removes from it, so
     /// `true` here already guarantees [`Self::undo`] will succeed once
-    /// whatever's open closes — see `crate::view::Editor::close_open_group`
-    /// for the caller that closes it first.
+    /// whatever's open closes.
     pub fn can_undo(&self) -> bool {
         self.undo.can_undo()
     }

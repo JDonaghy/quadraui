@@ -692,6 +692,28 @@ impl EditorWidget {
         self.take_host(host);
     }
 
+    /// Closes whatever the active keymap left open since its last call —
+    /// a vim Insert/Replace session keeps its undo group open across
+    /// `handle_key` calls until `<Esc>`, and [`Document::undo`]/
+    /// [`Document::redo`] both refuse while one is. [`Session::set_keymap`]
+    /// is the only published hook that runs the outgoing keymap's
+    /// `Keymap::detach` for us, so this reconstructs the active keymap
+    /// fresh and swaps it back in through it rather than keeping the same
+    /// instance — the same reset [`Self::apply_keymap_command`] already
+    /// makes on an explicit keymap switch, so a menu/toolbar Undo/Redo
+    /// pays the same cost: whatever chord/count/register state the
+    /// keymap was holding is gone, same as it would be after a real
+    /// switch.
+    fn close_open_group(&mut self) {
+        let keymap: Box<dyn Keymap> =
+            if self.keymap_name() == quadraui_editor::keymap::VIM_KEYMAP_NAME {
+                Box::new(VimKeymap::new(Default::default()))
+            } else {
+                Box::new(VsCodeKeymap::new(Default::default()))
+            };
+        self.set_keymap(keymap);
+    }
+
     /// Applies a `keymap.toggle` / `keymap.set` [`Effect::HostCommand`] to
     /// this widget's own session, switching between the two keymaps this
     /// crate ships (`"vim"` and `"vscode"`) through [`Self::set_keymap`] —
@@ -1131,19 +1153,15 @@ impl EditorWidget {
     /// [`Self::vscode_history_step`]'s own key-driven `Ctrl-Z`/`Ctrl-Y`/
     /// `Ctrl-Shift-Z` path and the keymap-neutral [`Self::undo`]/
     /// [`Self::redo`]. Closes whatever the active keymap left open first
-    /// ([`Session::close_open_group`]) — a vim Insert/Replace session
-    /// keeps its undo group open across calls, and [`Document::undo`]/
+    /// ([`Self::close_open_group`]) — a vim Insert/Replace session keeps
+    /// its undo group open across calls, and [`Document::undo`]/
     /// [`Document::redo`] both refuse while one is, the same as
     /// [`Self::set_keymap`] already closes it before swapping keymaps.
     fn step_history(&mut self, undo: bool) -> bool {
         let Some(doc_id) = self.session_view().map(|v| v.document()) else {
             return false;
         };
-        let mut host = self.new_host();
-        self.session
-            .borrow_mut()
-            .close_open_group(&mut host, self.view);
-        self.take_host(host);
+        self.close_open_group();
         let changed = {
             let Some(mut doc) = self.doc_mut(doc_id) else {
                 return false;
@@ -2907,11 +2925,13 @@ mod tests {
 
         assert!(ed.undo(), "undo closes the open group itself first");
         assert_eq!(ed.text(), "hello");
-        assert_eq!(
-            ed.mode_label(),
-            "Normal",
-            "closing the session reports the same mode change `<Esc>` would"
+        assert!(
+            ed.mode_label().is_empty(),
+            "the fresh keymap this swaps back in hasn't reported a mode \
+             yet, same as right after `EditorWidget::vim` — `keymap_indicator` \
+             already reads that as Normal"
         );
+        assert_eq!(ed.keymap_indicator(), "[vim] -- Normal --");
 
         assert!(ed.redo());
         assert_eq!(ed.text(), "xhello");
