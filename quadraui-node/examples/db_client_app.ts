@@ -147,7 +147,7 @@ const {
   keyName,
 } = appModule;
 
-import type { ComponentLike, FormFieldSpec } from "../js/app/nodes";
+import type { ComponentLike, FormFieldSpec } from "@quadraui/node/app/nodes";
 import type {
   WidgetConstraints,
   WidgetEvent,
@@ -157,8 +157,8 @@ import type {
   WidgetRect,
   WidgetSize,
   WidgetSpec,
-} from "../js/app/widget";
-import type { Node, Renderable } from "../js/app/index";
+} from "@quadraui/node/app/widget";
+import type { Node, Renderable } from "@quadraui/node/app";
 import type {
   Color,
   Column as ColumnDescriptor,
@@ -172,7 +172,7 @@ import type {
   ToolbarButton as ToolbarButtonDescriptor,
   TreeRow,
   TreeStyle,
-} from "../js/wire";
+} from "@quadraui/node/wire";
 
 /** `../js/app/index.ts`'s own `defineWidget` re-export, typed by hand -- same reason `examples/rating.ts` does this (`require`'s result is otherwise `any`, and TS rejects a type argument on an untyped call). */
 const defineWidget: <P extends object, S = Record<string, unknown>>(

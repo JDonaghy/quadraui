@@ -50,3 +50,31 @@ Other patterns worth knowing before you reinvent them:
 - **Test by driving the headless TUI backend and asserting on its
   rendered screen** (`screen()`/`screen_contains()`), not by asserting
   ad hoc internal state.
+
+## Reference app: a full SQL client
+
+The same Beekeeper-Studio-shaped SQL client exists for Rust
+(`quadraui` crate, `examples/common/db_client_app.rs`), Node
+(`@quadraui/node`, `examples/db_client_app.ts`) and Python
+(`examples/db_client_app.py` in the quadraui repo,
+https://github.com/JDonaghy/quadraui/tree/main/quadraui-py/examples — not
+inside the wheel). Read it before designing a large Python app: it uses
+`ShellApp` chrome, `ToolbarStrip`, `CodeEditor` + `Table` in `Split`s,
+`Chat`/`ChatModel`, a `Widget` subclass for the ER diagram (raw pointer and
+wheel events), forms, a palette and an export wizard. Query execution and AI
+replies are mocked. Python names are snake_case with `on_*` callbacks; each
+construct maps one-to-one to the Node version.
+
+Every place the Python binding lacked something is marked `# GAP:` in the
+file. Check those before assuming a capability is missing or present:
+no typed nodes for `Palette`/`CommandCenter`/`DiffView`/`Chart`/`Terminal`/
+`Progress` (the example builds them with a small raw-leaf helper); no
+`RadioGroup`/`NumberInput` form fields; `Widget.on_event` state does not
+persist between events (keep drag state on your own object); no timer hook
+on `App` (so no toast auto-dismiss); `CodeEditor` cannot hide its gutter.
+
+Pixel-host traps: `CommandCenter` has no height (give it a fixed row); a
+painted `MenuBar` reserves a row on macOS; a row of buttons splits equally
+unless each is content-sized; give the palette keyboard focus explicitly
+with `app.actions.set_focus(...)`; use `ToolbarStrip`, not `Toolbar`, when
+you need click callbacks.
