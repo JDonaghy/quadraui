@@ -818,6 +818,118 @@ test("a MessageDialogResolved with no pending confirm/alert falls through to onE
   assert.deepEqual(seen, [{ MessageDialogResolved: "ok" }]);
 });
 
+// --- showDialog ---------------------------------------------------------------
+
+test("showDialog delivers a Form field's onChange and a footer Button's onClick", () => {
+  // The issue's own two headline shapes in one dialog: a `Form` field's
+  // `onChange` fires on every keystroke (across more than one render, so
+  // this also covers the content's callbacks surviving `_renderOnce`'s
+  // own registry rebuild), and a standalone footer `Button`'s `onClick`
+  // fires on a real hit-tested click, exactly as either would in the
+  // main tree.
+  const changes: string[] = [];
+  const clicks: number[] = [];
+  const app = new App(40, 20, { view: () => TextDisplay([], { id: "t:text" }) });
+  const content = Column([
+    Form([TextInputField("Name", "", { id: "f:name", onChange: (v: string) => changes.push(v) })], {
+      focusedField: "f:name",
+    }),
+    Button("Apply", { id: "b:apply", onClick: () => clicks.push(1) }),
+  ]);
+  app.showDialog(content, { title: "New Connection" });
+  app.step();
+  assert.ok(app.screenContains("New Connection"));
+  assert.ok(app.screenContains("Apply"));
+
+  app.pushKeyEvent("h".charCodeAt(0));
+  app.step();
+  app.pushKeyEvent("i".charCodeAt(0));
+  app.step();
+  assert.deepEqual(changes, ["h", "i"]);
+
+  clickText(app, "Apply");
+  assert.deepEqual(clicks, [1]);
+  // Neither fired `onClose` or closed the dialog -- it has no chrome
+  // buttons of its own (`buttons` omitted) and `Apply` is a plain
+  // `Button`, not one that resolves it.
+  assert.ok(app.screenContains("New Connection"));
+});
+
+test("showDialog's chrome button resolves and calls onClose", () => {
+  const closed: string[] = [];
+  const app = new App(40, 20, { view: () => TextDisplay([], { id: "t:text" }) });
+  const content = Form([TextInputField("Name", "", { id: "f:name" })]);
+  app.showDialog(content, {
+    title: "New Connection",
+    buttons: [
+      { id: "save", label: "Save", is_default: true },
+      { id: "discard", label: "Discard" },
+      { id: "cancel", label: "Cancel", is_cancel: true },
+    ],
+    onClose: (id: string) => closed.push(id),
+  });
+  app.step();
+  assert.ok(app.screenContains("New Connection"));
+
+  clickText(app, "Discard");
+  assert.deepEqual(closed, ["discard"]);
+  assert.ok(!app.screenContains("New Connection"));
+});
+
+test("showDialog's Escape resolves the cancel button", () => {
+  const closed: string[] = [];
+  const app = new App(20, 10, { view: () => TextDisplay([], { id: "t:text" }) });
+  const content = Form([TextInputField("Name", "", { id: "f:name" })]);
+  app.showDialog(content, {
+    title: "New Connection",
+    buttons: [
+      { id: "save", label: "Save", is_default: true },
+      { id: "cancel", label: "Cancel", is_cancel: true },
+    ],
+    onClose: (id: string) => closed.push(id),
+  });
+  app.step();
+
+  app.pushEvent(keyEvent({ Named: "Escape" }));
+  app.step();
+  assert.deepEqual(closed, ["cancel"]);
+  assert.ok(!app.screenContains("New Connection"));
+});
+
+test("closeDialog closes without calling onClose", () => {
+  const closed: string[] = [];
+  const app = new App(40, 20, {
+    view: () => TextDisplay([], { id: "t:text" }),
+  });
+  const content = Column([
+    Form([TextInputField("Name", "", { id: "f:name" })]),
+    Button("Cancel", { id: "b:cancel", onClick: () => app.closeDialog() }),
+  ]);
+  app.showDialog(content, { title: "New Connection", onClose: (id: string) => closed.push(id) });
+  app.step();
+  assert.ok(app.screenContains("New Connection"));
+
+  clickText(app, "Cancel");
+  assert.deepEqual(closed, []);
+  assert.ok(!app.screenContains("New Connection"));
+});
+
+test("showDialog opened from inside a Button onClick", () => {
+  // `showDialog` is safe to call from inside a dispatched callback, the
+  // same reentrancy concern `confirm`'s own equivalent test covers.
+  const app = new App(40, 20, {
+    view: () =>
+      Button("New", {
+        id: "t:new",
+        onClick: () => app.showDialog(Form([TextInputField("Name", "", { id: "f:name" })]), {
+          title: "New Connection",
+        }),
+      }),
+  });
+  clickAt(app);
+  assert.ok(app.screenContains("New Connection"));
+});
+
 test("an unmatched event falls through to onEvent", () => {
   const seen: unknown[] = [];
   const { keyName } = require("@quadraui/node/app");

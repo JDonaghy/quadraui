@@ -941,6 +941,125 @@ def test_confirm_with_on_resolve_opened_from_inside_a_button_on_click():
     assert resolved == ["discard"]
 
 
+# --- show_dialog ------------------------------------------------------------
+
+
+def test_show_dialog_delivers_form_field_edits_and_a_footer_button_click():
+    """The issue's own two headline shapes in one dialog: a `Form` field's
+    `on_change` fires on every keystroke (across more than one render, so
+    this also covers the content's callbacks surviving `_render_once`'s
+    own registry rebuild -- see `App._render_once`'s dialog-content
+    branch), and a standalone footer `Button`'s `on_click` fires on a
+    real hit-tested click, exactly as either would in the main tree."""
+    changes = []
+    clicks = []
+
+    def view():
+        return TextDisplay([], id="t:text")
+
+    app = App(40, 20, view=view)
+    content = Column(
+        Form([TextInputField("", id="f:name", label="Name", on_change=changes.append)], focused_field="f:name"),
+        Button("Apply", id="b:apply", on_click=lambda: clicks.append(1)),
+    )
+    app.show_dialog(content, title="New Connection")
+    app.step()
+    assert app.screen_contains("New Connection")
+    assert app.screen_contains("Apply")
+
+    app.push_key_event(ord("h"))
+    app.step()
+    app.push_key_event(ord("i"))
+    app.step()
+    assert changes == ["h", "i"]
+
+    _click_text(app, "Apply")
+    assert clicks == [1]
+    # Neither fired `on_close` or closed the dialog -- it has no chrome
+    # buttons of its own (`buttons` omitted) and `Apply` is a plain
+    # `Button`, not one that resolves it.
+    assert app.screen_contains("New Connection")
+
+
+def test_show_dialog_chrome_button_resolves_and_calls_on_close():
+    closed = []
+
+    def view():
+        return TextDisplay([], id="t:text")
+
+    app = App(40, 20, view=view)
+    content = Form([TextInputField("", id="f:name", label="Name")])
+    app.show_dialog(
+        content,
+        title="New Connection",
+        buttons=_confirm_buttons(),
+        on_close=closed.append,
+    )
+    app.step()
+    assert app.screen_contains("New Connection")
+
+    _click_text(app, "Discard")
+    assert closed == ["discard"]
+    assert not app.screen_contains("New Connection")
+
+
+def test_show_dialog_escape_resolves_the_cancel_button():
+    closed = []
+
+    def view():
+        return TextDisplay([], id="t:text")
+
+    app = App(20, 10, view=view)
+    content = Form([TextInputField("", id="f:name", label="Name")])
+    app.show_dialog(content, title="New Connection", buttons=_confirm_buttons(), on_close=closed.append)
+    app.step()
+
+    app.push_event(_key_event({"Named": "Escape"}))
+    app.step()
+    assert closed == ["cancel"]
+    assert not app.screen_contains("New Connection")
+
+
+def test_close_dialog_closes_without_calling_on_close():
+    closed = []
+
+    def on_click():
+        app.close_dialog()
+
+    def view():
+        return TextDisplay([], id="t:text")
+
+    app = App(40, 20, view=view)
+    content = Column(
+        Form([TextInputField("", id="f:name", label="Name")]),
+        Button("Cancel", id="b:cancel", on_click=on_click),
+    )
+    app.show_dialog(content, title="New Connection", on_close=closed.append)
+    app.step()
+    assert app.screen_contains("New Connection")
+
+    _click_text(app, "Cancel")
+    assert closed == []
+    assert not app.screen_contains("New Connection")
+
+
+def test_show_dialog_opened_from_inside_a_button_on_click():
+    """`show_dialog` is safe to call from inside a dispatched callback,
+    the same reentrancy concern `confirm`'s own equivalent test covers --
+    see that test's own doc for why `App.__init__` hoists `qui.waker()`
+    out of the call for exactly this."""
+
+    def on_new_clicked():
+        app.show_dialog(Form([TextInputField("", id="f:name", label="Name")]), title="New Connection")
+
+    def view():
+        return Button("New", id="t:new", on_click=on_new_clicked)
+
+    app = App(40, 20, view=view)
+    _click_at(app)
+    assert app.screen_contains("New Connection")
+
+
 # --- components -----------------------------------------------------------
 
 
