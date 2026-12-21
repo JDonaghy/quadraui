@@ -130,26 +130,41 @@ impl Editor {
         self.apply_effects(host, view, effects)
     }
 
+    /// Closes whatever `view`'s active keymap left open across calls —
+    /// vim's Insert/Replace session keeps its undo group open from one
+    /// [`Keymap::handle_key`] call to the next — without swapping the
+    /// keymap out. Calls [`Keymap::detach`] and applies whatever it
+    /// returns through the same default handling as [`Self::handle_key`]
+    /// (so a `ModeChanged` back to Normal updates [`View::mode_label`]
+    /// the same way it would mid-session). For a host stepping
+    /// [`Document::undo`]/[`Document::redo`] directly rather than through
+    /// a key the keymap handles itself: both refuse while a group is
+    /// open, so a host-driven undo/redo needs this first. Returns
+    /// whichever effects default handling didn't recognise, same as
+    /// [`Self::handle_key`].
+    pub fn close_open_group(&mut self, host: &mut dyn EditorHost, view: ViewId) -> Vec<Effect> {
+        let Some(detach_effects) = self.views.get_mut(&view).map(|v| v.keymap.detach()) else {
+            return Vec::new();
+        };
+        self.apply_effects(host, view, detach_effects)
+    }
+
     /// Swaps which [`Keymap`] drives `view`, keeping its [`View::selections`]
-    /// exactly as [`View::set_keymap`] does, but first calls the outgoing
-    /// keymap's [`Keymap::detach`] and applies whatever it returns through
-    /// the same default handling as [`Self::handle_key`] — closing a vim
-    /// Insert session's open undo group before the swap, so
-    /// [`Document::undo`]/[`Document::redo`] keep working for every view on
-    /// the document afterwards. Also clears [`View::mode_label`]: the
-    /// outgoing keymap's last reported mode means nothing once a different
-    /// keymap starts driving the view. Returns whichever effects default
-    /// handling didn't recognise, same as [`Self::handle_key`].
+    /// exactly as [`View::set_keymap`] does, but first calls
+    /// [`Self::close_open_group`] — closing a vim Insert session's open
+    /// undo group before the swap, so [`Document::undo`]/[`Document::redo`]
+    /// keep working for every view on the document afterwards. Also clears
+    /// [`View::mode_label`] unconditionally: the outgoing keymap's last
+    /// reported mode means nothing once a different keymap starts driving
+    /// the view, even when it had nothing open to close. Returns whichever
+    /// effects default handling didn't recognise, same as [`Self::handle_key`].
     pub fn set_keymap(
         &mut self,
         host: &mut dyn EditorHost,
         view: ViewId,
         keymap: Box<dyn Keymap>,
     ) -> Vec<Effect> {
-        let Some(detach_effects) = self.views.get_mut(&view).map(|v| v.keymap.detach()) else {
-            return Vec::new();
-        };
-        let unhandled = self.apply_effects(host, view, detach_effects);
+        let unhandled = self.close_open_group(host, view);
         if let Some(v) = self.views.get_mut(&view) {
             v.set_keymap(keymap);
             v.mode_label.clear();

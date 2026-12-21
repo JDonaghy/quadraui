@@ -1043,11 +1043,20 @@ impl EditorWidget {
     /// whether there was a step to take — shared by
     /// [`Self::vscode_history_step`]'s own key-driven `Ctrl-Z`/`Ctrl-Y`/
     /// `Ctrl-Shift-Z` path and the keymap-neutral [`Self::undo`]/
-    /// [`Self::redo`].
+    /// [`Self::redo`]. Closes whatever the active keymap left open first
+    /// ([`Session::close_open_group`]) — a vim Insert/Replace session
+    /// keeps its undo group open across calls, and [`Document::undo`]/
+    /// [`Document::redo`] both refuse while one is, the same as
+    /// [`Self::set_keymap`] already closes it before swapping keymaps.
     fn step_history(&mut self, undo: bool) -> bool {
         let Some(doc_id) = self.session_view().map(|v| v.document()) else {
             return false;
         };
+        let mut host = self.new_host();
+        self.session
+            .borrow_mut()
+            .close_open_group(&mut host, self.view);
+        self.take_host(host);
         let changed = {
             let Some(mut doc) = self.doc_mut(doc_id) else {
                 return false;
@@ -2787,6 +2796,62 @@ mod tests {
         assert!(!ed.can_undo());
         assert!(!ed.undo(), "nothing to undo yet");
         assert_eq!(ed.text(), "hello");
+    }
+
+    #[test]
+    fn undo_closes_an_open_vim_insert_session_instead_of_no_opping() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.update(EditorInput::key(Key::Char('i'), Modifiers::default()));
+        ed.update(EditorInput::key(Key::Char('x'), Modifiers::default()));
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        ));
+        assert_eq!(ed.text(), "xhello");
+        assert_eq!(ed.mode_label(), "Normal");
+
+        // Re-opening the session leaves the first edit's undo step already
+        // committed, so `can_undo` answering `true` here is accurate: the
+        // open session itself never removes history, only `undo` without
+        // this fix would still refuse to act on it.
+        ed.update(EditorInput::key(Key::Char('i'), Modifiers::default()));
+        assert_eq!(ed.mode_label(), "Insert", "a second session is open");
+        assert!(ed.can_undo());
+
+        assert!(ed.undo(), "undo closes the open group itself first");
+        assert_eq!(ed.text(), "hello");
+        assert_eq!(
+            ed.mode_label(),
+            "Normal",
+            "closing the session reports the same mode change `<Esc>` would"
+        );
+
+        assert!(ed.redo());
+        assert_eq!(ed.text(), "xhello");
+    }
+
+    #[test]
+    fn redo_closes_an_open_vim_insert_session_instead_of_no_opping() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.update(EditorInput::key(Key::Char('i'), Modifiers::default()));
+        ed.update(EditorInput::key(Key::Char('z'), Modifiers::default()));
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        ));
+        assert_eq!(ed.text(), "zhello");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "hello");
+
+        // Same as the undo case, but for the redo side: the still-pending
+        // redo step predates this freshly opened session, so `can_redo`
+        // stays accurate through it.
+        ed.update(EditorInput::key(Key::Char('i'), Modifiers::default()));
+        assert_eq!(ed.mode_label(), "Insert");
+        assert!(ed.can_redo());
+
+        assert!(ed.redo(), "redo closes the newly open group itself first");
+        assert_eq!(ed.text(), "zhello");
     }
 
     #[test]
