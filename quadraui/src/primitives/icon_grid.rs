@@ -49,7 +49,6 @@
 //! dedicated field for that case, because an `IconGrid` tile's icon
 //! glyph already serves that role.
 
-use crate::behaviour::scroll::ensure_visible;
 use crate::event::Rect;
 use crate::primitives::image::Image;
 use crate::primitives::row_stack;
@@ -1213,7 +1212,7 @@ impl IconGrid {
         state.selected.set(&self.selected_idx, target);
         let columns = layout.layout.columns.max(1);
         let scroll = layout.layout.resolved_scroll_offset;
-        let visible = ensure_visible(
+        let visible = crate::behaviour::scroll::ensure_visible(
             scroll,
             layout.layout.viewport_rows().max(1),
             target / columns,
