@@ -14,8 +14,19 @@
 //!
 //! # Shape
 //!
-//! Capacity is small and fixed: the cache targets UI chrome (app icons,
-//! toolbar glyphs), not media galleries, so a small linear LRU suffices.
+//! [`DEFAULT_CAPACITY`] sizes for a full screen of thumbnails (an icon
+//! grid, a media gallery), not just UI chrome (app icons, toolbar glyphs):
+//! a decode held here is scaled to its paint size by the caller before it
+//! ever reaches this cache (GTK's `gtk::surface::image` module decodes
+//! straight to the target size; see its own docs), so an entry's memory
+//! footprint is bounded by what's on screen, not by the encoded source's
+//! resolution — a hundred-plus small entries cost a fraction of what a
+//! single full-resolution decode of one large source photo would. A
+//! caller with a different sizing need (very large tiles, a tight memory
+//! budget) picks its own capacity via [`ImageCache::with_capacity`]
+//! instead of [`ImageCache::default`]. Eviction itself is a small linear
+//! `Vec` scan/rewrite per lookup — simpler than an intrusive LRU list, and
+//! cheap enough at this cache's size.
 //!
 //! Generic over the decoded value type `T` so each backend can plug in
 //! its own native type — `gdk_pixbuf::Pixbuf` on GTK, `CGImage` on macOS,
@@ -27,8 +38,11 @@ use std::hash::{Hash, Hasher};
 use crate::primitives::image::ImageSource;
 
 /// Default capacity for a fresh [`ImageCache`] — see the module docs'
-/// "the sizes in play are UI chrome, not media" note.
-pub const DEFAULT_CAPACITY: usize = 16;
+/// "Shape" section. Large enough that a grid of thumbnails bigger than
+/// one screen doesn't cycle every entry out on every scroll/repaint, now
+/// that a cached entry is decoded at (or near) its paint size rather than
+/// at the source's full resolution.
+pub const DEFAULT_CAPACITY: usize = 256;
 
 /// Cache key: [`ImageSource`]'s content hash plus the target size (in
 /// device pixels, already rounded by the caller) and DPI scale a decode
@@ -57,15 +71,15 @@ impl ImageCacheKey {
     }
 }
 
-/// Small fixed-capacity LRU cache mapping an `(ImageSource, size, scale)`
+/// Fixed-capacity LRU cache mapping an `(ImageSource, size, scale)`
 /// key to a backend's decoded/rasterised image type `T`. See the module
 /// docs.
 pub struct ImageCache<T> {
     capacity: usize,
     // Recency order: front = least recently used, back = most recently
-    // used. `capacity` is small (see `DEFAULT_CAPACITY`), so a linear
-    // `Vec` scan/rewrite per lookup is cheaper in practice — and much
-    // simpler — than an intrusive LRU list at this cache's actual size.
+    // used. A linear `Vec` scan/rewrite per lookup is cheaper in practice
+    // — and much simpler — than an intrusive LRU list at this cache's
+    // actual size (see `DEFAULT_CAPACITY`'s doc for that size).
     order: Vec<ImageCacheKey>,
     entries: HashMap<ImageCacheKey, T>,
 }
@@ -136,6 +150,27 @@ mod tests {
 
     fn src(bytes: &[u8]) -> ImageSource {
         ImageSource::Bytes(bytes.to_vec())
+    }
+
+    /// A gallery-sized grid (more entries than the old 16-entry default)
+    /// must not thrash: every one of a generous screenful of distinct
+    /// sources stays cached at once under [`ImageCache::default`].
+    #[test]
+    fn default_capacity_holds_a_screenful_of_distinct_sources() {
+        let mut cache: ImageCache<u32> = ImageCache::default();
+        const SCREENFUL: u32 = 64;
+        for n in 0..SCREENFUL {
+            cache.get_or_decode(&src(&n.to_le_bytes()), 1, 1, 1.0, || Some(n));
+        }
+        for n in 0..SCREENFUL {
+            let calls = Cell::new(0);
+            let v = cache.get_or_decode(&src(&n.to_le_bytes()), 1, 1, 1.0, || {
+                calls.set(calls.get() + 1);
+                Some(999)
+            });
+            assert_eq!(v, Some(&n), "source {n} should still be cached");
+            assert_eq!(calls.get(), 0, "source {n} must not need a fresh decode");
+        }
     }
 
     #[test]

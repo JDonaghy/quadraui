@@ -519,29 +519,52 @@ pub(crate) mod image {
     //! To keep its signature stable, decoding and scaling are cached in the
     //! sibling crate-internal [`draw_image_cached`] that
     //! the backend's `PaintSurface::surface_draw_image` calls
-    //! instead. Decoding *and* scaling both cost real time per call —
-    //! `scale_simple` on top of `Pixbuf::from_file`/`from_read` — and the
-    //! cached value is the already-scaled [`Pixbuf`] for a given
+    //! instead. The cached value is the already-scaled [`Pixbuf`] for a given
     //! `(source, target size, DPI scale)`, not just the raw decode — a cache
-    //! hit skips both steps, not just the first. See [`crate::image_cache`]'s
-    //! module doc for the shared cache shape every pixel backend plugs into.
+    //! hit skips the decode entirely, not just a post-decode scale. See
+    //! [`crate::image_cache`]'s module doc for the shared cache shape every
+    //! pixel backend plugs into.
+    //!
+    //! # Decoding at the target size
+    //!
+    //! [`decode_at`] decodes straight to the resolved pixel size
+    //! (`Pixbuf::from_file_at_scale`/`from_stream_at_scale`) instead of
+    //! decoding at the source's full resolution and shrinking the result
+    //! with `scale_simple` afterwards: for a source much larger than its
+    //! painted size (a 12-megapixel photo in a thumbnail grid cell), the
+    //! scale-on-decode path is a codec-level downscale (JPEG's DCT scaling,
+    //! for example) and is far cheaper than materialising every one of the
+    //! source's pixels just to throw most of them away a moment later.
+    //! [`natural_size_probe`] applies the same idea to the aspect-ratio
+    //! lookup `Contain`/`Cover` need when [`Image::intrinsic_size`] is
+    //! `None`: a `Path` source reads only the file header
+    //! ([`Pixbuf::file_info`]), and a `Bytes` source — which has no
+    //! equivalent header-only probe in this crate's API — decodes at a
+    //! small bounded size instead of full resolution, since only the
+    //! aspect ratio the probe preserves is ever used, never its absolute
+    //! magnitude.
 
     use gtk4::cairo::Context;
     use gtk4::gdk::prelude::GdkCairoContextExt;
-    use gtk4::gdk_pixbuf::{InterpType, Pixbuf};
+    use gtk4::gdk_pixbuf::Pixbuf;
+    use gtk4::gio::{Cancellable, MemoryInputStream};
+    use gtk4::glib::Bytes as GBytes;
 
     use crate::backend::ImagePaintResult;
     use crate::event::Rect as QRect;
     use crate::image_cache::ImageCache;
-    use crate::primitives::image::{Image, ImageSource};
+    use crate::primitives::image::{Image, ImageFit, ImageSource};
 
-    /// Decode `source` into a [`Pixbuf`], or `None` on any failure (missing
-    /// file, unreadable bytes, unsupported format — `gdk_pixbuf` reports all
-    /// of these the same way, as an `Err`, and this rasteriser collapses
-    /// them to `None` rather than distinguishing further; see
+    /// Decode `source` at full resolution into a [`Pixbuf`], or `None` on
+    /// any failure (missing file, unreadable bytes, unsupported format —
+    /// `gdk_pixbuf` reports all of these the same way, as an `Err`, and
+    /// this rasteriser collapses them to `None` rather than distinguishing
+    /// further; see
     /// [`Backend::paint_image`](crate::backend::Backend::paint_image)'s doc
     /// comment for why that collapses to [`ImagePaintResult::Unsupported`]
-    /// rather than propagating a typed error).
+    /// rather than propagating a typed error). Only [`ImageFit::None`]
+    /// needs this — painted unscaled at the source's real pixel size, so
+    /// every pixel is needed regardless of the paint target's size.
     pub(super) fn load_pixbuf(source: &ImageSource) -> Option<Pixbuf> {
         match source {
             ImageSource::Path(path) => Pixbuf::from_file(path).ok(),
@@ -549,6 +572,70 @@ pub(crate) mod image {
                 Pixbuf::from_read(std::io::Cursor::new(bytes.clone())).ok()
             }
         }
+    }
+
+    /// Decode `source` straight to `width`x`height`, or `None` on failure —
+    /// see the module docs' "Decoding at the target size" section.
+    /// `preserve_aspect_ratio` false forces the exact box (what a painted
+    /// target size, already resolved from `image.fit`, needs); true is for
+    /// [`natural_size_probe`]'s aspect-only lookup.
+    fn decode_at(
+        source: &ImageSource,
+        width: i32,
+        height: i32,
+        preserve_aspect_ratio: bool,
+    ) -> Option<Pixbuf> {
+        match source {
+            ImageSource::Path(path) => {
+                Pixbuf::from_file_at_scale(path, width, height, preserve_aspect_ratio).ok()
+            }
+            ImageSource::Bytes(bytes) => {
+                let stream = MemoryInputStream::from_bytes(&GBytes::from(bytes.as_slice()));
+                Pixbuf::from_stream_at_scale(
+                    &stream,
+                    width,
+                    height,
+                    preserve_aspect_ratio,
+                    None::<&Cancellable>,
+                )
+                .ok()
+            }
+        }
+    }
+
+    /// Bounded probe size for [`natural_size_probe`]'s `Bytes` fallback —
+    /// large enough that rounding a real photo's aspect ratio to this grid
+    /// is visually exact, small enough that decoding it costs nothing
+    /// next to a full-resolution decode.
+    const NATURAL_SIZE_PROBE_MAX: i32 = 256;
+
+    /// The aspect ratio [`Image::layout_with_decoded_size`] needs for
+    /// `Contain`/`Cover` when [`Image::intrinsic_size`] is `None` — see the
+    /// module docs' "Decoding at the target size" section for why this
+    /// deliberately doesn't decode at full resolution to get it. Caches its
+    /// `Bytes` fallback decode through `cache` like any other entry, so a
+    /// repeated probe for the same source is itself a cache hit.
+    fn natural_size_probe(
+        source: &ImageSource,
+        cache: &mut ImageCache<Pixbuf>,
+        dpi_scale: f32,
+    ) -> Option<(u32, u32)> {
+        if let ImageSource::Path(path) = source {
+            if let Some((_, w, h)) = Pixbuf::file_info(path) {
+                if w > 0 && h > 0 {
+                    return Some((w as u32, h as u32));
+                }
+            }
+        }
+        cache
+            .get_or_decode(
+                source,
+                NATURAL_SIZE_PROBE_MAX as u32,
+                NATURAL_SIZE_PROBE_MAX as u32,
+                dpi_scale,
+                || decode_at(source, NATURAL_SIZE_PROBE_MAX, NATURAL_SIZE_PROBE_MAX, true),
+            )
+            .map(|p| (p.width() as u32, p.height() as u32))
     }
 
     /// Clip to `bounds` and paint `scaled` at `target`'s origin — the shared
@@ -613,24 +700,34 @@ pub(crate) mod image {
         }
 
         let source = &image.source;
-        // With no `intrinsic_size`, the natural decode (cached at 0x0) supplies the aspect ratio.
-        let natural = (image.intrinsic_size.is_none())
-            .then(|| {
-                cache
-                    .get_or_decode(source, 0, 0, dpi_scale, || load_pixbuf(source))
-                    .cloned()
-            })
-            .flatten();
-        let size = natural
-            .as_ref()
-            .map(|p| (p.width() as u32, p.height() as u32));
-        let target = image.layout_with_decoded_size(bounds, size).bounds;
+
+        if image.intrinsic_size.is_none() && matches!(image.fit, ImageFit::None) {
+            // Painted unscaled at the source's real pixel size: a full
+            // decode is unavoidable, and since the target size *is* that
+            // decode's own size, it doubles as the painted pixbuf with no
+            // separate scaled decode.
+            let natural = cache.get_or_decode(source, 0, 0, dpi_scale, || load_pixbuf(source));
+            let Some(natural) = natural else {
+                return ImagePaintResult::Unsupported;
+            };
+            let size = (natural.width() as u32, natural.height() as u32);
+            let target = image.layout_with_decoded_size(bounds, Some(size)).bounds;
+            return paint_scaled(cr, bounds, target, natural);
+        }
+
+        // `Fill` always targets `bounds` outright; `Contain`/`Cover` need
+        // the aspect ratio only when `intrinsic_size` doesn't already
+        // supply it.
+        let natural = (image.intrinsic_size.is_none()
+            && matches!(image.fit, ImageFit::Contain | ImageFit::Cover))
+        .then(|| natural_size_probe(source, cache, dpi_scale))
+        .flatten();
+        let target = image.layout_with_decoded_size(bounds, natural).bounds;
         let tw = (target.width.round() as i32).max(1);
         let th = (target.height.round() as i32).max(1);
 
         let scaled = cache.get_or_decode(source, tw as u32, th as u32, dpi_scale, || {
-            let pixbuf = natural.or_else(|| load_pixbuf(source))?;
-            pixbuf.scale_simple(tw, th, InterpType::Bilinear)
+            decode_at(source, tw, th, false)
         });
         let Some(scaled) = scaled else {
             return ImagePaintResult::Unsupported;
@@ -2471,6 +2568,128 @@ mod image_tests {
             let result = draw_image_cached(&cr, bounds(40.0, 40.0), &img, &mut cache(), 1.0);
             assert_eq!(result, ImagePaintResult::Painted);
         }
+
+        cairo_surface.flush();
+        let stride = cairo_surface.stride() as usize;
+        let data = cairo_surface.data().expect("surface data");
+        let alpha_at = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+
+        assert_eq!(
+            alpha_at(20, 2),
+            0,
+            "letterboxed strip above the fitted image must stay transparent"
+        );
+        assert_eq!(
+            alpha_at(20, 20),
+            0xff,
+            "the fitted image band must be painted opaque"
+        );
+        assert_eq!(
+            alpha_at(20, 37),
+            0,
+            "letterboxed strip below the fitted image must stay transparent"
+        );
+    }
+
+    /// A large (1000x1000) source painted into a small tile must leave a
+    /// cached entry that is *already* the small target size — proof the
+    /// decode happened at the target size rather than at full resolution
+    /// followed by a separate shrink. A full-resolution decode held in the
+    /// cache would still report `Painted` here (the test would pass for
+    /// the wrong reason), so this asserts on the decoded `Pixbuf`'s own
+    /// dimensions, not just the paint result.
+    #[test]
+    fn draw_image_cached_decodes_at_target_size_not_full_resolution() {
+        let pixbuf = Pixbuf::new(Colorspace::Rgb, false, 8, 1000, 1000).expect("Pixbuf::new");
+        pixbuf.fill(0xff0000ff);
+        let bytes = pixbuf
+            .save_to_bufferv("png", &[])
+            .expect("Pixbuf::save_to_bufferv");
+
+        let mut shared_cache = cache();
+        let img = image(ImageSource::Bytes(bytes), ImageFit::Fill);
+
+        let cr = surface();
+        let result = draw_image_cached(&cr, bounds(16.0, 16.0), &img, &mut shared_cache, 1.0);
+        assert_eq!(result, ImagePaintResult::Painted);
+
+        let cached = shared_cache
+            .get_or_decode(&img.source, 16, 16, 1.0, || {
+                panic!("expected a cache hit, not a fresh decode")
+            })
+            .expect("cache hit");
+        assert_eq!(cached.width(), 16);
+        assert_eq!(cached.height(), 16);
+    }
+
+    /// `ImageFit::Cover` with no `intrinsic_size`: a 2:1 image covering a
+    /// square tile must scale up to cover it completely (no transparent
+    /// letterbox band anywhere), unlike `Contain`'s letterboxed result
+    /// above.
+    #[test]
+    fn draw_image_cached_cover_without_intrinsic_size_fills_bounds() {
+        let mut cairo_surface =
+            ImageSurface::create(Format::ARgb32, 40, 40).expect("create ImageSurface");
+        {
+            let cr = CairoContext::new(&cairo_surface).expect("Context::new");
+            let img = Image {
+                id: WidgetId::new("logo"),
+                source: ImageSource::Bytes(wide_png_bytes()),
+                intrinsic_size: None,
+                fit: ImageFit::Cover,
+                fallback_text: "[LOGO]".into(),
+            };
+            let result = draw_image_cached(&cr, bounds(40.0, 40.0), &img, &mut cache(), 1.0);
+            assert_eq!(result, ImagePaintResult::Painted);
+        }
+
+        cairo_surface.flush();
+        let stride = cairo_surface.stride() as usize;
+        let data = cairo_surface.data().expect("surface data");
+        let alpha_at = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+
+        for (x, y) in [(2, 2), (20, 20), (37, 37)] {
+            assert_eq!(
+                alpha_at(x, y),
+                0xff,
+                "cover must paint opaque pixels everywhere in bounds, including corner ({x}, {y})"
+            );
+        }
+    }
+
+    /// A `Path` source without `intrinsic_size` resolves its aspect ratio
+    /// through [`Pixbuf::file_info`]'s header-only read
+    /// ([`natural_size_probe`]'s `Path` branch) rather than through a
+    /// bounded decode — proven the same way as the `Bytes` case above, by
+    /// checking where the letterboxed pixels land rather than trusting
+    /// `Painted` alone.
+    #[test]
+    fn draw_image_cached_path_without_intrinsic_size_preserves_aspect_ratio() {
+        let path = std::env::temp_dir().join(format!(
+            "quadraui_image_cache_path_aspect_test_{}_{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+        std::fs::write(&path, wide_png_bytes()).expect("write wide png fixture");
+
+        let mut cairo_surface =
+            ImageSurface::create(Format::ARgb32, 40, 40).expect("create ImageSurface");
+        {
+            let cr = CairoContext::new(&cairo_surface).expect("Context::new");
+            let img = Image {
+                id: WidgetId::new("logo"),
+                source: ImageSource::Path(path.clone()),
+                intrinsic_size: None,
+                fit: ImageFit::Contain,
+                fallback_text: "[LOGO]".into(),
+            };
+            let result = draw_image_cached(&cr, bounds(40.0, 40.0), &img, &mut cache(), 1.0);
+            assert_eq!(result, ImagePaintResult::Painted);
+        }
+        let _ = std::fs::remove_file(&path);
 
         cairo_surface.flush();
         let stride = cairo_surface.stride() as usize;
