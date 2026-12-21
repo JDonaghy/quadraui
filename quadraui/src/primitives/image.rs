@@ -107,11 +107,14 @@ pub struct Image {
     /// to compute a meaningful target rect via [`Image::layout`] — when
     /// `None`, [`Image::layout`] falls back to filling the whole target
     /// rect (equivalent to [`ImageFit::Fill`]) regardless of `fit`, since
-    /// there is no aspect ratio to preserve. Backends that decode the
-    /// image themselves (GTK/macOS) still learn the *real* intrinsic size
-    /// from the decoded asset and may use that in preference to this
-    /// hint; this field exists so [`Image::layout`] can be computed
-    /// without decoding.
+    /// there is no aspect ratio to preserve without decoding. Backends
+    /// that decode the image themselves (GTK/macOS/Win) use
+    /// [`Image::layout_with_decoded_size`] instead, passing the *real*
+    /// intrinsic size learned from the decoded asset whenever this field
+    /// is `None`, so `Contain`/`Cover` still preserve the aspect ratio
+    /// instead of stretching; this field exists so [`Image::layout`] can
+    /// be computed without decoding (e.g. a host reserving space before a
+    /// click-routing pass).
     pub intrinsic_size: Option<(u32, u32)>,
     pub fit: ImageFit,
     /// Required, not optional: TUI paints this in place of real pixels
@@ -178,7 +181,25 @@ impl Image {
     /// needed) to reserve space before a click-routing pass, the same
     /// way every other primitive's `layout` works.
     pub fn layout(&self, bounds: Rect) -> ImageLayout {
-        let Some((iw, ih)) = self.intrinsic_size else {
+        self.layout_with_decoded_size(bounds, None)
+    }
+
+    /// Like [`Self::layout`], but lets a backend that has already
+    /// decoded `self.source` supply the real pixel dimensions it learned
+    /// (`decoded_size`) for when [`Self::intrinsic_size`] is `None`.
+    /// [`Self::intrinsic_size`] wins whenever it's set — `decoded_size`
+    /// only fills the gap so `Contain`/`Cover`/`None` still preserve the
+    /// aspect ratio instead of falling back to filling `bounds`
+    /// (equivalent to [`ImageFit::Fill`]) the way [`Self::layout`] alone
+    /// must, since it never decodes. A decoding backend (GTK/macOS/Win)
+    /// calls this instead of [`Self::layout`] once it has the decoded
+    /// asset in hand.
+    pub fn layout_with_decoded_size(
+        &self,
+        bounds: Rect,
+        decoded_size: Option<(u32, u32)>,
+    ) -> ImageLayout {
+        let Some((iw, ih)) = self.intrinsic_size.or(decoded_size) else {
             // No intrinsic size to preserve an aspect ratio against —
             // filling the rect is the only sensible default.
             return ImageLayout {
@@ -366,8 +387,42 @@ mod tests {
 
     #[test]
     fn no_intrinsic_size_fills_bounds_regardless_of_fit() {
+        // `layout` never decodes, so with no `intrinsic_size` hint it has
+        // no aspect ratio to preserve and falls back to filling `bounds`.
+        // A backend that has actually decoded the asset calls
+        // `layout_with_decoded_size` instead — see the tests below.
         let bounds = Rect::new(0.0, 0.0, 40.0, 20.0);
         let layout = image(ImageFit::Contain, None).layout(bounds);
+        assert_eq!(layout.bounds, bounds);
+    }
+
+    #[test]
+    fn decoded_size_fills_in_for_missing_intrinsic_size_and_preserves_aspect() {
+        // Same 200x100-into-40x40 `Contain` case as
+        // `contain_never_overflows_bounds_and_preserves_aspect_ratio`, but
+        // the size arrives as a decoded size rather than `intrinsic_size`.
+        let bounds = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let layout =
+            image(ImageFit::Contain, None).layout_with_decoded_size(bounds, Some((200, 100)));
+        assert_eq!(layout.bounds.width, 40.0);
+        assert_eq!(layout.bounds.height, 20.0);
+        assert_eq!(layout.bounds.y, 10.0);
+    }
+
+    #[test]
+    fn intrinsic_size_wins_over_decoded_size() {
+        let bounds = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let layout = image(ImageFit::Contain, Some((100, 100)))
+            .layout_with_decoded_size(bounds, Some((200, 100)));
+        // A square intrinsic size into a square bounds fills it exactly;
+        // the (200, 100) decoded size, if it had won, would letterbox.
+        assert_eq!(layout.bounds, bounds);
+    }
+
+    #[test]
+    fn no_decoded_size_either_falls_back_to_bounds() {
+        let bounds = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let layout = image(ImageFit::Contain, None).layout_with_decoded_size(bounds, None);
         assert_eq!(layout.bounds, bounds);
     }
 
