@@ -18,9 +18,13 @@
 //! `scroll_offset` / `has_focus` and may set `selected_idx`; the grid's
 //! `Interactive` impl moves the selection itself (arrow keys through
 //! [`icon_grid_move_selection`], clicks through
-//! [`IconGridLayout::hit_test`]), keeps that move until the app sends a
-//! changed `selected_idx`, and reports every gesture as an
-//! [`IconGridEvent`] wrapped in [`crate::UiEvent::IconGrid`].
+//! [`IconGridLayout::hit_test`]), scrolls a keyboard-moved selection back
+//! into view, moves `scroll_offset` on its own for a mouse wheel or a
+//! scrollbar drag/track click, keeps every such move until the app sends
+//! a changed `selected_idx`/`scroll_offset`, and reports it as either an
+//! [`IconGridEvent`] wrapped in [`crate::UiEvent::IconGrid`] or, for a
+//! scroll, a [`crate::UiEvent::ScrollOffsetChanged`] — the same generic
+//! scroll event [`crate::ListView`] reports.
 //!
 //! # Selection model
 //!
@@ -146,6 +150,14 @@ pub enum IconGridHit {
     Empty,
 }
 
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+use crate::primitives::scrollbar::{PressZone, Scrollbar, ThumbDrag};
+
 /// A named part of an [`IconGrid`], carried in a
 /// [`crate::interactive::SubTarget`] so the runtime reports hover and
 /// press per tile — the same addressing [`crate::primitives::list::ListViewSubPart`]
@@ -162,6 +174,8 @@ pub enum IconGridHit {
 pub enum IconGridSubPart {
     /// A tile. Index is into `IconGrid.items`.
     Item(usize),
+    /// The vertical scrollbar.
+    Scrollbar,
 }
 
 #[cfg(any(
@@ -176,6 +190,7 @@ impl IconGridSubPart {
     pub fn sub_target(self) -> crate::interactive::SubTarget {
         let (kind, idx) = match self {
             Self::Item(i) => (1u64, i as u64),
+            Self::Scrollbar => (2, 0),
         };
         crate::interactive::SubTarget((kind << 32) | (idx & 0xffff_ffff))
     }
@@ -186,6 +201,7 @@ impl IconGridSubPart {
         let idx = (sub.0 & 0xffff_ffff) as usize;
         match sub.0 >> 32 {
             1 => Some(Self::Item(idx)),
+            2 => Some(Self::Scrollbar),
             _ => None,
         }
     }
@@ -194,6 +210,7 @@ impl IconGridSubPart {
     pub fn item(self) -> Option<usize> {
         match self {
             Self::Item(i) => Some(i),
+            Self::Scrollbar => None,
         }
     }
 }
@@ -222,12 +239,13 @@ pub struct IconGridLayout {
     /// `IconGrid` has no header of its own).
     pub hit_regions: Vec<(Rect, IconGridHit)>,
     /// Scroll offset actually used, in whole tile-rows. Clamped to
-    /// `[0, total_rows)` (or `0` when `items` is empty) and, when the
-    /// caller's `scroll_offset` would leave `IconGrid::selected_idx`'s
-    /// row outside the viewport, corrected to keep it visible — the
-    /// same "layout bakes in every geometry decision" rule
-    /// [`crate::primitive`]'s module doc describes, applied to scroll
-    /// position instead of left to a separate controller.
+    /// `[0, total_rows)` (or `0` when `items` is empty) — this layout
+    /// function never moves the viewport to follow
+    /// `IconGrid::selected_idx`; a selection move scrolled out of view
+    /// is the `Interactive` impl's job (see
+    /// [`crate::behaviour::scroll::ensure_visible`]'s call site in this
+    /// module), the same split [`crate::primitives::list::ListView`]'s
+    /// own pure `layout` keeps from its `Interactive::handle`.
     pub resolved_scroll_offset: usize,
     /// Sub-row pixel remainder when a non-`None` `scroll_px` (see
     /// [`IconGrid::layout_with_scroll_px`]) is in effect — see
@@ -246,6 +264,18 @@ impl IconGridLayout {
             }
         }
         IconGridHit::Empty
+    }
+
+    /// How many whole tile-rows the viewport shows at once:
+    /// `floor(viewport_height / tile_height)`. Feeds
+    /// [`icon_grid_move_selection`]'s `page_rows` and the scrollbar's
+    /// wheel/page/track-click arithmetic.
+    pub fn viewport_rows(&self) -> usize {
+        if self.tile_height > 0.0 {
+            (self.viewport_height / self.tile_height).floor() as usize
+        } else {
+            0
+        }
     }
 }
 
@@ -310,27 +340,9 @@ impl IconGrid {
         }
 
         let total_rows = self.items.len().div_ceil(columns);
-        let viewport_rows = if tile_height > 0.0 {
-            (viewport_height / tile_height).floor() as usize
-        } else {
-            0
-        };
-
-        // Keep `selected_idx`'s row inside the viewport before resolving
-        // `scroll_px`, via the same `behaviour::scroll::ensure_visible` call
-        // `TreeView`'s `Interactive` uses, baked into this layout call
-        // instead of left to a separate controller (see
-        // `IconGridLayout::resolved_scroll_offset`'s own doc).
-        let selected = self.selected_idx.min(self.items.len() - 1);
-        let selected_row = selected / columns;
-        let scroll_offset_rows = ensure_visible(
-            self.scroll_offset.min(total_rows - 1),
-            viewport_rows,
-            selected_row,
-        );
 
         let stack = row_stack::layout_row_stack(
-            scroll_offset_rows,
+            self.scroll_offset,
             scroll_px,
             total_rows,
             0.0,
@@ -641,6 +653,20 @@ pub(crate) mod native_surface_paint {
             );
         }
 
+        // ── Vertical scrollbar ──────────────────────────────────────
+        // Track width is `Style::scrollbar_width`, independent of tile
+        // pitch, overlaid on the content rather than reserving a column
+        // (the module doc's "TUI story" reserves one; a pixel surface
+        // does not).
+        if let Some(vsb) = grid.vscrollbar(
+            area,
+            grid_layout.columns,
+            grid_layout.tile_height,
+            style.scrollbar_width,
+        ) {
+            crate::primitives::scrollbar::native_surface_paint::paint(&vsb, surface, theme);
+        }
+
         surface.surface_pop_clip();
     }
 }
@@ -696,6 +722,15 @@ pub struct IconGridPrimitiveLayout {
     /// it said when the grid last moved, else [`IconGrid::selected_idx`].
     /// Paint highlights this tile.
     pub selected_idx: usize,
+    /// The vertical scrollbar, in absolute coordinates, exactly where the
+    /// painter draws it: the rightmost cell column on a cell grid, an
+    /// overlay track [`crate::Style::scrollbar_width`] wide on a pixel
+    /// surface. `None` when every row fits.
+    pub vscrollbar: Option<Scrollbar>,
+    /// [`Self::vscrollbar`]'s own resolved [`Primitive`] layout.
+    ///
+    /// [`Primitive`]: crate::primitive::Primitive
+    pub vscrollbar_layout: Option<crate::primitives::scrollbar::ScrollbarLayout>,
 }
 
 #[cfg(any(
@@ -718,6 +753,47 @@ impl IconGridPrimitiveLayout {
     all(feature = "macos", target_os = "macos")
 ))]
 impl IconGrid {
+    /// The vertical scrollbar for this grid's current tile rows, or
+    /// `None` when every row already fits `area` (or `columns`/
+    /// `tile_height`/`track_width` can't produce a usable track).
+    /// `columns` is the caller's already-resolved column count,
+    /// independent of `area.width` — the same "pass it explicitly rather
+    /// than re-derive it" contract
+    /// [`crate::primitives::tree::TreeView::vscrollbar_with_track_width`]'s
+    /// own doc describes, needed here because reducing `area`'s width to
+    /// make room for the track can itself change how many columns fit.
+    fn vscrollbar(
+        &self,
+        area: Rect,
+        columns: usize,
+        tile_height: f32,
+        track_width: f32,
+    ) -> Option<Scrollbar> {
+        if columns == 0 || tile_height <= 0.0 || track_width <= 0.0 || self.items.is_empty() {
+            return None;
+        }
+        let total_rows = self.items.len().div_ceil(columns);
+        let visible = (area.height / tile_height).floor();
+        if total_rows as f32 <= visible {
+            return None;
+        }
+        let track = Rect::new(
+            area.x + area.width - track_width,
+            area.y,
+            track_width,
+            area.height,
+        );
+        Some(row_stack::vscrollbar_thumb(
+            self.id,
+            track,
+            self.scroll_offset,
+            None,
+            total_rows,
+            tile_height,
+            visible,
+        ))
+    }
+
     /// [`crate::primitive::Primitive::layout`] for this descriptor as
     /// given, with no [`IconGridState`] applied.
     fn layout_resolved(
@@ -733,6 +809,12 @@ impl IconGrid {
         if tile_h <= 0.0 {
             tile_h = default_h;
         }
+        let pixels = ctx.units() != crate::primitive::Units::Cells;
+        let track_width = if pixels {
+            ctx.style().scrollbar_width
+        } else {
+            1.0
+        };
 
         #[cfg(feature = "tui")]
         if ctx.units() == crate::primitive::Units::Cells {
@@ -743,21 +825,50 @@ impl IconGrid {
             if rect.height < 2.0 && tile_h > 1.0 {
                 tile_h = 1.0;
             }
-            let layout = self.layout(rect.width, rect.height, tile_w, tile_h);
+            // A cell grid reserves a column for the scrollbar when the
+            // full-width layout would need one — mirrors
+            // `ListView::resolve_layout`'s own cell-grid reservation.
+            // Reducing the width can only ever grow the row count (fewer
+            // columns fit the same items), so a scrollbar the probe
+            // finds necessary stays necessary after the reservation.
+            let probe_columns = ((rect.width / tile_w).floor() as usize).max(1);
+            let needs_vsb = self
+                .vscrollbar(rect, probe_columns, tile_h, track_width)
+                .is_some();
+            let content_w = if needs_vsb {
+                (rect.width - track_width).max(0.0)
+            } else {
+                rect.width
+            };
+            let layout = self.layout(content_w, rect.height, tile_w, tile_h);
+            let vscrollbar = self.vscrollbar(rect, layout.columns, tile_h, track_width);
+            let vscrollbar_layout = vscrollbar
+                .as_ref()
+                .map(|sb| crate::primitive::Primitive::layout(sb, ctx, sb.track));
             return IconGridPrimitiveLayout {
                 area: rect,
                 nerd_fonts_enabled: ctx.nerd_fonts_enabled,
                 layout,
                 selected_idx: self.selected_idx,
+                vscrollbar,
+                vscrollbar_layout,
             };
         }
 
+        // A pixel surface overlays the scrollbar on the content instead
+        // of reserving a column for it — tiles keep the full width.
         let layout = self.layout(rect.width, rect.height, tile_w, tile_h);
+        let vscrollbar = self.vscrollbar(rect, layout.columns, tile_h, track_width);
+        let vscrollbar_layout = vscrollbar
+            .as_ref()
+            .map(|sb| crate::primitive::Primitive::layout(sb, ctx, sb.track));
         IconGridPrimitiveLayout {
             area: rect,
             nerd_fonts_enabled: ctx.nerd_fonts_enabled,
             layout,
             selected_idx: self.selected_idx,
+            vscrollbar,
+            vscrollbar_layout,
         }
     }
 }
@@ -781,12 +892,12 @@ impl crate::primitive::Primitive for IconGrid {
     /// the app has not echoed yet still highlights and scrolls to the
     /// tile it landed on.
     fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> Self::Layout {
-        let selected = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
+        let resolved = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
             state
                 .and_then(|s| s.downcast_ref::<IconGridState>())
-                .map(|s| self.resolved_selection(s))
+                .map(|s| self.resolved(s))
         });
-        let live = self.live_at(selected);
+        let live = self.live_at(resolved);
         let mut out = live.layout_resolved(ctx, rect);
         out.selected_idx = live.selected_idx;
         out
@@ -815,7 +926,10 @@ impl crate::primitive::Primitive for IconGrid {
             use crate::primitive::PaintState;
             let paint_state = IconGridPaintState::default();
             native_surface_paint::paint(
-                &self.live_at(Some(layout.selected_idx)),
+                &self.live_at(Some((
+                    layout.selected_idx,
+                    layout.layout.resolved_scroll_offset,
+                ))),
                 layout.area,
                 &layout.layout,
                 layout.nerd_fonts_enabled,
@@ -983,6 +1097,10 @@ impl crate::primitive::Primitive for IconGrid {
                 }
             }
         }
+
+        if let Some(sb_layout) = &layout.vscrollbar_layout {
+            crate::primitives::scrollbar::cell_paint::paint(sb_layout, cells, theme, bg);
+        }
     }
 }
 
@@ -1026,6 +1144,13 @@ pub struct IconGridState {
     /// `selected_idx` it was made under — see
     /// [`crate::behaviour::row_window::HostLatch`].
     pub selected: crate::behaviour::row_window::HostLatch<usize>,
+    /// The scroll row the last wheel/scrollbar/keyboard move landed on,
+    /// against the descriptor `scroll_offset` it was made under.
+    pub scroll: crate::behaviour::row_window::HostLatch<usize>,
+    /// The in-progress scrollbar thumb drag, if any — `Some` from the
+    /// press that starts it (`PressZone::Thumb`) until the matching
+    /// pointer-up.
+    pub thumb: Option<ThumbDrag>,
 }
 
 #[cfg(any(
@@ -1035,26 +1160,32 @@ pub struct IconGridState {
     all(feature = "macos", target_os = "macos")
 ))]
 impl IconGrid {
-    /// The selected tile `state` resolves this descriptor to: the grid's
-    /// own move while the descriptor still says what it said when the
-    /// grid moved, else [`Self::selected_idx`]. Clamped into
+    /// The selected tile and scroll row `state` resolves this descriptor
+    /// to: the grid's own last move while the descriptor still says what
+    /// it said when that move was made, else [`Self::selected_idx`] /
+    /// [`Self::scroll_offset`]. The selected index is clamped into
     /// [`Self::items`] (`0` when empty).
-    fn resolved_selection(&self, state: &IconGridState) -> usize {
+    fn resolved(&self, state: &IconGridState) -> (usize, usize) {
         let last = self.items.len().saturating_sub(1);
-        state.selected.get(&self.selected_idx).min(last)
+        let selected = state.selected.get(&self.selected_idx).min(last);
+        let scroll = state.scroll.get(&self.scroll_offset);
+        (selected, scroll)
     }
 
-    /// This grid with `state`'s resolved selection applied — the
-    /// descriptor it lays out and paints as.
+    /// This grid with `state`'s resolved selection and scroll applied —
+    /// the descriptor it lays out and paints as.
     pub fn live(&self, state: Option<&IconGridState>) -> std::borrow::Cow<'_, Self> {
-        self.live_at(state.map(|s| self.resolved_selection(s)))
+        self.live_at(state.map(|s| self.resolved(s)))
     }
 
-    fn live_at(&self, selected: Option<usize>) -> std::borrow::Cow<'_, Self> {
-        match selected {
-            Some(selected_idx) if selected_idx != self.selected_idx => {
+    fn live_at(&self, resolved: Option<(usize, usize)>) -> std::borrow::Cow<'_, Self> {
+        match resolved {
+            Some((selected_idx, scroll_offset))
+                if (selected_idx, scroll_offset) != (self.selected_idx, self.scroll_offset) =>
+            {
                 std::borrow::Cow::Owned(Self {
                     selected_idx,
+                    scroll_offset,
                     ..self.clone()
                 })
             }
@@ -1063,10 +1194,16 @@ impl IconGrid {
     }
 
     /// Move the selection to `target`, reporting
-    /// [`IconGridEvent::SelectionChanged`] when it actually moved.
+    /// [`IconGridEvent::SelectionChanged`] when it actually moved, and
+    /// scrolling its row into view if the move landed it outside the
+    /// current viewport — the `Interactive`-level half of the split
+    /// [`IconGrid::layout_with_scroll_px`]'s own doc describes. A mouse
+    /// click's `target` is already visible (it came from a hit-test), so
+    /// the scroll adjustment is a no-op for that caller.
     fn select(
         &self,
         state: &mut IconGridState,
+        layout: &IconGridPrimitiveLayout,
         current: usize,
         target: usize,
     ) -> crate::Handled<IconGridEvent> {
@@ -1074,7 +1211,73 @@ impl IconGrid {
             return crate::Handled::Consumed;
         }
         state.selected.set(&self.selected_idx, target);
+        let columns = layout.layout.columns.max(1);
+        let scroll = layout.layout.resolved_scroll_offset;
+        let visible = ensure_visible(
+            scroll,
+            layout.layout.viewport_rows().max(1),
+            target / columns,
+        );
+        if visible != scroll {
+            state.scroll.set(&self.scroll_offset, visible);
+        }
         crate::Handled::Event(IconGridEvent::SelectionChanged { idx: target })
+    }
+
+    /// The largest reachable scroll row for `layout`'s current column
+    /// count: the last row whose top can still sit at the viewport's top
+    /// without leaving blank rows below the last tile.
+    fn max_scroll_row(&self, layout: &IconGridPrimitiveLayout) -> usize {
+        let total_rows = self.items.len().div_ceil(layout.layout.columns.max(1));
+        total_rows.saturating_sub(layout.layout.viewport_rows())
+    }
+
+    /// Latch a scroll to `target` (clamped to the last row that keeps the
+    /// viewport full) and report it as
+    /// [`crate::UiEvent::ScrollOffsetChanged`] — the same generic scroll
+    /// event [`crate::primitives::list::ListView`]'s own `scroll_to`
+    /// reports, so a host need not special-case `IconGrid` to track it.
+    fn scroll_to(
+        &self,
+        state: &mut IconGridState,
+        layout: &IconGridPrimitiveLayout,
+        target: usize,
+        cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<IconGridEvent> {
+        let target = target.min(self.max_scroll_row(layout));
+        if target != layout.layout.resolved_scroll_offset {
+            state.scroll.set(&self.scroll_offset, target);
+            cx.emit(crate::UiEvent::ScrollOffsetChanged {
+                widget: self.id,
+                new_offset: target,
+            });
+        }
+        crate::Handled::Consumed
+    }
+
+    /// Left press on the vertical scrollbar: the thumb starts a captured
+    /// drag, either side of it pages by one viewport.
+    fn handle_scrollbar_press(
+        &self,
+        state: &mut IconGridState,
+        sb: &Scrollbar,
+        y: f32,
+        layout: &IconGridPrimitiveLayout,
+        cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<IconGridEvent> {
+        cx.request_focus(None);
+        let scroll = layout.layout.resolved_scroll_offset;
+        let page = layout.layout.viewport_rows().max(1);
+        let max = self.max_scroll_row(layout);
+        match sb.press_zone(y) {
+            PressZone::Thumb => {
+                state.thumb = Some(ThumbDrag::begin(y, scroll as f32, sb.travel(), max as f32));
+                cx.capture_pointer();
+                crate::Handled::Consumed
+            }
+            PressZone::Before => self.scroll_to(state, layout, scroll.saturating_sub(page), cx),
+            PressZone::After => self.scroll_to(state, layout, scroll + page, cx),
+        }
     }
 
     /// Where a keyboard-requested context menu opens: the centre of the
@@ -1122,13 +1325,9 @@ impl IconGrid {
         };
         if let Some(nav) = nav.filter(|_| !accel) {
             let grid = &layout.layout;
-            let page_rows = if grid.tile_height > 0.0 {
-                (grid.viewport_height / grid.tile_height).floor() as usize
-            } else {
-                1
-            };
+            let page_rows = grid.viewport_rows().max(1);
             let target = icon_grid_move_selection(current, total, grid.columns, page_rows, nav);
-            return self.select(state, current, target);
+            return self.select(state, layout, current, target);
         }
         match key {
             Key::Named(NamedKey::Enter) if !accel => {
@@ -1188,11 +1387,21 @@ impl crate::interactive::Interactive for IconGrid {
                 ..
             } => {
                 let position = Point::new(layout.area.x + local.x, layout.area.y + local.y);
+                if let Some(sb) = layout
+                    .vscrollbar
+                    .as_ref()
+                    .filter(|sb| sb.track.contains(position))
+                {
+                    if *button != MouseButton::Left {
+                        return crate::Handled::Ignored;
+                    }
+                    return self.handle_scrollbar_press(state, &sb.clone(), position.y, layout, cx);
+                }
                 let hit = layout.layout.hit_test(local.x, local.y);
                 match (button, hit) {
                     (MouseButton::Left, IconGridHit::Item(idx)) => {
                         cx.request_focus(None);
-                        self.select(state, layout.selected_idx, idx)
+                        self.select(state, layout, layout.selected_idx, idx)
                     }
                     (MouseButton::Left, IconGridHit::Empty) => {
                         cx.request_focus(None);
@@ -1205,6 +1414,25 @@ impl crate::interactive::Interactive for IconGrid {
                 }
             }
             RoutedEvent::Pointer {
+                kind: PointerKind::Move,
+                local,
+                ..
+            } if state.thumb.is_some() => {
+                let y = layout.area.y + local.y;
+                match state.thumb.and_then(|drag| drag.offset_at(y)) {
+                    Some(offset) => self.scroll_to(state, layout, offset.round() as usize, cx),
+                    None => crate::Handled::Consumed,
+                }
+            }
+            RoutedEvent::Pointer {
+                kind: PointerKind::Up(MouseButton::Left),
+                ..
+            } if state.thumb.is_some() => {
+                state.thumb = None;
+                cx.release_pointer();
+                crate::Handled::Consumed
+            }
+            RoutedEvent::Pointer {
                 kind: PointerKind::DoubleClick(MouseButton::Left),
                 local,
                 ..
@@ -1214,6 +1442,27 @@ impl crate::interactive::Interactive for IconGrid {
                 }
                 IconGridHit::Empty => crate::Handled::Ignored,
             },
+            RoutedEvent::Wheel { dy, .. } => {
+                match crate::primitives::scrollbar::wheel_row_delta(*dy, 1.0) {
+                    0 => crate::Handled::Ignored,
+                    rows => {
+                        let scroll = layout.layout.resolved_scroll_offset;
+                        let target = if rows < 0 {
+                            scroll.saturating_sub(rows.unsigned_abs())
+                        } else {
+                            scroll.saturating_add(rows as usize)
+                        };
+                        // A wheel that cannot move the grid bubbles to an
+                        // enclosing scroller.
+                        let max = self.max_scroll_row(layout);
+                        if target.min(max) == scroll {
+                            crate::Handled::Ignored
+                        } else {
+                            self.scroll_to(state, layout, target, cx)
+                        }
+                    }
+                }
+            }
             RoutedEvent::Key(KeyEvent { key, modifiers, .. }) => {
                 self.handle_key(state, key, modifiers, layout)
             }
@@ -1226,17 +1475,27 @@ impl crate::interactive::Interactive for IconGrid {
         }
     }
 
+    const SCROLLS_OWN_ROWS: bool = true;
+
     fn state_summary(&self, state: &Self::State) -> crate::interactive::StateSummary {
-        crate::interactive::StateSummary::scroll(self.scroll_offset)
-            .with_selected_idx(Some(self.resolved_selection(state)))
+        let (selected, scroll) = self.resolved(state);
+        crate::interactive::StateSummary::scroll(scroll).with_selected_idx(Some(selected))
+    }
+
+    fn scrolled_to_row(&self, row: usize) -> Option<Self> {
+        Some(Self {
+            scroll_offset: row,
+            ..self.clone()
+        })
     }
 
     /// Every visible tile as [`IconGridSubPart::Item`], widget-local, so
     /// the runtime's hover and press name the tile under the pointer —
     /// built straight from [`IconGridLayout::hit_regions`], which is
-    /// already in that space (see [`IconGridPrimitiveLayout::hit_test`]).
+    /// already in that space (see [`IconGridPrimitiveLayout::hit_test`]) —
+    /// then the scrollbar, if any.
     fn sub_regions(&self, layout: &Self::Layout) -> Vec<(Rect, crate::interactive::SubTarget)> {
-        layout
+        let mut out: Vec<(Rect, crate::interactive::SubTarget)> = layout
             .layout
             .hit_regions
             .iter()
@@ -1244,7 +1503,19 @@ impl crate::interactive::Interactive for IconGrid {
                 IconGridHit::Item(idx) => Some((*rect, IconGridSubPart::Item(*idx).sub_target())),
                 IconGridHit::Empty => None,
             })
-            .collect()
+            .collect();
+        if let Some(sb) = &layout.vscrollbar {
+            out.push((
+                Rect::new(
+                    sb.track.x - layout.area.x,
+                    sb.track.y - layout.area.y,
+                    sb.track.width,
+                    sb.track.height,
+                ),
+                IconGridSubPart::Scrollbar.sub_target(),
+            ));
+        }
+        out
     }
 }
 
@@ -1356,13 +1627,23 @@ mod tests {
     }
 
     #[test]
-    fn layout_corrects_scroll_offset_to_keep_selection_visible() {
+    fn layout_never_moves_the_viewport_to_follow_selection() {
+        // The pure layout function never pulls `scroll_offset` towards
+        // `selected_idx` — see `IconGridLayout::resolved_scroll_offset`'s
+        // own doc. That correction is `Interactive::handle`'s job alone
+        // (`widget_contract_icon_grid.rs`'s
+        // `arrow_keys_scroll_an_off_screen_selection_into_view`), so a
+        // selection outside the caller's chosen `scroll_offset` just
+        // paints nothing visible instead of silently overriding it.
         let mut g = grid(20); // 4 cols -> 5 rows at 10-tall tiles.
         g.selected_idx = 16; // row 4
         g.scroll_offset = 0;
         let layout = g.layout(40.0, 20.0, 10.0, 10.0); // 2 visible rows.
-                                                       // Row 4 must be the last visible row: scroll offset == 3.
-        assert_eq!(layout.resolved_scroll_offset, 3);
+        assert_eq!(layout.resolved_scroll_offset, 0);
+        assert!(!layout
+            .visible_tiles
+            .iter()
+            .any(|t| t.item_idx == g.selected_idx));
     }
 
     // ── hit_test ─────────────────────────────────────────────────────
@@ -1449,10 +1730,16 @@ mod tests {
         let ctx = crate::primitive::LayoutCtx::new(16.0, 8.0, false);
         let layout = crate::primitive::Primitive::layout(&g, &ctx, Rect::new(0.0, 0.0, 40.0, 20.0));
         let regions = Interactive::sub_regions(&g, &layout);
-        assert_eq!(regions.len(), layout.layout.visible_tiles.len());
+        let extra = if layout.vscrollbar.is_some() { 1 } else { 0 };
+        assert_eq!(regions.len(), layout.layout.visible_tiles.len() + extra);
         for tile in &layout.layout.visible_tiles {
             assert!(regions.iter().any(|(rect, sub)| *rect == tile.bounds
                 && *sub == IconGridSubPart::Item(tile.item_idx).sub_target()));
+        }
+        if layout.vscrollbar.is_some() {
+            assert!(regions
+                .iter()
+                .any(|(_, sub)| *sub == IconGridSubPart::Scrollbar.sub_target()));
         }
     }
 

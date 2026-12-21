@@ -61,6 +61,40 @@ test("omits tile_size when unset and defaults selected and focus", () => {
   assert.equal(g.get("has_focus"), false);
 });
 
+test("scrollOffset reaches the descriptor and is omitted when unset", () => {
+  const h = ui({ scrollOffset: 2 });
+  assert.equal(grid(h).get("scroll_offset"), 2);
+  assert.equal(grid(ui()).get("scroll_offset"), undefined);
+});
+
+test("wheel scroll reports the new offset and paints the row it reveals", () => {
+  // 4 columns x 2 visible rows (a 40-wide/4-cell view over 10-wide tiles,
+  // a 4-tall/2-cell view over 2-tall tiles) against 12 tiles -- one row
+  // taller than the viewport, so a wheel notch has somewhere new to
+  // scroll to.
+  const gridItems = Array.from({ length: 12 }, (_, i) => tile(`item${i}`));
+  const received: unknown[] = [];
+  const h = harness(
+    new App(40, 4, {
+      view: () => IconGrid(gridItems, { id: "grid", tileSize: [10.0, 2.0] }),
+      onEvent: (event: unknown) => received.push(event),
+    }),
+  );
+  assert.ok(h.contains("item0"));
+  assert.ok(!h.contains("item8"), "the third row starts below the 2-row viewport");
+
+  h.scrollAt(1.0, 1.0, -1.0); // a forward/down notch over the grid's body
+  // The event comes from the grid's own widget handling, so it carries
+  // the `widget_body` hit every widget-emitted event does.
+  const stripped = received.map((event) => {
+    const { hit: _hit, ...rest } = event as Record<string, unknown>;
+    return rest;
+  });
+  assert.deepEqual(stripped, [{ ScrollOffsetChanged: { widget: "grid", new_offset: 1 } }]);
+  assert.ok(h.contains("item8"));
+  assert.ok(!h.contains("item0"));
+});
+
 test("arrow keys move the selection in two dimensions", () => {
   const seen: number[] = [];
   const h = ui({ onSelect: (idx: number) => seen.push(idx) });

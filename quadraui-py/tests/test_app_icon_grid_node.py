@@ -62,6 +62,39 @@ def test_omits_tile_size_when_unset_and_defaults_selected_and_focus():
     assert grid["has_focus"] is False
 
 
+def test_scroll_offset_reaches_the_descriptor_and_is_omitted_when_unset():
+    ui = _ui(scroll_offset=2)
+    assert _payload(ui)["scroll_offset"] == 2
+    assert _payload(_ui()).get("scroll_offset") is None
+
+
+def test_wheel_scroll_reports_the_new_offset_and_paints_the_row_it_reveals():
+    # 4 columns x 2 visible rows (a 40-wide/4-cell view over 10-wide
+    # tiles, a 4-tall/2-cell view over 2-tall tiles) against 12 tiles --
+    # one row taller than the viewport, so a wheel notch has somewhere
+    # new to scroll to.
+    items = [_tile(f"item{i}") for i in range(12)]
+    received = []
+    app = App(
+        40,
+        4,
+        view=lambda: IconGrid(items, id="grid", tile_size=(10.0, 2.0)),
+        on_event=received.append,
+    )
+    ui = harness(app)
+    assert ui.contains("item0")
+    assert not ui.contains("item8"), "the third row starts below the 2-row viewport"
+
+    ui.scroll_at(1.0, 1.0, -1.0)  # a forward/down notch over the grid's body
+    # The event comes from the grid's own widget handling, so it carries
+    # the `widget_body` hit every widget-emitted event does.
+    assert [{k: v for k, v in event.items() if k != "hit"} for event in received] == [
+        {"ScrollOffsetChanged": {"widget": "grid", "new_offset": 1}}
+    ]
+    assert ui.contains("item8")
+    assert not ui.contains("item0")
+
+
 def test_arrow_keys_move_the_selection_in_two_dimensions():
     seen = []
     ui = _ui(on_select=seen.append)

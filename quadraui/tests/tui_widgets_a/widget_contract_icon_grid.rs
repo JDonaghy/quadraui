@@ -16,7 +16,8 @@ use quadraui::{
     A11yAction, AppLogic, Backend, EventCx, EventHost, FocusSpec, FrameTree, Handled, Icon,
     IconGrid, IconGridEvent, IconGridItem, IconGridPrimitiveLayout, IconGridState, Interactive,
     Key, KeyEvent, Modifiers, MouseButton, NamedKey, Point, PointerKind, PointerShape, Reaction,
-    Rect, RoutedEvent, ScreenLayout, StyledText, Surface, UiEvent, WidgetAction, WidgetId,
+    Rect, RoutedEvent, ScreenLayout, ScrollDelta, StyledText, Surface, UiEvent, WidgetAction,
+    WidgetId,
 };
 
 const NAMES: [&str; 10] = [
@@ -53,13 +54,25 @@ fn area() -> Rect {
     Rect::new(100.0, 50.0, 40.0, 30.0)
 }
 
+/// Like [`area`], but only 2 rows tall: a 10-item grid (4 columns × 3
+/// rows of content) overflows by one row here, so a vertical scrollbar
+/// is always present.
+fn scroll_area() -> Rect {
+    Rect::new(100.0, 50.0, 40.0, 20.0)
+}
+
+fn layout_at(g: &IconGrid, area: Rect) -> IconGridPrimitiveLayout {
+    Primitive::layout(g, &LayoutCtx::new(16.0, 8.0, false), area)
+}
+
 fn layout_of(g: &IconGrid) -> IconGridPrimitiveLayout {
-    Primitive::layout(g, &LayoutCtx::new(16.0, 8.0, false), area())
+    layout_at(g, area())
 }
 
 #[derive(Default)]
 struct Host {
     focus_requests: usize,
+    emitted: Vec<UiEvent>,
 }
 
 impl EventHost for Host {
@@ -73,23 +86,36 @@ impl EventHost for Host {
     fn release_pointer(&mut self) {}
     fn set_cursor(&mut self, _cursor: PointerShape) {}
     fn request_redraw(&mut self) {}
-    fn emit(&mut self, _event: UiEvent) {}
+    fn emit(&mut self, event: UiEvent) {
+        self.emitted.push(event);
+    }
     fn units(&self) -> Units {
         Units::Pixels
     }
 }
 
-/// Route `event` to `g` with `state`, laying `g` out as its live
-/// (state-resolved) self first, the way the runtime does.
+/// Route `event` to `g` at `area` with `state`, laying `g` out as its
+/// live (state-resolved) self first, the way the runtime does.
+fn handle_at(
+    g: &IconGrid,
+    state: &mut IconGridState,
+    host: &mut Host,
+    area: Rect,
+    event: RoutedEvent,
+) -> Handled<IconGridEvent> {
+    let layout = layout_at(&g.live(Some(state)), area);
+    let mut cx = EventCx::new(g.id, host);
+    g.handle(state, &event, &layout, &mut cx)
+}
+
+/// [`handle_at`] against the shared, exactly-fitting [`area`].
 fn handle(
     g: &IconGrid,
     state: &mut IconGridState,
     host: &mut Host,
     event: RoutedEvent,
 ) -> Handled<IconGridEvent> {
-    let layout = layout_of(&g.live(Some(state)));
-    let mut cx = EventCx::new(g.id, host);
-    g.handle(state, &event, &layout, &mut cx)
+    handle_at(g, state, host, area(), event)
 }
 
 fn key(k: Key, modifiers: Modifiers) -> RoutedEvent {
@@ -309,6 +335,177 @@ fn an_empty_grid_is_no_tab_stop_and_ignores_keys() {
 }
 
 #[test]
+fn arrow_keys_scroll_an_off_screen_selection_into_view() {
+    let g = grid(10);
+    let mut state = IconGridState::default();
+    let mut host = Host::default();
+    // 4 columns, 2 visible rows out of 3: item 9 (row 2) starts out of
+    // view.
+    assert_eq!(
+        moved_to(handle_at(
+            &g,
+            &mut state,
+            &mut host,
+            scroll_area(),
+            named(NamedKey::End)
+        )),
+        9
+    );
+    assert_eq!(
+        g.live(Some(&state)).scroll_offset,
+        1,
+        "row 2 must become the last visible row so item 9 is on screen"
+    );
+    assert_eq!(
+        moved_to(handle_at(
+            &g,
+            &mut state,
+            &mut host,
+            scroll_area(),
+            named(NamedKey::Home)
+        )),
+        0
+    );
+    assert_eq!(
+        g.live(Some(&state)).scroll_offset,
+        0,
+        "row 0 must become the first visible row again"
+    );
+}
+
+fn wheel(local: Point, dy: f32) -> RoutedEvent {
+    RoutedEvent::Wheel {
+        dx: 0.0,
+        dy,
+        local,
+        mods: Modifiers::default(),
+    }
+}
+
+#[test]
+fn a_grid_that_fits_entirely_has_no_scrollbar() {
+    let g = grid(10);
+    assert!(layout_of(&g).vscrollbar.is_none());
+}
+
+#[test]
+fn wheel_scrolls_an_overflowing_grid_and_bubbles_at_the_limit() {
+    let g = grid(10);
+    assert!(
+        layout_at(&g, scroll_area()).vscrollbar.is_some(),
+        "3 rows of content in a 2-row viewport must show a scrollbar"
+    );
+    let mut state = IconGridState::default();
+    let mut host = Host::default();
+    let at = Point::new(5.0, 5.0);
+
+    // Negative `dy` scrolls forward (down) — same sign convention
+    // `ListView`'s own wheel handling documents.
+    assert_eq!(
+        handle_at(&g, &mut state, &mut host, scroll_area(), wheel(at, -1.0)),
+        Handled::Consumed
+    );
+    assert_eq!(g.live(Some(&state)).scroll_offset, 1);
+    assert_eq!(
+        host.emitted,
+        vec![UiEvent::ScrollOffsetChanged {
+            widget: grid_id(),
+            new_offset: 1,
+        }]
+    );
+
+    // Only one row of overflow: a second forward notch can't move the
+    // grid any further, so it bubbles to an enclosing scroller instead
+    // of being silently swallowed.
+    assert_eq!(
+        handle_at(&g, &mut state, &mut host, scroll_area(), wheel(at, -1.0)),
+        Handled::Ignored
+    );
+    assert_eq!(g.live(Some(&state)).scroll_offset, 1);
+
+    // Positive `dy` scrolls back up.
+    assert_eq!(
+        handle_at(&g, &mut state, &mut host, scroll_area(), wheel(at, 1.0)),
+        Handled::Consumed
+    );
+    assert_eq!(g.live(Some(&state)).scroll_offset, 0);
+}
+
+#[test]
+fn scrollbar_track_press_pages_and_thumb_drag_scrolls_continuously() {
+    let g = grid(10);
+    let mut state = IconGridState::default();
+    let mut host = Host::default();
+    let layout = layout_at(&g, scroll_area());
+    let sb = layout
+        .vscrollbar
+        .clone()
+        .expect("3 rows overflow a 2-row viewport");
+
+    // Below the thumb pages one viewport forward.
+    let below_thumb = Point::new(
+        sb.track.x - layout.area.x + 1.0,
+        sb.track.y - layout.area.y + sb.track.height - 1.0,
+    );
+    assert_eq!(
+        handle_at(
+            &g,
+            &mut state,
+            &mut host,
+            scroll_area(),
+            pointer(PointerKind::Down(MouseButton::Left), below_thumb)
+        ),
+        Handled::Consumed
+    );
+    assert_eq!(g.live(Some(&state)).scroll_offset, 1);
+    assert_eq!(host.focus_requests, 1);
+
+    // Reset, then press the thumb itself and drag it to the track's
+    // bottom: the drag clamps to the largest reachable scroll row.
+    state = IconGridState::default();
+    let on_thumb = Point::new(
+        sb.track.x - layout.area.x + 1.0,
+        sb.track.y - layout.area.y + sb.thumb_start + sb.thumb_len / 2.0,
+    );
+    assert_eq!(
+        handle_at(
+            &g,
+            &mut state,
+            &mut host,
+            scroll_area(),
+            pointer(PointerKind::Down(MouseButton::Left), on_thumb)
+        ),
+        Handled::Consumed
+    );
+    assert!(state.thumb.is_some(), "a press on the thumb starts a drag");
+
+    let drag_to = Point::new(on_thumb.x, sb.track.y - layout.area.y + sb.track.height);
+    assert_eq!(
+        handle_at(
+            &g,
+            &mut state,
+            &mut host,
+            scroll_area(),
+            pointer(PointerKind::Move, drag_to)
+        ),
+        Handled::Consumed
+    );
+    assert_eq!(g.live(Some(&state)).scroll_offset, 1);
+
+    assert_eq!(
+        handle_at(
+            &g,
+            &mut state,
+            &mut host,
+            scroll_area(),
+            pointer(PointerKind::Up(MouseButton::Left), drag_to)
+        ),
+        Handled::Consumed
+    );
+    assert!(state.thumb.is_none(), "button-up ends the drag");
+}
+
+#[test]
 fn icon_grid_events_become_ui_event_icon_grid() {
     let ev = IconGridEvent::ItemActivated { idx: 3 };
     assert_eq!(
@@ -344,17 +541,37 @@ impl AppLogic for GridApp {
     }
 
     fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
-        if let UiEvent::IconGrid(widget, ev) = event {
-            assert_eq!(widget, grid_id(), "the grid's own id rides the event");
-            self.events.push(ev);
+        match event {
+            UiEvent::IconGrid(widget, ev) => {
+                assert_eq!(widget, grid_id(), "the grid's own id rides the event");
+                self.events.push(ev);
+                Reaction::Continue
+            }
+            UiEvent::ScrollOffsetChanged { widget, new_offset } if widget == grid_id() => {
+                self.grid.scroll_offset = new_offset;
+                Reaction::Redraw
+            }
+            _ => Reaction::Continue,
         }
-        Reaction::Continue
     }
 }
 
 fn tui_driver() -> TuiDriver<GridApp> {
     let mut g = grid(8);
     // 4 columns of 10×2-cell tiles: icon row + label row.
+    g.tile_size = Some((10.0, 2.0));
+    let app = GridApp {
+        grid: g,
+        area: Rect::new(0.0, 0.0, 40.0, 4.0),
+        events: Vec::new(),
+    };
+    TuiDriver::new(app, 40, 6)
+}
+
+/// All 10 `NAMES`, 2 rows visible out of more than 2 total — enough for
+/// the last tile to start scrolled out of view.
+fn tui_driver_scrollable() -> TuiDriver<GridApp> {
+    let mut g = grid(10);
     g.tile_size = Some((10.0, 2.0));
     let app = GridApp {
         grid: g,
@@ -392,4 +609,34 @@ fn tui_right_click_requests_a_context_menu() {
         [IconGridEvent::ContextMenuRequested { idx: 3, .. }] => {}
         other => panic!("expected one ContextMenuRequested for idx 3, got {other:?}"),
     }
+}
+
+#[test]
+fn tui_wheel_scrolls_the_grid_into_and_back_out_of_view() {
+    let mut driver = tui_driver_scrollable();
+    assert!(
+        driver.find("juliet").is_none(),
+        "the last tile starts scrolled out of view: {}",
+        driver.screen()
+    );
+    driver.dispatch(UiEvent::Scroll {
+        widget: None,
+        delta: ScrollDelta::new(0.0, -5.0),
+        position: Point::new(2.0, 1.0),
+    });
+    assert!(
+        driver.find("juliet").is_some(),
+        "a forward wheel notch must scroll the last tile into view: {}",
+        driver.screen()
+    );
+    driver.dispatch(UiEvent::Scroll {
+        widget: None,
+        delta: ScrollDelta::new(0.0, 5.0),
+        position: Point::new(2.0, 1.0),
+    });
+    assert!(
+        driver.find("juliet").is_none(),
+        "a backward wheel notch must scroll it back out of view: {}",
+        driver.screen()
+    );
 }
