@@ -19,8 +19,8 @@ const { harness } = require("@quadraui/node/testing");
 
 const COLUMNS = [
   { title: "Name", width: { Native: 10.0 } },
-  // A title wider than the divider's 3-cell grab zone, so a click on its
-  // middle is a header click rather than the start of a resize.
+  // A title wide enough that a click on its middle lands well clear of
+  // the divider grab zone, so it is a header click rather than a resize.
   { title: "Age in years", width: { Native: 14.0 } },
 ];
 
@@ -178,8 +178,9 @@ test("a right-click fires onContextMenu", () => {
 test("dragging a divider fires onColumnResized", () => {
   const seen: Array<[number, (number | null)[]]> = [];
   const h = ui({ onColumnResized: (col: number, overrides: (number | null)[]) => seen.push([col, overrides]) });
-  // Column 0 is 10 cells wide, so its divider sits at x == 10 on the header row.
-  h.dispatch({ MouseDown: { button: "Left", position: { x: 10, y: 0 }, modifiers: {} } });
+  // Column 0 is 10 cells wide, so its `│` separator -- the one-cell
+  // divider grab zone -- is its own last cell, x == 9 on the header row.
+  h.dispatch({ MouseDown: { button: "Left", position: { x: 9, y: 0 }, modifiers: {} } });
   h.dispatch({ MouseMoved: { position: { x: 14, y: 0 }, buttons: { left: true, right: false, middle: false } } });
   // Reciprocal resize: column 0 (14) and column 1, the only other
   // column, trade space. Column 1's laid-out width before the drag is
