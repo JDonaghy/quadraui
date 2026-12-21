@@ -832,7 +832,7 @@ impl IconGrid {
             // Reducing the width can only ever grow the row count (fewer
             // columns fit the same items), so a scrollbar the probe
             // finds necessary stays necessary after the reservation.
-            let probe_columns = ((rect.width / tile_w).floor() as usize).max(1);
+            let probe_columns = self.layout(rect.width, rect.height, tile_w, tile_h).columns;
             let needs_vsb = self
                 .vscrollbar(rect, probe_columns, tile_h, track_width)
                 .is_some();
@@ -1461,22 +1461,25 @@ impl crate::interactive::Interactive for IconGrid {
                     0 => crate::Handled::Ignored,
                     rows => {
                         let scroll = layout.layout.resolved_scroll_offset;
-                        let target = if rows < 0 {
-                            scroll.saturating_sub(rows.unsigned_abs())
-                        } else {
-                            scroll.saturating_add(rows as usize)
-                        };
-                        // A wheel that cannot move the grid bubbles to an
-                        // enclosing scroller. Compare against `scroll`
-                        // clamped to `max` too — an already out-of-range
-                        // `scroll` (the app pinned a large
-                        // `scroll_offset`, or the viewport grew) must not
-                        // read as "moved" when the wheel only pulls it
-                        // back to the same clamped row.
                         let max = self.max_scroll_row(layout);
-                        if target.min(max) == scroll.min(max) {
+                        // A wheel that cannot move the grid in its own
+                        // direction bubbles to an enclosing scroller. The
+                        // edge is decided by direction: `scroll` may sit
+                        // past `max` (the app pinned a large
+                        // `scroll_offset`, or the viewport grew), where a
+                        // forward notch must not pull the view back up
+                        // but a backward notch always can.
+                        if rows < 0 {
+                            if scroll == 0 {
+                                crate::Handled::Ignored
+                            } else {
+                                let target = scroll.saturating_sub(rows.unsigned_abs());
+                                self.scroll_to(state, layout, target, cx)
+                            }
+                        } else if scroll >= max {
                             crate::Handled::Ignored
                         } else {
+                            let target = scroll.saturating_add(rows as usize);
                             self.scroll_to(state, layout, target, cx)
                         }
                     }

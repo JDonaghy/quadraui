@@ -495,6 +495,46 @@ fn a_forward_wheel_notch_never_moves_the_view_up_from_an_out_of_range_scroll() {
 }
 
 #[test]
+fn a_backward_wheel_notch_pulls_a_far_out_of_range_scroll_back_into_range() {
+    // One column × three viewport rows of ten one-tile rows: the
+    // viewport-fitting max is row 7, but the pure layout keeps a pinned
+    // row 9 — two rows past it. A backward notch from there must scroll
+    // (to the max), not compare two equally clamped rows and bubble.
+    let area = Rect::new(100.0, 50.0, 10.0, 30.0);
+    let mut g = grid(10);
+    g.scroll_offset = 9;
+    let pinned = layout_at(&g, area);
+    assert_eq!(pinned.layout.columns, 1);
+    assert_eq!(pinned.layout.resolved_scroll_offset, 9);
+    let mut state = IconGridState::default();
+    let mut host = Host::default();
+    let at = Point::new(5.0, 5.0);
+
+    assert_eq!(
+        handle_at(&g, &mut state, &mut host, area, wheel(at, 1.0)),
+        Handled::Consumed
+    );
+    let after = g.live(Some(&state)).scroll_offset;
+    assert!(
+        after <= 7,
+        "a backward notch must land in range, got {after}"
+    );
+    assert_eq!(
+        host.emitted,
+        vec![UiEvent::ScrollOffsetChanged {
+            widget: grid_id(),
+            new_offset: after,
+        }]
+    );
+
+    // A forward notch from the in-range max still bubbles.
+    assert_eq!(
+        handle_at(&g, &mut state, &mut host, area, wheel(at, -1.0)),
+        Handled::Ignored
+    );
+}
+
+#[test]
 fn scrollbar_track_press_pages_and_thumb_drag_scrolls_continuously() {
     let g = grid(10);
     let mut state = IconGridState::default();
