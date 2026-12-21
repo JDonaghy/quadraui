@@ -664,10 +664,62 @@ pub struct DataTableLayout {
     pub scroll_sub_px: f32,
 }
 
-/// Grab zone half-width for column divider detection (surface units).
+/// Grab zone half-width for column divider detection, on a pixel backend
+/// (surface units) — generous enough for a mouse to land on a hairline
+/// divider. [`DataTableLayout::in_divider_grab_zone`] uses a much
+/// narrower zone on a cell-granular backend, where this constant would
+/// otherwise swallow most of a short column's own header label.
 const DIVIDER_GRAB_PX: f32 = 3.0;
 
 impl DataTableLayout {
+    /// Is content-space `cx` inside the divider grab zone at `right_edge`
+    /// (a column's own right edge, [`ResolvedColumn::x`] `+`
+    /// [`ResolvedColumn::width`])?
+    ///
+    /// On a pixel backend ([`Self::row_height`] `> 1.5`, mirroring
+    /// [`resolve_columns`]'s own cell-grid threshold) this is the flat
+    /// symmetric [`DIVIDER_GRAB_PX`] window the header always used — a
+    /// mouse pointer needs several pixels of slack to land on a
+    /// hairline. On a cell-granular backend (TUI) a pointer can only ever
+    /// land on a whole cell, and the `│` separator glyph
+    /// [`crate::primitives::data_table::paint_cells::draw_band`] paints
+    /// is always the column's own *last* cell (its right edge rounded to
+    /// the cell grid, minus one) — so the grab zone there is exactly that
+    /// one cell, never reaching into the next column's
+    /// first (painted-label) cell the way a multi-cell pixel-sized window
+    /// would once `DIVIDER_GRAB_PX` is read as whole cells instead of
+    /// pixels.
+    fn in_divider_grab_zone(&self, cx: f32, right_edge: f32) -> bool {
+        if self.row_height > 1.5 {
+            (cx - right_edge).abs() <= DIVIDER_GRAB_PX
+        } else {
+            let edge = right_edge.round();
+            cx >= edge - 1.0 && cx < edge
+        }
+    }
+
+    /// Which column owns content-space `cx`, with no clamping.
+    ///
+    /// On a pixel backend (see [`Self::in_divider_grab_zone`] for the
+    /// threshold) membership is the raw `[x, x + width)` range. On a
+    /// cell-granular backend the painter
+    /// ([`crate::primitives::data_table::paint_cells`]) draws each column
+    /// from `x.round()` to `(x + width).round()`, so membership uses those
+    /// same rounded edges: a `Flex` column whose resolved `x` is
+    /// fractional owns exactly the cells painted as its own, including
+    /// the first character of its label.
+    fn column_at_content_x(&self, cx: f32) -> Option<usize> {
+        if self.row_height > 1.5 {
+            self.columns
+                .iter()
+                .position(|c| cx >= c.x && cx < c.x + c.width)
+        } else {
+            self.columns
+                .iter()
+                .position(|c| cx >= c.x.round() && cx < (c.x + c.width).round())
+        }
+    }
+
     /// Convert a pointer `x` in **viewport space** into the **content
     /// space** [`ResolvedColumn::x`] is expressed in, undoing the same
     /// `- h_scroll` shift the renderer applies when painting.
@@ -761,18 +813,14 @@ impl DataTableLayout {
             // Check dividers first (higher priority than header body).
             for (i, rc) in self.columns.iter().enumerate() {
                 let right_edge = rc.x + rc.width;
-                if (cx - right_edge).abs() <= DIVIDER_GRAB_PX && i + 1 < self.columns.len() {
+                if i + 1 < self.columns.len() && self.in_divider_grab_zone(cx, right_edge) {
                     return DataTableHit::HeaderDivider { col: i };
                 }
             }
             // No clamping: a `cx` before the first column's left edge or
             // past the last column's right edge is genuinely *no* column,
             // not column 0 and not the last column.
-            let col = self
-                .columns
-                .iter()
-                .position(|c| cx >= c.x && cx < c.x + c.width);
-            return match col {
+            return match self.column_at_content_x(cx) {
                 Some(col) => DataTableHit::Header { col },
                 None => DataTableHit::Empty,
             };
@@ -817,10 +865,7 @@ impl DataTableLayout {
         if self.in_v_scrollbar_strip(x) {
             return None;
         }
-        let cx = self.content_x(x);
-        self.columns
-            .iter()
-            .position(|c| cx >= c.x && cx < c.x + c.width)
+        self.column_at_content_x(self.content_x(x))
     }
 
     /// Compute the `column_overrides` for a divider drag.
@@ -4880,11 +4925,11 @@ mod tests {
         if y < l.header_height {
             for (i, rc) in l.columns.iter().enumerate() {
                 let right_edge = rc.x + rc.width;
-                if (x - right_edge).abs() <= DIVIDER_GRAB_PX && i + 1 < l.columns.len() {
+                if i + 1 < l.columns.len() && l.in_divider_grab_zone(x, right_edge) {
                     return DataTableHit::HeaderDivider { col: i };
                 }
             }
-            return match l.columns.iter().position(|c| x >= c.x && x < c.x + c.width) {
+            return match l.column_at_content_x(x) {
                 Some(col) => DataTableHit::Header { col },
                 None => DataTableHit::Empty,
             };
@@ -4926,7 +4971,7 @@ mod tests {
                 // are covered by their own test below.
                 let near_divider = layout.columns[..layout.columns.len() - 1]
                     .iter()
-                    .any(|rc| (content_x - (rc.x + rc.width)).abs() <= DIVIDER_GRAB_PX);
+                    .any(|rc| layout.in_divider_grab_zone(content_x, rc.x + rc.width));
                 if near_divider {
                     continue;
                 }
@@ -4995,17 +5040,28 @@ mod tests {
 
     #[test]
     fn hit_test_header_divider_follows_h_scroll() {
-        // Divider between c1 and c2 sits at content x 60 → viewport 15
-        // when h_scroll is 45; the one between c2 and c3 (content 90)
-        // lands at viewport 45.
+        // Divider between c1 and c2 sits at content x 60, so on this
+        // cell-granular layout its one-cell grab zone is content [59,60)
+        // — viewport [14,15) once h_scroll (45) is added back; the one
+        // between c2 and c3 (content 90) grabs viewport [44,45).
         let layout = wide_layout(45.0, 10);
         assert_eq!(
-            layout.hit_test(15.0, 0.5, 0, 10),
+            layout.hit_test(14.0, 0.5, 0, 10),
             DataTableHit::HeaderDivider { col: 1 }
         );
         assert_eq!(
-            layout.hit_test(45.0, 0.5, 0, 10),
+            layout.hit_test(15.0, 0.5, 0, 10),
+            DataTableHit::Header { col: 2 },
+            "viewport 15 is c2's own first cell, one past the divider's grab zone"
+        );
+        assert_eq!(
+            layout.hit_test(44.0, 0.5, 0, 10),
             DataTableHit::HeaderDivider { col: 2 }
+        );
+        assert_eq!(
+            layout.hit_test(45.0, 0.5, 0, 10),
+            DataTableHit::Header { col: 3 },
+            "viewport 45 is c3's own first cell, one past the divider's grab zone"
         );
         // The unscrolled positions of those dividers must no longer grab:
         // viewport 60 is off-viewport, and viewport 30 is now the middle of c2.
@@ -5192,10 +5248,7 @@ mod tests {
                     }
                     assert_eq!(
                         layout.column_hit(x),
-                        layout
-                            .columns
-                            .iter()
-                            .position(|c| x >= c.x && x < c.x + c.width),
+                        layout.column_at_content_x(x),
                         "shape {i}: column_hit({x}) must match the pre-#550 algorithm exactly"
                     );
                 }

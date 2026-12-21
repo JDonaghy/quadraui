@@ -17,8 +17,8 @@ from quadraui import QuiApp
 _NO_MODS = {"shift": False, "ctrl": False, "alt": False, "cmd": False}
 
 # Two `Native(8.0)` columns keep every coordinate below exact: column 0 spans
-# viewport x in [0, 8), its divider sits at x == 8, and column 1 spans
-# [8, 16). The header occupies row 0 (TUI header height is one cell); body
+# viewport x in [0, 8), its `│` divider paints on its last cell (x == 7),
+# and column 1 spans [8, 16). The header occupies row 0 (TUI header height is one cell); body
 # rows start at row 1.
 _COLUMNS = [
     {"title": "Name", "width": {"Native": 8.0}},
@@ -72,9 +72,10 @@ def test_dragging_a_header_divider_emits_column_resized():
 
     received = []
     app.set_handler(lambda event: received.append(event))
-    # The divider between column 0 and column 1 sits at viewport x == 8.0.
+    # Column 0's right edge is at viewport x == 8.0; its `│` separator --
+    # the one-cell divider grab zone -- is its own last cell, x == 7.0.
     app.push_event(
-        {"MouseDown": {"button": "Left", "position": {"x": 8.0, "y": 0.0}, "modifiers": {}}}
+        {"MouseDown": {"button": "Left", "position": {"x": 7.0, "y": 0.0}, "modifiers": {}}}
     )
     app.push_event(
         {

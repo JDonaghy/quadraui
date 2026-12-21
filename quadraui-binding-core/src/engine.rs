@@ -4435,14 +4435,17 @@ mod tests {
 
     impl TreeTableModelLogic {
         fn new() -> Self {
-            let model = serde_json::from_value(serde_json::json!({
+            Self::with_model(serde_json::json!({
                 "id": "tt",
                 "columns": [{"title": "Name", "width": {"Flex": 1.0}}],
                 "nodes": [{"id": "dir", "cells": [{"spans": [{"text": "dir"}]}],
                            "has_children": true}],
                 "selected_id": "dir",
             }))
-            .expect("the model decodes");
+        }
+
+        fn with_model(value: serde_json::Value) -> Self {
+            let model = serde_json::from_value(value).expect("the model decodes");
             Self {
                 model: RefCell::new(model),
                 engine: InteractionEngine::new(),
@@ -4618,6 +4621,69 @@ mod tests {
             }],
             "the first app's branch is still expanded"
         );
+    }
+
+    /// A file-manager-shaped `tree_table_controller` -- three columns
+    /// whose proportions are exactly what a too-generous divider grab
+    /// zone would eat into (the kind every `quadraui.app.TreeTable()`
+    /// node decodes into, not `TreeTable` itself). Clicking the first,
+    /// centre and last painted cell of every header label must all name
+    /// that label's own column, never the divider before it or the
+    /// column before that.
+    #[test]
+    fn multi_column_header_click_resolves_to_its_own_column() {
+        let mut driver = TuiDriver::new(
+            TreeTableModelLogic::with_model(serde_json::json!({
+                "id": "tt",
+                "columns": [
+                    {"title": "Name", "width": {"Flex": 1.0}},
+                    {"title": "Size", "width": {"Flex": 1.0}},
+                    {"title": "Modified", "width": {"Flex": 1.0}}
+                ],
+                "nodes": [
+                    {"id": "a", "cells": [
+                        {"spans": [{"text": "file.txt"}]},
+                        {"spans": [{"text": "12K"}]},
+                        {"spans": [{"text": "2024-01-01"}]}
+                    ]}
+                ],
+                "bordered": true
+            })),
+            37,
+            10,
+        );
+        driver.render();
+
+        for (col, title) in [(0, "Name"), (1, "Size"), (2, "Modified")] {
+            let (x, y) = driver.find(title).unwrap_or_else(|| {
+                panic!(
+                    "{title} should be painted in the header\n{}",
+                    driver.screen()
+                )
+            });
+            let len = title.chars().count() as f32;
+            for cell in [0.0, (len / 2.0).floor(), len - 1.0] {
+                driver.app().sink.borrow_mut().dispatched.clear();
+                driver.click(x + cell, y);
+                driver.render();
+                let sorted_col = driver
+                    .app()
+                    .model_events()
+                    .into_iter()
+                    .find_map(|ev| match ev {
+                        quadraui::TreeTableModelEvent::SortChanged { col, .. } => Some(col),
+                        _ => None,
+                    });
+                assert_eq!(
+                    sorted_col,
+                    Some(col),
+                    "clicking {title}'s cell at x={} (offset {cell} into its label) \
+                     should sort column {col}\n{}",
+                    x + cell,
+                    driver.screen()
+                );
+            }
+        }
     }
 
     /// A letter key is the app's shortcut while the tree table has focus:

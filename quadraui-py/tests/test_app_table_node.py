@@ -18,8 +18,8 @@ from quadraui.testing import harness
 
 _COLUMNS = [
     {"title": "Name", "width": {"Native": 10.0}},
-    # A title wider than the divider's 3-cell grab zone, so a click on its
-    # middle is a header click rather than the start of a resize.
+    # A title wide enough that a click on its middle lands well clear of
+    # the divider grab zone, so it is a header click rather than a resize.
     {"title": "Age in years", "width": {"Native": 14.0}},
 ]
 
@@ -201,8 +201,9 @@ def test_column_resized_fires_on_column_resized():
 def test_dragging_a_divider_reaches_on_column_resized():
     seen = []
     ui = _ui(on_column_resized=lambda col, overrides: seen.append((col, overrides)))
-    # Column 0 is 10 cells wide, so its divider sits at x == 10 on the header row.
-    ui.dispatch({"MouseDown": {"button": "Left", "position": {"x": 10.0, "y": 0.0}, "modifiers": {}}})
+    # Column 0 is 10 cells wide, so its `│` separator -- the one-cell
+    # divider grab zone -- is its own last cell, x == 9 on the header row.
+    ui.dispatch({"MouseDown": {"button": "Left", "position": {"x": 9.0, "y": 0.0}, "modifiers": {}}})
     ui.dispatch({"MouseMoved": {"position": {"x": 14.0, "y": 0.0}, "buttons": {"left": True, "right": False, "middle": False}}})
     # Reciprocal resize: column 0 (14) and column 1, the only other
     # column, trade space. Column 1's laid-out width before the drag is

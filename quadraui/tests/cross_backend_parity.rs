@@ -376,7 +376,10 @@ impl DataTableResizeDriver for TuiDriver<DataTableApp> {
     fn drag_divider_at(&mut self, col: usize, dx: f32) {
         let layout = self.app().table_layout(self.backend());
         let target = layout.columns[col];
-        let divider_x = target.x + target.width;
+        // The `│` separator paints on the column's own last cell — its
+        // right edge rounded to the cell grid, minus one — and that one
+        // cell is the TUI divider grab zone.
+        let divider_x = (target.x + target.width).round() - 1.0;
         let y = 0.5;
         self.drag(divider_x, y, divider_x + dx, y);
     }
