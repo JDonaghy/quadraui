@@ -22,9 +22,11 @@
 //! is the *only* entry point that feeds a key to the underlying
 //! [`quadraui_editor::Keymap`]; a host that intercepts a key skips that
 //! call for it entirely and instead edits the buffer directly through
-//! [`Self::insert_at_cursor`], which goes straight to the
-//! [`quadraui_editor::Document`] and moves the selection itself,
-//! bypassing the keymap completely.
+//! [`Self::insert_at_cursor`] (or [`Self::replace_range`], when the span
+//! to replace isn't the session's current selection — a reference the
+//! host inserted earlier, say, after the caret has moved on), which goes
+//! straight to the [`quadraui_editor::Document`] and moves the selection
+//! itself, bypassing the keymap completely.
 //!
 //! That distinction matters because [`quadraui_editor::Keymap::handle_key`]
 //! is also where vim's mode, pending count/chord and `.` register live.
@@ -32,9 +34,10 @@
 //! state the *next real* key needed (a pending count swallowed by a key
 //! vim never saw as part of that chord) and teach the dot register the
 //! wrong thing to repeat. Skipping the call avoids both: an edit made
-//! through [`Self::insert_at_cursor`] is invisible to the keymap, so its
-//! mode/count/dot-register state carries on exactly as if the
-//! intercepted key had never been pressed — see this module's test
+//! through [`Self::insert_at_cursor`]/[`Self::replace_range`] is
+//! invisible to the keymap, so its mode/count/dot-register state carries
+//! on exactly as if the intercepted key had never been pressed — see this
+//! module's test
 //! `a_host_intercepted_key_does_not_reach_the_keymap_or_desync_its_pending_state`.
 //!
 //! A host must check [`Self::has_pending_normal_input`] before deciding
@@ -49,6 +52,8 @@ use crate::event::Key;
 use crate::types::Modifiers;
 use quadraui_editor::{Document, DocumentId, Editor, EditorHost, Keymap, UndoKind, ViewId};
 use quadraui_text::{Edit, Pos, Selection, Selections};
+
+use std::ops::Range;
 
 use crate::behaviour::text_edit::col_to_byte;
 
@@ -145,7 +150,9 @@ impl KeymapEditSession {
     }
 
     /// The active [`Keymap`]'s own mode name, `""` until it reports one
-    /// — see [`quadraui_editor::View::mode_label`].
+    /// — see [`quadraui_editor::View::mode_label`]. Exposed to a host
+    /// through [`super::CellGrid::edit_keymap_mode_label`], since this
+    /// type itself is crate-private.
     pub(crate) fn mode_label(&self) -> &str {
         self.editor
             .view(self.view)
@@ -190,19 +197,42 @@ impl KeymapEditSession {
     /// [`Self::handle_key`], so it never reaches the [`Keymap`] at all.
     /// See the module doc's "Host key-intercept contract". The caret
     /// lands right after the inserted text, any selection collapsed.
+    ///
+    /// A thin wrapper over [`Self::replace_range`]'s general byte range,
+    /// scoped to the session's *current* selection — see that method for
+    /// the case where the host names a different range instead.
     pub(crate) fn insert_at_cursor(&mut self, text: &str) {
-        let range = match self.editor.view(self.view) {
-            Some(view) => view.selections().primary().range(),
-            None => return,
+        let Some(view) = self.editor.view(self.view) else {
+            return;
         };
+        let sel = view.selections().primary().range();
+        let doc_text = self.text();
+        let start = col_to_byte(&doc_text, sel.start.col);
+        let end = col_to_byte(&doc_text, sel.end.col);
+        self.replace_range(start..end, text);
+    }
+
+    /// Replaces the *byte* range `range` of [`Self::text`] with `text`,
+    /// without reaching the [`Keymap`] at all — the general form of
+    /// [`Self::insert_at_cursor`], for a host that needs to replace a
+    /// span other than the session's current selection (quadracalc's
+    /// point mode extending a cell reference it inserted earlier, after
+    /// the caret has already moved past it). The caret lands right after
+    /// the replacement, any selection collapsed. Out-of-bounds offsets in
+    /// `range` are clamped to [`Self::text`]'s length, same as
+    /// [`crate::behaviour::text_edit::col_to_byte`]'s own callers expect.
+    pub(crate) fn replace_range(&mut self, range: Range<usize>, text: &str) {
+        let doc_text = self.text();
+        let start = Pos::new(0, byte_to_col(&doc_text, range.start));
+        let end = Pos::new(0, byte_to_col(&doc_text, range.end));
         let Some(doc) = self.editor.document_mut(self.doc) else {
             return;
         };
-        if range.start != range.end {
-            let _ = doc.apply(Edit::delete(range));
+        if start != end {
+            let _ = doc.apply(Edit::delete(quadraui_text::Range::new(start, end)));
         }
-        let _ = doc.apply(Edit::insert(range.start, text));
-        let new_col = range.start.col + text.chars().count();
+        let _ = doc.apply(Edit::insert(start, text));
+        let new_col = start.col + text.chars().count();
         if let Some(view) = self.editor.view_mut(self.view) {
             view.set_selections(Selections::cursor(Pos::new(0, new_col)));
         }
@@ -392,5 +422,28 @@ mod tests {
         session.insert_at_cursor("HELLO");
         assert_eq!(session.text(), "HELLO world");
         assert_eq!(session.cursor_and_anchor(), (5, None));
+    }
+
+    #[test]
+    fn replace_range_targets_an_explicit_span_not_the_current_selection() {
+        // The caret sits right after "A1" with no selection active — a
+        // span `insert_at_cursor` has no way to reach, since it only ever
+        // acts on the current selection/caret. `replace_range` still
+        // reaches it by naming the byte range directly, the quadracalc
+        // point-mode scenario of extending a reference it inserted
+        // earlier.
+        let mut session = vim_session("=A1", 3);
+        session.replace_range(1..3, "A1:B2");
+        assert_eq!(session.text(), "=A1:B2");
+        assert_eq!(session.cursor_and_anchor(), (6, None));
+    }
+
+    #[test]
+    fn mode_label_is_readable_without_going_through_the_keymap() {
+        let mut session = vim_session("", 0);
+        assert!(session.is_base_mode(), "fresh session starts in Normal");
+        session.handle_key(Key::Char('i'), Modifiers::default());
+        assert!(!session.mode_label().is_empty());
+        assert!(!session.is_base_mode());
     }
 }
