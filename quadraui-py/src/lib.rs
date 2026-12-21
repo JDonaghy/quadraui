@@ -4481,6 +4481,11 @@ impl QuiApp {
     /// specific exception this binding can distinguish it into up front the
     /// way the `gtk`/`macos` preflight checks above can.
     ///
+    /// `width` and `height` set the window's starting size in DIPs on GTK
+    /// (`gtk::RunConfig::with_initial_size`); both must be given, a zero
+    /// in either is ignored, and leaving them out keeps the default size.
+    /// The `macos`/`win` builds accept and ignore them.
+    ///
     /// On GTK this routes through `GtkRunner` rather than
     /// `quadraui::gtk::run`/`run_with`, which own the whole process and
     /// parse the real `argv` — wrong for an embedded interpreter, since
@@ -4593,8 +4598,11 @@ impl QuiApp {
         app_id=None,
         icon_name=None,
         single_instance=false,
-        client_side_titlebar=false
+        client_side_titlebar=false,
+        width=None,
+        height=None
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn run_native(
         &mut self,
         py: Python<'_>,
@@ -4603,6 +4611,8 @@ impl QuiApp {
         icon_name: Option<String>,
         single_instance: bool,
         client_side_titlebar: bool,
+        width: Option<u32>,
+        height: Option<u32>,
     ) -> PyResult<()> {
         self.guarded(|app| {
             if app.native_consumed {
@@ -4657,6 +4667,12 @@ impl QuiApp {
                     config = config.with_icon_name(icon_name);
                 }
                 config = config.with_single_instance(single_instance);
+                // Both dimensions or neither: a lone `width`/`height` has
+                // no size to pair with, so the window keeps its default.
+                // A zero dimension is ignored by `with_initial_size` itself.
+                if let (Some(width), Some(height)) = (width, height) {
+                    config = config.with_initial_size(width, height);
+                }
                 // Built before `py.detach` below (not inside its closure)
                 // specifically so this call can read `runner.waker()` and
                 // swap it onto `app.current_waker` for the pump loop's
@@ -4733,8 +4749,10 @@ impl QuiApp {
             {
                 // `app_id`/`icon_name`/`single_instance` have no macOS
                 // analog; accepted for signature parity with the `gtk`
-                // build and silently ignored here.
-                let _ = (&app_id, &icon_name, single_instance);
+                // build and silently ignored here. `width`/`height` are
+                // accepted and ignored too: `macos::RunConfig` has no
+                // initial-size setting.
+                let _ = (&app_id, &icon_name, single_instance, width, height);
 
                 // `MacBootstrap`/`MacRunner::new_with` call
                 // `MainThreadMarker::new().expect(...)`, which panics off
@@ -4862,6 +4880,8 @@ impl QuiApp {
                     single_instance,
                     client_side_titlebar,
                     &title,
+                    width,
+                    height,
                 );
                 Err(InternalError::new_err(
                     "run_native with the `macos` feature requires building for a \
@@ -4888,7 +4908,16 @@ impl QuiApp {
                 // which this binding uses instead. `client_side_titlebar`
                 // is ignored as well: `WinRunner` keeps its window controls
                 // in native chrome and has no client-side-titlebar mode.
-                let _ = (&app_id, &icon_name, single_instance, client_side_titlebar);
+                // `width`/`height` are ignored as well: `win::RunConfig` has
+                // no initial-size setting.
+                let _ = (
+                    &app_id,
+                    &icon_name,
+                    single_instance,
+                    client_side_titlebar,
+                    width,
+                    height,
+                );
 
                 app.native_consumed = true;
 
@@ -5007,6 +5036,8 @@ impl QuiApp {
                     single_instance,
                     client_side_titlebar,
                     &title,
+                    width,
+                    height,
                 );
                 Err(InternalError::new_err(
                     "run_native with the `win` feature requires building for a \
