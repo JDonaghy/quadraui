@@ -124,6 +124,42 @@ def test_run_native_opens_and_runs_handler_until_smoke_timeout(tmp_path):
     assert "NO_WINDOW_CLOSE" in result.stdout, result.stdout
 
 
+def test_run_native_width_height_open_the_window_at_that_size(tmp_path):
+    # The GTK runner sends `WindowResized` with the drawing area's allocated
+    # size once the window is shown, so the handler's first one reports the
+    # size the window actually opened at. The smoke timeout is long enough
+    # for that debounced resize to land before the window is closed.
+    env = dict(os.environ)
+    env["QUADRAUI_GTK_SMOKE_MS"] = "1000"
+
+    body = (
+        "from quadraui import QuiApp, NoDisplayError\n"
+        "app = QuiApp(40, 20)\n"
+        'app.set_render(lambda: {"button": {"id": "demo:ok", "label": "OK", "focused": True}})\n'
+        "sizes = []\n"
+        "def on_event(event):\n"
+        '    if isinstance(event, dict) and "WindowResized" in event:\n'
+        '        vp = event["WindowResized"]["viewport"]\n'
+        '        sizes.append((int(vp["width"]), int(vp["height"])))\n'
+        "app.set_handler(on_event)\n"
+        "try:\n"
+        '    app.run_native(title="quadraui run_native size test", width=517, height=389)\n'
+        "except NoDisplayError as exc:\n"
+        "    print(f'NO_DISPLAY_RAISED:{exc}')\n"
+        "    raise SystemExit(0)\n"
+        'print(f"SIZES={sizes}")\n'
+    )
+    result = _run_script(tmp_path, "run_sized.py", body, env)
+
+    _skip_if_no_display(result)
+    if result.returncode != 0:
+        pytest.fail(
+            f"run_native script failed unexpectedly: rc={result.returncode} "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}"
+        )
+    assert "SIZES=[(517, 389)" in result.stdout, result.stdout
+
+
 def test_run_native_waker_post_delivers_promptly_while_window_is_open(tmp_path):
     # `QuiApp.waker()`'s shared cell must point at the real `GtkRunner`'s
     # own backend for the whole time `run_native` is running, not the

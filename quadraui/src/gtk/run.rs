@@ -170,8 +170,9 @@ use crate::runtime::{self, ReactionSink, RESIZE_SETTLE};
 pub(crate) use crate::runtime::EventOutcome;
 use crate::{ButtonMask, Key, Modifiers, MouseButton, Point, RunError, SystemTheme, UiEvent};
 
-/// Default window size, in DIPs. Matches the `ApplicationWindow`
-/// builder's `default_width`/`default_height` below. Also used to seed
+/// Default window size, in DIPs, used when [`RunConfig::initial_size`] is
+/// unset. Feeds the `ApplicationWindow` builder's
+/// `default_width`/`default_height` below. Also used to seed
 /// `GtkBackend`'s viewport *before* `app.setup()` runs, so
 /// `Backend::viewport()` returns a sane, non-zero size to apps that read
 /// it during setup (e.g. to size an embedded PTY) instead of
@@ -222,10 +223,11 @@ const SMOKE_PASTE_VAR: &str = "QUADRAUI_GTK_SMOKE_PASTE";
 /// # Ok::<(), quadraui::RunError>(())
 /// ```
 ///
-/// ## Downstream impact (CLAUDE.md rule 8): `single_instance` field
+/// ## Downstream impact (CLAUDE.md rule 8): adding fields
 ///
 /// `RunConfig` is a plain, all-`pub`-field struct with no
-/// `#[non_exhaustive]`, so adding [`Self::single_instance`] is only safe
+/// `#[non_exhaustive]`, so adding a field (such as
+/// [`Self::single_instance`] or [`Self::initial_size`]) is only safe
 /// if no consumer builds one with an exhaustive struct literal. Blast
 /// radius, per CLAUDE.md's mandatory rule 1:
 ///
@@ -237,7 +239,7 @@ const SMOKE_PASTE_VAR: &str = "QUADRAUI_GTK_SMOKE_PASTE";
 /// Both consumers reach this backend exclusively through
 /// `run_with_shell(app, ShellConfig)` (`shell_runner`), which builds its
 /// own `RunConfig` internally — neither consumer constructs or names
-/// `gtk::RunConfig` at all. Adding this field is a no-op for both.
+/// `gtk::RunConfig` at all. Adding a field is a no-op for both.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunConfig {
     /// GTK application id, e.g. `"io.github.jdonaghy.kubeui-gtk"`. Used by
@@ -266,6 +268,9 @@ pub struct RunConfig {
     /// GTK's `ApplicationFlags::NON_UNIQUE` — every launch gets its own
     /// window, useful for running several debug instances side by side.
     pub single_instance: bool,
+    /// `(width, height)` in DIPs the window opens at; `None` (the default)
+    /// means 800x600. Only the starting size — the window stays resizable.
+    pub initial_size: Option<(u32, u32)>,
 }
 
 impl RunConfig {
@@ -278,6 +283,27 @@ impl RunConfig {
             title: title.into(),
             icon_name: None,
             single_instance: true,
+            initial_size: None,
+        }
+    }
+
+    /// Open the window at `width` x `height` DIPs — see
+    /// [`Self::initial_size`]. A zero dimension leaves the config unchanged.
+    pub fn with_initial_size(mut self, width: u32, height: u32) -> Self {
+        if width > 0 && height > 0 {
+            self.initial_size = Some((width, height));
+        }
+        self
+    }
+
+    /// The size the window opens at, saturated to GTK's `i32` range.
+    fn window_size(&self) -> (i32, i32) {
+        match self.initial_size {
+            Some((w, h)) => (
+                i32::try_from(w).unwrap_or(i32::MAX),
+                i32::try_from(h).unwrap_or(i32::MAX),
+            ),
+            None => (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
         }
     }
 
@@ -325,6 +351,7 @@ impl Default for RunConfig {
             title: "quadraui app".to_string(),
             icon_name: None,
             single_instance: true,
+            initial_size: None,
         }
     }
 }
@@ -371,6 +398,7 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
     // see the module doc's "Headless smoke mode" section.
     let smoke = SmokeConfig::from_env(SMOKE_MS_VAR, SMOKE_PASTE_VAR);
     let smoke_failed = Rc::new(Cell::new(false));
+    let window_size = config.window_size();
     let title = config.title;
     let icon_name = config.icon_name;
     // Fetched here (before `gapp` even exists) rather than inside
@@ -415,6 +443,7 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
                 ControlSlot::default(),
                 title.clone(),
                 icon_name.clone(),
+                window_size,
             );
         });
     }
@@ -442,6 +471,7 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
                     ControlSlot::default(),
                     title.clone(),
                     icon_name.clone(),
+                    window_size,
                 );
             }
             events_handle
@@ -638,6 +668,7 @@ impl GtkRunner {
         // smoke behaviour `run_with` does, with no separate opt-in.
         let smoke = SmokeConfig::from_env(SMOKE_MS_VAR, SMOKE_PASTE_VAR);
         let smoke_failed = Rc::new(Cell::new(false));
+        let window_size = config.window_size();
 
         let mut flags = gtk4::gio::ApplicationFlags::HANDLES_OPEN;
         if !config.single_instance {
@@ -680,6 +711,7 @@ impl GtkRunner {
             control_slot.clone(),
             config.title,
             config.icon_name,
+            window_size,
         );
 
         Self {
@@ -1001,12 +1033,13 @@ fn activate<A: AppLogic + 'static>(
     control_slot: ControlSlot,
     title: String,
     icon_name: Option<String>,
+    (window_width, window_height): (i32, i32),
 ) {
     let mut window_builder = ApplicationWindow::builder()
         .application(gapp)
         .title(title)
-        .default_width(DEFAULT_WINDOW_WIDTH)
-        .default_height(DEFAULT_WINDOW_HEIGHT);
+        .default_width(window_width)
+        .default_height(window_height);
     // Themed icon lookup, independent of the app-id ↔
     // `.desktop` file match — see `RunConfig::icon_name`'s doc comment.
     if let Some(icon_name) = icon_name {
@@ -1079,8 +1112,8 @@ fn activate<A: AppLogic + 'static>(
 
     // App setup hook (one-time).
     //
-    // Seed the viewport with the window's default size first (see
-    // `DEFAULT_WINDOW_WIDTH`/`HEIGHT` above) — the `DrawingArea` has no
+    // Seed the viewport with the window's starting size first (see
+    // `RunConfig::window_size`) — the `DrawingArea` has no
     // allocation yet at this point, so without this `backend.viewport()`
     // would return `GtkBackend::new()`'s zeroed default and any app that
     // sizes something (e.g. a PTY) from the setup-time viewport would
@@ -1088,8 +1121,8 @@ fn activate<A: AppLogic + 'static>(
     {
         let mut backend_mut = backend.borrow_mut();
         backend_mut.begin_frame(crate::Viewport::new(
-            DEFAULT_WINDOW_WIDTH as f32,
-            DEFAULT_WINDOW_HEIGHT as f32,
+            window_width as f32,
+            window_height as f32,
             1.0,
         ));
         let mut app_mut = app.borrow_mut();
@@ -2581,6 +2614,31 @@ mod run_config_tests {
         assert_eq!(config.title, "quadraui app");
         assert_eq!(config.icon_name, None);
         assert!(config.single_instance, "single-instance dedup defaults on");
+        assert_eq!(config.initial_size, None);
+        assert_eq!(config.window_size(), (800, 600));
+    }
+
+    #[test]
+    fn with_initial_size_sets_the_window_size() {
+        let config = RunConfig::new("a.b.c", "Title").with_initial_size(1024, 700);
+        assert_eq!(config.initial_size, Some((1024, 700)));
+        assert_eq!(config.window_size(), (1024, 700));
+    }
+
+    #[test]
+    fn with_initial_size_ignores_a_zero_dimension() {
+        for (w, h) in [(0, 700), (1024, 0), (0, 0)] {
+            let config = RunConfig::new("a.b.c", "Title").with_initial_size(w, h);
+            assert_eq!(config.initial_size, None, "({w}, {h}) must be ignored");
+        }
+        let kept = RunConfig::default().with_initial_size(640, 480);
+        assert_eq!(kept.with_initial_size(0, 9).initial_size, Some((640, 480)));
+    }
+
+    #[test]
+    fn window_size_saturates_past_i32_max() {
+        let config = RunConfig::new("a.b.c", "Title").with_initial_size(u32::MAX, 10);
+        assert_eq!(config.window_size(), (i32::MAX, 10));
     }
 
     #[test]
@@ -2590,6 +2648,7 @@ mod run_config_tests {
         assert_eq!(config.title, "kubeui");
         assert_eq!(config.icon_name, None);
         assert!(config.single_instance);
+        assert_eq!(config.initial_size, None);
     }
 
     /// `with_single_instance(false)` is how an app opts out of
