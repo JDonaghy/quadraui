@@ -16341,6 +16341,9 @@ fn db_client_app_settings_dialog_round_trip() {
 /// `File > New Query`, `View > Toggle Sidebar`, and `Query > Run Query` —
 /// each asserting the exact same effect its existing button/shortcut
 /// already produces, never a second implementation of what the action does.
+/// `Query > Run Query`'s coverage also exercises a second `View > Toggle
+/// Sidebar` round trip while the background task is still in flight, to
+/// prove the rest of the UI stays interactive rather than blocking on it.
 #[test]
 fn db_client_app_menu_bar_commands() {
     let app = DbClientApp::new();
@@ -16449,6 +16452,60 @@ fn db_client_app_menu_bar_commands() {
         "Query > Run Query must start the same background task the \
          toolbar's own Run button does — showing a running state \
          immediately rather than blocking:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("Running…"),
+        "the toolbar's own Run button must also flip to its \
+         `query_running` label while the background task is in \
+         flight:\n{}",
+        driver.screen()
+    );
+    // Prove the rest of the UI stays interactive while
+    // `DbClientApp::run_query`'s background task is still pending: no
+    // `pump_user_events` call has happened yet, so the task's result
+    // cannot have landed — `self.query_task` is still `Some` — and this
+    // click is dispatched synchronously through the same `dispatch_event`
+    // path every other click in this test uses, never touching the
+    // background-task queue. Toggling the sidebar here and seeing it take
+    // effect immediately is the proof the click wasn't queued behind, or
+    // blocked by, the in-flight query.
+    let (x, y) = driver
+        .find("View")
+        .expect("View menu label should be painted while a query runs");
+    driver.click(x, y);
+    let (x, y) = driver
+        .find("Toggle Sidebar")
+        .expect("Toggle Sidebar item should be clickable while a query runs");
+    driver.click(x, y);
+    let while_running = driver.screen();
+    assert!(
+        !while_running.contains("CONNECTIONS"),
+        "View > Toggle Sidebar must still hide the sidebar immediately \
+         even while Query > Run Query's background task is in flight — \
+         the UI thread was never blocked waiting on it:\n{while_running}"
+    );
+    assert!(
+        while_running.contains("running…") && while_running.contains("Running…"),
+        "the query must still be running (no `pump_user_events` call has \
+         happened yet to deliver its result) at the moment the sidebar \
+         toggle took effect, proving the two happened concurrently:\n{while_running}"
+    );
+    // Toggle the sidebar back on via the same menu item, leaving the UI
+    // in the state the rest of this test (and `screen_contains("CONNECTIONS")`
+    // assumptions elsewhere) expects.
+    let (x, y) = driver
+        .find("View")
+        .expect("View menu label should be painted while a query runs");
+    driver.click(x, y);
+    let (x, y) = driver
+        .find("Toggle Sidebar")
+        .expect("Toggle Sidebar item should be clickable while a query runs");
+    driver.click(x, y);
+    assert!(
+        driver.screen_contains("CONNECTIONS"),
+        "a second View > Toggle Sidebar must restore the sidebar, still \
+         while the query is in flight:\n{}",
         driver.screen()
     );
     // `DbClientApp::run_query`'s background task runs on a real thread;
