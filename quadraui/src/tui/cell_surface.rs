@@ -534,7 +534,7 @@ pub(crate) struct KittyImageState {
 impl KittyImageState {
     pub(crate) fn new() -> Self {
         Self {
-            cache: crate::image_cache::ImageCache::default(),
+            cache: crate::image_cache::ImageCache::for_target_size_decode(),
             registry: crate::tui::kitty_graphics::IdRegistry::new(),
             pending_writes: Vec::new(),
         }
@@ -690,7 +690,7 @@ pub(crate) struct HalfBlockImageState {
 impl HalfBlockImageState {
     pub(crate) fn new() -> Self {
         Self {
-            cache: crate::image_cache::ImageCache::default(),
+            cache: crate::image_cache::ImageCache::for_target_size_decode(),
         }
     }
 }

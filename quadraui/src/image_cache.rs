@@ -14,19 +14,28 @@
 //!
 //! # Shape
 //!
-//! [`DEFAULT_CAPACITY`] sizes for a full screen of thumbnails (an icon
-//! grid, a media gallery), not just UI chrome (app icons, toolbar glyphs):
-//! a decode held here is scaled to its paint size by the caller before it
-//! ever reaches this cache (GTK's `gtk::surface::image` module decodes
-//! straight to the target size; see its own docs), so an entry's memory
-//! footprint is bounded by what's on screen, not by the encoded source's
-//! resolution — a hundred-plus small entries cost a fraction of what a
-//! single full-resolution decode of one large source photo would. A
-//! caller with a different sizing need (very large tiles, a tight memory
-//! budget) picks its own capacity via [`ImageCache::with_capacity`]
-//! instead of [`ImageCache::default`]. Eviction itself is a small linear
-//! `Vec` scan/rewrite per lookup — simpler than an intrusive LRU list, and
-//! cheap enough at this cache's size.
+//! [`DEFAULT_CAPACITY`] stays small (UI chrome — app icons, toolbar
+//! glyphs — not a media gallery): a backend whose `surface_draw_image`
+//! still decodes at the *source's* full resolution (caching that single
+//! full-size decode under whatever target size it's given, e.g. macOS and
+//! Win's current `(0, 0)` key — see each backend's own `surface.rs` docs)
+//! must not raise its capacity without first bounding what it decodes, or
+//! a gallery-sized grid of large sources turns a gigabyte-scale cache into
+//! a double-digit-gigabyte one.
+//!
+//! A backend whose decode is already bounded to (at or near) its paint
+//! size — GTK's `gtk::surface::image` module, TUI's
+//! `tui::image_decode` — picks [`TARGET_SIZE_CAPACITY`] instead via
+//! [`ImageCache::with_capacity`]: there, an entry's memory footprint is
+//! bounded by what's on screen, not by the encoded source's resolution, so
+//! a hundred-plus small entries cost a fraction of what a single
+//! full-resolution decode of one large source photo would — large enough
+//! that a grid of thumbnails bigger than one screen doesn't cycle every
+//! entry out on every scroll/repaint. A caller with a different sizing
+//! need (very large tiles, a tight memory budget) picks its own capacity
+//! via [`ImageCache::with_capacity`] too. Eviction itself is a small
+//! linear `Vec` scan/rewrite per lookup — simpler than an intrusive LRU
+//! list, and cheap enough at either capacity.
 //!
 //! Generic over the decoded value type `T` so each backend can plug in
 //! its own native type — `gdk_pixbuf::Pixbuf` on GTK, `CGImage` on macOS,
@@ -38,11 +47,16 @@ use std::hash::{Hash, Hasher};
 use crate::primitives::image::ImageSource;
 
 /// Default capacity for a fresh [`ImageCache`] — see the module docs'
-/// "Shape" section. Large enough that a grid of thumbnails bigger than
-/// one screen doesn't cycle every entry out on every scroll/repaint, now
-/// that a cached entry is decoded at (or near) its paint size rather than
-/// at the source's full resolution.
-pub const DEFAULT_CAPACITY: usize = 256;
+/// "Shape" section. Deliberately small: a backend that decodes at full
+/// source resolution (not yet at/near its paint size) uses this via
+/// [`ImageCache::default`], so this stays sized for UI chrome rather than
+/// a media gallery.
+pub const DEFAULT_CAPACITY: usize = 16;
+
+/// Capacity for a backend whose decode is already bounded to (or near) its
+/// paint size — see the module docs' "Shape" section. Picked explicitly
+/// via [`ImageCache::with_capacity`], not [`ImageCache::default`].
+pub const TARGET_SIZE_CAPACITY: usize = 256;
 
 /// Cache key: [`ImageSource`]'s content hash plus the target size (in
 /// device pixels, already rounded by the caller) and DPI scale a decode
@@ -135,6 +149,14 @@ impl<T> ImageCache<T> {
         self.entries.insert(key, value);
         self.touch(key);
     }
+
+    /// A fresh cache sized via [`TARGET_SIZE_CAPACITY`] for a backend whose
+    /// decode is already bounded to (or near) its paint size — see the
+    /// module docs' "Shape" section. A one-liner so a backend's
+    /// construction site stays as compact as [`ImageCache::default`]'s.
+    pub fn for_target_size_decode() -> Self {
+        Self::with_capacity(TARGET_SIZE_CAPACITY)
+    }
 }
 
 impl<T> Default for ImageCache<T> {
@@ -152,12 +174,12 @@ mod tests {
         ImageSource::Bytes(bytes.to_vec())
     }
 
-    /// A gallery-sized grid (more entries than the old 16-entry default)
-    /// must not thrash: every one of a generous screenful of distinct
-    /// sources stays cached at once under [`ImageCache::default`].
+    /// A gallery-sized grid (more entries than [`DEFAULT_CAPACITY`]) must
+    /// not thrash a backend sized via [`TARGET_SIZE_CAPACITY`]: every one
+    /// of a generous screenful of distinct sources stays cached at once.
     #[test]
-    fn default_capacity_holds_a_screenful_of_distinct_sources() {
-        let mut cache: ImageCache<u32> = ImageCache::default();
+    fn target_size_capacity_holds_a_screenful_of_distinct_sources() {
+        let mut cache: ImageCache<u32> = ImageCache::with_capacity(TARGET_SIZE_CAPACITY);
         const SCREENFUL: u32 = 64;
         for n in 0..SCREENFUL {
             cache.get_or_decode(&src(&n.to_le_bytes()), 1, 1, 1.0, || Some(n));

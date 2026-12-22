@@ -521,7 +521,7 @@ impl GtkBackend {
             current_layout_ptr: Cell::new(std::ptr::null()),
             current_theme: crate::Theme::default(),
             current_style: crate::Style::default(),
-            image_cache: crate::image_cache::ImageCache::default(),
+            image_cache: crate::image_cache::ImageCache::for_target_size_decode(),
             current_line_height: 16.0,
             current_char_width: 8.0,
             // See the field's own doc: seeding "now" rather than `None`
