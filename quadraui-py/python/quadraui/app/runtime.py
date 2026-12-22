@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union, cast
 
 from . import hot_reload as _hr
@@ -55,6 +56,15 @@ __all__ = ["App", "WIRE_VERSION", "key_name"]
 # The `User` payload `App.quit()` posts when it is called outside a dispatch,
 # so the next step's handler call sees it and ends the run.
 QUIT_WAKE = "quadraui.app:quit"
+
+
+# `App.__init__`'s own `tick_interval` default (seconds): how often `on_tick`
+# actually runs. `QuiApp.set_tick_handler`'s underlying `AppLogic::tick` fires
+# far more often than this -- after every native-event batch, and at least
+# every `quadraui::runtime::IDLE_POLL_CEILING` (250ms) while idle -- so
+# `App._tick` throttles those extra wakes down to this cadence rather than
+# running `on_tick` on every one of them.
+DEFAULT_TICK_INTERVAL = 0.1
 
 
 # `App.show_dialog`'s own fixed `layout_dialog` chrome id (passed as the
@@ -446,6 +456,22 @@ class App:
     the original zero-argument shape is called exactly as before; only one
     that actually declares a slot for it receives `ctx` -- see
     `_accepts_positional_ctx`'s own doc.
+
+    `on_tick`, if given, runs on the main thread -- between frames, never
+    overlapping a node callback's own dispatch -- at most once every
+    `tick_interval` seconds (default `DEFAULT_TICK_INTERVAL`, 100ms); a
+    mutation it makes is already visible by the time it returns, the same
+    "no explicit redraw call needed" guarantee any other callback here gets,
+    since this always runs with a render callback registered (see
+    `reaction_for_callback`'s doc on the Rust side for why that alone forces
+    a repaint). It is the hook time-driven state -- a toast's countdown, an
+    export's progress bar, a spinner's frame -- animates through, instead of
+    jumping straight to its end state with no frames in between. Driven the
+    same way under `run_tui()`/`run_native()` and a headless `step()`/`run()`
+    loop; `quadraui.testing.Harness.tick(n)` advances `self`'s own virtual
+    clock by `n` intervals for a deterministic headless test, with no real
+    sleep. Call `quit()` from inside it to end the run, the same as from any
+    other callback here -- its own return value is ignored.
     """
 
     def __init__(
@@ -455,6 +481,8 @@ class App:
         *,
         view: Callable[..., Any],
         on_event: Optional[Callable[[Any], Any]] = None,
+        on_tick: Optional[Callable[[], Any]] = None,
+        tick_interval: float = DEFAULT_TICK_INTERVAL,
         quit_keys: bool = True,
         strict: bool = False,
         on_unknown_key: Optional[Callable[[str, str], None]] = None,
@@ -464,6 +492,16 @@ class App:
 
         self._view = view
         self._on_event = on_event
+        self._on_tick = on_tick
+        self._tick_interval_ms = max(tick_interval, 0.0) * 1000.0
+        # `None` until `_tick` first runs `on_tick` (or `set_test_clock_ms`
+        # resets it -- see that method's own doc): the first tick is always
+        # due, so there is no "elapsed since never" case to special-case
+        # past this sentinel.
+        self._last_tick_ms: Optional[float] = None
+        # `None` means "read the real wall clock" (`time.monotonic`); set by
+        # `set_test_clock_ms` for a deterministic headless test.
+        self._test_clock_ms: Optional[float] = None
         self._quit_keys = quit_keys
         self._quit_requested = False
         self._dispatching = False
@@ -514,6 +552,8 @@ class App:
             if self._status_bar_view is not None:
                 self.qui.set_status_bar_render(lambda: self._status_bar_wire)
         self.qui.set_handler(self._handle)
+        if on_tick is not None:
+            self.qui.set_tick_handler(self._tick)
         self.actions = self.qui.actions()
         # Changes the shell from app code (show/hide/toggle the sidebar and
         # bottom panel, switch the sidebar panel or bottom-panel tab). Set on
@@ -1118,6 +1158,67 @@ class App:
             self._handle_event(event)
         finally:
             self._dispatching = False
+        return False if self._quit_requested else None
+
+    def _now_ms(self) -> float:
+        """The clock `_tick`'s own `tick_interval` throttle reads: the real
+        wall clock (`time.monotonic`), or `self._test_clock_ms` once
+        `set_test_clock_ms` has pinned one -- the same "test override wins"
+        contract `quadraui_binding_core::BindingHost::now_ms` already uses
+        for the hover-tooltip clock, kept separate from it here since this
+        throttle has nothing to do with that one and a test driving both
+        independently (`Harness.tick` alongside a hover-delay assertion)
+        must be able to set them to different values."""
+        if self._test_clock_ms is not None:
+            return self._test_clock_ms
+        return time.monotonic() * 1000.0
+
+    def set_test_clock_ms(self, ms: Optional[float]) -> None:
+        """Pins the clock `_tick`'s own `tick_interval` throttle reads to
+        `ms`, for a deterministic headless test -- `quadraui.testing.Harness.tick`
+        is the usual caller, not this directly. `None` reverts to the real
+        wall clock (as if this had never been called).
+
+        Resets `_last_tick_ms` (the throttle's own "last ran at" anchor)
+        the first time this call actually switches which clock domain is
+        active -- real wall-clock milliseconds and a test's own small,
+        app-chosen values are not comparable, so whatever the throttle last
+        recorded in one domain means nothing in the other; without this
+        reset, a test's first `set_test_clock_ms` call after any real tick
+        had already run could read as a large *negative* elapsed time and
+        leave `on_tick` permanently "not due". A later call that stays in
+        the same domain (test-to-test, as every `Harness.tick` call after
+        the first one does) does not reset it, so the throttle still
+        enforces `tick_interval` between two test-clock values exactly like
+        it does between two real ones."""
+        was_test_clock = self._test_clock_ms is not None
+        self._test_clock_ms = ms
+        if was_test_clock != (ms is not None):
+            self._last_tick_ms = None
+
+    def _tick(self) -> Optional[bool]:
+        """`QuiApp`'s tick handler: runs `on_tick` (sync or `async def`,
+        through `_invoke_callback` like any other node callback here) at
+        most once every `tick_interval`, then answers the same `False`-ends-
+        the-run/`None`-keeps-going contract `_handle` does -- `on_tick`'s
+        own return value is ignored; call `quit()` from inside it instead.
+
+        `AppLogic::tick` fires far more often than `tick_interval` on its
+        own (every native-event batch, and at least every backend's idle-
+        poll ceiling while idle -- see `quadraui::AppLogic::tick`'s own
+        doc), so this throttles those extra wakes rather than running
+        `on_tick` on each one; the ones it skips still repaint, since a
+        render callback is always registered on `self.qui` and every
+        `AppLogic::tick` return is promoted to a redraw once one is."""
+        if self._on_tick is not None:
+            now_ms = self._now_ms()
+            if self._last_tick_ms is None or (now_ms - self._last_tick_ms) >= self._tick_interval_ms:
+                self._last_tick_ms = now_ms
+                self._dispatching = True
+                try:
+                    self._invoke_callback(self._on_tick)
+                finally:
+                    self._dispatching = False
         return False if self._quit_requested else None
 
     def _drag_out_paths(self, event: Dict[str, Any]) -> List[Any]:

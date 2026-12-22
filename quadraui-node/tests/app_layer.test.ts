@@ -1178,3 +1178,97 @@ test("forcing a wire_version newer than this host understands raises", () => {
     runtime.WIRE_VERSION = 1;
   }
 });
+
+// --- onTick / tickInterval --------------------------------------------------
+
+test("onTick fires once per real tick interval, not once per step", () => {
+  // A rapid burst of real `step()` calls with no event queued -- each one
+  // reaching `AppLogic::tick` -- only runs `onTick` once: the throttle
+  // holds even though nothing advanced the virtual clock, since the real
+  // wall clock has not moved far enough between calls to be `tickInterval`
+  // apart either.
+  let calls = 0;
+  const app = new App(20, 5, { view: () => Text("hi"), onTick: () => { calls += 1; }, tickInterval: 10.0 });
+  for (let i = 0; i < 5; i += 1) {
+    app.step();
+  }
+  assert.equal(calls, 1);
+});
+
+test("onTick with no registered handler never runs", () => {
+  // `tickInterval` with no `onTick` is a no-op: nothing is registered with
+  // the underlying `QuiApp` at all, so a step costs nothing extra.
+  const app = new App(20, 5, { view: () => Text("hi"), tickInterval: 0.01 });
+  assert.equal(app.step(), true);
+});
+
+test("Harness.tick fires onTick exactly n times with no real sleep", () => {
+  // `Harness.tick(n)` advances a virtual clock by `n` whole
+  // `tickInterval`s and steps once per advance, so `onTick` runs exactly
+  // `n` times -- the deterministic way a toast's countdown/an export's
+  // progress bar/a spinner's frame is tested.
+  const { harness } = require("@quadraui/node/testing");
+  const state = { n: 0 };
+  const app = new App(20, 5, {
+    view: () => Text(`n=${state.n}`),
+    onTick: () => { state.n += 1; },
+    tickInterval: 0.1,
+  });
+  const h = harness(app);
+  assert.equal(state.n, 0);
+  h.tick(3);
+  assert.equal(state.n, 3);
+  h.assertText("n=3");
+});
+
+test("Harness.tick throws without a registered onTick", () => {
+  // `Harness.tick` needs a tick throttle to advance; an `App` built with
+  // no `onTick` has none, so this throws rather than silently stepping
+  // with nothing to fire.
+  const { harness } = require("@quadraui/node/testing");
+  const app = new App(20, 5, { view: () => Text("hi") });
+  const h = harness(app);
+  assert.throws(() => h.tick(1), /onTick/);
+});
+
+test("onTick can quit the app", () => {
+  // `quit()` called from inside `onTick` ends the run, the same as from
+  // any other node callback -- `onTick`'s own return value is ignored.
+  const { harness } = require("@quadraui/node/testing");
+  const state = { n: 0 };
+  let app: InstanceType<typeof App>;
+  app = new App(20, 5, {
+    view: () => Text(`n=${state.n}`),
+    onTick: () => {
+      state.n += 1;
+      if (state.n >= 2) {
+        app.quit();
+      }
+    },
+    tickInterval: 0.1,
+  });
+  const h = harness(app);
+  const running = h.tick(5);
+  assert.equal(running, false);
+  assert.equal(state.n, 2);
+});
+
+test("a Promise-returning onTick is scheduled and mutates before drain returns", async () => {
+  // An `onTick` that returns a `Promise` runs through the same scheduling
+  // `_invokeCallback` gives any other node callback: its mutation is
+  // visible once `drain()` returns, not necessarily by the time `step()`
+  // that triggered it does.
+  const state = { n: 0 };
+  const app = new App(20, 5, {
+    view: () => Text(`n=${state.n}`),
+    onTick: async () => {
+      await Promise.resolve();
+      state.n += 1;
+    },
+    tickInterval: 0.05,
+  });
+  app.setTestClockMs(1000);
+  app.step();
+  assert.equal(await app.drain(), true);
+  assert.equal(state.n, 1);
+});

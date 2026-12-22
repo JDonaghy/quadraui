@@ -50,6 +50,12 @@
 // action re-renders, so re-query after acting rather than reusing a
 // handle across a state change.
 //
+// **Timing.** `h.tick(n)` fires an app's own `onTick` (`App`'s
+// `onTick`/`tickInterval` constructor options) exactly `n` times, by
+// advancing a virtual clock instead of sleeping -- the deterministic way
+// to test a toast's countdown, an export's progress bar, or a spinner's
+// frame advancing over time.
+//
 // The harness wraps an `App` from `./app` directly. For a plain `QuiApp`
 // it needs the same `render` callable the app gave the `QuiApp`, since
 // there is no way to read a registered callback back out:
@@ -903,6 +909,43 @@ export class Harness {
   step(): boolean {
     const result = this.qui.step();
     this.invalidate();
+    return result;
+  }
+
+  /**
+   * Advances `this.app`'s own tick throttle by `n` whole `tickInterval`s
+   * and steps once per advance, so a registered `onTick` fires exactly `n`
+   * times -- the deterministic way to test time-driven state (a toast's
+   * countdown, an export's progress bar, a spinner's frame) with no real
+   * sleep. Needs `this.app` to be a `quadraui/app` `App` (or subclass)
+   * built with `onTick` set; throws for a bare `QuiApp`, or an `App` with
+   * no `onTick`, neither of which has a tick throttle to advance.
+   *
+   * Pins `this.app`'s clock via `setTestClockMs`, which only resets the
+   * throttle's own "last ran at" anchor the first time this moves it off
+   * the real wall clock (see that method's own doc) -- so calling this more
+   * than once in the same test keeps advancing the same virtual timeline
+   * rather than re-arming "due immediately" every time, and `onTick` fires
+   * once per call here, not once per call ever since the first.
+   */
+  tick(n = 1): boolean {
+    const setTestClockMs = (this.app as { setTestClockMs?: (ms: number | undefined) => void }).setTestClockMs;
+    const intervalMs = (this.app as { _tickIntervalMs?: number })._tickIntervalMs;
+    const onTick = (this.app as { _onTick?: unknown })._onTick;
+    if (setTestClockMs === undefined || !intervalMs || onTick === undefined) {
+      throw new TypeError(
+        "Harness.tick needs a quadraui/app App built with onTick set -- " +
+          "a bare QuiApp, or an App with no onTick, has no tick throttle to advance",
+      );
+    }
+    let now = (this.app as { _testClockMs?: number })._testClockMs ?? 0;
+    let result = true;
+    for (let i = 0; i < Math.max(n, 0); i += 1) {
+      now += intervalMs;
+      setTestClockMs.call(this.app, now);
+      result = this.qui.step();
+      this.invalidate();
+    }
     return result;
   }
 

@@ -1337,3 +1337,100 @@ def test_forcing_a_wire_version_newer_than_this_host_understands_raises():
             app.screen()
     finally:
         _runtime.WIRE_VERSION = 1
+
+
+# --- on_tick / tick_interval ------------------------------------------------
+
+
+def test_on_tick_fires_once_per_real_tick_interval_not_once_per_step():
+    """A rapid burst of real `step()` calls with no event queued -- each one
+    reaching `AppLogic::tick` -- only runs `on_tick` once: the throttle
+    holds even though nothing advanced the virtual clock, since the real
+    wall clock has not moved far enough between calls to be `tick_interval`
+    apart either."""
+    calls = []
+    app = App(20, 5, view=lambda: Text("hi"), on_tick=lambda: calls.append(1), tick_interval=10.0)
+    for _ in range(5):
+        app.step()
+    assert calls == [1]
+
+
+def test_on_tick_with_no_registered_handler_never_runs():
+    """`tick_interval` with no `on_tick` is a no-op: nothing is registered
+    with the underlying `QuiApp` at all, so a step costs nothing extra."""
+    app = App(20, 5, view=lambda: Text("hi"), tick_interval=0.01)
+    assert app.step() is True
+
+
+def test_harness_tick_fires_on_tick_exactly_n_times_with_no_real_sleep():
+    """`Harness.tick(n)` advances a virtual clock by `n` whole
+    `tick_interval`s and steps once per advance, so `on_tick` runs exactly
+    `n` times -- the deterministic way a toast's countdown/an export's
+    progress bar/a spinner's frame is tested."""
+    from quadraui.testing import harness
+
+    state = {"n": 0}
+
+    def view():
+        return Text(f"n={state['n']}")
+
+    def on_tick():
+        state["n"] += 1
+
+    app = App(20, 5, view=view, on_tick=on_tick, tick_interval=0.1)
+    h = harness(app)
+    assert state["n"] == 0
+    h.tick(3)
+    assert state["n"] == 3
+    h.assert_text("n=3")
+
+
+def test_harness_tick_raises_without_a_registered_on_tick():
+    """`Harness.tick` needs a tick throttle to advance; an `App` built with
+    no `on_tick` has none, so this raises rather than silently stepping
+    with nothing to fire."""
+    from quadraui.testing import harness
+
+    app = App(20, 5, view=lambda: Text("hi"))
+    h = harness(app)
+    with pytest.raises(TypeError, match="on_tick"):
+        h.tick(1)
+
+
+def test_on_tick_can_quit_the_app():
+    """`quit()` called from inside `on_tick` ends the run, the same as from
+    any other node callback -- `on_tick`'s own return value is ignored."""
+    from quadraui.testing import harness
+
+    state = {"n": 0}
+    app = None
+
+    def on_tick():
+        state["n"] += 1
+        if state["n"] >= 2:
+            app.quit()
+
+    app = App(20, 5, view=lambda: Text(f"n={state['n']}"), on_tick=on_tick, tick_interval=0.1)
+    h = harness(app)
+    running = h.tick(5)
+    assert running is False
+    assert state["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_async_def_on_tick_is_scheduled_and_mutates_before_drain_returns():
+    """An `async def` `on_tick` runs through the same scheduling
+    `_invoke_callback` gives any other node callback: its mutation is
+    visible once `drain()` returns, not necessarily by the time `step()`
+    that triggered it does."""
+    state = {"n": 0}
+
+    async def on_tick():
+        await asyncio.sleep(0)
+        state["n"] += 1
+
+    app = App(20, 5, view=lambda: Text(f"n={state['n']}"), on_tick=on_tick, tick_interval=0.05)
+    app.set_test_clock_ms(1000.0)
+    app.step()
+    assert await app.drain()
+    assert state["n"] == 1

@@ -332,6 +332,34 @@ test("a toolbar reports its buttons", () => {
   assert.throws(() => toolbar.button("Close"), /no toolbar button/);
 });
 
+// --- timing ------------------------------------------------------------------
+
+test("Harness.tick advances time-driven state with no real sleep", () => {
+  // `h.tick(n)` fires `onTick` exactly `n` times by advancing a virtual
+  // clock, not by sleeping -- a toast-style countdown reaches zero after
+  // enough ticks, deterministically.
+  const state = { remaining: 3 };
+  const app = new App(30, 4, {
+    view: () => TextDisplay([line(`remaining ${state.remaining}`)], { id: "t:out" }),
+    onTick: () => {
+      if (state.remaining > 0) {
+        state.remaining -= 1;
+      }
+    },
+    tickInterval: 0.1,
+  });
+  const h = harness(app);
+  h.assertText("remaining 3");
+  h.tick(3);
+  h.assertText("remaining 0");
+});
+
+test("Harness.tick on an app with no onTick is refused", () => {
+  const app = new App(30, 4, { view: () => TextDisplay([line("hi")], { id: "t:out" }) });
+  const h = harness(app);
+  assert.throws(() => h.tick(1), /onTick/);
+});
+
 // --- wrapping a plain QuiApp ---------------------------------------------------
 
 test("a plain QuiApp is driven through the same API", () => {
