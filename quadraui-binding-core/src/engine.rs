@@ -60,13 +60,8 @@ struct LayoutContent {
     /// The subtree itself, laid out and painted fresh every frame through
     /// [`crate::render::paint_layout`] — the same function a binding's own
     /// render-callback path uses for its main tree — instead of a bespoke
-    /// per-overlay-kind renderer. `RefCell`-wrapped (rather than a plain
-    /// field, like every other binding-facing piece of engine state that
-    /// only ever changes through a dedicated method) so
-    /// [`InteractionEngine::set_layout_dialog_content`]/
-    /// [`InteractionEngine::set_popover_content`] can replace it from a
-    /// binding's `AppLogic::render` path, which only ever gets `&self` —
-    /// see [`InteractionEngine::set_layout_dialog_content`]'s own doc.
+    /// per-overlay-kind renderer. A `RefCell` so a render path holding
+    /// only `&self` can replace it.
     node: RefCell<LayoutNode>,
     /// This engine's own record of what that call most recently painted,
     /// mirroring [`InteractionEngine::hit_map`] but scoped to this one
@@ -2156,17 +2151,7 @@ impl InteractionEngine {
     /// Replaces an open layout dialog's subtree with `content`, keeping
     /// each leaf's stored interaction state alive — the dialog counterpart of
     /// [`Self::set_popover_content`]. Returns whether one was open.
-    ///
-    /// Takes `&self`, not `&mut self`, unlike [`Self::set_popover_content`]:
-    /// [`LayoutContent::node`] is `RefCell`-wrapped precisely so this can be
-    /// called from a binding's `AppLogic::render` path — e.g.
-    /// `quadraui_py`/`quadraui_node`'s `App.show_dialog`, which re-walks
-    /// `content` into a fresh wire tree on every render so a typed node's
-    /// own callbacks keep registering, then pushes that wire here through
-    /// [`DeferredAction::SetLayoutDialogContent`] (applied immediately from
-    /// the binding's own render pass, not deferred to the next dispatch —
-    /// see its own doc) — which only ever has `&self` access to the engine,
-    /// never `&mut`.
+    /// Takes `&self` so a binding's render pass can push re-walked content.
     pub fn set_layout_dialog_content(&self, content: LayoutNode) -> bool {
         match self.overlays.iter().find_map(|o| match o {
             Overlay::LayoutDialog(embedded) => Some(embedded),
