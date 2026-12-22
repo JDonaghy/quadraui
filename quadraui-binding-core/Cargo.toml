@@ -38,6 +38,21 @@ descriptor decode and a callback boundary around this engine.\
 """
 
 [features]
+# Default-on: every existing consumer (`quadraui-py`, `quadraui-node`)
+# builds this crate with its defaults, so dropping this would be a
+# behaviour change for both with no opt-in on their part. Forwards
+# `quadraui`'s `tui` + `tui-images` (cell renderer plus native platform
+# services — see `quadraui/Cargo.toml`'s `tui` feature) and turns on this
+# crate's own `ratatui` dependency, which `scripted.rs`'s
+# `ScriptedPrimitive::paint_cells` names directly. A consumer that wants
+# this crate on a target none of that compiles for (quadraui#3661:
+# `wasm32-unknown-unknown`, where `arboard`/`trash` don't build) depends
+# on this crate with `default-features = false` instead — `host.rs`'s
+# `TuiDriver`-backed `ErasedShellDriver` impl and `scripted.rs`'s
+# `paint_cells` override are the only two production call sites gated on
+# this, everything else in this crate is already backend-neutral.
+default = ["tui"]
+tui = ["quadraui/tui", "quadraui/tui-images", "dep:ratatui"]
 # Gate `host::NativeExitPolicy`'s own `run_native`-style exit-policy
 # downgrade, which needs to know which native runner a binding is wrapping
 # (see that type's own doc). Forward to `quadraui`'s own same-named feature
@@ -52,13 +67,12 @@ win = ["quadraui/win"]
 schema = ["quadraui/schema", "dep:schemars"]
 
 [dependencies]
-# `tui` is unconditional for the same reason `quadraui-py` pulls it in
-# unconditionally: this crate's render/paint path drives `quadraui::Backend`
-# directly and has no language-specific feature of its own to gate it behind.
-# `tui-images` is unconditional too: it compiles in the image decoder the
-# TUI `image` leaf needs to paint Kitty graphics or the half-block mosaic
-# instead of its `fallback_text`, so every binding built on this crate
-# (wheel, addon) gets real images on a capable terminal.
+# `default-features = false`: which of `quadraui`'s own features this
+# crate turns on is this crate's own `tui` feature's job (see the
+# `[features]` table above), not a hardcoded list here — the whole point
+# of that feature existing is to let a consumer drop `tui`/`tui-images`
+# (and the native platform-service crates they pull in) for a target that
+# can't build them.
 # `version` alongside `path` is required now that this crate itself
 # publishes to crates.io: `cargo publish`'s own verify build (and any real
 # consumer outside this workspace) resolves this dependency off the
@@ -69,14 +83,15 @@ schema = ["quadraui/schema", "dep:schemars"]
 # together on a minor release, and `scripts/release_decide.py
 # check-binding-versions` fails the bump PR if this line ever drifts from
 # the other two.
-quadraui = { path = "../quadraui", version = "0.23", features = ["tui", "tui-images"] }
+quadraui = { path = "../quadraui", version = "0.23", default-features = false }
+# Optional, pulled in by this crate's own `tui` feature:
 # `ScriptedPrimitive::paint_cells` (`scripted.rs`) names
 # `ratatui::buffer::Buffer` by type, the exact signature
 # `quadraui::primitive::Primitive::paint_cells` takes — same version as
 # `quadraui/Cargo.toml`'s own `ratatui` so Cargo's workspace-wide resolver
 # unifies both into one dependency graph entry; a mismatched version would
 # make the two crates' `Buffer` types distinct and fail to type-check.
-ratatui = "0.30"
+ratatui = { version = "0.30", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 # The decode medium for every entry point in `wire.rs` (via `wire::materialize`,
 # a `serde_json::Value`-producing `Visitor` with two deltas from `Value`'s own

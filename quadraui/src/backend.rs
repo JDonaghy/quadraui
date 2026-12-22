@@ -4105,10 +4105,20 @@ pub trait SecretStore {
 /// process-wide keyring state of its own to cache — every call opens a
 /// fresh `Entry` for exactly the `service`/`account` pair it was asked
 /// for.
-#[cfg(any(feature = "tui", feature = "gtk", feature = "macos", feature = "win"))]
+#[cfg(any(
+    feature = "native-services",
+    feature = "gtk",
+    feature = "macos",
+    feature = "win"
+))]
 struct KeyringSecretStore;
 
-#[cfg(any(feature = "tui", feature = "gtk", feature = "macos", feature = "win"))]
+#[cfg(any(
+    feature = "native-services",
+    feature = "gtk",
+    feature = "macos",
+    feature = "win"
+))]
 impl SecretStore for KeyringSecretStore {
     fn get(&self, service: &str, account: &str) -> ServiceResult<Option<String>> {
         let entry = keyring::Entry::new(service, account).map_err(keyring_error_to_backend)?;
@@ -4137,7 +4147,12 @@ impl SecretStore for KeyringSecretStore {
 /// [`BackendError::PlatformFailure`] with the `Display` text as context;
 /// [`keyring::Error::NoEntry`] is handled separately by
 /// [`KeyringSecretStore::get`] before it would ever reach here.
-#[cfg(any(feature = "tui", feature = "gtk", feature = "macos", feature = "win"))]
+#[cfg(any(
+    feature = "native-services",
+    feature = "gtk",
+    feature = "macos",
+    feature = "win"
+))]
 fn keyring_error_to_backend(e: keyring::Error) -> BackendError {
     BackendError::PlatformFailure {
         context: format!("keyring: {e}"),
@@ -4145,17 +4160,29 @@ fn keyring_error_to_backend(e: keyring::Error) -> BackendError {
 }
 
 /// `SecretStore` fallback for a build with none of the
-/// `tui`/`gtk`/`macos`/`win` features enabled — the `keyring` crate isn't
-/// even a dependency in that configuration (see its Cargo.toml gate), so
-/// there is no store to reach; every method honestly reports
+/// `native-services`/`gtk`/`macos`/`win` features enabled — the `keyring`
+/// crate isn't even a dependency in that configuration (see its
+/// Cargo.toml gate; `tui` reaches `keyring` only through
+/// `native-services`, so disabling that feature on its own drops this
+/// too), so there is no store to reach; every method honestly reports
 /// [`BackendError::Unsupported`] rather than the crate failing to build
 /// at all. See [`PlatformServices::secret_store`]'s doc for why a bare,
 /// feature-less `cargo check -p quadraui` must still compile this trait's
 /// default method.
-#[cfg(not(any(feature = "tui", feature = "gtk", feature = "macos", feature = "win")))]
+#[cfg(not(any(
+    feature = "native-services",
+    feature = "gtk",
+    feature = "macos",
+    feature = "win"
+)))]
 struct KeyringSecretStore;
 
-#[cfg(not(any(feature = "tui", feature = "gtk", feature = "macos", feature = "win")))]
+#[cfg(not(any(
+    feature = "native-services",
+    feature = "gtk",
+    feature = "macos",
+    feature = "win"
+)))]
 impl SecretStore for KeyringSecretStore {
     fn get(&self, _service: &str, _account: &str) -> ServiceResult<Option<String>> {
         Err(BackendError::Unsupported)
@@ -5132,7 +5159,12 @@ mod clipboard_default_tests {
 /// failures.
 #[cfg(all(
     test,
-    any(feature = "tui", feature = "gtk", feature = "macos", feature = "win")
+    any(
+        feature = "native-services",
+        feature = "gtk",
+        feature = "macos",
+        feature = "win"
+    )
 ))]
 mod secret_store_tests {
     use super::*;
@@ -5270,13 +5302,18 @@ mod secret_store_tests {
 }
 
 /// [`KeyringSecretStore`]'s fallback for a build with none of the
-/// `tui`/`gtk`/`macos`/`win` features enabled — see that variant's own
-/// doc. Exercised by `cargo test --no-default-features` (not part of
+/// `native-services`/`gtk`/`macos`/`win` features enabled — see that
+/// variant's own doc. Exercised by `cargo test --no-default-features` (not part of
 /// this crate's CI quality gate, which always enables at least `tui`,
 /// but still a real, buildable configuration this crate supports).
 #[cfg(all(
     test,
-    not(any(feature = "tui", feature = "gtk", feature = "macos", feature = "win"))
+    not(any(
+        feature = "native-services",
+        feature = "gtk",
+        feature = "macos",
+        feature = "win"
+    ))
 ))]
 mod secret_store_unsupported_tests {
     use super::*;
