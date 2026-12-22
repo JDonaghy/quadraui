@@ -84,6 +84,9 @@ jobs:
       # diff happens to be bump-shaped too — see `ci.yml`'s `bump-shape`
       # job for why a promotion PR must never skip real checks.
       is_bump: ${{ github.base_ref != 'main' && steps.detect.outputs.bump_shape }}
+      # The platform list `build` runs on this PR. Empty on a non-PR event,
+      # where `build` falls back to all three.
+      platforms: ${{ steps.legs.outputs.platforms }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -94,10 +97,24 @@ jobs:
           python3 tools/changelog_check.py --print-bump-shape \
             "${{ github.event.pull_request.base.sha }}" \
             "${{ github.event.pull_request.head.sha }}"
+      # GitHub's hosted macOS arm64 pool regularly fails to assign a runner
+      # at all ("not acquired by Runner of type hosted"), which leaves a PR
+      # unmergeable until someone reruns it. A PR into `develop` therefore
+      # skips the `darwin-arm64` leg; every `develop`/`main` push and every
+      # promotion PR into `main` still runs it, so a macOS addon break
+      # surfaces on the post-merge `develop` run and blocks the promotion.
+      - name: Pick platform legs
+        id: legs
+        run: |
+          if [ "${{ github.base_ref }}" = main ]; then
+            echo 'platforms=["linux-x64-gnu","darwin-arm64","win32-x64-msvc"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'platforms=["linux-x64-gnu","win32-x64-msvc"]' >> "$GITHUB_OUTPUT"
+          fi
 
   build:
     name: npm test (plain build) + npm pack (${{ matrix.platform }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.platform == 'darwin-arm64' && 'macos-latest' || (matrix.platform == 'win32-x64-msvc' && 'windows-latest' || 'ubuntu-latest') }}
     needs: bump-shape
     # Skipped on a bump-shaped PR — see `bump-shape`'s own comment above.
     # `!cancelled()` is load-bearing: without it, the default `if:
@@ -110,37 +127,34 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # No native feature on this leg's own build -- it stays
-          # headless/TUI-only, same as it always has, so every step below
-          # keeps testing exactly that addon. The GTK-enabled sibling
-          # addon (`gtk-ext` feature) is built and smoke-tested
-          # separately, after this leg's own `npm test`/examples steps,
-          # by the steps below gated on `matrix.platform ==
-          # 'linux-x64-gnu'` -- seeing both `.node` files on disk at once
-          # only matters to `pack_smoke.ts` (packs whichever it finds),
-          # never to `npm test`'s own default-concurrency run, which races
-          # many real GTK app registrations against each other on one
-          # display if the GTK addon is already present when it starts.
-          # That step's own `QUADRAUI_DISABLE_GTK=1` (see `js/index.ts`'s
-          # `loadNative()` doc) is a second, redundant guard against the
-          # same hazard, for if this ordering ever changes.
-          - os: ubuntu-latest
-            platform: linux-x64-gnu
-          # Mirrors `quadraui-node-release.yml`'s own `darwin-arm64` leg:
-          # `--features macos` is what makes `startNative` open a real
-          # AppKit window instead of raising `NoNativeBackendError`, so a
-          # broken `macos` build fails here before that release workflow
-          # ever builds it again for real.
-          - os: macos-latest
-            platform: darwin-arm64
-            build_args: --features macos
-          # Mirrors `quadraui-node-release.yml`'s own `win32-x64-msvc` leg --
-          # same reasoning as the `macos` leg above, for the Direct2D/
-          # DirectWrite backend.
-          - os: windows-latest
-            platform: win32-x64-msvc
-            build_args: --features win
+        # The platform list comes from `bump-shape`'s `platforms` on a PR.
+        # Each leg's runner (`runs-on` above) and native feature
+        # (`BUILD_ARGS` below) are derived from `matrix.platform` rather
+        # than attached with `include:`, because an `include:` entry for a
+        # platform missing from this list would add it back as a new leg.
+        #
+        # - `linux-x64-gnu` builds with no native feature, so every step
+        #   below tests the headless/TUI-only addon. The GTK-enabled sibling
+        #   addon (`gtk-ext` feature) is built and smoke-tested separately,
+        #   after this leg's own `npm test`/examples steps, by the steps
+        #   gated on `matrix.platform == 'linux-x64-gnu'`. Seeing both
+        #   `.node` files on disk at once only matters to `pack_smoke.ts`
+        #   (packs whichever it finds), never to `npm test`'s own
+        #   default-concurrency run, which races many real GTK app
+        #   registrations against each other on one display if the GTK
+        #   addon is already present when it starts. That step's own
+        #   `QUADRAUI_DISABLE_GTK=1` (see `js/index.ts`'s `loadNative()`
+        #   doc) is a second, redundant guard against the same hazard.
+        # - `darwin-arm64` mirrors `quadraui-node-release.yml`'s own leg:
+        #   `--features macos` is what makes `startNative` open a real
+        #   AppKit window instead of raising `NoNativeBackendError`, so a
+        #   broken `macos` build fails here before that release workflow
+        #   builds it again for real.
+        # - `win32-x64-msvc` mirrors the release workflow's leg the same
+        #   way, for the Direct2D/DirectWrite backend (`--features win`).
+        platform: ${{ fromJSON(needs.bump-shape.outputs.platforms || '["linux-x64-gnu","darwin-arm64","win32-x64-msvc"]') }}
+    env:
+      BUILD_ARGS: ${{ matrix.platform == 'darwin-arm64' && '--features macos' || (matrix.platform == 'win32-x64-msvc' && '--features win' || '') }}
     defaults:
       run:
         working-directory: quadraui-node
@@ -156,7 +170,7 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
       - name: Build the native addon (plain/debug build)
-        run: npm run build:debug -- ${{ matrix.build_args }}
+        run: npm run build:debug -- ${{ env.BUILD_ARGS }}
       - name: Compile js/ to dist/
         run: npm run build:dist
       - name: Type-check examples (tsc --strict --noEmit)

@@ -95,22 +95,17 @@ jobs:
             "${{ github.event.pull_request.head.sha }}"
       # GitHub's hosted macOS arm64 pool regularly fails to assign a runner
       # at all ("not acquired by Runner of type hosted"), which leaves a PR
-      # unmergeable until someone reruns it. A PR therefore builds the
-      # macOS wheel only when it changes the Python binding itself
-      # (`quadraui-py`, `quadraui-binding-core`, or this workflow). A
-      # `quadraui/src` change is compiled for macOS by the Test stage on a
-      # Mac before review, and every `develop`/`main` push and every
-      # promotion PR into `main` still builds every wheel.
+      # unmergeable until someone reruns it. A PR into `develop` therefore
+      # never builds the macOS wheel: the Test stage compiles `quadraui-py`
+      # with `--features macos` on a Mac before review, and every
+      # `develop`/`main` push and every promotion PR into `main` still
+      # builds every wheel, so a macOS packaging break surfaces on the
+      # post-merge `develop` run and blocks the promotion.
       - name: Pick wheel OS legs
         id: legs
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           all='["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest"]'
-          if [ "${{ github.base_ref }}" = main ] \
-            || git diff --name-only "$BASE...$HEAD" \
-              | grep -qE '^(quadraui-py/|quadraui-binding-core/|\.github/workflows/quadraui-py-wheels\.yml$)'; then
+          if [ "${{ github.base_ref }}" = main ]; then
             echo "wheel_os=$all" >> "$GITHUB_OUTPUT"
           else
             echo 'wheel_os=["ubuntu-latest","ubuntu-24.04-arm","windows-latest"]' >> "$GITHUB_OUTPUT"
