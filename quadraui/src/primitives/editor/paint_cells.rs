@@ -1231,4 +1231,43 @@ mod tests {
         assert_eq!(buf[(3, 0)].fg, qc(theme.annotation_fg));
         assert_eq!(buf[(4, 0)].symbol(), "i");
     }
+
+    /// `EditorLine::gutter_text` carries the bare, right-justified line
+    /// number — no trailing space — and `Editor::gutter_char_width` alone
+    /// reserves the one-column gap before the text area. Pins the TUI
+    /// side of the contract the pixel painter's `paint_gutter_row` (in
+    /// `paint_pixels`) shares: the gap comes from `gutter_char_width`,
+    /// never from a space character baked into `gutter_text`.
+    #[test]
+    fn gutter_text_bare_number_leaves_the_gap_column_blank() {
+        let mut line = decorated_line(0, 0);
+        line.raw_text = "x".into();
+        line.diagnostics.clear();
+        line.spell_errors.clear();
+        line.indent_guides.clear();
+        line.colorcolumns.clear();
+        line.gutter_text = "2".into();
+        let mut editor = test_editor(vec![line], vec![]);
+        editor.gutter_char_width = 2;
+        let theme = Theme::default();
+        let mut buf = Buffer::empty(RtRect::new(0, 0, 20, 5));
+        let _ = paint_editor(&mut buf, RtRect::new(0, 0, 20, 5), &editor, &theme);
+
+        assert_eq!(
+            buf[(0, 0)].symbol(),
+            "2",
+            "the digit lands in the gutter's first column"
+        );
+        assert_eq!(
+            buf[(1, 0)].symbol(),
+            " ",
+            "the gap column stays blank from the background wash, not a literal \
+             trailing space written by gutter_text"
+        );
+        assert_eq!(
+            buf[(2, 0)].symbol(),
+            "x",
+            "text starts right after gutter_char_width columns"
+        );
+    }
 }

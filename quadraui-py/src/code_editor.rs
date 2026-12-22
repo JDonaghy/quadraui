@@ -478,6 +478,6 @@ mod tests {
         assert!(handle.line_numbers());
         let shown = handle.widget.descriptor(Rect::default());
         assert_eq!(shown.gutter_char_width, 2);
-        assert_eq!(shown.lines[1].gutter_text, "2 ");
+        assert_eq!(shown.lines[1].gutter_text, "2");
     }
 }

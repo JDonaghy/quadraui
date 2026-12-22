@@ -2063,8 +2063,11 @@ impl EditorWidget {
 
         EditorLine {
             raw_text: segment_text,
+            // No trailing space: the pixel painter right-aligns this
+            // inside `gutter_char_width` and keeps its own one-column gap
+            // (`Editor::gutter_text` doc, `paint_pixels::paint_gutter_row`).
             gutter_text: if self.line_numbers && !is_wrap_continuation {
-                format!("{:>digits$} ", row.line + 1)
+                format!("{:>digits$}", row.line + 1)
             } else {
                 String::new()
             },
@@ -2452,7 +2455,7 @@ mod tests {
         let d = ed.descriptor(Rect::default());
         assert_eq!(d.lines.len(), 2);
         assert_eq!(d.lines[1].raw_text, "two");
-        assert_eq!(d.lines[1].gutter_text, "2 ");
+        assert_eq!(d.lines[1].gutter_text, "2");
         assert_eq!(d.gutter_char_width, 2);
         let cursor = d.cursor.expect("cursor");
         assert_eq!((cursor.pos.view_line, cursor.pos.col), (0, 0));
@@ -2465,7 +2468,7 @@ mod tests {
         let mut ed = EditorWidget::vscode("e", "one\ntwo");
         assert!(ed.line_numbers());
         let shown = ed.descriptor(Rect::default());
-        assert_eq!(shown.lines[1].gutter_text, "2 ");
+        assert_eq!(shown.lines[1].gutter_text, "2");
         assert_eq!(shown.gutter_char_width, 2);
 
         ed.set_line_numbers(false);
@@ -2476,7 +2479,7 @@ mod tests {
 
         ed.set_line_numbers(true);
         let again = ed.descriptor(Rect::default());
-        assert_eq!(again.lines[0].gutter_text, "1 ");
+        assert_eq!(again.lines[0].gutter_text, "1");
         assert_eq!(again.gutter_char_width, 2);
     }
 
