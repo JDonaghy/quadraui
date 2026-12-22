@@ -267,7 +267,9 @@ where
         .map_err(|err| DecodeError::borrow(what, format!("invalid descriptor: {err}")))
 }
 
-pub use deferred::{apply_deferred_action, DeferredAction, DeferredError};
+pub use deferred::{
+    apply_deferred_action, apply_pending_layout_dialog_content, DeferredAction, DeferredError,
+};
 pub use deferred::{
     decode_overlay, overlay_anchor_from_value, ContextMenuOverlayDescriptor,
     MessageDialogOverlayDescriptor, OVERLAY_KINDS,

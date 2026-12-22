@@ -216,6 +216,27 @@ impl QuiAppActions {
             .push_back(DeferredAction::DismissOverlay(id));
         Ok(())
     }
+
+    /// Queues a [`DeferredAction::SetLayoutDialogContent`] -- a fresh
+    /// content subtree for the `"layout_dialog"` overlay [`QuiApp::show_overlay`]
+    /// already opened, the same `"content"`-key shape (not wrapped in a
+    /// `"dialog"`/`"content"` descriptor). Unlike every other method here,
+    /// a binding's own render pass (not just its event handler) is meant
+    /// to call this on every render while the dialog stays open -- the
+    /// engine applies it immediately, before painting, when drained from
+    /// there (via `apply_pending_layout_dialog_content`), rather than
+    /// waiting a whole dispatch like every other queued action; see
+    /// `App.showDialog`'s own doc.
+    #[napi(js_name = "setLayoutDialogContent")]
+    pub fn set_layout_dialog_content(&self, content: Unknown) -> Result<()> {
+        let value = to_descriptor_value(content).map_err(|detail| {
+            invalid_descriptor_error(format!("setLayoutDialogContent: {detail}"))
+        })?;
+        self.queue
+            .borrow_mut()
+            .push_back(DeferredAction::SetLayoutDialogContent(value));
+        Ok(())
+    }
 }
 
 impl QuiApp {
