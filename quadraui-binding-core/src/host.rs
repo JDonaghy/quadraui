@@ -39,10 +39,17 @@ use quadraui::compose::HoverTooltipTracker;
 #[cfg(feature = "tui")]
 use quadraui::tui::testing::TuiDriver;
 use quadraui::Rect;
+// `AppLogic` is a production-code use only on `NativeExitPolicy`'s own
+// `impl AppLogic` (`gtk`/`macos`/`win`) and `ErasedShellDriver for
+// TuiDriver<A>` (`tui`) — with every backend feature off, nothing in
+// this module names it outside `#[cfg(test)]`'s own mock `AppLogic`
+// impls.
+#[cfg(any(feature = "gtk", feature = "macos", feature = "win", feature = "tui"))]
+use quadraui::AppLogic;
 use quadraui::{
-    mouse_down, mouse_up, Accelerator, AcceleratorId, AppLogic, Backend, Button, Decoration, Key,
-    Modifiers, MouseButton, Reaction, Split, SplitMeasure, Style, StyledSpan, TextDisplay,
-    TextDisplayLine, Theme, Tooltip, UiEvent, WidgetId,
+    mouse_down, mouse_up, Accelerator, AcceleratorId, Backend, Button, Decoration, Key, Modifiers,
+    MouseButton, Reaction, Split, SplitMeasure, Style, StyledSpan, TextDisplay, TextDisplayLine,
+    Theme, Tooltip, UiEvent, WidgetId,
 };
 
 use crate::engine::InteractionEngine;
