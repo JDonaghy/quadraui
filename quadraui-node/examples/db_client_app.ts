@@ -74,18 +74,17 @@
 //     `Editor` on the next render, the same way `CellGrid`'s in-progress
 //     edit is host state. This app's `_onKey` does exactly that for the
 //     SQL editor.
-//  2. The App/nodes.ts layer has no `Dialog`/`Popover` node and no
-//     sanctioned way to route a `Form`'s per-field callbacks through
-//     `actions.showOverlay("layout_dialog", ...)` (that overlay's content
-//     must already be a built wire tree, and nothing walks a `Form` node's
-//     `extraCallbacks` into `App._registry` for you). Settings and the
-//     Palette are each a second full pane the gear button / Ctrl+K swap
-//     the body to -- the same shape `examples/settings_app.ts` already
-//     uses for an inline settings form, not a floating modal. The
-//     Settings/Palette *fields* are the real ready-tier (or, for Palette,
-//     hand-built-leaf) capability under test here; the container is
-//     deliberately the plain, fully-supported shape instead of an
-//     unsupported one.
+//  2. New Connection is a real floating modal, via `App.showDialog` (its
+//     content walked through the same callback-registration pass as the
+//     main tree on every render, so the `Form`'s per-field callbacks and
+//     the footer `Connect`/`Cancel` `Button`s dispatch exactly like they
+//     would in the main tree). Settings and the Palette stay a second
+//     full pane the gear button / Ctrl+K swap the body to instead -- the
+//     same shape `examples/settings_app.ts` already uses for an inline
+//     settings form: neither needs a modal's focus trap (each already
+//     owns the whole screen while open), so the plain body-swap shape
+//     already in use for every other pane here is deliberately left in
+//     place rather than migrated too.
 //  3. `CommandCenterActivated`/the raw `Palette` event both arrive as
 //     plain top-level `UiEvent` keys (confirmed in `js/wire.d.ts`), the
 //     same as `ContextMenuItemActivated` already handled below -- neither
@@ -125,6 +124,7 @@ const {
   Button,
   Column,
   ComboBox,
+  Component,
   DropdownField,
   Editor,
   Form,
@@ -204,6 +204,27 @@ function rawLeaf(
   };
   if (fixedSize !== undefined) return { ...node, layout: { size: { Fixed: fixedSize } } };
   return contentSized ? { ...node, layout: { size: "Content" } } : node;
+}
+
+// `App.showDialog` re-walks its stored `content` on every render but never
+// re-invokes a plain builder function to get a fresh tree -- only a
+// `Component`'s own `view()` gets called again each time. Wrapping a
+// builder closure in this `Component` is what gives `_newConnectionLeaf`'s
+// dialog the same freshness `_view()` already gives every other
+// swapped-body pane in this file: the New Connection form rebuilt from
+// `this.newConn`'s current fields, not a one-shot snapshot taken at
+// `showDialog`'s own call.
+class DialogView extends Component {
+  private readonly render: () => Renderable;
+
+  constructor(render: () => Renderable) {
+    super();
+    this.render = render;
+  }
+
+  view(): Renderable {
+    return this.render();
+  }
 }
 
 // --- design tokens, matching the Electron reference + the Rust port's own
@@ -1293,13 +1314,19 @@ class DbClientApp {
     this.message = "formatted SQL";
   }
 
-  // --- new connection pane (the Rust port's dialog; this App layer has no
-  // Dialog node, so it swaps the body like Settings does) -------------------
+  // --- new connection pane: the Rust port's dialog, a real floating modal
+  // here too (`App.showDialog`), rather than a body swap. -------------------
 
   private _openNewConnection(): void {
     this._closeAllPanes();
     this.newConn = defaultNewConn();
     this.newConnOpen = true;
+    this.app.showDialog(new DialogView(() => this._newConnectionLeaf()), { title: "New connection" });
+  }
+
+  private _cancelNewConnection(): void {
+    this.newConnOpen = false;
+    this.app.closeDialog();
   }
 
   private _connectNewConnection(): void {
@@ -1314,6 +1341,7 @@ class DbClientApp {
       `${d.name.trim()} (${type} ${user === "" ? "" : `${user}@`}${d.host.trim()}:${Math.round(d.port)}` +
       `${d.ssl ? ", SSL" : ""}${d.password === "" ? "" : ", auth"})`;
     this.newConnOpen = false;
+    this.app.closeDialog();
     this.connections = [...this.connections, { name: label, connType: type, schema: "public", tables: [], ssl: d.ssl }];
     this._selectConnection(label);
   }
@@ -1364,7 +1392,7 @@ class DbClientApp {
     const buttons = Row(
       [
         Button("Connect", { id: "db:newconn:connect", size: "content", onClick: () => this._connectNewConnection() }),
-        Button("Cancel", { id: "db:newconn:cancel", size: "content", onClick: () => (this.newConnOpen = false) }),
+        Button("Cancel", { id: "db:newconn:cancel", size: "content", onClick: () => this._cancelNewConnection() }),
       ],
       { size: "content" },
     );
@@ -2356,8 +2384,6 @@ class DbClientApp {
     let body: Renderable;
     if (this.paletteOpen) {
       body = this._paletteLeaf();
-    } else if (this.newConnOpen) {
-      body = this._newConnectionLeaf();
     } else if (this.settingsOpen) {
       body = this._settingsLeaf();
     } else if (this.schemaDiffOpen) {

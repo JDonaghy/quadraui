@@ -930,6 +930,89 @@ test("showDialog opened from inside a Button onClick", () => {
   assert.ok(app.screenContains("New Connection"));
 });
 
+class ValidatedName extends Component {
+  // A dialog's own content: a validation line derived from this
+  // component's current state, which only `TextInputField`'s `onChange`
+  // ever mutates -- re-evaluated by `App._renderOnce`'s dialog-content
+  // branch on every render, which also pushes the resulting wire onto
+  // what the overlay actually paints (`setLayoutDialogContent`), not
+  // just into the callback registry.
+  initialState() {
+    return { name: "" };
+  }
+  view(state: Record<string, unknown>) {
+    const rows = [
+      Form(
+        [
+          TextInputField("Name", state.name as string, {
+            id: "f:name",
+            onChange: (value: string) => {
+              state.name = value;
+            },
+          }),
+        ],
+        { focusedField: "f:name" },
+      ),
+    ];
+    if (!state.name) {
+      rows.push(Text("Name is required", { id: "t:error" }));
+    }
+    return Column(rows);
+  }
+}
+
+test("showDialog content repaints live as app state changes", () => {
+  // The painted overlay, not just the callback registry, must track a
+  // later render's content: a validation line the dialog itself derives
+  // from a field's current value has to disappear from the screen the
+  // moment that field's onChange fires, with the dialog never closed and
+  // reopened.
+  const app = new App(40, 20, { view: () => TextDisplay([], { id: "t:text" }) });
+  app.showDialog(new ValidatedName(), { title: "New Connection" });
+  app.step();
+  assert.ok(app.screenContains("Name is required"));
+
+  app.pushKeyEvent("h".charCodeAt(0));
+  app.step();
+  assert.ok(!app.screenContains("Name is required"));
+});
+
+test("confirm opened over showDialog resolves and closeDialog is a no-op", async () => {
+  // `confirm` opened while a `showDialog` dialog is still open closes
+  // that layout dialog on the engine side already (see
+  // `InteractionEngine::open_message_dialog`'s own doc); `App` must
+  // track that so a later `closeDialog()` call no-ops instead of
+  // silently stealing the confirm's own pending resolve -- and so the
+  // confirm's promise still settles.
+  const closed: string[] = [];
+  const app = new App(40, 20, { view: () => TextDisplay([], { id: "t:text" }) });
+  app.showDialog(Form([TextInputField("Name", "", { id: "f:name" })]), {
+    title: "New Connection",
+    onClose: (id: string) => closed.push(id),
+  });
+  app.step();
+  assert.ok(app.screenContains("New Connection"));
+
+  const pending = app.confirm("Unsaved changes", "Do you want to save?", [
+    { id: "save", label: "Save", is_default: true },
+    { id: "discard", label: "Discard" },
+    { id: "cancel", label: "Cancel", is_cancel: true },
+  ]);
+  app.step();
+  assert.ok(app.screenContains("Save"));
+
+  // The open dialog is now the confirm, not the showDialog content --
+  // closeDialog() must no-op rather than clear the confirm's own pending
+  // resolve.
+  app.closeDialog();
+  assert.deepEqual(closed, []);
+  assert.ok(app.screenContains("Save"));
+
+  clickText(app, "Discard");
+  assert.equal(await pending, "discard");
+  assert.deepEqual(closed, []);
+});
+
 test("an unmatched event falls through to onEvent", () => {
   const seen: unknown[] = [];
   const { keyName } = require("@quadraui/node/app");

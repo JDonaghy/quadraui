@@ -1060,6 +1060,95 @@ def test_show_dialog_opened_from_inside_a_button_on_click():
     assert app.screen_contains("New Connection")
 
 
+class _ValidatedName(Component):
+    """A dialog's own content: a validation line derived from this
+    component's current state, which only `TextInputField`'s `on_change`
+    ever mutates -- re-evaluated by `App._render_once`'s dialog-content
+    branch on every render, which also pushes the resulting wire onto
+    what the overlay actually paints (`set_layout_dialog_content`), not
+    just into the callback registry."""
+
+    def initial_state(self):
+        return {"name": ""}
+
+    def view(self, state):
+        rows = [
+            Form(
+                [
+                    TextInputField(
+                        state["name"],
+                        id="f:name",
+                        label="Name",
+                        on_change=lambda value: state.__setitem__("name", value),
+                    )
+                ],
+                focused_field="f:name",
+            )
+        ]
+        if not state["name"]:
+            rows.append(Text("Name is required", id="t:error"))
+        return Column(*rows)
+
+
+def test_show_dialog_content_repaints_live_as_app_state_changes():
+    """The painted overlay, not just the callback registry, must track a
+    later render's content: a validation line the dialog itself derives
+    from a field's current value has to disappear from the screen the
+    moment that field's `on_change` fires, with the dialog never closed
+    and reopened."""
+
+    def view():
+        return TextDisplay([], id="t:text")
+
+    app = App(40, 20, view=view)
+    app.show_dialog(_ValidatedName(), title="New Connection")
+    app.step()
+    assert app.screen_contains("Name is required")
+
+    app.push_key_event(ord("h"))
+    app.step()
+    assert not app.screen_contains("Name is required")
+
+
+def test_confirm_opened_over_show_dialog_resolves_and_close_dialog_is_a_noop():
+    """`confirm` opened while a `show_dialog` dialog is still open closes
+    that layout dialog on the engine side already (see
+    `InteractionEngine::open_message_dialog`'s own doc); `App` must track
+    that so a later `close_dialog()` call no-ops instead of silently
+    stealing the confirm's own pending resolve -- and so the confirm's
+    `on_resolve` still fires."""
+    resolved = []
+    closed = []
+
+    def view():
+        return TextDisplay([], id="t:text")
+
+    app = App(40, 20, view=view)
+    app.show_dialog(
+        Form([TextInputField("", id="f:name", label="Name")]),
+        title="New Connection",
+        on_close=closed.append,
+    )
+    app.step()
+    assert app.screen_contains("New Connection")
+
+    app.confirm("Unsaved changes", "Do you want to save?", _confirm_buttons(), on_resolve=resolved.append)
+    app.step()
+    assert app.screen_contains("Save")
+
+    # The open dialog is now the confirm, not the show_dialog content --
+    # close_dialog() must no-op rather than clear the confirm's own
+    # pending resolve.
+    app.close_dialog()
+    assert closed == []
+    assert resolved == []
+    assert app.screen_contains("Save")
+
+    _click_text(app, "Discard")
+    assert resolved == ["discard"]
+    assert closed == []
+
+
 # --- components -----------------------------------------------------------
 
 

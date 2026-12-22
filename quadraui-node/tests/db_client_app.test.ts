@@ -907,7 +907,10 @@ test("New Conn opens the pane; Connect adds a labelled connection and switches t
   h.dispatch({ Form: [FORM, { TextInputChanged: { id: "db:newconn:user", value: "ada" } }] });
   h.dispatch({ Form: [FORM, { RadioChanged: { id: "db:newconn:type", selected: 2 } }] });
   h.dispatch({ Form: [FORM, { NumberChanged: { id: "db:newconn:port", value: 3307 } }] });
-  h.find({ id: "db:newconn:connect" }).click();
+  // The dialog's own content, not the main tree -- `h.find`'s query walks
+  // only `app._render()`'s wire, which a `showDialog`-opened overlay never
+  // joins; a real screen-text click reaches it the same way a user would.
+  h.clickText("Connect");
   assert.equal(db.newConnOpen, false);
   assert.equal(db.connections[db.connectionIdx].name, "Prod (MySQL ada@localhost:3307)");
   h.assertText("Connected: Prod (MySQL ada@localhost:3307)");
@@ -917,7 +920,7 @@ test("New Conn refuses an empty name with an error toast", () => {
   const db = app();
   const h = harness(db.app);
   toolbarButton(h, "New Conn").click();
-  h.find({ id: "db:newconn:connect" }).click();
+  h.clickText("Connect");
   assert.ok(db.newConnOpen, "the pane stays open");
   h.assertText("Connection needs a name");
 });
