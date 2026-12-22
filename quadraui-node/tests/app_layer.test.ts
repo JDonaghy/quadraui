@@ -1195,6 +1195,35 @@ test("onTick fires once per real tick interval, not once per step", () => {
   assert.equal(calls, 1);
 });
 
+test("_tick arms a precise wake through the waker, not just the idle poll", () => {
+  // `_tick` schedules a `TICK_WAKE` via `_quitWaker.postAfter` for the next
+  // due boundary every time it actually runs `onTick` -- the Node-level
+  // stand-in for `Reaction::RedrawAfter`/`Backend::requestFrameIn` (neither
+  // reachable from here) that lets a live `runTui()`/`runNative()` session
+  // honour a sub-250ms `tickInterval` instead of being rounded up to
+  // `AppLogic::tick`'s own idle-poll ceiling. Replaces the app's own waker
+  // with a recorder rather than exercising a real live session, since
+  // nothing here needs the wake to actually be observed -- only that it
+  // was asked for, with the right delay.
+  const runtime = require("@quadraui/node/app/runtime");
+  const app = new App(20, 5, { view: () => Text("hi"), onTick: () => {}, tickInterval: 0.1 });
+
+  const scheduled: Array<[number, unknown]> = [];
+  (app as unknown as { _quitWaker: { postAfter(delayMs: number, value: unknown): void } })._quitWaker = {
+    postAfter(delayMs: number, value: unknown) {
+      scheduled.push([delayMs, value]);
+    },
+  };
+  app.step();
+  assert.deepEqual(scheduled, [[100, runtime.TICK_WAKE]]);
+
+  // A second step before the real clock has moved `tickInterval` forward
+  // finds `onTick` not due yet -- and a wake already outstanding, so it
+  // schedules nothing further.
+  app.step();
+  assert.deepEqual(scheduled, [[100, runtime.TICK_WAKE]]);
+});
+
 test("onTick with no registered handler never runs", () => {
   // `tickInterval` with no `onTick` is a no-op: nothing is registered with
   // the underlying `QuiApp` at all, so a step costs nothing extra.

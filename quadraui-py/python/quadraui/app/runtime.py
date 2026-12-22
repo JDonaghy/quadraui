@@ -58,12 +58,28 @@ __all__ = ["App", "WIRE_VERSION", "key_name"]
 QUIT_WAKE = "quadraui.app:quit"
 
 
+# The `User` payload `App._arm_tick_wake` schedules through `self._waker.post_after`
+# to get `_tick` called again at exactly the next due `tick_interval` boundary,
+# rather than waiting for `AppLogic::tick`'s own idle-poll fallback (see
+# `DEFAULT_TICK_INTERVAL`'s own doc) or whichever native-event batch happens
+# to arrive first. `_handle_event` recognizes and swallows it the same way it
+# already does `QUIT_WAKE`/`_hr.HOT_RELOAD_WAKE` -- it carries no payload of
+# its own; the step it triggers calls `_tick` again regardless.
+TICK_WAKE = "quadraui.app:tick_wake"
+
+
 # `App.__init__`'s own `tick_interval` default (seconds): how often `on_tick`
 # actually runs. `QuiApp.set_tick_handler`'s underlying `AppLogic::tick` fires
-# far more often than this -- after every native-event batch, and at least
-# every `quadraui::runtime::IDLE_POLL_CEILING` (250ms) while idle -- so
-# `App._tick` throttles those extra wakes down to this cadence rather than
-# running `on_tick` on every one of them.
+# far more often than this -- after every native-event batch, and at most
+# once per `quadraui::runtime::IDLE_POLL_CEILING` (250ms) while idle, neither
+# of which lands anywhere near a sub-250ms `tick_interval` on its own -- so
+# `App._tick` both throttles those extra wakes down to this cadence and, via
+# `_arm_tick_wake`, schedules a `TICK_WAKE` through `self._waker.post_after`
+# for the next due boundary, the Python-level stand-in for
+# `Reaction::RedrawAfter`/`Backend::request_frame_in` (neither reachable from
+# here -- see `QuiAppWaker.post_after`'s own doc) that keeps a live
+# `run_tui()`/`run_native()` session on cadence instead of only the idle-poll
+# fallback's coarser one.
 DEFAULT_TICK_INTERVAL = 0.1
 
 
@@ -468,10 +484,15 @@ class App:
     export's progress bar, a spinner's frame -- animates through, instead of
     jumping straight to its end state with no frames in between. Driven the
     same way under `run_tui()`/`run_native()` and a headless `step()`/`run()`
-    loop; `quadraui.testing.Harness.tick(n)` advances `self`'s own virtual
-    clock by `n` intervals for a deterministic headless test, with no real
-    sleep. Call `quit()` from inside it to end the run, the same as from any
-    other callback here -- its own return value is ignored.
+    loop -- a live session is kept on `tick_interval`'s own cadence by
+    `_arm_tick_wake` (see `TICK_WAKE`'s own doc), not just whatever cadence
+    `AppLogic::tick`'s idle-poll fallback happens to run at, so a
+    sub-250ms `tick_interval` is actually honoured rather than rounded up to
+    that ceiling. `quadraui.testing.Harness.tick(n)` advances `self`'s own
+    virtual clock by `n` intervals for a deterministic headless test, with
+    no real sleep (and no `TICK_WAKE` scheduled, since nothing needs to
+    actually wait for one). Call `quit()` from inside it to end the run, the
+    same as from any other callback here -- its own return value is ignored.
     """
 
     def __init__(
@@ -502,6 +523,9 @@ class App:
         # `None` means "read the real wall clock" (`time.monotonic`); set by
         # `set_test_clock_ms` for a deterministic headless test.
         self._test_clock_ms: Optional[float] = None
+        # Whether a `TICK_WAKE` is currently outstanding -- see
+        # `_arm_tick_wake`'s own doc for why at most one is ever scheduled.
+        self._tick_wake_armed = False
         self._quit_keys = quit_keys
         self._quit_requested = False
         self._dispatching = False
@@ -583,6 +607,22 @@ class App:
         escape-hatch handler after the fact, instead of assigning the
         private `_on_event` attribute directly."""
         self._on_event = on_event
+
+    @property
+    def tick_interval_ms(self) -> float:
+        """`tick_interval` (the constructor argument) converted to
+        milliseconds -- the interval `_tick` throttles `on_tick` to.
+        `quadraui.testing.Harness.tick`'s own sanctioned way to read it,
+        instead of reading the private `_tick_interval_ms` attribute
+        directly."""
+        return self._tick_interval_ms
+
+    @property
+    def has_on_tick(self) -> bool:
+        """Whether this app was constructed with `on_tick` set.
+        `quadraui.testing.Harness.tick`'s own sanctioned way to check,
+        instead of reading the private `_on_tick` attribute directly."""
+        return self._on_tick is not None
 
     # --- confirm / alert -------------------------------------------------------
 
@@ -1204,22 +1244,54 @@ class App:
         own return value is ignored; call `quit()` from inside it instead.
 
         `AppLogic::tick` fires far more often than `tick_interval` on its
-        own (every native-event batch, and at least every backend's idle-
-        poll ceiling while idle -- see `quadraui::AppLogic::tick`'s own
+        own (every native-event batch, and at most once every backend's
+        idle-poll ceiling while idle -- see `quadraui::AppLogic::tick`'s own
         doc), so this throttles those extra wakes rather than running
         `on_tick` on each one; the ones it skips still repaint, since a
         render callback is always registered on `self.qui` and every
-        `AppLogic::tick` return is promoted to a redraw once one is."""
+        `AppLogic::tick` return is promoted to a redraw once one is. Past
+        that throttle, `_arm_tick_wake` schedules a `TICK_WAKE` for the next
+        due boundary, so a live session is actually woken again at
+        `tick_interval`'s own cadence instead of only whenever the next
+        native-event batch or idle-poll fallback happens to call this
+        again -- see that method's own doc."""
         if self._on_tick is not None:
             now_ms = self._now_ms()
-            if self._last_tick_ms is None or (now_ms - self._last_tick_ms) >= self._tick_interval_ms:
+            due = self._last_tick_ms is None or (now_ms - self._last_tick_ms) >= self._tick_interval_ms
+            if due:
                 self._last_tick_ms = now_ms
+                self._tick_wake_armed = False
                 self._dispatching = True
                 try:
                     self._invoke_callback(self._on_tick)
                 finally:
                     self._dispatching = False
+                remaining_ms = self._tick_interval_ms
+            else:
+                remaining_ms = self._tick_interval_ms - (now_ms - self._last_tick_ms)
+            # Not armed once `quit()` already ended the run from inside
+            # `on_tick` -- nothing is left to wake for another tick.
+            if not self._quit_requested:
+                self._arm_tick_wake(remaining_ms)
         return False if self._quit_requested else None
+
+    def _arm_tick_wake(self, remaining_ms: float) -> None:
+        """Schedules one `TICK_WAKE` (see that constant's own doc) via
+        `self._waker.post_after`, `remaining_ms` from now, unless one is
+        already outstanding (`self._tick_wake_armed`) or `self._test_clock_ms`
+        is pinned -- `Harness.tick` already drives `_tick` deterministically,
+        by advancing that clock and stepping by hand, with no real wait to
+        schedule.
+
+        At most one `TICK_WAKE` is ever outstanding: `_tick` clears
+        `self._tick_wake_armed` only when a due run actually happens, so a
+        burst of early calls (a fast mouse move also calls `tick` -- see
+        `_tick`'s own doc) between one due run and the next don't each spawn
+        their own background thread racing to deliver the same wake."""
+        if self._test_clock_ms is not None or self._tick_wake_armed or self._tick_interval_ms <= 0:
+            return
+        self._tick_wake_armed = True
+        self._waker.post_after(max(int(remaining_ms), 1), TICK_WAKE)
 
     def _drag_out_paths(self, event: Dict[str, Any]) -> List[Any]:
         """The files a drag leaving the window carries out to the OS: the
@@ -1246,6 +1318,13 @@ class App:
             return
         if isinstance(event, dict) and event.get("User") == _hr.HOT_RELOAD_WAKE and self._watcher is not None:
             self.reload_if_changed()
+            return
+        if isinstance(event, dict) and event.get("User") == TICK_WAKE:
+            # Carries no payload of its own -- `_handle`'s own caller
+            # (`step`) already calls `_tick` again right after this, the
+            # same "after every native-event batch" cadence that runs it
+            # anyway, so there is nothing further to do with this event
+            # itself.
             return
         if isinstance(event, dict) and "FocusChanged" in event:
             self._focused_id = event["FocusChanged"]
