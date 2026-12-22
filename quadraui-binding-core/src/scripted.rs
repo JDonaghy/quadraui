@@ -665,12 +665,8 @@ impl<W: ScriptWidget> Primitive for ScriptedPrimitive<W> {
         native_surface_paint::paint(&canvas, &resolved, surface);
     }
 
-    // `quadraui::Primitive::paint_cells` (the method this overrides) only
-    // exists on the trait when `quadraui`'s own `tui` feature is on, and
-    // this crate's `tui` feature (default-on; see this crate's
-    // `Cargo.toml`) is what turns that on — so this override has to be
-    // gated the same way, unlike `Self::paint` just above, which every
-    // pixel backend needs unconditionally.
+    // `Primitive::paint_cells` exists only with `quadraui`'s `tui` feature,
+    // which this crate's own `tui` feature turns on.
     #[cfg(feature = "tui")]
     fn paint_cells(
         &self,
@@ -819,6 +815,7 @@ impl<W: ScriptWidget + 'static> Interactive for ScriptedPrimitive<W> {
     }
 }
 
+#[cfg(feature = "tui")]
 #[cfg(test)]
 mod tests {
     use super::*;

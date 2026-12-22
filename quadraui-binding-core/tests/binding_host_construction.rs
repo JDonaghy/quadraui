@@ -8,6 +8,7 @@
 //!
 //! Also pins the paint consequence: `draw_bands` paints exactly the
 //! widgets the host's `widgets` map holds, one band per kind.
+#![cfg(feature = "tui")]
 
 use std::collections::HashMap;
 use std::rc::Rc;

@@ -2003,12 +2003,9 @@ jobs:
     # `quadraui`'s own native platform-service crates (`arboard`, `trash`,
     # `keyring`, `libc`, `directories`) live behind `native-services`
     # (still enabled by `tui`, so `tui` means exactly what it did before).
-    # `quadraui-binding-core`'s `hit.rs`/`drag.rs` fall back to `None` for
-    # their row-hit-testing and multi-selection-read helpers when none of
-    # `gtk`/`tui`/`win`/`macos` are on, instead of naming the
-    # `quadraui::primitives::*` `*State`/`*SubPart` types those features
-    # gate — there is nothing for them to hit-test without a backend
-    # painting in the first place. Deliberately no clippy and no `-D
+    # `quadraui-binding-core`'s `build.rs` emits `cfg(quadraui_backend)`
+    # with the same predicate `quadraui` gates its `*State`/`*SubPart`
+    # types on; `hit.rs`/`drag.rs` fall back to `None` without it. Deliberately no clippy and no `-D
     # warnings`, same "does it compile, not does it lint clean" reasoning
     # as the `msrv`/`downstream` jobs' own `RUSTFLAGS` overrides: nothing
     # has ever lint-audited a zero-feature `wasm32-unknown-unknown` build

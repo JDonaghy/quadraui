@@ -20,6 +20,7 @@
 //! afresh each time.
 //! A script-defined widget (`"scripted_widget"`,
 //! registered through `register_scripted_widget`) takes the same route.
+#![cfg(feature = "tui")]
 
 use std::cell::RefCell;
 use std::sync::Once;

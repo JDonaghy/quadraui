@@ -1955,7 +1955,7 @@ impl InteractionEngine {
 
     /// The open completions popup (if any) and the cursor position it was
     /// anchored to.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui"))]
     fn find_completions(&self) -> Option<(Completions, Point)> {
         let entry = self.widget_overlay(WidgetOverlayKind::Completions)?;
         Some((entry.widget_as::<Completions>()?.clone(), entry.anchor))
@@ -2214,7 +2214,7 @@ impl InteractionEngine {
 
     /// The open rich-text popup (if any) and the anchor it was shown
     /// against.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tui"))]
     fn find_rich_text_popup(&self) -> Option<(RichTextPopup, Point)> {
         let entry = self.widget_overlay(WidgetOverlayKind::RichTextPopup)?;
         Some((entry.widget_as::<RichTextPopup>()?.clone(), entry.anchor))
@@ -4175,6 +4175,7 @@ pub fn style_token(style: &quadraui::Style, name: &str) -> Option<serde_json::Va
     value.as_object()?.get(name).cloned()
 }
 
+#[cfg(feature = "tui")]
 #[cfg(test)]
 mod tests {
     // Tests exercise the deprecated row-family `Backend::draw_*`/`*_layout`

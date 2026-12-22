@@ -5,6 +5,7 @@
 //! painted, and driven by input through the binding host's
 //! `InteractionEngine`. Nothing here edits either crate, and no Python
 //! build is needed to prove the binding path.
+#![cfg(feature = "tui")]
 
 use std::cell::RefCell;
 use std::sync::Once;
