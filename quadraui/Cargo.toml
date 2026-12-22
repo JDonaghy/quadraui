@@ -292,11 +292,11 @@ terminal = ["dep:portable-pty", "dep:vt100"]
 # `native-services` (see that feature's own comment) — kept as one bundle
 # so enabling `tui` means exactly what it always has: the cell renderer
 # plus every native OS-service crate TUI's own `PlatformServices`
-# overrides need. A consumer that wants the cell renderer without those
-# native crates (e.g. a `wasm32` build with no OS integration) has no way
-# to ask for that today — `tui` is still all-or-nothing — but the split
-# means a *dependent* crate (`quadraui-binding-core`) can drop both
-# together behind its own feature instead of quadraui forcing them on it.
+# overrides need; `tui` stays all-or-nothing with no sub-feature of its
+# own to ask for the cell renderer without those native crates. The
+# split means a *dependent* crate (`quadraui-binding-core`) can drop
+# both together behind its own feature instead of quadraui forcing them
+# on it.
 tui = [
     "dep:ratatui",
     "native-services",
@@ -317,6 +317,12 @@ tui = [
 # listing these same four dependencies directly rather than naming this
 # feature, so enabling any one of them is unchanged by this split; only
 # `tui`'s own manifest entry was rewritten to reach them through here.
+#
+# Internal plumbing, not a standalone feature: nothing in this crate
+# calls `PlatformServices::move_to_trash`/`secret_store`/`app_path`
+# except from inside a real backend (`gtk`/`tui`/`win`/`macos`), so
+# enabling `native-services` with none of those on compiles but leaves
+# every function it gates unused.
 native-services = [
     "dep:arboard",
     "dep:trash",
@@ -343,7 +349,7 @@ tui-images = ["tui", "dep:image"]
 # build's dependency footprint exactly what it was before #954 — see
 # `arboard`'s own dependency comment for why that footprint was
 # deliberately kept minimal.
-# `dep:trash` / `dep:keyring`: see `tui`'s own
+# `dep:trash` / `dep:keyring`: see the `native-services` feature's own
 # comments above — same crates, same reasons.
 # `dep:fontconfig-sys`: `GtkBackend::register_font_from_memory`
 # needs `FcConfigAppFontAddFile`/`FcConfigGetFonts`/`FcPatternGetString` —
@@ -396,8 +402,8 @@ gtk = [
     "arboard/image-data",
     "dep:trash",
     "dep:keyring",
-    # `dep:directories`: see `tui`'s own comment above —
-    # same crate, same reasons.
+    # `dep:directories`: see the `native-services` feature's own comment
+    # above — same crate, same reasons.
     "dep:directories",
     "dep:objc2",
     "dep:objc2-app-kit",
@@ -427,8 +433,8 @@ gtk = [
 # blocking one while per-primitive paint/click parity with the other
 # backends is still being closed out.
 # `dep:trash` / `dep:keyring` / `dep:directories`
-# (issue #1781): see the `tui` feature's comments above — same crates,
-# same reasons.
+# (issue #1781): see the `native-services` feature's own comments above —
+# same crates, same reasons.
 # `dep:image`: `icon_for_path`/`thumbnail_for_path` decode a live
 # `HICON`/`HBITMAP` into an [`RgbaImage`] (GDI `GetDIBits`) and then need
 # to hand the caller back encoded bytes (`ImageSource::Bytes`), same as
@@ -467,8 +473,8 @@ macos = [
     "arboard/image-data",
     "dep:dispatch2",
     # `dep:trash` / `dep:keyring` / `dep:directories`
-    # (issue #1781): see the `tui` feature's comments above — same crates,
-    # same reasons.
+    # (issue #1781): see the `native-services` feature's own comments
+    # above — same crates, same reasons.
     "dep:trash",
     "dep:keyring",
     "dep:directories",
