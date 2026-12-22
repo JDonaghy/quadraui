@@ -545,6 +545,45 @@ const CONTAINER_EVENT_MAP: Record<
     Scrollbar: ["on_scrollbar", (p) => [p.axis, p.fraction, p.kind, p.mods]],
     Wheel: ["on_wheel", (p) => [p.dx, p.dy, p.mods]],
   },
+  Palette: {
+    QueryChanged: ["on_query_change", (p) => [p.value]],
+    SelectionChanged: ["on_select", (p) => [p.idx]],
+    ItemConfirmed: ["on_confirm", (p) => [p.idx]],
+    ExpandToggled: ["on_toggle_expand", (p) => [p.idx, p.expanded]],
+    Closed: ["on_close", () => []],
+    KeyPressed: ["on_key", (p) => [p.key, p.modifiers]],
+  },
+  Terminal: {
+    SelectStart: ["on_select_start", (p) => [p.row, p.col]],
+    SelectExtend: ["on_select_extend", (p) => [p.row, p.col]],
+    SelectEnd: ["on_select_end", () => []],
+    Scroll: ["on_scroll", (p) => [p.delta]],
+  },
+  Chart: {
+    DataPointHovered: ["on_hover", (p) => [p.point ?? null]],
+    Clicked: ["on_click", () => []],
+    DataPointClicked: ["on_point_click", (p) => [p.series_idx, p.data_idx]],
+    LegendClicked: ["on_legend_click", (p) => [p.series_idx]],
+  },
+  DiffView: {
+    Scrolled: ["on_scroll", (p) => [p.scroll_offset]],
+    PaneFocused: ["on_pane_focus", (p) => [p.pane]],
+  },
+};
+
+/**
+ * Maps a `CommandCenterTarget` (the flat `{CommandCenterActivated: {widget:
+ * .., target: ..}}` event's own `target`) to the callback name
+ * {@link CommandCenter}'s own `onBack`/`onForward`/`onSearch` option
+ * documents -- see `_dispatch`'s own handling, right beside the
+ * `ButtonActivated` case this event shape otherwise matches (flat, not
+ * wrapped under a container key, since `UiEvent::CommandCenterActivated`
+ * carries no sub-event enum of its own to key {@link CONTAINER_EVENT_MAP} by).
+ */
+const COMMAND_CENTER_TARGET_CALLBACK: Record<string, string> = {
+  Back: "on_back",
+  Forward: "on_forward",
+  Search: "on_search",
 };
 
 /**
@@ -1705,6 +1744,21 @@ export class App {
     if ("ButtonActivated" in obj) {
       const payload = obj.ButtonActivated as { widget: string };
       const callback = this._registry[payload.widget]?.on_click;
+      if (callback !== undefined) {
+        this._invokeCallback(callback);
+        return true;
+      }
+      return false;
+    }
+
+    // A `CommandCenter`'s back arrow, forward arrow or search box was
+    // pressed -- flat, like `ButtonActivated` above, since
+    // `UiEvent::CommandCenterActivated` carries no sub-event enum of its
+    // own for `CONTAINER_EVENT_MAP` to key by.
+    if ("CommandCenterActivated" in obj) {
+      const payload = obj.CommandCenterActivated as { widget: string; target: string };
+      const callbackName = COMMAND_CENTER_TARGET_CALLBACK[payload.target];
+      const callback = callbackName !== undefined ? this._registry[payload.widget]?.[callbackName] : undefined;
       if (callback !== undefined) {
         this._invokeCallback(callback);
         return true;

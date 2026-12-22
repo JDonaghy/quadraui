@@ -15,6 +15,9 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+### Added
+
+- `CommandCenter`, `Palette`, `Terminal`, `Chart`, `DiffView` and `Progress` node constructors in `@quadraui/node/app`: typed counterparts of `CommandCenter`/`Palette`/`Terminal`/`Chart`/`DiffView`/`ProgressBar`, with `on*` options for each widget's real events (`onBack`/`onForward`/`onSearch` for `CommandCenterActivated`; `onQueryChange`/`onSelect`/`onConfirm`/`onToggleExpand`/`onClose`/`onKey` for `PaletteEvent`; `onSelectStart`/`onSelectExtend`/`onSelectEnd`/`onScroll` for `TerminalEvent`; `onHover`/`onClick`/`onPointClick`/`onLegendClick` for `ChartEvent`; `onScroll`/`onPaneFocus` for `DiffViewEvent`). `Progress` has none -- `ProgressBar` is `non_interactive!`. Previously reachable only by hand-building a wire leaf object directly.
 
 ## [0.23.0] - 2026-12-21
 ## [0.22.0] - 2026-12-20
