@@ -4,8 +4,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 
-use super::node::{LeafCx, Metrics, Placed};
-use super::view::{is_ctrl_c, Command, View};
+use super::node::{LeafCx, Metrics, Placed, PlacedContainer};
+use super::view::{is_ctrl_c, Command, Tasks, View};
 use crate::backend::Backend;
 use crate::event::{Rect, UiEvent};
 use crate::frame::{record_captured_frame, OwnedFrame, ScreenLayout, Surface};
@@ -36,6 +36,8 @@ struct Frame<M> {
     /// The metrics of the last paint; `None` before the first one.
     metrics: Option<Metrics>,
     placed: Vec<Placed<M>>,
+    /// The clickable containers, outer before inner.
+    containers: Vec<PlacedContainer<M>>,
     /// The state changed since `placed` was built.
     stale: bool,
     /// The widget holding keyboard focus, as of the last paint or event.
@@ -55,6 +57,7 @@ impl<V: View> Run<V> {
             frame: RefCell::new(Frame {
                 metrics: None,
                 placed: Vec::new(),
+                containers: Vec::new(),
                 stale: true,
                 focused: None,
                 form_fields: HashMap::new(),
@@ -70,13 +73,15 @@ impl<V: View> Run<V> {
 
     /// Builds the view and lays it out at `metrics`.
     fn rebuild(&self, frame: &mut Frame<V::Msg>, metrics: Metrics) {
-        let mut placed = self.view.view().place(&metrics);
+        let placement = self.view.view().place(&metrics);
+        let mut placed = placement.leaves;
         for leaf in &mut placed {
             if let Some(form) = leaf.widget.as_any_mut().downcast_mut::<Form>() {
                 frame.keep_form_focus(form);
             }
         }
         frame.placed = placed;
+        frame.containers = placement.containers;
         frame.metrics = Some(metrics);
         frame.stale = false;
     }
@@ -148,6 +153,10 @@ impl<V: View> DerefMut for Run<V> {
 impl<V: View> AppLogic for Run<V> {
     type AreaId = ();
 
+    fn setup(&mut self, backend: &mut dyn Backend) {
+        self.view.bind_tasks(Tasks::new(backend));
+    }
+
     fn render(&self, backend: &mut dyn Backend, _: ()) {
         let viewport = backend.viewport();
         let metrics = Metrics {
@@ -166,7 +175,12 @@ impl<V: View> AppLogic for Run<V> {
     }
 
     fn frame_tree(&self, _: ()) -> FrameTree {
-        self.current().screen_layout().into_frame_tree()
+        let frame = self.current();
+        let mut tree = frame.screen_layout().into_frame_tree();
+        for container in &frame.containers {
+            tree.push_container(container.id, container.rect);
+        }
+        tree
     }
 
     fn extra_tab_stops(&self, _: ()) -> Vec<(WidgetId, Rect)> {
@@ -196,21 +210,25 @@ impl<V: View> AppLogic for Run<V> {
         let (char_width, line_height) = frame
             .metrics
             .map_or((1.0, 1.0), |m| (m.char_width, m.line_height));
-        let message = frame
+        let leaves = frame
             .placed
             .iter()
-            .find_map(|leaf| {
-                let id = *leaf.widget.id()?;
+            .filter_map(|leaf| Some((*leaf.widget.id()?, leaf.rect, &leaf.handlers)));
+        let containers = frame
+            .containers
+            .iter()
+            .map(|container| (container.id, container.rect, &container.handlers));
+        let message = leaves
+            .chain(containers)
+            .find_map(|(id, rect, handlers)| {
                 let cx = LeafCx {
                     id,
                     focused: focused == Some(id),
-                    rect: leaf.rect,
+                    rect,
                     char_width,
                     line_height,
                 };
-                leaf.handlers
-                    .iter()
-                    .find_map(|handler| handler(&cx, &event))
+                handlers.iter().find_map(|handler| handler(&cx, &event))
             })
             .or_else(|| self.view.on_event(&event));
         let Some(message) = message else {

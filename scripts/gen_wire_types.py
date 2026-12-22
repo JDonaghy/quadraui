@@ -1138,6 +1138,7 @@ CALLABLE_PARAM_NAMES = {
     "on_bottom_panel_event",
     "on_tick",
     "on_unknown_key",
+    "on_result",
 }
 
 # `(class, method, param)` -> a Python type overriding the generic mapping

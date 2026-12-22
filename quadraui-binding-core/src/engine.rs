@@ -60,8 +60,9 @@ struct LayoutContent {
     /// The subtree itself, laid out and painted fresh every frame through
     /// [`crate::render::paint_layout`] — the same function a binding's own
     /// render-callback path uses for its main tree — instead of a bespoke
-    /// per-overlay-kind renderer.
-    node: LayoutNode,
+    /// per-overlay-kind renderer. A `RefCell` so a render path holding
+    /// only `&self` can replace it.
+    node: RefCell<LayoutNode>,
     /// This engine's own record of what that call most recently painted,
     /// mirroring [`InteractionEngine::hit_map`] but scoped to this one
     /// overlay, read back by [`Self::dispatch`]/[`Self::tab_stops`] to
@@ -73,7 +74,7 @@ struct LayoutContent {
 impl LayoutContent {
     fn new(node: LayoutNode) -> Self {
         Self {
-            node,
+            node: RefCell::new(node),
             hits: RefCell::new(Vec::new()),
         }
     }
@@ -87,7 +88,7 @@ impl LayoutContent {
     /// itself has no focusable leaf at all.
     fn render(&self, backend: &mut dyn Backend, area: Rect, extra_stops: &[(WidgetId, Rect)]) {
         let mut painted = Vec::new();
-        paint_layout(backend, area, &self.node, &mut painted);
+        paint_layout(backend, area, &self.node.borrow(), &mut painted);
 
         // Keep keyboard focus inside the overlay: a just-opened one has
         // nothing clicked in it yet, and `backend`'s own focus manager
@@ -2069,7 +2070,7 @@ impl InteractionEngine {
             _ => None,
         }) {
             Some(embedded) => {
-                embedded.node = content;
+                *embedded.node.borrow_mut() = content;
                 true
             }
             None => false,
@@ -2150,13 +2151,14 @@ impl InteractionEngine {
     /// Replaces an open layout dialog's subtree with `content`, keeping
     /// each leaf's stored interaction state alive — the dialog counterpart of
     /// [`Self::set_popover_content`]. Returns whether one was open.
-    pub fn set_layout_dialog_content(&mut self, content: LayoutNode) -> bool {
-        match self.overlays.iter_mut().find_map(|o| match o {
+    /// Takes `&self` so a binding's render pass can push re-walked content.
+    pub fn set_layout_dialog_content(&self, content: LayoutNode) -> bool {
+        match self.overlays.iter().find_map(|o| match o {
             Overlay::LayoutDialog(embedded) => Some(embedded),
             _ => None,
         }) {
             Some(embedded) => {
-                embedded.content.node = content;
+                *embedded.content.node.borrow_mut() = content;
                 true
             }
             None => false,

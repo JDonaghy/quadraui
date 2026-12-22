@@ -128,6 +128,8 @@ export {
   SliderField,
   PasswordField,
   TextAreaField,
+  RadioField,
+  NumberField,
   Checkbox,
   Slider,
   Select,
@@ -136,6 +138,12 @@ export {
   TextArea,
   TextField,
   Image,
+  CommandCenter,
+  Palette,
+  Terminal,
+  Chart,
+  DiffView,
+  Progress,
 } from "./nodes";
 
 export type { Node, Renderable, ComponentLike, LayoutOptions, SizeSpec } from "./nodes";
@@ -181,6 +189,9 @@ export type {
   SliderFieldOptions,
   PasswordFieldOptions,
   TextAreaFieldOptions,
+  RadioFieldOptions,
+  RadioFieldOption,
+  NumberFieldOptions,
   CheckboxOptions,
   SliderOptions,
   SelectOptions,
@@ -190,6 +201,12 @@ export type {
   TextFieldOptions,
   ImageOptions,
   ImageSourceSpec,
+  CommandCenterOptions,
+  PaletteOptions,
+  TerminalOptions,
+  ChartOptions,
+  DiffViewOptions,
+  ProgressOptions,
 } from "./nodes";
 export type { ComponentState } from "./component";
 export type { AppOptions, HotReloadOptions } from "./runtime";

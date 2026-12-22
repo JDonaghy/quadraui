@@ -331,3 +331,78 @@ def test_code_editor_language_set_after_construction_keeps_spans_correct_through
     app = _editor_app(doc, language="python")
     gx, gy = _locate(app, '"hi"')
     assert app.qui.cell_colors(gx, gy)[0] == string_fg
+
+
+def _gutter_app(doc, state):
+    """A settings-style host: `state["line_numbers"]` is the saved "Line
+    numbers" switch, re-read on every render; Alt-L flips it."""
+
+    def view():
+        return Column(CodeEditor(doc, id="ed", keymap="vim", line_numbers=state["line_numbers"]))
+
+    def on_event(event):
+        key_press = event.get("KeyPressed") if isinstance(event, dict) else None
+        if (
+            key_press is not None
+            and key_press["key"].get("Char", "").lower() == "l"
+            and key_press["modifiers"].get("alt")
+        ):
+            state["line_numbers"] = not state["line_numbers"]
+            return True
+        return app._focused_id == "ed" and doc.handle_key(event)
+
+    app = App(40, 10, view=view, on_event=on_event)
+    return app
+
+
+def _has_digit(screen):
+    return any(c.isdigit() for c in screen)
+
+
+def test_code_editor_line_numbers_false_renders_no_gutter_digits():
+    doc = Document("alpha\nbeta\ngamma", "vim")
+    app = _gutter_app(doc, {"line_numbers": False})
+    assert doc.get_line_numbers() is False
+    assert app.screen_contains("alpha")
+    assert not _has_digit(app.screen()), app.screen()
+    # With no gutter the text starts at the editor's own left edge.
+    assert _locate(app, "beta")[0] == 0
+
+
+def test_code_editor_line_numbers_true_renders_gutter_digits():
+    doc = Document("alpha\nbeta\ngamma", "vim")
+    app = _gutter_app(doc, {"line_numbers": True})
+    assert doc.get_line_numbers() is True
+    bx, by = _locate(app, "beta")
+    assert bx > 0, "the gutter pushes the text right"
+    row = app.screen().split("\n")[by]
+    assert "2" in row[:bx], row
+
+
+def test_code_editor_line_numbers_follow_a_settings_switch_across_renders():
+    doc = Document("alpha\nbeta", "vim")
+    state = {"line_numbers": True}
+    app = _gutter_app(doc, state)
+    _focus(app, "ed")
+    assert _has_digit(app.screen())
+
+    app.push_event(_char("l", {**_NO_MODS, "alt": True}))
+    app.step()
+    assert state["line_numbers"] is False
+    assert doc.get_line_numbers() is False
+    assert not _has_digit(app.screen()), app.screen()
+
+    app.push_event(_char("l", {**_NO_MODS, "alt": True}))
+    app.step()
+    assert doc.get_line_numbers() is True
+    assert _has_digit(app.screen())
+
+
+def test_document_line_numbers_kwarg_and_setter_without_a_render_override():
+    doc = Document("alpha\nbeta", "vim", line_numbers=False)
+    app = _editor_app(doc)
+    assert not _has_digit(app.screen()), app.screen()
+    doc.set_line_numbers(True)
+    assert doc.get_line_numbers() is True
+    _focus(app, "ed")  # any stepped event repaints the frame
+    assert _has_digit(app.screen()), app.screen()

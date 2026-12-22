@@ -20,7 +20,7 @@ binding/library gap; **todo** = reachable today, not done yet.
 | Default query `SELECT * FROM <t> LIMIT 100;`; row-limit options `[50, 100, 250, 500, 1000]` | done | Index 1 (100) is the default. |
 | Schema diff: type-change first non-PK column, drop last, add `updated_at TIMESTAMPTZ` + `metadata JSONB` | done | `schema_columns_modified`, match columns by name. |
 | Multi-statement tab: 3 statements, 3 result sets | done | |
-| Performance: 8 initial runs `[42,58,39,71,64,47,83,55]`, cap 10, `mock_next_run_ms` | done | Summary text ` N runs · avg Xms · last Yms `. |
+| Performance: 8 initial runs `[42,58,39,71,64,47,83,55]`, cap 10, `mock_next_run_ms` | done | Summary text ` N runs · avg Xms · last Yms `. A run spins a `Spinner` for `PERF_RUN_TICKS` (`onTick`) before it lands. |
 | ER layout: users/orders/order_items/products at fixed design-space coordinates, 3 FK edges | done | Design space 940x520, base scale fits it, pixel floor 0.7, TUI floor 0.1, default pan 4. |
 | Palette actions, in order: Run query, Format SQL, New connection, Compare schema..., Open ER diagram, New Query (multi-statement), Open Performance tab, Export results..., (Toggle AI Assistant), Open Terminal, then every table of every connection | done | The AI entry needs the AI panel in the shell. |
 
@@ -50,8 +50,8 @@ binding/library gap; **todo** = reachable today, not done yet.
 | Toolbar: Save, Run, Auto-run (toggle, re-runs on edit), Format (`format_sql`), New Conn, Export | done | Settings gear moved to the sidebar header (stands in for the activity-bar gear). |
 | New Connection dialog: Name, inline Type radio (SQLite/Postgres/MySQL, default Postgres), Host, Port stepper, User, Password, SSL; label `Name (Type user@host:port, SSL, auth)`; empty name → error toast | done | As a body pane, not a dialog. Radio and number events are not mapped to field callbacks in `runtime.ts`; read `{Form:[id,{RadioChanged}]}` / `NumberChanged` raw in `onEvent`. |
 | Settings: row limit, auto-complete, word wrap, line numbers, connection-string template | done | |
-| Export wizard: format, headers, overwrite, destination (OS folder dialog), progress, toast | done | Progress jumps to 100% (no tick hook). |
-| Toasts: only "Connected: X", "Settings saved", "Connection needs a name", "Run a query with results first" | done | No auto-dismiss (no tick hook). |
+| Export wizard: format, headers, overwrite, destination (OS folder dialog), progress, toast | done | Progress climbs over `EXPORT_RUN_TICKS` via `App`'s `onTick`. |
+| Toasts: only "Connected: X", "Settings saved", "Connection needs a name", "Run a query with results first" | done | Auto-dismiss after `TOAST_TICKS` via `App`'s `onTick`. |
 | Edit menu wired through injected key events (`take_injected_events`) | gap | No Node equivalent yet. |
 | Cmd+key answers like Ctrl+key on macOS | todo | Check whether the binding already folds Meta into Ctrl. |
 | View menu / Toggle AI Assistant / bottom panel toggles | partial | View menu has Toggle Sidebar, Toggle Bottom Panel, Show Output, Show Terminal Panel (via `app.shell`). Toggle AI Assistant needs the AI panel, which needs a place in the shell. |

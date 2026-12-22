@@ -544,3 +544,193 @@ fn a_padded_content_sized_row_keeps_its_children() {
         driver.screen()
     );
 }
+
+// ── Background tasks (`View::bind_tasks` + `quadraui::task`) ────────────────
+
+/// A view with no `&mut dyn Backend` of its own that still starts a
+/// background task from `update` — the gap `Tasks` closes (see
+/// `View::bind_tasks`'s doc) — and turns the task's result back into a
+/// `Msg` from `on_event`, exactly the way any other unclaimed event
+/// would be.
+#[derive(Default)]
+struct TaskCounter {
+    tasks: Option<Tasks>,
+    result: Option<i32>,
+}
+
+#[derive(Clone)]
+enum TaskMsg {
+    Start,
+    Loaded(i32),
+}
+
+impl View for TaskCounter {
+    type Msg = TaskMsg;
+
+    fn bind_tasks(&mut self, tasks: Tasks) {
+        self.tasks = Some(tasks);
+    }
+
+    fn view(&self) -> Node<TaskMsg> {
+        column([
+            text(match self.result {
+                Some(v) => format!("Result: {v}"),
+                None => "Result: pending".into(),
+            })
+            .id("result"),
+            button("start").id("start").on_click(TaskMsg::Start),
+        ])
+    }
+
+    fn update(&mut self, msg: TaskMsg) -> Command {
+        match msg {
+            TaskMsg::Start => {
+                if let Some(tasks) = &self.tasks {
+                    tasks.spawn(|| 40 + 2);
+                }
+            }
+            TaskMsg::Loaded(value) => self.result = Some(value),
+        }
+        Command::None
+    }
+
+    fn on_event(&self, event: &UiEvent) -> Option<TaskMsg> {
+        let (_, value) = quadraui::task::recv::<i32>(event)?;
+        Some(TaskMsg::Loaded(*value))
+    }
+}
+
+#[test]
+fn update_can_start_a_task_whose_result_arrives_as_a_msg() {
+    let mut driver = TuiDriver::new(Run::new(TaskCounter::default()), 30, 5);
+    assert!(driver.screen_contains("pending"), "{}", driver.screen());
+
+    click(&mut driver, "start");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        driver.pump_user_events();
+        if driver.screen_contains("Result: 42") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "task result never arrived:\n{}",
+            driver.screen()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[path = "../examples/common/container_click.rs"]
+mod container_click;
+
+fn gallery() -> TuiDriver<Run<container_click::Gallery>> {
+    TuiDriver::new(Run::new(container_click::Gallery::new()), 60, 10)
+}
+
+#[test]
+fn a_click_on_a_tiles_caption_selects_the_tile_as_a_whole() {
+    let mut driver = gallery();
+    click(&mut driver, "photo.png");
+    driver.render();
+    assert_eq!(driver.app().selected, Some(1));
+    assert!(
+        driver.screen_contains("Selected: photo.png"),
+        "{}",
+        driver.screen()
+    );
+    click(&mut driver, "[ogg]");
+    assert_eq!(driver.app().selected, Some(2));
+}
+
+#[test]
+fn a_click_on_a_tiles_padding_selects_it() {
+    let mut driver = gallery();
+    let (x, y) = driver.find("notes.txt").expect("caption on screen");
+    // The tile's padding is one row above its icon line.
+    assert!(y >= 2.0, "{}", driver.screen());
+    driver.click(x, y - 2.0);
+    assert_eq!(driver.app().selected, Some(0), "{}", driver.screen());
+}
+
+#[test]
+fn a_button_inside_a_tile_keeps_its_own_click() {
+    let mut driver = gallery();
+    let (_, caption_y) = driver.find("song.ogg").expect("caption on screen");
+    let screen = driver.screen();
+    let (y, line) = screen
+        .lines()
+        .enumerate()
+        .find(|(y, _)| *y as f32 > caption_y)
+        .expect("the star buttons' row");
+    let x = line.rfind("star").expect("third tile's star button");
+    driver.click(line[..x].chars().count() as f32 + 1.0, y as f32);
+    assert!(driver.app().starred[2], "{screen}");
+    assert_eq!(driver.app().selected, None, "the button claimed the press");
+}
+
+#[test]
+fn a_double_click_on_a_tile_opens_it() {
+    let mut driver = gallery();
+    let (x, y) = driver.find("photo.png").expect("caption on screen");
+    driver.double_click(x, y);
+    driver.render();
+    assert_eq!(driver.app().opened, Some(1));
+    assert!(
+        driver.screen_contains("Opened: photo.png"),
+        "{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn a_click_outside_every_tile_reaches_no_container() {
+    let mut driver = gallery();
+    let (x, y) = driver.find("Click a tile").expect("hint on screen");
+    driver.click(x, y);
+    assert_eq!(driver.app().selected, None);
+}
+
+#[derive(Default)]
+struct Nested {
+    clicks: Vec<&'static str>,
+}
+
+impl View for Nested {
+    type Msg = &'static str;
+    fn view(&self) -> Node<&'static str> {
+        column([
+            text("outer").content(),
+            column([text("inner").content()])
+                .on_click("inner")
+                .padding(16.0)
+                .content(),
+            text("after").content(),
+        ])
+        .on_click("outer")
+    }
+    fn update(&mut self, msg: &'static str) -> Command {
+        self.clicks.push(msg);
+        Command::None
+    }
+}
+
+#[test]
+fn unnamed_containers_are_routed_by_path_and_the_innermost_wins() {
+    let mut driver = TuiDriver::new(Run::new(Nested::default()), 20, 8);
+    click(&mut driver, "inner");
+    click(&mut driver, "outer");
+    click(&mut driver, "after");
+    assert_eq!(driver.app().clicks, ["inner", "outer", "outer"]);
+}
+
+#[test]
+fn a_right_click_reports_a_container_click_on_click_leaves_alone() {
+    let mut driver = TuiDriver::new(Run::new(Nested::default()), 20, 8);
+    let (x, y) = driver.find("inner").expect("on screen");
+    driver.right_click(x, y);
+    assert!(driver.app().clicks.is_empty());
+    driver.click(x, y);
+    assert_eq!(driver.app().clicks, ["inner"]);
+}

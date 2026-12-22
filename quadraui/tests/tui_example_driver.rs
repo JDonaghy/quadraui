@@ -110,6 +110,8 @@ mod chat_demo;
 mod clipboard_demo;
 #[path = "../examples/common/command_line_selection_demo.rs"]
 mod command_line_selection_demo;
+#[path = "../examples/common/container_click.rs"]
+mod container_click_ex;
 #[path = "../examples/common/context_menu_style_demo.rs"]
 mod context_menu_style_demo;
 #[path = "../examples/common/controls.rs"]
@@ -10179,17 +10181,30 @@ fn pressing_r_toggles_the_minimap_sizing_label() {
 
 // ─── ImageApp: Image primitive + MenuBar leading icon slot ────────────────
 //
-// TUI can't rasterise `examples/assets/quadra_logo.png`, so
-// the `Image` widget paints the descriptor's `fallback_text` ("[Q]")
-// instead — this is the one driver test proving that fallback path
-// actually reaches the screen, not just the widget's own cell tests. It also proves
-// the leading-icon-slot composition end to end: the menu items are
-// visible past the reserved icon width, and a click on the first item
-// still lands on it.
+// A bare `tui` build can't rasterise `examples/assets/quadra_logo.png` at
+// all, so the `Image` widget paints the descriptor's `fallback_text`
+// ("[Q]") instead. With the `tui-images` feature compiled in, real pixels
+// are only painted on a confirmed-`TrueColor` surface, so the tests below
+// pin the driver's colour depth below that to force the same fallback
+// path on every build — this is the one driver test proving that
+// fallback path actually reaches the screen, not just the widget's own
+// cell tests. It also proves the leading-icon-slot composition end to
+// end: the menu items are visible past the reserved icon width, and a
+// click on the first item still lands on it.
 
 #[test]
 fn image_paints_fallback_text_left_of_the_shifted_menu_items() {
-    let driver = TuiDriver::new(ImageApp::new(), 100, 10);
+    let mut driver = TuiDriver::new(ImageApp::new(), 100, 10);
+    // Pin the colour depth below `TrueColor` so this assertion holds
+    // whether or not the `tui-images` feature is compiled in: with it on,
+    // `emit_graphics` only paints real pixels (Kitty or the half-block
+    // mosaic) on a `TrueColor` surface, so this forces the fallback-text
+    // path on every build.
+    driver
+        .parts_mut()
+        .0
+        .set_color_depth(quadraui::ColorDepth::Ansi16);
+    driver.render();
     assert!(
         driver.screen_contains("[Q]"),
         "TUI should paint the Image's fallback_text since it can't rasterise pixels:\n{}",
@@ -10226,6 +10241,14 @@ fn clicking_the_first_menu_item_past_the_icon_slot_still_hits_it() {
 #[test]
 fn clicking_the_logo_image_activates_it() {
     let mut driver = TuiDriver::new(ImageApp::new(), 100, 10);
+    // See `image_paints_fallback_text_left_of_the_shifted_menu_items`'s
+    // comment: pins the fallback-text path regardless of the `tui-images`
+    // feature so `find_bounds("[Q]")` below has something to find.
+    driver
+        .parts_mut()
+        .0
+        .set_color_depth(quadraui::ColorDepth::Ansi16);
+    driver.render();
     let bounds = driver
         .find_bounds("[Q]")
         .expect("the '[Q]' fallback glyph should be visible");
@@ -14151,6 +14174,28 @@ fn ribbon_demo_q_exits() {
     assert!(driver.exited(), "'q' should exit the ribbon demo");
 }
 
+// ─── Gallery: clickable app-layer containers (`tui_container_click`) ──────
+
+/// A click on a tile's caption selects the whole tile, a double click opens
+/// it, and the star button inside a tile keeps its own click.
+#[test]
+fn tui_container_click_tiles_answer_clicks_as_a_whole() {
+    let mut d = TuiDriver::new(
+        quadraui::app::Run::new(container_click_ex::Gallery::new()),
+        60,
+        10,
+    );
+    d.render();
+    let (x, y) = d.find("photo.png").expect("caption on screen");
+    d.click(x, y);
+    d.render();
+    assert!(d.screen_contains("Selected: photo.png"), "{}", d.screen());
+    d.double_click(x, y);
+    d.render();
+    assert!(d.screen_contains("Opened: photo.png"), "{}", d.screen());
+    assert_eq!(d.app().starred, [false; container_click_ex::FILES.len()]);
+}
+
 // ─── EditorDemo: the app-layer EditorWidget over a vim/VS Code session ─────
 
 fn editor_driver() -> TuiDriver<quadraui::app::Run<editor_widget_ex::EditorDemo>> {
@@ -16320,6 +16365,9 @@ fn db_client_app_settings_dialog_round_trip() {
 /// `File > New Query`, `View > Toggle Sidebar`, and `Query > Run Query` —
 /// each asserting the exact same effect its existing button/shortcut
 /// already produces, never a second implementation of what the action does.
+/// `Query > Run Query`'s coverage also exercises a second `View > Toggle
+/// Sidebar` round trip while the background task is still in flight, to
+/// prove the rest of the UI stays interactive rather than blocking on it.
 #[test]
 fn db_client_app_menu_bar_commands() {
     let app = DbClientApp::new();
@@ -16423,7 +16471,84 @@ fn db_client_app_menu_bar_commands() {
         .find("Run Query")
         .expect("Run Query item should be clickable");
     driver.click(x, y);
-    let after_run = driver.screen();
+    assert!(
+        driver.screen_contains("running…"),
+        "Query > Run Query must start the same background task the \
+         toolbar's own Run button does — showing a running state \
+         immediately rather than blocking:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("Running…"),
+        "the toolbar's own Run button must also flip to its \
+         `query_running` label while the background task is in \
+         flight:\n{}",
+        driver.screen()
+    );
+    // Prove the rest of the UI stays interactive while
+    // `DbClientApp::run_query`'s background task is still pending: no
+    // `pump_user_events` call has happened yet, so the task's result
+    // cannot have landed — `self.query_task` is still `Some` — and this
+    // click is dispatched synchronously through the same `dispatch_event`
+    // path every other click in this test uses, never touching the
+    // background-task queue. Toggling the sidebar here and seeing it take
+    // effect immediately is the proof the click wasn't queued behind, or
+    // blocked by, the in-flight query.
+    let (x, y) = driver
+        .find("View")
+        .expect("View menu label should be painted while a query runs");
+    driver.click(x, y);
+    let (x, y) = driver
+        .find("Toggle Sidebar")
+        .expect("Toggle Sidebar item should be clickable while a query runs");
+    driver.click(x, y);
+    let while_running = driver.screen();
+    assert!(
+        !while_running.contains("CONNECTIONS"),
+        "View > Toggle Sidebar must still hide the sidebar immediately \
+         even while Query > Run Query's background task is in flight — \
+         the UI thread was never blocked waiting on it:\n{while_running}"
+    );
+    assert!(
+        while_running.contains("running…") && while_running.contains("Running…"),
+        "the query must still be running (no `pump_user_events` call has \
+         happened yet to deliver its result) at the moment the sidebar \
+         toggle took effect, proving the two happened concurrently:\n{while_running}"
+    );
+    // Toggle the sidebar back on via the same menu item, leaving the UI
+    // in the state the rest of this test (and `screen_contains("CONNECTIONS")`
+    // assumptions elsewhere) expects.
+    let (x, y) = driver
+        .find("View")
+        .expect("View menu label should be painted while a query runs");
+    driver.click(x, y);
+    let (x, y) = driver
+        .find("Toggle Sidebar")
+        .expect("Toggle Sidebar item should be clickable while a query runs");
+    driver.click(x, y);
+    assert!(
+        driver.screen_contains("CONNECTIONS"),
+        "a second View > Toggle Sidebar must restore the sidebar, still \
+         while the query is in flight:\n{}",
+        driver.screen()
+    );
+    // `DbClientApp::run_query`'s background task runs on a real thread;
+    // wait (bounded, real wall-clock time) for its result to land on the
+    // backend's `UiEvent::User` queue rather than assuming it's already
+    // there.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let after_run = loop {
+        driver.pump_user_events();
+        let screen = driver.screen();
+        if screen.matches("ran query on users").count() > runs_before {
+            break screen;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Query > Run Query's background task never delivered a result:\n{screen}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
     assert!(
         after_run.matches("ran query on users").count() > runs_before,
         "Query > Run Query must re-run the active query, the same \

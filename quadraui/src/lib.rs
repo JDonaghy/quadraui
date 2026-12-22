@@ -547,6 +547,11 @@ pub mod modal_stack;
 // See `docs/BACKEND_SETUP_AUDIT.md` for design rationale.
 pub mod runner;
 
+// Backend-neutral task seam: run a closure off the UI thread and get its
+// result back as a `UiEvent::User`, built on `Backend::waker`. No
+// feature gate — `Backend`/`event` are unconditional and so is this.
+pub mod task;
+
 // Backend-neutral control channel: a cloneable, `Send` handle a thread
 // that does not own the event loop uses to drive a running `AppLogic` app
 // (snapshot/act/key/type) without knowing which backend is running it.
@@ -963,7 +968,7 @@ pub use interactive::{
 };
 // The widget-contract routing engine's two public types — see
 // `frame_tree`/`widget_state`'s own module docs.
-pub use frame_tree::{FrameHit, FrameTree, FrameTreeNode};
+pub use frame_tree::{FrameHit, FrameTree, FrameTreeContainer, FrameTreeNode};
 pub use widget_state::{
     lend_widget_state, with_widget_states, WidgetRoutingState, WidgetStateStore,
 };

@@ -9,6 +9,10 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+### Added
+
+- `RadioField` and `NumberField` form-field node constructors in `quadraui.app`: typed counterparts of `FieldKind::RadioGroup`/`FieldKind::NumberInput`, with `on_change` mapped from `FormEvent::RadioChanged`/`NumberChanged`. Previously reachable only by hand-building the `RadioGroup`/`NumberInput` wire dicts directly, and their events read raw off `App`'s own `on_event`.
+- `CommandCenter`, `Palette`, `Terminal`, `Chart`, `DiffView` and `Progress` node constructors in `quadraui.app`: typed counterparts of `CommandCenter`/`Palette`/`Terminal`/`Chart`/`DiffView`/`ProgressBar`, with `on_*` callbacks for each widget's real events (`on_back`/`on_forward`/`on_search` for `CommandCenterActivated`; `on_query_change`/`on_select`/`on_confirm`/`on_toggle_expand`/`on_close`/`on_key` for `PaletteEvent`; `on_select_start`/`on_select_extend`/`on_select_end`/`on_scroll` for `TerminalEvent`; `on_hover`/`on_click`/`on_point_click`/`on_legend_click` for `ChartEvent`; `on_scroll`/`on_pane_focus` for `DiffViewEvent`). `Progress` has none -- `ProgressBar` is `non_interactive!`. Previously reachable only by hand-building a wire leaf dict directly.
 
 ## [0.23.0] - 2026-12-21
 ### Added

@@ -478,9 +478,8 @@ pub(crate) mod image {
     /// `headless::BitmapSurface::new`), and `CGContextDrawImage` has no
     /// matrix-setter equivalent to compensate for that the way text does —
     /// the caller has to re-flip the CTM locally around the draw itself.
-    /// Reuses [`super::super::backend::ns_push_clip`]/[`super::super::backend::ns_pop_clip`]
-    /// — the same save/clip/restore pair every other clipping rasteriser in
-    /// `macos::` uses — rather than hand-rolling a third clip helper.
+    /// Reuses [`super::super::backend::ns_push_clip`]/[`super::super::backend::ns_pop_clip`],
+    /// the save/clip/restore pair every other clipping rasteriser in `macos::` uses.
     ///
     /// # Safety
     /// `ctx` must be a valid, live `CGContextRef` for the duration of the
@@ -496,7 +495,8 @@ pub(crate) mod image {
             "macos::image: about to paint a decoded image with a null CGContextRef",
         );
 
-        let dest = image.layout(rect).bounds;
+        let size = (cg_image.width() as u32, cg_image.height() as u32);
+        let dest = image.layout_with_decoded_size(rect, Some(size)).bounds;
 
         // SAFETY: `ctx` is valid per this function's own contract; `cg_image`
         // is a live, owned `CGImage` for the duration of this call.
@@ -1686,7 +1686,22 @@ mod image_tests {
             }
             raw
         };
-        png_from_rows(&raw)
+        png_from_rows(&raw, 4, 4)
+    }
+
+    /// A solid-colour, non-square (2:1) PNG — `Contain`/`Cover` only
+    /// diverge from `Fill` when the image isn't square, so the square
+    /// [`tiny_png_bytes`] fixture can't catch a stretch regression.
+    #[allow(clippy::same_item_push)]
+    fn wide_png_bytes() -> Vec<u8> {
+        let mut raw = Vec::new();
+        for _ in 0..4 {
+            raw.push(0u8); // filter byte: None
+            for _ in 0..8 {
+                raw.extend_from_slice(&[0xff, 0x00, 0x00]);
+            }
+        }
+        png_from_rows(&raw, 8, 4)
     }
 
     /// A 4x4 PNG that is deliberately *not* symmetric top-to-bottom: rows
@@ -1711,13 +1726,14 @@ mod image_tests {
                 raw.extend_from_slice(&colour);
             }
         }
-        png_from_rows(&raw)
+        png_from_rows(&raw, 4, 4)
     }
 
-    /// Wrap `raw` (already-filtered 4x4 RGB scanline bytes, 8-bit,
-    /// no interlace) in a minimal PNG container — the shared plumbing
-    /// behind [`tiny_png_bytes`] and [`two_tone_png_bytes`].
-    fn png_from_rows(raw: &[u8]) -> Vec<u8> {
+    /// Wrap `raw` (already-filtered `width`x`height` RGB scanline bytes,
+    /// 8-bit, no interlace) in a minimal PNG container — the shared
+    /// plumbing behind [`tiny_png_bytes`], [`two_tone_png_bytes`] and
+    /// [`wide_png_bytes`].
+    fn png_from_rows(raw: &[u8], width: u32, height: u32) -> Vec<u8> {
         let mut png = Vec::new();
         png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
 
@@ -1730,10 +1746,11 @@ mod image_tests {
             out.extend_from_slice(&crc32(&body).to_be_bytes());
         }
 
-        // IHDR: 4x4, 8-bit depth, colour type 2 (RGB), no interlace.
+        // IHDR: `width`x`height`, 8-bit depth, colour type 2 (RGB), no
+        // interlace.
         let mut ihdr = Vec::new();
-        ihdr.extend_from_slice(&4u32.to_be_bytes());
-        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
         ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
         chunk(&mut png, b"IHDR", &ihdr);
 
@@ -1973,6 +1990,52 @@ mod image_tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// `paint_cg_image` must learn the decoded asset's real size when
+    /// `intrinsic_size` is `None`: a 2:1 image fit `Contain` into a 40x40
+    /// square must letterbox to a centered 40x20 band, not stretch to
+    /// fill the square the way `Image::layout` alone would (it never
+    /// decodes, so it has no aspect ratio to go on).
+    #[test]
+    fn draw_image_without_intrinsic_size_preserves_aspect_ratio_for_contain() {
+        let surface = BitmapSurface::new(W, H);
+        surface.fill(1.0, 1.0, 1.0, 1.0);
+
+        let img = Image {
+            id: WidgetId::new("logo"),
+            source: ImageSource::Bytes(wide_png_bytes()),
+            intrinsic_size: None,
+            fit: ImageFit::Contain,
+            fallback_text: "[LOGO]".into(),
+        };
+        // 8x4 (2:1) contained in a 40x40 square at (20, 20) letterboxes
+        // to a 40x20 band centered at y in [30, 50].
+        let rect = Rect::new(20.0, 20.0, 40.0, 40.0);
+
+        // SAFETY: `surface.context_ptr()` is valid for the surface's
+        // lifetime, which outlives this call.
+        let result = unsafe { paint_image(surface.context_ptr(), rect, &img) };
+        assert_eq!(result, ImagePaintResult::Painted);
+
+        let (r, g, b, _) = surface.pixel(40, 25);
+        assert_eq!(
+            (r, g, b),
+            (255, 255, 255),
+            "letterboxed strip above the fitted image must stay untouched"
+        );
+        let (r, g, b, _) = surface.pixel(40, 40);
+        assert_eq!(
+            (r, g, b),
+            (255, 0, 0),
+            "the fitted image band must be painted"
+        );
+        let (r, g, b, _) = surface.pixel(40, 55);
+        assert_eq!(
+            (r, g, b),
+            (255, 255, 255),
+            "letterboxed strip below the fitted image must stay untouched"
+        );
     }
 
     /// `ImageFit::Cover` can extend past `rect` on one axis — painting

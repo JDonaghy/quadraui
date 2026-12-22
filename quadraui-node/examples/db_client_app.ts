@@ -16,28 +16,20 @@
 // step, not a lesser stand-in (see Phase 3 step 3 below).
 //
 // Phase 3 step 2 batch (a) adds the top menu bar (`MenuBar`/`Menu`/
-// `MenuItem`/`MenuSeparator` -- real `nodes.ts` constructors) plus a
-// hand-built `Palette` (Ctrl+K) and `CommandCenter` leaf: neither is one
-// of `showOverlay`'s nine kinds, neither has a `nodes.ts` constructor, and
-// there was no existing example anywhere in this repo to build from --
-// `rawLeaf` below builds their wire shape directly from `js/wire.d.ts`'s
-// own field names, the same way every `nodes.ts` constructor's own
-// `build()` does, just inlined here instead of landing in the shared
-// library file (out of scope for an app-level need; see the plan). The
+// `MenuItem`/`MenuSeparator`) plus a `Palette` (Ctrl+K) and
+// `CommandCenter` leaf, both typed `nodes.ts` constructors. The
 // `&File`/`&Edit`/`&Query`/`&Help` menus and the palette's own action set
 // are trimmed to what this tier's app actually does -- no `&View` menu
 // (its Rust targets -- sidebar/output-panel/AI toggle, terminal -- don't
 // exist in this port yet) and no export-wizard palette entry, for the
 // same reason.
 //
-// Phase 3 step 2 batch (b) adds a schema diff tab (`rawLeaf("diff_view",
-// ...)` -- same hand-built-leaf treatment as Palette/CommandCenter, since
-// `DiffView` is wire-typed with no `nodes.ts` constructor), a performance
-// tab (`rawLeaf("chart", ...)`, `ChartKind: "Bar"` -- same treatment), and
-// an ER diagram tab (`ErDiagram`, a real `defineWidget` component -- see
-// `examples/rating.ts` for the pattern this follows). Each is reachable
-// from the `&Query` menu and the palette, and swaps the body to a second
-// pane with a "Back" button, the same shape Settings/Palette already use.
+// Phase 3 step 2 batch (b) adds a schema diff tab (a typed `DiffView`), a
+// performance tab (a typed `Chart`, `kind: "Bar"`), and an ER diagram tab
+// (`ErDiagram`, a real `defineWidget` component -- see `examples/rating.ts`
+// for the pattern this follows). Each is reachable from the `&Query` menu
+// and the palette, and swaps the body to a second pane with a "Back"
+// button, the same shape Settings/Palette already use.
 //
 // Phase 3 step 2 batch (d) -- the last batch of step 2 -- adds real toast
 // notifications and a connections grid. Toast is reachable only via
@@ -57,14 +49,14 @@
 // the real OS-native folder dialog (`app.actions.showFolderDialog`, the
 // deferred, handler-safe twin of `QuiApp::showFolderDialog` -- calling the
 // latter straight from a dispatch handler raises `ReentrantCallError`) --
-// -> progress (`rawLeaf("progress", ...)`) -> a real completion toast via
+// -> progress (a typed `Progress`) -> a real completion toast via
 // `_pushToast`. Reachable from the `&Query` menu and the palette
 // ("Export results...", matching `db_client_app.rs`'s own
 // `EXPORT_PALETTE_LABEL`), guarded the same way Rust's own
 // `try_open_export_wizard` is ("Run a query with results first", via a
 // real toast, ported verbatim).
 //
-// Five real, worth-naming divergences from the Rust port, all because of
+// Four real, worth-naming divergences from the Rust port, all because of
 // how this binding's App/`js/app/nodes.ts` layer actually works (not
 // workarounds -- the sanctioned shape for each):
 //
@@ -74,37 +66,34 @@
 //     `Editor` on the next render, the same way `CellGrid`'s in-progress
 //     edit is host state. This app's `_onKey` does exactly that for the
 //     SQL editor.
-//  2. The App/nodes.ts layer has no `Dialog`/`Popover` node and no
-//     sanctioned way to route a `Form`'s per-field callbacks through
-//     `actions.showOverlay("layout_dialog", ...)` (that overlay's content
-//     must already be a built wire tree, and nothing walks a `Form` node's
-//     `extraCallbacks` into `App._registry` for you). Settings and the
-//     Palette are each a second full pane the gear button / Ctrl+K swap
-//     the body to -- the same shape `examples/settings_app.ts` already
-//     uses for an inline settings form, not a floating modal. The
-//     Settings/Palette *fields* are the real ready-tier (or, for Palette,
-//     hand-built-leaf) capability under test here; the container is
-//     deliberately the plain, fully-supported shape instead of an
-//     unsupported one.
-//  3. `CommandCenterActivated`/the raw `Palette` event both arrive as
-//     plain top-level `UiEvent` keys (confirmed in `js/wire.d.ts`), the
-//     same as `ContextMenuItemActivated` already handled below -- neither
-//     needed (or could use) a `nodes.ts`-style `on*` callback table entry.
-//     Chart/DiffView events follow the same scoped-tuple shape instead
-//     (`{ Chart: [id, event] }` / `{ DiffView: [id, event] }`, per
-//     `js/wire.d.ts`'s own `_UiEventDict`).
+//  2. New Connection is a real floating modal, via `App.showDialog` (its
+//     content walked through the same callback-registration pass as the
+//     main tree on every render, so the `Form`'s per-field callbacks and
+//     the footer `Connect`/`Cancel` `Button`s dispatch exactly like they
+//     would in the main tree). Settings and the Palette stay a second
+//     full pane the gear button / Ctrl+K swap the body to instead -- the
+//     same shape `examples/settings_app.ts` already uses for an inline
+//     settings form: neither needs a modal's focus trap (each already
+//     owns the whole screen while open), so the plain body-swap shape
+//     already in use for every other pane here is deliberately left in
+//     place rather than migrated too.
+//  3. `CommandCenter`'s `onBack`/`onForward`/`onSearch` options and
+//     `Palette`'s `onQueryChange`/`onSelect`/`onConfirm`/`onClose` route
+//     every gesture through the node's own callbacks now, the same as
+//     `Chart`'s `onPointClick` and `DiffView`'s `onScroll`/`onPaneFocus`;
+//     none of the four needs its own top-level `UiEvent` branch below.
 //  4. The ER diagram pans by dragging and zooms with the scroll wheel
 //     (anchored at the cursor), as the Rust port does, through the raw
 //     `Pointer`/`Wheel` events a `defineWidget` component receives; arrows
 //     and +/- still work from the keyboard. The pan/zoom transform is
 //     hand-rolled in the app (the missing helper is quadraui#3403).
-//  5. This App layer has no tick/animation-frame hook at all (same root
-//     cause already named above for Toast's non-auto-dismiss) -- the
-//     export wizard's Progress step jumps straight to 100% on "Export"
-//     instead of animating over several frames the way
-//     `db_client_app.rs`'s own tick-driven `export_progress_pct` does.
-//     The `Progress` leaf itself is real; only the animation is
-//     simplified.
+//
+// Time-driven behaviour runs off `App`'s `onTick` hook at
+// `DB_TICK_INTERVAL` (100ms, the Rust port's `AI_TICK_INTERVAL`), stepping
+// the same counters `db_client_app.rs`'s own `tick` does: a toast
+// auto-dismisses after `TOAST_TICKS`, the export wizard's Progress bar
+// climbs over `EXPORT_RUN_TICKS`, and a benchmark run spins a `Spinner`
+// for `PERF_RUN_TICKS` before its bar lands.
 //
 // Run headless (default), `--tui`, or `--native`:
 //
@@ -123,8 +112,12 @@ const {
   App,
   ShellApp,
   Button,
+  Chart,
   Column,
   ComboBox,
+  CommandCenter,
+  Component,
+  DiffView,
   DropdownField,
   Editor,
   Form,
@@ -133,9 +126,12 @@ const {
   MenuBar,
   MenuItem,
   MenuSeparator,
+  Palette,
+  Progress,
   Row,
   Split,
   StatusBar,
+  Terminal,
   Text,
   Table,
   PasswordField,
@@ -180,13 +176,13 @@ const defineWidget: <P extends object, S = Record<string, unknown>>(
 ) => (options: WidgetOptions<P>) => ComponentLike = appModule.defineWidget;
 
 // --- a hand-built leaf for a wire-typed primitive with no `nodes.ts`
-// constructor (`Palette`, `CommandCenter`) -- see the header doc above.
-// `payload` must already be in wire shape (snake_case field names); `id`
-// is merged in last so an explicit `id` field in `payload` can't collide
-// with the tree-resolved one. `contentSized: true` marks it `"Content"`-
-// sized (its own natural height) as a `Column`/`Row` child, the same
-// default `MenuBar`'s own `nodes.ts` constructor carries, instead of
-// claiming an equal share of the stack. -----------------------------------
+// constructor (`Spinner`, used for the performance tab's running
+// indicator). `payload` must already be in wire shape (snake_case field
+// names); `id` is merged in last so an explicit `id` field in `payload`
+// can't collide with the tree-resolved one. `contentSized: true` marks it
+// `"Content"`-sized (its own natural height) as a `Column`/`Row` child,
+// the same default `MenuBar`'s own `nodes.ts` constructor carries,
+// instead of claiming an equal share of the stack. -------------------------
 
 function rawLeaf(
   kind: string,
@@ -204,6 +200,27 @@ function rawLeaf(
   };
   if (fixedSize !== undefined) return { ...node, layout: { size: { Fixed: fixedSize } } };
   return contentSized ? { ...node, layout: { size: "Content" } } : node;
+}
+
+// `App.showDialog` re-walks its stored `content` on every render but never
+// re-invokes a plain builder function to get a fresh tree -- only a
+// `Component`'s own `view()` gets called again each time. Wrapping a
+// builder closure in this `Component` is what gives `_newConnectionLeaf`'s
+// dialog the same freshness `_view()` already gives every other
+// swapped-body pane in this file: the New Connection form rebuilt from
+// `this.newConn`'s current fields, not a one-shot snapshot taken at
+// `showDialog`'s own call.
+class DialogView extends Component {
+  private readonly render: () => Renderable;
+
+  constructor(render: () => Renderable) {
+    super();
+    this.render = render;
+  }
+
+  view(): Renderable {
+    return this.render();
+  }
 }
 
 // --- design tokens, matching the Electron reference + the Rust port's own
@@ -359,6 +376,17 @@ interface PerfRun {
 /** `mock/performance.ts::initialRuns`, as `db_client_app.rs`'s `PERF_INITIAL_RUN_MS`. */
 const PERF_INITIAL_RUN_MS = [42, 58, 39, 71, 64, 47, 83, 55];
 const PERF_MAX_RUNS = 10;
+
+/** `onTick` cadence, in seconds -- `db_client_app.rs`'s `AI_TICK_INTERVAL`. */
+const DB_TICK_INTERVAL = 0.1;
+/** Ticks a toast stays up before auto-dismissing (~2.4s) -- the Rust port's `TOAST_TICKS`. */
+const TOAST_TICKS = 24;
+/** Ticks the export wizard's Progress bar takes to reach 100% -- the Rust port's `EXPORT_RUN_TICKS`. */
+const EXPORT_RUN_TICKS = 5;
+/** Ticks a benchmark run spins before its result lands -- the Rust port's `PERF_RUN_TICKS`. */
+const PERF_RUN_TICKS = 7;
+/** The single toast id every `_pushToast` call shows (a newer toast replaces the open one). */
+const TOAST_ID = "db:toast";
 
 /** `mock_next_run_ms`: loosely orbits the trailing average, deterministic in the history length. */
 function mockNextRunMs(history: PerfRun[]): number {
@@ -1010,6 +1038,10 @@ class DbClientApp {
   performanceOpen = false;
   perfRuns: PerfRun[] = PERF_INITIAL_RUN_MS.map((ms, i) => ({ id: i + 1, ms }));
   perfRunSeq = PERF_INITIAL_RUN_MS.length;
+  /** Ticks left before the pending benchmark run lands; non-zero while it spins. */
+  perfPendingTicks = 0;
+  /** The benchmark `Spinner`'s `frame_idx`, advanced once per tick while a run is pending. */
+  perfSpinnerFrame = 0;
   erDiagramOpen = false;
   erPanX = ER_DEFAULT_PAN;
   erPanY = ER_DEFAULT_PAN;
@@ -1031,6 +1063,10 @@ class DbClientApp {
   exportOverwrite = false;
   exportDestination = "~/Downloads";
   exportProgressPct = 0;
+  /** Ticks left before the export's Progress bar reaches 100%. */
+  exportPendingTicks = 0;
+  /** Ticks left before the open toast auto-dismisses; 0 when none is showing. */
+  toastTicksLeft = 0;
 
   /** Last status line; every change is also appended to the Output tab. */
   private _message = "";
@@ -1056,6 +1092,8 @@ class DbClientApp {
     this.app = new ShellApp(width, height, {
       view: () => this._view(),
       onEvent: (event: unknown) => this.onEvent(event),
+      onTick: () => this._onTick(),
+      tickInterval: DB_TICK_INTERVAL,
       shell: {
         config: shellConfig(this.pixelHost),
         titleBarView: () => Column([this._menuBarLeaf(), this._commandCenterLeaf()]),
@@ -1109,14 +1147,35 @@ class DbClientApp {
   // has; Save Query and closing a tab do NOT get a toast on the Rust
   // side either (both just set `last_event`), so neither does here.
   //
-  // No auto-dismiss: `Toast`'s real auto-dismiss on the Rust side is
-  // tick-driven (`ActiveToast::ticks_left`), and this App layer has no
-  // tick/animation-frame hook at all (confirmed: no `onTick` anywhere in
-  // `js/app/runtime.ts`) -- a real, structural difference at this
-  // binding tier, not a workaround. The toast stays open until another
-  // one (same fixed id) replaces it.
+  // Each toast auto-dismisses after `TOAST_TICKS` ticks (`_onTick`), the
+  // Rust port's `ActiveToast::ticks_left`; a newer toast replaces the open
+  // one (same fixed id) and restarts the countdown.
   private _pushToast(title: string, severity: "Info" | "Success" | "Warning" | "Error"): void {
-    this.app.actions.showOverlay("toast", { id: "db:toast", title, severity }, null);
+    this.app.actions.showOverlay("toast", { id: TOAST_ID, title, severity }, null);
+    this.toastTicksLeft = TOAST_TICKS;
+  }
+
+  /**
+   * `App`'s `onTick`, every `DB_TICK_INTERVAL` -- steps the same counters
+   * `db_client_app.rs`'s own `tick` does: the pending benchmark run (and
+   * its spinner), the export's progress bar, and the open toast's
+   * lifetime.
+   */
+  private _onTick(): void {
+    if (this.perfPendingTicks > 0) {
+      this.perfPendingTicks -= 1;
+      this.perfSpinnerFrame += 1;
+      if (this.perfPendingTicks === 0) this._finishPerfRun();
+    }
+    if (this.exportPendingTicks > 0) {
+      this.exportPendingTicks -= 1;
+      const done = EXPORT_RUN_TICKS - this.exportPendingTicks;
+      this.exportProgressPct = Math.floor((done * 100) / EXPORT_RUN_TICKS);
+    }
+    if (this.toastTicksLeft > 0) {
+      this.toastTicksLeft -= 1;
+      if (this.toastTicksLeft === 0) this.app.actions.dismissOverlay(TOAST_ID);
+    }
   }
 
   private _toggleExpand(path: TreePath): void {
@@ -1293,13 +1352,19 @@ class DbClientApp {
     this.message = "formatted SQL";
   }
 
-  // --- new connection pane (the Rust port's dialog; this App layer has no
-  // Dialog node, so it swaps the body like Settings does) -------------------
+  // --- new connection pane: the Rust port's dialog, a real floating modal
+  // here too (`App.showDialog`), rather than a body swap. -------------------
 
   private _openNewConnection(): void {
     this._closeAllPanes();
     this.newConn = defaultNewConn();
     this.newConnOpen = true;
+    this.app.showDialog(new DialogView(() => this._newConnectionLeaf()), { title: "New connection" });
+  }
+
+  private _cancelNewConnection(): void {
+    this.newConnOpen = false;
+    this.app.closeDialog();
   }
 
   private _connectNewConnection(): void {
@@ -1314,6 +1379,7 @@ class DbClientApp {
       `${d.name.trim()} (${type} ${user === "" ? "" : `${user}@`}${d.host.trim()}:${Math.round(d.port)}` +
       `${d.ssl ? ", SSL" : ""}${d.password === "" ? "" : ", auth"})`;
     this.newConnOpen = false;
+    this.app.closeDialog();
     this.connections = [...this.connections, { name: label, connType: type, schema: "public", tables: [], ssl: d.ssl }];
     this._selectConnection(label);
   }
@@ -1364,7 +1430,7 @@ class DbClientApp {
     const buttons = Row(
       [
         Button("Connect", { id: "db:newconn:connect", size: "content", onClick: () => this._connectNewConnection() }),
-        Button("Cancel", { id: "db:newconn:cancel", size: "content", onClick: () => (this.newConnOpen = false) }),
+        Button("Cancel", { id: "db:newconn:cancel", size: "content", onClick: () => this._cancelNewConnection() }),
       ],
       { size: "content" },
     );
@@ -1444,27 +1510,23 @@ class DbClientApp {
     this.app.actions.setFocus("db:palette");
   }
 
-  private _handlePaletteEvent(paletteEvent: unknown): void {
-    if (paletteEvent === "Closed") {
-      this.paletteOpen = false;
-      return;
-    }
-    const pe = paletteEvent as Record<string, { value?: string; idx?: number }>;
-    if ("QueryChanged" in pe) {
-      this.paletteQuery = pe.QueryChanged.value ?? "";
-      this.paletteSelectedIdx = 0;
-      return;
-    }
-    if ("SelectionChanged" in pe) {
-      this.paletteSelectedIdx = pe.SelectionChanged.idx ?? 0;
-      return;
-    }
-    if ("ItemConfirmed" in pe) {
-      const idx = pe.ItemConfirmed.idx ?? -1;
-      const action = this._filteredPaletteActions()[idx];
-      this.paletteOpen = false;
-      if (action) action.run();
-    }
+  private _onPaletteQueryChange(value: string): void {
+    this.paletteQuery = value;
+    this.paletteSelectedIdx = 0;
+  }
+
+  private _onPaletteSelect(idx: number): void {
+    this.paletteSelectedIdx = idx;
+  }
+
+  private _onPaletteConfirm(idx: number): void {
+    const action = this._filteredPaletteActions()[idx];
+    this.paletteOpen = false;
+    if (action) action.run();
+  }
+
+  private _onPaletteClose(): void {
+    this.paletteOpen = false;
   }
 
   // --- schema diff / performance / ER diagram: each a second pane the
@@ -1546,7 +1608,7 @@ class DbClientApp {
       ...this.terminalLines.map((l) => this._terminalRow(l.isCommand ? `=# ${l.text}` : l.text, l.isCommand)),
       this._terminalRow(`=# ${this.terminalInput}`, true),
     ];
-    return rawLeaf("terminal", "db:terminal", { cells: rows });
+    return Terminal(rows, { id: "db:terminal" });
   }
 
   // --- multi-statement query tab: a real `SplitTree` of independently
@@ -1619,10 +1681,8 @@ class DbClientApp {
   // destination (the real OS-native folder dialog, since embedded
   // `PathPicker`/`FolderPicker` has no wire descriptor at all -- filed as
   // quadraui#3422, permanently blocked -- the native dialog is the
-  // sanctioned replacement, not a lesser stand-in) -> progress (a
-  // `rawLeaf("progress", ...)`, same hand-built-leaf treatment as every
-  // other wire-typed-no-constructor primitive this port has built) ->
-  // toast on completion, reusing `_pushToast`. Matches
+  // sanctioned replacement, not a lesser stand-in) -> progress (a typed
+  // `Progress`) -> toast on completion, reusing `_pushToast`. Matches
   // `db_client_app.rs`'s own `ExportStep`/`try_open_export_wizard` shape;
   // guard wording ("Run a query with results first") is ported verbatim. -
 
@@ -1673,16 +1733,13 @@ class DbClientApp {
 
   private _startExportRun(): void {
     this.exportStep = "Progress";
-    // No tick/animation-frame hook exists on this App layer (same gap
-    // already documented for Toast's non-auto-dismiss above) -- the bar
-    // jumps straight to 100% instead of animating over several frames
-    // the way `db_client_app.rs`'s own tick-driven `export_progress_pct`
-    // does. The `Progress` leaf itself is real; only the animation is
-    // simplified.
-    this.exportProgressPct = 100;
+    // `_onTick` climbs the bar to 100% over `EXPORT_RUN_TICKS` ticks.
+    this.exportProgressPct = 0;
+    this.exportPendingTicks = EXPORT_RUN_TICKS;
   }
 
   private _finishExportWizard(): void {
+    if (this.exportProgressPct < 100) return;
     const filename = this._exportFilename();
     const rowCount = this.queryRows.length;
     this.exportWizardOpen = false;
@@ -1768,8 +1825,8 @@ class DbClientApp {
           id: "db:export:progress-summary-2",
           size: "content",
         }),
-        rawLeaf("progress", "db:export:progress", {
-          value: this.exportProgressPct / 100,
+        Progress(this.exportProgressPct / 100, {
+          id: "db:export:progress",
           label: `Exporting... ${this.exportProgressPct}%`,
         }),
       ];
@@ -1797,26 +1854,38 @@ class DbClientApp {
   private _schemaDiffLeaf(): Renderable {
     const table = this.selectedTable ?? this._connection.tables[0];
     const { left, right, hunks } = buildSchemaDiff(table);
-    return rawLeaf("diff_view", "db:schema-diff", {
-      left,
-      right,
-      left_label: `${this._connection.name} (current)`,
-      right_label: "proposed",
-      hunks,
+    return DiffView(left, right, hunks, {
+      id: "db:schema-diff",
+      leftLabel: `${this._connection.name} (current)`,
+      rightLabel: "proposed",
       mode: "SideBySide",
       editability: "ReadOnly",
-      scroll_offset: this.diffScrollOffset,
-      focused_pane: this.diffFocusedPane,
-      has_focus: true,
+      scrollOffset: this.diffScrollOffset,
+      focusedPane: this.diffFocusedPane,
+      hasFocus: true,
+      onScroll: (scrollOffset: number) => {
+        this.diffScrollOffset = scrollOffset;
+      },
+      onPaneFocus: (pane: "Left" | "Right") => {
+        this.diffFocusedPane = pane;
+      },
     });
   }
 
-  /**
-   * Appends one simulated run and evicts the oldest past `PERF_MAX_RUNS`
-   * (`finish_perf_run`). The Rust port delays this by ~7 ticks behind a
-   * spinner; this App layer has no tick hook, so the bar lands at once.
-   */
+  /** Whether a benchmark run is pending (its spinner showing, the button disabled). */
+  get perfRunning(): boolean {
+    return this.perfPendingTicks > 0;
+  }
+
+  /** Starts a simulated run: `_onTick` lands it after `PERF_RUN_TICKS` ticks (`start_perf_run`). */
   private _runBenchmark(): void {
+    if (this.perfRunning) return;
+    this.perfPendingTicks = PERF_RUN_TICKS;
+    this.perfSpinnerFrame = 0;
+  }
+
+  /** Appends one simulated run and evicts the oldest past `PERF_MAX_RUNS` (`finish_perf_run`). */
+  private _finishPerfRun(): void {
     const ms = mockNextRunMs(this.perfRuns);
     this.perfRunSeq += 1;
     this.perfRuns.push({ id: this.perfRunSeq, ms });
@@ -1829,24 +1898,28 @@ class DbClientApp {
     const data = runs.map((r) => r.ms);
     const avg = runs.length === 0 ? 0 : Math.floor(runs.reduce((sum, r) => sum + r.ms, 0) / runs.length);
     const last = runs.length === 0 ? 0 : runs[runs.length - 1].ms;
-    const chart = rawLeaf(
-      "chart",
-      "db:perf-chart",
-      {
-        kind: "Bar",
-        series: [{ label: "Query timing", data, color: ACCENT, fill: false }],
-        x_label: "Run",
-        y_label: "ms",
-        x_range: [runs[0]?.id ?? 1, runs[runs.length - 1]?.id ?? 1],
-        x_ticks: Math.max(1, runs.length - 1),
-        y_ticks: 4,
-        show_grid: true,
-        show_legend: false,
+    const chart = Chart("Bar", [{ label: "Query timing", data, color: ACCENT, fill: false }], {
+      id: "db:perf-chart",
+      xLabel: "Run",
+      yLabel: "ms",
+      xRange: [runs[0]?.id ?? 1, runs[runs.length - 1]?.id ?? 1],
+      xTicks: Math.max(1, runs.length - 1),
+      yTicks: 4,
+      showGrid: true,
+      showLegend: false,
+      onPointClick: (seriesIdx: number, dataIdx: number) => {
+        this.message = `run ${dataIdx + 1} (series ${seriesIdx}) clicked`;
       },
-    );
+    });
     const band = Row(
       [
-        Button("Run benchmark", { id: "db:perf-run", size: "content", onClick: () => this._runBenchmark() }),
+        Button(this.perfRunning ? "Running..." : "Run benchmark", {
+          id: "db:perf-run",
+          size: "content",
+          disabled: this.perfRunning,
+          onClick: () => this._runBenchmark(),
+        }),
+        ...(this.perfRunning ? [rawLeaf("spinner", "db:perf-spinner", { label: "", frame_idx: this.perfSpinnerFrame }, false, 3)] : []),
         StatusBar(
           [statusSegment(` ${runs.length} runs \u00b7 avg ${avg}ms \u00b7 last ${last}ms `, { muted: true })],
           [],
@@ -2031,31 +2104,38 @@ class DbClientApp {
   }
 
   private _commandCenterLeaf(): Renderable {
-    return rawLeaf(
-      "command_center",
-      "db:command-center",
-      {
-        back_enabled: true,
-        forward_enabled: true,
-        search_label: `${this._connection.name} / ${this.selectedTable ?? "query"}`,
+    return CommandCenter({
+      id: "db:command-center",
+      backEnabled: true,
+      forwardEnabled: true,
+      searchLabel: `${this._connection.name} / ${this.selectedTable ?? "query"}`,
+      onBack: () => {
+        this.message = "Back (no tab history in this tier yet)";
       },
-      true,
+      onForward: () => {
+        this.message = "Forward (no tab history in this tier yet)";
+      },
+      onSearch: () => this._openPalette(),
       // `CommandCenter::measure` reports no height on a pixel host ("a pixel
       // host sizes the strip to its own title-bar row"), so Content would
       // collapse it there; give it a title-bar-sized row instead.
-      this.pixelHost ? COMMAND_CENTER_PX_HEIGHT : undefined,
-    );
+      size: this.pixelHost ? COMMAND_CENTER_PX_HEIGHT : "content",
+    });
   }
 
   private _paletteLeaf(): Renderable {
     const items = this._filteredPaletteActions().map((a) => ({ text: plain(a.label) }));
     const selected = Math.max(0, Math.min(items.length - 1, this.paletteSelectedIdx));
-    return rawLeaf("palette", "db:palette", {
+    return Palette(items, {
+      id: "db:palette",
       title: "Go to anywhere",
-      has_focus: true,
+      hasFocus: true,
       query: this.paletteQuery,
-      selected_idx: items.length === 0 ? 0 : selected,
-      items,
+      selectedIdx: items.length === 0 ? 0 : selected,
+      onQueryChange: (value: string) => this._onPaletteQueryChange(value),
+      onSelect: (idx: number) => this._onPaletteSelect(idx),
+      onConfirm: (idx: number) => this._onPaletteConfirm(idx),
+      onClose: () => this._onPaletteClose(),
     });
   }
 
@@ -2356,8 +2436,6 @@ class DbClientApp {
     let body: Renderable;
     if (this.paletteOpen) {
       body = this._paletteLeaf();
-    } else if (this.newConnOpen) {
-      body = this._newConnectionLeaf();
     } else if (this.settingsOpen) {
       body = this._settingsLeaf();
     } else if (this.schemaDiffOpen) {
@@ -2432,35 +2510,6 @@ class DbClientApp {
     if (this.newConnOpen && "Form" in obj) {
       const [fieldId, formEvent] = (obj as { Form: [string, Record<string, unknown>] }).Form;
       this._onNewConnFormEvent(fieldId, formEvent);
-    }
-
-    if ("Palette" in obj) {
-      const [, paletteEvent] = (obj as { Palette: [string, unknown] }).Palette;
-      this._handlePaletteEvent(paletteEvent);
-      return true;
-    }
-
-    if ("CommandCenterActivated" in obj) {
-      const target = (obj as { CommandCenterActivated: { target: string } }).CommandCenterActivated.target;
-      if (target === "Search") this._openPalette();
-      else this.message = `${target} (no tab history in this tier yet)`;
-      return true;
-    }
-
-    if ("DiffView" in obj) {
-      const [, diffEvent] = (obj as { DiffView: [string, Record<string, unknown>] }).DiffView;
-      if ("Scrolled" in diffEvent) this.diffScrollOffset = (diffEvent.Scrolled as { scroll_offset: number }).scroll_offset;
-      else if ("PaneFocused" in diffEvent) this.diffFocusedPane = (diffEvent.PaneFocused as { pane: "Left" | "Right" }).pane;
-      return true;
-    }
-
-    if ("Chart" in obj) {
-      const [, chartEvent] = (obj as { Chart: [string, Record<string, unknown>] }).Chart;
-      if ("DataPointClicked" in chartEvent) {
-        const { series_idx, data_idx } = chartEvent.DataPointClicked as { series_idx: number; data_idx: number };
-        this.message = `run ${data_idx + 1} (series ${series_idx}) clicked`;
-      }
-      return true;
     }
 
     if ("TabBar" in obj) {
