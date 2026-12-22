@@ -16444,7 +16444,30 @@ fn db_client_app_menu_bar_commands() {
         .find("Run Query")
         .expect("Run Query item should be clickable");
     driver.click(x, y);
-    let after_run = driver.screen();
+    assert!(
+        driver.screen_contains("running…"),
+        "Query > Run Query must start the same background task the \
+         toolbar's own Run button does — showing a running state \
+         immediately rather than blocking:\n{}",
+        driver.screen()
+    );
+    // `DbClientApp::run_query`'s background task runs on a real thread;
+    // wait (bounded, real wall-clock time) for its result to land on the
+    // backend's `UiEvent::User` queue rather than assuming it's already
+    // there.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let after_run = loop {
+        driver.pump_user_events();
+        let screen = driver.screen();
+        if screen.matches("ran query on users").count() > runs_before {
+            break screen;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Query > Run Query's background task never delivered a result:\n{screen}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
     assert!(
         after_run.matches("ran query on users").count() > runs_before,
         "Query > Run Query must re-run the active query, the same \

@@ -1,7 +1,9 @@
 //! [`View`]: an app written as state, a view of it, and an update.
 
+use std::sync::Arc;
+
 use super::node::Node;
-use crate::event::{Key, NamedKey, UiEvent};
+use crate::event::{Key, NamedKey, UiEvent, UserPayload};
 
 /// An app in the model-view-update shape (Elm, iced, React): the
 /// implementing type is the state, [`View::view`] turns it into a [`Node`]
@@ -55,6 +57,30 @@ pub trait View {
         None
     }
 
+    /// Called once, before the first [`Self::update`], with a [`Tasks`]
+    /// handle the view can keep (typically in a field) to start
+    /// background tasks from [`Self::update`] — see [`crate::task`].
+    ///
+    /// [`Self::update`] gets no `&mut dyn Backend` of its own (unlike
+    /// [`crate::runner::AppLogic::handle`]/[`crate::shell::ShellApp::handle`],
+    /// which do), so it can't call [`crate::task::spawn`] directly. This
+    /// hook closes that gap additively: [`Tasks`] is a cloneable wrapper
+    /// around the same [`crate::backend::Backend::waker`] `AppLogic::handle`
+    /// would use, captured once and handed to the view rather than added
+    /// as a new argument to [`Self::update`] (which would break every
+    /// existing implementor) or a closure-carrying [`Command`] variant
+    /// (which [`Command`]'s `Copy + Eq` derive rules out — see that
+    /// type's doc).
+    ///
+    /// A task's result arrives as a plain [`UiEvent::User`], routed to
+    /// [`Self::on_event`] exactly like any other event the view's
+    /// widgets didn't claim — recover it with [`crate::task::recv`] and
+    /// turn it into a [`Self::Msg`] there.
+    ///
+    /// Default: does nothing. Views with no background work don't need
+    /// to override it.
+    fn bind_tasks(&mut self, _tasks: Tasks) {}
+
     /// Whether an event that produced no message closes the app. By
     /// default `q` and Escape do when no focused widget took or reported
     /// the key (typing `q` into a text field types it, and a focused list
@@ -102,4 +128,49 @@ pub enum Command {
     /// Escape-quits behavior is already bypassed. The runner applies it
     /// with `Backend::set_focus(None)`.
     Blur,
+}
+
+/// A cloneable capability to start a [`crate::task::spawn`]-style
+/// background task from somewhere that has no `&mut dyn Backend` of its
+/// own — [`View::update`] is the motivating case, handed one via
+/// [`View::bind_tasks`].
+///
+/// Wraps the same [`crate::backend::Backend::waker`] every
+/// [`crate::task::spawn`] call uses under the hood, captured once
+/// (typically in [`crate::app::Run`]'s [`crate::runner::AppLogic::setup`])
+/// rather than threaded through every call site that wants to start a
+/// task. Every clone shares the same underlying waker, so a task started
+/// through any of them wakes the real event loop exactly as
+/// [`crate::task::spawn`] does.
+#[derive(Clone)]
+pub struct Tasks {
+    waker: Arc<dyn Fn(UserPayload) + Send + Sync>,
+}
+
+impl Tasks {
+    /// Captures `backend`'s waker. Called once per run (see
+    /// [`crate::app::Run`]'s `AppLogic::setup`), not once per task.
+    pub fn new(backend: &dyn crate::backend::Backend) -> Self {
+        Self {
+            waker: backend.waker(),
+        }
+    }
+
+    /// Starts `work` on a background thread, delivering its result the
+    /// same way [`crate::task::spawn`] does — see that function's doc for
+    /// the full contract ([`crate::task::TaskHandle`], [`crate::task::recv`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn spawn<T, F>(&self, work: F) -> crate::task::TaskHandle
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + Sync + 'static,
+    {
+        crate::task::spawn_inner(Arc::clone(&self.waker), work)
+    }
+}
+
+impl std::fmt::Debug for Tasks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tasks").finish_non_exhaustive()
+    }
 }
