@@ -2407,6 +2407,40 @@ fn native_initial_size(width: Option<u32>, height: Option<u32>) -> Result<Option
     }
 }
 
+/// Builds the [`quadraui::gtk::RunConfig`] [`QuiApp::start_native`]'s `gtk`
+/// arm hands to `GtkRunner::new_with`, factored out so it's unit-testable
+/// without a display: `app_id`/`title`/`icon_name`/`single_instance` mirror
+/// `startNative`'s own arguments (each falling back to
+/// `RunConfig::default()`'s own value when omitted, `single_instance`
+/// falling back to `false` rather than that default's `true` -- matching
+/// `start_native`'s pre-existing behaviour), and `initial_size` is
+/// [`native_initial_size`]'s resolved `(width, height)` pair, forwarded to
+/// [`quadraui::gtk::RunConfig::with_initial_size`] when given -- that
+/// builder itself ignores a zero dimension, so `native_initial_size` never
+/// needs to hand it one.
+#[cfg(feature = "gtk")]
+fn gtk_run_config(
+    app_id: Option<String>,
+    title: Option<String>,
+    icon_name: Option<String>,
+    single_instance: Option<bool>,
+    initial_size: Option<(u32, u32)>,
+) -> quadraui::gtk::RunConfig {
+    let defaults = quadraui::gtk::RunConfig::default();
+    let mut config = quadraui::gtk::RunConfig::new(
+        app_id.unwrap_or(defaults.app_id),
+        title.unwrap_or(defaults.title),
+    );
+    if let Some(icon_name) = icon_name {
+        config = config.with_icon_name(icon_name);
+    }
+    config = config.with_single_instance(single_instance.unwrap_or(false));
+    if let Some((width, height)) = initial_size {
+        config = config.with_initial_size(width, height);
+    }
+    config
+}
+
 /// Mirrors [`invalid_descriptor_error`] for a `role` string that isn't one
 /// of [`font_role`]'s recognized names -- [`QuiApp::measure_text`]'s own
 /// check -- the napi-rs analog of `quadraui-py`'s `InvalidFontRoleError`
@@ -3844,10 +3878,13 @@ impl QuiApp {
     /// `width`/`height` request the window's initial size in the runner's
     /// native units, resolved by [`native_initial_size`]: both or neither,
     /// and a zero in either keeps the runner's default. Exactly one of the
-    /// two raises `InvalidDimensionsError` before any takeover attempt.
-    /// No native `RunConfig` in the `quadraui` dependency takes an initial
-    /// size, so a valid request is accepted and the window still opens at
-    /// that runner's default size.
+    /// two raises `InvalidDimensionsError` before any takeover attempt. On
+    /// the `gtk` feature a valid request reaches the window, forwarded to
+    /// `quadraui::gtk::RunConfig::with_initial_size` by [`gtk_run_config`].
+    /// Neither `quadraui::macos::RunConfig` nor `quadraui::win::RunConfig`
+    /// has an initial-size setter yet, so on the `macos`/`win` features a
+    /// valid request is still accepted but the window opens at that
+    /// runner's default size regardless.
     ///
     /// On the `macos` feature without `gtk` also enabled,
     /// [`NativeExitPolicy`] downgrades any other `Reaction::Exit` to a
@@ -3933,11 +3970,11 @@ impl QuiApp {
         self.check_not_live()?;
         self.check_live_not_exited()?;
         // Validated before any arm moves this app's `NodeAppLogic` out, so
-        // a malformed size leaves the app exactly as configured. None of
-        // `gtk::RunConfig`/`macos::RunConfig`/`win::RunConfig` exposes an
-        // initial-size setter on this crate's `quadraui` dependency, so
-        // every arm opens at its runner's default size.
-        let _initial_size = native_initial_size(width, height)?;
+        // a malformed size leaves the app exactly as configured. Only the
+        // `gtk` arm's `quadraui::gtk::RunConfig` has an initial-size setter
+        // on this crate's `quadraui` dependency ([`gtk_run_config`]); the
+        // `macos`/`win` arms still open at their runner's default size.
+        let initial_size = native_initial_size(width, height)?;
         self.guarded(env, |app| {
             #[cfg(feature = "gtk")]
             {
@@ -3965,15 +4002,7 @@ impl QuiApp {
                     env: app_logic.logic().env.clone(),
                     pending_error: app_logic.logic().pending_error.clone(),
                 };
-                let defaults = quadraui::gtk::RunConfig::default();
-                let mut config = quadraui::gtk::RunConfig::new(
-                    app_id.unwrap_or(defaults.app_id),
-                    title.unwrap_or(defaults.title),
-                );
-                if let Some(icon_name) = icon_name {
-                    config = config.with_icon_name(icon_name);
-                }
-                config = config.with_single_instance(single_instance.unwrap_or(false));
+                let config = gtk_run_config(app_id, title, icon_name, single_instance, initial_size);
                 let runner = quadraui::gtk::GtkRunner::new_with(
                     NativeExitPolicy { inner: app_logic },
                     config,
@@ -4000,8 +4029,10 @@ impl QuiApp {
                 // `app_id`/`icon_name`/`single_instance` have no macOS
                 // analog; accepted for signature parity with the `gtk`
                 // build and silently ignored here, mirroring
-                // `quadraui-py`'s own `run_native`.
-                let _ = (&app_id, &icon_name, single_instance);
+                // `quadraui-py`'s own `run_native`. `quadraui::macos::RunConfig`
+                // has no initial-size setter yet, so `initial_size` is
+                // dropped here too.
+                let _ = (&app_id, &icon_name, single_instance, &initial_size);
                 if objc2::MainThreadMarker::new().is_none() {
                     return Err(internal_error(
                         "startNative must be called from the main thread to open a window on \
@@ -4057,7 +4088,7 @@ impl QuiApp {
             // to run for real.
             #[cfg(all(feature = "macos", not(feature = "gtk"), not(target_os = "macos")))]
             {
-                let _ = (&app, &title, &app_id, &icon_name, single_instance);
+                let _ = (&app, &title, &app_id, &icon_name, single_instance, &initial_size);
                 Err(internal_error(
                     "startNative with the macos feature requires building for a macOS \
                      target_os; this binary was built for a different platform",
@@ -4075,8 +4106,10 @@ impl QuiApp {
                 // `single_instance` has no effect on `WinRunner::new_with`
                 // (only `win::run::run` wires it) -- all three accepted
                 // for signature parity and silently ignored, mirroring
-                // `quadraui-py`'s own `run_native`.
-                let _ = (&app_id, &icon_name, single_instance);
+                // `quadraui-py`'s own `run_native`. `quadraui::win::RunConfig`
+                // has no initial-size setter yet, so `initial_size` is
+                // dropped here too.
+                let _ = (&app_id, &icon_name, single_instance, &initial_size);
                 let app_logic = std::mem::take(app.driver.app_mut());
                 let state = NativeLiveState {
                     env: app_logic.logic().env.clone(),
@@ -4129,7 +4162,7 @@ impl QuiApp {
                 not(target_os = "windows")
             ))]
             {
-                let _ = (&app, &title, &app_id, &icon_name, single_instance);
+                let _ = (&app, &title, &app_id, &icon_name, single_instance, &initial_size);
                 Err(internal_error(
                     "startNative with the win feature requires building for a Windows \
                      target_os; this binary was built for a different platform",
@@ -4151,7 +4184,7 @@ impl QuiApp {
                 target_os = "linux"
             ))]
             {
-                let _ = (&app, &title, &app_id, &icon_name, single_instance);
+                let _ = (&app, &title, &app_id, &icon_name, single_instance, &initial_size);
                 Err(no_native_backend_error(
                     "startNative needs the system GTK 4 libraries (>= 4.10), which this build \
                      of @quadraui/node could not load -- install libgtk-4-1 (Debian/Ubuntu), \
@@ -4164,7 +4197,7 @@ impl QuiApp {
                 not(target_os = "linux")
             ))]
             {
-                let _ = (&app, &title, &app_id, &icon_name, single_instance);
+                let _ = (&app, &title, &app_id, &icon_name, single_instance, &initial_size);
                 Err(no_native_backend_error(
                     "startNative requires this binary to be built with the gtk, macos, or win \
                      feature -- none is enabled",
@@ -5143,6 +5176,20 @@ mod tests {
                 err.reason
             );
         }
+    }
+
+    /// [`native_initial_size`]'s resolved `(width, height)` pair reaches
+    /// the `quadraui::gtk::RunConfig` [`QuiApp::start_native`]'s `gtk` arm
+    /// hands to `GtkRunner::new_with` -- no display needed, since
+    /// `gtk_run_config` only builds the config, never a window.
+    #[cfg(feature = "gtk")]
+    #[test]
+    fn gtk_run_config_applies_resolved_initial_size() {
+        let config = gtk_run_config(None, None, None, None, Some((1280, 800)));
+        assert_eq!(config.initial_size, Some((1280, 800)));
+
+        let defaulted = gtk_run_config(None, None, None, None, None);
+        assert_eq!(defaulted.initial_size, None);
     }
 
     /// A malformed size is rejected by `startNative` itself, before any

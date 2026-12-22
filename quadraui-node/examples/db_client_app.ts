@@ -235,8 +235,9 @@ const TOOLBAR_PX_HEIGHT = 35;
 
 /**
  * Requested native window size, in pixels: roomy enough for the sidebar,
- * editor and results grid side by side. `runNative` validates it but does
- * not apply it yet -- no native runner takes an initial size -- so the
+ * editor and results grid side by side. `runNative` validates it and, on a
+ * `gtk`-backed build, applies it to the window. Neither the macOS nor the
+ * win native runner takes an initial size yet, so on those builds the
  * window still opens at the runner's default size.
  */
 const DB_CLIENT_NATIVE_WIDTH = 1280;
