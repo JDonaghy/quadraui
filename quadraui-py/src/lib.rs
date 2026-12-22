@@ -4482,9 +4482,10 @@ impl QuiApp {
     /// way the `gtk`/`macos` preflight checks above can.
     ///
     /// `width` and `height` set the window's starting size in DIPs on GTK
-    /// (`gtk::RunConfig::with_initial_size`); both must be given, a zero
+    /// (`gtk::RunConfig::with_initial_size`) and on Windows
+    /// (`win::RunConfig::with_initial_size`); both must be given, a zero
     /// in either is ignored, and leaving them out keeps the default size.
-    /// The `macos`/`win` builds accept and ignore them.
+    /// The `macos` build accepts and ignores them.
     ///
     /// On GTK this routes through `GtkRunner` rather than
     /// `quadraui::gtk::run`/`run_with`, which own the whole process and
@@ -4908,16 +4909,7 @@ impl QuiApp {
                 // which this binding uses instead. `client_side_titlebar`
                 // is ignored as well: `WinRunner` keeps its window controls
                 // in native chrome and has no client-side-titlebar mode.
-                // `width`/`height` are ignored as well: `win::RunConfig` has
-                // no initial-size setting.
-                let _ = (
-                    &app_id,
-                    &icon_name,
-                    single_instance,
-                    client_side_titlebar,
-                    width,
-                    height,
-                );
+                let _ = (&app_id, &icon_name, single_instance, client_side_titlebar);
 
                 app.native_consumed = true;
 
@@ -4934,7 +4926,14 @@ impl QuiApp {
                 // returns.
                 let captured_waker = app_logic.logic().captured_waker.clone();
                 let defaults = quadraui::win::RunConfig::default();
-                let config = quadraui::win::RunConfig::new(title.unwrap_or(defaults.title));
+                let mut config = quadraui::win::RunConfig::new(title.unwrap_or(defaults.title));
+                // Both dimensions or neither: a lone `width`/`height` has
+                // no size to pair with, so the window keeps its default.
+                // A zero dimension is ignored by `with_initial_size` itself
+                // — mirrors the `gtk` arm's identical pairing above.
+                if let (Some(width), Some(height)) = (width, height) {
+                    config = config.with_initial_size(width, height);
+                }
                 // SAFETY: `new_with`/`pump` require constructing and
                 // stepping the runner on the same OS thread for its whole
                 // lifetime, with no other window on that thread — building
