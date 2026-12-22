@@ -7,7 +7,13 @@
     "moduleResolution": "node",
     "skipLibCheck": true,
     "noEmit": true,
-    "types": ["node"]
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@quadraui/node/app": ["js/app/index.ts"],
+      "@quadraui/node/app/*": ["js/app/*"],
+      "@quadraui/node/wire": ["js/wire.d.ts"]
+    }
   },
   "include": ["examples/*.ts"]
 }

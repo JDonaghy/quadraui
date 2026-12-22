@@ -89,7 +89,9 @@ const hasGtkBinary = gtkBinary !== undefined && fs.existsSync(gtkBinary);
 // --- pack ------------------------------------------------------------------
 
 const root = pack(PKG, tarballs);
-const strayFiles = root.files.filter((f) => (f.endsWith(".ts") && !f.endsWith(".d.ts")) || f.endsWith(".node"));
+const strayFiles = root.files.filter(
+  (f) => ((f.endsWith(".ts") && !f.endsWith(".d.ts")) || f.endsWith(".node")) && !f.startsWith("examples/"),
+);
 if (strayFiles.length > 0) fail(`root tarball ships source or native files: ${strayFiles.join(", ")}`);
 console.log(`packed ${path.basename(root.tarball)} (${root.files.length} files)`);
 
