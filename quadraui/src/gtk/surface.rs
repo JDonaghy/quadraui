@@ -549,10 +549,10 @@ pub(crate) mod image {
         }
     }
 
-    /// Box the `Bytes` aspect-ratio probe decodes into.
-    const PROBE_MAX: u32 = 256;
+    /// Box the `Bytes` aspect-ratio probe decodes into; `pub(super)` for `image_tests`.
+    pub(super) const PROBE_MAX: u32 = 256;
 
-    /// The source's aspect ratio (as a size), without a full decode.
+    /// The source's aspect ratio (as a size), without a full decode; cached under height `0`, a size no real paint target has.
     fn natural_size_probe(
         source: &ImageSource,
         cache: &mut ImageCache<Pixbuf>,
@@ -565,7 +565,7 @@ pub(crate) mod image {
         }
         let max = PROBE_MAX as i32;
         cache
-            .get_or_decode(source, PROBE_MAX, PROBE_MAX, dpi_scale, || {
+            .get_or_decode(source, PROBE_MAX, 0, dpi_scale, || {
                 decode_at(source, max, max, true)
             })
             .map(|p| (p.width() as u32, p.height() as u32))
@@ -2621,6 +2621,166 @@ mod image_tests {
             alpha_at(20, 37),
             0,
             "letterboxed strip below the fitted image must stay transparent"
+        );
+    }
+
+    /// Regression: [`natural_size_probe`]'s aspect-ratio probe and a real
+    /// paint must never share a cache entry just because both resolve to a
+    /// `PROBE_MAX`-sized target. Painted at `PROBE_MAX x PROBE_MAX` bounds —
+    /// the size a `Contain`/`Cover` probe (no `intrinsic_size`) decodes a
+    /// non-square source at, and the exact size a same-bounds `Fill` paint
+    /// resolves its own target to — so a shared key between the two would
+    /// hand one the other's wrong-shaped decode.
+    #[test]
+    fn natural_size_probe_does_not_collide_with_a_same_size_fill_paint() {
+        let mut cairo_surface =
+            ImageSurface::create(Format::ARgb32, PROBE_MAX as i32, PROBE_MAX as i32)
+                .expect("create ImageSurface");
+        let mut shared_cache = cache();
+        {
+            let cr = CairoContext::new(&cairo_surface).expect("Context::new");
+            // Probe runs first: a non-square (2:1) source, Contain fit,
+            // no intrinsic_size, at exactly PROBE_MAX x PROBE_MAX bounds.
+            let probe_img = Image {
+                id: WidgetId::new("logo"),
+                source: ImageSource::Bytes(wide_png_bytes()),
+                intrinsic_size: None,
+                fit: ImageFit::Contain,
+                fallback_text: "[LOGO]".into(),
+            };
+            let probe_result = draw_image_cached(
+                &cr,
+                bounds(PROBE_MAX as f32, PROBE_MAX as f32),
+                &probe_img,
+                &mut shared_cache,
+                1.0,
+            );
+            assert_eq!(probe_result, ImagePaintResult::Painted);
+        }
+
+        cairo_surface.flush();
+        {
+            let stride = cairo_surface.stride() as usize;
+            let max = PROBE_MAX as usize;
+            let data = cairo_surface.data().expect("surface data");
+            let alpha_at = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+            assert_eq!(
+                alpha_at(max / 2, 2),
+                0,
+                "letterboxed strip above the contained image must stay transparent"
+            );
+        }
+
+        // Same source, same bounds, `Fill` this time: must decode and paint
+        // its own full-bounds pixbuf, not reuse the probe's aspect-kept one.
+        {
+            let cr = CairoContext::new(&cairo_surface).expect("Context::new");
+            let fill_img = Image {
+                id: WidgetId::new("logo"),
+                source: ImageSource::Bytes(wide_png_bytes()),
+                intrinsic_size: None,
+                fit: ImageFit::Fill,
+                fallback_text: "[LOGO]".into(),
+            };
+            let fill_result = draw_image_cached(
+                &cr,
+                bounds(PROBE_MAX as f32, PROBE_MAX as f32),
+                &fill_img,
+                &mut shared_cache,
+                1.0,
+            );
+            assert_eq!(fill_result, ImagePaintResult::Painted);
+        }
+
+        cairo_surface.flush();
+        let stride = cairo_surface.stride() as usize;
+        let max = PROBE_MAX as usize;
+        let data = cairo_surface.data().expect("surface data");
+        let alpha_at = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+        for (x, y) in [(2, 2), (max / 2, max / 2), (max - 3, max - 3), (max / 2, 2)] {
+            assert_eq!(
+                alpha_at(x, y),
+                0xff,
+                "Fill must paint opaque across the whole bounds, including ({x}, {y}) \
+                 which the probe's letterboxed decode would have left transparent"
+            );
+        }
+    }
+
+    /// The same collision, reversed: a `Fill` paint caches a 1:1 pixbuf
+    /// under what would be the probe's key if the two shared one; a later
+    /// `Contain` probe for the same (non-square) source must still read the
+    /// source's true 2:1 aspect ratio and letterbox, not the `Fill` paint's
+    /// square shape.
+    #[test]
+    fn natural_size_probe_after_a_same_size_fill_paint_still_reads_true_aspect_ratio() {
+        let mut shared_cache = cache();
+        {
+            // Fill paint on its own canvas: only its effect on
+            // `shared_cache` matters here, not what it leaves painted.
+            let fill_surface =
+                ImageSurface::create(Format::ARgb32, PROBE_MAX as i32, PROBE_MAX as i32)
+                    .expect("create ImageSurface");
+            let cr = CairoContext::new(&fill_surface).expect("Context::new");
+            let fill_img = Image {
+                id: WidgetId::new("logo"),
+                source: ImageSource::Bytes(wide_png_bytes()),
+                intrinsic_size: None,
+                fit: ImageFit::Fill,
+                fallback_text: "[LOGO]".into(),
+            };
+            let fill_result = draw_image_cached(
+                &cr,
+                bounds(PROBE_MAX as f32, PROBE_MAX as f32),
+                &fill_img,
+                &mut shared_cache,
+                1.0,
+            );
+            assert_eq!(fill_result, ImagePaintResult::Painted);
+        }
+
+        // Contain, same source/bounds/cache, on a fresh canvas: if the
+        // probe shared a key with the Fill paint above, it would read back
+        // the Fill paint's 1:1 shape and stretch to fill the square instead
+        // of letterboxing to the source's true 2:1 ratio.
+        let mut contain_surface =
+            ImageSurface::create(Format::ARgb32, PROBE_MAX as i32, PROBE_MAX as i32)
+                .expect("create ImageSurface");
+        {
+            let cr = CairoContext::new(&contain_surface).expect("Context::new");
+            let contain_img = Image {
+                id: WidgetId::new("logo"),
+                source: ImageSource::Bytes(wide_png_bytes()),
+                intrinsic_size: None,
+                fit: ImageFit::Contain,
+                fallback_text: "[LOGO]".into(),
+            };
+            let contain_result = draw_image_cached(
+                &cr,
+                bounds(PROBE_MAX as f32, PROBE_MAX as f32),
+                &contain_img,
+                &mut shared_cache,
+                1.0,
+            );
+            assert_eq!(contain_result, ImagePaintResult::Painted);
+        }
+
+        contain_surface.flush();
+        let stride = contain_surface.stride() as usize;
+        let max = PROBE_MAX as usize;
+        let data = contain_surface.data().expect("surface data");
+        let alpha_at = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+        assert_eq!(
+            alpha_at(max / 2, 2),
+            0,
+            "a letterboxed strip at the top must stay transparent — if the probe had \
+             read the Fill paint's 1:1 aspect instead of the source's true 2:1 ratio, \
+             Contain would have stretched to fill the square and painted this opaque"
+        );
+        assert_eq!(
+            alpha_at(max / 2, max / 2),
+            0xff,
+            "the contained image band through the centre must be painted opaque"
         );
     }
 }
