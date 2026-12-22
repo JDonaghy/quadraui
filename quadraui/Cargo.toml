@@ -288,24 +288,36 @@ rustdoc-args = ["--cfg", "docsrs"]
 # Enables `quadraui::terminal_engine`. Pulls in portable-pty and vt100.
 terminal = ["dep:portable-pty", "dep:vt100"]
 
-# Public TUI rasterisers in `quadraui::tui`. Pulls in ratatui.
-# `dep:trash`: `PlatformServices::move_to_trash` — see
-# `desktop::move_to_trash`'s doc for why the same cross-platform `trash`
-# crate backs every backend's override, TUI included.
-# `dep:keyring`: `PlatformServices::secret_store` — see
-# `backend::KeyringSecretStore`'s doc for why the same cross-platform
-# `keyring` crate backs every backend's default, TUI included (this is
-# the one Electron-parity capability that needs no window, no display
-# server, and no desktop session).
-# `dep:libc` (quadraui#1048): unix-only, see the `[target.'cfg(unix)'.dependencies]`
-# table below for why — a no-op reference on every other target.
-# `dep:directories`: `PlatformServices::app_path` — see
-# `paths`'s module doc for why the same cross-platform `directories` crate
-# backs every backend's default, TUI included (same "needs only a
-# filesystem and env vars, not a live desktop session" reasoning as
-# `trash`'s and `keyring`'s own comments above).
+# Public TUI rasterisers in `quadraui::tui`. Pulls in ratatui plus
+# `native-services` (see that feature's own comment) — kept as one bundle
+# so enabling `tui` means exactly what it always has: the cell renderer
+# plus every native OS-service crate TUI's own `PlatformServices`
+# overrides need. A consumer that wants the cell renderer without those
+# native crates (e.g. a `wasm32` build with no OS integration) has no way
+# to ask for that today — `tui` is still all-or-nothing — but the split
+# means a *dependent* crate (`quadraui-binding-core`) can drop both
+# together behind its own feature instead of quadraui forcing them on it.
 tui = [
     "dep:ratatui",
+    "native-services",
+]
+
+# Native, OS-level platform services shared across every backend feature:
+# `PlatformServices::move_to_trash` (`dep:trash`), `::secret_store`
+# (`dep:keyring`), `::app_path` (`dep:directories`), and TUI's own
+# text-clipboard leg (`dep:arboard`, no `image-data` — see that
+# dependency's own comment for why GTK/macOS turn that feature on
+# separately). `dep:libc` (quadraui#1048): unix-only, see the
+# `[target.'cfg(unix)'.dependencies]` table below for why — a no-op
+# reference on every other target.
+#
+# Split out from `tui` (quadraui#3661) so a consumer that wants only the
+# cell renderer — none of these crates build for `wasm32-unknown-unknown`
+# — has a name for "the rest of `tui`" to drop. `gtk`/`macos`/`win` keep
+# listing these same four dependencies directly rather than naming this
+# feature, so enabling any one of them is unchanged by this split; only
+# `tui`'s own manifest entry was rewritten to reach them through here.
+native-services = [
     "dep:arboard",
     "dep:trash",
     "dep:keyring",

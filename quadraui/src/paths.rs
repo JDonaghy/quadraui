@@ -150,13 +150,18 @@ pub fn app_identifier() -> String {
 /// serialise against this module's own tests through the same lock.
 ///
 /// Gated the same as `mod tests` below, in-module its only caller: with
-/// none of the four backend features enabled this function would
-/// otherwise be compiled but unreachable, and `-D warnings` turns that
-/// dead-code lint into a hard build failure. `tui::services`'s caller is
-/// itself gated on `feature = "tui"`, one of these four, so the
-/// reachability story composes.
+/// none of `native-services`/`gtk`/`macos`/`win` enabled this function
+/// would otherwise be compiled but unreachable, and `-D warnings` turns
+/// that dead-code lint into a hard build failure. `tui::services`'s
+/// caller is itself gated on `feature = "tui"`, which enables
+/// `native-services`, so the reachability story composes.
 #[cfg(test)]
-#[cfg(any(feature = "tui", feature = "gtk", feature = "macos", feature = "win"))]
+#[cfg(any(
+    feature = "native-services",
+    feature = "gtk",
+    feature = "macos",
+    feature = "win"
+))]
 pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
@@ -176,7 +181,12 @@ pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
 /// capability — `quadraui-ffi`'s C ABI included — can call it directly
 /// instead of standing up a whole [`crate::backend::Backend`] just to
 /// reach [`crate::backend::PlatformServices::app_path`] through it.
-#[cfg(any(feature = "tui", feature = "gtk", feature = "macos", feature = "win"))]
+#[cfg(any(
+    feature = "native-services",
+    feature = "gtk",
+    feature = "macos",
+    feature = "win"
+))]
 pub fn resolve(kind: AppPathKind) -> ServiceResult<PathBuf> {
     match kind {
         AppPathKind::Temp => Ok(std::env::temp_dir()),
@@ -209,24 +219,41 @@ pub fn resolve(kind: AppPathKind) -> ServiceResult<PathBuf> {
 /// `directories` — quadraui apps have no reverse-DNS qualifier or
 /// organization name of their own to supply, only the one app
 /// identifier.
-#[cfg(any(feature = "tui", feature = "gtk", feature = "macos", feature = "win"))]
+#[cfg(any(
+    feature = "native-services",
+    feature = "gtk",
+    feature = "macos",
+    feature = "win"
+))]
 fn project_dirs() -> ServiceResult<directories::ProjectDirs> {
     directories::ProjectDirs::from("", "", &app_identifier()).ok_or(BackendError::Unsupported)
 }
 
-/// Fallback for a build with none of the `tui`/`gtk`/`macos`/`win`
-/// features enabled — the `directories` crate isn't even a dependency in
-/// that configuration (see its Cargo.toml gate), so there is nothing to
-/// resolve; every kind honestly reports [`BackendError::Unsupported`]
-/// rather than the crate failing to build at all. Mirrors
+/// Fallback for a build with none of the `native-services`/`gtk`/`macos`/
+/// `win` features enabled — the `directories` crate isn't even a
+/// dependency in that configuration (see its Cargo.toml gate; `tui`
+/// reaches `directories` only through `native-services`), so there is
+/// nothing to resolve; every kind honestly reports
+/// [`BackendError::Unsupported`] rather than the crate failing to build
+/// at all. Mirrors
 /// `KeyringSecretStore`'s own no-feature fallback in `backend.rs`.
-#[cfg(not(any(feature = "tui", feature = "gtk", feature = "macos", feature = "win")))]
+#[cfg(not(any(
+    feature = "native-services",
+    feature = "gtk",
+    feature = "macos",
+    feature = "win"
+)))]
 pub fn resolve(_kind: AppPathKind) -> ServiceResult<PathBuf> {
     Err(BackendError::Unsupported)
 }
 
 #[cfg(test)]
-#[cfg(any(feature = "tui", feature = "gtk", feature = "macos", feature = "win"))]
+#[cfg(any(
+    feature = "native-services",
+    feature = "gtk",
+    feature = "macos",
+    feature = "win"
+))]
 mod tests {
     use super::*;
 

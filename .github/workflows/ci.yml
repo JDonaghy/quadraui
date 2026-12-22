@@ -1996,6 +1996,71 @@ jobs:
             exit 1
           fi
 
+  wasm32:
+    # quadraui#3661: `quadraui-binding-core` is meant to build for
+    # `wasm32-unknown-unknown` (the web-gateway proposal's browser leaf,
+    # `quadraui/docs/WEB_GATEWAY_PROPOSAL.md` §6.2) — the first blocker
+    # was `tui` bundling native platform-service crates (`arboard`,
+    # `trash`, `keyring`, `libc`, `directories`) that don't compile there.
+    # Those now live behind their own `native-services` feature (still
+    # enabled by `tui`, so `tui` means exactly what it did before), so
+    # this job proves the bare `quadraui` crate compiles for this target
+    # with none of its own features on. Deliberately no clippy and no
+    # `-D warnings`, same "does it compile, not does it lint clean"
+    # reasoning as the `msrv`/`downstream` jobs' own `RUSTFLAGS`
+    # overrides: nothing has ever lint-audited a zero-feature
+    # `wasm32-unknown-unknown` build of this crate before, so turning
+    # today's warnings there into hard errors would fail this job on
+    # pre-existing dead code this issue's own `## Files` scope doesn't
+    # cover, not on a regression this job is meant to catch.
+    #
+    # `quadraui-binding-core`'s own `--no-default-features --target
+    # wasm32-unknown-unknown` check is NOT in this job yet: that crate's
+    # production code (`hit.rs`'s row-hit-testing, `drag.rs`'s
+    # multi-selection read) names several `quadraui::primitives::*`
+    # `*State`/`*SubPart` types that are themselves gated on
+    # `any(feature = "gtk", feature = "tui", feature = "win", feature =
+    # "macos")` inside `quadraui` — a dead-code-avoidance gate that holds
+    # from inside `quadraui` (nothing in that crate calls them with no
+    # backend active) but not from a consumer like binding-core, which
+    # calls them unconditionally. Ungating those types is its own,
+    # separately-scoped change across `quadraui/src/primitives/*.rs`, not
+    # a `native-services`/`Cargo.toml` edit — tracked as follow-up work
+    # rather than bundled into this job while it would just go red.
+    name: wasm32 compile check (quadraui, no-default-features)
+    runs-on: ubuntu-latest
+    needs: bump-shape
+    # Skipped on a bump-shaped PR — see `bump-shape`'s own comment.
+    if: ${{ !cancelled() && needs.bump-shape.outputs.is_bump != 'true' }}
+    # #1292: a single zero-feature `cargo check` against a cross-compile
+    # target, normally a couple of minutes with a warm cache.
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v4
+      # Toolchain is pinned in rust-toolchain.toml (see its header
+      # comment for why); rustup's own override resolution honors that
+      # file regardless of what this action installs as its "default".
+      - uses: dtolnay/rust-toolchain@stable
+      # Explicit `rustup target add` (not `dtolnay/rust-toolchain`'s
+      # `targets:` input), executed inside the checkout so the
+      # `rust-toolchain.toml` directory override applies to it — the
+      # musl-static job's own target-install step explains exactly why
+      # the two are not equivalent here.
+      - name: Install the wasm32 target for the pinned toolchain
+        run: |
+          rustup target add wasm32-unknown-unknown
+          rustup target list --installed | grep -qx wasm32-unknown-unknown || {
+            echo "::error::wasm32-unknown-unknown rust-std is missing from the toolchain this checkout resolves to ($(rustup show active-toolchain)); see this step's comment"
+            exit 1
+          }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32
+      - name: cargo check -p quadraui --no-default-features --target wasm32-unknown-unknown
+        run: cargo check -p quadraui --no-default-features --target wasm32-unknown-unknown
+
   downstream:
     # Compile truth for the two external consumers: quadraui being green on
     # its own proves nothing about whether vimcode and coord-tui still build

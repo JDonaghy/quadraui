@@ -34,7 +34,7 @@
 /// real, unit-testable consumer under `cargo test --features win` on any
 /// host, matching that same precedent.
 #[cfg(any(
-    feature = "tui",
+    feature = "native-services",
     feature = "gtk",
     all(feature = "macos", target_os = "macos"),
     all(feature = "win", any(target_os = "windows", test))
@@ -79,7 +79,7 @@ pub(crate) fn move_to_trash(path: &std::path::Path) -> crate::backend::ServiceRe
 /// `C:\Users\RUNNER~1\...`) would otherwise never match what the trash
 /// holds.
 #[cfg(any(
-    feature = "tui",
+    feature = "native-services",
     feature = "gtk",
     all(feature = "win", any(target_os = "windows", test))
 ))]
@@ -152,7 +152,7 @@ pub(crate) fn restore_from_trash(path: &std::path::Path) -> crate::backend::Serv
 /// `os_limited` to — there is no third branch to add here either, only
 /// the same honest `Unsupported` on every other target.
 #[cfg(any(
-    feature = "tui",
+    feature = "native-services",
     feature = "gtk",
     all(feature = "win", any(target_os = "windows", test))
 ))]
@@ -203,7 +203,7 @@ pub(crate) fn list_trash() -> crate::backend::ServiceResult<Vec<crate::backend::
 /// has been moved to the trash. Falls back to `path` unchanged when the
 /// parent cannot be canonicalized (a missing directory, say).
 #[cfg(any(
-    feature = "tui",
+    feature = "native-services",
     feature = "gtk",
     all(feature = "win", any(target_os = "windows", test))
 ))]
@@ -240,7 +240,7 @@ fn trash_match_key(path: &std::path::Path) -> std::path::PathBuf {
 #[cfg(all(
     test,
     any(
-        feature = "tui",
+        feature = "native-services",
         feature = "gtk",
         all(feature = "macos", target_os = "macos"),
         feature = "win"
@@ -304,7 +304,10 @@ mod move_to_trash_tests {
     }
 }
 
-#[cfg(all(test, any(feature = "tui", feature = "gtk", feature = "win")))]
+#[cfg(all(
+    test,
+    any(feature = "native-services", feature = "gtk", feature = "win")
+))]
 mod restore_from_trash_tests {
     use super::*;
 
@@ -457,7 +460,10 @@ mod restore_from_trash_tests {
     }
 }
 
-#[cfg(all(test, any(feature = "tui", feature = "gtk", feature = "win")))]
+#[cfg(all(
+    test,
+    any(feature = "native-services", feature = "gtk", feature = "win")
+))]
 mod list_trash_tests {
     use super::*;
 

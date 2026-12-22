@@ -32,6 +32,11 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use quadraui::compose::HoverTooltipTracker;
+// `quadraui::tui` only exists when this crate's own `tui` feature is on
+// (it forwards to `quadraui`'s same-named feature) — see
+// `ErasedShellDriver for TuiDriver<A>`'s own doc, the one production
+// call site this import exists for.
+#[cfg(feature = "tui")]
 use quadraui::tui::testing::TuiDriver;
 use quadraui::Rect;
 use quadraui::{
@@ -1191,6 +1196,15 @@ pub trait ErasedShellDriver {
     fn tab_center(&self, bar: &WidgetId, tab_idx: usize) -> Option<(f32, f32)>;
 }
 
+/// The only concrete [`ErasedShellDriver`] this crate provides today —
+/// gated on this crate's own `tui` feature (default-on; see this crate's
+/// `Cargo.toml`), which is what pulls in `quadraui`'s `tui` feature and
+/// makes [`TuiDriver`] exist at all. A consumer that drops this feature
+/// (quadraui#3661: a `wasm32-unknown-unknown` build, where `tui`'s native
+/// platform-service crates don't compile) has no headless shell driver to
+/// box, but every other item in this module is backend-neutral and
+/// unaffected.
+#[cfg(feature = "tui")]
 impl<A: AppLogic> ErasedShellDriver for TuiDriver<A> {
     fn dispatch(&mut self, event: UiEvent) -> Reaction {
         self.dispatch(event)
