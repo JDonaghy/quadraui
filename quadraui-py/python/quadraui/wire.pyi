@@ -930,7 +930,7 @@ HeaderHit = Union[Literal['Chevron', 'TitleArea'], _HeaderHitDict]
 HelpOverlayAction = Literal['Opened', 'Closed']
 
 # The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself.
-HitDetail = Union[_HitDetailSplitFirstPane, _HitDetailSplitSecondPane, _HitDetailSplitDivider, _HitDetailSplitTreeDivider, _HitDetailWidgetBody, _HitDetailScrollBody, _HitDetailScrollScrollbarTrackBefore, _HitDetailScrollScrollbarThumb, _HitDetailScrollScrollbarTrackAfter, _HitDetailRow]
+HitDetail = Union[_HitDetailSplitFirstPane, _HitDetailSplitSecondPane, _HitDetailSplitDivider, _HitDetailSplitTreeDivider, _HitDetailWidgetBody, _HitDetailScrollBody, _HitDetailScrollScrollbarTrackBefore, _HitDetailScrollScrollbarThumb, _HitDetailScrollScrollbarTrackAfter, _HitDetailRow, _HitDetailContainerBody]
 
 # `Icon`'s two accepted wire shapes. `serde` tries an `#[serde(untagged)]` enum's variants in declaration order, so `Codicon` (the only shape with a `codicon` field) is listed first.
 Icon = Union[_Icon1, _Icon2]
@@ -1012,6 +1012,7 @@ LayoutColumnNode = TypedDict(
         "class": NotRequired[Optional[ClassValue]],
         "column": List[LayoutNode],
         "gap": NotRequired[Optional[float]],
+        "id": NotRequired[Optional[str]],  # Makes this column clickable — see `crate::layout::LayoutContainer::id`.
         "justify": NotRequired[Optional[JustifyValue]],
         "margin": NotRequired[Optional[float]],
         "max": NotRequired[Optional[float]],
@@ -1130,6 +1131,7 @@ LayoutRowNode = TypedDict(
         "align": NotRequired[Optional[AlignValue]],
         "class": NotRequired[Optional[ClassValue]],
         "gap": NotRequired[Optional[float]],
+        "id": NotRequired[Optional[str]],  # Makes this row clickable — see `crate::layout::LayoutContainer::id`.
         "justify": NotRequired[Optional[JustifyValue]],
         "margin": NotRequired[Optional[float]],
         "max": NotRequired[Optional[float]],
@@ -2973,6 +2975,10 @@ class _FormEventToolbarButtonClicked(TypedDict):
 
 class _HeaderHitDict(TypedDict):
     Action: str  # Right-aligned action button.
+
+class _HitDetailContainerBody(TypedDict):
+    """Landed on a clickable `crate::layout::LayoutNode::Row`/`Column`'s own area (`PaintedHit::Container`) with no more specific descendant hit underneath it — e.g. the container's own padding/ gap, or plain content with no narrower hit of its own. Carries no sub-region detail, mirroring `Self::ScrollBody`; resolves to `quadraui::UiEvent::ContainerClicked`."""
+    kind: Literal['container_body']
 
 class _HitDetailRow(TypedDict):
     """Landed on row `index` of a `List`/`DataTable`/`TreeTable`/`TreeTableModel`/`TreeView`/`IconGrid`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover."""

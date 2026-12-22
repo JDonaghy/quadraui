@@ -27,8 +27,8 @@ use super::leaf::layout_leaf_from_value;
 use super::style::{style_classes_from_value, style_override_from_value, StyleContext};
 use super::value::{
     check_node_sibling_keys, check_unknown_keys, drag_role_from_leaf_value, must_be_dict, obj_get,
-    opt_bool, opt_f32, opt_usize, required_dict, required_f32, required_list, required_str,
-    title_bar_from_leaf_value, DecodeDiagnostics, DRAG_ROLE_KEYS,
+    opt_bool, opt_f32, opt_str, opt_usize, required_dict, required_f32, required_list,
+    required_str, title_bar_from_leaf_value, DecodeDiagnostics, DRAG_ROLE_KEYS,
 };
 
 /// `"horizontal"`/`"vertical"` → [`SplitDirection`], shared by a top-level
@@ -102,11 +102,11 @@ pub const LAYOUT_NODE_KEYS: [&str; 8] = [
 // that test instead of silently drifting into a false "unknown key"
 // warning (or a strict-mode app's new hard rejection) the first time a real
 // app sends it.
-pub(super) const ROW_SHAPE_KEYS: [&str; 7] = [
-    "row", "padding", "margin", "gap", "justify", "align", "wrap",
+pub(super) const ROW_SHAPE_KEYS: [&str; 8] = [
+    "row", "padding", "margin", "gap", "justify", "align", "wrap", "id",
 ];
-pub(super) const COLUMN_SHAPE_KEYS: [&str; 7] = [
-    "column", "padding", "margin", "gap", "justify", "align", "wrap",
+pub(super) const COLUMN_SHAPE_KEYS: [&str; 8] = [
+    "column", "padding", "margin", "gap", "justify", "align", "wrap", "id",
 ];
 pub(super) const GRID_SHAPE_KEYS: [&str; 3] = ["grid", "padding", "margin"];
 pub(super) const SPLIT_SHAPE_KEYS: [&str; 4] = ["split", "padding", "margin", "gap"];
@@ -163,12 +163,14 @@ fn layout_node_from_value_inner(
         let justify = justify_from_value(what, value, "\"row\"")?;
         let align = align_from_value(what, value, "\"row\"")?;
         let wrap = wrap_from_value(what, value, "\"row\"")?;
+        let id = opt_str(value, "id", what)?;
         return Ok(LayoutNode::Row(LayoutContainer {
             children,
             spacing,
             justify,
             align,
             wrap,
+            id,
         }));
     }
     if let Some(v) = obj_get(value, "column") {
@@ -178,12 +180,14 @@ fn layout_node_from_value_inner(
         let justify = justify_from_value(what, value, "\"column\"")?;
         let align = align_from_value(what, value, "\"column\"")?;
         let wrap = wrap_from_value(what, value, "\"column\"")?;
+        let id = opt_str(value, "id", what)?;
         return Ok(LayoutNode::Column(LayoutContainer {
             children,
             spacing,
             justify,
             align,
             wrap,
+            id,
         }));
     }
     if let Some(v) = obj_get(value, "grid") {
@@ -1349,6 +1353,9 @@ pub mod schema {
         pub align: Option<AlignValue>,
         #[serde(default)]
         pub wrap: Option<bool>,
+        /// Makes this row clickable — see [`crate::layout::LayoutContainer::id`].
+        #[serde(default)]
+        pub id: Option<String>,
         #[serde(flatten)]
         pub common: NodeCommon,
     }
@@ -1368,6 +1375,9 @@ pub mod schema {
         pub align: Option<AlignValue>,
         #[serde(default)]
         pub wrap: Option<bool>,
+        /// Makes this column clickable — see [`crate::layout::LayoutContainer::id`].
+        #[serde(default)]
+        pub id: Option<String>,
         #[serde(flatten)]
         pub common: NodeCommon,
     }

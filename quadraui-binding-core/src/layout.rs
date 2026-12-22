@@ -158,20 +158,32 @@ pub use quadraui::style_override_tokens;
 /// `quadraui::layout::stack::stack_rects` for the multi-line
 /// resolution; `justify`/`align` still apply, each scoped to the line a
 /// child landed on rather than the container's full extent.
+///
+/// `id` is `None` for most containers — the overwhelming majority of
+/// `"row"`/`"column"` nodes are pure layout chrome with nothing of their
+/// own to address. `Some` makes the container clickable: a press that no
+/// child inside it claims (it fell on the container's own padding/gap, or
+/// on passive content such as a plain label) resolves to the innermost
+/// such container as [`quadraui::UiEvent::ContainerClicked`] — see
+/// [`crate::hit::PaintedHit::Container`]. A bare `String`, matching
+/// [`LayoutScroll::id`]'s own convention — wrapped at each use site
+/// instead.
 pub struct LayoutContainer {
     pub children: Vec<LayoutChild>,
     pub spacing: Spacing,
     pub justify: Justify,
     pub align: Align,
     pub wrap: bool,
+    pub id: Option<String>,
 }
 
 impl LayoutContainer {
     /// Builds a container whose every child uses the default
     /// [`LayoutChild::new`] sizing (`EqualShare`, no min/max) and whose
-    /// `justify`/`align`/`wrap` are all their defaults — the equal-share-only
-    /// shape every `"row"`/`"column"` node had before per-child sizing
-    /// existed. Convenient for a call site that only ever deals in bare
+    /// `justify`/`align`/`wrap`/`id` are all their defaults — the
+    /// equal-share-only, non-clickable shape every `"row"`/`"column"` node
+    /// had before per-child sizing and clickable containers existed.
+    /// Convenient for a call site that only ever deals in bare
     /// [`LayoutNode`]s (most of this crate's own tests, and any decode
     /// path that hasn't been taught the new per-child keys).
     pub fn new(children: Vec<LayoutNode>, spacing: Spacing) -> Self {
@@ -181,6 +193,7 @@ impl LayoutContainer {
             justify: Justify::default(),
             align: Align::default(),
             wrap: false,
+            id: None,
         }
     }
 }
@@ -436,6 +449,11 @@ pub fn validate_unique_leaf_ids(what: &str, node: &LayoutNode) -> Result<(), Dec
     fn walk(what: &str, node: &LayoutNode, seen: &mut HashSet<String>) -> Result<(), DecodeError> {
         match node {
             LayoutNode::Row(container) | LayoutNode::Column(container) => {
+                if let Some(id) = &container.id {
+                    if !seen.insert(id.clone()) {
+                        return Err(duplicate_leaf_id_error(what, "container", id));
+                    }
+                }
                 for (index, child) in container.children.iter().enumerate() {
                     let context = format!("{what} › children[{index}]");
                     walk(&context, &child.node, seen)?;
@@ -617,6 +635,7 @@ mod tests {
             justify: Justify::default(),
             align: Align::default(),
             wrap: false,
+            id: None,
         });
         let error = validate_unique_leaf_ids("test", &node).unwrap_err();
         assert_eq!(error.code(), "decode_failed");
@@ -669,5 +688,55 @@ mod tests {
             error.path(),
             "render › split#body › sidebar_panel#chrome › leaf#dup"
         );
+    }
+
+    /// A `Row`/`Column`'s own `id` shares the same namespace as every leaf
+    /// and split id in the tree: a container id colliding with a leaf's own
+    /// id is caught exactly like two leaves sharing one.
+    #[test]
+    fn validate_unique_leaf_ids_catches_a_container_id_colliding_with_a_leaf() {
+        let leaf = LayoutNode::Leaf(LayoutLeaf {
+            id: "tile".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "button",
+                widget: Rc::new(Button::new(quadraui::WidgetId::new("tile"), "tile")),
+            },
+        });
+        let node = LayoutNode::Row(LayoutContainer {
+            children: vec![LayoutChild::new(leaf)],
+            spacing: Spacing::default(),
+            justify: Justify::default(),
+            align: Align::default(),
+            wrap: false,
+            id: Some("tile".to_string()),
+        });
+        let error = validate_unique_leaf_ids("test", &node).unwrap_err();
+        assert_eq!(error.code(), "decode_failed");
+        assert!(
+            error.to_string().contains("duplicate leaf id \"tile\""),
+            "{error}"
+        );
+    }
+
+    /// A container with no id (the common case) doesn't claim any
+    /// namespace slot at all, so its children's ids are unaffected.
+    #[test]
+    fn validate_unique_leaf_ids_passes_a_container_with_no_id() {
+        let leaf = LayoutNode::Leaf(LayoutLeaf {
+            id: "only".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "button",
+                widget: Rc::new(Button::new(quadraui::WidgetId::new("only"), "only")),
+            },
+        });
+        let node = LayoutNode::Column(LayoutContainer {
+            children: vec![LayoutChild::new(leaf)],
+            spacing: Spacing::default(),
+            justify: Justify::default(),
+            align: Align::default(),
+            wrap: false,
+            id: None,
+        });
+        assert!(validate_unique_leaf_ids("test", &node).is_ok());
     }
 }

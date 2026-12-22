@@ -274,6 +274,10 @@ fn tab_stops_from_hits(hits: &[PaintedHit]) -> Vec<(WidgetId, Rect)> {
             // leaves are the tab stops, reached via their own
             // `PaintedHit` arms once scrolled into view.
             PaintedHit::Scroll { .. } => None,
+            // A clickable container is pointer-only, never a focus stop —
+            // the same convention `crate::frame_tree::FrameTree`'s own
+            // container seam uses.
+            PaintedHit::Container { .. } => None,
             // Through `DynWidget`'s own focus contract: a widget that
             // takes focus at all is one stop as a whole. One
             // with per-child stops (`FocusSpec::Children`, a form's
@@ -4047,6 +4051,20 @@ impl InteractionEngine {
                         }
                     }
                     attach_hit = false;
+                } else if matches!(detail, HitDetail::ContainerBody) {
+                    // The press landed on a clickable container's own
+                    // area (its padding/gap, or passive content with no
+                    // narrower hit of its own) — fires on both the first
+                    // press and a `DoubleClick`'s second one, mirroring
+                    // the `WidgetBody` arm above. A container is never a
+                    // focus stop (see `tab_stops_from_hits`), so
+                    // `focus_reaction` above never fires for it.
+                    event = UiEvent::ContainerClicked {
+                        container: *id,
+                        button,
+                        double_click,
+                    };
+                    attach_hit = false;
                 }
             }
         }
@@ -6207,6 +6225,113 @@ mod tests {
             assert!(wrapped < 60.0, "title_bar leaf was not content-sized");
             assert_eq!(wrapped, bare, "title_bar changed the leaf's width");
         }
+    }
+
+    /// A `"row"` carrying an `"id"` is clickable: a press on its own
+    /// padding/gap — the part of its area no child's own narrower hit
+    /// covers — reports [`UiEvent::ContainerClicked`] naming the row, but
+    /// a press squarely on one of its leaf children still reaches that
+    /// leaf's own click handling instead (the "container pushed first,
+    /// descendant wins" convention [`crate::hit::PaintedHit::Container`]
+    /// shares with [`crate::hit::PaintedHit::Scroll`]).
+    #[test]
+    fn a_clickable_row_reports_container_clicked_for_a_press_on_its_own_gap() {
+        let value = serde_json::json!({
+            "row": [
+                {"id": "a", "button": {"id": "a", "label": "A"}},
+                {"id": "b", "button": {"id": "b", "label": "B"}},
+            ],
+            "gap": 4,
+            "id": "tile",
+        });
+        let logic = DecodedLayoutLogic {
+            value,
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 20, 3);
+        driver.render();
+
+        let (a_area, b_area, container_area) = {
+            let hits = driver.app().engine.hit_map();
+            let widget_area = |target: WidgetId| {
+                hits.iter()
+                    .find_map(|hit| match hit {
+                        PaintedHit::Widget { id, area, .. } if *id == target => Some(*area),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{target:?} should have painted a hit"))
+            };
+            let container_area = hits
+                .iter()
+                .find_map(|hit| match hit {
+                    PaintedHit::Container { id, area } if *id == WidgetId::new("tile") => {
+                        Some(*area)
+                    }
+                    _ => None,
+                })
+                .expect("the row should have painted its own container hit");
+            (
+                widget_area(WidgetId::new("a")),
+                widget_area(WidgetId::new("b")),
+                container_area,
+            )
+        };
+        assert!(
+            b_area.x > a_area.x + a_area.width,
+            "expected a gap between the two children: a={a_area:?} b={b_area:?}"
+        );
+        let gap_point = Point::new((a_area.x + a_area.width + b_area.x) / 2.0, container_area.y);
+
+        driver.dispatch(UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: gap_point,
+            modifiers: Modifiers::default(),
+        });
+        {
+            let dispatched = &driver.app().sink.borrow().dispatched;
+            assert!(
+                dispatched.iter().any(|(event, _)| matches!(
+                    event,
+                    UiEvent::ContainerClicked { container, button, double_click }
+                        if *container == WidgetId::new("tile")
+                            && *button == MouseButton::Left
+                            && !double_click
+                )),
+                "expected a ContainerClicked event for the row's own gap: {dispatched:?}"
+            );
+            assert!(
+                !dispatched
+                    .iter()
+                    .any(|(event, _)| matches!(event, UiEvent::ButtonActivated { .. })),
+                "a click on the gap must not also activate a button: {dispatched:?}"
+            );
+        }
+
+        let already_dispatched = driver.app().sink.borrow().dispatched.len();
+        let button_point = Point::new(a_area.x + a_area.width / 2.0, a_area.y);
+        driver.dispatch(UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: button_point,
+            modifiers: Modifiers::default(),
+        });
+        let dispatched = &driver.app().sink.borrow().dispatched;
+        let from_this_click = &dispatched[already_dispatched..];
+        assert!(
+            from_this_click.iter().any(|(event, _)| matches!(
+                event,
+                UiEvent::ButtonActivated { widget } if *widget == WidgetId::new("a")
+            )),
+            "a click squarely on a child leaf must still reach it: {from_this_click:?}"
+        );
+        assert!(
+            !from_this_click
+                .iter()
+                .any(|(event, _)| matches!(event, UiEvent::ContainerClicked { .. })),
+            "a click on a child leaf must not also report ContainerClicked: {from_this_click:?}"
+        );
     }
 
     /// Mirrors [`MinimalLogic`], painting one `"command_center"` widget

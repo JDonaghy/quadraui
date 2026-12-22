@@ -919,7 +919,7 @@ export type HeaderHit = ("Chevron" | "TitleArea") | _HeaderHitDict;
 export type HelpOverlayAction = "Opened" | "Closed";
 
 /** The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself. */
-export type HitDetail = _HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter | _HitDetailRow;
+export type HitDetail = _HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter | _HitDetailRow | _HitDetailContainerBody;
 
 /** `Icon`'s two accepted wire shapes. `serde` tries an `#[serde(untagged)]` enum's variants in declaration order, so `Codicon` (the only shape with a `codicon` field) is listed first. */
 export type Icon = _Icon1 | _Icon2;
@@ -997,6 +997,7 @@ export interface LayoutColumnNode {
   class?: ClassValue | null;
   column: LayoutNode[];
   gap?: number | null;
+  id?: string | null; // Makes this column clickable — see `crate::layout::LayoutContainer::id`.
   justify?: JustifyValue | null;
   margin?: number | null;
   max?: number | null;
@@ -1108,6 +1109,7 @@ export interface LayoutRowNode {
   align?: AlignValue | null;
   class?: ClassValue | null;
   gap?: number | null;
+  id?: string | null; // Makes this row clickable — see `crate::layout::LayoutContainer::id`.
   justify?: JustifyValue | null;
   margin?: number | null;
   max?: number | null;
@@ -2927,6 +2929,11 @@ export interface _FormEventToolbarButtonClicked {
 }
 
 export type _HeaderHitDict = { Action: string; };
+
+/** Landed on a clickable `crate::layout::LayoutNode::Row`/`Column`'s own area (`PaintedHit::Container`) with no more specific descendant hit underneath it — e.g. the container's own padding/ gap, or plain content with no narrower hit of its own. Carries no sub-region detail, mirroring `Self::ScrollBody`; resolves to `quadraui::UiEvent::ContainerClicked`. */
+export interface _HitDetailContainerBody {
+  kind: "container_body";
+}
 
 /** Landed on row `index` of a `List`/`DataTable`/`TreeTable`/`TreeTableModel`/`TreeView`/`IconGrid`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover. */
 export interface _HitDetailRow {

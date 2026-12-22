@@ -78,6 +78,16 @@ pub enum PaintedHit {
         scrollbar: Option<Scrollbar>,
         children: Vec<ScrollChildHit>,
     },
+    /// A clickable [`crate::layout::LayoutNode::Row`]/[`Column`]'s own
+    /// area — [`crate::layout::LayoutContainer::id`]'s inset `area`, the
+    /// same rect its children are divided out of — in the ABSOLUTE frame.
+    /// Pushed before its children ([`crate::render::paint_layout`]), the
+    /// same "container pushed first, descendant wins" convention
+    /// [`Self::Scroll`] already uses: a point inside a child's own painted
+    /// area resolves to that child instead, so this only matches a press on
+    /// the container's own padding/gap or on content with no narrower hit
+    /// of its own (e.g. plain text).
+    Container { id: WidgetId, area: Rect },
 }
 
 /// One [`PaintedHit::Scroll::children`] entry: `id` is the direct
@@ -142,6 +152,7 @@ fn primary_bounds_mut(hit: &mut PaintedHit) -> Option<&mut Rect> {
     match hit {
         PaintedHit::Widget { area, .. } => Some(area),
         PaintedHit::Scroll { viewport, .. } => Some(viewport),
+        PaintedHit::Container { area, .. } => Some(area),
         PaintedHit::Split { .. } | PaintedHit::SplitTree { .. } => None,
     }
 }
@@ -222,6 +233,13 @@ pub enum HitDetail {
     Row {
         index: usize,
     },
+    /// Landed on a clickable [`crate::layout::LayoutNode::Row`]/[`Column`]'s
+    /// own area ([`PaintedHit::Container`]) with no more specific
+    /// descendant hit underneath it — e.g. the container's own padding/
+    /// gap, or plain content with no narrower hit of its own. Carries no
+    /// sub-region detail, mirroring [`Self::ScrollBody`]; resolves to
+    /// [`quadraui::UiEvent::ContainerClicked`].
+    ContainerBody,
 }
 
 /// The row the absolute `point` lands on in a
@@ -334,6 +352,11 @@ pub fn hit_test_painted(hit_map: &[PaintedHit], point: Point) -> Option<(WidgetI
                 }
                 if viewport.contains(point) {
                     return Some((*id, HitDetail::ScrollBody));
+                }
+            }
+            PaintedHit::Container { id, area } => {
+                if area.contains(point) {
+                    return Some((*id, HitDetail::ContainerBody));
                 }
             }
         }
