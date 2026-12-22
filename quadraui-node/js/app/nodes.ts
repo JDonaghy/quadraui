@@ -19,6 +19,8 @@ import type {
   ButtonIconPosition,
   ButtonVariant,
   Cell as CellDescriptor,
+  Chart as ChartDescriptor,
+  ChartKind,
   Chat as ChatDescriptor,
   ChatEvent,
   ChatRole,
@@ -26,11 +28,16 @@ import type {
   CellEditState,
   Color,
   Column as ColumnDescriptor,
+  CommandCenterTarget,
   ContextMenuItem as ContextMenuItemDescriptor,
   ControlWidth,
   Crumb as CrumbDescriptor,
   CursorShape,
   DataRow as DataRowDescriptor,
+  DiffEditability,
+  DiffHunk as DiffHunkDescriptor,
+  DiffMode,
+  DiffPane,
   DropTargetValue,
   EditorHit,
   EditorSelection,
@@ -49,16 +56,22 @@ import type {
   Modifiers,
   MouseButton,
   PaddingValue,
+  PaletteItem as PaletteItemDescriptor,
+  PaletteMode,
+  PalettePreview as PalettePreviewDescriptor,
   Point,
   PointerKind,
   RowAlign,
   ScrollAxis,
   SectionSize,
   SelectionMode,
+  Series as SeriesDescriptor,
   SortDirection,
   StatusBarSegment,
   StyledText,
   TabBarSegment as TabBarSegmentDescriptor,
+  TerminalCell as TerminalCellDescriptor,
+  TerminalScrollbar as TerminalScrollbarDescriptor,
   TextDisplayLine as TextDisplayLineDescriptor,
   ToolbarButton as ToolbarButtonDescriptor,
   ToolbarOrientation,
@@ -2653,4 +2666,353 @@ export function Image(source: ImageSourceSpec, options: ImageOptions = {}): Node
   }
 
   return sized({ kind: "image", id, callbacks: {}, children: {}, build }, options);
+}
+
+// --- command center / palette / terminal / chart / diff view / progress --
+
+export interface CommandCenterOptions extends LayoutOptions {
+  id?: string;
+  backEnabled?: boolean;
+  forwardEnabled?: boolean;
+  searchLabel?: string;
+  onBack?: () => void;
+  onForward?: () => void;
+  onSearch?: () => void;
+}
+
+/**
+ * A `CommandCenter` strip: back/forward nav arrows plus a clickable search
+ * box. `onBack`/`onForward` fire on a left press on the corresponding
+ * arrow while it is enabled; `onSearch` on a press on the search box --
+ * all three from the single `CommandCenterActivated` event the widget
+ * emits, keyed by {@link CommandCenterTarget}. `searchLabel` is the text
+ * shown inside the search box; an empty string hides it entirely.
+ */
+export function CommandCenter(options: CommandCenterOptions = {}): Node {
+  const { id = null, backEnabled = false, forwardEnabled = false, searchLabel = "", onBack, onForward, onSearch } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    return {
+      id: nodeId,
+      command_center: {
+        id: nodeId,
+        back_enabled: backEnabled,
+        forward_enabled: forwardEnabled,
+        search_label: searchLabel,
+      },
+    };
+  }
+
+  const callbacks = callbacksFrom({
+    on_back: onBack as AnyCallback | undefined,
+    on_forward: onForward as AnyCallback | undefined,
+    on_search: onSearch as AnyCallback | undefined,
+  });
+  return sized({ kind: "command_center", id, callbacks, children: {}, build }, options);
+}
+
+export interface PaletteOptions extends LayoutOptions {
+  id?: string;
+  title?: string;
+  query?: string;
+  queryCursor?: number;
+  selectedIdx?: number;
+  scrollOffset?: number;
+  totalCount?: number;
+  hasFocus?: boolean;
+  showQuery?: boolean;
+  createLabel?: string;
+  preview?: PaletteItemPreviewDescriptor;
+  mode?: PaletteMode;
+  showModeBadge?: boolean;
+  onQueryChange?: (value: string) => void;
+  onSelect?: (idx: number) => void;
+  onConfirm?: (idx: number) => void;
+  onToggleExpand?: (idx: number, expanded: boolean) => void;
+  onClose?: () => void;
+  onKey?: (key: string, modifiers: Modifiers) => void;
+}
+
+/** {@link PalettePreviewDescriptor}, named for {@link PaletteOptions.preview} to avoid colliding with the wire module's own `PalettePreview` import alias. */
+type PaletteItemPreviewDescriptor = PalettePreviewDescriptor;
+
+/**
+ * A `Palette`: a modal search-and-select overlay (command palette,
+ * quick-open, fuzzy finder). `onQueryChange(value)` fires on
+ * `QueryChanged` (typing in the query row); `onSelect(idx)` on
+ * `SelectionChanged` (keyboard/mouse moving the highlight);
+ * `onConfirm(idx)` on `ItemConfirmed` (Enter or double-click);
+ * `onToggleExpand(idx, expanded)` on `ExpandToggled` (a tree item's expand
+ * arrow); `onClose()` on `Closed` (Escape, click outside); `onKey(key,
+ * modifiers)` on `KeyPressed` -- a key the palette itself did not consume
+ * while it held focus.
+ *
+ * The app owns filtering: re-score its own source against `query` each
+ * frame and pass the filtered, pre-scored `items` back in. `mode`
+ * (`"List"`/`"Input"`) switches between the default search+list behaviour
+ * and a free-text input where the item list is hidden and Enter is the
+ * host's to interpret.
+ */
+export function Palette(items: PaletteItemDescriptor[], options: PaletteOptions = {}): Node {
+  const {
+    id = null,
+    title = "",
+    query = "",
+    queryCursor = 0,
+    selectedIdx = 0,
+    scrollOffset = 0,
+    totalCount = 0,
+    hasFocus = false,
+    showQuery = true,
+    createLabel,
+    preview,
+    mode = "List",
+    showModeBadge = true,
+    onQueryChange,
+    onSelect,
+    onConfirm,
+    onToggleExpand,
+    onClose,
+    onKey,
+  } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      title,
+      query,
+      query_cursor: queryCursor,
+      items,
+      selected_idx: selectedIdx,
+      scroll_offset: scrollOffset,
+      total_count: totalCount,
+      has_focus: hasFocus,
+      show_query: showQuery,
+      mode,
+      show_mode_badge: showModeBadge,
+    };
+    if (createLabel !== undefined) payload.create_label = createLabel;
+    if (preview !== undefined) payload.preview = preview;
+    return { id: nodeId, palette: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_query_change: onQueryChange as AnyCallback | undefined,
+    on_select: onSelect as AnyCallback | undefined,
+    on_confirm: onConfirm as AnyCallback | undefined,
+    on_toggle_expand: onToggleExpand as AnyCallback | undefined,
+    on_close: onClose as AnyCallback | undefined,
+    on_key: onKey as AnyCallback | undefined,
+  });
+  return sized({ kind: "palette", id, callbacks, children: {}, build }, options);
+}
+
+export interface TerminalOptions extends LayoutOptions {
+  id?: string;
+  scrollbar?: TerminalScrollbarDescriptor;
+  onSelectStart?: (row: number, col: number) => void;
+  onSelectExtend?: (row: number, col: number) => void;
+  onSelectEnd?: () => void;
+  onScroll?: (delta: number) => void;
+}
+
+/**
+ * A `Terminal`: a cell grid of already-styled `TerminalCell`s (no PTY of
+ * its own -- the app fills `cells` from whatever session it is driving).
+ * `onSelectStart(row, col)`/`onSelectExtend(row, col)`/`onSelectEnd()`
+ * track a mouse text-selection drag (`SelectStart`/`SelectExtend`/
+ * `SelectEnd`); `onScroll(delta)` fires on a wheel notch (`Scroll`),
+ * positive scrolling toward live output, negative back into history.
+ * `KeyPressed` is never emitted by this widget -- keys bubble to the host
+ * unconsumed -- so there is no `onKey` here; read them off `App`'s own
+ * `onEvent`/focus routing.
+ */
+export function Terminal(cells: TerminalCellDescriptor[][], options: TerminalOptions = {}): Node {
+  const { id = null, scrollbar, onSelectStart, onSelectExtend, onSelectEnd, onScroll } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = { id: nodeId, cells };
+    if (scrollbar !== undefined) payload.scrollbar = scrollbar;
+    return { id: nodeId, terminal: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_select_start: onSelectStart as AnyCallback | undefined,
+    on_select_extend: onSelectExtend as AnyCallback | undefined,
+    on_select_end: onSelectEnd as AnyCallback | undefined,
+    on_scroll: onScroll as AnyCallback | undefined,
+  });
+  return sized({ kind: "terminal", id, callbacks, children: {}, build }, options);
+}
+
+export interface ChartOptions extends LayoutOptions {
+  id?: string;
+  xLabel?: string;
+  yLabel?: string;
+  yRange?: [number, number];
+  xRange?: [number, number];
+  showLegend?: boolean;
+  yTicks?: number;
+  xTicks?: number;
+  showGrid?: boolean;
+  hoveredPoint?: [number, number];
+  crosshairX?: number;
+  onHover?: (point: [number, number] | null) => void;
+  onClick?: () => void;
+  onPointClick?: (seriesIdx: number, dataIdx: number) => void;
+  onLegendClick?: (seriesIdx: number) => void;
+}
+
+/**
+ * A `Chart`. `onHover(point)` fires on `DataPointHovered` (`point` is
+ * `[seriesIdx, dataIdx]`, or `null` once the pointer leaves every point's
+ * snap radius) -- write it back onto `hoveredPoint` to paint the hover
+ * marker. `onClick()` fires on `Clicked` (the chart body, away from a
+ * point); `onPointClick(seriesIdx, dataIdx)` on `DataPointClicked`;
+ * `onLegendClick(seriesIdx)` on `LegendClicked`. `kind` is
+ * `"Sparkline"`/`"Line"`/`"Bar"`/`"BarGrouped"`; `yRange`/`xRange` fix the
+ * axes, omitted auto-deriving from the data.
+ */
+export function Chart(kind: ChartKind, series: SeriesDescriptor[], options: ChartOptions = {}): Node {
+  const {
+    id = null,
+    xLabel,
+    yLabel,
+    yRange,
+    xRange,
+    showLegend = false,
+    yTicks,
+    xTicks,
+    showGrid = false,
+    hoveredPoint,
+    crosshairX,
+    onHover,
+    onClick,
+    onPointClick,
+    onLegendClick,
+  } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      kind,
+      series,
+      show_legend: showLegend,
+      show_grid: showGrid,
+    };
+    if (xLabel !== undefined) payload.x_label = xLabel;
+    if (yLabel !== undefined) payload.y_label = yLabel;
+    if (yRange !== undefined) payload.y_range = yRange;
+    if (xRange !== undefined) payload.x_range = xRange;
+    if (yTicks !== undefined) payload.y_ticks = yTicks;
+    if (xTicks !== undefined) payload.x_ticks = xTicks;
+    if (hoveredPoint !== undefined) payload.hovered_point = hoveredPoint;
+    if (crosshairX !== undefined) payload.crosshair_x = crosshairX;
+    return { id: nodeId, chart: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_hover: onHover as AnyCallback | undefined,
+    on_click: onClick as AnyCallback | undefined,
+    on_point_click: onPointClick as AnyCallback | undefined,
+    on_legend_click: onLegendClick as AnyCallback | undefined,
+  });
+  return sized({ kind: "chart", id, callbacks, children: {}, build }, options);
+}
+
+export interface DiffViewOptions extends LayoutOptions {
+  id?: string;
+  leftLabel?: string;
+  rightLabel?: string;
+  mode?: DiffMode;
+  editability?: DiffEditability;
+  scrollOffset?: number;
+  focusedPane?: DiffPane;
+  hasFocus?: boolean;
+  onScroll?: (scrollOffset: number) => void;
+  onPaneFocus?: (pane: DiffPane) => void;
+}
+
+/**
+ * A `DiffView`: a two-pane side-by-side (or unified) diff. The app
+ * computes `hunks` itself (`quadraui`'s own diff helper -- this primitive
+ * never recomputes a diff) and passes them straight through, alongside
+ * the same `left`/`right` text they were computed from. `onScroll(
+ * scrollOffset)` fires on `Scrolled` (a wheel notch or PageUp/PageDown,
+ * already clamped); `onPaneFocus(pane)` on `PaneFocused` (Tab or a click
+ * moving keyboard focus in side-by-side mode) -- write both back onto
+ * `scrollOffset`/`focusedPane` to keep the widget's state in sync.
+ */
+export function DiffView(left: string, right: string, hunks: DiffHunkDescriptor[], options: DiffViewOptions = {}): Node {
+  const {
+    id = null,
+    leftLabel,
+    rightLabel,
+    mode = "SideBySide",
+    editability = "ReadOnly",
+    scrollOffset = 0,
+    focusedPane = "Left",
+    hasFocus = false,
+    onScroll,
+    onPaneFocus,
+  } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      left,
+      right,
+      hunks,
+      mode,
+      editability,
+      scroll_offset: scrollOffset,
+      focused_pane: focusedPane,
+      has_focus: hasFocus,
+    };
+    if (leftLabel !== undefined) payload.left_label = leftLabel;
+    if (rightLabel !== undefined) payload.right_label = rightLabel;
+    return { id: nodeId, diff_view: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_scroll: onScroll as AnyCallback | undefined,
+    on_pane_focus: onPaneFocus as AnyCallback | undefined,
+  });
+  return sized({ kind: "diff_view", id, callbacks, children: {}, build }, options);
+}
+
+export interface ProgressOptions extends LayoutOptions {
+  id?: string;
+  label?: string;
+  frameIdx?: number;
+  cancellable?: boolean;
+  accent?: Color;
+}
+
+/**
+ * A `ProgressBar` -- a determinate (`value` set, clamped `0..=1`) or
+ * indeterminate (`value: null`, animated through `frameIdx`) progress
+ * indicator, with no events of its own (`quadraui::ProgressBar` is
+ * `non_interactive!`): advance `frameIdx` yourself (e.g. from `App`'s own
+ * tick hook) for the indeterminate sliding-fill animation. `cancellable:
+ * true` paints a trailing cancel affordance; there is no typed callback
+ * for it yet since the primitive reports no click event -- route a click
+ * some other way (e.g. a `Button` beside it) until it does.
+ */
+export function Progress(value: number | null = null, options: ProgressOptions = {}): Node {
+  const { id = null, label = "", frameIdx = 0, cancellable = false, accent } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      label,
+      frame_idx: frameIdx,
+      cancellable,
+    };
+    if (value !== null) payload.value = value;
+    if (accent !== undefined) payload.accent = accent;
+    return { id: nodeId, progress: payload };
+  }
+
+  return sized({ kind: "progress", id, callbacks: {}, children: {}, build }, options);
 }

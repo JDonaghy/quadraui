@@ -378,6 +378,44 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "CellToggled": ("on_toggle", lambda p: (p["row"], p["col"], p["checked"])),
         "CellClicked": ("on_cell_click", lambda p: (p["row"], p["col"], p["button"])),
     },
+    "Palette": {
+        "QueryChanged": ("on_query_change", lambda p: (p["value"],)),
+        "SelectionChanged": ("on_select", lambda p: (p["idx"],)),
+        "ItemConfirmed": ("on_confirm", lambda p: (p["idx"],)),
+        "ExpandToggled": ("on_toggle_expand", lambda p: (p["idx"], p["expanded"])),
+        "Closed": ("on_close", lambda _p: ()),
+        "KeyPressed": ("on_key", lambda p: (p["key"], p["modifiers"])),
+    },
+    "Terminal": {
+        "SelectStart": ("on_select_start", lambda p: (p["row"], p["col"])),
+        "SelectExtend": ("on_select_extend", lambda p: (p["row"], p["col"])),
+        "SelectEnd": ("on_select_end", lambda _p: ()),
+        "Scroll": ("on_scroll", lambda p: (p["delta"],)),
+    },
+    "Chart": {
+        "DataPointHovered": ("on_hover", lambda p: (p.get("point"),)),
+        "Clicked": ("on_click", lambda _p: ()),
+        "DataPointClicked": ("on_point_click", lambda p: (p["series_idx"], p["data_idx"])),
+        "LegendClicked": ("on_legend_click", lambda p: (p["series_idx"],)),
+    },
+    "DiffView": {
+        "Scrolled": ("on_scroll", lambda p: (p["scroll_offset"],)),
+        "PaneFocused": ("on_pane_focus", lambda p: (p["pane"],)),
+    },
+}
+
+
+# Maps a `CommandCenterTarget` (the flat `{"CommandCenterActivated":
+# {"widget": .., "target": ..}}` event's own `target`) to the callback name
+# `CommandCenter`'s own `on_back`/`on_forward`/`on_search` keyword
+# documents -- see `_dispatch`'s own handling, right beside the
+# `ButtonActivated` case this event shape otherwise matches (flat, not
+# wrapped under a container key, since `UiEvent::CommandCenterActivated`
+# carries no sub-event enum of its own to key `_CONTAINER_EVENT_MAP` by).
+_COMMAND_CENTER_TARGET_CALLBACK: Dict[str, str] = {
+    "Back": "on_back",
+    "Forward": "on_forward",
+    "Search": "on_search",
 }
 
 
@@ -1490,6 +1528,20 @@ class App:
         if "ButtonActivated" in event:
             widget = event["ButtonActivated"].get("widget")
             callback = self._registry.get(widget, {}).get("on_click") if widget else None
+            if callback is not None:
+                self._invoke_callback(callback)
+                return True
+            return False
+
+        # A `CommandCenter`'s back arrow, forward arrow or search box was
+        # pressed -- flat, like `ButtonActivated` above, since
+        # `UiEvent::CommandCenterActivated` carries no sub-event enum of
+        # its own for `_CONTAINER_EVENT_MAP` to key by.
+        if "CommandCenterActivated" in event:
+            payload = event["CommandCenterActivated"]
+            widget = payload.get("widget")
+            callback_name = _COMMAND_CENTER_TARGET_CALLBACK.get(payload.get("target"))
+            callback = self._registry.get(widget, {}).get(callback_name) if widget and callback_name else None
             if callback is not None:
                 self._invoke_callback(callback)
                 return True

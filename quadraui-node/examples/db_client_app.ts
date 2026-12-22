@@ -16,28 +16,20 @@
 // step, not a lesser stand-in (see Phase 3 step 3 below).
 //
 // Phase 3 step 2 batch (a) adds the top menu bar (`MenuBar`/`Menu`/
-// `MenuItem`/`MenuSeparator` -- real `nodes.ts` constructors) plus a
-// hand-built `Palette` (Ctrl+K) and `CommandCenter` leaf: neither is one
-// of `showOverlay`'s nine kinds, neither has a `nodes.ts` constructor, and
-// there was no existing example anywhere in this repo to build from --
-// `rawLeaf` below builds their wire shape directly from `js/wire.d.ts`'s
-// own field names, the same way every `nodes.ts` constructor's own
-// `build()` does, just inlined here instead of landing in the shared
-// library file (out of scope for an app-level need; see the plan). The
+// `MenuItem`/`MenuSeparator`) plus a `Palette` (Ctrl+K) and
+// `CommandCenter` leaf, both typed `nodes.ts` constructors. The
 // `&File`/`&Edit`/`&Query`/`&Help` menus and the palette's own action set
 // are trimmed to what this tier's app actually does -- no `&View` menu
 // (its Rust targets -- sidebar/output-panel/AI toggle, terminal -- don't
 // exist in this port yet) and no export-wizard palette entry, for the
 // same reason.
 //
-// Phase 3 step 2 batch (b) adds a schema diff tab (`rawLeaf("diff_view",
-// ...)` -- same hand-built-leaf treatment as Palette/CommandCenter, since
-// `DiffView` is wire-typed with no `nodes.ts` constructor), a performance
-// tab (`rawLeaf("chart", ...)`, `ChartKind: "Bar"` -- same treatment), and
-// an ER diagram tab (`ErDiagram`, a real `defineWidget` component -- see
-// `examples/rating.ts` for the pattern this follows). Each is reachable
-// from the `&Query` menu and the palette, and swaps the body to a second
-// pane with a "Back" button, the same shape Settings/Palette already use.
+// Phase 3 step 2 batch (b) adds a schema diff tab (a typed `DiffView`), a
+// performance tab (a typed `Chart`, `kind: "Bar"`), and an ER diagram tab
+// (`ErDiagram`, a real `defineWidget` component -- see `examples/rating.ts`
+// for the pattern this follows). Each is reachable from the `&Query` menu
+// and the palette, and swaps the body to a second pane with a "Back"
+// button, the same shape Settings/Palette already use.
 //
 // Phase 3 step 2 batch (d) -- the last batch of step 2 -- adds real toast
 // notifications and a connections grid. Toast is reachable only via
@@ -57,7 +49,7 @@
 // the real OS-native folder dialog (`app.actions.showFolderDialog`, the
 // deferred, handler-safe twin of `QuiApp::showFolderDialog` -- calling the
 // latter straight from a dispatch handler raises `ReentrantCallError`) --
-// -> progress (`rawLeaf("progress", ...)`) -> a real completion toast via
+// -> progress (a typed `Progress`) -> a real completion toast via
 // `_pushToast`. Reachable from the `&Query` menu and the palette
 // ("Export results...", matching `db_client_app.rs`'s own
 // `EXPORT_PALETTE_LABEL`), guarded the same way Rust's own
@@ -85,13 +77,11 @@
 //     owns the whole screen while open), so the plain body-swap shape
 //     already in use for every other pane here is deliberately left in
 //     place rather than migrated too.
-//  3. `CommandCenterActivated`/the raw `Palette` event both arrive as
-//     plain top-level `UiEvent` keys (confirmed in `js/wire.d.ts`), the
-//     same as `ContextMenuItemActivated` already handled below -- neither
-//     needed (or could use) a `nodes.ts`-style `on*` callback table entry.
-//     Chart/DiffView events follow the same scoped-tuple shape instead
-//     (`{ Chart: [id, event] }` / `{ DiffView: [id, event] }`, per
-//     `js/wire.d.ts`'s own `_UiEventDict`).
+//  3. `CommandCenter`'s `onBack`/`onForward`/`onSearch` options and
+//     `Palette`'s `onQueryChange`/`onSelect`/`onConfirm`/`onClose` route
+//     every gesture through the node's own callbacks now, the same as
+//     `Chart`'s `onPointClick` and `DiffView`'s `onScroll`/`onPaneFocus`;
+//     none of the four needs its own top-level `UiEvent` branch below.
 //  4. The ER diagram pans by dragging and zooms with the scroll wheel
 //     (anchored at the cursor), as the Rust port does, through the raw
 //     `Pointer`/`Wheel` events a `defineWidget` component receives; arrows
@@ -122,9 +112,12 @@ const {
   App,
   ShellApp,
   Button,
+  Chart,
   Column,
   ComboBox,
+  CommandCenter,
   Component,
+  DiffView,
   DropdownField,
   Editor,
   Form,
@@ -133,9 +126,12 @@ const {
   MenuBar,
   MenuItem,
   MenuSeparator,
+  Palette,
+  Progress,
   Row,
   Split,
   StatusBar,
+  Terminal,
   Text,
   Table,
   PasswordField,
@@ -180,13 +176,13 @@ const defineWidget: <P extends object, S = Record<string, unknown>>(
 ) => (options: WidgetOptions<P>) => ComponentLike = appModule.defineWidget;
 
 // --- a hand-built leaf for a wire-typed primitive with no `nodes.ts`
-// constructor (`Palette`, `CommandCenter`) -- see the header doc above.
-// `payload` must already be in wire shape (snake_case field names); `id`
-// is merged in last so an explicit `id` field in `payload` can't collide
-// with the tree-resolved one. `contentSized: true` marks it `"Content"`-
-// sized (its own natural height) as a `Column`/`Row` child, the same
-// default `MenuBar`'s own `nodes.ts` constructor carries, instead of
-// claiming an equal share of the stack. -----------------------------------
+// constructor (`Spinner`, used for the performance tab's running
+// indicator). `payload` must already be in wire shape (snake_case field
+// names); `id` is merged in last so an explicit `id` field in `payload`
+// can't collide with the tree-resolved one. `contentSized: true` marks it
+// `"Content"`-sized (its own natural height) as a `Column`/`Row` child,
+// the same default `MenuBar`'s own `nodes.ts` constructor carries,
+// instead of claiming an equal share of the stack. -------------------------
 
 function rawLeaf(
   kind: string,
@@ -1514,27 +1510,23 @@ class DbClientApp {
     this.app.actions.setFocus("db:palette");
   }
 
-  private _handlePaletteEvent(paletteEvent: unknown): void {
-    if (paletteEvent === "Closed") {
-      this.paletteOpen = false;
-      return;
-    }
-    const pe = paletteEvent as Record<string, { value?: string; idx?: number }>;
-    if ("QueryChanged" in pe) {
-      this.paletteQuery = pe.QueryChanged.value ?? "";
-      this.paletteSelectedIdx = 0;
-      return;
-    }
-    if ("SelectionChanged" in pe) {
-      this.paletteSelectedIdx = pe.SelectionChanged.idx ?? 0;
-      return;
-    }
-    if ("ItemConfirmed" in pe) {
-      const idx = pe.ItemConfirmed.idx ?? -1;
-      const action = this._filteredPaletteActions()[idx];
-      this.paletteOpen = false;
-      if (action) action.run();
-    }
+  private _onPaletteQueryChange(value: string): void {
+    this.paletteQuery = value;
+    this.paletteSelectedIdx = 0;
+  }
+
+  private _onPaletteSelect(idx: number): void {
+    this.paletteSelectedIdx = idx;
+  }
+
+  private _onPaletteConfirm(idx: number): void {
+    const action = this._filteredPaletteActions()[idx];
+    this.paletteOpen = false;
+    if (action) action.run();
+  }
+
+  private _onPaletteClose(): void {
+    this.paletteOpen = false;
   }
 
   // --- schema diff / performance / ER diagram: each a second pane the
@@ -1616,7 +1608,7 @@ class DbClientApp {
       ...this.terminalLines.map((l) => this._terminalRow(l.isCommand ? `=# ${l.text}` : l.text, l.isCommand)),
       this._terminalRow(`=# ${this.terminalInput}`, true),
     ];
-    return rawLeaf("terminal", "db:terminal", { cells: rows });
+    return Terminal(rows, { id: "db:terminal" });
   }
 
   // --- multi-statement query tab: a real `SplitTree` of independently
@@ -1689,10 +1681,8 @@ class DbClientApp {
   // destination (the real OS-native folder dialog, since embedded
   // `PathPicker`/`FolderPicker` has no wire descriptor at all -- filed as
   // quadraui#3422, permanently blocked -- the native dialog is the
-  // sanctioned replacement, not a lesser stand-in) -> progress (a
-  // `rawLeaf("progress", ...)`, same hand-built-leaf treatment as every
-  // other wire-typed-no-constructor primitive this port has built) ->
-  // toast on completion, reusing `_pushToast`. Matches
+  // sanctioned replacement, not a lesser stand-in) -> progress (a typed
+  // `Progress`) -> toast on completion, reusing `_pushToast`. Matches
   // `db_client_app.rs`'s own `ExportStep`/`try_open_export_wizard` shape;
   // guard wording ("Run a query with results first") is ported verbatim. -
 
@@ -1835,8 +1825,8 @@ class DbClientApp {
           id: "db:export:progress-summary-2",
           size: "content",
         }),
-        rawLeaf("progress", "db:export:progress", {
-          value: this.exportProgressPct / 100,
+        Progress(this.exportProgressPct / 100, {
+          id: "db:export:progress",
           label: `Exporting... ${this.exportProgressPct}%`,
         }),
       ];
@@ -1864,17 +1854,21 @@ class DbClientApp {
   private _schemaDiffLeaf(): Renderable {
     const table = this.selectedTable ?? this._connection.tables[0];
     const { left, right, hunks } = buildSchemaDiff(table);
-    return rawLeaf("diff_view", "db:schema-diff", {
-      left,
-      right,
-      left_label: `${this._connection.name} (current)`,
-      right_label: "proposed",
-      hunks,
+    return DiffView(left, right, hunks, {
+      id: "db:schema-diff",
+      leftLabel: `${this._connection.name} (current)`,
+      rightLabel: "proposed",
       mode: "SideBySide",
       editability: "ReadOnly",
-      scroll_offset: this.diffScrollOffset,
-      focused_pane: this.diffFocusedPane,
-      has_focus: true,
+      scrollOffset: this.diffScrollOffset,
+      focusedPane: this.diffFocusedPane,
+      hasFocus: true,
+      onScroll: (scrollOffset: number) => {
+        this.diffScrollOffset = scrollOffset;
+      },
+      onPaneFocus: (pane: "Left" | "Right") => {
+        this.diffFocusedPane = pane;
+      },
     });
   }
 
@@ -1904,21 +1898,19 @@ class DbClientApp {
     const data = runs.map((r) => r.ms);
     const avg = runs.length === 0 ? 0 : Math.floor(runs.reduce((sum, r) => sum + r.ms, 0) / runs.length);
     const last = runs.length === 0 ? 0 : runs[runs.length - 1].ms;
-    const chart = rawLeaf(
-      "chart",
-      "db:perf-chart",
-      {
-        kind: "Bar",
-        series: [{ label: "Query timing", data, color: ACCENT, fill: false }],
-        x_label: "Run",
-        y_label: "ms",
-        x_range: [runs[0]?.id ?? 1, runs[runs.length - 1]?.id ?? 1],
-        x_ticks: Math.max(1, runs.length - 1),
-        y_ticks: 4,
-        show_grid: true,
-        show_legend: false,
+    const chart = Chart("Bar", [{ label: "Query timing", data, color: ACCENT, fill: false }], {
+      id: "db:perf-chart",
+      xLabel: "Run",
+      yLabel: "ms",
+      xRange: [runs[0]?.id ?? 1, runs[runs.length - 1]?.id ?? 1],
+      xTicks: Math.max(1, runs.length - 1),
+      yTicks: 4,
+      showGrid: true,
+      showLegend: false,
+      onPointClick: (seriesIdx: number, dataIdx: number) => {
+        this.message = `run ${dataIdx + 1} (series ${seriesIdx}) clicked`;
       },
-    );
+    });
     const band = Row(
       [
         Button(this.perfRunning ? "Running..." : "Run benchmark", {
@@ -2112,31 +2104,38 @@ class DbClientApp {
   }
 
   private _commandCenterLeaf(): Renderable {
-    return rawLeaf(
-      "command_center",
-      "db:command-center",
-      {
-        back_enabled: true,
-        forward_enabled: true,
-        search_label: `${this._connection.name} / ${this.selectedTable ?? "query"}`,
+    return CommandCenter({
+      id: "db:command-center",
+      backEnabled: true,
+      forwardEnabled: true,
+      searchLabel: `${this._connection.name} / ${this.selectedTable ?? "query"}`,
+      onBack: () => {
+        this.message = "Back (no tab history in this tier yet)";
       },
-      true,
+      onForward: () => {
+        this.message = "Forward (no tab history in this tier yet)";
+      },
+      onSearch: () => this._openPalette(),
       // `CommandCenter::measure` reports no height on a pixel host ("a pixel
       // host sizes the strip to its own title-bar row"), so Content would
       // collapse it there; give it a title-bar-sized row instead.
-      this.pixelHost ? COMMAND_CENTER_PX_HEIGHT : undefined,
-    );
+      size: this.pixelHost ? COMMAND_CENTER_PX_HEIGHT : "content",
+    });
   }
 
   private _paletteLeaf(): Renderable {
     const items = this._filteredPaletteActions().map((a) => ({ text: plain(a.label) }));
     const selected = Math.max(0, Math.min(items.length - 1, this.paletteSelectedIdx));
-    return rawLeaf("palette", "db:palette", {
+    return Palette(items, {
+      id: "db:palette",
       title: "Go to anywhere",
-      has_focus: true,
+      hasFocus: true,
       query: this.paletteQuery,
-      selected_idx: items.length === 0 ? 0 : selected,
-      items,
+      selectedIdx: items.length === 0 ? 0 : selected,
+      onQueryChange: (value: string) => this._onPaletteQueryChange(value),
+      onSelect: (idx: number) => this._onPaletteSelect(idx),
+      onConfirm: (idx: number) => this._onPaletteConfirm(idx),
+      onClose: () => this._onPaletteClose(),
     });
   }
 
@@ -2511,35 +2510,6 @@ class DbClientApp {
     if (this.newConnOpen && "Form" in obj) {
       const [fieldId, formEvent] = (obj as { Form: [string, Record<string, unknown>] }).Form;
       this._onNewConnFormEvent(fieldId, formEvent);
-    }
-
-    if ("Palette" in obj) {
-      const [, paletteEvent] = (obj as { Palette: [string, unknown] }).Palette;
-      this._handlePaletteEvent(paletteEvent);
-      return true;
-    }
-
-    if ("CommandCenterActivated" in obj) {
-      const target = (obj as { CommandCenterActivated: { target: string } }).CommandCenterActivated.target;
-      if (target === "Search") this._openPalette();
-      else this.message = `${target} (no tab history in this tier yet)`;
-      return true;
-    }
-
-    if ("DiffView" in obj) {
-      const [, diffEvent] = (obj as { DiffView: [string, Record<string, unknown>] }).DiffView;
-      if ("Scrolled" in diffEvent) this.diffScrollOffset = (diffEvent.Scrolled as { scroll_offset: number }).scroll_offset;
-      else if ("PaneFocused" in diffEvent) this.diffFocusedPane = (diffEvent.PaneFocused as { pane: "Left" | "Right" }).pane;
-      return true;
-    }
-
-    if ("Chart" in obj) {
-      const [, chartEvent] = (obj as { Chart: [string, Record<string, unknown>] }).Chart;
-      if ("DataPointClicked" in chartEvent) {
-        const { series_idx, data_idx } = chartEvent.DataPointClicked as { series_idx: number; data_idx: number };
-        this.message = `run ${data_idx + 1} (series ${series_idx}) clicked`;
-      }
-      return true;
     }
 
     if ("TabBar" in obj) {
