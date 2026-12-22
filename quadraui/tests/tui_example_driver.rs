@@ -110,6 +110,8 @@ mod chat_demo;
 mod clipboard_demo;
 #[path = "../examples/common/command_line_selection_demo.rs"]
 mod command_line_selection_demo;
+#[path = "../examples/common/container_click.rs"]
+mod container_click_ex;
 #[path = "../examples/common/context_menu_style_demo.rs"]
 mod context_menu_style_demo;
 #[path = "../examples/common/controls.rs"]
@@ -14170,6 +14172,28 @@ fn ribbon_demo_q_exits() {
     let mut driver = TuiDriver::new(RibbonDemo::new(), 100, 10);
     driver.type_char('q');
     assert!(driver.exited(), "'q' should exit the ribbon demo");
+}
+
+// ─── Gallery: clickable app-layer containers (`tui_container_click`) ──────
+
+/// A click on a tile's caption selects the whole tile, a double click opens
+/// it, and the star button inside a tile keeps its own click.
+#[test]
+fn tui_container_click_tiles_answer_clicks_as_a_whole() {
+    let mut d = TuiDriver::new(
+        quadraui::app::Run::new(container_click_ex::Gallery::new()),
+        60,
+        10,
+    );
+    d.render();
+    let (x, y) = d.find("photo.png").expect("caption on screen");
+    d.click(x, y);
+    d.render();
+    assert!(d.screen_contains("Selected: photo.png"), "{}", d.screen());
+    d.double_click(x, y);
+    d.render();
+    assert!(d.screen_contains("Opened: photo.png"), "{}", d.screen());
+    assert_eq!(d.app().starred, [false; container_click_ex::FILES.len()]);
 }
 
 // ─── EditorDemo: the app-layer EditorWidget over a vim/VS Code session ─────

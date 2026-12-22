@@ -36,6 +36,10 @@ pub enum Msg {
 }
 
 impl Gallery {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     fn tile(&self, idx: usize) -> Node<Msg> {
         let name = FILES[idx];
         let star = if self.starred[idx] { "*" } else { " " };
