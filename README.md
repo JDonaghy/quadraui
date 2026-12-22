@@ -396,6 +396,11 @@ Pick the backends you ship; `terminal` is independent of them.
 - `terminal` — PTY + vt100 + scrollback engine (`quadraui::terminal_engine`)
   for embedding a terminal. No rasteriser; pairs with any backend below.
 - `tui` — terminal backend (`quadraui::tui`), via ratatui.
+- `native-services` — native OS platform services (trash, secret store,
+  app paths, text clipboard) via `trash`, `keyring`, `directories` and
+  `arboard`. Implied by `tui`; `gtk`, `macos` and `win` pull in the same
+  crates directly. Leave it off (with no backend feature) for targets
+  with no OS integration, e.g. `wasm32`.
 - `tui-images` — adds raster image decode + downscale (PNG/JPEG/GIF first
   frame/WebP, via [image](https://github.com/image-rs/image)) to the `tui`
   backend, feeding the Kitty graphics protocol transport. Implies `tui`;
