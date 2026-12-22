@@ -287,7 +287,9 @@ use quadraui::{
 use quadraui_binding_core::callback_reaction;
 use quadraui_binding_core::hit::drag_roles_by_widget_id;
 use quadraui_binding_core::register_scripted_widget as core_register_scripted_widget;
-use quadraui_binding_core::{apply_deferred_action, DeferredAction, DeferredError};
+use quadraui_binding_core::{
+    apply_deferred_action, apply_pending_layout_dialog_content, DeferredAction, DeferredError,
+};
 // Exactly the three conditions under which `LiveRunner::Gtk`/`Mac`/`Win`
 // below actually constructs a real runner (`not(feature = "gtk")`/
 // `not(feature = "macos")` excludes the higher-priority native backends the
@@ -1001,6 +1003,22 @@ impl NodeAppLogic {
             &self.host.wire_diagnostics,
         );
         drop(ctx_scope);
+        // `App.showDialog`'s own re-walk of its content, queued by the
+        // callback just above (via `QuiAppActions::setLayoutDialogContent`)
+        // every render while the dialog stays open, applied here -- not
+        // left for `flush_deferred_actions`'s own post-dispatch drain --
+        // so the overlay this same frame's `render_overlays` call paints
+        // below is never a frame stale. See
+        // `apply_pending_layout_dialog_content`'s own doc.
+        if let Err(err) = apply_pending_layout_dialog_content(
+            &self.deferred_actions,
+            &self.engine,
+            &self.host,
+            &theme,
+            "showDialog",
+        ) {
+            record_error(&self.pending_error, deferred_error_to_napi(err));
+        }
         let mut leaf_tooltips = HashMap::new();
         // The shell regions' trees are produced after the main
         // view (their wire is staged during its render) and painted before

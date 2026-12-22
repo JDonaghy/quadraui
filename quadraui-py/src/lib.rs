@@ -189,7 +189,10 @@ use quadraui_binding_core::{
     LayoutNode, LeafDescriptor, OverrideError, RenderOutput, ServiceError, ShellRequests,
     StyleContext, UpdateInfoWire, WindowCloseHandling,
 };
-use quadraui_binding_core::{apply_deferred_action, decode_overlay, DeferredAction, DeferredError};
+use quadraui_binding_core::{
+    apply_deferred_action, apply_pending_layout_dialog_content, decode_overlay, DeferredAction,
+    DeferredError,
+};
 use quadraui_binding_core::{
     ScriptWidget, ScriptedA11y, ScriptedConstraints, ScriptedInputEvent, ScriptedPaint,
     ScriptedPrimitive, ScriptedProps, ScriptedSize, ScriptedState,
@@ -661,6 +664,22 @@ impl PyAppLogic {
         self.engine.set_drag_roles(drag_roles_by_widget_id(
             &self.host.wire_diagnostics.drag_roles(),
         ));
+        // `App.show_dialog`'s own re-walk of its content, queued by the
+        // callback just above (via `QuiAppActions::set_layout_dialog_content`)
+        // every render while the dialog stays open, applied here -- not left
+        // for `flush_deferred_actions`'s own post-dispatch drain -- so the
+        // overlay this same frame's `render_overlays` call paints below is
+        // never a frame stale. See
+        // `apply_pending_layout_dialog_content`'s own doc.
+        if let Err(err) = apply_pending_layout_dialog_content(
+            &self.deferred_actions,
+            &self.engine,
+            &self.host,
+            &theme,
+            "show_dialog",
+        ) {
+            record_error(&self.pending_error, deferred_error_to_py(err));
+        }
         let mut leaf_tooltips = HashMap::new();
         // The shell regions' trees are painted before the main
         // view so its overlays land on top.
@@ -3022,6 +3041,26 @@ impl QuiAppActions {
         let (action, id) = decode_show_overlay(kind, descriptor, anchor)?;
         self.queue.borrow_mut().push_back(action);
         Ok(id)
+    }
+
+    /// Queues a [`DeferredAction::SetLayoutDialogContent`] — a fresh
+    /// content subtree for the `"layout_dialog"` overlay [`Self::show_overlay`]
+    /// already opened, the same `"content"`-key shape (not wrapped in a
+    /// `"dialog"`/`"content"` descriptor). Unlike every other method here,
+    /// a binding's own render pass (not just its event handler) is meant
+    /// to call this on every render while the dialog stays open — the
+    /// engine applies it immediately, before painting, when drained from
+    /// there (via `apply_pending_layout_dialog_content`), rather than
+    /// waiting a whole dispatch like every other queued action; see
+    /// `App.show_dialog`'s own doc.
+    fn set_layout_dialog_content(&self, content: &Bound<'_, PyDict>) -> PyResult<()> {
+        let value = pyany_to_json(content.as_any()).map_err(|err| {
+            InvalidDescriptorError::new_err(format!("set_layout_dialog_content: {err}"))
+        })?;
+        self.queue
+            .borrow_mut()
+            .push_back(DeferredAction::SetLayoutDialogContent(value));
+        Ok(())
     }
 
     /// Queues a [`DeferredAction::DismissOverlay`] — same `id` vocabulary

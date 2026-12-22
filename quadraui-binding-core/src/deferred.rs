@@ -9,6 +9,7 @@
 //! a [`DeferredError`] onto its own exception type; the action vocabulary
 //! and what each action does live here, once, for every binding.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -28,7 +29,9 @@ use crate::services::{
     remove_as_default_protocol_client, set_as_default_protocol_client, set_dock_menu,
     set_jump_list, set_login_item, update_apply_on_quit, ServiceError,
 };
-use crate::wire::{decode_layout_dialog, decode_popover, StyleContext};
+use crate::wire::{
+    decode_layout_dialog, decode_layout_node_with_styles, decode_popover, StyleContext,
+};
 use crate::DecodeError;
 
 /// One queued host call. Each variant carries exactly the arguments the
@@ -46,6 +49,21 @@ pub enum DeferredAction {
     RichTextPopup(RichTextPopup, Point),
     Popover(serde_json::Value, FloatMeasure),
     LayoutDialog(serde_json::Value, DialogContentSize),
+    /// A fresh content subtree for the open [`DeferredAction::LayoutDialog`]
+    /// — a binding's `App.show_dialog`'s own re-walk of its content on
+    /// every render. Decoded the same way `LayoutDialog`'s own `"content"`
+    /// key is. Unlike every other variant here, a binding's own render
+    /// pass drains this one *immediately*, via
+    /// [`apply_pending_layout_dialog_content`], rather than leaving it for
+    /// [`apply_deferred_action`]'s own post-dispatch flush: queuing it
+    /// from inside a render callback and only applying it a whole dispatch
+    /// later would paint one frame stale on every single render, not just
+    /// the first — see that function's own doc. Applying this kind from
+    /// [`apply_deferred_action`] too (should one ever survive to the
+    /// normal flush — e.g. queued from a plain event handler rather than a
+    /// render pass) is still correct, just one frame later, same as every
+    /// other action here.
+    SetLayoutDialogContent(serde_json::Value),
     /// One of the overlay sentinels (`"context_menu"`, `"message_dialog"`,
     /// `"tooltip"`, `"completions"`, `"float"`/`"popover"`,
     /// `"layout_dialog"`, `"rich_text_popup"`) or a toast id.
@@ -392,6 +410,15 @@ pub fn apply_deferred_action(
             .map_err(DeferredError::Decode)?;
             engine.open_layout_dialog(decoded.chrome, decoded.content, size, backend);
         }
+        DeferredAction::SetLayoutDialogContent(value) => {
+            let content = {
+                let theme = backend.theme();
+                let styles = StyleContext::new(&host.style_sets, &theme);
+                decode_layout_node_with_styles(what, &value, styles, &host.wire_diagnostics)
+            }
+            .map_err(DeferredError::Decode)?;
+            engine.set_layout_dialog_content(content);
+        }
         DeferredAction::DismissOverlay(id) => match id.as_str() {
             "context_menu" => {
                 engine.dismiss_context_menu(backend);
@@ -542,6 +569,51 @@ pub fn apply_deferred_action(
             // on a widget that was removed from the tree is.
             backend.set_focus(Some(id));
         }
+    }
+    Ok(())
+}
+
+/// Pulls every queued [`DeferredAction::SetLayoutDialogContent`] out of
+/// `queue` — leaving every other queued action for [`apply_deferred_action`]'s
+/// own post-dispatch flush untouched — and applies each immediately against
+/// `engine`. Call this from a binding's own render pass, right after its
+/// render callback returns and before painting the overlays it may have
+/// just opened/updated: that callback is the only place with a content
+/// subtree fresh enough to be worth pushing (it just re-walked `content` to
+/// keep every typed node's callbacks registered — see
+/// [`crate::InteractionEngine::set_layout_dialog_content`]'s own doc for why
+/// that method takes `&self`, which is what makes this immediate, same-frame
+/// apply possible at all), and `theme` (needed to resolve the content's own
+/// `"class"` keys) only truly exists live there, same as
+/// [`DeferredAction::LayoutDialog`]'s own decode.
+///
+/// A decode failure still removes every matched action from `queue` (so a
+/// malformed one is never retried) before returning the first error found.
+pub fn apply_pending_layout_dialog_content(
+    queue: &RefCell<std::collections::VecDeque<DeferredAction>>,
+    engine: &InteractionEngine,
+    host: &BindingHost,
+    theme: &Theme,
+    what: &str,
+) -> Result<(), DeferredError> {
+    let pending: Vec<serde_json::Value> = {
+        let mut queued = queue.borrow_mut();
+        let mut pending = Vec::new();
+        let mut remaining = std::collections::VecDeque::with_capacity(queued.len());
+        while let Some(action) = queued.pop_front() {
+            match action {
+                DeferredAction::SetLayoutDialogContent(value) => pending.push(value),
+                other => remaining.push_back(other),
+            }
+        }
+        *queued = remaining;
+        pending
+    };
+    for value in pending {
+        let styles = StyleContext::new(&host.style_sets, theme);
+        let content = decode_layout_node_with_styles(what, &value, styles, &host.wire_diagnostics)
+            .map_err(DeferredError::Decode)?;
+        engine.set_layout_dialog_content(content);
     }
     Ok(())
 }

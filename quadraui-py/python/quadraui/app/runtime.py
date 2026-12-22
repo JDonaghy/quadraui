@@ -587,6 +587,20 @@ class App:
         abandoned, never called or resolved. Only one `confirm`/`alert`
         call should be outstanding at a time.
         """
+        # `open_message_dialog` (what `show_overlay("message_dialog", ...)`
+        # queues) closes an open `show_dialog` layout dialog on the engine
+        # side already -- see `InteractionEngine::open_message_dialog`'s own
+        # doc -- but has no way to tell this layer that happened. Clearing
+        # it here, rather than only when a layout dialog resolves on its own,
+        # keeps `self._dialog_content`/`close_dialog`'s own guard in sync
+        # with what is actually open: without this, `_render_once` would
+        # keep re-walking the now-closed layout dialog's content forever
+        # (so its callbacks and component state never get released), and a
+        # later `close_dialog()` call would pass that stale `is not None`
+        # check and clear *this* `confirm`/`alert` call's own
+        # `_pending_dialog_resolve` instead of no-op'ing -- silently
+        # dropping its `on_resolve`/future.
+        self._dialog_content = None
         descriptor: Dict[str, Any] = {"title": title, "body": body, "buttons": list(buttons)}
         if severity is not None:
             descriptor["severity"] = severity
@@ -661,10 +675,13 @@ class App:
         branch), so a typed node's own callbacks -- a `Form` field's
         `on_change`, a footer `Button`'s `on_click` -- are registered and
         dispatched exactly like one in the main tree, for as long as the
-        dialog stays open. There is no live "replace this dialog's
-        painted content" call in this binding yet, so only the registry
-        (not what is visually painted) picks up a closure `content`
-        captured after this call.
+        dialog stays open. Each of those later renders also pushes its
+        freshly-walked wire onto what is actually painted (via
+        `set_layout_dialog_content`), so `content` can be a closure over
+        mutable app/component state -- a radio choice that changes a
+        default, a validation error line, a Save button disabled until a
+        field is valid -- and the dialog repaints it like any other `view()`
+        output, not just a static snapshot taken at this call.
 
         `buttons` are the dialog chrome's own row, `confirm`'s own shape
         (`id`/`label`/`is_default`/`is_cancel`): a click, or Enter/Escape
@@ -965,16 +982,22 @@ class App:
                               self._component_states, new_states, migrate)
                     )
                 # A `show_dialog`-opened dialog's own content: re-walked
-                # every render (not just once, at `show_dialog`'s own
-                # call) so its callbacks stay in `registry` -- which fully
+                # every render (not just once, at `show_dialog`'s own call)
+                # so its callbacks stay in `registry` -- which fully
                 # replaces `self._registry` below -- for as long as the
-                # dialog stays open. The wire this produces is unused: the
-                # overlay was already painted once, at `show_dialog`'s own
-                # `show_overlay` call, and there is no live
-                # "replace this dialog's painted content" call in this
-                # binding yet.
+                # dialog stays open. The freshly-walked wire is also pushed
+                # onto the engine's own painted copy of the dialog, via
+                # `set_layout_dialog_content` (applied immediately, before
+                # this frame paints, not deferred to the next dispatch like
+                # every other action `self.actions` queues -- see its own
+                # doc), so a `Form` field's live value, a validation error
+                # line, or a Save button this `view()` call just disabled
+                # actually shows up.
                 if self._dialog_content is not None:
-                    _walk(self._dialog_content, _DIALOG_PATH, registry, self._component_states, new_states, migrate)
+                    dialog_wire = _walk(
+                        self._dialog_content, _DIALOG_PATH, registry, self._component_states, new_states, migrate
+                    )
+                    self.actions.set_layout_dialog_content(dialog_wire)
             finally:
                 _menu_views_var.reset(menu_views_token)
         except BaseException:

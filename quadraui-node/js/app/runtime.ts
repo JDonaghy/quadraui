@@ -868,6 +868,19 @@ export class App {
     severity?: DialogSeverity,
   ): Promise<string> {
     return new Promise<string>((resolve) => {
+      // `open_message_dialog` (what `showOverlay("message_dialog", ...)`
+      // queues) closes an open `showDialog` layout dialog on the engine
+      // side already -- see `InteractionEngine::open_message_dialog`'s own
+      // doc -- but has no way to tell this layer that happened. Clearing
+      // it here, rather than only when a layout dialog resolves on its
+      // own, keeps `_dialogContent`/`closeDialog`'s own guard in sync with
+      // what is actually open: without this, `_renderOnce` would keep
+      // re-walking the now-closed layout dialog's content forever (so its
+      // callbacks and component state never get released), and a later
+      // `closeDialog()` call would pass that stale not-null check and
+      // clear *this* `confirm`/`alert` call's own `_pendingDialogResolve`
+      // instead of no-op'ing -- silently dropping its promise.
+      this._dialogContent = null;
       this._pendingDialogResolve = resolve;
       const descriptor: Record<string, unknown> = { title, body, buttons };
       if (severity !== undefined) {
@@ -911,9 +924,13 @@ export class App {
    * so a typed node's own callbacks -- a `Form` field's `onChange`, a
    * footer `Button`'s `onClick` -- are registered and dispatched exactly
    * like one in the main tree, for as long as the dialog stays open.
-   * There is no live "replace this dialog's painted content" call in
-   * this binding yet, so only the registry (not what is visually
-   * painted) picks up a closure `content` captured after this call.
+   * Each of those later renders also pushes its freshly-walked wire onto
+   * what is actually painted (via `setLayoutDialogContent`), so `content`
+   * can be a closure over mutable app/component state -- a radio choice
+   * that changes a default, a validation error line, a Save button
+   * disabled until a field is valid -- and the dialog repaints it like
+   * any other render output, not just a static snapshot taken at this
+   * call.
    *
    * `options.buttons` are the dialog chrome's own row, `confirm`'s own
    * shape (`id`/`label`/`is_default`/`is_cancel`): a click, or
@@ -1233,12 +1250,16 @@ export class App {
         // render (not just once, at `showDialog`'s own call) so its
         // callbacks stay in `registry` -- which fully replaces
         // `_registry` below -- for as long as the dialog stays open. The
-        // wire this produces is unused: the overlay was already painted
-        // once, at `showDialog`'s own `showOverlay` call, and there is
-        // no live "replace this dialog's painted content" call in this
-        // binding yet.
+        // freshly-walked wire is also pushed onto the engine's own
+        // painted copy of the dialog, via `setLayoutDialogContent`
+        // (applied immediately, before this frame paints, not deferred to
+        // the next dispatch like every other action `actions` queues --
+        // see its own doc), so a `Form` field's live value, a validation
+        // error line, or a Save button this render call just disabled
+        // actually shows up.
         if (this._dialogContent !== null && this._dialogContent !== undefined) {
-          walk(this._dialogContent, DIALOG_PATH, registry, this._componentStates, newStates, migrate);
+          const dialogWire = walk(this._dialogContent, DIALOG_PATH, registry, this._componentStates, newStates, migrate);
+          this.actions.setLayoutDialogContent(dialogWire);
         }
       } finally {
         _setCurrentMenuViews(null);
