@@ -337,6 +337,34 @@ def test_a_toolbar_reports_its_buttons():
         toolbar.button("Close")
 
 
+# --- timing --------------------------------------------------------------
+
+
+def test_harness_tick_advances_time_driven_state_with_no_real_sleep():
+    """`ui.tick(n)` fires `on_tick` exactly `n` times by advancing a
+    virtual clock, not by sleeping -- a toast-style countdown reaches zero
+    after enough ticks, deterministically."""
+    state = {"remaining": 3}
+
+    def view():
+        return TextDisplay([_line(f"remaining {state['remaining']}")], id="t:out")
+
+    def on_tick():
+        if state["remaining"] > 0:
+            state["remaining"] -= 1
+
+    ui = harness(App(30, 4, view=view, on_tick=on_tick, tick_interval=0.1))
+    ui.assert_text("remaining 3")
+    ui.tick(3)
+    ui.assert_text("remaining 0")
+
+
+def test_harness_tick_on_an_app_with_no_on_tick_is_refused():
+    ui = harness(App(30, 4, view=lambda: TextDisplay([_line("hi")], id="t:out")))
+    with pytest.raises(TypeError, match="on_tick"):
+        ui.tick(1)
+
+
 # --- wrapping a plain QuiApp ---------------------------------------------------
 
 

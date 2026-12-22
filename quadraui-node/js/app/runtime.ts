@@ -374,6 +374,16 @@ function isQuitKey(event: unknown): boolean {
 const QUIT_WAKE = "quadraui.app:quit";
 
 /**
+ * `AppOptions.tickInterval`'s own default (seconds): how often `onTick`
+ * actually runs. `QuiApp.setTickHandler`'s underlying `AppLogic::tick` fires
+ * far more often than this -- after every native-event batch, and at least
+ * every `quadraui::runtime::IDLE_POLL_CEILING` (250ms) while idle -- so
+ * `App._tick` throttles those extra wakes down to this cadence rather than
+ * running `onTick` on every one of them.
+ */
+const DEFAULT_TICK_INTERVAL = 0.1;
+
+/**
  * {@link App.showDialog}'s own fixed `layout_dialog` chrome id (passed as
  * the `dialog.id` wire key) and `walk` path prefix: there is only ever one
  * `showDialog`-opened dialog at a time (the same single-slot contract
@@ -602,6 +612,25 @@ export interface AppOptions {
    */
   onEvent?(event: unknown): boolean | void;
   /**
+   * Runs on the main thread -- between frames, never overlapping a node
+   * callback's own dispatch -- at most once every {@link tickInterval}
+   * seconds (default {@link DEFAULT_TICK_INTERVAL}, 100ms); a mutation it
+   * makes is already visible by the time it returns, the same
+   * "no explicit redraw call needed" guarantee any other callback here
+   * gets. It is the hook time-driven state -- a toast's countdown, an
+   * export's progress bar, a spinner's frame -- animates through, instead
+   * of jumping straight to its end state with no frames in between. Driven
+   * the same way under `runTui()`/`runNative()` and a headless
+   * `step()`/`run()` loop; `quadraui.testing.Harness.tick(n)` advances this
+   * app's own virtual clock by `n` intervals for a deterministic headless
+   * test, with no real sleep. Call {@link App.quit} from inside it to end
+   * the run, the same as from any other callback here -- its own return
+   * value is ignored.
+   */
+  onTick?(): unknown;
+  /** How often, in seconds, {@link onTick} actually runs. Defaults to {@link DEFAULT_TICK_INTERVAL} (100ms); ignored when `onTick` is omitted. */
+  tickInterval?: number;
+  /**
    * `q` or Escape quit unless the focused widget takes the key, and Ctrl-C
    * quits unless a focused text field takes it. `false` turns all three
    * off. Defaults to `true`.
@@ -739,6 +768,17 @@ export class App {
   private _sidebarWire: unknown = null;
   private _bottomPanelWire: unknown = null;
   private _onEvent: ((event: unknown) => boolean | void) | undefined;
+  private _onTick: (() => unknown) | undefined;
+  private _tickIntervalMs: number;
+  /**
+   * `undefined` until `_tick` first runs `onTick` (or `setTestClockMs`
+   * resets it -- see that method's own doc): the first tick is always due,
+   * so there is no "elapsed since never" case to special-case past this
+   * sentinel.
+   */
+  private _lastTickMs: number | undefined;
+  /** `undefined` means "read the real wall clock" (`Date.now`); set by `setTestClockMs` for a deterministic headless test. */
+  private _testClockMs: number | undefined;
   private _quitKeys: boolean;
   private _quitRequested = false;
   private _dispatching = false;
@@ -765,6 +805,8 @@ export class App {
         : [80, 24, widthOrOptions];
     this._view = options.view;
     this._onEvent = options.onEvent;
+    this._onTick = options.onTick;
+    this._tickIntervalMs = Math.max(options.tickInterval ?? DEFAULT_TICK_INTERVAL, 0) * 1000;
     this._quitKeys = options.quitKeys ?? true;
     this.qui = new QuiApp(width, rows, options.shell?.config);
     if (options.shell?.onShellEvent !== undefined) {
@@ -796,6 +838,9 @@ export class App {
       this.shell = this.qui.shellControl();
     }
     this.qui.setHandler((event: unknown) => this._handle(event));
+    if (this._onTick !== undefined) {
+      this.qui.setTickHandler(() => this._tick());
+    }
     if (options.strict !== undefined) {
       this.qui.setStrict(options.strict);
     }
@@ -1286,6 +1331,75 @@ export class App {
       this._handleEvent(event);
     } finally {
       this._dispatching = false;
+    }
+    return this._quitRequested ? false : undefined;
+  }
+
+  private _now(): number {
+    // The clock `_tick`'s own `tickInterval` throttle reads: the real wall
+    // clock (`Date.now`), or `_testClockMs` once `setTestClockMs` has
+    // pinned one -- kept separate from `quadraui_binding_core::BindingHost`'s
+    // own hover-tooltip clock (there is no JS-side access to that one
+    // anyway), since this throttle has nothing to do with that one and a
+    // test driving both independently must be able to set them to
+    // different values.
+    return this._testClockMs ?? Date.now();
+  }
+
+  /**
+   * Pins the clock `_tick`'s own `tickInterval` throttle reads to `ms`, for
+   * a deterministic headless test -- `quadraui.testing.Harness.tick` is the
+   * usual caller, not this directly. `undefined` reverts to the real wall
+   * clock (as if this had never been called).
+   *
+   * Resets `_lastTickMs` (the throttle's own "last ran at" anchor) the
+   * first time this call actually switches which clock domain is active --
+   * real wall-clock milliseconds and a test's own small, app-chosen values
+   * are not comparable, so whatever the throttle last recorded in one
+   * domain means nothing in the other; without this reset, a test's first
+   * `setTestClockMs` call after any real tick had already run could read
+   * as a large *negative* elapsed time and leave `onTick` permanently "not
+   * due". A later call that stays in the same domain (test-to-test, as
+   * every `Harness.tick` call after the first one does) does not reset it,
+   * so the throttle still enforces `tickInterval` between two test-clock
+   * values exactly like it does between two real ones.
+   */
+  setTestClockMs(ms: number | undefined): void {
+    const wasTestClock = this._testClockMs !== undefined;
+    this._testClockMs = ms;
+    if (wasTestClock !== (ms !== undefined)) {
+      this._lastTickMs = undefined;
+    }
+  }
+
+  /**
+   * `QuiApp`'s tick handler: runs `onTick` (through `_invokeCallback` like
+   * any other node callback here, so a `Promise`-returning `onTick` is
+   * scheduled the same way) at most once every `tickInterval`, then
+   * answers the same `false`-ends-the-run/`undefined`-keeps-going contract
+   * `_handle` does -- `onTick`'s own return value is ignored; call `quit()`
+   * from inside it instead.
+   *
+   * `AppLogic::tick` fires far more often than `tickInterval` on its own
+   * (every native-event batch, and at least every backend's idle-poll
+   * ceiling while idle -- see `quadraui::AppLogic::tick`'s own doc), so
+   * this throttles those extra wakes rather than running `onTick` on each
+   * one; the ones it skips still repaint, since a render callback is
+   * always registered on `this.qui` and every `AppLogic::tick` return is
+   * promoted to a redraw once one is.
+   */
+  private _tick(): false | undefined {
+    if (this._onTick !== undefined) {
+      const now = this._now();
+      if (this._lastTickMs === undefined || now - this._lastTickMs >= this._tickIntervalMs) {
+        this._lastTickMs = now;
+        this._dispatching = true;
+        try {
+          this._invokeCallback(this._onTick);
+        } finally {
+          this._dispatching = false;
+        }
+      }
     }
     return this._quitRequested ? false : undefined;
   }
