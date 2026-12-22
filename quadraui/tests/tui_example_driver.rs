@@ -10179,17 +10179,30 @@ fn pressing_r_toggles_the_minimap_sizing_label() {
 
 // ─── ImageApp: Image primitive + MenuBar leading icon slot ────────────────
 //
-// TUI can't rasterise `examples/assets/quadra_logo.png`, so
-// the `Image` widget paints the descriptor's `fallback_text` ("[Q]")
-// instead — this is the one driver test proving that fallback path
-// actually reaches the screen, not just the widget's own cell tests. It also proves
-// the leading-icon-slot composition end to end: the menu items are
-// visible past the reserved icon width, and a click on the first item
-// still lands on it.
+// A bare `tui` build can't rasterise `examples/assets/quadra_logo.png` at
+// all, so the `Image` widget paints the descriptor's `fallback_text`
+// ("[Q]") instead. With the `tui-images` feature compiled in, real pixels
+// are only painted on a confirmed-`TrueColor` surface, so the tests below
+// pin the driver's colour depth below that to force the same fallback
+// path on every build — this is the one driver test proving that
+// fallback path actually reaches the screen, not just the widget's own
+// cell tests. It also proves the leading-icon-slot composition end to
+// end: the menu items are visible past the reserved icon width, and a
+// click on the first item still lands on it.
 
 #[test]
 fn image_paints_fallback_text_left_of_the_shifted_menu_items() {
-    let driver = TuiDriver::new(ImageApp::new(), 100, 10);
+    let mut driver = TuiDriver::new(ImageApp::new(), 100, 10);
+    // Pin the colour depth below `TrueColor` so this assertion holds
+    // whether or not the `tui-images` feature is compiled in: with it on,
+    // `emit_graphics` only paints real pixels (Kitty or the half-block
+    // mosaic) on a `TrueColor` surface, so this forces the fallback-text
+    // path on every build.
+    driver
+        .parts_mut()
+        .0
+        .set_color_depth(quadraui::ColorDepth::Ansi16);
+    driver.render();
     assert!(
         driver.screen_contains("[Q]"),
         "TUI should paint the Image's fallback_text since it can't rasterise pixels:\n{}",
@@ -10226,6 +10239,14 @@ fn clicking_the_first_menu_item_past_the_icon_slot_still_hits_it() {
 #[test]
 fn clicking_the_logo_image_activates_it() {
     let mut driver = TuiDriver::new(ImageApp::new(), 100, 10);
+    // See `image_paints_fallback_text_left_of_the_shifted_menu_items`'s
+    // comment: pins the fallback-text path regardless of the `tui-images`
+    // feature so `find_bounds("[Q]")` below has something to find.
+    driver
+        .parts_mut()
+        .0
+        .set_color_depth(quadraui::ColorDepth::Ansi16);
+    driver.render();
     let bounds = driver
         .find_bounds("[Q]")
         .expect("the '[Q]' fallback glyph should be visible");
