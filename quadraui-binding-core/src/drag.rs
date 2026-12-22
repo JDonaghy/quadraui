@@ -371,10 +371,7 @@ pub fn drag_source_indices(
 /// `state` downcasts to — see [`drag_source_indices`] for the full list.
 /// `None` for every other widget's own state shape.
 ///
-/// `DataTableState`/`TreeViewState`/`TreeTableState`/`TreeTableModelState`
-/// only exist in `quadraui` behind its own backend features
-/// (`gtk`/`tui`/`win`/`macos`) — with none on, only `ListViewState`
-/// (unconditional) is left to check.
+/// Without `cfg(quadraui_backend)` (see `build.rs`) only `ListViewState` exists.
 ///
 /// [`crate::types::SelectionCore::selected`]: quadraui::types::SelectionCore
 /// [`Interactive::State`]: quadraui::Interactive
@@ -384,13 +381,7 @@ fn selected_rows_in_state(state: &dyn std::any::Any) -> Option<&[usize]> {
     if let Some(s) = state.downcast_ref::<ListViewState>() {
         return Some(&s.selection.selected);
     }
-
-    #[cfg(any(
-        feature = "gtk",
-        feature = "tui",
-        feature = "win",
-        all(feature = "macos", target_os = "macos")
-    ))]
+    #[cfg(quadraui_backend)]
     {
         use quadraui::primitives::data_table::DataTableState;
         use quadraui::primitives::tree::TreeViewState;
@@ -410,7 +401,6 @@ fn selected_rows_in_state(state: &dyn std::any::Any) -> Option<&[usize]> {
             return Some(s.selected_rows());
         }
     }
-
     None
 }
 

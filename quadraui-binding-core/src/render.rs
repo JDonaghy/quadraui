@@ -1320,6 +1320,7 @@ pub fn paint_leaf(
     }
 }
 
+#[cfg(feature = "tui")]
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;

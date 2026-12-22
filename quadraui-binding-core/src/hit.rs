@@ -242,19 +242,8 @@ pub enum HitDetail {
 /// for other widgets or non-row sub-parts (e.g. a `TreeView`'s scrollbar,
 /// or an `IconGrid` point that misses every tile).
 ///
-/// `DataTableSubPart`/`TreeTableSubPart`/`IconGridSubPart` and
-/// `TreeTableModel` only exist in `quadraui` behind its own backend
-/// features (`gtk`/`tui`/`win`/`macos`) — the layout/interactive
-/// machinery they address has nothing to hit-test without one. With none
-/// of those on, nothing a binding paints could have produced a
-/// sub-region in the first place, so this falls back to `None`
-/// unconditionally.
-#[cfg(any(
-    feature = "gtk",
-    feature = "tui",
-    feature = "win",
-    all(feature = "macos", target_os = "macos")
-))]
+/// Always `None` without `cfg(quadraui_backend)` (see `build.rs`): `quadraui`
+/// has no row sub-parts to decode when no backend feature is on.
 pub fn widget_row_at(
     widget: &dyn DynWidget,
     layout: &dyn quadraui::primitive::PrimitiveLayout,
@@ -267,7 +256,13 @@ pub fn widget_row_at(
         .into_iter()
         .rev()
         .find(|(rect, _)| rect.contains(local))?;
-    if widget.downcast_ref::<quadraui::ListView>().is_some() {
+    #[cfg(not(quadraui_backend))]
+    let row = {
+        let _ = sub;
+        None
+    };
+    #[cfg(quadraui_backend)]
+    let row = if widget.downcast_ref::<quadraui::ListView>().is_some() {
         quadraui::ListViewSubPart::from_sub_target(sub).and_then(quadraui::ListViewSubPart::item)
     } else if widget.downcast_ref::<quadraui::DataTable>().is_some() {
         quadraui::primitives::data_table::DataTableSubPart::from_sub_target(sub)
@@ -289,26 +284,8 @@ pub fn widget_row_at(
             .and_then(quadraui::primitives::icon_grid::IconGridSubPart::item)
     } else {
         None
-    }
-}
-
-/// See the feature-gated [`widget_row_at`] above — with no backend
-/// feature on, `quadraui` has no sub-part/row addressing to hit-test
-/// against, so every call is `None`.
-#[cfg(not(any(
-    feature = "gtk",
-    feature = "tui",
-    feature = "win",
-    all(feature = "macos", target_os = "macos")
-)))]
-pub fn widget_row_at(
-    widget: &dyn DynWidget,
-    layout: &dyn quadraui::primitive::PrimitiveLayout,
-    area: Rect,
-    point: Point,
-) -> Option<usize> {
-    let _ = (widget, layout, area, point);
-    None
+    };
+    row
 }
 
 /// Hit-tests `point` (in the backend's native absolute coordinate space,
@@ -434,6 +411,7 @@ pub fn set_event_widget(event: &mut UiEvent, id: WidgetId) {
     }
 }
 
+#[cfg(feature = "tui")]
 #[cfg(test)]
 mod tests {
     use super::*;

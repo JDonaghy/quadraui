@@ -590,6 +590,7 @@ pub fn apply_pending_layout_dialog_content(
     Ok(())
 }
 
+#[cfg(feature = "tui")]
 #[cfg(test)]
 mod tests {
     use super::*;
