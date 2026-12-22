@@ -61,6 +61,7 @@ import type {
   PalettePreview as PalettePreviewDescriptor,
   Point,
   PointerKind,
+  RadioOption as RadioOptionDescriptor,
   RowAlign,
   ScrollAxis,
   SectionSize,
@@ -1740,6 +1741,93 @@ export function DropdownField(
 
   function build(fieldId: string): Record<string, unknown> {
     return fieldPayload(fieldId, label, { Dropdown: { options: choices, selected_idx: selectedIdx } }, common);
+  }
+
+  const callbacks = callbacksFrom({ on_change: onChange as AnyCallback | undefined });
+  return { id, callbacks, build };
+}
+
+/** One {@link RadioField} option: a plain label (auto-id'd from its position), or an already-built {@link RadioOptionDescriptor} for an explicit id/`disabled`. */
+export type RadioFieldOption = string | RadioOptionDescriptor;
+
+function radioOptionWire(option: RadioFieldOption, fieldId: string, index: number): RadioOptionDescriptor {
+  return typeof option === "string" ? { id: `${fieldId}:option:${index}`, label: option } : option;
+}
+
+export interface RadioFieldOptions extends FormFieldCommonOptions {
+  inline?: boolean;
+  focused?: boolean;
+  /** Fires on `FormEvent::RadioChanged`. */
+  onChange?: (selectedIdx: number) => void;
+}
+
+/**
+ * A `FieldKind::RadioGroup` field: a fixed set of mutually exclusive
+ * `options`, one radio button per option. `inline` lays them out on one
+ * row (`( ) SQLite  (•) Postgres  ( ) MySQL`) instead of stacked one per
+ * row. Up/Down/Left/Right move the cursor and select immediately
+ * (engine-owned, wrapping, skipping disabled options); `onChange(selectedIdx)`
+ * fires on every resulting `FormEvent::RadioChanged`.
+ */
+export function RadioField(
+  label: string | StyledText,
+  options: RadioFieldOption[],
+  selected: number | null,
+  fieldOptions: RadioFieldOptions = {},
+): FormFieldSpec {
+  const { id = null, inline, focused, onChange, ...common } = fieldOptions;
+
+  function build(fieldId: string): Record<string, unknown> {
+    const kind: Record<string, unknown> = {
+      id: fieldId,
+      options: options.map((option, index) => radioOptionWire(option, fieldId, index)),
+      selected,
+    };
+    if (inline !== undefined) kind.inline = inline;
+    if (focused !== undefined) kind.focused = focused;
+    return fieldPayload(fieldId, label, { RadioGroup: kind }, common);
+  }
+
+  const callbacks = callbacksFrom({ on_change: onChange as AnyCallback | undefined });
+  return { id, callbacks, build };
+}
+
+export interface NumberFieldOptions extends FormFieldCommonOptions {
+  step?: number;
+  precision?: number;
+  draft?: string | null;
+  focused?: boolean;
+  /** Fires on `FormEvent::NumberChanged` -- a stepper click, arrow key or mouse wheel. */
+  onChange?: (value: number) => void;
+}
+
+/**
+ * A `FieldKind::NumberInput` field: a bounded numeric value with stepper
+ * buttons, bounded by `min..=max`. The stepper buttons, Up/Down and the
+ * mouse wheel step by `step` (engine-owned) and fire `onChange(newValue)`
+ * on every resulting `FormEvent::NumberChanged`. Typing a digit starts an
+ * in-progress draft instead, committed on Enter (`FormEvent::NumberCommitted`)
+ * or discarded on Escape (`FormEvent::NumberCancelled`) -- this builder only
+ * wires the direct `onChange` path; read a `NumberDraftChanged`/
+ * `NumberCommitted`/`NumberCancelled` off `AppOptions.onEvent`'s raw
+ * `{"Form": [id, activation]}` shape for the typed-entry round trip.
+ */
+export function NumberField(
+  label: string | StyledText,
+  value: number,
+  min: number,
+  max: number,
+  options: NumberFieldOptions = {},
+): FormFieldSpec {
+  const { id = null, step, precision, draft, focused, onChange, ...common } = options;
+
+  function build(fieldId: string): Record<string, unknown> {
+    const kind: Record<string, unknown> = { id: fieldId, value, min, max };
+    if (step !== undefined) kind.step = step;
+    if (precision !== undefined) kind.precision = precision;
+    if (draft !== undefined) kind.draft = draft;
+    if (focused !== undefined) kind.focused = focused;
+    return fieldPayload(fieldId, label, { NumberInput: kind }, common);
   }
 
   const callbacks = callbacksFrom({ on_change: onChange as AnyCallback | undefined });

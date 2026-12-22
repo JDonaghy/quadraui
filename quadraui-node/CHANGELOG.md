@@ -17,6 +17,7 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Added
 
+- `RadioField` and `NumberField` form-field node constructors in `@quadraui/node/app`: typed counterparts of `FieldKind::RadioGroup`/`FieldKind::NumberInput`, with `onChange` mapped from `FormEvent::RadioChanged`/`NumberChanged`. Previously reachable only by hand-building the `RadioGroup`/`NumberInput` wire dicts directly, and their events read raw off `AppOptions.onEvent`.
 - `CommandCenter`, `Palette`, `Terminal`, `Chart`, `DiffView` and `Progress` node constructors in `@quadraui/node/app`: typed counterparts of `CommandCenter`/`Palette`/`Terminal`/`Chart`/`DiffView`/`ProgressBar`, with `on*` options for each widget's real events (`onBack`/`onForward`/`onSearch` for `CommandCenterActivated`; `onQueryChange`/`onSelect`/`onConfirm`/`onToggleExpand`/`onClose`/`onKey` for `PaletteEvent`; `onSelectStart`/`onSelectExtend`/`onSelectEnd`/`onScroll` for `TerminalEvent`; `onHover`/`onClick`/`onPointClick`/`onLegendClick` for `ChartEvent`; `onScroll`/`onPaneFocus` for `DiffViewEvent`). `Progress` has none -- `ProgressBar` is `non_interactive!`. Previously reachable only by hand-building a wire leaf object directly.
 
 ## [0.23.0] - 2026-12-21

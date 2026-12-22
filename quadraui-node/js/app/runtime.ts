@@ -621,6 +621,8 @@ const FORM_FIELD_EVENT_MAP: Record<string, [string, (payload: Record<string, unk
   ComboBoxHighlightChanged: ["on_highlight_change", (p) => [p.index]],
   ComboBoxCommitted: ["on_commit", (p) => [p.value]],
   ComboBoxCancelled: ["on_cancel", () => []],
+  NumberChanged: ["on_change", (p) => [p.value]],
+  RadioChanged: ["on_change", (p) => [p.selected]],
 };
 
 /**

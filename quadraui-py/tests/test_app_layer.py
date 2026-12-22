@@ -26,8 +26,10 @@ from quadraui.app import (
     Component,
     Form,
     List,
+    NumberField,
     Password,
     PasswordField,
+    RadioField,
     Select,
     SelectField,
     SidebarPanel,
@@ -536,6 +538,35 @@ def test_select_leaf_on_change_fires_with_the_new_index():
     assert seen == [1]
 
 
+def test_radio_field_on_change_fires_with_the_selected_index():
+    seen = []
+
+    def view():
+        return Form(
+            [RadioField(["SQLite", "Postgres", "MySQL"], 1, id="f:type", on_change=lambda idx: seen.append(idx))],
+            id="t:form",
+        )
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("f:type", "RadioChanged", {"selected": 2}))
+    app.step()
+    assert seen == [2]
+
+
+def test_number_field_on_change_fires_with_the_new_value():
+    seen = []
+
+    def view():
+        return Form(
+            [NumberField(10.0, 1.0, 65535.0, id="f:port", on_change=lambda v: seen.append(v))], id="t:form"
+        )
+
+    app = App(20, 5, view=view)
+    app.push_event(_form_event("f:port", "NumberChanged", {"value": 5432.0}))
+    app.step()
+    assert seen == [5432.0]
+
+
 def test_combo_box_leaf_fires_on_text_change_on_commit_and_on_cancel():
     text_changes = []
     commits = []
@@ -718,6 +749,8 @@ def test_form_builds_a_well_formed_form_descriptor_with_every_field_kind():
             SelectField(["a", "b"], 1, id="f:select", label="Theme"),
             PasswordField("pw", id="f:pw", label="Password", mask_char="*"),
             TextAreaField("line1", id="f:area", label="Notes", visible_rows=4),
+            RadioField(["SQLite", "Postgres"], 1, id="f:radio", label="Type", inline=True),
+            NumberField(5432.0, 1.0, 65535.0, id="f:number", label="Port", step=1.0, precision=0),
         ],
         id="t:form",
         has_focus=True,
@@ -734,6 +767,21 @@ def test_form_builds_a_well_formed_form_descriptor_with_every_field_kind():
     assert fields_by_id["f:pw"]["kind"] == {"PasswordInput": {"value": "pw", "placeholder": "", "mask_char": "*"}}
     assert fields_by_id["f:area"]["kind"] == {"TextArea": {"value": "line1", "placeholder": "", "visible_rows": 4}}
     assert fields_by_id["f:toggle"]["label"] == {"spans": [{"text": "Word wrap", "fg": None, "bg": None}]}
+    radio_kind = fields_by_id["f:radio"]["kind"]["RadioGroup"]
+    assert radio_kind["id"] == "f:radio"
+    assert radio_kind["selected"] == 1
+    assert radio_kind["inline"] is True
+    assert [opt["label"] for opt in radio_kind["options"]] == ["SQLite", "Postgres"]
+    assert radio_kind["options"][0]["id"] == "f:radio:option:0"
+    number_kind = fields_by_id["f:number"]["kind"]["NumberInput"]
+    assert number_kind == {
+        "id": "f:number",
+        "value": 5432.0,
+        "min": 1.0,
+        "max": 65535.0,
+        "step": 1.0,
+        "precision": 0,
+    }
 
 
 def test_form_field_event_with_no_matching_callback_falls_through_to_on_event():
