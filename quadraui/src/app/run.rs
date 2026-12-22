@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 
 use super::node::{LeafCx, Metrics, Placed};
-use super::view::{is_ctrl_c, Command, View};
+use super::view::{is_ctrl_c, Command, Tasks, View};
 use crate::backend::Backend;
 use crate::event::{Rect, UiEvent};
 use crate::frame::{record_captured_frame, OwnedFrame, ScreenLayout, Surface};
@@ -147,6 +147,10 @@ impl<V: View> DerefMut for Run<V> {
 
 impl<V: View> AppLogic for Run<V> {
     type AreaId = ();
+
+    fn setup(&mut self, backend: &mut dyn Backend) {
+        self.view.bind_tasks(Tasks::new(backend));
+    }
 
     fn render(&self, backend: &mut dyn Backend, _: ()) {
         let viewport = backend.viewport();

@@ -544,3 +544,80 @@ fn a_padded_content_sized_row_keeps_its_children() {
         driver.screen()
     );
 }
+
+// ── Background tasks (`View::bind_tasks` + `quadraui::task`) ────────────────
+
+/// A view with no `&mut dyn Backend` of its own that still starts a
+/// background task from `update` — the gap `Tasks` closes (see
+/// `View::bind_tasks`'s doc) — and turns the task's result back into a
+/// `Msg` from `on_event`, exactly the way any other unclaimed event
+/// would be.
+#[derive(Default)]
+struct TaskCounter {
+    tasks: Option<Tasks>,
+    result: Option<i32>,
+}
+
+#[derive(Clone)]
+enum TaskMsg {
+    Start,
+    Loaded(i32),
+}
+
+impl View for TaskCounter {
+    type Msg = TaskMsg;
+
+    fn bind_tasks(&mut self, tasks: Tasks) {
+        self.tasks = Some(tasks);
+    }
+
+    fn view(&self) -> Node<TaskMsg> {
+        column([
+            text(match self.result {
+                Some(v) => format!("Result: {v}"),
+                None => "Result: pending".into(),
+            })
+            .id("result"),
+            button("start").id("start").on_click(TaskMsg::Start),
+        ])
+    }
+
+    fn update(&mut self, msg: TaskMsg) -> Command {
+        match msg {
+            TaskMsg::Start => {
+                if let Some(tasks) = &self.tasks {
+                    tasks.spawn(|| 40 + 2);
+                }
+            }
+            TaskMsg::Loaded(value) => self.result = Some(value),
+        }
+        Command::None
+    }
+
+    fn on_event(&self, event: &UiEvent) -> Option<TaskMsg> {
+        let (_, value) = quadraui::task::recv::<i32>(event)?;
+        Some(TaskMsg::Loaded(*value))
+    }
+}
+
+#[test]
+fn update_can_start_a_task_whose_result_arrives_as_a_msg() {
+    let mut driver = TuiDriver::new(Run::new(TaskCounter::default()), 30, 5);
+    assert!(driver.screen_contains("pending"), "{}", driver.screen());
+
+    click(&mut driver, "start");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        driver.pump_user_events();
+        if driver.screen_contains("Result: 42") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "task result never arrived:\n{}",
+            driver.screen()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}

@@ -33,7 +33,7 @@
 pub use crate::app::run_tui;
 pub use crate::app::{
     button, column, form, list, row, run_native, run_native_with, status_bar, text, text_field,
-    widget, Command, Field, Leaf, NativeOptions, Node, Run, View,
+    widget, Command, Field, Leaf, NativeOptions, Node, Run, Tasks, View,
 };
 
 // ── Runner (quadraui::{tui,gtk}::run) ───────────────────────────────────
