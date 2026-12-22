@@ -44,8 +44,9 @@ from __future__ import annotations
 import math
 import sys
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
 
 from quadraui.app import (
     Button,
@@ -82,7 +83,16 @@ from quadraui.app import (
 )
 
 if TYPE_CHECKING:
-    from quadraui.wire import Color, Icon, StatusBarSegment, StyledText, TreeRow
+    from quadraui.wire import (
+        Color,
+        Column as WireColumn,
+        DataRow,
+        Icon,
+        StatusBarSegment,
+        StyledText,
+        TreeRow,
+        TreeStyle,
+    )
 
 # --- design tokens -----------------------------------------------------------
 
@@ -478,7 +488,7 @@ def form_field(id: str, label: str, kind: Dict[str, Any]) -> Node:
 TABLE_ICON: "Icon" = {"codicon": "table", "fallback": "TBL"}
 CONNECTION_ICON: "Icon" = {"codicon": "database", "fallback": "DB"}
 SCHEMA_ICON: "Icon" = {"codicon": "folder", "fallback": "DIR"}
-TREE_STYLE = {"indent": 2, "show_chevrons": True, "chevron_expanded": "▾", "chevron_collapsed": "▸"}
+TREE_STYLE: "TreeStyle" = {"indent": 2, "show_chevrons": True, "chevron_expanded": "▾", "chevron_collapsed": "▸"}
 
 
 @dataclass
@@ -907,8 +917,8 @@ class DbClientApp:
 
         # The query tab.
         self.doc = Document("SELECT * FROM users;", keymap="vscode", language="sql")
-        self.query_columns: List[Dict[str, Any]] = []
-        self.query_rows: List[Dict[str, Any]] = []
+        self.query_columns: List["WireColumn"] = []
+        self.query_rows: List["DataRow"] = []
         self.results_selected = 0
         self.column_overrides: List[Optional[float]] = []
         self.auto_run = False
@@ -1152,7 +1162,7 @@ class DbClientApp:
                 spec["icon"] = icon
             return {"Action": {"id": id, "label": shown, "tooltip": tooltip, "spec": spec, **extra}}
 
-        buttons = [
+        buttons: List[Any] = [
             {
                 "Group": {
                     "id": "db:toolbar:actions",
@@ -1176,7 +1186,7 @@ class DbClientApp:
             buttons,
             id="db:toolbar",
             overflow="Menu",
-            bg=TOOLBAR_BG,
+            bg=cast("Dict[str, int]", TOOLBAR_BG),
             # Pixel hosts get the theme's toolbar height; a terminal keeps one row.
             size=TOOLBAR_PX_HEIGHT if self.pixel_host else "content",
             on_click=lambda id, _active: self.toolbar_action(id),
@@ -1600,7 +1610,7 @@ class DbClientApp:
             for table in conn.tables:
                 if table not in seen:
                     seen.add(table)
-                    actions.append((table, lambda t=table: self.open_table(t, move_cursor=True)))
+                    actions.append((table, partial(self.open_table, table, move_cursor=True)))
         return actions
 
     def filtered_palette_actions(self) -> List[Tuple[str, Callable[[], None]]]:
@@ -2041,7 +2051,7 @@ class DbClientApp:
 
     def ai_view(self) -> Node:
         chips = [
-            Button(chip.label, id=f"db:ai-chip:{i}", on_click=lambda c=chip: self.load_chip(c), size="content")
+            Button(chip.label, id=f"db:ai-chip:{i}", on_click=partial(self.load_chip, chip), size="content")
             for i, chip in enumerate(self.ai_chips)
         ]
         return Column(Chat(self.ai_chat, id="db:ai-chat", on_submit=self.on_ai_submit), *chips)
