@@ -707,6 +707,19 @@ test("saving settings shows a real \"Settings saved\" toast", () => {
   h.assertText("Settings saved");
 });
 
+test("a toast auto-dismisses after TOAST_TICKS ticks", () => {
+  const db = app();
+  const h = harness(db.app);
+  clickSettingsGear(h);
+  h.find({ id: "db:settings:save" }).click();
+  h.assertText("Settings saved");
+  h.tick(23);
+  h.assertText("Settings saved");
+  h.tick(1);
+  h.assertNotText("Settings saved");
+  assert.equal(db.toastTicksLeft, 0);
+});
+
 // --- connections grid: a real IconGrid alternate to the sidebar tree ---------
 
 test("the List/Grid toggle switches the sidebar between the tree and a connections grid", () => {
@@ -789,6 +802,13 @@ test("Export Results... walks Format -> Destination -> Progress -> a real comple
   // bracket-wrapped button glyphs disambiguate the real button.
   h.clickText("[ Export ]");
   assert.equal(db.exportStep, "Progress");
+  assert.equal(db.exportProgressPct, 0);
+  h.find({ id: "db:export:finish" }).click(); // not done yet -- no-op
+  assert.ok(db.exportWizardOpen);
+  h.tick(2);
+  assert.equal(db.exportProgressPct, 40, "the bar advances one step per tick");
+  h.assertText("Exporting... 40%");
+  h.tick(3);
   assert.equal(db.exportProgressPct, 100);
   h.assertText("Exporting... 100%");
 
@@ -955,10 +975,20 @@ test("the performance tab starts with the Rust port's 8 runs; Run benchmark appe
   h.refresh();
   h.assertText("8 runs", "avg 57ms", "last 55ms", "Run benchmark");
   h.find({ id: "db:perf-run" }).click();
+  assert.equal(db.perfRuns.length, 8, "the run is pending behind a spinner");
+  h.assertText("Running...");
+  const spinner = h.find({ id: "db:perf-spinner" });
+  assert.equal(spinner.get("frame_idx"), 0);
+  h.tick(3);
+  assert.equal(h.find({ id: "db:perf-spinner" }).get("frame_idx"), 3, "the spinner advances once per tick");
+  h.tick(4);
   assert.equal(db.perfRuns.length, 9);
-  h.assertText("9 runs");
+  h.assertText("9 runs", "Run benchmark");
+  assert.throws(() => h.find({ id: "db:perf-spinner" }));
   h.find({ id: "db:perf-run" }).click();
+  h.tick(7);
   h.find({ id: "db:perf-run" }).click();
+  h.tick(7);
   assert.equal(db.perfRuns.length, 10, "the oldest run is evicted past the cap");
   assert.equal(db.perfRuns[0].id, 2);
   assert.equal(db.perfRuns[9].id, 11);
