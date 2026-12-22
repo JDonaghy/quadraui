@@ -3878,13 +3878,10 @@ impl QuiApp {
     /// `width`/`height` request the window's initial size in the runner's
     /// native units, resolved by [`native_initial_size`]: both or neither,
     /// and a zero in either keeps the runner's default. Exactly one of the
-    /// two raises `InvalidDimensionsError` before any takeover attempt. On
-    /// the `gtk` feature a valid request reaches the window, forwarded to
-    /// `quadraui::gtk::RunConfig::with_initial_size` by [`gtk_run_config`].
-    /// Neither `quadraui::macos::RunConfig` nor `quadraui::win::RunConfig`
-    /// has an initial-size setter yet, so on the `macos`/`win` features a
-    /// valid request is still accepted but the window opens at that
-    /// runner's default size regardless.
+    /// two raises `InvalidDimensionsError` before any takeover attempt. A
+    /// valid request is forwarded to the active runner's
+    /// `RunConfig::with_initial_size` (`gtk` via [`gtk_run_config`],
+    /// `macos` and `win` directly in their arms).
     ///
     /// On the `macos` feature without `gtk` also enabled,
     /// [`NativeExitPolicy`] downgrades any other `Reaction::Exit` to a
@@ -3970,10 +3967,7 @@ impl QuiApp {
         self.check_not_live()?;
         self.check_live_not_exited()?;
         // Validated before any arm moves this app's `NodeAppLogic` out, so
-        // a malformed size leaves the app exactly as configured. Only the
-        // `gtk` arm's `quadraui::gtk::RunConfig` has an initial-size setter
-        // on this crate's `quadraui` dependency ([`gtk_run_config`]); the
-        // `macos`/`win` arms still open at their runner's default size.
+        // a malformed size leaves the app exactly as configured.
         let initial_size = native_initial_size(width, height)?;
         self.guarded(env, |app| {
             #[cfg(feature = "gtk")]
@@ -4029,10 +4023,8 @@ impl QuiApp {
                 // `app_id`/`icon_name`/`single_instance` have no macOS
                 // analog; accepted for signature parity with the `gtk`
                 // build and silently ignored here, mirroring
-                // `quadraui-py`'s own `run_native`. `quadraui::macos::RunConfig`
-                // has no initial-size setter yet, so `initial_size` is
-                // dropped here too.
-                let _ = (&app_id, &icon_name, single_instance, &initial_size);
+                // `quadraui-py`'s own `run_native`.
+                let _ = (&app_id, &icon_name, single_instance);
                 if objc2::MainThreadMarker::new().is_none() {
                     return Err(internal_error(
                         "startNative must be called from the main thread to open a window on \
@@ -4054,9 +4046,12 @@ impl QuiApp {
                 // returns.
                 let captured_waker = app_logic.logic().captured_waker.clone();
                 let exit_requested = Rc::new(Cell::new(false));
-                let config = quadraui::macos::RunConfig::new(
+                let mut config = quadraui::macos::RunConfig::new(
                     title.unwrap_or(quadraui::macos::RunConfig::default().title),
                 );
+                if let Some((width, height)) = initial_size {
+                    config = config.with_initial_size(width, height);
+                }
                 let runner = quadraui::macos::MacRunner::new_with(
                     NativeExitPolicy {
                         inner: app_logic,
@@ -4106,10 +4101,8 @@ impl QuiApp {
                 // `single_instance` has no effect on `WinRunner::new_with`
                 // (only `win::run::run` wires it) -- all three accepted
                 // for signature parity and silently ignored, mirroring
-                // `quadraui-py`'s own `run_native`. `quadraui::win::RunConfig`
-                // has no initial-size setter yet, so `initial_size` is
-                // dropped here too.
-                let _ = (&app_id, &icon_name, single_instance, &initial_size);
+                // `quadraui-py`'s own `run_native`.
+                let _ = (&app_id, &icon_name, single_instance);
                 let app_logic = std::mem::take(app.driver.app_mut());
                 let state = NativeLiveState {
                     env: app_logic.logic().env.clone(),
@@ -4125,7 +4118,10 @@ impl QuiApp {
                 // returns.
                 let captured_waker = app_logic.logic().captured_waker.clone();
                 let defaults = quadraui::win::RunConfig::default();
-                let config = quadraui::win::RunConfig::new(title.unwrap_or(defaults.title));
+                let mut config = quadraui::win::RunConfig::new(title.unwrap_or(defaults.title));
+                if let Some((width, height)) = initial_size {
+                    config = config.with_initial_size(width, height);
+                }
                 // SAFETY: mirrors `quadraui-py`'s own `run_native`:
                 // constructed and stepped on the same OS thread for its
                 // whole lifetime, with no other window on that thread --

@@ -1921,11 +1921,9 @@ export class App {
 
   /**
    * Opens a real native window. `width`/`height` are validated -- pass
-   * both or neither (one alone raises `InvalidDimensionsError`) -- and, on
-   * a `gtk`-backed build, applied to the window's initial size. Neither
-   * the macOS nor the win native runner exposes an initial-size setter
-   * yet, so on those builds a valid request is still accepted but the
-   * window opens at that runner's default size regardless.
+   * both or neither (one alone raises `InvalidDimensionsError`) -- and
+   * applied as the window's initial size on every native runner (GTK,
+   * macOS, win); a zero in either keeps the runner's default size.
    */
   startNative(
     title?: string,

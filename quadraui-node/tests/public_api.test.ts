@@ -98,6 +98,21 @@ test("QuiApp's own constructor raises a catchable InvalidDimensionsError", () =>
   assert.throws(() => new QuiApp(0, 4), (err: unknown) => err instanceof InvalidDimensionsError);
 });
 
+test("startNative raises InvalidDimensionsError for a lone width or height, before opening a window", () => {
+  // The size check runs before any native arm, so this holds on every
+  // build -- with or without a native feature -- and the app stays usable.
+  const { QuiApp, InvalidDimensionsError } = quadraui;
+  const app = new QuiApp(10, 4);
+  assert.throws(
+    () => app.startNative(undefined, undefined, undefined, undefined, 640, undefined),
+    (err: unknown) => err instanceof InvalidDimensionsError,
+  );
+  assert.throws(
+    () => app.startNative(undefined, undefined, undefined, undefined, undefined, 480),
+    (err: unknown) => err instanceof InvalidDimensionsError,
+  );
+});
+
 test("the generated dist/index.d.ts declares exactly the value exports the root module has at runtime", () => {
   // `npm run build:dist` generates `dist/index.d.ts` from `js/index.ts`.
   // This reads it as text (a `.d.ts` has nothing to `require()`) and
