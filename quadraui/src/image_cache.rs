@@ -56,6 +56,9 @@ pub const DEFAULT_CAPACITY: usize = 16;
 /// Capacity for a backend whose decode is already bounded to (or near) its
 /// paint size — see the module docs' "Shape" section. Picked explicitly
 /// via [`ImageCache::with_capacity`], not [`ImageCache::default`].
+/// Only the GTK and TUI-image backends decode at target size, so this
+/// exists only when one of them is built.
+#[cfg(any(test, feature = "gtk", feature = "tui-images"))]
 pub const TARGET_SIZE_CAPACITY: usize = 256;
 
 /// Cache key: [`ImageSource`]'s content hash plus the target size (in
@@ -154,6 +157,7 @@ impl<T> ImageCache<T> {
     /// decode is already bounded to (or near) its paint size — see the
     /// module docs' "Shape" section. A one-liner so a backend's
     /// construction site stays as compact as [`ImageCache::default`]'s.
+    #[cfg(any(feature = "gtk", feature = "tui-images"))]
     pub fn for_target_size_decode() -> Self {
         Self::with_capacity(TARGET_SIZE_CAPACITY)
     }
