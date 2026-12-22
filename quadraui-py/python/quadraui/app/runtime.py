@@ -452,6 +452,8 @@ _FORM_FIELD_EVENT_MAP: Dict[str, Tuple[str, Callable[[Dict[str, Any]], Tuple[Any
     "ComboBoxHighlightChanged": ("on_highlight_change", lambda p: (p["index"],)),
     "ComboBoxCommitted": ("on_commit", lambda p: (p["value"],)),
     "ComboBoxCancelled": ("on_cancel", lambda _p: ()),
+    "NumberChanged": ("on_change", lambda p: (p["value"],)),
+    "RadioChanged": ("on_change", lambda p: (p["selected"],)),
 }
 
 

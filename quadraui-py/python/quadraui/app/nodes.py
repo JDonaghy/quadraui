@@ -1010,6 +1010,140 @@ def SelectField(
     return Node("form_field_select", id, callbacks, {}, build)
 
 
+def _radio_option_wire(option: Any, field_id: str, index: int) -> Dict[str, Any]:
+    """One `RadioField` option -> a wire `RadioOption`: a plain string
+    auto-ids from its position under the field (`{field_id}:option:{i}`);
+    an already-built dict (with its own `id`/`disabled`) passes through
+    unchanged."""
+    if isinstance(option, dict):
+        return option
+    return {"id": f"{field_id}:option:{index}", "label": option}
+
+
+def RadioField(
+    options: Sequence[Any],
+    selected: Optional[int] = None,
+    *,
+    id: Optional[str] = None,
+    label: Any = "",
+    inline: bool = False,
+    focused: Optional[bool] = None,
+    hint: Any = None,
+    disabled: Optional[bool] = None,
+    validation: Optional["ValidationState"] = None,
+    label_position: Optional["LabelPosition"] = None,
+    label_align: Optional["LabelAlign"] = None,
+    label_width: Optional[float] = None,
+    tab_index: Optional[int] = None,
+    control_width: Optional["ControlWidth"] = None,
+    min_control_width: Optional[float] = None,
+    row_align: Optional["RowAlign"] = None,
+    on_change: Optional[Callable[[int], None]] = None,
+) -> Node:
+    """A `Form`-embedded `FieldKind::RadioGroup` row: a fixed set of
+    mutually exclusive `options` (each a plain string label, or an
+    already-built `RadioOption` dict for an explicit `id`/`disabled`),
+    one radio button per option. `inline` lays them out on one row
+    (`( ) SQLite  (•) Postgres  ( ) MySQL`) instead of stacked one per
+    row. Up/Down/Left/Right move the cursor and select immediately
+    (engine-owned, wrapping, skipping disabled options);
+    `on_change(new_selected_idx)` fires on every resulting
+    `FormEvent::RadioChanged`."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        kind: Dict[str, Any] = {
+            "id": node_id,
+            "options": [_radio_option_wire(option, node_id, i) for i, option in enumerate(options)],
+            "selected": selected,
+        }
+        if inline:
+            kind["inline"] = inline
+        if focused is not None:
+            kind["focused"] = focused
+        return _form_field(
+            {"RadioGroup": kind},
+            node_id,
+            label,
+            hint,
+            disabled,
+            validation,
+            label_position,
+            label_align,
+            label_width,
+            tab_index,
+            control_width,
+            min_control_width,
+            row_align,
+        )
+
+    callbacks = _callbacks(on_change=on_change)
+    return Node("form_field_radio", id, callbacks, {}, build)
+
+
+def NumberField(
+    value: float,
+    min: float,
+    max: float,
+    *,
+    id: Optional[str] = None,
+    label: Any = "",
+    step: Optional[float] = None,
+    precision: Optional[int] = None,
+    draft: Optional[str] = None,
+    focused: Optional[bool] = None,
+    hint: Any = None,
+    disabled: Optional[bool] = None,
+    validation: Optional["ValidationState"] = None,
+    label_position: Optional["LabelPosition"] = None,
+    label_align: Optional["LabelAlign"] = None,
+    label_width: Optional[float] = None,
+    tab_index: Optional[int] = None,
+    control_width: Optional["ControlWidth"] = None,
+    min_control_width: Optional[float] = None,
+    row_align: Optional["RowAlign"] = None,
+    on_change: Optional[Callable[[float], None]] = None,
+) -> Node:
+    """A `Form`-embedded `FieldKind::NumberInput` row: a value bounded by
+    `min..=max`, with stepper buttons. The stepper buttons, Up/Down and
+    the mouse wheel step by `step` (engine-owned) and fire
+    `on_change(new_value)` on every resulting `FormEvent::NumberChanged`.
+    Typing a digit starts an in-progress draft instead, committed on
+    Enter (`FormEvent::NumberCommitted`) or discarded on Escape
+    (`FormEvent::NumberCancelled`) -- this builder only wires the direct
+    `on_change` path; read a `NumberDraftChanged`/`NumberCommitted`/
+    `NumberCancelled` off `App`'s own raw `on_event` `{"Form": [id,
+    activation]}` shape for the typed-entry round trip."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        kind: Dict[str, Any] = {"id": node_id, "value": value, "min": min, "max": max}
+        if step is not None:
+            kind["step"] = step
+        if precision is not None:
+            kind["precision"] = precision
+        if draft is not None:
+            kind["draft"] = draft
+        if focused is not None:
+            kind["focused"] = focused
+        return _form_field(
+            {"NumberInput": kind},
+            node_id,
+            label,
+            hint,
+            disabled,
+            validation,
+            label_position,
+            label_align,
+            label_width,
+            tab_index,
+            control_width,
+            min_control_width,
+            row_align,
+        )
+
+    callbacks = _callbacks(on_change=on_change)
+    return Node("form_field_number", id, callbacks, {}, build)
+
+
 # --- leaves -------------------------------------------------------------
 
 

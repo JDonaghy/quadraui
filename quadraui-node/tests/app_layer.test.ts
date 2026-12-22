@@ -18,8 +18,10 @@ const {
   DropdownField,
   Form,
   List,
+  NumberField,
   Password,
   PasswordField,
+  RadioField,
   Select,
   SidebarPanel,
   Slider,
@@ -337,6 +339,37 @@ test("SliderField dispatches onChange with the new value", () => {
   app.pushEvent({ Form: ["t:settings", { SliderChanged: { id: "f:vol", value: 7 } }] });
   app.step();
   assert.deepEqual(changes, [7]);
+});
+
+test("RadioField dispatches onChange with the selected index", () => {
+  const changes: number[] = [];
+
+  const app = new App(40, 5, {
+    view: () =>
+      Form(
+        [RadioField("Type", ["SQLite", "Postgres", "MySQL"], 1, { id: "f:type", onChange: (idx: number) => changes.push(idx) })],
+        { id: "t:settings" },
+      ),
+  });
+
+  app.pushEvent({ Form: ["t:settings", { RadioChanged: { id: "f:type", selected: 2 } }] });
+  app.step();
+  assert.deepEqual(changes, [2]);
+});
+
+test("NumberField dispatches onChange with the new value", () => {
+  const changes: number[] = [];
+
+  const app = new App(40, 5, {
+    view: () =>
+      Form([NumberField("Port", 5432, 1, 65535, { id: "f:port", onChange: (value: number) => changes.push(value) })], {
+        id: "t:settings",
+      }),
+  });
+
+  app.pushEvent({ Form: ["t:settings", { NumberChanged: { id: "f:port", value: 5433 } }] });
+  app.step();
+  assert.deepEqual(changes, [5433]);
 });
 
 test("PasswordField dispatches onChange per keystroke and onSubmit on commit", () => {
