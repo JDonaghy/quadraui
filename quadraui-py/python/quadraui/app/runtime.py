@@ -1257,8 +1257,9 @@ class App:
         again -- see that method's own doc."""
         if self._on_tick is not None:
             now_ms = self._now_ms()
-            due = self._last_tick_ms is None or (now_ms - self._last_tick_ms) >= self._tick_interval_ms
-            if due:
+            last_ms = self._last_tick_ms
+            elapsed_ms = None if last_ms is None else now_ms - last_ms
+            if elapsed_ms is None or elapsed_ms >= self._tick_interval_ms:
                 self._last_tick_ms = now_ms
                 self._tick_wake_armed = False
                 self._dispatching = True
@@ -1268,7 +1269,7 @@ class App:
                     self._dispatching = False
                 remaining_ms = self._tick_interval_ms
             else:
-                remaining_ms = self._tick_interval_ms - (now_ms - self._last_tick_ms)
+                remaining_ms = self._tick_interval_ms - elapsed_ms
             # Not armed once `quit()` already ended the run from inside
             # `on_tick` -- nothing is left to wake for another tick.
             if not self._quit_requested:
