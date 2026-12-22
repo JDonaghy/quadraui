@@ -1350,6 +1350,14 @@ def test_on_tick_fires_once_per_real_tick_interval_not_once_per_step():
     apart either."""
     calls = []
     app = App(20, 5, view=lambda: Text("hi"), on_tick=lambda: calls.append(1), tick_interval=10.0)
+
+    class NoopWaker:
+        def post_after(self, delay_ms, value):
+            pass
+
+    # A no-op waker, so the 10s wake `_tick` arms is never a real timer
+    # thread outliving the test.
+    app._waker = NoopWaker()
     for _ in range(5):
         app.step()
     assert calls == [1]

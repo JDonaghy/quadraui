@@ -64,7 +64,7 @@
 // `try_open_export_wizard` is ("Run a query with results first", via a
 // real toast, ported verbatim).
 //
-// Five real, worth-naming divergences from the Rust port, all because of
+// Four real, worth-naming divergences from the Rust port, all because of
 // how this binding's App/`js/app/nodes.ts` layer actually works (not
 // workarounds -- the sanctioned shape for each):
 //
@@ -97,13 +97,13 @@
 //     `Pointer`/`Wheel` events a `defineWidget` component receives; arrows
 //     and +/- still work from the keyboard. The pan/zoom transform is
 //     hand-rolled in the app (the missing helper is quadraui#3403).
-//  5. This App layer has no tick/animation-frame hook at all (same root
-//     cause already named above for Toast's non-auto-dismiss) -- the
-//     export wizard's Progress step jumps straight to 100% on "Export"
-//     instead of animating over several frames the way
-//     `db_client_app.rs`'s own tick-driven `export_progress_pct` does.
-//     The `Progress` leaf itself is real; only the animation is
-//     simplified.
+//
+// Time-driven behaviour runs off `App`'s `onTick` hook at
+// `DB_TICK_INTERVAL` (100ms, the Rust port's `AI_TICK_INTERVAL`), stepping
+// the same counters `db_client_app.rs`'s own `tick` does: a toast
+// auto-dismisses after `TOAST_TICKS`, the export wizard's Progress bar
+// climbs over `EXPORT_RUN_TICKS`, and a benchmark run spins a `Spinner`
+// for `PERF_RUN_TICKS` before its bar lands.
 //
 // Run headless (default), `--tui`, or `--native`:
 //
@@ -380,6 +380,17 @@ interface PerfRun {
 /** `mock/performance.ts::initialRuns`, as `db_client_app.rs`'s `PERF_INITIAL_RUN_MS`. */
 const PERF_INITIAL_RUN_MS = [42, 58, 39, 71, 64, 47, 83, 55];
 const PERF_MAX_RUNS = 10;
+
+/** `onTick` cadence, in seconds -- `db_client_app.rs`'s `AI_TICK_INTERVAL`. */
+const DB_TICK_INTERVAL = 0.1;
+/** Ticks a toast stays up before auto-dismissing (~2.4s) -- the Rust port's `TOAST_TICKS`. */
+const TOAST_TICKS = 24;
+/** Ticks the export wizard's Progress bar takes to reach 100% -- the Rust port's `EXPORT_RUN_TICKS`. */
+const EXPORT_RUN_TICKS = 5;
+/** Ticks a benchmark run spins before its result lands -- the Rust port's `PERF_RUN_TICKS`. */
+const PERF_RUN_TICKS = 7;
+/** The single toast id every `_pushToast` call shows (a newer toast replaces the open one). */
+const TOAST_ID = "db:toast";
 
 /** `mock_next_run_ms`: loosely orbits the trailing average, deterministic in the history length. */
 function mockNextRunMs(history: PerfRun[]): number {
@@ -1031,6 +1042,10 @@ class DbClientApp {
   performanceOpen = false;
   perfRuns: PerfRun[] = PERF_INITIAL_RUN_MS.map((ms, i) => ({ id: i + 1, ms }));
   perfRunSeq = PERF_INITIAL_RUN_MS.length;
+  /** Ticks left before the pending benchmark run lands; non-zero while it spins. */
+  perfPendingTicks = 0;
+  /** The benchmark `Spinner`'s `frame_idx`, advanced once per tick while a run is pending. */
+  perfSpinnerFrame = 0;
   erDiagramOpen = false;
   erPanX = ER_DEFAULT_PAN;
   erPanY = ER_DEFAULT_PAN;
@@ -1052,6 +1067,10 @@ class DbClientApp {
   exportOverwrite = false;
   exportDestination = "~/Downloads";
   exportProgressPct = 0;
+  /** Ticks left before the export's Progress bar reaches 100%. */
+  exportPendingTicks = 0;
+  /** Ticks left before the open toast auto-dismisses; 0 when none is showing. */
+  toastTicksLeft = 0;
 
   /** Last status line; every change is also appended to the Output tab. */
   private _message = "";
@@ -1077,6 +1096,8 @@ class DbClientApp {
     this.app = new ShellApp(width, height, {
       view: () => this._view(),
       onEvent: (event: unknown) => this.onEvent(event),
+      onTick: () => this._onTick(),
+      tickInterval: DB_TICK_INTERVAL,
       shell: {
         config: shellConfig(this.pixelHost),
         titleBarView: () => Column([this._menuBarLeaf(), this._commandCenterLeaf()]),
@@ -1130,14 +1151,35 @@ class DbClientApp {
   // has; Save Query and closing a tab do NOT get a toast on the Rust
   // side either (both just set `last_event`), so neither does here.
   //
-  // No auto-dismiss: `Toast`'s real auto-dismiss on the Rust side is
-  // tick-driven (`ActiveToast::ticks_left`), and this App layer has no
-  // tick/animation-frame hook at all (confirmed: no `onTick` anywhere in
-  // `js/app/runtime.ts`) -- a real, structural difference at this
-  // binding tier, not a workaround. The toast stays open until another
-  // one (same fixed id) replaces it.
+  // Each toast auto-dismisses after `TOAST_TICKS` ticks (`_onTick`), the
+  // Rust port's `ActiveToast::ticks_left`; a newer toast replaces the open
+  // one (same fixed id) and restarts the countdown.
   private _pushToast(title: string, severity: "Info" | "Success" | "Warning" | "Error"): void {
-    this.app.actions.showOverlay("toast", { id: "db:toast", title, severity }, null);
+    this.app.actions.showOverlay("toast", { id: TOAST_ID, title, severity }, null);
+    this.toastTicksLeft = TOAST_TICKS;
+  }
+
+  /**
+   * `App`'s `onTick`, every `DB_TICK_INTERVAL` -- steps the same counters
+   * `db_client_app.rs`'s own `tick` does: the pending benchmark run (and
+   * its spinner), the export's progress bar, and the open toast's
+   * lifetime.
+   */
+  private _onTick(): void {
+    if (this.perfPendingTicks > 0) {
+      this.perfPendingTicks -= 1;
+      this.perfSpinnerFrame += 1;
+      if (this.perfPendingTicks === 0) this._finishPerfRun();
+    }
+    if (this.exportPendingTicks > 0) {
+      this.exportPendingTicks -= 1;
+      const done = EXPORT_RUN_TICKS - this.exportPendingTicks;
+      this.exportProgressPct = Math.floor((done * 100) / EXPORT_RUN_TICKS);
+    }
+    if (this.toastTicksLeft > 0) {
+      this.toastTicksLeft -= 1;
+      if (this.toastTicksLeft === 0) this.app.actions.dismissOverlay(TOAST_ID);
+    }
   }
 
   private _toggleExpand(path: TreePath): void {
@@ -1701,16 +1743,13 @@ class DbClientApp {
 
   private _startExportRun(): void {
     this.exportStep = "Progress";
-    // No tick/animation-frame hook exists on this App layer (same gap
-    // already documented for Toast's non-auto-dismiss above) -- the bar
-    // jumps straight to 100% instead of animating over several frames
-    // the way `db_client_app.rs`'s own tick-driven `export_progress_pct`
-    // does. The `Progress` leaf itself is real; only the animation is
-    // simplified.
-    this.exportProgressPct = 100;
+    // `_onTick` climbs the bar to 100% over `EXPORT_RUN_TICKS` ticks.
+    this.exportProgressPct = 0;
+    this.exportPendingTicks = EXPORT_RUN_TICKS;
   }
 
   private _finishExportWizard(): void {
+    if (this.exportProgressPct < 100) return;
     const filename = this._exportFilename();
     const rowCount = this.queryRows.length;
     this.exportWizardOpen = false;
@@ -1839,12 +1878,20 @@ class DbClientApp {
     });
   }
 
-  /**
-   * Appends one simulated run and evicts the oldest past `PERF_MAX_RUNS`
-   * (`finish_perf_run`). The Rust port delays this by ~7 ticks behind a
-   * spinner; this App layer has no tick hook, so the bar lands at once.
-   */
+  /** Whether a benchmark run is pending (its spinner showing, the button disabled). */
+  get perfRunning(): boolean {
+    return this.perfPendingTicks > 0;
+  }
+
+  /** Starts a simulated run: `_onTick` lands it after `PERF_RUN_TICKS` ticks (`start_perf_run`). */
   private _runBenchmark(): void {
+    if (this.perfRunning) return;
+    this.perfPendingTicks = PERF_RUN_TICKS;
+    this.perfSpinnerFrame = 0;
+  }
+
+  /** Appends one simulated run and evicts the oldest past `PERF_MAX_RUNS` (`finish_perf_run`). */
+  private _finishPerfRun(): void {
     const ms = mockNextRunMs(this.perfRuns);
     this.perfRunSeq += 1;
     this.perfRuns.push({ id: this.perfRunSeq, ms });
@@ -1874,7 +1921,13 @@ class DbClientApp {
     );
     const band = Row(
       [
-        Button("Run benchmark", { id: "db:perf-run", size: "content", onClick: () => this._runBenchmark() }),
+        Button(this.perfRunning ? "Running..." : "Run benchmark", {
+          id: "db:perf-run",
+          size: "content",
+          disabled: this.perfRunning,
+          onClick: () => this._runBenchmark(),
+        }),
+        ...(this.perfRunning ? [rawLeaf("spinner", "db:perf-spinner", { label: "", frame_idx: this.perfSpinnerFrame }, false, 3)] : []),
         StatusBar(
           [statusSegment(` ${runs.length} runs \u00b7 avg ${avg}ms \u00b7 last ${last}ms `, { muted: true })],
           [],

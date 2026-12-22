@@ -1189,6 +1189,11 @@ test("onTick fires once per real tick interval, not once per step", () => {
   // apart either.
   let calls = 0;
   const app = new App(20, 5, { view: () => Text("hi"), onTick: () => { calls += 1; }, tickInterval: 10.0 });
+  // A no-op waker, so the 10s wake `_tick` arms is never a real timer
+  // thread outliving the test.
+  (app as unknown as { _quitWaker: { postAfter(delayMs: number, value: unknown): void } })._quitWaker = {
+    postAfter() {},
+  };
   for (let i = 0; i < 5; i += 1) {
     app.step();
   }
