@@ -1355,6 +1355,37 @@ def test_on_tick_fires_once_per_real_tick_interval_not_once_per_step():
     assert calls == [1]
 
 
+def test_tick_arms_a_precise_wake_through_the_waker_not_just_the_idle_poll():
+    """`_tick` schedules a `TICK_WAKE` via `self._waker.post_after` for the
+    next due boundary every time it actually runs `on_tick` -- the
+    Python-level stand-in for `Reaction::RedrawAfter`/`Backend::request_frame_in`
+    (neither reachable from here) that lets a live `run_tui()`/`run_native()`
+    session honour a sub-250ms `tick_interval` instead of being rounded up
+    to `AppLogic::tick`'s own idle-poll ceiling. Replaces `self._waker` with
+    a recorder rather than exercising a real live session, since nothing
+    here needs the wake to actually be observed -- only that it was asked
+    for, with the right delay."""
+    app = App(20, 5, view=lambda: Text("hi"), on_tick=lambda: None, tick_interval=0.1)
+
+    class RecordingWaker:
+        def __init__(self):
+            self.scheduled = []
+
+        def post_after(self, delay_ms, value):
+            self.scheduled.append((delay_ms, value))
+
+    waker = RecordingWaker()
+    app._waker = waker
+    app.step()
+    assert waker.scheduled == [(100, _runtime.TICK_WAKE)]
+
+    # A second step before the real clock has moved `tick_interval` forward
+    # finds `on_tick` not due yet -- and a wake already outstanding, so it
+    # schedules nothing further.
+    app.step()
+    assert waker.scheduled == [(100, _runtime.TICK_WAKE)]
+
+
 def test_on_tick_with_no_registered_handler_never_runs():
     """`tick_interval` with no `on_tick` is a no-op: nothing is registered
     with the underlying `QuiApp` at all, so a step costs nothing extra."""

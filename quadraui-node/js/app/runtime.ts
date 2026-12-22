@@ -374,12 +374,31 @@ function isQuitKey(event: unknown): boolean {
 const QUIT_WAKE = "quadraui.app:quit";
 
 /**
+ * The `User` payload {@link App._armTickWake} schedules through
+ * `_quitWaker.postAfter` to get `_tick` called again at exactly the next
+ * due `tickInterval` boundary, rather than waiting for `AppLogic::tick`'s
+ * own idle-poll fallback (see {@link DEFAULT_TICK_INTERVAL}'s own doc) or
+ * whichever native-event batch happens to arrive first. `_handleEvent`
+ * recognizes and swallows it the same way it already does
+ * {@link QUIT_WAKE}/`hr.HOT_RELOAD_WAKE` -- it carries no payload of its
+ * own; the step it triggers calls `_tick` again regardless. Exported (like
+ * {@link PROGRESS_WAKE}) so a test can assert a scheduled wake carries it,
+ * without hardcoding the literal.
+ */
+export const TICK_WAKE = "quadraui.app:tick_wake";
+
+/**
  * `AppOptions.tickInterval`'s own default (seconds): how often `onTick`
  * actually runs. `QuiApp.setTickHandler`'s underlying `AppLogic::tick` fires
- * far more often than this -- after every native-event batch, and at least
- * every `quadraui::runtime::IDLE_POLL_CEILING` (250ms) while idle -- so
- * `App._tick` throttles those extra wakes down to this cadence rather than
- * running `onTick` on every one of them.
+ * far more often than this -- after every native-event batch, and at most
+ * once per `quadraui::runtime::IDLE_POLL_CEILING` (250ms) while idle, neither
+ * of which lands anywhere near a sub-250ms `tickInterval` on its own -- so
+ * `App._tick` both throttles those extra wakes down to this cadence and, via
+ * {@link App._armTickWake}, schedules a {@link TICK_WAKE} through
+ * `_quitWaker.postAfter` for the next due boundary, the Node-level stand-in
+ * for `Reaction::RedrawAfter`/`Backend::requestFrameIn` (neither reachable
+ * from here) that keeps a live `runTui()`/`runNative()` session on cadence
+ * instead of only the idle-poll fallback's coarser one.
  */
 const DEFAULT_TICK_INTERVAL = 0.1;
 
@@ -621,11 +640,16 @@ export interface AppOptions {
    * export's progress bar, a spinner's frame -- animates through, instead
    * of jumping straight to its end state with no frames in between. Driven
    * the same way under `runTui()`/`runNative()` and a headless
-   * `step()`/`run()` loop; `quadraui.testing.Harness.tick(n)` advances this
-   * app's own virtual clock by `n` intervals for a deterministic headless
-   * test, with no real sleep. Call {@link App.quit} from inside it to end
-   * the run, the same as from any other callback here -- its own return
-   * value is ignored.
+   * `step()`/`run()` loop -- a live session is kept on `tickInterval`'s own
+   * cadence by {@link App._armTickWake} (see {@link TICK_WAKE}'s own doc),
+   * not just whatever cadence `AppLogic::tick`'s idle-poll fallback happens
+   * to run at, so a sub-250ms `tickInterval` is actually honoured rather
+   * than rounded up to that ceiling. `quadraui.testing.Harness.tick(n)`
+   * advances this app's own virtual clock by `n` intervals for a
+   * deterministic headless test, with no real sleep (and no `TICK_WAKE`
+   * scheduled, since nothing needs to actually wait for one). Call
+   * {@link App.quit} from inside it to end the run, the same as from any
+   * other callback here -- its own return value is ignored.
    */
   onTick?(): unknown;
   /** How often, in seconds, {@link onTick} actually runs. Defaults to {@link DEFAULT_TICK_INTERVAL} (100ms); ignored when `onTick` is omitted. */
@@ -779,11 +803,13 @@ export class App {
   private _lastTickMs: number | undefined;
   /** `undefined` means "read the real wall clock" (`Date.now`); set by `setTestClockMs` for a deterministic headless test. */
   private _testClockMs: number | undefined;
+  /** Whether a {@link TICK_WAKE} is currently outstanding -- see {@link _armTickWake}'s own doc for why at most one is ever scheduled. */
+  private _tickWakeArmed = false;
   private _quitKeys: boolean;
   private _quitRequested = false;
   private _dispatching = false;
   private _live = false;
-  private _quitWaker: { post(value: unknown): void };
+  private _quitWaker: QuiAppWaker;
   private _watcher: Watcher | null = null;
   private _poller: Poller | null = null;
   private _onReload: ((app: App) => void) | undefined;
@@ -872,6 +898,25 @@ export class App {
    */
   setOnEvent(onEvent: ((event: unknown) => boolean | void) | undefined): void {
     this._onEvent = onEvent;
+  }
+
+  /**
+   * `tickInterval` (the constructor option) converted to milliseconds --
+   * the interval `_tick` throttles `onTick` to. `quadraui/testing`'s own
+   * `Harness.tick`'s sanctioned way to read it, instead of reading the
+   * private `_tickIntervalMs` field directly.
+   */
+  get tickIntervalMs(): number {
+    return this._tickIntervalMs;
+  }
+
+  /**
+   * Whether this app was constructed with `onTick` set. `quadraui/testing`'s
+   * own `Harness.tick`'s sanctioned way to check, instead of reading the
+   * private `_onTick` field directly.
+   */
+  get hasOnTick(): boolean {
+    return this._onTick !== undefined;
   }
 
   /**
@@ -1381,27 +1426,63 @@ export class App {
    * from inside it instead.
    *
    * `AppLogic::tick` fires far more often than `tickInterval` on its own
-   * (every native-event batch, and at least every backend's idle-poll
+   * (every native-event batch, and at most once every backend's idle-poll
    * ceiling while idle -- see `quadraui::AppLogic::tick`'s own doc), so
    * this throttles those extra wakes rather than running `onTick` on each
    * one; the ones it skips still repaint, since a render callback is
    * always registered on `this.qui` and every `AppLogic::tick` return is
-   * promoted to a redraw once one is.
+   * promoted to a redraw once one is. Past that throttle, {@link _armTickWake}
+   * schedules a {@link TICK_WAKE} for the next due boundary, so a live
+   * session is actually woken again at `tickInterval`'s own cadence instead
+   * of only whenever the next native-event batch or idle-poll fallback
+   * happens to call this again -- see that method's own doc.
    */
   private _tick(): false | undefined {
     if (this._onTick !== undefined) {
       const now = this._now();
-      if (this._lastTickMs === undefined || now - this._lastTickMs >= this._tickIntervalMs) {
+      const due = this._lastTickMs === undefined || now - this._lastTickMs >= this._tickIntervalMs;
+      let remainingMs: number;
+      if (due) {
         this._lastTickMs = now;
+        this._tickWakeArmed = false;
         this._dispatching = true;
         try {
           this._invokeCallback(this._onTick);
         } finally {
           this._dispatching = false;
         }
+        remainingMs = this._tickIntervalMs;
+      } else {
+        remainingMs = this._tickIntervalMs - (now - (this._lastTickMs as number));
+      }
+      // Not armed once `quit()` already ended the run from inside `onTick`
+      // -- nothing is left to wake for another tick.
+      if (!this._quitRequested) {
+        this._armTickWake(remainingMs);
       }
     }
     return this._quitRequested ? false : undefined;
+  }
+
+  /**
+   * Schedules one {@link TICK_WAKE} via `_quitWaker.postAfter`, `remainingMs`
+   * from now, unless one is already outstanding ({@link _tickWakeArmed}) or
+   * `_testClockMs` is pinned -- `Harness.tick` already drives `_tick`
+   * deterministically, by advancing that clock and stepping by hand, with
+   * no real wait to schedule.
+   *
+   * At most one `TICK_WAKE` is ever outstanding: `_tick` clears
+   * `_tickWakeArmed` only when a due run actually happens, so a burst of
+   * early calls (a fast mouse move also calls `tick` -- see `_tick`'s own
+   * doc) between one due run and the next don't each schedule their own
+   * redundant timer racing to deliver the same wake.
+   */
+  private _armTickWake(remainingMs: number): void {
+    if (this._testClockMs !== undefined || this._tickWakeArmed || this._tickIntervalMs <= 0) {
+      return;
+    }
+    this._tickWakeArmed = true;
+    this._quitWaker.postAfter(Math.max(Math.trunc(remainingMs), 1), TICK_WAKE);
   }
 
   private _handleEvent(event: unknown): void {
@@ -1422,11 +1503,14 @@ export class App {
       typeof event === "object" &&
       event !== null &&
       ((event as Record<string, unknown>).User === ASYNC_CALLBACK_WAKE ||
-        (event as Record<string, unknown>).User === PROGRESS_WAKE)
+        (event as Record<string, unknown>).User === PROGRESS_WAKE ||
+        (event as Record<string, unknown>).User === TICK_WAKE)
     ) {
       // Carries no payload of its own -- `_handle`'s own caller (`step`)
       // already re-rendered by the time this runs, same as every other
-      // event; nothing further to do with it here.
+      // event (and, for `TICK_WAKE`, calls `_tick` again right after this,
+      // the same "after every native-event batch" cadence that runs it
+      // anyway); nothing further to do with it here.
       return;
     }
     if (typeof event === "object" && event !== null && "FocusChanged" in (event as object)) {

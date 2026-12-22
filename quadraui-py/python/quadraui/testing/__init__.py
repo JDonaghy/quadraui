@@ -977,13 +977,14 @@ class Harness:
         and `on_tick` fires once per call here, not once per call ever since
         the first."""
         set_test_clock_ms = getattr(self.app, "set_test_clock_ms", None)
-        interval_ms = getattr(self.app, "_tick_interval_ms", None)
-        if set_test_clock_ms is None or not interval_ms or getattr(self.app, "_on_tick", None) is None:
+        interval_ms = getattr(self.app, "tick_interval_ms", None)
+        if set_test_clock_ms is None or not interval_ms or not getattr(self.app, "has_on_tick", False):
             raise TypeError(
                 "Harness.tick needs a quadraui.app.App built with on_tick set -- "
                 "a bare QuiApp, or an App with no on_tick, has no tick throttle to advance"
             )
-        now_ms = getattr(self.app, "_test_clock_ms", None) or 0.0
+        pinned = getattr(self.app, "_test_clock_ms", None)
+        now_ms = 0.0 if pinned is None else pinned
         result = True
         for _ in range(max(n, 0)):
             now_ms += interval_ms

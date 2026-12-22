@@ -930,9 +930,9 @@ export class Harness {
    */
   tick(n = 1): boolean {
     const setTestClockMs = (this.app as { setTestClockMs?: (ms: number | undefined) => void }).setTestClockMs;
-    const intervalMs = (this.app as { _tickIntervalMs?: number })._tickIntervalMs;
-    const onTick = (this.app as { _onTick?: unknown })._onTick;
-    if (setTestClockMs === undefined || !intervalMs || onTick === undefined) {
+    const intervalMs = (this.app as { tickIntervalMs?: number }).tickIntervalMs;
+    const hasOnTick = (this.app as { hasOnTick?: boolean }).hasOnTick;
+    if (setTestClockMs === undefined || !intervalMs || !hasOnTick) {
       throw new TypeError(
         "Harness.tick needs a quadraui/app App built with onTick set -- " +
           "a bare QuiApp, or an App with no onTick, has no tick throttle to advance",
