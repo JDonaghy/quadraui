@@ -14,5 +14,5 @@
 mod container_click;
 
 fn main() -> Result<(), quadraui::RunError> {
-    quadraui::app::run_tui(container_click::Gallery::default())
+    quadraui::app::run_tui(container_click::Gallery::new())
 }

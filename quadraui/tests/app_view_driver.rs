@@ -626,7 +626,7 @@ fn update_can_start_a_task_whose_result_arrives_as_a_msg() {
 mod container_click;
 
 fn gallery() -> TuiDriver<Run<container_click::Gallery>> {
-    TuiDriver::new(Run::new(container_click::Gallery::default()), 60, 10)
+    TuiDriver::new(Run::new(container_click::Gallery::new()), 60, 10)
 }
 
 #[test]
