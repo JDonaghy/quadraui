@@ -13,6 +13,21 @@
 //! would skip the routing engine; the direct-dispatch leg an
 //! out-of-process binding host takes is
 //! `primitives::toolbar::contract`'s own module tests.
+//!
+//! ## Exception: the cascading style context
+//!
+//! The bottom section of this file is the one deliberate exception to
+//! the rule above. `Backend::draw_dyn` — the call `TuiDriver` drives
+//! through on every render — always builds `PaintEnv::new` with the
+//! empty default `StyleContext`; there is no `AppLogic`/`FrameTree` hook
+//! for a host to attach one to a pushed `Surface::Widget`. A container
+//! that resolves a cascading context for its children does so by
+//! building `PaintEnv`/`LayoutCtx` by hand and calling
+//! `Primitive::paint`/`paint_cells` directly (see
+//! `examples/common/cascade_titlebar.rs`), so proving `Toolbar` reads
+//! `PaintEnv::style_context` needs that same direct call — there is no
+//! routing involved to skip, since painting carries no click/key
+//! dispatch of its own.
 
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{
@@ -426,4 +441,125 @@ fn an_item_gap_descriptor_shifts_the_second_button_by_the_gap() {
         "the gap opens exactly 3 cells before the second button: {}",
         driver.screen()
     );
+}
+
+// ── Cascading style context (#3731) ─────────────────────────────────────────
+
+mod style_context {
+    use super::action;
+    use quadraui::primitives::toolbar::cell_paint::draw_toolbar_with_options;
+    use quadraui::tui::BufferCellSurface;
+    use quadraui::{
+        Color, PaintEnv, Primitive, Rect, Style, StyleContext, Theme, Toolbar, ToolbarPaintOptions,
+        WidgetId,
+    };
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect as CellRect;
+
+    const AREA: CellRect = CellRect::new(0, 0, 12, 1);
+
+    fn one_button_bar() -> Toolbar {
+        Toolbar::new(WidgetId::new("tb:ctx")).with_buttons(vec![action("tb:a", "A", true)])
+    }
+
+    fn cell_layout(bar: &Toolbar) -> quadraui::primitives::toolbar::ToolbarPrimitiveLayout {
+        Primitive::layout(
+            bar,
+            &quadraui::LayoutCtx::new(1.0, 1.0, false),
+            Rect::new(0.0, 0.0, AREA.width as f32, AREA.height as f32),
+        )
+    }
+
+    fn paint(bar: &Toolbar, env: &PaintEnv) -> Buffer {
+        let mut buf = Buffer::empty(AREA);
+        Primitive::paint_cells(
+            bar,
+            &cell_layout(bar),
+            &mut BufferCellSurface::new(&mut buf),
+            env,
+        );
+        buf
+    }
+
+    /// With no explicit [`Toolbar::bg`], a cascading
+    /// [`StyleContext::surface`]/[`StyleContext::fg`] paints the bar
+    /// exactly as overriding [`Theme::header_bg`]/[`Theme::foreground`]
+    /// directly would — proving the context actually reaches the same
+    /// fill/text-colour path a bare `Theme` token drives.
+    #[test]
+    fn style_context_surface_and_fg_tint_the_bar_like_their_theme_tokens_would() {
+        let style = Style::default();
+        let surface_tint = Color::rgb(10, 20, 30);
+        let fg_tint = Color::rgb(220, 221, 222);
+        let bar = one_button_bar();
+
+        let ctx = StyleContext::default()
+            .with_surface(surface_tint)
+            .with_fg(fg_tint);
+        let via_context = paint(
+            &bar,
+            &PaintEnv::new(&Theme::default(), &style).with_style_context(ctx),
+        );
+
+        let themed = Theme {
+            header_bg: surface_tint,
+            foreground: fg_tint,
+            ..Theme::default()
+        };
+        let via_theme_token = paint(&bar, &PaintEnv::new(&themed, &style));
+
+        assert_eq!(
+            via_context, via_theme_token,
+            "a cascading surface/fg must paint byte-identically to the \
+             equivalent header_bg/foreground override"
+        );
+    }
+
+    /// A bar with its own explicit [`Toolbar::bg`] keeps it regardless of
+    /// what an ancestor's cascading context carries — the context only
+    /// ever supplies a *default*.
+    #[test]
+    fn an_explicit_bar_bg_still_wins_over_the_cascading_context() {
+        let style = Style::default();
+        let theme = Theme::default();
+        let explicit_bg = Color::rgb(40, 40, 40);
+        let context_surface = Color::rgb(200, 10, 10);
+        let mut bar = one_button_bar();
+        bar.bg = Some(explicit_bg);
+
+        let ctx = StyleContext::default().with_surface(context_surface);
+        let with_context = paint(&bar, &PaintEnv::new(&theme, &style).with_style_context(ctx));
+        let without_context = paint(&bar, &PaintEnv::new(&theme, &style));
+
+        assert_eq!(
+            with_context, without_context,
+            "an explicit Toolbar::bg must not be overridden by the ambient context"
+        );
+    }
+
+    /// The empty `StyleContext` every call site starts from — unless it
+    /// attaches its own, like every test above this `mod` — paints
+    /// byte-identically to the pre-cascading-context entry point, so a
+    /// bar with no ancestor context is unaffected by this feature.
+    #[test]
+    fn the_empty_style_context_paints_identically_to_the_legacy_entry_point() {
+        let style = Style::default();
+        let theme = Theme::default();
+        let bar = one_button_bar();
+
+        let via_contract = paint(&bar, &PaintEnv::new(&theme, &style));
+
+        let mut via_legacy = Buffer::empty(AREA);
+        let _ = draw_toolbar_with_options(
+            &mut BufferCellSurface::new(&mut via_legacy),
+            AREA,
+            &bar,
+            &theme,
+            None,
+            None,
+            ToolbarPaintOptions::default(),
+        );
+
+        assert_eq!(via_contract, via_legacy);
+    }
 }
