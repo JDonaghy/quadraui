@@ -86,6 +86,24 @@
 // own doc; it mirrors `quadraui.testing` the same way this file mirrors
 // `quadraui.app`.
 
+// Wires `./runtime`'s `App`/`ShellApp` to this package's own napi binding
+// -- `./runtime` names only the `NativeApp` interface (see its own module
+// doc), never this binding directly, so this is the one place that does.
+// Importing this module (directly, or via `@quadraui/node/app`, which is
+// every real consumer's path) loads the native addon exactly like it
+// always has; a test (or a future `quadraui-wasm` facade) that wants
+// `./runtime` with no native addon loaded imports that module directly
+// instead, and registers its own factory first.
+import { QuiApp, run, getCurrentCtx, NATIVE_INPUT_POLL_MS } from "../index";
+import { setNativeAppFactory } from "./runtime";
+
+setNativeAppFactory({
+  createApp: (width, height, shellConfig) => new QuiApp(width, height, shellConfig),
+  getCurrentCtx,
+  run,
+  nativeInputPollMs: NATIVE_INPUT_POLL_MS,
+});
+
 export { App, ShellApp, WIRE_VERSION, keyName } from "./runtime";
 export type { ShellOptions } from "./runtime";
 export { Component } from "./component";
