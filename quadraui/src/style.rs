@@ -947,6 +947,142 @@ impl Style {
     }
 }
 
+/// A container's cascading style: surface background, foreground, row
+/// height, cross-axis alignment and a gap/padding scale, set once on a
+/// container and read by every descendant through
+/// [`crate::primitive::PaintEnv::style_context`]/
+/// [`crate::primitive::LayoutCtx::style_context`] unless a descendant
+/// overrides a field of its own.
+///
+/// Every field is an `Option`, so the default — every field unset — is
+/// the empty context [`crate::primitive::PaintEnv::new`]/
+/// [`crate::primitive::LayoutCtx::new`] already start from: a descendant
+/// that never reads this type paints exactly as it always has, and a
+/// descendant that does read it falls back to the theme/style token the
+/// field mirrors via the `resolved_*` methods below (see each method's
+/// own doc for which token). [`Self::cascade`] is the one combinator a
+/// container uses to fold its own explicit overrides over whatever
+/// context its own ancestor already cascaded to it, before handing the
+/// result down to its children.
+///
+/// `#[non_exhaustive]`: a future cascading token is additive, the same
+/// shape [`Style`] itself already uses — construct through
+/// [`Self::default`] plus a `with_*` builder.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct StyleContext {
+    /// Surface background colour descendants paint with unless they set
+    /// their own — see [`Self::resolved_surface`].
+    pub surface: Option<crate::types::Color>,
+    /// Foreground colour descendants paint with unless they set their
+    /// own — see [`Self::resolved_fg`].
+    pub fg: Option<crate::types::Color>,
+    /// Row pitch descendants resolve unless they set their own — see
+    /// [`Self::resolved_row_height`].
+    pub row_height: Option<f32>,
+    /// Cross-axis alignment descendants use unless they set their own —
+    /// see [`Self::resolved_align`] and [`crate::layout::stack::Align`].
+    pub align: Option<crate::layout::stack::Align>,
+    /// Gap/padding scale descendants multiply their own gap/padding by
+    /// unless they set their own — see [`Self::resolved_gap_scale`].
+    pub gap_scale: Option<f32>,
+}
+
+impl StyleContext {
+    /// Set [`Self::surface`].
+    #[must_use]
+    pub fn with_surface(mut self, surface: crate::types::Color) -> Self {
+        self.surface = Some(surface);
+        self
+    }
+
+    /// Set [`Self::fg`].
+    #[must_use]
+    pub fn with_fg(mut self, fg: crate::types::Color) -> Self {
+        self.fg = Some(fg);
+        self
+    }
+
+    /// Set [`Self::row_height`].
+    #[must_use]
+    pub fn with_row_height(mut self, row_height: f32) -> Self {
+        self.row_height = Some(row_height);
+        self
+    }
+
+    /// Set [`Self::align`].
+    #[must_use]
+    pub fn with_align(mut self, align: crate::layout::stack::Align) -> Self {
+        self.align = Some(align);
+        self
+    }
+
+    /// Set [`Self::gap_scale`].
+    #[must_use]
+    pub fn with_gap_scale(mut self, gap_scale: f32) -> Self {
+        self.gap_scale = Some(gap_scale);
+        self
+    }
+
+    /// This context folded over `ancestor`: each field `self` leaves
+    /// unset falls through to `ancestor`'s own value, and a field `self`
+    /// does set wins outright, regardless of what `ancestor` carried —
+    /// the inheritance rule a container applies to combine its own
+    /// explicit overrides with whatever its own parent already cascaded
+    /// to it, before handing the result down to its own children.
+    ///
+    /// ```
+    /// use quadraui::{Color, StyleContext};
+    ///
+    /// let ancestor = StyleContext::default()
+    ///     .with_surface(Color::rgb(10, 10, 10))
+    ///     .with_fg(Color::rgb(200, 200, 200));
+    /// let child = StyleContext::default().with_fg(Color::rgb(255, 0, 0));
+    /// let resolved = child.cascade(ancestor);
+    /// assert_eq!(resolved.surface, Some(Color::rgb(10, 10, 10)));
+    /// assert_eq!(resolved.fg, Some(Color::rgb(255, 0, 0)));
+    /// ```
+    #[must_use]
+    pub fn cascade(self, ancestor: StyleContext) -> StyleContext {
+        StyleContext {
+            surface: self.surface.or(ancestor.surface),
+            fg: self.fg.or(ancestor.fg),
+            row_height: self.row_height.or(ancestor.row_height),
+            align: self.align.or(ancestor.align),
+            gap_scale: self.gap_scale.or(ancestor.gap_scale),
+        }
+    }
+
+    /// [`Self::surface`], resolved onto [`crate::Theme::background`] when
+    /// unset.
+    pub fn resolved_surface(&self, theme: &crate::Theme) -> crate::types::Color {
+        self.surface.unwrap_or(theme.background)
+    }
+
+    /// [`Self::fg`], resolved onto [`crate::Theme::foreground`] when
+    /// unset.
+    pub fn resolved_fg(&self, theme: &crate::Theme) -> crate::types::Color {
+        self.fg.unwrap_or(theme.foreground)
+    }
+
+    /// [`Self::row_height`], resolved onto [`Style::row_height`] when
+    /// unset.
+    pub fn resolved_row_height(&self, style: &Style) -> f32 {
+        self.row_height.unwrap_or(style.row_height)
+    }
+
+    /// [`Self::align`], resolved onto [`crate::layout::stack::Align::default`]
+    /// (`Stretch`) when unset.
+    pub fn resolved_align(&self) -> crate::layout::stack::Align {
+        self.align.unwrap_or_default()
+    }
+
+    /// [`Self::gap_scale`], resolved onto `1.0` (no scaling) when unset.
+    pub fn resolved_gap_scale(&self) -> f32 {
+        self.gap_scale.unwrap_or(1.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1419,5 +1555,53 @@ mod tests {
             format!("{}{}", out.spans[0].text, out.spans[1].text),
             TextTransform::Capitalize.apply("save draft")
         );
+    }
+
+    /// The empty [`StyleContext::default`] cascaded over anything changes
+    /// nothing — a descendant that never sets a field of its own inherits
+    /// exactly what its ancestor carried.
+    #[test]
+    fn style_context_default_cascade_is_a_no_op() {
+        let ancestor = StyleContext::default()
+            .with_row_height(30.0)
+            .with_align(crate::layout::stack::Align::Center)
+            .with_gap_scale(2.0);
+        let resolved = StyleContext::default().cascade(ancestor);
+        assert_eq!(resolved, ancestor);
+    }
+
+    /// A field the child sets wins outright over the ancestor's own
+    /// value; a field the child leaves unset falls through to the
+    /// ancestor's — [`StyleContext::cascade`]'s whole contract, field by
+    /// field.
+    #[test]
+    fn style_context_cascade_overrides_only_the_fields_the_child_sets() {
+        use crate::types::Color;
+
+        let ancestor = StyleContext::default()
+            .with_surface(Color::rgb(10, 10, 10))
+            .with_row_height(30.0);
+        let child = StyleContext::default().with_row_height(44.0);
+        let resolved = child.cascade(ancestor);
+
+        assert_eq!(resolved.surface, Some(Color::rgb(10, 10, 10)));
+        assert_eq!(resolved.row_height, Some(44.0));
+    }
+
+    /// Every `resolved_*` accessor falls back to the matching theme/style
+    /// token when its own [`StyleContext`] field is unset — the "nothing
+    /// cascaded" case behaves exactly like code written before this type
+    /// existed.
+    #[test]
+    fn style_context_resolved_accessors_fall_back_to_theme_and_style_defaults() {
+        let theme = crate::Theme::default();
+        let style = Style::default();
+        let ctx = StyleContext::default();
+
+        assert_eq!(ctx.resolved_surface(&theme), theme.background);
+        assert_eq!(ctx.resolved_fg(&theme), theme.foreground);
+        assert_eq!(ctx.resolved_row_height(&style), style.row_height);
+        assert_eq!(ctx.resolved_align(), crate::layout::stack::Align::Stretch);
+        assert_eq!(ctx.resolved_gap_scale(), 1.0);
     }
 }

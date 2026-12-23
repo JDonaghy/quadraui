@@ -92,6 +92,8 @@ mod canvas_regions_demo;
 mod canvas_shapes_app;
 #[path = "../examples/common/caret_shape_demo.rs"]
 mod caret_shape_demo;
+#[path = "../examples/common/cascade_titlebar.rs"]
+mod cascade_titlebar;
 #[path = "../examples/common/cell_grid_demo.rs"]
 mod cell_grid_demo;
 #[path = "../examples/common/codicon_tree_demo.rs"]
@@ -284,6 +286,7 @@ use canvas_app::CanvasApp;
 use canvas_regions_demo::CanvasRegionsDemo;
 use canvas_shapes_app::CanvasShapesApp;
 use caret_shape_demo::CaretShapeDemo;
+use cascade_titlebar::CascadeTitlebarApp;
 use cell_grid_demo::CellGridDemo;
 use chart_app::ChartApp;
 use chat_demo::ChatDemo;
@@ -17300,4 +17303,123 @@ fn tui_learner_aids_escape_clears_prefix() {
     assert!(!d.exited());
     d.press_named(NamedKey::Escape);
     assert!(d.exited());
+}
+
+// ── Cascading style context demo (`tui_cascade_titlebar`) ─────────────────
+
+/// `quadraui::Color` as the ratatui [`quadraui::tui::testing::Color`]
+/// `TuiDriver::style_at` reports — the same literal-`Rgb` conversion every
+/// other absolute-colour assertion in this file already writes by hand
+/// (see the `header_blue`/`58, 58, 58` literals elsewhere here), named
+/// once so these tests can compare against a live `Theme` field instead
+/// of re-deriving its RGB literal themselves.
+fn cascade_titlebar_test_color(color: quadraui::Color) -> quadraui::tui::testing::Color {
+    quadraui::tui::testing::Color::Rgb(color.r, color.g, color.b)
+}
+
+/// Resting paint: the label and the close button both appear on screen.
+#[test]
+fn cascade_titlebar_demo_paints_the_mixed_children() {
+    let driver = TuiDriver::new(CascadeTitlebarApp::new(), 40, 5);
+    let screen = driver.screen();
+    assert!(driver.screen_contains("Title"), "{screen}");
+    assert!(driver.screen_contains("\u{d7}"), "{screen}");
+}
+
+/// The core proof: the label and the button both land on the title bar
+/// band's *middle* row (row `1` of its 3-row height), not row `0` —
+/// [`cascade_titlebar::CascadeTitlebarApp::style_context`] sets
+/// `Align::Center` on the cascading context, and
+/// [`quadraui::layout::stack::StackStyle::from_context`] is the only
+/// place that value is read before `stack_rects` positions every child.
+/// Reverting that `with_align(Align::Center)` call to the omitted
+/// (`Stretch`) default would stretch every child across the whole band
+/// instead, so this test would then see row `0`, not `1`.
+///
+/// [`TuiDriver::find`] reports a cell-centre click point, not a cell's
+/// top-left corner, so a one-row-tall match on row `1` reports `1.5`
+/// (`1.0 + height / 2.0`), not `1.0`.
+#[test]
+fn cascade_titlebar_demo_centers_the_label_and_button_on_the_cross_axis() {
+    let driver = TuiDriver::new(CascadeTitlebarApp::new(), 40, 5);
+    let (_, label_y) = driver
+        .find("Title")
+        .unwrap_or_else(|| panic!("Title should be painted:\n{}", driver.screen()));
+    let (_, button_y) = driver
+        .find("\u{d7}")
+        .unwrap_or_else(|| panic!("close button should be painted:\n{}", driver.screen()));
+    assert_eq!(label_y, 1.5, "{}", driver.screen());
+    assert_eq!(button_y, 1.5, "{}", driver.screen());
+}
+
+/// The decorative `Leaf` swatch paints its own fill inverted from the
+/// cascading context's `surface`/`fg` pair (its background is the
+/// context's `fg`, `theme.accent_fg`) — and only on the band's centred
+/// row, not the blank rows above/below it, the same cross-axis proof as
+/// the label/button test above, pinned against a *colour* instead of a
+/// glyph so it also exercises `StyleContext::surface`/`StyleContext::fg`
+/// (not just `align`) actually reaching a child through
+/// [`quadraui::PaintEnv::style_context`].
+#[test]
+fn cascade_titlebar_demo_leaf_paints_its_inverted_fill_only_on_the_centred_row() {
+    let driver = TuiDriver::new(CascadeTitlebarApp::new(), 40, 5);
+    let accent_fg = cascade_titlebar_test_color(quadraui::Theme::default().accent_fg);
+
+    let leaf_row1 = driver
+        .style_at(8, 1)
+        .expect("leaf's own cell should be on screen");
+    assert_eq!(leaf_row1.bg, accent_fg, "{}", driver.screen());
+
+    for y in [0_u16, 2] {
+        let cell = driver
+            .style_at(8, y)
+            .unwrap_or_else(|| panic!("band row {y} should be on screen"));
+        assert_ne!(
+            cell.bg,
+            accent_fg,
+            "row {y} should stay the title bar's own surface fill, not the \
+             leaf's inverted one:\n{}",
+            driver.screen()
+        );
+    }
+}
+
+/// `StackStyle::from_context`'s `gap` is the base gap doubled by the
+/// context's own `gap_scale: 2.0` — the two columns between the label
+/// (cols 1..6) and the leaf (cols 8..11) carry neither child's paint.
+#[test]
+fn cascade_titlebar_demo_gap_is_doubled_by_the_contexts_gap_scale() {
+    let driver = TuiDriver::new(CascadeTitlebarApp::new(), 40, 5);
+    let accent_fg = cascade_titlebar_test_color(quadraui::Theme::default().accent_fg);
+
+    for x in [6_u16, 7] {
+        let cell = driver
+            .style_at(x, 1)
+            .unwrap_or_else(|| panic!("gap column {x} should be on screen"));
+        assert_ne!(
+            cell.bg,
+            accent_fg,
+            "gap column {x} should not carry the leaf's own inverted fill:\n{}",
+            driver.screen()
+        );
+    }
+    let leaf = driver
+        .style_at(8, 1)
+        .expect("leaf's own cell should be on screen");
+    assert_eq!(leaf.bg, accent_fg, "{}", driver.screen());
+}
+
+/// Clicking the close button still activates it — the cascading context
+/// only changes where children are painted/positioned, not routing.
+#[test]
+fn cascade_titlebar_demo_click_close_button_toggles_the_status_message() {
+    let mut driver = TuiDriver::new(CascadeTitlebarApp::new(), 40, 5);
+    driver.set_double_click_folding(false);
+
+    let (x, y) = driver
+        .find("\u{d7}")
+        .unwrap_or_else(|| panic!("close button should be painted:\n{}", driver.screen()));
+    driver.click(x, y);
+
+    assert!(driver.screen_contains("closed"), "{}", driver.screen());
 }
