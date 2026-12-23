@@ -673,6 +673,7 @@ const CONTAINER_EVENT_MAP: Record<
     TabClosed: ["on_close", (p) => [p.index]],
     TabActivated: ["on_activate", (p) => [p.index]],
     TabReordered: ["on_reorder", (p) => [p.from_index, p.to_index]],
+    ButtonClicked: ["on_button_click", (p) => [p.id]],
   },
   Toolbar: {
     ButtonClicked: ["on_click", (p) => [p.id, p.is_active]],

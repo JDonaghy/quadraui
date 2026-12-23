@@ -526,6 +526,7 @@ def Tabs(
     on_close: Optional[Callable[[int], None]] = None,
     on_activate: Optional[Callable[[int], None]] = None,
     on_reorder: Optional[Callable[[int, int], None]] = None,
+    on_button_click: Optional[Callable[[str], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -540,7 +541,10 @@ def Tabs(
     `on_reorder(from_index, to_index)` fires once a tab drag completes
     (`TabReordered`); like `on_activate`/`on_close`, the widget's own strip
     already reflects the drag by the time this fires -- the caller still owns
-    `tabs` and reorders its own list to keep the next render in sync."""
+    `tabs` and reorders its own list to keep the next render in sync.
+    `on_button_click(id)` fires on `ButtonClicked` -- a click on a
+    `right_segments` entry, with that segment's own id; it never activates
+    or closes a tab."""
 
     def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
         wired_tabs = []
@@ -568,7 +572,12 @@ def Tabs(
             payload["compact"] = compact
         return {"tabs": payload}
 
-    callbacks = _callbacks(on_close=on_close, on_activate=on_activate, on_reorder=on_reorder)
+    callbacks = _callbacks(
+        on_close=on_close,
+        on_activate=on_activate,
+        on_reorder=on_reorder,
+        on_button_click=on_button_click,
+    )
     children = {"tabs": [spec.content for spec in tabs]}
     return _sized(Node("tabs", id, callbacks, children, build), size, min, max)
 
@@ -585,6 +594,7 @@ def TabBar(
     on_activate: Optional[Callable[[int], None]] = None,
     on_close: Optional[Callable[[int], None]] = None,
     on_reorder: Optional[Callable[[int, int], None]] = None,
+    on_button_click: Optional[Callable[[str], None]] = None,
     draggable: Optional[bool] = None,
     drop_target: Optional["DropTarget"] = None,
     drag_payload_kind: Optional[str] = None,
@@ -610,9 +620,10 @@ def TabBar(
     on `TabClosed` (the tab's own close button, only painted when
     `show_tab_close` and the tab's own `is_closable` both hold);
     `on_reorder(from_index, to_index)` on `TabReordered` (a press-drag-
-    release gesture that moved one tab within this bar) -- the same three
-    events/callback names `Tabs`' own strip reports, since both wire
-    kinds share one `UiEvent::TabBar` shape.
+    release gesture that moved one tab within this bar); `on_button_click(id)`
+    on `ButtonClicked` -- a click on a `right_segments` entry, never
+    activating or closing a tab -- the same callback names `Tabs`' own
+    strip reports, since both wire kinds share one `UiEvent::TabBar` shape.
 
     `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
     `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
@@ -642,6 +653,7 @@ def TabBar(
         on_activate=on_activate,
         on_close=on_close,
         on_reorder=on_reorder,
+        on_button_click=on_button_click,
         **_drag_event_callbacks(
             on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
         ),

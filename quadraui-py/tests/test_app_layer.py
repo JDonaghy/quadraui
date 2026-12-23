@@ -333,6 +333,28 @@ def test_tabs_closed_dispatches_on_close_with_the_index():
     assert closed == [0]
 
 
+def test_tabs_right_segment_click_dispatches_on_button_click_and_leaves_tabs_alone():
+    clicked = []
+    activated = []
+    closed = []
+
+    def view():
+        return Tabs(
+            tabs=[Tab(TextDisplay([], id="t:c0"), title="one")],
+            id="t:tabs",
+            right_segments=[{"id": "t:tabs:add", "text": "+", "width_cells": 1}],
+            on_button_click=clicked.append,
+            on_activate=activated.append,
+            on_close=closed.append,
+        )
+
+    app = App(20, 5, view=view)
+    _click_text(app, "+")
+    assert clicked == ["t:tabs:add"]
+    assert activated == [], "a right-segment click must not also activate a tab"
+    assert closed == [], "a right-segment click must not also close a tab"
+
+
 def _click_at(app, x=0.0, y=0.0):
     """Pushes a `MouseDown` at `(x, y)` -- the real `InteractionEngine` hit-
     tests it against whatever actually painted there and resolves it to the
