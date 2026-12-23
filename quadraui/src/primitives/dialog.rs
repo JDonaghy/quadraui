@@ -2198,6 +2198,12 @@ impl crate::interactive::WidgetAction for DialogAction {
 /// this module's shadow fill ([`MODAL_SHADOW_ELEVATION`]'s own alpha)
 /// both use, so the scrim and the shadow blend into one dimmed read
 /// instead of fighting for attention.
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 const SCRIM_COLOR: Color = Color::rgba(0, 0, 0, 120);
 
 /// Dims `area` — the viewport [`Primitive::layout`](crate::primitive::Primitive::layout)
