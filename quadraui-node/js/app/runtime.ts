@@ -1266,11 +1266,28 @@ export class App {
    * promise/`onClose` the earlier call was waiting on -- the same
    * "replaces any dialog already open" behaviour
    * `showOverlay("layout_dialog", ...)` itself documents.
+   *
+   * `options.width` is the dialog box's full width and `options.height`
+   * is the content slot's own height (the title/button chrome comes on
+   * top), in the host's own units (cells on a terminal, pixels
+   * elsewhere). Give both or neither: neither takes the viewport-relative
+   * default (half the width, clamped to 30..64 characters, and a third of
+   * the height), and one alone throws a `RangeError`.
    */
   showDialog(
     content: Renderable,
-    options: { title: string; buttons?: ReadonlyArray<DialogButton>; onClose?: (id: string) => unknown },
+    options: {
+      title: string;
+      buttons?: ReadonlyArray<DialogButton>;
+      onClose?: (id: string) => unknown;
+      width?: number;
+      height?: number;
+    },
   ): void {
+    const { width, height } = options;
+    if ((width === undefined || width === null) !== (height === undefined || height === null)) {
+      throw new RangeError("showDialog: pass width and height together, or neither");
+    }
     this._dialogContent = content;
     const descriptor: Record<string, unknown> = {
       dialog: { id: DIALOG_ID, title: options.title, buttons: options.buttons ?? [] },
@@ -1283,7 +1300,8 @@ export class App {
         this._invokeCallback(onClose as AnyCallback, buttonId);
       }
     };
-    this.actions.showOverlay("layout_dialog", descriptor, null);
+    const size = width === undefined || width === null ? null : { width, height };
+    this.actions.showOverlay("layout_dialog", descriptor, size);
   }
 
   /**
