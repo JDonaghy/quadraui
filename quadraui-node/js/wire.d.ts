@@ -2125,7 +2125,7 @@ export interface ToggleGroupItem {
 export interface Toolbar {
   bg?: Color | null; // Optional background colour.
   button_height?: number | null; // Fixed pixel/DIP height for a button's own highlight/focus-ring pill, independent of how tall the bar's own slot is — the shorter pill then sits within that taller slot per `Self::valign`, the same way text already does.
-  button_padding?: number; // Extra pixel/DIP inset between a button's own highlight/focus-ring pill and the slot it occupies, on every pixel backend (GTK, macOS, Win-GUI) — `ToolbarButton::Action`/`ToolbarButton::MenuButton` only; a `ToolbarButton::Group`'s children deliberately paint edge-to-edge (the VS Code / Finder segmented look — see `native_surface_paint::paint_group`'s own doc) and are unaffected.
+  button_padding?: number; // Extra pixel/DIP room, on every side, between a button's own text and the edge of its highlight/focus-ring pill, on every pixel backend (GTK, macOS, Win-GUI) — `ToolbarButton::Action` / `ToolbarButton::MenuButton` only; a `ToolbarButton::Group`'s children deliberately paint edge-to-edge (the VS Code / Finder segmented look — see `native_surface_paint::paint_group`'s own doc) and are unaffected.
   buttons: ToolbarButton[];
   focused_group_child?: [number, number] | null; // Group-child counterpart of `Self::focused_index`: which child of a top-level `ToolbarButton::Group` a host wants painted with the keyboard-focus highlight, in the same `(item, child)` shape as `Self::hovered_group_child`.
   focused_index?: number | null; // Index of the keyboard-focused button within `Self::buttons`.

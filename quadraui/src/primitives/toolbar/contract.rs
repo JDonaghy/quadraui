@@ -182,8 +182,8 @@ impl Primitive for Toolbar {
     fn measure(&self, ctx: &LayoutCtx, avail: Size) -> crate::NaturalSize {
         // Both arms are unit-agnostic code in the widget module: the
         // cell measurer is `cell_item_width` (which needs no terminal
-        // backend compiled in), the pixel one the `measure_button`
-        // formula every GUI wrapper shares.
+        // backend compiled in), the pixel one `measure_button_slot`'s
+        // `button_padding`-widened formula every GUI wrapper shares.
         let total: f32 = match ctx.units() {
             Units::Cells => self.buttons.iter().map(super::cell_item_width).sum(),
             Units::Pixels => {
@@ -193,7 +193,7 @@ impl Primitive for Toolbar {
                 };
                 self.buttons
                     .iter()
-                    .map(|btn| super::measure_button(&measure, btn))
+                    .map(|btn| super::measure_button_slot(&measure, btn, self.button_padding))
                     .sum()
             }
         };
@@ -306,7 +306,8 @@ impl Primitive for Toolbar {
         // painted in the backend's UI font by `native_surface_paint`
         // — so this measures them through the calling backend's own
         // `Backend::measure_text` for `FontRole::Chrome`, the exact
-        // formula `measure_button` shares with every pixel wrapper.
+        // formula `measure_button_slot` shares with every pixel wrapper,
+        // widened by `button_padding` on an `Action`/`MenuButton` slot.
         // Without a measurer in reach (`LayoutCtx::new`) it degrades to
         // the `ctx.char_width` approximation.
         let measure = crate::primitives::layout_metrics::LayoutCtxMeasure {
@@ -328,7 +329,13 @@ impl Primitive for Toolbar {
             line_height,
             options,
             &self.overflow_priorities,
-            |btn| ToolbarItemMeasure::new(super::measure_button(&measure, btn)),
+            |btn| {
+                ToolbarItemMeasure::new(super::measure_button_slot(
+                    &measure,
+                    btn,
+                    self.button_padding,
+                ))
+            },
         );
         // Rows a `Wrap` layout placed past the requested height are kept
         // in `visible_items` (so a host can read `cross_extent` and grow
@@ -1459,6 +1466,71 @@ mod tests {
             Primitive::measure(&fixed_height, &ctx, avail).height,
             Some(40.0),
             "button_height floors the natural height when taller than one row"
+        );
+    }
+
+    /// `button_padding` widens an `Action`'s own resolved slot on a
+    /// pixel surface — the actual bounds `layout` hands to `paint`'s
+    /// `pill_rect` — not just the bar's natural size. It leaves a
+    /// `Group`'s own slot alone (its children keep painting
+    /// edge-to-edge; see [`Toolbar::button_padding`]'s own doc).
+    #[test]
+    fn layout_widens_an_actions_slot_for_button_padding_but_not_a_groups() {
+        let plain_action =
+            Toolbar::new(WidgetId::new("tb")).with_buttons(vec![action("tb:a", "Refresh", true)]);
+        let padded_action = Toolbar::new(WidgetId::new("tb"))
+            .with_buttons(vec![action("tb:a", "Refresh", true)])
+            .with_button_padding(5.0);
+        let plain_group =
+            Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::Group {
+                id: WidgetId::new("tb:g"),
+                items: vec![action("tb:g0", "G0", true)],
+                exclusive: false,
+                label: None,
+                caption: None,
+            }]);
+        let padded_group = Toolbar::new(WidgetId::new("tb"))
+            .with_buttons(vec![ToolbarButton::Group {
+                id: WidgetId::new("tb:g"),
+                items: vec![action("tb:g0", "G0", true)],
+                exclusive: false,
+                label: None,
+                caption: None,
+            }])
+            .with_button_padding(5.0);
+        let ctx = LayoutCtx::new(24.0, 8.0, false);
+        let rect = Rect::new(0.0, 0.0, 1000.0, 24.0);
+
+        let plain_width = Primitive::layout(&plain_action, &ctx, rect)
+            .layout
+            .visible_items[0]
+            .bounds
+            .width;
+        let padded_width = Primitive::layout(&padded_action, &ctx, rect)
+            .layout
+            .visible_items[0]
+            .bounds
+            .width;
+        assert_eq!(
+            padded_width,
+            plain_width + 2.0 * 5.0,
+            "button_padding must widen the Action's own slot by 2x itself, not \
+             shrink the pill painted inside an unchanged slot"
+        );
+
+        let plain_group_width = Primitive::layout(&plain_group, &ctx, rect)
+            .layout
+            .visible_items[0]
+            .bounds
+            .width;
+        let padded_group_width = Primitive::layout(&padded_group, &ctx, rect)
+            .layout
+            .visible_items[0]
+            .bounds
+            .width;
+        assert_eq!(
+            padded_group_width, plain_group_width,
+            "button_padding must not widen a Group's own slot"
         );
     }
 
