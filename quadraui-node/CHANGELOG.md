@@ -15,6 +15,8 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+
+## [0.24.0] - 2026-12-23
 ### Added
 
 - `App.showDialog` takes `width` and `height` options (the dialog box's width and its content slot's height, in host units), matching `quadraui-py`'s `App.show_dialog`. Give both or neither; one alone throws a `RangeError`. Without them the content slot keeps its default of a third of the viewport's height, which clips a tall form and hides its footer buttons.

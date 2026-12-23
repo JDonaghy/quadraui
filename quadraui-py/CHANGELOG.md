@@ -9,6 +9,8 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+
+## [0.24.0] - 2026-12-23
 ### Added
 
 - `RadioField` and `NumberField` form-field node constructors in `quadraui.app`: typed counterparts of `FieldKind::RadioGroup`/`FieldKind::NumberInput`, with `on_change` mapped from `FormEvent::RadioChanged`/`NumberChanged`. Previously reachable only by hand-building the `RadioGroup`/`NumberInput` wire dicts directly, and their events read raw off `App`'s own `on_event`.

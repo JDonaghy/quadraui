@@ -61,6 +61,222 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-23
+### Added
+- `CellGrid::replace_range_bypassing_keymap` lets a host replace an
+  explicit byte range of the active `CellGrid::edit_keymap`-driven
+  session's text without going through its `Keymap` — unlike
+  `CellGrid::insert_bypassing_keymap`, which always acts on the
+  session's current selection, this reaches any span of the edited
+  text, e.g. extending a cell reference a formula bar inserted earlier
+  once the caret has moved past it. `CellGrid::edit_keymap_mode_label`
+  publicly exposes the session's own mode name (`"Insert"`/`"Normal"`
+  for the vim keymap) for a host to display next to the edit (#3613).
+- `IconGrid` now scrolls with the mouse wheel and paints a vertical
+  scrollbar (drag the thumb or click its track to page) once its tiles
+  overflow the viewport, the same way `List`/`TreeView` already do;
+  moving either reports `UiEvent::ScrollOffsetChanged`. The Python and
+  Node `IconGrid` builders gain a matching `scroll_offset`/`scrollOffset`
+  option (#3617).
+- `App.show_dialog`/`App.close_dialog` (Python) and `App.showDialog`/
+  `App.closeDialog` (Node) open any `Node`/`Component` tree as a real
+  modal dialog, built on the engine's existing `layout_dialog` overlay:
+  content goes through the same callback-registration pass as the main
+  tree on every render, so a `Form` field's `on_change`/`onChange` and a
+  footer `Button`'s `on_click`/`onClick` dispatch exactly like they would
+  in the main tree, and each render's freshly-walked content also repaints
+  what the dialog actually shows (`InteractionEngine::set_layout_dialog_content`,
+  now callable from a binding's own render pass). Escape/default-button
+  behaviour matches `confirm`/`alert`'s existing message dialog (#3623).
+- `EditorWidget::set_line_numbers` shows or hides the line-number gutter on
+  a widget already in use (the non-consuming form of `with_line_numbers`),
+  and `EditorWidget::line_numbers` reports whether it is shown. quadraui-py's
+  `Document(..., line_numbers=)`, `Document.set_line_numbers`/
+  `get_line_numbers` and `CodeEditor(..., line_numbers=)` expose it, so a
+  Python host can drive the gutter from a setting (#3624).
+- `gtk::RunConfig::with_initial_size(width, height)` and the
+  `RunConfig::initial_size` field: open the GTK window at a chosen size (in
+  DIPs) instead of the default 800x600. Default `None` keeps the existing
+  size, and a zero dimension is ignored. The Python binding's
+  `QuiApp.run_native(width=, height=)` now applies it on the `gtk` build
+  (#3631).
+- `win::RunConfig::with_initial_size(width, height)` and the
+  `RunConfig::initial_size` field: open the Windows window at a chosen size
+  (in DIPs) instead of the default 800x600. Default `None` keeps the
+  existing size, and a zero dimension is ignored. The Python binding's
+  `QuiApp.run_native(width=, height=)` now applies it on the `win` build too
+  (#3632).
+- `macos::RunConfig::with_initial_size(width, height)` sets the initial window content size (default 800x600), and quadraui-py's `QuiApp.run_native` takes `width`/`height` (#3634).
+- App-layer `column`/`row` containers are now addressable and clickable:
+  `Node::id`, `Node::on_click` and `Node::on` apply to a container, and a
+  press inside it that no widget in it claims (its padding or gaps, or
+  passive content such as a `text` label) is reported as the new
+  `UiEvent::ContainerClicked { container, button, double_click }` under
+  the innermost such container's id. The routing engine reads them from
+  the new `FrameTree::push_container` / `FrameTree::container_at` /
+  `FrameTreeContainer`, so any `AppLogic` can declare clickable regions
+  the same way. New `tui_container_click` example (#3636).
+- `quadraui-binding-core`'s wire-decoded `"row"`/`"column"` layout nodes
+  accept an optional `"id"` sibling key, making the container clickable: a
+  press on its own padding/gap (or on passive content with no narrower hit
+  of its own) that no child claims reports `UiEvent::ContainerClicked`
+  under the container's id, the same event the native `quadraui` app/node
+  path's own clickable containers (#3636) already emit. New
+  `PaintedHit::Container`/`HitDetail::ContainerBody`, pushed before a
+  container's children the same way `PaintedHit::Scroll` already is.
+- `quadraui::task` is a backend-neutral seam for running a closure off the
+  UI thread and getting its result back as a `UiEvent::User`, built on the
+  existing `Backend::waker`: `task::spawn` starts the work on a background
+  thread, `TaskHandle` names it and gives it cooperative cancellation (a
+  stale result is dropped instead of delivered as live), and `task::recv`
+  recovers a typed `(TaskId, &T)` from an event without downcasting
+  `UserPayload` by hand. Usable directly from `AppLogic::handle`/`tick` and
+  `ShellApp::handle`; `app::View::update` gets the same capability
+  additively via a new `Tasks` handle from `View::bind_tasks` (`Command`
+  keeps its `Copy + Eq` derive — no closure-carrying variant). The
+  `tui_db_client` example's "Run" button now runs its mock query through
+  this seam with a simulated delay, showing a running state while the rest
+  of the UI stays responsive (#3660).
+- IME/composition seam: `UiEvent::CompositionStarted`/`CompositionUpdated`/
+  `CompositionCommitted`/`CompositionCancelled`, routed to the focused
+  widget through the generic widget-contract engine, the same as
+  `KeyPressed`. `TextInput` shows the in-progress preedit inline,
+  underlined, replaced on commit and dropped with no buffer change on
+  cancel. `Interactive::caret_rect` lets a text-input widget report its
+  caret, recorded on the frame's painted record
+  (`PaintedWidgets::painted_caret_rect`) for a future backend's native IME
+  candidate-window positioning — no `Backend` method added.
+  `TuiDriver::compose`/`compose_commit`/`compose_cancel` script a
+  composition sequence headlessly. No backend wires real IME input yet
+  (#3663).
+- `TreeTableController`'s `TreeTableModel` (the `"tree_table_controller"`
+  wire kind) gained an app-settable `scroll_offset: Option<usize>` field —
+  when set, it pins the widget's own scroll position, the same
+  "app wins only when it moves" rule `selected_id` already follows;
+  `None` leaves a user's own scroll (wheel, scrollbar, a selection move
+  into view) untouched. `TreeTableControllerEvent`/`TreeTableModelEvent`
+  gained a `ScrollChanged { scroll_offset }` variant, reported instead of
+  `Consumed` whenever the scroll actually moves, giving `TreeTable` the
+  same app-settable-scroll parity `Table`/`List`/`Tree` already had
+  (#3669). `quadraui-node`'s `TreeTable` node takes the matching
+  `scrollOffset`/`onScroll` options (#3720).
+- `StyleContext`: a cascading style context — surface background,
+  foreground, row height, cross-axis align and a gap/padding scale — a
+  container sets once and descendants inherit unless they override a
+  field of their own. `StyleContext::cascade` folds a child's own context
+  over its ancestor's; `resolved_surface`/`resolved_fg`/
+  `resolved_row_height`/`resolved_align`/`resolved_gap_scale` each fall
+  back to the matching `Theme`/`Style`/`Align` default when unset. Threaded
+  through `PaintEnv::style_context` (new, non-exhaustive field, default
+  empty) and `LayoutCtx::with_style_context`/`LayoutCtx::style_context`,
+  and `layout::stack::StackStyle::from_context` resolves a stack's own
+  `gap`/`align` from it. Every existing call site is unaffected: nothing
+  reads the new field unless a caller explicitly attaches a context. See
+  the `tui_cascade_titlebar` example for a taller title-bar row whose
+  mixed children (a label, a decorative swatch, a button) centre on the
+  cross axis purely from the cascading context (#3721).
+- `Toolbar` gains `button_padding` and `button_height` fields (plus
+  `Toolbar::with_button_padding`/`with_button_height` builders) alongside
+  the existing `valign`: on every pixel backend (GTK, macOS, Win-GUI),
+  `button_padding` grows an `Action`/`MenuButton`'s own slot (and the
+  bar's natural height, so a host that doesn't explicitly size it still
+  gets the room) so its highlight/focus-ring pill ends up with visible
+  room on every side instead of touching the text, and `button_height`
+  fixes that pill's own height independent of the slot, centred (or
+  top/bottom-aligned) per `valign`. `ToolbarStrip` (Python/Node bindings)
+  now also exposes `valign` (#3729). TUI is unaffected — a cell-grid pill
+  is already one cell row and has no sub-cell geometry to inset into.
+- `Toolbar`, `StatusBar` and `SidebarPanel` now read their default
+  background/foreground from the ambient `PaintEnv::style_context`
+  (`StyleContext::surface`/`fg`) when one is set, instead of always
+  falling back straight to their own `Theme` token (`Theme::header_bg`/
+  `Theme::foreground` for `Toolbar`'s bar and a `SidebarPanel`'s header,
+  `Theme::background` for an empty `StatusBar`'s wash). An explicit
+  per-widget override — `Toolbar::bg`, or any `StatusBar` segment's own
+  `bg` — still wins outright; the empty `StyleContext` every call site
+  starts from paints exactly as before this change (#3731, part 2 of
+  #3721).
+- `Theme::title_bar_band_fill` themes the title-bar band behind macOS's
+  native traffic-light controls, and `ShellConfig`/`ShellView` gain
+  `title_bar_leading_padding_px` (`with_title_bar_leading_padding_px`) for
+  extra breathing room beyond `Backend::titlebar_control_inset`'s own
+  extent. `ShellLayout::title_bar_content_bounds` hands back the carved
+  rect an app's title-bar content should paint into instead of a
+  hand-measured spacer label; `ShellAdapter` fills the carved-off band
+  automatically. Both default to a no-op, unchanged behaviour, on every
+  backend but macOS's client-side titlebar (#3732).
+- `quadraui-node`'s `Tabs`/`TabBar` node constructors gain `onButtonClick`
+  (`on_button_click` in `quadraui-py`), firing on `TabBarEvent::ButtonClicked`
+  with a `rightSegments`/`right_segments` entry's own id -- never activating
+  or closing a tab, mirroring `StatusBar`'s `onSegmentClick` (#3739).
+
+### Changed
+- A `run_shell` panel's `"icon"` may be an `Icon` dict such as `{"codicon": "database", "fallback": "D"}`, so Python and Node shells can show codicons in the activity bar (#3634).
+- `quadraui`'s `tui` feature no longer lists `arboard`/`trash`/`keyring`/
+  `libc`/`directories` directly: those five crates now live behind a new
+  `native-services` feature, which `tui` enables, so `tui` still means
+  exactly what it did before (#3661). `quadraui-binding-core` gained its
+  own default-on `tui` feature forwarding to `quadraui`'s `tui` +
+  `tui-images` (and gating this crate's own `ratatui` dependency), so a
+  consumer that needs this crate without the TUI cell renderer or its
+  native platform services can build with `--no-default-features`
+  (lib and all targets). With no backend feature on, `widget_row_at`
+  returns `None`, `drag_source_indices` reads only `ListView` selection,
+  and the TUI-driven tests are skipped. `cargo check -p quadraui --no-default-features
+  --target wasm32-unknown-unknown` and the same check for
+  `quadraui-binding-core` are now CI steps on every PR.
+
+### Fixed
+- `DragGestureWireEvent::DragStarted`'s `drag_source_indices` now widens to
+  the current multi-selection for a `"tree_table_controller"`
+  (`TreeTableModel`) row too, not just `ListView`/`DataTable`/`TreeView`:
+  `TreeTableModelState::selected_rows`/`TreeTableController::selected_rows`
+  expose the flattened row-position selection a binding needs for this
+  (#3615).
+- `Image` with `fit: Contain`/`Cover` and no `intrinsic_size` no longer
+  stretches to the target rect on GTK, macOS or Win: each backend's decode
+  path now calls the new `Image::layout_with_decoded_size`, passing the
+  real pixel dimensions it just decoded, so the aspect ratio is preserved
+  the same way it is when `intrinsic_size` is set up front (#3618).
+- GTK image painting no longer decodes a source at full resolution before
+  shrinking it to the painted size: `gtk::surface::image` now decodes
+  straight to the resolved target size (`Pixbuf::from_file_at_scale`/
+  `from_stream_at_scale`), and resolves the aspect ratio `Contain`/`Cover`
+  need via a header-only read (`Pixbuf::file_info`) or a small bounded
+  probe decode instead of a full one. A new `ImageCache::TARGET_SIZE_CAPACITY`
+  (256) is used by GTK and TUI, whose decodes are already bounded to their
+  paint size, so a gallery-sized grid of thumbnails stays cached across a
+  repaint instead of evicting in a cycle; `ImageCache::DEFAULT_CAPACITY`
+  (used by macOS and Win, which still decode at full source resolution)
+  stays at 16 (#3619).
+- `EditorWidget`'s descriptor no longer bakes a trailing space into
+  `gutter_text`: it emits the bare, right-justified line number, matching
+  the pixel painter's own right-alignment inside `gutter_char_width` — the
+  trailing space previously widened the measured text enough to clip the
+  number off the gutter's left edge on GTK, macOS and Win (#3625).
+- `TabBar`'s active-tab latch no longer replays a stale click forever once
+  the app later re-sends the exact descriptor value the click was made
+  against: `Interactive::settle` now resyncs
+  `crate::behaviour::row_window::HostLatch::settle` against each frame's
+  resolved descriptor, so a programmatic switch back to a tab (Ctrl-Tab,
+  close-tab, a sidebar-driven switch) lands even after a strip click (#3679).
+- A `Form` inside a layout dialog (`open_layout_dialog`, quadraui-node's
+  `showDialog`/`showOverlay("layout_dialog")`) no longer traps Tab: Tab
+  past its last field (Shift-Tab past its first) moves on to the dialog's
+  own buttons, as a main-tree form moves on to its next sibling (#3692).
+- A `layout_dialog`/`message_dialog`/form dialog modal now dims the viewport
+  behind it with a translucent scrim, painted by `Dialog`'s own shared
+  `Primitive::paint`/`paint_cells` before the dialog box itself, so it reads
+  as modal on every backend instead of sitting at full brightness over the
+  window it covers; on TUI the scrim blends into each cell's background via
+  `CellSurface::tint_bg`, keeping its glyph and foreground legible (#3712).
+- A `Text`/`TextDisplay` leaf embedded in a `layout_dialog` or popover's
+  `content` subtree now fills its own background from the overlay's own
+  surface colour (`Theme::surface_bg`, or a float's `bg`/`transparent`
+  override) instead of `Theme::background`, so it blends into the dialog
+  or popover it's painted inside of rather than showing as a mismatched
+  strip over the surrounding chrome (#3715).
+
 ## [0.23.0] - 2026-12-21
 ### Added
 - `quadraui-editor`'s ex layer runs over host-defined address domains
