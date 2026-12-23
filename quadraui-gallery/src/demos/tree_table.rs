@@ -234,6 +234,9 @@ impl TreeTableDemo {
             TreeTableControllerEvent::SelectionSet { ids } => {
                 self.last = format!("{} rows selected", ids.len());
             }
+            TreeTableControllerEvent::ScrollChanged { scroll_offset } => {
+                self.last = format!("scrolled to row {scroll_offset}");
+            }
             TreeTableControllerEvent::Consumed | TreeTableControllerEvent::Ignored => {}
         }
     }

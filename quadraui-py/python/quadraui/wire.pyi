@@ -2272,6 +2272,7 @@ class TreeTableControllerDescriptor(TypedDict):
     id: WidgetId
     items_window: NotRequired[Optional[ItemsWindow]]  # `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section.
     nodes: NotRequired[List[TreeTableControllerNode]]
+    scroll_offset: NotRequired[Optional[int]]  # The first visible row, whenever the app changes it; between changes the user's own scroll (wheel, scrollbar, a selection move into view) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
     selected_id: NotRequired[Optional[str]]
     selected_ids: NotRequired[List[str]]  # The multi-selection to paint, whenever the app changes it; between changes the user's own selection (the last `TreeTableModelEvent::SelectionSet`'s `ids` echoed back) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
     selection_mode: NotRequired[SelectionMode]  # `SelectionMode::Multi` lets Ctrl/Cmd and Shift clicks, Shift+arrow keys, Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection, reported as `TreeTableModelEvent::SelectionSet`.
@@ -2300,6 +2301,7 @@ class TreeTableControllerWireEvent(TypedDict):
     HeaderContextMenuRequested: NotRequired[_TreeTableControllerWireEventHeaderContextMenuRequested]  # The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer.
     ColumnResized: NotRequired[_TreeTableControllerWireEventColumnResized]  # User dragged a column divider to resize — see `crate::DataTableEvent::ColumnResized` for `overrides`' shape.
     SelectionSet: NotRequired[_TreeTableControllerWireEventSelectionSet]  # The full multi-selection changed (`selection_mode: Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set.
+    ScrollChanged: NotRequired[_TreeTableControllerWireEventScrollChanged]  # The first visible row moved — a mouse wheel notch, a scrollbar drag/track click, or a selection move into view.
 
 class TreeTableEvent(TypedDict):
     """Events a `TreeTable` emits back to the app. Row events carry the row's `TreePath` alongside its flat index."""
@@ -3554,6 +3556,9 @@ class _TreeTableControllerWireEventRowActivated(TypedDict):
 
 class _TreeTableControllerWireEventRowSelected(TypedDict):
     id: str
+
+class _TreeTableControllerWireEventScrollChanged(TypedDict):
+    scroll_offset: int
 
 class _TreeTableControllerWireEventSelectionSet(TypedDict):
     ids: List[str]
