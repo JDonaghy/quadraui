@@ -196,10 +196,23 @@ fn paint_widget_leaf(backend: &mut dyn Backend, area: Rect, widget: &dyn DynWidg
     quadraui::frame::draw_widget(backend, area, widget)
 }
 
+/// Records a [`PaintedHit::Container`] over `container`'s inset `area` when
+/// it has an id, before its children paint, so their own hits win.
+fn push_container_hit(container: &LayoutContainer, area: Rect, hits: &mut Vec<PaintedHit>) {
+    if let Some(id) = &container.id {
+        hits.push(PaintedHit::Container {
+            id: WidgetId::new(id.clone()),
+            area,
+        });
+    }
+}
+
 /// Paints a layout tree into `area`. A `Row`/`Column` first shrinks `area`
 /// by its own `padding`/`margin` and reserves `gap` between children (see
 /// [`inset_for_spacing`]/[`quadraui::layout::stack::split_rects_with_gap`] — a no-spacing container
-/// behaves exactly as before these existed), then divides what's left into
+/// behaves exactly as before these existed), records its own
+/// [`PaintedHit::Container`] when it carries an id
+/// ([`push_container_hit`]), then divides what's left into
 /// equal shares — one per child, side by side or stacked — and recurses;
 /// equal shares (rather than `draw_bands`'s fixed line-count bands) fill
 /// the whole area regardless of viewport size. A `Leaf` paints its one
@@ -236,6 +249,7 @@ pub fn paint_layout(
             let char_width = backend.char_width();
             let line_height = backend.line_height();
             let area = inset_for_spacing(area, container, char_width, line_height);
+            push_container_hit(container, area, hits);
             let rects = layout_container_rects(backend, area, container, true);
             for (child, rect) in container.children.iter().zip(rects) {
                 paint_layout(backend, rect, &child.node, hits);
@@ -245,6 +259,7 @@ pub fn paint_layout(
             let char_width = backend.char_width();
             let line_height = backend.line_height();
             let area = inset_for_spacing(area, container, char_width, line_height);
+            push_container_hit(container, area, hits);
             let rects = layout_container_rects(backend, area, container, false);
             for (child, rect) in container.children.iter().zip(rects) {
                 paint_layout(backend, rect, &child.node, hits);
@@ -2109,6 +2124,7 @@ mod tests {
             justify,
             align,
             wrap: false,
+            id: None,
         }
     }
 
@@ -2252,6 +2268,7 @@ mod tests {
             justify: Justify::Start,
             align: Align::Stretch,
             wrap: false,
+            id: None,
         };
 
         // A realistic pane: 40 columns wide, tall enough that the
@@ -2368,6 +2385,7 @@ mod tests {
             justify: Justify::End,
             align: Align::Stretch,
             wrap: false,
+            id: None,
         };
 
         let end = fixed_with_gap();

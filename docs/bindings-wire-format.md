@@ -886,6 +886,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_FormEventToggleChanged`](#wire-_formeventtogglechanged)
 - [`_FormEventToolbarButtonClicked`](#wire-_formeventtoolbarbuttonclicked)
 - [`_HeaderHitDict`](#wire-_headerhitdict)
+- [`_HitDetailContainerBody`](#wire-_hitdetailcontainerbody)
 - [`_HitDetailRow`](#wire-_hitdetailrow)
 - [`_HitDetailScrollBody`](#wire-_hitdetailscrollbody)
 - [`_HitDetailScrollScrollbarThumb`](#wire-_hitdetailscrollscrollbarthumb)
@@ -2642,7 +2643,7 @@ Alias for `"Opened" | "Closed"`.
 
 The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself.
 
-Alias for `_HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter | _HitDetailRow`.
+Alias for `_HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter | _HitDetailRow | _HitDetailContainerBody`.
 
 <a id="wire-icon"></a>
 #### `Icon`
@@ -2797,6 +2798,7 @@ The sibling keys every node dict may carry.
 | `class` | `ClassValue \| null` | no |  |
 | `column` | `LayoutNode[]` | yes |  |
 | `gap` | `number \| null` | no |  |
+| `id` | `string \| null` | no | Makes this column clickable — see `crate::layout::LayoutContainer::id`. |
 | `justify` | `JustifyValue \| null` | no |  |
 | `margin` | `number \| null` | no |  |
 | `max` | `number \| null` | no |  |
@@ -2931,6 +2933,7 @@ The sibling keys every node dict may carry.
 | `align` | `AlignValue \| null` | no |  |
 | `class` | `ClassValue \| null` | no |  |
 | `gap` | `number \| null` | no |  |
+| `id` | `string \| null` | no | Makes this row clickable — see `crate::layout::LayoutContainer::id`. |
 | `justify` | `JustifyValue \| null` | no |  |
 | `margin` | `number \| null` | no |  |
 | `max` | `number \| null` | no |  |
@@ -6040,6 +6043,15 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Tag | Payload type | Description |
 | --- | --- | --- |
 | `Action` | `string` | Right-aligned action button. |
+
+<a id="wire-_hitdetailcontainerbody"></a>
+#### `_HitDetailContainerBody`
+
+Landed on a clickable Row/Column's own area (`PaintedHit::Container`) with no narrower descendant hit; resolves to `quadraui::UiEvent::ContainerClicked`.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `kind` | `"container_body"` | yes |  |
 
 <a id="wire-_hitdetailrow"></a>
 #### `_HitDetailRow`

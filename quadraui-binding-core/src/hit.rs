@@ -78,6 +78,12 @@ pub enum PaintedHit {
         scrollbar: Option<Scrollbar>,
         children: Vec<ScrollChildHit>,
     },
+    /// A clickable Row/Column's inset `area` (see
+    /// [`crate::layout::LayoutContainer::id`]) in the ABSOLUTE frame.
+    /// Pushed before its children, like [`Self::Scroll`], so a child's own
+    /// hit wins and this only matches the container's padding/gap or
+    /// passive content.
+    Container { id: WidgetId, area: Rect },
 }
 
 /// One [`PaintedHit::Scroll::children`] entry: `id` is the direct
@@ -142,6 +148,7 @@ fn primary_bounds_mut(hit: &mut PaintedHit) -> Option<&mut Rect> {
     match hit {
         PaintedHit::Widget { area, .. } => Some(area),
         PaintedHit::Scroll { viewport, .. } => Some(viewport),
+        PaintedHit::Container { area, .. } => Some(area),
         PaintedHit::Split { .. } | PaintedHit::SplitTree { .. } => None,
     }
 }
@@ -222,6 +229,10 @@ pub enum HitDetail {
     Row {
         index: usize,
     },
+    /// Landed on a clickable Row/Column's own area
+    /// ([`PaintedHit::Container`]) with no narrower descendant hit; resolves
+    /// to [`quadraui::UiEvent::ContainerClicked`].
+    ContainerBody,
 }
 
 /// The row the absolute `point` lands on in a
@@ -334,6 +345,11 @@ pub fn hit_test_painted(hit_map: &[PaintedHit], point: Point) -> Option<(WidgetI
                 }
                 if viewport.contains(point) {
                     return Some((*id, HitDetail::ScrollBody));
+                }
+            }
+            PaintedHit::Container { id, area } => {
+                if area.contains(point) {
+                    return Some((*id, HitDetail::ContainerBody));
                 }
             }
         }
