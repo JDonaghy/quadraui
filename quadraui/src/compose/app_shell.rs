@@ -292,10 +292,16 @@ impl ShellLayout {
     /// [`crate::Theme::title_bar_band_fill`] before calling
     /// [`crate::shell::ShellApp::render_content`].
     ///
-    /// A no-op (returns [`Self::title_bar_bounds`] untouched) on every
-    /// backend that reports an empty [`Backend::titlebar_control_inset`]
-    /// (every backend but macOS's client-side titlebar) when
-    /// `leading_padding_px` is `0.0`.
+    /// A no-op (returns [`Self::title_bar_bounds`] untouched) when
+    /// `leading_padding_px` is `0.0` on every backend whose
+    /// [`Backend::titlebar_control_inset`] carries no real extent in this
+    /// band: an empty inset (every backend but macOS), or a non-empty
+    /// but zero-height one (macOS with
+    /// [`crate::shell::ShellConfig::client_side_titlebar`] left at its
+    /// `false` default, where the traffic-light cluster sits in AppKit's
+    /// own native strip, not over `title_bar_bounds` — see
+    /// [`carve_title_bar_leading`](shell_layout::carve_title_bar_leading)'s
+    /// own doc).
     pub fn title_bar_content_bounds(
         &self,
         backend: &dyn Backend,
