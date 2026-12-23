@@ -2869,6 +2869,14 @@ pub(crate) mod native_surface_paint {
     /// already [`Toolbar::button_padding`] wider/taller than the bare
     /// text measurement (see [`measure_button_slot`]), so the pill grows
     /// with it.
+    ///
+    /// A `spec`-backed `Action` paints its own filled/bordered chrome at
+    /// this same rect (with [`PILL_FILL_MARGIN_PX`]) instead of at the
+    /// bare `item`, so `bar.button_height`/`valign` size and position its
+    /// pill identically to the plain pill/label path's highlight, and its
+    /// label — centred within the returned rect by
+    /// `button::native_surface_paint::paint` — keeps `button_padding` of
+    /// clearance from the pill's edges.
     fn pill_rect(bar: &Toolbar, item: Rect, base_margin: f32, valign: ToolbarVAlign) -> Rect {
         let x = item.x + base_margin;
         let w = (item.width - 2.0 * base_margin).max(0.0);
@@ -3031,15 +3039,27 @@ pub(crate) mod native_surface_paint {
                     // pressed > ... > is_active priority). A `spec: None`
                     // action keeps painting through the plain pill/label
                     // path below, unchanged.
+                    //
+                    // The painted rect is `pill_rect`, the same inset
+                    // `bar.button_height`/`valign`-aware rect the plain
+                    // pill/label path below fills for its highlight —
+                    // not the bare `item` slot — so `bar.button_height`
+                    // and `options.valign` resolve the spec button's fill
+                    // the same way they resolve the plain path's, and the
+                    // label (centred within that inset rect by
+                    // `native_surface_paint::paint` itself) keeps
+                    // `bar.button_padding` of clearance from the pill's
+                    // edges instead of touching them.
                     if let Some(spec) = spec {
                         let mut resolved = spec.clone();
                         resolved.disabled = resolved.disabled || !*enabled;
                         let resolved_button = resolved.to_button(*id, is_focused);
+                        let pill = pill_rect(bar, item, PILL_FILL_MARGIN_PX, options.valign);
                         button::native_surface_paint::paint(
                             &resolved_button,
                             surface,
                             theme,
-                            item,
+                            pill,
                             style,
                             is_hovered,
                             is_pressed || *is_active,
@@ -3632,7 +3652,7 @@ pub(crate) mod native_surface_paint {
                 focused_index: None,
                 ..Default::default()
             };
-            let layout = bar.layout(0.0, 0.0, 80.0, 1.0, |btn| {
+            let layout = bar.layout(0.0, 0.0, 80.0, 24.0, |btn| {
                 ToolbarItemMeasure::new(match btn {
                     ToolbarButton::Action { label, .. } => label.chars().count() as f32 * 7.0 + 8.0,
                     _ => 0.0,
@@ -3684,7 +3704,7 @@ pub(crate) mod native_surface_paint {
                 focused_index: None,
                 ..Default::default()
             };
-            let layout = bar.layout(0.0, 0.0, 80.0, 1.0, |btn| {
+            let layout = bar.layout(0.0, 0.0, 80.0, 24.0, |btn| {
                 ToolbarItemMeasure::new(match btn {
                     ToolbarButton::Action { label, .. } => label.chars().count() as f32 * 7.0 + 8.0,
                     _ => 0.0,
@@ -3847,7 +3867,7 @@ pub(crate) mod native_surface_paint {
                 focused_index: None,
                 ..Default::default()
             };
-            let layout = bar.layout(0.0, 0.0, 80.0, 1.0, |btn| {
+            let layout = bar.layout(0.0, 0.0, 80.0, 24.0, |btn| {
                 ToolbarItemMeasure::new(match btn {
                     ToolbarButton::Action { label, .. } => label.chars().count() as f32 * 7.0 + 8.0,
                     _ => 0.0,
@@ -3896,7 +3916,7 @@ pub(crate) mod native_surface_paint {
                 focused_index: None,
                 ..Default::default()
             };
-            let layout = bar.layout(0.0, 0.0, 80.0, 1.0, |btn| {
+            let layout = bar.layout(0.0, 0.0, 80.0, 24.0, |btn| {
                 ToolbarItemMeasure::new(match btn {
                     ToolbarButton::Action { label, .. } => label.chars().count() as f32 * 7.0 + 8.0,
                     _ => 0.0,
@@ -3953,7 +3973,7 @@ pub(crate) mod native_surface_paint {
                 focused_index: None,
                 ..Default::default()
             };
-            let layout = bar.layout(0.0, 0.0, 80.0, 1.0, |btn| {
+            let layout = bar.layout(0.0, 0.0, 80.0, 24.0, |btn| {
                 ToolbarItemMeasure::new(match btn {
                     ToolbarButton::Action { label, .. } => label.chars().count() as f32 * 7.0 + 8.0,
                     _ => 0.0,
@@ -4567,6 +4587,83 @@ pub(crate) mod native_surface_paint {
                  fixed margin alone; fills were {:?}",
                 surface.fills,
             );
+        }
+
+        /// A `spec`-backed `Action` (a `Primary` variant with an icon —
+        /// any variant or icon forces a `spec`) honours `button_height`
+        /// and `valign` the same way a plain `spec: None` action's own
+        /// highlight pill does: its filled chrome paints at `pill_rect`,
+        /// not the bare slot `item`, so it comes out identical to
+        /// [`button_height_centres_a_shorter_pill_in_the_slot`]'s own
+        /// expected fill geometry.
+        #[test]
+        fn spec_backed_action_pill_honours_button_height_and_valign() {
+            let mut spec = crate::primitives::button::ButtonSpec::new("Run");
+            spec.icon = Some(crate::types::Icon::new("I", "I"));
+            let action = ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("tb:a"),
+                label: "Run".to_string(),
+                icon: None,
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            };
+            let bar = Toolbar {
+                id: WidgetId::new("tb"),
+                buttons: vec![action],
+                bg: None,
+                valign: ToolbarVAlign::Center,
+                button_padding: 3.0,
+                button_height: Some(20.0),
+                ..Default::default()
+            };
+            let layout = bar.layout(0.0, 0.0, 80.0, 40.0, |_| ToolbarItemMeasure::new(80.0));
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                None,
+                None,
+                ToolbarPaintOptions {
+                    valign: ToolbarVAlign::Center,
+                },
+            );
+
+            // margin = 2.0 (fixed, same as the plain-action pill);
+            // avail_h = 40 - 2*2 = 36; pill height = min(20, 36) = 20;
+            // centred: y = 2 + (36-20)/2 = 10.
+            let pill = Rect::new(2.0, 10.0, 76.0, 20.0);
+            assert_eq!(
+                surface.fills,
+                vec![
+                    (Rect::new(0.0, 0.0, 80.0, 40.0), theme.header_bg),
+                    (pill, theme.accent_bg),
+                ],
+                "a spec-backed Primary action must fill the same button_height/\
+                 valign-resolved pill a plain action's highlight fills, not the \
+                 full 80x40 slot; fills were {:?}",
+                surface.fills,
+            );
+
+            for (rect, text, _) in &surface.text_runs {
+                assert!(
+                    rect.x >= pill.x && rect.x + rect.width <= pill.x + pill.width,
+                    "icon/label run {text:?} at {rect:?} must stay horizontally \
+                     inside the pill {pill:?}, clear of the raw slot's edges",
+                );
+                assert!(
+                    rect.y >= pill.y && rect.y + rect.height <= pill.y + pill.height,
+                    "icon/label run {text:?} at {rect:?} must stay within the \
+                     button_height-sized pill {pill:?}, not the full slot height",
+                );
+            }
         }
     }
 }
