@@ -599,7 +599,7 @@ def test_new_conn_opens_the_pane_and_connect_adds_a_labelled_connection_and_swit
     h.dispatch({"Form": [form, {"TextInputChanged": {"id": "db:newconn:user", "value": "ada"}}]})
     h.dispatch({"Form": [form, {"RadioChanged": {"id": "db:newconn:type", "selected": 2}}]})
     h.dispatch({"Form": [form, {"NumberChanged": {"id": "db:newconn:port", "value": 3307}}]})
-    h.click_text("[ Connect ]")
+    h.click_text("Connect ")
     assert db.pane is None
     assert db.connection.name == "Prod (MySQL ada@localhost:3307)"
     h.assert_text("Connected: Prod (MySQL ada@localhost:3307)")
@@ -612,7 +612,7 @@ def test_new_conn_label_carries_ssl_and_auth_markers(dbmod):
 
 def test_new_conn_refuses_an_empty_name_with_an_error_toast(db, h):
     toolbar_button(h, "New Conn").click()
-    h.click_text("[ Connect ]")
+    h.click_text("Connect ")
     assert db.pane == "new_connection", "the pane stays open"
     h.assert_text("Connection needs a name")
 

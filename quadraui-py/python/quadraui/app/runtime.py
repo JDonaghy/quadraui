@@ -780,6 +780,8 @@ class App:
         title: str,
         buttons: Sequence[Mapping[str, Any]] = (),
         on_close: Optional[Callable[[str], Any]] = None,
+        width: Optional[float] = None,
+        height: Optional[float] = None,
     ) -> None:
         """Opens `content` -- any `Node`/`Component` tree, typically a
         `Form` -- as a modal dialog (`show_overlay("layout_dialog", ...)`
@@ -817,7 +819,16 @@ class App:
         abandoning whatever `on_resolve`/`on_close` the earlier call was
         waiting on -- the same "replaces any dialog already open"
         behaviour `show_overlay("layout_dialog", ...)` itself documents.
+
+        `width` is the dialog box's full width and `height` is the content
+        slot's own height (the title/button chrome comes on top), in the
+        host's own units (cells on a terminal, pixels elsewhere). Either
+        Give both or neither: neither takes the viewport-relative default
+        (half the width, clamped to 30..64 characters, and a third of the
+        height), and one alone raises `ValueError`.
         """
+        if (width is None) != (height is None):
+            raise ValueError("show_dialog: pass width and height together, or neither")
         self._dialog_content = content
         descriptor: Dict[str, Any] = {
             "dialog": {"id": _DIALOG_ID, "title": title, "buttons": list(buttons)},
@@ -830,7 +841,8 @@ class App:
                 self._invoke_callback(on_close, button_id)
 
         self._pending_dialog_resolve = _resolve
-        self.actions.show_overlay("layout_dialog", descriptor, None)
+        size = None if width is None or height is None else (width, height, 0.0, 0.0)
+        self.actions.show_overlay("layout_dialog", descriptor, size)
 
     def close_dialog(self) -> None:
         """Closes a dialog opened by `show_dialog`, without calling
