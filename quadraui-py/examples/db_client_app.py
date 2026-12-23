@@ -63,7 +63,9 @@ from quadraui.app import (
     MenuItem,
     MenuSeparator,
     Node,
+    NumberField,
     PasswordField,
+    RadioField,
     Row,
     SelectField,
     ShellApp,
@@ -475,12 +477,6 @@ class ExportState:
     overwrite: bool = False
     destination: str = "~/Downloads"
     progress_pct: int = 0
-
-
-def form_field(id: str, label: str, kind: Dict[str, Any]) -> Node:
-    """A `Form` row built from a raw `FieldKind` wire dict, for the field
-    kinds `quadraui.app` has no constructor for."""
-    return Node("form_field", id, {}, {}, lambda node_id, _c: {"id": node_id, "label": plain(label), "kind": kind})
 
 
 # --- the schema tree -----------------------------------------------------------
@@ -1284,15 +1280,36 @@ class DbClientApp:
 
     def open_new_connection(self) -> None:
         self.new_conn = NewConnectionDraft()
-        self.open_pane("new_connection")
+        self.show_new_connection_dialog()
+
+    def show_new_connection_dialog(self) -> None:
+        """Opens the form as a modal overlay: the app layer dims the window
+        behind it and traps focus, and the Cancel/Connect row is the dialog's
+        own footer."""
+        self.pane = "new_connection"
+        self.app.show_dialog(
+            self.new_connection_form(),
+            title="New Connection",
+            buttons=[
+                {"id": "cancel", "label": "Cancel", "is_cancel": True},
+                {"id": "connect", "label": "Connect", "is_default": True},
+            ],
+            on_close=self.on_new_connection_closed,
+            **({"width": 520, "height": 400} if self.pixel_host else {}),
+        )
+
+    def on_new_connection_closed(self, button_id: str) -> None:
+        self.pane = None
+        if button_id == "connect":
+            self.connect_new_connection()
 
     def connect_new_connection(self) -> None:
         d = self.new_conn
         if not d.name.strip():
             self.push_toast("Connection needs a name", "Error")
+            self.show_new_connection_dialog()
             return
         label = d.label()
-        self.close_pane()
         self.connections.append(Connection(label, CONNECTION_TYPE_LABELS[d.type_idx], "public", [], d.ssl))
         self.select_connection(label)
 
@@ -1319,34 +1336,20 @@ class DbClientApp:
             Text("", size=None),
         )
 
-    def new_connection_view(self) -> Node:
+
+    def new_connection_form(self) -> Node:
         d = self.new_conn
-        # GAP: no RadioGroup or NumberInput field constructors, and the form
-        # dispatcher maps neither `RadioChanged` nor `NumberChanged` to an
-        # `on_change`. The two fields are built here from their wire kinds,
-        # and `on_event` reads their raw events (`on_new_connection_form_event`).
-        radio = form_field(
-            "db:newconn:type",
-            "Type",
-            {"RadioGroup": {
-                "id": "db:newconn:type",
-                "options": [{"id": f"conn-type:{label.lower()}", "label": label} for label in CONNECTION_TYPE_LABELS],
-                "selected": d.type_idx,
-                "inline": True,
-            }},
-        )
-        port = form_field(
-            "db:newconn:port",
-            "Port",
-            {"NumberInput": {"id": "db:newconn:port", "value": d.port, "min": 1, "max": 65535, "step": 1, "precision": 0}},
-        )
+        px = self.pixel_host
         form = Form(
             [
                 TextInputField(d.name, id="db:newconn:name", label="Name", placeholder="My database",
                                on_change=lambda v: setattr(d, "name", v)),
-                radio,
+                RadioField([{"id": f"conn-type:{label.lower()}", "label": label} for label in CONNECTION_TYPE_LABELS],
+                           d.type_idx, id="db:newconn:type", label="Type", inline=True,
+                           on_change=lambda i: setattr(d, "type_idx", i)),
                 TextInputField(d.host, id="db:newconn:host", label="Host", on_change=lambda v: setattr(d, "host", v)),
-                port,
+                NumberField(d.port, 1, 65535, id="db:newconn:port", label="Port", step=1, precision=0,
+                            on_change=lambda v: setattr(d, "port", int(v))),
                 TextInputField(d.user, id="db:newconn:user", label="User", placeholder="postgres",
                                on_change=lambda v: setattr(d, "user", v)),
                 PasswordField(d.password, id="db:newconn:password", label="Password",
@@ -1357,22 +1360,13 @@ class DbClientApp:
             has_focus=True,
             label_position="Left",
             label_align="End",
-            label_width=96 if self.pixel_host else 10,
+            label_width=96 if px else 10,
+            spacing={"row_gap": 14, "padding": 16} if px else None,
             size="content",
         )
-        buttons = [
-            Button("Cancel", id="db:newconn:cancel", variant="Secondary", on_click=self.close_pane, size="content"),
-            Button("Connect", id="db:newconn:connect", variant="Primary", on_click=self.connect_new_connection,
-                   size="content"),
-        ]
-        return self.dialog_card("New Connection", "Configure a new database connection.", form, buttons)
-
-    def on_new_connection_form_event(self, activation: Dict[str, Any]) -> None:
-        if "RadioChanged" in activation:
-            self.new_conn.type_idx = activation["RadioChanged"]["selected"]
-        for variant in ("NumberChanged", "NumberCommitted"):
-            if variant in activation:
-                self.new_conn.port = int(activation[variant]["value"])
+        blurb = Text("Configure a new database connection.", size=28 if px else "content")
+        blurb.layout["style"] = {"bg": CARD_BG}
+        return Column(blurb, form)
 
     # --- export wizard -----------------------------------------------------------------
 
@@ -1862,7 +1856,6 @@ class DbClientApp:
         return {
             "palette": self.palette_view,
             "settings": self.settings_view,
-            "new_connection": self.new_connection_view,
             "export": self.export_view,
             "schema_diff": self.schema_diff_view,
             "performance": self.performance_view,
@@ -2090,9 +2083,6 @@ class DbClientApp:
             self.on_files_dropped(event["FilesDropped"]["paths"])
             return True
 
-        if "Form" in event and self.pane == "new_connection":
-            self.on_new_connection_form_event(event["Form"][1])
-
         if "Palette" in event:
             self.on_palette_event(event["Palette"][1])
             return True
@@ -2190,7 +2180,11 @@ if __name__ == "__main__":
     # `--open=<pane>` starts on a pane (new_connection, settings, export, ...), handy for screenshots.
     for flag in flags:
         if flag.startswith("--open="):
-            db.open_pane(flag.split("=", 1)[1])
+            pane = flag.split("=", 1)[1]
+            if pane == "new_connection":
+                db.open_new_connection()
+            else:
+                db.open_pane(pane)
     if "--tui" in flags:
         db.enable_nerd_fonts_guess().app.run_tui()
     elif "--native" in flags:

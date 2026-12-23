@@ -1029,6 +1029,23 @@ def test_show_dialog_delivers_form_field_edits_and_a_footer_button_click():
     assert app.screen_contains("New Connection")
 
 
+def test_show_dialog_width_and_height_size_the_dialog_and_must_come_together():
+    def view():
+        return TextDisplay([], id="t:text")
+
+    def dialog_rows(**size):
+        app = App(80, 40, view=view)
+        app.show_dialog(Form([TextInputField("", id="f:name", label="Name")]), title="Sized", **size)
+        app.step()
+        return [line for line in app.screen().splitlines() if line.strip()]
+
+    default = dialog_rows()
+    tall = dialog_rows(width=50, height=20)
+    assert len(tall) > len(default)
+    with pytest.raises(ValueError):
+        App(80, 40, view=view).show_dialog(Form([]), title="Sized", width=50)
+
+
 def test_show_dialog_chrome_button_resolves_and_calls_on_close():
     closed = []
 
