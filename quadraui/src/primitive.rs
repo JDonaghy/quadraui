@@ -1293,7 +1293,9 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
     fn focus_ring(&self, layout: &dyn PrimitiveLayout) -> crate::interactive::FocusIndicator;
 
     /// This widget's text-input caret for `layout`, in widget-local
-    /// coordinates — see [`Interactive::caret_rect`]. `None` when `layout`
+    /// coordinates — see [`Interactive::caret_rect`]. `state` of the wrong
+    /// type or `None` (no stored state yet) answers as `State::default()`,
+    /// the same convention [`Self::popups`] uses; `None` when `layout`
     /// isn't this widget's own layout type.
     ///
     /// Defaulted (unlike this trait's other erased accessors) so adding
@@ -1301,8 +1303,12 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
     /// trait, per `docs/PRIMITIVE_RULES.md` rule 8: every real answer
     /// comes from the blanket `impl<W: Interactive> DynWidget for W`
     /// below, which always overrides this default.
-    fn caret_rect(&self, layout: &dyn PrimitiveLayout) -> Option<Rect> {
-        let _ = layout;
+    fn caret_rect(
+        &self,
+        state: Option<&dyn std::any::Any>,
+        layout: &dyn PrimitiveLayout,
+    ) -> Option<Rect> {
+        let _ = (state, layout);
         None
     }
 
@@ -1499,9 +1505,16 @@ where
         }
     }
 
-    fn caret_rect(&self, layout: &dyn PrimitiveLayout) -> Option<Rect> {
+    fn caret_rect(
+        &self,
+        state: Option<&dyn std::any::Any>,
+        layout: &dyn PrimitiveLayout,
+    ) -> Option<Rect> {
         let layout = layout.downcast_ref::<W::Layout>()?;
-        Interactive::caret_rect(self, layout)
+        match state.and_then(|s| s.downcast_ref::<W::State>()) {
+            Some(state) => Interactive::caret_rect(self, state, layout),
+            None => Interactive::caret_rect(self, &W::State::default(), layout),
+        }
     }
 
     fn sub_region_name(&self, sub: crate::interactive::SubTarget) -> Option<&'static str> {

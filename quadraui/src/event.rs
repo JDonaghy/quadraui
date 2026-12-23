@@ -712,10 +712,10 @@ pub enum UiEvent {
     /// The composition finished and produced text. Routes to the focused
     /// text-input widget, same as [`Self::CharTyped`].
     ///
-    /// **Supersedes [`Self::CharTyped`] as the canonical IME-output
-    /// event**: unlike `CharTyped(char)`, this carries the *whole*
-    /// committed string, which a CJK IME routinely produces as a
-    /// multi-character word in one shot.
+    /// Unlike `CharTyped(char)`, this carries the *whole* committed
+    /// string, which a CJK IME routinely produces as a multi-character
+    /// word in one shot — the shape an IME commit needs, alongside
+    /// `CharTyped` rather than in place of it.
     ///
     /// A backend must not also emit [`Self::KeyPressed`]/
     /// [`Self::Accelerator`] for any keystroke consumed while composing —

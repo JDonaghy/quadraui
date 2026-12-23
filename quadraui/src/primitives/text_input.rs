@@ -1789,15 +1789,24 @@ impl crate::interactive::Interactive for TextInput {
             .collect()
     }
 
-    /// The descriptor's own caret, in widget-local space — see
-    /// [`crate::interactive::Interactive::caret_rect`]'s doc for why this
-    /// reads the descriptor rather than the live interaction state an
-    /// in-progress composition or keystroke may have moved it to.
-    fn caret_rect(&self, layout: &TextInputPrimitiveLayout) -> Option<Rect> {
+    /// The caret this input is actually painting — the same
+    /// [`Self::with_painted_caret`] relayout the paint methods use — in
+    /// widget-local space. Reading `state` (rather than only the
+    /// descriptor's own `cursor_line`/`cursor_col`) is what keeps this in
+    /// step with a click, an arrow key, or an in-progress IME preedit: none
+    /// of those fire a change event, so the descriptor's fields can stay
+    /// behind indefinitely while the interaction state has already moved
+    /// on.
+    fn caret_rect(
+        &self,
+        state: &TextInputState,
+        layout: &TextInputPrimitiveLayout,
+    ) -> Option<Rect> {
         if !self.has_focus {
             return None;
         }
-        let cb = layout.layout.cursor_bounds?;
+        let (_, painted_layout, _) = self.with_painted_caret(layout, Some(state));
+        let cb = painted_layout.cursor_bounds?;
         Some(Rect::new(
             cb.x - layout.area.x,
             cb.y - layout.area.y,

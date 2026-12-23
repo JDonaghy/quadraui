@@ -2715,9 +2715,15 @@ pub trait DrawsPrimitives: Backend {
                     .collect()
             });
             let focus_ring = w.focus_ring(recorded.as_ref()).resolve(rect);
-            let caret_rect = w
-                .caret_rect(recorded.as_ref())
-                .map(|r| Rect::new(r.x + rect.x, r.y + rect.y, r.width, r.height));
+            // Reads the same persistent per-widget state `popups` above
+            // read, so a caret the interaction state has already walked
+            // away from the descriptor (a click, an arrow key, an
+            // in-progress IME preedit) is still reported where it was
+            // actually painted.
+            let caret_rect = crate::widget_state::with_widget_state_ref(w.id(), |widget_state| {
+                w.caret_rect(widget_state, recorded.as_ref())
+            })
+            .map(|r| Rect::new(r.x + rect.x, r.y + rect.y, r.width, r.height));
             crate::primitive::record_painted_widget(crate::primitive::PaintedWidget {
                 id: *id,
                 rect,
