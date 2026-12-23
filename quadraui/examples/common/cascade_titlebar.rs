@@ -34,12 +34,15 @@
 
 use std::cell::Cell;
 
+#[cfg(feature = "tui")]
+use quadraui::{CellSurface, CellSurfaceStyle};
+
 use quadraui::layout::stack::{stack_rects, StackChild, StackStyle, NOMINAL_CELL_PX_WIDTH};
 use quadraui::{
-    A11yInfo, A11yPrimitive, Align, AppLogic, Backend, Button, ButtonVariant, CellSurface,
-    CellSurfaceStyle, Color, DrawsPrimitives, FrameTree, Key, LayoutCtx, NamedKey, NaturalSize,
-    PaintEnv, PaintSurface, Primitive, Reaction, Rect, SectionSize, StatusBar, StatusBarSegment,
-    StyleContext, Theme, UiEvent, WidgetId,
+    A11yInfo, A11yPrimitive, Align, AppLogic, Backend, Button, ButtonVariant, Color,
+    DrawsPrimitives, FrameTree, Key, LayoutCtx, NamedKey, NaturalSize, PaintEnv, PaintSurface,
+    Primitive, Reaction, Rect, SectionSize, StatusBar, StatusBarSegment, StyleContext, Theme,
+    UiEvent, WidgetId,
 };
 
 const BUTTON_ID: &str = "cascade-titlebar:close";
@@ -274,6 +277,7 @@ impl AppLogic for CascadeTitlebarApp {
             .with_style_context(ctx);
         let paint_env = PaintEnv::new(&theme, &style).with_style_context(ctx);
 
+        #[cfg(feature = "tui")]
         if let Some(cells) = backend.cell_surface() {
             let bg = CellSurfaceStyle {
                 bg: Some(ctx.resolved_surface(&theme)),
@@ -288,6 +292,18 @@ impl AppLogic for CascadeTitlebarApp {
             let leaf = Leaf;
             let leaf_layout = leaf.layout(&layout_ctx, rects[1]);
             leaf.paint_cells(&leaf_layout, cells, &paint_env);
+        }
+
+        if let Some(surface) = backend.paint_surface() {
+            surface.surface_fill_rect(titlebar, ctx.resolved_surface(&theme));
+
+            let label = Label(TITLE);
+            let label_layout = label.layout(&layout_ctx, rects[0]);
+            label.paint(&label_layout, surface, &paint_env);
+
+            let leaf = Leaf;
+            let leaf_layout = leaf.layout(&layout_ctx, rects[1]);
+            leaf.paint(&leaf_layout, surface, &paint_env);
         }
 
         let _ = backend.draw_dyn(rects[2], &self.button(), &());
