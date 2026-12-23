@@ -5,7 +5,14 @@
 //! A `Dialog` is a modal overlay with a fixed layout: title row + body
 //! text + bottom-right-aligned button row. Backends render it as a
 //! centered overlay box; modal-vs-base hit precedence is arbitrated by
-//! [`crate::ModalStack`], not by this primitive.
+//! [`crate::ModalStack`], not by this primitive. [`Primitive::paint`]/
+//! [`Primitive::paint_cells`] dim the whole viewport the box is centred
+//! in with a translucent scrim before painting the box itself, so the
+//! window behind it reads as inactive — the one painter every
+//! `Dialog`-backed overlay shares (`MessageDialog`, `FormDialog`, and a
+//! binding's own layout-dialog overlay all delegate their own paint to
+//! this one), so the scrim covers every one of them with no per-overlay
+//! copy.
 //!
 //! # Backend contract
 //!
@@ -2186,6 +2193,53 @@ impl crate::interactive::WidgetAction for DialogAction {
     }
 }
 
+/// The scrim every modal `Dialog` dims the viewport behind it with —
+/// translucent black, the same reading Electron's own modal backdrop and
+/// this module's shadow fill ([`MODAL_SHADOW_ELEVATION`]'s own alpha)
+/// both use, so the scrim and the shadow blend into one dimmed read
+/// instead of fighting for attention.
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+const SCRIM_COLOR: Color = Color::rgba(0, 0, 0, 120);
+
+/// Dims `area` — the viewport [`Primitive::layout`](crate::primitive::Primitive::layout)
+/// centred this modal in — to [`SCRIM_COLOR`] on a pixel surface. Painted
+/// first, before the dialog box itself, so the box's own opaque fill
+/// paints over the scrim inside its own bounds and only the window
+/// behind the box stays dimmed.
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+fn paint_scrim(area: Rect, surface: &mut dyn crate::paint_surface::PaintSurface) {
+    if area.width > 0.0 && area.height > 0.0 {
+        surface.surface_fill_rect(area, SCRIM_COLOR);
+    }
+}
+
+/// The cell-grid counterpart of [`paint_scrim`]: blends [`SCRIM_COLOR`]
+/// over every cell in `area` via [`crate::CellSurface::tint_bg`], which
+/// keeps each cell's glyph and foreground — the same "scrim dims what is
+/// under it, legibly" degrade [`crate::primitives::canvas`]'s own
+/// translucent `DrawOp::Rect` uses.
+#[cfg(feature = "tui")]
+fn paint_scrim_cells(area: Rect, cells: &mut dyn crate::CellSurface) {
+    let x0 = area.x.round().max(0.0) as u16;
+    let y0 = area.y.round().max(0.0) as u16;
+    let x1 = (area.x + area.width).round().max(0.0) as u16;
+    let y1 = (area.y + area.height).round().max(0.0) as u16;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            cells.tint_bg(x, y, SCRIM_COLOR);
+        }
+    }
+}
+
 impl crate::primitive::Primitive for Dialog {
     type Layout = DialogPrimitiveLayout;
     type Event = DialogHit;
@@ -2277,6 +2331,7 @@ impl crate::primitive::Primitive for Dialog {
             all(feature = "macos", target_os = "macos")
         ))]
         {
+            paint_scrim(layout.area, surface);
             let line_height = surface.surface_line_height();
             native_surface_paint::paint(self, &layout.layout, line_height, surface, theme, style);
         }
@@ -2304,6 +2359,7 @@ impl crate::primitive::Primitive for Dialog {
         env: &crate::PaintEnv,
     ) {
         let theme = env.theme();
+        paint_scrim_cells(layout.area, cells);
         cell_paint::paint(self, &layout.layout, cells, theme, layout.nerd_fonts);
     }
 }

@@ -523,3 +523,99 @@ fn a_host_intercepted_key_leaves_the_vim_engine_consistent() {
     }
     assert_eq!(grid.editing.as_ref().unwrap().text, "=A1+");
 }
+
+/// quadracalc's point mode again, but dragging to *extend* a reference it
+/// already inserted rather than placing a fresh one: the caret has moved
+/// on, so [`CellGrid::insert_bypassing_keymap`] (always the current
+/// selection/caret) can't reach the earlier span, but
+/// [`CellGrid::replace_range_bypassing_keymap`] does by naming its exact
+/// byte range. Also exercises [`CellGrid::edit_keymap_mode_label`], the
+/// public read of the session's vim mode a formula bar would show next
+/// to it.
+#[test]
+fn a_host_replaces_an_earlier_reference_by_explicit_range_and_reads_the_mode_label() {
+    let id = WidgetId::new("grid:point-mode-range");
+    let mut grid = CellGrid::new(id);
+    grid.row_count = 1;
+    grid.col_count = 1;
+    grid.cells = vec![vec![Cell::plain("")]];
+    grid.edit_keymap = Some(CellEditKeymap::Vim);
+    grid.has_focus = true;
+    grid.edit_mode = CellEditMode::Edit;
+    grid.editing = Some(CellEditState {
+        text: String::new(),
+        cursor: 0,
+        selection_anchor: None,
+        placeholder: None,
+    });
+
+    let mut state = CellGridState::default();
+    let ctx = LayoutCtx::new(16.0, 8.0, false);
+    let layout = Primitive::layout(&grid, &ctx, GRID_RECT);
+
+    let send = |grid: &CellGrid, state: &mut CellGridState, key: Key| -> Handled<CellGridEvent> {
+        let mut host = NullHost {
+            emitted: Vec::new(),
+        };
+        let mut cx = EventCx::new(grid.id, &mut host);
+        grid.handle(
+            state,
+            &RoutedEvent::Key(quadraui::KeyEvent {
+                key,
+                modifiers: Modifiers::default(),
+                repeat: false,
+            }),
+            &layout,
+            &mut cx,
+        )
+    };
+
+    // Enter Insert, type "=" — no session exists before the first key, so
+    // the mode label reads empty.
+    assert_eq!(grid.edit_keymap_mode_label(&state), "");
+    if let Handled::Event(CellGridEvent::CellEditChanged { edit, .. }) =
+        send(&grid, &mut state, Key::Char('i'))
+    {
+        grid.editing = Some(edit);
+    }
+    if let Handled::Event(CellGridEvent::CellEditChanged { edit, .. }) =
+        send(&grid, &mut state, Key::Char('='))
+    {
+        grid.editing = Some(edit);
+    }
+    assert_eq!(grid.editing.as_ref().unwrap().text, "=");
+    assert!(!grid.edit_keymap_mode_label(&state).is_empty());
+
+    // The host inserts a first reference, same as the plain-insert test.
+    let edit = grid.editing.clone().unwrap();
+    if let Handled::Event(CellGridEvent::CellEditChanged { edit, .. }) =
+        grid.insert_bypassing_keymap(&edit, "A1", &mut state)
+    {
+        grid.editing = Some(edit);
+    }
+    assert_eq!(grid.editing.as_ref().unwrap().text, "=A1");
+
+    // The caret has moved on (typing "+" after the reference), so the
+    // current selection is no longer the reference's own span.
+    if let Handled::Event(CellGridEvent::CellEditChanged { edit, .. }) =
+        send(&grid, &mut state, Key::Char('+'))
+    {
+        grid.editing = Some(edit);
+    } else {
+        panic!("expected '+' to change the buffer");
+    }
+    assert_eq!(grid.editing.as_ref().unwrap().text, "=A1+");
+
+    // Extending the drag now replaces the *earlier* "A1" span (byte
+    // range 1..3) by explicit range, leaving the "+" the host could never
+    // have named through `insert_bypassing_keymap`'s selection-only API.
+    let edit = grid.editing.clone().unwrap();
+    if let Handled::Event(CellGridEvent::CellEditChanged { edit, .. }) =
+        grid.replace_range_bypassing_keymap(&edit, 1..3, "A1:B2", &mut state)
+    {
+        grid.editing = Some(edit);
+    } else {
+        panic!("expected replace_range_bypassing_keymap to report a changed edit");
+    }
+    assert_eq!(grid.editing.as_ref().unwrap().text, "=A1:B2+");
+}

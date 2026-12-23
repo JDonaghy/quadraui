@@ -251,6 +251,30 @@ pub struct Toolbar {
     /// push-gap is unaffected). Read by [`Self::layout_options`].
     #[serde(default)]
     pub item_gap: f32,
+    /// Extra pixel/DIP room, on every side, between a button's own text
+    /// and the edge of its highlight/focus-ring pill, on every pixel
+    /// backend (GTK, macOS, Win-GUI) — [`ToolbarButton::Action`] /
+    /// [`ToolbarButton::MenuButton`] only; a [`ToolbarButton::Group`]'s
+    /// children deliberately paint edge-to-edge (the VS Code / Finder
+    /// segmented look — see [`native_surface_paint::paint_group`]'s own
+    /// doc) and are unaffected. Grows the button's own slot (so the pill,
+    /// inset from that slot by a fixed margin, grows with it) and the
+    /// bar's own natural height, rather than shrinking the pill inside
+    /// an unchanged slot. `0.0` (the default) matches today's fixed
+    /// margin exactly. Unused on a cell grid — a pill there is already
+    /// one full cell row, with no sub-cell geometry to inset into.
+    #[serde(default)]
+    pub button_padding: f32,
+    /// Fixed pixel/DIP height for a button's own highlight/focus-ring
+    /// pill, independent of how tall the bar's own slot is — the shorter
+    /// pill then sits within that taller slot per [`Self::valign`], the
+    /// same way text already does. `None` (the default) keeps today's
+    /// behaviour: the pill fills the slot (minus the fixed margin
+    /// [`Self::button_padding`]'s own doc describes). Same
+    /// [`ToolbarButton::Group`] exception and cell-grid note as
+    /// [`Self::button_padding`].
+    #[serde(default)]
+    pub button_height: Option<f32>,
 }
 
 /// Vertical alignment of button/label text within a toolbar slot taller
@@ -1653,6 +1677,33 @@ pub fn measure_button(
     }
 }
 
+/// [`measure_button`] plus [`Toolbar::button_padding`]'s own inner
+/// margin, on the two variants it applies to: [`ToolbarButton::Action`]
+/// and [`ToolbarButton::MenuButton`]. Every other variant — including a
+/// [`ToolbarButton::Group`]'s own children, which recurse through the
+/// un-padded [`measure_button`] and deliberately keep painting
+/// edge-to-edge (see [`Toolbar::button_padding`]'s own doc) — measures
+/// exactly as [`measure_button`] already does.
+///
+/// This is the slot every pixel layout call lays the item out into, so
+/// growing it here (rather than shrinking the pill `native_surface_paint`
+/// paints inside it) is what gives `button_padding` visible room between
+/// the text and the pill's edge instead of moving the pill toward the
+/// text — see `native_surface_paint::pill_rect`'s own doc.
+pub fn measure_button_slot(
+    measure: &dyn crate::primitives::layout_metrics::TextMeasure,
+    btn: &ToolbarButton,
+    button_padding: f32,
+) -> f32 {
+    let base = measure_button(measure, btn);
+    match btn {
+        ToolbarButton::Action { .. } | ToolbarButton::MenuButton { .. } => {
+            base + 2.0 * button_padding
+        }
+        _ => base,
+    }
+}
+
 /// Compute the cell-unit width of a single toolbar item.
 ///
 /// The cell-grid twin of [`measure_button`]: every caller that lays a
@@ -1786,6 +1837,8 @@ impl Toolbar {
             overflow_priorities: ToolbarOverflowPriorities::new(),
             valign: ToolbarVAlign::default(),
             item_gap: 0.0,
+            button_padding: 0.0,
+            button_height: None,
         }
     }
 
@@ -1877,6 +1930,20 @@ impl Toolbar {
     #[must_use]
     pub fn with_item_gap(mut self, item_gap: f32) -> Self {
         self.item_gap = item_gap;
+        self
+    }
+
+    /// Set [`Self::button_padding`].
+    #[must_use]
+    pub fn with_button_padding(mut self, button_padding: f32) -> Self {
+        self.button_padding = button_padding;
+        self
+    }
+
+    /// Set [`Self::button_height`].
+    #[must_use]
+    pub fn with_button_height(mut self, button_height: Option<f32>) -> Self {
+        self.button_height = button_height;
         self
     }
 
@@ -2765,6 +2832,7 @@ pub(crate) mod native_surface_paint {
     use super::{
         action_text, overflow_indicator_button, valign_offset_y, GroupChildBounds, Toolbar,
         ToolbarButton, ToolbarItemKind, ToolbarLayout, ToolbarPaintOptions, ToolbarRailStyle,
+        ToolbarVAlign,
     };
     use crate::backend::PressableVisual;
     use crate::event::{Point, Rect};
@@ -2777,6 +2845,44 @@ pub(crate) mod native_surface_paint {
     /// Corner radius for the hover/pressed/active highlight pill,
     /// shared by every backend (see module doc).
     const CORNER_RADIUS: f32 = 4.0;
+
+    /// Fixed inset (px/DIPs) between an `item` slot's edge and its
+    /// painted highlight pill — the same margin regardless of
+    /// [`Toolbar::button_padding`], which instead grows the slot itself
+    /// ([`measure_button_slot`]'s own doc) so a bigger `button_padding`
+    /// widens/heightens the pill rather than shrinking it toward the
+    /// text.
+    const PILL_FILL_MARGIN_PX: f32 = 2.0;
+    const PILL_RING_MARGIN_PX: f32 = 1.5;
+
+    /// Resolve the highlight-pill rect for an `Action`/`MenuButton` slot:
+    /// inset from `item` by the fixed `base_margin` on every edge, with a
+    /// height of `bar.button_height` when set — centred (or top/bottom-
+    /// aligned, per `valign`) within the inset slot — or the slot's own
+    /// full inset height otherwise, today's behaviour. `valign` is the
+    /// same [`ToolbarPaintOptions::valign`] the item's own text paints
+    /// with (not `bar.valign` directly — they agree through
+    /// `Primitive::paint`, but a direct `native_surface_paint::paint`
+    /// caller may pass a different one, and the pill must track it).
+    /// `base_margin` is [`PILL_FILL_MARGIN_PX`] for the fill, or
+    /// [`PILL_RING_MARGIN_PX`] for the focus ring. `item` itself is
+    /// already [`Toolbar::button_padding`] wider/taller than the bare
+    /// text measurement (see [`measure_button_slot`]), so the pill grows
+    /// with it.
+    fn pill_rect(bar: &Toolbar, item: Rect, base_margin: f32, valign: ToolbarVAlign) -> Rect {
+        let x = item.x + base_margin;
+        let w = (item.width - 2.0 * base_margin).max(0.0);
+        let avail_y = item.y + base_margin;
+        let avail_h = (item.height - 2.0 * base_margin).max(0.0);
+        match bar.button_height {
+            Some(h) => {
+                let h = h.min(avail_h).max(0.0);
+                let y = valign_offset_y(valign, avail_y, avail_h, h);
+                Rect::new(x, y, w, h)
+            }
+            None => Rect::new(x, avail_y, w, avail_h),
+        }
+    }
 
     /// Lay `bar` out in `rect`, measuring every item through `surface`'s
     /// own text measurement, and paint it at rest, clipped to `rect` —
@@ -2799,7 +2905,11 @@ pub(crate) mod native_surface_paint {
         let layout = {
             let measure = SurfaceMeasure(&*surface);
             bar.layout(rect.x, rect.y, rect.width, rect.height, |btn| {
-                super::ToolbarItemMeasure::new(super::measure_button(&measure, btn))
+                super::ToolbarItemMeasure::new(super::measure_button_slot(
+                    &measure,
+                    btn,
+                    bar.button_padding,
+                ))
             })
         };
         if rect.width <= 0.0 || rect.height <= 0.0 {
@@ -2945,24 +3055,14 @@ pub(crate) mod native_surface_paint {
                             PressableVisual::Resting => None,
                         };
                     if let Some(bg) = highlight {
-                        let inset = Rect::new(
-                            item.x + 2.0,
-                            item.y + 2.0,
-                            (item.width - 4.0).max(0.0),
-                            (item.height - 4.0).max(0.0),
-                        );
+                        let inset = pill_rect(bar, item, PILL_FILL_MARGIN_PX, options.valign);
                         surface.surface_fill_rounded_rect(inset, CORNER_RADIUS, bg);
                     }
 
                     // Focus ring: only when not already visually
                     // dominated by hover / pressed / active.
                     if is_focused && !is_hovered && !is_pressed && !*is_active {
-                        let ring = Rect::new(
-                            item.x + 1.5,
-                            item.y + 1.5,
-                            (item.width - 3.0).max(0.0),
-                            (item.height - 3.0).max(0.0),
-                        );
+                        let ring = pill_rect(bar, item, PILL_RING_MARGIN_PX, options.valign);
                         surface.surface_stroke_rect(ring, theme.accent_fg, 1.0);
                     }
 
@@ -3041,21 +3141,11 @@ pub(crate) mod native_surface_paint {
                         PressableVisual::Resting => None,
                     };
                     if let Some(bg) = highlight {
-                        let inset = Rect::new(
-                            item.x + 2.0,
-                            item.y + 2.0,
-                            (item.width - 4.0).max(0.0),
-                            (item.height - 4.0).max(0.0),
-                        );
+                        let inset = pill_rect(bar, item, PILL_FILL_MARGIN_PX, options.valign);
                         surface.surface_fill_rounded_rect(inset, CORNER_RADIUS, bg);
                     }
                     if is_focused && !is_hovered && !is_pressed {
-                        let ring = Rect::new(
-                            item.x + 1.5,
-                            item.y + 1.5,
-                            (item.width - 3.0).max(0.0),
-                            (item.height - 3.0).max(0.0),
-                        );
+                        let ring = pill_rect(bar, item, PILL_RING_MARGIN_PX, options.valign);
                         surface.surface_stroke_rect(ring, theme.accent_fg, 1.0);
                     }
 
@@ -3461,7 +3551,7 @@ pub(crate) mod native_surface_paint {
         use super::*;
         use crate::backend::ImagePaintResult;
         use crate::event::Viewport;
-        use crate::primitives::toolbar::ToolbarItemMeasure;
+        use crate::primitives::toolbar::{ToolbarItemMeasure, ToolbarVAlign};
         use crate::types::Color;
         use crate::Image;
 
@@ -4367,6 +4457,117 @@ pub(crate) mod native_surface_paint {
                 surface.fills,
             );
         }
+
+        /// With no `button_height`, an `Action`'s highlight pill fills the
+        /// full slot height minus the fixed margin — today's behaviour,
+        /// unaffected by `button_padding` staying at its `0.0` default.
+        #[test]
+        fn no_button_height_fills_the_slot_minus_the_fixed_margin() {
+            let action = ToolbarButton::Action {
+                spec: None,
+                id: WidgetId::new("tb:a"),
+                label: "Refresh".to_string(),
+                icon: None,
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            };
+            let bar = Toolbar {
+                id: WidgetId::new("tb"),
+                buttons: vec![action],
+                bg: None,
+                ..Default::default()
+            };
+            let layout = bar.layout(0.0, 0.0, 80.0, 40.0, |_| ToolbarItemMeasure::new(80.0));
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                Some(&WidgetId::new("tb:a")),
+                None,
+                ToolbarPaintOptions::default(),
+            );
+
+            assert_eq!(
+                surface.fills,
+                vec![
+                    (Rect::new(0.0, 0.0, 80.0, 40.0), theme.header_bg),
+                    (Rect::new(2.0, 2.0, 76.0, 36.0), theme.hover_bg),
+                ],
+                "with no button_height the pill must fill item minus the fixed \
+                 2px margin; fills were {:?}",
+                surface.fills,
+            );
+        }
+
+        /// `button_height` paints a shorter, fixed-height pill centred
+        /// within the slot per `valign: Center`, inset by the fixed
+        /// margin only — `button_padding` plays no part in `pill_rect`'s
+        /// own inset (it already widened/heightened `item` itself before
+        /// `layout`, via `measure_button_slot`/the bar's own natural
+        /// height; see that test module's own
+        /// `button_padding_widens_an_actions_measured_slot`).
+        #[test]
+        fn button_height_centres_a_shorter_pill_in_the_slot() {
+            let action = ToolbarButton::Action {
+                spec: None,
+                id: WidgetId::new("tb:a"),
+                label: "Refresh".to_string(),
+                icon: None,
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            };
+            let bar = Toolbar {
+                id: WidgetId::new("tb"),
+                buttons: vec![action],
+                bg: None,
+                valign: ToolbarVAlign::Center,
+                button_padding: 3.0,
+                button_height: Some(10.0),
+                ..Default::default()
+            };
+            let layout = bar.layout(0.0, 0.0, 80.0, 40.0, |_| ToolbarItemMeasure::new(80.0));
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            // The pill tracks `options.valign`, not `bar.valign` directly
+            // (they agree through `Primitive::paint`, which always feeds
+            // one from the other) — pass the matching `Center` here.
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                Some(&WidgetId::new("tb:a")),
+                None,
+                ToolbarPaintOptions {
+                    valign: ToolbarVAlign::Center,
+                },
+            );
+
+            // margin = 2.0 (fixed only — button_padding does not shrink
+            // the pill's own inset); avail_h = 40 - 2*2 = 36;
+            // pill centred: y = 2 + (36-10)/2 = 15.
+            assert_eq!(
+                surface.fills,
+                vec![
+                    (Rect::new(0.0, 0.0, 80.0, 40.0), theme.header_bg),
+                    (Rect::new(2.0, 15.0, 76.0, 10.0), theme.hover_bg),
+                ],
+                "button_height must centre a 10px pill per valign, inset by the \
+                 fixed margin alone; fills were {:?}",
+                surface.fills,
+            );
+        }
     }
 }
 
@@ -5039,6 +5240,39 @@ mod tests {
         };
         let w = measure_button(&FakeMeasure, &btn);
         assert_eq!(w, 36.0);
+    }
+
+    /// `measure_button_slot` widens an `Action`'s/`MenuButton`'s own
+    /// measured slot by `2 * button_padding` on top of `measure_button`
+    /// — the slot a pixel `layout` actually assigns the item, so the
+    /// highlight pill it paints into grows with `button_padding` instead
+    /// of shrinking toward the text (`native_surface_paint::pill_rect`
+    /// inset stays fixed).
+    #[test]
+    fn button_padding_widens_an_actions_measured_slot() {
+        let btn = mk_action("a", "Go", true); // 2 chars * 6.0 = 12.0
+        let plain = measure_button(&FakeMeasure, &btn);
+        let padded = measure_button_slot(&FakeMeasure, &btn, 5.0);
+        assert_eq!(plain, 12.0 + 2.0 * ACTION_H_PAD);
+        assert_eq!(padded, plain + 2.0 * 5.0);
+    }
+
+    /// A `Group`'s own children deliberately keep painting edge-to-edge
+    /// (see [`Toolbar::button_padding`]'s own doc), so `button_padding`
+    /// must not widen a `Group`'s measured slot — its children still
+    /// recurse through the un-padded `measure_button`.
+    #[test]
+    fn button_padding_does_not_widen_a_groups_measured_slot() {
+        let group = ToolbarButton::Group {
+            id: WidgetId::new("g"),
+            exclusive: false,
+            label: None,
+            caption: None,
+            items: vec![mk_action("a", "Go", true)],
+        };
+        let plain = measure_button(&FakeMeasure, &group);
+        let padded = measure_button_slot(&FakeMeasure, &group, 5.0);
+        assert_eq!(padded, plain);
     }
 
     // ── `ToolbarVAlign` / `valign_offset_y` ────────────────────────

@@ -6,7 +6,7 @@
 use serde_json::Value;
 
 use quadraui::{
-    BottomPanelConfig, BottomPanelTab, PanelDefinition, ShellConfig, ShellPosition, WidgetId,
+    BottomPanelConfig, BottomPanelTab, Icon, PanelDefinition, ShellConfig, ShellPosition, WidgetId,
 };
 
 use crate::DecodeError;
@@ -32,7 +32,17 @@ fn panel_definition_from_value(
         &["id", "icon", "tooltip", "title"],
     )?;
     let id = dict_required_str(what, value, "id")?;
-    let icon = dict_str(what, value, "icon")?.unwrap_or_default();
+    // A string is the plain glyph/letter; an object is an `Icon` dict
+    // (`{"codicon": ..., "fallback": ...}`) whose fallback stands in here
+    // and whose real glyph is applied by `panel_icon_overrides`.
+    let icon = match obj_get(value, "icon") {
+        Some(v) if v.is_object() => v
+            .get("fallback")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        _ => dict_str(what, value, "icon")?.unwrap_or_default(),
+    };
     let tooltip = dict_str(what, value, "tooltip")?.unwrap_or_default();
     let title = dict_str(what, value, "title")?.unwrap_or_else(|| id.clone());
     Ok(PanelDefinition {
@@ -41,6 +51,29 @@ fn panel_definition_from_value(
         tooltip,
         title,
     })
+}
+
+/// Collects the `Icon` of every panel dict in `value[key]` whose `"icon"` is
+/// an object, as `(panel id, icon)` pairs for [`ShellConfig::with_panel_icon`].
+fn panel_icon_overrides(
+    what: &str,
+    value: &Value,
+    key: &str,
+) -> Result<Vec<(WidgetId, Icon)>, DecodeError> {
+    let mut out = Vec::new();
+    let Some(list) = obj_get(value, key).and_then(Value::as_array) else {
+        return Ok(out);
+    };
+    for item in list {
+        let Some(icon_value) = obj_get(item, "icon").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let id = dict_required_str(what, item, "id")?;
+        let icon: Icon = serde_json::from_value(icon_value.clone())
+            .map_err(|_| DecodeError::type_mismatch(what, "icon", "a string or an icon dict"))?;
+        out.push((WidgetId::new(id), icon));
+    }
+    Ok(out)
 }
 
 /// Decodes a `list` of panel dicts via [`panel_definition_from_value`].
@@ -216,6 +249,11 @@ pub(super) fn shell_config_from_value(
     if !bottom_items.is_empty() {
         config = config.with_bottom_items(bottom_items);
     }
+    for key in ["panels", "bottom_items"] {
+        for (id, icon) in panel_icon_overrides(what, value, key)? {
+            config = config.with_panel_icon(id, icon);
+        }
+    }
 
     if let Some(position) = dict_str(what, value, "position")? {
         let position = match position.as_str() {
@@ -309,6 +347,29 @@ mod tests {
         assert_eq!(config.title_bar_height_lh, 1.5);
         assert!(config.has_bottom_panel);
         assert_eq!(config.bottom_panel_height_lh, 10.0);
+    }
+
+    /// A panel's `"icon"` may be a plain string or an `Icon` dict; the dict
+    /// becomes a `with_panel_icon` override (a bundled codicon resolves to
+    /// its glyph) while its fallback stays the panel's string icon.
+    #[test]
+    fn decode_shell_config_accepts_an_icon_dict_for_a_panel() {
+        let value = json!({
+            "title": "My Shell",
+            "panels": [
+                {"id": "explorer", "icon": {"codicon": "database", "fallback": "D"}},
+                {"id": "search", "icon": "S"},
+            ],
+        });
+        let config =
+            decode_shell_config(&value, &DecodeDiagnostics::warn()).expect("valid shell config");
+        assert_eq!(config.panels[0].icon, "D");
+        assert_eq!(config.panels[1].icon, "S");
+        assert_eq!(config.panel_icons.len(), 1);
+        let (id, icon) = &config.panel_icons[0];
+        assert_eq!(id, &WidgetId::new("explorer"));
+        assert_eq!(icon.fallback, "D");
+        assert!(!icon.glyph.is_empty());
     }
 
     /// `run_shell`'s `"position"` key accepts `"left"`/`"right"` and

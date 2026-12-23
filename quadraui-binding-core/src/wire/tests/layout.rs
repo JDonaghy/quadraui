@@ -252,6 +252,62 @@ fn rejects_a_non_bool_wrap_value() {
     assert!(err.to_string().contains("wrap"), "{}", err.to_string());
 }
 
+/// A `"row"`/`"column"` node's `"id"` key is a sibling of the `"row"`/
+/// `"column"` key, same as `"wrap"` — it makes the container clickable
+/// (see [`crate::layout::LayoutContainer::id`]).
+#[test]
+fn round_trips_a_row_nodes_id_key() {
+    let value = json!({
+        "row": [{"id": "a", "button": {"id": "a", "label": "A"}}],
+        "id": "tile",
+    });
+    let node = decode(&value).expect("valid row with id");
+    let LayoutNode::Row(container) = node else {
+        panic!("expected a row node");
+    };
+    assert_eq!(container.id.as_deref(), Some("tile"));
+
+    let value = json!({
+        "column": [{"id": "a", "button": {"id": "a", "label": "A"}}],
+        "id": "tile",
+    });
+    let node = decode(&value).expect("valid column with id");
+    let LayoutNode::Column(container) = node else {
+        panic!("expected a column node");
+    };
+    assert_eq!(container.id.as_deref(), Some("tile"));
+}
+
+/// Missing `"id"` decodes to `None` -- the pre-existing, non-clickable
+/// shape every `"row"`/`"column"` node had before containers could carry
+/// one.
+#[test]
+fn row_with_no_id_key_decodes_to_none() {
+    let value = json!({
+        "row": [{"id": "a", "button": {"id": "a", "label": "A"}}],
+    });
+    let node = decode(&value).expect("valid row");
+    let LayoutNode::Row(container) = node else {
+        panic!("expected a row node");
+    };
+    assert_eq!(container.id, None);
+}
+
+/// A non-string `"id"` value is a decode error naming the key, not a
+/// silent coercion.
+#[test]
+fn rejects_a_non_string_row_id_value() {
+    let value = json!({
+        "row": [{"id": "a", "button": {"id": "a", "label": "A"}}],
+        "id": 12,
+    });
+    let err = match decode(&value) {
+        Ok(_) => panic!("expected a non-string id value to be rejected"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("id"), "{}", err.to_string());
+}
+
 /// A `"split"` node is itself a valid row/column child, so it takes
 /// the same sibling `"size"`/`"min"`/`"max"` keys a leaf child does --
 /// unrelated to (and not rejected alongside) its own `"padding"`/

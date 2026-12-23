@@ -155,6 +155,7 @@ pub fn chat_apply(
     serde_json::to_value(&chat).map_err(|err| format!("chat descriptor: {err}"))
 }
 
+#[cfg(feature = "tui")]
 #[cfg(test)]
 mod tests {
     #[test]

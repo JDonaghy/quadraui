@@ -78,6 +78,12 @@ pub enum PaintedHit {
         scrollbar: Option<Scrollbar>,
         children: Vec<ScrollChildHit>,
     },
+    /// A clickable Row/Column's inset `area` (see
+    /// [`crate::layout::LayoutContainer::id`]) in the ABSOLUTE frame.
+    /// Pushed before its children, like [`Self::Scroll`], so a child's own
+    /// hit wins and this only matches the container's padding/gap or
+    /// passive content.
+    Container { id: WidgetId, area: Rect },
 }
 
 /// One [`PaintedHit::Scroll::children`] entry: `id` is the direct
@@ -142,6 +148,7 @@ fn primary_bounds_mut(hit: &mut PaintedHit) -> Option<&mut Rect> {
     match hit {
         PaintedHit::Widget { area, .. } => Some(area),
         PaintedHit::Scroll { viewport, .. } => Some(viewport),
+        PaintedHit::Container { area, .. } => Some(area),
         PaintedHit::Split { .. } | PaintedHit::SplitTree { .. } => None,
     }
 }
@@ -222,6 +229,10 @@ pub enum HitDetail {
     Row {
         index: usize,
     },
+    /// Landed on a clickable Row/Column's own area
+    /// ([`PaintedHit::Container`]) with no narrower descendant hit; resolves
+    /// to [`quadraui::UiEvent::ContainerClicked`].
+    ContainerBody,
 }
 
 /// The row the absolute `point` lands on in a
@@ -230,6 +241,9 @@ pub enum HitDetail {
 /// widget-local, so `point` is shifted by `area`'s origin first); `None`
 /// for other widgets or non-row sub-parts (e.g. a `TreeView`'s scrollbar,
 /// or an `IconGrid` point that misses every tile).
+///
+/// Always `None` without `cfg(quadraui_backend)` (see `build.rs`): `quadraui`
+/// has no row sub-parts to decode when no backend feature is on.
 pub fn widget_row_at(
     widget: &dyn DynWidget,
     layout: &dyn quadraui::primitive::PrimitiveLayout,
@@ -242,7 +256,13 @@ pub fn widget_row_at(
         .into_iter()
         .rev()
         .find(|(rect, _)| rect.contains(local))?;
-    if widget.downcast_ref::<quadraui::ListView>().is_some() {
+    #[cfg(not(quadraui_backend))]
+    let row = {
+        let _ = sub;
+        None
+    };
+    #[cfg(quadraui_backend)]
+    let row = if widget.downcast_ref::<quadraui::ListView>().is_some() {
         quadraui::ListViewSubPart::from_sub_target(sub).and_then(quadraui::ListViewSubPart::item)
     } else if widget.downcast_ref::<quadraui::DataTable>().is_some() {
         quadraui::primitives::data_table::DataTableSubPart::from_sub_target(sub)
@@ -264,7 +284,8 @@ pub fn widget_row_at(
             .and_then(quadraui::primitives::icon_grid::IconGridSubPart::item)
     } else {
         None
-    }
+    };
+    row
 }
 
 /// Hit-tests `point` (in the backend's native absolute coordinate space,
@@ -336,6 +357,11 @@ pub fn hit_test_painted(hit_map: &[PaintedHit], point: Point) -> Option<(WidgetI
                     return Some((*id, HitDetail::ScrollBody));
                 }
             }
+            PaintedHit::Container { id, area } => {
+                if area.contains(point) {
+                    return Some((*id, HitDetail::ContainerBody));
+                }
+            }
         }
     }
     None
@@ -385,6 +411,7 @@ pub fn set_event_widget(event: &mut UiEvent, id: WidgetId) {
     }
 }
 
+#[cfg(feature = "tui")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,6 +693,7 @@ mod tests {
             sort: None,
             sort_override: false,
             items_window: None,
+            scroll_offset: None,
         }
     }
 

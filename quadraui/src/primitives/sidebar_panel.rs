@@ -198,6 +198,30 @@ fn default_toolbar_height(ctx: &LayoutCtx) -> f32 {
     }
 }
 
+/// `env`'s own [`crate::PaintEnv::theme`], with
+/// [`crate::theme::Theme::header_bg`]/[`crate::theme::Theme::foreground`]
+/// overridden by `env`'s cascading [`crate::style::StyleContext::surface`]/
+/// [`crate::style::StyleContext::fg`], when set. [`native_surface_paint
+/// ::paint_toolbar_header`] derives its own `bar_bg`/`fg` from
+/// `bar.bg.unwrap_or(theme.header_bg)`/`theme.foreground`, the identical
+/// pair [`crate::primitives::toolbar::contract`]'s own
+/// `theme_for_context` overrides for a standalone [`Toolbar`] — this is
+/// that same override for a panel's header, so the two read the ambient
+/// context identically whether the header toolbar is painted standalone
+/// or embedded. A header with its own explicit [`Toolbar::bg`] still
+/// wins outright; an env carrying the empty context (every call site
+/// that never sets one) returns `*env.theme()` unchanged.
+fn theme_for_context(env: &crate::PaintEnv) -> crate::theme::Theme {
+    let mut theme = *env.theme();
+    if let Some(surface) = env.style_context.surface {
+        theme.header_bg = surface;
+    }
+    if let Some(fg) = env.style_context.fg {
+        theme.foreground = fg;
+    }
+    theme
+}
+
 // ── Primitive ────────────────────────────────────────────────────────────────
 
 impl Primitive for SidebarPanel {
@@ -258,7 +282,8 @@ impl Primitive for SidebarPanel {
         surface: &mut dyn crate::paint_surface::PaintSurface,
         env: &crate::PaintEnv,
     ) {
-        let theme = env.theme();
+        let theme = theme_for_context(env);
+        let theme = &theme;
         let style = env.style();
         #[cfg(any(
             feature = "gtk",

@@ -18,8 +18,10 @@ const {
   DropdownField,
   Form,
   List,
+  NumberField,
   Password,
   PasswordField,
+  RadioField,
   Select,
   SidebarPanel,
   Slider,
@@ -263,6 +265,87 @@ test("list SelectionChanged with no onSelect falls through to onEvent", () => {
   assert.deepEqual(activation, { SelectionChanged: { idx: 0 } });
 });
 
+// --- scroll position (Table / List / Tree) ----------------------------
+
+test("Table/List/Tree scrollOffset and scrollPx reach the descriptor and are omitted when unset", () => {
+  const app = new App(20, 5, {
+    view: () =>
+      Column([
+        Table([], [], { id: "t:table", scrollOffset: 3, scrollPx: 3.5 }),
+        List([], { id: "t:list", scrollOffset: 4, scrollPx: 4.5 }),
+        Tree([], { id: "t:tree", scrollOffset: 5, scrollPx: 5.5 }),
+      ]),
+  });
+  const wire = app._render() as Record<string, unknown>;
+  const [table, list, tree] = wire.column as Record<string, Record<string, unknown>>[];
+  assert.equal(table.data_table.scroll_offset, 3);
+  assert.equal(table.data_table.scroll_px, 3.5);
+  assert.equal(list.list.scroll_offset, 4);
+  assert.equal(list.list.scroll_px, 4.5);
+  assert.equal(tree.tree.scroll_offset, 5);
+  assert.equal(tree.tree.scroll_px, 5.5);
+
+  const plain = new App(20, 5, {
+    view: () =>
+      Column([Table([], [], { id: "t:table" }), List([], { id: "t:list" }), Tree([], { id: "t:tree" })]),
+  });
+  const plainWire = plain._render() as Record<string, unknown>;
+  const [plainTable, plainList, plainTree] = plainWire.column as Record<string, Record<string, unknown>>[];
+  assert.ok(!("scroll_offset" in plainTable.data_table) && !("scroll_px" in plainTable.data_table));
+  assert.ok(!("scroll_offset" in plainList.list) && !("scroll_px" in plainList.list));
+  assert.ok(!("scroll_offset" in plainTree.tree) && !("scroll_px" in plainTree.tree));
+});
+
+test("DataTable/Tree ScrollChanged dispatches onScroll with the new offset", () => {
+  const tableSeen: number[] = [];
+  const treeSeen: number[] = [];
+  const app = new App(20, 5, {
+    view: () =>
+      Column([
+        Table([], [], { id: "t:table", onScroll: (offset: number) => tableSeen.push(offset) }),
+        Tree([], { id: "t:tree", onScroll: (offset: number) => treeSeen.push(offset) }),
+      ]),
+  });
+  app.pushEvent({ DataTable: ["t:table", { ScrollChanged: { scroll_offset: 7 } }] });
+  app.step();
+  app.pushEvent({ Tree: ["t:tree", { ScrollChanged: { scroll_offset: 9 } }] });
+  app.step();
+  assert.deepEqual(tableSeen, [7]);
+  assert.deepEqual(treeSeen, [9]);
+});
+
+test("DataTable/Tree ScrollChanged with no onScroll falls through to onEvent", () => {
+  const fallenThrough: unknown[] = [];
+  const app = new App(20, 5, {
+    view: () => Column([Table([], [], { id: "t:table" }), Tree([], { id: "t:tree" })]),
+    onEvent: (event: unknown) => fallenThrough.push(event),
+  });
+  app.pushEvent({ DataTable: ["t:table", { ScrollChanged: { scroll_offset: 7 } }] });
+  app.step();
+  assert.deepEqual(fallenThrough, [{ DataTable: ["t:table", { ScrollChanged: { scroll_offset: 7 } }] }]);
+});
+
+test("a List's uncontrolled ScrollOffsetChanged dispatches onScroll with the new offset", () => {
+  const seen: number[] = [];
+  const app = new App(20, 5, {
+    view: () => List([], { id: "t:list", onScroll: (offset: number) => seen.push(offset) }),
+  });
+  app.pushEvent({ ScrollOffsetChanged: { widget: "t:list", new_offset: 6 } });
+  app.step();
+  assert.deepEqual(seen, [6]);
+});
+
+test("ScrollOffsetChanged for a widget with no onScroll falls through to onEvent", () => {
+  const fallenThrough: unknown[] = [];
+  const app = new App(20, 5, {
+    view: () => List([], { id: "t:list" }),
+    onEvent: (event: unknown) => fallenThrough.push(event),
+  });
+  app.pushEvent({ ScrollOffsetChanged: { widget: "t:list", new_offset: 6 } });
+  app.step();
+  assert.deepEqual(fallenThrough, [{ ScrollOffsetChanged: { widget: "t:list", new_offset: 6 } }]);
+});
+
 // --- form / form fields -----------------------------------------------
 
 test("TextInputField dispatches onChange per keystroke and onSubmit on commit", () => {
@@ -337,6 +420,37 @@ test("SliderField dispatches onChange with the new value", () => {
   app.pushEvent({ Form: ["t:settings", { SliderChanged: { id: "f:vol", value: 7 } }] });
   app.step();
   assert.deepEqual(changes, [7]);
+});
+
+test("RadioField dispatches onChange with the selected index", () => {
+  const changes: number[] = [];
+
+  const app = new App(40, 5, {
+    view: () =>
+      Form(
+        [RadioField("Type", ["SQLite", "Postgres", "MySQL"], 1, { id: "f:type", onChange: (idx: number) => changes.push(idx) })],
+        { id: "t:settings" },
+      ),
+  });
+
+  app.pushEvent({ Form: ["t:settings", { RadioChanged: { id: "f:type", selected: 2 } }] });
+  app.step();
+  assert.deepEqual(changes, [2]);
+});
+
+test("NumberField dispatches onChange with the new value", () => {
+  const changes: number[] = [];
+
+  const app = new App(40, 5, {
+    view: () =>
+      Form([NumberField("Port", 5432, 1, 65535, { id: "f:port", onChange: (value: number) => changes.push(value) })], {
+        id: "t:settings",
+      }),
+  });
+
+  app.pushEvent({ Form: ["t:settings", { NumberChanged: { id: "f:port", value: 5433 } }] });
+  app.step();
+  assert.deepEqual(changes, [5433]);
 });
 
 test("PasswordField dispatches onChange per keystroke and onSubmit on commit", () => {
@@ -674,6 +788,28 @@ test("tabs reordered dispatches onReorder with the from/to indices", () => {
   assert.deepEqual(reordered, [[1, 0]]);
 });
 
+test("a rightSegments button click dispatches onButtonClick with its own id, and never activates or closes a tab", () => {
+  const clicked: unknown[] = [];
+  const activated: unknown[] = [];
+  const closed: unknown[] = [];
+
+  const app = new App(20, 5, {
+    view: () =>
+      Tabs([Tab(TextDisplay([], { id: "t:c0" }), { title: "one" })], {
+        id: "t:tabs",
+        rightSegments: [{ id: "t:tabs:add", text: "+", width_cells: 1 }],
+        onButtonClick: (id: unknown) => clicked.push(id),
+        onActivate: (idx: unknown) => activated.push(idx),
+        onClose: (idx: unknown) => closed.push(idx),
+      }),
+  });
+
+  clickText(app, "+");
+  assert.deepEqual(clicked, ["t:tabs:add"]);
+  assert.deepEqual(activated, [], "a right-segment click must not also activate a tab");
+  assert.deepEqual(closed, [], "a right-segment click must not also close a tab");
+});
+
 function clickAt(app: any, x = 0, y = 0) {
   app.pushEvent({ MouseDown: { button: "Left", position: { x, y }, modifiers: {} } });
   app.step();
@@ -816,6 +952,219 @@ test("a MessageDialogResolved with no pending confirm/alert falls through to onE
   app.pushEvent(keyEvent({ Named: "Enter" }));
   app.step();
   assert.deepEqual(seen, [{ MessageDialogResolved: "ok" }]);
+});
+
+// --- showDialog ---------------------------------------------------------------
+
+test("showDialog delivers a Form field's onChange and a footer Button's onClick", () => {
+  // The issue's own two headline shapes in one dialog: a `Form` field's
+  // `onChange` fires on every keystroke (across more than one render, so
+  // this also covers the content's callbacks surviving `_renderOnce`'s
+  // own registry rebuild), and a standalone footer `Button`'s `onClick`
+  // fires on a real hit-tested click, exactly as either would in the
+  // main tree.
+  const changes: string[] = [];
+  const clicks: number[] = [];
+  const app = new App(40, 20, { view: () => TextDisplay([], { id: "t:text" }) });
+  const content = Column([
+    Form([TextInputField("Name", "", { id: "f:name", onChange: (v: string) => changes.push(v) })], {
+      focusedField: "f:name",
+    }),
+    Button("Apply", { id: "b:apply", onClick: () => clicks.push(1) }),
+  ]);
+  app.showDialog(content, { title: "New Connection" });
+  app.step();
+  assert.ok(app.screenContains("New Connection"));
+  assert.ok(app.screenContains("Apply"));
+
+  app.pushKeyEvent("h".charCodeAt(0));
+  app.step();
+  app.pushKeyEvent("i".charCodeAt(0));
+  app.step();
+  assert.deepEqual(changes, ["h", "i"]);
+
+  clickText(app, "Apply");
+  assert.deepEqual(clicks, [1]);
+  // Neither fired `onClose` or closed the dialog -- it has no chrome
+  // buttons of its own (`buttons` omitted) and `Apply` is a plain
+  // `Button`, not one that resolves it.
+  assert.ok(app.screenContains("New Connection"));
+});
+
+test("showDialog width/height size the dialog and must come together", () => {
+  const dialogRows = (size: { width?: number; height?: number }): string[] => {
+    const app = new App(80, 40, { view: () => TextDisplay([], { id: "t:text" }) });
+    app.showDialog(Form([TextInputField("Name", "", { id: "f:name" })]), { title: "Sized", ...size });
+    app.step();
+    assert.ok(app.screenContains("Sized"));
+    return app.screen().split("\n").filter((line: string) => line.trim() !== "");
+  };
+
+  const fallback = dialogRows({});
+  const tall = dialogRows({ width: 50, height: 20 });
+  assert.ok(tall.length > fallback.length, `sized ${tall.length} rows vs default ${fallback.length}`);
+
+  const app = new App(80, 40, { view: () => TextDisplay([], { id: "t:text" }) });
+  assert.throws(() => app.showDialog(Form([]), { title: "Sized", width: 50 }), RangeError);
+  assert.throws(() => app.showDialog(Form([]), { title: "Sized", height: 20 }), RangeError);
+});
+
+test("showDialog's chrome button resolves and calls onClose", () => {
+  const closed: string[] = [];
+  const app = new App(40, 20, { view: () => TextDisplay([], { id: "t:text" }) });
+  const content = Form([TextInputField("Name", "", { id: "f:name" })]);
+  app.showDialog(content, {
+    title: "New Connection",
+    buttons: [
+      { id: "save", label: "Save", is_default: true },
+      { id: "discard", label: "Discard" },
+      { id: "cancel", label: "Cancel", is_cancel: true },
+    ],
+    onClose: (id: string) => closed.push(id),
+  });
+  app.step();
+  assert.ok(app.screenContains("New Connection"));
+
+  clickText(app, "Discard");
+  assert.deepEqual(closed, ["discard"]);
+  assert.ok(!app.screenContains("New Connection"));
+});
+
+test("showDialog's Escape resolves the cancel button", () => {
+  const closed: string[] = [];
+  const app = new App(20, 10, { view: () => TextDisplay([], { id: "t:text" }) });
+  const content = Form([TextInputField("Name", "", { id: "f:name" })]);
+  app.showDialog(content, {
+    title: "New Connection",
+    buttons: [
+      { id: "save", label: "Save", is_default: true },
+      { id: "cancel", label: "Cancel", is_cancel: true },
+    ],
+    onClose: (id: string) => closed.push(id),
+  });
+  app.step();
+
+  app.pushEvent(keyEvent({ Named: "Escape" }));
+  app.step();
+  assert.deepEqual(closed, ["cancel"]);
+  assert.ok(!app.screenContains("New Connection"));
+});
+
+test("closeDialog closes without calling onClose", () => {
+  const closed: string[] = [];
+  const app = new App(40, 20, {
+    view: () => TextDisplay([], { id: "t:text" }),
+  });
+  const content = Column([
+    Form([TextInputField("Name", "", { id: "f:name" })]),
+    Button("Cancel", { id: "b:cancel", onClick: () => app.closeDialog() }),
+  ]);
+  app.showDialog(content, { title: "New Connection", onClose: (id: string) => closed.push(id) });
+  app.step();
+  assert.ok(app.screenContains("New Connection"));
+
+  clickText(app, "Cancel");
+  assert.deepEqual(closed, []);
+  assert.ok(!app.screenContains("New Connection"));
+});
+
+test("showDialog opened from inside a Button onClick", () => {
+  // `showDialog` is safe to call from inside a dispatched callback, the
+  // same reentrancy concern `confirm`'s own equivalent test covers.
+  const app = new App(40, 20, {
+    view: () =>
+      Button("New", {
+        id: "t:new",
+        onClick: () => app.showDialog(Form([TextInputField("Name", "", { id: "f:name" })]), {
+          title: "New Connection",
+        }),
+      }),
+  });
+  clickAt(app);
+  assert.ok(app.screenContains("New Connection"));
+});
+
+class ValidatedName extends Component {
+  // A dialog's own content: a validation line derived from this
+  // component's current state, which only `TextInputField`'s `onChange`
+  // ever mutates -- re-evaluated by `App._renderOnce`'s dialog-content
+  // branch on every render, which also pushes the resulting wire onto
+  // what the overlay actually paints (`setLayoutDialogContent`), not
+  // just into the callback registry.
+  initialState() {
+    return { name: "" };
+  }
+  view(state: Record<string, unknown>) {
+    const rows = [
+      Form(
+        [
+          TextInputField("Name", state.name as string, {
+            id: "f:name",
+            onChange: (value: string) => {
+              state.name = value;
+            },
+          }),
+        ],
+        { focusedField: "f:name" },
+      ),
+    ];
+    if (!state.name) {
+      rows.push(Text("Name is required", { id: "t:error" }));
+    }
+    return Column(rows);
+  }
+}
+
+test("showDialog content repaints live as app state changes", () => {
+  // The painted overlay, not just the callback registry, must track a
+  // later render's content: a validation line the dialog itself derives
+  // from a field's current value has to disappear from the screen the
+  // moment that field's onChange fires, with the dialog never closed and
+  // reopened.
+  const app = new App(40, 20, { view: () => TextDisplay([], { id: "t:text" }) });
+  app.showDialog(new ValidatedName(), { title: "New Connection" });
+  app.step();
+  assert.ok(app.screenContains("Name is required"));
+
+  app.pushKeyEvent("h".charCodeAt(0));
+  app.step();
+  assert.ok(!app.screenContains("Name is required"));
+});
+
+test("confirm opened over showDialog resolves and closeDialog is a no-op", async () => {
+  // `confirm` opened while a `showDialog` dialog is still open closes
+  // that layout dialog on the engine side already (see
+  // `InteractionEngine::open_message_dialog`'s own doc); `App` must
+  // track that so a later `closeDialog()` call no-ops instead of
+  // silently stealing the confirm's own pending resolve -- and so the
+  // confirm's promise still settles.
+  const closed: string[] = [];
+  const app = new App(40, 20, { view: () => TextDisplay([], { id: "t:text" }) });
+  app.showDialog(Form([TextInputField("Name", "", { id: "f:name" })]), {
+    title: "New Connection",
+    onClose: (id: string) => closed.push(id),
+  });
+  app.step();
+  assert.ok(app.screenContains("New Connection"));
+
+  const pending = app.confirm("Unsaved changes", "Do you want to save?", [
+    { id: "save", label: "Save", is_default: true },
+    { id: "discard", label: "Discard" },
+    { id: "cancel", label: "Cancel", is_cancel: true },
+  ]);
+  app.step();
+  assert.ok(app.screenContains("Save"));
+
+  // The open dialog is now the confirm, not the showDialog content --
+  // closeDialog() must no-op rather than clear the confirm's own pending
+  // resolve.
+  app.closeDialog();
+  assert.deepEqual(closed, []);
+  assert.ok(app.screenContains("Save"));
+
+  clickText(app, "Discard");
+  assert.equal(await pending, "discard");
+  assert.deepEqual(closed, []);
 });
 
 test("an unmatched event falls through to onEvent", () => {
@@ -982,4 +1331,132 @@ test("forcing a wire_version newer than this host understands raises", () => {
   } finally {
     runtime.WIRE_VERSION = 1;
   }
+});
+
+// --- onTick / tickInterval --------------------------------------------------
+
+test("onTick fires once per real tick interval, not once per step", () => {
+  // A rapid burst of real `step()` calls with no event queued -- each one
+  // reaching `AppLogic::tick` -- only runs `onTick` once: the throttle
+  // holds even though nothing advanced the virtual clock, since the real
+  // wall clock has not moved far enough between calls to be `tickInterval`
+  // apart either.
+  let calls = 0;
+  const app = new App(20, 5, { view: () => Text("hi"), onTick: () => { calls += 1; }, tickInterval: 10.0 });
+  // A no-op waker, so the 10s wake `_tick` arms is never a real timer
+  // thread outliving the test.
+  (app as unknown as { _quitWaker: { postAfter(delayMs: number, value: unknown): void } })._quitWaker = {
+    postAfter() {},
+  };
+  for (let i = 0; i < 5; i += 1) {
+    app.step();
+  }
+  assert.equal(calls, 1);
+});
+
+test("_tick arms a precise wake through the waker, not just the idle poll", () => {
+  // `_tick` schedules a `TICK_WAKE` via `_quitWaker.postAfter` for the next
+  // due boundary every time it actually runs `onTick` -- the Node-level
+  // stand-in for `Reaction::RedrawAfter`/`Backend::requestFrameIn` (neither
+  // reachable from here) that lets a live `runTui()`/`runNative()` session
+  // honour a sub-250ms `tickInterval` instead of being rounded up to
+  // `AppLogic::tick`'s own idle-poll ceiling. Replaces the app's own waker
+  // with a recorder rather than exercising a real live session, since
+  // nothing here needs the wake to actually be observed -- only that it
+  // was asked for, with the right delay.
+  const runtime = require("@quadraui/node/app/runtime");
+  const app = new App(20, 5, { view: () => Text("hi"), onTick: () => {}, tickInterval: 0.1 });
+
+  const scheduled: Array<[number, unknown]> = [];
+  (app as unknown as { _quitWaker: { postAfter(delayMs: number, value: unknown): void } })._quitWaker = {
+    postAfter(delayMs: number, value: unknown) {
+      scheduled.push([delayMs, value]);
+    },
+  };
+  app.step();
+  assert.deepEqual(scheduled, [[100, runtime.TICK_WAKE]]);
+
+  // A second step before the real clock has moved `tickInterval` forward
+  // finds `onTick` not due yet -- and a wake already outstanding, so it
+  // schedules nothing further.
+  app.step();
+  assert.deepEqual(scheduled, [[100, runtime.TICK_WAKE]]);
+});
+
+test("onTick with no registered handler never runs", () => {
+  // `tickInterval` with no `onTick` is a no-op: nothing is registered with
+  // the underlying `QuiApp` at all, so a step costs nothing extra.
+  const app = new App(20, 5, { view: () => Text("hi"), tickInterval: 0.01 });
+  assert.equal(app.step(), true);
+});
+
+test("Harness.tick fires onTick exactly n times with no real sleep", () => {
+  // `Harness.tick(n)` advances a virtual clock by `n` whole
+  // `tickInterval`s and steps once per advance, so `onTick` runs exactly
+  // `n` times -- the deterministic way a toast's countdown/an export's
+  // progress bar/a spinner's frame is tested.
+  const { harness } = require("@quadraui/node/testing");
+  const state = { n: 0 };
+  const app = new App(20, 5, {
+    view: () => Text(`n=${state.n}`),
+    onTick: () => { state.n += 1; },
+    tickInterval: 0.1,
+  });
+  const h = harness(app);
+  assert.equal(state.n, 0);
+  h.tick(3);
+  assert.equal(state.n, 3);
+  h.assertText("n=3");
+});
+
+test("Harness.tick throws without a registered onTick", () => {
+  // `Harness.tick` needs a tick throttle to advance; an `App` built with
+  // no `onTick` has none, so this throws rather than silently stepping
+  // with nothing to fire.
+  const { harness } = require("@quadraui/node/testing");
+  const app = new App(20, 5, { view: () => Text("hi") });
+  const h = harness(app);
+  assert.throws(() => h.tick(1), /onTick/);
+});
+
+test("onTick can quit the app", () => {
+  // `quit()` called from inside `onTick` ends the run, the same as from
+  // any other node callback -- `onTick`'s own return value is ignored.
+  const { harness } = require("@quadraui/node/testing");
+  const state = { n: 0 };
+  let app: InstanceType<typeof App>;
+  app = new App(20, 5, {
+    view: () => Text(`n=${state.n}`),
+    onTick: () => {
+      state.n += 1;
+      if (state.n >= 2) {
+        app.quit();
+      }
+    },
+    tickInterval: 0.1,
+  });
+  const h = harness(app);
+  const running = h.tick(5);
+  assert.equal(running, false);
+  assert.equal(state.n, 2);
+});
+
+test("a Promise-returning onTick is scheduled and mutates before drain returns", async () => {
+  // An `onTick` that returns a `Promise` runs through the same scheduling
+  // `_invokeCallback` gives any other node callback: its mutation is
+  // visible once `drain()` returns, not necessarily by the time `step()`
+  // that triggered it does.
+  const state = { n: 0 };
+  const app = new App(20, 5, {
+    view: () => Text(`n=${state.n}`),
+    onTick: async () => {
+      await Promise.resolve();
+      state.n += 1;
+    },
+    tickInterval: 0.05,
+  });
+  app.setTestClockMs(1000);
+  app.step();
+  assert.equal(await app.drain(), true);
+  assert.equal(state.n, 1);
 });

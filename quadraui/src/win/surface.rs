@@ -314,16 +314,14 @@ pub(crate) mod image {
         unsafe { target.CreateBitmapFromWicBitmap(&converter, None) }.ok()
     }
 
-    /// Paint `image` within `rect` (DIPs, target-relative), honoring
-    /// `image.fit`, decoding afresh on every call. See the module docs.
+    /// Paint `image` in `rect` (DIPs, target-relative) per `image.fit`, decoding afresh each call.
     #[cfg(test)]
     pub fn paint_image(target: &ID2D1RenderTarget, rect: Rect, image: &Image) -> ImagePaintResult {
         draw_image_cached(target, rect, image, &mut ImageCache::with_capacity(1))
     }
 
-    /// [`paint_image`], decoding through `cache` — see the module docs'
-    /// "Decode cache". The bitmap is decoded at its own size and stretched at
-    /// paint time, so the cache key's size and scale stay constant.
+    /// [`paint_image`], decoding through `cache` (module docs' "Decode cache"). The bitmap
+    /// is decoded at its own size, which also feeds `fit`, and stretched at paint time.
     pub(crate) fn draw_image_cached(
         target: &ID2D1RenderTarget,
         rect: Rect,
@@ -338,7 +336,10 @@ pub(crate) mod image {
         else {
             return ImagePaintResult::Unsupported;
         };
-        let dest = image.layout(rect).bounds;
+        // SAFETY: `bitmap` is the live decoded bitmap the cache lookup above returned.
+        let px = unsafe { bitmap.GetPixelSize() };
+        let size = (px.width, px.height);
+        let dest = image.layout_with_decoded_size(rect, Some(size)).bounds;
         let dest_f = D2D_RECT_F {
             left: dest.x,
             top: dest.y,
@@ -346,9 +347,8 @@ pub(crate) mod image {
             bottom: dest.y + dest.height,
         };
         push_clip(target, rect);
-        // SAFETY: `target` is the caller's live render target, and `bitmap`
-        // is bound to it (see the module doc's "Decode cache"); `dest_f` is a
-        // stack struct borrowed for the duration of this call.
+        // SAFETY: `target` is the caller's live render target, `bitmap` is bound to it (module
+        // doc's "Decode cache"), and `dest_f` is a stack struct borrowed for this call.
         unsafe {
             target.DrawBitmap(
                 bitmap,
@@ -1959,6 +1959,98 @@ mod image_tests {
         let outside = surface.pixel_at(5, 5);
         let bg = Theme::default().background;
         assert_eq!((outside.r, outside.g, outside.b), (bg.r, bg.g, bg.b));
+    }
+
+    /// A solid-colour, non-square (2:1) PNG — `Contain`/`Cover` only
+    /// diverge from `Fill` when the image isn't square, so the square
+    /// [`tiny_png_bytes`] fixture can't catch a stretch regression.
+    fn wide_png_bytes() -> Vec<u8> {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut body = Vec::with_capacity(4 + data.len());
+            body.extend_from_slice(kind);
+            body.extend_from_slice(data);
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc32(&body).to_be_bytes());
+        }
+
+        // IHDR: 8x4 (2:1), 8-bit depth, colour type 2 (RGB), no interlace.
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&8u32.to_be_bytes());
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+
+        let mut raw = Vec::new();
+        for _ in 0..4 {
+            raw.push(0u8);
+            for _ in 0..8 {
+                raw.extend_from_slice(&[0xff, 0x00, 0x00]);
+            }
+        }
+        let idat = zlib_store(&raw);
+        chunk(&mut png, b"IDAT", &idat);
+
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    /// [`draw_image_cached`] must learn the decoded asset's real size
+    /// when `intrinsic_size` is `None`: a 2:1 image fit `Contain` into a
+    /// 40x40 square must letterbox to a centered 40x20 band, not stretch
+    /// to fill the square the way `Image::layout` alone would (it never
+    /// decodes, so it has no aspect ratio to go on).
+    #[test]
+    fn draw_image_without_intrinsic_size_preserves_aspect_ratio_for_contain() {
+        let surface = HeadlessSurface::new(W, H).expect("create surface");
+        surface
+            .fill_rect(
+                Rect::new(0.0, 0.0, W as f32, H as f32),
+                Theme::default().background,
+            )
+            .expect("fill bg");
+
+        let img = Image {
+            id: WidgetId::new("logo"),
+            source: ImageSource::Bytes(wide_png_bytes()),
+            intrinsic_size: None,
+            fit: ImageFit::Contain,
+            fallback_text: "[LOGO]".into(),
+        };
+        // 8x4 (2:1) contained in a 40x40 square at (20, 20) letterboxes
+        // to a 40x20 band centered at y in [30, 50].
+        let rect = Rect::new(20.0, 20.0, 40.0, 40.0);
+        let mut result = ImagePaintResult::Unsupported;
+        surface
+            .paint(|target| {
+                result = paint_image(target, rect, &img);
+            })
+            .expect("paint image");
+
+        assert_eq!(result, ImagePaintResult::Painted);
+        let bg = Theme::default().background;
+
+        let above = surface.pixel_at(40, 25);
+        assert_eq!(
+            (above.r, above.g, above.b),
+            (bg.r, bg.g, bg.b),
+            "letterboxed strip above the fitted image must stay untouched"
+        );
+        let inside = surface.pixel_at(40, 40);
+        assert_eq!(
+            (inside.r, inside.g, inside.b),
+            (255, 0, 0),
+            "the fitted image band must be painted"
+        );
+        let below = surface.pixel_at(40, 55);
+        assert_eq!(
+            (below.r, below.g, below.b),
+            (bg.r, bg.g, bg.b),
+            "letterboxed strip below the fitted image must stay untouched"
+        );
     }
 
     #[test]

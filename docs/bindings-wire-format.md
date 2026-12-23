@@ -648,6 +648,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`PaletteMode`](#wire-palettemode)
 - [`PalettePreview`](#wire-palettepreview)
 - [`PanelDefinitionDescriptor`](#wire-paneldefinitiondescriptor)
+- [`PanelIconValue`](#wire-paneliconvalue)
 - [`PasswordInput`](#wire-passwordinput)
 - [`PathPickerAction`](#wire-pathpickeraction)
 - [`PipelineEvent`](#wire-pipelineevent)
@@ -885,6 +886,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_FormEventToggleChanged`](#wire-_formeventtogglechanged)
 - [`_FormEventToolbarButtonClicked`](#wire-_formeventtoolbarbuttonclicked)
 - [`_HeaderHitDict`](#wire-_headerhitdict)
+- [`_HitDetailContainerBody`](#wire-_hitdetailcontainerbody)
 - [`_HitDetailRow`](#wire-_hitdetailrow)
 - [`_HitDetailScrollBody`](#wire-_hitdetailscrollbody)
 - [`_HitDetailScrollScrollbarThumb`](#wire-_hitdetailscrollscrollbarthumb)
@@ -1027,6 +1029,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TreeTableControllerWireEventHeaderContextMenuRequested`](#wire-_treetablecontrollerwireeventheadercontextmenurequested)
 - [`_TreeTableControllerWireEventRowActivated`](#wire-_treetablecontrollerwireeventrowactivated)
 - [`_TreeTableControllerWireEventRowSelected`](#wire-_treetablecontrollerwireeventrowselected)
+- [`_TreeTableControllerWireEventScrollChanged`](#wire-_treetablecontrollerwireeventscrollchanged)
 - [`_TreeTableControllerWireEventSelectionSet`](#wire-_treetablecontrollerwireeventselectionset)
 - [`_TreeTableControllerWireEventSortChanged`](#wire-_treetablecontrollerwireeventsortchanged)
 - [`_TreeTableControllerWireEventToggleExpand`](#wire-_treetablecontrollerwireeventtoggleexpand)
@@ -1046,6 +1049,8 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TreeTableEventToggleExpanded`](#wire-_treetableeventtoggleexpanded)
 - [`_UiEventButtonActivated`](#wire-_uieventbuttonactivated)
 - [`_UiEventCommandCenterActivated`](#wire-_uieventcommandcenteractivated)
+- [`_UiEventCompositionUpdated`](#wire-_uieventcompositionupdated)
+- [`_UiEventContainerClicked`](#wire-_uieventcontainerclicked)
 - [`_UiEventDict`](#wire-_uieventdict)
 - [`_UiEventDoubleClick`](#wire-_uieventdoubleclick)
 - [`_UiEventFilesDropped`](#wire-_uieventfilesdropped)
@@ -2640,7 +2645,7 @@ Alias for `"Opened" | "Closed"`.
 
 The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself.
 
-Alias for `_HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter | _HitDetailRow`.
+Alias for `_HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter | _HitDetailRow | _HitDetailContainerBody`.
 
 <a id="wire-icon"></a>
 #### `Icon`
@@ -2795,6 +2800,7 @@ The sibling keys every node dict may carry.
 | `class` | `ClassValue \| null` | no |  |
 | `column` | `LayoutNode[]` | yes |  |
 | `gap` | `number \| null` | no |  |
+| `id` | `string \| null` | no | Makes this column clickable — see `crate::layout::LayoutContainer::id`. |
 | `justify` | `JustifyValue \| null` | no |  |
 | `margin` | `number \| null` | no |  |
 | `max` | `number \| null` | no |  |
@@ -2929,6 +2935,7 @@ The sibling keys every node dict may carry.
 | `align` | `AlignValue \| null` | no |  |
 | `class` | `ClassValue \| null` | no |  |
 | `gap` | `number \| null` | no |  |
+| `id` | `string \| null` | no | Makes this row clickable — see `crate::layout::LayoutContainer::id`. |
 | `justify` | `JustifyValue \| null` | no |  |
 | `margin` | `number \| null` | no |  |
 | `max` | `number \| null` | no |  |
@@ -3472,10 +3479,17 @@ One `run_shell` activity-bar panel entry.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `icon` | `string \| null` | no |  |
+| `icon` | `PanelIconValue \| null` | no |  |
 | `id` | `string` | yes |  |
 | `title` | `string \| null` | no |  |
 | `tooltip` | `string \| null` | no |  |
+
+<a id="wire-paneliconvalue"></a>
+#### `PanelIconValue`
+
+A panel's activity-bar icon: a plain glyph/letter string, or an `Icon` dict such as `{"codicon": "database", "fallback": "D"}`.
+
+Alias for `string | Icon`.
 
 <a id="wire-passwordinput"></a>
 #### `PasswordInput`
@@ -4542,6 +4556,8 @@ Declarative description of a horizontal toolbar.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `bg` | `Color \| null` | no | Optional background colour. |
+| `button_height` | `number \| null` | no | Fixed pixel/DIP height for a button's own highlight/focus-ring pill, independent of how tall the bar's own slot is — the shorter pill then sits within that taller slot per `Self::valign`, the same way text already does. |
+| `button_padding` | `number` | no | Extra pixel/DIP room, on every side, between a button's own text and the edge of its highlight/focus-ring pill, on every pixel backend (GTK, macOS, Win-GUI) — `ToolbarButton::Action` / `ToolbarButton::MenuButton` only; a `ToolbarButton::Group`'s children deliberately paint edge-to-edge (the VS Code / Finder segmented look — see `native_surface_paint::paint_group`'s own doc) and are unaffected. |
 | `buttons` | `ToolbarButton[]` | yes |  |
 | `focused_group_child` | `[number, number] \| null` | no | Group-child counterpart of `Self::focused_index`: which child of a top-level `ToolbarButton::Group` a host wants painted with the keyboard-focus highlight, in the same `(item, child)` shape as `Self::hovered_group_child`. |
 | `focused_index` | `number \| null` | no | Index of the keyboard-focused button within `Self::buttons`. |
@@ -4719,6 +4735,7 @@ A hierarchical tree table as a contract widget — the wire kind `"tree_table_co
 | `id` | `WidgetId` | yes |  |
 | `items_window` | `ItemsWindow \| null` | no | `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section. |
 | `nodes` | `TreeTableControllerNode[]` | no |  |
+| `scroll_offset` | `number \| null` | no | The first visible row, whenever the app changes it; between changes the user's own scroll (wheel, scrollbar, a selection move into view) stands — the same "app wins only when it moves" rule `Self::selected_id` follows. |
 | `selected_id` | `string \| null` | no |  |
 | `selected_ids` | `string[]` | no | The multi-selection to paint, whenever the app changes it; between changes the user's own selection (the last `TreeTableModelEvent::SelectionSet`'s `ids` echoed back) stands — the same "app wins only when it moves" rule `Self::selected_id` follows. |
 | `selection_mode` | `SelectionMode` | no | `SelectionMode::Multi` lets Ctrl/Cmd and Shift clicks, Shift+arrow keys, Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection, reported as `TreeTableModelEvent::SelectionSet`. |
@@ -4759,6 +4776,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `HeaderContextMenuRequested` | `_TreeTableControllerWireEventHeaderContextMenuRequested` | The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer. |
 | `ColumnResized` | `_TreeTableControllerWireEventColumnResized` | User dragged a column divider to resize — see `crate::DataTableEvent::ColumnResized` for `overrides`' shape. |
 | `SelectionSet` | `_TreeTableControllerWireEventSelectionSet` | The full multi-selection changed (`selection_mode: Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set. |
+| `ScrollChanged` | `_TreeTableControllerWireEventScrollChanged` | The first visible row moved — a mouse wheel notch, a scrollbar drag/track click, or a selection move into view. |
 
 <a id="wire-treetableevent"></a>
 #### `TreeTableEvent`
@@ -4820,7 +4838,7 @@ Declarative description of a `TreeView` widget.
 
 Everything a user (or platform) can do that an app might care about.
 
-Alias for `("WindowClose" | "DisplaysChanged" | "ContextMenuDismissed") | _UiEventDict`.
+Alias for `("CompositionStarted" | "CompositionCancelled" | "WindowClose" | "DisplaysChanged" | "ContextMenuDismissed") | _UiEventDict`.
 
 <a id="wire-updateinfowire"></a>
 #### `UpdateInfoWire`
@@ -6032,6 +6050,15 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- |
 | `Action` | `string` | Right-aligned action button. |
 
+<a id="wire-_hitdetailcontainerbody"></a>
+#### `_HitDetailContainerBody`
+
+Landed on a clickable Row/Column's own area (`PaintedHit::Container`) with no narrower descendant hit; resolves to `quadraui::UiEvent::ContainerClicked`.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `kind` | `"container_body"` | yes |  |
+
 <a id="wire-_hitdetailrow"></a>
 #### `_HitDetailRow`
 
@@ -7204,6 +7231,13 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `id` | `string` | yes |  |
 
+<a id="wire-_treetablecontrollerwireeventscrollchanged"></a>
+#### `_TreeTableControllerWireEventScrollChanged`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `scroll_offset` | `number` | yes |  |
+
 <a id="wire-_treetablecontrollerwireeventselectionset"></a>
 #### `_TreeTableControllerWireEventSelectionSet`
 
@@ -7356,6 +7390,23 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `target` | `CommandCenterTarget` | yes |  |
 | `widget` | `WidgetId` | yes |  |
 
+<a id="wire-_uieventcompositionupdated"></a>
+#### `_UiEventCompositionUpdated`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `cursor` | `number` | yes | Byte offset into `preedit` the IME wants the secondary caret at. |
+| `preedit` | `string` | yes | The candidate text the IME wants displayed. |
+
+<a id="wire-_uieventcontainerclicked"></a>
+#### `_UiEventContainerClicked`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `button` | `MouseButton` | yes |  |
+| `container` | `WidgetId` | yes |  |
+| `double_click` | `boolean` | yes |  |
+
 <a id="wire-_uieventdict"></a>
 #### `_UiEventDict`
 
@@ -7368,6 +7419,8 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `KeyPressed` | `_UiEventKeyPressed` | A raw key was pressed. |
 | `PhysicalKey` | `_UiEventPhysicalKey` | A key was pressed, identified by its **physical** hardware position (the key's US-ANSI label) rather than the character the active keyboard layout composed for it. |
 | `CharTyped` | `string` | An IME **committed** the composed text for one character. |
+| `CompositionUpdated` | `_UiEventCompositionUpdated` | The in-progress composition's preedit text changed. |
+| `CompositionCommitted` | `string` | The composition finished and produced text. |
 | `MouseDown` | `_UiEventMouseDown` |  |
 | `MouseUp` | `_UiEventMouseUp` |  |
 | `MouseMoved` | `_UiEventMouseMoved` |  |
@@ -7392,6 +7445,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `SwitchToggled` | `_UiEventSwitchToggled` | A standalone `crate::Switch` flipped, via `crate::Switch::handle_key` (`Enter`/`Space` while focused) or `crate::Switch::click` (a left click, regardless of focus). |
 | `RadioGroupSelectionChanged` | `_UiEventRadioGroupSelectionChanged` | A standalone `crate::RadioGroup`'s selection changed, via `crate::RadioGroup::handle_key` (arrow-key cursor movement) or `crate::RadioGroup::select` (a click on a specific option). |
 | `ButtonActivated` | `_UiEventButtonActivated` | A standalone `crate::Button` activated, via `crate::Button::handle_key` (`Enter`/`Space` while focused) or `crate::Button::click` (a left click, regardless of focus). |
+| `ContainerClicked` | `_UiEventContainerClicked` | A press landed on a clickable container's own area (`crate::frame_tree::FrameTree::push_container`, or an app-layer `column`/`row` given an id or a click handler) and no widget inside it claimed the press: it fell in the container's padding or gaps, or on passive content such as a plain label. |
 | `CommandCenterActivated` | `_UiEventCommandCenterActivated` | A `crate::CommandCenter`'s back arrow, forward arrow or search box was activated — a left press on that part, or an assistive-technology `Click` (which activates the search box). |
 | `TextSelectionChanged` | `_UiEventTextSelectionChanged` | A mouse text-selection drag extended or finalised its range. |
 | `SplitDividerDragged` | `_UiEventSplitDividerDragged` | A `crate::SplitTree` — or `crate::Split` — divider drag moved. |

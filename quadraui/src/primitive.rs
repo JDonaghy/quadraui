@@ -194,6 +194,9 @@ pub struct LayoutCtx<'a> {
     /// The paint state the widget is painted with — see
     /// [`Self::with_paint_state`] and [`Self::paint_state`].
     paint_state: Option<&'a dyn PaintState>,
+    /// The cascading style context in effect for this call — see
+    /// [`Self::with_style_context`] and [`Self::style_context`].
+    style_context: Option<crate::style::StyleContext>,
 }
 
 /// Prints the three scalar metrics plus whether a text measurer is
@@ -208,6 +211,7 @@ impl std::fmt::Debug for LayoutCtx<'_> {
             .field("measurer", &self.measurer.map(|_| "<fn>"))
             .field("style", &self.style.is_some())
             .field("scroll_px", &self.paint_state().scroll_px())
+            .field("style_context", &self.style_context)
             .finish()
     }
 }
@@ -250,6 +254,7 @@ impl LayoutCtx<'static> {
             chrome_line_height: None,
             scales_text_rows: false,
             paint_state: None,
+            style_context: None,
         }
     }
 }
@@ -429,6 +434,26 @@ impl<'a> LayoutCtx<'a> {
     /// `()` — no paint-time state, every answer its default.
     pub fn paint_state(&self) -> &dyn PaintState {
         self.paint_state.unwrap_or(&())
+    }
+
+    /// This ctx with `style_context` attached — see
+    /// [`crate::style::StyleContext`]. A container resolves the context
+    /// its children inherit and attaches it here before laying each one
+    /// out, mirroring how [`PaintEnv::with_style_context`] attaches the
+    /// same value for the matching paint call.
+    pub fn with_style_context(self, style_context: crate::style::StyleContext) -> Self {
+        Self {
+            style_context: Some(style_context),
+            ..self
+        }
+    }
+
+    /// The cascading style context attached with
+    /// [`Self::with_style_context`], else
+    /// [`crate::style::StyleContext::default`] — the empty context, every
+    /// field unset.
+    pub fn style_context(&self) -> crate::style::StyleContext {
+        self.style_context.unwrap_or_default()
     }
 
     /// The style attached with [`Self::with_style`], else
@@ -767,6 +792,16 @@ pub struct PaintEnv<'a> {
     /// widget that has received an event; `None` otherwise, which a
     /// widget paints as `State::default()`.
     pub widget_state: Option<&'a dyn std::any::Any>,
+    /// The cascading [`crate::style::StyleContext`] a container set for
+    /// this subtree — surface/foreground, row height, cross-axis align
+    /// and a gap/padding scale, inherited unless a widget sets its own.
+    /// Default: [`crate::style::StyleContext::default`], every field
+    /// unset, so a widget that never reads this paints exactly as it
+    /// always has. A container composing its own children attaches the
+    /// context it resolved for them with [`Self::with_style_context`]
+    /// before painting each one through its own [`Primitive::paint`]/
+    /// [`Primitive::paint_cells`].
+    pub style_context: crate::style::StyleContext,
 }
 
 /// The empty interaction [`PaintEnv::new`] starts from.
@@ -779,6 +814,7 @@ impl std::fmt::Debug for PaintEnv<'_> {
             .field("row_height", &self.row_height)
             .field("interaction", self.interaction)
             .field("widget_state", &self.widget_state.is_some())
+            .field("style_context", &self.style_context)
             .finish_non_exhaustive()
     }
 }
@@ -794,6 +830,7 @@ impl<'a> PaintEnv<'a> {
             state: &(),
             interaction: &NO_INTERACTION,
             widget_state: None,
+            style_context: crate::style::StyleContext::default(),
         }
     }
 
@@ -840,6 +877,16 @@ impl<'a> PaintEnv<'a> {
     /// This env with the hover/press state replaced.
     pub fn with_interaction(mut self, interaction: &'a InteractionState) -> Self {
         self.interaction = interaction;
+        self
+    }
+
+    /// This env with [`Self::style_context`] replaced — a container calls
+    /// this before painting a child through the child's own
+    /// [`Primitive::paint`]/[`Primitive::paint_cells`], typically with
+    /// `child_context.cascade(self.style_context)` so the child still
+    /// inherits whatever this env's own context already carried.
+    pub fn with_style_context(mut self, style_context: crate::style::StyleContext) -> Self {
+        self.style_context = style_context;
         self
     }
 
@@ -1292,6 +1339,26 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
     /// when `layout` isn't this widget's own layout type.
     fn focus_ring(&self, layout: &dyn PrimitiveLayout) -> crate::interactive::FocusIndicator;
 
+    /// This widget's text-input caret for `layout`, in widget-local
+    /// coordinates — see [`Interactive::caret_rect`]. `state` of the wrong
+    /// type or `None` (no stored state yet) answers as `State::default()`,
+    /// the same convention [`Self::popups`] uses; `None` when `layout`
+    /// isn't this widget's own layout type.
+    ///
+    /// Defaulted (unlike this trait's other erased accessors) so adding
+    /// it is not a breaking change for this non-breaking-additions-only
+    /// trait, per `docs/PRIMITIVE_RULES.md` rule 8: every real answer
+    /// comes from the blanket `impl<W: Interactive> DynWidget for W`
+    /// below, which always overrides this default.
+    fn caret_rect(
+        &self,
+        state: Option<&dyn std::any::Any>,
+        layout: &dyn PrimitiveLayout,
+    ) -> Option<Rect> {
+        let _ = (state, layout);
+        None
+    }
+
     /// [`Interactive::HOVER_ON_SUB_REGIONS_ONLY`].
     fn hover_on_sub_regions_only(&self) -> bool;
 
@@ -1482,6 +1549,18 @@ where
         match layout.downcast_ref::<W::Layout>() {
             Some(layout) => Interactive::focus_ring(self, layout),
             None => crate::interactive::FocusIndicator::Bounds,
+        }
+    }
+
+    fn caret_rect(
+        &self,
+        state: Option<&dyn std::any::Any>,
+        layout: &dyn PrimitiveLayout,
+    ) -> Option<Rect> {
+        let layout = layout.downcast_ref::<W::Layout>()?;
+        match state.and_then(|s| s.downcast_ref::<W::State>()) {
+            Some(state) => Interactive::caret_rect(self, state, layout),
+            None => Interactive::caret_rect(self, &W::State::default(), layout),
         }
     }
 
@@ -1937,6 +2016,10 @@ pub struct PaintedWidget {
     /// holds focus ([`Interactive::focus_ring`] resolved against
     /// [`Self::rect`]), or `None` when the widget shows its own focus.
     pub focus_ring: Option<Rect>,
+    /// This widget's text-input caret, in absolute coordinates
+    /// ([`Interactive::caret_rect`] resolved against [`Self::rect`]), or
+    /// `None` for a widget with no caret to report.
+    pub caret_rect: Option<Rect>,
 }
 
 /// Every widget [`crate::DrawsPrimitives::draw_dyn`] painted in the
@@ -2016,6 +2099,24 @@ impl PaintedWidgets {
             .rev()
             .find(|e| &e.id == id)
             .map(|e| e.focus_ring)
+    }
+
+    /// The caret rect `id` painted with this frame — `None` when it
+    /// didn't paint, `Some(None)` when it painted but reported no caret
+    /// (every widget but a text input), `Some(Some(rect))` for the
+    /// absolute caret rect. Same last-entry-wins rule as
+    /// [`Self::painted_layout`].
+    ///
+    /// The seam `docs/IME_INPUT_PROPOSAL.md` §6 describes: a backend's run
+    /// loop reads this for the focused widget's id after painting, to
+    /// position a native IME candidate window — no [`crate::Backend`]
+    /// method needed.
+    pub fn painted_caret_rect(&self, id: &WidgetId) -> Option<Option<Rect>> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| &e.id == id)
+            .map(|e| e.caret_rect)
     }
 
     /// The paint state `id` painted with this frame, or `None` if it
@@ -2174,6 +2275,14 @@ pub fn painted_sub_center(id: &WidgetId, sub: crate::interactive::SubTarget) -> 
     with_painted_widgets(|p| p.painted_sub_center(id, sub))
 }
 
+/// The caret rect `id` recorded this frame —
+/// [`PaintedWidgets::painted_caret_rect`] against the live record. See
+/// that method's doc for the three-way `None`/`Some(None)`/`Some(Some(_))`
+/// result.
+pub fn painted_caret_rect(id: &WidgetId) -> Option<Option<Rect>> {
+    with_painted_widgets(|p| p.painted_caret_rect(id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2224,6 +2333,19 @@ mod tests {
         assert_ne!(scrolled, bare);
     }
 
+    /// A ctx with no cascading context attached answers
+    /// [`LayoutCtx::style_context`] with the empty default; one attached
+    /// with [`LayoutCtx::with_style_context`] reads back verbatim.
+    #[test]
+    fn layout_ctx_carries_the_attached_style_context() {
+        let bare = LayoutCtx::new(16.0, 8.0, false);
+        assert_eq!(bare.style_context(), crate::style::StyleContext::default());
+
+        let ctx = crate::style::StyleContext::default().with_gap_scale(2.0);
+        let scaled = bare.with_style_context(ctx);
+        assert_eq!(scaled.style_context(), ctx);
+    }
+
     /// The record keeps a copy of the state each widget painted with,
     /// and the last paint of an id wins.
     #[test]
@@ -2241,6 +2363,7 @@ mod tests {
                     &crate::primitives::list::ListPaintState::default().with_scroll_px(scroll_px),
                 ),
                 focus_ring: None,
+                caret_rect: None,
             });
         }
         assert_eq!(
@@ -2402,6 +2525,22 @@ mod tests {
         assert_eq!(*env.style(), style);
         assert_eq!(env.row_height, 22.0);
         assert_eq!(*env.interaction, InteractionState::new());
+    }
+
+    /// [`PaintEnv::new`] starts with the empty cascading context — every
+    /// field unset, so a widget that never reads it paints exactly as it
+    /// always has; [`PaintEnv::with_style_context`] replaces it verbatim.
+    #[test]
+    fn paint_env_style_context_defaults_empty_and_is_replaced_verbatim() {
+        let (theme, style) = (Theme::default(), Style::default());
+        let env = PaintEnv::new(&theme, &style);
+        assert_eq!(env.style_context, crate::style::StyleContext::default());
+
+        let ctx = crate::style::StyleContext::default()
+            .with_surface(crate::Color::rgb(10, 20, 30))
+            .with_fg(crate::Color::rgb(200, 200, 200));
+        let scoped = env.with_style_context(ctx);
+        assert_eq!(scoped.style_context, ctx);
     }
 
     fn address(id: &str, sub: Option<u64>) -> crate::focus::FocusAddress {
@@ -2583,6 +2722,7 @@ mod tests {
             hover_targets: None,
             paint_state: Default::default(),
             focus_ring: None,
+            caret_rect: None,
         });
         painted.record(PaintedWidget {
             id: over,
@@ -2592,6 +2732,7 @@ mod tests {
             hover_targets: None,
             paint_state: Default::default(),
             focus_ring: None,
+            caret_rect: None,
         });
 
         assert_eq!(painted.painted_hit(6.0, 1.0), Some((over, None)));
@@ -2619,6 +2760,7 @@ mod tests {
             hover_targets: None,
             paint_state: Default::default(),
             focus_ring: None,
+            caret_rect: None,
         });
 
         assert_eq!(painted.painted_hit(8.5, 1.0), Some((id, Some(specific))));
@@ -2649,6 +2791,7 @@ mod tests {
             hover_targets: None,
             paint_state: Default::default(),
             focus_ring: None,
+            caret_rect: None,
         });
 
         assert_eq!(painted.painted_hit(0.0, 0.0), Some((id, None)));

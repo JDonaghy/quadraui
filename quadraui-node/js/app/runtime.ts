@@ -38,15 +38,182 @@
 // waiting on its own fallback poll.
 
 import type { Node, Renderable, ComponentLike } from "./nodes";
-import type { QuiAppActions, QuiShellControl, QuiAppWaker, RenderCtx, WidgetState, RunHandle } from "../index";
+import type {
+  RenderCtx,
+  WidgetState,
+  RunnableApp,
+  RunHandle,
+  QuiApp,
+  QuiAppActions,
+  QuiShellControl,
+} from "../index";
 import type { Poller, ReboundPrototypes, Watcher } from "./hotReload";
 
-import { QuiApp, run, getCurrentCtx, NATIVE_INPUT_POLL_MS } from "../index";
 import { _setCurrentMenuViews } from "./nodes";
 import * as hr from "./hotReload";
+import * as host from "./host";
 
 type AnyCallback = (...args: unknown[]) => unknown;
 type Registry = Record<string, Record<string, AnyCallback>>;
+
+// ─── The native app seam ────────────────────────────────────────────────
+//
+// `App` drives one `NativeApp` -- render/handle/tick registration, the
+// live-run surface (`startTui`/`startNative`/`step`/`stopLive`), and the
+// two companion handles (`NativeAppActions`, `NativeAppWaker`) a callback
+// reaches for dialogs/toasts and cross-thread wakes. Every call this file
+// itself makes goes through that narrow shape, never the napi-generated
+// `QuiApp` class directly, so `App`'s own internals run unmodified against
+// any implementation of it -- `@quadraui/node`'s own napi binding today
+// (wired in by `./index.ts`'s `setNativeAppFactory` call), a hand-written
+// stub in a test, or (per `quadraui/docs/WEB_GATEWAY_PROPOSAL.md` §6.3) a
+// future `quadraui-wasm` facade.
+//
+// `App`'s own public `qui`/`actions`/`shell` fields are the one exception:
+// they keep the full `QuiApp`/`QuiAppActions`/`QuiShellControl` napi types
+// (imported `type`-only above, so importing this module never loads the
+// addon) rather than these narrower interfaces, so an existing caller that
+// reaches past `App` for a method this seam doesn't name (`qui.setFocus`,
+// `qui.cellColors`, ...) keeps compiling. The one `as QuiApp` cast in the
+// constructor is the seam's only unchecked point: a stub registered through
+// `setNativeAppFactory` only has to satisfy `NativeApp`, not the full napi
+// surface, so a test (or a future `quadraui-wasm` facade) backing `App`
+// with one must stick to calling this file's own methods on `qui`/
+// `actions`/`shell`, never one of the extra napi-only ones a real binding
+// adds past this seam.
+
+/** Exactly the methods `App` calls on the app it wraps. */
+export interface NativeApp {
+  setOnShellEvent(callback: (event: unknown) => unknown): void;
+  setOnBottomPanelEvent(callback: (event: unknown) => unknown): void;
+  setRender(callback: () => unknown): void;
+  setSidebarRender(callback: () => unknown): void;
+  setBottomPanelRender(callback: () => unknown): void;
+  setTitleBarRender(callback: () => unknown): void;
+  setStatusBarRender(callback: () => unknown): void;
+  setHandler(handler: (event: unknown) => unknown): void;
+  setTickHandler(handler: () => unknown): void;
+  setStrict(strict: boolean): void;
+  setOnUnknownKey(callback: (info: unknown) => unknown): void;
+  actions(): NativeAppActions;
+  waker(): NativeAppWaker;
+  shellControl(): NativeShellControl;
+  screen(): string;
+  screenContains(needle: string): boolean;
+  step(): boolean;
+  run(maxSteps?: number): boolean;
+  pushEvent(descriptor: unknown): void;
+  pushKeyEvent(ch: number): void;
+  widgetState(id: string): WidgetState | null;
+  startTui(mouse?: boolean): void;
+  startNative(
+    title?: string,
+    appId?: string,
+    iconName?: string,
+    singleInstance?: boolean,
+    width?: number,
+    height?: number,
+  ): void;
+  stopLive(): boolean;
+  armWakeNotify(callback: () => void): void;
+  disarmWakeNotify(): void;
+}
+
+/** A `NativeApp.actions()` handle -- queued dialog/toast/overlay calls safe to make from inside a callback. */
+export interface NativeAppActions {
+  showOverlay(kind: string, descriptor: unknown, anchor?: unknown): string;
+  dismissOverlay(id: string): void;
+  setLayoutDialogContent(content: unknown): void;
+}
+
+/** A `NativeApp.waker()` handle -- delivers a value into the owning app's event stream from any thread. */
+export interface NativeAppWaker {
+  post(value: unknown): void;
+  postAfter(delayMs: number, value: unknown): void;
+}
+
+/** A `NativeApp.shellControl()` handle -- see `App.shell`'s own doc. */
+export interface NativeShellControl {
+  showPanel(id: string): void;
+  showBottomTab(id: string): void;
+  toggleSidebar(): void;
+  setSidebarVisible(visible: boolean): void;
+  toggleBottomPanel(): void;
+  setBottomPanelVisible(visible: boolean): void;
+}
+
+/**
+ * Builds a {@link NativeApp} and supplies the two app-less native calls
+ * `App` needs alongside it (`getCurrentCtx`, and a wake-driven `run` loop
+ * sized for this implementation's own input-polling story). Registered via
+ * {@link setNativeAppFactory}, or (see {@link defaultNativeAppFactory})
+ * built lazily from the napi binding the first time an `App`'s constructor
+ * needs one and none has been registered yet.
+ */
+export interface NativeAppFactory {
+  createApp(width: number, height: number, shellConfig?: Record<string, unknown>): NativeApp;
+  /** See `../index.ts`'s own `getCurrentCtx` doc. */
+  getCurrentCtx(): RenderCtx | null;
+  /** See `../index.ts`'s own `run` doc. */
+  run(app: RunnableApp, fallbackIntervalMs?: number): RunHandle;
+  /** The `fallbackIntervalMs` {@link App.runNative} passes to `run` -- see `../index.ts`'s own `NATIVE_INPUT_POLL_MS` doc for why a `startNative` session needs a tighter one than `run`'s own default. */
+  nativeInputPollMs: number;
+}
+
+let nativeAppFactory: NativeAppFactory | null = null;
+
+/**
+ * Registers the implementation every later `new App(...)`/`new ShellApp(...)`
+ * call builds on. `@quadraui/node/app`'s own entry point (`./index.ts`) calls
+ * this with the napi binding the moment it's imported, so a plain
+ * `new App(...)` keeps working exactly as before; a test (or a future
+ * `quadraui-wasm` facade) that imports this module directly, bypassing that
+ * entry point, calls this itself with a stub/alternate implementation
+ * instead -- with no napi addon ever loaded. Replaces whatever was
+ * registered before.
+ */
+export function setNativeAppFactory(factory: NativeAppFactory): void {
+  nativeAppFactory = factory;
+}
+
+/**
+ * The {@link NativeAppFactory} `requireNativeAppFactory` falls back to when
+ * nothing has called {@link setNativeAppFactory} yet -- the napi binding,
+ * loaded with a lazy `require("../index")` rather than a static import, so
+ * importing this module (directly, bypassing `./index.ts`) never loads the
+ * addon on its own; only actually constructing an `App`/`ShellApp` with no
+ * factory registered does. Mirrors `./index.ts`'s own `setNativeAppFactory`
+ * call exactly -- that module's static import just reaches the same
+ * binding eagerly, as a side effect of being imported at all, instead of
+ * this lazily. Same dynamic-`require` pattern as `./nodes.ts`'s own
+ * `chatApply`.
+ */
+function defaultNativeAppFactory(): NativeAppFactory {
+  const native = require("../index") as typeof import("../index");
+  return {
+    createApp: (width, height, shellConfig) => new native.QuiApp(width, height, shellConfig),
+    getCurrentCtx: native.getCurrentCtx,
+    run: native.run,
+    nativeInputPollMs: native.NATIVE_INPUT_POLL_MS,
+  };
+}
+
+/**
+ * Returns whichever {@link NativeAppFactory} `new App(...)`/`new
+ * ShellApp(...)` builds on: whatever {@link setNativeAppFactory} last
+ * registered, or (the first time none has been) {@link
+ * defaultNativeAppFactory}'s napi binding -- so a plain `new App(...)`, with
+ * no `@quadraui/node/app` import in sight, keeps working exactly like it did
+ * before this seam existed. A `setNativeAppFactory` call made before this
+ * runs first (a test, or a future `quadraui-wasm` facade's own entry point)
+ * still wins, and the addon is never loaded in that case.
+ */
+function requireNativeAppFactory(): NativeAppFactory {
+  if (nativeAppFactory === null) {
+    nativeAppFactory = defaultNativeAppFactory();
+  }
+  return nativeAppFactory;
+}
 
 /** Whether `value` is a promise (or any other thenable) -- the signal `App._invokeCallback`/`progress` use to tell an `async` callback's return value apart from a plain one. */
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
@@ -98,8 +265,9 @@ function raceAgainstTimeout(promises: ReadonlyArray<Promise<unknown>>, timeoutMs
  * returned `report` is what a `"message"` handler for that worker (or any
  * other source of frequent values already running on this event loop)
  * calls; it still coalesces a burst of same-tick calls to the last one,
- * delivering through `setImmediate` -- the next turn of the event loop,
- * same granularity `quadraui-py`'s own `call_soon_threadsafe` delivers at.
+ * delivering through `host.scheduleImmediate` -- the next turn of the
+ * event loop, same granularity `quadraui-py`'s own `call_soon_threadsafe`
+ * delivers at.
  *
  * `cb` may itself be `async`; a rejection it raises is reported to
  * `console.error` rather than propagated (there is nothing left on the
@@ -108,7 +276,7 @@ function raceAgainstTimeout(promises: ReadonlyArray<Promise<unknown>>, timeoutMs
  * `runTui()`/`runNative()` session re-steps and renders the value `cb`
  * just applied.
  */
-export function progress<T>(waker: QuiAppWaker, cb: (value: T) => unknown): (value: T) => void {
+export function progress<T>(waker: NativeAppWaker, cb: (value: T) => unknown): (value: T) => void {
   let pending: { value: T } | null = null;
   let scheduled = false;
 
@@ -134,7 +302,7 @@ export function progress<T>(waker: QuiAppWaker, cb: (value: T) => unknown): (val
       return;
     }
     scheduled = true;
-    setImmediate(deliver);
+    host.scheduleImmediate(deliver);
   };
 }
 type ComponentStates = Map<unknown, Record<string, unknown>>;
@@ -374,6 +542,57 @@ function isQuitKey(event: unknown): boolean {
 const QUIT_WAKE = "quadraui.app:quit";
 
 /**
+ * The `User` payload {@link App._armTickWake} schedules through
+ * `_quitWaker.postAfter` to get `_tick` called again at exactly the next
+ * due `tickInterval` boundary, rather than waiting for `AppLogic::tick`'s
+ * own idle-poll fallback (see {@link DEFAULT_TICK_INTERVAL}'s own doc) or
+ * whichever native-event batch happens to arrive first. `_handleEvent`
+ * recognizes and swallows it the same way it already does
+ * {@link QUIT_WAKE}/`hr.HOT_RELOAD_WAKE` -- it carries no payload of its
+ * own; the step it triggers calls `_tick` again regardless. Exported (like
+ * {@link PROGRESS_WAKE}) so a test can assert a scheduled wake carries it,
+ * without hardcoding the literal.
+ */
+export const TICK_WAKE = "quadraui.app:tick_wake";
+
+/**
+ * `AppOptions.tickInterval`'s own default (seconds): how often `onTick`
+ * actually runs. `QuiApp.setTickHandler`'s underlying `AppLogic::tick` fires
+ * far more often than this -- after every native-event batch, and at most
+ * once per `quadraui::runtime::IDLE_POLL_CEILING` (250ms) while idle, neither
+ * of which lands anywhere near a sub-250ms `tickInterval` on its own -- so
+ * `App._tick` both throttles those extra wakes down to this cadence and, via
+ * {@link App._armTickWake}, schedules a {@link TICK_WAKE} through
+ * `_quitWaker.postAfter` for the next due boundary, the Node-level stand-in
+ * for `Reaction::RedrawAfter`/`Backend::requestFrameIn` (neither reachable
+ * from here) that keeps a live `runTui()`/`runNative()` session on cadence
+ * instead of only the idle-poll fallback's coarser one.
+ */
+const DEFAULT_TICK_INTERVAL = 0.1;
+
+/**
+ * {@link App.showDialog}'s own fixed `layout_dialog` chrome id (passed as
+ * the `dialog.id` wire key) and `walk` path prefix: there is only ever one
+ * `showDialog`-opened dialog at a time (the same single-slot contract
+ * `confirm`/`alert` already document), so a fixed id/path, rather than one
+ * derived per call, is enough to keep every render's re-walk of
+ * `App._dialogContent` resolving the same node ids as the original
+ * `showOverlay` call that painted it.
+ */
+const DIALOG_ID = "dialog:app";
+
+/**
+ * {@link App.closeDialog}'s own dismiss id: `showOverlay`/`dismissOverlay`'s
+ * `"layout_dialog"` *kind* sentinel, not a popover's/layout-dialog's own
+ * chrome id (that id is only `showOverlay`'s *return* value, for a caller
+ * that wants to tell two of its own popovers apart -- not meaningful here,
+ * with only one `showDialog` dialog ever open at a time).
+ */
+const DIALOG_KIND = "layout_dialog";
+
+const DIALOG_PATH: ReadonlyArray<string | number> = ["dialog"];
+
+/**
  * The `User` payload `App._invokeCallback` posts once an `async` node
  * callback's returned promise settles, so a live `runTui()`/`runNative()`
  * session (driven by `../index.ts`'s own wake-driven `run`) re-steps and
@@ -413,6 +632,7 @@ const CONTAINER_EVENT_MAP: Record<
     SelectionChanged: ["on_select", (p) => [p.path]],
     SelectionSet: ["on_selection", (p) => [p.paths]],
     ContextMenuRequested: ["on_context_menu", (p) => [p.path, p.position]],
+    ScrollChanged: ["on_scroll", (p) => [p.scroll_offset]],
   },
   DataTable: {
     RowDoubleClicked: ["on_activate", (p) => [p.idx]],
@@ -423,6 +643,7 @@ const CONTAINER_EVENT_MAP: Record<
     SelectionSet: ["on_selection", (p) => [p.indices]],
     ContextMenuRequested: ["on_context_menu", (p) => [p.idx, p.position]],
     RowClicked: ["on_click", (p) => [p.idx, p.button]],
+    ScrollChanged: ["on_scroll", (p) => [p.scroll_offset]],
   },
   List: {
     SelectionChanged: ["on_select", (p) => [p.idx]],
@@ -441,6 +662,7 @@ const CONTAINER_EVENT_MAP: Record<
     SelectionSet: ["on_selection", (p) => [p.ids]],
     ContextMenuRequested: ["on_context_menu", (p) => [p.id, p.position]],
     ColumnResized: ["on_column_resized", (p) => [p.col, p.overrides]],
+    ScrollChanged: ["on_scroll", (p) => [p.scroll_offset]],
   },
   IconGrid: {
     SelectionChanged: ["on_select", (p) => [p.idx]],
@@ -451,6 +673,7 @@ const CONTAINER_EVENT_MAP: Record<
     TabClosed: ["on_close", (p) => [p.index]],
     TabActivated: ["on_activate", (p) => [p.index]],
     TabReordered: ["on_reorder", (p) => [p.from_index, p.to_index]],
+    ButtonClicked: ["on_button_click", (p) => [p.id]],
   },
   Toolbar: {
     ButtonClicked: ["on_click", (p) => [p.id, p.is_active]],
@@ -494,6 +717,45 @@ const CONTAINER_EVENT_MAP: Record<
     Scrollbar: ["on_scrollbar", (p) => [p.axis, p.fraction, p.kind, p.mods]],
     Wheel: ["on_wheel", (p) => [p.dx, p.dy, p.mods]],
   },
+  Palette: {
+    QueryChanged: ["on_query_change", (p) => [p.value]],
+    SelectionChanged: ["on_select", (p) => [p.idx]],
+    ItemConfirmed: ["on_confirm", (p) => [p.idx]],
+    ExpandToggled: ["on_toggle_expand", (p) => [p.idx, p.expanded]],
+    Closed: ["on_close", () => []],
+    KeyPressed: ["on_key", (p) => [p.key, p.modifiers]],
+  },
+  Terminal: {
+    SelectStart: ["on_select_start", (p) => [p.row, p.col]],
+    SelectExtend: ["on_select_extend", (p) => [p.row, p.col]],
+    SelectEnd: ["on_select_end", () => []],
+    Scroll: ["on_scroll", (p) => [p.delta]],
+  },
+  Chart: {
+    DataPointHovered: ["on_hover", (p) => [p.point ?? null]],
+    Clicked: ["on_click", () => []],
+    DataPointClicked: ["on_point_click", (p) => [p.series_idx, p.data_idx]],
+    LegendClicked: ["on_legend_click", (p) => [p.series_idx]],
+  },
+  DiffView: {
+    Scrolled: ["on_scroll", (p) => [p.scroll_offset]],
+    PaneFocused: ["on_pane_focus", (p) => [p.pane]],
+  },
+};
+
+/**
+ * Maps a `CommandCenterTarget` (the flat `{CommandCenterActivated: {widget:
+ * .., target: ..}}` event's own `target`) to the callback name
+ * {@link CommandCenter}'s own `onBack`/`onForward`/`onSearch` option
+ * documents -- see `_dispatch`'s own handling, right beside the
+ * `ButtonActivated` case this event shape otherwise matches (flat, not
+ * wrapped under a container key, since `UiEvent::CommandCenterActivated`
+ * carries no sub-event enum of its own to key {@link CONTAINER_EVENT_MAP} by).
+ */
+const COMMAND_CENTER_TARGET_CALLBACK: Record<string, string> = {
+  Back: "on_back",
+  Forward: "on_forward",
+  Search: "on_search",
 };
 
 /**
@@ -531,6 +793,8 @@ const FORM_FIELD_EVENT_MAP: Record<string, [string, (payload: Record<string, unk
   ComboBoxHighlightChanged: ["on_highlight_change", (p) => [p.index]],
   ComboBoxCommitted: ["on_commit", (p) => [p.value]],
   ComboBoxCancelled: ["on_cancel", () => []],
+  NumberChanged: ["on_change", (p) => [p.value]],
+  RadioChanged: ["on_change", (p) => [p.selected]],
 };
 
 /**
@@ -579,6 +843,30 @@ export interface AppOptions {
    * the app running.
    */
   onEvent?(event: unknown): boolean | void;
+  /**
+   * Runs on the main thread -- between frames, never overlapping a node
+   * callback's own dispatch -- at most once every {@link tickInterval}
+   * seconds (default {@link DEFAULT_TICK_INTERVAL}, 100ms); a mutation it
+   * makes is already visible by the time it returns, the same
+   * "no explicit redraw call needed" guarantee any other callback here
+   * gets. It is the hook time-driven state -- a toast's countdown, an
+   * export's progress bar, a spinner's frame -- animates through, instead
+   * of jumping straight to its end state with no frames in between. Driven
+   * the same way under `runTui()`/`runNative()` and a headless
+   * `step()`/`run()` loop -- a live session is kept on `tickInterval`'s own
+   * cadence by {@link App._armTickWake} (see {@link TICK_WAKE}'s own doc),
+   * not just whatever cadence `AppLogic::tick`'s idle-poll fallback happens
+   * to run at, so a sub-250ms `tickInterval` is actually honoured rather
+   * than rounded up to that ceiling. `quadraui.testing.Harness.tick(n)`
+   * advances this app's own virtual clock by `n` intervals for a
+   * deterministic headless test, with no real sleep (and no `TICK_WAKE`
+   * scheduled, since nothing needs to actually wait for one). Call
+   * {@link App.quit} from inside it to end the run, the same as from any
+   * other callback here -- its own return value is ignored.
+   */
+  onTick?(): unknown;
+  /** How often, in seconds, {@link onTick} actually runs. Defaults to {@link DEFAULT_TICK_INTERVAL} (100ms); ignored when `onTick` is omitted. */
+  tickInterval?: number;
   /**
    * `q` or Escape quit unless the focused widget takes the key, and Ctrl-C
    * quits unless a focused text field takes it. `false` turns all three
@@ -647,19 +935,29 @@ export interface HotReloadOptions {
 }
 
 /**
- * A `QuiApp` driven by a `view()` callback returning `Node`/`Component`
- * trees, with events dispatched to the `on*` callbacks those trees
- * carried on their last render rather than a hand-written `handle`.
+ * A {@link NativeApp} driven by a `view()` callback returning `Node`/
+ * `Component` trees, with events dispatched to the `on*` callbacks those
+ * trees carried on their last render rather than a hand-written `handle`.
  */
 export class App {
-  qui: InstanceType<typeof QuiApp>;
   /**
-   * A `QuiAppActions` handle, shared with every render/event/tick callback
-   * -- the sanctioned way to open a dialog/toast/context menu/... from
-   * inside one instead of calling the matching `qui` method directly (that
-   * would raise `ReentrantCallError` mid-dispatch); see `../index.ts`'s own
-   * facade doc for the full restricted-method list. `confirm`/`alert` queue
-   * through this rather than `qui` for exactly that reason.
+   * The app this wraps. Typed as the full napi {@link QuiApp} (not the
+   * narrower {@link NativeApp} this file's own internals drive it
+   * through -- see "The native app seam" above) so existing code reaching
+   * past `App` for a method this seam doesn't name (`qui.setFocus`,
+   * `qui.cellColors`, `qui.queueDialogEvents`, ...) keeps compiling.
+   */
+  qui: QuiApp;
+  /**
+   * A {@link QuiAppActions} handle, shared with every render/event/tick
+   * callback -- the sanctioned way to open a dialog/toast/context menu/...
+   * from inside one instead of calling the matching `qui` method directly
+   * (that would raise `ReentrantCallError` mid-dispatch); see
+   * `../index.ts`'s own facade doc for the full restricted-method list.
+   * `confirm`/`alert` queue through this rather than `qui` for exactly
+   * that reason. Typed as the full napi type for the same reason {@link qui}
+   * is, even though this file's own internals only ever call the
+   * {@link NativeAppActions} subset of it.
    */
   actions: QuiAppActions;
   /**
@@ -683,6 +981,12 @@ export class App {
    */
   private _pendingDialogResolve: ((id: string) => void) | null = null;
   /**
+   * The content tree {@link showDialog} last opened, or `null` when no
+   * `showDialog`-opened dialog is currently open -- see that method's own
+   * doc for why `_renderOnce` re-walks it every render.
+   */
+  private _dialogContent: Renderable = null;
+  /**
    * The promise an `async` node callback (`onClick`, `onActivate`, ...)
    * returned, for every one still outstanding -- see
    * {@link _invokeCallback}'s own doc. {@link drain} waits on exactly
@@ -704,18 +1008,34 @@ export class App {
    * Changes the shell from app code: show/hide/toggle the sidebar and bottom
    * panel, switch the sidebar panel or bottom-panel tab. Present on a
    * {@link ShellApp}; every call only queues, so it is safe from any callback,
-   * and takes effect at the shell's next event or tick.
+   * and takes effect at the shell's next event or tick. Typed as the full
+   * napi {@link QuiShellControl}, for the same reason {@link qui} is.
    */
   shell?: QuiShellControl;
   /** Wire of the shell regions staged by the latest main render, handed to the native side right after it. */
   private _sidebarWire: unknown = null;
   private _bottomPanelWire: unknown = null;
   private _onEvent: ((event: unknown) => boolean | void) | undefined;
+  private _onTick: (() => unknown) | undefined;
+  private _tickIntervalMs: number;
+  /**
+   * `undefined` until `_tick` first runs `onTick` (or `setTestClockMs`
+   * resets it -- see that method's own doc): the first tick is always due,
+   * so there is no "elapsed since never" case to special-case past this
+   * sentinel.
+   */
+  private _lastTickMs: number | undefined;
+  /** `undefined` means "read the real wall clock" (`Date.now`); set by `setTestClockMs` for a deterministic headless test. */
+  private _testClockMs: number | undefined;
+  /** Whether a {@link TICK_WAKE} is currently outstanding -- see {@link _armTickWake}'s own doc for why at most one is ever scheduled. */
+  private _tickWakeArmed = false;
   private _quitKeys: boolean;
   private _quitRequested = false;
   private _dispatching = false;
   private _live = false;
-  private _quitWaker: { post(value: unknown): void };
+  private _quitWaker: NativeAppWaker;
+  /** The {@link NativeAppFactory} this app was built from -- `_renderOnce`'s own `getCurrentCtx` call and `runTui`/`runNative`'s own `run` call go through this rather than a module-level import, so this file depends on no concrete implementation at all. */
+  private _native: NativeAppFactory;
   private _watcher: Watcher | null = null;
   private _poller: Poller | null = null;
   private _onReload: ((app: App) => void) | undefined;
@@ -737,8 +1057,17 @@ export class App {
         : [80, 24, widthOrOptions];
     this._view = options.view;
     this._onEvent = options.onEvent;
+    this._onTick = options.onTick;
+    this._tickIntervalMs = Math.max(options.tickInterval ?? DEFAULT_TICK_INTERVAL, 0) * 1000;
     this._quitKeys = options.quitKeys ?? true;
-    this.qui = new QuiApp(width, rows, options.shell?.config);
+    this._native = requireNativeAppFactory();
+    // Only this file's own `NativeApp` seam is guaranteed by
+    // `NativeAppFactory.createApp` -- a stub registered through
+    // `setNativeAppFactory` satisfies no more than that. The cast to the
+    // full napi `QuiApp` type is this seam's one unchecked point; see "The
+    // native app seam" above for why `qui`'s own declared type is the
+    // wider one regardless.
+    this.qui = this._native.createApp(width, rows, options.shell?.config) as QuiApp;
     if (options.shell?.onShellEvent !== undefined) {
       const onShellEvent = options.shell.onShellEvent;
       this.qui.setOnShellEvent((event: unknown) => onShellEvent(event));
@@ -768,6 +1097,9 @@ export class App {
       this.shell = this.qui.shellControl();
     }
     this.qui.setHandler((event: unknown) => this._handle(event));
+    if (this._onTick !== undefined) {
+      this.qui.setTickHandler(() => this._tick());
+    }
     if (options.strict !== undefined) {
       this.qui.setStrict(options.strict);
     }
@@ -799,6 +1131,25 @@ export class App {
    */
   setOnEvent(onEvent: ((event: unknown) => boolean | void) | undefined): void {
     this._onEvent = onEvent;
+  }
+
+  /**
+   * `tickInterval` (the constructor option) converted to milliseconds --
+   * the interval `_tick` throttles `onTick` to. `quadraui/testing`'s own
+   * `Harness.tick`'s sanctioned way to read it, instead of reading the
+   * private `_tickIntervalMs` field directly.
+   */
+  get tickIntervalMs(): number {
+    return this._tickIntervalMs;
+  }
+
+  /**
+   * Whether this app was constructed with `onTick` set. `quadraui/testing`'s
+   * own `Harness.tick`'s sanctioned way to check, instead of reading the
+   * private `_onTick` field directly.
+   */
+  get hasOnTick(): boolean {
+    return this._onTick !== undefined;
   }
 
   /**
@@ -840,6 +1191,19 @@ export class App {
     severity?: DialogSeverity,
   ): Promise<string> {
     return new Promise<string>((resolve) => {
+      // `open_message_dialog` (what `showOverlay("message_dialog", ...)`
+      // queues) closes an open `showDialog` layout dialog on the engine
+      // side already -- see `InteractionEngine::open_message_dialog`'s own
+      // doc -- but has no way to tell this layer that happened. Clearing
+      // it here, rather than only when a layout dialog resolves on its
+      // own, keeps `_dialogContent`/`closeDialog`'s own guard in sync with
+      // what is actually open: without this, `_renderOnce` would keep
+      // re-walking the now-closed layout dialog's content forever (so its
+      // callbacks and component state never get released), and a later
+      // `closeDialog()` call would pass that stale not-null check and
+      // clear *this* `confirm`/`alert` call's own `_pendingDialogResolve`
+      // instead of no-op'ing -- silently dropping its promise.
+      this._dialogContent = null;
       this._pendingDialogResolve = resolve;
       const descriptor: Record<string, unknown> = { title, body, buttons };
       if (severity !== undefined) {
@@ -867,6 +1231,118 @@ export class App {
       [{ id, label: options.label ?? "OK", is_default: true, is_cancel: true }],
       options.severity,
     );
+  }
+
+  /**
+   * Opens `content` -- any `Node`/`ComponentLike` tree, typically a
+   * `Form` -- as a modal dialog (`showOverlay("layout_dialog", ...)`
+   * under the hood): the same focus trap, Tab/Shift-Tab cycling among
+   * `content`'s own stops and the dialog's buttons, and Escape/
+   * default-button behaviour `confirm`/`alert` already give a fixed
+   * message, with `content` painted into the dialog's own body instead.
+   *
+   * `content` goes through the same `walk` pass as the main tree, both
+   * right now (to build the wire this opens the overlay with) and on
+   * every later render (see `_renderOnce`'s own dialog-content branch),
+   * so a typed node's own callbacks -- a `Form` field's `onChange`, a
+   * footer `Button`'s `onClick` -- are registered and dispatched exactly
+   * like one in the main tree, for as long as the dialog stays open.
+   * Each of those later renders also pushes its freshly-walked wire onto
+   * what is actually painted (via `setLayoutDialogContent`), so `content`
+   * can be a closure over mutable app/component state -- a radio choice
+   * that changes a default, a validation error line, a Save button
+   * disabled until a field is valid -- and the dialog repaints it like
+   * any other render output, not just a static snapshot taken at this
+   * call.
+   *
+   * `options.buttons` are the dialog chrome's own row, `confirm`'s own
+   * shape (`id`/`label`/`is_default`/`is_cancel`): a click, or
+   * Enter/Escape activating the default/cancel one, closes the dialog
+   * and calls `options.onClose(buttonId)`. `content` supplying its own
+   * footer `Button`s (e.g. a `Form`'s own Save/Cancel row) can omit
+   * `buttons` and call `closeDialog()` from one of those instead.
+   *
+   * Shares `confirm`/`alert`'s single-dialog-at-a-time slot: opening
+   * this while `confirm`/`alert`'s dialog (or an earlier `showDialog`
+   * call's) is still open replaces it silently, abandoning whatever
+   * promise/`onClose` the earlier call was waiting on -- the same
+   * "replaces any dialog already open" behaviour
+   * `showOverlay("layout_dialog", ...)` itself documents.
+   *
+   * `options.width` is the dialog box's full width and `options.height`
+   * is the content slot's own height (the title/button chrome comes on
+   * top), in the host's own units (cells on a terminal, pixels
+   * elsewhere). Give both or neither: neither takes the viewport-relative
+   * default (half the width, clamped to 30..64 characters, and a third of
+   * the height), and one alone throws a `RangeError`.
+   */
+  showDialog(
+    content: Renderable,
+    options: {
+      title: string;
+      buttons?: ReadonlyArray<DialogButton>;
+      onClose?: (id: string) => unknown;
+      width?: number;
+      height?: number;
+    },
+  ): void {
+    const { width, height } = options;
+    if ((width === undefined || width === null) !== (height === undefined || height === null)) {
+      throw new RangeError("showDialog: pass width and height together, or neither");
+    }
+    this._dialogContent = content;
+    const descriptor: Record<string, unknown> = {
+      dialog: { id: DIALOG_ID, title: options.title, buttons: options.buttons ?? [] },
+      content: this._buildDialogWire(content),
+    };
+    const onClose = options.onClose;
+    this._pendingDialogResolve = (buttonId: string): void => {
+      this._dialogContent = null;
+      if (onClose !== undefined) {
+        this._invokeCallback(onClose as AnyCallback, buttonId);
+      }
+    };
+    const size = width === undefined || width === null ? null : { width, height };
+    this.actions.showOverlay("layout_dialog", descriptor, size);
+  }
+
+  /**
+   * Closes a dialog opened by `showDialog`, without calling `onClose` --
+   * the imperative counterpart to a click on one of its own `buttons`
+   * (which does call it). A no-op if no `showDialog`-opened dialog is
+   * currently open (including one `confirm`/`alert` opened instead).
+   * Queues through `actions`, so it is safe to call from inside a node
+   * callback (`content`'s own footer `Button`, say) as well as from
+   * top-level script code.
+   */
+  closeDialog(): void {
+    if (this._dialogContent === null || this._dialogContent === undefined) {
+      return;
+    }
+    this._dialogContent = null;
+    this._pendingDialogResolve = null;
+    this.actions.dismissOverlay(DIALOG_KIND);
+  }
+
+  /**
+   * `showDialog`'s own one-shot `walk` of `content`: builds the wire
+   * tree its `showOverlay` call opens the dialog with, and registers
+   * `content`'s callbacks into `_registry` immediately -- not just at
+   * the next `_renderOnce` -- so an event dispatched before that next
+   * render (`showDialog` called from top-level script code, with no
+   * render having happened yet) still finds them. Any `ComponentLike`
+   * state this walk creates is thrown away rather than merged into
+   * `_componentStates`: the next `_renderOnce` walks the same `content`
+   * value again (see its own dialog-content branch) and creates the
+   * real, persisted slot then, identically, since nothing can have
+   * mutated it in between.
+   */
+  private _buildDialogWire(content: Renderable): unknown {
+    const registry: Registry = {};
+    const throwawayStates: ComponentStates = new Map();
+    const wire = walk(content, DIALOG_PATH, registry, this._componentStates, throwawayStates, false);
+    Object.assign(this._registry, registry);
+    return wire;
   }
 
   // --- hot reload -----------------------------------------------------------
@@ -1085,7 +1561,7 @@ export class App {
       // `qui.setRender(() => this._render())`, so the cast below is safe
       // -- see `RenderCtx`'s own doc (`../index.ts`) for the staleness
       // contract past that point.
-      const ctx = getCurrentCtx() as RenderCtx;
+      const ctx = this._native.getCurrentCtx() as RenderCtx;
       _setCurrentMenuViews(this._menuViews);
       try {
         wire = walk(this._view(ctx), [], registry, this._componentStates, newStates, migrate);
@@ -1110,6 +1586,21 @@ export class App {
           this._statusBarWire = stampVersion(
             walk(this._statusBarView(ctx), ["status"], registry, this._componentStates, newStates, migrate),
           );
+        }
+        // A `showDialog`-opened dialog's own content: re-walked every
+        // render (not just once, at `showDialog`'s own call) so its
+        // callbacks stay in `registry` -- which fully replaces
+        // `_registry` below -- for as long as the dialog stays open. The
+        // freshly-walked wire is also pushed onto the engine's own
+        // painted copy of the dialog, via `setLayoutDialogContent`
+        // (applied immediately, before this frame paints, not deferred to
+        // the next dispatch like every other action `actions` queues --
+        // see its own doc), so a `Form` field's live value, a validation
+        // error line, or a Save button this render call just disabled
+        // actually shows up.
+        if (this._dialogContent !== null && this._dialogContent !== undefined) {
+          const dialogWire = walk(this._dialogContent, DIALOG_PATH, registry, this._componentStates, newStates, migrate);
+          this.actions.setLayoutDialogContent(dialogWire);
         }
       } finally {
         _setCurrentMenuViews(null);
@@ -1140,6 +1631,111 @@ export class App {
     return this._quitRequested ? false : undefined;
   }
 
+  private _now(): number {
+    // The clock `_tick`'s own `tickInterval` throttle reads: the real wall
+    // clock (`Date.now`), or `_testClockMs` once `setTestClockMs` has
+    // pinned one -- kept separate from `quadraui_binding_core::BindingHost`'s
+    // own hover-tooltip clock (there is no JS-side access to that one
+    // anyway), since this throttle has nothing to do with that one and a
+    // test driving both independently must be able to set them to
+    // different values.
+    return this._testClockMs ?? Date.now();
+  }
+
+  /**
+   * Pins the clock `_tick`'s own `tickInterval` throttle reads to `ms`, for
+   * a deterministic headless test -- `quadraui.testing.Harness.tick` is the
+   * usual caller, not this directly. `undefined` reverts to the real wall
+   * clock (as if this had never been called).
+   *
+   * Resets `_lastTickMs` (the throttle's own "last ran at" anchor) the
+   * first time this call actually switches which clock domain is active --
+   * real wall-clock milliseconds and a test's own small, app-chosen values
+   * are not comparable, so whatever the throttle last recorded in one
+   * domain means nothing in the other; without this reset, a test's first
+   * `setTestClockMs` call after any real tick had already run could read
+   * as a large *negative* elapsed time and leave `onTick` permanently "not
+   * due". A later call that stays in the same domain (test-to-test, as
+   * every `Harness.tick` call after the first one does) does not reset it,
+   * so the throttle still enforces `tickInterval` between two test-clock
+   * values exactly like it does between two real ones.
+   */
+  setTestClockMs(ms: number | undefined): void {
+    const wasTestClock = this._testClockMs !== undefined;
+    this._testClockMs = ms;
+    if (wasTestClock !== (ms !== undefined)) {
+      this._lastTickMs = undefined;
+    }
+  }
+
+  /**
+   * `QuiApp`'s tick handler: runs `onTick` (through `_invokeCallback` like
+   * any other node callback here, so a `Promise`-returning `onTick` is
+   * scheduled the same way) at most once every `tickInterval`, then
+   * answers the same `false`-ends-the-run/`undefined`-keeps-going contract
+   * `_handle` does -- `onTick`'s own return value is ignored; call `quit()`
+   * from inside it instead.
+   *
+   * `AppLogic::tick` fires far more often than `tickInterval` on its own
+   * (every native-event batch, and at most once every backend's idle-poll
+   * ceiling while idle -- see `quadraui::AppLogic::tick`'s own doc), so
+   * this throttles those extra wakes rather than running `onTick` on each
+   * one; the ones it skips still repaint, since a render callback is
+   * always registered on `this.qui` and every `AppLogic::tick` return is
+   * promoted to a redraw once one is. Past that throttle, {@link _armTickWake}
+   * schedules a {@link TICK_WAKE} for the next due boundary, so a live
+   * session is actually woken again at `tickInterval`'s own cadence instead
+   * of only whenever the next native-event batch or idle-poll fallback
+   * happens to call this again -- see that method's own doc.
+   */
+  private _tick(): false | undefined {
+    if (this._onTick !== undefined) {
+      const now = this._now();
+      const due = this._lastTickMs === undefined || now - this._lastTickMs >= this._tickIntervalMs;
+      let remainingMs: number;
+      if (due) {
+        this._lastTickMs = now;
+        this._tickWakeArmed = false;
+        this._dispatching = true;
+        try {
+          this._invokeCallback(this._onTick);
+        } finally {
+          this._dispatching = false;
+        }
+        remainingMs = this._tickIntervalMs;
+      } else {
+        remainingMs = this._tickIntervalMs - (now - (this._lastTickMs as number));
+      }
+      // Not armed once `quit()` already ended the run from inside `onTick`
+      // -- nothing is left to wake for another tick.
+      if (!this._quitRequested) {
+        this._armTickWake(remainingMs);
+      }
+    }
+    return this._quitRequested ? false : undefined;
+  }
+
+  /**
+   * Schedules one {@link TICK_WAKE} via `_quitWaker.postAfter`, `remainingMs`
+   * from now, unless one is already outstanding ({@link _tickWakeArmed}) or
+   * `_testClockMs` is pinned -- `Harness.tick` already drives `_tick`
+   * deterministically, by advancing that clock and stepping by hand, with
+   * no real wait to schedule.
+   *
+   * At most one `TICK_WAKE` is ever outstanding: `_tick` clears
+   * `_tickWakeArmed` only when a due run actually happens, so a burst of
+   * early calls (a fast mouse move also calls `tick` -- see `_tick`'s own
+   * doc) between one due run and the next don't each schedule their own
+   * redundant timer racing to deliver the same wake.
+   */
+  private _armTickWake(remainingMs: number): void {
+    if (this._testClockMs !== undefined || this._tickWakeArmed || this._tickIntervalMs <= 0) {
+      return;
+    }
+    this._tickWakeArmed = true;
+    this._quitWaker.postAfter(Math.max(Math.trunc(remainingMs), 1), TICK_WAKE);
+  }
+
   private _handleEvent(event: unknown): void {
     if (typeof event === "object" && event !== null && (event as Record<string, unknown>).User === QUIT_WAKE) {
       this._quitRequested = true;
@@ -1158,11 +1754,14 @@ export class App {
       typeof event === "object" &&
       event !== null &&
       ((event as Record<string, unknown>).User === ASYNC_CALLBACK_WAKE ||
-        (event as Record<string, unknown>).User === PROGRESS_WAKE)
+        (event as Record<string, unknown>).User === PROGRESS_WAKE ||
+        (event as Record<string, unknown>).User === TICK_WAKE)
     ) {
       // Carries no payload of its own -- `_handle`'s own caller (`step`)
       // already re-rendered by the time this runs, same as every other
-      // event; nothing further to do with it here.
+      // event (and, for `TICK_WAKE`, calls `_tick` again right after this,
+      // the same "after every native-event batch" cadence that runs it
+      // anyway); nothing further to do with it here.
       return;
     }
     if (typeof event === "object" && event !== null && "FocusChanged" in (event as object)) {
@@ -1364,6 +1963,21 @@ export class App {
       return false;
     }
 
+    // A `CommandCenter`'s back arrow, forward arrow or search box was
+    // pressed -- flat, like `ButtonActivated` above, since
+    // `UiEvent::CommandCenterActivated` carries no sub-event enum of its
+    // own for `CONTAINER_EVENT_MAP` to key by.
+    if ("CommandCenterActivated" in obj) {
+      const payload = obj.CommandCenterActivated as { widget: string; target: string };
+      const callbackName = COMMAND_CENTER_TARGET_CALLBACK[payload.target];
+      const callback = callbackName !== undefined ? this._registry[payload.widget]?.[callbackName] : undefined;
+      if (callback !== undefined) {
+        this._invokeCallback(callback);
+        return true;
+      }
+      return false;
+    }
+
     if ("Form" in obj) {
       if (this._dispatchButtonClicked(obj)) {
         return true;
@@ -1431,6 +2045,24 @@ export class App {
       const callback = this._registry[payload.id]?.on_rows_requested;
       if (callback !== undefined) {
         this._invokeCallback(callback, payload.start, payload.count);
+        return true;
+      }
+      return false;
+    }
+
+    // A widget whose own event enum has no dedicated scroll variant
+    // (`List`, `IconGrid`, a `Scroll`) reports a wheel notch, scrollbar
+    // drag/track click, or a selection move into view through this flat,
+    // generic `UiEvent::ScrollOffsetChanged` instead -- keyed by the
+    // payload's own `widget` id, like `RowsRequested` above. `Table`'s and
+    // `Tree`'s own `ScrollChanged` claim the same gesture first, through
+    // `CONTAINER_EVENT_MAP`, so this is only ever reached for a widget with
+    // no typed scroll event of its own.
+    if ("ScrollOffsetChanged" in obj) {
+      const payload = obj.ScrollOffsetChanged as { widget: string; new_offset: number };
+      const callback = this._registry[payload.widget]?.on_scroll;
+      if (callback !== undefined) {
+        this._invokeCallback(callback, payload.new_offset);
         return true;
       }
       return false;
@@ -1515,33 +2147,55 @@ export class App {
     this._live = true;
   }
 
-  startNative(title?: string, appId?: string, iconName?: string, singleInstance?: boolean): void {
-    this.qui.startNative(title, appId, iconName, singleInstance);
+  /**
+   * Opens a real native window. `width`/`height` are validated -- pass
+   * both or neither (one alone raises `InvalidDimensionsError`) -- and
+   * applied as the window's initial size on every native runner (GTK,
+   * macOS, win); a zero in either keeps the runner's default size.
+   */
+  startNative(
+    title?: string,
+    appId?: string,
+    iconName?: string,
+    singleInstance?: boolean,
+    width?: number,
+    height?: number,
+  ): void {
+    this.qui.startNative(title, appId, iconName, singleInstance, width, height);
     this._live = true;
   }
 
   /**
-   * Starts a real-terminal session and drives it wake-driven via
-   * `../index.ts`'s own `run` helper, returning the stop handle it returns.
-   * Non-blocking, unlike `quadraui-py`'s own `run_tui` -- Node's run loop is
-   * cooperative, not something a library call should block synchronously
-   * on; the caller's own script keeps running (and the process stays
-   * alive) for as long as `run`'s wake-driven loop has work, until the
-   * handler quits the app or the returned handle's `stop()` is called.
+   * Starts a real-terminal session and drives it wake-driven via this
+   * app's own {@link NativeAppFactory}'s `run` helper, returning the stop
+   * handle it returns. Non-blocking, unlike `quadraui-py`'s own `run_tui`
+   * -- Node's run loop is cooperative, not something a library call
+   * should block synchronously on; the caller's own script keeps running
+   * (and the process stays alive) for as long as `run`'s wake-driven loop
+   * has work, until the handler quits the app or the returned handle's
+   * `stop()` is called.
    */
   runTui(mouse?: boolean): RunHandle {
     this.startTui(mouse);
-    return run(this);
+    return this._native.run(this);
   }
 
   /**
    * `runTui`'s `startNative` counterpart -- same non-blocking, wake-driven
-   * loop, but polled at {@link NATIVE_INPUT_POLL_MS} since native input
-   * arrives only on that fallback timer.
+   * loop, but polled at {@link NativeAppFactory.nativeInputPollMs} since
+   * native input arrives only on that fallback timer. `width`/`height` are
+   * {@link startNative}'s initial window size.
    */
-  runNative(title?: string, appId?: string, iconName?: string, singleInstance?: boolean): RunHandle {
-    this.startNative(title, appId, iconName, singleInstance);
-    return run(this, NATIVE_INPUT_POLL_MS);
+  runNative(
+    title?: string,
+    appId?: string,
+    iconName?: string,
+    singleInstance?: boolean,
+    width?: number,
+    height?: number,
+  ): RunHandle {
+    this.startNative(title, appId, iconName, singleInstance, width, height);
+    return this._native.run(this, this._native.nativeInputPollMs);
   }
 
   /**

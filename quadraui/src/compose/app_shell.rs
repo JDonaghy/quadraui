@@ -35,7 +35,9 @@ use crate::primitives::activity_bar::{
     ActivityBar, ActivityBarAction, ActivityBarPrimitiveLayout, ActivityBarState, ActivityItem,
 };
 use crate::primitives::split::{sash_paint_rect, SplitDirection};
-use crate::primitives::status_bar::{StatusBar, StatusBarPrimitiveLayout, StatusBarSegment};
+use crate::primitives::status_bar::{
+    StatusBar, StatusBarPrimitiveLayout, StatusBarSegment, StatusBarState,
+};
 use crate::types::{Color, Icon, Modifiers, WidgetId};
 #[cfg(feature = "tui")]
 use crate::CellSurface;
@@ -273,6 +275,45 @@ impl ShellLayout {
         .max(1.0);
         Rect::new(main.x, main.y, main.width, (main.height - grip).max(0.0))
     }
+
+    /// [`Self::title_bar_bounds`] with its leading edge carved past
+    /// `backend`'s own [`Backend::titlebar_control_inset`] plus
+    /// `leading_padding_px` of extra breathing room — the rect an app's
+    /// title-bar content (a label, a button row) should paint into
+    /// instead of hand-measuring a spacer to dodge macOS's native
+    /// traffic-light cluster. `None` when there is no title bar.
+    ///
+    /// `leading_padding_px` is typically
+    /// [`ShellConfig::title_bar_leading_padding_px`]/
+    /// [`ShellView::title_bar_leading_padding_px`] — the same value the
+    /// host configured the shell with, so the carve this app-facing
+    /// method applies matches the one
+    /// [`crate::shell_adapter::ShellAdapter`] already filled behind with
+    /// [`crate::Theme::title_bar_band_fill`] before calling
+    /// [`crate::shell::ShellApp::render_content`].
+    ///
+    /// A no-op (returns [`Self::title_bar_bounds`] untouched) when
+    /// `leading_padding_px` is `0.0` on every backend whose
+    /// [`Backend::titlebar_control_inset`] carries no real extent in this
+    /// band: an empty inset (every backend but macOS), or a non-empty
+    /// but zero-height one (macOS with
+    /// [`crate::shell::ShellConfig::client_side_titlebar`] left at its
+    /// `false` default, where the traffic-light cluster sits in AppKit's
+    /// own native strip, not over `title_bar_bounds` — see
+    /// [`carve_title_bar_leading`](shell_layout::carve_title_bar_leading)'s
+    /// own doc).
+    pub fn title_bar_content_bounds(
+        &self,
+        backend: &dyn Backend,
+        leading_padding_px: f32,
+    ) -> Option<Rect> {
+        let tb = self.title_bar_bounds?;
+        Some(shell_layout::carve_title_bar_leading(
+            tb,
+            backend.titlebar_control_inset(),
+            leading_padding_px,
+        ))
+    }
 }
 
 // ── ShellView ────────────────────────────────────────────────────────
@@ -356,6 +397,10 @@ pub struct ShellView {
     /// Fixed-pixel floor under the title bar height: the resolved height
     /// is `max(title_bar_height_lh * line_height, title_bar_min_px)`.
     pub title_bar_min_px: Option<f32>,
+    /// Extra breathing room, in pixels, reserved on the leading edge of
+    /// the title bar beyond [`crate::Backend::titlebar_control_inset`]'s
+    /// own extent. `0.0` by default — see [`Self::with_title_bar_leading_padding_px`].
+    pub title_bar_leading_padding_px: f32,
     /// Whether a bottom panel slot is reserved under the main column.
     pub has_bottom_panel: bool,
     /// Bottom panel height in line-height multiples.
@@ -691,6 +736,16 @@ impl ShellView {
     /// even after a user shrinks `settings.font_size` at runtime
     pub fn with_title_bar_min_px(mut self, min_px: f32) -> Self {
         self.title_bar_min_px = Some(min_px);
+        self
+    }
+
+    /// Set [`Self::title_bar_leading_padding_px`] — extra breathing room
+    /// beyond [`crate::Backend::titlebar_control_inset`]'s own extent, on
+    /// the title bar's leading edge. `0.0` (the default) leaves
+    /// [`ShellLayout::title_bar_content_bounds`] carving exactly the
+    /// control inset, with no extra gap.
+    pub fn with_title_bar_leading_padding_px(mut self, padding_px: f32) -> Self {
+        self.title_bar_leading_padding_px = padding_px;
         self
     }
 
@@ -1430,6 +1485,12 @@ fn record_children(layout: &ShellViewLayout) {
         hover_targets: None,
         paint_state: Default::default(),
         focus_ring: Interactive::focus_ring(bar, &layout.activity).resolve(layout.activity.area),
+        // Neither bar reports a caret, so the state passed here never
+        // matters — `ActivityBarState::default()` keeps this call aligned
+        // with `Interactive::caret_rect`'s signature without threading the
+        // bar's real persisted state through just for this.
+        caret_rect: Interactive::caret_rect(bar, &ActivityBarState::default(), &layout.activity)
+            .map(|r| translate(r, layout.activity.area)),
     });
     if let Some((header, header_layout)) = &layout.sidebar_header {
         crate::primitive::record_painted_widget(crate::primitive::PaintedWidget {
@@ -1443,6 +1504,8 @@ fn record_children(layout: &ShellViewLayout) {
             hover_targets: None,
             paint_state: Default::default(),
             focus_ring: Interactive::focus_ring(header, header_layout).resolve(header_layout.area),
+            caret_rect: Interactive::caret_rect(header, &StatusBarState::default(), header_layout)
+                .map(|r| translate(r, header_layout.area)),
         });
     }
 }
@@ -1508,6 +1571,7 @@ impl ShellView {
             has_title_bar: false,
             title_bar_height_lh: 1.5,
             title_bar_min_px: None,
+            title_bar_leading_padding_px: 0.0,
             has_bottom_panel: false,
             bottom_panel_height_lh: 10.0,
             min_bottom_panel_height_lh: 3.0,
@@ -2448,6 +2512,20 @@ mod tests {
         let s = shell().with_title_bar(1.5).with_title_bar_min_px(34.0);
         let h = s.shell_layout(area(), 6.0).title_bar_bounds.unwrap().height;
         assert_eq!(h, 34.0);
+    }
+
+    /// A fresh `ShellView` leaves no extra leading padding.
+    #[test]
+    fn title_bar_leading_padding_px_defaults_to_zero() {
+        assert_eq!(shell().title_bar_leading_padding_px, 0.0);
+    }
+
+    /// `with_title_bar_leading_padding_px` stores the value for
+    /// `ShellAdapter::render` to read when painting the band fill.
+    #[test]
+    fn with_title_bar_leading_padding_px_sets_the_field() {
+        let s = shell().with_title_bar_leading_padding_px(12.0);
+        assert_eq!(s.title_bar_leading_padding_px, 12.0);
     }
 
     /// On a cell grid (`line_height <= 1.0`, TUI's architecture), the three
@@ -3692,6 +3770,48 @@ mod tests {
         assert_eq!(tb.y, 0.0);
         assert_eq!(tb.x, 0.0);
         assert_eq!(tb.width, area().width);
+    }
+
+    /// No title bar at all — `title_bar_content_bounds` is `None`, the
+    /// same `Option` shape as `title_bar_bounds` itself.
+    #[test]
+    #[cfg(feature = "tui")]
+    fn title_bar_content_bounds_is_none_without_a_title_bar() {
+        let s = shell();
+        let l = s.shell_layout(area(), 1.0);
+        let backend = crate::tui::TuiBackend::new();
+        assert!(l.title_bar_content_bounds(&backend, 0.0).is_none());
+    }
+
+    /// A backend reporting an empty `titlebar_control_inset` (every
+    /// backend but macOS's client-side titlebar — TUI here) and zero
+    /// `leading_padding_px` is a no-op: the content bounds match the full
+    /// band exactly, unchanged from before this method existed.
+    #[test]
+    #[cfg(feature = "tui")]
+    fn title_bar_content_bounds_matches_the_full_band_with_no_inset_and_no_padding() {
+        let s = full_chrome_shell();
+        let l = s.shell_layout(area(), 1.0);
+        let backend = crate::tui::TuiBackend::new();
+        let tb = l.title_bar_bounds.unwrap();
+        assert_eq!(l.title_bar_content_bounds(&backend, 0.0), Some(tb));
+    }
+
+    /// `leading_padding_px` still carves even with no native control
+    /// inset — a backend with no window controls of its own can still
+    /// opt into extra leading room.
+    #[test]
+    #[cfg(feature = "tui")]
+    fn title_bar_content_bounds_applies_leading_padding_with_no_inset() {
+        let s = full_chrome_shell();
+        let l = s.shell_layout(area(), 1.0);
+        let backend = crate::tui::TuiBackend::new();
+        let tb = l.title_bar_bounds.unwrap();
+        let content = l.title_bar_content_bounds(&backend, 5.0).unwrap();
+        assert_eq!(content.x, tb.x + 5.0);
+        assert_eq!(content.width, tb.width - 5.0);
+        assert_eq!(content.y, tb.y);
+        assert_eq!(content.height, tb.height);
     }
 
     #[test]

@@ -173,19 +173,19 @@ struct BackendBaseline {
 const BACKEND_BASELINES: &[BackendBaseline] = &[
     BackendBaseline {
         dir: "tui",
-        non_test_lines: 10822,
+        non_test_lines: 10842,
     },
     BackendBaseline {
         dir: "gtk",
-        non_test_lines: 11187,
+        non_test_lines: 11211,
     },
     BackendBaseline {
         dir: "macos",
-        non_test_lines: 11981,
+        non_test_lines: 11998,
     },
     BackendBaseline {
         dir: "win",
-        non_test_lines: 16187,
+        non_test_lines: 16224,
     },
 ];
 

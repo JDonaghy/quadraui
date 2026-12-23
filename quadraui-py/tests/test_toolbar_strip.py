@@ -102,6 +102,32 @@ def test_a_child_of_an_exclusive_group_reports_on_group_select_not_on_click():
     assert clicked == []
 
 
+def test_valign_button_padding_and_button_height_reach_the_wire_payload_and_still_click():
+    # All three are native-pixel-only (see `ToolbarStrip`'s own doc) and
+    # so have no visible effect on the TUI harness; this just proves
+    # they round-trip onto the wire without breaking the strip's own
+    # paint/click behaviour.
+    seen = []
+    buttons = [_action("tb:save", "Save"), "Separator", _action("tb:run", "Run")]
+    ui = harness(
+        App(
+            60,
+            8,
+            view=lambda: ToolbarStrip(
+                buttons,
+                id="tb",
+                on_click=lambda button_id, active: seen.append(button_id),
+                valign="Center",
+                button_padding=4,
+                button_height=20,
+            ),
+        )
+    )
+    ui.assert_text("Save", "Run")
+    ui.find(role="toolbar").button("Run").click()
+    assert seen == ["tb:run"]
+
+
 def test_a_strip_too_narrow_for_its_buttons_shows_an_overflow_chevron_that_reports_on_overflow():
     overflowed = []
     buttons = [_action("tb:one", "First button"), _action("tb:two", "Second button"), _action("tb:three", "Third button")]

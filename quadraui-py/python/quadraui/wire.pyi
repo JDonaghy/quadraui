@@ -930,7 +930,7 @@ HeaderHit = Union[Literal['Chevron', 'TitleArea'], _HeaderHitDict]
 HelpOverlayAction = Literal['Opened', 'Closed']
 
 # The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself.
-HitDetail = Union[_HitDetailSplitFirstPane, _HitDetailSplitSecondPane, _HitDetailSplitDivider, _HitDetailSplitTreeDivider, _HitDetailWidgetBody, _HitDetailScrollBody, _HitDetailScrollScrollbarTrackBefore, _HitDetailScrollScrollbarThumb, _HitDetailScrollScrollbarTrackAfter, _HitDetailRow]
+HitDetail = Union[_HitDetailSplitFirstPane, _HitDetailSplitSecondPane, _HitDetailSplitDivider, _HitDetailSplitTreeDivider, _HitDetailWidgetBody, _HitDetailScrollBody, _HitDetailScrollScrollbarTrackBefore, _HitDetailScrollScrollbarThumb, _HitDetailScrollScrollbarTrackAfter, _HitDetailRow, _HitDetailContainerBody]
 
 # `Icon`'s two accepted wire shapes. `serde` tries an `#[serde(untagged)]` enum's variants in declaration order, so `Codicon` (the only shape with a `codicon` field) is listed first.
 Icon = Union[_Icon1, _Icon2]
@@ -1012,6 +1012,7 @@ LayoutColumnNode = TypedDict(
         "class": NotRequired[Optional[ClassValue]],
         "column": List[LayoutNode],
         "gap": NotRequired[Optional[float]],
+        "id": NotRequired[Optional[str]],  # Makes this column clickable — see `crate::layout::LayoutContainer::id`.
         "justify": NotRequired[Optional[JustifyValue]],
         "margin": NotRequired[Optional[float]],
         "max": NotRequired[Optional[float]],
@@ -1130,6 +1131,7 @@ LayoutRowNode = TypedDict(
         "align": NotRequired[Optional[AlignValue]],
         "class": NotRequired[Optional[ClassValue]],
         "gap": NotRequired[Optional[float]],
+        "id": NotRequired[Optional[str]],  # Makes this row clickable — see `crate::layout::LayoutContainer::id`.
         "justify": NotRequired[Optional[JustifyValue]],
         "margin": NotRequired[Optional[float]],
         "max": NotRequired[Optional[float]],
@@ -1486,10 +1488,13 @@ class PalettePreview(TypedDict):
 
 class PanelDefinitionDescriptor(TypedDict):
     """One `run_shell` activity-bar panel entry."""
-    icon: NotRequired[Optional[str]]
+    icon: NotRequired[Optional[PanelIconValue]]
     id: str
     title: NotRequired[Optional[str]]
     tooltip: NotRequired[Optional[str]]
+
+# A panel's activity-bar icon: a plain glyph/letter string, or an `Icon` dict such as `{"codicon": "database", "fallback": "D"}`.
+PanelIconValue = Union[str, Icon]
 
 class PasswordInput(TypedDict):
     """A standalone masked single-line input. The value is held in plaintext; only painting masks it."""
@@ -2160,6 +2165,8 @@ class ToggleGroupItem(TypedDict):
 class Toolbar(TypedDict):
     """Declarative description of a horizontal toolbar."""
     bg: NotRequired[Optional[Color]]  # Optional background colour.
+    button_height: NotRequired[Optional[float]]  # Fixed pixel/DIP height for a button's own highlight/focus-ring pill, independent of how tall the bar's own slot is — the shorter pill then sits within that taller slot per `Self::valign`, the same way text already does.
+    button_padding: NotRequired[float]  # Extra pixel/DIP room, on every side, between a button's own text and the edge of its highlight/focus-ring pill, on every pixel backend (GTK, macOS, Win-GUI) — `ToolbarButton::Action` / `ToolbarButton::MenuButton` only; a `ToolbarButton::Group`'s children deliberately paint edge-to-edge (the VS Code / Finder segmented look — see `native_surface_paint::paint_group`'s own doc) and are unaffected.
     buttons: List[ToolbarButton]
     focused_group_child: NotRequired[Optional[Tuple[int, int]]]  # Group-child counterpart of `Self::focused_index`: which child of a top-level `ToolbarButton::Group` a host wants painted with the keyboard-focus highlight, in the same `(item, child)` shape as `Self::hovered_group_child`.
     focused_index: NotRequired[Optional[int]]  # Index of the keyboard-focused button within `Self::buttons`.
@@ -2267,6 +2274,7 @@ class TreeTableControllerDescriptor(TypedDict):
     id: WidgetId
     items_window: NotRequired[Optional[ItemsWindow]]  # `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section.
     nodes: NotRequired[List[TreeTableControllerNode]]
+    scroll_offset: NotRequired[Optional[int]]  # The first visible row, whenever the app changes it; between changes the user's own scroll (wheel, scrollbar, a selection move into view) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
     selected_id: NotRequired[Optional[str]]
     selected_ids: NotRequired[List[str]]  # The multi-selection to paint, whenever the app changes it; between changes the user's own selection (the last `TreeTableModelEvent::SelectionSet`'s `ids` echoed back) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
     selection_mode: NotRequired[SelectionMode]  # `SelectionMode::Multi` lets Ctrl/Cmd and Shift clicks, Shift+arrow keys, Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection, reported as `TreeTableModelEvent::SelectionSet`.
@@ -2295,6 +2303,7 @@ class TreeTableControllerWireEvent(TypedDict):
     HeaderContextMenuRequested: NotRequired[_TreeTableControllerWireEventHeaderContextMenuRequested]  # The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer.
     ColumnResized: NotRequired[_TreeTableControllerWireEventColumnResized]  # User dragged a column divider to resize — see `crate::DataTableEvent::ColumnResized` for `overrides`' shape.
     SelectionSet: NotRequired[_TreeTableControllerWireEventSelectionSet]  # The full multi-selection changed (`selection_mode: Multi`): a Ctrl/Cmd or Shift click, a Shift-extended keyboard move, Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set.
+    ScrollChanged: NotRequired[_TreeTableControllerWireEventScrollChanged]  # The first visible row moved — a mouse wheel notch, a scrollbar drag/track click, or a selection move into view.
 
 class TreeTableEvent(TypedDict):
     """Events a `TreeTable` emits back to the app. Row events carry the row's `TreePath` alongside its flat index."""
@@ -2335,7 +2344,7 @@ class TreeView(TypedDict):
     style: TreeStyle
 
 # Everything a user (or platform) can do that an app might care about.
-UiEvent = Union[Literal['WindowClose', 'DisplaysChanged', 'ContextMenuDismissed'], _UiEventDict]
+UiEvent = Union[Literal['CompositionStarted', 'CompositionCancelled', 'WindowClose', 'DisplaysChanged', 'ContextMenuDismissed'], _UiEventDict]
 
 class UpdateInfoWire(TypedDict):
     """Wire-friendly mirror of `quadraui::UpdateInfo` — that type carries no `Serialize`/`Deserialize` of its own (no consumer needed it before this module), so `update_check_for_update` hands a binding this instead."""
@@ -2974,6 +2983,10 @@ class _FormEventToolbarButtonClicked(TypedDict):
 class _HeaderHitDict(TypedDict):
     Action: str  # Right-aligned action button.
 
+class _HitDetailContainerBody(TypedDict):
+    """Landed on a clickable Row/Column's own area (`PaintedHit::Container`) with no narrower descendant hit; resolves to `quadraui::UiEvent::ContainerClicked`."""
+    kind: Literal['container_body']
+
 class _HitDetailRow(TypedDict):
     """Landed on row `index` of a `List`/`DataTable`/`TreeTable`/`TreeTableModel`/`TreeView`/`IconGrid`. Built only for drag gestures (via `widget_row_at`); `hit_test_painted` still reports `Self::WidgetBody` for clicks and hover."""
     index: int
@@ -3546,6 +3559,9 @@ class _TreeTableControllerWireEventRowActivated(TypedDict):
 class _TreeTableControllerWireEventRowSelected(TypedDict):
     id: str
 
+class _TreeTableControllerWireEventScrollChanged(TypedDict):
+    scroll_offset: int
+
 class _TreeTableControllerWireEventSelectionSet(TypedDict):
     ids: List[str]
 
@@ -3622,12 +3638,23 @@ class _UiEventCommandCenterActivated(TypedDict):
     target: CommandCenterTarget
     widget: WidgetId
 
+class _UiEventCompositionUpdated(TypedDict):
+    cursor: int  # Byte offset into `preedit` the IME wants the secondary caret at.
+    preedit: str  # The candidate text the IME wants displayed.
+
+class _UiEventContainerClicked(TypedDict):
+    button: MouseButton
+    container: WidgetId
+    double_click: bool
+
 class _UiEventDict(TypedDict):
     Accelerator: NotRequired[Tuple[AcceleratorId, Modifiers]]  # A declared accelerator fired.
     GlobalShortcut: NotRequired[GlobalShortcutId]  # The OS delivered a global shortcut — a key combination registered through `PlatformServices::register_global_shortcut` that fires regardless of whether this app's window has focus.
     KeyPressed: NotRequired[_UiEventKeyPressed]  # A raw key was pressed.
     PhysicalKey: NotRequired[_UiEventPhysicalKey]  # A key was pressed, identified by its **physical** hardware position (the key's US-ANSI label) rather than the character the active keyboard layout composed for it.
     CharTyped: NotRequired[str]  # An IME **committed** the composed text for one character.
+    CompositionUpdated: NotRequired[_UiEventCompositionUpdated]  # The in-progress composition's preedit text changed.
+    CompositionCommitted: NotRequired[str]  # The composition finished and produced text.
     MouseDown: NotRequired[_UiEventMouseDown]
     MouseUp: NotRequired[_UiEventMouseUp]
     MouseMoved: NotRequired[_UiEventMouseMoved]
@@ -3652,6 +3679,7 @@ class _UiEventDict(TypedDict):
     SwitchToggled: NotRequired[_UiEventSwitchToggled]  # A standalone `crate::Switch` flipped, via `crate::Switch::handle_key` (`Enter`/`Space` while focused) or `crate::Switch::click` (a left click, regardless of focus).
     RadioGroupSelectionChanged: NotRequired[_UiEventRadioGroupSelectionChanged]  # A standalone `crate::RadioGroup`'s selection changed, via `crate::RadioGroup::handle_key` (arrow-key cursor movement) or `crate::RadioGroup::select` (a click on a specific option).
     ButtonActivated: NotRequired[_UiEventButtonActivated]  # A standalone `crate::Button` activated, via `crate::Button::handle_key` (`Enter`/`Space` while focused) or `crate::Button::click` (a left click, regardless of focus).
+    ContainerClicked: NotRequired[_UiEventContainerClicked]  # A press landed on a clickable container's own area (`crate::frame_tree::FrameTree::push_container`, or an app-layer `column`/`row` given an id or a click handler) and no widget inside it claimed the press: it fell in the container's padding or gaps, or on passive content such as a plain label.
     CommandCenterActivated: NotRequired[_UiEventCommandCenterActivated]  # A `crate::CommandCenter`'s back arrow, forward arrow or search box was activated — a left press on that part, or an assistive-technology `Click` (which activates the search box).
     TextSelectionChanged: NotRequired[_UiEventTextSelectionChanged]  # A mouse text-selection drag extended or finalised its range.
     SplitDividerDragged: NotRequired[_UiEventSplitDividerDragged]  # A `crate::SplitTree` — or `crate::Split` — divider drag moved.

@@ -599,6 +599,11 @@ pub struct RunConfig {
     /// this through [`crate::shell::ShellConfig::with_app_icon`] via
     /// `win::shell_runner::run_with_shell`.
     pub app_icon: Option<ImageSource>,
+    /// `(width, height)` in DIPs the window opens at; `None` (the
+    /// default) means 800x600, mirroring `gtk::RunConfig::initial_size`.
+    /// Only the starting size — the window stays resizable. Set via
+    /// [`Self::with_initial_size`].
+    pub initial_size: Option<(u32, u32)>,
 }
 
 impl RunConfig {
@@ -609,6 +614,7 @@ impl RunConfig {
             title: title.into(),
             single_instance: false,
             app_icon: None,
+            initial_size: None,
         }
     }
 
@@ -626,6 +632,35 @@ impl RunConfig {
         self.app_icon = Some(icon);
         self
     }
+
+    /// Open the window at `width` x `height` DIPs — see
+    /// [`Self::initial_size`]. A zero dimension leaves the config unchanged.
+    pub fn with_initial_size(mut self, width: u32, height: u32) -> Self {
+        if width > 0 && height > 0 {
+            self.initial_size = Some((width, height));
+        }
+        self
+    }
+
+    /// The size `create_window`'s `CreateWindowExW` call opens the window
+    /// at, saturated to Win32's `i32` range — `None` (the default) falls
+    /// back to 800x600.
+    ///
+    /// Not itself `#[cfg(target_os = "windows")]`: same posture as
+    /// [`route_mouse_down`] — its only caller (`mod win32`'s
+    /// `WinRunner::new_with`) is windows-gated, so this stays
+    /// `#[allow(dead_code)]` on every other host rather than cfg-gated,
+    /// keeping it type-checked (and unit-testable, below) everywhere.
+    #[allow(dead_code)]
+    fn window_size(&self) -> (i32, i32) {
+        match self.initial_size {
+            Some((w, h)) => (
+                i32::try_from(w).unwrap_or(i32::MAX),
+                i32::try_from(h).unwrap_or(i32::MAX),
+            ),
+            None => (800, 600),
+        }
+    }
 }
 
 impl Default for RunConfig {
@@ -637,6 +672,7 @@ impl Default for RunConfig {
             title: "quadraui".to_string(),
             single_instance: false,
             app_icon: None,
+            initial_size: None,
         }
     }
 }
@@ -945,14 +981,6 @@ mod win32 {
     /// accepted tradeoff.
     const ARGV_FORWARD_TAG: usize = 0x957;
 
-    /// Seed window size in DIPs, matching the GTK runner's
-    /// `DEFAULT_WINDOW_WIDTH`/`HEIGHT`. `WM_SIZE` (fired synchronously
-    /// from inside `CreateWindowExW`, then again on every real resize)
-    /// immediately corrects `WinBackend`'s viewport to the window's
-    /// actual client size.
-    const DEFAULT_WIDTH: i32 = 800;
-    const DEFAULT_HEIGHT: i32 = 600;
-
     // ─── Headless smoke mode ────────────────────────────────────────────
     //
     // See the module doc's "Headless smoke mode" section. Env var names
@@ -961,9 +989,10 @@ mod win32 {
     // so a second backend's adoption never collides with GTK's.
     const SMOKE_MS_VAR: &str = "QUADRAUI_WIN_SMOKE_MS";
     const SMOKE_PASTE_VAR: &str = "QUADRAUI_WIN_SMOKE_PASTE";
-    /// Comfortably below [`DEFAULT_WIDTH`]/[`DEFAULT_HEIGHT`] so a
-    /// normal (even heavily letterboxed) window passes, but still
-    /// catches the tiny/wrapped-window regression class.
+    /// Comfortably below [`super::RunConfig`]'s 800x600 default — see
+    /// [`super::RunConfig::with_initial_size`] — so a normal (even heavily
+    /// letterboxed) window passes, but still catches the tiny/wrapped-window
+    /// regression class.
     const SMOKE_MIN_WIDTH: i32 = 200;
     const SMOKE_MIN_HEIGHT: i32 = 150;
     /// `SetTimer`/`KillTimer`'s `nIDEvent`. Only ever one timer live on a
@@ -1371,6 +1400,7 @@ mod win32 {
         mut app: A,
         title: &str,
         app_icon: Option<&ImageSource>,
+        (window_width, window_height): (i32, i32),
     ) -> windows::core::Result<CreatedWindow<A>> {
         // SAFETY: `GetModuleHandleW(PCWSTR::null())` is the documented
         // idiom for "give me this process's own module handle" — the
@@ -1474,8 +1504,8 @@ mod win32 {
                 WS_OVERLAPPEDWINDOW,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                DEFAULT_WIDTH,
-                DEFAULT_HEIGHT,
+                window_width,
+                window_height,
                 None,
                 None,
                 Some(hinstance),
@@ -1824,7 +1854,14 @@ mod win32 {
         pub unsafe fn new_with(app: A, config: &RunConfig) -> windows::core::Result<Self> {
             // SAFETY: forwards this function's own `# Safety` contract
             // (documented above) unchanged to `create_window`.
-            let created = unsafe { create_window(app, &config.title, config.app_icon.as_ref())? };
+            let created = unsafe {
+                create_window(
+                    app,
+                    &config.title,
+                    config.app_icon.as_ref(),
+                    config.window_size(),
+                )?
+            };
             let (hwnd, state_ptr, smoke_failed) = created;
             // Capture the waker now, while `state_ptr` is provably live
             // (it was just returned by `create_window` above) — see
@@ -5371,6 +5408,47 @@ mod tests {
     fn with_app_icon_sets_the_source() {
         let config = RunConfig::new("kubeui").with_app_icon(ImageSource::Bytes(vec![0xde, 0xad]));
         assert_eq!(config.app_icon, Some(ImageSource::Bytes(vec![0xde, 0xad])));
+    }
+
+    /// A fresh `RunConfig` opens at the 800x600 default — mirrors
+    /// `gtk::run::RunConfig`'s identical defaults.
+    #[test]
+    fn new_and_default_leave_initial_size_unset() {
+        assert_eq!(RunConfig::new("kubeui").initial_size, None);
+        assert_eq!(RunConfig::default().initial_size, None);
+        assert_eq!(RunConfig::new("kubeui").window_size(), (800, 600));
+        assert_eq!(RunConfig::default().window_size(), (800, 600));
+    }
+
+    #[test]
+    fn with_initial_size_sets_the_window_size() {
+        let config = RunConfig::new("kubeui").with_initial_size(1024, 700);
+        assert_eq!(config.initial_size, Some((1024, 700)));
+        assert_eq!(config.window_size(), (1024, 700));
+    }
+
+    /// Either dimension being zero leaves the config at its unset default
+    /// — mirrors `gtk::run::RunConfig::with_initial_size`'s identical
+    /// contract, so a caller building both from the same width/height
+    /// pair (e.g. `quadraui-py`'s `run_native`) gets consistent behaviour
+    /// across backends.
+    #[test]
+    fn with_initial_size_ignores_a_zero_dimension() {
+        for (w, h) in [(0, 480), (640, 0), (0, 0)] {
+            let config = RunConfig::new("kubeui").with_initial_size(w, h);
+            assert_eq!(config.initial_size, None, "({w}, {h}) must be ignored");
+        }
+        let kept = RunConfig::new("kubeui").with_initial_size(640, 480);
+        assert_eq!(kept.with_initial_size(0, 9).initial_size, Some((640, 480)));
+    }
+
+    /// `window_size` saturates to `i32`'s range rather than panicking or
+    /// wrapping — a `u32` beyond `i32::MAX` can't be handed to
+    /// `CreateWindowExW`'s `i32` width/height parameters directly.
+    #[test]
+    fn window_size_saturates_past_i32_max() {
+        let config = RunConfig::new("kubeui").with_initial_size(u32::MAX, 10);
+        assert_eq!(config.window_size(), (i32::MAX, 10));
     }
 
     /// Round-tripping an ordinary

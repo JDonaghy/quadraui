@@ -39,3 +39,34 @@ Other things worth checking before you build around their absence:
   raw descriptor field settable after construction, the same way the
   Rust/Python bindings expose a `.layout`-style escape hatch — don't
   assume it's unsettable just because there's no prop for it.
+
+## Reference app: a full SQL client
+
+`examples/db_client_app.ts` (shipped in this package, ~2,600 lines) is a
+complete Beekeeper-Studio-shaped SQL client — the one worked example of a
+chrome-rich app on these bindings: `ShellApp` chrome (menu bar, command
+center, activity bar, sidebar panels, Output/Terminal bottom panel, status
+bar), `ToolbarStrip` with a group and overflow, `Editor` over a `Table` in
+`Split`s, a connection tree, Ctrl+K palette, new-connection and settings
+forms, an export wizard, schema diff, multi-result tabs, a performance
+chart, and an ER diagram built with `defineWidget` (the app owns pan/zoom
+from raw `Pointer`/`Wheel` events). Read it before designing a large app.
+It is the same app as the Rust `examples/common/db_client_app.rs` in the
+`quadraui` crate; query execution and AI replies are mocked.
+
+Traps the port hit, so you don't have to:
+
+- **Pixel hosts differ from the terminal.** `CommandCenter` has no height
+  on a pixel host (give it a fixed row, ~34 px); a painted `MenuBar` still
+  reserves a row on macOS where the OS draws the menu (size it 0); a row of
+  buttons splits the width equally unless each is `size="content"`.
+- **`Editor` gutter text is the bare number** (`"1"`, `"  42"`) — a trailing
+  space clips on pixel hosts.
+- **Cell-snap canvas ops on the TUI.** Snap `Rect`/`StrokeRect` to whole
+  cells and clip to the canvas, or the painter dithers with braille.
+- **Codicon names must be bundled ones.** An unknown name fails the whole
+  render with a decode error naming `codicon_names::NAMES`.
+- **Give the palette keyboard focus yourself** (`app.actions.setFocus`);
+  headless tests that focus the input hide this.
+- **`Toolbar` clicks don't route to callbacks; `ToolbarStrip` does** — use
+  `ToolbarStrip` for a clickable toolbar.

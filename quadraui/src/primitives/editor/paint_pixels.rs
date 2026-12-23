@@ -889,6 +889,59 @@ mod gtk_pixel_tests {
         (data, stride)
     }
 
+    /// `EditorLine::gutter_text` carries the bare, right-justified number
+    /// (no trailing space baked in): `paint_gutter_row` measures it and
+    /// right-aligns it inside `gutter_char_width` minus its own one-column
+    /// gap. A baked-in trailing space widens the measured text and shifts
+    /// the digits left of where that formula expects them — far enough,
+    /// with a two-digit number, to clip off the gutter's left edge
+    /// entirely. Pins the pixel side of the contract; the cell-grid side
+    /// is `paint_cells::tests::gutter_text_bare_number_leaves_the_gap_column_blank`.
+    #[test]
+    fn gutter_number_paints_inside_the_gutter_with_no_baked_in_gap() {
+        let theme = Theme::default();
+
+        let mut line = blank_line(0);
+        line.raw_text = "x".into();
+        line.gutter_text = "12".into();
+        let gutter_chars = 3usize; // two digits + one gap column
+        let mut editor = scroll_test_editor(1, 1, 1);
+        editor.lines = vec![line];
+        editor.gutter_char_width = gutter_chars;
+
+        let (data, stride) = scroll_test_paint(&editor, &theme);
+        let gutter_w = gutter_chars as f64 * SCROLL_TEST_CHAR_W;
+        let row_y = (SCROLL_TEST_LINE_H / 2.0) as i32;
+
+        let mut ink: Option<(i32, i32)> = None;
+        for x in 0..gutter_w.round() as i32 {
+            let (r, g, b) = scroll_test_pixel(&data, stride as usize, x, row_y);
+            const TOL: i32 = 24;
+            let is_ink = (r as i32 - theme.background.r as i32).abs() > TOL
+                || (g as i32 - theme.background.g as i32).abs() > TOL
+                || (b as i32 - theme.background.b as i32).abs() > TOL;
+            if is_ink {
+                ink = Some(match ink {
+                    Some((left, _)) => (left, x),
+                    None => (x, x),
+                });
+            }
+        }
+        let (left, right) = ink.expect("the gutter number must paint some ink");
+        assert!(
+            (right - left) as f64 > SCROLL_TEST_CHAR_W,
+            "both digits of \"12\" must paint fully: ink span is only {}px wide (left={left}, \
+             right={right}) — a baked-in trailing space in gutter_text widens the measured \
+             text and shifts most of the glyphs off the gutter's left edge",
+            right - left
+        );
+        assert!(
+            (right as f64) < gutter_w - 1.0,
+            "the digits must not bleed into the reserved gap column (ink right edge {right}px, \
+             gutter_w {gutter_w}px)"
+        );
+    }
+
     /// `gtk::paint_editor` must paint scrollbars when a buffer is taller
     /// than the viewport — a vertical scrollbar track in the reserved
     /// rightmost `char_width`-wide column; a buffer that fits must not

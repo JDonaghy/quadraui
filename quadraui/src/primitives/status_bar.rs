@@ -1786,6 +1786,32 @@ fn pixel_segment_width(ctx: &crate::primitive::LayoutCtx, seg: &StatusBarSegment
     ctx.text_width(&seg.text, role)
 }
 
+/// `env`'s own [`crate::PaintEnv::theme`], with
+/// [`crate::theme::Theme::background`] overridden by `env`'s cascading
+/// [`crate::style::StyleContext::surface`], when set. Both
+/// [`cell_paint::paint`] and [`native_surface_paint::paint`] fall back to
+/// `theme.background` only for the empty-bar wash (`bar.left_segments
+/// .first().or(bar.right_segments.first()).map(|s| s.bg).unwrap_or(theme
+/// .background)` — see either module's own doc) — overriding the field
+/// once here reaches both without threading the context through their
+/// signatures. A bar with at least one segment keeps that segment's own
+/// `bg` regardless, since it's read first and this override only changes
+/// what the `unwrap_or` falls through to. An env carrying the empty
+/// context (every call site that never sets one) returns `*env.theme()`
+/// unchanged.
+///
+/// No `Theme::foreground` counterpart: every segment carries its own
+/// explicit `fg` (see [`StatusBarSegment::fg`]), so this widget has no
+/// ambient foreground paint call site for [`crate::style::StyleContext::fg`]
+/// to override.
+fn theme_for_context(env: &crate::PaintEnv) -> crate::theme::Theme {
+    let mut theme = *env.theme();
+    if let Some(surface) = env.style_context.surface {
+        theme.background = surface;
+    }
+    theme
+}
+
 impl crate::primitive::Primitive for StatusBar {
     type Layout = StatusBarPrimitiveLayout;
     type Event = StatusBarHit;
@@ -1861,7 +1887,8 @@ impl crate::primitive::Primitive for StatusBar {
         surface: &mut dyn crate::paint_surface::PaintSurface,
         env: &crate::PaintEnv,
     ) {
-        let theme = env.theme();
+        let theme = theme_for_context(env);
+        let theme = &theme;
         let style = env.style();
         #[cfg(any(
             feature = "gtk",
@@ -1903,7 +1930,8 @@ impl crate::primitive::Primitive for StatusBar {
         cells: &mut dyn crate::CellSurface,
         env: &crate::PaintEnv,
     ) {
-        let theme = env.theme();
+        let theme = theme_for_context(env);
+        let theme = &theme;
         let area = Rect::new(
             layout.area.x.max(0.0).round(),
             layout.area.y.max(0.0).round(),

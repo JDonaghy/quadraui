@@ -9,7 +9,9 @@ the node's position in the tree -- see `_auto_id`), expands every
 `Component` into whatever its own `view(state)` returns (creating that
 component's state slot from `initial_state()` the first time its
 `key`/position is seen, and threading the *same* dict back in on every
-later render), and records each node's `callbacks` into a fresh
+later render), gives every `Widget` the same kind of slot keyed by its
+class and wire id (seeded from the `state=` it was built with the first
+time that id is seen), and records each node's `callbacks` into a fresh
 id -> {event_name: callable} registry. `App._handle` looks a dispatched
 event's own widget id up in that registry (rebuilt by the render this
 event's own `step()` just triggered) and calls whichever callback matches
@@ -40,11 +42,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union, cast
 
 from . import hot_reload as _hr
 from .component import Component
 from .nodes import Node, _menu_views_var
+from .widget import Widget
 
 __all__ = ["App", "WIRE_VERSION", "key_name"]
 
@@ -52,6 +56,49 @@ __all__ = ["App", "WIRE_VERSION", "key_name"]
 # The `User` payload `App.quit()` posts when it is called outside a dispatch,
 # so the next step's handler call sees it and ends the run.
 QUIT_WAKE = "quadraui.app:quit"
+
+
+# The `User` payload `App._arm_tick_wake` schedules through `self._waker.post_after`
+# to get `_tick` called again at exactly the next due `tick_interval` boundary,
+# rather than waiting for `AppLogic::tick`'s own idle-poll fallback (see
+# `DEFAULT_TICK_INTERVAL`'s own doc) or whichever native-event batch happens
+# to arrive first. `_handle_event` recognizes and swallows it the same way it
+# already does `QUIT_WAKE`/`_hr.HOT_RELOAD_WAKE` -- it carries no payload of
+# its own; the step it triggers calls `_tick` again regardless.
+TICK_WAKE = "quadraui.app:tick_wake"
+
+
+# `App.__init__`'s own `tick_interval` default (seconds): how often `on_tick`
+# actually runs. `QuiApp.set_tick_handler`'s underlying `AppLogic::tick` fires
+# far more often than this -- after every native-event batch, and at most
+# once per `quadraui::runtime::IDLE_POLL_CEILING` (250ms) while idle, neither
+# of which lands anywhere near a sub-250ms `tick_interval` on its own -- so
+# `App._tick` both throttles those extra wakes down to this cadence and, via
+# `_arm_tick_wake`, schedules a `TICK_WAKE` through `self._waker.post_after`
+# for the next due boundary, the Python-level stand-in for
+# `Reaction::RedrawAfter`/`Backend::request_frame_in` (neither reachable from
+# here -- see `QuiAppWaker.post_after`'s own doc) that keeps a live
+# `run_tui()`/`run_native()` session on cadence instead of only the idle-poll
+# fallback's coarser one.
+DEFAULT_TICK_INTERVAL = 0.1
+
+
+# `App.show_dialog`'s own fixed `layout_dialog` chrome id (passed as the
+# `dialog.id` wire key) and `_walk` path prefix: there is only ever one
+# `show_dialog`-opened dialog at a time (the same single-slot contract
+# `confirm`/`alert` already document), so a fixed id/path, rather than one
+# derived per call, is enough to keep every render's re-walk of
+# `App._dialog_content` resolving the same node ids as the original
+# `show_overlay` call that painted it. Dismissing it (`close_dialog`) uses
+# the `"layout_dialog"` *kind* sentinel instead -- `dismiss_overlay`'s own
+# id vocabulary is the six fixed per-kind sentinels for every content-free
+# overlay kind, not a popover's/layout-dialog's own chrome id (that id is
+# only `show_overlay`'s *return* value, for a caller that wants to tell
+# two of its own popovers apart -- not meaningful here, with only one
+# `show_dialog` dialog ever open at a time).
+_DIALOG_ID = "dialog:app"
+_DIALOG_KIND = "layout_dialog"
+_DIALOG_PATH: Tuple[Any, ...] = ("dialog",)
 
 
 # Mirrors `quadraui_binding_core::WIRE_VERSION` -- every tree
@@ -73,11 +120,11 @@ def _auto_id(path: Tuple[Any, ...]) -> str:
     return "auto:" + ".".join(str(part) for part in path)
 
 
-def _component_type_key(component: Component) -> str:
-    """The type half of a component's state key: the class's qualified
-    name rather than the class object, so the class a hot reload replaces
-    still maps to the state slot its predecessor filled."""
-    cls = type(component)
+def _type_key(value: Any) -> str:
+    """The type half of a component's or widget's state key: the class's
+    qualified name rather than the class object, so the class a hot reload
+    replaces still maps to the state slot its predecessor filled."""
+    cls = type(value)
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
@@ -94,7 +141,7 @@ def _walk(
     if isinstance(value, list):
         return [_walk(item, path + (i,), registry, old_states, new_states, migrate) for i, item in enumerate(value)]
     if isinstance(value, Component):
-        state_key = (_component_type_key(value), value.key if value.key is not None else path)
+        state_key = (_type_key(value), value.key if value.key is not None else path)
         state = new_states.get(state_key)
         if state is None:
             state = old_states.get(state_key)
@@ -107,6 +154,15 @@ def _walk(
         return _walk(child, path + ("component",), registry, old_states, new_states, migrate)
     if isinstance(value, Node):
         node_id = value.id if value.id is not None else _auto_id(path)
+        if isinstance(value, Widget):
+            widget_key = ("widget", _type_key(value), node_id)
+            state = new_states.get(widget_key)
+            if state is None:
+                state = old_states.get(widget_key)
+                if state is None:
+                    state = value.state
+                new_states[widget_key] = state
+            value.state = state
         children_wire = {
             slot: _walk(child, path + (slot,), registry, old_states, new_states, migrate)
             for slot, child in value.children.items()
@@ -278,6 +334,7 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "TabClosed": ("on_close", lambda p: (p["index"],)),
         "TabActivated": ("on_activate", lambda p: (p["index"],)),
         "TabReordered": ("on_reorder", lambda p: (p["from_index"], p["to_index"])),
+        "ButtonClicked": ("on_button_click", lambda p: (p["id"],)),
     },
     "Toolbar": {
         "ButtonClicked": ("on_click", lambda p: (p["id"], p["is_active"])),
@@ -322,6 +379,44 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "CellToggled": ("on_toggle", lambda p: (p["row"], p["col"], p["checked"])),
         "CellClicked": ("on_cell_click", lambda p: (p["row"], p["col"], p["button"])),
     },
+    "Palette": {
+        "QueryChanged": ("on_query_change", lambda p: (p["value"],)),
+        "SelectionChanged": ("on_select", lambda p: (p["idx"],)),
+        "ItemConfirmed": ("on_confirm", lambda p: (p["idx"],)),
+        "ExpandToggled": ("on_toggle_expand", lambda p: (p["idx"], p["expanded"])),
+        "Closed": ("on_close", lambda _p: ()),
+        "KeyPressed": ("on_key", lambda p: (p["key"], p["modifiers"])),
+    },
+    "Terminal": {
+        "SelectStart": ("on_select_start", lambda p: (p["row"], p["col"])),
+        "SelectExtend": ("on_select_extend", lambda p: (p["row"], p["col"])),
+        "SelectEnd": ("on_select_end", lambda _p: ()),
+        "Scroll": ("on_scroll", lambda p: (p["delta"],)),
+    },
+    "Chart": {
+        "DataPointHovered": ("on_hover", lambda p: (p.get("point"),)),
+        "Clicked": ("on_click", lambda _p: ()),
+        "DataPointClicked": ("on_point_click", lambda p: (p["series_idx"], p["data_idx"])),
+        "LegendClicked": ("on_legend_click", lambda p: (p["series_idx"],)),
+    },
+    "DiffView": {
+        "Scrolled": ("on_scroll", lambda p: (p["scroll_offset"],)),
+        "PaneFocused": ("on_pane_focus", lambda p: (p["pane"],)),
+    },
+}
+
+
+# Maps a `CommandCenterTarget` (the flat `{"CommandCenterActivated":
+# {"widget": .., "target": ..}}` event's own `target`) to the callback name
+# `CommandCenter`'s own `on_back`/`on_forward`/`on_search` keyword
+# documents -- see `_dispatch`'s own handling, right beside the
+# `ButtonActivated` case this event shape otherwise matches (flat, not
+# wrapped under a container key, since `UiEvent::CommandCenterActivated`
+# carries no sub-event enum of its own to key `_CONTAINER_EVENT_MAP` by).
+_COMMAND_CENTER_TARGET_CALLBACK: Dict[str, str] = {
+    "Back": "on_back",
+    "Forward": "on_forward",
+    "Search": "on_search",
 }
 
 
@@ -358,6 +453,8 @@ _FORM_FIELD_EVENT_MAP: Dict[str, Tuple[str, Callable[[Dict[str, Any]], Tuple[Any
     "ComboBoxHighlightChanged": ("on_highlight_change", lambda p: (p["index"],)),
     "ComboBoxCommitted": ("on_commit", lambda p: (p["value"],)),
     "ComboBoxCancelled": ("on_cancel", lambda _p: ()),
+    "NumberChanged": ("on_change", lambda p: (p["value"],)),
+    "RadioChanged": ("on_change", lambda p: (p["selected"],)),
 }
 
 
@@ -399,7 +496,11 @@ class App:
     `MessageDialogResolved` into a single call that reports the clicked
     button's id back to the caller, either through an `on_resolve` callback
     (sync or `async def`) or, when `on_resolve` is omitted, an awaitable
-    future -- see `confirm`'s own doc for the full contract.
+    future -- see `confirm`'s own doc for the full contract. `show_dialog`
+    is their counterpart for an arbitrary `Node`/`Component` tree instead
+    of a fixed message: it wraps `show_overlay("layout_dialog", ...)`,
+    reporting a chrome button's id back through `on_close` the same way
+    `confirm`'s `on_resolve` does -- see its own doc.
 
     `view` may declare an optional `ctx` parameter (`def view(ctx):` or
     `def view(ctx=None):`) to receive this frame's `quadraui.RenderCtx` --
@@ -412,6 +513,27 @@ class App:
     the original zero-argument shape is called exactly as before; only one
     that actually declares a slot for it receives `ctx` -- see
     `_accepts_positional_ctx`'s own doc.
+
+    `on_tick`, if given, runs on the main thread -- between frames, never
+    overlapping a node callback's own dispatch -- at most once every
+    `tick_interval` seconds (default `DEFAULT_TICK_INTERVAL`, 100ms); a
+    mutation it makes is already visible by the time it returns, the same
+    "no explicit redraw call needed" guarantee any other callback here gets,
+    since this always runs with a render callback registered (see
+    `reaction_for_callback`'s doc on the Rust side for why that alone forces
+    a repaint). It is the hook time-driven state -- a toast's countdown, an
+    export's progress bar, a spinner's frame -- animates through, instead of
+    jumping straight to its end state with no frames in between. Driven the
+    same way under `run_tui()`/`run_native()` and a headless `step()`/`run()`
+    loop -- a live session is kept on `tick_interval`'s own cadence by
+    `_arm_tick_wake` (see `TICK_WAKE`'s own doc), not just whatever cadence
+    `AppLogic::tick`'s idle-poll fallback happens to run at, so a
+    sub-250ms `tick_interval` is actually honoured rather than rounded up to
+    that ceiling. `quadraui.testing.Harness.tick(n)` advances `self`'s own
+    virtual clock by `n` intervals for a deterministic headless test, with
+    no real sleep (and no `TICK_WAKE` scheduled, since nothing needs to
+    actually wait for one). Call `quit()` from inside it to end the run, the
+    same as from any other callback here -- its own return value is ignored.
     """
 
     def __init__(
@@ -421,6 +543,8 @@ class App:
         *,
         view: Callable[..., Any],
         on_event: Optional[Callable[[Any], Any]] = None,
+        on_tick: Optional[Callable[[], Any]] = None,
+        tick_interval: float = DEFAULT_TICK_INTERVAL,
         quit_keys: bool = True,
         strict: bool = False,
         on_unknown_key: Optional[Callable[[str, str], None]] = None,
@@ -430,6 +554,19 @@ class App:
 
         self._view = view
         self._on_event = on_event
+        self._on_tick = on_tick
+        self._tick_interval_ms = max(tick_interval, 0.0) * 1000.0
+        # `None` until `_tick` first runs `on_tick` (or `set_test_clock_ms`
+        # resets it -- see that method's own doc): the first tick is always
+        # due, so there is no "elapsed since never" case to special-case
+        # past this sentinel.
+        self._last_tick_ms: Optional[float] = None
+        # `None` means "read the real wall clock" (`time.monotonic`); set by
+        # `set_test_clock_ms` for a deterministic headless test.
+        self._test_clock_ms: Optional[float] = None
+        # Whether a `TICK_WAKE` is currently outstanding -- see
+        # `_arm_tick_wake`'s own doc for why at most one is ever scheduled.
+        self._tick_wake_armed = False
         self._quit_keys = quit_keys
         self._quit_requested = False
         self._dispatching = False
@@ -439,6 +576,7 @@ class App:
         self._menu_views: Dict[str, Dict[str, Any]] = {}
         self._focused_id: Optional[str] = None
         self._pending_dialog_resolve: Optional[Callable[[str], None]] = None
+        self._dialog_content: Optional[Node] = None
         self._watcher: Optional[_hr.ModuleWatcher] = None
         self._poller: Optional[_hr._PollThread] = None
         self._on_reload: Optional[Callable[["App"], None]] = None
@@ -479,6 +617,8 @@ class App:
             if self._status_bar_view is not None:
                 self.qui.set_status_bar_render(lambda: self._status_bar_wire)
         self.qui.set_handler(self._handle)
+        if on_tick is not None:
+            self.qui.set_tick_handler(self._tick)
         self.actions = self.qui.actions()
         # Changes the shell from app code (show/hide/toggle the sidebar and
         # bottom panel, switch the sidebar panel or bottom-panel tab). Set on
@@ -508,6 +648,22 @@ class App:
         escape-hatch handler after the fact, instead of assigning the
         private `_on_event` attribute directly."""
         self._on_event = on_event
+
+    @property
+    def tick_interval_ms(self) -> float:
+        """`tick_interval` (the constructor argument) converted to
+        milliseconds -- the interval `_tick` throttles `on_tick` to.
+        `quadraui.testing.Harness.tick`'s own sanctioned way to read it,
+        instead of reading the private `_tick_interval_ms` attribute
+        directly."""
+        return self._tick_interval_ms
+
+    @property
+    def has_on_tick(self) -> bool:
+        """Whether this app was constructed with `on_tick` set.
+        `quadraui.testing.Harness.tick`'s own sanctioned way to check,
+        instead of reading the private `_on_tick` attribute directly."""
+        return self._on_tick is not None
 
     # --- confirm / alert -------------------------------------------------------
 
@@ -552,6 +708,20 @@ class App:
         abandoned, never called or resolved. Only one `confirm`/`alert`
         call should be outstanding at a time.
         """
+        # `open_message_dialog` (what `show_overlay("message_dialog", ...)`
+        # queues) closes an open `show_dialog` layout dialog on the engine
+        # side already -- see `InteractionEngine::open_message_dialog`'s own
+        # doc -- but has no way to tell this layer that happened. Clearing
+        # it here, rather than only when a layout dialog resolves on its own,
+        # keeps `self._dialog_content`/`close_dialog`'s own guard in sync
+        # with what is actually open: without this, `_render_once` would
+        # keep re-walking the now-closed layout dialog's content forever
+        # (so its callbacks and component state never get released), and a
+        # later `close_dialog()` call would pass that stale `is not None`
+        # check and clear *this* `confirm`/`alert` call's own
+        # `_pending_dialog_resolve` instead of no-op'ing -- silently
+        # dropping its `on_resolve`/future.
+        self._dialog_content = None
         descriptor: Dict[str, Any] = {"title": title, "body": body, "buttons": list(buttons)}
         if severity is not None:
             descriptor["severity"] = severity
@@ -603,6 +773,204 @@ class App:
             severity,
             on_resolve=on_resolve,
         )
+
+    def show_dialog(
+        self,
+        content: Node,
+        *,
+        title: str,
+        buttons: Sequence[Mapping[str, Any]] = (),
+        on_close: Optional[Callable[[str], Any]] = None,
+        width: Optional[float] = None,
+        height: Optional[float] = None,
+    ) -> None:
+        """Opens `content` -- any `Node`/`Component` tree, typically a
+        `Form` -- as a modal dialog (`show_overlay("layout_dialog", ...)`
+        under the hood): the same focus trap, Tab/Shift-Tab cycling among
+        `content`'s own stops and the dialog's buttons, and Escape/
+        default-button behaviour `confirm`/`alert` already give a fixed
+        message, with `content` painted into the dialog's own body
+        instead.
+
+        `content` goes through the same `_walk` pass as the main tree,
+        both right now (to build the wire this opens the overlay with)
+        and on every later render (see `_render_once`'s own dialog-content
+        branch), so a typed node's own callbacks -- a `Form` field's
+        `on_change`, a footer `Button`'s `on_click` -- are registered and
+        dispatched exactly like one in the main tree, for as long as the
+        dialog stays open. Each of those later renders also pushes its
+        freshly-walked wire onto what is actually painted (via
+        `set_layout_dialog_content`), so `content` can be a closure over
+        mutable app/component state -- a radio choice that changes a
+        default, a validation error line, a Save button disabled until a
+        field is valid -- and the dialog repaints it like any other `view()`
+        output, not just a static snapshot taken at this call.
+
+        `buttons` are the dialog chrome's own row, `confirm`'s own shape
+        (`id`/`label`/`is_default`/`is_cancel`): a click, or Enter/Escape
+        activating the default/cancel one, closes the dialog and calls
+        `on_close(button_id)` -- sync or `async def`, same as `confirm`'s
+        own `on_resolve`. `content` supplying its own footer `Button`s
+        (e.g. a `Form`'s own Save/Cancel row) can pass `buttons=()` and
+        call `close_dialog()` from one of those instead.
+
+        Shares `confirm`/`alert`'s single-dialog-at-a-time slot: opening
+        this while `confirm`/`alert`'s dialog (or an earlier
+        `show_dialog` call's) is still open replaces it silently,
+        abandoning whatever `on_resolve`/`on_close` the earlier call was
+        waiting on -- the same "replaces any dialog already open"
+        behaviour `show_overlay("layout_dialog", ...)` itself documents.
+
+        `width` is the dialog box's full width and `height` is the content
+        slot's own height (the title/button chrome comes on top), in the
+        host's own units (cells on a terminal, pixels elsewhere). Either
+        Give both or neither: neither takes the viewport-relative default
+        (half the width, clamped to 30..64 characters, and a third of the
+        height), and one alone raises `ValueError`.
+        """
+        if (width is None) != (height is None):
+            raise ValueError("show_dialog: pass width and height together, or neither")
+        self._dialog_content = content
+        descriptor: Dict[str, Any] = {
+            "dialog": {"id": _DIALOG_ID, "title": title, "buttons": list(buttons)},
+            "content": self._build_dialog_wire(content),
+        }
+
+        def _resolve(button_id: str) -> None:
+            self._dialog_content = None
+            if on_close is not None:
+                self._invoke_callback(on_close, button_id)
+
+        self._pending_dialog_resolve = _resolve
+        size = None if width is None or height is None else (width, height, 0.0, 0.0)
+        self.actions.show_overlay("layout_dialog", descriptor, size)
+
+    def close_dialog(self) -> None:
+        """Closes a dialog opened by `show_dialog`, without calling
+        `on_close` -- the imperative counterpart to a click on one of its
+        own `buttons` (which does call it). A no-op if no
+        `show_dialog`-opened dialog is currently open (including one
+        `confirm`/`alert` opened instead). Queues through `self.actions`,
+        so it is safe to call from inside a node callback (`content`'s own
+        footer `Button`, say) as well as from top-level script code."""
+        if self._dialog_content is None:
+            return
+        self._dialog_content = None
+        self._pending_dialog_resolve = None
+        self.actions.dismiss_overlay(_DIALOG_KIND)
+
+    def _build_dialog_wire(self, content: Node) -> Any:
+        """`show_dialog`'s own one-shot `_walk` of `content`: builds the
+        wire tree its `show_overlay` call opens the dialog with, and
+        registers `content`'s callbacks into `self._registry` immediately
+        -- not just at the next `_render_once` -- so an event dispatched
+        before that next render (`show_dialog` called from top-level
+        script code, with no render having happened yet) still finds
+        them. Any `Component` state this walk creates is thrown away
+        rather than merged into `self._component_states`: the next
+        `_render_once` walks the same `content` object again (see its own
+        dialog-content branch) and creates the real, persisted slot then,
+        identically, since nothing can have mutated it in between."""
+        registry: Dict[str, Dict[str, Callable[..., None]]] = {}
+        throwaway_states: Dict[Any, Dict[str, Any]] = {}
+        wire = _walk(content, _DIALOG_PATH, registry, self._component_states, throwaway_states, False)
+        self._registry.update(registry)
+        return wire
+
+    # --- file / folder pickers -------------------------------------------------
+
+    def show_folder_dialog(
+        self,
+        title: Optional[str] = None,
+        initial_dir: Optional[str] = None,
+        *,
+        on_result: Optional[Callable[[Optional[str]], Any]] = None,
+    ) -> "Optional[asyncio.Future[Optional[str]]]":
+        """Opens the platform's directory picker (a `FolderPicker` overlay on
+        a terminal) and reports the chosen directory, or `None` on cancel.
+
+        Queues through `self.actions`, so it is safe from inside a node
+        callback (a `Button`'s `on_click`): the picker opens once that
+        callback returns. `on_result` is called with the result and may be
+        `async def`, the same shapes `confirm`'s `on_resolve` takes; with
+        `on_result` omitted this returns an `asyncio.Future` resolving to
+        the result instead (needs a running asyncio loop)."""
+        return self._queue_dialog(
+            lambda deliver: self.actions.show_folder_dialog(
+                on_result=deliver, title=title, initial_dir=initial_dir
+            ),
+            on_result,
+        )
+
+    def show_file_open_dialog(
+        self,
+        title: Optional[str] = None,
+        initial_dir: Optional[str] = None,
+        filters: Optional[Sequence[Tuple[str, Sequence[str]]]] = None,
+        *,
+        on_result: Optional[Callable[[Optional[str]], Any]] = None,
+    ) -> "Optional[asyncio.Future[Optional[str]]]":
+        """`show_folder_dialog` for picking an existing file. `filters` is a
+        list of `(label, [ext, ...])` pairs, e.g. `[("CSV", ["csv"])]`."""
+        return self._queue_dialog(
+            lambda deliver: self.actions.show_file_open_dialog(
+                on_result=deliver, title=title, initial_dir=initial_dir, filters=filters
+            ),
+            on_result,
+        )
+
+    def show_file_save_dialog(
+        self,
+        title: Optional[str] = None,
+        initial_dir: Optional[str] = None,
+        initial_filename: Optional[str] = None,
+        filters: Optional[Sequence[Tuple[str, Sequence[str]]]] = None,
+        *,
+        on_result: Optional[Callable[[Optional[str]], Any]] = None,
+    ) -> "Optional[asyncio.Future[Optional[str]]]":
+        """`show_folder_dialog` for picking a file to write;
+        `initial_filename` seeds the name field."""
+        return self._queue_dialog(
+            lambda deliver: self.actions.show_file_save_dialog(
+                on_result=deliver,
+                title=title,
+                initial_dir=initial_dir,
+                initial_filename=initial_filename,
+                filters=filters,
+            ),
+            on_result,
+        )
+
+    def _queue_dialog(
+        self,
+        queue: Callable[[Callable[[Optional[str]], None]], None],
+        on_result: Optional[Callable[[Optional[str]], Any]],
+    ) -> "Optional[asyncio.Future[Optional[str]]]":
+        """Shared tail of the three picker methods: `queue` hands a
+        delivery callback to the matching `QuiAppActions` method, which
+        either forwards to `on_result` (scheduled when `async def`) or
+        resolves the returned future."""
+        if on_result is not None:
+            callback = on_result
+
+            def _deliver(path: Optional[str]) -> None:
+                from quadraui import aio as _aio  # local import: avoids a cycle
+
+                task = _aio.schedule_callback(self._waker, callback, path)
+                if task is not None:
+                    self._track_pending(task)
+
+            queue(_deliver)
+            return None
+
+        future: "asyncio.Future[Optional[str]]" = asyncio.get_running_loop().create_future()
+
+        def _resolve_future(path: Optional[str]) -> None:
+            if not future.done():
+                future.set_result(path)
+
+        queue(_resolve_future)
+        return future
 
     # --- hot reload -----------------------------------------------------------
 
@@ -841,6 +1209,23 @@ class App:
                         _walk(self._call_region(self._bottom_panel_view, ctx), ("bottom",), registry,
                               self._component_states, new_states, migrate)
                     )
+                # A `show_dialog`-opened dialog's own content: re-walked
+                # every render (not just once, at `show_dialog`'s own call)
+                # so its callbacks stay in `registry` -- which fully
+                # replaces `self._registry` below -- for as long as the
+                # dialog stays open. The freshly-walked wire is also pushed
+                # onto the engine's own painted copy of the dialog, via
+                # `set_layout_dialog_content` (applied immediately, before
+                # this frame paints, not deferred to the next dispatch like
+                # every other action `self.actions` queues -- see its own
+                # doc), so a `Form` field's live value, a validation error
+                # line, or a Save button this `view()` call just disabled
+                # actually shows up.
+                if self._dialog_content is not None:
+                    dialog_wire = _walk(
+                        self._dialog_content, _DIALOG_PATH, registry, self._component_states, new_states, migrate
+                    )
+                    self.actions.set_layout_dialog_content(dialog_wire)
             finally:
                 _menu_views_var.reset(menu_views_token)
         except BaseException:
@@ -868,6 +1253,100 @@ class App:
             self._dispatching = False
         return False if self._quit_requested else None
 
+    def _now_ms(self) -> float:
+        """The clock `_tick`'s own `tick_interval` throttle reads: the real
+        wall clock (`time.monotonic`), or `self._test_clock_ms` once
+        `set_test_clock_ms` has pinned one -- the same "test override wins"
+        contract `quadraui_binding_core::BindingHost::now_ms` already uses
+        for the hover-tooltip clock, kept separate from it here since this
+        throttle has nothing to do with that one and a test driving both
+        independently (`Harness.tick` alongside a hover-delay assertion)
+        must be able to set them to different values."""
+        if self._test_clock_ms is not None:
+            return self._test_clock_ms
+        return time.monotonic() * 1000.0
+
+    def set_test_clock_ms(self, ms: Optional[float]) -> None:
+        """Pins the clock `_tick`'s own `tick_interval` throttle reads to
+        `ms`, for a deterministic headless test -- `quadraui.testing.Harness.tick`
+        is the usual caller, not this directly. `None` reverts to the real
+        wall clock (as if this had never been called).
+
+        Resets `_last_tick_ms` (the throttle's own "last ran at" anchor)
+        the first time this call actually switches which clock domain is
+        active -- real wall-clock milliseconds and a test's own small,
+        app-chosen values are not comparable, so whatever the throttle last
+        recorded in one domain means nothing in the other; without this
+        reset, a test's first `set_test_clock_ms` call after any real tick
+        had already run could read as a large *negative* elapsed time and
+        leave `on_tick` permanently "not due". A later call that stays in
+        the same domain (test-to-test, as every `Harness.tick` call after
+        the first one does) does not reset it, so the throttle still
+        enforces `tick_interval` between two test-clock values exactly like
+        it does between two real ones."""
+        was_test_clock = self._test_clock_ms is not None
+        self._test_clock_ms = ms
+        if was_test_clock != (ms is not None):
+            self._last_tick_ms = None
+
+    def _tick(self) -> Optional[bool]:
+        """`QuiApp`'s tick handler: runs `on_tick` (sync or `async def`,
+        through `_invoke_callback` like any other node callback here) at
+        most once every `tick_interval`, then answers the same `False`-ends-
+        the-run/`None`-keeps-going contract `_handle` does -- `on_tick`'s
+        own return value is ignored; call `quit()` from inside it instead.
+
+        `AppLogic::tick` fires far more often than `tick_interval` on its
+        own (every native-event batch, and at most once every backend's
+        idle-poll ceiling while idle -- see `quadraui::AppLogic::tick`'s own
+        doc), so this throttles those extra wakes rather than running
+        `on_tick` on each one; the ones it skips still repaint, since a
+        render callback is always registered on `self.qui` and every
+        `AppLogic::tick` return is promoted to a redraw once one is. Past
+        that throttle, `_arm_tick_wake` schedules a `TICK_WAKE` for the next
+        due boundary, so a live session is actually woken again at
+        `tick_interval`'s own cadence instead of only whenever the next
+        native-event batch or idle-poll fallback happens to call this
+        again -- see that method's own doc."""
+        if self._on_tick is not None:
+            now_ms = self._now_ms()
+            last_ms = self._last_tick_ms
+            elapsed_ms = None if last_ms is None else now_ms - last_ms
+            if elapsed_ms is None or elapsed_ms >= self._tick_interval_ms:
+                self._last_tick_ms = now_ms
+                self._tick_wake_armed = False
+                self._dispatching = True
+                try:
+                    self._invoke_callback(self._on_tick)
+                finally:
+                    self._dispatching = False
+                remaining_ms = self._tick_interval_ms
+            else:
+                remaining_ms = self._tick_interval_ms - elapsed_ms
+            # Not armed once `quit()` already ended the run from inside
+            # `on_tick` -- nothing is left to wake for another tick.
+            if not self._quit_requested:
+                self._arm_tick_wake(remaining_ms)
+        return False if self._quit_requested else None
+
+    def _arm_tick_wake(self, remaining_ms: float) -> None:
+        """Schedules one `TICK_WAKE` (see that constant's own doc) via
+        `self._waker.post_after`, `remaining_ms` from now, unless one is
+        already outstanding (`self._tick_wake_armed`) or `self._test_clock_ms`
+        is pinned -- `Harness.tick` already drives `_tick` deterministically,
+        by advancing that clock and stepping by hand, with no real wait to
+        schedule.
+
+        At most one `TICK_WAKE` is ever outstanding: `_tick` clears
+        `self._tick_wake_armed` only when a due run actually happens, so a
+        burst of early calls (a fast mouse move also calls `tick` -- see
+        `_tick`'s own doc) between one due run and the next don't each spawn
+        their own background thread racing to deliver the same wake."""
+        if self._test_clock_ms is not None or self._tick_wake_armed or self._tick_interval_ms <= 0:
+            return
+        self._tick_wake_armed = True
+        self._waker.post_after(max(int(remaining_ms), 1), TICK_WAKE)
+
     def _drag_out_paths(self, event: Dict[str, Any]) -> List[Any]:
         """The files a drag leaving the window carries out to the OS: the
         dragged leaf's own `on_drag_out(indices)` answer, as a list. No
@@ -893,6 +1372,13 @@ class App:
             return
         if isinstance(event, dict) and event.get("User") == _hr.HOT_RELOAD_WAKE and self._watcher is not None:
             self.reload_if_changed()
+            return
+        if isinstance(event, dict) and event.get("User") == TICK_WAKE:
+            # Carries no payload of its own -- `_handle`'s own caller
+            # (`step`) already calls `_tick` again right after this, the
+            # same "after every native-event batch" cadence that runs it
+            # anyway, so there is nothing further to do with this event
+            # itself.
             return
         if isinstance(event, dict) and "FocusChanged" in event:
             self._focused_id = event["FocusChanged"]
@@ -1058,6 +1544,39 @@ class App:
             widget = event["ButtonActivated"].get("widget")
             callback = self._registry.get(widget, {}).get("on_click") if widget else None
             if callback is not None:
+                self._invoke_callback(callback)
+                return True
+            return False
+
+        # A `CommandCenter`'s back arrow, forward arrow or search box was
+        # pressed -- flat, like `ButtonActivated` above, since
+        # `UiEvent::CommandCenterActivated` carries no sub-event enum of
+        # its own for `_CONTAINER_EVENT_MAP` to key by.
+        if "CommandCenterActivated" in event:
+            payload = event["CommandCenterActivated"]
+            widget = payload.get("widget")
+            callback_name = _COMMAND_CENTER_TARGET_CALLBACK.get(payload.get("target"))
+            callback = self._registry.get(widget, {}).get(callback_name) if widget and callback_name else None
+            if callback is not None:
+                self._invoke_callback(callback)
+                return True
+            return False
+
+        # A clickable `Column`/`Row` (built with `id=`/`on_click=`) was
+        # pressed somewhere no narrower child claimed -- flat, like
+        # `ButtonActivated` above, since `UiEvent::ContainerClicked` carries
+        # no sub-event enum of its own for `_CONTAINER_EVENT_MAP` to key by.
+        # `on_click` fires for a plain left click only, mirroring
+        # `quadraui::app::node::Node::on_click`'s own native filter: a
+        # double-click's second press (reported separately as
+        # `DoubleClick`) does not also invoke it.
+        if "ContainerClicked" in event:
+            payload = event["ContainerClicked"]
+            widget = payload.get("container")
+            callback = self._registry.get(widget, {}).get("on_click") if widget else None
+            if callback is None:
+                return False
+            if payload.get("button") == "Left" and not payload.get("double_click"):
                 self._invoke_callback(callback)
                 return True
             return False

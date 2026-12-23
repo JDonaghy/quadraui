@@ -114,7 +114,7 @@
 //!
 //! ## Status
 //!
-//! `0.23.x` — pre-1.0, published on crates.io. Breaking changes are
+//! `0.24.x` — pre-1.0, published on crates.io. Breaking changes are
 //! grouped into scheduled minor releases and recorded in `CHANGELOG.md`;
 //! what a `0.x` release may change is D-019 in
 //! `quadraui/docs/decisions/DECISIONS.md`. 60 primitive modules
@@ -547,6 +547,11 @@ pub mod modal_stack;
 // See `docs/BACKEND_SETUP_AUDIT.md` for design rationale.
 pub mod runner;
 
+// Backend-neutral task seam: run a closure off the UI thread and get its
+// result back as a `UiEvent::User`, built on `Backend::waker`. No
+// feature gate — `Backend`/`event` are unconditional and so is this.
+pub mod task;
+
 // Backend-neutral control channel: a cloneable, `Send` handle a thread
 // that does not own the event loop uses to drive a running `AppLogic` app
 // (snapshot/act/key/type) without knowing which backend is running it.
@@ -878,7 +883,7 @@ pub use primitives::tree::{
 pub use primitives::tree_table::{
     TreeTable, TreeTableEvent, TreeTableHit, TreeTableLayout, TreeTableModelEvent, TreeTableNode,
 };
-pub use style::{CellOverflow, Style, TextTransform};
+pub use style::{CellOverflow, Style, StyleContext, TextTransform};
 pub use style_override::{
     with_scoped_style, FontWeight, StyleOverride, StyleSets, BUILTIN_STYLE_SET_NAMES,
 };
@@ -963,7 +968,7 @@ pub use interactive::{
 };
 // The widget-contract routing engine's two public types — see
 // `frame_tree`/`widget_state`'s own module docs.
-pub use frame_tree::{FrameHit, FrameTree, FrameTreeNode};
+pub use frame_tree::{FrameHit, FrameTree, FrameTreeContainer, FrameTreeNode};
 pub use widget_state::{
     lend_widget_state, with_widget_states, WidgetRoutingState, WidgetStateStore,
 };

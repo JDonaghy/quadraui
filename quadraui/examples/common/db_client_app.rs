@@ -252,6 +252,7 @@ use quadraui::compose::bottom_panel::{
 use quadraui::compose::form_dialog::FormDialog;
 use quadraui::primitives::canvas::CanvasFontRole;
 use quadraui::primitives::form::{FieldKind, Form, FormEvent, FormField};
+use quadraui::task::{self, TaskHandle};
 use quadraui::with_scoped_style;
 use quadraui::{
     dispatch_mouse_drag, Chart, ChartKind, DragState, DragTarget, IconGrid, IconGridEvent,
@@ -613,6 +614,19 @@ fn rows_for(table: &str) -> Vec<Vec<String>> {
         ]],
         _ => vec![],
     }
+}
+
+/// The fabricated result [`DbClientApp::mock_query`] builds off the UI
+/// thread and [`DbClientApp::run_query`]'s background task delivers back
+/// through `quadraui::task` — plain owned data (`Send + Sync`, no
+/// borrowed state), so [`DbClientApp::apply_query_result`] on the UI
+/// thread is the only place it turns into real `Column`/`DataRow`
+/// widgets.
+struct QueryResult {
+    table: &'static str,
+    cols: Vec<(&'static str, &'static str)>,
+    rows: Vec<Vec<String>>,
+    run_ms: u32,
 }
 
 /// Every identifier (table + column names across the whole mock schema,
@@ -1200,6 +1214,13 @@ const PERF_TAB_ID: &str = "perf:history";
 const PERF_RUN_BUTTON_ID: &str = "db:perf-run";
 const PERF_SPINNER_ID: &str = "db:perf-spinner";
 const PERF_CHART_ID: &str = "db:perf-chart";
+
+/// How long [`DbClientApp::run_query`]'s background task sleeps before
+/// returning its (mock) rows — long enough that a driver test can
+/// observe a "running" state and dispatch another event while the query
+/// is still in flight, short enough not to slow a real interactive run
+/// down noticeably.
+const QUERY_SIMULATED_DELAY: Duration = Duration::from_millis(60);
 
 const TOOLBAR_RUN: &str = "toolbar:run";
 const TOOLBAR_FORMAT: &str = "toolbar:format";
@@ -1965,6 +1986,12 @@ pub struct DbClientApp {
     last_run_ms: u32,
     split_main_ratio: f32,
     split_results_ratio: f32,
+    /// `Some` while [`Self::run_query`]'s background task is in flight —
+    /// see [`Self::query_running`]/[`Self::handle`]'s `task::recv` arm.
+    /// Starting a new query cancels whatever this still holds: the old
+    /// task's result, once it arrives, is recognisably stale
+    /// (`TaskHandle::cancel`) rather than clobbering the newer one.
+    query_task: Option<TaskHandle>,
 
     // Completions popup
     completions: Option<Completions>,
@@ -2327,6 +2354,7 @@ impl DbClientApp {
             last_run_ms: 0,
             split_main_ratio: 0.45,
             split_results_ratio: 0.74,
+            query_task: None,
             completions: None,
             er_zoom: 1.0,
             er_pan_x: ER_DEFAULT_PAN,
@@ -2686,7 +2714,7 @@ impl DbClientApp {
         self.rebuild_sidebar_rows();
         self.update_info_panel();
         if run_now {
-            self.run_query();
+            self.run_query_sync();
         }
     }
 
@@ -2718,15 +2746,40 @@ impl DbClientApp {
         self.active_table
     }
 
-    fn run_query(&mut self) {
-        let table = self.table_named_in_query().unwrap_or("users");
-        let cols = columns_for(table);
+    /// Whether [`Self::run_query`]'s background task is still in flight.
+    fn query_running(&self) -> bool {
+        self.query_task.is_some()
+    }
+
+    /// Fabricates `table`'s query result off the UI thread — pure data,
+    /// no `self` — so [`Self::run_query`]'s background closure can call
+    /// it with nothing captured but `table` itself. [`Self::apply_query_result`]
+    /// turns this into the real `Column`/`DataRow` widgets back on the UI
+    /// thread.
+    fn mock_query(table: &'static str) -> QueryResult {
+        let rows = rows_for(table);
+        // Deterministic mock timing, scaled by result size, so repeat
+        // runs on the same table don't visibly jitter.
+        let run_ms = 4 + (rows.len() as u32) * 3;
+        QueryResult {
+            table,
+            cols: columns_for(table),
+            rows,
+            run_ms,
+        }
+    }
+
+    /// Applies a finished [`QueryResult`] — shared by [`Self::run_query_sync`]
+    /// (instant, no background task) and the `task::recv` arm of
+    /// [`Self::handle`] (the background-task result from [`Self::run_query`]).
+    fn apply_query_result(&mut self, result: &QueryResult) {
         // `Flex(1.0)` on every column shares the table's width equally —
         // the pristine, never-resized look. `DataTable`'s own divider-drag
         // handling resolves the real reciprocal override vector once the
         // user drags any column, so this `Flex` declaration only ever
         // describes the initial state.
-        self.results_columns = cols
+        self.results_columns = result
+            .cols
             .iter()
             .map(|(name, _)| Column {
                 // Uppercase to match the Electron reference's header
@@ -2745,10 +2798,11 @@ impl DbClientApp {
                 align: ColumnAlign::Left,
             })
             .collect();
-        self.results_rows = rows_for(table)
-            .into_iter()
+        self.results_rows = result
+            .rows
+            .iter()
             .map(|cells| DataRow {
-                cells: cells.into_iter().map(StyledText::plain).collect(),
+                cells: cells.iter().cloned().map(StyledText::plain).collect(),
                 decoration: Decoration::Normal,
             })
             .collect();
@@ -2761,16 +2815,49 @@ impl DbClientApp {
             Some(0)
         };
         self.results_scroll = 0;
-        // Deterministic mock timing, scaled by result size, so repeat
-        // runs on the same table don't visibly jitter.
-        self.last_run_ms = 4 + (self.results_rows.len() as u32) * 3;
-        self.active_table = Some(table);
+        self.last_run_ms = result.run_ms;
+        self.active_table = Some(result.table);
         self.update_info_panel();
         self.last_event = format!(
-            "ran query on {table}: {} rows in {}ms",
+            "ran query on {}: {} rows in {}ms",
+            result.table,
             self.results_rows.len(),
             self.last_run_ms
         );
+        self.log_output(self.last_event.clone());
+    }
+
+    /// Runs the active query instantly, with no background task — the
+    /// feel every call site other than the explicit "Run" action wants
+    /// (the initial load, double-clicking a table, auto-run-on-edit):
+    /// showing a "running…" state for a query that fabricates its mock
+    /// rows in microseconds would just be a flicker.
+    fn run_query_sync(&mut self) {
+        let table = self.table_named_in_query().unwrap_or("users");
+        let result = Self::mock_query(table);
+        self.apply_query_result(&result);
+    }
+
+    /// Runs the active query through the background-task seam
+    /// (`quadraui::task`) — the user-facing "Run" action: the toolbar
+    /// button, Ctrl+Enter, and the "Run query" command-palette entry and
+    /// menu command. Shows a "running…" state in the status bar
+    /// immediately and returns without blocking; the rest of the UI
+    /// stays responsive while [`Self::mock_query`] "runs" on another
+    /// thread, and [`Self::handle`]'s `task::recv` arm applies the real
+    /// result once it arrives as a `UiEvent::User`.
+    fn run_query(&mut self, backend: &mut dyn Backend) {
+        let table = self.table_named_in_query().unwrap_or("users");
+        // A still-pending previous run is now stale — its result, once
+        // it arrives, must not clobber this (newer) run's.
+        if let Some(prev) = self.query_task.take() {
+            prev.cancel();
+        }
+        self.query_task = Some(task::spawn(backend, move || {
+            std::thread::sleep(QUERY_SIMULATED_DELAY);
+            Self::mock_query(table)
+        }));
+        self.last_event = format!("running query on {table}…");
         self.log_output(self.last_event.clone());
     }
 
@@ -3445,7 +3532,7 @@ impl DbClientApp {
 
     fn run_palette_action(&mut self, label: &str, backend: &mut dyn Backend) {
         match label {
-            "Run query" => self.run_query(),
+            "Run query" => self.run_query(backend),
             "Format SQL" => self.format_sql(),
             "New connection" => self.open_new_connection_dialog(),
             // Targets whichever table the active query tab is actually
@@ -4586,7 +4673,7 @@ impl DbClientApp {
             self.editor.set_text(chip.sql.clone());
             self.focus = Focus::Editor;
             if self.auto_run {
-                self.run_query();
+                self.run_query_sync();
             }
             self.last_event = "inserted suggested query into the active tab".into();
             self.push_toast("Inserted into query tab", ToastSeverity::Info, backend);
@@ -4730,7 +4817,7 @@ impl DbClientApp {
             MENU_VIEW_TOGGLE_OUTPUT => ctx.shell_mut().toggle_bottom_panel(),
             MENU_VIEW_TOGGLE_AI => self.toggle_ai_panel(),
             MENU_VIEW_OPEN_TERMINAL => self.open_terminal_tab(),
-            MENU_QUERY_RUN => self.run_query(),
+            MENU_QUERY_RUN => self.run_query(backend),
             MENU_QUERY_FORMAT => self.format_sql(),
             MENU_QUERY_NEW_CONNECTION => self.open_new_connection_dialog(),
             MENU_QUERY_PALETTE => self.open_palette(),
@@ -5491,13 +5578,27 @@ impl ShellApp for DbClientApp {
                 action_id: None,
             };
             let right = StatusBarSegment {
-                text: format!(
-                    " {} rows | {}ms | Ln {}, Col {} ",
-                    self.results_rows.len(),
-                    self.last_run_ms,
-                    self.editor.cursor_line + 1,
-                    self.editor.cursor_col + 1
-                ),
+                // While `Self::run_query`'s background task is in
+                // flight, the row/timing figures are the *previous*
+                // run's — showing a "running…" placeholder instead of
+                // stale numbers is the whole visible point of routing
+                // "Run" through `quadraui::task` rather than fabricating
+                // the mock rows synchronously like every other call site.
+                text: if self.query_running() {
+                    format!(
+                        " running… | Ln {}, Col {} ",
+                        self.editor.cursor_line + 1,
+                        self.editor.cursor_col + 1
+                    )
+                } else {
+                    format!(
+                        " {} rows | {}ms | Ln {}, Col {} ",
+                        self.results_rows.len(),
+                        self.last_run_ms,
+                        self.editor.cursor_line + 1,
+                        self.editor.cursor_col + 1
+                    )
+                },
                 fg: Color::rgb(180, 180, 180),
                 bg: Color::rgb(25, 25, 25),
                 bold: false,
@@ -5851,6 +5952,19 @@ impl ShellApp for DbClientApp {
             },
             other => other,
         };
+        // ── Background task results (`quadraui::task`) ───────────────────
+        // `Self::run_query`'s background task is the only `task::spawn`
+        // call this app makes, so a successful `recv::<QueryResult>` is
+        // unambiguous. A `None` here covers both "not a `UiEvent::User`
+        // at all" and "a `QueryResult` whose task was cancelled" (a newer
+        // `run_query` call superseded it) — both fall through to the rest
+        // of `handle` exactly like any other event this app doesn't
+        // recognise.
+        if let Some((_, result)) = task::recv::<QueryResult>(&event) {
+            self.query_task = None;
+            self.apply_query_result(result);
+            return Reaction::Redraw;
+        }
         // ── Application menu bar ─────────────────────────────────────────
         // First crack at every event while no other modal owns input —
         // `AppMenu`'s own routing (`route`'s doc) already ignores
@@ -6041,7 +6155,7 @@ impl ShellApp for DbClientApp {
                 && !self.export_wizard_open
                 && !self.settings_open =>
             {
-                self.run_query();
+                self.run_query(backend);
                 Reaction::Redraw
             }
 
@@ -6487,7 +6601,7 @@ impl ShellApp for DbClientApp {
             // ── Toolbar ───────────────────────────────────────────────────
             UiEvent::Toolbar(_, ToolbarEvent::ButtonClicked { id, is_active }) => {
                 match id.as_str() {
-                    TOOLBAR_RUN => self.run_query(),
+                    TOOLBAR_RUN => self.run_query(backend),
                     TOOLBAR_FORMAT => self.format_sql(),
                     TOOLBAR_SAVE => self.save_query(),
                     TOOLBAR_NEW_CONNECTION => self.open_new_connection_dialog(),
@@ -6581,7 +6695,7 @@ impl ShellApp for DbClientApp {
                 self.editor.set_text(value);
                 self.refresh_completions();
                 if self.auto_run {
-                    self.run_query();
+                    self.run_query_sync();
                 }
                 Reaction::Redraw
             }
@@ -6936,7 +7050,18 @@ impl DbClientApp {
                         },
                         ToolbarButton::Action {
                             id: WidgetId::new(TOOLBAR_RUN),
-                            label: "Run".into(),
+                            // Reflects `Self::run_query`'s background
+                            // task being in flight — the rest of the
+                            // toolbar/editor/sidebar stay clickable
+                            // throughout (`quadraui::task::spawn` never
+                            // blocks the UI thread), so this is the one
+                            // visible "still running" cue beyond the
+                            // status bar's own "running…" text.
+                            label: if self.query_running() {
+                                "Running…".into()
+                            } else {
+                                "Run".into()
+                            },
                             icon: Some("\u{25b6}".into()),
                             key_hint: None,
                             enabled: true,

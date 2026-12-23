@@ -168,14 +168,17 @@ impl CodeEditorHandle {
     /// backend — see `quadraui::app::EditorWidget::new_with_undo_kind`'s
     /// own doc for the tradeoff. `language`, if given, attaches
     /// tree-sitter highlighting for it up front — see
-    /// [`CodeEditorHandle::set_language`].
+    /// [`CodeEditorHandle::set_language`]. `line_numbers` (default `True`)
+    /// shows or hides the line-number gutter — see
+    /// [`CodeEditorHandle::set_line_numbers`].
     #[new]
-    #[pyo3(signature = (text, keymap=None, language=None, undo=None))]
+    #[pyo3(signature = (text, keymap=None, language=None, undo=None, line_numbers=true))]
     fn new(
         text: String,
         keymap: Option<String>,
         language: Option<String>,
         undo: Option<String>,
+        line_numbers: bool,
     ) -> PyResult<Self> {
         let undo_kind = resolve_undo_kind(undo.as_deref())?;
         let keymap_box: Box<dyn Keymap> = match keymap.as_deref().unwrap_or("vim") {
@@ -183,7 +186,8 @@ impl CodeEditorHandle {
             "vscode" => Box::new(VsCodeKeymap::new(Default::default())),
             other => return Err(keymap_error(other)),
         };
-        let mut widget = EditorWidget::new_with_undo_kind(HANDLE_ID, &text, keymap_box, undo_kind);
+        let mut widget = EditorWidget::new_with_undo_kind(HANDLE_ID, &text, keymap_box, undo_kind)
+            .with_line_numbers(line_numbers);
         if let Some(language) = language.as_deref() {
             widget = widget.with_language(resolve_language(language)?);
         }
@@ -235,6 +239,18 @@ impl CodeEditorHandle {
             }
         }
         Ok(())
+    }
+
+    /// Whether the line-number gutter is shown.
+    fn line_numbers(&self) -> bool {
+        self.widget.line_numbers()
+    }
+
+    /// Shows or hides the line-number gutter — see
+    /// `EditorWidget::set_line_numbers`. Takes effect on the next
+    /// [`CodeEditorHandle::descriptor_json`].
+    fn set_line_numbers(&mut self, line_numbers: bool) {
+        self.widget.set_line_numbers(line_numbers);
     }
 
     /// The document's whole text.
@@ -400,7 +416,7 @@ mod tests {
     /// parse, never on a no-op, so it's the signal this test reads.
     #[test]
     fn set_language_is_idempotent_across_aliases_for_the_same_language() {
-        let mut handle = CodeEditorHandle::new("print(1)".to_string(), None, None, None)
+        let mut handle = CodeEditorHandle::new("print(1)".to_string(), None, None, None, true)
             .expect("valid keymap, no language");
 
         handle
@@ -447,5 +463,21 @@ mod tests {
             full_parses_after_switch, 1,
             "switching to a different language attaches a fresh Syntax with one full parse"
         );
+    }
+
+    #[test]
+    fn line_numbers_kwarg_and_setter_drive_the_descriptor_gutter() {
+        let mut handle =
+            CodeEditorHandle::new("one\ntwo".to_string(), None, None, None, false).expect("valid");
+        assert!(!handle.line_numbers());
+        let hidden = handle.widget.descriptor(Rect::default());
+        assert_eq!(hidden.gutter_char_width, 0);
+        assert!(hidden.lines.iter().all(|l| l.gutter_text.is_empty()));
+
+        handle.set_line_numbers(true);
+        assert!(handle.line_numbers());
+        let shown = handle.widget.descriptor(Rect::default());
+        assert_eq!(shown.gutter_char_width, 2);
+        assert_eq!(shown.lines[1].gutter_text, "2");
     }
 }

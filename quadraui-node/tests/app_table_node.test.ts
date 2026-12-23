@@ -14,7 +14,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { App, Table } = require("@quadraui/node/app");
+const { App, Table, Text } = require("@quadraui/node/app");
 const { harness } = require("@quadraui/node/testing");
 
 const COLUMNS = [
@@ -217,6 +217,76 @@ test("a windowed table asks for rows through onRowsRequested", () => {
   assert.ok(start + count >= total);
   assert.deepEqual(table(h).get("items_window"), { start, total });
   h.assertText(`r${total - 1}`);
+});
+
+test("scrollOffset/scrollPx reach the descriptor and are omitted when unset", () => {
+  const h = ui({ scrollOffset: 2, scrollPx: 2.5 });
+  assert.equal(table(h).get("scroll_offset"), 2);
+  assert.equal(table(h).get("scroll_px"), 2.5);
+  const plain = table(ui());
+  assert.equal(plain.get("scroll_offset") ?? undefined, undefined);
+  assert.equal(plain.get("scroll_px") ?? undefined, undefined);
+});
+
+test("wheel scroll fires onScroll with the new offset and reveals the row it scrolled to", () => {
+  const manyRows = Array.from({ length: 20 }, (_, i) => row(`r${i}`, String(i)));
+  const seen: number[] = [];
+  const h = harness(
+    new App(40, 12, {
+      view: () => Table(COLUMNS, manyRows, { id: "t", onScroll: (offset: number) => seen.push(offset) }),
+    }),
+  );
+  assert.ok(h.contains("r0"));
+  assert.ok(!h.contains("r19"));
+  h.scrollAt(1, 2, -1); // a forward/down notch over the table body (row 0, below the header)
+  assert.deepEqual(seen, [1]);
+  assert.ok(!h.contains("r0"), "the first loaded row scrolled out of view");
+});
+
+test("a Table whose onScroll pins scrollOffset keeps its position across a remount", () => {
+  const manyRows = Array.from({ length: 20 }, (_, i) => row(`r${i}`, String(i)));
+  const state: { scrollOffset: number | undefined; show: boolean } = { scrollOffset: undefined, show: true };
+  const view = () =>
+    state.show
+      ? Table(COLUMNS, manyRows, {
+          id: "t",
+          scrollOffset: state.scrollOffset,
+          onScroll: (offset: number) => {
+            state.scrollOffset = offset;
+          },
+        })
+      : Text("elsewhere");
+  const h = harness(new App(40, 12, { view }));
+
+  h.scrollAt(1, 2, -1);
+  h.scrollAt(1, 2, -1);
+  const scrolled = state.scrollOffset;
+  assert.ok(scrolled !== undefined && scrolled > 0);
+
+  state.show = false;
+  h.step();
+  state.show = true;
+  h.step();
+  assert.equal(table(h).get("scroll_offset"), scrolled);
+});
+
+test("ScrollChanged for a widget with no onScroll falls through to onEvent", () => {
+  const manyRows = Array.from({ length: 20 }, (_, i) => row(`r${i}`, String(i)));
+  const unclaimed: unknown[] = [];
+  const h = harness(
+    new App(40, 12, {
+      view: () => Table(COLUMNS, manyRows, { id: "t" }),
+      onEvent: (event: unknown) => unclaimed.push(event),
+    }),
+  );
+  h.scrollAt(1, 2, -1);
+  assert.ok(
+    unclaimed.some((event) => {
+      const obj = event as Record<string, unknown>;
+      const inner = obj.DataTable as [string, Record<string, unknown>] | undefined;
+      return inner !== undefined && inner[0] === "t" && "ScrollChanged" in inner[1];
+    }),
+  );
 });
 
 test("RowsRequested for a widget with no onRowsRequested falls through to onEvent", () => {

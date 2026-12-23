@@ -18,6 +18,17 @@
 //! resolve a click on a clickable segment to the same
 //! `UiEvent::StatusBar(bar, SegmentClicked { .. })`. `StatusBar` declares
 //! no a11y actions, so there is no `a11y::route_widget_action` leg.
+//!
+//! ## Exception: the cascading style context
+//!
+//! The `style_context` module at the bottom is the one deliberate
+//! exception to the "never a direct call" rule above — see
+//! `widget_contract_toolbar.rs`'s own module doc for why: `Backend
+//! ::draw_dyn` always builds `PaintEnv::new` with the empty default
+//! `StyleContext`, and there is no `AppLogic`/`FrameTree` hook to attach
+//! a non-empty one to a pushed `Surface::Widget`. Painting carries no
+//! click/key dispatch of its own, so there is no routing step to skip
+//! here either.
 
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{
@@ -233,4 +244,103 @@ fn a_mouse_click_on_a_segment_matches_the_parity_event() {
             StatusBarEvent::SegmentClicked { id: mode_id() }
         )]
     );
+}
+
+// ── Cascading style context (#3731) ─────────────────────────────────────────
+
+mod style_context {
+    use quadraui::primitives::status_bar::StatusBarPrimitiveLayout;
+    use quadraui::tui::{ratatui_color, BufferCellSurface};
+    use quadraui::{Color, PaintEnv, Primitive, Rect, Style, StyleContext, Theme, WidgetId};
+
+    use super::{segment, StatusBar};
+
+    const AREA: Rect = Rect::new(0.0, 0.0, 12.0, 1.0);
+
+    fn empty_bar() -> StatusBar {
+        StatusBar {
+            id: WidgetId::new("status:ctx"),
+            left_segments: Vec::new(),
+            right_segments: Vec::new(),
+        }
+    }
+
+    fn layout(bar: &StatusBar) -> StatusBarPrimitiveLayout {
+        Primitive::layout(bar, &quadraui::LayoutCtx::new(1.0, 1.0, false), AREA)
+    }
+
+    fn paint(bar: &StatusBar, env: &PaintEnv) -> ratatui::buffer::Buffer {
+        let cell_area = ratatui::layout::Rect::new(
+            AREA.x as u16,
+            AREA.y as u16,
+            AREA.width as u16,
+            AREA.height as u16,
+        );
+        let mut buf = ratatui::buffer::Buffer::empty(cell_area);
+        Primitive::paint_cells(
+            bar,
+            &layout(bar),
+            &mut BufferCellSurface::new(&mut buf),
+            env,
+        );
+        buf
+    }
+
+    /// A bar with no segments at all has no explicit colour of its own
+    /// anywhere, so the empty-bar wash falls through to the cascading
+    /// [`StyleContext::surface`], when one is set.
+    #[test]
+    fn style_context_surface_becomes_the_empty_bars_background() {
+        let style = Style::default();
+        let theme = Theme::default();
+        let tint = Color::rgb(12, 34, 56);
+        let bar = empty_bar();
+
+        let ctx = StyleContext::default().with_surface(tint);
+        let buf = paint(&bar, &PaintEnv::new(&theme, &style).with_style_context(ctx));
+
+        assert_eq!(
+            buf[(0u16, 0u16)].bg,
+            ratatui_color(tint),
+            "the empty bar washes with the cascading surface colour"
+        );
+    }
+
+    /// A bar with at least one segment keeps that segment's own `bg`
+    /// regardless of the ambient context — the context only ever
+    /// supplies the empty-bar fallback, never overriding an explicit
+    /// segment colour.
+    #[test]
+    fn a_populated_bars_segment_colours_are_unaffected_by_the_context() {
+        let style = Style::default();
+        let theme = Theme::default();
+        let bar = StatusBar {
+            id: WidgetId::new("status:ctx"),
+            left_segments: vec![segment("NORMAL", None)],
+            right_segments: Vec::new(),
+        };
+
+        let ctx = StyleContext::default().with_surface(Color::rgb(200, 10, 10));
+        let with_context = paint(&bar, &PaintEnv::new(&theme, &style).with_style_context(ctx));
+        let without_context = paint(&bar, &PaintEnv::new(&theme, &style));
+
+        assert_eq!(
+            with_context, without_context,
+            "a populated bar's own segment colours must not be overridden by the context"
+        );
+    }
+
+    /// The empty `StyleContext` every call site starts from (no ancestor
+    /// context set) leaves the empty-bar wash at its pre-existing
+    /// [`Theme::background`] default.
+    #[test]
+    fn the_empty_style_context_leaves_the_empty_bar_at_the_theme_default() {
+        let style = Style::default();
+        let theme = Theme::default();
+        let bar = empty_bar();
+
+        let buf = paint(&bar, &PaintEnv::new(&theme, &style));
+
+        assert_eq!(buf[(0u16, 0u16)].bg, ratatui_color(theme.background));
+    }
 }

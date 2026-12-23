@@ -37,12 +37,21 @@ pub struct LayoutDialogDescriptor {
     pub content: LayoutNode,
 }
 
+/// A panel's activity-bar icon: a plain glyph/letter string, or an `Icon`
+/// dict such as `{"codicon": "database", "fallback": "D"}`.
+#[derive(JsonSchema)]
+#[serde(untagged)]
+pub enum PanelIconValue {
+    Glyph(String),
+    Icon(quadraui::Icon),
+}
+
 /// One `run_shell` activity-bar panel entry.
 #[derive(JsonSchema)]
 pub struct PanelDefinitionDescriptor {
     pub id: String,
     #[serde(default)]
-    pub icon: Option<String>,
+    pub icon: Option<PanelIconValue>,
     #[serde(default)]
     pub tooltip: Option<String>,
     #[serde(default)]
@@ -532,6 +541,13 @@ mod tests {
                 modifiers: quadraui::Modifiers::default(),
                 repeat: false,
             },
+            quadraui::UiEvent::CompositionStarted,
+            quadraui::UiEvent::CompositionUpdated {
+                preedit: "ni".into(),
+                cursor: 2,
+            },
+            quadraui::UiEvent::CompositionCommitted("日".into()),
+            quadraui::UiEvent::CompositionCancelled,
         ];
         for event in events {
             let value = serde_json::to_value(&event).expect("serializes");

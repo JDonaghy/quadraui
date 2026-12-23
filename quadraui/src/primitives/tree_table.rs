@@ -622,6 +622,13 @@ pub enum TreeTableModelEvent {
     /// or Ctrl+Space/Insert grew or shrank the set. `ids` are the
     /// complete, de-duplicated node ids now selected.
     SelectionSet { ids: Vec<String> },
+    /// The first visible row moved — a mouse wheel notch, a scrollbar
+    /// drag/track click, or a selection move into view. Store
+    /// `scroll_offset` as the next render's own
+    /// `TreeTableControllerDescriptor.scroll_offset` to keep the position
+    /// across a re-render, including one that remounts this id after it
+    /// left the tree.
+    ScrollChanged { scroll_offset: usize },
 }
 
 impl crate::interactive::WidgetAction for TreeTableModelEvent {

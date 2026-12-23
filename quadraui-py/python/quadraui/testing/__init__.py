@@ -48,6 +48,12 @@ across a state change; an action on a stale handle still dispatches (it
 carries only an id and an index), but its `text`/`descriptor` describe
 the older frame.
 
+**Timing.** `h.tick(n)` fires an app's own `on_tick` (`quadraui.app.App`'s
+`on_tick`/`tick_interval` constructor arguments) exactly `n` times, by
+advancing a virtual clock instead of sleeping -- the deterministic way to
+test a toast's countdown, an export's progress bar, or a spinner's frame
+advancing over time.
+
 The harness wraps a `quadraui.app.App` directly. For a plain `QuiApp` it
 needs the same `render` callable the app gave the `QuiApp`, since there
 is no way to read a registered callback back out:
@@ -951,6 +957,40 @@ class Harness:
         """Pumps one event-loop iteration without pushing anything."""
         result = self.qui.step()
         self._invalidate()
+        return result
+
+    def tick(self, n: int = 1) -> bool:
+        """Advances `self.app`'s own tick throttle by `n` whole
+        `tick_interval`s and steps once per advance, so a registered
+        `on_tick` fires exactly `n` times -- the deterministic way to test
+        time-driven state (a toast's countdown, an export's progress bar, a
+        spinner's frame) with no real sleep. Needs `self.app` to be a
+        `quadraui.app.App` (or subclass) built with `on_tick` set; raises
+        `TypeError` for a bare `QuiApp`, or an `App` with no `on_tick`,
+        neither of which has a tick throttle to advance.
+
+        Pins `self.app`'s clock via `set_test_clock_ms`, which only resets
+        its throttle's own "last ran at" anchor the first time this moves it
+        off the real wall clock (see that method's own doc) -- so calling
+        this more than once in the same test keeps advancing the same
+        virtual timeline rather than re-arming "due immediately" every time,
+        and `on_tick` fires once per call here, not once per call ever since
+        the first."""
+        set_test_clock_ms = getattr(self.app, "set_test_clock_ms", None)
+        interval_ms = getattr(self.app, "tick_interval_ms", None)
+        if set_test_clock_ms is None or not interval_ms or not getattr(self.app, "has_on_tick", False):
+            raise TypeError(
+                "Harness.tick needs a quadraui.app.App built with on_tick set -- "
+                "a bare QuiApp, or an App with no on_tick, has no tick throttle to advance"
+            )
+        pinned = getattr(self.app, "_test_clock_ms", None)
+        now_ms = 0.0 if pinned is None else pinned
+        result = True
+        for _ in range(max(n, 0)):
+            now_ms += interval_ms
+            set_test_clock_ms(now_ms)
+            result = self.qui.step()
+            self._invalidate()
         return result
 
     def close(self) -> None:

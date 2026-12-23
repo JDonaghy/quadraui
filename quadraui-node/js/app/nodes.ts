@@ -19,6 +19,8 @@ import type {
   ButtonIconPosition,
   ButtonVariant,
   Cell as CellDescriptor,
+  Chart as ChartDescriptor,
+  ChartKind,
   Chat as ChatDescriptor,
   ChatEvent,
   ChatRole,
@@ -26,11 +28,16 @@ import type {
   CellEditState,
   Color,
   Column as ColumnDescriptor,
+  CommandCenterTarget,
   ContextMenuItem as ContextMenuItemDescriptor,
   ControlWidth,
   Crumb as CrumbDescriptor,
   CursorShape,
   DataRow as DataRowDescriptor,
+  DiffEditability,
+  DiffHunk as DiffHunkDescriptor,
+  DiffMode,
+  DiffPane,
   DropTargetValue,
   EditorHit,
   EditorSelection,
@@ -49,28 +56,49 @@ import type {
   Modifiers,
   MouseButton,
   PaddingValue,
+  PaletteItem as PaletteItemDescriptor,
+  PaletteMode,
+  PalettePreview as PalettePreviewDescriptor,
   Point,
   PointerKind,
+  RadioOption as RadioOptionDescriptor,
   RowAlign,
   ScrollAxis,
   SectionSize,
   SelectionMode,
+  Series as SeriesDescriptor,
   SortDirection,
   StatusBarSegment,
   StyledText,
   TabBarSegment as TabBarSegmentDescriptor,
+  TerminalCell as TerminalCellDescriptor,
+  TerminalScrollbar as TerminalScrollbarDescriptor,
   TextDisplayLine as TextDisplayLineDescriptor,
   ToolbarButton as ToolbarButtonDescriptor,
   ToolbarOrientation,
   ToolbarOverflow,
   Toolbar as ToolbarDescriptor,
+  ToolbarVAlign,
   TreeRow as TreeRowDescriptor,
   TreeStyle,
   TreeTableControllerNode as TreeTableControllerNodeDescriptor,
   ValidationState,
   WidgetId,
 } from "../wire";
-import { chatApply } from "../index";
+
+/**
+ * `../index`'s own `chatApply`, required lazily (only the first time
+ * {@link ChatModel.apply} actually runs) rather than imported at the top
+ * of this module -- this file's node constructors carry no other
+ * dependency on the napi binding, and `./runtime.ts` imports this module
+ * for its types and `_setCurrentMenuViews` alone (never for `Chat`/
+ * `ChatModel`), so a static top-of-file import here would force every
+ * `runtime.ts` caller, including a stub-backed test with no napi addon
+ * loaded, through this binding too.
+ */
+function chatApply(chat: ChatDescriptor, event: ChatEvent): ChatDescriptor {
+  return (require("../index") as typeof import("../index")).chatApply(chat, event);
+}
 
 /** A row path: the index at each tree depth. */
 type TreePath = number[];
@@ -479,6 +507,8 @@ export interface TabsOptions extends LayoutOptions {
    * sync.
    */
   onReorder?: (fromIndex: number, toIndex: number) => void;
+  /** Fires on `TabBarEvent::ButtonClicked` -- a click on a `rightSegments` entry, with that segment's own `id`. Never activates or closes a tab. */
+  onButtonClick?: (id: WidgetId) => void;
 }
 
 /**
@@ -491,8 +521,18 @@ export interface TabsOptions extends LayoutOptions {
  * this node never removes the tab itself -- the caller still owns `tabs`.
  */
 export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
-  const { id = null, closable, activeIndex, rightSegments, activeAccent, compact, onClose, onActivate, onReorder } =
-    options;
+  const {
+    id = null,
+    closable,
+    activeIndex,
+    rightSegments,
+    activeAccent,
+    compact,
+    onClose,
+    onActivate,
+    onReorder,
+    onButtonClick,
+  } = options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
     const contents = children.tabs as unknown[];
@@ -520,6 +560,7 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
     on_close: onClose as AnyCallback | undefined,
     on_activate: onActivate as AnyCallback | undefined,
     on_reorder: onReorder as AnyCallback | undefined,
+    on_button_click: onButtonClick as AnyCallback | undefined,
   });
   const children = { tabs: tabs.map((spec) => spec.content) };
   return sized({ kind: "tabs", id, callbacks, children, build }, options);
@@ -565,12 +606,32 @@ export interface TreeOptions extends LayoutOptions {
   selectedPath?: TreePath;
   hasFocus?: boolean;
   style?: TreeStyle;
+  /**
+   * The first visible row -- the same uncontrolled-unless-pinned shape as
+   * `selectedPath`, but for scroll position: a mouse wheel notch, a
+   * scrollbar drag/track click, or a selection move into view advances
+   * it on its own and reports the new value through `onScroll`, falling
+   * through to `onEvent` (`ScrollChanged`) when `onScroll` is unset; pass
+   * a value on every render only to pin it from app state, and once sent
+   * it latches as controlled for this widget id and does not go back --
+   * surviving a remount that passes the last value read back from
+   * `onScroll`.
+   */
+  scrollOffset?: number;
+  /**
+   * Scroll position finer than a whole row, in the surface's native
+   * units -- pixels on GTK, macOS and Windows, rows on TUI (where `1.0`
+   * is one row); when set it wins over `scrollOffset`.
+   */
+  scrollPx?: number | null;
   onClick?: (path: TreePath, button: MouseButton) => void;
   onToggleExpand?: (path: TreePath) => void;
   onActivate?: (path: TreePath) => void;
   onSelect?: (path: TreePath) => void;
   onSelection?: (paths: TreePath[]) => void;
   onContextMenu?: (path: TreePath, position: Point) => void;
+  /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
+  onScroll?: (scrollOffset: number) => void;
 }
 
 /**
@@ -581,8 +642,8 @@ export interface TreeOptions extends LayoutOptions {
  * `onActivate` on `RowDoubleClicked`; `onSelect` on `SelectionChanged`;
  * `onSelection(paths)` on `SelectionSet` (with `selectionMode: "Multi"`, a
  * Ctrl/Cmd or Shift click); `onContextMenu(path, position)` on
- * `ContextMenuRequested` (a right-click). Scroll is framework-owned;
- * nothing here ever needs to read or write it.
+ * `ContextMenuRequested` (a right-click); `onScroll(scrollOffset)` on
+ * `ScrollChanged` -- see `scrollOffset`'s own doc.
  */
 export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node {
   const {
@@ -591,12 +652,15 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     selectedPath,
     hasFocus = false,
     style,
+    scrollOffset,
+    scrollPx,
     onClick,
     onToggleExpand,
     onActivate,
     onSelect,
     onSelection,
     onContextMenu,
+    onScroll,
   } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
@@ -608,6 +672,8 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
       has_focus: hasFocus,
       style: style ?? DEFAULT_TREE_STYLE,
     };
+    if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
+    if (scrollPx !== undefined) payload.scroll_px = scrollPx;
     return { id: nodeId, tree: payload };
   }
 
@@ -618,6 +684,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     on_select: onSelect as AnyCallback | undefined,
     on_selection: onSelection as AnyCallback | undefined,
     on_context_menu: onContextMenu as AnyCallback | undefined,
+    on_scroll: onScroll as AnyCallback | undefined,
   });
   return sized({ kind: "tree", id, callbacks, children: {}, build }, options);
 }
@@ -659,6 +726,23 @@ export interface TableOptions extends LayoutOptions, DragRoleOptions {
   selectionMode?: SelectionMode;
   /** The multi-selection to paint -- usually `onSelection`'s last set. */
   selectedIndices?: number[];
+  /**
+   * The first visible row -- the same uncontrolled-unless-pinned shape as
+   * `selected`, but for scroll position: a mouse wheel notch, a scrollbar
+   * drag/track click, or a selection move into view advances it on its
+   * own and reports the new value through `onScroll`, falling through to
+   * `onEvent` (`ScrollChanged`) when `onScroll` is unset; pass a value on
+   * every render only to pin it from app state, and once sent it latches
+   * as controlled for this widget id and does not go back -- surviving a
+   * remount that passes the last value read back from `onScroll`.
+   */
+  scrollOffset?: number;
+  /**
+   * Scroll position finer than a whole row, in the surface's native
+   * units -- pixels on GTK, macOS and Windows, rows on TUI (where `1.0`
+   * is one row); when set it wins over `scrollOffset`.
+   */
+  scrollPx?: number | null;
   onActivate?: (idx: number) => void;
   onSelect?: (idx: number) => void;
   onHeaderClick?: (col: number) => void;
@@ -668,6 +752,8 @@ export interface TableOptions extends LayoutOptions, DragRoleOptions {
   onSelection?: (indices: number[]) => void;
   onContextMenu?: (idx: number, position: Point) => void;
   onClick?: (idx: number, button: MouseButton) => void;
+  /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
+  onScroll?: (scrollOffset: number) => void;
 }
 
 function sortWire(sort: TableSort | undefined): [number, SortDirection] | null {
@@ -710,7 +796,10 @@ function nextSortAscending(sort: [number, SortDirection] | null, col: number): b
  * `onSelection(indices)` (`SelectionSet`); pass the set back as
  * `selectedIndices` to paint it. `onContextMenu(idx, position)` fires on a
  * right-click (`ContextMenuRequested`), and `onClick(idx, button)` on a
- * middle or back/forward press (`RowClicked`).
+ * middle or back/forward press (`RowClicked`). `onScroll(scrollOffset)`
+ * fires on `ScrollChanged` -- see `TableOptions.scrollOffset`'s own doc;
+ * write it back onto `scrollOffset` to keep the position across a
+ * re-render, including one that remounts this id after it left the tree.
  *
  * `draggable: true` arms this table as a drag source, `dropTarget: true`/
  * `"rows"` as a drop target -- see {@link DragRoleOptions} for
@@ -732,6 +821,8 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     window,
     selectionMode = "Single",
     selectedIndices,
+    scrollOffset,
+    scrollPx,
     onActivate,
     onSelect,
     onHeaderClick,
@@ -741,6 +832,7 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     onSelection,
     onContextMenu,
     onClick,
+    onScroll,
   } = options;
   const wireSort = sortWire(sort);
 
@@ -762,6 +854,8 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     if (columnOverrides !== undefined) table.column_overrides = columnOverrides;
     if (footer !== undefined) table.footer = footer;
     if (window !== undefined) table.items_window = window;
+    if (scrollOffset !== undefined) table.scroll_offset = scrollOffset;
+    if (scrollPx !== undefined) table.scroll_px = scrollPx;
     const wire: Record<string, unknown> = { id: nodeId, data_table: table };
     dragRoleWire(wire, options);
     return wire;
@@ -784,6 +878,7 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     on_selection: onSelection as AnyCallback | undefined,
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_click: onClick as AnyCallback | undefined,
+    on_scroll: onScroll as AnyCallback | undefined,
     ...dragRoleCallbacks(options),
   });
   return sized({ kind: "data_table", id, callbacks, children: {}, build }, options);
@@ -828,6 +923,17 @@ export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
   striped?: boolean;
   /** `nodes` is the loaded slice `start..` of `total` real top-level nodes. */
   window?: ItemsWindow;
+  /**
+   * The first visible row -- the same uncontrolled-unless-pinned shape as
+   * `selectedId`, but for scroll position: a mouse wheel notch, a
+   * scrollbar drag/track click, or a selection move into view advances
+   * it on its own and reports the new value through `onScroll`
+   * (`ScrollChanged`); pass a value on every render only to pin it from
+   * app state, and once sent it latches as controlled for this widget id
+   * and does not go back -- surviving a remount that passes the last
+   * value read back from `onScroll`.
+   */
+  scrollOffset?: number;
   onToggleExpand?: (id: string, expand: boolean) => void;
   onChildrenRequested?: (id: string) => void;
   onSelect?: (id: string) => void;
@@ -837,6 +943,8 @@ export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
   onContextMenu?: (id: string, position: Point) => void;
   onColumnResized?: (col: number, overrides: (number | null)[]) => void;
   onRowsRequested?: (start: number, count: number) => void;
+  /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
+  onScroll?: (scrollOffset: number) => void;
 }
 
 /**
@@ -876,7 +984,10 @@ export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
  * loaded slice `start..` of `total` real top-level nodes; the widget asks
  * for more through `onRowsRequested(start, count)` (`RowsRequested`) and
  * the app re-renders with that slice and `window: { start, ... }`, the
- * same protocol `Table`'s own `window` follows.
+ * same protocol `Table`'s own `window` follows. `onScroll(scrollOffset)`
+ * fires on `ScrollChanged` -- see `TreeTableOptions.scrollOffset`'s own
+ * doc; write it back onto `scrollOffset` to keep the position across a
+ * re-render, including one that remounts this id after it left the tree.
  *
  * `draggable`/`dropTarget`/`onDragStart`/`onDragOver`/`onDrop` are the
  * same generic drag-gesture surface `Table`'s own documents -- see
@@ -902,6 +1013,7 @@ export function TreeTable(
     sortOverride,
     striped,
     window,
+    scrollOffset,
     onToggleExpand,
     onChildrenRequested,
     onSelect,
@@ -911,6 +1023,7 @@ export function TreeTable(
     onContextMenu,
     onColumnResized,
     onRowsRequested,
+    onScroll,
   } = options;
   const wireSort = sortWire(sort);
 
@@ -933,6 +1046,7 @@ export function TreeTable(
     if (sortOverride !== undefined) payload.sort_override = sortOverride;
     if (striped !== undefined) payload.striped = striped;
     if (window !== undefined) payload.items_window = window;
+    if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
     const wire: Record<string, unknown> = { id: nodeId, tree_table_controller: payload };
     dragRoleWire(wire, options);
     return wire;
@@ -948,6 +1062,7 @@ export function TreeTable(
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_column_resized: onColumnResized as AnyCallback | undefined,
     on_rows_requested: onRowsRequested as AnyCallback | undefined,
+    on_scroll: onScroll as AnyCallback | undefined,
     ...dragRoleCallbacks(options),
   });
   return sized({ kind: "tree_table_controller", id, callbacks, children: {}, build }, options);
@@ -968,11 +1083,29 @@ export interface ListOptions extends LayoutOptions, DragRoleOptions {
   title?: StyledText;
   hasFocus?: boolean;
   bordered?: boolean;
+  /**
+   * The first visible row -- the same uncontrolled-unless-pinned shape as
+   * `selected`: a mouse wheel notch, a scrollbar drag/track click, or a
+   * selection move into view advances it on its own and reports the new
+   * value through `onScroll` (`ScrollOffsetChanged`); pass a value on
+   * every render only to pin it from app state, and once sent it latches
+   * as controlled for this widget id and does not go back -- surviving a
+   * remount that passes the last value read back from `onScroll`.
+   */
+  scrollOffset?: number;
+  /**
+   * Scroll position finer than a whole row, in the surface's native
+   * units -- pixels on GTK, macOS and Windows, rows on TUI (where `1.0`
+   * is one row); when set it wins over `scrollOffset`.
+   */
+  scrollPx?: number | null;
   onSelect?: (idx: number) => void;
   onActivate?: (idx: number) => void;
   onSelection?: (indices: number[]) => void;
   onContextMenu?: (idx: number, position: Point) => void;
   onClick?: (idx: number, button: MouseButton) => void;
+  /** `onScroll(scrollOffset)` fires on `ScrollOffsetChanged` -- see `scrollOffset`'s own doc. */
+  onScroll?: (scrollOffset: number) => void;
 }
 
 /**
@@ -984,8 +1117,9 @@ export interface ListOptions extends LayoutOptions, DragRoleOptions {
  * fires on `SelectionSet` (a Ctrl/Cmd or Shift click, Ctrl/Cmd+A,
  * Ctrl+Space/Insert), `onContextMenu(idx, position)` on a right-click
  * (`ContextMenuRequested`) and `onClick(idx, button)` on a middle or
- * back/forward press (`ItemClicked`). `KeyPressed` falls through to
- * `onEvent`.
+ * back/forward press (`ItemClicked`). `onScroll(scrollOffset)` fires on
+ * `ScrollOffsetChanged` -- see `scrollOffset`'s own doc. `KeyPressed`
+ * falls through to `onEvent`.
  *
  * `draggable`/`dropTarget`/`onDragStart`/`onDragOver`/`onDrop` are the
  * same generic drag-gesture surface `Table`'s own documents -- see
@@ -998,11 +1132,14 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     title,
     hasFocus = false,
     bordered,
+    scrollOffset,
+    scrollPx,
     onSelect,
     onActivate,
     onSelection,
     onContextMenu,
     onClick,
+    onScroll,
   } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
@@ -1014,6 +1151,8 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     };
     if (title !== undefined) payload.title = title;
     if (bordered !== undefined) payload.bordered = bordered;
+    if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
+    if (scrollPx !== undefined) payload.scroll_px = scrollPx;
     const wire: Record<string, unknown> = { id: nodeId, list: payload };
     dragRoleWire(wire, options);
     return wire;
@@ -1025,6 +1164,7 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     on_selection: onSelection as AnyCallback | undefined,
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_click: onClick as AnyCallback | undefined,
+    on_scroll: onScroll as AnyCallback | undefined,
     ...dragRoleCallbacks(options),
   });
   return sized({ kind: "list", id, callbacks, children: {}, build }, options);
@@ -1042,6 +1182,15 @@ export interface IconGridOptions extends LayoutOptions, DragRoleOptions {
    * this widget id and does not go back.
    */
   selected?: number;
+  /**
+   * The first visible tile-row -- the same uncontrolled-unless-pinned
+   * shape as `selected` above, but for scroll position: a mouse wheel
+   * notch or a scrollbar drag/track click moves it on its own and
+   * reports the new value as a `ScrollOffsetChanged` event, falling
+   * through to `onEvent` the same way `KeyPressed` does, the same way
+   * {@link FormOptions}' own `scrollOffset` works.
+   */
+  scrollOffset?: number;
   /**
    * Optional `[width, height]` tile size hint, in the layout caller's
    * native units (cells on TUI, pixels on a pixel backend). Omitted, the
@@ -1069,7 +1218,8 @@ export interface IconGridOptions extends LayoutOptions, DragRoleOptions {
  * {@link DragRoleOptions}.
  */
 export function IconGrid(items: IconGridItemDescriptor[], options: IconGridOptions = {}): Node {
-  const { id = null, selected, tileSize, hasFocus = false, onSelect, onActivate, onContextMenu } = options;
+  const { id = null, selected, scrollOffset, tileSize, hasFocus = false, onSelect, onActivate, onContextMenu } =
+    options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = {
@@ -1078,6 +1228,7 @@ export function IconGrid(items: IconGridItemDescriptor[], options: IconGridOptio
       selected_idx: selected ?? 0,
       has_focus: hasFocus,
     };
+    if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
     if (tileSize !== undefined) payload.tile_size = tileSize;
     const wire: Record<string, unknown> = { id: nodeId, icon_grid: payload };
     dragRoleWire(wire, options);
@@ -1722,6 +1873,93 @@ export function DropdownField(
   return { id, callbacks, build };
 }
 
+/** One {@link RadioField} option: a plain label (auto-id'd from its position), or an already-built {@link RadioOptionDescriptor} for an explicit id/`disabled`. */
+export type RadioFieldOption = string | RadioOptionDescriptor;
+
+function radioOptionWire(option: RadioFieldOption, fieldId: string, index: number): RadioOptionDescriptor {
+  return typeof option === "string" ? { id: `${fieldId}:option:${index}`, label: option } : option;
+}
+
+export interface RadioFieldOptions extends FormFieldCommonOptions {
+  inline?: boolean;
+  focused?: boolean;
+  /** Fires on `FormEvent::RadioChanged`. */
+  onChange?: (selectedIdx: number) => void;
+}
+
+/**
+ * A `FieldKind::RadioGroup` field: a fixed set of mutually exclusive
+ * `options`, one radio button per option. `inline` lays them out on one
+ * row (`( ) SQLite  (•) Postgres  ( ) MySQL`) instead of stacked one per
+ * row. Up/Down/Left/Right move the cursor and select immediately
+ * (engine-owned, wrapping, skipping disabled options); `onChange(selectedIdx)`
+ * fires on every resulting `FormEvent::RadioChanged`.
+ */
+export function RadioField(
+  label: string | StyledText,
+  options: RadioFieldOption[],
+  selected: number | null,
+  fieldOptions: RadioFieldOptions = {},
+): FormFieldSpec {
+  const { id = null, inline, focused, onChange, ...common } = fieldOptions;
+
+  function build(fieldId: string): Record<string, unknown> {
+    const kind: Record<string, unknown> = {
+      id: fieldId,
+      options: options.map((option, index) => radioOptionWire(option, fieldId, index)),
+      selected,
+    };
+    if (inline !== undefined) kind.inline = inline;
+    if (focused !== undefined) kind.focused = focused;
+    return fieldPayload(fieldId, label, { RadioGroup: kind }, common);
+  }
+
+  const callbacks = callbacksFrom({ on_change: onChange as AnyCallback | undefined });
+  return { id, callbacks, build };
+}
+
+export interface NumberFieldOptions extends FormFieldCommonOptions {
+  step?: number;
+  precision?: number;
+  draft?: string | null;
+  focused?: boolean;
+  /** Fires on `FormEvent::NumberChanged` -- a stepper click, arrow key or mouse wheel. */
+  onChange?: (value: number) => void;
+}
+
+/**
+ * A `FieldKind::NumberInput` field: a bounded numeric value with stepper
+ * buttons, bounded by `min..=max`. The stepper buttons, Up/Down and the
+ * mouse wheel step by `step` (engine-owned) and fire `onChange(newValue)`
+ * on every resulting `FormEvent::NumberChanged`. Typing a digit starts an
+ * in-progress draft instead, committed on Enter (`FormEvent::NumberCommitted`)
+ * or discarded on Escape (`FormEvent::NumberCancelled`) -- this builder only
+ * wires the direct `onChange` path; read a `NumberDraftChanged`/
+ * `NumberCommitted`/`NumberCancelled` off `AppOptions.onEvent`'s raw
+ * `{"Form": [id, activation]}` shape for the typed-entry round trip.
+ */
+export function NumberField(
+  label: string | StyledText,
+  value: number,
+  min: number,
+  max: number,
+  options: NumberFieldOptions = {},
+): FormFieldSpec {
+  const { id = null, step, precision, draft, focused, onChange, ...common } = options;
+
+  function build(fieldId: string): Record<string, unknown> {
+    const kind: Record<string, unknown> = { id: fieldId, value, min, max };
+    if (step !== undefined) kind.step = step;
+    if (precision !== undefined) kind.precision = precision;
+    if (draft !== undefined) kind.draft = draft;
+    if (focused !== undefined) kind.focused = focused;
+    return fieldPayload(fieldId, label, { NumberInput: kind }, common);
+  }
+
+  const callbacks = callbacksFrom({ on_change: onChange as AnyCallback | undefined });
+  return { id, callbacks, build };
+}
+
 /** Resolves field `i`'s own wire id: its own explicit id, or `${formId}:field:${i}` -- {@link Tabs}' own `${nodeId}:tab:${i}` auto-id, restated for a field. */
 function formFieldId(formId: string, spec: FormFieldSpec, index: number): string {
   return spec.id ?? `${formId}:field:${index}`;
@@ -2160,6 +2398,20 @@ export interface ToolbarStripOptions extends LayoutOptions {
   onMenu?: (id: string) => void;
   /** Fires when the overflow chevron is clicked, for a toolbar with `overflow: "Menu"`. */
   onOverflow?: (id: string) => void;
+  /** Where button/label text sits within a slot taller than one text row -- give the strip a taller `size`/`min` to have a slot to position within. */
+  valign?: ToolbarVAlign;
+  /**
+   * Extra px/DIPs between an `Action`/`MenuButton`'s own highlight/focus-ring pill and the slot
+   * it occupies, on every native (GTK/macOS/Win-GUI) backend -- also grows the strip's own
+   * default height so it needn't be sized explicitly for the room. A no-op on TUI, which has no
+   * sub-cell geometry to inset into.
+   */
+  buttonPadding?: number;
+  /**
+   * Fixed px/DIP height for that same pill, independent of the slot's own height -- positioned
+   * within it per `valign`. Same native-pixel-only, no-op-on-TUI story as {@link buttonPadding}.
+   */
+  buttonHeight?: number;
 }
 
 /**
@@ -2169,7 +2421,21 @@ export interface ToolbarStripOptions extends LayoutOptions {
  * slot, this is a node, so a click reaches `onClick` and friends.
  */
 export function ToolbarStrip(buttons: ToolbarButtonDescriptor[], options: ToolbarStripOptions = {}): Node {
-  const { id = null, orientation, overflow, itemGap, focusedIndex, bg, onClick, onGroupSelect, onMenu, onOverflow } = options;
+  const {
+    id = null,
+    orientation,
+    overflow,
+    itemGap,
+    focusedIndex,
+    bg,
+    valign,
+    buttonPadding,
+    buttonHeight,
+    onClick,
+    onGroupSelect,
+    onMenu,
+    onOverflow,
+  } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = { id: nodeId, buttons };
@@ -2178,6 +2444,9 @@ export function ToolbarStrip(buttons: ToolbarButtonDescriptor[], options: Toolba
     if (itemGap !== undefined) payload.item_gap = itemGap;
     if (focusedIndex !== undefined) payload.focused_index = focusedIndex;
     if (bg !== undefined) payload.bg = bg;
+    if (valign !== undefined) payload.valign = valign;
+    if (buttonPadding !== undefined) payload.button_padding = buttonPadding;
+    if (buttonHeight !== undefined) payload.button_height = buttonHeight;
     return { id: nodeId, toolbar: payload };
   }
 
@@ -2642,4 +2911,353 @@ export function Image(source: ImageSourceSpec, options: ImageOptions = {}): Node
   }
 
   return sized({ kind: "image", id, callbacks: {}, children: {}, build }, options);
+}
+
+// --- command center / palette / terminal / chart / diff view / progress --
+
+export interface CommandCenterOptions extends LayoutOptions {
+  id?: string;
+  backEnabled?: boolean;
+  forwardEnabled?: boolean;
+  searchLabel?: string;
+  onBack?: () => void;
+  onForward?: () => void;
+  onSearch?: () => void;
+}
+
+/**
+ * A `CommandCenter` strip: back/forward nav arrows plus a clickable search
+ * box. `onBack`/`onForward` fire on a left press on the corresponding
+ * arrow while it is enabled; `onSearch` on a press on the search box --
+ * all three from the single `CommandCenterActivated` event the widget
+ * emits, keyed by {@link CommandCenterTarget}. `searchLabel` is the text
+ * shown inside the search box; an empty string hides it entirely.
+ */
+export function CommandCenter(options: CommandCenterOptions = {}): Node {
+  const { id = null, backEnabled = false, forwardEnabled = false, searchLabel = "", onBack, onForward, onSearch } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    return {
+      id: nodeId,
+      command_center: {
+        id: nodeId,
+        back_enabled: backEnabled,
+        forward_enabled: forwardEnabled,
+        search_label: searchLabel,
+      },
+    };
+  }
+
+  const callbacks = callbacksFrom({
+    on_back: onBack as AnyCallback | undefined,
+    on_forward: onForward as AnyCallback | undefined,
+    on_search: onSearch as AnyCallback | undefined,
+  });
+  return sized({ kind: "command_center", id, callbacks, children: {}, build }, options);
+}
+
+export interface PaletteOptions extends LayoutOptions {
+  id?: string;
+  title?: string;
+  query?: string;
+  queryCursor?: number;
+  selectedIdx?: number;
+  scrollOffset?: number;
+  totalCount?: number;
+  hasFocus?: boolean;
+  showQuery?: boolean;
+  createLabel?: string;
+  preview?: PaletteItemPreviewDescriptor;
+  mode?: PaletteMode;
+  showModeBadge?: boolean;
+  onQueryChange?: (value: string) => void;
+  onSelect?: (idx: number) => void;
+  onConfirm?: (idx: number) => void;
+  onToggleExpand?: (idx: number, expanded: boolean) => void;
+  onClose?: () => void;
+  onKey?: (key: string, modifiers: Modifiers) => void;
+}
+
+/** {@link PalettePreviewDescriptor}, named for {@link PaletteOptions.preview} to avoid colliding with the wire module's own `PalettePreview` import alias. */
+type PaletteItemPreviewDescriptor = PalettePreviewDescriptor;
+
+/**
+ * A `Palette`: a modal search-and-select overlay (command palette,
+ * quick-open, fuzzy finder). `onQueryChange(value)` fires on
+ * `QueryChanged` (typing in the query row); `onSelect(idx)` on
+ * `SelectionChanged` (keyboard/mouse moving the highlight);
+ * `onConfirm(idx)` on `ItemConfirmed` (Enter or double-click);
+ * `onToggleExpand(idx, expanded)` on `ExpandToggled` (a tree item's expand
+ * arrow); `onClose()` on `Closed` (Escape, click outside); `onKey(key,
+ * modifiers)` on `KeyPressed` -- a key the palette itself did not consume
+ * while it held focus.
+ *
+ * The app owns filtering: re-score its own source against `query` each
+ * frame and pass the filtered, pre-scored `items` back in. `mode`
+ * (`"List"`/`"Input"`) switches between the default search+list behaviour
+ * and a free-text input where the item list is hidden and Enter is the
+ * host's to interpret.
+ */
+export function Palette(items: PaletteItemDescriptor[], options: PaletteOptions = {}): Node {
+  const {
+    id = null,
+    title = "",
+    query = "",
+    queryCursor = 0,
+    selectedIdx = 0,
+    scrollOffset = 0,
+    totalCount = 0,
+    hasFocus = false,
+    showQuery = true,
+    createLabel,
+    preview,
+    mode = "List",
+    showModeBadge = true,
+    onQueryChange,
+    onSelect,
+    onConfirm,
+    onToggleExpand,
+    onClose,
+    onKey,
+  } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      title,
+      query,
+      query_cursor: queryCursor,
+      items,
+      selected_idx: selectedIdx,
+      scroll_offset: scrollOffset,
+      total_count: totalCount,
+      has_focus: hasFocus,
+      show_query: showQuery,
+      mode,
+      show_mode_badge: showModeBadge,
+    };
+    if (createLabel !== undefined) payload.create_label = createLabel;
+    if (preview !== undefined) payload.preview = preview;
+    return { id: nodeId, palette: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_query_change: onQueryChange as AnyCallback | undefined,
+    on_select: onSelect as AnyCallback | undefined,
+    on_confirm: onConfirm as AnyCallback | undefined,
+    on_toggle_expand: onToggleExpand as AnyCallback | undefined,
+    on_close: onClose as AnyCallback | undefined,
+    on_key: onKey as AnyCallback | undefined,
+  });
+  return sized({ kind: "palette", id, callbacks, children: {}, build }, options);
+}
+
+export interface TerminalOptions extends LayoutOptions {
+  id?: string;
+  scrollbar?: TerminalScrollbarDescriptor;
+  onSelectStart?: (row: number, col: number) => void;
+  onSelectExtend?: (row: number, col: number) => void;
+  onSelectEnd?: () => void;
+  onScroll?: (delta: number) => void;
+}
+
+/**
+ * A `Terminal`: a cell grid of already-styled `TerminalCell`s (no PTY of
+ * its own -- the app fills `cells` from whatever session it is driving).
+ * `onSelectStart(row, col)`/`onSelectExtend(row, col)`/`onSelectEnd()`
+ * track a mouse text-selection drag (`SelectStart`/`SelectExtend`/
+ * `SelectEnd`); `onScroll(delta)` fires on a wheel notch (`Scroll`),
+ * positive scrolling toward live output, negative back into history.
+ * `KeyPressed` is never emitted by this widget -- keys bubble to the host
+ * unconsumed -- so there is no `onKey` here; read them off `App`'s own
+ * `onEvent`/focus routing.
+ */
+export function Terminal(cells: TerminalCellDescriptor[][], options: TerminalOptions = {}): Node {
+  const { id = null, scrollbar, onSelectStart, onSelectExtend, onSelectEnd, onScroll } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = { id: nodeId, cells };
+    if (scrollbar !== undefined) payload.scrollbar = scrollbar;
+    return { id: nodeId, terminal: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_select_start: onSelectStart as AnyCallback | undefined,
+    on_select_extend: onSelectExtend as AnyCallback | undefined,
+    on_select_end: onSelectEnd as AnyCallback | undefined,
+    on_scroll: onScroll as AnyCallback | undefined,
+  });
+  return sized({ kind: "terminal", id, callbacks, children: {}, build }, options);
+}
+
+export interface ChartOptions extends LayoutOptions {
+  id?: string;
+  xLabel?: string;
+  yLabel?: string;
+  yRange?: [number, number];
+  xRange?: [number, number];
+  showLegend?: boolean;
+  yTicks?: number;
+  xTicks?: number;
+  showGrid?: boolean;
+  hoveredPoint?: [number, number];
+  crosshairX?: number;
+  onHover?: (point: [number, number] | null) => void;
+  onClick?: () => void;
+  onPointClick?: (seriesIdx: number, dataIdx: number) => void;
+  onLegendClick?: (seriesIdx: number) => void;
+}
+
+/**
+ * A `Chart`. `onHover(point)` fires on `DataPointHovered` (`point` is
+ * `[seriesIdx, dataIdx]`, or `null` once the pointer leaves every point's
+ * snap radius) -- write it back onto `hoveredPoint` to paint the hover
+ * marker. `onClick()` fires on `Clicked` (the chart body, away from a
+ * point); `onPointClick(seriesIdx, dataIdx)` on `DataPointClicked`;
+ * `onLegendClick(seriesIdx)` on `LegendClicked`. `kind` is
+ * `"Sparkline"`/`"Line"`/`"Bar"`/`"BarGrouped"`; `yRange`/`xRange` fix the
+ * axes, omitted auto-deriving from the data.
+ */
+export function Chart(kind: ChartKind, series: SeriesDescriptor[], options: ChartOptions = {}): Node {
+  const {
+    id = null,
+    xLabel,
+    yLabel,
+    yRange,
+    xRange,
+    showLegend = false,
+    yTicks,
+    xTicks,
+    showGrid = false,
+    hoveredPoint,
+    crosshairX,
+    onHover,
+    onClick,
+    onPointClick,
+    onLegendClick,
+  } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      kind,
+      series,
+      show_legend: showLegend,
+      show_grid: showGrid,
+    };
+    if (xLabel !== undefined) payload.x_label = xLabel;
+    if (yLabel !== undefined) payload.y_label = yLabel;
+    if (yRange !== undefined) payload.y_range = yRange;
+    if (xRange !== undefined) payload.x_range = xRange;
+    if (yTicks !== undefined) payload.y_ticks = yTicks;
+    if (xTicks !== undefined) payload.x_ticks = xTicks;
+    if (hoveredPoint !== undefined) payload.hovered_point = hoveredPoint;
+    if (crosshairX !== undefined) payload.crosshair_x = crosshairX;
+    return { id: nodeId, chart: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_hover: onHover as AnyCallback | undefined,
+    on_click: onClick as AnyCallback | undefined,
+    on_point_click: onPointClick as AnyCallback | undefined,
+    on_legend_click: onLegendClick as AnyCallback | undefined,
+  });
+  return sized({ kind: "chart", id, callbacks, children: {}, build }, options);
+}
+
+export interface DiffViewOptions extends LayoutOptions {
+  id?: string;
+  leftLabel?: string;
+  rightLabel?: string;
+  mode?: DiffMode;
+  editability?: DiffEditability;
+  scrollOffset?: number;
+  focusedPane?: DiffPane;
+  hasFocus?: boolean;
+  onScroll?: (scrollOffset: number) => void;
+  onPaneFocus?: (pane: DiffPane) => void;
+}
+
+/**
+ * A `DiffView`: a two-pane side-by-side (or unified) diff. The app
+ * computes `hunks` itself (`quadraui`'s own diff helper -- this primitive
+ * never recomputes a diff) and passes them straight through, alongside
+ * the same `left`/`right` text they were computed from. `onScroll(
+ * scrollOffset)` fires on `Scrolled` (a wheel notch or PageUp/PageDown,
+ * already clamped); `onPaneFocus(pane)` on `PaneFocused` (Tab or a click
+ * moving keyboard focus in side-by-side mode) -- write both back onto
+ * `scrollOffset`/`focusedPane` to keep the widget's state in sync.
+ */
+export function DiffView(left: string, right: string, hunks: DiffHunkDescriptor[], options: DiffViewOptions = {}): Node {
+  const {
+    id = null,
+    leftLabel,
+    rightLabel,
+    mode = "SideBySide",
+    editability = "ReadOnly",
+    scrollOffset = 0,
+    focusedPane = "Left",
+    hasFocus = false,
+    onScroll,
+    onPaneFocus,
+  } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      left,
+      right,
+      hunks,
+      mode,
+      editability,
+      scroll_offset: scrollOffset,
+      focused_pane: focusedPane,
+      has_focus: hasFocus,
+    };
+    if (leftLabel !== undefined) payload.left_label = leftLabel;
+    if (rightLabel !== undefined) payload.right_label = rightLabel;
+    return { id: nodeId, diff_view: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_scroll: onScroll as AnyCallback | undefined,
+    on_pane_focus: onPaneFocus as AnyCallback | undefined,
+  });
+  return sized({ kind: "diff_view", id, callbacks, children: {}, build }, options);
+}
+
+export interface ProgressOptions extends LayoutOptions {
+  id?: string;
+  label?: string;
+  frameIdx?: number;
+  cancellable?: boolean;
+  accent?: Color;
+}
+
+/**
+ * A `ProgressBar` -- a determinate (`value` set, clamped `0..=1`) or
+ * indeterminate (`value: null`, animated through `frameIdx`) progress
+ * indicator, with no events of its own (`quadraui::ProgressBar` is
+ * `non_interactive!`): advance `frameIdx` yourself (e.g. from `App`'s own
+ * tick hook) for the indeterminate sliding-fill animation. `cancellable:
+ * true` paints a trailing cancel affordance; there is no typed callback
+ * for it yet since the primitive reports no click event -- route a click
+ * some other way (e.g. a `Button` beside it) until it does.
+ */
+export function Progress(value: number | null = null, options: ProgressOptions = {}): Node {
+  const { id = null, label = "", frameIdx = 0, cancellable = false, accent } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      label,
+      frame_idx: frameIdx,
+      cancellable,
+    };
+    if (value !== null) payload.value = value;
+    if (accent !== undefined) payload.accent = accent;
+    return { id: nodeId, progress: payload };
+  }
+
+  return sized({ kind: "progress", id, callbacks: {}, children: {}, build }, options);
 }

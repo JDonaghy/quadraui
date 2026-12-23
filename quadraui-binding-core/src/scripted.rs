@@ -665,11 +665,9 @@ impl<W: ScriptWidget> Primitive for ScriptedPrimitive<W> {
         native_surface_paint::paint(&canvas, &resolved, surface);
     }
 
-    // No `#[cfg(feature = "tui")]` here: unlike `quadraui`'s own
-    // `Primitive::paint_cells` (cfg'd because `quadraui` builds with or
-    // without its `tui` cargo feature), this crate's own `Cargo.toml` turns
-    // `quadraui`'s `tui` feature on unconditionally, so the trait method
-    // this overrides always exists when this crate compiles at all.
+    // `Primitive::paint_cells` exists only with `quadraui`'s `tui` feature,
+    // which this crate's own `tui` feature turns on.
+    #[cfg(feature = "tui")]
     fn paint_cells(
         &self,
         layout: &ScriptedLayout,
@@ -817,6 +815,7 @@ impl<W: ScriptWidget + 'static> Interactive for ScriptedPrimitive<W> {
     }
 }
 
+#[cfg(feature = "tui")]
 #[cfg(test)]
 mod tests {
     use super::*;

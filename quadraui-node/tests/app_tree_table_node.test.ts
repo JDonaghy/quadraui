@@ -13,7 +13,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { App, TreeTable } = require("@quadraui/node/app");
+const { App, Text, TreeTable } = require("@quadraui/node/app");
 const { harness } = require("@quadraui/node/testing");
 
 const NO_MODS = { shift: false, ctrl: false, alt: false, cmd: false };
@@ -57,6 +57,7 @@ test("every field reaches the descriptor", () => {
     sortOverride: true,
     striped: true,
     window: { start: 0, total: 1 },
+    scrollOffset: 0,
   });
   const p = payload(h);
   assert.equal(p.get("selected_id"), "dir");
@@ -72,6 +73,7 @@ test("every field reaches the descriptor", () => {
   assert.equal(p.get("sort_override"), true);
   assert.equal(p.get("striped"), true);
   assert.deepEqual(p.get("items_window"), { start: 0, total: 1 });
+  assert.equal(p.get("scroll_offset"), 0);
   assert.deepEqual(p.get("nodes"), nodes);
 });
 
@@ -297,4 +299,67 @@ test("a windowed tree table asks for rows through onRowsRequested", () => {
   assert.ok(count > 10, "the widget asks for more than the originally loaded 10 rows");
   assert.deepEqual(payload(h).get("items_window"), { start, total });
   assert.equal(payload(h).get("nodes").length, count);
+});
+
+function manyNodes(n: number): unknown[] {
+  return Array.from({ length: n }, (_, i) => node(`n${i}`, `n${i}`));
+}
+
+test("wheel scroll fires onScroll with the new offset and reveals the row it scrolled to", () => {
+  const seen: number[] = [];
+  const h = harness(
+    new App(40, 12, {
+      view: () => TreeTable(COLUMNS, manyNodes(20), { id: "tt", onScroll: (offset: number) => seen.push(offset) }),
+    }),
+  );
+  assert.ok(h.contains("n0"));
+  assert.ok(!h.contains("n19"));
+  h.scrollAt(1, 2, -1); // a forward/down notch over the body (row 0, below the header)
+  assert.deepEqual(seen, [1]);
+  assert.ok(!h.contains("n0"), "the first loaded row scrolled out of view");
+});
+
+test("a TreeTable whose onScroll pins scrollOffset keeps its position across a remount", () => {
+  const nodes = manyNodes(20);
+  const state: { scrollOffset: number | undefined; show: boolean } = { scrollOffset: undefined, show: true };
+  const view = () =>
+    state.show
+      ? TreeTable(COLUMNS, nodes, {
+          id: "tt",
+          scrollOffset: state.scrollOffset,
+          onScroll: (offset: number) => {
+            state.scrollOffset = offset;
+          },
+        })
+      : Text("elsewhere");
+  const h = harness(new App(40, 12, { view }));
+
+  h.scrollAt(1, 2, -1);
+  h.scrollAt(1, 2, -1);
+  const scrolled = state.scrollOffset;
+  assert.ok(scrolled !== undefined && scrolled > 0);
+
+  state.show = false;
+  h.step();
+  state.show = true;
+  h.step();
+  assert.equal(payload(h).get("scroll_offset"), scrolled);
+});
+
+test("ScrollChanged for a tree table with no onScroll falls through to onEvent", () => {
+  const unclaimed: unknown[] = [];
+  const h = harness(
+    new App(40, 12, {
+      view: () => TreeTable(COLUMNS, manyNodes(20), { id: "tt" }),
+      onEvent: (event: unknown) => unclaimed.push(event),
+    }),
+  );
+  h.scrollAt(1, 2, -1);
+  assert.ok(
+    unclaimed.some((event) => {
+      const obj = event as Record<string, unknown>;
+      const inner = obj.TreeTableController as [string, Record<string, unknown>] | undefined;
+      return inner !== undefined && inner[0] === "tt" && "ScrollChanged" in inner[1];
+    }),
+  );
 });

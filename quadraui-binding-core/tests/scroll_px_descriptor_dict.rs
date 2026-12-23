@@ -9,6 +9,7 @@
 //! Covers both wire shapes `decode_render_output` recognizes: the flat
 //! per-kind dict (`RenderFrame`/`draw_bands`) and the layout-tree dict
 //! (`LayoutNode`/`paint_layout`).
+#![cfg(feature = "tui")]
 
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{AppLogic, Backend, Reaction, Rect, UiEvent};

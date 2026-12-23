@@ -60,6 +60,9 @@ class Document:
     reachable, including one a later edit abandons, at the cost of one
     extra full-buffer snapshot per abandoned branch kept alive; see
     `get_undo_kind`).
+
+    `line_numbers` shows (the default) or hides the line-number gutter;
+    change it later with `set_line_numbers` or `CodeEditor(line_numbers=)`.
     """
 
     def __init__(
@@ -68,10 +71,11 @@ class Document:
         keymap: Keymap = "vim",
         language: Optional[str] = None,
         undo: UndoKind = "linear",
+        line_numbers: bool = True,
     ) -> None:
         from quadraui import CodeEditorHandle  # local import: avoids a cycle with quadraui/__init__.py
 
-        self._handle = CodeEditorHandle(text, keymap, language, undo)
+        self._handle = CodeEditorHandle(text, keymap, language, undo, line_numbers)
         self._on_change: Optional[Callable[[str], None]] = None
         self._on_selection_change: Optional[Callable[[Dict[str, Any]], None]] = None
         self._on_mode_changed: Optional[Callable[[str], None]] = None
@@ -119,6 +123,15 @@ class Document:
         construction, via `undo=`."""
         return self._handle.undo_kind() or "linear"
 
+    def get_line_numbers(self) -> bool:
+        """Whether the line-number gutter is shown."""
+        return self._handle.line_numbers()
+
+    def set_line_numbers(self, line_numbers: bool) -> None:
+        """Shows or hides the line-number gutter; the next render
+        reflects it."""
+        self._handle.set_line_numbers(line_numbers)
+
     def set_language(self, language: Optional[str]) -> None:
         """Attaches tree-sitter highlighting for `language` (an LSP-style
         id like `"rust"`, or a markdown fence name like `"py"`/`"js"`) --
@@ -164,6 +177,7 @@ def CodeEditor(
     id: Optional[str] = None,
     keymap: Optional[Keymap] = None,
     language: Optional[str] = None,
+    line_numbers: Optional[bool] = None,
     on_change: Optional[Callable[[str], None]] = None,
     on_selection_change: Optional[Callable[[Dict[str, Any]], None]] = None,
     on_mode_changed: Optional[Callable[[str], None]] = None,
@@ -185,7 +199,12 @@ def CodeEditor(
     no grammar compiled in for. `language=None` (the default) means
     "leave whatever `doc` already has alone", not "detach highlighting" --
     a declarative host can't detach through `CodeEditor` itself; call
-    `doc.set_language(None)` imperatively instead.
+    `doc.set_language(None)` imperatively instead. `line_numbers`, if
+    given, shows (`True`) or hides (`False`) the line-number gutter
+    (`doc.set_line_numbers`) -- declarative like `keymap`, so a host can
+    drive it straight from a setting; `None` (the default) leaves
+    whatever `doc` already has (shown, unless `Document(line_numbers=False)`
+    or `doc.set_line_numbers(False)` hid it).
 
     See this module's own doc for the beside-`Editor()` design decision,
     the one line of `on_event` wiring keyboard input still needs, and the
@@ -195,6 +214,8 @@ def CodeEditor(
         doc._handle.set_keymap(keymap)
     if language is not None and doc.get_language() != language:
         doc.set_language(language)
+    if line_numbers is not None and doc.get_line_numbers() != line_numbers:
+        doc.set_line_numbers(line_numbers)
     doc._on_change = on_change
     doc._on_selection_change = on_selection_change
     doc._on_mode_changed = on_mode_changed

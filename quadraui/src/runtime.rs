@@ -760,7 +760,7 @@ where
         return WidgetRouteOutcome::Bubble(Reaction::Continue);
     }
     let mut tree = app.frame_tree(A::AreaId::default());
-    if tree.is_empty() {
+    if tree.is_empty() && tree.containers().is_empty() {
         return WidgetRouteOutcome::Bubble(Reaction::Continue);
     }
     // A widget this frame does not name loses its persistent state, so
@@ -824,6 +824,29 @@ where
             modifiers,
             repeat,
         } => route_widget_key(key.clone(), *modifiers, *repeat, backend, app, tree),
+        UiEvent::CompositionStarted => {
+            route_widget_composition(RoutedEvent::CompositionStarted, backend, app, tree)
+        }
+        UiEvent::CompositionUpdated { preedit, cursor } => route_widget_composition(
+            RoutedEvent::CompositionUpdated {
+                preedit: preedit.clone(),
+                cursor: *cursor,
+            },
+            backend,
+            app,
+            tree,
+        ),
+        // The terminating commit arrives as `RoutedEvent::Text`, the same
+        // routed shape `CharTyped`/`ClipboardPaste` already produce for a
+        // widget reached through `compose::widget_host::routed_event` — by
+        // commit time there is nothing left to distinguish from an
+        // ordinary text insert.
+        UiEvent::CompositionCommitted(text) => {
+            route_widget_composition(RoutedEvent::Text(text.clone()), backend, app, tree)
+        }
+        UiEvent::CompositionCancelled => {
+            route_widget_composition(RoutedEvent::CompositionCancelled, backend, app, tree)
+        }
         UiEvent::DoubleClick {
             position, button, ..
         } => route_widget_double_click(*position, *button, backend, app, tree),
@@ -935,8 +958,9 @@ where
 }
 
 /// `MouseDown` arm of [`route_widget_event`]: hit-test, click-to-focus,
-/// then deliver [`PointerKind::Down`]. `Bubble(Continue)` when the press
-/// landed on no widget at all.
+/// then deliver [`PointerKind::Down`]. A press no node claims goes to the
+/// innermost clickable container under it ([`route_press`]).
+/// `Bubble(Continue)` when the press landed on no widget and no container.
 fn route_widget_pointer_down<B, A>(
     position: Point,
     button: MouseButton,
@@ -949,27 +973,79 @@ where
     B: PreprocessBackend + crate::Backend,
     A: AppLogic,
 {
-    let Some(node) = tree.hit_test(position) else {
-        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    route_press(
+        position,
+        PointerKind::Down(button),
+        modifiers,
+        backend,
+        app,
+        tree,
+    )
+}
+
+/// The shared body of the press arms ([`route_widget_pointer_down`],
+/// [`route_widget_double_click`]): deliver `kind` to the node under
+/// `position` — moving keyboard focus to it first for a `Down` on a focus
+/// target — then, when no node claimed the press
+/// ([`NodeAnswer::claims_press`]), report it to the innermost clickable
+/// container ([`FrameTree::container_at`]) containing `position` as
+/// [`UiEvent::ContainerClicked`], folding in the node's own side effect.
+fn route_press<B, A>(
+    position: Point,
+    kind: PointerKind,
+    mods: Modifiers,
+    backend: &mut B,
+    app: &mut A,
+    tree: &FrameTree,
+) -> WidgetRouteOutcome
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    let (button, double_click) = match kind {
+        PointerKind::Down(button) => (button, false),
+        PointerKind::DoubleClick(button) => (button, true),
+        _ => unreachable!("route_press only routes presses"),
     };
-    let id = node.id;
-    if !matches!(node.widget.focus(), FocusSpec::None) {
-        backend.set_focus(Some(id));
+    let (outcome, claimed) = match tree.hit_test(position) {
+        None => (WidgetRouteOutcome::Bubble(Reaction::Continue), false),
+        Some(node) => {
+            let id = node.id;
+            let focusable = !matches!(node.widget.focus(), FocusSpec::None);
+            if focusable && !double_click {
+                backend.set_focus(Some(id));
+            }
+            let routed = RoutedEvent::Pointer {
+                kind,
+                sub: None,
+                local: local_point(position, node.rect),
+                mods,
+            };
+            let (outcome, answer) = dispatch_widget_press(id, node, &routed, backend, app);
+            (outcome, answer.claims_press(focusable))
+        }
+    };
+    if claimed {
+        return outcome;
     }
-    let routed = RoutedEvent::Pointer {
-        kind: PointerKind::Down(button),
-        sub: None,
-        local: local_point(position, node.rect),
-        mods: modifiers,
+    let Some(container) = tree.container_at(position) else {
+        return outcome;
     };
-    dispatch_widget_routed_event(id, node, &routed, backend, app)
+    let clicked = UiEvent::ContainerClicked {
+        container: container.id,
+        button,
+        double_click,
+    };
+    WidgetRouteOutcome::Claimed(outcome.reaction().merge(app.handle(clicked, backend)))
 }
 
 /// `DoubleClick` arm of [`route_widget_event`]: hit-test, then deliver
 /// [`PointerKind::DoubleClick`] with the event's own `button` — the same
 /// hit-test-and-deliver shape as [`route_widget_pointer_down`], with
 /// [`Modifiers::default`] since [`UiEvent::DoubleClick`] carries no
-/// modifiers. `Bubble(Continue)` when the click landed on no widget.
+/// modifiers, and the same fallback to a clickable container.
+/// `Bubble(Continue)` when the click landed on no widget and no
+/// container.
 fn route_widget_double_click<B, A>(
     position: Point,
     button: MouseButton,
@@ -981,17 +1057,14 @@ where
     B: PreprocessBackend + crate::Backend,
     A: AppLogic,
 {
-    let Some(node) = tree.hit_test(position) else {
-        return WidgetRouteOutcome::Bubble(Reaction::Continue);
-    };
-    let id = node.id;
-    let routed = RoutedEvent::Pointer {
-        kind: PointerKind::DoubleClick(button),
-        sub: None,
-        local: local_point(position, node.rect),
-        mods: Modifiers::default(),
-    };
-    dispatch_widget_routed_event(id, node, &routed, backend, app)
+    route_press(
+        position,
+        PointerKind::DoubleClick(button),
+        Modifiers::default(),
+        backend,
+        app,
+        tree,
+    )
 }
 
 /// `Scroll` arm of [`route_widget_event`]: hit-test and deliver
@@ -1098,6 +1171,33 @@ where
         modifiers,
         repeat,
     });
+    dispatch_widget_routed_event(focused, node, &routed, backend, app)
+}
+
+/// `CompositionStarted`/`CompositionUpdated`/`CompositionCommitted`/
+/// `CompositionCancelled` arm of [`route_widget_event`]: route `routed` to
+/// whichever widget currently holds keyboard focus, if any, and if this
+/// frame's [`FrameTree`] still names it — `Bubble(Continue)` when either
+/// is missing, the same fallback [`route_widget_key`] uses.
+///
+/// No `tab_leaves_children` check here: a composition in progress has no
+/// tab-key meaning of its own to defer to.
+fn route_widget_composition<B, A>(
+    routed: RoutedEvent,
+    backend: &mut B,
+    app: &mut A,
+    tree: &FrameTree,
+) -> WidgetRouteOutcome
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    let Some(&(focused, _)) = backend.focus_tree().focused() else {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    };
+    let Some(node) = tree.find(&focused) else {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    };
     dispatch_widget_routed_event(focused, node, &routed, backend, app)
 }
 
@@ -1432,6 +1532,50 @@ where
     B: PreprocessBackend + crate::Backend,
     A: AppLogic,
 {
+    dispatch_widget_press(id, node, routed, backend, app).0
+}
+
+/// How a node answered a routed event: the [`Handled`] variant it
+/// returned, and whether it took the pointer capture while doing so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeAnswer {
+    /// It reported a semantic event.
+    Event,
+    /// It consumed the event without reporting one.
+    Consumed { captured: bool },
+    /// It declined the event.
+    Ignored,
+}
+
+impl NodeAnswer {
+    /// Whether this answer to a press keeps it from an enclosing
+    /// clickable container. A reported event, a taken capture (a press
+    /// that starts a drag or a press-and-release gesture) and a focus
+    /// target's press all claim it. A passive node that is no focus
+    /// target and consumed the press without reporting anything (a
+    /// plain label) does not, nor does one that declined it.
+    fn claims_press(self, focusable: bool) -> bool {
+        match self {
+            Self::Event => true,
+            Self::Consumed { captured } => captured || focusable,
+            Self::Ignored => false,
+        }
+    }
+}
+
+/// [`dispatch_widget_routed_event`], also returning how the node
+/// answered, for the press arms that fall back to a clickable container.
+fn dispatch_widget_press<B, A>(
+    id: WidgetId,
+    node: &FrameTreeNode,
+    routed: &RoutedEvent,
+    backend: &mut B,
+    app: &mut A,
+) -> (WidgetRouteOutcome, NodeAnswer)
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
     // Built by the same helper
     // [`crate::backend::DrawsPrimitives::draw_primitive`] uses, so the
     // scalars — including `line_height`'s row-height floor — match the
@@ -1466,6 +1610,7 @@ where
         // signature can't express.
         backend.focus_tree_mut().set_focus(Some((focus_id, sub)));
     }
+    let captured = matches!(intents.capture_request, Some(Some(_)));
     if let Some(capture) = intents.capture_request {
         if let Some(routing) = backend.widget_routing_mut() {
             routing.captured = capture;
@@ -1508,6 +1653,11 @@ where
             node.widget.data_requested(state, &*after)
         })
     };
+    let answer = match &outcome {
+        Handled::Event(_) => NodeAnswer::Event,
+        Handled::Consumed => NodeAnswer::Consumed { captured },
+        Handled::Ignored => NodeAnswer::Ignored,
+    };
     let result = match outcome {
         Handled::Event(ui_event) => {
             WidgetRouteOutcome::Claimed(extra_reaction.merge(app.handle(ui_event, backend)))
@@ -1532,7 +1682,7 @@ where
     // `Ignored` must still mean "carry on as if this step didn't run", and
     // upgrading its payload would repaint on a widget's behalf for an
     // event it explicitly declined.
-    match result {
+    let result = match result {
         WidgetRouteOutcome::Claimed(outcome) if intents.redraw => {
             WidgetRouteOutcome::Claimed(match outcome {
                 EventOutcome::Continue | EventOutcome::RedrawAfter(_) => EventOutcome::Redraw,
@@ -1540,7 +1690,8 @@ where
             })
         }
         other => other,
-    }
+    };
+    (result, answer)
 }
 
 /// [`AppLogic::extra_tab_stops`], defensively deduped by id — the one tab
@@ -2780,6 +2931,7 @@ mod widget_routing_tests {
             hover_targets: None,
             paint_state: Default::default(),
             focus_ring: None,
+            caret_rect: None,
         });
         let move_to = |x: f32| UiEvent::MouseMoved {
             position: Point::new(x, 1.0),

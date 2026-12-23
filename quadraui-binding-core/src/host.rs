@@ -32,12 +32,15 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use quadraui::compose::HoverTooltipTracker;
+#[cfg(feature = "tui")]
 use quadraui::tui::testing::TuiDriver;
+#[cfg(any(feature = "gtk", feature = "macos", feature = "win", feature = "tui"))]
+use quadraui::AppLogic;
 use quadraui::Rect;
 use quadraui::{
-    mouse_down, mouse_up, Accelerator, AcceleratorId, AppLogic, Backend, Button, Decoration, Key,
-    Modifiers, MouseButton, Reaction, Split, SplitMeasure, Style, StyledSpan, TextDisplay,
-    TextDisplayLine, Theme, Tooltip, UiEvent, WidgetId,
+    mouse_down, mouse_up, Accelerator, AcceleratorId, Backend, Button, Decoration, Key, Modifiers,
+    MouseButton, Reaction, Split, SplitMeasure, Style, StyledSpan, TextDisplay, TextDisplayLine,
+    Theme, Tooltip, UiEvent, WidgetId,
 };
 
 use crate::engine::InteractionEngine;
@@ -1191,6 +1194,8 @@ pub trait ErasedShellDriver {
     fn tab_center(&self, bar: &WidgetId, tab_idx: usize) -> Option<(f32, f32)>;
 }
 
+/// Needs this crate's `tui` feature, which is what makes [`TuiDriver`] exist.
+#[cfg(feature = "tui")]
 impl<A: AppLogic> ErasedShellDriver for TuiDriver<A> {
     fn dispatch(&mut self, event: UiEvent) -> Reaction {
         self.dispatch(event)
@@ -1762,6 +1767,7 @@ pub fn menu_for_surface(
     menu
 }
 
+#[cfg(feature = "tui")]
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};

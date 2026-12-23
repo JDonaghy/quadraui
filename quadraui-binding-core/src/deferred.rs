@@ -9,6 +9,7 @@
 //! a [`DeferredError`] onto its own exception type; the action vocabulary
 //! and what each action does live here, once, for every binding.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -28,7 +29,9 @@ use crate::services::{
     remove_as_default_protocol_client, set_as_default_protocol_client, set_dock_menu,
     set_jump_list, set_login_item, update_apply_on_quit, ServiceError,
 };
-use crate::wire::{decode_layout_dialog, decode_popover, StyleContext};
+use crate::wire::{
+    decode_layout_dialog, decode_layout_node_with_styles, decode_popover, StyleContext,
+};
 use crate::DecodeError;
 
 /// One queued host call. Each variant carries exactly the arguments the
@@ -46,6 +49,10 @@ pub enum DeferredAction {
     RichTextPopup(RichTextPopup, Point),
     Popover(serde_json::Value, FloatMeasure),
     LayoutDialog(serde_json::Value, DialogContentSize),
+    /// A fresh content subtree for the open layout dialog, decoded like
+    /// `LayoutDialog`'s `"content"`. A render pass applies it at once via
+    /// [`apply_pending_layout_dialog_content`].
+    SetLayoutDialogContent(serde_json::Value),
     /// One of the overlay sentinels (`"context_menu"`, `"message_dialog"`,
     /// `"tooltip"`, `"completions"`, `"float"`/`"popover"`,
     /// `"layout_dialog"`, `"rich_text_popup"`) or a toast id.
@@ -392,6 +399,15 @@ pub fn apply_deferred_action(
             .map_err(DeferredError::Decode)?;
             engine.open_layout_dialog(decoded.chrome, decoded.content, size, backend);
         }
+        DeferredAction::SetLayoutDialogContent(value) => {
+            let content = {
+                let theme = backend.theme();
+                let styles = StyleContext::new(&host.style_sets, &theme);
+                decode_layout_node_with_styles(what, &value, styles, &host.wire_diagnostics)
+            }
+            .map_err(DeferredError::Decode)?;
+            engine.set_layout_dialog_content(content);
+        }
         DeferredAction::DismissOverlay(id) => match id.as_str() {
             "context_menu" => {
                 engine.dismiss_context_menu(backend);
@@ -546,6 +562,35 @@ pub fn apply_deferred_action(
     Ok(())
 }
 
+/// Removes every queued [`DeferredAction::SetLayoutDialogContent`] from
+/// `queue` (other actions stay queued) and applies each now, so a render
+/// pass paints the dialog content it just produced in the same frame.
+/// Matched actions are removed even when one fails to decode.
+pub fn apply_pending_layout_dialog_content(
+    queue: &RefCell<std::collections::VecDeque<DeferredAction>>,
+    engine: &InteractionEngine,
+    host: &BindingHost,
+    theme: &Theme,
+    what: &str,
+) -> Result<(), DeferredError> {
+    let queued = std::mem::take(&mut *queue.borrow_mut());
+    let (pending, rest): (std::collections::VecDeque<_>, _) = queued
+        .into_iter()
+        .partition(|a| matches!(a, DeferredAction::SetLayoutDialogContent(_)));
+    *queue.borrow_mut() = rest;
+    for action in pending {
+        let DeferredAction::SetLayoutDialogContent(value) = action else {
+            continue;
+        };
+        let styles = StyleContext::new(&host.style_sets, theme);
+        let content = decode_layout_node_with_styles(what, &value, styles, &host.wire_diagnostics)
+            .map_err(DeferredError::Decode)?;
+        engine.set_layout_dialog_content(content);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "tui")]
 #[cfg(test)]
 mod tests {
     use super::*;

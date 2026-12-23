@@ -252,7 +252,12 @@ pub enum TreeTableControllerEvent {
     /// Ctrl/Cmd+A or Ctrl+Space/Insert grew or shrank the set. `ids` are
     /// the complete, de-duplicated node ids now selected.
     SelectionSet { ids: Vec<NodeId> },
-    /// Event consumed (e.g. a scroll) — caller should redraw.
+    /// The first visible row moved — a mouse wheel notch, a scrollbar
+    /// drag/track click, or a selection move into view. The host should
+    /// store `scroll_offset` as [`TreeTableModel::scroll_offset`].
+    ScrollChanged { scroll_offset: usize },
+    /// Event consumed (e.g. a resize, or a scroll that didn't move) —
+    /// caller should redraw.
     Consumed,
     /// Event not relevant to this controller.
     Ignored,
@@ -458,6 +463,23 @@ impl TreeTableController {
 
     pub fn set_selected_ids(&mut self, ids: Vec<NodeId>) {
         self.selected_ids = ids;
+    }
+
+    /// [`Self::selected_ids`] resolved to the flattened row positions a
+    /// row-addressed hit (a click, or a binding resolving a drag gesture's
+    /// source indices) counts by — the row-positional counterpart of the
+    /// id-keyed [`Self::selected_ids`], kept in sync with it on every
+    /// click/key path through the private `apply`, which mirrors the
+    /// wrapped [`TreeTable`]'s own [`DataTableState`] selection back into
+    /// `selected_ids` and vice versa. A binding resolving a drag gesture's
+    /// source indices reads this to widen a press on an already-selected
+    /// row to the whole multi-selection, the same as
+    /// [`crate::primitives::list::ListViewState`]/
+    /// [`crate::primitives::tree::TreeViewState`] already let it.
+    ///
+    /// [`DataTableState`]: crate::primitives::data_table::DataTableState
+    pub fn selected_rows(&self) -> &[usize] {
+        &self.state.table.selection.selected
     }
 
     pub fn selection_mode(&self) -> SelectionMode {
@@ -742,11 +764,13 @@ impl TreeTableController {
                 self.sort_by(col, ascending);
                 TreeTableControllerEvent::SortChanged { col, ascending }
             }
+            // The wrapped `TreeTable`/`DataTable` only ever reports
+            // `ScrollChanged` for a real move (see
+            // `TreeTable::scroll_outcome`/`DataTable::scroll_to`) and has
+            // already written it into `self.state.nav` by the time this
+            // runs, so there is nothing left to compare here.
             TreeTableEvent::ScrollChanged { scroll_offset } => {
-                if self.state.nav.scroll_offset() != scroll_offset {
-                    self.state.nav.set_scroll_offset(scroll_offset);
-                }
-                TreeTableControllerEvent::Consumed
+                TreeTableControllerEvent::ScrollChanged { scroll_offset }
             }
             TreeTableEvent::SelectionSet { indices, .. } => {
                 let ids: Vec<NodeId> = indices.into_iter().filter_map(id_at).collect();
@@ -1304,6 +1328,15 @@ pub struct TreeTableModel {
     /// and an updated `items_window`.
     #[serde(default)]
     pub items_window: Option<crate::behaviour::row_window::ItemsWindow>,
+    /// The first visible row, whenever the app changes it; between
+    /// changes the user's own scroll (wheel, scrollbar, a selection move
+    /// into view) stands — the same "app wins only when it moves" rule
+    /// [`Self::selected_id`] follows. `None` leaves the widget's own
+    /// scroll untouched, so a render that never names this field never
+    /// resets it. [`TreeTableModelEvent::ScrollChanged`] reports every
+    /// move.
+    #[serde(default)]
+    pub scroll_offset: Option<usize>,
 }
 
 /// [`Interactive::State`] for [`TreeTableModel`]: the controller holding
@@ -1317,9 +1350,23 @@ pub struct TreeTableModelState {
     adopted_selected_ids: Option<Vec<NodeId>>,
     adopted_expanded: Option<HashSet<NodeId>>,
     adopted_sort: Option<Option<(usize, SortDirection)>>,
+    adopted_scroll: Option<Option<usize>>,
 }
 
 impl TreeTableModelState {
+    /// [`TreeTableController::selected_rows`]'s own answer, or an empty
+    /// slice before the first event has created [`Self::controller`] — a
+    /// binding reading this on a widget that has never handled an event
+    /// (a press arming a drag gesture is itself the first event, so this
+    /// only ever sees that empty case before the widget has painted at
+    /// all) sees no selection rather than panicking.
+    pub fn selected_rows(&self) -> &[usize] {
+        self.controller
+            .as_ref()
+            .map(TreeTableController::selected_rows)
+            .unwrap_or(&[])
+    }
+
     /// The controller, brought up to date with `model`: its nodes (sorted
     /// by the current header sort unless the app sorts them), its flags,
     /// a changed `selected_id`/`expanded`/`sort`, and the pending child
@@ -1332,6 +1379,7 @@ impl TreeTableModelState {
         let expanded: HashSet<NodeId> = model.expanded.iter().cloned().collect();
         let adopt_expanded = self.adopted_expanded.as_ref() != Some(&expanded);
         let adopt_sort = self.adopted_sort.as_ref() != Some(&model.sort);
+        let adopt_scroll = self.adopted_scroll.as_ref() != Some(&model.scroll_offset);
         let ctl = self
             .controller
             .get_or_insert_with(|| TreeTableController::with_id(model.id));
@@ -1343,8 +1391,14 @@ impl TreeTableModelState {
         if adopt_expanded {
             ctl.expanded = expanded.clone();
         }
+        if adopt_scroll {
+            if let Some(offset) = model.scroll_offset {
+                ctl.set_scroll_offset(offset);
+            }
+        }
         self.adopted_expanded = Some(expanded);
         self.adopted_sort = Some(model.sort);
+        self.adopted_scroll = Some(model.scroll_offset);
         ctl.vim_keys = model.vim_keys;
         ctl.id = model.id;
         ctl.roots = model.ordered_nodes(ctl.sort);
@@ -1420,6 +1474,9 @@ impl TreeTableModel {
                 c.selected_ids = self.selected_ids.clone();
                 c.selection_mode = self.selection_mode;
                 c.striped = self.striped;
+                if let Some(offset) = self.scroll_offset {
+                    c.set_scroll_offset(offset);
+                }
                 fresh = c;
                 &fresh
             }
@@ -1557,6 +1614,9 @@ impl Interactive for TreeTableModel {
             }
             TreeTableControllerEvent::SelectionSet { ids } => {
                 Some(TreeTableModelEvent::SelectionSet { ids })
+            }
+            TreeTableControllerEvent::ScrollChanged { scroll_offset } => {
+                Some(TreeTableModelEvent::ScrollChanged { scroll_offset })
             }
         };
         // The rows, selection or scroll the widget paints from its own
@@ -2332,7 +2392,10 @@ mod tests {
             // Drag to the bottom of the track's travel — clamps to the max
             // offset (20 total - 5 visible == 15).
             let ev = c.handle(&mouse_moved(19.5, 5.25), &mut backend, rect, columns());
-            assert_eq!(ev, TreeTableControllerEvent::Consumed);
+            assert_eq!(
+                ev,
+                TreeTableControllerEvent::ScrollChanged { scroll_offset: 15 }
+            );
             assert_eq!(c.scroll_offset(), 15);
 
             c.handle(&mouse_up(19.5, 5.25), &mut backend, rect, columns());
@@ -2354,7 +2417,10 @@ mod tests {
             // top (`thumb_start == 2.5` of a `3.75`-long travel); clicking
             // at the very top (`y == 1.0`) lands "Before" it.
             let ev = c.handle(&mouse_down(19.5, 1.0), &mut backend, rect, columns());
-            assert_eq!(ev, TreeTableControllerEvent::Consumed);
+            assert_eq!(
+                ev,
+                TreeTableControllerEvent::ScrollChanged { scroll_offset: 5 }
+            );
             assert_eq!(c.scroll_offset(), 5, "page up by the 5 visible rows");
         }
 
@@ -2376,7 +2442,10 @@ mod tests {
                 rect,
                 columns(),
             );
-            assert_eq!(ev, TreeTableControllerEvent::Consumed);
+            assert_eq!(
+                ev,
+                TreeTableControllerEvent::ScrollChanged { scroll_offset: 3 }
+            );
             // TUI's `row_height == line_height == 1.0`, so this doesn't by
             // itself distinguish the two — the regression this guards is
             // `handle`'s `Scroll` arm reading `DataTableLayout::row_height`
@@ -2658,6 +2727,7 @@ mod tests {
                 sort: None,
                 sort_override: false,
                 items_window: None,
+                scroll_offset: None,
             }
         }
 
@@ -3098,6 +3168,68 @@ mod tests {
             m.sort = Some((0, SortDirection::Ascending));
             let _ = run(&m, &mut state, key(Key::Char('q')));
             assert_eq!(shown(&m, &state), vec!["a", "b"]);
+        }
+
+        // ── `scroll_offset` ─────────────────────────────────────────────
+
+        fn many_leaves(n: usize) -> Vec<TreeTableNodeData> {
+            (0..n)
+                .map(|i| leaf(&i.to_string(), &i.to_string()))
+                .collect()
+        }
+
+        fn wheel(dy: f32) -> RoutedEvent {
+            RoutedEvent::Wheel {
+                dx: 0.0,
+                dy,
+                local: Point::new(0.0, 0.0),
+                mods: Modifiers::default(),
+            }
+        }
+
+        #[test]
+        fn scroll_offset_pins_the_widgets_own_scroll_only_when_it_changes() {
+            let mut m = model(many_leaves(20));
+            m.scroll_offset = Some(5);
+            let mut state = TreeTableModelState::default();
+            // Any event forces the first sync, standing in for the host's
+            // first render.
+            let _ = run(&m, &mut state, key(Key::Char('q')));
+            assert_eq!(state.controller.as_ref().unwrap().scroll_offset(), 5);
+
+            // The user scrolls further on their own; the app's next render
+            // leaves `scroll_offset` unset (`None`), so the user's own move
+            // stands rather than snapping back to 5.
+            state.controller.as_mut().unwrap().set_scroll_offset(8);
+            m.scroll_offset = None;
+            let _ = run(&m, &mut state, key(Key::Char('q')));
+            assert_eq!(state.controller.as_ref().unwrap().scroll_offset(), 8);
+
+            // A genuinely different `scroll_offset` from the app still wins
+            // over it.
+            m.scroll_offset = Some(2);
+            let _ = run(&m, &mut state, key(Key::Char('q')));
+            assert_eq!(state.controller.as_ref().unwrap().scroll_offset(), 2);
+        }
+
+        #[test]
+        fn a_wheel_notch_reports_scroll_changed_and_a_no_op_scroll_is_consumed() {
+            let m = model(many_leaves(20));
+            let mut state = TreeTableModelState::default();
+
+            // Negative `dy` scrolls content down (increases the offset),
+            // per `ScrollDelta`'s own sign convention.
+            assert_eq!(
+                run(&m, &mut state, wheel(-3.0)),
+                Handled::Event(TreeTableModelEvent::ScrollChanged { scroll_offset: 3 })
+            );
+            assert_eq!(state.controller.as_ref().unwrap().scroll_offset(), 3);
+
+            // Scrolling back up past the top clamps at 0 rather than going
+            // negative; once there, a further "up" notch is a no-op.
+            let _ = run(&m, &mut state, wheel(3.0));
+            assert_eq!(state.controller.as_ref().unwrap().scroll_offset(), 0);
+            assert_eq!(run(&m, &mut state, wheel(3.0)), Handled::Consumed);
         }
     }
 }

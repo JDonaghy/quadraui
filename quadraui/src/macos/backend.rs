@@ -4247,6 +4247,141 @@ mod tests {
         );
     }
 
+    /// Shared `NSWindow` construction for the two
+    /// `title_bar_content_bounds` tests below — `csd` ORs in
+    /// `FullSizeContentView`, mirroring `ShellConfig::client_side_titlebar`
+    /// (see `macos::run::window_style_mask`).
+    ///
+    /// SAFETY: see `titlebar_control_inset_is_narrow_on_a_live_window`'s
+    /// identical construction.
+    fn make_window_for_carve_test(mtm: MainThreadMarker, csd: bool) -> Retained<NSWindow> {
+        use objc2::msg_send;
+        use objc2_app_kit::{NSBackingStoreType, NSWindowStyleMask};
+
+        let content_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
+        let mut style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Resizable
+            | NSWindowStyleMask::Miniaturizable;
+        if csd {
+            style |= NSWindowStyleMask::FullSizeContentView;
+        }
+        unsafe {
+            msg_send![
+                mtm.alloc::<NSWindow>(),
+                initWithContentRect: content_rect,
+                styleMask: style,
+                backing: NSBackingStoreType::Buffered,
+                defer: false,
+            ]
+        }
+    }
+
+    /// End-to-end against a real, non-client-side-titlebar `NSWindow` —
+    /// the configuration every existing example uses (`has_title_bar(true)`
+    /// with `ShellConfig::client_side_titlebar` left at its `false`
+    /// default). The native traffic lights live in AppKit's own titlebar
+    /// strip above the content view there, not over `title_bar_bounds`,
+    /// so `titlebar_control_inset` reports a zero-height inset (its
+    /// button union never reaches the content view's coordinate range)
+    /// even though its `width` is the same non-zero cluster extent as the
+    /// client-side case. `title_bar_content_bounds` must leave
+    /// `title_bar_bounds` untouched here — carving past a horizontal
+    /// extent with nothing behind it in this band would just steal app
+    /// space for no reason. Main-thread-gated like
+    /// `titlebar_control_inset_is_narrow_on_a_live_window`.
+    #[test]
+    fn title_bar_content_bounds_is_a_no_op_without_client_side_titlebar() {
+        use crate::compose::app_shell::ShellLayout;
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let window = make_window_for_carve_test(mtm, false);
+
+        let mut b = MacBackend::new();
+        b.set_window(window);
+        let inset = Backend::titlebar_control_inset(&b);
+        assert_eq!(
+            inset.height, 0.0,
+            "non-CSD window must report a zero-height inset"
+        );
+        assert!(
+            inset.width > 0.0,
+            "the button union itself is still non-empty"
+        );
+
+        let title_bar = Rect::new(0.0, 0.0, 800.0, 30.0);
+        let layout = ShellLayout {
+            window_bounds: title_bar,
+            title_bar_bounds: Some(title_bar),
+            activity_bar_bounds: Rect::default(),
+            sidebar_header_bounds: None,
+            sidebar_content_bounds: None,
+            divider_bounds: None,
+            main_content_bounds: Rect::default(),
+            bottom_panel_bounds: None,
+            command_line_bounds: None,
+            status_bar_bounds: None,
+        };
+
+        let no_padding = layout.title_bar_content_bounds(&b, 0.0).unwrap();
+        assert_eq!(no_padding, title_bar);
+
+        // Explicit `leading_padding_px` is an app opt-in independent of
+        // the (irrelevant, non-CSD) inset, so it still carves.
+        let with_padding = layout.title_bar_content_bounds(&b, 8.0).unwrap();
+        assert_eq!(with_padding.x, title_bar.x + 8.0);
+        assert_eq!(with_padding.width, title_bar.width - 8.0);
+    }
+
+    /// End-to-end against a real client-side-titlebar `NSWindow`
+    /// (`FullSizeContentView`): `ShellLayout::title_bar_content_bounds`
+    /// must carve the title bar's leading edge to exactly the real
+    /// traffic-light cluster's own trailing x — the same `inset`
+    /// `titlebar_control_inset_is_narrow_on_a_live_window` pins for this
+    /// style mask — plus whatever `leading_padding_px` the host
+    /// configured. Main-thread-gated like that test.
+    #[test]
+    fn title_bar_content_bounds_carves_past_the_real_traffic_light_cluster() {
+        use crate::compose::app_shell::ShellLayout;
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let window_width = 800.0_f64;
+        let window = make_window_for_carve_test(mtm, true);
+
+        let mut b = MacBackend::new();
+        b.set_window(window);
+        let inset = Backend::titlebar_control_inset(&b);
+        assert!(
+            inset.height > 0.0,
+            "CSD window must report a non-zero-height inset"
+        );
+
+        let title_bar = Rect::new(0.0, 0.0, window_width as f32, 30.0);
+        let layout = ShellLayout {
+            window_bounds: title_bar,
+            title_bar_bounds: Some(title_bar),
+            activity_bar_bounds: Rect::default(),
+            sidebar_header_bounds: None,
+            sidebar_content_bounds: None,
+            divider_bounds: None,
+            main_content_bounds: Rect::default(),
+            bottom_panel_bounds: None,
+            command_line_bounds: None,
+            status_bar_bounds: None,
+        };
+
+        let no_padding = layout.title_bar_content_bounds(&b, 0.0).unwrap();
+        assert_eq!(no_padding.x, inset.x + inset.width);
+        assert_eq!(no_padding.width, title_bar.width - (inset.x + inset.width));
+
+        let with_padding = layout.title_bar_content_bounds(&b, 8.0).unwrap();
+        assert_eq!(with_padding.x, no_padding.x + 8.0);
+    }
+
     /// Once the traffic-light buttons are hidden — the state
     /// AppKit puts them in while the window is in native full screen —
     /// `titlebar_control_inset` must collapse to `Rect::default()`

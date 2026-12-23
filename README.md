@@ -187,7 +187,7 @@ how to build from a clone to follow unreleased work.
   current backend can do. Where a terminal cannot do something (a tray
   icon, a native dialog) the backend degrades and says so, rather than
   silently doing nothing.
-- **Heavily tested.** Around 9,300 tests, including headless
+- **Heavily tested.** Around 9,400 tests, including headless
   paint-then-click round trips on all four backends, an end-to-end
   `TuiDriver` that drives real example apps through the event loop, and
   benchmarks for 100k-row tables and trees and a 4k-line editor.
@@ -215,7 +215,7 @@ TypeScript, by people comfortable with a pre-1.0 API.
 
 ## Status
 
-`0.23.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI and
+`0.24.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI and
 `@quadraui/node` on npm at the same minor version. The docs site tracks
 `develop`. Breaking changes are grouped
 into scheduled minor releases and recorded in `CHANGELOG.md`. What a `0.x`
@@ -261,7 +261,7 @@ tracker.
 
 ```toml
 [dependencies]
-quadraui = { version = "0.23", features = ["tui", "gtk"] }
+quadraui = { version = "0.24", features = ["tui", "gtk"] }
 ```
 
 **Python and Node.js** — `pip install quadraui` and
@@ -396,6 +396,11 @@ Pick the backends you ship; `terminal` is independent of them.
 - `terminal` — PTY + vt100 + scrollback engine (`quadraui::terminal_engine`)
   for embedding a terminal. No rasteriser; pairs with any backend below.
 - `tui` — terminal backend (`quadraui::tui`), via ratatui.
+- `native-services` — native OS platform services (trash, secret store,
+  app paths, text clipboard) via `trash`, `keyring`, `directories` and
+  `arboard`. Implied by `tui`; `gtk`, `macos` and `win` pull in the same
+  crates directly. Leave it off (with no backend feature) for targets
+  with no OS integration, e.g. `wasm32`.
 - `tui-images` — adds raster image decode + downscale (PNG/JPEG/GIF first
   frame/WebP, via [image](https://github.com/image-rs/image)) to the `tui`
   backend, feeding the Kitty graphics protocol transport. Implies `tui`;

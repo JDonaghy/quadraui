@@ -38,15 +38,23 @@ if TYPE_CHECKING:
         Accelerator,
         BreadcrumbsOverflow,
         Cell as CellDescriptor,
+        Chart as ChartDescriptor,
+        ChartEvent,
+        ChartKind,
         ChatEvent,
         ChatRole,
         CellEditMode,
         CellEditState,
         Color,
         Column as ColumnDescriptor,
+        CommandCenterTarget,
         ControlWidth,
         Crumb as CrumbDescriptor,
         DataRow as DataRowDescriptor,
+        DiffEditability,
+        DiffHunk as DiffHunkDescriptor,
+        DiffMode,
+        DiffPane,
         DropTargetKindValue,
         FormSpacing,
         Icon,
@@ -56,11 +64,17 @@ if TYPE_CHECKING:
         LabelAlign,
         LabelPosition,
         ListItem as ListItemDescriptor,
+        PaletteItem as PaletteItemDescriptor,
+        PaletteMode,
+        PalettePreview as PalettePreviewDescriptor,
         RowAlign,
+        Series as SeriesDescriptor,
         StatusBarSegment,
         StyledText,
         TabBarSegment as TabBarSegmentDescriptor,
         TabItem as TabItemDescriptor,
+        TerminalCell as TerminalCellDescriptor,
+        TerminalScrollbar as TerminalScrollbarDescriptor,
         TextDisplayLine as TextDisplayLineDescriptor,
         ToolbarButton as ToolbarButtonDescriptor,
         Toolbar as ToolbarDescriptor,
@@ -111,6 +125,12 @@ __all__ = [
     "TextArea",
     "TextField",
     "Image",
+    "CommandCenter",
+    "Palette",
+    "Terminal",
+    "Chart",
+    "DiffView",
+    "Progress",
 ]
 
 # A renderable value: a `Node`, a `Component` (duck-typed -- `quadraui.app`
@@ -334,11 +354,29 @@ def Split(
     return _sized(Node("split", id, {}, {"first": first, "second": second}, build), size, min, max)
 
 
-def Column(*items: Renderable, padding: Any = None, margin: Optional[float] = None, gap: Optional[float] = None, size: "SizeSpec" = None, min: Optional[float] = None, max: Optional[float] = None) -> Node:
-    """A vertical stack. Unaddressable on the wire (`LayoutColumnNode` has
-    no `id` of its own), so it never takes callbacks."""
+def Column(
+    *items: Renderable,
+    id: Optional[str] = None,
+    on_click: Optional[Callable[[], None]] = None,
+    padding: Any = None,
+    margin: Optional[float] = None,
+    gap: Optional[float] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A vertical stack. Giving it `id=` or `on_click=` makes the whole
+    stack clickable: a press that lands in its padding/gaps, or on passive
+    content such as a plain `Text`, with no narrower child claiming it,
+    resolves to this container as a whole (`UiEvent::ContainerClicked`) --
+    the same composite-tile seam `quadraui::app::node::Node::on_click`
+    documents on the native side. `on_click()` fires for a plain left
+    click only; a double-click's own second press (reported separately as
+    `DoubleClick`) does not also invoke it. Omitting both keeps the
+    pre-existing, non-clickable shape every `Column` had before a
+    container could carry an id."""
 
-    def build(_node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
+    def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
         wire: Dict[str, Any] = {"column": children["items"]}
         if padding is not None:
             wire["padding"] = padding
@@ -346,15 +384,29 @@ def Column(*items: Renderable, padding: Any = None, margin: Optional[float] = No
             wire["margin"] = margin
         if gap is not None:
             wire["gap"] = gap
+        if id is not None or on_click is not None:
+            wire["id"] = node_id
         return wire
 
-    return _sized(Node("column", None, {}, {"items": list(items)}, build), size, min, max)
+    callbacks = _callbacks(on_click=on_click)
+    return _sized(Node("column", id, callbacks, {"items": list(items)}, build), size, min, max)
 
 
-def Row(*items: Renderable, padding: Any = None, margin: Optional[float] = None, gap: Optional[float] = None, size: "SizeSpec" = None, min: Optional[float] = None, max: Optional[float] = None) -> Node:
-    """A horizontal stack -- `Column`'s sibling, same unaddressable shape."""
+def Row(
+    *items: Renderable,
+    id: Optional[str] = None,
+    on_click: Optional[Callable[[], None]] = None,
+    padding: Any = None,
+    margin: Optional[float] = None,
+    gap: Optional[float] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A horizontal stack -- `Column`'s sibling, same `id=`/`on_click=`
+    clickable-container shape."""
 
-    def build(_node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
+    def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
         wire: Dict[str, Any] = {"row": children["items"]}
         if padding is not None:
             wire["padding"] = padding
@@ -362,9 +414,12 @@ def Row(*items: Renderable, padding: Any = None, margin: Optional[float] = None,
             wire["margin"] = margin
         if gap is not None:
             wire["gap"] = gap
+        if id is not None or on_click is not None:
+            wire["id"] = node_id
         return wire
 
-    return _sized(Node("row", None, {}, {"items": list(items)}, build), size, min, max)
+    callbacks = _callbacks(on_click=on_click)
+    return _sized(Node("row", id, callbacks, {"items": list(items)}, build), size, min, max)
 
 
 def SidebarPanel(
@@ -471,6 +526,7 @@ def Tabs(
     on_close: Optional[Callable[[int], None]] = None,
     on_activate: Optional[Callable[[int], None]] = None,
     on_reorder: Optional[Callable[[int, int], None]] = None,
+    on_button_click: Optional[Callable[[str], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -485,7 +541,10 @@ def Tabs(
     `on_reorder(from_index, to_index)` fires once a tab drag completes
     (`TabReordered`); like `on_activate`/`on_close`, the widget's own strip
     already reflects the drag by the time this fires -- the caller still owns
-    `tabs` and reorders its own list to keep the next render in sync."""
+    `tabs` and reorders its own list to keep the next render in sync.
+    `on_button_click(id)` fires on `ButtonClicked` -- a click on a
+    `right_segments` entry, with that segment's own id; it never activates
+    or closes a tab."""
 
     def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
         wired_tabs = []
@@ -513,7 +572,12 @@ def Tabs(
             payload["compact"] = compact
         return {"tabs": payload}
 
-    callbacks = _callbacks(on_close=on_close, on_activate=on_activate, on_reorder=on_reorder)
+    callbacks = _callbacks(
+        on_close=on_close,
+        on_activate=on_activate,
+        on_reorder=on_reorder,
+        on_button_click=on_button_click,
+    )
     children = {"tabs": [spec.content for spec in tabs]}
     return _sized(Node("tabs", id, callbacks, children, build), size, min, max)
 
@@ -530,6 +594,7 @@ def TabBar(
     on_activate: Optional[Callable[[int], None]] = None,
     on_close: Optional[Callable[[int], None]] = None,
     on_reorder: Optional[Callable[[int, int], None]] = None,
+    on_button_click: Optional[Callable[[str], None]] = None,
     draggable: Optional[bool] = None,
     drop_target: Optional["DropTarget"] = None,
     drag_payload_kind: Optional[str] = None,
@@ -555,9 +620,10 @@ def TabBar(
     on `TabClosed` (the tab's own close button, only painted when
     `show_tab_close` and the tab's own `is_closable` both hold);
     `on_reorder(from_index, to_index)` on `TabReordered` (a press-drag-
-    release gesture that moved one tab within this bar) -- the same three
-    events/callback names `Tabs`' own strip reports, since both wire
-    kinds share one `UiEvent::TabBar` shape.
+    release gesture that moved one tab within this bar); `on_button_click(id)`
+    on `ButtonClicked` -- a click on a `right_segments` entry, never
+    activating or closing a tab -- the same callback names `Tabs`' own
+    strip reports, since both wire kinds share one `UiEvent::TabBar` shape.
 
     `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
     `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
@@ -587,6 +653,7 @@ def TabBar(
         on_activate=on_activate,
         on_close=on_close,
         on_reorder=on_reorder,
+        on_button_click=on_button_click,
         **_drag_event_callbacks(
             on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
         ),
@@ -988,6 +1055,140 @@ def SelectField(
 
     callbacks = _callbacks(on_change=on_change)
     return Node("form_field_select", id, callbacks, {}, build)
+
+
+def _radio_option_wire(option: Any, field_id: str, index: int) -> Dict[str, Any]:
+    """One `RadioField` option -> a wire `RadioOption`: a plain string
+    auto-ids from its position under the field (`{field_id}:option:{i}`);
+    an already-built dict (with its own `id`/`disabled`) passes through
+    unchanged."""
+    if isinstance(option, dict):
+        return option
+    return {"id": f"{field_id}:option:{index}", "label": option}
+
+
+def RadioField(
+    options: Sequence[Any],
+    selected: Optional[int] = None,
+    *,
+    id: Optional[str] = None,
+    label: Any = "",
+    inline: bool = False,
+    focused: Optional[bool] = None,
+    hint: Any = None,
+    disabled: Optional[bool] = None,
+    validation: Optional["ValidationState"] = None,
+    label_position: Optional["LabelPosition"] = None,
+    label_align: Optional["LabelAlign"] = None,
+    label_width: Optional[float] = None,
+    tab_index: Optional[int] = None,
+    control_width: Optional["ControlWidth"] = None,
+    min_control_width: Optional[float] = None,
+    row_align: Optional["RowAlign"] = None,
+    on_change: Optional[Callable[[int], None]] = None,
+) -> Node:
+    """A `Form`-embedded `FieldKind::RadioGroup` row: a fixed set of
+    mutually exclusive `options` (each a plain string label, or an
+    already-built `RadioOption` dict for an explicit `id`/`disabled`),
+    one radio button per option. `inline` lays them out on one row
+    (`( ) SQLite  (•) Postgres  ( ) MySQL`) instead of stacked one per
+    row. Up/Down/Left/Right move the cursor and select immediately
+    (engine-owned, wrapping, skipping disabled options);
+    `on_change(new_selected_idx)` fires on every resulting
+    `FormEvent::RadioChanged`."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        kind: Dict[str, Any] = {
+            "id": node_id,
+            "options": [_radio_option_wire(option, node_id, i) for i, option in enumerate(options)],
+            "selected": selected,
+        }
+        if inline:
+            kind["inline"] = inline
+        if focused is not None:
+            kind["focused"] = focused
+        return _form_field(
+            {"RadioGroup": kind},
+            node_id,
+            label,
+            hint,
+            disabled,
+            validation,
+            label_position,
+            label_align,
+            label_width,
+            tab_index,
+            control_width,
+            min_control_width,
+            row_align,
+        )
+
+    callbacks = _callbacks(on_change=on_change)
+    return Node("form_field_radio", id, callbacks, {}, build)
+
+
+def NumberField(
+    value: float,
+    min: float,
+    max: float,
+    *,
+    id: Optional[str] = None,
+    label: Any = "",
+    step: Optional[float] = None,
+    precision: Optional[int] = None,
+    draft: Optional[str] = None,
+    focused: Optional[bool] = None,
+    hint: Any = None,
+    disabled: Optional[bool] = None,
+    validation: Optional["ValidationState"] = None,
+    label_position: Optional["LabelPosition"] = None,
+    label_align: Optional["LabelAlign"] = None,
+    label_width: Optional[float] = None,
+    tab_index: Optional[int] = None,
+    control_width: Optional["ControlWidth"] = None,
+    min_control_width: Optional[float] = None,
+    row_align: Optional["RowAlign"] = None,
+    on_change: Optional[Callable[[float], None]] = None,
+) -> Node:
+    """A `Form`-embedded `FieldKind::NumberInput` row: a value bounded by
+    `min..=max`, with stepper buttons. The stepper buttons, Up/Down and
+    the mouse wheel step by `step` (engine-owned) and fire
+    `on_change(new_value)` on every resulting `FormEvent::NumberChanged`.
+    Typing a digit starts an in-progress draft instead, committed on
+    Enter (`FormEvent::NumberCommitted`) or discarded on Escape
+    (`FormEvent::NumberCancelled`) -- this builder only wires the direct
+    `on_change` path; read a `NumberDraftChanged`/`NumberCommitted`/
+    `NumberCancelled` off `App`'s own raw `on_event` `{"Form": [id,
+    activation]}` shape for the typed-entry round trip."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        kind: Dict[str, Any] = {"id": node_id, "value": value, "min": min, "max": max}
+        if step is not None:
+            kind["step"] = step
+        if precision is not None:
+            kind["precision"] = precision
+        if draft is not None:
+            kind["draft"] = draft
+        if focused is not None:
+            kind["focused"] = focused
+        return _form_field(
+            {"NumberInput": kind},
+            node_id,
+            label,
+            hint,
+            disabled,
+            validation,
+            label_position,
+            label_align,
+            label_width,
+            tab_index,
+            control_width,
+            min_control_width,
+            row_align,
+        )
+
+    callbacks = _callbacks(on_change=on_change)
+    return Node("form_field_number", id, callbacks, {}, build)
 
 
 # --- leaves -------------------------------------------------------------
@@ -1711,6 +1912,7 @@ def IconGrid(
     *,
     id: Optional[str] = None,
     selected: Optional[int] = None,
+    scroll_offset: Optional[int] = None,
     tile_size: Optional[_Tuple[float, float]] = None,
     has_focus: bool = False,
     on_select: Optional[Callable[[int], None]] = None,
@@ -1742,10 +1944,16 @@ def IconGrid(
     uncontrolled-unless-pinned shape `List`'s own `selected` follows: while
     it stays `0` the host owns and advances the cursor on its own (clicks,
     arrow keys), and once a non-zero `selected` is sent it latches as
-    controlled for this widget id and does not go back. `tile_size` is an
-    optional `(width, height)` hint, in the layout caller's native units
-    (cells on TUI, pixels on GUI); omitted, the widget picks its own
-    default. `KeyPressed` falls through to `on_event`.
+    controlled for this widget id and does not go back. `scroll_offset`
+    is the same uncontrolled-unless-pinned shape, but for the first
+    visible tile-row: a mouse wheel notch or a scrollbar drag/track click
+    moves it on its own and reports the new value as a `ScrollOffsetChanged`
+    event, falling through to `on_event` the same way `KeyPressed` does
+    above, the same way `TabBar`'s own `scrollOffset` works. `tile_size`
+    is an optional `(width, height)`
+    hint, in the layout caller's native units (cells on TUI, pixels on
+    GUI); omitted, the widget picks its own default. `KeyPressed` falls
+    through to `on_event`.
 
     `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
     `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
@@ -1759,6 +1967,8 @@ def IconGrid(
             "selected_idx": selected if selected is not None else 0,
             "has_focus": has_focus,
         }
+        if scroll_offset is not None:
+            payload["scroll_offset"] = scroll_offset
         if tile_size is not None:
             payload["tile_size"] = list(tile_size)
         wire: Dict[str, Any] = {"id": node_id, "icon_grid": payload}
@@ -1912,6 +2122,9 @@ def ToolbarStrip(
     item_gap: Optional[float] = None,
     focused_index: Optional[int] = None,
     bg: Optional[Dict[str, int]] = None,
+    valign: Optional[str] = None,
+    button_padding: Optional[float] = None,
+    button_height: Optional[float] = None,
     on_click: Optional[Callable[[str, bool], None]] = None,
     on_group_select: Optional[Callable[[str, str], None]] = None,
     on_menu: Optional[Callable[[str], None]] = None,
@@ -1934,7 +2147,18 @@ def ToolbarStrip(
     `overflow="Menu"` is clicked. `orientation` is `"Horizontal"` or
     `"Vertical"`; `overflow` is `"Clip"`, `"Wrap"` or `"Menu"`; `item_gap`
     is blank space between adjacent top-level buttons, and `bg` the strip's
-    background colour."""
+    background colour.
+
+    `valign` (`"Top"` (default), `"Center"` or `"Bottom"`) positions each
+    button's text within a slot taller than one text row -- give the
+    strip a taller `size`/`min` to have a slot to position within.
+    `button_padding` (px/DIPs on a native backend) widens the gap between
+    an `Action`/`MenuButton`'s own highlight/focus-ring pill and the slot
+    it occupies, and also grows the strip's own default height so it
+    needn't be sized explicitly for the room. `button_height` (px/DIPs)
+    fixes that pill's own height independent of the slot's, positioned
+    within it per `valign`. Both are native-pixel-only -- a no-op on the
+    TUI backend, which has no sub-cell geometry to inset into."""
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"id": node_id, "buttons": list(buttons)}
@@ -1948,6 +2172,12 @@ def ToolbarStrip(
             payload["focused_index"] = focused_index
         if bg is not None:
             payload["bg"] = bg
+        if valign is not None:
+            payload["valign"] = valign
+        if button_padding is not None:
+            payload["button_padding"] = button_padding
+        if button_height is not None:
+            payload["button_height"] = button_height
         return {"id": node_id, "toolbar": payload}
 
     callbacks = _callbacks(
@@ -2581,6 +2811,308 @@ def Image(
         return {"id": node_id, "image": payload}
 
     return _sized(Node("image", id, {}, {}, build), size, min, max)
+
+
+def CommandCenter(
+    *,
+    id: Optional[str] = None,
+    back_enabled: bool = False,
+    forward_enabled: bool = False,
+    search_label: str = "",
+    on_back: Optional[Callable[[], None]] = None,
+    on_forward: Optional[Callable[[], None]] = None,
+    on_search: Optional[Callable[[], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `CommandCenter` strip: back/forward nav arrows plus a clickable
+    search box. `on_back`/`on_forward` fire on a left press on the
+    corresponding arrow while it is enabled; `on_search` on a press on the
+    search box -- all three from the single `CommandCenterActivated` event
+    the widget emits, keyed by `CommandCenterTarget`. `search_label` is the
+    text shown inside the search box; an empty string hides it entirely."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": node_id,
+            "command_center": {
+                "id": node_id,
+                "back_enabled": back_enabled,
+                "forward_enabled": forward_enabled,
+                "search_label": search_label,
+            },
+        }
+
+    callbacks = _callbacks(on_back=on_back, on_forward=on_forward, on_search=on_search)
+    return _sized(Node("command_center", id, callbacks, {}, build), size, min, max)
+
+
+def Palette(
+    items: list["PaletteItemDescriptor"],
+    *,
+    id: Optional[str] = None,
+    title: str = "",
+    query: str = "",
+    query_cursor: int = 0,
+    selected_idx: int = 0,
+    scroll_offset: int = 0,
+    total_count: int = 0,
+    has_focus: bool = False,
+    show_query: bool = True,
+    create_label: Optional[str] = None,
+    preview: Optional["PalettePreviewDescriptor"] = None,
+    mode: "PaletteMode" = "List",
+    show_mode_badge: bool = True,
+    on_query_change: Optional[Callable[[str], None]] = None,
+    on_select: Optional[Callable[[int], None]] = None,
+    on_confirm: Optional[Callable[[int], None]] = None,
+    on_toggle_expand: Optional[Callable[[int, bool], None]] = None,
+    on_close: Optional[Callable[[], None]] = None,
+    on_key: Optional[Callable[[str, Dict[str, bool]], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `Palette`: a modal search-and-select overlay (command palette,
+    quick-open, fuzzy finder). `on_query_change(value)` fires on
+    `QueryChanged` (typing in the query row); `on_select(idx)` on
+    `SelectionChanged` (keyboard/mouse moving the highlight);
+    `on_confirm(idx)` on `ItemConfirmed` (Enter or double-click);
+    `on_toggle_expand(idx, expanded)` on `ExpandToggled` (a tree item's
+    expand arrow); `on_close()` on `Closed` (Escape, click outside);
+    `on_key(key, modifiers)` on `KeyPressed` -- a key the palette itself did
+    not consume while it held focus.
+
+    The app owns filtering: re-score its own source against `query` each
+    frame and pass the filtered, pre-scored `items` back in. `mode`
+    (`"List"`/`"Input"`) switches between the default search+list behaviour
+    and a free-text input where the item list is hidden and Enter is the
+    host's to interpret."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "id": node_id,
+            "title": title,
+            "query": query,
+            "query_cursor": query_cursor,
+            "items": items,
+            "selected_idx": selected_idx,
+            "scroll_offset": scroll_offset,
+            "total_count": total_count,
+            "has_focus": has_focus,
+            "show_query": show_query,
+            "mode": mode,
+            "show_mode_badge": show_mode_badge,
+        }
+        if create_label is not None:
+            payload["create_label"] = create_label
+        if preview is not None:
+            payload["preview"] = preview
+        return {"id": node_id, "palette": payload}
+
+    callbacks = _callbacks(
+        on_query_change=on_query_change,
+        on_select=on_select,
+        on_confirm=on_confirm,
+        on_toggle_expand=on_toggle_expand,
+        on_close=on_close,
+        on_key=on_key,
+    )
+    return _sized(Node("palette", id, callbacks, {}, build), size, min, max)
+
+
+def Terminal(
+    cells: list[list["TerminalCellDescriptor"]],
+    *,
+    id: Optional[str] = None,
+    scrollbar: Optional["TerminalScrollbarDescriptor"] = None,
+    on_select_start: Optional[Callable[[int, int], None]] = None,
+    on_select_extend: Optional[Callable[[int, int], None]] = None,
+    on_select_end: Optional[Callable[[], None]] = None,
+    on_scroll: Optional[Callable[[int], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `Terminal`: a cell grid of already-styled `TerminalCell`s (no PTY
+    of its own -- the app fills `cells` from whatever session it is
+    driving). `on_select_start(row, col)`/`on_select_extend(row, col)`/
+    `on_select_end()` track a mouse text-selection drag
+    (`SelectStart`/`SelectExtend`/`SelectEnd`); `on_scroll(delta)` fires on
+    a wheel notch (`Scroll`), positive scrolling toward live output,
+    negative back into history. `KeyPressed` is never emitted by this
+    widget -- keys bubble to the host unconsumed -- so there is no
+    `on_key` here; read them off `App`'s own `on_event`/focus routing."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": node_id, "cells": cells}
+        if scrollbar is not None:
+            payload["scrollbar"] = scrollbar
+        return {"id": node_id, "terminal": payload}
+
+    callbacks = _callbacks(
+        on_select_start=on_select_start,
+        on_select_extend=on_select_extend,
+        on_select_end=on_select_end,
+        on_scroll=on_scroll,
+    )
+    return _sized(Node("terminal", id, callbacks, {}, build), size, min, max)
+
+
+def Chart(
+    kind: "ChartKind",
+    series: list["SeriesDescriptor"],
+    *,
+    id: Optional[str] = None,
+    x_label: Optional[str] = None,
+    y_label: Optional[str] = None,
+    y_range: Optional[_Tuple[float, float]] = None,
+    x_range: Optional[_Tuple[float, float]] = None,
+    show_legend: bool = False,
+    y_ticks: Optional[int] = None,
+    x_ticks: Optional[int] = None,
+    show_grid: bool = False,
+    hovered_point: Optional[_Tuple[int, int]] = None,
+    crosshair_x: Optional[float] = None,
+    on_hover: Optional[Callable[[Optional[_Tuple[int, int]]], None]] = None,
+    on_click: Optional[Callable[[], None]] = None,
+    on_point_click: Optional[Callable[[int, int], None]] = None,
+    on_legend_click: Optional[Callable[[int], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `Chart`. `on_hover(point)` fires on `DataPointHovered` (`point` is
+    `(series_idx, data_idx)`, or `None` once the pointer leaves every
+    point's snap radius) -- write it back onto `hovered_point` to paint the
+    hover marker. `on_click()` fires on `Clicked` (the chart body, away
+    from a point); `on_point_click(series_idx, data_idx)` on
+    `DataPointClicked`; `on_legend_click(series_idx)` on `LegendClicked`.
+    `kind` is `"Sparkline"`/`"Line"`/`"Bar"`/`"BarGrouped"`; `y_range`/
+    `x_range` fix the axes, `None` auto-deriving from the data."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "id": node_id,
+            "kind": kind,
+            "series": series,
+            "show_legend": show_legend,
+            "show_grid": show_grid,
+        }
+        if x_label is not None:
+            payload["x_label"] = x_label
+        if y_label is not None:
+            payload["y_label"] = y_label
+        if y_range is not None:
+            payload["y_range"] = list(y_range)
+        if x_range is not None:
+            payload["x_range"] = list(x_range)
+        if y_ticks is not None:
+            payload["y_ticks"] = y_ticks
+        if x_ticks is not None:
+            payload["x_ticks"] = x_ticks
+        if hovered_point is not None:
+            payload["hovered_point"] = list(hovered_point)
+        if crosshair_x is not None:
+            payload["crosshair_x"] = crosshair_x
+        return {"id": node_id, "chart": payload}
+
+    callbacks = _callbacks(
+        on_hover=on_hover,
+        on_click=on_click,
+        on_point_click=on_point_click,
+        on_legend_click=on_legend_click,
+    )
+    return _sized(Node("chart", id, callbacks, {}, build), size, min, max)
+
+
+def DiffView(
+    left: str,
+    right: str,
+    hunks: list["DiffHunkDescriptor"],
+    *,
+    id: Optional[str] = None,
+    left_label: Optional[str] = None,
+    right_label: Optional[str] = None,
+    mode: "DiffMode" = "SideBySide",
+    editability: "DiffEditability" = "ReadOnly",
+    scroll_offset: int = 0,
+    focused_pane: "DiffPane" = "Left",
+    has_focus: bool = False,
+    on_scroll: Optional[Callable[[int], None]] = None,
+    on_pane_focus: Optional[Callable[[str], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `DiffView`: a two-pane side-by-side (or unified) diff. The app
+    computes `hunks` itself (`quadraui.diff.compute_hunks(left, right)` --
+    this primitive never recomputes a diff) and passes them straight
+    through, alongside the same `left`/`right` text they were computed
+    from. `on_scroll(scroll_offset)` fires on `Scrolled` (a wheel notch or
+    PageUp/PageDown, already clamped); `on_pane_focus(pane)` on
+    `PaneFocused` (`"Left"`/`"Right"`, Tab or a click moving keyboard
+    focus in side-by-side mode) -- write both back onto `scroll_offset`/
+    `focused_pane` to keep the widget's state in sync."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "id": node_id,
+            "left": left,
+            "right": right,
+            "hunks": hunks,
+            "mode": mode,
+            "editability": editability,
+            "scroll_offset": scroll_offset,
+            "focused_pane": focused_pane,
+            "has_focus": has_focus,
+        }
+        if left_label is not None:
+            payload["left_label"] = left_label
+        if right_label is not None:
+            payload["right_label"] = right_label
+        return {"id": node_id, "diff_view": payload}
+
+    callbacks = _callbacks(on_scroll=on_scroll, on_pane_focus=on_pane_focus)
+    return _sized(Node("diff_view", id, callbacks, {}, build), size, min, max)
+
+
+def Progress(
+    value: Optional[float] = None,
+    *,
+    id: Optional[str] = None,
+    label: str = "",
+    frame_idx: int = 0,
+    cancellable: bool = False,
+    accent: Optional["Color"] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `ProgressBar` -- a determinate (`value` set, clamped `0.0..=1.0`)
+    or indeterminate (`value=None`, animated through `frame_idx`) progress
+    indicator, with no events of its own (`quadraui::ProgressBar` is
+    `non_interactive!`): advance `frame_idx` yourself (e.g. from
+    `App`'s `on_tick`) for the indeterminate sliding-fill animation.
+    `cancellable=True` paints a trailing cancel affordance; there is no
+    typed callback for it yet since the primitive reports no click event --
+    route a click some other way (e.g. a `Button` beside it) until it does."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "id": node_id,
+            "label": label,
+            "frame_idx": frame_idx,
+            "cancellable": cancellable,
+        }
+        if value is not None:
+            payload["value"] = value
+        if accent is not None:
+            payload["accent"] = accent
+        return {"id": node_id, "progress": payload}
+
+    return _sized(Node("progress", id, {}, {}, build), size, min, max)
 
 
 class ChatModel:

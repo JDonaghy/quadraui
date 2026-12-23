@@ -67,9 +67,13 @@ function rawBackendInChildProcess(nodeFile: string): string {
 before(() => {
   if (skip) return;
   sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "quadraui-node-loader-fallback-"));
-  fs.mkdirSync(path.join(sandbox, "dist"));
+  fs.mkdirSync(path.join(sandbox, "dist", "app"), { recursive: true });
   fs.copyFileSync(path.join(PKG_ROOT, "index.js"), path.join(sandbox, "index.js"));
   fs.copyFileSync(path.join(PKG_ROOT, "dist", "index.js"), path.join(sandbox, "dist", "index.js"));
+  // `dist/index.js` requires `./app/host` (see `js/index.ts`'s own doc on
+  // why platform/env lookups route through there) -- its one real,
+  // non-type-only dependency under `dist/app/`.
+  fs.copyFileSync(path.join(PKG_ROOT, "dist", "app", "host.js"), path.join(sandbox, "dist", "app", "host.js"));
   fs.copyFileSync(PLAIN_BINARY, path.join(sandbox, "quadraui-node.linux-x64-gnu.node"));
   sandboxGtkCandidate = path.join(sandbox, "quadraui-node-gtk.linux-x64-gnu.node");
   plainBackend = rawBackendInChildProcess(PLAIN_BINARY);

@@ -92,6 +92,8 @@ mod canvas_regions_demo;
 mod canvas_shapes_app;
 #[path = "../examples/common/caret_shape_demo.rs"]
 mod caret_shape_demo;
+#[path = "../examples/common/cascade_titlebar.rs"]
+mod cascade_titlebar;
 #[path = "../examples/common/cell_grid_demo.rs"]
 mod cell_grid_demo;
 #[path = "../examples/common/codicon_tree_demo.rs"]
@@ -110,6 +112,8 @@ mod chat_demo;
 mod clipboard_demo;
 #[path = "../examples/common/command_line_selection_demo.rs"]
 mod command_line_selection_demo;
+#[path = "../examples/common/container_click.rs"]
+mod container_click_ex;
 #[path = "../examples/common/context_menu_style_demo.rs"]
 mod context_menu_style_demo;
 #[path = "../examples/common/controls.rs"]
@@ -282,6 +286,7 @@ use canvas_app::CanvasApp;
 use canvas_regions_demo::CanvasRegionsDemo;
 use canvas_shapes_app::CanvasShapesApp;
 use caret_shape_demo::CaretShapeDemo;
+use cascade_titlebar::CascadeTitlebarApp;
 use cell_grid_demo::CellGridDemo;
 use chart_app::ChartApp;
 use chat_demo::ChatDemo;
@@ -5878,6 +5883,45 @@ fn modal_occlusion_q_exits() {
     assert!(driver.exited());
 }
 
+/// Opening the dialog dims the viewport behind it: `pod-00` (the top row,
+/// well above the centred dialog's own box) keeps its glyph and
+/// foreground but its background darkens — the TUI cell-grid degrade of
+/// the shared modal scrim every `Dialog`-backed overlay paints.
+#[test]
+fn modal_occlusion_open_dialog_dims_the_row_behind_it() {
+    let mut driver = TuiDriver::new(ModalOcclusionDemo::new(), 100, 30);
+    let (rx, ry) = driver
+        .find("pod-00")
+        .unwrap_or_else(|| panic!("'pod-00' row should be painted:\n{}", driver.screen()));
+    let before = driver
+        .style_at(rx as u16, ry as u16)
+        .expect("pod-00 row cell should be on screen");
+
+    let (ox, oy) = driver
+        .find("Open dialog")
+        .unwrap_or_else(|| panic!("'Open dialog' row should be painted:\n{}", driver.screen()));
+    driver.click(ox, oy);
+    assert!(driver.screen_contains("Confirm delete"));
+
+    let (rx2, ry2) = driver
+        .find("pod-00")
+        .unwrap_or_else(|| panic!("'pod-00' row should still be painted:\n{}", driver.screen()));
+    let after = driver
+        .style_at(rx2 as u16, ry2 as u16)
+        .expect("pod-00 row cell should be on screen");
+
+    assert_eq!(
+        before.fg, after.fg,
+        "the scrim must keep the row's foreground, only dimming its background"
+    );
+    assert_ne!(
+        before.bg,
+        after.bg,
+        "the row behind the open dialog should be dimmed by the scrim:\n{}",
+        driver.screen()
+    );
+}
+
 // ─── ChatDemo: Chat submit round-trip ─────────────────────────────
 //
 // `ChatDemo` owns a `Chat`; typing goes through the chat's shared
@@ -10179,17 +10223,30 @@ fn pressing_r_toggles_the_minimap_sizing_label() {
 
 // ─── ImageApp: Image primitive + MenuBar leading icon slot ────────────────
 //
-// TUI can't rasterise `examples/assets/quadra_logo.png`, so
-// the `Image` widget paints the descriptor's `fallback_text` ("[Q]")
-// instead — this is the one driver test proving that fallback path
-// actually reaches the screen, not just the widget's own cell tests. It also proves
-// the leading-icon-slot composition end to end: the menu items are
-// visible past the reserved icon width, and a click on the first item
-// still lands on it.
+// A bare `tui` build can't rasterise `examples/assets/quadra_logo.png` at
+// all, so the `Image` widget paints the descriptor's `fallback_text`
+// ("[Q]") instead. With the `tui-images` feature compiled in, real pixels
+// are only painted on a confirmed-`TrueColor` surface, so the tests below
+// pin the driver's colour depth below that to force the same fallback
+// path on every build — this is the one driver test proving that
+// fallback path actually reaches the screen, not just the widget's own
+// cell tests. It also proves the leading-icon-slot composition end to
+// end: the menu items are visible past the reserved icon width, and a
+// click on the first item still lands on it.
 
 #[test]
 fn image_paints_fallback_text_left_of_the_shifted_menu_items() {
-    let driver = TuiDriver::new(ImageApp::new(), 100, 10);
+    let mut driver = TuiDriver::new(ImageApp::new(), 100, 10);
+    // Pin the colour depth below `TrueColor` so this assertion holds
+    // whether or not the `tui-images` feature is compiled in: with it on,
+    // `emit_graphics` only paints real pixels (Kitty or the half-block
+    // mosaic) on a `TrueColor` surface, so this forces the fallback-text
+    // path on every build.
+    driver
+        .parts_mut()
+        .0
+        .set_color_depth(quadraui::ColorDepth::Ansi16);
+    driver.render();
     assert!(
         driver.screen_contains("[Q]"),
         "TUI should paint the Image's fallback_text since it can't rasterise pixels:\n{}",
@@ -10226,6 +10283,14 @@ fn clicking_the_first_menu_item_past_the_icon_slot_still_hits_it() {
 #[test]
 fn clicking_the_logo_image_activates_it() {
     let mut driver = TuiDriver::new(ImageApp::new(), 100, 10);
+    // See `image_paints_fallback_text_left_of_the_shifted_menu_items`'s
+    // comment: pins the fallback-text path regardless of the `tui-images`
+    // feature so `find_bounds("[Q]")` below has something to find.
+    driver
+        .parts_mut()
+        .0
+        .set_color_depth(quadraui::ColorDepth::Ansi16);
+    driver.render();
     let bounds = driver
         .find_bounds("[Q]")
         .expect("the '[Q]' fallback glyph should be visible");
@@ -14151,6 +14216,28 @@ fn ribbon_demo_q_exits() {
     assert!(driver.exited(), "'q' should exit the ribbon demo");
 }
 
+// ─── Gallery: clickable app-layer containers (`tui_container_click`) ──────
+
+/// A click on a tile's caption selects the whole tile, a double click opens
+/// it, and the star button inside a tile keeps its own click.
+#[test]
+fn tui_container_click_tiles_answer_clicks_as_a_whole() {
+    let mut d = TuiDriver::new(
+        quadraui::app::Run::new(container_click_ex::Gallery::new()),
+        60,
+        10,
+    );
+    d.render();
+    let (x, y) = d.find("photo.png").expect("caption on screen");
+    d.click(x, y);
+    d.render();
+    assert!(d.screen_contains("Selected: photo.png"), "{}", d.screen());
+    d.double_click(x, y);
+    d.render();
+    assert!(d.screen_contains("Opened: photo.png"), "{}", d.screen());
+    assert_eq!(d.app().starred, [false; container_click_ex::FILES.len()]);
+}
+
 // ─── EditorDemo: the app-layer EditorWidget over a vim/VS Code session ─────
 
 fn editor_driver() -> TuiDriver<quadraui::app::Run<editor_widget_ex::EditorDemo>> {
@@ -16320,6 +16407,9 @@ fn db_client_app_settings_dialog_round_trip() {
 /// `File > New Query`, `View > Toggle Sidebar`, and `Query > Run Query` —
 /// each asserting the exact same effect its existing button/shortcut
 /// already produces, never a second implementation of what the action does.
+/// `Query > Run Query`'s coverage also exercises a second `View > Toggle
+/// Sidebar` round trip while the background task is still in flight, to
+/// prove the rest of the UI stays interactive rather than blocking on it.
 #[test]
 fn db_client_app_menu_bar_commands() {
     let app = DbClientApp::new();
@@ -16423,7 +16513,84 @@ fn db_client_app_menu_bar_commands() {
         .find("Run Query")
         .expect("Run Query item should be clickable");
     driver.click(x, y);
-    let after_run = driver.screen();
+    assert!(
+        driver.screen_contains("running…"),
+        "Query > Run Query must start the same background task the \
+         toolbar's own Run button does — showing a running state \
+         immediately rather than blocking:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("Running…"),
+        "the toolbar's own Run button must also flip to its \
+         `query_running` label while the background task is in \
+         flight:\n{}",
+        driver.screen()
+    );
+    // Prove the rest of the UI stays interactive while
+    // `DbClientApp::run_query`'s background task is still pending: no
+    // `pump_user_events` call has happened yet, so the task's result
+    // cannot have landed — `self.query_task` is still `Some` — and this
+    // click is dispatched synchronously through the same `dispatch_event`
+    // path every other click in this test uses, never touching the
+    // background-task queue. Toggling the sidebar here and seeing it take
+    // effect immediately is the proof the click wasn't queued behind, or
+    // blocked by, the in-flight query.
+    let (x, y) = driver
+        .find("View")
+        .expect("View menu label should be painted while a query runs");
+    driver.click(x, y);
+    let (x, y) = driver
+        .find("Toggle Sidebar")
+        .expect("Toggle Sidebar item should be clickable while a query runs");
+    driver.click(x, y);
+    let while_running = driver.screen();
+    assert!(
+        !while_running.contains("CONNECTIONS"),
+        "View > Toggle Sidebar must still hide the sidebar immediately \
+         even while Query > Run Query's background task is in flight — \
+         the UI thread was never blocked waiting on it:\n{while_running}"
+    );
+    assert!(
+        while_running.contains("running…") && while_running.contains("Running…"),
+        "the query must still be running (no `pump_user_events` call has \
+         happened yet to deliver its result) at the moment the sidebar \
+         toggle took effect, proving the two happened concurrently:\n{while_running}"
+    );
+    // Toggle the sidebar back on via the same menu item, leaving the UI
+    // in the state the rest of this test (and `screen_contains("CONNECTIONS")`
+    // assumptions elsewhere) expects.
+    let (x, y) = driver
+        .find("View")
+        .expect("View menu label should be painted while a query runs");
+    driver.click(x, y);
+    let (x, y) = driver
+        .find("Toggle Sidebar")
+        .expect("Toggle Sidebar item should be clickable while a query runs");
+    driver.click(x, y);
+    assert!(
+        driver.screen_contains("CONNECTIONS"),
+        "a second View > Toggle Sidebar must restore the sidebar, still \
+         while the query is in flight:\n{}",
+        driver.screen()
+    );
+    // `DbClientApp::run_query`'s background task runs on a real thread;
+    // wait (bounded, real wall-clock time) for its result to land on the
+    // backend's `UiEvent::User` queue rather than assuming it's already
+    // there.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let after_run = loop {
+        driver.pump_user_events();
+        let screen = driver.screen();
+        if screen.matches("ran query on users").count() > runs_before {
+            break screen;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Query > Run Query's background task never delivered a result:\n{screen}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
     assert!(
         after_run.matches("ran query on users").count() > runs_before,
         "Query > Run Query must re-run the active query, the same \
@@ -17136,4 +17303,123 @@ fn tui_learner_aids_escape_clears_prefix() {
     assert!(!d.exited());
     d.press_named(NamedKey::Escape);
     assert!(d.exited());
+}
+
+// ── Cascading style context demo (`tui_cascade_titlebar`) ─────────────────
+
+/// `quadraui::Color` as the ratatui [`quadraui::tui::testing::Color`]
+/// `TuiDriver::style_at` reports — the same literal-`Rgb` conversion every
+/// other absolute-colour assertion in this file already writes by hand
+/// (see the `header_blue`/`58, 58, 58` literals elsewhere here), named
+/// once so these tests can compare against a live `Theme` field instead
+/// of re-deriving its RGB literal themselves.
+fn cascade_titlebar_test_color(color: quadraui::Color) -> quadraui::tui::testing::Color {
+    quadraui::tui::testing::Color::Rgb(color.r, color.g, color.b)
+}
+
+/// Resting paint: the label and the close button both appear on screen.
+#[test]
+fn cascade_titlebar_demo_paints_the_mixed_children() {
+    let driver = TuiDriver::new(CascadeTitlebarApp::new(), 40, 5);
+    let screen = driver.screen();
+    assert!(driver.screen_contains("Title"), "{screen}");
+    assert!(driver.screen_contains("\u{d7}"), "{screen}");
+}
+
+/// The core proof: the label and the button both land on the title bar
+/// band's *middle* row (row `1` of its 3-row height), not row `0` —
+/// [`cascade_titlebar::CascadeTitlebarApp::style_context`] sets
+/// `Align::Center` on the cascading context, and
+/// [`quadraui::layout::stack::StackStyle::from_context`] is the only
+/// place that value is read before `stack_rects` positions every child.
+/// Reverting that `with_align(Align::Center)` call to the omitted
+/// (`Stretch`) default would stretch every child across the whole band
+/// instead, so this test would then see row `0`, not `1`.
+///
+/// [`TuiDriver::find`] reports a cell-centre click point, not a cell's
+/// top-left corner, so a one-row-tall match on row `1` reports `1.5`
+/// (`1.0 + height / 2.0`), not `1.0`.
+#[test]
+fn cascade_titlebar_demo_centers_the_label_and_button_on_the_cross_axis() {
+    let driver = TuiDriver::new(CascadeTitlebarApp::new(), 40, 5);
+    let (_, label_y) = driver
+        .find("Title")
+        .unwrap_or_else(|| panic!("Title should be painted:\n{}", driver.screen()));
+    let (_, button_y) = driver
+        .find("\u{d7}")
+        .unwrap_or_else(|| panic!("close button should be painted:\n{}", driver.screen()));
+    assert_eq!(label_y, 1.5, "{}", driver.screen());
+    assert_eq!(button_y, 1.5, "{}", driver.screen());
+}
+
+/// The decorative `Leaf` swatch paints its own fill inverted from the
+/// cascading context's `surface`/`fg` pair (its background is the
+/// context's `fg`, `theme.accent_fg`) — and only on the band's centred
+/// row, not the blank rows above/below it, the same cross-axis proof as
+/// the label/button test above, pinned against a *colour* instead of a
+/// glyph so it also exercises `StyleContext::surface`/`StyleContext::fg`
+/// (not just `align`) actually reaching a child through
+/// [`quadraui::PaintEnv::style_context`].
+#[test]
+fn cascade_titlebar_demo_leaf_paints_its_inverted_fill_only_on_the_centred_row() {
+    let driver = TuiDriver::new(CascadeTitlebarApp::new(), 40, 5);
+    let accent_fg = cascade_titlebar_test_color(quadraui::Theme::default().accent_fg);
+
+    let leaf_row1 = driver
+        .style_at(8, 1)
+        .expect("leaf's own cell should be on screen");
+    assert_eq!(leaf_row1.bg, accent_fg, "{}", driver.screen());
+
+    for y in [0_u16, 2] {
+        let cell = driver
+            .style_at(8, y)
+            .unwrap_or_else(|| panic!("band row {y} should be on screen"));
+        assert_ne!(
+            cell.bg,
+            accent_fg,
+            "row {y} should stay the title bar's own surface fill, not the \
+             leaf's inverted one:\n{}",
+            driver.screen()
+        );
+    }
+}
+
+/// `StackStyle::from_context`'s `gap` is the base gap doubled by the
+/// context's own `gap_scale: 2.0` — the two columns between the label
+/// (cols 1..6) and the leaf (cols 8..11) carry neither child's paint.
+#[test]
+fn cascade_titlebar_demo_gap_is_doubled_by_the_contexts_gap_scale() {
+    let driver = TuiDriver::new(CascadeTitlebarApp::new(), 40, 5);
+    let accent_fg = cascade_titlebar_test_color(quadraui::Theme::default().accent_fg);
+
+    for x in [6_u16, 7] {
+        let cell = driver
+            .style_at(x, 1)
+            .unwrap_or_else(|| panic!("gap column {x} should be on screen"));
+        assert_ne!(
+            cell.bg,
+            accent_fg,
+            "gap column {x} should not carry the leaf's own inverted fill:\n{}",
+            driver.screen()
+        );
+    }
+    let leaf = driver
+        .style_at(8, 1)
+        .expect("leaf's own cell should be on screen");
+    assert_eq!(leaf.bg, accent_fg, "{}", driver.screen());
+}
+
+/// Clicking the close button still activates it — the cascading context
+/// only changes where children are painted/positioned, not routing.
+#[test]
+fn cascade_titlebar_demo_click_close_button_toggles_the_status_message() {
+    let mut driver = TuiDriver::new(CascadeTitlebarApp::new(), 40, 5);
+    driver.set_double_click_folding(false);
+
+    let (x, y) = driver
+        .find("\u{d7}")
+        .unwrap_or_else(|| panic!("close button should be painted:\n{}", driver.screen()));
+    driver.click(x, y);
+
+    assert!(driver.screen_contains("closed"), "{}", driver.screen());
 }
