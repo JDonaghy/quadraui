@@ -87,6 +87,16 @@ impl LayoutContent {
     /// keyboard focus can be seeded onto one of those when the subtree
     /// itself has no focusable leaf at all.
     ///
+    /// `surface_bg` is the colour the overlay's own chrome already filled
+    /// `area` with (a dialog's `Theme::surface_bg`, a float's
+    /// `Float::bg.unwrap_or(Theme::surface_bg)`) — pushed as `Theme::background`
+    /// for this one paint so a leaf that fills its own background from
+    /// that token (`TextDisplay`, an `Icon`-variant `Button`, …) blends
+    /// into the surface underneath it instead of painting the *page's*
+    /// background colour over it. Restored once the subtree has painted,
+    /// so a sibling overlay or the main tree still reads the page's own
+    /// `Theme::background`.
+    ///
     /// Returns the id, area and widget of a just-seeded
     /// [`quadraui::FocusSpec::Children`] leaf (a `Form`'s fields), for the
     /// caller to enter through [`InteractionEngine::enter_dyn_widget_first_child`]
@@ -97,9 +107,22 @@ impl LayoutContent {
         backend: &mut dyn Backend,
         area: Rect,
         extra_stops: &[(WidgetId, Rect)],
+        surface_bg: quadraui::Color,
     ) -> Option<(WidgetId, Rect, Rc<dyn DynWidget>)> {
         let mut painted = Vec::new();
+        let page_theme = backend.theme();
+        let surface_theme = quadraui::Theme {
+            background: surface_bg,
+            ..page_theme
+        };
+        let theme_changed = surface_theme != page_theme;
+        if theme_changed {
+            backend.set_theme(surface_theme);
+        }
         paint_layout(backend, area, &self.node.borrow(), &mut painted);
+        if theme_changed {
+            backend.set_theme(page_theme);
+        }
 
         // Keep keyboard focus inside the overlay: a just-opened one has
         // nothing clicked in it yet, and `backend`'s own focus manager
@@ -919,6 +942,7 @@ impl LayoutDialog {
     /// Returns [`LayoutContent::render`]'s own seeded-leaf result.
     fn render(&self, backend: &mut dyn Backend) -> Option<(WidgetId, Rect, Rc<dyn DynWidget>)> {
         let layout = self.layout(backend);
+        let surface_bg = backend.theme().surface_bg;
         backend.draw_dyn(viewport_rect(backend), &self.paint_descriptor(), &());
         let stops: Vec<(WidgetId, Rect)> = layout
             .visible_buttons
@@ -926,7 +950,9 @@ impl LayoutDialog {
             .map(|b| (b.id, b.bounds))
             .collect();
         let content_area = self.content_bounds(&layout);
-        let seeded = self.content.render(backend, content_area, &stops);
+        let seeded = self
+            .content
+            .render(backend, content_area, &stops, surface_bg);
         *self.button_stops.borrow_mut() = stops;
         seeded
     }
@@ -2327,9 +2353,24 @@ impl InteractionEngine {
                 Overlay::ContextMenu(controller) => controller.render(backend),
                 Overlay::Float(float, measure, content) => {
                     let layout = self.float_layout(backend, float, *measure);
+                    let theme = backend.theme();
                     backend.draw_dyn(layout.bounds, float, &());
                     if let Some(FloatContent::Layout(content)) = content {
-                        if let Some(seeded) = content.render(backend, layout.content_bounds, &[]) {
+                        // A transparent float paints no fill of its own
+                        // (`Float::transparent` wins over `Float::bg`), so its
+                        // content still sits over whatever the main tree already
+                        // painted there, which already reads `Theme::background`
+                        // as normal — leave the content's own background token
+                        // untouched in that case rather than forcing it to the
+                        // surface colour this overlay never drew.
+                        let surface_bg = if float.transparent {
+                            theme.background
+                        } else {
+                            float.bg.unwrap_or(theme.surface_bg)
+                        };
+                        if let Some(seeded) =
+                            content.render(backend, layout.content_bounds, &[], surface_bg)
+                        {
                             self.enter_dyn_widget_first_child(seeded, backend);
                         }
                     }
@@ -8390,6 +8431,102 @@ mod tests {
         assert!(
             backend.modal_stack_handle().borrow().top().is_none(),
             "closing the dialog must pop its ModalStack entry"
+        );
+    }
+
+    /// A `TextDisplay` leaf in a `layout_dialog`'s content fills its own
+    /// background from `Theme::surface_bg` — the same colour
+    /// [`quadraui::primitives::dialog::Dialog`] already painted behind it
+    /// — rather than `Theme::background`, the *page's* colour. Sampled
+    /// through the cell the text itself painted into, so this catches a
+    /// regression that only shows up behind a glyph (a plain rect-fill
+    /// check over empty cells would pass even if the text's own fill
+    /// disagreed with its background).
+    #[test]
+    fn text_display_in_a_layout_dialog_paints_the_dialog_surface_not_the_page_background() {
+        use quadraui::{DialogButton, StyledText};
+
+        use super::DialogContentSize;
+
+        let theme = quadraui::Theme::default();
+        assert_ne!(
+            theme.surface_bg, theme.background,
+            "the default theme's surface_bg and background must differ for \
+             this test to tell them apart"
+        );
+
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "detail".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "text_display",
+                widget: Rc::new(TextDisplay {
+                    id: WidgetId::new("detail"),
+                    lines: vec![TextDisplayLine {
+                        spans: vec![StyledSpan::plain("Detail line")],
+                        decoration: Default::default(),
+                        timestamp: None,
+                    }],
+                    scroll_offset: 0,
+                    items_window: None,
+                    auto_scroll: false,
+                    max_lines: 0,
+                    has_focus: false,
+                    title: None,
+                    show_scrollbar: false,
+                }),
+            },
+        });
+        let dialog = quadraui::Dialog {
+            id: WidgetId::new("dialog:info"),
+            title: StyledText::plain("Info"),
+            body: Vec::new(),
+            buttons: vec![DialogButton {
+                id: WidgetId::new("ok"),
+                label: "OK".to_string(),
+                is_default: true,
+                is_cancel: true,
+                tint: None,
+                spec: None,
+            }],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        };
+
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 60, 24);
+        driver.render();
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine
+                .open_layout_dialog(dialog, content, DialogContentSize::default(), backend);
+        }
+        driver.render();
+
+        let (x, y) = driver
+            .find("Detail line")
+            .expect("the text_display leaf should paint inside the dialog");
+        let bg = driver
+            .style_at(x as u16, y as u16)
+            .expect("style at the text's own cell")
+            .bg;
+
+        let surface_bg = quadraui::tui::ratatui_color(theme.surface_bg);
+        let page_bg = quadraui::tui::ratatui_color(theme.background);
+        assert_eq!(
+            bg, surface_bg,
+            "a TextDisplay inside layout_dialog content should fill its own \
+             background from the dialog's surface colour, not the page's"
+        );
+        assert_ne!(
+            bg, page_bg,
+            "sanity check: the sampled cell must not merely coincide with \
+             the page background"
         );
     }
 
