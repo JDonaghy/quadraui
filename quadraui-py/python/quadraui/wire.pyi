@@ -1488,10 +1488,13 @@ class PalettePreview(TypedDict):
 
 class PanelDefinitionDescriptor(TypedDict):
     """One `run_shell` activity-bar panel entry."""
-    icon: NotRequired[Optional[str]]
+    icon: NotRequired[Optional[PanelIconValue]]
     id: str
     title: NotRequired[Optional[str]]
     tooltip: NotRequired[Optional[str]]
+
+# A panel's activity-bar icon: a plain glyph/letter string, or an `Icon` dict such as `{"codicon": "database", "fallback": "D"}`.
+PanelIconValue = Union[str, Icon]
 
 class PasswordInput(TypedDict):
     """A standalone masked single-line input. The value is held in plaintext; only painting masks it."""

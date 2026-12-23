@@ -2639,6 +2639,10 @@ pub struct RunConfig {
     /// primary instance. See [`claim_single_instance`]'s doc for the
     /// full state machine, including the other "fail open" cases.
     pub single_instance: bool,
+    /// Initial window content size in points, `(width, height)`. `None`
+    /// opens the default 800x600 window. Set via
+    /// [`Self::with_initial_size`].
+    pub initial_size: Option<(u32, u32)>,
 }
 
 impl RunConfig {
@@ -2650,7 +2654,15 @@ impl RunConfig {
             client_side_titlebar: false,
             app_icon: None,
             single_instance: false,
+            initial_size: None,
         }
+    }
+
+    /// Open the window with this content size in points instead of the
+    /// default 800x600. A zero width or height is ignored.
+    pub fn with_initial_size(mut self, width: u32, height: u32) -> Self {
+        self.initial_size = (width > 0 && height > 0).then_some((width, height));
+        self
     }
 
     /// Opt into the client-side-titlebar style mask — see
@@ -2687,6 +2699,7 @@ impl Default for RunConfig {
             client_side_titlebar: false,
             app_icon: None,
             single_instance: false,
+            initial_size: None,
         }
     }
 }
@@ -2984,7 +2997,11 @@ fn bootstrap<A: AppLogic + 'static>(
     let delegate_proto = ProtocolObject::from_ref(&*delegate);
     ns_app.setDelegate(Some(delegate_proto));
 
-    let content_rect = NSRect::new(NSPoint::new(120.0, 120.0), NSSize::new(800.0, 600.0));
+    let (initial_w, initial_h) = config.initial_size.unwrap_or((800, 600));
+    let content_rect = NSRect::new(
+        NSPoint::new(120.0, 120.0),
+        NSSize::new(f64::from(initial_w), f64::from(initial_h)),
+    );
     let style = window_style_mask(&config);
     let window: Retained<NSWindow> = unsafe {
         msg_send![
@@ -3886,6 +3903,21 @@ mod run_config_tests {
         assert!(mask.contains(NSWindowStyleMask::Closable));
         assert!(mask.contains(NSWindowStyleMask::Resizable));
         assert!(mask.contains(NSWindowStyleMask::Miniaturizable));
+    }
+
+    #[test]
+    fn initial_size_defaults_to_unset_and_ignores_a_zero_dimension() {
+        assert_eq!(RunConfig::default().initial_size, None);
+        assert_eq!(
+            RunConfig::new("t")
+                .with_initial_size(1200, 800)
+                .initial_size,
+            Some((1200, 800))
+        );
+        assert_eq!(
+            RunConfig::new("t").with_initial_size(0, 800).initial_size,
+            None
+        );
     }
 }
 

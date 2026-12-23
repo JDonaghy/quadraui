@@ -50,6 +50,7 @@
   "files": [
     "README.md",
     "AGENTS.md",
+    "examples/db_client_app.ts",
     "LICENSE-MIT",
     "LICENSE-APACHE",
     "dist/",
