@@ -4247,6 +4247,66 @@ mod tests {
         );
     }
 
+    /// End-to-end against a real `NSWindow`:
+    /// `ShellLayout::title_bar_content_bounds` must carve the title bar's
+    /// leading edge to exactly the real traffic-light cluster's own
+    /// trailing x — the same `inset`
+    /// `titlebar_control_inset_is_narrow_on_a_live_window` pins above —
+    /// plus whatever `leading_padding_px` the host configured.
+    /// Main-thread-gated like that test.
+    #[test]
+    fn title_bar_content_bounds_carves_past_the_real_traffic_light_cluster() {
+        use crate::compose::app_shell::ShellLayout;
+        use objc2::msg_send;
+        use objc2_app_kit::{NSBackingStoreType, NSWindowStyleMask};
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let window_width = 800.0_f64;
+        let content_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(window_width, 600.0));
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Resizable
+            | NSWindowStyleMask::Miniaturizable;
+        // SAFETY: see `titlebar_control_inset_is_narrow_on_a_live_window`'s
+        // identical construction above.
+        let window: Retained<NSWindow> = unsafe {
+            msg_send![
+                mtm.alloc::<NSWindow>(),
+                initWithContentRect: content_rect,
+                styleMask: style,
+                backing: NSBackingStoreType::Buffered,
+                defer: false,
+            ]
+        };
+
+        let mut b = MacBackend::new();
+        b.set_window(window);
+        let inset = Backend::titlebar_control_inset(&b);
+
+        let title_bar = Rect::new(0.0, 0.0, window_width as f32, 30.0);
+        let layout = ShellLayout {
+            window_bounds: title_bar,
+            title_bar_bounds: Some(title_bar),
+            activity_bar_bounds: Rect::default(),
+            sidebar_header_bounds: None,
+            sidebar_content_bounds: None,
+            divider_bounds: None,
+            main_content_bounds: Rect::default(),
+            bottom_panel_bounds: None,
+            command_line_bounds: None,
+            status_bar_bounds: None,
+        };
+
+        let no_padding = layout.title_bar_content_bounds(&b, 0.0).unwrap();
+        assert_eq!(no_padding.x, inset.x + inset.width);
+        assert_eq!(no_padding.width, title_bar.width - (inset.x + inset.width));
+
+        let with_padding = layout.title_bar_content_bounds(&b, 8.0).unwrap();
+        assert_eq!(with_padding.x, no_padding.x + 8.0);
+    }
+
     /// Once the traffic-light buttons are hidden — the state
     /// AppKit puts them in while the window is in native full screen —
     /// `titlebar_control_inset` must collapse to `Rect::default()`

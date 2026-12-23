@@ -19,6 +19,7 @@ use crate::compose::bottom_panel::{
 };
 use crate::compose::Handled;
 use crate::event::{Point, Rect};
+use crate::primitives::status_bar::{StatusBar, StatusBarSegment};
 use crate::runner::{AppLogic, Reaction};
 use crate::shell::{ShellApp, ShellConfig, ShellContext, ShellRequest};
 use crate::types::WidgetId;
@@ -281,6 +282,7 @@ pub(crate) fn build_shell_adapter<A: ShellApp + 'static>(
     if let Some(min_px) = config.title_bar_min_px {
         shell = shell.with_title_bar_min_px(min_px);
     }
+    shell = shell.with_title_bar_leading_padding_px(config.title_bar_leading_padding_px);
     shell.set_title_bar_visible(config.has_title_bar);
 
     // Seed initial sidebar visibility before the first render.
@@ -338,6 +340,56 @@ pub(crate) fn build_shell_adapter<A: ShellApp + 'static>(
     ShellAdapter::new(app, shell, active_panel_id, bottom_panel, editor_font)
 }
 
+/// Fills the title-bar band behind the backend's own native window
+/// controls (macOS's traffic lights) plus `leading_padding_px` of extra
+/// breathing room with [`crate::Theme::title_bar_band_fill`] — the strip
+/// an app's own `ShellApp::render_content` can leave unpainted (by
+/// starting its content from [`ShellLayout::title_bar_content_bounds`]
+/// instead of `title_bar_bounds`) and still have it read as part of one
+/// continuous themed bar instead of a default system-grey patch.
+///
+/// A no-op when there is no title bar, or the carve is empty — every
+/// backend but macOS's client-side titlebar, with no leading padding
+/// configured (the default), leaves every pre-existing consumer's paint
+/// byte-for-byte unchanged.
+///
+/// Reuses [`StatusBar`] (a single, blank, same-colour segment) rather
+/// than a bespoke fill call: its own paint already fills its whole area
+/// with the first segment's background before drawing segment text (see
+/// that primitive's module doc), so this is the same "paint a solid
+/// chrome rect" idiom every shell-chrome label in this crate's examples
+/// already uses, not new backend painting code.
+fn paint_title_bar_band_fill(
+    backend: &mut dyn Backend,
+    layout: &ShellLayout,
+    leading_padding_px: f32,
+) {
+    let Some(tb) = layout.title_bar_bounds else {
+        return;
+    };
+    let content = layout
+        .title_bar_content_bounds(backend, leading_padding_px)
+        .unwrap_or(tb);
+    let band_width = (content.x - tb.x).max(0.0);
+    if band_width <= 0.0 {
+        return;
+    }
+    let band = Rect::new(tb.x, tb.y, band_width, tb.height);
+    let fill = backend.theme().title_bar_band_fill();
+    let bar = StatusBar {
+        id: WidgetId::new("app-shell:title-bar-band-fill"),
+        left_segments: vec![StatusBarSegment {
+            text: String::new(),
+            fg: fill,
+            bg: fill,
+            bold: false,
+            action_id: None,
+        }],
+        right_segments: Vec::new(),
+    };
+    crate::DrawsPrimitives::draw_dyn(backend, band, &bar, &());
+}
+
 impl<A: ShellApp> AppLogic for ShellAdapter<A> {
     type AreaId = ();
 
@@ -389,6 +441,12 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
         let viewport = backend.viewport();
         let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
         let layout = self.shell.render(&self.shell_state, backend, area);
+
+        // Fill the title-bar band behind the backend's own native window
+        // controls (macOS's traffic lights) plus the configured leading
+        // padding, before the app paints its own content on top — see
+        // `paint_title_bar_band_fill`'s own doc.
+        paint_title_bar_band_fill(backend, &layout, self.shell.title_bar_leading_padding_px);
 
         if let Some(ref ctrl_cell) = self.bottom_panel {
             let maximised = ctrl_cell.borrow().panel.maximised;
