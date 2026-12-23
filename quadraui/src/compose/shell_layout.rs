@@ -412,15 +412,27 @@ pub(crate) fn compute_layout(
 ///
 /// This is the rect [`super::app_shell::ShellLayout::title_bar_content_bounds`]
 /// hands back for an app's title-bar content to paint into, instead of a
-/// hand-measured spacer label — `inset.width <= 0.0` (every backend but
-/// macOS's client-side titlebar) and a zero `leading_padding_px` (the
-/// default) together make this a no-op, returning `title_bar` untouched.
+/// hand-measured spacer label. `inset.height <= 0.0` means the backend's
+/// window controls don't actually sit inside the paintable title-bar band
+/// — macOS reports this whenever `ShellConfig::client_side_titlebar` is
+/// off, because the traffic lights then live in AppKit's own native strip
+/// above the content view, not over `title_bar_bounds` — so `inset.width`
+/// is ignored in that case: carving leading space past a horizontal
+/// extent that isn't present in this band would just steal room from the
+/// app for nothing behind it. A zero `leading_padding_px` (the default)
+/// on top of that makes this a no-op, returning `title_bar` untouched on
+/// every backend but macOS's client-side titlebar.
 pub(crate) fn carve_title_bar_leading(
     title_bar: Rect,
     inset: Rect,
     leading_padding_px: f32,
 ) -> Rect {
-    let extent = (inset.x + inset.width).max(0.0) + leading_padding_px.max(0.0);
+    let inset_extent = if inset.height > 0.0 {
+        (inset.x + inset.width).max(0.0)
+    } else {
+        0.0
+    };
+    let extent = inset_extent + leading_padding_px.max(0.0);
     let carve = (extent - title_bar.x).max(0.0).min(title_bar.width);
     Rect::new(
         title_bar.x + carve,
@@ -542,5 +554,30 @@ mod tests {
         let inset = Rect::new(0.0, 0.0, 130.0, 22.0);
         let carved = carve_title_bar_leading(tb, inset, 0.0);
         assert_eq!(carved, Rect::new(130.0, 0.0, 370.0, 30.0));
+    }
+
+    /// A non-empty-*width* but zero-*height* inset — exactly what
+    /// `MacBackend::titlebar_control_inset` reports with
+    /// `ShellConfig::client_side_titlebar` left at its default `false`
+    /// (the traffic-light union never reaches the content view's
+    /// coordinate range there) — carves nothing: the button cluster isn't
+    /// actually inside this band, so there's no reason to steal leading
+    /// space from the app on its account.
+    #[test]
+    fn carve_title_bar_leading_ignores_a_zero_height_inset() {
+        let tb = Rect::new(0.0, 0.0, 800.0, 30.0);
+        let inset = Rect::new(0.0, 0.0, 70.0, 0.0);
+        assert_eq!(carve_title_bar_leading(tb, inset, 0.0), tb);
+    }
+
+    /// `leading_padding_px` is an app opt-in independent of the native
+    /// inset, so it still carves even when the inset's height is zero
+    /// (and is therefore itself ignored, per the test above).
+    #[test]
+    fn carve_title_bar_leading_padding_alone_still_carves_with_a_zero_height_inset() {
+        let tb = Rect::new(0.0, 0.0, 800.0, 30.0);
+        let inset = Rect::new(0.0, 0.0, 70.0, 0.0);
+        let carved = carve_title_bar_leading(tb, inset, 12.0);
+        assert_eq!(carved, Rect::new(12.0, 0.0, 788.0, 30.0));
     }
 }
