@@ -241,6 +241,27 @@ impl<T: Clone + PartialEq> HostLatch<T> {
     pub fn is_set(&self) -> bool {
         self.value.is_some()
     }
+
+    /// Resync against this frame's resolved `descriptor`, baking
+    /// [`Self::get`]'s own answer in as the new `seen`/`value` pair.
+    ///
+    /// Without this, `seen` stays pinned to the descriptor value a past
+    /// move was made against, forever — so once the app echoes a
+    /// different value (or any later frame moves `seen` on), a *later*
+    /// frame that happens to send that same old descriptor value again
+    /// (a programmatic jump back to it, not a repaint of the same
+    /// unchanged frame) gets misread as "nothing changed" and replays
+    /// the stale move instead of landing as the fresh decision it is.
+    /// Calling this once per frame — from `Interactive::settle`, after
+    /// the frame's own [`Self::get`] read — keeps `seen` tracking the
+    /// descriptor this latch was last resolved against, so only an
+    /// actually-unchanged descriptor across frames keeps the latch
+    /// alive.
+    pub fn settle(&mut self, descriptor: &T) {
+        let resolved = self.get(descriptor);
+        self.seen = Some(descriptor.clone());
+        self.value = Some(resolved);
+    }
 }
 
 impl HostLatch<usize> {
@@ -482,6 +503,36 @@ mod tests {
         latch.map(|v| v + 1);
         assert_eq!(latch.get(&1), 6, "both sides shift");
         assert_eq!(latch.get(&0), 0);
+    }
+
+    /// A programmatic jump back to the exact descriptor value a move was
+    /// made against still wins, once an intervening frame's `settle` has
+    /// resynced the latch to a value in between — without `settle`, that
+    /// jump gets misread as the same stale descriptor the move was made
+    /// against and replays the move forever.
+    #[test]
+    fn settle_lets_a_later_jump_back_to_an_old_descriptor_win() {
+        let mut latch = HostLatch::default();
+        // A move made while the descriptor said `2`.
+        latch.set(&2, 0);
+        // The same frame's own `settle` (descriptor hasn't changed since
+        // the move yet) keeps the move standing.
+        latch.settle(&2);
+        assert_eq!(latch.get(&2), 0);
+        // The app echoes the move (descriptor now `0`) and that frame's
+        // `settle` resyncs the latch to it.
+        assert_eq!(latch.get(&0), 0);
+        latch.settle(&0);
+        // A later frame sends `2` again — a fresh decision, not a repaint
+        // of the move's own frame — and it wins.
+        assert_eq!(
+            latch.get(&2),
+            2,
+            "a later jump back to 2 is a fresh decision"
+        );
+        latch.settle(&2);
+        // It keeps winning on a further unchanged repaint.
+        assert_eq!(latch.get(&2), 2);
     }
 
     #[test]
