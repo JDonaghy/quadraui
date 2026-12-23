@@ -1,12 +1,16 @@
-// The one place `js/app/*` is allowed to touch a Node global. Every other
-// file under `js/app/` that is meant to run unmodified against a future
+// The one place `js/app/*` is allowed to touch `setImmediate`/`process.env`/
+// `process.platform`/`process.arch` directly. Every other file under
+// `js/app/` that is meant to run unmodified against a future
 // `quadraui-wasm` facade (see `quadraui/docs/WEB_GATEWAY_PROPOSAL.md` §6.3)
 // -- `runtime.ts` chief among them -- goes through the functions here
-// instead of calling `setImmediate`/`process.env`/`process.platform`/
-// `process.arch` directly, so swapping this one module for a browser-safe
-// equivalent (`queueMicrotask`/`MessageChannel` for scheduling, a
-// build-time define or `navigator`-derived guess for platform/env) is the
-// only change a non-Node host needs.
+// instead, so swapping this one module for a browser-safe equivalent
+// (`queueMicrotask`/`MessageChannel` for scheduling, a build-time define or
+// `navigator`-derived guess for platform/env) is the only change a
+// non-Node host needs. `./nodes.ts`'s own dynamic `require("../index")`
+// (for `chatApply`) is a different kind of Node-only reach -- the napi
+// binding itself, not a bare Node global -- and is lazy enough (only
+// evaluated the first time a `ComboBox` applies an event) to stay where it
+// is rather than move through here.
 //
 // `./hotReload.ts` is the one exception in this directory: it is Node-only
 // by nature (it `require()`s and `fs.stat()`s real files on disk) and is

@@ -30,7 +30,10 @@ const { Button, Column } = require("@quadraui/node/app/nodes") as typeof import(
 /** True once any module whose path looks like the real napi binding has been `require()`d. */
 function nativeAddonLoaded(): boolean {
   return Object.keys(require.cache).some(
-    (file) => file.endsWith(".node") || file === path.join(__dirname, "..", "dist", "index.js"),
+    (file) =>
+      file.endsWith(".node") ||
+      file === path.join(__dirname, "..", "dist", "index.js") ||
+      file === path.join(__dirname, "..", "index.js"),
   );
 }
 
