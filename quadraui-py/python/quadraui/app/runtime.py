@@ -1561,6 +1561,25 @@ class App:
                 return True
             return False
 
+        # A clickable `Column`/`Row` (built with `id=`/`on_click=`) was
+        # pressed somewhere no narrower child claimed -- flat, like
+        # `ButtonActivated` above, since `UiEvent::ContainerClicked` carries
+        # no sub-event enum of its own for `_CONTAINER_EVENT_MAP` to key by.
+        # `on_click` fires for a plain left click only, mirroring
+        # `quadraui::app::node::Node::on_click`'s own native filter: a
+        # double-click's second press (reported separately as
+        # `DoubleClick`) does not also invoke it.
+        if "ContainerClicked" in event:
+            payload = event["ContainerClicked"]
+            widget = payload.get("container")
+            callback = self._registry.get(widget, {}).get("on_click") if widget else None
+            if callback is None:
+                return False
+            if payload.get("button") == "Left" and not payload.get("double_click"):
+                self._invoke_callback(callback)
+                return True
+            return False
+
         if "Form" in event:
             if self._dispatch_button_clicked(event):
                 return True

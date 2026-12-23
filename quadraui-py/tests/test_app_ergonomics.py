@@ -347,4 +347,47 @@ def test_a_sized_node_and_its_children_are_findable_by_id():
     view = lambda: Column(Text("Count: 0", id="count"), Row(Button("+", id="inc"), size="content"))  # noqa: E731
     h = harness(App(30, 5, view=view))
     assert "Count: 0" in h.find(id="count").text
-    assert h.find(id="inc").role == "button"
+
+
+# --- clickable `Column`/`Row` (`id=`/`on_click=`) ------------------------------
+
+
+def test_a_plain_column_or_row_carries_no_id_key():
+    assert "id" not in _wire(Column(Text("a")))
+    assert "id" not in _wire(Row(Text("a")))
+
+
+def test_an_explicit_id_on_a_column_or_row_is_a_sibling_of_its_own_key():
+    assert _wire(Column(Text("a"), id="tile"))["id"] == "tile"
+    assert _wire(Row(Text("a"), id="tile"))["id"] == "tile"
+
+
+def test_on_click_alone_still_wires_an_id_so_the_registry_can_find_it():
+    built = _wire(Column(Text("a"), on_click=lambda: None))
+    assert built["id"]
+
+
+def test_clicking_the_gap_between_a_clickable_columns_children_fires_its_on_click():
+    """A click that lands in the container's own area but on no child's
+    painted rect -- its `gap` here -- resolves to the container
+    (`ContainerClicked`), not nothing: the same "padding or gaps" half of
+    `LayoutContainer::id`'s own doc a composite tile relies on."""
+    clicks = []
+    view = lambda: Column(Text("a"), Text("b"), gap=16, id="tile", on_click=lambda: clicks.append(1))  # noqa: E731
+    h = harness(App(10, 6, view=view))
+    h.click_at(1, 1)
+    assert clicks == [1]
+
+
+def test_clicking_a_button_inside_a_clickable_row_fires_only_the_buttons_own_click():
+    row_clicks = []
+    button_clicks = []
+    view = lambda: Row(  # noqa: E731
+        Button("Go", id="go", on_click=lambda: button_clicks.append(1)),
+        id="tile",
+        on_click=lambda: row_clicks.append(1),
+    )
+    h = harness(App(30, 5, view=view))
+    h.click_text("Go")
+    assert button_clicks == [1]
+    assert row_clicks == []

@@ -354,11 +354,29 @@ def Split(
     return _sized(Node("split", id, {}, {"first": first, "second": second}, build), size, min, max)
 
 
-def Column(*items: Renderable, padding: Any = None, margin: Optional[float] = None, gap: Optional[float] = None, size: "SizeSpec" = None, min: Optional[float] = None, max: Optional[float] = None) -> Node:
-    """A vertical stack. Unaddressable on the wire (`LayoutColumnNode` has
-    no `id` of its own), so it never takes callbacks."""
+def Column(
+    *items: Renderable,
+    id: Optional[str] = None,
+    on_click: Optional[Callable[[], None]] = None,
+    padding: Any = None,
+    margin: Optional[float] = None,
+    gap: Optional[float] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A vertical stack. Giving it `id=` or `on_click=` makes the whole
+    stack clickable: a press that lands in its padding/gaps, or on passive
+    content such as a plain `Text`, with no narrower child claiming it,
+    resolves to this container as a whole (`UiEvent::ContainerClicked`) --
+    the same composite-tile seam `quadraui::app::node::Node::on_click`
+    documents on the native side. `on_click()` fires for a plain left
+    click only; a double-click's own second press (reported separately as
+    `DoubleClick`) does not also invoke it. Omitting both keeps the
+    pre-existing, non-clickable shape every `Column` had before a
+    container could carry an id."""
 
-    def build(_node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
+    def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
         wire: Dict[str, Any] = {"column": children["items"]}
         if padding is not None:
             wire["padding"] = padding
@@ -366,15 +384,29 @@ def Column(*items: Renderable, padding: Any = None, margin: Optional[float] = No
             wire["margin"] = margin
         if gap is not None:
             wire["gap"] = gap
+        if id is not None or on_click is not None:
+            wire["id"] = node_id
         return wire
 
-    return _sized(Node("column", None, {}, {"items": list(items)}, build), size, min, max)
+    callbacks = _callbacks(on_click=on_click)
+    return _sized(Node("column", id, callbacks, {"items": list(items)}, build), size, min, max)
 
 
-def Row(*items: Renderable, padding: Any = None, margin: Optional[float] = None, gap: Optional[float] = None, size: "SizeSpec" = None, min: Optional[float] = None, max: Optional[float] = None) -> Node:
-    """A horizontal stack -- `Column`'s sibling, same unaddressable shape."""
+def Row(
+    *items: Renderable,
+    id: Optional[str] = None,
+    on_click: Optional[Callable[[], None]] = None,
+    padding: Any = None,
+    margin: Optional[float] = None,
+    gap: Optional[float] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A horizontal stack -- `Column`'s sibling, same `id=`/`on_click=`
+    clickable-container shape."""
 
-    def build(_node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
+    def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
         wire: Dict[str, Any] = {"row": children["items"]}
         if padding is not None:
             wire["padding"] = padding
@@ -382,9 +414,12 @@ def Row(*items: Renderable, padding: Any = None, margin: Optional[float] = None,
             wire["margin"] = margin
         if gap is not None:
             wire["gap"] = gap
+        if id is not None or on_click is not None:
+            wire["id"] = node_id
         return wire
 
-    return _sized(Node("row", None, {}, {"items": list(items)}, build), size, min, max)
+    callbacks = _callbacks(on_click=on_click)
+    return _sized(Node("row", id, callbacks, {"items": list(items)}, build), size, min, max)
 
 
 def SidebarPanel(
