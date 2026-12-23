@@ -19,6 +19,8 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-23
+
 ### Added
 
 - `item_search`: runs `vim_regex` pattern matching over a host-owned flat
@@ -33,6 +35,15 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   `ItemMatcher::item_matches_chars` convert `vim_regex`'s byte-offset
   matches into the `char`-column units a `RangeLayer` decoration needs
   (#3578).
+- Visual modes: `v`, `V` and `Ctrl-V` with operators, text objects and
+  blockwise `I`/`A`, plus blockwise registers.
+- Dot-repeat (`.`) for every operator, motion and text-object command.
+- Macros: `q{reg}` recording, `@{reg}` and `@@` playback, with counts.
+
+## [0.1.1] - 2026-12-19
+
+### Added
+
 - Published to crates.io: `readme` (pointing at this crate's own
   `README.md`, unlike the sibling editor-layer crates which point above
   their crate dir at the repo-root README), `documentation`, `keywords`,

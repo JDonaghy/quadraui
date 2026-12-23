@@ -128,7 +128,9 @@ jobs:
         # than attached with `include:`, because an `include:` entry for an
         # OS missing from this list would add that OS back as a new leg.
         # `ubuntu-24.04-arm` builds the aarch64 Linux wheel natively.
-        os: ${{ fromJSON(needs.bump-shape.outputs.wheel_os || '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest"]') }}
+        # The repository variable `RELEASE_SKIP_MACOS=true` drops the macOS
+        # leg outside PRs, for when hosted macOS arm64 runners have no capacity.
+        os: ${{ fromJSON(needs.bump-shape.outputs.wheel_os || (vars.RELEASE_SKIP_MACOS == 'true' && '["ubuntu-latest","ubuntu-24.04-arm","windows-latest"]' || '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest"]')) }}
     env:
       # `pyo3/extension-module` is listed explicitly in every leg's
       # features (duplicating `pyproject.toml`'s `[tool.maturin] features`)
