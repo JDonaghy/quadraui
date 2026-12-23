@@ -93,6 +93,25 @@ test(
 );
 
 test(
+  "startNative opens a window at a requested initial size and steps it",
+  { skip },
+  () => {
+    const body = `
+      const { QuiApp } = require(${JSON.stringify(indexPath)});
+      const app = new QuiApp(10, 5);
+      app.setRender(() => ({ button: { id: "demo:ok", label: "OK", focused: true } }));
+      app.startNative("sized", undefined, undefined, undefined, 640, 480);
+      console.log("STEP1:" + app.step());
+      console.log("STOP_LIVE:" + app.stopLive());
+    `;
+    const { stdout, status } = runMacScript(body);
+    assert.equal(status, 0, `script did not exit cleanly: ${stdout}`);
+    assert.match(stdout, /STEP1:true/);
+    assert.match(stdout, /STOP_LIVE:true/);
+  },
+);
+
+test(
   "a second startNative in a fresh QuiApp works after an earlier session in the same process has ended",
   { skip },
   () => {
