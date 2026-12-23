@@ -179,6 +179,77 @@ fn painted_caret_rect_matches_the_painted_caret() {
     );
 }
 
+/// A click alone never fires `TextInputChanged`, so the descriptor's own
+/// `cursor_col` stays at its construction-time default (`0`) even after
+/// the click has walked the interaction state's caret to column 1. The
+/// painted record must follow the interaction state, not the stale
+/// descriptor — this is the gap `painted_caret_rect_matches_the_painted_caret`
+/// (above) cannot see, because typing afterwards resyncs the descriptor
+/// before the record is read.
+#[test]
+fn painted_caret_rect_matches_a_click_before_any_resync() {
+    let mut driver = TuiDriver::new(InputApp::new(vec!["hi"]), COLS, ROWS);
+    click_first_row(&mut driver); // caret after "h", before "i" — col 1
+
+    // The descriptor really is still stale: nothing has resynced it.
+    assert_eq!(driver.app().input.cursor_col, 0);
+
+    // Mirror what the painter's own relayout resolves against: the
+    // descriptor with the caret at the position the click walked the
+    // interaction state to, not the descriptor's own fields.
+    let mut walked = driver.app().input.clone();
+    walked.cursor_line = 0;
+    walked.cursor_col = 1;
+    let expected = walked
+        .layout(AREA, TextInputMeasure::new(1.0, 1.0))
+        .cursor_bounds;
+    assert!(
+        expected.is_some(),
+        "the caret must be in the visible window"
+    );
+
+    let id = input_id();
+    assert_eq!(
+        painted_caret_rect(&id),
+        Some(expected),
+        "the painted record's caret rect must match where the click \
+         walked the interaction state's caret to, not the descriptor's \
+         stale position"
+    );
+}
+
+/// Mid-composition, the painted caret sits inside the spliced preedit —
+/// the record must match that, not the pre-composition position.
+#[test]
+fn painted_caret_rect_matches_the_caret_inside_an_in_progress_preedit() {
+    let mut driver = TuiDriver::new(InputApp::new(vec!["hi"]), COLS, ROWS);
+    click_first_row(&mut driver); // caret after "h", before "i"
+
+    driver.compose("n", 1); // preedit "n", IME cursor after it
+
+    // Mirror the painter's own splice: "n" inserted at col 1 of "hi",
+    // caret parked right after it.
+    let mut walked = driver.app().input.clone();
+    walked.lines = vec!["hni".to_string()];
+    walked.cursor_line = 0;
+    walked.cursor_col = 2;
+    let expected = walked
+        .layout(AREA, TextInputMeasure::new(1.0, 1.0))
+        .cursor_bounds;
+    assert!(
+        expected.is_some(),
+        "the caret must be in the visible window"
+    );
+
+    let id = input_id();
+    assert_eq!(
+        painted_caret_rect(&id),
+        Some(expected),
+        "the painted record's caret rect must match the caret painted \
+         inside the in-progress preedit"
+    );
+}
+
 /// A widget with no focus reports no caret rect at all — `Some(None)`,
 /// not a stale one left over from a previous frame.
 #[test]

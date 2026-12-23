@@ -539,15 +539,18 @@ pub trait Interactive: Primitive {
     /// a method for it — see `docs/IME_INPUT_PROPOSAL.md` §6's caret-rect
     /// feedback channel.
     ///
-    /// Resolved against `layout` alone, the same as [`Self::focus_ring`]:
-    /// a widget whose interaction state has moved the caret away from its
-    /// descriptor's own position (mid-composition, before the app
-    /// resyncs) reports last frame's position until the state settles
-    /// back into the descriptor, matching `focus_ring`'s own contract.
+    /// Takes `state` the same way [`Self::popups`] does, so the answer can
+    /// resolve against wherever the interaction state has actually walked
+    /// the caret to (a click, an arrow key, an in-progress IME preedit),
+    /// matching what the painter draws through its own `with_painted_caret`-
+    /// style relayout rather than the descriptor's possibly-stale
+    /// `cursor_line`/`cursor_col`. A click alone never fires a change event,
+    /// so the descriptor's own fields can stay behind indefinitely; reading
+    /// `state` is what keeps this record in step with what was painted.
     ///
     /// Default: `None`.
-    fn caret_rect(&self, layout: &Self::Layout) -> Option<crate::Rect> {
-        let _ = layout;
+    fn caret_rect(&self, state: &Self::State, layout: &Self::Layout) -> Option<crate::Rect> {
+        let _ = (state, layout);
         None
     }
 

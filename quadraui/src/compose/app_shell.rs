@@ -35,7 +35,9 @@ use crate::primitives::activity_bar::{
     ActivityBar, ActivityBarAction, ActivityBarPrimitiveLayout, ActivityBarState, ActivityItem,
 };
 use crate::primitives::split::{sash_paint_rect, SplitDirection};
-use crate::primitives::status_bar::{StatusBar, StatusBarPrimitiveLayout, StatusBarSegment};
+use crate::primitives::status_bar::{
+    StatusBar, StatusBarPrimitiveLayout, StatusBarSegment, StatusBarState,
+};
 use crate::types::{Color, Icon, Modifiers, WidgetId};
 #[cfg(feature = "tui")]
 use crate::CellSurface;
@@ -1430,7 +1432,11 @@ fn record_children(layout: &ShellViewLayout) {
         hover_targets: None,
         paint_state: Default::default(),
         focus_ring: Interactive::focus_ring(bar, &layout.activity).resolve(layout.activity.area),
-        caret_rect: Interactive::caret_rect(bar, &layout.activity)
+        // Neither bar reports a caret, so the state passed here never
+        // matters — `ActivityBarState::default()` keeps this call aligned
+        // with `Interactive::caret_rect`'s signature without threading the
+        // bar's real persisted state through just for this.
+        caret_rect: Interactive::caret_rect(bar, &ActivityBarState::default(), &layout.activity)
             .map(|r| translate(r, layout.activity.area)),
     });
     if let Some((header, header_layout)) = &layout.sidebar_header {
@@ -1445,7 +1451,7 @@ fn record_children(layout: &ShellViewLayout) {
             hover_targets: None,
             paint_state: Default::default(),
             focus_ring: Interactive::focus_ring(header, header_layout).resolve(header_layout.area),
-            caret_rect: Interactive::caret_rect(header, header_layout)
+            caret_rect: Interactive::caret_rect(header, &StatusBarState::default(), header_layout)
                 .map(|r| translate(r, header_layout.area)),
         });
     }
