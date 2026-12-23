@@ -2338,7 +2338,7 @@ class TreeView(TypedDict):
     style: TreeStyle
 
 # Everything a user (or platform) can do that an app might care about.
-UiEvent = Union[Literal['WindowClose', 'DisplaysChanged', 'ContextMenuDismissed'], _UiEventDict]
+UiEvent = Union[Literal['CompositionStarted', 'CompositionCancelled', 'WindowClose', 'DisplaysChanged', 'ContextMenuDismissed'], _UiEventDict]
 
 class UpdateInfoWire(TypedDict):
     """Wire-friendly mirror of `quadraui::UpdateInfo` — that type carries no `Serialize`/`Deserialize` of its own (no consumer needed it before this module), so `update_check_for_update` hands a binding this instead."""
@@ -3625,6 +3625,10 @@ class _UiEventCommandCenterActivated(TypedDict):
     target: CommandCenterTarget
     widget: WidgetId
 
+class _UiEventCompositionUpdated(TypedDict):
+    cursor: int  # Byte offset into `preedit` the IME wants the secondary caret at.
+    preedit: str  # The candidate text the IME wants displayed.
+
 class _UiEventContainerClicked(TypedDict):
     button: MouseButton
     container: WidgetId
@@ -3636,6 +3640,8 @@ class _UiEventDict(TypedDict):
     KeyPressed: NotRequired[_UiEventKeyPressed]  # A raw key was pressed.
     PhysicalKey: NotRequired[_UiEventPhysicalKey]  # A key was pressed, identified by its **physical** hardware position (the key's US-ANSI label) rather than the character the active keyboard layout composed for it.
     CharTyped: NotRequired[str]  # An IME **committed** the composed text for one character.
+    CompositionUpdated: NotRequired[_UiEventCompositionUpdated]  # The in-progress composition's preedit text changed.
+    CompositionCommitted: NotRequired[str]  # The composition finished and produced text.
     MouseDown: NotRequired[_UiEventMouseDown]
     MouseUp: NotRequired[_UiEventMouseUp]
     MouseMoved: NotRequired[_UiEventMouseMoved]

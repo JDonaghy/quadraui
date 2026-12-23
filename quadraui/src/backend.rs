@@ -2715,6 +2715,9 @@ pub trait DrawsPrimitives: Backend {
                     .collect()
             });
             let focus_ring = w.focus_ring(recorded.as_ref()).resolve(rect);
+            let caret_rect = w
+                .caret_rect(recorded.as_ref())
+                .map(|r| Rect::new(r.x + rect.x, r.y + rect.y, r.width, r.height));
             crate::primitive::record_painted_widget(crate::primitive::PaintedWidget {
                 id: *id,
                 rect,
@@ -2723,6 +2726,7 @@ pub trait DrawsPrimitives: Backend {
                 hover_targets,
                 paint_state: crate::primitive::PaintStateSnapshot::of(state),
                 focus_ring,
+                caret_rect,
             });
         }
         layout

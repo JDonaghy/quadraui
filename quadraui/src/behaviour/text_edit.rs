@@ -1038,6 +1038,18 @@ pub struct LinesEditState {
     pub dragging: bool,
     /// This widget's undo/redo history.
     pub history: EditHistory,
+    /// The in-progress IME composition's preedit text and the byte offset
+    /// into it the IME wants the secondary caret at
+    /// ([`crate::UiEvent::CompositionUpdated`]'s payload), or `None`
+    /// outside an active composition.
+    ///
+    /// Never written into [`Self::caret`]/the widget's own buffer: a
+    /// painter splices this inline at the caret for display only, and it
+    /// is cleared (never applied) on
+    /// [`crate::interactive::RoutedEvent::CompositionCancelled`] — the
+    /// buffer only ever changes on the terminating commit, which arrives
+    /// as an ordinary [`crate::interactive::RoutedEvent::Text`].
+    pub preedit: Option<(String, usize)>,
 }
 
 /// What [`handle_flat_edit_event`] / [`handle_lines_edit_event`] resolved

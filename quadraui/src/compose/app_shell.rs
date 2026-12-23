@@ -1430,6 +1430,8 @@ fn record_children(layout: &ShellViewLayout) {
         hover_targets: None,
         paint_state: Default::default(),
         focus_ring: Interactive::focus_ring(bar, &layout.activity).resolve(layout.activity.area),
+        caret_rect: Interactive::caret_rect(bar, &layout.activity)
+            .map(|r| translate(r, layout.activity.area)),
     });
     if let Some((header, header_layout)) = &layout.sidebar_header {
         crate::primitive::record_painted_widget(crate::primitive::PaintedWidget {
@@ -1443,6 +1445,8 @@ fn record_children(layout: &ShellViewLayout) {
             hover_targets: None,
             paint_state: Default::default(),
             focus_ring: Interactive::focus_ring(header, header_layout).resolve(header_layout.area),
+            caret_rect: Interactive::caret_rect(header, header_layout)
+                .map(|r| translate(r, header_layout.area)),
         });
     }
 }

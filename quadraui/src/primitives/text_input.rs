@@ -758,15 +758,55 @@ mod native_surface_paint {
         }
     }
 
+    /// Paint one visible line's text with a sub-range underlined — the
+    /// preedit span's visual treatment. `visible` is already sliced to
+    /// the horizontally-scrolled window (`slice_from(full, skip)`);
+    /// `span`'s columns are in the *unscrolled* line, so `skip` maps them
+    /// back onto `visible`'s own indices.
+    fn paint_row_with_preedit(
+        surface: &mut dyn PaintSurface,
+        bounds: Rect,
+        visible: &str,
+        skip: usize,
+        span: super::PreeditSpan,
+        color: crate::types::Color,
+    ) {
+        let chars: Vec<char> = visible.chars().collect();
+        let start = span.start_col.saturating_sub(skip).min(chars.len());
+        let end = span
+            .end_col
+            .saturating_sub(skip)
+            .min(chars.len())
+            .max(start);
+        let before: String = chars[..start].iter().collect();
+        let mid: String = chars[start..end].iter().collect();
+        let after: String = chars[end..].iter().collect();
+        let mut x = bounds.x;
+        for (text, underline) in [(before, false), (mid, true), (after, false)] {
+            if text.is_empty() {
+                continue;
+            }
+            let (w, _) = surface.surface_measure_text(&text);
+            let run_rect = Rect::new(x, bounds.y, w.max(1.0), bounds.height);
+            surface
+                .surface_draw_text_run_styled(run_rect, &text, color, false, false, underline, 1.0);
+            x += w;
+        }
+    }
+
     /// Paint `ti` using `layout` (must be the same layout the caller
     /// hit-tests against — typically `ti.layout(rect, measure)`'s own
     /// return value) via `surface`'s [`PaintSurface`] verbs. `style`
     /// supplies the focus-visible ring's width (`Style::focus_ring_width`),
     /// read fresh each call rather than hardcoded, same as `Button`'s
-    /// shared painter.
+    /// shared painter. `preedit` (if any) is underlined where it was
+    /// spliced in — see [`TextInput::with_painted_caret`]; a surface that
+    /// doesn't override [`PaintSurface::surface_draw_text_run_styled`]
+    /// still draws the right text, just without the underline.
     pub(crate) fn paint(
         ti: &TextInput,
         layout: &TextInputLayout,
+        preedit: Option<super::PreeditSpan>,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
         style: &Style,
@@ -825,7 +865,17 @@ mod native_surface_paint {
                 if visible.is_empty() {
                     continue;
                 }
-                surface.surface_draw_text_run(vis.bounds, &visible, theme.foreground);
+                match preedit.filter(|span| span.line_idx == vis.line_idx) {
+                    Some(span) => paint_row_with_preedit(
+                        surface,
+                        vis.bounds,
+                        &visible,
+                        h_scroll,
+                        span,
+                        theme.foreground,
+                    ),
+                    None => surface.surface_draw_text_run(vis.bounds, &visible, theme.foreground),
+                }
             }
         }
 
@@ -932,7 +982,7 @@ mod native_surface_paint {
             let mut surface = RecordingSurface::default();
             let theme = Theme::default();
 
-            paint(&ti, &layout, &mut surface, &theme, &Style::default());
+            paint(&ti, &layout, None, &mut surface, &theme, &Style::default());
 
             assert!(
                 surface.text_runs.iter().any(|(_, t, _)| t == "hello"),
@@ -969,7 +1019,7 @@ mod native_surface_paint {
             let mut surface = RecordingSurface::default();
             let theme = Theme::default();
 
-            paint(&ti, &layout, &mut surface, &theme, &Style::default());
+            paint(&ti, &layout, None, &mut surface, &theme, &Style::default());
 
             assert!(
                 !surface.fills.iter().any(|(_, c)| *c == theme.cursor),
@@ -989,7 +1039,7 @@ mod native_surface_paint {
             let mut surface = RecordingSurface::default();
             let theme = Theme::default();
 
-            paint(&ti, &layout, &mut surface, &theme, &Style::default());
+            paint(&ti, &layout, None, &mut surface, &theme, &Style::default());
 
             assert!(surface
                 .text_runs
@@ -1010,7 +1060,7 @@ mod native_surface_paint {
             let mut surface = RecordingSurface::default();
             let theme = Theme::default();
 
-            paint(&ti, &layout, &mut surface, &theme, &Style::default());
+            paint(&ti, &layout, None, &mut surface, &theme, &Style::default());
 
             assert!(
                 surface.clips.contains(&layout.content_bounds),
@@ -1039,7 +1089,7 @@ mod native_surface_paint {
             let mut surface = RecordingSurface::default();
             let theme = Theme::default();
 
-            paint(&ti, &layout, &mut surface, &theme, &Style::default());
+            paint(&ti, &layout, None, &mut surface, &theme, &Style::default());
 
             assert!(
                 surface
@@ -1069,7 +1119,7 @@ mod native_surface_paint {
             let mut surface = RecordingSurface::default();
             let theme = Theme::default();
 
-            paint(&ti, &layout, &mut surface, &theme, &Style::default());
+            paint(&ti, &layout, None, &mut surface, &theme, &Style::default());
 
             assert!(surface.fills.is_empty());
             assert!(surface.strokes.is_empty());
@@ -1096,7 +1146,7 @@ mod native_surface_paint {
             let focused = sample(vec!["hello"], 0, 3);
             let layout = focused.layout(rect, TextInputMeasure::new(16.0, 8.0));
             let mut surface = RecordingSurface::default();
-            paint(&focused, &layout, &mut surface, &theme, &style);
+            paint(&focused, &layout, None, &mut surface, &theme, &style);
             assert!(
                 surface.strokes.iter().any(|(r, c, w)| {
                     *r == ring.rect
@@ -1111,7 +1161,7 @@ mod native_surface_paint {
             unfocused.has_focus = false;
             let layout = unfocused.layout(rect, TextInputMeasure::new(16.0, 8.0));
             let mut surface = RecordingSurface::default();
-            paint(&unfocused, &layout, &mut surface, &theme, &style);
+            paint(&unfocused, &layout, None, &mut surface, &theme, &style);
             assert!(
                 !surface.strokes.iter().any(|(r, _, _)| *r == ring.rect),
                 "expected no stroke at the outset geometry when unfocused, strokes were {:?}",
@@ -1162,16 +1212,19 @@ pub fn cell_layout(ti: &TextInput, rect: Rect) -> TextInputLayout {
 /// error.
 #[cfg(feature = "tui")]
 pub(crate) mod cell_paint {
-    use super::{TextInput, TextInputLayout};
+    use super::{PreeditSpan, TextInput, TextInputLayout};
     use crate::cell_surface::{CellStyle, CellSurface};
     use crate::event::Rect;
     use crate::theme::Theme;
     use crate::types::StyledSpan;
 
-    /// Paint `ti` at the already-resolved `layout` onto `surface`.
+    /// Paint `ti` at the already-resolved `layout` onto `surface`, with
+    /// `preedit` (if any) underlined where it was spliced in — see
+    /// [`TextInput::with_painted_caret`].
     pub(crate) fn paint(
         ti: &TextInput,
         layout: &TextInputLayout,
+        preedit: Option<PreeditSpan>,
         surface: &mut dyn CellSurface,
         theme: &Theme,
     ) {
@@ -1236,6 +1289,21 @@ pub(crate) mod cell_paint {
                 let line = ti.lines.get(vis.line_idx).map(String::as_str).unwrap_or("");
                 put_row(surface, vis.bounds, line, h_scroll, plain);
             }
+            if let Some(span) = preedit {
+                if let Some(vis) = layout
+                    .visible_lines
+                    .iter()
+                    .find(|v| v.line_idx == span.line_idx)
+                {
+                    underline_cols(
+                        surface,
+                        vis.bounds,
+                        span.start_col.saturating_sub(h_scroll),
+                        span.end_col.saturating_sub(h_scroll),
+                        theme.foreground,
+                    );
+                }
+            }
         }
 
         // Block caret: swap the caret cell's own colours, so the glyph
@@ -1255,6 +1323,41 @@ pub(crate) mod cell_paint {
                     },
                 );
             }
+        }
+    }
+
+    /// Underline the already-painted glyphs in `[start_col, end_col)` of
+    /// one row's `bounds` — the preedit span's visual treatment, applied
+    /// after the row's own text paint so it recolors glyphs already on
+    /// screen rather than painting over them.
+    fn underline_cols(
+        surface: &mut dyn CellSurface,
+        bounds: Rect,
+        start_col: usize,
+        end_col: usize,
+        color: crate::types::Color,
+    ) {
+        let x0 = bounds.x as u16;
+        let y0 = bounds.y as u16;
+        let width = bounds.width as u16;
+        for col in start_col..end_col {
+            let Ok(col) = u16::try_from(col) else {
+                break;
+            };
+            if col >= width {
+                break;
+            }
+            let x = x0 + col;
+            let (ch, style) = surface.get(x, y0).unwrap_or((' ', CellStyle::default()));
+            surface.put_char(
+                x,
+                y0,
+                ch,
+                CellStyle {
+                    underline: Some(color),
+                    ..style
+                },
+            );
         }
     }
 
@@ -1488,7 +1591,7 @@ impl crate::primitive::Primitive for TextInput {
     ) {
         let theme = env.theme();
         let style = env.style();
-        let (painted, painted_layout) =
+        let (painted, painted_layout, preedit) =
             self.with_painted_caret(layout, env.widget_state_as::<TextInputState>());
         #[cfg(any(
             feature = "gtk",
@@ -1496,7 +1599,7 @@ impl crate::primitive::Primitive for TextInput {
             all(feature = "macos", target_os = "macos")
         ))]
         {
-            native_surface_paint::paint(&painted, &painted_layout, surface, theme, style);
+            native_surface_paint::paint(&painted, &painted_layout, preedit, surface, theme, style);
         }
         #[cfg(not(any(
             feature = "gtk",
@@ -1504,7 +1607,7 @@ impl crate::primitive::Primitive for TextInput {
             all(feature = "macos", target_os = "macos")
         )))]
         {
-            let _ = (painted, painted_layout, surface, theme, style);
+            let _ = (painted, painted_layout, preedit, surface, theme, style);
         }
     }
 
@@ -1522,16 +1625,36 @@ impl crate::primitive::Primitive for TextInput {
         env: &crate::PaintEnv,
     ) {
         let theme = env.theme();
-        let (painted, painted_layout) =
+        let (painted, painted_layout, preedit) =
             self.with_painted_caret(layout, env.widget_state_as::<TextInputState>());
-        cell_paint::paint(&painted, &painted_layout, cells, theme);
+        cell_paint::paint(&painted, &painted_layout, preedit, cells, theme);
     }
 }
 
+/// An in-progress IME preedit a painter splices inline and underlines —
+/// see [`TextInput::with_painted_caret`]. `start_col`/`end_col` are char
+/// columns (end exclusive) on `line_idx`, in the *painted* (post-splice)
+/// line — the run [`cell_paint::paint`]/[`native_surface_paint::paint`]
+/// render with an underline, per `docs/IME_INPUT_PROPOSAL.md` §10's
+/// "underline the preedit span" convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreeditSpan {
+    pub line_idx: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
 impl TextInput {
-    /// This input and its layout with the caret `state` has walked to,
-    /// for a painter — the descriptor's own caret and `layout` unchanged
-    /// when `state` has not moved it.
+    /// This input and its layout with the caret `state` has walked to and
+    /// its in-progress IME preedit (if any) spliced in, for a painter —
+    /// the descriptor's own caret and `layout` unchanged when `state` has
+    /// moved neither.
+    ///
+    /// The preedit is spliced into the painted line only, never into
+    /// `self.lines`: [`TextInputState::preedit`]'s own doc explains why
+    /// the buffer never sees it until a real commit. The returned
+    /// [`PreeditSpan`], when `Some`, names the char-column range the
+    /// splice occupies so the painter can underline exactly that run.
     fn with_painted_caret<'a>(
         &'a self,
         layout: &'a TextInputPrimitiveLayout,
@@ -1539,18 +1662,53 @@ impl TextInput {
     ) -> (
         std::borrow::Cow<'a, TextInput>,
         std::borrow::Cow<'a, TextInputLayout>,
+        Option<PreeditSpan>,
     ) {
         use std::borrow::Cow;
-        match state.and_then(|s| s.caret) {
-            Some((line, col)) if (line, col) != (self.cursor_line, self.cursor_col) => {
-                let mut painted = self.clone();
-                painted.cursor_line = line;
-                painted.cursor_col = col;
-                let relaid = layout.relayout(&painted);
-                (Cow::Owned(painted), Cow::Owned(relaid))
-            }
-            _ => (Cow::Borrowed(self), Cow::Borrowed(&layout.layout)),
+        let moved_caret = state
+            .and_then(|s| s.caret)
+            .filter(|&caret| caret != (self.cursor_line, self.cursor_col));
+        let preedit = state.and_then(|s| s.preedit.as_ref());
+        if moved_caret.is_none() && preedit.is_none() {
+            return (Cow::Borrowed(self), Cow::Borrowed(&layout.layout), None);
         }
+        let mut painted = self.clone();
+        if let Some((line, col)) = moved_caret {
+            painted.cursor_line = line;
+            painted.cursor_col = col;
+        }
+        let span = preedit.map(|(text, cursor)| {
+            let line_idx = painted
+                .cursor_line
+                .min(painted.lines.len().saturating_sub(1));
+            let chars: Vec<char> = painted
+                .lines
+                .get(line_idx)
+                .map(|l| l.chars().collect())
+                .unwrap_or_default();
+            let start_col = painted.cursor_col.min(chars.len());
+            let before: String = chars[..start_col].iter().collect();
+            let after: String = chars[start_col..].iter().collect();
+            let preedit_char_len = text.chars().count();
+            if let Some(line) = painted.lines.get_mut(line_idx) {
+                *line = format!("{before}{text}{after}");
+            }
+            // `cursor` is a byte offset into `preedit`; park the painted
+            // caret at the matching char offset inside the spliced span.
+            let cursor_byte = (*cursor).min(text.len());
+            let cursor_chars = text
+                .char_indices()
+                .filter(|(i, _)| *i < cursor_byte)
+                .count();
+            painted.cursor_col = start_col + cursor_chars;
+            PreeditSpan {
+                line_idx,
+                start_col,
+                end_col: start_col + preedit_char_len,
+            }
+        });
+        let relaid = layout.relayout(&painted);
+        (Cow::Owned(painted), Cow::Owned(relaid), span)
     }
 }
 
@@ -1631,6 +1789,23 @@ impl crate::interactive::Interactive for TextInput {
             .collect()
     }
 
+    /// The descriptor's own caret, in widget-local space — see
+    /// [`crate::interactive::Interactive::caret_rect`]'s doc for why this
+    /// reads the descriptor rather than the live interaction state an
+    /// in-progress composition or keystroke may have moved it to.
+    fn caret_rect(&self, layout: &TextInputPrimitiveLayout) -> Option<Rect> {
+        if !self.has_focus {
+            return None;
+        }
+        let cb = layout.layout.cursor_bounds?;
+        Some(Rect::new(
+            cb.x - layout.area.x,
+            cb.y - layout.area.y,
+            cb.width,
+            cb.height,
+        ))
+    }
+
     /// A screen reader can focus the input and replace its whole value
     /// ([`crate::a11y::A11yAction::SetValue`] — see
     /// [`crate::a11y::A11yActionValue::Text`]).
@@ -1669,6 +1844,27 @@ impl crate::interactive::Interactive for TextInput {
             let (x, y) = (layout.area.x + local.x, layout.area.y + local.y);
             cx.set_cursor(layout.layout.pointer_shape(x, y));
             return Handled::Ignored;
+        }
+        // Composition lifecycle: stash the preedit for `paint`/`paint_cells`
+        // to splice in — never applied to `self.lines`, which only the
+        // terminating commit (an ordinary `RoutedEvent::Text`, handled
+        // below by `handle_lines_edit_event`) changes. A cancel drops the
+        // preedit with no buffer change at all.
+        match event {
+            RoutedEvent::CompositionStarted => {
+                state.preedit = Some((String::new(), 0));
+                return Handled::Consumed;
+            }
+            RoutedEvent::CompositionUpdated { preedit, cursor } => {
+                state.preedit = Some((preedit.clone(), *cursor));
+                return Handled::Consumed;
+            }
+            RoutedEvent::CompositionCancelled => {
+                state.preedit = None;
+                return Handled::Consumed;
+            }
+            RoutedEvent::Text(_) | RoutedEvent::FocusOut => state.preedit = None,
+            _ => {}
         }
         let caret_at = |local: crate::event::Point| {
             layout.caret_at(layout.area.x + local.x, layout.area.y + local.y)
@@ -1777,8 +1973,9 @@ mod interactive_tests {
             caret: Some((0, 4)),
             ..Default::default()
         };
-        let (painted, painted_layout) = ti.with_painted_caret(&layout, Some(&state));
+        let (painted, painted_layout, preedit) = ti.with_painted_caret(&layout, Some(&state));
         assert_eq!((painted.cursor_line, painted.cursor_col), (0, 4));
+        assert_eq!(preedit, None);
         let at = |l: &TextInputLayout| l.cursor_bounds.map(|r| r.x);
         assert_eq!(
             at(&painted_layout)
@@ -1786,9 +1983,39 @@ mod interactive_tests {
                 .map(|(a, b)| a - b),
             Some(4.0)
         );
-        let (unmoved, unmoved_layout) = ti.with_painted_caret(&layout, None);
+        let (unmoved, unmoved_layout, preedit) = ti.with_painted_caret(&layout, None);
         assert_eq!(unmoved.cursor_col, 0);
         assert_eq!(*unmoved_layout, layout.layout);
+        assert_eq!(preedit, None);
+    }
+
+    /// An in-progress composition splices the preedit into the painted
+    /// line at the caret, underlines exactly that span, and parks the
+    /// painted caret inside it — all without touching `self.lines`.
+    #[test]
+    fn the_painted_preedit_splices_in_at_the_caret_and_moves_it() {
+        let ti = sample(&["hi"]);
+        let layout = layout_of(&ti);
+        let state = TextInputState {
+            caret: Some((0, 2)),
+            preedit: Some(("n".into(), 1)),
+            ..Default::default()
+        };
+        let (painted, _painted_layout, preedit) = ti.with_painted_caret(&layout, Some(&state));
+        assert_eq!(painted.lines[0], "hin");
+        assert_eq!(
+            ti.lines[0], "hi",
+            "the descriptor's own buffer is untouched"
+        );
+        assert_eq!(
+            preedit,
+            Some(PreeditSpan {
+                line_idx: 0,
+                start_col: 2,
+                end_col: 3,
+            })
+        );
+        assert_eq!(painted.cursor_col, 3);
     }
 
     #[test]
@@ -3153,7 +3380,7 @@ mod cell_test_paint {
         );
         let layout = cell_layout(ti, area);
         let mut sink = None;
-        cell_paint::paint(ti, &layout, &mut surface(buf, &mut sink), theme);
+        cell_paint::paint(ti, &layout, None, &mut surface(buf, &mut sink), theme);
         layout
     }
 }
