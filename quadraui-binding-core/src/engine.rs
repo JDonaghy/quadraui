@@ -86,7 +86,18 @@ impl LayoutContent {
     /// chrome rather than the subtree — a layout dialog's buttons — so
     /// keyboard focus can be seeded onto one of those when the subtree
     /// itself has no focusable leaf at all.
-    fn render(&self, backend: &mut dyn Backend, area: Rect, extra_stops: &[(WidgetId, Rect)]) {
+    ///
+    /// Returns the id, area and widget of a just-seeded
+    /// [`quadraui::FocusSpec::Children`] leaf (a `Form`'s fields), for the
+    /// caller to enter through [`InteractionEngine::enter_dyn_widget_first_child`]
+    /// — this type has no [`InteractionEngine`] of its own to route a
+    /// synthetic Tab through.
+    fn render(
+        &self,
+        backend: &mut dyn Backend,
+        area: Rect,
+        extra_stops: &[(WidgetId, Rect)],
+    ) -> Option<(WidgetId, Rect, Rc<dyn DynWidget>)> {
         let mut painted = Vec::new();
         paint_layout(backend, area, &self.node.borrow(), &mut painted);
 
@@ -105,14 +116,19 @@ impl LayoutContent {
             .focus_tree()
             .focused_id()
             .is_some_and(|focused| stops.iter().chain(extra_stops).any(|(id, _)| id == focused));
-        if !focused_inside {
-            if let Some((id, _)) = stops.iter().chain(extra_stops).next() {
+        let seeded = if focused_inside {
+            None
+        } else {
+            stops.iter().chain(extra_stops).next().and_then(|(id, _)| {
                 backend.set_focus(Some(*id));
-                enter_first_child_stop(&painted, *id, backend);
-            }
-        }
+                let (area, widget) = dyn_widget_hit(&painted, *id)?;
+                matches!(widget.focus(), quadraui::FocusSpec::Children(s) if !s.is_empty())
+                    .then_some((*id, area, widget))
+            })
+        };
 
         *self.hits.borrow_mut() = painted;
+        seeded
     }
 
     /// The subtree's own Tab stops, in paint order — the overlay-scoped
@@ -259,38 +275,6 @@ impl LayoutContent {
             None => None,
         })
     }
-}
-
-/// Focuses the first child of a just-focused [`quadraui::FocusSpec::Children`]
-/// leaf (a `Form`'s fields), so a key typed right after an overlay opens
-/// has a field to land in. Delivers the same synthetic forward Tab a real
-/// first Tab into the leaf would, and discards the resulting action: this
-/// runs during paint, with no [`EventSink`]. A no-op for any other leaf.
-fn enter_first_child_stop(hits: &[PaintedHit], id: WidgetId, backend: &mut dyn Backend) {
-    let Some((area, widget)) = dyn_widget_hit(hits, id) else {
-        return;
-    };
-    if !matches!(widget.focus(), quadraui::FocusSpec::Children(stops) if !stops.is_empty()) {
-        return;
-    }
-    let (units, layout) = dyn_widget_layout(id, widget.as_ref(), area, backend);
-    let routed = RoutedEvent::Key(quadraui::interactive::KeyEvent {
-        key: Key::Named(NamedKey::Tab),
-        modifiers: Modifiers::default(),
-        repeat: false,
-    });
-    quadraui::with_widget_states(|states| {
-        let state = states.state_for(dyn_state_key(id, widget.as_ref()), widget.as_ref());
-        let mut intents = DynWidgetIntents::default();
-        let mut host = DynWidgetEventHost {
-            units,
-            focused: None,
-            whole_world: false,
-            intents: &mut intents,
-        };
-        let mut cx = EventCx::new(id, &mut host);
-        let _ = widget.handle(state, &routed, layout.as_ref(), &mut cx);
-    });
 }
 
 /// [`InteractionEngine::tab_stops`]'s own derivation, factored out so it
@@ -629,6 +613,22 @@ pub trait EventSink {
     }
 }
 
+/// An [`EventSink`] with nowhere to bridge an event to, for the one caller
+/// ([`InteractionEngine::enter_dyn_widget_first_child`]) that runs a
+/// dispatch outside any real event's own routing and so has no binding
+/// callback to report into. Every event it is handed is simply dropped.
+struct NoopSink;
+
+impl EventSink for NoopSink {
+    fn dispatch(
+        &mut self,
+        _event: &UiEvent,
+        _hit_detail: Option<&HitDetail>,
+    ) -> quadraui::Reaction {
+        quadraui::Reaction::Continue
+    }
+}
+
 /// One entry in [`InteractionEngine::overlays`]/// One entry in [`InteractionEngine::overlays`] — every anchored popup/
 /// dialog/toast/tooltip/float/completions/rich-text-popup surface a
 /// binding's own `show_*`/`dismiss_*` methods can open, now backed by one
@@ -916,7 +916,8 @@ impl LayoutDialog {
 
     /// Paints the dialog chrome and then the content subtree, caching
     /// this frame's button rects for [`InteractionEngine::tab_stops`].
-    fn render(&self, backend: &mut dyn Backend) {
+    /// Returns [`LayoutContent::render`]'s own seeded-leaf result.
+    fn render(&self, backend: &mut dyn Backend) -> Option<(WidgetId, Rect, Rc<dyn DynWidget>)> {
         let layout = self.layout(backend);
         backend.draw_dyn(viewport_rect(backend), &self.paint_descriptor(), &());
         let stops: Vec<(WidgetId, Rect)> = layout
@@ -925,8 +926,9 @@ impl LayoutDialog {
             .map(|b| (b.id, b.bounds))
             .collect();
         let content_area = self.content_bounds(&layout);
-        self.content.render(backend, content_area, &stops);
+        let seeded = self.content.render(backend, content_area, &stops);
         *self.button_stops.borrow_mut() = stops;
+        seeded
     }
 
     /// [`quadraui::Dialog::cancel_button_id`], falling back to
@@ -2327,14 +2329,20 @@ impl InteractionEngine {
                     let layout = self.float_layout(backend, float, *measure);
                     backend.draw_dyn(layout.bounds, float, &());
                     if let Some(FloatContent::Layout(content)) = content {
-                        content.render(backend, layout.content_bounds, &[]);
+                        if let Some(seeded) = content.render(backend, layout.content_bounds, &[]) {
+                            self.enter_dyn_widget_first_child(seeded, backend);
+                        }
                     }
                 }
                 Overlay::Widget(entry) => {
                     let rect = self.widget_overlay_bounds(backend, entry);
                     self.paint_widget_overlay(backend, rect, entry);
                 }
-                Overlay::LayoutDialog(embedded) => embedded.render(backend),
+                Overlay::LayoutDialog(embedded) => {
+                    if let Some(seeded) = embedded.render(backend) {
+                        self.enter_dyn_widget_first_child(seeded, backend);
+                    }
+                }
                 Overlay::Tooltip(tooltip, anchor) => {
                     let layout = self.tooltip_layout(backend, tooltip, *anchor);
                     backend.draw_dyn(layout.bounds, tooltip, &());
@@ -3168,6 +3176,39 @@ impl InteractionEngine {
             }
         }
         Some(outcome)
+    }
+
+    /// Enters a just-whole-widget-focused [`quadraui::FocusSpec::Children`]
+    /// leaf's own first child (a `Form`'s first field) — what
+    /// [`Self::handle`]'s own `enters` arm does for a main-tree leaf, run
+    /// here for a [`LayoutContent`] overlay leaf [`LayoutContent::render`]
+    /// or [`LayoutDialog::render`] just seeded, through the same
+    /// [`Self::dyn_widget_dispatch_with_focus`] every other dispatch uses
+    /// — so [`Self::dyn_widget_focus_sub`] records the sub-target exactly
+    /// as a real first Tab into the leaf would, and Tab/Shift-Tab right
+    /// after the overlay opens cycle from it rather than past it. Runs with
+    /// a no-op [`EventSink`]: this happens during [`Self::render_overlays`],
+    /// outside any event's own dispatch, so there is no sink of the
+    /// binding's own to bridge the resulting `FormEvent::FocusChanged` into.
+    fn enter_dyn_widget_first_child(
+        &self,
+        (id, area, widget): (WidgetId, Rect, Rc<dyn DynWidget>),
+        backend: &mut dyn Backend,
+    ) {
+        let tab = RoutedEvent::Key(quadraui::interactive::KeyEvent {
+            key: Key::Named(NamedKey::Tab),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+        self.dyn_widget_dispatch_with_focus(
+            id,
+            widget.as_ref(),
+            area,
+            DispatchInput::Routed(tab),
+            backend,
+            &mut NoopSink,
+            DispatchFocus::Tree,
+        );
     }
 
     /// [`tab_past_child_stops`] against the main tree's hits, scrolling
@@ -8414,6 +8455,157 @@ mod tests {
             "typing right after the dialog opens, with no click or Tab, \
              should land in the form's first field: {:?}",
             dispatched
+        );
+    }
+
+    /// Shift-Tab right after a layout dialog opens, with no click or real
+    /// Tab in between: the seeded field focus
+    /// ([`InteractionEngine::enter_dyn_widget_first_child`]) must have
+    /// recorded the form's first field as its sub-target, so Shift-Tab
+    /// recognises the field as the form's edge stop and leaves the form for
+    /// the dialog's own buttons — not wrap inside the form onto its own
+    /// last field, as it would if the sub-target were unknown.
+    #[test]
+    fn shift_tab_right_after_layout_dialog_opens_leaves_the_forms_first_field_for_the_dialogs_buttons(
+    ) {
+        use quadraui::{DialogButton, StyledText};
+
+        use super::DialogContentSize;
+
+        let form = uncontrolled_text_form("form", &["fa", "fb"]);
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "form".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "form",
+                widget: Rc::new(form),
+            },
+        });
+        let button = |id: &str, is_default: bool, is_cancel: bool| DialogButton {
+            id: WidgetId::new(id),
+            label: id.to_string(),
+            is_default,
+            is_cancel,
+            tint: None,
+            spec: None,
+        };
+        let dialog = quadraui::Dialog {
+            id: WidgetId::new("d"),
+            title: StyledText::plain("Dialog"),
+            body: Vec::new(),
+            buttons: vec![button("cancel", false, true), button("ok", true, false)],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        };
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 80, 24);
+        driver.render();
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine.open_layout_dialog(
+                dialog,
+                content,
+                DialogContentSize {
+                    width: Some(40.0),
+                    height: Some(6.0),
+                },
+                backend,
+            );
+        }
+        driver.render();
+
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Tab),
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        });
+        driver.render();
+
+        let focused = driver.backend().focus_tree().focused_id().copied();
+        assert_eq!(
+            focused,
+            Some(WidgetId::new("ok")),
+            "Shift-Tab right after the dialog opens must leave the form's \
+             already-seeded first field for the dialog's last button, not \
+             wrap inside the form: {focused:?}"
+        );
+    }
+
+    /// Tab right after a layout dialog opens whose content is a `Form`
+    /// with a single field (a Rename-style dialog): the seeded field
+    /// focus must have recorded the field as the sub-target, so Tab
+    /// recognises it as both the form's first and last stop and leaves
+    /// the form for the dialog's button — not wrap back onto the same
+    /// field, which is what an unrecorded sub-target does (the form's own
+    /// focus-cycling wraps a single-field form back to index 0).
+    #[test]
+    fn tab_right_after_layout_dialog_opens_with_one_field_form_leaves_the_field_for_the_dialogs_button(
+    ) {
+        use quadraui::{DialogButton, StyledText};
+
+        use super::DialogContentSize;
+
+        let form = uncontrolled_text_form("form", &["only"]);
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "form".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "form",
+                widget: Rc::new(form),
+            },
+        });
+        let dialog = quadraui::Dialog {
+            id: WidgetId::new("d"),
+            title: StyledText::plain("Rename"),
+            body: Vec::new(),
+            buttons: vec![DialogButton {
+                id: WidgetId::new("save"),
+                label: "Save".to_string(),
+                is_default: true,
+                is_cancel: false,
+                tint: None,
+                spec: None,
+            }],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        };
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 80, 24);
+        driver.render();
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine
+                .open_layout_dialog(dialog, content, DialogContentSize::default(), backend);
+        }
+        driver.render();
+
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Tab),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+        driver.render();
+
+        let focused = driver.backend().focus_tree().focused_id().copied();
+        assert_eq!(
+            focused,
+            Some(WidgetId::new("save")),
+            "Tab right after the dialog opens must leave the one-field \
+             form's already-seeded field for the dialog's button, not \
+             wrap back onto the same field: {focused:?}"
         );
     }
 
