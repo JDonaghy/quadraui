@@ -1150,8 +1150,9 @@ class DbClientApp:
 
         def action(id: str, label: str, tooltip: str, *, variant: str = "Ghost", icon: Optional["Icon"] = None, **extra: Any) -> Dict[str, Any]:
             # GAP: the toolbar has no spacing between items, so on a pixel host the
-            # label carries its own padding. A terminal draws brackets and needs none.
-            shown = f"  {label}  " if self.pixel_host else label
+            # label carries its own padding, with extra trailing room when an icon shares the
+            # button (its width is not counted). A terminal draws brackets and needs none.
+            shown = (f"  {label}      " if icon is not None else f"  {label}  ") if self.pixel_host else label
             # The icon rides on the spec: a spec-backed action paints from the spec alone.
             spec: Dict[str, Any] = {"label": shown, "variant": variant}
             if icon is not None:
