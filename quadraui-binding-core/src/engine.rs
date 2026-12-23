@@ -139,11 +139,8 @@ impl LayoutContent {
     /// and only a leaf that answers it (an open `ComboBox`, a form field)
     /// outranks that.
     ///
-    /// `extra_stops` are the overlay chrome's own focusable rects (a
-    /// layout dialog's buttons), which follow the subtree's stops in the
-    /// overlay's tab order: Tab past a per-child leaf's last child (or
-    /// Shift-Tab past its first) moves on to them, as it moves on to the
-    /// next sibling in the main tree.
+    /// `extra_stops` (a layout dialog's buttons) follow the subtree's stops
+    /// in tab order, so Tab past a per-child leaf's last child reaches them.
     ///
     /// `None` means nothing in the subtree claimed `event`, leaving the
     /// caller's own fallback (Escape dismissal, modal swallowing) to run.
@@ -219,17 +216,12 @@ impl LayoutContent {
             UiEvent::KeyPressed { .. } => {
                 let focused = backend.focus_tree().focused_id().copied()?;
                 let routed = quadraui::compose::routed_event(event, Rect::default(), &[])?;
-                let child_focus = engine.dyn_widget_focus(backend);
-                if let Some((_, reaction)) = tab_past_child_stops(
-                    &self.hits.borrow(),
-                    extra_stops,
-                    child_focus,
-                    event,
-                    backend,
-                    sink,
-                ) {
+                let (hits, child) = (self.hits.borrow(), engine.dyn_widget_focus(backend));
+                let past = tab_past_child_stops(&hits, extra_stops, child, event, backend, sink);
+                if let Some((_, reaction)) = past {
                     return Some(reaction);
                 }
+                drop(hits);
                 self.dispatch_focused_widget(focused, routed, engine, backend, sink)?
             }
             UiEvent::CharTyped(_) | UiEvent::ClipboardPaste(_) => {
@@ -958,6 +950,10 @@ fn dispatch_layout_dialog(
 ) -> LayoutDialogOutcome {
     use quadraui::Reaction;
 
+    let buttons = dialog.button_stops.borrow().clone();
+    let claimed = |reaction: Option<Reaction>| {
+        LayoutDialogOutcome::Claimed(reaction.unwrap_or(Reaction::Continue))
+    };
     match event {
         UiEvent::MouseDown { position, .. }
         | UiEvent::MouseUp { position, .. }
@@ -973,36 +969,24 @@ fn dispatch_layout_dialog(
                     return LayoutDialogOutcome::Resolved(id);
                 }
             }
-            match dialog.content.dispatch(
-                event,
-                &dialog.button_stops.borrow(),
-                engine,
-                backend,
-                sink,
-            ) {
-                Some(reaction) => LayoutDialogOutcome::Claimed(reaction),
-                None => LayoutDialogOutcome::Claimed(Reaction::Continue),
-            }
+            claimed(
+                dialog
+                    .content
+                    .dispatch(event, &buttons, engine, backend, sink),
+            )
         }
         UiEvent::KeyPressed { key, .. } => {
             let activates = matches!(key, Key::Named(NamedKey::Enter) | Key::Char(' '));
             if activates {
                 let focused = backend.focus_tree().focused_id().copied();
-                let on_button = focused.filter(|id| {
-                    dialog
-                        .button_stops
-                        .borrow()
-                        .iter()
-                        .any(|(button, _)| button == id)
-                });
+                let on_button = focused.filter(|id| buttons.iter().any(|(button, _)| button == id));
                 if let Some(id) = on_button {
                     return LayoutDialogOutcome::Resolved(id);
                 }
             }
-            if let Some(reaction) =
-                dialog
-                    .content
-                    .dispatch(event, &dialog.button_stops.borrow(), engine, backend, sink)
+            if let Some(reaction) = dialog
+                .content
+                .dispatch(event, &buttons, engine, backend, sink)
             {
                 return LayoutDialogOutcome::Claimed(reaction);
             }
@@ -1013,18 +997,11 @@ fn dispatch_layout_dialog(
             }
             LayoutDialogOutcome::Claimed(Reaction::Continue)
         }
-        UiEvent::CharTyped(..) | UiEvent::ClipboardPaste(..) => {
-            match dialog.content.dispatch(
-                event,
-                &dialog.button_stops.borrow(),
-                engine,
-                backend,
-                sink,
-            ) {
-                Some(reaction) => LayoutDialogOutcome::Claimed(reaction),
-                None => LayoutDialogOutcome::Claimed(Reaction::Continue),
-            }
-        }
+        UiEvent::CharTyped(..) | UiEvent::ClipboardPaste(..) => claimed(
+            dialog
+                .content
+                .dispatch(event, &buttons, engine, backend, sink),
+        ),
         _ => LayoutDialogOutcome::Ignored,
     }
 }
