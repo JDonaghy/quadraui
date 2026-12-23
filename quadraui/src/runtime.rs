@@ -824,6 +824,29 @@ where
             modifiers,
             repeat,
         } => route_widget_key(key.clone(), *modifiers, *repeat, backend, app, tree),
+        UiEvent::CompositionStarted => {
+            route_widget_composition(RoutedEvent::CompositionStarted, backend, app, tree)
+        }
+        UiEvent::CompositionUpdated { preedit, cursor } => route_widget_composition(
+            RoutedEvent::CompositionUpdated {
+                preedit: preedit.clone(),
+                cursor: *cursor,
+            },
+            backend,
+            app,
+            tree,
+        ),
+        // The terminating commit arrives as `RoutedEvent::Text`, the same
+        // routed shape `CharTyped`/`ClipboardPaste` already produce for a
+        // widget reached through `compose::widget_host::routed_event` — by
+        // commit time there is nothing left to distinguish from an
+        // ordinary text insert.
+        UiEvent::CompositionCommitted(text) => {
+            route_widget_composition(RoutedEvent::Text(text.clone()), backend, app, tree)
+        }
+        UiEvent::CompositionCancelled => {
+            route_widget_composition(RoutedEvent::CompositionCancelled, backend, app, tree)
+        }
         UiEvent::DoubleClick {
             position, button, ..
         } => route_widget_double_click(*position, *button, backend, app, tree),
@@ -1148,6 +1171,33 @@ where
         modifiers,
         repeat,
     });
+    dispatch_widget_routed_event(focused, node, &routed, backend, app)
+}
+
+/// `CompositionStarted`/`CompositionUpdated`/`CompositionCommitted`/
+/// `CompositionCancelled` arm of [`route_widget_event`]: route `routed` to
+/// whichever widget currently holds keyboard focus, if any, and if this
+/// frame's [`FrameTree`] still names it — `Bubble(Continue)` when either
+/// is missing, the same fallback [`route_widget_key`] uses.
+///
+/// No `tab_leaves_children` check here: a composition in progress has no
+/// tab-key meaning of its own to defer to.
+fn route_widget_composition<B, A>(
+    routed: RoutedEvent,
+    backend: &mut B,
+    app: &mut A,
+    tree: &FrameTree,
+) -> WidgetRouteOutcome
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    let Some(&(focused, _)) = backend.focus_tree().focused() else {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    };
+    let Some(node) = tree.find(&focused) else {
+        return WidgetRouteOutcome::Bubble(Reaction::Continue);
+    };
     dispatch_widget_routed_event(focused, node, &routed, backend, app)
 }
 
@@ -2881,6 +2931,7 @@ mod widget_routing_tests {
             hover_targets: None,
             paint_state: Default::default(),
             focus_ring: None,
+            caret_rect: None,
         });
         let move_to = |x: f32| UiEvent::MouseMoved {
             position: Point::new(x, 1.0),

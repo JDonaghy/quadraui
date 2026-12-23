@@ -541,6 +541,13 @@ mod tests {
                 modifiers: quadraui::Modifiers::default(),
                 repeat: false,
             },
+            quadraui::UiEvent::CompositionStarted,
+            quadraui::UiEvent::CompositionUpdated {
+                preedit: "ni".into(),
+                cursor: 2,
+            },
+            quadraui::UiEvent::CompositionCommitted("日".into()),
+            quadraui::UiEvent::CompositionCancelled,
         ];
         for event in events {
             let value = serde_json::to_value(&event).expect("serializes");

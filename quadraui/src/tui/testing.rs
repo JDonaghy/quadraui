@@ -455,6 +455,26 @@ impl<A: AppLogic> TuiDriver<A> {
         DriverInput::click(self, x, y)
     }
 
+    /// Script an IME composition sequence into the focused widget — see
+    /// [`DriverInput::compose`]. TUI never emits this natively (a
+    /// terminal delivers already-composed bytes), so this is the only way
+    /// to drive a text-input widget's preedit handling headlessly.
+    pub fn compose(&mut self, preedit: &str, cursor: usize) -> Reaction {
+        DriverInput::compose(self, preedit, cursor)
+    }
+
+    /// Finish a [`Self::compose`] sequence with committed text — see
+    /// [`DriverInput::compose_commit`].
+    pub fn compose_commit(&mut self, text: &str) -> Reaction {
+        DriverInput::compose_commit(self, text)
+    }
+
+    /// Finish a [`Self::compose`] sequence with no text produced — see
+    /// [`DriverInput::compose_cancel`].
+    pub fn compose_cancel(&mut self) -> Reaction {
+        DriverInput::compose_cancel(self)
+    }
+
     /// Press the left mouse button down at `(x, y)`. Begins a drag if it
     /// lands on a draggable target (text region, scrollbar thumb).
     pub fn mouse_down(&mut self, x: f32, y: f32) -> Reaction {

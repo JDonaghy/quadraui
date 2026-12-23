@@ -28,7 +28,7 @@
 //! | Class | Routed by |
 //! |---|---|
 //! | Mouse (`MouseDown`, `MouseUp`, `MouseMoved`, `MouseEntered`, `MouseLeft`, `DoubleClick`, `Scroll`) | Hit-test at cursor position |
-//! | Keyboard (`KeyPressed`, `CharTyped`) | Focus |
+//! | Keyboard (`KeyPressed`, `CharTyped`, `Composition*`) | Focus |
 //! | Accelerator | [`AcceleratorScope`][crate::AcceleratorScope] |
 //! | `GlobalShortcut` | Broadcast (no target) — the OS delivered it outside focus entirely |
 //! | Window (`WindowResized`, `WindowClose`, `WindowFocused`, `DpiChanged`) | Application-global |
@@ -663,6 +663,87 @@ pub enum UiEvent {
     /// insert on any consumer that (correctly, per its own doc) listens
     /// to both.
     CharTyped(char),
+
+    /// A native input method (IME) began composing text. Fired once per
+    /// composition sequence, before the first [`Self::CompositionUpdated`].
+    /// Routes to the focused text-input widget, same as [`Self::CharTyped`]
+    /// — no `widget` field; the app's own focus tracking decides the
+    /// target.
+    ///
+    /// Not every composition is visible to the app as a distinct "start":
+    /// some IMEs resolve a dead-key sequence with no preedit shown at all.
+    /// A backend that cannot distinguish "instant, invisible composition"
+    /// from "no composition" may skip this and [`Self::CompositionUpdated`]
+    /// entirely and go straight to [`Self::CompositionCommitted`] — this is
+    /// conformant, not a bug, the same "declare the gap, don't fake it"
+    /// rule [`Self::MouseEntered`]/`FilesDropped` already use.
+    ///
+    /// **No backend emits this yet.** See `docs/IME_INPUT_PROPOSAL.md` for
+    /// the per-backend wiring this variant is reserved for; TUI never
+    /// emits it natively (a terminal delivers already-composed bytes, with
+    /// no OS-level input-method framework underneath), though
+    /// [`crate::tui::testing::TuiDriver::compose`] can script it headlessly
+    /// to exercise a text-input widget's preedit handling without any
+    /// backend wiring in place.
+    CompositionStarted,
+
+    /// The in-progress composition's preedit text changed. `preedit` is
+    /// the current candidate text as the IME wants it displayed — already
+    /// resolved to a single string; this does not carry per-segment
+    /// underline/highlight attributes. `cursor` is a **byte offset into
+    /// `preedit`**, matching [`crate::TextInput`]'s own cursor convention
+    /// — not a char index, not a display-column index.
+    ///
+    /// Fired zero or more times between [`Self::CompositionStarted`] and
+    /// the terminating [`Self::CompositionCommitted`]/
+    /// [`Self::CompositionCancelled`]. Routes to the focused text-input
+    /// widget, same as [`Self::CharTyped`].
+    ///
+    /// **No backend emits this yet** — see [`Self::CompositionStarted`]'s
+    /// doc.
+    CompositionUpdated {
+        /// The candidate text the IME wants displayed.
+        preedit: String,
+        /// Byte offset into `preedit` the IME wants the secondary caret
+        /// at.
+        cursor: usize,
+    },
+
+    /// The composition finished and produced text. Routes to the focused
+    /// text-input widget, same as [`Self::CharTyped`].
+    ///
+    /// **Supersedes [`Self::CharTyped`] as the canonical IME-output
+    /// event**: unlike `CharTyped(char)`, this carries the *whole*
+    /// committed string, which a CJK IME routinely produces as a
+    /// multi-character word in one shot.
+    ///
+    /// A backend must not also emit [`Self::KeyPressed`]/
+    /// [`Self::Accelerator`] for any keystroke consumed while composing —
+    /// this is the terminating event for the suppressed window, not an
+    /// addition on top of it.
+    ///
+    /// **No backend emits this yet** — see [`Self::CompositionStarted`]'s
+    /// doc.
+    CompositionCommitted(String),
+
+    /// The composition was aborted with no text produced (Escape while
+    /// composing, on platforms where that cancels rather than commits
+    /// literally; focus loss mid-composition). No payload — there is
+    /// nothing to insert. Routes to the focused text-input widget, same
+    /// as [`Self::CharTyped`].
+    ///
+    /// **Best-effort, not a platform guarantee**: some IMEs never truly
+    /// cancel — Escape just collapses the candidate list back to the raw
+    /// keystrokes typed so far, which the platform then reports as an
+    /// ordinary commit of that literal text, not a cancellation. A
+    /// composition can also simply never produce either terminating event
+    /// if focus is lost in a way the platform doesn't report cleanly; an
+    /// app must not assume every [`Self::CompositionStarted`] is followed
+    /// by exactly one of `CompositionCommitted`/`CompositionCancelled`.
+    ///
+    /// **No backend emits this yet** — see [`Self::CompositionStarted`]'s
+    /// doc.
+    CompositionCancelled,
 
     // ── Mouse ──────────────────────────────────────────────────────────
     MouseDown {

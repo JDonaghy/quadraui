@@ -1048,6 +1048,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TreeTableEventToggleExpanded`](#wire-_treetableeventtoggleexpanded)
 - [`_UiEventButtonActivated`](#wire-_uieventbuttonactivated)
 - [`_UiEventCommandCenterActivated`](#wire-_uieventcommandcenteractivated)
+- [`_UiEventCompositionUpdated`](#wire-_uieventcompositionupdated)
 - [`_UiEventContainerClicked`](#wire-_uieventcontainerclicked)
 - [`_UiEventDict`](#wire-_uieventdict)
 - [`_UiEventDoubleClick`](#wire-_uieventdoubleclick)
@@ -4832,7 +4833,7 @@ Declarative description of a `TreeView` widget.
 
 Everything a user (or platform) can do that an app might care about.
 
-Alias for `("WindowClose" | "DisplaysChanged" | "ContextMenuDismissed") | _UiEventDict`.
+Alias for `("CompositionStarted" | "CompositionCancelled" | "WindowClose" | "DisplaysChanged" | "ContextMenuDismissed") | _UiEventDict`.
 
 <a id="wire-updateinfowire"></a>
 #### `UpdateInfoWire`
@@ -7377,6 +7378,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `target` | `CommandCenterTarget` | yes |  |
 | `widget` | `WidgetId` | yes |  |
 
+<a id="wire-_uieventcompositionupdated"></a>
+#### `_UiEventCompositionUpdated`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `cursor` | `number` | yes | Byte offset into `preedit` the IME wants the secondary caret at. |
+| `preedit` | `string` | yes | The candidate text the IME wants displayed. |
+
 <a id="wire-_uieventcontainerclicked"></a>
 #### `_UiEventContainerClicked`
 
@@ -7398,6 +7407,8 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `KeyPressed` | `_UiEventKeyPressed` | A raw key was pressed. |
 | `PhysicalKey` | `_UiEventPhysicalKey` | A key was pressed, identified by its **physical** hardware position (the key's US-ANSI label) rather than the character the active keyboard layout composed for it. |
 | `CharTyped` | `string` | An IME **committed** the composed text for one character. |
+| `CompositionUpdated` | `_UiEventCompositionUpdated` | The in-progress composition's preedit text changed. |
+| `CompositionCommitted` | `string` | The composition finished and produced text. |
 | `MouseDown` | `_UiEventMouseDown` |  |
 | `MouseUp` | `_UiEventMouseUp` |  |
 | `MouseMoved` | `_UiEventMouseMoved` |  |

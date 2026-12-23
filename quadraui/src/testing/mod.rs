@@ -472,6 +472,33 @@ pub trait DriverInput: Sized {
         self.mouse_down(x, y)
     }
 
+    /// Script an IME composition sequence into the focused widget: a
+    /// [`UiEvent::CompositionStarted`], then one
+    /// [`UiEvent::CompositionUpdated`] carrying `preedit`/`cursor` — the
+    /// `docs/IME_INPUT_PROPOSAL.md` §9 "driver-injectable preedit path",
+    /// since no backend's real input method is reachable headlessly. Call
+    /// again with a different `preedit` to script a revision; finish with
+    /// [`Self::compose_commit`] or [`Self::compose_cancel`].
+    fn compose(&mut self, preedit: &str, cursor: usize) -> Reaction {
+        self.dispatch(UiEvent::CompositionStarted);
+        self.dispatch(UiEvent::CompositionUpdated {
+            preedit: preedit.to_string(),
+            cursor,
+        })
+    }
+
+    /// Finish a [`Self::compose`] sequence with a committed
+    /// [`UiEvent::CompositionCommitted`].
+    fn compose_commit(&mut self, text: &str) -> Reaction {
+        self.dispatch(UiEvent::CompositionCommitted(text.to_string()))
+    }
+
+    /// Finish a [`Self::compose`] sequence with no text produced
+    /// ([`UiEvent::CompositionCancelled`]).
+    fn compose_cancel(&mut self) -> Reaction {
+        self.dispatch(UiEvent::CompositionCancelled)
+    }
+
     /// Left-button drag from `(x0, y0)` to `(x1, y1)`: down → move → up.
     fn drag(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) -> Reaction {
         self.mouse_down(x0, y0);

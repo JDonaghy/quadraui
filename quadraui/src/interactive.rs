@@ -240,8 +240,34 @@ pub enum RoutedEvent {
     /// A raw keystroke, routed because this widget held focus.
     Key(KeyEvent),
     /// Committed IME text, routed because this widget held focus — the
-    /// [`RoutedEvent`] counterpart of [`UiEvent::CharTyped`].
+    /// [`RoutedEvent`] counterpart of [`UiEvent::CharTyped`] and of
+    /// [`UiEvent::CompositionCommitted`] (which supersedes it): by the
+    /// time text commits there is nothing left to distinguish from an
+    /// ordinary text insert, so both collapse to this one variant.
     Text(String),
+
+    /// A native input method began composing text, routed because this
+    /// widget held focus — the [`RoutedEvent`] counterpart of
+    /// [`UiEvent::CompositionStarted`].
+    CompositionStarted,
+
+    /// The in-progress composition's preedit text changed, routed because
+    /// this widget held focus — the [`RoutedEvent`] counterpart of
+    /// [`UiEvent::CompositionUpdated`]. `preedit`/`cursor` carry the same
+    /// meaning as that event's fields.
+    CompositionUpdated {
+        /// The candidate text the IME wants displayed.
+        preedit: String,
+        /// Byte offset into `preedit` the IME wants the secondary caret
+        /// at.
+        cursor: usize,
+    },
+
+    /// A composition was aborted with no text produced, routed because
+    /// this widget held focus — the [`RoutedEvent`] counterpart of
+    /// [`UiEvent::CompositionCancelled`]. The terminating commit arrives
+    /// as [`Self::Text`], not a distinct variant — see that variant's doc.
+    CompositionCancelled,
     /// An assistive-technology action, routed the same way a mouse/keyboard
     /// gesture would be.
     Action(A11yAction),
@@ -497,6 +523,32 @@ pub trait Interactive: Primitive {
     fn focus_ring(&self, layout: &Self::Layout) -> FocusIndicator {
         let _ = layout;
         FocusIndicator::Bounds
+    }
+
+    /// This widget's text-input caret, in the same widget-local space as
+    /// [`Self::sub_regions`], or `None` for a widget with no caret to
+    /// report (every widget but a text input).
+    ///
+    /// [`crate::DrawsPrimitives::draw_dyn`] resolves this to absolute
+    /// coordinates and records it on
+    /// [`crate::primitive::PaintedWidget::caret_rect`], so a backend's run
+    /// loop can read the focused widget's caret rect back from the
+    /// frame's painted record (via
+    /// [`crate::primitive::painted_caret_rect`]) to position a native IME
+    /// candidate window, without this trait or [`crate::Backend`] growing
+    /// a method for it — see `docs/IME_INPUT_PROPOSAL.md` §6's caret-rect
+    /// feedback channel.
+    ///
+    /// Resolved against `layout` alone, the same as [`Self::focus_ring`]:
+    /// a widget whose interaction state has moved the caret away from its
+    /// descriptor's own position (mid-composition, before the app
+    /// resyncs) reports last frame's position until the state settles
+    /// back into the descriptor, matching `focus_ring`'s own contract.
+    ///
+    /// Default: `None`.
+    fn caret_rect(&self, layout: &Self::Layout) -> Option<crate::Rect> {
+        let _ = layout;
+        None
     }
 
     /// The name [`crate::DrawsPrimitives::draw_dyn`] publishes sub-part

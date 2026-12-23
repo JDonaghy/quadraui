@@ -1292,6 +1292,20 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
     /// when `layout` isn't this widget's own layout type.
     fn focus_ring(&self, layout: &dyn PrimitiveLayout) -> crate::interactive::FocusIndicator;
 
+    /// This widget's text-input caret for `layout`, in widget-local
+    /// coordinates — see [`Interactive::caret_rect`]. `None` when `layout`
+    /// isn't this widget's own layout type.
+    ///
+    /// Defaulted (unlike this trait's other erased accessors) so adding
+    /// it is not a breaking change for this non-breaking-additions-only
+    /// trait, per `docs/PRIMITIVE_RULES.md` rule 8: every real answer
+    /// comes from the blanket `impl<W: Interactive> DynWidget for W`
+    /// below, which always overrides this default.
+    fn caret_rect(&self, layout: &dyn PrimitiveLayout) -> Option<Rect> {
+        let _ = layout;
+        None
+    }
+
     /// [`Interactive::HOVER_ON_SUB_REGIONS_ONLY`].
     fn hover_on_sub_regions_only(&self) -> bool;
 
@@ -1483,6 +1497,11 @@ where
             Some(layout) => Interactive::focus_ring(self, layout),
             None => crate::interactive::FocusIndicator::Bounds,
         }
+    }
+
+    fn caret_rect(&self, layout: &dyn PrimitiveLayout) -> Option<Rect> {
+        let layout = layout.downcast_ref::<W::Layout>()?;
+        Interactive::caret_rect(self, layout)
     }
 
     fn sub_region_name(&self, sub: crate::interactive::SubTarget) -> Option<&'static str> {
@@ -1937,6 +1956,10 @@ pub struct PaintedWidget {
     /// holds focus ([`Interactive::focus_ring`] resolved against
     /// [`Self::rect`]), or `None` when the widget shows its own focus.
     pub focus_ring: Option<Rect>,
+    /// This widget's text-input caret, in absolute coordinates
+    /// ([`Interactive::caret_rect`] resolved against [`Self::rect`]), or
+    /// `None` for a widget with no caret to report.
+    pub caret_rect: Option<Rect>,
 }
 
 /// Every widget [`crate::DrawsPrimitives::draw_dyn`] painted in the
@@ -2016,6 +2039,24 @@ impl PaintedWidgets {
             .rev()
             .find(|e| &e.id == id)
             .map(|e| e.focus_ring)
+    }
+
+    /// The caret rect `id` painted with this frame — `None` when it
+    /// didn't paint, `Some(None)` when it painted but reported no caret
+    /// (every widget but a text input), `Some(Some(rect))` for the
+    /// absolute caret rect. Same last-entry-wins rule as
+    /// [`Self::painted_layout`].
+    ///
+    /// The seam `docs/IME_INPUT_PROPOSAL.md` §6 describes: a backend's run
+    /// loop reads this for the focused widget's id after painting, to
+    /// position a native IME candidate window — no [`crate::Backend`]
+    /// method needed.
+    pub fn painted_caret_rect(&self, id: &WidgetId) -> Option<Option<Rect>> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| &e.id == id)
+            .map(|e| e.caret_rect)
     }
 
     /// The paint state `id` painted with this frame, or `None` if it
@@ -2174,6 +2215,14 @@ pub fn painted_sub_center(id: &WidgetId, sub: crate::interactive::SubTarget) -> 
     with_painted_widgets(|p| p.painted_sub_center(id, sub))
 }
 
+/// The caret rect `id` recorded this frame —
+/// [`PaintedWidgets::painted_caret_rect`] against the live record. See
+/// that method's doc for the three-way `None`/`Some(None)`/`Some(Some(_))`
+/// result.
+pub fn painted_caret_rect(id: &WidgetId) -> Option<Option<Rect>> {
+    with_painted_widgets(|p| p.painted_caret_rect(id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2241,6 +2290,7 @@ mod tests {
                     &crate::primitives::list::ListPaintState::default().with_scroll_px(scroll_px),
                 ),
                 focus_ring: None,
+                caret_rect: None,
             });
         }
         assert_eq!(
@@ -2583,6 +2633,7 @@ mod tests {
             hover_targets: None,
             paint_state: Default::default(),
             focus_ring: None,
+            caret_rect: None,
         });
         painted.record(PaintedWidget {
             id: over,
@@ -2592,6 +2643,7 @@ mod tests {
             hover_targets: None,
             paint_state: Default::default(),
             focus_ring: None,
+            caret_rect: None,
         });
 
         assert_eq!(painted.painted_hit(6.0, 1.0), Some((over, None)));
@@ -2619,6 +2671,7 @@ mod tests {
             hover_targets: None,
             paint_state: Default::default(),
             focus_ring: None,
+            caret_rect: None,
         });
 
         assert_eq!(painted.painted_hit(8.5, 1.0), Some((id, Some(specific))));
@@ -2649,6 +2702,7 @@ mod tests {
             hover_targets: None,
             paint_state: Default::default(),
             focus_ring: None,
+            caret_rect: None,
         });
 
         assert_eq!(painted.painted_hit(0.0, 0.0), Some((id, None)));
