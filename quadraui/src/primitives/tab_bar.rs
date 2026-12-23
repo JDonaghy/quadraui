@@ -4170,6 +4170,19 @@ impl Interactive for TabBar {
         }
     }
 
+    /// Resync the active-tab latch against this frame's resolved
+    /// descriptor — see [`crate::behaviour::row_window::HostLatch::settle`]
+    /// for why: without it, a later app-driven switch back to whatever
+    /// tab was active before a click never takes effect once the
+    /// descriptor happens to match the click's own `seen` value again.
+    /// Never asks for a relayout: it only primes state for a *future*
+    /// frame's resolution, not this one — see that method's own doc.
+    fn settle(&self, state: &mut TabBarState, layout: &Self::Layout) -> bool {
+        let _ = layout;
+        state.active.settle(&self.descriptor_active());
+        false
+    }
+
     /// A `TabActivated`/`TabClosed` for this bar the host delivered on the
     /// app's behalf moves the active tab exactly as a click would.
     fn follow_event(&self, state: &mut TabBarState, event: &crate::UiEvent) {
@@ -4309,6 +4322,43 @@ mod interactive_tests {
             after_second.resolved_active(Some(&state)),
             None,
             "closing the active tab leaves nothing active"
+        );
+    }
+
+    /// A programmatic switch back to the tab a bar mounted with still
+    /// lands once a click has moved away from it and a later frame
+    /// resolved against the echoed click — reproducing the sequence a
+    /// Ctrl-Tab or sidebar-driven switch hits after any strip click:
+    /// without [`Interactive::settle`] resyncing the latch each frame,
+    /// the descriptor's return to its own mount-time value is misread as
+    /// the same unchanged descriptor the click was made against, and the
+    /// click replays forever instead of yielding to the app's own
+    /// decision.
+    #[test]
+    fn a_programmatic_switch_back_to_the_mount_time_tab_wins_after_a_click() {
+        let mut state = TabBarState::default();
+        let (ctx, rect) = pixel_regime();
+
+        // Mounts with tab 2 active.
+        let mounted = bar(&["aa", "bb", "cc"], 2);
+        assert_eq!(mounted.resolved_active(Some(&state)), Some(2));
+        mounted.settle(&mut state, &mounted.primitive_layout(&ctx, rect));
+
+        // A click lands on tab 0; the app follows and echoes it back.
+        state.activate(&mounted, 0);
+        assert_eq!(mounted.resolved_active(Some(&state)), Some(0));
+        mounted.settle(&mut state, &mounted.primitive_layout(&ctx, rect));
+        let echoed = bar(&["aa", "bb", "cc"], 0);
+        assert_eq!(echoed.resolved_active(Some(&state)), Some(0));
+        echoed.settle(&mut state, &echoed.primitive_layout(&ctx, rect));
+
+        // The app switches back to the tab the bar mounted with —
+        // a fresh decision, not a repaint of the click's own frame.
+        let switched_back = bar(&["aa", "bb", "cc"], 2);
+        assert_eq!(
+            switched_back.resolved_active(Some(&state)),
+            Some(2),
+            "a later programmatic switch back to the mount-time tab must win"
         );
     }
 
