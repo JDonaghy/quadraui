@@ -969,6 +969,24 @@ test("showDialog delivers a Form field's onChange and a footer Button's onClick"
   assert.ok(app.screenContains("New Connection"));
 });
 
+test("showDialog width/height size the dialog and must come together", () => {
+  const dialogRows = (size: { width?: number; height?: number }): string[] => {
+    const app = new App(80, 40, { view: () => TextDisplay([], { id: "t:text" }) });
+    app.showDialog(Form([TextInputField("Name", "", { id: "f:name" })]), { title: "Sized", ...size });
+    app.step();
+    assert.ok(app.screenContains("Sized"));
+    return app.screen().split("\n").filter((line: string) => line.trim() !== "");
+  };
+
+  const fallback = dialogRows({});
+  const tall = dialogRows({ width: 50, height: 20 });
+  assert.ok(tall.length > fallback.length, `sized ${tall.length} rows vs default ${fallback.length}`);
+
+  const app = new App(80, 40, { view: () => TextDisplay([], { id: "t:text" }) });
+  assert.throws(() => app.showDialog(Form([]), { title: "Sized", width: 50 }), RangeError);
+  assert.throws(() => app.showDialog(Form([]), { title: "Sized", height: 20 }), RangeError);
+});
+
 test("showDialog's chrome button resolves and calls onClose", () => {
   const closed: string[] = [];
   const app = new App(40, 20, { view: () => TextDisplay([], { id: "t:text" }) });
