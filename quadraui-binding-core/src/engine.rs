@@ -139,11 +139,18 @@ impl LayoutContent {
     /// and only a leaf that answers it (an open `ComboBox`, a form field)
     /// outranks that.
     ///
+    /// `extra_stops` are the overlay chrome's own focusable rects (a
+    /// layout dialog's buttons), which follow the subtree's stops in the
+    /// overlay's tab order: Tab past a per-child leaf's last child (or
+    /// Shift-Tab past its first) moves on to them, as it moves on to the
+    /// next sibling in the main tree.
+    ///
     /// `None` means nothing in the subtree claimed `event`, leaving the
     /// caller's own fallback (Escape dismissal, modal swallowing) to run.
     fn dispatch(
         &self,
         event: &UiEvent,
+        extra_stops: &[(WidgetId, Rect)],
         engine: &InteractionEngine,
         backend: &mut dyn Backend,
         sink: &mut dyn EventSink,
@@ -213,9 +220,14 @@ impl LayoutContent {
                 let focused = backend.focus_tree().focused_id().copied()?;
                 let routed = quadraui::compose::routed_event(event, Rect::default(), &[])?;
                 let child_focus = engine.dyn_widget_focus(backend);
-                if let Some((_, reaction)) =
-                    tab_past_child_stops(&self.hits.borrow(), child_focus, event, backend, sink)
-                {
+                if let Some((_, reaction)) = tab_past_child_stops(
+                    &self.hits.borrow(),
+                    extra_stops,
+                    child_focus,
+                    event,
+                    backend,
+                    sink,
+                ) {
                     return Some(reaction);
                 }
                 self.dispatch_focused_widget(focused, routed, engine, backend, sink)?
@@ -327,11 +339,12 @@ fn stops_around_focused_children(
 
 /// A plain Tab/Shift-Tab on a focused leaf whose focused child is its last
 /// (or first) stop ([`quadraui::FocusSpec::child_at_edge`]): focus moves to
-/// the next (or previous) stop in `hits`' tab order instead of wrapping
-/// inside the leaf. Returns the new stop and the reaction; `None` (the key
-/// goes to the leaf) otherwise.
+/// the next (or previous) stop in the tab order — `hits`' own stops followed
+/// by `extra_stops` — instead of wrapping inside the leaf. Returns the new
+/// stop and the reaction; `None` (the key goes to the leaf) otherwise.
 fn tab_past_child_stops(
     hits: &[PaintedHit],
+    extra_stops: &[(WidgetId, Rect)],
     focused: Option<quadraui::FocusAddress>,
     event: &UiEvent,
     backend: &mut dyn Backend,
@@ -354,7 +367,7 @@ fn tab_past_child_stops(
     if !widget.focus().child_at_edge(sub, forward) {
         return None;
     }
-    let next = next_stop_after(hits, focused, forward)?;
+    let next = next_stop_after(hits, extra_stops, focused, forward)?;
     let mut reaction = quadraui::Reaction::Redraw;
     if backend.set_focus(Some(next)) {
         reaction = reaction.merge(sink.dispatch(&UiEvent::FocusChanged(Some(next)), None));
@@ -362,12 +375,18 @@ fn tab_past_child_stops(
     Some((next, reaction))
 }
 
-/// The stop after (`forward`) or before `from` in `hits`' full tab order,
-/// wrapping — where focus moves once Tab leaves a leaf with per-child
-/// stops past its last child. `None` when `from` is not a stop or is the
-/// only one.
-fn next_stop_after(hits: &[PaintedHit], from: WidgetId, forward: bool) -> Option<WidgetId> {
-    let stops = tab_stops_from_hits(hits);
+/// The stop after (`forward`) or before `from` in the full tab order —
+/// `hits`' own stops followed by `extra_stops` — wrapping: where focus
+/// moves once Tab leaves a leaf with per-child stops past its last child.
+/// `None` when `from` is not a stop or is the only one.
+fn next_stop_after(
+    hits: &[PaintedHit],
+    extra_stops: &[(WidgetId, Rect)],
+    from: WidgetId,
+    forward: bool,
+) -> Option<WidgetId> {
+    let mut stops = tab_stops_from_hits(hits);
+    stops.extend_from_slice(extra_stops);
     if stops.len() < 2 {
         return None;
     }
@@ -954,7 +973,13 @@ fn dispatch_layout_dialog(
                     return LayoutDialogOutcome::Resolved(id);
                 }
             }
-            match dialog.content.dispatch(event, engine, backend, sink) {
+            match dialog.content.dispatch(
+                event,
+                &dialog.button_stops.borrow(),
+                engine,
+                backend,
+                sink,
+            ) {
                 Some(reaction) => LayoutDialogOutcome::Claimed(reaction),
                 None => LayoutDialogOutcome::Claimed(Reaction::Continue),
             }
@@ -974,7 +999,11 @@ fn dispatch_layout_dialog(
                     return LayoutDialogOutcome::Resolved(id);
                 }
             }
-            if let Some(reaction) = dialog.content.dispatch(event, engine, backend, sink) {
+            if let Some(reaction) =
+                dialog
+                    .content
+                    .dispatch(event, &dialog.button_stops.borrow(), engine, backend, sink)
+            {
                 return LayoutDialogOutcome::Claimed(reaction);
             }
             if matches!(key, Key::Named(NamedKey::Escape)) {
@@ -985,7 +1014,13 @@ fn dispatch_layout_dialog(
             LayoutDialogOutcome::Claimed(Reaction::Continue)
         }
         UiEvent::CharTyped(..) | UiEvent::ClipboardPaste(..) => {
-            match dialog.content.dispatch(event, engine, backend, sink) {
+            match dialog.content.dispatch(
+                event,
+                &dialog.button_stops.borrow(),
+                engine,
+                backend,
+                sink,
+            ) {
                 Some(reaction) => LayoutDialogOutcome::Claimed(reaction),
                 None => LayoutDialogOutcome::Claimed(Reaction::Continue),
             }
@@ -2686,7 +2721,7 @@ impl InteractionEngine {
                     // `None`: nothing in the popover claimed it. A
                     // positioned event inside the popover is claimed
                     // anyway, so the tree underneath never sees it.
-                    match content.dispatch(event, self, backend, sink) {
+                    match content.dispatch(event, &[], self, backend, sink) {
                         Some(result) => return Some(result),
                         None if inside == Some(true) => return Some(Reaction::Continue),
                         None => {}
@@ -3135,7 +3170,7 @@ impl InteractionEngine {
     ) -> Option<quadraui::Reaction> {
         let focused = self.dyn_widget_focus(backend);
         let (next, reaction) =
-            tab_past_child_stops(&self.hit_map.borrow(), focused, event, backend, sink)?;
+            tab_past_child_stops(&self.hit_map.borrow(), &[], focused, event, backend, sink)?;
         if matches!(reaction, quadraui::Reaction::Exit) {
             return Some(reaction);
         }
@@ -8304,6 +8339,107 @@ mod tests {
         assert!(
             backend.modal_stack_handle().borrow().top().is_none(),
             "closing the dialog must pop its ModalStack entry"
+        );
+    }
+
+    /// Tab inside a layout dialog's `Form` walks its fields, then leaves
+    /// the form for the dialog's own buttons past the last field (and
+    /// Shift-Tab past the first field), exactly as a main-tree form
+    /// leaves for its next sibling — the modal scope's buttons count as
+    /// stops after the form, so Tab never cycles inside it forever.
+    #[test]
+    fn tab_past_a_layout_dialog_forms_last_field_reaches_the_dialog_buttons() {
+        use quadraui::{DialogButton, StyledText};
+
+        use super::DialogContentSize;
+
+        let mut form = uncontrolled_text_form("form", &["fa"]);
+        form.fields.push(toggle_field("fb"));
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "form".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "form",
+                widget: Rc::new(form),
+            },
+        });
+        let button = |id: &str, is_default: bool, is_cancel: bool| DialogButton {
+            id: WidgetId::new(id),
+            label: id.to_string(),
+            is_default,
+            is_cancel,
+            tint: None,
+            spec: None,
+        };
+        let dialog = quadraui::Dialog {
+            id: WidgetId::new("d"),
+            title: StyledText::plain("Dialog"),
+            body: Vec::new(),
+            buttons: vec![button("cancel", false, true), button("ok", true, false)],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        };
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 80, 24);
+        driver.render();
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine.open_layout_dialog(
+                dialog,
+                content,
+                DialogContentSize {
+                    width: Some(40.0),
+                    height: Some(6.0),
+                },
+                backend,
+            );
+        }
+        driver.render();
+
+        let press = |driver: &mut TuiDriver<MinimalLogic>, shift: bool| {
+            driver.dispatch(UiEvent::KeyPressed {
+                key: Key::Named(NamedKey::Tab),
+                modifiers: Modifiers {
+                    shift,
+                    ..Modifiers::default()
+                },
+                repeat: false,
+            });
+            driver.render();
+            driver.backend().focus_tree().focused_id().copied()
+        };
+
+        let order: Vec<Option<WidgetId>> = (0..12).map(|_| press(&mut driver, false)).collect();
+        let into_form = order
+            .iter()
+            .position(|id| *id == Some(WidgetId::new("form")))
+            .unwrap_or_else(|| panic!("Tab never reached the form: {order:?}"));
+        assert!(
+            order[into_form..].contains(&Some(WidgetId::new("cancel"))),
+            "Tab past the form's last field must reach the dialog's buttons: {order:?}"
+        );
+        assert!(
+            !order.contains(&Some(WidgetId::new("go"))),
+            "Tab must stay inside the modal: {order:?}"
+        );
+
+        // Shift-Tab from a button walks back into the form and out of it
+        // past its first field, onto the buttons again.
+        let back: Vec<Option<WidgetId>> = (0..12).map(|_| press(&mut driver, true)).collect();
+        let into_form = back
+            .iter()
+            .position(|id| *id == Some(WidgetId::new("form")))
+            .unwrap_or_else(|| panic!("Shift-Tab never reached the form: {back:?}"));
+        assert!(
+            back[into_form..]
+                .iter()
+                .any(|id| *id == Some(WidgetId::new("ok")) || *id == Some(WidgetId::new("cancel"))),
+            "Shift-Tab past the form's first field must reach the dialog's buttons: {back:?}"
         );
     }
 
