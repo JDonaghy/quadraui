@@ -87,15 +87,10 @@ impl LayoutContent {
     /// keyboard focus can be seeded onto one of those when the subtree
     /// itself has no focusable leaf at all.
     ///
-    /// `surface_bg` is the colour the overlay's own chrome already filled
-    /// `area` with (a dialog's `Theme::surface_bg`, a float's
-    /// `Float::bg.unwrap_or(Theme::surface_bg)`) — pushed as `Theme::background`
-    /// for this one paint so a leaf that fills its own background from
-    /// that token (`TextDisplay`, an `Icon`-variant `Button`, …) blends
-    /// into the surface underneath it instead of painting the *page's*
-    /// background colour over it. Restored once the subtree has painted,
-    /// so a sibling overlay or the main tree still reads the page's own
-    /// `Theme::background`.
+    /// `surface_bg` is the colour the overlay's chrome already filled `area`
+    /// with; it is pushed as `Theme::background` while the subtree paints, so
+    /// a leaf filling from that token (`TextDisplay`, …) blends into the
+    /// surface rather than the page. The page theme is restored afterwards.
     ///
     /// Returns the id, area and widget of a just-seeded
     /// [`quadraui::FocusSpec::Children`] leaf (a `Form`'s fields), for the
@@ -2356,13 +2351,8 @@ impl InteractionEngine {
                     let theme = backend.theme();
                     backend.draw_dyn(layout.bounds, float, &());
                     if let Some(FloatContent::Layout(content)) = content {
-                        // A transparent float paints no fill of its own
-                        // (`Float::transparent` wins over `Float::bg`), so its
-                        // content still sits over whatever the main tree already
-                        // painted there, which already reads `Theme::background`
-                        // as normal — leave the content's own background token
-                        // untouched in that case rather than forcing it to the
-                        // surface colour this overlay never drew.
+                        // A transparent float paints no fill of its own, so its
+                        // content keeps the page's `Theme::background`.
                         let surface_bg = if float.transparent {
                             theme.background
                         } else {
