@@ -347,6 +347,7 @@ def test_a_sized_node_and_its_children_are_findable_by_id():
     view = lambda: Column(Text("Count: 0", id="count"), Row(Button("+", id="inc"), size="content"))  # noqa: E731
     h = harness(App(30, 5, view=view))
     assert "Count: 0" in h.find(id="count").text
+    assert h.find(id="inc").role == "button"
 
 
 # --- clickable `Column`/`Row` (`id=`/`on_click=`) ------------------------------
