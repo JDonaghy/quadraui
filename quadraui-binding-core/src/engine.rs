@@ -261,23 +261,11 @@ impl LayoutContent {
     }
 }
 
-/// Seeds a freshly whole-widget-focused leaf's own first child as
-/// focused too, when `id` names a [`quadraui::FocusSpec::Children`] leaf
-/// (a `Form`'s fields, say) rather than a plain [`quadraui::FocusSpec::Stop`]
-/// one. Without this, [`LayoutContent::render`]'s own focus seed lands
-/// keyboard focus on the leaf as a whole but leaves the leaf with no
-/// child of its own focused, so a character typed right after the
-/// overlay opens has nowhere to land until a real Tab press walks the
-/// leaf's children — see [`keeps_tab_key_while_focused`]'s doc for that
-/// walk. Run by delivering a synthetic forward-Tab [`RoutedEvent`] into
-/// the leaf's own [`DynWidget::handle`], the same state change a real
-/// first Tab landing on it with nothing of its own focused yet would
-/// make (`Form::handle`'s own [`FormEvent::FocusChanged`] arm, for
-/// instance) — not a bespoke one. The resulting action is discarded:
-/// this runs during paint, with no [`EventSink`] to hand it to, and
-/// entering a leaf that has just gained focus is not itself a
-/// user-visible event. A no-op for a `FocusSpec::Stop` leaf (nothing of
-/// its own to enter) or one `hits` has no record of.
+/// Focuses the first child of a just-focused [`quadraui::FocusSpec::Children`]
+/// leaf (a `Form`'s fields), so a key typed right after an overlay opens
+/// has a field to land in. Delivers the same synthetic forward Tab a real
+/// first Tab into the leaf would, and discards the resulting action: this
+/// runs during paint, with no [`EventSink`]. A no-op for any other leaf.
 fn enter_first_child_stop(hits: &[PaintedHit], id: WidgetId, backend: &mut dyn Backend) {
     let Some((area, widget)) = dyn_widget_hit(hits, id) else {
         return;
