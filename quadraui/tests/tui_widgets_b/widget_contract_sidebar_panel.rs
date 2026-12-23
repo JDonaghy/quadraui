@@ -14,6 +14,16 @@
 //! painting a `"sidebar_panel"` layout node) in that crate's engine
 //! tests; all three resolve a click on a header button to the same
 //! `UiEvent::Toolbar(toolbar_id, ButtonClicked { .. })`.
+//!
+//! ## Exception: the cascading style context
+//!
+//! The `style_context` module at the bottom is the one deliberate
+//! exception — see `widget_contract_toolbar.rs`'s own module doc for
+//! why: `Backend::draw_dyn` always builds `PaintEnv::new` with the empty
+//! default `StyleContext`, and there is no `AppLogic`/`FrameTree` hook
+//! to attach a non-empty one to a pushed `Surface::Widget`. Painting
+//! carries no click/key dispatch of its own, so there is no routing step
+//! to skip here either.
 
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{
@@ -186,4 +196,112 @@ fn a_mouse_click_on_the_first_header_button_matches_the_parity_event() {
     let mut driver = TuiDriver::new(SidebarPanelApp::new(), COLS, ROWS);
     click_label(&mut driver, "Refresh");
     assert_eq!(driver.app().toolbar_events(), vec![&clicked("refresh")]);
+}
+
+// ── Cascading style context (#3731) ─────────────────────────────────────────
+
+mod style_context {
+    use quadraui::tui::{ratatui_color, BufferCellSurface};
+    use quadraui::{
+        Color, PaintEnv, Primitive, Rect, SidebarPanel, SidebarPanelLayout, Style, StyleContext,
+        Theme, Toolbar, WidgetId,
+    };
+
+    use super::action;
+
+    const AREA: Rect = Rect::new(0.0, 0.0, 20.0, 1.0);
+
+    fn one_button_panel() -> SidebarPanel {
+        SidebarPanel {
+            id: WidgetId::new("sidebar:ctx"),
+            toolbar: Some(
+                Toolbar::new(WidgetId::new("sidebar:ctx:toolbar"))
+                    .with_buttons(vec![action("a", "A", true)]),
+            ),
+            toolbar_height: Some(1.0),
+        }
+    }
+
+    fn layout(panel: &SidebarPanel) -> SidebarPanelLayout {
+        Primitive::layout(panel, &quadraui::LayoutCtx::new(1.0, 1.0, false), AREA)
+    }
+
+    fn paint(panel: &SidebarPanel, env: &PaintEnv) -> ratatui::buffer::Buffer {
+        let cell_area = ratatui::layout::Rect::new(
+            AREA.x as u16,
+            AREA.y as u16,
+            AREA.width as u16,
+            AREA.height as u16,
+        );
+        let mut buf = ratatui::buffer::Buffer::empty(cell_area);
+        Primitive::paint_cells(
+            panel,
+            &layout(panel),
+            &mut BufferCellSurface::new(&mut buf),
+            env,
+        );
+        buf
+    }
+
+    /// The header is a [`Toolbar`] embedded with no explicit [`Toolbar::bg`]
+    /// of its own, so it reads its default background/foreground from the
+    /// panel's own ambient [`StyleContext`] exactly as a standalone
+    /// `Toolbar` does — the header-paint path delegates straight through
+    /// to `Toolbar::paint_cells`, forwarding `PaintEnv` (and its
+    /// `style_context`) unchanged.
+    #[test]
+    fn the_header_toolbar_reads_its_default_colours_from_the_panel_context() {
+        let style = Style::default();
+        let theme = Theme::default();
+        let tint = Color::rgb(60, 70, 80);
+        let panel = one_button_panel();
+
+        let ctx = StyleContext::default().with_surface(tint);
+        let buf = paint(
+            &panel,
+            &PaintEnv::new(&theme, &style).with_style_context(ctx),
+        );
+
+        // A cell past the header's lone button, inside the toolbar's own
+        // blank background fill.
+        assert_eq!(buf[(15u16, 0u16)].bg, ratatui_color(tint));
+    }
+
+    /// A header `Toolbar` with its own explicit `bg` keeps it regardless
+    /// of the panel's ambient context.
+    #[test]
+    fn an_explicit_header_bg_still_wins_over_the_panel_context() {
+        let style = Style::default();
+        let theme = Theme::default();
+        let explicit_bg = Color::rgb(5, 5, 5);
+        let mut panel = one_button_panel();
+        if let Some(bar) = &mut panel.toolbar {
+            bar.bg = Some(explicit_bg);
+        }
+
+        let ctx = StyleContext::default().with_surface(Color::rgb(200, 10, 10));
+        let with_context = paint(
+            &panel,
+            &PaintEnv::new(&theme, &style).with_style_context(ctx),
+        );
+        let without_context = paint(&panel, &PaintEnv::new(&theme, &style));
+
+        assert_eq!(
+            with_context, without_context,
+            "an explicit header Toolbar::bg must not be overridden by the panel's context"
+        );
+    }
+
+    /// The empty `StyleContext` every call site starts from leaves the
+    /// header painted exactly as it was before this feature existed.
+    #[test]
+    fn the_empty_style_context_paints_the_header_at_its_theme_default() {
+        let style = Style::default();
+        let theme = Theme::default();
+        let panel = one_button_panel();
+
+        let buf = paint(&panel, &PaintEnv::new(&theme, &style));
+
+        assert_eq!(buf[(15u16, 0u16)].bg, ratatui_color(theme.header_bg));
+    }
 }

@@ -147,6 +147,32 @@ fn cell_area(rect: Rect) -> ratatui::layout::Rect {
     }
 }
 
+/// `env`'s own [`crate::PaintEnv::theme`], with
+/// [`crate::theme::Theme::header_bg`]/[`crate::theme::Theme::foreground`]
+/// overridden by `env`'s cascading [`crate::style::StyleContext::surface`]/
+/// [`crate::style::StyleContext::fg`], when set. `bar_bg`/`fg` throughout
+/// [`super::native_surface_paint`] and [`super::cell_paint`] are both
+/// derived from one `theme: &Theme` argument via `bar.bg.unwrap_or(theme
+/// .header_bg)`/`theme.foreground` — overriding the two fields once here,
+/// before either painter runs, reaches every one of their call sites
+/// without threading the context through each signature. An env carrying
+/// the empty context (every call site that never sets one) returns
+/// `*env.theme()` unchanged, so a bar with no ancestor context paints
+/// exactly as before this function existed; a bar with its own explicit
+/// [`Toolbar::bg`] still wins outright, since that field is read from
+/// `bar.bg` first and only falls through to `theme.header_bg` — the
+/// context-overridden copy included — when `bar.bg` is `None`.
+fn theme_for_context(env: &crate::PaintEnv) -> crate::theme::Theme {
+    let mut theme = *env.theme();
+    if let Some(surface) = env.style_context.surface {
+        theme.header_bg = surface;
+    }
+    if let Some(fg) = env.style_context.fg {
+        theme.foreground = fg;
+    }
+    theme
+}
+
 impl Primitive for Toolbar {
     type Layout = ToolbarPrimitiveLayout;
     type Event = ToolbarEvent;
@@ -368,7 +394,8 @@ impl Primitive for Toolbar {
         surface: &mut dyn crate::paint_surface::PaintSurface,
         env: &crate::PaintEnv,
     ) {
-        let theme = env.theme();
+        let theme = theme_for_context(env);
+        let theme = &theme;
         let style = env.style();
         #[cfg(any(
             feature = "gtk",
@@ -419,7 +446,8 @@ impl Primitive for Toolbar {
         cells: &mut dyn crate::CellSurface,
         env: &crate::PaintEnv,
     ) {
-        let theme = env.theme();
+        let theme = theme_for_context(env);
+        let theme = &theme;
         let area = crate::tui::backend::q_rect_to_ratatui(layout.area);
         let options = self.layout_options();
         let (hovered, pressed) = self.interaction_ids(layout, env);
