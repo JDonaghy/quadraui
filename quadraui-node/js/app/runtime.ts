@@ -38,7 +38,15 @@
 // waiting on its own fallback poll.
 
 import type { Node, Renderable, ComponentLike } from "./nodes";
-import type { RenderCtx, WidgetState, RunnableApp, RunHandle } from "../index";
+import type {
+  RenderCtx,
+  WidgetState,
+  RunnableApp,
+  RunHandle,
+  QuiApp,
+  QuiAppActions,
+  QuiShellControl,
+} from "../index";
 import type { Poller, ReboundPrototypes, Watcher } from "./hotReload";
 
 import { _setCurrentMenuViews } from "./nodes";
@@ -53,13 +61,26 @@ type Registry = Record<string, Record<string, AnyCallback>>;
 // `App` drives one `NativeApp` -- render/handle/tick registration, the
 // live-run surface (`startTui`/`startNative`/`step`/`stopLive`), and the
 // two companion handles (`NativeAppActions`, `NativeAppWaker`) a callback
-// reaches for dialogs/toasts and cross-thread wakes. This file names only
-// that shape, never the napi-generated `QuiApp` class directly, so it runs
-// unmodified against any implementation of it -- `@quadraui/node`'s own
-// napi binding today (wired in by `./index.ts`'s `setNativeAppFactory`
-// call), a hand-written stub in a test, or (per
-// `quadraui/docs/WEB_GATEWAY_PROPOSAL.md` §6.3) a future
-// `quadraui-wasm` facade.
+// reaches for dialogs/toasts and cross-thread wakes. Every call this file
+// itself makes goes through that narrow shape, never the napi-generated
+// `QuiApp` class directly, so `App`'s own internals run unmodified against
+// any implementation of it -- `@quadraui/node`'s own napi binding today
+// (wired in by `./index.ts`'s `setNativeAppFactory` call), a hand-written
+// stub in a test, or (per `quadraui/docs/WEB_GATEWAY_PROPOSAL.md` §6.3) a
+// future `quadraui-wasm` facade.
+//
+// `App`'s own public `qui`/`actions`/`shell` fields are the one exception:
+// they keep the full `QuiApp`/`QuiAppActions`/`QuiShellControl` napi types
+// (imported `type`-only above, so importing this module never loads the
+// addon) rather than these narrower interfaces, so an existing caller that
+// reaches past `App` for a method this seam doesn't name (`qui.setFocus`,
+// `qui.cellColors`, ...) keeps compiling. The one `as QuiApp` cast in the
+// constructor is the seam's only unchecked point: a stub registered through
+// `setNativeAppFactory` only has to satisfy `NativeApp`, not the full napi
+// surface, so a test (or a future `quadraui-wasm` facade) backing `App`
+// with one must stick to calling this file's own methods on `qui`/
+// `actions`/`shell`, never one of the extra napi-only ones a real binding
+// adds past this seam.
 
 /** Exactly the methods `App` calls on the app it wraps. */
 export interface NativeApp {
@@ -124,9 +145,10 @@ export interface NativeShellControl {
 /**
  * Builds a {@link NativeApp} and supplies the two app-less native calls
  * `App` needs alongside it (`getCurrentCtx`, and a wake-driven `run` loop
- * sized for this implementation's own input-polling story). Registered
- * once via {@link setNativeAppFactory} -- `App`'s constructor throws if
- * none has been.
+ * sized for this implementation's own input-polling story). Registered via
+ * {@link setNativeAppFactory}, or (see {@link defaultNativeAppFactory})
+ * built lazily from the napi binding the first time an `App`'s constructor
+ * needs one and none has been registered yet.
  */
 export interface NativeAppFactory {
   createApp(width: number, height: number, shellConfig?: Record<string, unknown>): NativeApp;
@@ -154,11 +176,41 @@ export function setNativeAppFactory(factory: NativeAppFactory): void {
   nativeAppFactory = factory;
 }
 
+/**
+ * The {@link NativeAppFactory} `requireNativeAppFactory` falls back to when
+ * nothing has called {@link setNativeAppFactory} yet -- the napi binding,
+ * loaded with a lazy `require("../index")` rather than a static import, so
+ * importing this module (directly, bypassing `./index.ts`) never loads the
+ * addon on its own; only actually constructing an `App`/`ShellApp` with no
+ * factory registered does. Mirrors `./index.ts`'s own `setNativeAppFactory`
+ * call exactly -- that module's static import just reaches the same
+ * binding eagerly, as a side effect of being imported at all, instead of
+ * this lazily. Same dynamic-`require` pattern as `./nodes.ts`'s own
+ * `chatApply`.
+ */
+function defaultNativeAppFactory(): NativeAppFactory {
+  const native = require("../index") as typeof import("../index");
+  return {
+    createApp: (width, height, shellConfig) => new native.QuiApp(width, height, shellConfig),
+    getCurrentCtx: native.getCurrentCtx,
+    run: native.run,
+    nativeInputPollMs: native.NATIVE_INPUT_POLL_MS,
+  };
+}
+
+/**
+ * Returns whichever {@link NativeAppFactory} `new App(...)`/`new
+ * ShellApp(...)` builds on: whatever {@link setNativeAppFactory} last
+ * registered, or (the first time none has been) {@link
+ * defaultNativeAppFactory}'s napi binding -- so a plain `new App(...)`, with
+ * no `@quadraui/node/app` import in sight, keeps working exactly like it did
+ * before this seam existed. A `setNativeAppFactory` call made before this
+ * runs first (a test, or a future `quadraui-wasm` facade's own entry point)
+ * still wins, and the addon is never loaded in that case.
+ */
 function requireNativeAppFactory(): NativeAppFactory {
   if (nativeAppFactory === null) {
-    throw new Error(
-      'no native app factory registered -- import "@quadraui/node/app" (which registers the napi binding) before constructing an App, or call setNativeAppFactory() with a stub/alternate implementation first',
-    );
+    nativeAppFactory = defaultNativeAppFactory();
   }
   return nativeAppFactory;
 }
@@ -884,17 +936,26 @@ export interface HotReloadOptions {
  * trees carried on their last render rather than a hand-written `handle`.
  */
 export class App {
-  qui: NativeApp;
   /**
-   * A {@link NativeAppActions} handle, shared with every render/event/tick
+   * The app this wraps. Typed as the full napi {@link QuiApp} (not the
+   * narrower {@link NativeApp} this file's own internals drive it
+   * through -- see "The native app seam" above) so existing code reaching
+   * past `App` for a method this seam doesn't name (`qui.setFocus`,
+   * `qui.cellColors`, `qui.queueDialogEvents`, ...) keeps compiling.
+   */
+  qui: QuiApp;
+  /**
+   * A {@link QuiAppActions} handle, shared with every render/event/tick
    * callback -- the sanctioned way to open a dialog/toast/context menu/...
    * from inside one instead of calling the matching `qui` method directly
    * (that would raise `ReentrantCallError` mid-dispatch); see
    * `../index.ts`'s own facade doc for the full restricted-method list.
    * `confirm`/`alert` queue through this rather than `qui` for exactly
-   * that reason.
+   * that reason. Typed as the full napi type for the same reason {@link qui}
+   * is, even though this file's own internals only ever call the
+   * {@link NativeAppActions} subset of it.
    */
-  actions: NativeAppActions;
+  actions: QuiAppActions;
   /**
    * The id -> {eventName: callback} registry the most recent render built
    * -- leading-underscore, not actually private: an own test (or a REPL
@@ -943,9 +1004,10 @@ export class App {
    * Changes the shell from app code: show/hide/toggle the sidebar and bottom
    * panel, switch the sidebar panel or bottom-panel tab. Present on a
    * {@link ShellApp}; every call only queues, so it is safe from any callback,
-   * and takes effect at the shell's next event or tick.
+   * and takes effect at the shell's next event or tick. Typed as the full
+   * napi {@link QuiShellControl}, for the same reason {@link qui} is.
    */
-  shell?: NativeShellControl;
+  shell?: QuiShellControl;
   /** Wire of the shell regions staged by the latest main render, handed to the native side right after it. */
   private _sidebarWire: unknown = null;
   private _bottomPanelWire: unknown = null;
@@ -995,7 +1057,13 @@ export class App {
     this._tickIntervalMs = Math.max(options.tickInterval ?? DEFAULT_TICK_INTERVAL, 0) * 1000;
     this._quitKeys = options.quitKeys ?? true;
     this._native = requireNativeAppFactory();
-    this.qui = this._native.createApp(width, rows, options.shell?.config);
+    // Only this file's own `NativeApp` seam is guaranteed by
+    // `NativeAppFactory.createApp` -- a stub registered through
+    // `setNativeAppFactory` satisfies no more than that. The cast to the
+    // full napi `QuiApp` type is this seam's one unchecked point; see "The
+    // native app seam" above for why `qui`'s own declared type is the
+    // wider one regardless.
+    this.qui = this._native.createApp(width, rows, options.shell?.config) as QuiApp;
     if (options.shell?.onShellEvent !== undefined) {
       const onShellEvent = options.shell.onShellEvent;
       this.qui.setOnShellEvent((event: unknown) => onShellEvent(event));
@@ -2119,7 +2187,7 @@ export class App {
  * and `runTui()`/`runNative()` apply as on a plain `App`.
  */
 export class ShellApp extends App {
-  declare shell: NativeShellControl;
+  declare shell: QuiShellControl;
 
   constructor(options: AppOptions & { shell: ShellOptions });
   constructor(width: number, height: number, options: AppOptions & { shell: ShellOptions });
