@@ -5880,6 +5880,45 @@ fn modal_occlusion_q_exits() {
     assert!(driver.exited());
 }
 
+/// Opening the dialog dims the viewport behind it: `pod-00` (the top row,
+/// well above the centred dialog's own box) keeps its glyph and
+/// foreground but its background darkens — the TUI cell-grid degrade of
+/// the shared modal scrim every `Dialog`-backed overlay paints.
+#[test]
+fn modal_occlusion_open_dialog_dims_the_row_behind_it() {
+    let mut driver = TuiDriver::new(ModalOcclusionDemo::new(), 100, 30);
+    let (rx, ry) = driver
+        .find("pod-00")
+        .unwrap_or_else(|| panic!("'pod-00' row should be painted:\n{}", driver.screen()));
+    let before = driver
+        .style_at(rx as u16, ry as u16)
+        .expect("pod-00 row cell should be on screen");
+
+    let (ox, oy) = driver
+        .find("Open dialog")
+        .unwrap_or_else(|| panic!("'Open dialog' row should be painted:\n{}", driver.screen()));
+    driver.click(ox, oy);
+    assert!(driver.screen_contains("Confirm delete"));
+
+    let (rx2, ry2) = driver
+        .find("pod-00")
+        .unwrap_or_else(|| panic!("'pod-00' row should still be painted:\n{}", driver.screen()));
+    let after = driver
+        .style_at(rx2 as u16, ry2 as u16)
+        .expect("pod-00 row cell should be on screen");
+
+    assert_eq!(
+        before.fg, after.fg,
+        "the scrim must keep the row's foreground, only dimming its background"
+    );
+    assert_ne!(
+        before.bg,
+        after.bg,
+        "the row behind the open dialog should be dimmed by the scrim:\n{}",
+        driver.screen()
+    );
+}
+
 // ─── ChatDemo: Chat submit round-trip ─────────────────────────────
 //
 // `ChatDemo` owns a `Chat`; typing goes through the chat's shared
