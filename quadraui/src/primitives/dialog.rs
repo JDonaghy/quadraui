@@ -5,7 +5,14 @@
 //! A `Dialog` is a modal overlay with a fixed layout: title row + body
 //! text + bottom-right-aligned button row. Backends render it as a
 //! centered overlay box; modal-vs-base hit precedence is arbitrated by
-//! [`crate::ModalStack`], not by this primitive.
+//! [`crate::ModalStack`], not by this primitive. [`Primitive::paint`]/
+//! [`Primitive::paint_cells`] dim the whole viewport the box is centred
+//! in with a translucent scrim before painting the box itself, so the
+//! window behind it reads as inactive — the one painter every
+//! `Dialog`-backed overlay shares (`MessageDialog`, `FormDialog`, and a
+//! binding's own layout-dialog overlay all delegate their own paint to
+//! this one), so the scrim covers every one of them with no per-overlay
+//! copy.
 //!
 //! # Backend contract
 //!
