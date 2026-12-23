@@ -78,6 +78,7 @@ import type {
   ToolbarOrientation,
   ToolbarOverflow,
   Toolbar as ToolbarDescriptor,
+  ToolbarVAlign,
   TreeRow as TreeRowDescriptor,
   TreeStyle,
   TreeTableControllerNode as TreeTableControllerNodeDescriptor,
@@ -2384,6 +2385,20 @@ export interface ToolbarStripOptions extends LayoutOptions {
   onMenu?: (id: string) => void;
   /** Fires when the overflow chevron is clicked, for a toolbar with `overflow: "Menu"`. */
   onOverflow?: (id: string) => void;
+  /** Where button/label text sits within a slot taller than one text row -- give the strip a taller `size`/`min` to have a slot to position within. */
+  valign?: ToolbarVAlign;
+  /**
+   * Extra px/DIPs between an `Action`/`MenuButton`'s own highlight/focus-ring pill and the slot
+   * it occupies, on every native (GTK/macOS/Win-GUI) backend -- also grows the strip's own
+   * default height so it needn't be sized explicitly for the room. A no-op on TUI, which has no
+   * sub-cell geometry to inset into.
+   */
+  buttonPadding?: number;
+  /**
+   * Fixed px/DIP height for that same pill, independent of the slot's own height -- positioned
+   * within it per `valign`. Same native-pixel-only, no-op-on-TUI story as {@link buttonPadding}.
+   */
+  buttonHeight?: number;
 }
 
 /**
@@ -2393,7 +2408,21 @@ export interface ToolbarStripOptions extends LayoutOptions {
  * slot, this is a node, so a click reaches `onClick` and friends.
  */
 export function ToolbarStrip(buttons: ToolbarButtonDescriptor[], options: ToolbarStripOptions = {}): Node {
-  const { id = null, orientation, overflow, itemGap, focusedIndex, bg, onClick, onGroupSelect, onMenu, onOverflow } = options;
+  const {
+    id = null,
+    orientation,
+    overflow,
+    itemGap,
+    focusedIndex,
+    bg,
+    valign,
+    buttonPadding,
+    buttonHeight,
+    onClick,
+    onGroupSelect,
+    onMenu,
+    onOverflow,
+  } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = { id: nodeId, buttons };
@@ -2402,6 +2431,9 @@ export function ToolbarStrip(buttons: ToolbarButtonDescriptor[], options: Toolba
     if (itemGap !== undefined) payload.item_gap = itemGap;
     if (focusedIndex !== undefined) payload.focused_index = focusedIndex;
     if (bg !== undefined) payload.bg = bg;
+    if (valign !== undefined) payload.valign = valign;
+    if (buttonPadding !== undefined) payload.button_padding = buttonPadding;
+    if (buttonHeight !== undefined) payload.button_height = buttonHeight;
     return { id: nodeId, toolbar: payload };
   }
 
