@@ -84,7 +84,20 @@ import type {
   ValidationState,
   WidgetId,
 } from "../wire";
-import { chatApply } from "../index";
+
+/**
+ * `../index`'s own `chatApply`, required lazily (only the first time
+ * {@link ChatModel.apply} actually runs) rather than imported at the top
+ * of this module -- this file's node constructors carry no other
+ * dependency on the napi binding, and `./runtime.ts` imports this module
+ * for its types and `_setCurrentMenuViews` alone (never for `Chat`/
+ * `ChatModel`), so a static top-of-file import here would force every
+ * `runtime.ts` caller, including a stub-backed test with no napi addon
+ * loaded, through this binding too.
+ */
+function chatApply(chat: ChatDescriptor, event: ChatEvent): ChatDescriptor {
+  return (require("../index") as typeof import("../index")).chatApply(chat, event);
+}
 
 /** A row path: the index at each tree depth. */
 type TreePath = number[];

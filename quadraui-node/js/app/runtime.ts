@@ -38,15 +38,130 @@
 // waiting on its own fallback poll.
 
 import type { Node, Renderable, ComponentLike } from "./nodes";
-import type { QuiAppActions, QuiShellControl, QuiAppWaker, RenderCtx, WidgetState, RunHandle } from "../index";
+import type { RenderCtx, WidgetState, RunnableApp, RunHandle } from "../index";
 import type { Poller, ReboundPrototypes, Watcher } from "./hotReload";
 
-import { QuiApp, run, getCurrentCtx, NATIVE_INPUT_POLL_MS } from "../index";
 import { _setCurrentMenuViews } from "./nodes";
 import * as hr from "./hotReload";
+import * as host from "./host";
 
 type AnyCallback = (...args: unknown[]) => unknown;
 type Registry = Record<string, Record<string, AnyCallback>>;
+
+// ─── The native app seam ────────────────────────────────────────────────
+//
+// `App` drives one `NativeApp` -- render/handle/tick registration, the
+// live-run surface (`startTui`/`startNative`/`step`/`stopLive`), and the
+// two companion handles (`NativeAppActions`, `NativeAppWaker`) a callback
+// reaches for dialogs/toasts and cross-thread wakes. This file names only
+// that shape, never the napi-generated `QuiApp` class directly, so it runs
+// unmodified against any implementation of it -- `@quadraui/node`'s own
+// napi binding today (wired in by `./index.ts`'s `setNativeAppFactory`
+// call), a hand-written stub in a test, or (per
+// `quadraui/docs/WEB_GATEWAY_PROPOSAL.md` §6.3) a future
+// `quadraui-wasm` facade.
+
+/** Exactly the methods `App` calls on the app it wraps. */
+export interface NativeApp {
+  setOnShellEvent(callback: (event: unknown) => unknown): void;
+  setOnBottomPanelEvent(callback: (event: unknown) => unknown): void;
+  setRender(callback: () => unknown): void;
+  setSidebarRender(callback: () => unknown): void;
+  setBottomPanelRender(callback: () => unknown): void;
+  setTitleBarRender(callback: () => unknown): void;
+  setStatusBarRender(callback: () => unknown): void;
+  setHandler(handler: (event: unknown) => unknown): void;
+  setTickHandler(handler: () => unknown): void;
+  setStrict(strict: boolean): void;
+  setOnUnknownKey(callback: (info: unknown) => unknown): void;
+  actions(): NativeAppActions;
+  waker(): NativeAppWaker;
+  shellControl(): NativeShellControl;
+  screen(): string;
+  screenContains(needle: string): boolean;
+  step(): boolean;
+  run(maxSteps?: number): boolean;
+  pushEvent(descriptor: unknown): void;
+  pushKeyEvent(ch: number): void;
+  widgetState(id: string): WidgetState | null;
+  startTui(mouse?: boolean): void;
+  startNative(
+    title?: string,
+    appId?: string,
+    iconName?: string,
+    singleInstance?: boolean,
+    width?: number,
+    height?: number,
+  ): void;
+  stopLive(): boolean;
+  armWakeNotify(callback: () => void): void;
+  disarmWakeNotify(): void;
+}
+
+/** A `NativeApp.actions()` handle -- queued dialog/toast/overlay calls safe to make from inside a callback. */
+export interface NativeAppActions {
+  showOverlay(kind: string, descriptor: unknown, anchor?: unknown): string;
+  dismissOverlay(id: string): void;
+  setLayoutDialogContent(content: unknown): void;
+}
+
+/** A `NativeApp.waker()` handle -- delivers a value into the owning app's event stream from any thread. */
+export interface NativeAppWaker {
+  post(value: unknown): void;
+  postAfter(delayMs: number, value: unknown): void;
+}
+
+/** A `NativeApp.shellControl()` handle -- see `App.shell`'s own doc. */
+export interface NativeShellControl {
+  showPanel(id: string): void;
+  showBottomTab(id: string): void;
+  toggleSidebar(): void;
+  setSidebarVisible(visible: boolean): void;
+  toggleBottomPanel(): void;
+  setBottomPanelVisible(visible: boolean): void;
+}
+
+/**
+ * Builds a {@link NativeApp} and supplies the two app-less native calls
+ * `App` needs alongside it (`getCurrentCtx`, and a wake-driven `run` loop
+ * sized for this implementation's own input-polling story). Registered
+ * once via {@link setNativeAppFactory} -- `App`'s constructor throws if
+ * none has been.
+ */
+export interface NativeAppFactory {
+  createApp(width: number, height: number, shellConfig?: Record<string, unknown>): NativeApp;
+  /** See `../index.ts`'s own `getCurrentCtx` doc. */
+  getCurrentCtx(): RenderCtx | null;
+  /** See `../index.ts`'s own `run` doc. */
+  run(app: RunnableApp, fallbackIntervalMs?: number): RunHandle;
+  /** The `fallbackIntervalMs` {@link App.runNative} passes to `run` -- see `../index.ts`'s own `NATIVE_INPUT_POLL_MS` doc for why a `startNative` session needs a tighter one than `run`'s own default. */
+  nativeInputPollMs: number;
+}
+
+let nativeAppFactory: NativeAppFactory | null = null;
+
+/**
+ * Registers the implementation every later `new App(...)`/`new ShellApp(...)`
+ * call builds on. `@quadraui/node/app`'s own entry point (`./index.ts`) calls
+ * this with the napi binding the moment it's imported, so a plain
+ * `new App(...)` keeps working exactly as before; a test (or a future
+ * `quadraui-wasm` facade) that imports this module directly, bypassing that
+ * entry point, calls this itself with a stub/alternate implementation
+ * instead -- with no napi addon ever loaded. Replaces whatever was
+ * registered before.
+ */
+export function setNativeAppFactory(factory: NativeAppFactory): void {
+  nativeAppFactory = factory;
+}
+
+function requireNativeAppFactory(): NativeAppFactory {
+  if (nativeAppFactory === null) {
+    throw new Error(
+      'no native app factory registered -- import "@quadraui/node/app" (which registers the napi binding) before constructing an App, or call setNativeAppFactory() with a stub/alternate implementation first',
+    );
+  }
+  return nativeAppFactory;
+}
 
 /** Whether `value` is a promise (or any other thenable) -- the signal `App._invokeCallback`/`progress` use to tell an `async` callback's return value apart from a plain one. */
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
@@ -98,8 +213,9 @@ function raceAgainstTimeout(promises: ReadonlyArray<Promise<unknown>>, timeoutMs
  * returned `report` is what a `"message"` handler for that worker (or any
  * other source of frequent values already running on this event loop)
  * calls; it still coalesces a burst of same-tick calls to the last one,
- * delivering through `setImmediate` -- the next turn of the event loop,
- * same granularity `quadraui-py`'s own `call_soon_threadsafe` delivers at.
+ * delivering through `host.scheduleImmediate` -- the next turn of the
+ * event loop, same granularity `quadraui-py`'s own `call_soon_threadsafe`
+ * delivers at.
  *
  * `cb` may itself be `async`; a rejection it raises is reported to
  * `console.error` rather than propagated (there is nothing left on the
@@ -108,7 +224,7 @@ function raceAgainstTimeout(promises: ReadonlyArray<Promise<unknown>>, timeoutMs
  * `runTui()`/`runNative()` session re-steps and renders the value `cb`
  * just applied.
  */
-export function progress<T>(waker: QuiAppWaker, cb: (value: T) => unknown): (value: T) => void {
+export function progress<T>(waker: NativeAppWaker, cb: (value: T) => unknown): (value: T) => void {
   let pending: { value: T } | null = null;
   let scheduled = false;
 
@@ -134,7 +250,7 @@ export function progress<T>(waker: QuiAppWaker, cb: (value: T) => unknown): (val
       return;
     }
     scheduled = true;
-    setImmediate(deliver);
+    host.scheduleImmediate(deliver);
   };
 }
 type ComponentStates = Map<unknown, Record<string, unknown>>;
@@ -763,21 +879,22 @@ export interface HotReloadOptions {
 }
 
 /**
- * A `QuiApp` driven by a `view()` callback returning `Node`/`Component`
- * trees, with events dispatched to the `on*` callbacks those trees
- * carried on their last render rather than a hand-written `handle`.
+ * A {@link NativeApp} driven by a `view()` callback returning `Node`/
+ * `Component` trees, with events dispatched to the `on*` callbacks those
+ * trees carried on their last render rather than a hand-written `handle`.
  */
 export class App {
-  qui: InstanceType<typeof QuiApp>;
+  qui: NativeApp;
   /**
-   * A `QuiAppActions` handle, shared with every render/event/tick callback
-   * -- the sanctioned way to open a dialog/toast/context menu/... from
-   * inside one instead of calling the matching `qui` method directly (that
-   * would raise `ReentrantCallError` mid-dispatch); see `../index.ts`'s own
-   * facade doc for the full restricted-method list. `confirm`/`alert` queue
-   * through this rather than `qui` for exactly that reason.
+   * A {@link NativeAppActions} handle, shared with every render/event/tick
+   * callback -- the sanctioned way to open a dialog/toast/context menu/...
+   * from inside one instead of calling the matching `qui` method directly
+   * (that would raise `ReentrantCallError` mid-dispatch); see
+   * `../index.ts`'s own facade doc for the full restricted-method list.
+   * `confirm`/`alert` queue through this rather than `qui` for exactly
+   * that reason.
    */
-  actions: QuiAppActions;
+  actions: NativeAppActions;
   /**
    * The id -> {eventName: callback} registry the most recent render built
    * -- leading-underscore, not actually private: an own test (or a REPL
@@ -828,7 +945,7 @@ export class App {
    * {@link ShellApp}; every call only queues, so it is safe from any callback,
    * and takes effect at the shell's next event or tick.
    */
-  shell?: QuiShellControl;
+  shell?: NativeShellControl;
   /** Wire of the shell regions staged by the latest main render, handed to the native side right after it. */
   private _sidebarWire: unknown = null;
   private _bottomPanelWire: unknown = null;
@@ -850,7 +967,9 @@ export class App {
   private _quitRequested = false;
   private _dispatching = false;
   private _live = false;
-  private _quitWaker: QuiAppWaker;
+  private _quitWaker: NativeAppWaker;
+  /** The {@link NativeAppFactory} this app was built from -- `_renderOnce`'s own `getCurrentCtx` call and `runTui`/`runNative`'s own `run` call go through this rather than a module-level import, so this file depends on no concrete implementation at all. */
+  private _native: NativeAppFactory;
   private _watcher: Watcher | null = null;
   private _poller: Poller | null = null;
   private _onReload: ((app: App) => void) | undefined;
@@ -875,7 +994,8 @@ export class App {
     this._onTick = options.onTick;
     this._tickIntervalMs = Math.max(options.tickInterval ?? DEFAULT_TICK_INTERVAL, 0) * 1000;
     this._quitKeys = options.quitKeys ?? true;
-    this.qui = new QuiApp(width, rows, options.shell?.config);
+    this._native = requireNativeAppFactory();
+    this.qui = this._native.createApp(width, rows, options.shell?.config);
     if (options.shell?.onShellEvent !== undefined) {
       const onShellEvent = options.shell.onShellEvent;
       this.qui.setOnShellEvent((event: unknown) => onShellEvent(event));
@@ -1351,7 +1471,7 @@ export class App {
       // `qui.setRender(() => this._render())`, so the cast below is safe
       // -- see `RenderCtx`'s own doc (`../index.ts`) for the staleness
       // contract past that point.
-      const ctx = getCurrentCtx() as RenderCtx;
+      const ctx = this._native.getCurrentCtx() as RenderCtx;
       _setCurrentMenuViews(this._menuViews);
       try {
         wire = walk(this._view(ctx), [], registry, this._componentStates, newStates, migrate);
@@ -1938,23 +2058,24 @@ export class App {
   }
 
   /**
-   * Starts a real-terminal session and drives it wake-driven via
-   * `../index.ts`'s own `run` helper, returning the stop handle it returns.
-   * Non-blocking, unlike `quadraui-py`'s own `run_tui` -- Node's run loop is
-   * cooperative, not something a library call should block synchronously
-   * on; the caller's own script keeps running (and the process stays
-   * alive) for as long as `run`'s wake-driven loop has work, until the
-   * handler quits the app or the returned handle's `stop()` is called.
+   * Starts a real-terminal session and drives it wake-driven via this
+   * app's own {@link NativeAppFactory}'s `run` helper, returning the stop
+   * handle it returns. Non-blocking, unlike `quadraui-py`'s own `run_tui`
+   * -- Node's run loop is cooperative, not something a library call
+   * should block synchronously on; the caller's own script keeps running
+   * (and the process stays alive) for as long as `run`'s wake-driven loop
+   * has work, until the handler quits the app or the returned handle's
+   * `stop()` is called.
    */
   runTui(mouse?: boolean): RunHandle {
     this.startTui(mouse);
-    return run(this);
+    return this._native.run(this);
   }
 
   /**
    * `runTui`'s `startNative` counterpart -- same non-blocking, wake-driven
-   * loop, but polled at {@link NATIVE_INPUT_POLL_MS} since native input
-   * arrives only on that fallback timer. `width`/`height` are
+   * loop, but polled at {@link NativeAppFactory.nativeInputPollMs} since
+   * native input arrives only on that fallback timer. `width`/`height` are
    * {@link startNative}'s initial window size.
    */
   runNative(
@@ -1966,7 +2087,7 @@ export class App {
     height?: number,
   ): RunHandle {
     this.startNative(title, appId, iconName, singleInstance, width, height);
-    return run(this, NATIVE_INPUT_POLL_MS);
+    return this._native.run(this, this._native.nativeInputPollMs);
   }
 
   /**
@@ -1998,7 +2119,7 @@ export class App {
  * and `runTui()`/`runNative()` apply as on a plain `App`.
  */
 export class ShellApp extends App {
-  declare shell: QuiShellControl;
+  declare shell: NativeShellControl;
 
   constructor(options: AppOptions & { shell: ShellOptions });
   constructor(width: number, height: number, options: AppOptions & { shell: ShellOptions });

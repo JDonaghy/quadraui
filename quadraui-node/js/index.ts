@@ -16,6 +16,7 @@
 declare function require(id: string): unknown;
 
 import type { Chat, ChatEvent } from "./wire";
+import * as host from "./app/host";
 
 type NativeModule = typeof import("../index.js");
 
@@ -57,9 +58,9 @@ type NativeModule = typeof import("../index.js");
  * dedicated GTK smoke job later in the same workflow leaves it unset.
  */
 function loadNative(): NativeModule {
-  const disableGtk = process.env.QUADRAUI_DISABLE_GTK;
+  const disableGtk = host.getEnv("QUADRAUI_DISABLE_GTK");
   const gtkDisabled = disableGtk !== undefined && disableGtk !== "" && disableGtk !== "0";
-  if (!gtkDisabled && process.platform === "linux" && process.arch === "x64") {
+  if (!gtkDisabled && host.platform() === "linux" && host.arch() === "x64") {
     for (const candidate of [
       "../quadraui-node-gtk.linux-x64-gnu.node",
       "@quadraui/node-linux-x64-gnu/quadraui-node-gtk.linux-x64-gnu.node",
@@ -502,6 +503,12 @@ export function installCrashHandler(cfg: unknown): void {
  * `qlmanage`/`gio` and may touch disk, and there is no app-bound way to
  * run that off Node's event-loop thread (a napi class instance belongs to
  * its own JS environment and can't be handed to `worker_threads`).
+ *
+ * Declared `Buffer` rather than the more portable `Uint8Array` (`Buffer`
+ * is itself a `Uint8Array` subclass, so every byte-level consumer already
+ * works unchanged) because this is this package's own public return type:
+ * narrowing it would drop every `Buffer`-only method (`.toString("base64")`,
+ * ...) a caller's existing code may already use.
  */
 export async function iconForPath(
   path: string,
