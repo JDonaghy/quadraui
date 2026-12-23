@@ -2110,6 +2110,9 @@ def ToolbarStrip(
     item_gap: Optional[float] = None,
     focused_index: Optional[int] = None,
     bg: Optional[Dict[str, int]] = None,
+    valign: Optional[str] = None,
+    button_padding: Optional[float] = None,
+    button_height: Optional[float] = None,
     on_click: Optional[Callable[[str, bool], None]] = None,
     on_group_select: Optional[Callable[[str, str], None]] = None,
     on_menu: Optional[Callable[[str], None]] = None,
@@ -2132,7 +2135,18 @@ def ToolbarStrip(
     `overflow="Menu"` is clicked. `orientation` is `"Horizontal"` or
     `"Vertical"`; `overflow` is `"Clip"`, `"Wrap"` or `"Menu"`; `item_gap`
     is blank space between adjacent top-level buttons, and `bg` the strip's
-    background colour."""
+    background colour.
+
+    `valign` (`"Top"` (default), `"Center"` or `"Bottom"`) positions each
+    button's text within a slot taller than one text row -- give the
+    strip a taller `size`/`min` to have a slot to position within.
+    `button_padding` (px/DIPs on a native backend) widens the gap between
+    an `Action`/`MenuButton`'s own highlight/focus-ring pill and the slot
+    it occupies, and also grows the strip's own default height so it
+    needn't be sized explicitly for the room. `button_height` (px/DIPs)
+    fixes that pill's own height independent of the slot's, positioned
+    within it per `valign`. Both are native-pixel-only -- a no-op on the
+    TUI backend, which has no sub-cell geometry to inset into."""
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"id": node_id, "buttons": list(buttons)}
@@ -2146,6 +2160,12 @@ def ToolbarStrip(
             payload["focused_index"] = focused_index
         if bg is not None:
             payload["bg"] = bg
+        if valign is not None:
+            payload["valign"] = valign
+        if button_padding is not None:
+            payload["button_padding"] = button_padding
+        if button_height is not None:
+            payload["button_height"] = button_height
         return {"id": node_id, "toolbar": payload}
 
     callbacks = _callbacks(

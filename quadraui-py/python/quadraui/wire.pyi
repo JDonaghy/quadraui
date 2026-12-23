@@ -2165,6 +2165,8 @@ class ToggleGroupItem(TypedDict):
 class Toolbar(TypedDict):
     """Declarative description of a horizontal toolbar."""
     bg: NotRequired[Optional[Color]]  # Optional background colour.
+    button_height: NotRequired[Optional[float]]  # Fixed pixel/DIP height for a button's own highlight/focus-ring pill, independent of how tall the bar's own slot is — the shorter pill then sits within that taller slot per `Self::valign`, the same way text already does.
+    button_padding: NotRequired[float]  # Extra pixel/DIP inset between a button's own highlight/focus-ring pill and the slot it occupies, on every pixel backend (GTK, macOS, Win-GUI) — `ToolbarButton::Action`/`ToolbarButton::MenuButton` only; a `ToolbarButton::Group`'s children deliberately paint edge-to-edge (the VS Code / Finder segmented look — see `native_surface_paint::paint_group`'s own doc) and are unaffected.
     buttons: List[ToolbarButton]
     focused_group_child: NotRequired[Optional[Tuple[int, int]]]  # Group-child counterpart of `Self::focused_index`: which child of a top-level `ToolbarButton::Group` a host wants painted with the keyboard-focus highlight, in the same `(item, child)` shape as `Self::hovered_group_child`.
     focused_index: NotRequired[Optional[int]]  # Index of the keyboard-focused button within `Self::buttons`.

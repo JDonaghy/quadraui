@@ -104,6 +104,18 @@ test("a child of an exclusive group reports onGroupSelect, not onClick", () => {
   assert.deepEqual(clicked, []);
 });
 
+test("valign/buttonPadding/buttonHeight reach the wire payload and still click correctly", () => {
+  // These three are native-pixel-only (see `ToolbarStripOptions`'s own
+  // doc) and so have no visible effect on the TUI harness; this just
+  // proves they round-trip onto the wire without breaking the strip's
+  // own paint/click behaviour.
+  const seen: string[] = [];
+  const h = build((id) => seen.push(id), { valign: "Center", buttonPadding: 4, buttonHeight: 20 });
+  h.assertText("Save", "Run", "Auto");
+  h.find({ role: "toolbar" }).button("Run").click();
+  assert.deepEqual(seen, ["tb:run"]);
+});
+
 test("a strip too narrow for its buttons shows an overflow chevron that reports onOverflow", () => {
   const overflowed: string[] = [];
   const buttons = [action("tb:one", "First button"), action("tb:two", "Second button"), action("tb:three", "Third button")];

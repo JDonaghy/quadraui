@@ -241,11 +241,17 @@ impl Primitive for Toolbar {
                 }
             }
             Units::Pixels => {
-                if has_group_caption {
+                let base = if has_group_caption {
                     ctx.line_height * 2.0
                 } else {
                     ctx.line_height
-                }
+                };
+                // `button_padding`/`button_height` grow the bar's own
+                // natural height so a host that doesn't explicitly size
+                // the bar still gets the breathing room they ask for —
+                // see [`Toolbar::button_padding`]'s own doc. Pixel-only,
+                // same as the paint-time pill geometry they drive.
+                (base + 2.0 * self.button_padding).max(self.button_height.unwrap_or(0.0))
             }
         };
         crate::NaturalSize::new(Some(total.min(avail.width)), Some(row))
@@ -1422,6 +1428,52 @@ mod tests {
             Some(ctx.line_height * 2.0),
             "a captioned group reserves the extra caption line"
         );
+    }
+
+    /// `button_padding`/`button_height` grow a pixel bar's own natural
+    /// height beyond one text row, so a host that never explicitly sizes
+    /// the bar still gets the breathing room they ask for.
+    #[test]
+    fn measure_grows_pixel_height_for_button_padding_and_button_height() {
+        let plain = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![action("tb:a", "A", true)]);
+        let padded = Toolbar::new(WidgetId::new("tb"))
+            .with_buttons(vec![action("tb:a", "A", true)])
+            .with_button_padding(5.0);
+        let fixed_height = Toolbar::new(WidgetId::new("tb"))
+            .with_buttons(vec![action("tb:a", "A", true)])
+            .with_button_height(Some(40.0));
+        let ctx = LayoutCtx::new(24.0, 8.0, false);
+        let avail = Size::new(1000.0, 1000.0);
+
+        assert_eq!(
+            Primitive::measure(&plain, &ctx, avail).height,
+            Some(ctx.line_height),
+            "no button_padding/button_height: plain 1-line height"
+        );
+        assert_eq!(
+            Primitive::measure(&padded, &ctx, avail).height,
+            Some(ctx.line_height + 10.0),
+            "button_padding grows the natural height on both edges"
+        );
+        assert_eq!(
+            Primitive::measure(&fixed_height, &ctx, avail).height,
+            Some(40.0),
+            "button_height floors the natural height when taller than one row"
+        );
+    }
+
+    /// Neither field grows a *cell-grid* bar's own natural row count —
+    /// they're pixel-only (see [`Toolbar::button_padding`]'s own doc); a
+    /// terminal row is already the coarsest unit a host controls directly.
+    #[test]
+    fn measure_leaves_cell_grid_row_count_unaffected_by_button_padding_and_height() {
+        let bar = Toolbar::new(WidgetId::new("tb"))
+            .with_buttons(vec![action("tb:a", "A", true)])
+            .with_button_padding(5.0)
+            .with_button_height(Some(40.0));
+        let ctx = LayoutCtx::new(1.0, 1.0, true);
+        let avail = Size::new(1000.0, 1000.0);
+        assert_eq!(Primitive::measure(&bar, &ctx, avail).height, Some(1.0));
     }
 
     /// On a pixel surface with two full text lines of room, a captioned
