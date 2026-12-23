@@ -1,11 +1,19 @@
 # IME / composition input model — proposal
 
-> **UNIMPLEMENTED DESIGN. Nothing in this document ships (checked 2026-09-07).**
+> **§3's four `UiEvent` variants, §9's `TuiDriver::compose`, and §10's
+> `TextInput` preedit splice ship (quadraui#3663).** §6's caret-rect
+> feedback channel ships in a different shape than proposed below: no
+> `Backend::set_ime_cursor_area` method — `Interactive`/`DynWidget::
+> caret_rect` and `PaintedWidgets::painted_caret_rect` instead, since
+> `Backend` is sealed at its platform methods
+> (`tests/source_guards/backend_method_ratchet.rs`). §5's `CharTyped`
+> deprecation has **not** shipped.
 >
-> Every `UiEvent` variant, backend hook and routing rule below is a proposal.
-> `UiEvent` has no composition variants, and no backend emits one. CJK, Japanese
-> and Korean input does not work in a quadraui app today, and neither does
-> dead-key composition for accented Latin.
+> No backend emits a `Composition*` event from a real input method yet —
+> CJK, Japanese and Korean input, and dead-key composition for accented
+> Latin, still do not work in a live quadraui app. §2–§5, §7's per-backend
+> mapping table and §11's Terminal/PTY section are still proposal only;
+> the backend wiring is tracked in **#900**.
 >
 > The backend half is tracked in **#900** — read this document before starting
 > it, because the routing and the `CharTyped` interaction are settled here and
