@@ -108,6 +108,7 @@ impl LayoutContent {
         if !focused_inside {
             if let Some((id, _)) = stops.iter().chain(extra_stops).next() {
                 backend.set_focus(Some(*id));
+                enter_first_child_stop(&painted, *id, backend);
             }
         }
 
@@ -258,6 +259,50 @@ impl LayoutContent {
             None => None,
         })
     }
+}
+
+/// Seeds a freshly whole-widget-focused leaf's own first child as
+/// focused too, when `id` names a [`quadraui::FocusSpec::Children`] leaf
+/// (a `Form`'s fields, say) rather than a plain [`quadraui::FocusSpec::Stop`]
+/// one. Without this, [`LayoutContent::render`]'s own focus seed lands
+/// keyboard focus on the leaf as a whole but leaves the leaf with no
+/// child of its own focused, so a character typed right after the
+/// overlay opens has nowhere to land until a real Tab press walks the
+/// leaf's children — see [`keeps_tab_key_while_focused`]'s doc for that
+/// walk. Run by delivering a synthetic forward-Tab [`RoutedEvent`] into
+/// the leaf's own [`DynWidget::handle`], the same state change a real
+/// first Tab landing on it with nothing of its own focused yet would
+/// make (`Form::handle`'s own [`FormEvent::FocusChanged`] arm, for
+/// instance) — not a bespoke one. The resulting action is discarded:
+/// this runs during paint, with no [`EventSink`] to hand it to, and
+/// entering a leaf that has just gained focus is not itself a
+/// user-visible event. A no-op for a `FocusSpec::Stop` leaf (nothing of
+/// its own to enter) or one `hits` has no record of.
+fn enter_first_child_stop(hits: &[PaintedHit], id: WidgetId, backend: &mut dyn Backend) {
+    let Some((area, widget)) = dyn_widget_hit(hits, id) else {
+        return;
+    };
+    if !matches!(widget.focus(), quadraui::FocusSpec::Children(stops) if !stops.is_empty()) {
+        return;
+    }
+    let (units, layout) = dyn_widget_layout(id, widget.as_ref(), area, backend);
+    let routed = RoutedEvent::Key(quadraui::interactive::KeyEvent {
+        key: Key::Named(NamedKey::Tab),
+        modifiers: Modifiers::default(),
+        repeat: false,
+    });
+    quadraui::with_widget_states(|states| {
+        let state = states.state_for(dyn_state_key(id, widget.as_ref()), widget.as_ref());
+        let mut intents = DynWidgetIntents::default();
+        let mut host = DynWidgetEventHost {
+            units,
+            focused: None,
+            whole_world: false,
+            intents: &mut intents,
+        };
+        let mut cx = EventCx::new(id, &mut host);
+        let _ = widget.handle(state, &routed, layout.as_ref(), &mut cx);
+    });
 }
 
 /// [`InteractionEngine::tab_stops`]'s own derivation, factored out so it
@@ -8316,6 +8361,71 @@ mod tests {
         assert!(
             backend.modal_stack_handle().borrow().top().is_none(),
             "closing the dialog must pop its ModalStack entry"
+        );
+    }
+
+    /// Opening a layout dialog whose content is a `Form` with no
+    /// `focused_field` of its own (a "New Connection"-style dialog) lands
+    /// keyboard focus on the form's first field immediately — typing
+    /// right after the dialog opens, with no click and no Tab in
+    /// between, reaches that field directly.
+    #[test]
+    fn open_layout_dialog_focuses_its_forms_first_field_with_no_tab_or_click() {
+        use quadraui::{DialogButton, FormEvent, StyledText};
+
+        use super::DialogContentSize;
+
+        let form = uncontrolled_text_form("prefs-form", &["name", "host"]);
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "prefs-form".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "form",
+                widget: Rc::new(form),
+            },
+        });
+        let dialog = quadraui::Dialog {
+            id: WidgetId::new("dialog:new-connection"),
+            title: StyledText::plain("New Connection"),
+            body: Vec::new(),
+            buttons: vec![DialogButton {
+                id: WidgetId::new("save"),
+                label: "Save".to_string(),
+                is_default: true,
+                is_cancel: false,
+                tint: None,
+                spec: None,
+            }],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        };
+
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 60, 24);
+        driver.render();
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine
+                .open_layout_dialog(dialog, content, DialogContentSize::default(), backend);
+        }
+        driver.render();
+
+        driver.dispatch(UiEvent::CharTyped('a'));
+        let dispatched = &driver.app().sink.borrow().dispatched;
+        assert!(
+            dispatched.iter().any(|(ev, _)| matches!(
+                ev,
+                UiEvent::Form(_, FormEvent::TextInputChanged { id, value })
+                    if *id == WidgetId::new("name") && value == "a"
+            )),
+            "typing right after the dialog opens, with no click or Tab, \
+             should land in the form's first field: {:?}",
+            dispatched
         );
     }
 
