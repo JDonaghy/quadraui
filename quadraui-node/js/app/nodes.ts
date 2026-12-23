@@ -592,12 +592,32 @@ export interface TreeOptions extends LayoutOptions {
   selectedPath?: TreePath;
   hasFocus?: boolean;
   style?: TreeStyle;
+  /**
+   * The first visible row -- the same uncontrolled-unless-pinned shape as
+   * `selectedPath`, but for scroll position: a mouse wheel notch, a
+   * scrollbar drag/track click, or a selection move into view advances
+   * it on its own and reports the new value through `onScroll`, falling
+   * through to `onEvent` (`ScrollChanged`) when `onScroll` is unset; pass
+   * a value on every render only to pin it from app state, and once sent
+   * it latches as controlled for this widget id and does not go back --
+   * surviving a remount that passes the last value read back from
+   * `onScroll`.
+   */
+  scrollOffset?: number;
+  /**
+   * Scroll position finer than a whole row, in the surface's native
+   * units -- pixels on GTK, macOS and Windows, rows on TUI (where `1.0`
+   * is one row); when set it wins over `scrollOffset`.
+   */
+  scrollPx?: number | null;
   onClick?: (path: TreePath, button: MouseButton) => void;
   onToggleExpand?: (path: TreePath) => void;
   onActivate?: (path: TreePath) => void;
   onSelect?: (path: TreePath) => void;
   onSelection?: (paths: TreePath[]) => void;
   onContextMenu?: (path: TreePath, position: Point) => void;
+  /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
+  onScroll?: (scrollOffset: number) => void;
 }
 
 /**
@@ -608,8 +628,8 @@ export interface TreeOptions extends LayoutOptions {
  * `onActivate` on `RowDoubleClicked`; `onSelect` on `SelectionChanged`;
  * `onSelection(paths)` on `SelectionSet` (with `selectionMode: "Multi"`, a
  * Ctrl/Cmd or Shift click); `onContextMenu(path, position)` on
- * `ContextMenuRequested` (a right-click). Scroll is framework-owned;
- * nothing here ever needs to read or write it.
+ * `ContextMenuRequested` (a right-click); `onScroll(scrollOffset)` on
+ * `ScrollChanged` -- see `scrollOffset`'s own doc.
  */
 export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node {
   const {
@@ -618,12 +638,15 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     selectedPath,
     hasFocus = false,
     style,
+    scrollOffset,
+    scrollPx,
     onClick,
     onToggleExpand,
     onActivate,
     onSelect,
     onSelection,
     onContextMenu,
+    onScroll,
   } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
@@ -635,6 +658,8 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
       has_focus: hasFocus,
       style: style ?? DEFAULT_TREE_STYLE,
     };
+    if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
+    if (scrollPx !== undefined) payload.scroll_px = scrollPx;
     return { id: nodeId, tree: payload };
   }
 
@@ -645,6 +670,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     on_select: onSelect as AnyCallback | undefined,
     on_selection: onSelection as AnyCallback | undefined,
     on_context_menu: onContextMenu as AnyCallback | undefined,
+    on_scroll: onScroll as AnyCallback | undefined,
   });
   return sized({ kind: "tree", id, callbacks, children: {}, build }, options);
 }
@@ -686,6 +712,23 @@ export interface TableOptions extends LayoutOptions, DragRoleOptions {
   selectionMode?: SelectionMode;
   /** The multi-selection to paint -- usually `onSelection`'s last set. */
   selectedIndices?: number[];
+  /**
+   * The first visible row -- the same uncontrolled-unless-pinned shape as
+   * `selected`, but for scroll position: a mouse wheel notch, a scrollbar
+   * drag/track click, or a selection move into view advances it on its
+   * own and reports the new value through `onScroll`, falling through to
+   * `onEvent` (`ScrollChanged`) when `onScroll` is unset; pass a value on
+   * every render only to pin it from app state, and once sent it latches
+   * as controlled for this widget id and does not go back -- surviving a
+   * remount that passes the last value read back from `onScroll`.
+   */
+  scrollOffset?: number;
+  /**
+   * Scroll position finer than a whole row, in the surface's native
+   * units -- pixels on GTK, macOS and Windows, rows on TUI (where `1.0`
+   * is one row); when set it wins over `scrollOffset`.
+   */
+  scrollPx?: number | null;
   onActivate?: (idx: number) => void;
   onSelect?: (idx: number) => void;
   onHeaderClick?: (col: number) => void;
@@ -695,6 +738,8 @@ export interface TableOptions extends LayoutOptions, DragRoleOptions {
   onSelection?: (indices: number[]) => void;
   onContextMenu?: (idx: number, position: Point) => void;
   onClick?: (idx: number, button: MouseButton) => void;
+  /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
+  onScroll?: (scrollOffset: number) => void;
 }
 
 function sortWire(sort: TableSort | undefined): [number, SortDirection] | null {
@@ -737,7 +782,10 @@ function nextSortAscending(sort: [number, SortDirection] | null, col: number): b
  * `onSelection(indices)` (`SelectionSet`); pass the set back as
  * `selectedIndices` to paint it. `onContextMenu(idx, position)` fires on a
  * right-click (`ContextMenuRequested`), and `onClick(idx, button)` on a
- * middle or back/forward press (`RowClicked`).
+ * middle or back/forward press (`RowClicked`). `onScroll(scrollOffset)`
+ * fires on `ScrollChanged` -- see `TableOptions.scrollOffset`'s own doc;
+ * write it back onto `scrollOffset` to keep the position across a
+ * re-render, including one that remounts this id after it left the tree.
  *
  * `draggable: true` arms this table as a drag source, `dropTarget: true`/
  * `"rows"` as a drop target -- see {@link DragRoleOptions} for
@@ -759,6 +807,8 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     window,
     selectionMode = "Single",
     selectedIndices,
+    scrollOffset,
+    scrollPx,
     onActivate,
     onSelect,
     onHeaderClick,
@@ -768,6 +818,7 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     onSelection,
     onContextMenu,
     onClick,
+    onScroll,
   } = options;
   const wireSort = sortWire(sort);
 
@@ -789,6 +840,8 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     if (columnOverrides !== undefined) table.column_overrides = columnOverrides;
     if (footer !== undefined) table.footer = footer;
     if (window !== undefined) table.items_window = window;
+    if (scrollOffset !== undefined) table.scroll_offset = scrollOffset;
+    if (scrollPx !== undefined) table.scroll_px = scrollPx;
     const wire: Record<string, unknown> = { id: nodeId, data_table: table };
     dragRoleWire(wire, options);
     return wire;
@@ -811,6 +864,7 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     on_selection: onSelection as AnyCallback | undefined,
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_click: onClick as AnyCallback | undefined,
+    on_scroll: onScroll as AnyCallback | undefined,
     ...dragRoleCallbacks(options),
   });
   return sized({ kind: "data_table", id, callbacks, children: {}, build }, options);
@@ -995,11 +1049,29 @@ export interface ListOptions extends LayoutOptions, DragRoleOptions {
   title?: StyledText;
   hasFocus?: boolean;
   bordered?: boolean;
+  /**
+   * The first visible row -- the same uncontrolled-unless-pinned shape as
+   * `selected`: a mouse wheel notch, a scrollbar drag/track click, or a
+   * selection move into view advances it on its own and reports the new
+   * value through `onScroll` (`ScrollOffsetChanged`); pass a value on
+   * every render only to pin it from app state, and once sent it latches
+   * as controlled for this widget id and does not go back -- surviving a
+   * remount that passes the last value read back from `onScroll`.
+   */
+  scrollOffset?: number;
+  /**
+   * Scroll position finer than a whole row, in the surface's native
+   * units -- pixels on GTK, macOS and Windows, rows on TUI (where `1.0`
+   * is one row); when set it wins over `scrollOffset`.
+   */
+  scrollPx?: number | null;
   onSelect?: (idx: number) => void;
   onActivate?: (idx: number) => void;
   onSelection?: (indices: number[]) => void;
   onContextMenu?: (idx: number, position: Point) => void;
   onClick?: (idx: number, button: MouseButton) => void;
+  /** `onScroll(scrollOffset)` fires on `ScrollOffsetChanged` -- see `scrollOffset`'s own doc. */
+  onScroll?: (scrollOffset: number) => void;
 }
 
 /**
@@ -1011,8 +1083,9 @@ export interface ListOptions extends LayoutOptions, DragRoleOptions {
  * fires on `SelectionSet` (a Ctrl/Cmd or Shift click, Ctrl/Cmd+A,
  * Ctrl+Space/Insert), `onContextMenu(idx, position)` on a right-click
  * (`ContextMenuRequested`) and `onClick(idx, button)` on a middle or
- * back/forward press (`ItemClicked`). `KeyPressed` falls through to
- * `onEvent`.
+ * back/forward press (`ItemClicked`). `onScroll(scrollOffset)` fires on
+ * `ScrollOffsetChanged` -- see `scrollOffset`'s own doc. `KeyPressed`
+ * falls through to `onEvent`.
  *
  * `draggable`/`dropTarget`/`onDragStart`/`onDragOver`/`onDrop` are the
  * same generic drag-gesture surface `Table`'s own documents -- see
@@ -1025,11 +1098,14 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     title,
     hasFocus = false,
     bordered,
+    scrollOffset,
+    scrollPx,
     onSelect,
     onActivate,
     onSelection,
     onContextMenu,
     onClick,
+    onScroll,
   } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
@@ -1041,6 +1117,8 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     };
     if (title !== undefined) payload.title = title;
     if (bordered !== undefined) payload.bordered = bordered;
+    if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
+    if (scrollPx !== undefined) payload.scroll_px = scrollPx;
     const wire: Record<string, unknown> = { id: nodeId, list: payload };
     dragRoleWire(wire, options);
     return wire;
@@ -1052,6 +1130,7 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     on_selection: onSelection as AnyCallback | undefined,
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_click: onClick as AnyCallback | undefined,
+    on_scroll: onScroll as AnyCallback | undefined,
     ...dragRoleCallbacks(options),
   });
   return sized({ kind: "list", id, callbacks, children: {}, build }, options);
