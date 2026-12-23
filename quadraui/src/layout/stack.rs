@@ -66,6 +66,12 @@ pub enum Justify {
 /// `End` size a child to its own natural cross-axis extent and position it
 /// within the container's; a child with no natural measurement on that
 /// axis degrades to `Stretch` instead of collapsing to zero.
+///
+/// A container that wants its whole subtree to agree on this value sets
+/// [`crate::style::StyleContext::align`] once instead of repeating this
+/// enum on every child's own [`StackStyle`] — [`align_cross`] is the
+/// function a descendant applies it through either way; the cascading
+/// context only changes where the value itself comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Align {
     Start,
@@ -544,6 +550,25 @@ pub struct StackStyle {
     pub justify: Justify,
     pub align: Align,
     pub wrap: bool,
+}
+
+impl StackStyle {
+    /// A style whose `gap`/`align` are resolved from a cascading
+    /// [`crate::style::StyleContext`] instead of being hardcoded:
+    /// `base_gap` scaled by [`crate::style::StyleContext::resolved_gap_scale`],
+    /// and [`crate::style::StyleContext::resolved_align`] in place of this
+    /// struct's own `Default::default()` `align`. `justify`/`wrap` are
+    /// not cascading tokens, so they stay at [`Justify::default`]/`false`
+    /// — a caller that wants either chains the ordinary struct-update
+    /// syntax over this (`StackStyle { justify: Justify::Center,
+    /// ..StackStyle::from_context(ctx, 4.0) }`).
+    pub fn from_context(ctx: &crate::style::StyleContext, base_gap: f32) -> Self {
+        Self {
+            gap: base_gap * ctx.resolved_gap_scale(),
+            align: ctx.resolved_align(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Resolves a stack's children into their final rects inside `area`
@@ -1305,6 +1330,33 @@ mod tests {
     #[test]
     fn align_cross_with_an_odd_leftover_yields_a_fractional_offset() {
         assert_eq!(align_cross(41.0, Some(10.0), Align::Center), (15.5, 10.0));
+    }
+
+    /// [`StackStyle::from_context`] reads `align`/`gap` off a cascading
+    /// [`crate::style::StyleContext`] instead of either defaulting —
+    /// `gap` scaled by the context's own `gap_scale`, `align` taken
+    /// outright, `justify`/`wrap` left at [`StackStyle::default`].
+    #[test]
+    fn stack_style_from_context_scales_gap_and_takes_align_from_the_context() {
+        let ctx = crate::style::StyleContext::default()
+            .with_align(Align::Center)
+            .with_gap_scale(2.0);
+        let style = StackStyle::from_context(&ctx, 4.0);
+        assert_eq!(style.gap, 8.0);
+        assert_eq!(style.align, Align::Center);
+        assert_eq!(style.justify, Justify::default());
+        assert!(!style.wrap);
+    }
+
+    /// An empty [`crate::style::StyleContext`] (no container ever set one)
+    /// resolves `from_context` to plain `base_gap` and
+    /// [`Align::default`] — the same values a caller who never read this
+    /// type would have hardcoded.
+    #[test]
+    fn stack_style_from_context_with_an_empty_context_is_the_plain_default() {
+        let style = StackStyle::from_context(&crate::style::StyleContext::default(), 4.0);
+        assert_eq!(style.gap, 4.0);
+        assert_eq!(style.align, Align::default());
     }
 
     // ── stack_rects ──────────────────────────────────────────────────

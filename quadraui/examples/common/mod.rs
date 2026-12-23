@@ -96,6 +96,14 @@
 //!   `Switch`es the same way [`StyleClassesDemo`] applies `"primary"` to
 //!   two `Button`s. A third, unclassed switch shows for contrast.
 //!   TUI-only (`tui_switch_style`) — see the module's own doc for why.
+//! - [`CascadeTitlebarApp`] (in [`cascade_titlebar`]) — a taller
+//!   title-bar-like row that sets a `quadraui::StyleContext` once
+//!   (surface, foreground, row height, center align, a doubled gap) and
+//!   hands it down to three mixed children — a label, a custom `Leaf`
+//!   swatch and a `Button` — which centre on the cross axis purely from
+//!   the context's own `align`, with the `Leaf` painting its fill/stroke
+//!   from the context's `surface`/`fg`. TUI-only (`tui_cascade_titlebar`)
+//!   — see the module's own doc.
 
 // Each example uses a subset of the shared items, so dead-code +
 // unused-import warnings are expected and not actionable here.
@@ -116,6 +124,7 @@ pub mod canvas_app;
 pub mod canvas_regions_demo;
 pub mod canvas_shapes_app;
 pub mod caret_shape_demo;
+pub mod cascade_titlebar;
 pub mod cell_grid_demo;
 pub mod chart_app;
 pub mod chat_demo;
