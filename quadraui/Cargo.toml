@@ -2423,3 +2423,8 @@ required-features = ["tui", "control"]
 name = "tui_mcp_demo"
 path = "examples/tui_mcp_demo.rs"
 required-features = ["tui", "control"]
+
+[[example]]
+name = "tui_cascade_titlebar"
+path = "examples/tui_cascade_titlebar.rs"
+required-features = ["tui"]
