@@ -265,6 +265,87 @@ test("list SelectionChanged with no onSelect falls through to onEvent", () => {
   assert.deepEqual(activation, { SelectionChanged: { idx: 0 } });
 });
 
+// --- scroll position (Table / List / Tree) ----------------------------
+
+test("Table/List/Tree scrollOffset and scrollPx reach the descriptor and are omitted when unset", () => {
+  const app = new App(20, 5, {
+    view: () =>
+      Column([
+        Table([], [], { id: "t:table", scrollOffset: 3, scrollPx: 3.5 }),
+        List([], { id: "t:list", scrollOffset: 4, scrollPx: 4.5 }),
+        Tree([], { id: "t:tree", scrollOffset: 5, scrollPx: 5.5 }),
+      ]),
+  });
+  const wire = app._render() as Record<string, unknown>;
+  const [table, list, tree] = wire.column as Record<string, Record<string, unknown>>[];
+  assert.equal(table.data_table.scroll_offset, 3);
+  assert.equal(table.data_table.scroll_px, 3.5);
+  assert.equal(list.list.scroll_offset, 4);
+  assert.equal(list.list.scroll_px, 4.5);
+  assert.equal(tree.tree.scroll_offset, 5);
+  assert.equal(tree.tree.scroll_px, 5.5);
+
+  const plain = new App(20, 5, {
+    view: () =>
+      Column([Table([], [], { id: "t:table" }), List([], { id: "t:list" }), Tree([], { id: "t:tree" })]),
+  });
+  const plainWire = plain._render() as Record<string, unknown>;
+  const [plainTable, plainList, plainTree] = plainWire.column as Record<string, Record<string, unknown>>[];
+  assert.ok(!("scroll_offset" in plainTable.data_table) && !("scroll_px" in plainTable.data_table));
+  assert.ok(!("scroll_offset" in plainList.list) && !("scroll_px" in plainList.list));
+  assert.ok(!("scroll_offset" in plainTree.tree) && !("scroll_px" in plainTree.tree));
+});
+
+test("DataTable/Tree ScrollChanged dispatches onScroll with the new offset", () => {
+  const tableSeen: number[] = [];
+  const treeSeen: number[] = [];
+  const app = new App(20, 5, {
+    view: () =>
+      Column([
+        Table([], [], { id: "t:table", onScroll: (offset: number) => tableSeen.push(offset) }),
+        Tree([], { id: "t:tree", onScroll: (offset: number) => treeSeen.push(offset) }),
+      ]),
+  });
+  app.pushEvent({ DataTable: ["t:table", { ScrollChanged: { scroll_offset: 7 } }] });
+  app.step();
+  app.pushEvent({ Tree: ["t:tree", { ScrollChanged: { scroll_offset: 9 } }] });
+  app.step();
+  assert.deepEqual(tableSeen, [7]);
+  assert.deepEqual(treeSeen, [9]);
+});
+
+test("DataTable/Tree ScrollChanged with no onScroll falls through to onEvent", () => {
+  const fallenThrough: unknown[] = [];
+  const app = new App(20, 5, {
+    view: () => Column([Table([], [], { id: "t:table" }), Tree([], { id: "t:tree" })]),
+    onEvent: (event: unknown) => fallenThrough.push(event),
+  });
+  app.pushEvent({ DataTable: ["t:table", { ScrollChanged: { scroll_offset: 7 } }] });
+  app.step();
+  assert.deepEqual(fallenThrough, [{ DataTable: ["t:table", { ScrollChanged: { scroll_offset: 7 } }] }]);
+});
+
+test("a List's uncontrolled ScrollOffsetChanged dispatches onScroll with the new offset", () => {
+  const seen: number[] = [];
+  const app = new App(20, 5, {
+    view: () => List([], { id: "t:list", onScroll: (offset: number) => seen.push(offset) }),
+  });
+  app.pushEvent({ ScrollOffsetChanged: { widget: "t:list", new_offset: 6 } });
+  app.step();
+  assert.deepEqual(seen, [6]);
+});
+
+test("ScrollOffsetChanged for a widget with no onScroll falls through to onEvent", () => {
+  const fallenThrough: unknown[] = [];
+  const app = new App(20, 5, {
+    view: () => List([], { id: "t:list" }),
+    onEvent: (event: unknown) => fallenThrough.push(event),
+  });
+  app.pushEvent({ ScrollOffsetChanged: { widget: "t:list", new_offset: 6 } });
+  app.step();
+  assert.deepEqual(fallenThrough, [{ ScrollOffsetChanged: { widget: "t:list", new_offset: 6 } }]);
+});
+
 // --- form / form fields -----------------------------------------------
 
 test("TextInputField dispatches onChange per keystroke and onSubmit on commit", () => {

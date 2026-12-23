@@ -632,6 +632,7 @@ const CONTAINER_EVENT_MAP: Record<
     SelectionChanged: ["on_select", (p) => [p.path]],
     SelectionSet: ["on_selection", (p) => [p.paths]],
     ContextMenuRequested: ["on_context_menu", (p) => [p.path, p.position]],
+    ScrollChanged: ["on_scroll", (p) => [p.scroll_offset]],
   },
   DataTable: {
     RowDoubleClicked: ["on_activate", (p) => [p.idx]],
@@ -642,6 +643,7 @@ const CONTAINER_EVENT_MAP: Record<
     SelectionSet: ["on_selection", (p) => [p.indices]],
     ContextMenuRequested: ["on_context_menu", (p) => [p.idx, p.position]],
     RowClicked: ["on_click", (p) => [p.idx, p.button]],
+    ScrollChanged: ["on_scroll", (p) => [p.scroll_offset]],
   },
   List: {
     SelectionChanged: ["on_select", (p) => [p.idx]],
@@ -2023,6 +2025,24 @@ export class App {
       const callback = this._registry[payload.id]?.on_rows_requested;
       if (callback !== undefined) {
         this._invokeCallback(callback, payload.start, payload.count);
+        return true;
+      }
+      return false;
+    }
+
+    // A widget whose own event enum has no dedicated scroll variant
+    // (`List`, `IconGrid`, a `Scroll`) reports a wheel notch, scrollbar
+    // drag/track click, or a selection move into view through this flat,
+    // generic `UiEvent::ScrollOffsetChanged` instead -- keyed by the
+    // payload's own `widget` id, like `RowsRequested` above. `Table`'s and
+    // `Tree`'s own `ScrollChanged` claim the same gesture first, through
+    // `CONTAINER_EVENT_MAP`, so this is only ever reached for a widget with
+    // no typed scroll event of its own.
+    if ("ScrollOffsetChanged" in obj) {
+      const payload = obj.ScrollOffsetChanged as { widget: string; new_offset: number };
+      const callback = this._registry[payload.widget]?.on_scroll;
+      if (callback !== undefined) {
+        this._invokeCallback(callback, payload.new_offset);
         return true;
       }
       return false;
