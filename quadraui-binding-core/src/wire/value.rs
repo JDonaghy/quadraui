@@ -747,22 +747,6 @@ pub(super) fn opt_f32(value: &Value, key: &str, context: &str) -> Result<Option<
     }
 }
 
-/// Reads `value[key]` as an optional string, raising a [`DecodeError`] at
-/// `context` if present but not a string. `None` when absent.
-pub(super) fn opt_str(
-    value: &Value,
-    key: &str,
-    context: &str,
-) -> Result<Option<String>, DecodeError> {
-    match obj_get(value, key) {
-        Some(v) => v
-            .as_str()
-            .map(|s| Some(s.to_owned()))
-            .ok_or_else(|| DecodeError::type_mismatch(context, key, "a string")),
-        None => Ok(None),
-    }
-}
-
 /// Reads `value[key]` as an optional `bool`, raising a [`DecodeError`] at
 /// `context` if present but not a bool. `None` when absent.
 pub(super) fn opt_bool(

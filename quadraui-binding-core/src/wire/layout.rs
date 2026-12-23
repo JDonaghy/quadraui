@@ -26,8 +26,8 @@ use super::frame::{all_node_kind_keys, unknown_node_kind_key};
 use super::leaf::layout_leaf_from_value;
 use super::style::{style_classes_from_value, style_override_from_value, StyleContext};
 use super::value::{
-    check_node_sibling_keys, check_unknown_keys, drag_role_from_leaf_value, must_be_dict, obj_get,
-    opt_bool, opt_f32, opt_str, opt_usize, required_dict, required_f32, required_list,
+    check_node_sibling_keys, check_unknown_keys, dict_str, drag_role_from_leaf_value, must_be_dict,
+    obj_get, opt_bool, opt_f32, opt_usize, required_dict, required_f32, required_list,
     required_str, title_bar_from_leaf_value, DecodeDiagnostics, DRAG_ROLE_KEYS,
 };
 
@@ -163,7 +163,7 @@ fn layout_node_from_value_inner(
         let justify = justify_from_value(what, value, "\"row\"")?;
         let align = align_from_value(what, value, "\"row\"")?;
         let wrap = wrap_from_value(what, value, "\"row\"")?;
-        let id = opt_str(value, "id", what)?;
+        let id = dict_str(what, value, "id")?;
         return Ok(LayoutNode::Row(LayoutContainer {
             children,
             spacing,
@@ -180,7 +180,7 @@ fn layout_node_from_value_inner(
         let justify = justify_from_value(what, value, "\"column\"")?;
         let align = align_from_value(what, value, "\"column\"")?;
         let wrap = wrap_from_value(what, value, "\"column\"")?;
-        let id = opt_str(value, "id", what)?;
+        let id = dict_str(what, value, "id")?;
         return Ok(LayoutNode::Column(LayoutContainer {
             children,
             spacing,

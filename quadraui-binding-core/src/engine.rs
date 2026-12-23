@@ -274,9 +274,7 @@ fn tab_stops_from_hits(hits: &[PaintedHit]) -> Vec<(WidgetId, Rect)> {
             // leaves are the tab stops, reached via their own
             // `PaintedHit` arms once scrolled into view.
             PaintedHit::Scroll { .. } => None,
-            // A clickable container is pointer-only, never a focus stop —
-            // the same convention `crate::frame_tree::FrameTree`'s own
-            // container seam uses.
+            // A clickable container is pointer-only, never a focus stop.
             PaintedHit::Container { .. } => None,
             // Through `DynWidget`'s own focus contract: a widget that
             // takes focus at all is one stop as a whole. One
@@ -4052,13 +4050,8 @@ impl InteractionEngine {
                     }
                     attach_hit = false;
                 } else if matches!(detail, HitDetail::ContainerBody) {
-                    // The press landed on a clickable container's own
-                    // area (its padding/gap, or passive content with no
-                    // narrower hit of its own) — fires on both the first
-                    // press and a `DoubleClick`'s second one, mirroring
-                    // the `WidgetBody` arm above. A container is never a
-                    // focus stop (see `tab_stops_from_hits`), so
-                    // `focus_reaction` above never fires for it.
+                    // A press on a clickable container's own area; fires
+                    // on both presses of a double click, like `WidgetBody`.
                     event = UiEvent::ContainerClicked {
                         container: *id,
                         button,

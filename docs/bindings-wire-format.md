@@ -6047,7 +6047,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 <a id="wire-_hitdetailcontainerbody"></a>
 #### `_HitDetailContainerBody`
 
-Landed on a clickable `crate::layout::LayoutNode::Row`/`Column`'s own area (`PaintedHit::Container`) with no more specific descendant hit underneath it — e.g. the container's own padding/ gap, or plain content with no narrower hit of its own. Carries no sub-region detail, mirroring `Self::ScrollBody`; resolves to `quadraui::UiEvent::ContainerClicked`.
+Landed on a clickable Row/Column's own area (`PaintedHit::Container`) with no narrower descendant hit; resolves to `quadraui::UiEvent::ContainerClicked`.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |

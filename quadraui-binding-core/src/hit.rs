@@ -78,15 +78,11 @@ pub enum PaintedHit {
         scrollbar: Option<Scrollbar>,
         children: Vec<ScrollChildHit>,
     },
-    /// A clickable [`crate::layout::LayoutNode::Row`]/[`Column`]'s own
-    /// area — [`crate::layout::LayoutContainer::id`]'s inset `area`, the
-    /// same rect its children are divided out of — in the ABSOLUTE frame.
-    /// Pushed before its children ([`crate::render::paint_layout`]), the
-    /// same "container pushed first, descendant wins" convention
-    /// [`Self::Scroll`] already uses: a point inside a child's own painted
-    /// area resolves to that child instead, so this only matches a press on
-    /// the container's own padding/gap or on content with no narrower hit
-    /// of its own (e.g. plain text).
+    /// A clickable Row/Column's inset `area` (see
+    /// [`crate::layout::LayoutContainer::id`]) in the ABSOLUTE frame.
+    /// Pushed before its children, like [`Self::Scroll`], so a child's own
+    /// hit wins and this only matches the container's padding/gap or
+    /// passive content.
     Container { id: WidgetId, area: Rect },
 }
 
@@ -233,12 +229,9 @@ pub enum HitDetail {
     Row {
         index: usize,
     },
-    /// Landed on a clickable [`crate::layout::LayoutNode::Row`]/[`Column`]'s
-    /// own area ([`PaintedHit::Container`]) with no more specific
-    /// descendant hit underneath it — e.g. the container's own padding/
-    /// gap, or plain content with no narrower hit of its own. Carries no
-    /// sub-region detail, mirroring [`Self::ScrollBody`]; resolves to
-    /// [`quadraui::UiEvent::ContainerClicked`].
+    /// Landed on a clickable Row/Column's own area
+    /// ([`PaintedHit::Container`]) with no narrower descendant hit; resolves
+    /// to [`quadraui::UiEvent::ContainerClicked`].
     ContainerBody,
 }
 

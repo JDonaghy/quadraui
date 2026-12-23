@@ -196,14 +196,8 @@ fn paint_widget_leaf(backend: &mut dyn Backend, area: Rect, widget: &dyn DynWidg
     quadraui::frame::draw_widget(backend, area, widget)
 }
 
-/// Records `container`'s own [`PaintedHit::Container`] over its post-inset
-/// `area` — the same rect its children are about to be divided out of —
-/// when it carries an [`crate::layout::LayoutContainer::id`]. A no-op for
-/// the common `id: None` container, and pushed before `paint_layout`'s
-/// caller paints any child, so a later hit-test checking in reverse paint
-/// order only reaches this entry once no child's own narrower hit claimed
-/// the point first — the same "container pushed first, descendant wins"
-/// convention [`paint_scroll`] already uses for [`PaintedHit::Scroll`].
+/// Records a [`PaintedHit::Container`] over `container`'s inset `area` when
+/// it has an id, before its children paint, so their own hits win.
 fn push_container_hit(container: &LayoutContainer, area: Rect, hits: &mut Vec<PaintedHit>) {
     if let Some(id) = &container.id {
         hits.push(PaintedHit::Container {

@@ -2933,7 +2933,7 @@ export interface _FormEventToolbarButtonClicked {
 
 export type _HeaderHitDict = { Action: string; };
 
-/** Landed on a clickable `crate::layout::LayoutNode::Row`/`Column`'s own area (`PaintedHit::Container`) with no more specific descendant hit underneath it — e.g. the container's own padding/ gap, or plain content with no narrower hit of its own. Carries no sub-region detail, mirroring `Self::ScrollBody`; resolves to `quadraui::UiEvent::ContainerClicked`. */
+/** Landed on a clickable Row/Column's own area (`PaintedHit::Container`) with no narrower descendant hit; resolves to `quadraui::UiEvent::ContainerClicked`. */
 export interface _HitDetailContainerBody {
   kind: "container_body";
 }

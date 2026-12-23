@@ -159,15 +159,10 @@ pub use quadraui::style_override_tokens;
 /// resolution; `justify`/`align` still apply, each scoped to the line a
 /// child landed on rather than the container's full extent.
 ///
-/// `id` is `None` for most containers — the overwhelming majority of
-/// `"row"`/`"column"` nodes are pure layout chrome with nothing of their
-/// own to address. `Some` makes the container clickable: a press that no
-/// child inside it claims (it fell on the container's own padding/gap, or
-/// on passive content such as a plain label) resolves to the innermost
-/// such container as [`quadraui::UiEvent::ContainerClicked`] — see
-/// [`crate::hit::PaintedHit::Container`]. A bare `String`, matching
-/// [`LayoutScroll::id`]'s own convention — wrapped at each use site
-/// instead.
+/// `id: Some` makes the container clickable: a press no child claims
+/// resolves to the innermost such container as
+/// [`quadraui::UiEvent::ContainerClicked`] (see
+/// [`crate::hit::PaintedHit::Container`]).
 pub struct LayoutContainer {
     pub children: Vec<LayoutChild>,
     pub spacing: Spacing,
@@ -181,9 +176,8 @@ impl LayoutContainer {
     /// Builds a container whose every child uses the default
     /// [`LayoutChild::new`] sizing (`EqualShare`, no min/max) and whose
     /// `justify`/`align`/`wrap`/`id` are all their defaults — the
-    /// equal-share-only, non-clickable shape every `"row"`/`"column"` node
-    /// had before per-child sizing and clickable containers existed.
-    /// Convenient for a call site that only ever deals in bare
+    /// equal-share-only, non-clickable shape. Convenient for a call site
+    /// that only ever deals in bare
     /// [`LayoutNode`]s (most of this crate's own tests, and any decode
     /// path that hasn't been taught the new per-child keys).
     pub fn new(children: Vec<LayoutNode>, spacing: Spacing) -> Self {
