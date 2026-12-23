@@ -722,6 +722,29 @@ impl Theme {
         self.success_fg()
     }
 
+    // ── Title bar band fill ──────────────────────────────────────────────
+
+    /// Fill for the title-bar band
+    /// ([`crate::compose::app_shell::ShellLayout::title_bar_bounds`])
+    /// behind macOS's native traffic-light controls — the strip a
+    /// [`crate::shell::ShellConfig::client_side_titlebar`] app's own
+    /// content skips (see
+    /// [`crate::compose::app_shell::ShellLayout::title_bar_content_bounds`])
+    /// so it doesn't paint under the buttons, which otherwise shows
+    /// through as a default system-grey patch that clashes with the rest
+    /// of a themed title bar.
+    ///
+    /// **A method, not a field** — the same reasoning as
+    /// [`Self::tab_active_border_top`]: derives from [`Self::tab_bar_bg`],
+    /// since a title bar conventionally reads as one continuous strip with
+    /// the tab bar directly below it (VS Code's own `titleBar.activeBackground`
+    /// commonly matches `editorGroupHeader.tabsBackground`). A palette that
+    /// already themes its tab bar gets a matching title-bar band for free,
+    /// and this costs nothing in `exhaustive_theme_literal_still_compiles`.
+    pub fn title_bar_band_fill(&self) -> Color {
+        self.tab_bar_bg
+    }
+
     /// Label colour for a [`crate::ButtonVariant::Primary`] button —
     /// near-black or near-white, whichever reads clearly against
     /// [`Self::accent_bg`]'s own [`Color::luminance`].
@@ -2003,6 +2026,42 @@ mod tests {
             ..Theme::default()
         };
         assert_ne!(theme.danger_bg(), Theme::default().danger_bg());
+    }
+
+    // ── Title bar band fill ──────────────────────────────────────────────
+
+    /// `title_bar_band_fill` is a lossless alias for `tab_bar_bg` on both
+    /// built-in palettes — same derived-method contract as
+    /// `tab_active_border_top`.
+    #[test]
+    fn title_bar_band_fill_tracks_tab_bar_bg_on_both_default_themes() {
+        for theme in [Theme::default(), Theme::light_default()] {
+            assert_eq!(theme.title_bar_band_fill(), theme.tab_bar_bg);
+        }
+    }
+
+    /// A palette that recolours its tab bar gets a matching title-bar
+    /// band for free — there is no independent storage to miss.
+    #[test]
+    fn title_bar_band_fill_follows_a_custom_tab_bar_bg_override() {
+        let theme = Theme {
+            tab_bar_bg: Color::rgb(10, 20, 30),
+            ..Theme::default()
+        };
+        assert_eq!(theme.title_bar_band_fill(), Color::rgb(10, 20, 30));
+    }
+
+    /// Reachable off a value built field-by-field rather than via
+    /// `..Default::default()` — same shape as
+    /// `chart_series_is_reachable_off_a_non_default_theme`.
+    #[test]
+    fn title_bar_band_fill_is_reachable_off_a_non_default_theme() {
+        let themed = Theme {
+            background: Color::rgb(250, 250, 250),
+            foreground: Color::rgb(10, 10, 10),
+            ..Theme::default()
+        };
+        assert_eq!(themed.title_bar_band_fill(), themed.tab_bar_bg);
     }
 }
 

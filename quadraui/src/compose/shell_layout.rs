@@ -405,6 +405,31 @@ pub(crate) fn compute_layout(
     }
 }
 
+/// `title_bar`'s leading edge, shrunk past the backend's own native
+/// window-control inset ([`crate::Backend::titlebar_control_inset`], in
+/// window coordinates) plus `leading_padding_px` of extra breathing room,
+/// clamped to zero width. `y`/`height` pass through unchanged.
+///
+/// This is the rect [`super::app_shell::ShellLayout::title_bar_content_bounds`]
+/// hands back for an app's title-bar content to paint into, instead of a
+/// hand-measured spacer label — `inset.width <= 0.0` (every backend but
+/// macOS's client-side titlebar) and a zero `leading_padding_px` (the
+/// default) together make this a no-op, returning `title_bar` untouched.
+pub(crate) fn carve_title_bar_leading(
+    title_bar: Rect,
+    inset: Rect,
+    leading_padding_px: f32,
+) -> Rect {
+    let extent = (inset.x + inset.width).max(0.0) + leading_padding_px.max(0.0);
+    let carve = (extent - title_bar.x).max(0.0).min(title_bar.width);
+    Rect::new(
+        title_bar.x + carve,
+        title_bar.y,
+        title_bar.width - carve,
+        title_bar.height,
+    )
+}
+
 /// Turn a run of `sizes` into left-to-right x-positions starting at
 /// `origin`, each the previous slot's x plus its width.
 fn row_x_positions(origin: f32, sizes: &[f32]) -> Vec<f32> {
@@ -455,5 +480,67 @@ mod tests {
         let band = Rect::new(5.0, 0.0, 1.0, 10.0);
         let line = divider_paint_bounds(band);
         assert_eq!(line, band);
+    }
+
+    // ── carve_title_bar_leading ─────────────────────────────────────
+
+    /// A zero inset and zero padding — every backend but macOS's
+    /// client-side titlebar, with no leading padding configured — is a
+    /// byte-for-byte no-op.
+    #[test]
+    fn carve_title_bar_leading_is_a_no_op_with_no_inset_and_no_padding() {
+        let tb = Rect::new(0.0, 0.0, 800.0, 30.0);
+        assert_eq!(carve_title_bar_leading(tb, Rect::default(), 0.0), tb);
+    }
+
+    /// A non-empty inset (the macOS traffic-light union rect) carves the
+    /// title bar's leading edge exactly to the inset's trailing x.
+    #[test]
+    fn carve_title_bar_leading_carves_to_the_inset_trailing_edge() {
+        let tb = Rect::new(0.0, 0.0, 800.0, 30.0);
+        let inset = Rect::new(0.0, 0.0, 70.0, 22.0);
+        let carved = carve_title_bar_leading(tb, inset, 0.0);
+        assert_eq!(carved, Rect::new(70.0, 0.0, 730.0, 30.0));
+    }
+
+    /// `leading_padding_px` adds breathing room beyond the inset's own
+    /// trailing edge, not instead of it.
+    #[test]
+    fn carve_title_bar_leading_adds_padding_beyond_the_inset() {
+        let tb = Rect::new(0.0, 0.0, 800.0, 30.0);
+        let inset = Rect::new(0.0, 0.0, 70.0, 22.0);
+        let carved = carve_title_bar_leading(tb, inset, 10.0);
+        assert_eq!(carved, Rect::new(80.0, 0.0, 720.0, 30.0));
+    }
+
+    /// Padding alone (no native inset) still carves — a backend with no
+    /// window controls of its own can still opt into extra leading room.
+    #[test]
+    fn carve_title_bar_leading_padding_alone_still_carves() {
+        let tb = Rect::new(0.0, 0.0, 800.0, 30.0);
+        let carved = carve_title_bar_leading(tb, Rect::default(), 12.0);
+        assert_eq!(carved, Rect::new(12.0, 0.0, 788.0, 30.0));
+    }
+
+    /// An inset wider than the title bar itself clamps to zero width
+    /// rather than going negative.
+    #[test]
+    fn carve_title_bar_leading_clamps_an_oversized_inset() {
+        let tb = Rect::new(0.0, 0.0, 50.0, 30.0);
+        let inset = Rect::new(0.0, 0.0, 200.0, 22.0);
+        let carved = carve_title_bar_leading(tb, inset, 0.0);
+        assert_eq!(carved, Rect::new(50.0, 0.0, 0.0, 30.0));
+    }
+
+    /// The carve is relative to the title bar's own origin, matching
+    /// [`super::compute_layout`]'s window-coordinate convention — an
+    /// inset reported in absolute window coordinates and a title bar that
+    /// doesn't start at `x == 0.0` still carve correctly.
+    #[test]
+    fn carve_title_bar_leading_is_relative_to_the_title_bar_origin() {
+        let tb = Rect::new(100.0, 0.0, 400.0, 30.0);
+        let inset = Rect::new(0.0, 0.0, 130.0, 22.0);
+        let carved = carve_title_bar_leading(tb, inset, 0.0);
+        assert_eq!(carved, Rect::new(130.0, 0.0, 370.0, 30.0));
     }
 }

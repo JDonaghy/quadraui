@@ -57,6 +57,15 @@ pub struct ShellConfig {
     /// to leave `title_bar_height_lh * line_height` in sole charge. **TUI
     /// ignores this field**, for the same reason as `activity_bar_width_px`.
     pub title_bar_min_px: Option<f32>,
+    /// Extra breathing room, in pixels, reserved on the leading edge of
+    /// the title bar beyond [`crate::Backend::titlebar_control_inset`]'s
+    /// own extent — e.g. so a label doesn't start flush against macOS's
+    /// traffic-light cluster. `0.0` by default, which keeps
+    /// [`crate::compose::app_shell::ShellLayout::title_bar_content_bounds`]
+    /// carving exactly the control inset and nothing more, unchanged from
+    /// before this field existed. Set via
+    /// [`Self::with_title_bar_leading_padding_px`].
+    pub title_bar_leading_padding_px: f32,
     /// Ask the backend not to also draw its own native titlebar band on
     /// top of an app-painted one. `false` (the default) leaves
     /// every backend's previous window-creation behavior unchanged.
@@ -235,6 +244,7 @@ impl ShellConfig {
             has_title_bar: false,
             title_bar_height_lh: 1.5,
             title_bar_min_px: Some(35.0),
+            title_bar_leading_padding_px: 0.0,
             client_side_titlebar: false,
             has_bottom_panel: false,
             bottom_panel_height_lh: 10.0,
@@ -306,6 +316,16 @@ impl ShellConfig {
     /// sole charge instead.
     pub fn with_title_bar_min_px(mut self, min_px: f32) -> Self {
         self.title_bar_min_px = Some(min_px);
+        self
+    }
+
+    /// Set [`Self::title_bar_leading_padding_px`] — extra breathing room
+    /// beyond [`crate::Backend::titlebar_control_inset`]'s own extent, on
+    /// the title bar's leading edge. `0.0` (the default) leaves
+    /// [`crate::compose::app_shell::ShellLayout::title_bar_content_bounds`]
+    /// carving exactly the control inset.
+    pub fn with_title_bar_leading_padding_px(mut self, padding_px: f32) -> Self {
+        self.title_bar_leading_padding_px = padding_px;
         self
     }
 
@@ -1106,6 +1126,23 @@ mod tests {
     fn shell_config_with_title_bar_min_px_sets_the_floor() {
         let config = ShellConfig::new("test", Vec::new()).with_title_bar_min_px(34.0);
         assert_eq!(config.title_bar_min_px, Some(34.0));
+    }
+
+    /// A fresh `ShellConfig` leaves no extra leading padding — the title
+    /// bar's content bounds carve exactly the control inset, same as
+    /// before this field existed.
+    #[test]
+    fn shell_config_title_bar_leading_padding_px_defaults_to_zero() {
+        let config = ShellConfig::new("test", Vec::new());
+        assert_eq!(config.title_bar_leading_padding_px, 0.0);
+    }
+
+    /// `with_title_bar_leading_padding_px` stores the padding for
+    /// `build_shell_adapter` to pass through to `ShellView`.
+    #[test]
+    fn shell_config_with_title_bar_leading_padding_px_sets_the_padding() {
+        let config = ShellConfig::new("test", Vec::new()).with_title_bar_leading_padding_px(12.0);
+        assert_eq!(config.title_bar_leading_padding_px, 12.0);
     }
 
     /// A fresh `ShellConfig` leaves `status_bar_height_px` unset so
