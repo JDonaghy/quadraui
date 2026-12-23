@@ -662,6 +662,7 @@ const CONTAINER_EVENT_MAP: Record<
     SelectionSet: ["on_selection", (p) => [p.ids]],
     ContextMenuRequested: ["on_context_menu", (p) => [p.id, p.position]],
     ColumnResized: ["on_column_resized", (p) => [p.col, p.overrides]],
+    ScrollChanged: ["on_scroll", (p) => [p.scroll_offset]],
   },
   IconGrid: {
     SelectionChanged: ["on_select", (p) => [p.idx]],

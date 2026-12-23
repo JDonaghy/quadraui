@@ -693,6 +693,7 @@ mod tests {
             sort: None,
             sort_override: false,
             items_window: None,
+            scroll_offset: None,
         }
     }
 

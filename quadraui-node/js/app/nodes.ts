@@ -909,6 +909,17 @@ export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
   striped?: boolean;
   /** `nodes` is the loaded slice `start..` of `total` real top-level nodes. */
   window?: ItemsWindow;
+  /**
+   * The first visible row -- the same uncontrolled-unless-pinned shape as
+   * `selectedId`, but for scroll position: a mouse wheel notch, a
+   * scrollbar drag/track click, or a selection move into view advances
+   * it on its own and reports the new value through `onScroll`
+   * (`ScrollChanged`); pass a value on every render only to pin it from
+   * app state, and once sent it latches as controlled for this widget id
+   * and does not go back -- surviving a remount that passes the last
+   * value read back from `onScroll`.
+   */
+  scrollOffset?: number;
   onToggleExpand?: (id: string, expand: boolean) => void;
   onChildrenRequested?: (id: string) => void;
   onSelect?: (id: string) => void;
@@ -918,6 +929,8 @@ export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
   onContextMenu?: (id: string, position: Point) => void;
   onColumnResized?: (col: number, overrides: (number | null)[]) => void;
   onRowsRequested?: (start: number, count: number) => void;
+  /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
+  onScroll?: (scrollOffset: number) => void;
 }
 
 /**
@@ -957,7 +970,10 @@ export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
  * loaded slice `start..` of `total` real top-level nodes; the widget asks
  * for more through `onRowsRequested(start, count)` (`RowsRequested`) and
  * the app re-renders with that slice and `window: { start, ... }`, the
- * same protocol `Table`'s own `window` follows.
+ * same protocol `Table`'s own `window` follows. `onScroll(scrollOffset)`
+ * fires on `ScrollChanged` -- see `TreeTableOptions.scrollOffset`'s own
+ * doc; write it back onto `scrollOffset` to keep the position across a
+ * re-render, including one that remounts this id after it left the tree.
  *
  * `draggable`/`dropTarget`/`onDragStart`/`onDragOver`/`onDrop` are the
  * same generic drag-gesture surface `Table`'s own documents -- see
@@ -983,6 +999,7 @@ export function TreeTable(
     sortOverride,
     striped,
     window,
+    scrollOffset,
     onToggleExpand,
     onChildrenRequested,
     onSelect,
@@ -992,6 +1009,7 @@ export function TreeTable(
     onContextMenu,
     onColumnResized,
     onRowsRequested,
+    onScroll,
   } = options;
   const wireSort = sortWire(sort);
 
@@ -1014,6 +1032,7 @@ export function TreeTable(
     if (sortOverride !== undefined) payload.sort_override = sortOverride;
     if (striped !== undefined) payload.striped = striped;
     if (window !== undefined) payload.items_window = window;
+    if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
     const wire: Record<string, unknown> = { id: nodeId, tree_table_controller: payload };
     dragRoleWire(wire, options);
     return wire;
@@ -1029,6 +1048,7 @@ export function TreeTable(
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_column_resized: onColumnResized as AnyCallback | undefined,
     on_rows_requested: onRowsRequested as AnyCallback | undefined,
+    on_scroll: onScroll as AnyCallback | undefined,
     ...dragRoleCallbacks(options),
   });
   return sized({ kind: "tree_table_controller", id, callbacks, children: {}, build }, options);
