@@ -11206,6 +11206,7 @@ mod tests {
         tab_count: usize,
         engine: InteractionEngine,
         sink: RefCell<RecordingSink>,
+        right_segments: Vec<quadraui::TabBarSegment>,
     }
 
     impl TabsLogic {
@@ -11219,7 +11220,7 @@ mod tests {
                     })
                     .collect(),
                 scroll_offset: 0,
-                right_segments: Vec::new(),
+                right_segments: self.right_segments.clone(),
                 active_accent: None,
                 show_tab_close: false,
                 compact: false,
@@ -11284,6 +11285,7 @@ mod tests {
             tab_count: 3,
             engine: InteractionEngine::new(),
             sink: RefCell::new(RecordingSink::default()),
+            right_segments: Vec::new(),
         };
         let mut driver = TuiDriver::new(logic, 40, 10);
         driver.render();
@@ -11332,6 +11334,7 @@ mod tests {
             tab_count: 4,
             engine: InteractionEngine::new(),
             sink: RefCell::new(RecordingSink::default()),
+            right_segments: Vec::new(),
         };
         let mut driver = TuiDriver::new(logic, 40, 10);
         driver.render();
@@ -11365,6 +11368,56 @@ mod tests {
         );
     }
 
+    /// Clicking a `right_segments` entry of a `LayoutTabs` strip's own
+    /// `TabBar` reaches `sink` as `UiEvent::TabBar(id, TabBarEvent::ButtonClicked {
+    /// id: segment_id })` — the segment's own id, not the bar's — and never
+    /// activates or closes any tab, unlike a click on the tab area itself.
+    #[test]
+    fn clicking_a_right_segment_dispatches_button_clicked_and_leaves_tabs_alone() {
+        let segment_id = WidgetId::new("tabs:add");
+        let logic = TabsLogic {
+            tab_count: 3,
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+            right_segments: vec![quadraui::TabBarSegment {
+                text: "+".into(),
+                width_cells: 1,
+                id: Some(segment_id),
+                is_active: false,
+            }],
+        };
+        let mut driver = TuiDriver::new(logic, 40, 10);
+        driver.render();
+        let (x, y) = driver
+            .find("+")
+            .expect("the right segment paints its glyph");
+        driver.click(x, y);
+
+        let dispatched = &driver.app().sink.borrow().dispatched;
+        assert!(
+            dispatched.iter().any(|(event, _)| matches!(
+                event,
+                UiEvent::TabBar(id, TabBarEvent::ButtonClicked { id: clicked })
+                    if *id == WidgetId::new("tabs") && *clicked == segment_id
+            )),
+            "expected a ButtonClicked {{ id: tabs:add }} wire event, got {dispatched:?}"
+        );
+        assert!(
+            !dispatched.iter().any(|(event, _)| matches!(
+                event,
+                UiEvent::TabBar(_, TabBarEvent::TabActivated { .. })
+            )),
+            "a right-segment click must not also activate a tab: {dispatched:?}"
+        );
+        assert!(
+            !dispatched.iter().any(|(event, _)| matches!(
+                event,
+                UiEvent::TabBar(_, TabBarEvent::TabClosed { .. })
+            )),
+            "a right-segment click must not also close a tab: {dispatched:?}"
+        );
+    }
+
     /// A `tab_bar` leaf also marked [`DragRole::draggable`]/`drop_target`
     /// (a binding opting the same strip into the generic
     /// [`DragGestureWireEvent`] gesture alongside its own built-in
@@ -11383,6 +11436,7 @@ mod tests {
             tab_count: 4,
             engine: InteractionEngine::new(),
             sink: RefCell::new(RecordingSink::default()),
+            right_segments: Vec::new(),
         };
         let mut driver = TuiDriver::new(logic, 40, 10);
         driver.render();
@@ -13587,6 +13641,7 @@ mod tests {
             tab_count: 3,
             engine: InteractionEngine::new(),
             sink: RefCell::new(RecordingSink::default()),
+            right_segments: Vec::new(),
         };
         let mut driver = TuiDriver::new(logic, 40, 10);
         driver.render();

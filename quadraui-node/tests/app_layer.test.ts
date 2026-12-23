@@ -788,6 +788,28 @@ test("tabs reordered dispatches onReorder with the from/to indices", () => {
   assert.deepEqual(reordered, [[1, 0]]);
 });
 
+test("a rightSegments button click dispatches onButtonClick with its own id, and never activates or closes a tab", () => {
+  const clicked: unknown[] = [];
+  const activated: unknown[] = [];
+  const closed: unknown[] = [];
+
+  const app = new App(20, 5, {
+    view: () =>
+      Tabs([Tab(TextDisplay([], { id: "t:c0" }), { title: "one" })], {
+        id: "t:tabs",
+        rightSegments: [{ id: "t:tabs:add", text: "+", width_cells: 1 }],
+        onButtonClick: (id: unknown) => clicked.push(id),
+        onActivate: (idx: unknown) => activated.push(idx),
+        onClose: (idx: unknown) => closed.push(idx),
+      }),
+  });
+
+  clickText(app, "+");
+  assert.deepEqual(clicked, ["t:tabs:add"]);
+  assert.deepEqual(activated, [], "a right-segment click must not also activate a tab");
+  assert.deepEqual(closed, [], "a right-segment click must not also close a tab");
+});
+
 function clickAt(app: any, x = 0, y = 0) {
   app.pushEvent({ MouseDown: { button: "Left", position: { x, y }, modifiers: {} } });
   app.step();

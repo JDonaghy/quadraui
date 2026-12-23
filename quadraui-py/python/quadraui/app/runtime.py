@@ -334,6 +334,7 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "TabClosed": ("on_close", lambda p: (p["index"],)),
         "TabActivated": ("on_activate", lambda p: (p["index"],)),
         "TabReordered": ("on_reorder", lambda p: (p["from_index"], p["to_index"])),
+        "ButtonClicked": ("on_button_click", lambda p: (p["id"],)),
     },
     "Toolbar": {
         "ButtonClicked": ("on_click", lambda p: (p["id"], p["is_active"])),

@@ -507,6 +507,8 @@ export interface TabsOptions extends LayoutOptions {
    * sync.
    */
   onReorder?: (fromIndex: number, toIndex: number) => void;
+  /** Fires on `TabBarEvent::ButtonClicked` -- a click on a `rightSegments` entry, with that segment's own `id`. Never activates or closes a tab. */
+  onButtonClick?: (id: WidgetId) => void;
 }
 
 /**
@@ -519,8 +521,18 @@ export interface TabsOptions extends LayoutOptions {
  * this node never removes the tab itself -- the caller still owns `tabs`.
  */
 export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
-  const { id = null, closable, activeIndex, rightSegments, activeAccent, compact, onClose, onActivate, onReorder } =
-    options;
+  const {
+    id = null,
+    closable,
+    activeIndex,
+    rightSegments,
+    activeAccent,
+    compact,
+    onClose,
+    onActivate,
+    onReorder,
+    onButtonClick,
+  } = options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
     const contents = children.tabs as unknown[];
@@ -548,6 +560,7 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
     on_close: onClose as AnyCallback | undefined,
     on_activate: onActivate as AnyCallback | undefined,
     on_reorder: onReorder as AnyCallback | undefined,
+    on_button_click: onButtonClick as AnyCallback | undefined,
   });
   const children = { tabs: tabs.map((spec) => spec.content) };
   return sized({ kind: "tabs", id, callbacks, children, build }, options);
