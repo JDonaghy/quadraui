@@ -660,7 +660,17 @@ impl PyAppLogic {
         // Dropped before `backend` is touched again below -- see
         // `RenderCtxScope`'s own doc for why this must happen before, not
         // after, `draw_bands`/`paint_layout` resume using it directly.
-        drop(ctx_scope);
+        // Explicitly reacquiring the GIL for the drop (rather than a bare
+        // `drop(ctx_scope)`) matters because this whole method runs inside
+        // `py.detach` from every real caller (`Self::run`/the pump loops):
+        // without it, `RenderCtxScope::drop`'s `Rc` decrement -- and the one
+        // `CURRENT_RENDER_CTX`'s `Py<RenderCtx>` does right after -- would
+        // run with the GIL released, racing a worker thread's cyclic GC pass
+        // dropping the *other* clone of the same `Rc` (held by a `RenderCtx`
+        // a script's render callback leaked into a reference cycle) under
+        // the GIL at the same instant. See `RenderCtx`'s own `unsafe impl
+        // Send`/`Sync` SAFETY comment for the invariant this upholds.
+        Python::attach(|_| drop(ctx_scope));
         // Replaces this frame's retained draggable/drop-target roles with
         // whatever this decode just recorded (cumulative across every
         // decode this session, per `DecodeDiagnostics::drag_roles`'s own
@@ -1086,22 +1096,22 @@ struct RenderCtx {
 }
 
 // SAFETY: the two `!Send` ingredients here are `Rc` (non-atomic refcount)
-// and the raw `*mut dyn Backend` inside it (no thread-affinity baked into
-// the type). Every place either is touched -- `Rc::clone`/`Rc::drop` via
-// ordinary field moves/drops, and the pointer read in `Self::with_backend`
-// -- runs only while the calling thread holds the GIL: CPython requires
-// the GIL for every refcount change and every `tp_dealloc`, including the
-// one that runs this struct's own fields' destructors, so two OS threads
-// never touch the `Rc` at once regardless of which one happens to run it.
-// `Self::with_backend` additionally refuses to dereference the pointer at
-// all unless `Self::creation_thread` matches the calling thread, so the
-// pointer itself is still never read from a thread other than the one
-// whose stack frame it points into -- `Send` only lets this value's own
-// teardown (now just an `Rc` decrement once `backend` is already `None`)
-// happen on a different thread, not a live access. `Sync` (pyo3 requires
-// both for a non-`unsendable` pyclass) holds for the same reason: a `&self`
-// method call from two different threads can still never race, because
-// the GIL guarantees only one of them actually executes at a time.
+// and the raw `*mut dyn Backend` inside it. Both are only ever touched while
+// the calling thread holds the GIL, which serializes every such touch
+// globally across OS threads the same way a single `Mutex` would: CPython
+// requires the GIL for every refcount change and every `tp_dealloc`, and
+// `Self::with_backend` dereferences the pointer only after confirming the
+// calling thread is `Self::creation_thread`. The one place that would
+// otherwise violate "only touched under the GIL" is `RenderCtxScope::drop`
+// -- it drops both this struct's own `Rc` clone and (via
+// `CURRENT_RENDER_CTX`) the other clone the scope installed -- so every
+// caller of `RenderCtxScope::enter` must drop the returned scope inside an
+// explicit `Python::attach`, not a bare `drop`, even when the method it's
+// in otherwise runs with the GIL released (`PyAppLogic::render_in` does
+// this; see its own call site). With that in place, two OS threads never
+// touch the `Rc` at once, and `Sync` holds for the same reason: a `&self`
+// call from two threads can't race because the GIL lets only one of them
+// run at a time.
 unsafe impl Send for RenderCtx {}
 unsafe impl Sync for RenderCtx {}
 
