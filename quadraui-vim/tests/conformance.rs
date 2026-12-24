@@ -241,7 +241,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // crate's operator-pending grammar now also composes with.
     ("op", "op:d'a"),
     ("op", "op:d`a"),
-    ("op", "op:y`a cursor"),
     // `;`/`,` repeating the last `f`/`F`/`t`/`T` as an operator's own motion
     // (rather than as a plain cursor move) — not part of this issue's
     // `f`/`F`/`t`/`T` operator support.
@@ -366,14 +365,17 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `marks::TrackedBuffer` to see; `` `[ ``/`` `] `` only update from an
     // edit-producing command (a put, an operator, …) here.
     ("mark", "mark:`] after yank"),
-    // `d'a`/`` c`a ``/`y'a` — marks aren't an operator's motion target
-    // yet, same gap as `op:d'a`/`` op:d`a ``/`` op:y`a cursor `` already
-    // on the `op` list; `y'a` additionally falls through to a bare `a`
-    // (enter Insert after the cursor) once the dropped operator leaves
-    // Normal mode's `'` unconsumed.
+    // `d'a`/`` c`a `` — marks aren't an operator's motion target yet, same
+    // gap as `op:d'a`/`` op:d`a `` already on the `op` list. `y'a`/
+    // `` y`a `` aren't listed: an operator-pending `` ` ``/`'` with no
+    // mark-motion support cancels the whole `{op}{mark-char}{name}` chord
+    // rather than leaving `{name}` to run as a fresh command, and for a
+    // yank — which never edits — that cancellation is indistinguishable
+    // from a real mark-motion yank whenever the cursor doesn't move,
+    // which both `mark:y'a cursor`'s and `` op:y`a cursor ``'s starting
+    // position satisfies.
     ("mark", "mark:d'a linewise"),
     ("mark", "mark:c`a"),
-    ("mark", "mark:y'a cursor"),
     // `:s` — this crate has no command line yet, same gap as every
     // `ins:C-o :s`-style fixture already on the `ins` list.
     ("mark", "mark:`[ `] after :s"),

@@ -19,6 +19,23 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ## [Unreleased]
 
+### Fixed
+
+- An unbound `Ctrl`/`Alt`/`Cmd` chord in Normal, Visual, operator-pending,
+  Insert or Replace mode is now consumed as "not handled" instead of
+  falling through to its unmodified letter's own binding, which could
+  delete text or enter Insert (`vj<C-d>` now scrolls instead of deleting
+  the selection; `v<C-c>` now leaves Visual instead of deleting and
+  entering Insert; `<C-s>` in Normal mode is now a no-op instead of
+  deleting a character and entering Insert). An unrecognised operator
+  motion or `g`/`z` command now cancels its whole chord, including the
+  argument of an `f`/`F`/`t`/`T`/`r`/`` ` ``/`'`/`"`/`m`/`q`/`@`-shaped
+  key, instead of leaving that argument to run as an unrelated fresh
+  command (`` d`a ``, `zfjdd`). `Ctrl-C` and `Ctrl-[` are now bound as
+  `Escape` in Insert, Replace and Visual mode. Visual mode now binds the
+  scroll keys `Ctrl-D`/`Ctrl-U`/`Ctrl-F`/`Ctrl-B`/`Ctrl-E`/`Ctrl-Y` and
+  `H`/`M`/`L` (#3768).
+
 ## [0.1.2] - 2026-12-23
 
 ### Added

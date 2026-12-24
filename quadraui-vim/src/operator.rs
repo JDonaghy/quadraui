@@ -676,6 +676,16 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
                 engine, buf, ctx, reg, pending, forward, count,
             )
         }
+        // Unrecognised motion (`` d` ``, `dm`, `dq`, …) — if `c` itself
+        // always wants one more key of its own in Normal mode, swallow
+        // that one too rather than cancel after just `c`, so the argument
+        // it would have read isn't left to be re-dispatched as an
+        // unrelated fresh command (`` d`a `` must not leave `a` to run as
+        // "insert after").
+        _ if crate::engine::is_argument_shaped_key(c) => {
+            engine.request_argument_swallow();
+            Vec::new()
+        }
         _ => Vec::new(),
     }
 }
@@ -809,6 +819,12 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
                 true,
                 false,
             )
+        }
+        // Unrecognised (`dgr`, `dgm`, …) — see `handle_operator_motion`'s
+        // own matching arm.
+        _ if crate::engine::is_argument_shaped_key(c) => {
+            engine.request_argument_swallow();
+            Vec::new()
         }
         _ => Vec::new(),
     }

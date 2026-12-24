@@ -74,6 +74,11 @@ pub(crate) enum Pending {
     /// `` ` `` or `'`, waiting for the mark-name character — `true` for an
     /// exact (`` ` ``) jump.
     JumpMark(bool),
+    /// An unrecognised `g`-prefixed command whose own key is one of
+    /// [`crate::engine::is_argument_shaped_key`]'s shapes — waiting for
+    /// (and discarding) that argument before cancelling, same as
+    /// `crate::engine::Pending::Swallow`.
+    Swallow,
 }
 
 // ---------------------------------------------------------------------
@@ -380,7 +385,11 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         return crate::search::handle_pending_search_key(engine, buf, ctx, reg, pending, key);
     }
 
-    if key == Key::Named(NamedKey::Escape) {
+    // `Ctrl-C`/`Ctrl-[` are Escape's own other spellings (`:h i_CTRL-\
+    // _CTRL-N`'s general shape, same as Insert mode's `Ctrl-C`): leaving
+    // Visual this way must drop exactly the same in-progress state a plain
+    // `<Esc>` does, below.
+    if key == Key::Named(NamedKey::Escape) || (mods.ctrl && matches!(key, Key::Char('c' | '['))) {
         // A real exit (no pending search to cancel instead) drops every
         // bit of in-progress Visual state — a half-typed `f`/`r`/`i`/`a`
         // command, a typed count, a named register — so none of it leaks
@@ -393,6 +402,7 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
 
     match std::mem::replace(&mut engine.visual_pending, Pending::None) {
         Pending::None => {}
+        Pending::Swallow => return Vec::new(),
         Pending::Find(kind, count) => {
             if let Key::Char(target) = key {
                 engine.last_find = Some((kind, target));
@@ -452,8 +462,45 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
             Key::Char('v') => return enter(engine, buf, VisualKind::Block),
             Key::Char('a') => return addsub_selection(engine, buf, ctx, count as i64, false),
             Key::Char('x') => return addsub_selection(engine, buf, ctx, -(count as i64), false),
-            _ => {}
+            // Scroll keys — identical to Normal mode's own, moving the
+            // selection's `head` the same way any other motion here does
+            // (`VimEngine::set_primary_cursor`'s Visual-mode branch).
+            Key::Char('d') => {
+                engine.ctrl_d_u(buf, ctx, explicit_count, true);
+                return Vec::new();
+            }
+            Key::Char('u') => {
+                engine.ctrl_d_u(buf, ctx, explicit_count, false);
+                return Vec::new();
+            }
+            Key::Char('f') => {
+                engine.ctrl_f(buf, ctx, count);
+                return Vec::new();
+            }
+            Key::Char('b') => {
+                engine.ctrl_b(buf, ctx, count);
+                return Vec::new();
+            }
+            Key::Char('e') => {
+                engine.ctrl_e_y(buf, ctx, count, true);
+                return Vec::new();
+            }
+            Key::Char('y') => {
+                engine.ctrl_e_y(buf, ctx, count, false);
+                return Vec::new();
+            }
+            // No binding for this `Ctrl-{char}` — swallowed here so it
+            // never reaches the plain-key grammar below as its own
+            // unmodified letter (`Ctrl-D` must not fall through to `d`'s
+            // delete-selection binding).
+            _ => return Vec::new(),
         }
+    }
+    // `Alt`/`Cmd` have no Visual-mode bindings of their own — held
+    // alongside any key, they must not fall through to that key's
+    // unmodified binding either.
+    if mods.alt || mods.cmd {
+        return Vec::new();
     }
 
     match key {
@@ -530,6 +577,9 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
             let to = motion::goto_line(buf, ctx, explicit_count, true, want);
             engine.line_jump_to(ctx, to, want);
         }
+        Key::Char('H') => engine.motion_h(buf, ctx, count),
+        Key::Char('M') => engine.motion_m(buf, ctx),
+        Key::Char('L') => engine.motion_l(buf, ctx, count),
         Key::Char('_') => engine.move_to_line_start(buf, pos, count - 1, true),
         Key::Char('+') | Key::Named(NamedKey::Enter) => {
             engine.move_to_line_start(buf, pos, count, true)
@@ -629,8 +679,13 @@ fn handle_g_key<B: TextBuffer, R: RegisterStore>(
         match key {
             Key::Char('a') => return addsub_selection(engine, buf, ctx, count as i64, true),
             Key::Char('x') => return addsub_selection(engine, buf, ctx, -(count as i64), true),
-            _ => {}
+            // No binding for this `Ctrl-{char}` after `g` — cancel rather
+            // than fall through to its own bare letter below.
+            _ => return Vec::new(),
         }
+    }
+    if mods.alt || mods.cmd {
+        return Vec::new();
     }
     match key {
         Key::Char('g') => {
@@ -657,6 +712,11 @@ fn handle_g_key<B: TextBuffer, R: RegisterStore>(
         // `gv` pressed while *already* in Visual mode (`v$vgvd`-style) just
         // reselects the last-recorded span again, same as from Normal.
         Key::Char('v') => return reselect(engine, buf),
+        // Unrecognised (`gq`, `gf`, …) — see `crate::engine`'s own
+        // `handle_g_key`.
+        Key::Char(c) if crate::engine::is_argument_shaped_key(c) => {
+            engine.visual_pending = Pending::Swallow;
+        }
         _ => {}
     }
     Vec::new()
@@ -1820,5 +1880,110 @@ mod tests {
 
         assert_eq!(buf.text(), "2\n2\n2");
         assert_eq!(engine.primary_pos(), Pos::new(0, 0));
+    }
+
+    /// `vj<C-d>` — this issue's own Visual-mode regression row: `Ctrl-D`
+    /// scrolls (and moves the selection's `head` along with it, same as
+    /// any other motion here), it never deletes the selection the way a
+    /// bare `d` falling through to its unmodified binding would.
+    #[test]
+    fn vj_ctrl_d_scrolls_instead_of_deleting() {
+        let lines: Vec<String> = (0..80).map(|n| n.to_string()).collect();
+        let mut buf = VecBuffer::from_text(&lines.join("\n"));
+        let mut engine = VimEngine::new();
+        let ctx = HostContext {
+            viewport_rows: 20,
+            ..HostContext::default()
+        };
+        let before = buf.text();
+
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('j'), Modifiers::default());
+        engine.handle_key_mod(
+            &mut buf,
+            &ctx,
+            Key::Char('d'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+
+        assert_eq!(buf.text(), before, "Ctrl-D must never delete the selection");
+        assert!(
+            matches!(engine.mode(), Mode::Visual(_)),
+            "Ctrl-D stays in Visual mode"
+        );
+        assert!(engine.scroll_top() > 0, "Ctrl-D still scrolls the viewport");
+    }
+
+    /// `v<C-c>` — this issue's own Visual-mode regression row: `Ctrl-C`
+    /// leaves Visual mode the same way `<Esc>` does, rather than falling
+    /// through to `c`'s unmodified change-selection binding.
+    #[test]
+    fn v_ctrl_c_leaves_visual_instead_of_changing() {
+        let mut buf = VecBuffer::from_text("abc");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+        engine.handle_key_mod(
+            &mut buf,
+            &ctx,
+            Key::Char('c'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(engine.mode(), Mode::Normal);
+    }
+
+    /// Every `Ctrl`/`Alt`/`Cmd` + printable key in Visual mode either has a
+    /// binding already exercised elsewhere in this module, or leaves text
+    /// and the selection's mode untouched — mirrors
+    /// `crate::engine::tests::unbound_modifier_chords_in_normal_mode_never_edit_or_change_mode`.
+    #[test]
+    fn unbound_modifier_chords_in_visual_mode_never_edit() {
+        // `c`/`[` leave Visual (Escape's own spelling) — bound, excluded.
+        const CTRL_BOUND: &[char] = &['v', 'a', 'x', 'd', 'u', 'f', 'b', 'e', 'y', 'c', '['];
+        let printable: Vec<char> = ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
+
+        for &mods in &[
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                cmd: true,
+                ..Modifiers::default()
+            },
+        ] {
+            for &c in &printable {
+                if mods.ctrl && CTRL_BOUND.contains(&c) {
+                    continue;
+                }
+                let mut buf = VecBuffer::from_text("abc");
+                let ctx = HostContext::default();
+                let mut engine = VimEngine::new();
+                engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+                engine.handle_key_mod(&mut buf, &ctx, Key::Char(c), mods);
+                assert_eq!(
+                    buf.text(),
+                    "abc",
+                    "{mods:?}+{c:?} edited the buffer in Visual mode"
+                );
+                assert!(
+                    matches!(engine.mode(), Mode::Visual(_)),
+                    "{mods:?}+{c:?} left Visual mode"
+                );
+            }
+        }
     }
 }
