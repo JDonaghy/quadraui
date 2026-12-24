@@ -3728,6 +3728,7 @@ mod tests {
     /// does not count. `cell_measure` must size the dialog's input slot
     /// against the cell-grid row count instead, or the real TUI layout
     /// clips the message row — or a later field — off the bottom.
+    #[cfg(feature = "tui")]
     #[test]
     fn cell_measure_reserves_room_for_a_validation_message_row() {
         let mut form = two_field_form();

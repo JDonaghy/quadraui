@@ -27,7 +27,7 @@ use ratatui::layout::Rect;
 
 use super::cell_layout::{
     content_end_margin_cells, field_is_focused, has_message_row, is_top_label,
-    left_label_column_width, resolved_control_width_cells, track_cells_within,
+    left_label_column_width, resolved_control_width_cells, track_cells_within, tui_field_measure,
     tui_form_layout_with_label_width,
 };
 use super::{FieldKind, Form, LabelAlign, LabelPosition, ValidationState};
@@ -246,12 +246,19 @@ pub(crate) fn draw_form_with_feedback(
 
         if has_message_row(field) {
             // The message row is always the last row of the field's
-            // measured height — below any `extra_row` top label and any
-            // item-bearing kind's own rows (see `cell_layout::
-            // has_message_row`'s doc).
-            let total_rows = visible_field.bounds.height.round().max(1.0) as u16;
-            let message_y = base_y + total_rows - 1;
-            if message_y < area_bottom {
+            // full measured height — below any `extra_row` top label and
+            // any item-bearing kind's own rows (see `cell_layout::
+            // has_message_row`'s doc). It is placed from the unclipped
+            // measure, not `bounds.height`: a field clipped at the
+            // viewport bottom would otherwise land its message on its
+            // own control row and paint over the label.
+            let full_rows = tui_field_measure(form, area, visible_field.field_idx, left_label_width)
+                .height
+                .round()
+                .max(1.0) as u16;
+            let clipped_rows = visible_field.bounds.height.round().max(1.0) as u16;
+            let message_y = base_y + full_rows - 1;
+            if full_rows <= clipped_rows && message_y < area_bottom {
                 paint_field_message(
                     surface, area, row_x, message_y, ctx.row_bg, ctx.dim_fg, field, theme,
                 );
@@ -3066,6 +3073,31 @@ mod tests {
         assert!(
             row1.starts_with("Required"),
             "validation message should paint on the row below the field: {row1:?}"
+        );
+    }
+
+    /// A field whose message row is clipped off the viewport bottom keeps
+    /// its label and control on its first row: the message is placed at
+    /// the field's full measured bottom, so with no room for it nothing
+    /// paints over the control row.
+    #[test]
+    fn clipped_message_row_does_not_paint_over_the_label() {
+        let form = message_row_field("", Some(ValidationState::Error("Required".into())));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 1));
+        draw_form(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            Rect::new(0, 0, 40, 1),
+            &form,
+            &Theme::default(),
+        );
+        let row0: String = (0..40).map(|x| cell_char(&buf, x, 0)).collect();
+        assert!(
+            row0.contains("Name"),
+            "the label must still paint when the message row is clipped: {row0:?}"
+        );
+        assert!(
+            !row0.contains("Required"),
+            "a clipped message row must not paint on the control row: {row0:?}"
         );
     }
 
