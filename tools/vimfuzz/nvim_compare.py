@@ -26,14 +26,19 @@ below:
   blocking round trip in between, two keys can race.
 
 Needs `pynvim` (`pip install pynvim`) and an `nvim` binary on `PATH` (or
-named with `--nvim`) — this tool is not run by CI; see
-`quadraui-vim/README.md`'s "Differential fuzz harness" section.
+named with `--nvim`). `.github/workflows/vimfuzz.yml` runs it nightly
+against a pinned Neovim; see also `quadraui-vim/README.md`'s
+"Differential fuzz harness" section.
 
 Usage:
     cargo build -p quadraui-vimfuzz
     tools/vimfuzz/nvim_compare.py --seed 1 --count 300
     tools/vimfuzz/nvim_compare.py --seed 1 --count 300 --jobs 8
     tools/vimfuzz/nvim_compare.py --cases cases.jsonl   # rerun a saved batch
+
+Every mismatch prints the case as JSON (for `--cases` reruns) and as a
+`[[case]]` TOML fixture in the vendored corpus's format, its `expect`
+taken from Neovim.
 
 Exit status: 0 if every case matched (or was skipped as unsupported
 notation), 1 if any mismatched, 2 on a usage/setup error.
@@ -133,6 +138,10 @@ def run_against_nvim(nvim_bin: str, case: dict) -> dict:
     )
     try:
         handle.command("set shortmess+=aoOstTWAIcCqFS nomore lines=50 columns=120")
+        # Neovim's built-in default mappings survive `-u NONE` (`Y` is
+        # `y$`, `&` is `:&&`, Insert `<C-U>`/`<C-W>` add an undo break);
+        # quadraui-vim and the vendored corpus follow Vim's unmapped keys.
+        handle.command("mapclear | mapclear!")
         # `undolevels` off then on, same as the init file this would
         # otherwise need: the initial buffer contents are the case's
         # starting state, not an edit `u` should ever undo back past.
@@ -212,6 +221,67 @@ def compare(ours: dict, theirs: dict) -> list[tuple[str, object, object]]:
     return diffs
 
 
+# `EditorWidget::mode_label`'s labels (the values `NVIM_MODE_MAP` maps
+# onto) spelled the way the vendored corpus's `expect.mode` spells them.
+CORPUS_MODE_NAMES = {
+    "Normal": "normal",
+    "Insert": "insert",
+    "Replace": "replace",
+    "Visual": "visual",
+    "VisualLine": "visual_line",
+    "VisualBlock": "visual_block",
+}
+
+
+def toml_str(value: str) -> str:
+    # A JSON string literal is also a valid TOML basic string: both use
+    # `"..."` with `\"`, `\\`, `\n`, `\t` and `\uXXXX` escapes, and
+    # `json.dumps` escapes every other control character as `\uXXXX`.
+    return json.dumps(value)
+
+
+def toml_str_list(values: list[str]) -> str:
+    return "[" + ", ".join(toml_str(v) for v in values) + "]"
+
+
+def toml_fixture(case: dict, theirs: dict) -> str:
+    """One `[[case]]` fixture whose `expect` is what Neovim did.
+
+    Same shape as the vendored `quadraui-vim/tests/corpus/*.toml` files:
+    `lines`/`keys`/`selections` for the starting state, `expect` holding
+    Neovim's resulting lines, cursor, mode, and (when Neovim wrote it)
+    the unnamed register as `expect.regs`.
+    """
+    mode = CORPUS_MODE_NAMES.get(theirs["mode"], theirs["mode"])
+    out = [
+        "[[case]]",
+        f"label = {toml_str('vimfuzz:' + case['label'] + ' ' + case['keys'])}",
+        f"lines = {toml_str_list(case['lines'])}",
+        f"keys = {toml_str(case['keys'])}",
+        "",
+        "[[case.selections]]",
+        f"anchor = {{ line = {case['line']}, col = {case['col']} }}",
+        f"head = {{ line = {case['line']}, col = {case['col']} }}",
+        "",
+        "[case.expect]",
+        f"lines = {toml_str_list(theirs['lines'])}",
+        f"mode = {toml_str(mode)}",
+        "",
+        "[[case.expect.selections]]",
+        f"anchor = {{ line = {theirs['line']}, col = {theirs['col']} }}",
+        f"head = {{ line = {theirs['line']}, col = {theirs['col']} }}",
+    ]
+    unnamed = theirs.get("unnamed")
+    if unnamed is not None:
+        kind = "linewise" if unnamed["linewise"] else "charwise"
+        out += [
+            "",
+            "[case.expect.regs]",
+            f"'\"' = {{ text = {toml_str(unnamed['text'])}, type = {toml_str(kind)} }}",
+        ]
+    return "\n".join(out)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--seed", type=int, default=1)
@@ -252,6 +322,9 @@ def main() -> int:
             mismatches += 1
             print(f"=== MISMATCH: {case['label']} ===")
             print(f"# ready-to-paste repro case:\n{json.dumps(case)}")
+            if not their_result.get("error"):
+                print("# ready-to-paste corpus fixture (quadraui-vim/tests/corpus/README.md format):")
+                print(toml_fixture(case, their_result))
             for field, want, got in diffs:
                 print(f"  {field}: ours={want!r} nvim={got!r}")
             print()
