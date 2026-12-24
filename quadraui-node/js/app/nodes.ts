@@ -736,6 +736,23 @@ export interface TableOptions extends LayoutOptions, DragRoleOptions {
   striped?: boolean;
   /** Reserve a 1-cell/pixel frame margin around the table. */
   bordered?: boolean;
+  /** Show a vertical scrollbar when rows exceed the viewport. */
+  showScrollbar?: boolean;
+  /**
+   * Minimum total width for all columns. When the viewport is narrower,
+   * columns are laid out at this width and a horizontal scrollbar
+   * appears instead of crushing a `Flex` column. `undefined` (the
+   * default) lets columns squeeze to fit the viewport.
+   */
+  minTotalWidth?: number;
+  /**
+   * Horizontal scroll offset in surface-native units -- pixels on GTK,
+   * macOS and Windows, cells on TUI. Only meaningful when
+   * `minTotalWidth` makes the content wider than the viewport; there is
+   * no `onHScroll` event yet, so pass this back from a horizontal wheel
+   * or drag the app handles itself.
+   */
+  hScroll?: number;
   /**
    * Row (and header) pitch, in surface-native units: pixels on a pixel
    * backend. Has no effect on a terminal, where a row is one cell.
@@ -835,6 +852,11 @@ function nextSortAscending(sort: [number, SortDirection] | null, col: number): b
  * `"rows"` as a drop target -- see {@link DragRoleOptions} for
  * `onDragStart`/`onDragOver`/`onDrop`, the generic gesture surface mixed
  * into every node constructor that accepts it.
+ *
+ * `minTotalWidth` pins the columns to that total width even when the
+ * viewport is narrower -- a horizontal scrollbar appears instead of
+ * crushing a `Flex` column to its minimum; `hScroll` is the scroll
+ * position along it.
  */
 export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], options: TableOptions = {}): Node {
   const {
@@ -844,6 +866,9 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     hasFocus = false,
     striped,
     bordered,
+    showScrollbar,
+    minTotalWidth,
+    hScroll,
     rowHeight,
     cellPaddingX,
     columnOverrides,
@@ -879,6 +904,9 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     if (wireSort !== null) table.sort = wireSort;
     if (striped !== undefined) table.striped = striped;
     if (bordered !== undefined) table.bordered = bordered;
+    if (showScrollbar !== undefined) table.show_scrollbar = showScrollbar;
+    if (minTotalWidth !== undefined) table.min_total_width = minTotalWidth;
+    if (hScroll !== undefined) table.h_scroll = hScroll;
     if (rowHeight !== undefined) table.row_height = rowHeight;
     if (cellPaddingX !== undefined) table.cell_padding_x = cellPaddingX;
     if (columnOverrides !== undefined) table.column_overrides = columnOverrides;
@@ -943,6 +971,21 @@ export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
   hasFocus?: boolean;
   bordered?: boolean;
   showScrollbar?: boolean;
+  /**
+   * Minimum total width for all columns. When the viewport is narrower,
+   * columns are laid out at this width and a horizontal scrollbar
+   * appears instead of crushing a `Flex` column. `undefined` (the
+   * default) lets columns squeeze to fit the viewport.
+   */
+  minTotalWidth?: number;
+  /**
+   * Horizontal scroll offset in surface-native units -- pixels on GTK,
+   * macOS and Windows, cells on TUI. Only meaningful when
+   * `minTotalWidth` makes the content wider than the viewport; there is
+   * no `onHScroll` event yet, so pass this back from a horizontal wheel
+   * or drag the app handles itself.
+   */
+  hScroll?: number;
   /**
    * `nodes` already arrive in the app's own order for the current sort: a
    * header click still toggles the sort indicator and reports a
@@ -1022,6 +1065,9 @@ export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
  * `draggable`/`dropTarget`/`onDragStart`/`onDragOver`/`onDrop` are the
  * same generic drag-gesture surface `Table`'s own documents -- see
  * {@link DragRoleOptions}.
+ *
+ * `minTotalWidth`/`hScroll` are the same `Table` fields, forwarded to
+ * the flattened table this widget paints.
  */
 export function TreeTable(
   columns: ColumnDescriptor[],
@@ -1040,6 +1086,8 @@ export function TreeTable(
     hasFocus = false,
     bordered,
     showScrollbar,
+    minTotalWidth,
+    hScroll,
     sortOverride,
     striped,
     window,
@@ -1073,6 +1121,8 @@ export function TreeTable(
     if (wireSort !== null) payload.sort = wireSort;
     if (bordered !== undefined) payload.bordered = bordered;
     if (showScrollbar !== undefined) payload.show_scrollbar = showScrollbar;
+    if (minTotalWidth !== undefined) payload.min_total_width = minTotalWidth;
+    if (hScroll !== undefined) payload.h_scroll = hScroll;
     if (sortOverride !== undefined) payload.sort_override = sortOverride;
     if (striped !== undefined) payload.striped = striped;
     if (window !== undefined) payload.items_window = window;

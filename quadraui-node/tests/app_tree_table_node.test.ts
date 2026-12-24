@@ -54,6 +54,8 @@ test("every field reaches the descriptor", () => {
     hasFocus: true,
     bordered: true,
     showScrollbar: false,
+    minTotalWidth: 90,
+    hScroll: 5,
     sortOverride: true,
     striped: true,
     window: { start: 0, total: 1 },
@@ -70,6 +72,8 @@ test("every field reaches the descriptor", () => {
   assert.equal(p.get("has_focus"), true);
   assert.equal(p.get("bordered"), true);
   assert.equal(p.get("show_scrollbar"), false);
+  assert.equal(p.get("min_total_width"), 90);
+  assert.equal(p.get("h_scroll"), 5);
   assert.equal(p.get("sort_override"), true);
   assert.equal(p.get("striped"), true);
   assert.deepEqual(p.get("items_window"), { start: 0, total: 1 });

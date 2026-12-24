@@ -686,6 +686,8 @@ mod tests {
             expanded: Vec::new(),
             has_focus: true,
             show_scrollbar: false,
+            min_total_width: None,
+            h_scroll: 0.0,
             bordered: false,
             striped: false,
             folders_first: false,

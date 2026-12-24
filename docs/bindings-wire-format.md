@@ -4735,9 +4735,11 @@ A hierarchical tree table as a contract widget — the wire kind `"tree_table_co
 | `columns` | `Column[]` | no |  |
 | `expanded` | `string[]` | no | Nodes expanded whenever the app changes this set; between changes the user's own expand/collapse (chevron, Left/Right/Space) stands — the same "app wins only when it moves" rule `Self::selected_id` follows. |
 | `folders_first` | `boolean` | no | Sort branches before leaves at every level when a header click sorts. |
+| `h_scroll` | `number` | no | Horizontal scroll offset in surface-native units (pixels for GTK, cells for TUI), forwarded to the flattened `DataTable::h_scroll`. |
 | `has_focus` | `boolean` | no |  |
 | `id` | `WidgetId` | yes |  |
 | `items_window` | `ItemsWindow \| null` | no | `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section. |
+| `min_total_width` | `number \| null` | no | Minimum total width for all columns, forwarded to the flattened `DataTable::min_total_width`. |
 | `nodes` | `TreeTableControllerNode[]` | no |  |
 | `scroll_offset` | `number \| null` | no | The first visible row, whenever the app changes it; between changes the user's own scroll (wheel, scrollbar, a selection move into view) stands — the same "app wins only when it moves" rule `Self::selected_id` follows. |
 | `selected_id` | `string \| null` | no |  |

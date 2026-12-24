@@ -2272,9 +2272,11 @@ class TreeTableControllerDescriptor(TypedDict):
     columns: NotRequired[List[Column]]
     expanded: NotRequired[List[str]]  # Nodes expanded whenever the app changes this set; between changes the user's own expand/collapse (chevron, Left/Right/Space) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
     folders_first: NotRequired[bool]  # Sort branches before leaves at every level when a header click sorts.
+    h_scroll: NotRequired[float]  # Horizontal scroll offset in surface-native units (pixels for GTK, cells for TUI), forwarded to the flattened `DataTable::h_scroll`.
     has_focus: NotRequired[bool]
     id: WidgetId
     items_window: NotRequired[Optional[ItemsWindow]]  # `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section.
+    min_total_width: NotRequired[Optional[float]]  # Minimum total width for all columns, forwarded to the flattened `DataTable::min_total_width`.
     nodes: NotRequired[List[TreeTableControllerNode]]
     scroll_offset: NotRequired[Optional[int]]  # The first visible row, whenever the app changes it; between changes the user's own scroll (wheel, scrollbar, a selection move into view) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
     selected_id: NotRequired[Optional[str]]

@@ -326,6 +326,12 @@ pub struct TreeTableController {
     state: TreeTableState,
     has_focus: bool,
     show_scrollbar: bool,
+    /// Minimum total width for all columns — forwarded to the flattened
+    /// [`DataTable::min_total_width`].
+    min_total_width: Option<f32>,
+    /// Horizontal scroll offset in surface-native units — forwarded to
+    /// the flattened [`DataTable::h_scroll`].
+    h_scroll: f32,
     bordered: bool,
     /// Tint every other body row ("zebra striping") — forwarded to the
     /// flattened [`DataTable::striped`].
@@ -360,6 +366,8 @@ impl TreeTableController {
             state: TreeTableState::default(),
             has_focus: true,
             show_scrollbar: true,
+            min_total_width: None,
+            h_scroll: 0.0,
             bordered: false,
             striped: false,
             items_window: None,
@@ -410,6 +418,18 @@ impl TreeTableController {
 
     pub fn set_show_scrollbar(&mut self, show: bool) {
         self.show_scrollbar = show;
+    }
+
+    /// See [`DataTable::min_total_width`]; forwarded to the flattened
+    /// table's own field of the same name.
+    pub fn set_min_total_width(&mut self, min_total_width: Option<f32>) {
+        self.min_total_width = min_total_width;
+    }
+
+    /// See [`DataTable::h_scroll`]; forwarded to the flattened table's
+    /// own field of the same name.
+    pub fn set_h_scroll(&mut self, h_scroll: f32) {
+        self.h_scroll = h_scroll;
     }
 
     pub fn set_bordered(&mut self, bordered: bool) {
@@ -605,8 +625,8 @@ impl TreeTableController {
                 }),
                 has_focus: self.has_focus,
                 show_scrollbar: self.show_scrollbar,
-                min_total_width: None,
-                h_scroll: 0.0,
+                min_total_width: self.min_total_width,
+                h_scroll: self.h_scroll,
                 column_overrides: Vec::new(),
                 footer: None,
                 bordered: self.bordered,
@@ -1292,6 +1312,18 @@ pub struct TreeTableModel {
     pub has_focus: bool,
     #[serde(default = "default_true")]
     pub show_scrollbar: bool,
+    /// Minimum total width for all columns, forwarded to the flattened
+    /// [`DataTable::min_total_width`]. When the viewport is narrower,
+    /// columns are laid out at this width and a horizontal scrollbar
+    /// appears. `None` = columns squeeze to fit.
+    #[serde(default)]
+    pub min_total_width: Option<f32>,
+    /// Horizontal scroll offset in surface-native units (pixels for GTK,
+    /// cells for TUI), forwarded to the flattened [`DataTable::h_scroll`].
+    /// Only meaningful when `min_total_width` causes the content to be
+    /// wider than the viewport.
+    #[serde(default)]
+    pub h_scroll: f32,
     #[serde(default)]
     pub bordered: bool,
     /// Tint every other body row ("zebra striping"), forwarded to the
@@ -1408,6 +1440,8 @@ impl TreeTableModelState {
         ctl.folders_first = model.folders_first;
         ctl.has_focus = model.has_focus;
         ctl.show_scrollbar = model.show_scrollbar;
+        ctl.min_total_width = model.min_total_width;
+        ctl.h_scroll = model.h_scroll;
         ctl.bordered = model.bordered;
         ctl.striped = model.striped;
         ctl.items_window = model.items_window;
@@ -1474,6 +1508,8 @@ impl TreeTableModel {
                 c.selected_ids = self.selected_ids.clone();
                 c.selection_mode = self.selection_mode;
                 c.striped = self.striped;
+                c.min_total_width = self.min_total_width;
+                c.h_scroll = self.h_scroll;
                 if let Some(offset) = self.scroll_offset {
                     c.set_scroll_offset(offset);
                 }
@@ -1494,6 +1530,8 @@ impl TreeTableModel {
         table.table.id = self.id;
         table.table.has_focus = self.has_focus;
         table.table.show_scrollbar = self.show_scrollbar;
+        table.table.min_total_width = self.min_total_width;
+        table.table.h_scroll = self.h_scroll;
         table.table.bordered = self.bordered;
         table
     }
@@ -2720,6 +2758,8 @@ mod tests {
                 expanded: Vec::new(),
                 has_focus: true,
                 show_scrollbar: false,
+                min_total_width: None,
+                h_scroll: 0.0,
                 bordered: false,
                 striped: false,
                 folders_first: false,
@@ -2932,6 +2972,30 @@ mod tests {
             assert!(!m.flatten(None).table.striped);
             m.striped = true;
             assert!(m.flatten(None).table.striped);
+        }
+
+        #[test]
+        fn min_total_width_and_h_scroll_reach_the_flattened_table() {
+            let mut m = model(vec![leaf("a", "a")]);
+            assert_eq!(m.flatten(None).table.min_total_width, None);
+            assert_eq!(m.flatten(None).table.h_scroll, 0.0);
+            m.min_total_width = Some(90.0);
+            m.h_scroll = 5.0;
+            assert_eq!(m.flatten(None).table.min_total_width, Some(90.0));
+            assert_eq!(m.flatten(None).table.h_scroll, 5.0);
+        }
+
+        #[test]
+        fn min_total_width_and_h_scroll_survive_a_synced_state() {
+            let mut m = model(vec![leaf("a", "a")]);
+            m.min_total_width = Some(90.0);
+            m.h_scroll = 5.0;
+            let mut state = TreeTableModelState::default();
+            // Any event syncs the controller from the descriptor.
+            let _ = run(&m, &mut state, key(Key::Named(NamedKey::Down)));
+            let table = m.flatten(Some(&state));
+            assert_eq!(table.table.min_total_width, Some(90.0));
+            assert_eq!(table.table.h_scroll, 5.0);
         }
 
         // ── `expanded` ──────────────────────────────────────────────────
