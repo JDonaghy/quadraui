@@ -19,6 +19,13 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ## [Unreleased]
 
+### Added
+
+- `VimEngine::register`: reads a register's current content (text plus
+  its linewise flag) from this engine's own default register store — for
+  a host reading back what a `y`/`d` just wrote (the unnamed register,
+  `'"'`) without driving a full operator through it itself.
+
 ### Fixed
 
 - An unbound `Ctrl`/`Alt`/`Cmd` chord in Normal, Visual, operator-pending,

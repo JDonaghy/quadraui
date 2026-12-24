@@ -642,6 +642,15 @@ impl EditorWidget {
             .map(|view| Ref::map(view, SessionView::selections))
     }
 
+    /// `name`'s current content in the active keymap's own register
+    /// store — under vim keys, its unnamed register (`'"'`) after a
+    /// `y`/`d`, a named one (`'a'`-`'z'`), a numbered one, … `None` both
+    /// when the register has never been written and under a keymap with
+    /// no register store of its own (VS Code keys).
+    pub fn register(&self, name: char) -> Option<(String, bool)> {
+        self.session_view().and_then(|v| v.register(name))
+    }
+
     /// The keymap's name for its current mode (`"Normal"`, `"Insert"`, …);
     /// empty until it reports one. While the built-in `:` command line or
     /// `/`/`?` search prompt is open, this reports `"Command"`/`"Search"`
@@ -3219,6 +3228,22 @@ mod tests {
 
         ed.update(key('p'));
         assert_eq!(ed.text(), "hhello", "`x`'s register survives the undo");
+    }
+
+    #[test]
+    fn register_reads_back_a_vim_yanks_unnamed_register() {
+        let mut ed = EditorWidget::vim("e", "hello world");
+        assert_eq!(ed.register('"'), None);
+
+        ed.update(key('y'));
+        ed.update(key('y'));
+        assert_eq!(ed.register('"'), Some(("hello world\n".to_string(), true)));
+    }
+
+    #[test]
+    fn register_is_none_under_the_vscode_keymap() {
+        let ed = EditorWidget::vscode("e", "hello world");
+        assert_eq!(ed.register('"'), None);
     }
 
     #[test]
