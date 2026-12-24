@@ -1962,7 +1962,7 @@ export interface TabBar {
 }
 
 /** Events a `TabBar` emits back to the app. Currently unused by vimcode (click path goes through the engine's `TabBarClickTarget` enum), but defined for plugin invariants §10 — plugin-declared tab bars will consume events directly. */
-export type TabBarEvent = { TabActivated: _TabBarEventTabActivated; } | { TabClosed: _TabBarEventTabClosed; } | { ButtonClicked: _TabBarEventButtonClicked; } | { KeyPressed: _TabBarEventKeyPressed; } | { FocusMoved: _TabBarEventFocusMoved; } | { TabReordered: _TabBarEventTabReordered; };
+export type TabBarEvent = { TabActivated: _TabBarEventTabActivated; } | { TabClosed: _TabBarEventTabClosed; } | { ButtonClicked: _TabBarEventButtonClicked; } | { KeyPressed: _TabBarEventKeyPressed; } | { FocusMoved: _TabBarEventFocusMoved; } | { TabReordered: _TabBarEventTabReordered; } | { ContextMenuRequested: _TabBarEventContextMenuRequested; } | { TabMiddleClicked: _TabBarEventTabMiddleClicked; };
 
 /** Optional app-supplied override for the close and dirty (unsaved) marks a tab bar paints. */
 export interface TabBarGlyphs {
@@ -3292,6 +3292,11 @@ export interface _TabBarEventButtonClicked {
   id: WidgetId;
 }
 
+export interface _TabBarEventContextMenuRequested {
+  index: number;
+  position: Point;
+}
+
 export interface _TabBarEventFocusMoved {
   index: number;
 }
@@ -3306,6 +3311,10 @@ export interface _TabBarEventTabActivated {
 }
 
 export interface _TabBarEventTabClosed {
+  index: number;
+}
+
+export interface _TabBarEventTabMiddleClicked {
   index: number;
 }
 

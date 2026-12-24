@@ -2003,6 +2003,8 @@ class TabBarEvent(TypedDict):
     KeyPressed: NotRequired[_TabBarEventKeyPressed]  # A key was pressed with the tab bar focused and the primitive didn't consume it.
     FocusMoved: NotRequired[_TabBarEventFocusMoved]  # Left/Right moved the keyboard-focused tab to this new index.
     TabReordered: NotRequired[_TabBarEventTabReordered]  # A press-drag-release gesture moved tab `from_index` to `to_index` within this same bar.
+    ContextMenuRequested: NotRequired[_TabBarEventContextMenuRequested]  # A right press on a tab's body (not its close button) asks for its context menu — the same meaning `crate::ListViewEvent::ContextMenuRequested` carries for a list row.
+    TabMiddleClicked: NotRequired[_TabBarEventTabMiddleClicked]  # A tab's body was pressed with a button other than the primary and secondary ones — middle, `X1`/`X2` or a backend-specific button.
 
 class TabBarGlyphs(TypedDict):
     """Optional app-supplied override for the close and dirty (unsaved) marks a tab bar paints."""
@@ -3295,6 +3297,10 @@ class _StatusBarEventSegmentClicked(TypedDict):
 class _TabBarEventButtonClicked(TypedDict):
     id: WidgetId
 
+class _TabBarEventContextMenuRequested(TypedDict):
+    index: int
+    position: Point
+
 class _TabBarEventFocusMoved(TypedDict):
     index: int
 
@@ -3306,6 +3312,9 @@ class _TabBarEventTabActivated(TypedDict):
     index: int
 
 class _TabBarEventTabClosed(TypedDict):
+    index: int
+
+class _TabBarEventTabMiddleClicked(TypedDict):
     index: int
 
 class _TabBarEventTabReordered(TypedDict):

@@ -520,6 +520,21 @@ export interface TabsOptions extends LayoutOptions {
   onReorder?: (fromIndex: number, toIndex: number) => void;
   /** Fires on `TabBarEvent::ButtonClicked` -- a click on a `rightSegments` entry, with that segment's own `id`. Never activates or closes a tab. */
   onButtonClick?: (id: WidgetId) => void;
+  /**
+   * Fires on a right-click on a tab's body (`TabBarEvent::ContextMenuRequested`)
+   * with that tab's index and the click's position, in the coordinates the
+   * tab strip was laid out in. Never activates or closes the tab itself --
+   * the caller opens its own context menu and, if that menu closes other
+   * tabs or pins this one, applies that back onto `tabs`.
+   */
+  onContextMenu?: (index: number, position: Point) => void;
+  /**
+   * Fires on a middle-click on a tab's body (`TabBarEvent::TabMiddleClicked`)
+   * with that tab's index -- the conventional "close this tab" gesture.
+   * Like `onClose`, the widget's own strip doesn't remove the tab itself;
+   * the caller still owns `tabs`.
+   */
+  onMiddleClick?: (index: number) => void;
 }
 
 /**
@@ -543,6 +558,8 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
     onActivate,
     onReorder,
     onButtonClick,
+    onContextMenu,
+    onMiddleClick,
   } = options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
@@ -572,6 +589,8 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
     on_activate: onActivate as AnyCallback | undefined,
     on_reorder: onReorder as AnyCallback | undefined,
     on_button_click: onButtonClick as AnyCallback | undefined,
+    on_context_menu: onContextMenu as AnyCallback | undefined,
+    on_middle_click: onMiddleClick as AnyCallback | undefined,
   });
   const children = { tabs: tabs.map((spec) => spec.content) };
   return sized({ kind: "tabs", id, callbacks, children, build }, options);
