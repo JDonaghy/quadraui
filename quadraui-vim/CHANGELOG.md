@@ -52,10 +52,12 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   to line 1 (`V3G` already honoured its count). A typed count that would
   make `p`/`P`/`gp`/`gP` generate more than 100,000,000 bytes of text now
   reports back with a message instead of aborting the process on
-  allocation failure, `Ctrl-F` with a huge count returns as soon as
-  further paging has no effect instead of spinning through the rest of
-  it, and every operator/motion count combination saturates instead of
-  overflowing (#3769).
+  allocation failure, a typed count on `i`/`a`/`A`/`o`/`O`/`R` that would
+  replay the session's own recorded keys past that same byte ceiling now
+  reports back with a message instead of hanging, `Ctrl-F` with a huge
+  count returns as soon as further paging has no effect instead of
+  spinning through the rest of it, and every operator/motion count
+  combination saturates instead of overflowing (#3769).
 
 ## [0.1.2] - 2026-12-23
 

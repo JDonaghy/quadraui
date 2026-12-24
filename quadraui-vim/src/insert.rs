@@ -315,6 +315,27 @@ fn repeat_open_line<B: TextBuffer>(
     }
 }
 
+/// Upper bound, in bytes, on the text one counted Insert/Replace session's
+/// repeat (`times` in `3ix<Esc>`) may generate — a huge typed count
+/// (`99999999999999999999ix<Esc>`) otherwise replays the session's own
+/// recorded keys that many times, which either spins for an effectively
+/// unbounded time or grows the buffer without limit, the same hazard
+/// `operator::MAX_PUT_LEN` guards against for a huge paste. This is this
+/// module's own backstop against that, reported back as a message rather
+/// than silently clamping the count or letting the process hang.
+const MAX_REPLAY_LEN: usize = 100_000_000;
+
+/// Whether replaying a pass that types `typed_len` bytes, `times` total
+/// times, would stay within [`MAX_REPLAY_LEN`] — `saturating_mul` so an
+/// already-huge `times` (already saturated while it was typed a digit at a
+/// time) compares cleanly instead of overflowing. `typed_len` is floored to
+/// `1` so a session that typed no text at all (an entry immediately closed
+/// by `<Esc>`, or one that only moved the cursor) is still bounded by
+/// `times` alone, rather than treating it as free to replay indefinitely.
+fn replay_fits(typed_len: usize, times: usize) -> bool {
+    typed_len.max(1).saturating_mul(times) <= MAX_REPLAY_LEN
+}
+
 /// Replays `keys` for `times - 1` more repeats beyond the one already
 /// applied (live, by the time `<Esc>` runs), reopening a new autoindented
 /// line before each one when `entry` is `o`/`O` — a plain `i`/`a`/`A`
@@ -511,9 +532,15 @@ fn end_session<B: TextBuffer>(
         maybe_expand_abbrev(engine, buf, ctx, &kw);
     }
     let repeats = if state.broken { 1 } else { state.count };
-    replay_repeats(engine, buf, ctx, state.entry, repeats, &state.recorded);
-    strip_stale_autoindent(engine, buf);
     let mut effects = Vec::new();
+    if replay_fits(state.typed_text.len(), repeats) {
+        replay_repeats(engine, buf, ctx, state.entry, repeats, &state.recorded);
+    } else {
+        effects.push(Effect::Message(format!(
+            "insert repeat of {repeats} would exceed the {MAX_REPLAY_LEN}-byte limit; repeat cancelled"
+        )));
+    }
+    strip_stale_autoindent(engine, buf);
     if let Some(state) = engine.insert.as_ref() {
         if state.undo_group_open {
             effects.push(Effect::UndoGroupEnd);
@@ -1357,7 +1384,7 @@ fn replace_backspace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
 
 #[cfg(test)]
 mod tests {
-    use quadraui_text::{Key, Modifiers, NamedKey, Pos, Selection, TextBuffer, VecBuffer};
+    use quadraui_text::{Effect, Key, Modifiers, NamedKey, Pos, Selection, TextBuffer, VecBuffer};
 
     use crate::{HostContext, Mode, VimEngine};
 
@@ -1391,8 +1418,8 @@ mod tests {
         }
     }
 
-    fn esc(engine: &mut VimEngine, buf: &mut VecBuffer, ctx: &HostContext) {
-        engine.handle_key(buf, ctx, Key::Named(NamedKey::Escape));
+    fn esc(engine: &mut VimEngine, buf: &mut VecBuffer, ctx: &HostContext) -> Vec<Effect> {
+        engine.handle_key(buf, ctx, Key::Named(NamedKey::Escape))
     }
 
     fn head(engine: &VimEngine) -> Pos {
@@ -2086,5 +2113,52 @@ mod tests {
             );
             esc(&mut engine, &mut buf, &ctx);
         }
+    }
+
+    // -------------------------------------------------------------
+    // A huge typed count must fail gracefully, not abort or hang.
+    // -------------------------------------------------------------
+
+    #[test]
+    fn a_twenty_digit_insert_count_completes_without_hanging_or_aborting() {
+        // `99999999999999999999ix<Esc>`-style: a huge typed count must not
+        // replay the session's recorded keys that many times — `end_session`
+        // reports back with a message instead of attempting it, and the
+        // buffer keeps only the one pass already applied live.
+        let mut buf = VecBuffer::from_text("a");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "99999999999999999999ix");
+        let effects = esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "xa", "only the live pass must have run");
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Message(m) if m.contains("repeat cancelled"))),
+            "expected a cancellation message, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_twenty_digit_open_line_count_completes_without_hanging_or_aborting() {
+        // `99999999999999999999ox<Esc>`-style: same hazard as `i`, but
+        // through the `o`/`O` path that reopens a new autoindented line on
+        // every repeat instead of just continuing to type.
+        let mut buf = VecBuffer::from_text("a");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "99999999999999999999ox");
+        let effects = esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(
+            buf.line_count(),
+            2,
+            "only the one line opened live must have run"
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Message(m) if m.contains("repeat cancelled"))),
+            "expected a cancellation message, got {effects:?}"
+        );
     }
 }

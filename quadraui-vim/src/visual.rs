@@ -63,10 +63,10 @@ pub(crate) enum Pending {
     Find(FindKind, usize),
     /// `g`, waiting for the key that completes it, with the count typed
     /// before it — `2g<C-a>`'s own per-row step multiplier (`:h
-    /// v_g_CTRL-A`), or `3gg`'s absolute target line, where `None` (no
-    /// count typed) must stay distinguishable from an explicit `1` (`:h
-    /// gg` defaults to the first line either way, but `` `1G `` style
-    /// callers still need to tell the two apart).
+    /// v_g_CTRL-A`), or `3gg`'s absolute target line. `None` (no count
+    /// typed) must stay distinguishable from an explicit `1`: `gg` defaults
+    /// to the first line, which `1gg` already matches, but `G` defaults to
+    /// the *last* line, so `1G` needs to reach line 1 instead.
     G(Option<usize>),
     /// `"`, waiting for the register-name character.
     Register,
@@ -492,8 +492,24 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
     if mods.ctrl && !crate::engine::is_composed_text(&key, mods) {
         match key {
             Key::Char('v') => return enter(engine, buf, VisualKind::Block),
-            Key::Char('a') => return addsub_selection(engine, buf, ctx, count as i64, false),
-            Key::Char('x') => return addsub_selection(engine, buf, ctx, -(count as i64), false),
+            Key::Char('a') => {
+                return addsub_selection(
+                    engine,
+                    buf,
+                    ctx,
+                    crate::engine::count_as_i64(count),
+                    false,
+                )
+            }
+            Key::Char('x') => {
+                return addsub_selection(
+                    engine,
+                    buf,
+                    ctx,
+                    -crate::engine::count_as_i64(count),
+                    false,
+                )
+            }
             // Scroll keys — identical to Normal mode's own, moving the
             // selection's `head` the same way any other motion here does
             // (`VimEngine::set_primary_cursor`'s Visual-mode branch).
@@ -714,7 +730,7 @@ fn handle_g_key<B: TextBuffer, R: RegisterStore>(
     count: Option<usize>,
 ) -> Vec<Effect> {
     let pos = engine.primary_pos();
-    let step = count.unwrap_or(1) as i64;
+    let step = crate::engine::count_as_i64(count.unwrap_or(1));
     if mods.ctrl && !crate::engine::is_composed_text(&key, mods) {
         match key {
             Key::Char('a') => return addsub_selection(engine, buf, ctx, step, true),
