@@ -8,7 +8,7 @@
 //! it with an [`EventSink`] that bridges back into its own user-code
 //! callback — the one binding-specific step this engine cannot do itself.
 
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -1200,6 +1200,18 @@ pub struct InteractionEngine {
     /// lives here; it answers [`EventHost::is_focused`] only while the
     /// backend's focus is still on that same leaf.
     dyn_widget_focus_sub: RefCell<Option<quadraui::FocusAddress>>,
+    /// The id [`Self::handle`] last saw holding `backend`'s focus, as of
+    /// the end of its own previous call — not `backend.focus_tree()`
+    /// itself, which a `FocusChanged` event's own cause (a click,
+    /// `quadraui::runtime::preprocess_event`'s cross-widget cycle) has
+    /// already updated to the event's own id by the time `handle` sees
+    /// it. Read at the top of the next call, before `Self::route` can
+    /// change it again, to tell a genuine arrival at a widget with
+    /// per-child focus stops apart from that same widget already
+    /// holding focus, and to recover which direction a Tab/Shift-Tab
+    /// cycle stepped from (see `Self::handle`'s own "Focus landing on a
+    /// widget" doc).
+    last_focus_seen: Cell<Option<WidgetId>>,
 }
 
 /// What [`InteractionEngine::dispatch_dyn_widget_click`] resolved —
@@ -3358,26 +3370,124 @@ impl InteractionEngine {
         } else {
             quadraui::Reaction::Continue
         };
-        // Focus pushed onto a widget with per-child stops (a form) enters
-        // its first child, as Tab into it does.
-        let enters = match &event {
-            UiEvent::FocusChanged(Some(id)) if backend.focus_tree().focused_id() != Some(id) => {
-                dyn_widget_hit(&self.hit_map.borrow(), *id).is_some_and(
-                    |(_, w)| matches!(w.focus(), quadraui::FocusSpec::Children(s) if !s.is_empty()),
-                )
+        // Focus landing on a widget with per-child stops (a form) from
+        // another widget it held previously enters its first child
+        // (last, on a backward step), as Tab/Shift-Tab into it does --
+        // every re-entry from a sibling stop, so a round trip away and
+        // back never leaves a stale child selected or skips every child
+        // on the way back out. Not the very first time ever a leaf gets
+        // focus (`previous_focus` still `None`, nothing was focused
+        // anywhere before): that case already starts with nothing to
+        // forget, and stays the documented two-Tab sequence ("lands on
+        // the leaf as a whole", then "the first Tab the leaf itself
+        // sees") instead of resolving a child on the very same key that
+        // first brought the leaf into focus. `Self::last_focus_seen`
+        // (not `backend.focus_tree()`, which whatever moved focus here
+        // -- a click, or `quadraui::runtime::preprocess_event`'s own
+        // cross-widget cycle -- already updated to `id`) is what tells a
+        // genuine arrival from elsewhere apart from a child-to-child
+        // move inside the very same leaf, which reaches here as a
+        // `KeyPressed` routed straight to the leaf, never as a
+        // `FocusChanged`.
+        let previous_focus = self.last_focus_seen.get();
+        let entering = match &event {
+            UiEvent::FocusChanged(Some(id)) if previous_focus.is_some_and(|from| from != *id) => {
+                dyn_widget_hit(&self.focus_hits(), *id).and_then(|(_, w)| {
+                    matches!(w.focus(), quadraui::FocusSpec::Children(s) if !s.is_empty())
+                        .then_some(*id)
+                })
             }
-            _ => false,
+            _ => None,
         };
-        let reaction = pointer.merge(self.route(event, backend, sink));
-        if !enters {
-            return reaction;
+        if let Some(id) = entering {
+            // Forgets whatever child this leaf last held onto, the same
+            // way a widget that has never painted before has nothing to
+            // remember -- so the synthetic key below lands on its first
+            // (or last) stop instead of continuing a stale one.
+            self.widget_states.with(|states| states.remove(&id));
+            // `Self::dyn_widget_focus_sub` is this engine's own side
+            // channel for the same continuity, read by
+            // `Self::dyn_widget_focus` whenever the backend names no
+            // sub-part of its own (every call here: `Backend::set_focus`
+            // only ever carries a whole widget id). Left stale, it would
+            // report the leaf as still sitting on its last child before
+            // the synthetic key below ever gets to ask it, tripping
+            // `tab_past_child_stops`'s "already at the edge" check and
+            // escaping the leaf right back out without landing on a
+            // child at all.
+            let mut recorded = self.dyn_widget_focus_sub.borrow_mut();
+            if recorded.is_some_and(|(rid, _)| rid == id) {
+                *recorded = None;
+            }
         }
+        let reaction = pointer.merge(self.route(event, backend, sink));
+        self.last_focus_seen
+            .set(backend.focus_tree().focused_id().copied());
+        let Some(id) = entering else {
+            return reaction;
+        };
+        let forward = previous_focus
+            .and_then(|from| self.focus_step_direction(from, id))
+            .unwrap_or(true);
         let tab = UiEvent::KeyPressed {
-            key: Key::Named(NamedKey::Tab),
+            key: Key::Named(if forward {
+                NamedKey::Tab
+            } else {
+                NamedKey::BackTab
+            }),
             modifiers: Modifiers::default(),
             repeat: false,
         };
-        reaction.merge(self.route(tab, backend, sink))
+        let reaction = reaction.merge(self.route(tab, backend, sink));
+        self.last_focus_seen
+            .set(backend.focus_tree().focused_id().copied());
+        reaction
+    }
+
+    /// The hits [`dyn_widget_hit`] should resolve a freshly-landed
+    /// `FocusChanged`'s id against: an open layout dialog's or popover's
+    /// own content hits (Tab is trapped inside one of those, so the leaf
+    /// it names lives there, never in [`Self::hit_map`]) when one is
+    /// open, the main tree's hits otherwise -- the same source
+    /// [`Self::tab_stops`] already picks from for the identical reason.
+    fn focus_hits(&self) -> Ref<'_, Vec<PaintedHit>> {
+        if let Some(embedded) = self.overlays.iter().find_map(|o| match o {
+            Overlay::LayoutDialog(embedded) => Some(embedded),
+            _ => None,
+        }) {
+            return embedded.content.hits.borrow();
+        }
+        if let Some(content) = self.overlays.iter().find_map(|o| match o {
+            Overlay::Float(_, _, Some(FloatContent::Layout(content))) => Some(content),
+            _ => None,
+        }) {
+            return content.hits.borrow();
+        }
+        self.hit_map.borrow()
+    }
+
+    /// Whether moving focus from `from` to `to` in [`Self::tab_stops`]'s
+    /// own order (captured before `from`'s `FocusChanged` is routed, so
+    /// it still names `from` as a stop rather than excluding it as the
+    /// newly-focused leaf) was a forward step (`to` sits right after
+    /// `from`, wrapping) or a backward one (`to` sits right before).
+    /// `None` when either id isn't a stop, or the two aren't adjacent --
+    /// a click, not a Tab/Shift-Tab cycle, moved focus there.
+    fn focus_step_direction(&self, from: WidgetId, to: WidgetId) -> Option<bool> {
+        let stops = self.tab_stops();
+        let len = stops.len();
+        if len < 2 {
+            return None;
+        }
+        let from_idx = stops.iter().position(|(id, _)| *id == from)?;
+        let to_idx = stops.iter().position(|(id, _)| *id == to)?;
+        if to_idx == (from_idx + 1) % len {
+            Some(true)
+        } else if from_idx == (to_idx + 1) % len {
+            Some(false)
+        } else {
+            None
+        }
     }
 
     /// The drag-out step of an armed [`Self::gesture_drag`] for a pointer
@@ -8834,6 +8944,233 @@ mod tests {
                 .iter()
                 .any(|id| *id == Some(WidgetId::new("ok")) || *id == Some(WidgetId::new("cancel"))),
             "Shift-Tab past the form's first field must reach the dialog's buttons: {back:?}"
+        );
+    }
+
+    /// Regression coverage for a later-cycle re-entry skipping fields: a
+    /// `layout_dialog` Form's first Tab-driven cycle through its two
+    /// fields (`fa`, `fb`) visits both before reaching the dialog's
+    /// buttons, and so does every later cycle the same Tab key keeps
+    /// producing — before this is fixed, only the *first* cycle visits
+    /// every field, because the `InteractionEngine::dyn_widget_focus_sub`
+    /// cache (and the form's own persisted `focused_field`) keep
+    /// whatever child was focused when Tab last left the form, so a later
+    /// re-entry via the cross-widget cycle finds it already sitting on
+    /// its last field and escapes again immediately.
+    #[test]
+    fn every_tab_cycle_through_a_layout_dialog_forms_fields_visits_both() {
+        use quadraui::{DialogButton, FormEvent, StyledText};
+
+        use super::DialogContentSize;
+
+        let mut form = uncontrolled_text_form("form", &["fa"]);
+        form.fields.push(toggle_field("fb"));
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "form".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "form",
+                widget: Rc::new(form),
+            },
+        });
+        let button = |id: &str, is_default: bool, is_cancel: bool| DialogButton {
+            id: WidgetId::new(id),
+            label: id.to_string(),
+            is_default,
+            is_cancel,
+            tint: None,
+            spec: None,
+        };
+        let dialog = quadraui::Dialog {
+            id: WidgetId::new("d"),
+            title: StyledText::plain("Dialog"),
+            body: Vec::new(),
+            buttons: vec![button("cancel", false, true), button("ok", true, false)],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        };
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 80, 24);
+        driver.render();
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine.open_layout_dialog(
+                dialog,
+                content,
+                DialogContentSize {
+                    width: Some(40.0),
+                    height: Some(6.0),
+                },
+                backend,
+            );
+        }
+        driver.render();
+        driver.app().sink.borrow_mut().dispatched.clear();
+
+        // Each complete cycle, starting right after the dialog's own
+        // "cancel"/"ok" buttons, must dispatch a `Form(FocusChanged)` for
+        // both "fa" and "fb" before the next Tab leaves the form again.
+        // 16 Tabs cover several full cycles of the 4-stop order (form,
+        // cancel, ok, plus the form's own internal fa->fb step) — enough
+        // to catch a bug that only shows up from the *second* cycle on.
+        let mut fields_per_cycle: Vec<Vec<WidgetId>> = vec![Vec::new()];
+        for _ in 0..16 {
+            driver.dispatch(UiEvent::KeyPressed {
+                key: Key::Named(NamedKey::Tab),
+                modifiers: Modifiers::default(),
+                repeat: false,
+            });
+            driver.render();
+            let app = driver.app();
+            for (ev, _) in &app.sink.borrow().dispatched {
+                if let UiEvent::Form(_, FormEvent::FocusChanged { id }) = ev {
+                    fields_per_cycle.last_mut().unwrap().push(*id);
+                }
+                if matches!(ev, UiEvent::FocusChanged(Some(id)) if *id == WidgetId::new("cancel")) {
+                    fields_per_cycle.push(Vec::new());
+                }
+            }
+            app.sink.borrow_mut().dispatched.clear();
+        }
+
+        // Drop the leading (partial, pre-first-"cancel") and trailing
+        // (partial, cut off by the loop's own end) cycles; only whole
+        // ones in between are checked.
+        let whole_cycles = &fields_per_cycle[1..fields_per_cycle.len() - 1];
+        assert!(
+            whole_cycles.len() >= 2,
+            "the loop above should have completed at least two full cycles: {fields_per_cycle:?}"
+        );
+        for (i, fields) in whole_cycles.iter().enumerate() {
+            assert_eq!(
+                fields,
+                &[WidgetId::new("fa"), WidgetId::new("fb")],
+                "cycle {i} must visit both fields in order, same as the \
+                 first cycle: {fields_per_cycle:?}"
+            );
+        }
+    }
+
+    /// The Shift-Tab mirror of the previous test: re-entering the form
+    /// backward (from its "cancel" button) must land on its *last* field,
+    /// "fb", the same way the very first Shift-Tab into an untouched form
+    /// already does, not continue from wherever a forward Tab left it
+    /// sitting the cycle before.
+    #[test]
+    fn shift_tab_re_entry_into_a_layout_dialog_forms_fields_lands_on_the_last_field() {
+        use quadraui::{DialogButton, FormEvent, StyledText};
+
+        use super::DialogContentSize;
+
+        let mut form = uncontrolled_text_form("form", &["fa"]);
+        form.fields.push(toggle_field("fb"));
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "form".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "form",
+                widget: Rc::new(form),
+            },
+        });
+        let button = |id: &str, is_default: bool, is_cancel: bool| DialogButton {
+            id: WidgetId::new(id),
+            label: id.to_string(),
+            is_default,
+            is_cancel,
+            tint: None,
+            spec: None,
+        };
+        let dialog = quadraui::Dialog {
+            id: WidgetId::new("d"),
+            title: StyledText::plain("Dialog"),
+            body: Vec::new(),
+            buttons: vec![button("cancel", false, true), button("ok", true, false)],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        };
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 80, 24);
+        driver.render();
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine.open_layout_dialog(
+                dialog,
+                content,
+                DialogContentSize {
+                    width: Some(40.0),
+                    height: Some(6.0),
+                },
+                backend,
+            );
+        }
+        driver.render();
+        driver.app().sink.borrow_mut().dispatched.clear();
+
+        let press = |driver: &mut TuiDriver<MinimalLogic>, shift: bool| {
+            driver.dispatch(UiEvent::KeyPressed {
+                key: Key::Named(NamedKey::Tab),
+                modifiers: Modifiers {
+                    shift,
+                    ..Modifiers::default()
+                },
+                repeat: false,
+            });
+            driver.render();
+        };
+
+        // One priming Tab past the open-time seed (the very first Tab
+        // after a layout dialog opens leaves its content for "cancel"
+        // outright — a separate, pre-existing quirk this test isn't
+        // about), then six more: cancel -> ok -> form (entering
+        // forward, "fa") -> fb -> cancel (escaping "fb") -> ok -> form
+        // (entering forward again, "fa"). The form's own last-held field
+        // is now "fa" again — the *opposite* end from the one a correct
+        // backward re-entry must land on below — so a stale continuity
+        // bug (landing on whatever the form last held, rather than
+        // resolving the new approach direction's own edge) would show up
+        // here as "fa" instead of "fb".
+        for _ in 0..7 {
+            press(&mut driver, false);
+        }
+        driver.app().sink.borrow_mut().dispatched.clear();
+
+        // Shift-Tab off "fa" (its own first-field boundary) and twice
+        // more back through the buttons, re-entering the form from
+        // "cancel" on the third: this must land on "fb", the *last*
+        // field, by the form's own backward-entry boundary rule, not
+        // "fa" (where the forward pass above left it).
+        for _ in 0..3 {
+            press(&mut driver, true);
+        }
+        let app = driver.app();
+        assert!(
+            app.sink.borrow().dispatched.iter().any(|(ev, _)| matches!(
+                ev,
+                UiEvent::Form(_, FormEvent::FocusChanged { id }) if *id == WidgetId::new("fb")
+            )),
+            "Shift-Tab back into the form from \"cancel\" must land on \
+             its last field, \"fb\", not wherever the earlier forward \
+             pass left it: {:?}",
+            app.sink.borrow().dispatched
+        );
+        assert!(
+            !app.sink.borrow().dispatched.iter().any(|(ev, _)| matches!(
+                ev,
+                UiEvent::Form(_, FormEvent::FocusChanged { id }) if *id == WidgetId::new("fa")
+            )),
+            "Shift-Tab back into the form must not report \"fa\" — the \
+             field a stale continuity bug would land on instead: {:?}",
+            app.sink.borrow().dispatched
         );
     }
 
