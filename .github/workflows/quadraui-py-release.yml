@@ -90,6 +90,9 @@ jobs:
           working-directory: quadraui-py
           command: sdist
           args: --out dist
+          # maturin 1.17.0's `sdist` hangs at "Updating crates.io index"
+          # until the job times out; 1.16.0 builds this sdist in seconds.
+          maturin-version: v1.16.0
       - uses: actions/upload-artifact@v4
         with:
           name: quadraui-py-sdist
