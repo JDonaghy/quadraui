@@ -298,11 +298,9 @@ def build_schema_diff(table: str) -> Tuple[str, str, List["DiffHunk"]]:
             kind: Literal["Same", "Changed"] = "Same" if right_ty == ty else "Changed"
             rows.append({"kind": kind, "left": format_column(name, ty), "right": format_column(name, right_ty)})
     left_names = {name for name, _ in left_cols}
-    rows += [
-        {"kind": "Added", "left": None, "right": format_column(name, ty)}
-        for name, ty in right_cols
-        if name not in left_names
-    ]
+    for name, ty in right_cols:
+        if name not in left_names:
+            rows.append({"kind": "Added", "left": None, "right": format_column(name, ty)})
     left = "\n".join(format_column(*c) for c in left_cols)
     right = "\n".join(format_column(*c) for c in right_cols)
     return left, right, [{"left_start": 1, "right_start": 1, "rows": rows}]
