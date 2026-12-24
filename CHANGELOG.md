@@ -61,6 +61,13 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-23
+### Changed
+- `quadraui-vim` 0.1.2 is published to crates.io with `item_search`
+  (#3578), Visual modes, blockwise registers, generalized dot-repeat and
+  macros, all of which were on `develop` but not in the published 0.1.1
+  (#3745). `quadraui` itself has no code changes in this patch release.
+
 ## [0.24.0] - 2026-12-23
 ### Added
 - `CellGrid::replace_range_bypassing_keymap` lets a host replace an
