@@ -529,6 +529,44 @@ impl ButtonSpec {
             icon_block.saturating_add(4 + label_w) as f32
         }
     }
+
+    /// Pixel/DIP-unit twin of [`Self::min_cell_width`]: the width of
+    /// this spec's icon-glyph-plus-gap-plus-label content run,
+    /// measured through `measure` — the same `icon_w + gap + label_w`
+    /// total [`native_surface_paint::paint`] centres inside its own
+    /// paint rect (`icon.glyph` measured there via
+    /// `PaintSurface::surface_measure_text`, here via
+    /// [`crate::primitives::layout_metrics::TextMeasure::width_of`], so
+    /// the two never disagree). Ignores [`Self::size`], same as
+    /// [`Self::min_cell_width`].
+    ///
+    /// A caller that must size a slot *before* that paint call — e.g.
+    /// [`crate::primitives::toolbar::measure_button`] for a
+    /// `spec`-backed [`crate::primitives::toolbar::ToolbarButton::Action`] —
+    /// uses this instead of measuring the action's own unrelated legacy
+    /// `label`/`icon`/`key_hint` fields, so an icon the spec carries is
+    /// never left out of the measured width.
+    pub(crate) fn content_width(
+        &self,
+        measure: &dyn crate::primitives::layout_metrics::TextMeasure,
+    ) -> f32 {
+        let icon_w = self
+            .icon
+            .as_ref()
+            .map_or(0.0, |icon| measure.width_of(&icon.glyph));
+        let has_label = !self.label.is_empty();
+        let label_w = if has_label {
+            measure.width_of(&self.label)
+        } else {
+            0.0
+        };
+        let gap = if self.icon.is_some() && has_label {
+            self.icon_gap
+        } else {
+            0.0
+        };
+        icon_w + gap + label_w
+    }
 }
 
 impl Default for ButtonSpec {
