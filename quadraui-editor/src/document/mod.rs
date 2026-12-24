@@ -59,27 +59,40 @@ pub struct Document {
     group_start: Option<Snapshot>,
     /// Every [`Edit`] applied through [`Self::apply`] since the last
     /// [`Self::take_pending_edits`] call. `crate::view::Editor` drains
-    /// this after every edit (see `crate::view::Editor::edit_document`) so
-    /// it can re-map every *other* open view on this document by the same
-    /// edits, keeping their selections pointing at the same text a view
-    /// that didn't make the edit. Capped at [`MAX_PENDING_EDITS`]: a
-    /// `Document` driven with no `Editor` ever attached to it — so
-    /// nothing ever calls [`Self::take_pending_edits`] — would otherwise
-    /// grow this forever, one entry per edit, for the document's whole
-    /// lifetime.
+    /// this after every top-level call (see
+    /// `crate::view::Editor::edit_document`/`finish_edit`) so it can
+    /// re-map every *other* open view on this document by the same edits,
+    /// keeping their selections pointing at the same text a view that
+    /// didn't make the edit. Capped at [`MAX_PENDING_EDITS`] only while
+    /// [`Self::has_editor`] is false: a document with a live
+    /// `crate::view::Editor` drains this list exactly once per
+    /// `edit_document`/`handle_key` call, not once per [`Self::apply`], so
+    /// a single ex command that makes more edits than the cap (`:g//d` on
+    /// a large file, `:%s` on one) must not lose any of them before that
+    /// drain — losing an edit here desyncs every other view's selections
+    /// and every view's fold regions by the edits dropped. A `Document`
+    /// driven with no `Editor` ever attached to it — so nothing ever calls
+    /// [`Self::take_pending_edits`] — would otherwise grow this forever,
+    /// one entry per edit, for the document's whole lifetime; that case
+    /// has nothing depending on per-edit precision, so trimming it is
+    /// free.
     pending_edits: Vec<Edit>,
+    /// Set once by `crate::view::Editor::open_document` right after this
+    /// `Document` is created. While `true`, [`Self::apply`] never trims
+    /// [`Self::pending_edits`] — see the field's own doc for why a
+    /// capped-while-undrained queue would desync every other view mid
+    /// multi-edit ex command.
+    has_editor: bool,
 }
 
-/// [`Document::pending_edits`]'s cap: once it holds this many un-drained
-/// edits, [`Document::apply`] drops the oldest rather than growing the
-/// list further. A document with a live `crate::view::Editor` driving it
-/// never gets near this — [`Document::take_pending_edits`] drains the
-/// list on every edit — so the only document this ever actually trims is
-/// one nobody is re-mapping any other view by in the first place; losing
-/// the oldest entries there costs nothing but their own precision; a
-/// view that shows up afterwards still lands inside the document, just
-/// through `crate::view::Editor::edit_document`'s own clamp rather than
-/// an exact per-edit shift.
+/// [`Document::pending_edits`]'s cap, applied only to a document with no
+/// [`Document::has_editor`]: once it holds this many un-drained edits,
+/// [`Document::apply`] drops the oldest rather than growing the list
+/// further. That document is one nobody is re-mapping any other view by in
+/// the first place, so losing the oldest entries there costs nothing but
+/// their own precision; a view that shows up afterwards still lands inside
+/// the document, just through `crate::view::Editor::edit_document`'s own
+/// clamp rather than an exact per-edit shift.
 const MAX_PENDING_EDITS: usize = 512;
 
 impl Document {
@@ -100,7 +113,17 @@ impl Document {
             group_depth: 0,
             group_start: None,
             pending_edits: Vec::new(),
+            has_editor: false,
         }
+    }
+
+    /// Marks this document as owned by a live `crate::view::Editor`, which
+    /// drains [`Self::pending_edits`] once per top-level edit rather than
+    /// once per [`Self::apply`] — see that field's doc. Called once, from
+    /// `crate::view::Editor::open_document`, right after the document is
+    /// created.
+    pub(crate) fn set_has_editor(&mut self) {
+        self.has_editor = true;
     }
 
     /// Which undo backend this document uses.
@@ -217,7 +240,7 @@ impl Document {
             let _ = syntax.apply_edit(&edit);
         }
         self.pending_edits.push(edit);
-        if self.pending_edits.len() > MAX_PENDING_EDITS {
+        if !self.has_editor && self.pending_edits.len() > MAX_PENDING_EDITS {
             self.pending_edits.remove(0);
         }
         if self.group_depth == 0 {

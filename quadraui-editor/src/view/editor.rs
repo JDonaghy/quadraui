@@ -40,7 +40,9 @@ impl Editor {
     pub fn open_document(&mut self, text: &str, kind: UndoKind) -> DocumentId {
         let id = DocumentId(self.next_document);
         self.next_document += 1;
-        self.documents.insert(id, Document::from_text(text, kind));
+        let mut document = Document::from_text(text, kind);
+        document.set_has_editor();
+        self.documents.insert(id, document);
         id
     }
 
@@ -942,5 +944,57 @@ mod tests {
             }
             assert_every_selection_in_range(&editor, doc, &[a, b]);
         }
+    }
+
+    /// A single `:g//d` that makes more deletes than
+    /// `crate::document::MAX_PENDING_EDITS` must still shift a second
+    /// view's cursor by *every* one of them, not just the last 512: the
+    /// document only drains its pending-edits queue once this whole
+    /// `edit_document` call returns, so the queue must stay un-trimmed for
+    /// the entire command while a live `Editor` owns the document.
+    #[test]
+    fn global_delete_past_the_pending_edits_cap_shifts_a_second_view_exactly() {
+        use crate::ex::{execute_line, ExState};
+
+        const DELETED: usize = 600;
+        const KEPT: usize = 10;
+        const CURSOR_OFFSET_IN_KEPT: usize = 5;
+
+        let mut lines: Vec<String> = (0..DELETED).map(|i| format!("DEBUG{i}")).collect();
+        lines.extend((0..KEPT).map(|i| format!("keep{i}")));
+        let text = lines.join("\n");
+
+        let mut editor = Editor::new();
+        let doc = editor.open_document(&text, UndoKind::Linear);
+        let a = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        let b = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        // `b`'s cursor sits on a kept line, well below every line the
+        // `:g//d` below is about to delete.
+        let b_original_line = DELETED + CURSOR_OFFSET_IN_KEPT;
+        editor
+            .view_mut(b)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(b_original_line, 0)));
+
+        let mut state = ExState::new();
+        editor.edit_document(doc, Some(a), |d| execute_line("g/DEBUG/d", d, &mut state));
+
+        assert_eq!(editor.document(doc).unwrap().line_count(), KEPT);
+        let head = editor.view(b).unwrap().selections().primary().head;
+        assert_eq!(
+            head.line, CURSOR_OFFSET_IN_KEPT,
+            "b's cursor must shift by every one of the {DELETED} deletes, not just the ones \
+             left after an un-drained pending-edits queue got capped mid-command"
+        );
+        assert_eq!(
+            editor.document(doc).unwrap().line(head.line).unwrap(),
+            format!("keep{CURSOR_OFFSET_IN_KEPT}")
+        );
     }
 }
