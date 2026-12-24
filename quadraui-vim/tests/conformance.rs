@@ -103,6 +103,7 @@ const AREAS: &[(&str, &str)] = &[
     ("mark", include_str!("corpus/mark.toml")),
     ("misc", include_str!("corpus/misc.toml")),
     ("num", include_str!("corpus/num.toml")),
+    ("nvim", include_str!("corpus/nvim.toml")),
     ("op", include_str!("corpus/op.toml")),
     ("opt", include_str!("corpus/opt.toml")),
     ("reg", include_str!("corpus/reg.toml")),
@@ -227,6 +228,18 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // to it.
     ("ins", "ins:C-r register linewise mid line"),
     ("ins", "ins:C-r with tab in register"),
+    // Word-wise/shifted arrows (`<C-Left>`/`<C-Right>`/`<S-Left>`/`<S-Right>`)
+    // aren't in this crate's key notation at all — `parse_keys` has no
+    // `<C-Left>`/`<C-Right>`/`<S-Left>`/`<S-Right>` spelling, so these never
+    // even reach the engine.
+    ("ins", "ins:C-Left word back"),
+    ("ins", "ins:C-Right word fwd"),
+    ("ins", "ins:C-Right last word"),
+    ("ins", "ins:S-Left word back"),
+    ("ins", "ins:S-Right word fwd"),
+    ("ins", "ins:C-Left wraps line"),
+    ("ins", "ins:C-Left then dot"),
+    ("ins", "ins:C-Left in macro"),
     // ---------------------------------------------------------------
     // `op`/`reg`: everything beyond this issue's `d`/`y`/`c`/text-object
     // (+ `x`/`X`/`D`/`Y`) and `p`/`P`/`gp`/`gP` — Ctrl-A/Ctrl-X, the
@@ -522,6 +535,58 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // short of where this crate's literal, unclamped `VimEngine::from_state`
     // puts it.
     ("dot", "dot:i<C-w> ."),
+    // Cursor-repositioning keys mid-insert (`<Left>`/`<Right>`/`<Home>`/
+    // `<End>`/`<Up>`, and `<BS>` deleting past the point the insert session
+    // started) are recorded into the dot-repeat span the same as any other
+    // keystroke, so `.` replays them literally against the new cursor
+    // position. Real Vim's own `.` instead replays only the net inserted
+    // text at the point the repeated command entered Insert, so a session
+    // that moves the cursor before leaving Insert mode diverges on where
+    // and what each crate repeats.
+    ("dot", "dot:A X Left Y j ."),
+    ("dot", "dot:A X Left Esc keeps insert"),
+    ("dot", "dot:3ix Left y j ."),
+    ("dot", "dot:cw X Left Y ."),
+    ("dot", "dot:o x Left y j ."),
+    ("dot", "dot:two Lefts keep last segment"),
+    ("dot", "dot:A X Home Y j ."),
+    ("dot", "dot:i X End Y j ."),
+    ("dot", "dot:A X Up Y jj ."),
+    ("dot", "dot:Left then BS BS j ."),
+    // ---------------------------------------------------------------
+    // `nvim`: single-buffer "keys -> buffer + cursor" rows mined from
+    // Neovim's own test suite, hand-authored rather than exported — see
+    // `tests/corpus/README.md`.
+    // ---------------------------------------------------------------
+
+    // `dd`/`cc` with a count that reaches or passes the last line: real Vim
+    // clamps the count to however many lines remain and still performs
+    // the delete, or aborts entirely once the starting line is already
+    // the last one; this crate's `dd`/`cc` always deletes exactly the
+    // requested count of lines, even past the buffer's end.
+    ("nvim", "nvim:dd_last_line"),
+    ("nvim", "nvim:cc_count_beyond_buffer_clamps_not_aborts"),
+    ("nvim", "nvim:5dd_from_last_line_aborts"),
+    ("nvim", "nvim:2dd_on_last_line_aborts"),
+    // `j` on the last line is a no-op in real Vim (there's no line below to
+    // move to); this crate's `j` still looks for one and lands on a
+    // boundary clamp of its own.
+    ("nvim", "nvim:j_on_last_line"),
+    // `:put`/`:k`/`:mark` with an explicit `{address}` — this crate has no
+    // ex-command grammar at all, same gap as every `:`-command fixture
+    // elsewhere in the corpus.
+    ("nvim", "nvim:ex_put_bang_before_current_line"),
+    ("nvim", "nvim:ex_put_with_line_address"),
+    ("nvim", "nvim:ex_put_address_zero"),
+    ("nvim", "nvim:ex_k_with_line_address"),
+    ("nvim", "nvim:ex_mark_with_line_address"),
+    // `da\`` (delete around backtick-delimited text object) — this crate's
+    // text objects don't include backtick-quoted spans.
+    ("nvim", "nvim:da_backtick"),
+    // `dG` on the last line, with a trailing blank line already present —
+    // this crate's `dG` doesn't preserve that trailing newline the way
+    // Neovim's does.
+    ("nvim", "nvim:dG_delete_to_end"),
 ];
 
 // ---------------------------------------------------------------------
@@ -532,11 +597,11 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
 
 /// Parses a fixture's `keys` string into a sequence of
 /// `quadraui_text::Key`s paired with whichever `Modifiers` go with them, or
-/// `None` if it names something this runner can't spell at all (there's
-/// nothing in the vendored corpus's notation left unparsed today, but a
-/// future vendoring could still add one). A fixture that returns `None`
-/// here is treated the same as one in an unsupported area: skipped, never
-/// compared.
+/// `None` if it names something this runner can't spell at all (today, the
+/// word-wise/shifted arrows `<C-Left>`/`<C-Right>`/`<S-Left>`/`<S-Right>`).
+/// A fixture that returns `None` here either fails outright or, if listed
+/// in [`KNOWN_DEVIATIONS`], is treated the same as one in an unsupported
+/// area: skipped, never compared.
 ///
 /// `<` only starts a `<Name>` token when the following character is
 /// uppercase *and* a `>` appears later in the string — mirroring vimcode's
@@ -1118,6 +1183,182 @@ fn vim_corpus_conformance() {
     }
 
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+// ---------------------------------------------------------------------
+// Drift check: a recorded per-file manifest (`corpus/VENDORED.toml`) pins
+// each vendored file's case count and content hash as of the vimcode
+// commit it was copied from. `vendored_corpus_matches_manifest` (always
+// run, no network) fails the moment a vendored file and the manifest
+// disagree — a hand-edit of a vendored file, a re-vendor that touched the
+// files but not the manifest, or vice versa. `vendored_corpus_is_not_behind_vimcode`
+// (`#[ignore]`d — needs network and a `git` binary) shallow-clones vimcode
+// itself and fails if any area's case count there now exceeds what's
+// vendored here, or if vimcode has an area this crate doesn't vendor at
+// all yet — see `corpus/README.md` for how to run it.
+// ---------------------------------------------------------------------
+
+mod drift {
+    use std::fmt::Write as _;
+
+    use serde::Deserialize;
+
+    use super::AREAS;
+
+    /// 64-bit FNV-1a: fast, dependency-free, and stable across Rust
+    /// versions (unlike `std::hash::DefaultHasher`, whose algorithm isn't
+    /// guaranteed to stay the same) — the only properties a checked-in
+    /// manifest needs.
+    pub(super) fn fnv1a64(bytes: &[u8]) -> u64 {
+        const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut hash = OFFSET_BASIS;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Manifest {
+        #[allow(dead_code)]
+        vimcode_commit: String,
+        files: std::collections::BTreeMap<String, ManifestEntry>,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    struct ManifestEntry {
+        cases: usize,
+        fnv1a64: String,
+    }
+
+    fn manifest() -> Manifest {
+        toml::from_str(include_str!("corpus/VENDORED.toml"))
+            .expect("corpus/VENDORED.toml must parse as the drift-check manifest shape")
+    }
+
+    fn case_count(toml_src: &str) -> usize {
+        #[derive(Deserialize)]
+        struct Counted {
+            #[serde(default, rename = "case")]
+            case: Vec<toml::Value>,
+        }
+        toml::from_str::<Counted>(toml_src)
+            .expect("vendored corpus file must parse")
+            .case
+            .len()
+    }
+
+    #[test]
+    fn vendored_corpus_matches_manifest() {
+        let manifest = manifest();
+        let mut problems = Vec::new();
+
+        for &(area, toml_src) in AREAS {
+            let file = format!("{area}.toml");
+            let Some(entry) = manifest.files.get(&file) else {
+                problems.push(format!(
+                    "{file}: vendored and in AREAS, but corpus/VENDORED.toml has no entry for it"
+                ));
+                continue;
+            };
+            let got_cases = case_count(toml_src);
+            if got_cases != entry.cases {
+                problems.push(format!(
+                    "{file}: has {got_cases} case(s), manifest says {} — re-run the manifest regeneration in corpus/README.md",
+                    entry.cases
+                ));
+            }
+            let got_hash = format!("{:016x}", fnv1a64(toml_src.as_bytes()));
+            if got_hash != entry.fnv1a64 {
+                problems.push(format!(
+                    "{file}: content hash {got_hash} doesn't match the manifest's {} — vendored byte-for-byte from vimcode, or the manifest is stale",
+                    entry.fnv1a64
+                ));
+            }
+        }
+
+        for file in manifest.files.keys() {
+            let area = file.strip_suffix(".toml").unwrap_or(file);
+            if !AREAS.iter().any(|&(a, _)| a == area) {
+                problems.push(format!(
+                    "corpus/VENDORED.toml lists {file}, but no such area is wired into AREAS in tests/conformance.rs"
+                ));
+            }
+        }
+
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// Needs network and a `git` binary — not run by a plain `cargo test`.
+    /// Shallow-clones vimcode at `HEAD` into a fresh temp directory (never
+    /// the sibling checkout this process can't see inside a worktree) and
+    /// compares its `tests/corpus/*.toml` case counts against this crate's
+    /// own, catching the corpus moving on upstream without a re-vendor
+    /// here. Run it explicitly: `cargo test -p quadraui-vim --test
+    /// conformance -- --ignored vendored_corpus_is_not_behind_vimcode`
+    /// (see corpus/README.md).
+    #[test]
+    #[ignore = "needs network + git; run explicitly or from a scheduled job"]
+    fn vendored_corpus_is_not_behind_vimcode() {
+        let dir = std::env::temp_dir().join(format!(
+            "quadraui-vim-corpus-drift-check-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let status = std::process::Command::new("git")
+            .args([
+                "clone",
+                "--depth",
+                "1",
+                "https://github.com/JDonaghy/vimcode.git",
+                dir.to_str().expect("temp dir path must be valid utf-8"),
+            ])
+            .status()
+            .expect("git must be on PATH to run this check");
+        assert!(status.success(), "git clone of vimcode failed");
+
+        let corpus_dir = dir.join("tests/corpus");
+        let mut problems = Vec::new();
+        let vendored: std::collections::BTreeMap<&str, usize> = AREAS
+            .iter()
+            .map(|&(area, toml_src)| (area, case_count(toml_src)))
+            .collect();
+
+        for entry in std::fs::read_dir(&corpus_dir).expect("vimcode's tests/corpus must exist") {
+            let entry = entry.expect("readable dir entry");
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            let area = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("utf-8 file stem")
+                .to_string();
+            let upstream_src = std::fs::read_to_string(&path).expect("readable corpus file");
+            let upstream_cases = case_count(&upstream_src);
+            match vendored.get(area.as_str()) {
+                None => problems.push(format!(
+                    "{area}.toml: {upstream_cases} case(s) upstream in vimcode, but this crate vendors no such area at all"
+                )),
+                Some(&vendored_cases) if vendored_cases < upstream_cases => {
+                    problems.push(format!(
+                        "{area}.toml: vendored copy has {vendored_cases} case(s), vimcode now has {upstream_cases} — re-vendor (corpus/README.md)"
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut report = String::new();
+        for p in &problems {
+            let _ = writeln!(report, "{p}");
+        }
+        assert!(problems.is_empty(), "{report}");
+    }
 }
 
 // ---------------------------------------------------------------------

@@ -1119,6 +1119,150 @@ anchor = { line = 0, col = 0 }
 head = { line = 0, col = 0 }
 
 [[case]]
+label = "ins:C-Left word back"
+lines = ["ab cd"]
+keys = "A<C-Left>Y<Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[case.expect]
+lines = ["ab Ycd"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 3 }
+head = { line = 0, col = 3 }
+
+[[case]]
+label = "ins:C-Right word fwd"
+lines = ["ab cd ef"]
+keys = "i<C-Right>Y<Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ab Ycd ef"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 3 }
+head = { line = 0, col = 3 }
+
+[[case]]
+label = "ins:C-Right last word"
+lines = ["ab cd"]
+keys = "i<C-Right>Y<Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 3 }
+head = { line = 0, col = 3 }
+
+[case.expect]
+lines = ["ab cdY"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 5 }
+head = { line = 0, col = 5 }
+
+[[case]]
+label = "ins:S-Left word back"
+lines = ["ab cd"]
+keys = "A<S-Left>Y<Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[case.expect]
+lines = ["ab Ycd"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 3 }
+head = { line = 0, col = 3 }
+
+[[case]]
+label = "ins:S-Right word fwd"
+lines = ["ab cd ef"]
+keys = "i<S-Right>Y<Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ab Ycd ef"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 3 }
+head = { line = 0, col = 3 }
+
+[[case]]
+label = "ins:C-Left wraps line"
+lines = ["ab", "cd"]
+keys = "i<C-Left>Y<Esc>"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["Yab", "cd"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "ins:C-Left then dot"
+lines = ["ab cd", "ef gh"]
+keys = "A<C-Left>Y<Esc>j$."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 4 }
+head = { line = 0, col = 4 }
+
+[case.expect]
+lines = ["ab Ycd", "ef gYh"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 4 }
+head = { line = 1, col = 4 }
+
+[[case]]
+label = "ins:C-Left in macro"
+lines = ["ab cd", "ef gh"]
+keys = "qaA<C-Left>Y<Esc>jq@a"
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["ab Ycd", "ef Ygh"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 3 }
+head = { line = 1, col = 3 }
+
+[[case]]
 label = "ins:( no autopair"
 lines = ["a"]
 keys = "i(<Esc>"
