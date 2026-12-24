@@ -1687,7 +1687,8 @@ pub(crate) fn cell_measure(dialog: &Dialog, viewport: Rect) -> DialogMeasure {
         // reserve `padding * 2.0`, not `padding`, or the form's last
         // row clips.
         Some(DialogInput::Form(form)) => {
-            form.total_field_rows().max(1.0) + form.spacing.padding * 2.0
+            crate::primitives::form::cell_layout::total_cell_rows(form).max(1.0)
+                + form.spacing.padding * 2.0
         }
         Some(DialogInput::ContentSlot(slot)) => {
             slot.height.unwrap_or(viewport.height / 3.0).max(0.0)
@@ -3719,6 +3720,33 @@ mod tests {
         assert_eq!(
             last.bounds.height, expected_last_h,
             "the form's last row is not clipped"
+        );
+    }
+
+    /// A field with a validation message claims an extra row on the TUI
+    /// cell grid ([`crate::primitives::form::cell_layout::has_message_row`]),
+    /// which `tui_form_layout` reserves but [`crate::Form::total_field_rows`]
+    /// does not count. `cell_measure` must size the dialog's input slot
+    /// against the cell-grid row count instead, or the real TUI layout
+    /// clips the message row — or a later field — off the bottom.
+    #[test]
+    fn cell_measure_reserves_room_for_a_validation_message_row() {
+        let mut form = two_field_form();
+        form.fields[0].validation = Some(crate::primitives::form::ValidationState::Error(
+            "required".to_string(),
+        ));
+        let d = base_dialog(Some(DialogInput::Form(form.clone())));
+        let viewport = Rect::new(0.0, 0.0, 100.0, 30.0);
+        let m = cell_measure(&d, viewport);
+
+        let layout = crate::primitives::form::cell_layout::tui_form_layout(
+            &form,
+            ratatui::layout::Rect::new(0, 0, m.width as u16, m.input_height as u16),
+        );
+        assert_eq!(
+            layout.visible_fields.len(),
+            form.fields.len(),
+            "every field, including the one with a validation message, fits unclipped"
         );
     }
 
