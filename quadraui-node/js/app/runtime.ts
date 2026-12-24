@@ -885,7 +885,9 @@ export interface AppOptions {
    * "owning" them) still needs; see {@link keyName} for pulling a key name
    * out of whatever shape it arrived in. It sees a default quit key
    * ({@link quitKeys}) before the app quits, and returning `true` keeps
-   * the app running.
+   * the app running. It is the first handler of the chain
+   * {@link App.setOnEvent} adds to; returning `true` also stops the event
+   * reaching handlers registered there.
    */
   onEvent?(event: unknown): boolean | void;
   /**
@@ -1060,7 +1062,11 @@ export class App {
   /** Wire of the shell regions staged by the latest main render, handed to the native side right after it. */
   private _sidebarWire: unknown = null;
   private _bottomPanelWire: unknown = null;
-  private _onEvent: ((event: unknown) => boolean | void) | undefined;
+  /**
+   * Every registered global `onEvent` handler, in registration order:
+   * `AppOptions.onEvent` first, then each {@link setOnEvent} call.
+   */
+  private _onEventHandlers: Array<(event: unknown) => boolean | void> = [];
   private _onTick: (() => unknown) | undefined;
   private _tickIntervalMs: number;
   /**
@@ -1101,7 +1107,9 @@ export class App {
         ? [widthOrOptions, height as number, maybeOptions as AppOptions]
         : [80, 24, widthOrOptions];
     this._view = options.view;
-    this._onEvent = options.onEvent;
+    if (options.onEvent !== undefined) {
+      this._onEventHandlers.push(options.onEvent);
+    }
     this._onTick = options.onTick;
     this._tickIntervalMs = Math.max(options.tickInterval ?? DEFAULT_TICK_INTERVAL, 0) * 1000;
     this._quitKeys = options.quitKeys ?? true;
@@ -1169,13 +1177,31 @@ export class App {
   }
 
   /**
-   * Replaces the global `onEvent` fallback given at construction (or
-   * clears it, with `undefined`) -- the public way to compose/swap the
-   * escape-hatch handler after the fact, instead of assigning the private
-   * field directly.
+   * Adds a global `onEvent` fallback handler alongside the one given at
+   * construction and any earlier `setOnEvent` registrations -- it never
+   * replaces them. Handlers run in registration order (`AppOptions.onEvent`
+   * first) for every event the node callbacks don't claim; the first to
+   * return `true` claims the event, so later handlers and the default quit
+   * keys don't see it. That lets independent regions of an app (a dialog
+   * layer, a workspace, a pipeline pane) each install their own key map
+   * without a hand-written dispatcher.
+   *
+   * Returns a function that removes exactly this registration (calling it
+   * again is a no-op). Passing `undefined` removes every handler, including
+   * `AppOptions.onEvent`, and returns a no-op.
    */
-  setOnEvent(onEvent: ((event: unknown) => boolean | void) | undefined): void {
-    this._onEvent = onEvent;
+  setOnEvent(onEvent: ((event: unknown) => boolean | void) | undefined): () => void {
+    if (onEvent === undefined) {
+      this._onEventHandlers = [];
+      return () => {};
+    }
+    // A fresh wrapper per registration, so registering the same function
+    // twice yields two independently removable entries.
+    const entry = (event: unknown) => onEvent(event);
+    this._onEventHandlers.push(entry);
+    return () => {
+      this._onEventHandlers = this._onEventHandlers.filter((h) => h !== entry);
+    };
   }
 
   /**
@@ -1815,7 +1841,15 @@ export class App {
     if (this._dispatch(event)) {
       return;
     }
-    const claimed = this._onEvent !== undefined ? this._onEvent(event) : undefined;
+    let claimed: boolean | void = undefined;
+    // A snapshot, so a handler that registers or unsubscribes another one
+    // mid-event changes the chain from the next event on, not this one.
+    for (const handler of this._onEventHandlers.slice()) {
+      claimed = handler(event);
+      if (claimed === true) {
+        break;
+      }
+    }
     if (claimed !== true && this._quitKeys && isQuitKey(event)) {
       this._quitRequested = true;
     }
