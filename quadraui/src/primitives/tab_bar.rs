@@ -3900,17 +3900,6 @@ impl TabBar {
     }
 }
 
-/// Canonical key string for [`TabBarEvent::KeyPressed`] — the same
-/// spelling [`NamedKey::name`] already promises, mirroring
-/// `crate::primitives::list`'s own identically-named private helper so
-/// every `KeyPressed` event in the crate agrees on one spelling.
-fn tab_bar_key_to_event_string(key: &Key) -> String {
-    match key {
-        Key::Char(c) => c.to_string(),
-        Key::Named(named) => named.name().into_owned(),
-    }
-}
-
 impl TabBar {
     /// Dispatch one keystroke against live [`TabBarState`]. Alt+char
     /// activates [`Self::find_alt_target`]'s tab wherever this bar's own
@@ -3970,7 +3959,7 @@ impl TabBar {
             _ => {
                 cx.emit(
                     TabBarEvent::KeyPressed {
-                        key: tab_bar_key_to_event_string(key),
+                        key: crate::primitives::list::key_to_event_string(key),
                         modifiers: *modifiers,
                     }
                     .into_ui_event(cx.id),

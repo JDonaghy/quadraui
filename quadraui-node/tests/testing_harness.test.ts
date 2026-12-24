@@ -249,6 +249,38 @@ test("a widget's press delivers the focus-scoped shape", () => {
   assert.deepEqual(demo.keys, ["Down"]);
 });
 
+test("every widget's focus-scoped KeyPressed reports the same key spelling for a plain character", () => {
+  // `TabBar::handle` and `TextDisplay::handle` both hand an unclaimed key
+  // back to the app as their own `KeyPressed`; `keyName` must read the same
+  // name off either one, and `keyInfo` must report the same modifiers.
+  const { keyInfo } = require("@quadraui/node/app");
+  const seen: Record<string, { key: string | null; ctrl: boolean }> = {};
+  let target = "tabs";
+  const app = new App(40, 10, {
+    view: () =>
+      Column([
+        Tabs([Tab(TextDisplay([line("t")], { id: "t:content" }), { title: "a" })], { id: "tabs" }),
+        TextDisplay([line("doc")], { id: "doc", showScrollbar: true }),
+      ]),
+    onEvent: (event: unknown) => {
+      const info = keyInfo(event);
+      if (info !== null) {
+        seen[target] = { key: info.key, ctrl: info.modifiers.ctrl };
+      }
+    },
+  });
+  const h = harness(app);
+
+  h.focus("tabs");
+  h.press("w", { ctrl: true });
+  target = "doc";
+  h.focus("doc");
+  h.press("w", { ctrl: true });
+
+  assert.deepEqual(seen.tabs, { key: "w", ctrl: true });
+  assert.deepEqual(seen.doc, { key: "w", ctrl: true });
+});
+
 test("a button is clicked through the engine's own hit test", () => {
   const clicks: string[] = [];
   const app = new App(30, 6, {
