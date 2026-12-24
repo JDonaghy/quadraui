@@ -491,6 +491,29 @@ export function keyName(event: unknown): string | null {
   return null;
 }
 
+/** A `KeyPressed` event's modifier flags, read from the wire's `Modifiers` shape. */
+export interface KeyModifiers {
+  shift: boolean;
+  ctrl: boolean;
+  alt: boolean;
+  cmd: boolean;
+}
+
+/**
+ * {@link keyName}'s key name plus the modifiers and routing shape
+ * {@link isQuitKey} already reads off a `KeyPressed` event, exported so an
+ * app can do its own modifier-aware chord matching (e.g. Ctrl-W) without
+ * hand-parsing either event shape itself. `bare` is `true` for a plain
+ * top-level `KeyPressed` and `false` for one arriving scoped inside a
+ * focused widget's own event (see {@link keyName}'s own doc for both
+ * shapes). `null` for anything that is not a `KeyPressed` event.
+ */
+export interface KeyInfo {
+  key: string | null;
+  modifiers: KeyModifiers;
+  bare: boolean;
+}
+
 /**
  * The `KeyPressed` payload out of a key event in either shape {@link keyName}
  * accepts, and whether it arrived bare (`true`) or focus-scoped inside a
@@ -516,19 +539,41 @@ function keyPressed(event: unknown): [Record<string, unknown>, boolean] | null {
 }
 
 /**
+ * {@link KeyInfo} for any key event {@link keyName} would also read, so an
+ * app's own chord matching (e.g. Ctrl-W) reads one modifier shape no matter
+ * which widget's focus the key routed through.
+ */
+export function keyInfo(event: unknown): KeyInfo | null {
+  const found = keyPressed(event);
+  if (found === null) {
+    return null;
+  }
+  const [payload, bare] = found;
+  const rawModifiers = (payload.modifiers ?? {}) as Record<string, unknown>;
+  return {
+    key: rawKeyName(payload.key),
+    modifiers: {
+      shift: Boolean(rawModifiers.shift),
+      ctrl: Boolean(rawModifiers.ctrl),
+      alt: Boolean(rawModifiers.alt),
+      cmd: Boolean(rawModifiers.cmd),
+    },
+    bare,
+  };
+}
+
+/**
  * Ctrl-C in any key shape that reaches the app (a focused text field
  * consumes it, so it never arrives); `q` or Escape only as a bare `KeyPressed`, which
  * no focused widget claimed (a focused widget's keys arrive wrapped in its
  * own event, and a focused text field turns `q` into an edit).
  */
 function isQuitKey(event: unknown): boolean {
-  const found = keyPressed(event);
-  if (found === null) {
+  const found = keyInfo(event);
+  if (found === null || found.key === null) {
     return false;
   }
-  const [payload, bare] = found;
-  const name = rawKeyName(payload.key);
-  const modifiers = (payload.modifiers ?? {}) as Record<string, unknown>;
+  const { key: name, modifiers, bare } = found;
   if (modifiers.ctrl && (name === "c" || name === "C")) {
     return true;
   }
