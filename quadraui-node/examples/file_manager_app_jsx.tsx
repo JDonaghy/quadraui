@@ -474,16 +474,15 @@ function pathsEqual(a: TreePath, b: TreePath): boolean {
   return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
-/** Wraps `fm`'s own `onEvent` so `q`/Escape ends a live session -- identical to `./file_manager_app.ts`'s own `installQuitKey`. */
+/** Registers an additional handler so `q`/Escape ends a live session -- identical to `./file_manager_app.ts`'s own `installQuitKey`. `fm`'s own `onEvent` is already registered through `AppOptions.onEvent`, so this only claims the quit keys and returns `false` for everything else, letting that handler run unchanged. */
 function installQuitKey(fm: FileManager): void {
-  const inner = fm.onEvent.bind(fm);
   fm.app.setOnEvent((event: unknown) => {
     const name = keyName(event);
     if (name === "q" || name === "Escape") {
       fm.app.stopLive();
-      return;
+      return true;
     }
-    inner(event);
+    return false;
   });
 }
 
