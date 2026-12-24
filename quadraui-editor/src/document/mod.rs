@@ -59,11 +59,28 @@ pub struct Document {
     group_start: Option<Snapshot>,
     /// Every [`Edit`] applied through [`Self::apply`] since the last
     /// [`Self::take_pending_edits`] call. `crate::view::Editor` drains
-    /// this after driving a keymap so it can re-map every *other* open
-    /// view on this document by the same edits, keeping their selections
-    /// pointing at the same text a view that didn't make the edit.
+    /// this after every edit (see `crate::view::Editor::edit_document`) so
+    /// it can re-map every *other* open view on this document by the same
+    /// edits, keeping their selections pointing at the same text a view
+    /// that didn't make the edit. Capped at [`MAX_PENDING_EDITS`]: a
+    /// `Document` driven with no `Editor` ever attached to it — so
+    /// nothing ever calls [`Self::take_pending_edits`] — would otherwise
+    /// grow this forever, one entry per edit, for the document's whole
+    /// lifetime.
     pending_edits: Vec<Edit>,
 }
+
+/// [`Document::pending_edits`]'s cap: once it holds this many un-drained
+/// edits, [`Document::apply`] drops the oldest rather than growing the
+/// list further. A document with a live `crate::view::Editor` driving it
+/// never gets near this — [`Document::take_pending_edits`] drains the
+/// list on every edit — so the only document this ever actually trims is
+/// one nobody is re-mapping any other view by in the first place; losing
+/// the oldest entries there costs nothing but their own precision; a
+/// view that shows up afterwards still lands inside the document, just
+/// through `crate::view::Editor::edit_document`'s own clamp rather than
+/// an exact per-edit shift.
+const MAX_PENDING_EDITS: usize = 512;
 
 impl Document {
     /// An empty document (one empty line, no undo history).
@@ -200,6 +217,9 @@ impl Document {
             let _ = syntax.apply_edit(&edit);
         }
         self.pending_edits.push(edit);
+        if self.pending_edits.len() > MAX_PENDING_EDITS {
+            self.pending_edits.remove(0);
+        }
         if self.group_depth == 0 {
             self.commit_group();
         }
@@ -552,6 +572,20 @@ mod tests {
             doc.mark(id).is_none(),
             "a mark removed after the failed edit must stay removed across undo"
         );
+    }
+
+    /// A `Document` driven with no `crate::view::Editor` ever attached —
+    /// so nothing ever calls [`Document::take_pending_edits`] — must not
+    /// grow [`Document::pending_edits`] without bound: [`MAX_PENDING_EDITS`]
+    /// caps it, dropping the oldest entries rather than piling up one per
+    /// edit for the document's whole lifetime.
+    #[test]
+    fn pending_edits_stay_bounded_with_nothing_ever_draining_them() {
+        let mut doc = Document::from_text("x", UndoKind::Linear);
+        for _ in 0..(MAX_PENDING_EDITS * 3) {
+            doc.apply(Edit::insert(pos(0, 0), "a")).unwrap();
+        }
+        assert_eq!(doc.take_pending_edits().len(), MAX_PENDING_EDITS);
     }
 
     /// A representative, deliberately translated subset of vimcode's

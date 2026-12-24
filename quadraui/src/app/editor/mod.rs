@@ -599,9 +599,33 @@ impl EditorWidget {
         Ref::filter_map(self.session.borrow(), |s| s.document(id)).ok()
     }
 
-    /// The mutable counterpart of [`EditorWidget::doc`].
+    /// The mutable counterpart of [`EditorWidget::doc`]. Deprecated the
+    /// same way [`quadraui_editor::Editor::document_mut`] is: nothing
+    /// afterwards re-maps another view sharing this document, shifts its
+    /// fold regions, or clamps any view's selections back inside
+    /// whatever changed — see [`EditorWidget::edit_doc`], which every
+    /// write this widget makes now goes through instead. Kept only for a
+    /// read-then-write that isn't itself a text edit (attaching a
+    /// `Syntax` tree in [`EditorWidget::with_language`], its only caller).
+    #[cfg(feature = "syntax")]
     fn doc_mut(&self, id: DocumentId) -> Option<RefMut<'_, Document>> {
         RefMut::filter_map(self.session.borrow_mut(), |s| s.document_mut(id)).ok()
+    }
+
+    /// Runs `f` against `id`'s document through the session's
+    /// [`quadraui_editor::Editor::edit_document`], naming this widget's
+    /// own view as the edit's origin: every *other* view sharing the
+    /// document gets its selections and fold regions re-mapped by
+    /// whatever `f` applied, and every view — this one included — is
+    /// clamped back inside the document's content afterwards. `&self`,
+    /// like [`EditorWidget::doc_mut`]: the session's `RefCell` lets this
+    /// run while another `&self`/`&mut self` field of the widget (e.g.
+    /// `self.ex_state`) is read or written in the same statement, which a
+    /// `&mut self` receiver here could not borrow-check around.
+    fn edit_doc<R>(&self, id: DocumentId, f: impl FnOnce(&mut Document) -> R) -> Option<R> {
+        self.session
+            .borrow_mut()
+            .edit_document(id, Some(self.view), f)
     }
 
     /// The document's whole text.
@@ -1123,18 +1147,17 @@ impl EditorWidget {
             self.ex_state.visual_range = Some((a.min(b), a.max(b)));
         }
         // `ex_state` moves out to a local for the duration of the
-        // `document_mut` borrow below: both are otherwise fields of
-        // `self`, and `document_mut`'s `&self` receiver (needed so a
-        // shared session can still be mutated through a widget that
-        // only holds `&EditorWidget`) borrows the whole widget opaquely,
-        // so holding its `RefMut` and writing `self.ex_state` at the
-        // same time doesn't borrow-check the way two plain disjoint
-        // field accesses would.
+        // `edit_doc` borrow below: both are otherwise fields of `self`,
+        // and `edit_doc`'s `&self` receiver (needed so a shared session
+        // can still be mutated through a widget that only holds
+        // `&EditorWidget`) borrows the whole widget opaquely, so holding
+        // its session borrow and writing `self.ex_state` at the same
+        // time doesn't borrow-check the way two plain disjoint field
+        // accesses would.
         let mut ex_state = std::mem::take(&mut self.ex_state);
-        let effects = match self.doc_mut(doc_id) {
-            Some(mut doc) => execute_line(line, &mut doc, &mut ex_state),
-            None => Vec::new(),
-        };
+        let effects = self
+            .edit_doc(doc_id, |doc| execute_line(line, doc, &mut ex_state))
+            .unwrap_or_default();
         self.ex_state = ex_state;
         self.apply_ex_effects(effects)
     }
@@ -1278,16 +1301,9 @@ impl EditorWidget {
             return false;
         };
         self.close_open_group();
-        let changed = {
-            let Some(mut doc) = self.doc_mut(doc_id) else {
-                return false;
-            };
-            if undo {
-                doc.undo()
-            } else {
-                doc.redo()
-            }
-        };
+        let changed = self
+            .edit_doc(doc_id, |doc| if undo { doc.undo() } else { doc.redo() })
+            .unwrap_or(false);
         if !changed {
             self.message = Some(if undo {
                 "Already at oldest change".into()
@@ -1296,15 +1312,13 @@ impl EditorWidget {
             });
             return false;
         }
-        let last = self.line_count() - 1;
-        let lens: Vec<usize> = (0..=last).map(|l| self.line_len(l)).collect();
-        let clamp = |pos: Pos| {
-            let line = pos.line.min(last);
-            Pos::new(line, pos.col.min(lens[line]))
-        };
+        // `edit_doc` has already clamped every view's selections
+        // (this one included) back inside the restored document; collapse
+        // this view's own to a bare cursor at its already-clamped head,
+        // same as vim/VS Code leave no selection standing after undo/redo.
         if let Some(mut view) = self.session_view_mut() {
             let mut sels = view.selections().clone();
-            sels.map(|sel| Selection::cursor(clamp(sel.head)));
+            sels.map(|sel| Selection::cursor(sel.head));
             view.set_selections(sels);
         }
         true
@@ -1345,12 +1359,12 @@ impl EditorWidget {
         };
         let last = self.line_count().saturating_sub(1);
         let end = Pos::new(last, self.line_len(last));
-        if let Some(mut doc) = self.doc_mut(doc_id) {
+        self.edit_doc(doc_id, |doc| {
             doc.begin_undo_group();
             let _ = doc.apply(Edit::delete(Range::new(Pos::new(0, 0), end)));
             let _ = doc.apply(Edit::insert(Pos::new(0, 0), text));
             doc.end_undo_group();
-        }
+        });
         self.jump_to(Pos::new(0, 0));
     }
 
@@ -1455,20 +1469,20 @@ impl EditorWidget {
         let Some(start) = ranges.first().map(|r| r.start) else {
             return false;
         };
-        let deleted = if let Some(mut doc) = self.doc_mut(doc_id) {
-            doc.begin_undo_group();
-            let mut ok = true;
-            for range in &ranges {
-                if doc.apply(Edit::delete(*range)).is_err() {
-                    ok = false;
-                    break;
+        let deleted = self
+            .edit_doc(doc_id, |doc| {
+                doc.begin_undo_group();
+                let mut ok = true;
+                for range in &ranges {
+                    if doc.apply(Edit::delete(*range)).is_err() {
+                        ok = false;
+                        break;
+                    }
                 }
-            }
-            doc.end_undo_group();
-            ok
-        } else {
-            false
-        };
+                doc.end_undo_group();
+                ok
+            })
+            .unwrap_or(false);
         if !deleted {
             return false;
         }
@@ -1522,22 +1536,22 @@ impl EditorWidget {
         let Some(start) = ranges.first().map(|r| r.start) else {
             return false;
         };
-        let inserted = if let Some(mut doc) = self.doc_mut(doc_id) {
-            doc.begin_undo_group();
-            let mut deleted = true;
-            for range in &ranges {
-                if range.start != range.end && doc.apply(Edit::delete(*range)).is_err() {
-                    deleted = false;
-                    break;
+        let inserted = self
+            .edit_doc(doc_id, |doc| {
+                doc.begin_undo_group();
+                let mut deleted = true;
+                for range in &ranges {
+                    if range.start != range.end && doc.apply(Edit::delete(*range)).is_err() {
+                        deleted = false;
+                        break;
+                    }
                 }
-            }
-            let inserted =
-                deleted && (insert.is_empty() || doc.apply(Edit::insert(start, insert)).is_ok());
-            doc.end_undo_group();
-            inserted
-        } else {
-            false
-        };
+                let inserted = deleted
+                    && (insert.is_empty() || doc.apply(Edit::insert(start, insert)).is_ok());
+                doc.end_undo_group();
+                inserted
+            })
+            .unwrap_or(false);
         if !inserted {
             return false;
         }
@@ -2818,6 +2832,75 @@ mod tests {
         assert_eq!(ed.text(), "bar");
         ed.update(key('u'));
         assert_eq!(ed.text(), "foo");
+    }
+
+    /// `G` then `:2,$d<CR>` deletes down past the line `G` left the
+    /// cursor on; `:d` reports no jump of its own (see
+    /// `quadraui_editor::ex::builtins::delete`), so nothing but
+    /// `run_command_line`'s own edit path keeps the cursor in range. A
+    /// stale cursor here made the widget "go dead": `x`/`ia<Esc>` would
+    /// silently do nothing right afterwards.
+    #[test]
+    fn ex_delete_past_the_cursor_leaves_the_widget_live_for_the_next_key() {
+        let mut ed = EditorWidget::vim("e", "l1\nl2\nl3\nl4\nl5");
+        ed.update(key('G'));
+        ed.update(key(':'));
+        type_str(&mut ed, "2,$d");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(
+            ed.text(),
+            "l1",
+            "`:2,$d` must delete down to the one line left"
+        );
+
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(
+            primary.head.line, 0,
+            "the cursor must land inside the one-line document the delete left, \
+             not stay on a line the document no longer has"
+        );
+        assert!(primary.head.col <= 2);
+
+        ed.update(key('x'));
+        assert_eq!(
+            ed.text(),
+            "1",
+            "a key right after the ex delete must still edit the document, not be a no-op"
+        );
+    }
+
+    /// The other half of the same bug: a sibling view's own `set_text`
+    /// call (a host "load new content" operation, not a keymap edit)
+    /// must shift this widget's cursor the same way a keymap-driven edit
+    /// would, immediately — not wait for this widget's own next key to
+    /// find out.
+    #[test]
+    fn another_views_set_text_shifts_this_widgets_cursor_immediately() {
+        let mut a = EditorWidget::vim("a", "hello world");
+        let shared = a.shared_session();
+        let doc_id = a.session_view().unwrap().document();
+        let view_b = shared
+            .borrow_mut()
+            .new_view(doc_id, Box::new(VsCodeKeymap::new(Default::default())));
+        let mut b = EditorWidget::from_shared_session("b", shared, view_b);
+
+        a.update(EditorInput::key(
+            Key::Named(NamedKey::End),
+            Modifiers::default(),
+        ));
+        let before = a.selections().unwrap().primary().head;
+        assert_eq!(before, Pos::new(0, 10));
+
+        // `b`'s `set_text` shrinks the document to far less than `a`'s
+        // cursor column; `a` never pressed a key in between.
+        b.set_text("hi");
+        assert_eq!(a.text(), "hi");
+
+        let after = a.selections().unwrap().primary().head;
+        assert!(
+            after.line == 0 && after.col <= 2,
+            "a's cursor must already be back inside the shrunk document: got {after:?}"
+        );
     }
 
     #[test]

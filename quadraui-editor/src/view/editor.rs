@@ -48,8 +48,105 @@ impl Editor {
         self.documents.get(&id)
     }
 
+    /// Deprecated direct document access: nothing drains, shifts or
+    /// clamps whatever this mutates, so an edit made through it sits
+    /// un-propagated in the document's own pending-edits queue until some
+    /// other view happens to press a key next, and every view's selections
+    /// (including this document's own, if its cursor ends up past the
+    /// edit) are left exactly where they were. [`Self::edit_document`] is
+    /// the entry point every edit — a keymap's, an ex command's, a
+    /// host's menu action, undo/redo — now goes through instead; reach
+    /// for this only to read document state that no edit follows (e.g.
+    /// attaching a `Syntax` tree).
     pub fn document_mut(&mut self, id: DocumentId) -> Option<&mut Document> {
         self.documents.get_mut(&id)
+    }
+
+    /// The one entry point every edit to a document should run through:
+    /// a view's own keymap ([`Self::handle_key`], which calls this
+    /// itself), an ex command line, a host's menu/toolbar action (cut,
+    /// copy, paste, "replace the whole buffer"), undo/redo, or a host
+    /// editing the document directly with no view open on it at all
+    /// (`from_view: None`).
+    ///
+    /// Runs `f` against the document, then — for every edit it made
+    /// (drained from [`Document::take_pending_edits`]) — re-maps every
+    /// view open on `document`'s fold regions (including `from_view`'s
+    /// own: an edit above a fold it has open must still shift that
+    /// fold's line numbers), and re-maps every *other* view's selections
+    /// the same way (`from_view`'s own selections are the caller's to
+    /// place: its keymap or ex handling already knows where the edit
+    /// should leave the cursor, same as before this call). Whether or
+    /// not `f` made any edits — `Document::undo`/`Document::redo` make
+    /// none, restoring a whole snapshot instead — every view on the
+    /// document, `from_view`'s included, is finally clamped back inside
+    /// whatever `f` left behind, so a delete that runs past where a view's
+    /// cursor sat (an ex `:2,$d` past the current line, another view's
+    /// `set_text`, …) never leaves that cursor dangling past the
+    /// document's new end.
+    ///
+    /// Returns `f`'s own result, or `None` if `document` isn't open.
+    pub fn edit_document<R>(
+        &mut self,
+        document: DocumentId,
+        from_view: Option<ViewId>,
+        f: impl FnOnce(&mut Document) -> R,
+    ) -> Option<R> {
+        let doc = self.documents.get_mut(&document)?;
+        let result = f(doc);
+        self.finish_edit(document, from_view);
+        Some(result)
+    }
+
+    /// The shared tail of every edit path: re-maps every view on
+    /// `document`'s fold regions and every *other* view's selections by
+    /// whatever edits [`Document::take_pending_edits`] drains, then
+    /// unconditionally clamps every view on `document` — `from_view`'s
+    /// included — back inside its current content (an [`Effect::Undo`]/
+    /// [`Effect::Redo`] jump restores a whole snapshot rather than
+    /// replaying edits, so there's nothing in the drained list to shift
+    /// by, but every view still needs clamping into whatever the restored
+    /// snapshot holds).
+    ///
+    /// [`Self::edit_document`] calls this directly. [`Self::handle_key`]
+    /// does too, rather than going through `edit_document` itself: its
+    /// own edit closure needs the view's `selections`/`scroll_top`
+    /// alongside the document, which `edit_document`'s `Document`-only
+    /// closure has no room for.
+    fn finish_edit(&mut self, document: DocumentId, from_view: Option<ViewId>) {
+        let Some(doc) = self.documents.get_mut(&document) else {
+            return;
+        };
+        let edits = doc.take_pending_edits();
+        if !edits.is_empty() {
+            for (id, view) in self.views.iter_mut() {
+                if view.document != document {
+                    continue;
+                }
+                for edit in &edits {
+                    view.shift_folds_for_edit(edit);
+                }
+                if Some(*id) != from_view {
+                    for edit in &edits {
+                        view.selections.map(|sel| {
+                            Selection::new(
+                                shift_pos_for_edit(sel.anchor, edit),
+                                shift_pos_for_edit(sel.head, edit),
+                            )
+                        });
+                    }
+                }
+            }
+        }
+        self.clamp_views_to_document(document);
+    }
+
+    /// [`Self::finish_edit`] resolved from `view` rather than a
+    /// [`DocumentId`] directly — [`Self::handle_key`]'s own shorthand.
+    fn finish_edit_for_view(&mut self, view: ViewId) {
+        if let Some(document) = self.views.get(&view).map(|v| v.document) {
+            self.finish_edit(document, Some(view));
+        }
     }
 
     /// Opens a new view onto `document`, driven by `keymap`, returning its
@@ -126,7 +223,7 @@ impl Editor {
             }
             effects
         });
-        self.propagate_edits(view);
+        self.finish_edit_for_view(view);
         self.apply_effects(host, view, effects)
     }
 
@@ -203,39 +300,13 @@ impl Editor {
         remaining
     }
 
-    /// Re-maps every other view on `from_view`'s document by the edits
-    /// [`Document::take_pending_edits`] has accumulated since the last
-    /// call, draining it either way.
-    fn propagate_edits(&mut self, from_view: ViewId) {
-        let Some(document) = self.views.get(&from_view).map(|v| v.document) else {
-            return;
-        };
-        let Some(doc) = self.documents.get_mut(&document) else {
-            return;
-        };
-        let edits = doc.take_pending_edits();
-        if edits.is_empty() {
-            return;
-        }
-        for (id, other) in self.views.iter_mut() {
-            if *id == from_view || other.document != document {
-                continue;
-            }
-            for edit in &edits {
-                other.selections.map(|sel| {
-                    Selection::new(
-                        shift_pos_for_edit(sel.anchor, edit),
-                        shift_pos_for_edit(sel.head, edit),
-                    )
-                });
-            }
-        }
-    }
-
-    /// After an undo/redo jump (a whole-snapshot restore, not a replayed
-    /// edit — [`Document::take_pending_edits`] records none of it), clamps
-    /// every view on the same document back into the restored content
-    /// instead of leaving a selection pointing past its new end.
+    /// Clamps every view on `document` back into its current content —
+    /// [`Self::finish_edit`]'s unconditional final step, also reused
+    /// directly by [`Self::apply_effects`]'s own `Effect::Undo`/
+    /// `Effect::Redo` handling (a whole-snapshot restore, not a replayed
+    /// edit, so [`Self::finish_edit`]'s edit-shifting loop has nothing to
+    /// shift by, but every view still needs clamping into whatever the
+    /// restored snapshot holds).
     fn clamp_views_to_document(&mut self, document: DocumentId) {
         let Some(doc) = self.documents.get(&document) else {
             return;
@@ -295,7 +366,7 @@ impl Editor {
                         let paste_effects = self.drive_keymap(view_id, |v, doc| {
                             v.keymap.paste(&text, linewise, doc, &mut v.selections)
                         });
-                        self.propagate_edits(view_id);
+                        self.finish_edit_for_view(view_id);
                         unhandled.extend(self.apply_effects(host, view_id, paste_effects));
                     }
                 }
@@ -350,7 +421,7 @@ impl Editor {
 mod tests {
     use super::*;
     use crate::keymap::{VimHostContext, VimKeymap, VsCodeHostContext, VsCodeKeymap};
-    use quadraui_text::{NamedKey, Selection};
+    use quadraui_text::{Edit, NamedKey, Range, Selection};
 
     struct NullHost;
     impl EditorHost for NullHost {}
@@ -644,5 +715,232 @@ mod tests {
 
         assert!(editor.document_mut(doc).unwrap().undo());
         assert_eq!(editor.document(doc).unwrap().text(), "hi");
+    }
+
+    /// The exact shape of the "EditorWidget goes dead" bug: an ex `:d`
+    /// deletes down past the line the issuing view's own cursor already
+    /// sits on. `:d` reports no `Effect::Jump` (see
+    /// `quadraui_editor::ex::builtins::delete`), so nothing ever moves
+    /// that view's selection directly — [`Editor::edit_document`]'s own
+    /// unconditional final clamp is the only thing standing between this
+    /// and a cursor left pointing at a line the document no longer has.
+    #[test]
+    fn edit_document_clamps_the_originating_views_own_cursor_too() {
+        use crate::ex::{execute_line, ExState};
+
+        let mut editor = Editor::new();
+        let doc = editor.open_document("l1\nl2\nl3\nl4\nl5", UndoKind::Linear);
+        let view = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        // `G`'s own effect: the cursor sits on the document's last line
+        // before the ex command runs.
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(4, 0)));
+
+        let mut state = ExState::new();
+        editor.edit_document(doc, Some(view), |d| execute_line("2,$d", d, &mut state));
+
+        assert_eq!(editor.document(doc).unwrap().text(), "l1");
+        let head = editor.view(view).unwrap().selections().primary().head;
+        assert_eq!(
+            head.line, 0,
+            "the cursor must land inside the one line left"
+        );
+        assert!(head.col <= 2);
+    }
+
+    /// The other half of the same bug class: an edit made through
+    /// [`Editor::edit_document`] with no key pressed afterwards (a menu
+    /// cut/paste/`set_text`) must reach a sibling view immediately, not
+    /// sit in the document's pending-edits queue until whichever view
+    /// happens to press a key next — which would then also exclude
+    /// *that* view from the shift it should have gotten too.
+    #[test]
+    fn a_menu_style_edit_on_one_view_reaches_the_other_before_its_next_key() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hello world", UndoKind::Linear);
+        let a = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        let b = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        editor
+            .view_mut(b)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(0, 11)));
+
+        // A "menu" cut on `a`: edited through `edit_document`, not a
+        // keymap, and with no key for `b` in between.
+        editor.edit_document(doc, Some(a), |doc| {
+            doc.apply(Edit::delete(Range::new(Pos::new(0, 0), Pos::new(0, 6))))
+        });
+        assert_eq!(editor.document(doc).unwrap().text(), "world");
+        // `b`'s cursor must already have shifted left by 6, not wait for
+        // its own next keystroke to find out about `a`'s edit.
+        assert_eq!(
+            editor.view(b).unwrap().selections().primary().head,
+            Pos::new(0, 5)
+        );
+
+        // A key on `b` right afterwards must not move it a second time.
+        let mut host = NullHost;
+        editor.handle_key(
+            &mut host,
+            b,
+            Key::Named(NamedKey::Left),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            editor.view(b).unwrap().selections().primary().head,
+            Pos::new(0, 4)
+        );
+    }
+
+    /// Folds shift the same way selections do: an edit above a fold's
+    /// header must move the fold's own line numbers, and an edit that
+    /// deletes the header line outright must drop the fold rather than
+    /// resync it onto whatever text is left there.
+    #[test]
+    fn edit_document_shifts_every_views_folds_including_its_own() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("a\nb\nc\nd\ne\nf", UndoKind::Linear);
+        let a = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        let b = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        editor.view_mut(a).unwrap().close_fold(3, 5);
+        editor.view_mut(b).unwrap().close_fold(3, 5);
+
+        // Insert two new lines above the fold, from `a` — its own fold
+        // must shift down by two lines exactly like `b`'s.
+        editor.edit_document(doc, Some(a), |doc| {
+            doc.apply(Edit::insert(Pos::new(0, 0), "x\ny\n"))
+        });
+        assert_eq!(
+            editor.view(a).unwrap().fold_at(5),
+            Some(&crate::view::FoldRegion { start: 5, end: 7 })
+        );
+        assert_eq!(
+            editor.view(b).unwrap().fold_at(5),
+            Some(&crate::view::FoldRegion { start: 5, end: 7 })
+        );
+
+        // Deleting the whole (shifted) fold's span, header and body
+        // together, drops it rather than leaving a degenerate region
+        // behind.
+        editor.edit_document(doc, None, |doc| {
+            doc.apply(Edit::delete(Range::new(Pos::new(5, 0), Pos::new(7, 1))))
+        });
+        assert!(editor.view(a).unwrap().fold_at(5).is_none());
+        assert!(editor.view(b).unwrap().fold_at(5).is_none());
+    }
+
+    /// Property-style coverage of the whole bug class, run without a
+    /// property-testing dependency: a small, self-contained PRNG drives a
+    /// long run of edits from either view, an ex delete, and a host edit
+    /// with no view at all — the same mix [`Editor::edit_document`] and
+    /// [`Editor::handle_key`] are meant to keep consistent — asserting
+    /// after *every* step that every view's selections still point
+    /// inside the document.
+    #[test]
+    fn random_edits_from_two_views_and_ex_and_host_edits_keep_every_selection_in_range() {
+        use crate::ex::{execute_line, ExState};
+
+        struct Xorshift32(u32);
+        impl Xorshift32 {
+            fn next_u32(&mut self) -> u32 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                self.0 = x;
+                x
+            }
+            fn below(&mut self, bound: usize) -> usize {
+                (self.next_u32() as usize) % bound.max(1)
+            }
+        }
+
+        fn assert_every_selection_in_range(editor: &Editor, doc: DocumentId, views: &[ViewId]) {
+            let document = editor.document(doc).unwrap();
+            let line_count = document.line_count();
+            for &view in views {
+                for sel in editor.view(view).unwrap().selections().iter() {
+                    for pos in [sel.anchor, sel.head] {
+                        assert!(
+                            pos.line < line_count,
+                            "line {} out of a {}-line document",
+                            pos.line,
+                            line_count
+                        );
+                        let len = document.line(pos.line).unwrap().chars().count();
+                        assert!(
+                            pos.col <= len,
+                            "col {} past line {}'s own {} characters",
+                            pos.col,
+                            pos.line,
+                            len
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut rng = Xorshift32(0x2463_9b19);
+        let mut editor = Editor::new();
+        let doc = editor.open_document("one\ntwo\nthree\nfour\nfive", UndoKind::Linear);
+        let a = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        let b = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        let mut host = NullHost;
+        let mut ex_state = ExState::new();
+
+        for _ in 0..300 {
+            match rng.below(4) {
+                0 => {
+                    let key = [Key::Char('x'), Key::Char('o'), Key::Named(NamedKey::Left)]
+                        [rng.below(3)]
+                    .clone();
+                    editor.handle_key(&mut host, a, key, Modifiers::default());
+                }
+                1 => {
+                    let key = [Key::Char('x'), Key::Char('o'), Key::Named(NamedKey::Right)]
+                        [rng.below(3)]
+                    .clone();
+                    editor.handle_key(&mut host, b, key, Modifiers::default());
+                }
+                2 => {
+                    let line_count = editor.document(doc).unwrap().line_count();
+                    let start = rng.below(line_count);
+                    let end = (start + rng.below(2)).min(line_count.saturating_sub(1));
+                    let line = format!("{start},{end}d");
+                    editor.edit_document(doc, Some(a), |d| execute_line(&line, d, &mut ex_state));
+                }
+                _ => {
+                    let line_count = editor.document(doc).unwrap().line_count();
+                    let line = rng.below(line_count);
+                    editor.edit_document(doc, None, |d| {
+                        d.apply(Edit::insert(Pos::new(line, 0), "z\n"))
+                    });
+                }
+            }
+            assert_every_selection_in_range(&editor, doc, &[a, b]);
+        }
     }
 }
