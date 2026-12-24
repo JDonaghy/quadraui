@@ -1687,8 +1687,7 @@ pub(crate) fn cell_measure(dialog: &Dialog, viewport: Rect) -> DialogMeasure {
         // reserve `padding * 2.0`, not `padding`, or the form's last
         // row clips.
         Some(DialogInput::Form(form)) => {
-            crate::primitives::form::cell_layout::total_cell_rows(form).max(1.0)
-                + form.spacing.padding * 2.0
+            crate::primitives::form::total_cell_rows(form).max(1.0) + form.spacing.padding * 2.0
         }
         Some(DialogInput::ContentSlot(slot)) => {
             slot.height.unwrap_or(viewport.height / 3.0).max(0.0)
@@ -3724,7 +3723,7 @@ mod tests {
     }
 
     /// A field with a validation message claims an extra row on the TUI
-    /// cell grid ([`crate::primitives::form::cell_layout::has_message_row`]),
+    /// cell grid ([`crate::primitives::form::has_message_row`]),
     /// which `tui_form_layout` reserves but [`crate::Form::total_field_rows`]
     /// does not count. `cell_measure` must size the dialog's input slot
     /// against the cell-grid row count instead, or the real TUI layout

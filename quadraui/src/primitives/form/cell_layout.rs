@@ -19,9 +19,8 @@
 
 use ratatui::layout::Rect;
 
-use super::{
-    FieldKind, Form, FormField, FormFieldMeasure, FormItemMeasure, LabelPosition, ValidationState,
-};
+pub(crate) use super::has_message_row;
+use super::{FieldKind, Form, FormField, FormFieldMeasure, FormItemMeasure, LabelPosition};
 use crate::primitives::toolbar::ToolbarButton;
 use crate::types::WidgetId;
 
@@ -55,42 +54,6 @@ pub(crate) fn is_top_label(form: &Form, field: &FormField) -> bool {
     !matches!(field.kind, FieldKind::Label)
         && form.resolved_label_position(field) == LabelPosition::Top
         && field.label.visible_width() > 0
-}
-
-/// Whether `field` needs an extra cell row below its control for a
-/// validation message or a hint: a non-empty validation message always
-/// claims one; a non-empty [`FormField::hint`] claims one too, but only
-/// when there is no validation message to show instead
-/// (`FormField::validation`'s doc: "Overrides hint visually when
-/// present"). Consulted both by [`tui_form_layout_with_label_width`]
-/// (to reserve the row) and [`super::cell_paint`] (to know whether to
-/// paint it).
-pub(crate) fn has_message_row(field: &FormField) -> bool {
-    match &field.validation {
-        Some(ValidationState::Error(m)) | Some(ValidationState::Warning(m)) => !m.is_empty(),
-        None => field.hint.visible_width() > 0,
-    }
-}
-
-/// `field`'s row count on a cell grid: [`Form::field_rows`] (the
-/// backend-neutral count the pixel painter also sizes against) plus the
-/// extra row [`has_message_row`] claims below the control. TUI is the only
-/// backend that gives the message its own row rather than squeezing it
-/// into the control's existing row (`Form::paint`'s message-strip squeeze,
-/// `form.rs`), so `Form::field_rows` itself stays message-row-agnostic —
-/// correct for the pixel backend — and a TUI-side sizer that needs to agree
-/// with [`tui_form_layout_with_label_width`]'s own reservation reads it
-/// from here instead.
-pub(crate) fn field_cell_rows(form: &Form, field: &FormField) -> f32 {
-    form.field_rows(field) + if has_message_row(field) { 1.0 } else { 0.0 }
-}
-
-/// Total rows every field in `form` occupies on a cell grid — the sum of
-/// [`field_cell_rows`]. A TUI dialog sizing its form input slot
-/// ([`crate::primitives::dialog::cell_measure`]) reads this rather than
-/// [`Form::total_field_rows`], which omits the message row TUI reserves.
-pub(crate) fn total_cell_rows(form: &Form) -> f32 {
-    form.fields.iter().map(|f| field_cell_rows(form, f)).sum()
 }
 
 /// Whether `field` is the form's current keyboard focus. Read by
