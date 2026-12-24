@@ -518,6 +518,15 @@ pub(crate) fn is_composed_text(key: &Key, mods: Modifiers) -> bool {
     !mods.cmd && mods.alt && matches!(key, Key::Char(c) if !c.is_ascii_alphanumeric())
 }
 
+/// A typed count as the signed delta `Ctrl-A`/`Ctrl-X` and friends need —
+/// a plain `as i64` cast wraps a saturated `usize::MAX` count (a 20-digit
+/// typed count saturates there, see [`VimEngine::handle_key_mod`]'s digit
+/// accumulation) into a negative number, so `Ctrl-A` after a huge count
+/// would decrement instead of incrementing. Clamped to [`i64::MAX`] instead.
+pub(crate) fn count_as_i64(count: usize) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
+}
+
 /// Whether `key`/`mods` is a `Ctrl`/`Alt`/`Cmd` chord with no binding of its
 /// own, to be swallowed rather than reinterpreted as `key`'s own
 /// bare/unmodified binding (or, in Insert/Replace mode, typed as a literal
@@ -1302,10 +1311,15 @@ impl VimEngine {
         if mods.ctrl && !is_composed_text(&key, mods) {
             match key {
                 Key::Char('a') => {
-                    return addsub::increment_number_at_cursor(self, buf, ctx, count as i64);
+                    return addsub::increment_number_at_cursor(self, buf, ctx, count_as_i64(count));
                 }
                 Key::Char('x') => {
-                    return addsub::increment_number_at_cursor(self, buf, ctx, -(count as i64));
+                    return addsub::increment_number_at_cursor(
+                        self,
+                        buf,
+                        ctx,
+                        -count_as_i64(count),
+                    );
                 }
                 Key::Char('o') => return self.jump_list_navigate(buf, count, false),
                 Key::Char('i') => return self.jump_list_navigate(buf, count, true),
