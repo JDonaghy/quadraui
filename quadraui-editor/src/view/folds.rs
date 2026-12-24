@@ -10,6 +10,9 @@
 //! vimcode's: neither list is part of a document's own state, so it isn't
 //! persisted or shared across [`View`]s on the same document.
 
+use quadraui_text::{Edit, Pos};
+
+use crate::document::marks::shift_pos_for_edit;
 use crate::document::Document;
 
 use super::View;
@@ -139,6 +142,28 @@ impl View {
         false
     }
 
+    /// Re-maps every closed fold and fold definition by `edit`, so a
+    /// region's bounds stay over the same lines of text rather than
+    /// drifting onto whatever an insert or delete elsewhere shifted into
+    /// their place. [`crate::view::Editor::edit_document`] calls this for
+    /// every view on the document an edit lands in, including the view
+    /// that made it. A region the edit deletes in its entirety — header
+    /// and body together — is dropped instead of left open with nothing
+    /// left inside it; see [`shift_fold_region_for_edit`] for the exact
+    /// boundary this draws.
+    pub(crate) fn shift_folds_for_edit(&mut self, edit: &Edit) {
+        self.folds = self
+            .folds
+            .drain(..)
+            .filter_map(|f| shift_fold_region_for_edit(f, edit))
+            .collect();
+        self.fold_defs = self
+            .fold_defs
+            .drain(..)
+            .filter_map(|f| shift_fold_region_for_edit(f, edit))
+            .collect();
+    }
+
     /// Removes the fold whose header is `start`, permanently (both its
     /// closed state and its definition). Returns `true` if found.
     pub fn delete_fold_at(&mut self, start: usize) -> bool {
@@ -213,6 +238,23 @@ impl View {
         }
         line
     }
+}
+
+/// `region`'s bounds after `edit`, treating each one as column 0 of its
+/// line and re-mapping it the same way [`shift_pos_for_edit`] re-maps any
+/// other position — reused rather than duplicating that insert/delete
+/// line arithmetic here. A delete starting exactly on the header line
+/// leaves the header in place (same convention [`shift_pos_for_edit`]
+/// already gives a mark sitting at a delete's own start: nothing *before*
+/// it moved, so it doesn't either), only its line's content changes —
+/// still a region worth keeping open. `None` only once the edit removes
+/// the whole span, header and body together, collapsing both bounds onto
+/// the same line: the caller drops the region rather than keeping a fold
+/// open with nothing left inside it.
+fn shift_fold_region_for_edit(region: FoldRegion, edit: &Edit) -> Option<FoldRegion> {
+    let start = shift_pos_for_edit(Pos::new(region.start, 0), edit).line;
+    let end = shift_pos_for_edit(Pos::new(region.end, 0), edit).line;
+    (start < end).then_some(FoldRegion { start, end })
 }
 
 /// A line's indentation, counting a tab as 4 columns — the same measure
