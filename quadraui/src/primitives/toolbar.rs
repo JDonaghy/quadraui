@@ -1626,16 +1626,17 @@ pub fn valign_offset_y(
 /// format with icon-only compaction and double-width-glyph awareness
 /// follows a different formula, in [`cell_item_width`].
 ///
-/// Measures only [`ToolbarButton::Action::label`]/`icon`/`key_hint` —
-/// it does not know about `spec`. A `spec`-backed action paints through
-/// `button::native_surface_paint::paint`, whose own content inset
-/// floors at `ButtonMetrics::resolve(style).padding_x`
-/// (`Style::default().padding` here); that happens to match this
-/// function's `ACTION_H_PAD` when `spec.label == label` and the spec
-/// carries no icon. A spec with an icon, or a label that differs from
-/// this action's own `label`, is sized by this function as if it were
-/// the plain label/icon/key_hint, so its painted content can clip
-/// against that narrower slot.
+/// A `spec`-backed [`ToolbarButton::Action`] (`spec: Some(..)`) is
+/// measured from that spec's own content —
+/// [`crate::primitives::button::ButtonSpec::content_width`]'s
+/// icon-glyph-plus-gap-plus-label total, the same run
+/// `button::native_surface_paint::paint` centres inside the slot this
+/// function sizes — plus [`ACTION_H_PAD`] on both sides for the
+/// button's own horizontal padding (`ButtonMetrics::resolve(style).padding_x`
+/// == `Style::default().padding`, which happens to match `ACTION_H_PAD`),
+/// so the slot keeps the same clearance on both sides with or without an
+/// icon. A plain (`spec: None`) action keeps measuring its own
+/// `label`/`icon`/`key_hint` fields, unchanged.
 pub fn measure_button(
     measure: &dyn crate::primitives::layout_metrics::TextMeasure,
     btn: &ToolbarButton,
@@ -1645,8 +1646,12 @@ pub fn measure_button(
             label,
             icon,
             key_hint,
+            spec,
             ..
         } => {
+            if let Some(spec) = spec {
+                return spec.content_width(measure) + 2.0 * ACTION_H_PAD;
+            }
             let text = action_text(label, icon.as_deref(), key_hint.as_deref());
             measure.width_of(&text) + 2.0 * ACTION_H_PAD
         }
@@ -5352,6 +5357,46 @@ mod tests {
         let padded = measure_button_slot(&FakeMeasure, &btn, 5.0);
         assert_eq!(plain, 12.0 + 2.0 * ACTION_H_PAD);
         assert_eq!(padded, plain + 2.0 * 5.0);
+    }
+
+    /// A `spec`-backed `Action` measures from the spec's own label/icon/
+    /// gap, not the action's plain `label`/`icon` fields — `spec.label`
+    /// deliberately differs from `label` and carries an icon the action's
+    /// own `icon` field doesn't, so a result that matched the plain
+    /// fields instead of the spec would prove this test is measuring the
+    /// wrong thing.
+    #[test]
+    fn measure_button_action_with_spec_measures_spec_icon_and_label() {
+        let spec_label = "Run"; // 3 chars * 6.0 = 18.0
+        let icon = "\u{f40a}"; // a codicon glyph, 1 char * 6.0 = 6.0
+        let btn = ToolbarButton::Action {
+            id: WidgetId::new("run"),
+            label: "x".into(),
+            icon: None,
+            key_hint: None,
+            enabled: true,
+            is_active: false,
+            tooltip: String::new(),
+            spec: Some(crate::ButtonSpec {
+                variant: crate::ButtonVariant::Primary,
+                icon: Some(crate::types::Icon::new(icon, icon)),
+                ..crate::ButtonSpec::new(spec_label)
+            }),
+        };
+        let w = measure_button(&FakeMeasure, &btn);
+        // icon_w (6.0) + icon_gap (default) + label_w (18.0) + 2 * ACTION_H_PAD.
+        let spec = btn.resolved_button_spec().unwrap();
+        let expected_content = 6.0 + spec.icon_gap + 18.0;
+        assert_eq!(w, expected_content + 2.0 * ACTION_H_PAD);
+        // Wider than the plain label/icon/key_hint reading would give —
+        // a narrower result here would leave the spec's icon unaccounted
+        // for and clip against the pill's edge once painted.
+        let plain = mk_action("run", "x", true);
+        let plain_w = measure_button(&FakeMeasure, &plain);
+        assert!(
+            w > plain_w,
+            "spec-aware measure ({w}) must exceed the plain-field measure ({plain_w})"
+        );
     }
 
     /// A `Group`'s own children deliberately keep painting edge-to-edge
