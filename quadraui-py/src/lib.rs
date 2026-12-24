@@ -3005,6 +3005,35 @@ impl QuiAppWaker {
         self.post_after(delay_ms, py.None());
     }
 
+    /// Deferred counterpart to the module-level [`icon_for_path`]
+    /// function: runs the same blocking by-type-icon lookup on a spawned
+    /// background thread and delivers the result as a `{"User": value}`
+    /// event once it completes, instead of returning it. `value` is the
+    /// dict `{"path": path, "bytes": <PNG bytes or None>}` -- `None`
+    /// covers both "no icon available" ([`icon_for_path`]'s own
+    /// `Option`-shaped result) and a lookup that raised, since there is
+    /// no synchronous call site left to propagate an exception to by the
+    /// time this fires; the same posture [`fire_wake_notify`]'s own doc
+    /// already takes for a background delivery with nowhere to send an
+    /// error. Exists because the sync lookup this wraps can still block
+    /// its caller for a couple of seconds on some paths (see
+    /// `quadraui::platform::file_icons`'s own doc for which, and why that
+    /// bound can't be made zero), which a caller on its own UI thread
+    /// must never pay even once -- the same "spawn, don't block" shape
+    /// [`Self::post_after`] already has for a timer. Returns immediately;
+    /// does not block the calling thread. Safe to call before the owning
+    /// `QuiApp` has run a single step, same as `post`/`post_after`.
+    fn request_icon(&self, path: String, size_px: u32) {
+        self.request_image(path, size_px, false);
+    }
+
+    /// Deferred counterpart to the module-level [`thumbnail_for_path`]
+    /// function -- same shape, same delivery and error posture, as
+    /// [`Self::request_icon`].
+    fn request_thumbnail(&self, path: String, size_px: u32) {
+        self.request_image(path, size_px, true);
+    }
+
     /// Fires whatever callback `QuiApp.arm_wake_notify` has registered (if
     /// any), same as `post`/`wake`/`post_after`/`wake_after` each do as a
     /// side effect — but, unlike every one of those, queues no `{"User":
@@ -3019,6 +3048,42 @@ impl QuiAppWaker {
     /// no-op if nothing is armed.
     fn notify(&self) {
         fire_wake_notify(&self.1);
+    }
+}
+
+impl QuiAppWaker {
+    /// Shared body of [`Self::request_icon`]/[`Self::request_thumbnail`]:
+    /// spawns the thread, runs the blocking lookup with no GIL held (the
+    /// lookup itself is a plain Rust/shell-out call, same as the
+    /// module-level `icon_for_path`/`thumbnail_for_path` functions it
+    /// wraps), then re-acquires the GIL only to build the result payload
+    /// and post it.
+    fn request_image(&self, path: String, size_px: u32, thumbnail: bool) {
+        let shared = Arc::clone(&self.0);
+        let notify = Arc::clone(&self.1);
+        thread::spawn(move || {
+            let result = if thumbnail {
+                quadraui_binding_core::thumbnail_for_path(&path, size_px)
+            } else {
+                quadraui_binding_core::icon_for_path(&path, size_px)
+            };
+            let bytes = result.unwrap_or(None);
+            Python::attach(|py| {
+                let payload = PyDict::new(py);
+                let set = payload
+                    .set_item("path", &path)
+                    .and_then(|()| payload.set_item("bytes", bytes));
+                if set.is_err() {
+                    // No synchronous call site left to raise into -- see
+                    // `Self::request_icon`'s own doc for why this
+                    // degrades to "nothing available" instead.
+                    return;
+                }
+                let waker = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                waker(UserPayload::new(payload.into_any().unbind()));
+            });
+            fire_wake_notify(&notify);
+        });
     }
 }
 

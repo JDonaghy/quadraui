@@ -206,11 +206,21 @@ fn generate_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
 /// lookup. Writes `<scratch dir>/<file name>.png` (`qlmanage`'s own
 /// naming convention: original file name, `.png` appended); read back
 /// and the scratch directory removed either way.
+///
+/// A directory is turned away before `qlmanage` ever runs: Quick Look has
+/// no content generator for a folder, and asking `qlmanage -t` for one
+/// doesn't fail fast — it stalls for the full [`QLMANAGE_DEADLINE`] every
+/// single time, the most common way a file browser's repeated
+/// `icon_for_path` calls end up paying that wait on every folder row.
 #[cfg(all(
     target_os = "macos",
     any(feature = "tui", feature = "macos", feature = "gtk")
 ))]
 fn qlmanage_thumbnail(path: &Path, size: u32, icon_only: bool) -> Option<Vec<u8>> {
+    if path.is_dir() {
+        return None;
+    }
+
     let dir = scratch_dir("qlthumb");
     std::fs::create_dir_all(&dir).ok()?;
 
@@ -248,11 +258,21 @@ fn qlmanage_thumbnail(path: &Path, size: u32, icon_only: bool) -> Option<Vec<u8>
 /// Without a login session (a launchd daemon, an ssh shell with no
 /// WindowServer access) Quick Look can stall instead of exiting, and a
 /// stalled icon lookup must degrade to `Unsupported`, not block the UI.
+/// The same stall shows up with a live session too, for any content type
+/// with no installed Quick Look generator (an unrecognized or generic
+/// binary, for instance): `qlmanage` hands the request to `quicklookd`'s
+/// generic-icon fallback, and that XPC round trip can simply never
+/// return. A real generation — every case this module's own tests expect
+/// to succeed — completes in well under a second, so this deadline stays
+/// short rather than matching how long a legitimate generation is ever
+/// expected to take: it exists only to bound the stalled case, which
+/// [`qlmanage_thumbnail`]'s directory short-circuit already removes for
+/// the single most common instance of it.
 #[cfg(all(
     target_os = "macos",
     any(feature = "tui", feature = "macos", feature = "gtk")
 ))]
-const QLMANAGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+const QLMANAGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Waits for `child` up to [`QLMANAGE_DEADLINE`], killing it past that.
 /// `None` when it timed out or its status could not be read.
@@ -786,6 +806,45 @@ mod tests {
                 eprintln!("skipping: qlmanage produced no thumbnail in this session")
             }
             other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    /// Calling [`icon_for_path`] for several distinct paths in a row —
+    /// a plain file, a directory, and a generic/unrecognized file with no
+    /// installed Quick Look generator — must never pay the pre-fix ~10s
+    /// `qlmanage` stall on any of them: the directory short-circuits
+    /// before `qlmanage` ever runs, and every other case is bounded by
+    /// [`QLMANAGE_DEADLINE`], now a couple of seconds rather than ten.
+    /// Regression coverage for every lookup after the first silently
+    /// turning into a multi-second block.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn icon_for_path_for_several_distinct_paths_in_a_row_each_returns_promptly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text_file = dir.path().join("quadraui-3799-a.txt");
+        std::fs::write(&text_file, b"hello, repeated icon lookups").expect("write fixture");
+        let sub_dir = dir.path().join("quadraui-3799-subdir");
+        std::fs::create_dir(&sub_dir).expect("create fixture dir");
+        let generic_file = dir.path().join("quadraui-3799-b.quadraui-test-ext");
+        std::fs::write(&generic_file, [0u8, 1, 2, 3]).expect("write fixture");
+
+        // Generous relative to `QLMANAGE_DEADLINE` (a legitimate
+        // generation completes in well under a second) but far below the
+        // old 10s-per-call stall this guards against.
+        let bound = QLMANAGE_DEADLINE + std::time::Duration::from_secs(1);
+
+        for path in [&text_file, &sub_dir, &generic_file, &text_file] {
+            let start = std::time::Instant::now();
+            let result = icon_for_path(path, 32);
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < bound,
+                "icon_for_path({path:?}) took {elapsed:?}, expected under {bound:?}"
+            );
+            // Any outcome is acceptable here (a real icon, or `Unsupported`
+            // when this session's `qlmanage` truly has nothing for the
+            // path) -- only the timing is under test.
+            let _ = result;
         }
     }
 

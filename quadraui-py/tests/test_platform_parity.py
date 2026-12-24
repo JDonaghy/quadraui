@@ -263,6 +263,40 @@ def test_icon_for_path_is_callable_from_a_worker_thread():
     assert result.get("value") is None
 
 
+def test_icon_for_path_for_several_distinct_paths_in_a_row_each_returns_promptly(
+    tmp_path,
+):
+    """Regression coverage for the macOS `qlmanage` leg only resolving its
+    first call: a plain file, a directory, and a path with no recognized
+    content type, called back to back, must each return well under the
+    bound a stalled lookup used to take (~10s per call, every call, on
+    this platform -- see `quadraui::platform::file_icons`'s own doc).
+    Loose enough to hold on every backend -- the Linux/BSD `gio` leg and
+    the no-backend `Unsupported` fallback were never slow to begin with.
+    """
+    import time
+
+    import quadraui
+
+    text_file = tmp_path / "report.txt"
+    text_file.write_text("hello, repeated icon lookups")
+    sub_dir = tmp_path / "subdir"
+    sub_dir.mkdir()
+    generic_file = tmp_path / "data.quadraui-test-ext"
+    generic_file.write_bytes(bytes([0, 1, 2, 3]))
+
+    bound_seconds = 5.0
+    for path in (text_file, sub_dir, generic_file, text_file):
+        start = time.monotonic()
+        result = quadraui.icon_for_path(str(path), 32)
+        elapsed = time.monotonic() - start
+        assert elapsed < bound_seconds, (
+            f"icon_for_path({path!r}) took {elapsed:.2f}s, "
+            f"expected under {bound_seconds}s"
+        )
+        assert result is None or (isinstance(result, bytes) and len(result) > 0)
+
+
 # ─── QuiAppActions mirrors ───────────────────────────────────────────────────
 #
 # Every void-returning method above has a matching `QuiAppActions` method,
