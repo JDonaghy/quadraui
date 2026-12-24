@@ -1025,7 +1025,35 @@ fn current_ctx(py: Python<'_>) -> Option<Py<RenderCtx>> {
 /// own `&mut dyn Backend` parameter. See the module section's own doc for
 /// the full contract and why `measure_text`/`line_height`/`char_width`
 /// alone need [`Self::backend`]'s liveness guard.
-#[pyclass(module = "quadraui", unsendable)]
+///
+/// Deliberately **not** `#[pyclass(unsendable)]`, unlike `QuiApp` and the
+/// other native-handle pyclasses in this file. A script `render`/`view`
+/// callback runs on whichever thread drives the app (always the one
+/// `QuiApp` is pinned to), the same thread [`RenderCtxScope::enter`]
+/// constructs this on every frame -- a short-lived object, by design, that
+/// a script is never meant to keep past the call that handed it out. But
+/// "never meant to" isn't "never does": a script that stashes it in a
+/// closure, or one that's merely part of a reference cycle another closure
+/// forms (`render.__globals__['render'] is render`, the same shape
+/// `QuiAppActions`' own cross-thread-drop test below works around), keeps
+/// it reachable only through Python's cyclic GC once the render call
+/// returns -- and that collection can run on *any* thread currently
+/// holding the GIL, not necessarily this one. `unsendable`'s own
+/// cross-thread-drop guard treats that as a hard violation and panics,
+/// even though nothing here was ever truly sent across threads: every
+/// access to the `Rc`'s refcount, and every call to
+/// [`Self::with_backend`], happens while CPython holds the GIL -- which
+/// serializes it globally, across every OS thread, the same way a single
+/// `Mutex` would (unlike the raw `Rc<dyn Fn()>` handles
+/// `crate::runtime::UserEventQueue`'s own doc warns against wrapping in a
+/// bare `unsafe impl Send`: those are touched by a native UI toolkit's main
+/// loop, with no GIL or anything else serializing access to them).
+/// [`Self::creation_thread`] closes the one real gap that leaves open --
+/// a script explicitly handing this object to another thread *while the
+/// render call that created it is still running* -- by refusing a live
+/// backend access from any thread but that one, the same
+/// [`StaleRenderCtxError`] a post-render access already raises.
+#[pyclass(module = "quadraui")]
 struct RenderCtx {
     /// `Some` for exactly the duration of the render call that constructed
     /// this -- cleared by [`RenderCtxScope`]'s `Drop` right after the
@@ -1041,19 +1069,53 @@ struct RenderCtx {
     /// [`RenderCtxScope::enter`] derives it from exactly that reference
     /// and nothing but that same scope's `Drop` ever clears it, so no
     /// access through [`Self::with_backend`] ever happens once the
-    /// reference it came from could have gone out of scope.
+    /// reference it came from could have gone out of scope. Dereferenced
+    /// only after [`Self::creation_thread`] confirms the calling thread is
+    /// the one that created it, so the pointer is never read from a thread
+    /// other than the one whose stack frame it still points into.
     backend: Rc<Cell<Option<*mut dyn Backend>>>,
     theme: quadraui::Theme,
     style: quadraui::Style,
     cell_grid: bool,
     scale: f32,
+    /// The thread [`RenderCtxScope::enter`] ran on, i.e. the only thread
+    /// [`Self::backend`]'s pointer is ever valid to dereference from. See
+    /// this struct's own doc for why this guard -- not `unsendable` -- is
+    /// what keeps a live-backend access thread-confined.
+    creation_thread: std::thread::ThreadId,
 }
+
+// SAFETY: the two `!Send` ingredients here are `Rc` (non-atomic refcount)
+// and the raw `*mut dyn Backend` inside it (no thread-affinity baked into
+// the type). Every place either is touched -- `Rc::clone`/`Rc::drop` via
+// ordinary field moves/drops, and the pointer read in `Self::with_backend`
+// -- runs only while the calling thread holds the GIL: CPython requires
+// the GIL for every refcount change and every `tp_dealloc`, including the
+// one that runs this struct's own fields' destructors, so two OS threads
+// never touch the `Rc` at once regardless of which one happens to run it.
+// `Self::with_backend` additionally refuses to dereference the pointer at
+// all unless `Self::creation_thread` matches the calling thread, so the
+// pointer itself is still never read from a thread other than the one
+// whose stack frame it points into -- `Send` only lets this value's own
+// teardown (now just an `Rc` decrement once `backend` is already `None`)
+// happen on a different thread, not a live access. `Sync` (pyo3 requires
+// both for a non-`unsendable` pyclass) holds for the same reason: a `&self`
+// method call from two different threads can still never race, because
+// the GIL guarantees only one of them actually executes at a time.
+unsafe impl Send for RenderCtx {}
+unsafe impl Sync for RenderCtx {}
 
 impl RenderCtx {
     /// Runs `body` against the live backend if [`Self::backend`] is still
-    /// `Some`, else raises [`StaleRenderCtxError`] naming the calling
-    /// method (`what`).
+    /// `Some` *and* the calling thread is [`Self::creation_thread`], else
+    /// raises [`StaleRenderCtxError`] naming the calling method (`what`).
     fn with_backend<T>(&self, what: &str, body: impl FnOnce(&dyn Backend) -> T) -> PyResult<T> {
+        if std::thread::current().id() != self.creation_thread {
+            return Err(StaleRenderCtxError::new_err(format!(
+                "{what}: this RenderCtx can only be used on the thread that received it from \
+                 the render call that created it"
+            )));
+        }
         match self.backend.get() {
             // SAFETY: see `Self::backend`'s own doc.
             Some(ptr) => Ok(body(unsafe { &*ptr })),
@@ -1183,6 +1245,7 @@ impl RenderCtxScope {
             style,
             cell_grid,
             scale,
+            creation_thread: std::thread::current().id(),
         };
         let ctx = Py::new(py, ctx)?;
         let previous = CURRENT_RENDER_CTX.with(|cell| cell.borrow_mut().replace(ctx));
@@ -8482,6 +8545,234 @@ def render():
             assert!(
                 err.is_instance_of::<StaleRenderCtxError>(py),
                 "wrong exception type: {err}"
+            );
+        });
+    }
+
+    /// A `RenderCtx` whose backend is still live (the render call that
+    /// handed it out hasn't returned yet) raises the same
+    /// `StaleRenderCtxError` -- not a dangling-pointer dereference -- if a
+    /// script hands it to another thread and calls `measure_text` on it
+    /// from there before that render call returns. `RenderCtx` not being
+    /// `unsendable` anymore (see its own doc) makes the attempt itself
+    /// legal; `with_backend`'s own `creation_thread` check is what keeps
+    /// the live pointer read thread-confined regardless.
+    #[test]
+    fn render_ctx_live_access_from_another_thread_raises_instead_of_reading_the_pointer() {
+        use pyo3::types::PyCFunction;
+
+        Python::attach(|py| {
+            let mut app =
+                QuiApp::new(40, 20, None, None, false, None, None).expect("valid dimensions");
+            let locals = PyDict::new(py);
+            bind_current_ctx(py, &locals);
+            locals
+                .set_item(
+                    "run_on_another_thread",
+                    PyCFunction::new_closure(
+                        py,
+                        None,
+                        None,
+                        |args, _kwargs| -> PyResult<Py<PyAny>> {
+                            let py = args.py();
+                            let callable: Py<PyAny> = args.get_item(0)?.unbind();
+                            Ok(run_py_callable_on_a_new_os_thread(py, callable))
+                        },
+                    )
+                    .expect("build run_on_another_thread closure"),
+                )
+                .expect("set run_on_another_thread");
+            py.run(
+                c"
+captured = {}
+def render():
+    ctx = current_ctx()
+    captured['result'] = run_on_another_thread(lambda: ctx.measure_text('abc'))
+    return {}
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("python source must execute");
+            let render_fn: Py<PyAny> = locals
+                .get_item("render")
+                .expect("dict lookup")
+                .expect("render must be defined")
+                .unbind();
+            app.set_render(render_fn);
+            app.screen().expect("render must not raise");
+
+            let result = locals
+                .get_item("captured")
+                .expect("dict lookup")
+                .expect("captured must be defined")
+                .get_item("result")
+                .expect("result must have been recorded");
+            let message: String = result
+                .extract()
+                .expect("run_on_another_thread records the exception's str() on failure");
+            assert!(
+                message.contains("can only be used on the thread that received it"),
+                "wrong message: {message}"
+            );
+        });
+    }
+
+    /// Calls the no-argument `callable` on a brand-new OS thread, under its
+    /// own freshly attached GIL, and joins it before returning -- the
+    /// `render_ctx_live_access_from_another_thread_raises_instead_of_
+    /// reading_the_pointer` test's way of handing a *live* `RenderCtx` to
+    /// another thread without the render call that owns it ever returning
+    /// in between. Returns the call's result on success, or the raised
+    /// exception's `str()` on failure -- there is no live `Python<'_>`
+    /// token in the calling thread's frame to re-raise through once the
+    /// callable has run on a different one.
+    ///
+    /// `py.detach` releases this thread's own GIL hold for the span of the
+    /// join: without it, the calling thread (still inside the render call
+    /// that is itself holding the GIL) would block forever waiting for the
+    /// spawned thread, which in turn blocks forever on `Python::attach`
+    /// waiting for a GIL the calling thread never releases.
+    ///
+    /// A plain Rust function, not `#[pyfunction]` -- the test above wraps
+    /// it in a `PyCFunction` closure itself, so this stays out of the wire
+    /// stub generator's module-level function scan instead of showing up
+    /// as public API for a helper that exists only for this test.
+    fn run_py_callable_on_a_new_os_thread(py: Python<'_>, callable: Py<PyAny>) -> Py<PyAny> {
+        let handle = thread::spawn(move || {
+            Python::attach(|py| match callable.call0(py) {
+                Ok(value) => value,
+                Err(err) => err.to_string().into_pyobject(py).unwrap().unbind().into(),
+            })
+        });
+        py.detach(|| handle.join())
+            .expect("spawned thread must not panic")
+    }
+
+    /// A `RenderCtx` trapped in a Python reference cycle (closing over it
+    /// via a nested function the way `handler_queues_show_overlay_via_
+    /// actions_handle_without_reentrant_borrow` above traps a
+    /// `QuiAppActions`) only becomes unreachable once Python's cyclic GC
+    /// breaks that cycle, which can run on any thread holding the GIL --
+    /// exactly the scenario `RenderCtx`'s own doc describes, and exactly
+    /// what a background thread calling into `quadraui` while a live app's
+    /// render loop runs on another thread can trigger incidentally.
+    /// Collecting it from a different OS thread than the one that created
+    /// it must raise no unraisable `RenderCtx` exception of its own (see
+    /// the final assertion for why the check is scoped to `RenderCtx`
+    /// rather than "nothing unraisable at all").
+    #[test]
+    fn render_ctx_trapped_in_a_cycle_survives_cross_thread_gc() {
+        use pyo3::types::PyCFunction;
+
+        // `sys.unraisablehook` is interpreter-global, not thread-local, and
+        // this test binary runs every `#[test]` in the same process --
+        // restoring the hook this installs once the test is done (even if
+        // an assertion below panics) keeps it from leaking into whichever
+        // other test's `gc.collect()` happens to run concurrently.
+        struct RestoreHook(Py<PyAny>);
+        impl Drop for RestoreHook {
+            fn drop(&mut self) {
+                Python::attach(|py| {
+                    let _ = py
+                        .import("sys")
+                        .and_then(|sys| sys.setattr("unraisablehook", self.0.clone_ref(py)));
+                });
+            }
+        }
+
+        let (unraisable, _restore_hook): (Py<PyList>, RestoreHook) = Python::attach(|py| {
+            let sys = py.import("sys").expect("import sys");
+            let previous_hook: Py<PyAny> = sys
+                .getattr("unraisablehook")
+                .expect("read sys.unraisablehook")
+                .unbind();
+
+            let unraisable = PyList::empty(py);
+            sys.setattr(
+                "unraisablehook",
+                PyCFunction::new_closure(py, None, None, {
+                    let unraisable = unraisable.clone().unbind();
+                    move |args, _kwargs| -> PyResult<()> {
+                        let py = args.py();
+                        unraisable.bind(py).append(args.get_item(0)?.str()?)?;
+                        Ok(())
+                    }
+                })
+                .expect("build unraisablehook closure"),
+            )
+            .expect("install sys.unraisablehook");
+
+            let mut app =
+                QuiApp::new(40, 20, None, None, false, None, None).expect("valid dimensions");
+            let locals = PyDict::new(py);
+            bind_current_ctx(py, &locals);
+            // `render`'s own `__globals__` is `locals`, and `locals["render"]`
+            // is `render` -- a reference cycle, same shape as the
+            // `QuiAppActions` test above. `render` also closes over `ctx`
+            // via the nested `grab` function, so the cycle keeps `ctx` alive
+            // past this call too.
+            py.run(
+                c"
+def render():
+    ctx = current_ctx()
+    def grab():
+        return ctx
+    render.grabber = grab
+    return {}
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("python source must execute");
+            let render_fn: Py<PyAny> = locals
+                .get_item("render")
+                .expect("dict lookup")
+                .expect("render must be defined")
+                .unbind();
+            app.set_render(render_fn);
+            app.screen().expect("render must not raise");
+            drop(app);
+            drop(locals);
+            (unraisable.unbind(), RestoreHook(previous_hook))
+        });
+
+        // Nothing outside the `Python::attach` call above holds `render`/
+        // `locals` anymore, so the cycle is unreachable, but only Python's
+        // cyclic GC (not refcounting) can actually break it. Collect
+        // explicitly on a different OS thread -- the exact shape of the
+        // reported bug -- and confirm it raises nothing unraisable.
+        thread::spawn(|| {
+            Python::attach(|py| {
+                py.import("gc")
+                    .and_then(|gc| gc.call_method0("collect"))
+                    .expect("gc.collect must not raise");
+            });
+        })
+        .join()
+        .expect("background thread must not panic");
+
+        Python::attach(|py| {
+            let unraisable = unraisable.bind(py);
+            // Filtered to this test's own `RenderCtx`, not asserted empty
+            // outright: `sys.unraisablehook` is interpreter-global, and
+            // cargo runs every `#[test]` in this module as parallel OS
+            // threads sharing one interpreter, so another test's own
+            // unrelated `gc.collect()` (e.g. `QuiAppActions`' own
+            // cross-thread-drop test above) can run while this hook is
+            // installed and land its own, unrelated entry here too --
+            // harmless to that other test (which never reads this hook's
+            // output either way), but not something this assertion should
+            // fail on.
+            let render_ctx_entries: Vec<String> = unraisable
+                .iter()
+                .filter_map(|entry| entry.str().ok().map(|s| s.to_string()))
+                .filter(|entry| entry.contains("RenderCtx"))
+                .collect();
+            assert!(
+                render_ctx_entries.is_empty(),
+                "gc.collect on another thread reported an unraisable RenderCtx exception: \
+                 {render_ctx_entries:?}"
             );
         });
     }
