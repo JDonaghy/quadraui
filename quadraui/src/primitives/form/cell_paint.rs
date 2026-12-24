@@ -26,8 +26,9 @@
 use ratatui::layout::Rect;
 
 use super::cell_layout::{
-    content_end_margin_cells, field_is_focused, is_top_label, left_label_column_width,
-    resolved_control_width_cells, track_cells_within, tui_form_layout_with_label_width,
+    content_end_margin_cells, field_is_focused, has_message_row, is_top_label,
+    left_label_column_width, resolved_control_width_cells, track_cells_within,
+    tui_form_layout_with_label_width,
 };
 use super::{FieldKind, Form, LabelAlign, LabelPosition, ValidationState};
 
@@ -35,7 +36,7 @@ use crate::cell_surface::{solid_style, CellSurface};
 use crate::primitives::text_field::cell_paint as text_field_cell_paint;
 use crate::theme::Theme;
 use crate::tui::draw_styled_text;
-use crate::types::{Color, Decoration};
+use crate::types::{Color, Decoration, StyledText};
 
 /// A row's horizontal content span within `area`, in cells — `offset`
 /// from `area.x` (`FormSpacing::padding`, the same for every row) and
@@ -242,6 +243,20 @@ pub(crate) fn draw_form_with_feedback(
             field,
             theme,
         );
+
+        if has_message_row(field) {
+            // The message row is always the last row of the field's
+            // measured height — below any `extra_row` top label and any
+            // item-bearing kind's own rows (see `cell_layout::
+            // has_message_row`'s doc).
+            let total_rows = visible_field.bounds.height.round().max(1.0) as u16;
+            let message_y = base_y + total_rows - 1;
+            if message_y < area_bottom {
+                paint_field_message(
+                    surface, area, row_x, message_y, ctx.row_bg, ctx.dim_fg, field, theme,
+                );
+            }
+        }
     }
 }
 
@@ -561,8 +576,9 @@ fn build_row_ctx<'a>(
 }
 
 /// Render a colored prefix character at column 0 on the field's first
-/// row when validation is set. This avoids adding extra rows that
-/// would break TUI layout (all non-`TextArea` fields are 1 cell tall).
+/// row when validation is set — the compact at-a-glance signal.
+/// [`paint_field_message`] paints the message itself on its own row
+/// below the control.
 fn paint_validation_indicator(
     surface: &mut dyn CellSurface,
     area: Rect,
@@ -584,6 +600,54 @@ fn paint_validation_indicator(
         y,
         indicator,
         solid_style(v_fg, row_bg),
+    );
+}
+
+/// Paint a field's validation message or hint on its own row, reserved
+/// by [`has_message_row`] — the TUI counterpart to the pixel painter's
+/// message strip below the control. A validation message always wins
+/// over a hint when both are set (`FormField::validation`'s doc:
+/// "Overrides hint visually when present"), coloured by its severity;
+/// a hint paints dimmed, matching how every other secondary text in
+/// this rasteriser (a placeholder, a disabled field) is dimmed.
+#[allow(clippy::too_many_arguments)]
+fn paint_field_message(
+    surface: &mut dyn CellSurface,
+    area: Rect,
+    row_x: RowX,
+    y: u16,
+    row_bg: Color,
+    dim_fg: Color,
+    field: &crate::primitives::form::FormField,
+    theme: &Theme,
+) {
+    let row_left = area.x + row_x.offset as u16;
+    let row_right = row_left + row_x.width as u16;
+    for x in row_left..row_right {
+        surface.put_char(x, y, ' ', solid_style(dim_fg, row_bg));
+    }
+
+    let (owned, fg) = match &field.validation {
+        Some(ValidationState::Error(m)) if !m.is_empty() => {
+            (Some(StyledText::plain(m.clone())), theme.error_fg)
+        }
+        Some(ValidationState::Warning(m)) if !m.is_empty() => {
+            (Some(StyledText::plain(m.clone())), theme.warning_fg)
+        }
+        _ => (None, dim_fg),
+    };
+    let text = owned.as_ref().unwrap_or(&field.hint);
+
+    draw_styled_text(
+        surface,
+        area,
+        y,
+        row_x.offset,
+        text,
+        fg,
+        row_bg,
+        Decoration::Normal,
+        dim_fg,
     );
 }
 
@@ -2947,6 +3011,106 @@ mod tests {
         assert_eq!(
             col0, '\u{26A0}',
             "warning validation should paint warning sign at col 0"
+        );
+    }
+
+    fn message_row_field(hint: &str, validation: Option<ValidationState>) -> Form {
+        Form {
+            id: WidgetId::new("f"),
+            fields: vec![FormField {
+                id: WidgetId::new("name"),
+                label: label("Name"),
+                kind: FieldKind::TextInput {
+                    value: String::new(),
+                    placeholder: String::new(),
+                    cursor: None,
+                    selection_anchor: None,
+                },
+                hint: label(hint),
+                disabled: false,
+                validation,
+                label_position: None,
+                label_align: None,
+                label_width: None,
+                tab_index: None,
+                control_width: None,
+                min_control_width: None,
+                row_align: None,
+            }],
+            focused_field: None,
+            scroll_offset: 0,
+            has_focus: false,
+            label_position: Default::default(),
+            label_align: Default::default(),
+            label_width: None,
+            control_width: Default::default(),
+            min_control_width: None,
+            spacing: Default::default(),
+        }
+    }
+
+    /// A non-empty validation message claims a second row below the
+    /// field and paints the message text on it, not just the one-char
+    /// indicator on the first row.
+    #[test]
+    fn validation_message_paints_on_the_row_below_the_field() {
+        let form = message_row_field("", Some(ValidationState::Error("Required".into())));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 3));
+        draw_form(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            Rect::new(0, 0, 40, 3),
+            &form,
+            &Theme::default(),
+        );
+        let row1: String = (0..40).map(|x| cell_char(&buf, x, 1)).collect();
+        assert!(
+            row1.starts_with("Required"),
+            "validation message should paint on the row below the field: {row1:?}"
+        );
+    }
+
+    /// A non-empty `hint` claims a second row and paints when there is
+    /// no validation message to show instead.
+    #[test]
+    fn hint_paints_on_the_row_below_the_field_when_there_is_no_validation() {
+        let form = message_row_field("Digits only", None);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 3));
+        draw_form(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            Rect::new(0, 0, 40, 3),
+            &form,
+            &Theme::default(),
+        );
+        let row1: String = (0..40).map(|x| cell_char(&buf, x, 1)).collect();
+        assert!(
+            row1.starts_with("Digits only"),
+            "hint should paint on the row below the field: {row1:?}"
+        );
+    }
+
+    /// A validation message overrides the hint visually: with both set,
+    /// the shared row shows the message, never the hint text.
+    #[test]
+    fn validation_message_overrides_hint_on_the_shared_row() {
+        let form = message_row_field(
+            "Digits only",
+            Some(ValidationState::Error("Required".into())),
+        );
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 3));
+        draw_form(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            Rect::new(0, 0, 40, 3),
+            &form,
+            &Theme::default(),
+        );
+        let row1: String = (0..40).map(|x| cell_char(&buf, x, 1)).collect();
+        assert!(
+            row1.starts_with("Required"),
+            "validation message must win over the hint: {row1:?}"
+        );
+        assert!(
+            !row1.contains("Digits only"),
+            "the hint must not paint once a validation message is set: {row1:?}"
         );
     }
 

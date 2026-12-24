@@ -5,8 +5,9 @@
 //!
 //! TUI rows are a uniform one cell tall, so this measures each field
 //! with a 1-cell-per-row closure (plus the extra rows a
-//! [`LabelPosition::Top`] label, a `TextArea`, a boxed `NumberInput` or
-//! a multi-option `RadioGroup` need) and hands the resolved positions to
+//! [`LabelPosition::Top`] label, a `TextArea`, a boxed `NumberInput`, a
+//! multi-option `RadioGroup`, or a validation message/hint — see
+//! [`has_message_row`] — need) and hands the resolved positions to
 //! [`Form::layout`], which owns the scroll clamp and the hit regions. A
 //! `Dropdown`'s open option list is a floating popup
 //! ([`crate::primitives::form::dropdown_options_popup`]) painted above
@@ -18,7 +19,9 @@
 
 use ratatui::layout::Rect;
 
-use super::{FieldKind, Form, FormField, FormFieldMeasure, FormItemMeasure, LabelPosition};
+use super::{
+    FieldKind, Form, FormField, FormFieldMeasure, FormItemMeasure, LabelPosition, ValidationState,
+};
 use crate::primitives::toolbar::ToolbarButton;
 use crate::types::WidgetId;
 
@@ -52,6 +55,21 @@ pub(crate) fn is_top_label(form: &Form, field: &FormField) -> bool {
     !matches!(field.kind, FieldKind::Label)
         && form.resolved_label_position(field) == LabelPosition::Top
         && field.label.visible_width() > 0
+}
+
+/// Whether `field` needs an extra cell row below its control for a
+/// validation message or a hint: a non-empty validation message always
+/// claims one; a non-empty [`FormField::hint`] claims one too, but only
+/// when there is no validation message to show instead
+/// (`FormField::validation`'s doc: "Overrides hint visually when
+/// present"). Consulted both by [`tui_form_layout_with_label_width`]
+/// (to reserve the row) and [`super::cell_paint`] (to know whether to
+/// paint it).
+pub(crate) fn has_message_row(field: &FormField) -> bool {
+    match &field.validation {
+        Some(ValidationState::Error(m)) | Some(ValidationState::Warning(m)) => !m.is_empty(),
+        None => field.hint.visible_width() > 0,
+    }
 }
 
 /// Whether `field` is the form's current keyboard focus. Read by
@@ -208,6 +226,11 @@ pub(crate) fn tui_form_layout_with_label_width(
     form.layout(area.width as f32, area.height as f32, |i| {
         let field = &form.fields[i];
         let extra_row = if is_top_label(form, field) { 1.0 } else { 0.0 };
+        // A validation message or hint claims one more row, always at
+        // the bottom of the field (below its control, including any
+        // `extra_row` top label and any item-bearing kind's own rows) —
+        // see `has_message_row`'s doc.
+        let message_row = if has_message_row(field) { 1.0 } else { 0.0 };
         match &field.kind {
             FieldKind::ToggleGroup { toggles } => {
                 let start_x = field_items_start_x(form, field, left_label_width, 1);
@@ -218,7 +241,7 @@ pub(crate) fn tui_form_layout_with_label_width(
                         width: t.label.chars().count() as f32,
                     })
                     .collect();
-                FormFieldMeasure::with_items(1.0 + extra_row, start_x, 1.0, items)
+                FormFieldMeasure::with_items(1.0 + extra_row + message_row, start_x, 1.0, items)
             }
             FieldKind::ButtonRow { buttons } => {
                 let start_x = field_items_start_x(form, field, left_label_width, 1);
@@ -243,10 +266,10 @@ pub(crate) fn tui_form_layout_with_label_width(
                         }
                     })
                     .collect();
-                FormFieldMeasure::with_items(1.0 + extra_row, start_x, 1.0, items)
+                FormFieldMeasure::with_items(1.0 + extra_row + message_row, start_x, 1.0, items)
             }
             FieldKind::TextArea { visible_rows, .. } => {
-                FormFieldMeasure::new(*visible_rows as f32 + extra_row)
+                FormFieldMeasure::new(*visible_rows as f32 + extra_row + message_row)
             }
             FieldKind::Toolbar(toolbar) => {
                 use crate::primitives::toolbar::cell_layout::tui_item_width;
@@ -271,7 +294,7 @@ pub(crate) fn tui_form_layout_with_label_width(
                     .collect();
                 // item_gap = 0: toolbar buttons pack edge-to-edge, same as
                 // how `Toolbar::layout` places items.
-                FormFieldMeasure::with_items(1.0 + extra_row, start_x, 0.0, items)
+                FormFieldMeasure::with_items(1.0 + extra_row + message_row, start_x, 0.0, items)
             }
             FieldKind::SegmentedControl { options, .. } => {
                 let start_x = field_items_start_x(form, field, left_label_width, 1);
@@ -283,7 +306,7 @@ pub(crate) fn tui_form_layout_with_label_width(
                         width: opt.chars().count() as f32,
                     })
                     .collect();
-                FormFieldMeasure::with_items(1.0 + extra_row, start_x, 1.0, items)
+                FormFieldMeasure::with_items(1.0 + extra_row + message_row, start_x, 1.0, items)
             }
             // Unlike every compact `FieldKind` above, `NumberInput`'s row
             // reuses the real standalone `tui::draw_number_input` box
@@ -301,7 +324,7 @@ pub(crate) fn tui_form_layout_with_label_width(
                     id: field.id,
                     width,
                 }];
-                FormFieldMeasure::with_items(3.0 + extra_row, start_x, 0.0, items)
+                FormFieldMeasure::with_items(3.0 + extra_row + message_row, start_x, 0.0, items)
                     .with_items_start_y(extra_row)
             }
             // One item, the track alone (no brackets/value text): both
@@ -316,8 +339,13 @@ pub(crate) fn tui_form_layout_with_label_width(
                     id: field.id,
                     width,
                 }];
-                FormFieldMeasure::with_items(1.0 + extra_row, start_x + 1.0, 0.0, items)
-                    .with_items_start_y(extra_row)
+                FormFieldMeasure::with_items(
+                    1.0 + extra_row + message_row,
+                    start_x + 1.0,
+                    0.0,
+                    items,
+                )
+                .with_items_start_y(extra_row)
             }
             // `RadioGroup` is the one `FieldKind` whose row spans one
             // sub-row per option (see `FormFieldMeasure::vertical`'s doc)
@@ -338,7 +366,7 @@ pub(crate) fn tui_form_layout_with_label_width(
                     })
                     .collect();
                 FormFieldMeasure::with_items(
-                    1.0 + extra_row,
+                    1.0 + extra_row + message_row,
                     start_x,
                     crate::primitives::radio_group::cell_inline_gap(),
                     items,
@@ -356,10 +384,14 @@ pub(crate) fn tui_form_layout_with_label_width(
                     })
                     .collect();
                 let rows = group.options.len().max(1) as f32;
-                FormFieldMeasure::with_vertical_items(rows + extra_row, start_x, items)
-                    .with_items_start_y(extra_row)
+                FormFieldMeasure::with_vertical_items(
+                    rows + extra_row + message_row,
+                    start_x,
+                    items,
+                )
+                .with_items_start_y(extra_row)
             }
-            _ => FormFieldMeasure::new(1.0 + extra_row),
+            _ => FormFieldMeasure::new(1.0 + extra_row + message_row),
         }
     })
 }
