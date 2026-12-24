@@ -43,6 +43,19 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   Replace and Visual mode. Visual mode now binds the scroll keys
   `Ctrl-D`/`Ctrl-U`/`Ctrl-F`/`Ctrl-B`/`Ctrl-E`/`Ctrl-Y` and `H`/`M`/`L`
   (#3768).
+- An operator's own typed count and its motion's now multiply into one
+  before `G`/`gg`/`%`/`H`/`L` resolve their target, the same way every
+  other counted motion already combined them: `2dG` on a 5-line file now
+  deletes lines 1-2 instead of the whole buffer, `d2G`/`2d2G` combine the
+  same way, and `2dgg`/`dH`/`dL`/counted `d%` now work as operator
+  motions. Visual mode's `3gg` now reaches line 3 instead of falling back
+  to line 1 (`V3G` already honoured its count). A typed count that would
+  make `p`/`P`/`gp`/`gP` generate more than 100,000,000 bytes of text now
+  reports back with a message instead of aborting the process on
+  allocation failure, `Ctrl-F` with a huge count returns as soon as
+  further paging has no effect instead of spinning through the rest of
+  it, and every operator/motion count combination saturates instead of
+  overflowing (#3769).
 
 ## [0.1.2] - 2026-12-23
 
