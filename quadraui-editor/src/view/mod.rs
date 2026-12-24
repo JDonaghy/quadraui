@@ -166,6 +166,12 @@ impl View {
     pub fn has_pending_normal_input(&self) -> bool {
         self.keymap.has_pending_normal_input()
     }
+
+    /// `name`'s current content in the active keymap's own register
+    /// store — see [`Keymap::register`].
+    pub fn register(&self, name: char) -> Option<(String, bool)> {
+        self.keymap.register(name)
+    }
 }
 
 #[cfg(test)]
@@ -183,5 +189,14 @@ mod tests {
         assert_eq!(view.selections().len(), 1);
         assert!(view.selections().primary().is_cursor());
         assert_eq!(view.keymap_name(), "vscode");
+    }
+
+    #[test]
+    fn register_delegates_to_the_active_keymap() {
+        let view = View::new(
+            DocumentId(0),
+            Box::new(VsCodeKeymap::new(HostContext::default())),
+        );
+        assert_eq!(view.register('"'), None);
     }
 }

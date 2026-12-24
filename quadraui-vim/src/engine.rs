@@ -684,6 +684,15 @@ impl VimEngine {
         self.scroll_top = scroll_top;
     }
 
+    /// `name`'s current content in this engine's own default register
+    /// store (`None` when [`Self::handle_key_mod_with_registers`] is
+    /// what's actually driving every key instead, since that leaves this
+    /// store untouched) — for a host reading back what a yank/delete just
+    /// wrote, e.g. the unnamed register (`'"'`) after `y`/`d`.
+    pub fn register(&self, name: char) -> Option<(String, bool)> {
+        self.registers.get_register(name)
+    }
+
     /// Closes an active Insert/Replace session's undo group immediately,
     /// without the rest of a normal `<Esc>` (replaying a count/`.`'s
     /// further repeats, stripping a stale autoindent, recording
@@ -2189,6 +2198,21 @@ mod tests {
         let mut engine = VimEngine::new();
         engine.ctrl_f(&buf, &ctx, usize::MAX);
         assert_eq!(engine.scroll_top, buf.line_count() - 1);
+    }
+
+    #[test]
+    fn register_reads_back_what_handle_key_mod_just_wrote() {
+        let mut buf = VecBuffer::from_text("hello world");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        assert_eq!(engine.register('"'), None);
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('y'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('y'));
+        assert_eq!(
+            engine.register('"'),
+            Some(("hello world\n".to_string(), true))
+        );
     }
 
     #[test]

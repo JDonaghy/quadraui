@@ -28,3 +28,40 @@ see it move.
 | MISC | 14/103 | The handful of cases that are pure motions/counts under the hood | Everything else needing an operator, registers, marks, `:`, or search |
 | OP, OPT | 2/267, 2/7 | A couple of motion-only edge cases reachable without the operator grammar itself | Operators (`d`/`c`/`y`/`>`/`<`/…) aren't implemented yet — a separate, later issue |
 | BOOL_OPT, DOT, EX, FOLD, MAC, MAP, MARK, NUM, REG, SCROLL, SEARCH, TO, UNDO, VB, VIS | 0 (area not yet implemented) | — | Each needs grammar this crate doesn't have yet: registers and marks, `:`-command/command-line mode, folds, macros, key mapping, scrolling, search, undo/redo, Visual mode, `g`-prefixed numeric commands. Tracked as later issues, not a gap in this one |
+
+## Differential fuzz harness
+
+`tests/conformance.rs` above checks this crate's own `VimEngine` against a
+*fixed, vendored* set of Neovim-recorded fixtures. `tools/vimfuzz/` instead
+drives the **shipped path** — `quadraui::app::EditorWidget::vim`, the same
+widget an app embeds — against a **live** `nvim --embed`, over a seeded,
+regenerable batch of cases rather than a fixed corpus. The two catch
+different things: the vendored corpus pins known behaviour so it can't
+silently regress; this harness turns up behaviour nobody wrote a fixture
+for yet.
+
+Three pieces:
+
+- `tools/vimfuzz/src/gen.rs` — a seeded case generator (`vimfuzz generate
+  --seed <n> --count <n>`): the same seed always produces the same batch,
+  so a mismatch is reproducible by rerunning it, or saved and replayed with
+  `nvim_compare.py --cases`.
+- `tools/vimfuzz/src/main.rs` (binary `vimfuzz`) — `vimfuzz run` reads
+  those cases from stdin, drives each one through a fresh `EditorWidget::vim`
+  session, and prints the resulting text, cursor, mode and unnamed register
+  (`"`) as JSON, one line per case.
+- `tools/vimfuzz/nvim_compare.py` — runs the same cases against a real
+  `nvim --embed --headless` (via `pynvim`) and diffs the two sides' text,
+  cursor, mode and unnamed register, printing a ready-to-paste repro case
+  for every mismatch.
+
+Run it (needs `pip install pynvim` and an `nvim` binary on `PATH`):
+
+```sh
+cargo build -p quadraui-vimfuzz
+tools/vimfuzz/nvim_compare.py --seed 1 --count 300 --jobs 8
+```
+
+Not wired into CI yet — this slice is the harness itself, manually run;
+a scheduled CI job, re-vendoring vimcode's corpus through it, and per-case
+register/`scroll_top` assertions are later issues on top of it.

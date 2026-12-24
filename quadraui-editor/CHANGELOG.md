@@ -25,6 +25,10 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   `categories` and a declared `rust-version` floor (matching quadraui's
   own, since this crate is a member of quadraui's cargo workspace and
   shares its root `Cargo.lock`) (#3392).
+- `Keymap::register`/`View::register`: reads a register's current
+  content from the view's active keymap — `VimKeymap` delegates to
+  `quadraui_vim::VimEngine::register`; `VsCodeKeymap` keeps the default
+  `None` (#3805).
 
 ### Fixed
 

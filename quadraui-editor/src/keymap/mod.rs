@@ -119,6 +119,16 @@ pub trait Keymap {
     fn scroll_top(&self) -> Option<usize> {
         None
     }
+
+    /// `name`'s current content in this keymap's own register store —
+    /// vim's unnamed register (`'"'`) after a `y`/`d`, a named one
+    /// (`'a'`-`'z'`), a numbered one, … `None` both when the register has
+    /// never been written and by default: `VsCodeKeymap`'s grammar keeps
+    /// no register store of its own.
+    fn register(&self, name: char) -> Option<(String, bool)> {
+        let _ = name;
+        None
+    }
 }
 
 /// The [`Keymap::name`] of [`VimKeymap`], and the value `keymap.set` /
@@ -322,6 +332,10 @@ impl Keymap for VimKeymap {
     fn scroll_top(&self) -> Option<usize> {
         Some(self.engine.scroll_top())
     }
+
+    fn register(&self, name: char) -> Option<(String, bool)> {
+        self.engine.register(name)
+    }
 }
 
 #[cfg(test)]
@@ -398,6 +412,23 @@ mod tests {
             &mut sel,
         );
         assert_eq!(sel.len(), 1);
+    }
+
+    #[test]
+    fn vim_keymap_register_reads_back_what_a_yank_just_wrote() {
+        let mut doc = Document::from_text("hello world", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut vim = VimKeymap::new(VimHostContext::default());
+        assert_eq!(vim.register('"'), None);
+        vim.handle_key(Key::Char('y'), Modifiers::default(), &mut doc, &mut sel);
+        vim.handle_key(Key::Char('y'), Modifiers::default(), &mut doc, &mut sel);
+        assert_eq!(vim.register('"'), Some(("hello world\n".to_string(), true)));
+    }
+
+    #[test]
+    fn vscode_keymap_has_no_register_store_of_its_own() {
+        let keymap = VsCodeKeymap::new(VsCodeHostContext::default());
+        assert_eq!(keymap.register('"'), None);
     }
 
     #[test]
