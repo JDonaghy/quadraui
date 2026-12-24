@@ -207,17 +207,21 @@ fn generate_thumbnail(path: &Path, size: u32) -> Option<Vec<u8>> {
 /// naming convention: original file name, `.png` appended); read back
 /// and the scratch directory removed either way.
 ///
-/// A directory is turned away before `qlmanage` ever runs: Quick Look has
-/// no content generator for a folder, and asking `qlmanage -t` for one
+/// A plain folder is turned away before `qlmanage` ever runs: Quick Look
+/// has no content generator for one, and asking `qlmanage -t` for one
 /// doesn't fail fast — it stalls for the full [`QLMANAGE_DEADLINE`] every
 /// single time, the most common way a file browser's repeated
-/// `icon_for_path` calls end up paying that wait on every folder row.
+/// `icon_for_path` calls end up paying that wait on every folder row. A
+/// package directory ([`is_package_directory`]: `.app`, `.bundle`,
+/// `.rtfd`, `.xcodeproj`, an iWork/Photos library, …) is not turned away —
+/// Quick Look does generate icons and thumbnails for those, so skipping it
+/// here would make every bundle `Unsupported` for a file browser host.
 #[cfg(all(
     target_os = "macos",
     any(feature = "tui", feature = "macos", feature = "gtk")
 ))]
 fn qlmanage_thumbnail(path: &Path, size: u32, icon_only: bool) -> Option<Vec<u8>> {
-    if path.is_dir() {
+    if path.is_dir() && !is_package_directory(path) {
         return None;
     }
 
@@ -252,6 +256,27 @@ fn qlmanage_thumbnail(path: &Path, size: u32, icon_only: bool) -> Option<Vec<u8>
 
     let _ = std::fs::remove_dir_all(&dir);
     bytes
+}
+
+/// Whether `path` (already known to be a directory) is a macOS package or
+/// bundle rather than a plain folder — `.app`, `.bundle`, `.rtfd`,
+/// `.pages`/`.key`/`.numbers`, `.xcodeproj`, `.photoslibrary` and the
+/// like. Quick Look generates real icons and thumbnails for these, so
+/// [`qlmanage_thumbnail`]'s plain-folder short-circuit must not catch
+/// them. Two cheap, file-system-only checks stand in for asking
+/// LaunchServices whether the UTI is a package: a filename extension (every
+/// package type above has one, and a plain folder named without one is the
+/// common case this guards), or an `.app`/`.framework`/`.bundle`-shaped
+/// directory's own `Contents/Info.plist` or `Contents/PkgInfo` marker for
+/// a package that for some reason carries no extension.
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "tui", feature = "macos", feature = "gtk")
+))]
+fn is_package_directory(path: &Path) -> bool {
+    path.extension().is_some()
+        || path.join("Contents/Info.plist").is_file()
+        || path.join("Contents/PkgInfo").is_file()
 }
 
 /// How long [`qlmanage_thumbnail`] waits for `qlmanage` before giving up.
@@ -810,13 +835,13 @@ mod tests {
     }
 
     /// Calling [`icon_for_path`] for several distinct paths in a row —
-    /// a plain file, a directory, and a generic/unrecognized file with no
-    /// installed Quick Look generator — must never pay the pre-fix ~10s
-    /// `qlmanage` stall on any of them: the directory short-circuits
-    /// before `qlmanage` ever runs, and every other case is bounded by
-    /// [`QLMANAGE_DEADLINE`], now a couple of seconds rather than ten.
-    /// Regression coverage for every lookup after the first silently
-    /// turning into a multi-second block.
+    /// a plain file, a plain directory, and a generic/unrecognized file
+    /// with no installed Quick Look generator — must never pay the
+    /// pre-fix ~10s `qlmanage` stall on any of them: the plain-directory
+    /// short-circuits before `qlmanage` ever runs, and every other case is
+    /// bounded by [`QLMANAGE_DEADLINE`], now a couple of seconds rather
+    /// than ten. Regression coverage for every lookup after the first
+    /// silently turning into a multi-second block.
     #[cfg(target_os = "macos")]
     #[test]
     fn icon_for_path_for_several_distinct_paths_in_a_row_each_returns_promptly() {
@@ -845,6 +870,69 @@ mod tests {
             // when this session's `qlmanage` truly has nothing for the
             // path) -- only the timing is under test.
             let _ = result;
+        }
+    }
+
+    /// [`is_package_directory`] must separate a plain folder from a
+    /// bundle-shaped one by filename extension and by the
+    /// `Contents/Info.plist`/`Contents/PkgInfo` markers alone, with no
+    /// dependency on `qlmanage` or a login session.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn is_package_directory_identifies_known_bundle_shapes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let plain_folder = dir.path().join("quadraui-3799-plain");
+        std::fs::create_dir(&plain_folder).expect("create fixture dir");
+        assert!(!is_package_directory(&plain_folder));
+
+        let app_bundle = dir.path().join("quadraui-3799-fixture.app");
+        std::fs::create_dir(&app_bundle).expect("create fixture dir");
+        assert!(is_package_directory(&app_bundle));
+
+        let rtfd = dir.path().join("quadraui-3799-fixture.rtfd");
+        std::fs::create_dir(&rtfd).expect("create fixture dir");
+        assert!(is_package_directory(&rtfd));
+
+        let no_extension_bundle = dir.path().join("quadraui-3799-no-extension-bundle");
+        std::fs::create_dir_all(no_extension_bundle.join("Contents")).expect("create fixture");
+        std::fs::write(
+            no_extension_bundle.join("Contents").join("Info.plist"),
+            b"<plist/>",
+        )
+        .expect("write fixture");
+        assert!(is_package_directory(&no_extension_bundle));
+    }
+
+    /// A bundle-shaped directory must not be caught by
+    /// [`qlmanage_thumbnail`]'s plain-folder short-circuit: Quick Look
+    /// does generate icons for an app bundle, and a file browser asking
+    /// for one must get real bytes back, not `Unsupported`. Skips rather
+    /// than fails when the fixture app isn't present or this session's
+    /// `qlmanage` has nothing for it, the same posture as
+    /// [`icon_for_path_of_a_txt_file_returns_real_nonempty_png_bytes`].
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::print_stderr)]
+    #[test]
+    fn icon_for_path_of_an_app_bundle_returns_real_nonempty_png_bytes() {
+        let candidates = [
+            "/System/Applications/Calculator.app",
+            "/Applications/Safari.app",
+        ];
+        let Some(app) = candidates.iter().map(Path::new).find(|p| p.is_dir()) else {
+            eprintln!("skipping: no fixture app bundle present on this host");
+            return;
+        };
+
+        match icon_for_path(app, 64) {
+            Ok(ImageSource::Bytes(bytes)) => assert!(
+                !bytes.is_empty(),
+                "expected non-empty PNG bytes from qlmanage for {app:?}"
+            ),
+            Err(BackendError::Unsupported) => {
+                eprintln!("skipping: qlmanage produced no icon for {app:?} in this session")
+            }
+            other => panic!("unexpected result: {other:?}"),
         }
     }
 
