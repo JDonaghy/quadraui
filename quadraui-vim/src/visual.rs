@@ -385,15 +385,14 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         return crate::search::handle_pending_search_key(engine, buf, ctx, reg, pending, key);
     }
 
-    // `Ctrl-C`/`Ctrl-[` are Escape's own other spellings (`:h i_CTRL-\
-    // _CTRL-N`'s general shape, same as Insert mode's `Ctrl-C`): leaving
-    // Visual this way must drop exactly the same in-progress state a plain
-    // `<Esc>` does, below.
+    // `Ctrl-C` (`:h i_CTRL-C`) and `Ctrl-[` (`:h i_CTRL-[`) are Escape's own
+    // other spellings, same as Insert mode's: leaving Visual this way must
+    // drop exactly the same in-progress state a plain `<Esc>` does, below.
     if key == Key::Named(NamedKey::Escape) || (mods.ctrl && matches!(key, Key::Char('c' | '['))) {
         // A real exit (no pending search to cancel instead) drops every
         // bit of in-progress Visual state — a half-typed `f`/`r`/`i`/`a`
         // command, a typed count, a named register — so none of it leaks
-        // into the next Visual session (`:h Esc`, `:h i_CTRL-\_CTRL-N`).
+        // into the next Visual session (`:h Esc`).
         engine.visual_pending = Pending::None;
         engine.pending_count = None;
         engine.pending_register = None;
@@ -404,6 +403,13 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         Pending::None => {}
         Pending::Swallow => return Vec::new(),
         Pending::Find(kind, count) => {
+            // An unbound `Ctrl`/`Alt`/`Cmd` chord cancels `f`/`F`/`t`/`T`
+            // the same way it cancels every other pending below, rather
+            // than searching for the chord's bare letter (`f<C-c>` must
+            // not search for `c`).
+            if crate::engine::is_unbound_chord(&key, mods) {
+                return Vec::new();
+            }
             if let Key::Char(target) = key {
                 engine.last_find = Some((kind, target));
                 let pos = engine.primary_pos();
@@ -415,6 +421,9 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         }
         Pending::G(count) => return handle_g_key(engine, buf, ctx, reg, key, mods, count),
         Pending::Register => {
+            if crate::engine::is_unbound_chord(&key, mods) {
+                return Vec::new();
+            }
             if let Key::Char(c) = key {
                 if register::is_valid_name(c) {
                     engine.pending_register = Some(c);
@@ -423,10 +432,25 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
             return Vec::new();
         }
         Pending::TextObj(around, count) => {
+            // `vi<C-w>`/`va<C-w>` must not select the inner/around-word
+            // object `w` names — same cancellation as `Find` above.
+            if crate::engine::is_unbound_chord(&key, mods) {
+                return Vec::new();
+            }
             return handle_textobj(engine, buf, ctx, key, around, count);
         }
-        Pending::Replace => return apply_replace(engine, buf, key),
+        Pending::Replace => {
+            // `vr<C-d>` must leave the selection untouched, not replace it
+            // with the chord's own letter.
+            if crate::engine::is_unbound_chord(&key, mods) {
+                return Vec::new();
+            }
+            return apply_replace(engine, buf, key);
+        }
         Pending::JumpMark(exact) => {
+            if crate::engine::is_unbound_chord(&key, mods) {
+                return Vec::new();
+            }
             if let Key::Char(name) = key {
                 return engine.jump_to_mark(buf, name, exact);
             }
@@ -457,7 +481,11 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
     let named_register = engine.pending_register.take();
     let pos = engine.primary_pos();
 
-    if mods.ctrl {
+    // Windows AltGr reaches here as `Ctrl`+`Alt` together
+    // (`engine::is_composed_text`'s own doc) — excluded so its composed
+    // character (an umlaut, `{`, `@`, …) falls through to the plain-key
+    // motion grammar below as typed text instead of being swallowed.
+    if mods.ctrl && !crate::engine::is_composed_text(&key, mods) {
         match key {
             Key::Char('v') => return enter(engine, buf, VisualKind::Block),
             Key::Char('a') => return addsub_selection(engine, buf, ctx, count as i64, false),
@@ -493,13 +521,20 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
             // never reaches the plain-key grammar below as its own
             // unmodified letter (`Ctrl-D` must not fall through to `d`'s
             // delete-selection binding).
-            _ => return Vec::new(),
+            Key::Char(_) => return Vec::new(),
+            // A `Ctrl` + named key (`Ctrl-Left`, `Ctrl-Home`, …) has no
+            // binding of its own here — left to fall through to its
+            // bare/unmodified binding below rather than swallowed, same
+            // as Normal mode's own `handle_normal_key`.
+            _ => {}
         }
     }
     // `Alt`/`Cmd` have no Visual-mode bindings of their own — held
     // alongside any key, they must not fall through to that key's
-    // unmodified binding either.
-    if mods.alt || mods.cmd {
+    // unmodified binding either. macOS Option can still compose a
+    // printable character this way (`engine::is_composed_text`) — skipped
+    // so it falls through to the plain-key motion grammar below instead.
+    if (mods.alt || mods.cmd) && !crate::engine::is_composed_text(&key, mods) {
         return Vec::new();
     }
 
@@ -675,16 +710,17 @@ fn handle_g_key<B: TextBuffer, R: RegisterStore>(
     count: usize,
 ) -> Vec<Effect> {
     let pos = engine.primary_pos();
-    if mods.ctrl {
+    if mods.ctrl && !crate::engine::is_composed_text(&key, mods) {
         match key {
             Key::Char('a') => return addsub_selection(engine, buf, ctx, count as i64, true),
             Key::Char('x') => return addsub_selection(engine, buf, ctx, -(count as i64), true),
             // No binding for this `Ctrl-{char}` after `g` — cancel rather
             // than fall through to its own bare letter below.
-            _ => return Vec::new(),
+            Key::Char(_) => return Vec::new(),
+            _ => {}
         }
     }
-    if mods.alt || mods.cmd {
+    if (mods.alt || mods.cmd) && !crate::engine::is_composed_text(&key, mods) {
         return Vec::new();
     }
     match key {
@@ -1463,7 +1499,11 @@ fn block_operator<B: TextBuffer, R: RegisterStore>(
             engine.curswant = None;
             engine.set_primary_cursor(operator::clamp_cursor_col(buf, Pos::new(top, left)));
         }
-        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent => unreachable!(),
+        // Visual mode's own `g`-command dispatch (`handle_g_key` above)
+        // never produces `Op::Discard` — an unrecognised Visual `g` command
+        // swallows one key through `Pending::Swallow` directly, not through
+        // this crate's operator grammar.
+        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Discard => unreachable!(),
     }
     effects.push(Effect::UndoGroupEnd);
     effects
@@ -1939,6 +1979,63 @@ mod tests {
 
         assert_eq!(buf.text(), "abc");
         assert_eq!(engine.mode(), Mode::Normal);
+    }
+
+    /// `vr<C-d>` — `Ctrl-D` while `r` is waiting for its replacement
+    /// character cancels the replace the same way every other pending
+    /// Visual state does, rather than replacing the whole selection with
+    /// the chord's own letter.
+    #[test]
+    fn vr_ctrl_d_cancels_replace_without_editing() {
+        let mut buf = VecBuffer::from_text("abc");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('l'), Modifiers::default());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('r'), Modifiers::default());
+        engine.handle_key_mod(
+            &mut buf,
+            &ctx,
+            Key::Char('d'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+
+        assert_eq!(buf.text(), "abc");
+        assert!(matches!(engine.mode(), Mode::Visual(_)));
+    }
+
+    /// macOS Option composing a printable character (`alt` set, no `cmd`)
+    /// and Windows AltGr composing one (`ctrl`+`alt` together) must still
+    /// run as that character's own unmodified Visual-mode binding — `{`
+    /// still moves by paragraph — rather than being swallowed.
+    #[test]
+    fn alt_composed_punctuation_still_moves_by_paragraph_in_visual_mode() {
+        for mods in [
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::default()
+            },
+        ] {
+            let mut buf = VecBuffer::from_text("a\n\nb\n\nc");
+            let ctx = HostContext::default();
+            let mut engine = VimEngine::new();
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('}'), mods);
+            assert_eq!(
+                engine.selections().primary().head,
+                Pos::new(1, 0),
+                "{mods:?}+'}}' must still move by paragraph, not be swallowed"
+            );
+        }
     }
 
     /// Every `Ctrl`/`Alt`/`Cmd` + printable key in Visual mode either has a

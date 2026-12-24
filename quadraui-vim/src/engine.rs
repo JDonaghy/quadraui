@@ -505,6 +505,28 @@ pub(crate) fn is_argument_shaped_key(c: char) -> bool {
     )
 }
 
+/// Whether `key` under `mods` is the host's own keyboard-layout composing a
+/// printable character — macOS Option (`ns_key_to_uievent` sends the
+/// Option-composed character from `NSEvent.characters()` with `alt` set) or
+/// Windows AltGr (`wm_char_to_uievent` sees it as `Ctrl`+`Alt` together,
+/// read live via `GetKeyState`) — rather than a modifier chord. Every chord
+/// this crate's own grammar binds is a plain ASCII letter or digit, so a
+/// non-alphanumeric [`Key::Char`] held with `Alt` is typed text, not a
+/// chord to swallow — unless `Cmd` is also down, since `Cmd` never composes
+/// text on any backend.
+pub(crate) fn is_composed_text(key: &Key, mods: Modifiers) -> bool {
+    !mods.cmd && mods.alt && matches!(key, Key::Char(c) if !c.is_ascii_alphanumeric())
+}
+
+/// Whether `key`/`mods` is a `Ctrl`/`Alt`/`Cmd` chord with no binding of its
+/// own, to be swallowed rather than reinterpreted as `key`'s own
+/// bare/unmodified binding (or, in Insert/Replace mode, typed as a literal
+/// character) — see [`is_composed_text`] for the one case this still lets
+/// through.
+pub(crate) fn is_unbound_chord(key: &Key, mods: Modifiers) -> bool {
+    (mods.ctrl || mods.alt || mods.cmd) && !is_composed_text(key, mods)
+}
+
 impl Default for VimEngine {
     fn default() -> Self {
         Self::new()
@@ -1068,16 +1090,29 @@ impl VimEngine {
 
         // These three chords each wait on their own key regardless of
         // whatever `self.pending` is doing — kept outside it so they don't
-        // disturb the plain-motion `f`/`g` grammar below.
+        // disturb the plain-motion `f`/`g` grammar below. None of their own
+        // continuations has a `Ctrl`/`Alt`/`Cmd` chord of its own either
+        // (`df<C-w>` must not run `df` against the letter `w`, `di<C-w>`
+        // must not select the inner-word object `w` names) — an unbound
+        // chord here cancels the operator the same way it does below.
         if let Some((pending, kind, count)) = self.pending_find_operator.take() {
+            if is_unbound_chord(&key, mods) {
+                return Vec::new();
+            }
             return operator::handle_operator_find_char(
                 self, buf, ctx, reg, pending, kind, count, key,
             );
         }
         if let Some((pending, count)) = self.pending_g_operator.take() {
+            if is_unbound_chord(&key, mods) {
+                return Vec::new();
+            }
             return operator::handle_operator_g_key(self, buf, ctx, reg, pending, count, key);
         }
         if let Some((pending, around, count)) = self.pending_operator_textobj.take() {
+            if is_unbound_chord(&key, mods) {
+                return Vec::new();
+            }
             return operator_textobj::handle_operator_textobj(
                 self, buf, ctx, reg, pending, around, count, key,
             );
@@ -1104,6 +1139,13 @@ impl VimEngine {
         match std::mem::replace(&mut self.pending, Pending::None) {
             Pending::None => {}
             Pending::Find(kind, count) => {
+                // An unbound `Ctrl`/`Alt`/`Cmd` chord cancels `f`/`F`/`t`/
+                // `T` the same way it cancels every other pending below,
+                // rather than running `find_char` against the chord's bare
+                // letter (`f<C-c>` must not search for `c`).
+                if is_unbound_chord(&key, mods) {
+                    return Vec::new();
+                }
                 if let Key::Char(target) = key {
                     self.last_find = Some((kind, target));
                     let pos = self.primary_pos();
@@ -1122,13 +1164,13 @@ impl VimEngine {
                 // reachable from here) — cancel the whole `g{chord}` rather
                 // than letting `handle_g_key` match the chord's bare letter
                 // as if the modifier had never been held.
-                if mods.ctrl || mods.alt || mods.cmd {
+                if is_unbound_chord(&key, mods) {
                     return Vec::new();
                 }
                 return self.handle_g_key(buf, ctx, reg, key, count, register);
             }
             Pending::Z => {
-                if mods.ctrl || mods.alt || mods.cmd {
+                if is_unbound_chord(&key, mods) {
                     return Vec::new();
                 }
                 self.handle_z_key(buf, ctx, key);
@@ -1136,6 +1178,9 @@ impl VimEngine {
             }
             Pending::Swallow => return Vec::new(),
             Pending::CtrlW => {
+                if is_unbound_chord(&key, mods) {
+                    return Vec::new();
+                }
                 if let Key::Char(c) = key {
                     return vec![Effect::HostCommand(
                         "ctrl-w".to_string(),
@@ -1145,12 +1190,18 @@ impl VimEngine {
                 return Vec::new();
             }
             Pending::OperatorFunc => {
+                if is_unbound_chord(&key, mods) {
+                    return Vec::new();
+                }
                 if let Key::Char(c) = key {
                     return vec![Effect::HostCommand("g@".to_string(), vec![c.to_string()])];
                 }
                 return Vec::new();
             }
             Pending::Register => {
+                if is_unbound_chord(&key, mods) {
+                    return Vec::new();
+                }
                 if let Key::Char(c) = key {
                     if register::is_valid_name(c) {
                         self.pending_register = Some(c);
@@ -1165,28 +1216,43 @@ impl VimEngine {
                 // must cancel the operator rather than reach
                 // `handle_operator_motion`'s match on the chord's bare
                 // letter (`d<C-w>` must not run as `dw`).
-                if mods.ctrl || mods.alt || mods.cmd {
+                if is_unbound_chord(&key, mods) {
                     self.pending_count = None;
                     return Vec::new();
                 }
                 return operator::handle_operator_motion(self, buf, ctx, reg, pending, key);
             }
             Pending::Replace(count) => {
+                // `r<C-c>`/`r<C-[>` must leave the character under the
+                // cursor alone, not replace it with the chord's own
+                // letter — same cancellation as every other pending here.
+                if is_unbound_chord(&key, mods) {
+                    return Vec::new();
+                }
                 return operator_change::replace_chars(self, buf, count, key);
             }
             Pending::Mark => {
+                if is_unbound_chord(&key, mods) {
+                    return Vec::new();
+                }
                 if let Key::Char(name) = key {
                     self.marks.set(name, self.primary_pos());
                 }
                 return Vec::new();
             }
             Pending::JumpMark(exact) => {
+                if is_unbound_chord(&key, mods) {
+                    return Vec::new();
+                }
                 if let Key::Char(name) = key {
                     return self.jump_to_mark(buf, name, exact);
                 }
                 return Vec::new();
             }
             Pending::MacroRecord => {
+                if is_unbound_chord(&key, mods) {
+                    return Vec::new();
+                }
                 if let Key::Char(name) = key {
                     macros::start_recording(self, name);
                 }
@@ -1228,8 +1294,12 @@ impl VimEngine {
         // `Ctrl-A`/`Ctrl-X`: checked ahead of the plain-key match below so
         // the held `Ctrl` doesn't fall through to `a`'s/`x`'s own
         // unmodified bindings (`a` enters Insert after the cursor, `x`
-        // deletes forward).
-        if mods.ctrl {
+        // deletes forward). Windows AltGr reaches here as `Ctrl`+`Alt`
+        // together (`is_composed_text`'s own doc) — skipped so its
+        // composed character (an umlaut, `{`, `@`, …) falls through to the
+        // plain-key match below as typed text instead of being swallowed
+        // as an unbound chord.
+        if mods.ctrl && !is_composed_text(&key, mods) {
             match key {
                 Key::Char('a') => {
                     return addsub::increment_number_at_cursor(self, buf, ctx, count as i64);
@@ -1282,13 +1352,22 @@ impl VimEngine {
                 // unmodified letter: `Ctrl-S` must not fall through to `s`'s
                 // substitute-char binding, nor `Ctrl-C`/`Ctrl-[` to `c`'s
                 // change-operator or a bare `[`.
-                _ => return Vec::new(),
+                Key::Char(_) => return Vec::new(),
+                // A `Ctrl` + named key (`Ctrl-Left`, `Ctrl-Home`, …) has no
+                // binding of its own here — left to fall through to its
+                // bare/unmodified binding below (Vim's own `Ctrl-Home`/
+                // `Ctrl-End`/`Ctrl-Left`/`Ctrl-Right` bindings aren't this
+                // crate's motions to reimplement) rather than swallowed.
+                _ => {}
             }
         }
         // `Alt`/`Cmd` have no Normal-mode bindings of their own — held
         // alongside any key, they must not fall through to that key's
-        // unmodified binding either.
-        if mods.alt || mods.cmd {
+        // unmodified binding either. macOS Option can still compose a
+        // printable character this way (`is_composed_text`'s own doc) —
+        // skipped so it falls through to the plain-key match below as
+        // typed text instead.
+        if (mods.alt || mods.cmd) && !is_composed_text(&key, mods) {
             return Vec::new();
         }
         match key {
@@ -1628,11 +1707,24 @@ impl VimEngine {
             // after it anyway.
             Key::Char('@') => self.pending = Pending::OperatorFunc,
             Key::Char('v') => return crate::visual::reselect(self, buf),
-            // Unrecognised (`gq`, `gf`, `gm`, …) — if the key itself always
+            // `gq`/`gw`: real Vim operators this crate doesn't implement —
+            // their motion/text-object argument can be several keys long,
+            // the same shape `d`/`y`/`c` already parse, so it's swallowed
+            // through that same operator-pending grammar with a no-op
+            // `Op::Discard` (`Op::Discard`'s own doc) rather than cancelling
+            // after a single key (`gqap` must not leave `a`/`p` to run as
+            // unrelated fresh commands).
+            Key::Char('q' | 'w') => {
+                self.pending = Pending::Operator(operator::Pending {
+                    op: operator::Op::Discard,
+                    count,
+                    register,
+                });
+            }
+            // Unrecognised (`gf`, `gm`, …) — if the key itself always
             // wants one more key of its own in Normal mode, swallow that
             // one too rather than letting it start a fresh, unrelated
-            // command (`gqap` must not leave `a`/`p` to run as "insert
-            // after" + a literal `p`).
+            // command.
             Key::Char(c) if is_argument_shaped_key(c) => self.pending = Pending::Swallow,
             _ => {}
         }
@@ -1653,10 +1745,20 @@ impl VimEngine {
             Key::Named(NamedKey::Enter) => self.scroll_cursor_to(buf, ctx, ZLanding::Top, true),
             Key::Char('.') => self.scroll_cursor_to(buf, ctx, ZLanding::Center, true),
             Key::Char('-') => self.scroll_cursor_to(buf, ctx, ZLanding::Bottom, true),
-            // Unrecognised (`zf`, `zm`, …) — see `handle_g_key`'s own
-            // matching arm: swallow the argument-shaped key's own next key
-            // too, so it isn't re-dispatched as a fresh command (`zfjdd`
-            // must not leave `j` to move the cursor before `dd` deletes).
+            // `zf`: real Vim's fold-create operator, not implemented —
+            // same full-argument swallow as `gq`/`gw` above (`zfjdd` must
+            // not leave `j` to move the cursor before `dd` deletes the
+            // wrong line).
+            Key::Char('f') => {
+                self.pending = Pending::Operator(operator::Pending {
+                    op: operator::Op::Discard,
+                    count: None,
+                    register: None,
+                });
+            }
+            // Unrecognised (`zm`, …) — see `handle_g_key`'s own matching
+            // arm: swallow the argument-shaped key's own next key too, so
+            // it isn't re-dispatched as a fresh command.
             Key::Char(c) if is_argument_shaped_key(c) => self.pending = Pending::Swallow,
             _ => {}
         }
@@ -2155,10 +2257,12 @@ mod tests {
         assert!(!engine.has_pending_normal_input());
     }
 
-    /// `zfjdd` — an unrecognised `z`-prefixed command (`zf`) whose own key
-    /// (`f`) always wants one more key: swallows `j` as `f`'s own argument
-    /// instead of letting it move the cursor, so the following `dd`
-    /// deletes the line the cursor started on.
+    /// `zfjdd` — `zf` is Vim's fold-create operator, not implemented here:
+    /// its motion (`j`) is parsed and discarded through the same
+    /// operator-pending grammar `d`/`y`/`c` use (`operator::Op::Discard`),
+    /// never moving the cursor, so the following `dd` deletes the line the
+    /// cursor started on rather than whatever line a stray `j` would have
+    /// moved to.
     #[test]
     fn zfj_as_an_unknown_z_command_swallows_its_argument() {
         let mut buf = VecBuffer::from_text("abc\ndef");
@@ -2171,6 +2275,57 @@ mod tests {
         engine.handle_key(&mut buf, &ctx, Key::Char('d'));
         engine.handle_key(&mut buf, &ctx, Key::Char('d'));
         assert_eq!(buf.text(), "def");
+    }
+
+    /// `gqap`/`gwap` — this issue's own regression rows: `gq`/`gw` are
+    /// Vim's own formatting operators, not implemented here, so each takes
+    /// the full `ap` ("around paragraph") text object as its argument
+    /// through the same operator-pending grammar `d`/`y`/`c` use, parsing
+    /// and discarding it — `a` must never run as "insert after the
+    /// cursor" and `p` must never paste the non-empty unnamed register
+    /// `yy` just filled.
+    #[test]
+    fn gqap_and_gwap_swallow_their_full_text_object_argument() {
+        for op in ['q', 'w'] {
+            let mut buf = VecBuffer::from_text("alpha beta\n\ngamma");
+            let ctx = HostContext::default();
+            let mut engine = VimEngine::new();
+            engine.handle_key(&mut buf, &ctx, Key::Char('y'));
+            engine.handle_key(&mut buf, &ctx, Key::Char('y'));
+            let before = buf.text();
+            engine.handle_key(&mut buf, &ctx, Key::Char('g'));
+            engine.handle_key(&mut buf, &ctx, Key::Char(op));
+            engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+            engine.handle_key(&mut buf, &ctx, Key::Char('p'));
+            assert_eq!(buf.text(), before, "g{op}ap must not edit or paste");
+            assert_eq!(
+                engine.mode(),
+                Mode::Normal,
+                "g{op}ap must stay in Normal mode"
+            );
+            assert!(!engine.has_pending_normal_input());
+        }
+    }
+
+    /// `zfapdd` — same shape as `zfjdd` above, but with a text-object
+    /// argument instead of a plain motion: `zf`'s `ap` must not paste the
+    /// unnamed register either, and the following `dd` still deletes
+    /// exactly the line the cursor started on.
+    #[test]
+    fn zfap_as_an_unknown_z_command_swallows_its_text_object_argument() {
+        let mut buf = VecBuffer::from_text("alpha beta\n\ngamma");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('y'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('y'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('z'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('f'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('p'));
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        assert_eq!(buf.text(), "\ngamma");
     }
 
     /// A `Ctrl`/`Alt`/`Cmd` chord while an operator is pending has no
@@ -2197,6 +2352,78 @@ mod tests {
         engine.handle_key(&mut buf, &ctx, Key::Char('d'));
         engine.handle_key(&mut buf, &ctx, Key::Char('w'));
         assert_eq!(buf.text(), "def", "a plain `dw` still works afterwards");
+    }
+
+    /// macOS Option composing a printable character (`ns_key_to_uievent`
+    /// sends it with `alt` set) and Windows AltGr composing one (seen as
+    /// `Ctrl`+`Alt` together) must still run as that character's own
+    /// unmodified Normal-mode binding — `{`/`}` still move by paragraph —
+    /// rather than being swallowed as an unbound chord.
+    #[test]
+    fn alt_composed_punctuation_still_moves_by_paragraph_in_normal_mode() {
+        for mods in [
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::default()
+            },
+        ] {
+            let mut buf = VecBuffer::from_text("a\n\nb\n\nc");
+            let ctx = HostContext::default();
+            let mut engine = VimEngine::new();
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('}'), mods);
+            assert_eq!(
+                engine.selections().primary().head,
+                Pos::new(1, 0),
+                "{mods:?}+'}}' must still move by paragraph, not be swallowed"
+            );
+        }
+    }
+
+    /// `Alt`/`Cmd` held with an ASCII letter is still a real unbound chord
+    /// (not composed text) even on the same two mod combinations above —
+    /// `Cmd` never composes text at all, and plain `Alt`+letter is this
+    /// crate's own no-binding shape, so both must still be swallowed.
+    #[test]
+    fn alt_or_cmd_with_a_letter_is_still_swallowed_as_a_chord() {
+        for mods in [
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                cmd: true,
+                ..Modifiers::default()
+            },
+        ] {
+            let mut buf = VecBuffer::from_text("abc");
+            let ctx = HostContext::default();
+            let mut engine = VimEngine::new();
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('w'), mods);
+            assert_eq!(
+                engine.selections().primary().head,
+                Pos::new(0, 0),
+                "{mods:?}+'w' must not run as a bare `w` motion"
+            );
+        }
+    }
+
+    /// `r<C-c>`/`r<C-[>` cancel `r`'s pending replacement the same way
+    /// `<Esc>` does, rather than replacing the character under the cursor
+    /// with the chord's own letter.
+    #[test]
+    fn r_ctrl_c_cancels_replace_without_editing() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('r'));
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('c'), ctrl_mods());
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(engine.mode(), Mode::Normal);
     }
 
     #[test]

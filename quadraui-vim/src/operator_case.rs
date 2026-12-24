@@ -36,7 +36,13 @@ fn map_char(op: Op, c: char) -> char {
         Op::CaseUpper => c.to_uppercase().next().unwrap_or(c),
         Op::Rot13 => rot13_char(c),
         // Not a case operator — never called with one of these.
-        Op::Delete | Op::Yank | Op::Change | Op::ShiftLeft | Op::ShiftRight | Op::HostIndent => c,
+        Op::Delete
+        | Op::Yank
+        | Op::Change
+        | Op::ShiftLeft
+        | Op::ShiftRight
+        | Op::HostIndent
+        | Op::Discard => c,
     }
 }
 
