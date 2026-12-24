@@ -9,8 +9,8 @@ description = """
 Differential fuzz harness for quadraui-vim (#3805): a seeded case
 generator plus a binary that drives EditorWidget::vim with the same keys
 a Python driver (tools/vimfuzz/nvim_compare.py) sends to a real
-`nvim --embed`, so the two can be compared case by case. Manually run,
-not wired into CI yet — see quadraui-vim/README.md's own section.
+`nvim --embed`, so the two can be compared case by case. Run nightly by
+.github/workflows/vimfuzz.yml — see quadraui-vim/README.md's own section.
 """
 
 [[bin]]

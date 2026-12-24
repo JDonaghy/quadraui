@@ -62,6 +62,9 @@ cargo build -p quadraui-vimfuzz
 tools/vimfuzz/nvim_compare.py --seed 1 --count 300 --jobs 8
 ```
 
-Not wired into CI yet — this slice is the harness itself, manually run;
-a scheduled CI job, re-vendoring vimcode's corpus through it, and per-case
-register/`scroll_top` assertions are later issues on top of it.
+`.github/workflows/vimfuzz.yml` runs it nightly (and on
+`workflow_dispatch`) against a pinned Neovim release over a fixed set of
+seeds; a red run's log carries a ready-to-paste `[[case]]` TOML fixture
+for each mismatch. The same workflow's `broken-motion` job deliberately
+breaks the `w` motion and asserts the harness then fails, so a harness
+that silently stopped comparing anything cannot stay green.
