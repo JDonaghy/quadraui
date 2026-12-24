@@ -196,7 +196,7 @@ test("focusing Reset and pressing Enter resets it too, without the onEvent fallb
 
 // --- quitting a live session ---------------------------------------------
 
-test("installQuitKey wraps onEvent so a non-quit key still reaches the inner handler", () => {
+test("installQuitKey runs alongside onEvent so a non-quit key still reaches the app handler", () => {
   // `q`/Escape's own quit branch calls `settings.app.stopLive()`
   // re-entrantly from inside the dispatch `step()` is already running --
   // a shape only a real `startTui`/`startNative` live session exercises
