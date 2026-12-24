@@ -19,9 +19,10 @@ callbacks. What is where:
   diff, the performance chart, the ER diagram, a terminal and a
   multi-statement result view each replace the query tab's body while
   `self.pane` names them.
-* **Raw leaves** -- `Palette`, `CommandCenter`, `DiffView`, `Chart`,
-  `Terminal` and `Progress` have no typed constructor in `quadraui.app`, so
-  `raw_leaf` wraps their wire dict in a `Node` (see the `# GAP:` notes).
+* **Typed leaves** -- `Palette`, `CommandCenter`, `DiffView`, `Chart`,
+  `Terminal` and `Progress` report through callbacks like any other node.
+* **Time** -- `App(on_tick=)` drives the toast auto-dismiss, the export
+  progress bar, the benchmark run and the AI reply delay.
 * **ER diagram** -- a `Widget` subclass: raw pointer and wheel events pan
   and zoom a diagram it paints from `Canvas` draw ops.
 
@@ -46,33 +47,41 @@ import sys
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple, cast
 
 from quadraui.app import (
     Button,
-    ChatModel,
+    Chart,
     Chat,
+    ChatModel,
     CodeEditor,
     Column,
     ComboBox,
+    CommandCenter,
+    Component,
+    DiffView,
     Document,
     Form,
     IconGrid,
+    key_name,
     Menu,
     MenuBar,
     MenuItem,
     MenuSeparator,
     Node,
     NumberField,
+    Palette,
     PasswordField,
+    Progress,
     RadioField,
     Row,
     SelectField,
     ShellApp,
     Split,
     StatusBar,
-    Table,
     TabBar,
+    Table,
+    Terminal,
     Text,
     TextAreaField,
     TextField,
@@ -81,7 +90,6 @@ from quadraui.app import (
     ToolbarStrip,
     Tree,
     Widget,
-    key_name,
 )
 
 if TYPE_CHECKING:
@@ -89,9 +97,14 @@ if TYPE_CHECKING:
         Color,
         Column as WireColumn,
         DataRow,
+        DiffHunk,
+        DiffPane,
+        DiffRow,
         Icon,
+        PaletteItem,
         StatusBarSegment,
         StyledText,
+        TerminalCell,
         TreeRow,
         TreeStyle,
     )
@@ -117,11 +130,15 @@ APP_THEME = {
     "separator": "#3a3a3a",
 }
 
-CARD_BG = "#1f1f1f"
 SEPARATOR = "#3a3a3a"
 SIDEBAR_HEADER_PX_HEIGHT = 30
 TOOLBAR_PX_HEIGHT = 35
 COMMAND_CENTER_PX_HEIGHT = 34
+TICK_SECONDS = 0.1
+TOAST_SECONDS = 4.0
+EXPORT_PROGRESS_STEP_PCT = 10
+BENCHMARK_SECONDS = 1.0
+AI_THINKING_SECONDS = 1.0
 
 # Ctrl+letter shortcuts the menus advertise, mapped to the item each stands
 # for. A terminal never delivers a menu's key equivalent, so the app routes
@@ -165,25 +182,17 @@ def status_segment(text: str, *, accent: bool = False, muted: bool = False) -> "
     return {"text": text, "fg": fg, "bg": TOOLBAR_BG, "bold": accent}
 
 
-def raw_leaf(
-    kind: str,
-    id: str,
-    payload: Dict[str, Any],
-    *,
-    size: Any = None,
-) -> Node:
-    """A `Node` around a wire widget `quadraui.app` has no constructor for.
+class LiveContent(Component):
+    """Dialog content that is rebuilt on every render: `show_dialog` walks
+    a plain `Node` as it was built, so a dialog whose body changes (the
+    export wizard's steps) hands it this instead."""
 
-    `payload` is the widget's own wire dict; `id` is stamped into it. `size`
-    is the `Column`/`Row` size (`"content"`, an int of portable pixels, ...)
-    and is merged into the built dict the way every constructor's `size=` is.
-    """
-    node = Node(kind, id, {}, {}, lambda node_id, _children: {"id": node_id, kind: {**payload, "id": node_id}})
-    if size == "content":
-        node.layout["size"] = "Content"
-    elif size is not None:
-        node.layout["size"] = {"Fixed": size}
-    return node
+    def __init__(self, build: Callable[[], Node]) -> None:
+        super().__init__()
+        self.build = build
+
+    def view(self, state: Dict[str, Any]) -> Node:
+        return self.build()
 
 
 # --- connections and mock query results ----------------------------------------
@@ -272,7 +281,7 @@ def format_column(name: str, ty: str) -> str:
     return f"{name:<16}{ty}"
 
 
-def build_schema_diff(table: str) -> Tuple[str, str, List[Dict[str, Any]]]:
+def build_schema_diff(table: str) -> Tuple[str, str, List["DiffHunk"]]:
     """`(left_text, right_text, hunks)` comparing a table's columns with
     their proposed version, matched by name: removed, changed, same, added."""
     left_cols = columns_for(table)
@@ -280,13 +289,13 @@ def build_schema_diff(table: str) -> Tuple[str, str, List[Dict[str, Any]]]:
         return "", "", []
     right_cols = schema_columns_modified(table)
     right_by_name = dict(right_cols)
-    rows: List[Dict[str, Any]] = []
+    rows: List["DiffRow"] = []
     for name, ty in left_cols:
         right_ty = right_by_name.get(name)
         if right_ty is None:
             rows.append({"kind": "Removed", "left": format_column(name, ty), "right": None})
         else:
-            kind = "Same" if right_ty == ty else "Changed"
+            kind: Literal["Same", "Changed"] = "Same" if right_ty == ty else "Changed"
             rows.append({"kind": kind, "left": format_column(name, ty), "right": format_column(name, right_ty)})
     left_names = {name for name, _ in left_cols}
     rows += [
@@ -605,11 +614,6 @@ class ErView:
     pan_y: float = ER_DEFAULT_PAN
     zoom: float = 1.0
     base_scale: float = 1.0
-    # The pointer position of the drag in progress, widget-local.
-    # GAP: `Widget.on_event` gets `state` as a copy and has no way to return
-    # it, so the drag cannot live there and sits on the app-owned view.
-    drag_last: Optional[Tuple[float, float]] = None
-
     def reset(self) -> None:
         self.pan_x = self.pan_y = ER_DEFAULT_PAN
         self.zoom = 1.0
@@ -827,12 +831,13 @@ class ErDiagram(Widget):
             if pointer["phase"] == "Down":
                 if pointer["button"] != "Left":
                     return False
-                view.drag_last = (pointer["x"], pointer["y"])
-            elif pointer["phase"] == "Move" and view.drag_last is not None:
-                view.pan(pointer["x"] - view.drag_last[0], pointer["y"] - view.drag_last[1])
-                view.drag_last = (pointer["x"], pointer["y"])
+                state["drag_last"] = (pointer["x"], pointer["y"])
+            elif pointer["phase"] == "Move" and state.get("drag_last") is not None:
+                last_x, last_y = state["drag_last"]
+                view.pan(pointer["x"] - last_x, pointer["y"] - last_y)
+                state["drag_last"] = (pointer["x"], pointer["y"])
             elif pointer["phase"] == "Up":
-                view.drag_last = None
+                state["drag_last"] = None
             return True
         wheel = event.get("Wheel")
         if wheel is not None:
@@ -932,6 +937,11 @@ class DbClientApp:
         self.export = ExportState()
 
         # Schema diff, performance, ER diagram, terminal.
+        self.ticks = 0
+        self.toast_generation = 0
+        self.scheduled: List[Tuple[int, Callable[[], None]]] = []
+        self.benchmark_running = False
+        self.ai_thinking = False
         self.diff_scroll_offset = 0
         self.diff_focused_pane = "Left"
         self.last_run_ms = 13
@@ -973,6 +983,7 @@ class DbClientApp:
                 "on_shell_event": self.on_shell_event,
                 "on_bottom_panel_event": self.on_bottom_panel_event,
             },
+            on_tick=self.on_tick,
         )
         self.app.qui.set_theme(APP_THEME)
         self.open_table("users", move_cursor=False)
@@ -1003,14 +1014,33 @@ class DbClientApp:
     def connection(self) -> Connection:
         return self.connections[self.connection_idx]
 
-    def push_toast(self, title: str, severity: str) -> None:
-        """Shows a toast. `severity` is Info, Success, Warning or Error. The
-        toast has a fixed id, so a new one replaces the last.
+    def on_tick(self) -> None:
+        """Runs every `TICK_SECONDS`: advances the export progress bar and
+        fires whatever `after` scheduled that is now due."""
+        self.ticks += 1
+        if self.export.step == "Progress" and self.export.progress_pct < 100:
+            self.export.progress_pct = min(100, self.export.progress_pct + EXPORT_PROGRESS_STEP_PCT)
+        due = [fn for at, fn in self.scheduled if at <= self.ticks]
+        self.scheduled = [(at, fn) for at, fn in self.scheduled if at > self.ticks]
+        for fn in due:
+            fn()
 
-        GAP: no auto-dismiss, since the app layer has no tick or timer hook
-        (`QuiApp.set_tick_handler` is not reachable from `quadraui.app.App`).
-        """
+    def after(self, seconds: float, fn: Callable[[], None]) -> None:
+        """Runs `fn` from `on_tick` once `seconds` have passed."""
+        self.scheduled.append((self.ticks + max(1, math.ceil(seconds / TICK_SECONDS)), fn))
+
+    def push_toast(self, title: str, severity: str) -> None:
+        """Shows a toast, dismissed after `TOAST_SECONDS`. `severity` is
+        Info, Success, Warning or Error. The toast has a fixed id, so a new
+        one replaces the last (and the older one's dismissal is skipped)."""
+        self.toast_generation += 1
+        generation = self.toast_generation
         self.app.actions.show_overlay("toast", {"id": "db:toast", "title": title, "severity": severity}, None)
+        self.after(TOAST_SECONDS, lambda: self.dismiss_toast(generation))
+
+    def dismiss_toast(self, generation: int) -> None:
+        if generation == self.toast_generation:
+            self.app.actions.dismiss_overlay("db:toast")
 
     def show_context_menu(self, items: List[Tuple[str, str]], position: Dict[str, float]) -> None:
         """Opens a context menu of `(id, label)` items at `position`. The
@@ -1228,21 +1258,34 @@ class DbClientApp:
 
     def open_settings(self) -> None:
         self.settings_draft = replace(self.settings)
-        self.open_pane("settings")
+        self.pane = "settings"
+        self.app.show_dialog(
+            self.settings_form(),
+            title="Settings",
+            buttons=[
+                {"id": "cancel", "label": "Cancel", "is_cancel": True},
+                {"id": "save", "label": "Save", "is_default": True},
+            ],
+            on_close=self.on_settings_closed,
+            width=560 if self.pixel_host else None,
+            height=340 if self.pixel_host else None,
+        )
+
+    def on_settings_closed(self, button_id: str) -> None:
+        self.pane = None
+        if button_id == "save":
+            self.save_settings()
+        else:
+            self.message = "settings discarded"
 
     def save_settings(self) -> None:
         self.settings = replace(self.settings_draft)
-        self.close_pane()
         self.message = "settings saved"
         self.push_toast("Settings saved", "Success")
         if self.selected_table is not None:
             self.open_table(self.selected_table, move_cursor=False)
 
-    def cancel_settings(self) -> None:
-        self.close_pane()
-        self.message = "settings discarded"
-
-    def settings_view(self) -> Node:
+    def settings_form(self) -> Node:
         d = self.settings_draft
         form = Form(
             [
@@ -1270,12 +1313,7 @@ class DbClientApp:
             label_width=170 if self.pixel_host else 22,
             size="content",
         )
-        buttons = [
-            Button("Cancel", id="db:settings:cancel", variant="Secondary", on_click=self.cancel_settings,
-                   size="content"),
-            Button("Save", id="db:settings:save", variant="Primary", on_click=self.save_settings, size="content"),
-        ]
-        return self.dialog_card("Settings", "Editor and results preferences.", form, buttons, width=560, height=340)
+        return Column(Text("Editor and results preferences.", size=28 if self.pixel_host else "content"), form)
 
     # --- new connection ----------------------------------------------------------------
 
@@ -1296,7 +1334,8 @@ class DbClientApp:
                 {"id": "connect", "label": "Connect", "is_default": True},
             ],
             on_close=self.on_new_connection_closed,
-            **({"width": 520, "height": 400} if self.pixel_host else {}),
+            width=520 if self.pixel_host else None,
+            height=400 if self.pixel_host else None,
         )
 
     def on_new_connection_closed(self, button_id: str) -> None:
@@ -1313,30 +1352,6 @@ class DbClientApp:
         label = d.label()
         self.connections.append(Connection(label, CONNECTION_TYPE_LABELS[d.type_idx], "public", [], d.ssl))
         self.select_connection(label)
-
-    def dialog_card(self, title: str, description: str, body: Node, buttons: List[Node], *, width: int = 440,
-                    height: int = 380) -> Node:
-        """A modal-style card centred in the main content: title bar, one
-        description line, the body, and a footer with right-aligned buttons.
-        The app layer has no dialog node, so this is an in-tree card rather
-        than an overlay; see the GAP note in `new_connection_view`."""
-        px = self.pixel_host
-        footer = Row(Row(size=None), *buttons, gap=8 if px else 1, padding=8 if px else 0,
-                     size=48 if px else "content")
-        card = Column(
-            Text(f" {title}", size=36 if px else "content"),
-            Text(f" {description}", size=36 if px else "content"),
-            body,
-            footer,
-            size=width,
-        )
-        card.layout["style"] = {"bg": CARD_BG, "border": SEPARATOR}
-        return Column(
-            Text("", size=None),
-            Row(Text("", size=None), card, Text("", size=None), size=height if px else "content"),
-            Text("", size=None),
-        )
-
 
     def new_connection_form(self) -> Node:
         d = self.new_conn
@@ -1365,9 +1380,7 @@ class DbClientApp:
             spacing={"row_gap": 14, "padding": 16} if px else None,
             size="content",
         )
-        blurb = Text("Configure a new database connection.", size=28 if px else "content")
-        blurb.layout["style"] = {"bg": CARD_BG}
-        return Column(blurb, form)
+        return Column(Text("Configure a new database connection.", size=28 if px else "content"), form)
 
     # --- export wizard -----------------------------------------------------------------
 
@@ -1379,7 +1392,14 @@ class DbClientApp:
             self.push_toast("Run a query with results first", "Info")
             return
         self.export = ExportState()
-        self.open_pane("export")
+        self.pane = "export"
+        self.app.show_dialog(
+            cast("Node", LiveContent(self.export_view)),
+            title="Export results",
+            on_close=lambda _id: setattr(self, "pane", None),
+            width=520 if self.pixel_host else None,
+            height=300 if self.pixel_host else None,
+        )
 
     @property
     def export_filename(self) -> str:
@@ -1389,19 +1409,32 @@ class DbClientApp:
     def export_destination_preview(self) -> str:
         return f"{self.export.destination.rstrip('/')}/{self.export_filename}"
 
+    def close_export(self) -> None:
+        self.pane = None
+        self.app.close_dialog()
+
     def cancel_export(self) -> None:
-        self.close_pane()
+        self.close_export()
         self.message = "export cancelled"
 
     def start_export(self) -> None:
-        """GAP: the progress bar jumps to 100%: the app layer has no tick
-        hook to animate it over several frames."""
+        """Starts the progress bar; `on_tick` fills it."""
         self.export.step = "Progress"
-        self.export.progress_pct = 100
+        self.export.progress_pct = 0
+
+    def browse_export_destination(self) -> None:
+        """Opens the platform's folder picker (a `FolderPicker` overlay on a
+        terminal) and puts the chosen directory in the destination field."""
+
+        def chosen(path: Optional[str]) -> None:
+            if path is not None:
+                self.export.destination = path
+
+        self.app.show_folder_dialog("Export destination", on_result=chosen)
 
     def finish_export(self) -> None:
         rows = len(self.query_rows)
-        self.close_pane()
+        self.close_export()
         self.message = f"exported {rows} rows to {self.export_filename}"
         self.push_toast(f"Exported {rows} rows to {self.export_filename}", "Success")
 
@@ -1444,13 +1477,15 @@ class DbClientApp:
             ]
             actions = buttons(("Cancel", "db:export:cancel", self.cancel_export), ("Next", "db:export:next", go("Destination")))
         elif ex.step == "Destination":
-            # GAP: no embeddable folder picker, and `QuiApp.show_folder_dialog`
-            # raises from inside a handler while `QuiAppActions` has no
-            # deferred `show_folder_dialog`. The destination is typed instead.
             body = [
                 line(summary, "db:export:dest-summary-1"),
-                TextField(ex.destination, id="db:export:destination", size="content",
-                          on_change=lambda v: setattr(ex, "destination", v)),
+                Row(
+                    TextField(ex.destination, id="db:export:destination", size="content",
+                              on_change=lambda v: setattr(ex, "destination", v)),
+                    Button("Browse...", id="db:export:browse", on_click=self.browse_export_destination, size="content"),
+                    gap=8 if self.pixel_host else 1,
+                    size="content",
+                ),
                 line(f" Destination: {self.export_destination_preview} ", "db:export:dest-summary-2"),
             ]
             actions = buttons(("Back", "db:export:back", go("Format")), ("Export", "db:export:start", self.start_export))
@@ -1458,12 +1493,14 @@ class DbClientApp:
             body = [
                 line(f" Format: {self.EXPORT_FORMATS[ex.format_idx][0]} ", "db:export:progress-summary-1"),
                 line(f" Destination: {self.export_destination_preview} ", "db:export:progress-summary-2"),
-                raw_leaf("progress", "db:export:progress",
-                         {"value": ex.progress_pct / 100, "label": f"Exporting... {ex.progress_pct}%"}),
+                Progress(ex.progress_pct / 100, id="db:export:progress", label=f"Exporting... {ex.progress_pct}%"),
             ]
             actions = buttons(("Done" if ex.progress_pct >= 100 else "Exporting...", "db:export:finish", self.finish_export))
-        return self.dialog_card("Export results", "Write the current results to a file.", Column(*body),
-                                [actions], width=520, height=300)
+        return Column(
+            Text("Write the current results to a file.", size=28 if self.pixel_host else "content"),
+            *body,
+            actions,
+        )
 
     # --- menu bar, command center, palette ----------------------------------------
 
@@ -1572,14 +1609,14 @@ class DbClientApp:
     def command_center_view(self) -> Node:
         # `CommandCenter` reports a height only in cells, so a pixel host
         # needs it sized to a title-bar row explicitly.
-        return raw_leaf(
-            "command_center",
-            "db:command-center",
-            {
-                "back_enabled": True,
-                "forward_enabled": True,
-                "search_label": f"{self.connection.name} / {self.selected_table or 'query'}",
-            },
+        return CommandCenter(
+            id="db:command-center",
+            back_enabled=True,
+            forward_enabled=True,
+            search_label=f"{self.connection.name} / {self.selected_table or 'query'}",
+            on_back=lambda: setattr(self, "message", "Back (no tab history)"),
+            on_forward=lambda: setattr(self, "message", "Forward (no tab history)"),
+            on_search=self.open_palette,
             size=COMMAND_CENTER_PX_HEIGHT if self.pixel_host else "content",
         )
 
@@ -1621,31 +1658,30 @@ class DbClientApp:
         self.app.actions.set_focus("db:palette")
 
     def palette_view(self) -> Node:
-        items = [{"text": plain(label)} for label, _ in self.filtered_palette_actions()]
+        items: List["PaletteItem"] = [{"text": plain(label)} for label, _ in self.filtered_palette_actions()]
         selected = max(0, min(len(items) - 1, self.palette_selected)) if items else 0
-        # GAP: no typed `Palette` node in `quadraui.app`; its events arrive
-        # as a raw `{"Palette": [id, event]}` in `on_event`.
-        return raw_leaf(
-            "palette",
-            "db:palette",
-            {"title": "Go to anywhere", "has_focus": True, "query": self.palette_query,
-             "selected_idx": selected, "items": items},
+        return Palette(
+            items,
+            id="db:palette",
+            title="Go to anywhere",
+            has_focus=True,
+            query=self.palette_query,
+            selected_idx=selected,
+            on_query_change=self.on_palette_query,
+            on_select=lambda idx: setattr(self, "palette_selected", idx),
+            on_confirm=self.on_palette_confirm,
+            on_close=self.close_pane,
         )
 
-    def on_palette_event(self, event: Any) -> None:
-        if event == "Closed":
-            self.pane = None
-        elif "QueryChanged" in event:
-            self.palette_query = event["QueryChanged"].get("value", "")
-            self.palette_selected = 0
-        elif "SelectionChanged" in event:
-            self.palette_selected = event["SelectionChanged"].get("idx", 0)
-        elif "ItemConfirmed" in event:
-            actions = self.filtered_palette_actions()
-            idx = event["ItemConfirmed"].get("idx", -1)
-            self.pane = None
-            if 0 <= idx < len(actions):
-                actions[idx][1]()
+    def on_palette_query(self, value: str) -> None:
+        self.palette_query = value
+        self.palette_selected = 0
+
+    def on_palette_confirm(self, idx: int) -> None:
+        actions = self.filtered_palette_actions()
+        self.pane = None
+        if 0 <= idx < len(actions):
+            actions[idx][1]()
 
     # --- shell regions --------------------------------------------------------------
 
@@ -1802,10 +1838,7 @@ class DbClientApp:
         )
 
     def editor_view(self) -> Node:
-        # GAP: `CodeEditor` has no line-number option, so the Settings "Line
-        # numbers" switch is saved but cannot hide the gutter, and the gutter
-        # text carries a trailing space the pixel painter clips.
-        return CodeEditor(self.doc, id="db:editor", on_change=self.on_editor_change)
+        return CodeEditor(self.doc, id="db:editor", line_numbers=self.settings.line_numbers, on_change=self.on_editor_change)
 
     def results_view(self) -> Node:
         def on_context_menu(idx: int, position: Dict[str, float]) -> None:
@@ -1856,8 +1889,6 @@ class DbClientApp:
     def pane_builders(self) -> Dict[str, Callable[[], Node]]:
         return {
             "palette": self.palette_view,
-            "settings": self.settings_view,
-            "export": self.export_view,
             "schema_diff": self.schema_diff_view,
             "performance": self.performance_view,
             "er_diagram": self.er_diagram_view,
@@ -1875,30 +1906,34 @@ class DbClientApp:
 
     def schema_diff_view(self) -> Node:
         left, right, hunks = build_schema_diff(self.selected_table or self.connection.tables[0])
-        # GAP: no typed `DiffView` node in `quadraui.app`; its scroll and
-        # pane-focus events arrive raw in `on_event`.
-        diff = raw_leaf(
-            "diff_view",
-            "db:schema-diff",
-            {"left": left, "right": right, "left_label": f"{self.connection.name} (current)",
-             "right_label": "proposed", "hunks": hunks, "mode": "SideBySide", "editability": "ReadOnly",
-             "scroll_offset": self.diff_scroll_offset, "focused_pane": self.diff_focused_pane, "has_focus": True},
+        diff = DiffView(
+            left,
+            right,
+            hunks,
+            id="db:schema-diff",
+            left_label=f"{self.connection.name} (current)",
+            right_label="proposed",
+            scroll_offset=self.diff_scroll_offset,
+            focused_pane=cast("DiffPane", self.diff_focused_pane),
+            has_focus=True,
+            on_scroll=lambda offset: setattr(self, "diff_scroll_offset", offset),
+            on_pane_focus=lambda pane: setattr(self, "diff_focused_pane", pane),
         )
         return Column(self.back_band("schema diff"), diff)
-
-    def on_diff_event(self, event: Dict[str, Any]) -> None:
-        if "Scrolled" in event:
-            self.diff_scroll_offset = event["Scrolled"]["scroll_offset"]
-        elif "PaneFocused" in event:
-            self.diff_focused_pane = event["PaneFocused"]["pane"]
 
     # --- performance ------------------------------------------------------------------------
 
     def run_benchmark(self) -> None:
-        """Appends one simulated run, evicting the oldest past the cap.
+        """Starts one simulated run; it lands after `BENCHMARK_SECONDS`."""
+        if self.benchmark_running:
+            return
+        self.benchmark_running = True
+        self.message = "running benchmark..."
+        self.after(BENCHMARK_SECONDS, self.finish_benchmark)
 
-        GAP: the bar lands at once; the Rust app delays it behind a spinner,
-        which needs a tick hook."""
+    def finish_benchmark(self) -> None:
+        """Appends the run, evicting the oldest past the cap."""
+        self.benchmark_running = False
         ms = mock_next_run_ms(self.perf_runs)
         self.perf_runs.append(PerfRun(self.perf_runs[-1].id + 1, ms))
         del self.perf_runs[:-PERF_MAX_RUNS]
@@ -1908,16 +1943,19 @@ class DbClientApp:
         runs = self.perf_runs
         avg = sum(r.ms for r in runs) // len(runs) if runs else 0
         last = runs[-1].ms if runs else 0
-        # GAP: no typed `Chart` node in `quadraui.app`; a bar click arrives
-        # as a raw `{"Chart": [id, {"DataPointClicked": ...}]}` event.
-        chart = raw_leaf(
-            "chart",
-            "db:perf-chart",
-            {"kind": "Bar",
-             "series": [{"label": "Query timing", "data": [r.ms for r in runs], "color": ACCENT, "fill": False}],
-             "x_label": "Run", "y_label": "ms",
-             "x_range": [runs[0].id if runs else 1, runs[-1].id if runs else 1],
-             "x_ticks": max(1, len(runs) - 1), "y_ticks": 4, "show_grid": True, "show_legend": False},
+        chart = Chart(
+            "Bar",
+            [{"label": "Query timing", "data": [r.ms for r in runs], "color": ACCENT, "fill": False}],
+            id="db:perf-chart",
+            x_label="Run",
+            y_label="ms",
+            x_range=(runs[0].id if runs else 1, runs[-1].id if runs else 1),
+            x_ticks=max(1, len(runs) - 1),
+            y_ticks=4,
+            show_grid=True,
+            on_point_click=lambda series_idx, data_idx: setattr(
+                self, "message", f"run {data_idx + 1} (series {series_idx}) clicked"
+            ),
         )
         band = Row(
             Button("Run benchmark", id="db:perf-run", on_click=self.run_benchmark, size="content"),
@@ -1926,11 +1964,6 @@ class DbClientApp:
             size="content",
         )
         return Column(self.back_band("performance"), band, chart)
-
-    def on_chart_event(self, event: Dict[str, Any]) -> None:
-        if "DataPointClicked" in event:
-            click = event["DataPointClicked"]
-            self.message = f"run {click['data_idx'] + 1} (series {click['series_idx']}) clicked"
 
     # --- ER diagram -----------------------------------------------------------------------------
 
@@ -1951,19 +1984,17 @@ class DbClientApp:
     # --- terminal ---------------------------------------------------------------------------------
 
     def terminal_view(self, id: str) -> Node:
-        """A mocked psql session painted into a `Terminal` leaf: the app
-        fills the cell grid itself, one cell per character.
-
-        GAP: no typed `Terminal` node, and no PTY -- the canned responses of
+        """A mocked psql session painted into a `Terminal`: the app fills the
+        cell grid itself, one cell per character, and the canned responses of
         `fake_terminal_response` stand in for a real shell."""
         bg: "Color" = {"r": 10, "g": 10, "b": 10, "a": 255}
 
-        def row(text: str, is_command: bool) -> List[Dict[str, Any]]:
+        def row(text: str, is_command: bool) -> List["TerminalCell"]:
             return [{"text": ch, "fg": FG if is_command else FG_MUTED, "bg": bg} for ch in text]
 
         rows = [row(f"=# {text}" if is_command else text, is_command) for text, is_command in self.terminal_lines]
         rows.append(row(f"=# {self.terminal_input}", True))
-        return raw_leaf("terminal", id, {"cells": rows})
+        return Terminal(rows, id=id)
 
     def terminal_submit(self) -> None:
         command, self.terminal_input = self.terminal_input, ""
@@ -2030,14 +2061,22 @@ class DbClientApp:
         self.app.shell.show_panel(self.active_panel)
 
     def on_ai_submit(self, text: str) -> None:
-        """GAP: the reply lands at once and is plain text. The Rust app
-        delays it behind a thinking spinner (a tick hook) and renders it as
-        markdown (`Chat` takes plain or styled turns; there is no markdown
-        to styled-text helper in Python)."""
+        """Shows the question and a spinner, then the reply after
+        `AI_THINKING_SECONDS`. The reply is plain text: there is no
+        markdown-to-styled-text helper yet."""
+        if self.ai_thinking:
+            return
+        self.ai_thinking = True
         self.ai_chat.push_turn("User", text)
         self.ai_chat.clear_input()
+        self.ai_chat.fields["busy"] = True
+        self.after(AI_THINKING_SECONDS, partial(self.finish_ai_reply, text))
+
+    def finish_ai_reply(self, text: str) -> None:
         reply, self.ai_chips = craft_ai_reply(text)
         self.ai_chat.push_turn("Assistant", reply)
+        self.ai_chat.fields["busy"] = False
+        self.ai_thinking = False
 
     def load_chip(self, chip: AiChip) -> None:
         self.doc.set_text(chip.sql)
@@ -2082,26 +2121,6 @@ class DbClientApp:
 
         if "FilesDropped" in event:
             self.on_files_dropped(event["FilesDropped"]["paths"])
-            return True
-
-        if "Palette" in event:
-            self.on_palette_event(event["Palette"][1])
-            return True
-
-        if "CommandCenterActivated" in event:
-            target = event["CommandCenterActivated"]["target"]
-            if target == "Search":
-                self.open_palette()
-            else:
-                self.message = f"{target} (no tab history)"
-            return True
-
-        if "DiffView" in event:
-            self.on_diff_event(event["DiffView"][1])
-            return True
-
-        if "Chart" in event:
-            self.on_chart_event(event["Chart"][1])
             return True
 
         if "KeyPressed" in event and (self.pane == "terminal" or self.bottom_tab == BOTTOM_TERMINAL_TAB):
