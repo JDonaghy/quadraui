@@ -966,10 +966,12 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_StatusBarEventKeyPressed`](#wire-_statusbareventkeypressed)
 - [`_StatusBarEventSegmentClicked`](#wire-_statusbareventsegmentclicked)
 - [`_TabBarEventButtonClicked`](#wire-_tabbareventbuttonclicked)
+- [`_TabBarEventContextMenuRequested`](#wire-_tabbareventcontextmenurequested)
 - [`_TabBarEventFocusMoved`](#wire-_tabbareventfocusmoved)
 - [`_TabBarEventKeyPressed`](#wire-_tabbareventkeypressed)
 - [`_TabBarEventTabActivated`](#wire-_tabbareventtabactivated)
 - [`_TabBarEventTabClosed`](#wire-_tabbareventtabclosed)
+- [`_TabBarEventTabMiddleClicked`](#wire-_tabbareventtabmiddleclicked)
 - [`_TabBarEventTabReordered`](#wire-_tabbareventtabreordered)
 - [`_TabDropInstructionDict`](#wire-_tabdropinstructiondict)
 - [`_TabDropInstructionMoveToPane`](#wire-_tabdropinstructionmovetopane)
@@ -4278,6 +4280,8 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `KeyPressed` | `_TabBarEventKeyPressed` | A key was pressed with the tab bar focused and the primitive didn't consume it. |
 | `FocusMoved` | `_TabBarEventFocusMoved` | Left/Right moved the keyboard-focused tab to this new index. |
 | `TabReordered` | `_TabBarEventTabReordered` | A press-drag-release gesture moved tab `from_index` to `to_index` within this same bar. |
+| `ContextMenuRequested` | `_TabBarEventContextMenuRequested` | A right press on a tab's body (not its close button) asks for its context menu — the same meaning `crate::ListViewEvent::ContextMenuRequested` carries for a list row. |
+| `TabMiddleClicked` | `_TabBarEventTabMiddleClicked` | A tab's body was pressed with a button other than the primary and secondary ones — middle, `X1`/`X2` or a backend-specific button. |
 
 <a id="wire-tabbarglyphs"></a>
 #### `TabBarGlyphs`
@@ -6709,6 +6713,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `id` | `WidgetId` | yes |  |
 
+<a id="wire-_tabbareventcontextmenurequested"></a>
+#### `_TabBarEventContextMenuRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `index` | `number` | yes |  |
+| `position` | `Point` | yes |  |
+
 <a id="wire-_tabbareventfocusmoved"></a>
 #### `_TabBarEventFocusMoved`
 
@@ -6733,6 +6745,13 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 <a id="wire-_tabbareventtabclosed"></a>
 #### `_TabBarEventTabClosed`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `index` | `number` | yes |  |
+
+<a id="wire-_tabbareventtabmiddleclicked"></a>
+#### `_TabBarEventTabMiddleClicked`
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |

@@ -1474,7 +1474,9 @@ impl TabBar {
 /// (click path goes through the engine's `TabBarClickTarget` enum), but
 /// defined for plugin invariants §10 — plugin-declared tab bars will
 /// consume events directly.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// No `Eq`: `ContextMenuRequested`'s `position` is an `f32` pair, the same
+// reason `ListViewEvent`/`TreeEvent`/`DataTableEvent` don't derive it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum TabBarEvent {
@@ -1508,6 +1510,23 @@ pub enum TabBarEvent {
     /// bar only ever hit-tests against its own layout, so it can't see a
     /// tab land outside itself.
     TabReordered { from_index: usize, to_index: usize },
+    /// A right press on a tab's body (not its close button) asks for its
+    /// context menu — the same meaning
+    /// [`crate::ListViewEvent::ContextMenuRequested`] carries for a list
+    /// row. `position` is absolute, in the coordinates this bar was laid
+    /// out in (matching every other row-oriented widget's own
+    /// `ContextMenuRequested`), not widget-local.
+    ContextMenuRequested {
+        index: usize,
+        position: crate::event::Point,
+    },
+    /// A tab's body was pressed with a button other than the primary and
+    /// secondary ones — middle, `X1`/`X2` or a backend-specific button.
+    /// Named for the common case (middle-click-to-close) rather than
+    /// carrying the button like [`crate::ListViewEvent::ItemClicked`]
+    /// does, since a tab strip's only non-primary, non-context-menu
+    /// gesture convention is a middle click.
+    TabMiddleClicked { index: usize },
 }
 
 // Shared paint implementation, written against
@@ -4123,6 +4142,24 @@ impl Interactive for TabBar {
                     Handled::Ignored
                 }
             },
+            // A right or middle press only means something on a tab's own
+            // body — a close button, a right segment and empty/chevron
+            // space have no secondary gesture of their own, so they fall
+            // through to `Handled::Ignored` exactly as a left press on
+            // them that isn't `TabBarHit::Tab` would.
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(button @ (MouseButton::Right | MouseButton::Middle)),
+                local,
+                ..
+            } => match layout.layout.hit_test(local.x, local.y) {
+                TabBarHit::Tab(index) if *button == MouseButton::Right => {
+                    let position =
+                        crate::event::Point::new(layout.area.x + local.x, layout.area.y + local.y);
+                    Handled::Event(TabBarEvent::ContextMenuRequested { index, position })
+                }
+                TabBarHit::Tab(index) => Handled::Event(TabBarEvent::TabMiddleClicked { index }),
+                _ => Handled::Ignored,
+            },
             RoutedEvent::Pointer {
                 kind: PointerKind::Move,
                 local,
@@ -4609,6 +4646,88 @@ mod interactive_tests {
             };
             let outcome = b.handle(&mut state, &click, &layout, &mut cx);
             assert_eq!(outcome, Handled::Event(TabBarEvent::TabClosed { index: 0 }));
+        }
+    }
+
+    /// A right press on a tab's body (not its close glyph) reports
+    /// `ContextMenuRequested` for that tab, with its absolute position —
+    /// `layout.area`'s offset plus the local hit point, matching every
+    /// other row-oriented widget's own `ContextMenuRequested`. It neither
+    /// activates the tab nor arms a reorder drag.
+    #[test]
+    fn right_click_on_a_tab_body_requests_its_context_menu() {
+        let b = bar(&["main.rs", "lib.rs"], 0);
+        for mut layout in layout_regimes(&b) {
+            layout.area = Rect::new(3.0, 5.0, layout.area.width, layout.area.height);
+            let mut state = TabBarState::default();
+            let mut host = MockHost::default();
+            let mut cx = EventCx::new(b.id, &mut host);
+            let (x, y) = layout
+                .layout
+                .tab_center(1)
+                .expect("the second tab is visible on a bar this wide");
+            let click = RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Right),
+                sub: None,
+                local: Point::new(x, y),
+                mods: Modifiers::default(),
+            };
+            let outcome = b.handle(&mut state, &click, &layout, &mut cx);
+            assert_eq!(
+                outcome,
+                Handled::Event(TabBarEvent::ContextMenuRequested {
+                    index: 1,
+                    position: Point::new(layout.area.x + x, layout.area.y + y),
+                })
+            );
+            assert_eq!(state.focused_index, None, "a right click doesn't focus");
+            assert!(
+                host.captures == 0,
+                "a right click doesn't arm a reorder drag"
+            );
+        }
+    }
+
+    /// A middle press on a tab's body reports `TabMiddleClicked` for that
+    /// tab; the same press on empty space, a close glyph, or a right
+    /// segment is ignored outright.
+    #[test]
+    fn middle_click_on_a_tab_body_reports_it_and_elsewhere_is_ignored() {
+        let b = bar(&["main.rs", "lib.rs"], 0);
+        for layout in layout_regimes(&b) {
+            let mut state = TabBarState::default();
+            let mut host = MockHost::default();
+            let mut cx = EventCx::new(b.id, &mut host);
+            let (x, y) = layout
+                .layout
+                .tab_center(1)
+                .expect("the second tab is visible on a bar this wide");
+            let click = RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Middle),
+                sub: None,
+                local: Point::new(x, y),
+                mods: Modifiers::default(),
+            };
+            let outcome = b.handle(&mut state, &click, &layout, &mut cx);
+            assert_eq!(
+                outcome,
+                Handled::Event(TabBarEvent::TabMiddleClicked { index: 1 })
+            );
+
+            let (close_x, close_y) = layout
+                .layout
+                .tab_close_center(0)
+                .expect("main.rs has a close button");
+            let on_close = RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Middle),
+                sub: None,
+                local: Point::new(close_x, close_y),
+                mods: Modifiers::default(),
+            };
+            assert_eq!(
+                b.handle(&mut state, &on_close, &layout, &mut cx),
+                Handled::Ignored
+            );
         }
     }
 

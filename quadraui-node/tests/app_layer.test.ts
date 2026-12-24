@@ -810,6 +810,55 @@ test("a rightSegments button click dispatches onButtonClick with its own id, and
   assert.deepEqual(closed, [], "a right-segment click must not also close a tab");
 });
 
+test("a tab right-click dispatches onContextMenu with the index and position, not onActivate", () => {
+  const menu: unknown[][] = [];
+  const activated: unknown[] = [];
+
+  const app = new App(20, 5, {
+    view: () =>
+      Tabs(
+        [
+          Tab(TextDisplay([], { id: "t:c0" }), { title: "one" }),
+          Tab(TextDisplay([], { id: "t:c1" }), { title: "two" }),
+        ],
+        {
+          id: "t:tabs",
+          onContextMenu: (index: unknown, position: unknown) => menu.push([index, position]),
+          onActivate: (idx: unknown) => activated.push(idx),
+        },
+      ),
+  });
+
+  app.pushEvent({
+    TabBar: ["t:tabs", { ContextMenuRequested: { index: 1, position: { x: 7, y: 0 } } }],
+  });
+  app.step();
+  assert.deepEqual(menu, [[1, { x: 7, y: 0 }]]);
+  assert.deepEqual(activated, [], "a right-click must not also activate the tab");
+});
+
+test("a tab middle-click dispatches onMiddleClick with the index, not onActivate or onClose", () => {
+  const middle: unknown[] = [];
+  const activated: unknown[] = [];
+  const closed: unknown[] = [];
+
+  const app = new App(20, 5, {
+    view: () =>
+      Tabs([Tab(TextDisplay([], { id: "t:c0" }), { title: "one" })], {
+        id: "t:tabs",
+        onMiddleClick: (idx: unknown) => middle.push(idx),
+        onActivate: (idx: unknown) => activated.push(idx),
+        onClose: (idx: unknown) => closed.push(idx),
+      }),
+  });
+
+  app.pushEvent({ TabBar: ["t:tabs", { TabMiddleClicked: { index: 0 } }] });
+  app.step();
+  assert.deepEqual(middle, [0]);
+  assert.deepEqual(activated, []);
+  assert.deepEqual(closed, []);
+});
+
 function clickAt(app: any, x = 0, y = 0) {
   app.pushEvent({ MouseDown: { button: "Left", position: { x, y }, modifiers: {} } });
   app.step();

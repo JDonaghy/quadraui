@@ -719,6 +719,8 @@ const CONTAINER_EVENT_MAP: Record<
     TabActivated: ["on_activate", (p) => [p.index]],
     TabReordered: ["on_reorder", (p) => [p.from_index, p.to_index]],
     ButtonClicked: ["on_button_click", (p) => [p.id]],
+    ContextMenuRequested: ["on_context_menu", (p) => [p.index, p.position]],
+    TabMiddleClicked: ["on_middle_click", (p) => [p.index]],
   },
   Toolbar: {
     ButtonClicked: ["on_click", (p) => [p.id, p.is_active]],
