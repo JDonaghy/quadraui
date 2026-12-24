@@ -3147,9 +3147,11 @@ impl crate::primitive::Primitive for DataTable {
         Some(&self.id)
     }
 
-    /// One line-height row per row of the real collection — what a
-    /// container sizing this table to its content gives it. No intrinsic
-    /// width.
+    /// The header row, every row of the real collection, the footer (when
+    /// set) and the border frame (when [`Self::bordered`]) — the same rows
+    /// [`Self::layout_at`] reserves, so a container sizing this table to
+    /// its content gives it exactly the height its own layout then needs.
+    /// No intrinsic width.
     fn measure(
         &self,
         ctx: &crate::primitive::LayoutCtx,
@@ -3157,7 +3159,23 @@ impl crate::primitive::Primitive for DataTable {
     ) -> crate::NaturalSize {
         let _ = avail;
         let row_height = self.effective_row_height(ctx.line_height).max(1.0);
-        crate::NaturalSize::new(None, Some(self.row_count() as f32 * row_height))
+        // Mirrors `layout_metrics::pixel_data_table_layout_with_header`'s
+        // `header_height` on a pixel backend, and the literal `1.0`
+        // `paint_cells::cell_data_table_layout` passes on a cell-grid one.
+        let header_height = if ctx.units() == crate::primitive::Units::Cells {
+            row_height
+        } else {
+            (row_height * 1.2).round()
+        };
+        let footer_height = if self.footer.is_some() {
+            row_height * 2.0
+        } else {
+            0.0
+        };
+        let border_height = if self.bordered { 2.0 } else { 0.0 };
+        let height =
+            header_height + self.row_count() as f32 * row_height + footer_height + border_height;
+        crate::NaturalSize::new(None, Some(height))
     }
 
     /// The table resolves through its own state first
@@ -3962,6 +3980,47 @@ mod tests {
                 "row_height must not affect a cell-grid LayoutCtx"
             );
         }
+    }
+
+    /// `Primitive::measure`'s content height reserves the header row plus
+    /// every data row, on both a cell-grid and a pixel `LayoutCtx` — not
+    /// just `row_count()` rows, which is one row short of what
+    /// `Primitive::layout` then actually lays out (the header eats one of
+    /// the rows `measure` advertised, clipping the last data row).
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    #[test]
+    fn measure_reserves_header_plus_every_data_row() {
+        use crate::primitive::{LayoutCtx, Primitive, Size};
+        let table = make_table(1, 2);
+        let avail = Size::new(30.0, 0.0);
+
+        #[cfg(feature = "tui")]
+        {
+            let cell_ctx = LayoutCtx::new(1.0, 1.0, false);
+            let natural = Primitive::measure(&table, &cell_ctx, avail);
+            // 1 header row + 2 data rows, one cell each.
+            assert_eq!(natural.height, Some(3.0));
+
+            // A container that sizes the table to exactly this height must
+            // then lay out both data rows, not just the first.
+            let rect = Rect::new(0.0, 0.0, 30.0, natural.height.unwrap());
+            let layout = Primitive::layout(&table, &cell_ctx, rect);
+            assert!(
+                layout.layout.visible_rows >= 2,
+                "content-sized height must fit every data row, got visible_rows={}",
+                layout.layout.visible_rows
+            );
+        }
+
+        let pixel_ctx = LayoutCtx::new(16.0, 8.0, false);
+        let natural = Primitive::measure(&table, &pixel_ctx, avail);
+        let header_height = (16.0_f32 * 1.2).round();
+        assert_eq!(natural.height, Some(header_height + 2.0 * 16.0));
     }
 
     fn make_table(ncols: usize, nrows: usize) -> DataTable {
