@@ -113,9 +113,27 @@ pub(crate) struct Pending {
 
 /// `a * b`, Vim's rule for combining an operator's own count with its
 /// motion's (`2d3w` deletes 6 words) — absent counts default to `1`, not
-/// `0`.
+/// `0`. Saturating: a 20-digit typed count (already saturated to
+/// `usize::MAX` while it was being read a digit at a time, see
+/// `VimEngine::handle_key`'s own `saturating_mul`/`saturating_add`) must
+/// still combine without panicking in a debug build or wrapping in a
+/// release one.
 fn combine_counts(a: Option<usize>, b: Option<usize>) -> usize {
-    a.unwrap_or(1) * b.unwrap_or(1)
+    a.unwrap_or(1).saturating_mul(b.unwrap_or(1))
+}
+
+/// Like [`combine_counts`], but `None` only when *both* counts are absent.
+/// `G`/`gg`/`%` each switch between an absolute target (when a count was
+/// typed) and a different, uncounted landing (last line, first line, the
+/// matching bracket) when it wasn't — collapsing an absent count to Vim's
+/// implicit `1` the way [`combine_counts`] does would lose that
+/// distinction.
+fn combined_count_opt(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    if a.is_none() && b.is_none() {
+        None
+    } else {
+        Some(combine_counts(a, b))
+    }
 }
 
 pub(crate) fn order(a: Pos, b: Pos) -> (Pos, Pos) {
@@ -620,13 +638,42 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
             apply_linewise(engine, buf, ctx, reg, pending, start, pos.line)
         }
         'G' => {
-            let target = motion_count
+            // `2dG`/`d2G`/`2d2G`: the operator's own count and `G`'s own
+            // count multiply into one absolute target line (`:h o_v`'s
+            // generic count-combination rule applies to `G`'s N just like
+            // every other motion's), not `G`'s count alone — with neither
+            // given, `G`'s usual default of the last line.
+            let target = combined_count_opt(pending.count, motion_count)
                 .map(|n| n.saturating_sub(1).min(buf.line_count().saturating_sub(1)))
                 .unwrap_or_else(|| buf.line_count().saturating_sub(1));
             let (start, end) = order_lines(pos.line, target);
             apply_linewise(engine, buf, ctx, reg, pending, start, end)
         }
+        'H' => {
+            let target = crate::scroll::screen_top_target(buf, ctx, engine.scroll_top, count);
+            let (start, end) = order_lines(pos.line, target);
+            apply_linewise(engine, buf, ctx, reg, pending, start, end)
+        }
+        'L' => {
+            let target = crate::scroll::screen_bottom_target(buf, ctx, engine.scroll_top, count);
+            let (start, end) = order_lines(pos.line, target);
+            apply_linewise(engine, buf, ctx, reg, pending, start, end)
+        }
         '%' => {
+            // `:h N%`: with a count, `%` is a linewise jump to that
+            // percentage of the buffer rather than the matching bracket —
+            // the operator's own count and the motion's multiply into that
+            // percentage the same as every other counted motion. With
+            // neither, it's the charwise bracket match, unaffected by any
+            // count.
+            if let Some(n) = combined_count_opt(pending.count, motion_count) {
+                let want = engine.curswant(buf, ctx);
+                let Some(target) = motion::percent_line(buf, ctx, n, want) else {
+                    return Vec::new();
+                };
+                let (start, end) = order_lines(pos.line, target.line);
+                return apply_linewise(engine, buf, ctx, reg, pending, start, end);
+            }
             let Some(end) = motion::match_pair(buf, pos) else {
                 return Vec::new();
             };
@@ -788,7 +835,10 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
         return Vec::new();
     };
     let pos = engine.primary_pos();
-    let n = count.unwrap_or(1);
+    // The operator's own count and whatever was typed between it and `g`
+    // multiply into one, same as every motion `handle_operator_motion`
+    // dispatches directly (`2dge` deletes back 4 words, not 2).
+    let n = combine_counts(pending.count, count);
     // `g~g~`/`gugu`/`gUgU`/`g?g?`: the alternate spelling of a case
     // operator's doubled form (`:h g~~`) — same effect as typing the
     // operator's own key twice in a row (`g~~`), which
@@ -800,7 +850,9 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
     }
     match c {
         'g' => {
-            let target = count
+            // `2dgg`/`dgg` with a count typed between `g` and `g`: same
+            // absolute-target combination as `G` above.
+            let target = combined_count_opt(pending.count, count)
                 .map(|n| n.saturating_sub(1).min(buf.line_count().saturating_sub(1)))
                 .unwrap_or(0);
             let (start, end) = order_lines(pos.line, target);
@@ -1028,6 +1080,23 @@ pub(crate) fn end_of_insert(at: Pos, text: &str) -> Pos {
     }
 }
 
+/// Upper bound, in bytes, on the text one `put` may generate (its
+/// register's own content repeated `count` times) — a huge typed count
+/// (`yl99999999999p`) otherwise multiplies into an allocation this process
+/// has no hope of completing: it either aborts on allocation failure or
+/// (`put_blockwise`'s per-row loop) spins appending to a string for an
+/// effectively unbounded time instead of ever finishing. This is this
+/// crate's own backstop against that, reported back as a message rather
+/// than silently clamping the count or letting the process die.
+const MAX_PUT_LEN: usize = 100_000_000;
+
+/// Whether pasting `text` `count` times would stay within [`MAX_PUT_LEN`] —
+/// `saturating_mul` so an already-huge `count` (already saturated while it
+/// was typed a digit at a time) compares cleanly instead of overflowing.
+fn put_fits(text: &str, count: usize) -> bool {
+    text.len().saturating_mul(count.max(1)) <= MAX_PUT_LEN
+}
+
 /// `p`/`P`/`gp`/`gP`: pastes `register`'s content (or the unnamed register)
 /// `count` times, before or after the cursor per `side`; `leave_after`
 /// lands the cursor just past the pasted text (`gp`/`gP`) instead of on it
@@ -1048,6 +1117,11 @@ pub(crate) fn put<B: TextBuffer, R: RegisterStore>(
     };
     if text.is_empty() {
         return Vec::new();
+    }
+    if !put_fits(&text, count) {
+        return vec![Effect::Message(format!(
+            "paste of {count} repeats would exceed the {MAX_PUT_LEN}-byte put limit; cancelled"
+        ))];
     }
     engine.curswant = None;
     let pos = engine.primary_pos();
@@ -1370,5 +1444,196 @@ mod tests {
             reg.get_register(register::SMALL_DELETE),
             Some(("a".to_string(), false))
         );
+    }
+
+    // -------------------------------------------------------------
+    // Operator/motion count combination for `G`/`gg`/`%`/`H`/`L`.
+    // -------------------------------------------------------------
+
+    #[test]
+    fn combine_counts_saturates_instead_of_overflowing() {
+        assert_eq!(combine_counts(Some(usize::MAX), Some(2)), usize::MAX);
+        assert_eq!(combine_counts(None, None), 1);
+    }
+
+    #[test]
+    fn two_d_capital_g_multiplies_the_operators_own_count_into_the_target() {
+        // `2dG` on a 5-line file deletes lines 1-2 (Neovim), not every
+        // line — the operator's own count and `G`'s combine into one
+        // absolute target line the same way every other counted motion's
+        // operator/motion counts multiply.
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd\ne");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        for c in "2dG".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "c\nd\ne");
+    }
+
+    #[test]
+    fn d2_capital_g_multiplies_the_motions_own_count_into_the_target() {
+        // `d2G` — the count typed on `G`'s own side combines the same way.
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd\ne");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        for c in "d2G".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "c\nd\ne");
+    }
+
+    #[test]
+    fn two_d_two_capital_g_multiplies_both_counts_together() {
+        // `2d2G` — both sides present multiplies to 4.
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd\ne");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        for c in "2d2G".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "e");
+    }
+
+    #[test]
+    fn two_dgg_multiplies_the_operators_own_count_into_the_target() {
+        // `2dgg` — the same combination rule through the `g`-prefixed
+        // `gg` motion.
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd\ne");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        for c in "2dgg".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "c\nd\ne");
+    }
+
+    #[test]
+    fn counted_capital_h_combines_operator_and_motion_counts() {
+        // `2dH` with a `3` typed between the operator and `H` multiplies
+        // to 6, the `count`th screen row from the top — `H`/`L` as an
+        // operator's own motion share `handle_operator_motion`'s already-
+        // combined `count`, the same as `j`/`k`. From line 0, that deletes
+        // rows 0 through 5 (row index `count - 1`), leaving `l6` first.
+        let lines: Vec<String> = (0..30).map(|i| format!("l{i}")).collect();
+        let mut buf = VecBuffer::from_text(&lines.join("\n"));
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        engine.pending_count = Some(3);
+        handle_operator_motion(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut reg,
+            Pending {
+                op: Op::Delete,
+                count: Some(2),
+                register: None,
+            },
+            Key::Char('H'),
+        );
+        assert_eq!(buf.line(0).unwrap(), "l6");
+    }
+
+    #[test]
+    fn counted_capital_l_combines_operator_and_motion_counts() {
+        // Viewport is 22 rows, so the bottom row starts at 21; count 4
+        // (2*2) pulls the target up to row 18. From line 0, that deletes
+        // rows 0 through 18, leaving `l19` first.
+        let lines: Vec<String> = (0..30).map(|i| format!("l{i}")).collect();
+        let mut buf = VecBuffer::from_text(&lines.join("\n"));
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        engine.pending_count = Some(2);
+        handle_operator_motion(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut reg,
+            Pending {
+                op: Op::Delete,
+                count: Some(2),
+                register: None,
+            },
+            Key::Char('L'),
+        );
+        assert_eq!(buf.line(0).unwrap(), "l19");
+    }
+
+    #[test]
+    fn counted_percent_jumps_to_that_percentage_instead_of_a_bracket_match() {
+        // `2d5%` — a count on `%` is Vim's own percentage jump, linewise,
+        // not the bracket match plain `%` does; the operator's own count
+        // and `%`'s multiply into the percentage (10%) the same as every
+        // other counted motion, landing on line index 2
+        // (`(10*30).div_ceil(100) - 1`).
+        let lines: Vec<String> = (0..30).map(|i| format!("l{i}")).collect();
+        let mut buf = VecBuffer::from_text(&lines.join("\n"));
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        engine.pending_count = Some(5);
+        handle_operator_motion(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut reg,
+            Pending {
+                op: Op::Delete,
+                count: Some(2),
+                register: None,
+            },
+            Key::Char('%'),
+        );
+        assert_eq!(buf.line(0).unwrap(), "l3");
+    }
+
+    // -------------------------------------------------------------
+    // A huge typed count must fail gracefully, not abort or hang.
+    // -------------------------------------------------------------
+
+    #[test]
+    fn put_refuses_a_count_that_would_blow_past_the_text_ceiling() {
+        // `yl99999999999p`-style: a huge typed count must not multiply the
+        // register's text into an allocation this process has no hope of
+        // satisfying — `put` reports back with a message instead of
+        // attempting it, and leaves the buffer untouched.
+        let mut buf = VecBuffer::from_text("a");
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        reg.set_register('"', "x".to_string(), false);
+        let huge = usize::MAX / 2;
+        let effects = put(
+            &mut engine,
+            &mut buf,
+            &mut reg,
+            huge,
+            None,
+            PutSide::After,
+            false,
+        );
+        assert_eq!(buf.text(), "a");
+        assert!(
+            matches!(effects.as_slice(), [Effect::Message(_)]),
+            "expected a single Message effect, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_twenty_digit_typed_count_completes_without_hanging_or_aborting() {
+        // The full key-driven pipeline: digit accumulation
+        // (`VimEngine::handle_key`'s own saturating accumulator), the
+        // operator/motion count combination above, and `put`'s own
+        // ceiling all have to cooperate for a 20-digit count to finish
+        // instead of panicking, aborting, or spinning forever.
+        let mut buf = VecBuffer::from_text("a");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        for c in "yl99999999999999999999p".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.line_count(), 1, "the huge paste must never have run");
     }
 }

@@ -62,8 +62,12 @@ pub(crate) enum Pending {
     /// `f`/`F`/`t`/`T`, waiting for the character, with its count.
     Find(FindKind, usize),
     /// `g`, waiting for the key that completes it, with the count typed
-    /// before it (`2g<C-a>`'s own per-row step multiplier, `:h v_g_CTRL-A`).
-    G(usize),
+    /// before it — `2g<C-a>`'s own per-row step multiplier (`:h
+    /// v_g_CTRL-A`), or `3gg`'s absolute target line, where `None` (no
+    /// count typed) must stay distinguishable from an explicit `1` (`:h
+    /// gg` defaults to the first line either way, but `` `1G `` style
+    /// callers still need to tell the two apart).
+    G(Option<usize>),
     /// `"`, waiting for the register-name character.
     Register,
     /// `i`/`a`, waiting for the text-object key (`true` for `a`), with the
@@ -632,7 +636,7 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         Key::Char(c @ ('*' | '#')) => {
             return crate::search::search_word_under_cursor(engine, buf, ctx, c == '*', true, count)
         }
-        Key::Char('g') => engine.visual_pending = Pending::G(count),
+        Key::Char('g') => engine.visual_pending = Pending::G(explicit_count),
 
         // Text objects.
         Key::Char('i') => engine.visual_pending = Pending::TextObj(false, count),
@@ -707,13 +711,14 @@ fn handle_g_key<B: TextBuffer, R: RegisterStore>(
     reg: &mut R,
     key: Key,
     mods: Modifiers,
-    count: usize,
+    count: Option<usize>,
 ) -> Vec<Effect> {
     let pos = engine.primary_pos();
+    let step = count.unwrap_or(1) as i64;
     if mods.ctrl && !crate::engine::is_composed_text(&key, mods) {
         match key {
-            Key::Char('a') => return addsub_selection(engine, buf, ctx, count as i64, true),
-            Key::Char('x') => return addsub_selection(engine, buf, ctx, -(count as i64), true),
+            Key::Char('a') => return addsub_selection(engine, buf, ctx, step, true),
+            Key::Char('x') => return addsub_selection(engine, buf, ctx, -step, true),
             // No binding for this `Ctrl-{char}` after `g` — cancel rather
             // than fall through to its own bare letter below.
             Key::Char(_) => return Vec::new(),
@@ -726,7 +731,7 @@ fn handle_g_key<B: TextBuffer, R: RegisterStore>(
     match key {
         Key::Char('g') => {
             let want = engine.curswant(buf, ctx);
-            let to = motion::goto_line(buf, ctx, None, false, want);
+            let to = motion::goto_line(buf, ctx, count, false, want);
             engine.line_jump_to(ctx, to, want);
         }
         Key::Char(c @ ('e' | 'E')) => {
@@ -1694,6 +1699,35 @@ mod tests {
             1,
             "vjd is one undo group, not one per internal edit"
         );
+    }
+
+    #[test]
+    fn v3gg_goes_to_the_absolute_line_not_the_first() {
+        // `v3gg` must land on line 3 (`:h gg`'s `[count]`), not fall back
+        // to the first line the way an uncounted `gg` does — the count
+        // typed before `g` has to survive into `Pending::G` and reach
+        // `goto_line` instead of being dropped in favour of a hardcoded
+        // `None`.
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd\ne");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        for k in [key('v'), key('3'), key('g'), key('g')] {
+            engine.handle_key_mod(&mut buf, &ctx, k.0, k.1);
+        }
+        assert_eq!(engine.primary_pos(), Pos::new(2, 0));
+    }
+
+    #[test]
+    fn v3g_capital_already_honours_its_count() {
+        // `V3G` already passed its typed count through `goto_line`
+        // directly — a regression guard alongside the `v3gg` fix above.
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd\ne");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        for k in [key('V'), key('3'), key('G')] {
+            engine.handle_key_mod(&mut buf, &ctx, k.0, k.1);
+        }
+        assert_eq!(engine.primary_pos(), Pos::new(2, 0));
     }
 
     #[test]

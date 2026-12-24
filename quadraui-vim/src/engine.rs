@@ -1889,13 +1889,21 @@ impl VimEngine {
 
     /// `Ctrl-F`: `count` full pages forward, each landing on the next
     /// page's own two-line overlap — a count past the end just clamps at
-    /// the last page, same as a single `Ctrl-F` already there.
+    /// the last page, same as a single `Ctrl-F` already there. Stops as
+    /// soon as a page lands on the same top it started from (already at
+    /// the last page), so a huge typed count (`99999999999999<C-f>`)
+    /// returns immediately instead of spinning through the rest of it for
+    /// no further movement.
     pub(crate) fn ctrl_f<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
         let mut line = self.primary_pos().line;
         for _ in 0..count {
             let (top, next_line) = scroll::page_down(buf, ctx, self.scroll_top);
+            let moved = top != self.scroll_top;
             self.scroll_top = top;
             line = next_line;
+            if !moved {
+                break;
+            }
         }
         let want = self.curswant(buf, ctx);
         let to = motion::line_jump(buf, ctx, line, want);
@@ -2149,6 +2157,25 @@ impl VimEngine {
 mod tests {
     use super::*;
     use quadraui_text::VecBuffer;
+
+    #[test]
+    fn ctrl_f_with_a_huge_count_stops_once_it_reaches_the_last_page() {
+        // A 20-digit typed count (`99999999999999999999<C-f>`) must not
+        // spin through billions of no-op page-downs once it's already at
+        // the last page — `ctrl_f` breaks out as soon as a page lands on
+        // the same `scroll_top` it started from. This test finishing at
+        // all (rather than timing out) is the assertion.
+        let buf = VecBuffer::from_text(
+            &(0..10)
+                .map(|i| format!("l{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.ctrl_f(&buf, &ctx, usize::MAX);
+        assert_eq!(engine.scroll_top, buf.line_count() - 1);
+    }
 
     #[test]
     fn drives_insert_escape_count_delete_and_motions() {

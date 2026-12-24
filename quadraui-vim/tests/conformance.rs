@@ -421,11 +421,8 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `zt`/`zz`/`zb` list.
     // ---------------------------------------------------------------
 
-    // `dH`/`dL`/`dM` — `H`/`M`/`L` as an operator's own motion needs
-    // `operator.rs`'s `Op`/`apply_charwise` to know about them, outside
-    // this issue's `crate::scroll`/`VimEngine` scope.
-    ("scroll", "scroll:dH"),
-    ("scroll", "scroll:dL"),
+    // `dM` — `M` as an operator's own motion needs `operator.rs`'s `Op`/
+    // `apply_linewise` to know about it, unlike `dH`/`dL`, which do.
     ("scroll", "scroll:dM"),
     // `'scrolloff'` — not a `HostContext` option this issue adds, and
     // `:set so=5` never runs anyway (no ex layer; see every `:`-embedded
