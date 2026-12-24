@@ -481,6 +481,28 @@ enum Pending {
     /// `@`, waiting for the register-name character (or `@`), with the
     /// count typed before it.
     MacroPlay(usize),
+    /// An unrecognised command whose own key is one of this crate's
+    /// argument-taking shapes (`f`/`F`/`t`/`T`/`r`/`` ` ``/`'`/`"`/`m`/`q`/
+    /// `@`) — waiting for (and discarding) that argument before cancelling,
+    /// so the argument itself is never re-dispatched as a fresh command
+    /// (`` d`a `` must cancel across both `` ` `` and `a`, not land on `a`
+    /// as a bare "insert after cursor"). See [`is_argument_shaped_key`].
+    Swallow,
+}
+
+/// Whether `c`, typed bare in Normal mode, always waits for one more key of
+/// its own (`f{char}`, `m{name}`, `q{reg}`, …) regardless of whether this
+/// crate implements the specific command `c` would have started. Used to
+/// decide, when `c` turns up as an *unrecognised* continuation of some
+/// other pending chord (an operator's motion, a `g`/`z` prefix), whether
+/// cancelling that chord must also swallow one further key — the argument
+/// `c` would otherwise have consumed — rather than leaving it to be
+/// re-dispatched as an unrelated fresh command.
+pub(crate) fn is_argument_shaped_key(c: char) -> bool {
+    matches!(
+        c,
+        'f' | 'F' | 't' | 'T' | 'r' | '`' | '\'' | '"' | 'm' | 'q' | '@'
+    )
 }
 
 impl Default for VimEngine {
@@ -961,6 +983,16 @@ impl VimEngine {
         }
     }
 
+    /// Swallows the next key without acting on it, then cancels cleanly —
+    /// [`crate::operator::handle_operator_motion`]'s own unrecognised-motion
+    /// arm reaches for this when the motion key it just saw is itself one
+    /// of [`is_argument_shaped_key`]'s shapes, so the whole `{op}{char}
+    /// {arg}` attempt is discarded together instead of leaving `{arg}` to
+    /// be re-dispatched as an unrelated fresh command.
+    pub(crate) fn request_argument_swallow(&mut self) {
+        self.pending = Pending::Swallow;
+    }
+
     /// Whether a Normal-mode multi-key command (`f`, `g`, `"`, an operator
     /// waiting for its motion, …) is still waiting for its next key — what
     /// `Ctrl-O{cmd}`'s one-shot Normal dispatch checks to know a command
@@ -1085,12 +1117,24 @@ impl VimEngine {
                 return Vec::new();
             }
             Pending::G(count, register) => {
+                // A `Ctrl`/`Alt`/`Cmd` chord has no binding of its own after
+                // a `g` prefix (`:h g_CTRL-A`'s Visual-only addsub isn't
+                // reachable from here) — cancel the whole `g{chord}` rather
+                // than letting `handle_g_key` match the chord's bare letter
+                // as if the modifier had never been held.
+                if mods.ctrl || mods.alt || mods.cmd {
+                    return Vec::new();
+                }
                 return self.handle_g_key(buf, ctx, reg, key, count, register);
             }
             Pending::Z => {
+                if mods.ctrl || mods.alt || mods.cmd {
+                    return Vec::new();
+                }
                 self.handle_z_key(buf, ctx, key);
                 return Vec::new();
             }
+            Pending::Swallow => return Vec::new(),
             Pending::CtrlW => {
                 if let Key::Char(c) = key {
                     return vec![Effect::HostCommand(
@@ -1115,6 +1159,16 @@ impl VimEngine {
                 return Vec::new();
             }
             Pending::Operator(pending) => {
+                // Same cancellation as a held modifier after a bare `g`/`z`
+                // prefix above: an operator's motion grammar has no
+                // `Ctrl`/`Alt`/`Cmd` chords of its own, so one held here
+                // must cancel the operator rather than reach
+                // `handle_operator_motion`'s match on the chord's bare
+                // letter (`d<C-w>` must not run as `dw`).
+                if mods.ctrl || mods.alt || mods.cmd {
+                    self.pending_count = None;
+                    return Vec::new();
+                }
                 return operator::handle_operator_motion(self, buf, ctx, reg, pending, key);
             }
             Pending::Replace(count) => {
@@ -1223,8 +1277,19 @@ impl VimEngine {
                     return Vec::new();
                 }
                 Key::Char('v') => return crate::visual::enter(self, buf, VisualKind::Block),
-                _ => {}
+                // No binding for this `Ctrl-{char}` — swallowed here so it
+                // never reaches the plain-key grammar below as its own
+                // unmodified letter: `Ctrl-S` must not fall through to `s`'s
+                // substitute-char binding, nor `Ctrl-C`/`Ctrl-[` to `c`'s
+                // change-operator or a bare `[`.
+                _ => return Vec::new(),
             }
+        }
+        // `Alt`/`Cmd` have no Normal-mode bindings of their own — held
+        // alongside any key, they must not fall through to that key's
+        // unmodified binding either.
+        if mods.alt || mods.cmd {
+            return Vec::new();
         }
         match key {
             Key::Char('h') => self.move_to(motion::left(buf, ctx, pos, count, "h")),
@@ -1563,6 +1628,12 @@ impl VimEngine {
             // after it anyway.
             Key::Char('@') => self.pending = Pending::OperatorFunc,
             Key::Char('v') => return crate::visual::reselect(self, buf),
+            // Unrecognised (`gq`, `gf`, `gm`, …) — if the key itself always
+            // wants one more key of its own in Normal mode, swallow that
+            // one too rather than letting it start a fresh, unrelated
+            // command (`gqap` must not leave `a`/`p` to run as "insert
+            // after" + a literal `p`).
+            Key::Char(c) if is_argument_shaped_key(c) => self.pending = Pending::Swallow,
             _ => {}
         }
         Vec::new()
@@ -1582,6 +1653,11 @@ impl VimEngine {
             Key::Named(NamedKey::Enter) => self.scroll_cursor_to(buf, ctx, ZLanding::Top, true),
             Key::Char('.') => self.scroll_cursor_to(buf, ctx, ZLanding::Center, true),
             Key::Char('-') => self.scroll_cursor_to(buf, ctx, ZLanding::Bottom, true),
+            // Unrecognised (`zf`, `zm`, …) — see `handle_g_key`'s own
+            // matching arm: swallow the argument-shaped key's own next key
+            // too, so it isn't re-dispatched as a fresh command (`zfjdd`
+            // must not leave `j` to move the cursor before `dd` deletes).
+            Key::Char(c) if is_argument_shaped_key(c) => self.pending = Pending::Swallow,
             _ => {}
         }
     }
@@ -1692,7 +1768,7 @@ impl VimEngine {
 
     /// `Ctrl-D`/`Ctrl-U`: scroll the viewport and move the cursor by the
     /// same number of visible rows (positive `delta` = `Ctrl-D`).
-    fn ctrl_d_u<B: TextBuffer>(
+    pub(crate) fn ctrl_d_u<B: TextBuffer>(
         &mut self,
         buf: &B,
         ctx: &HostContext,
@@ -1712,7 +1788,7 @@ impl VimEngine {
     /// `Ctrl-F`: `count` full pages forward, each landing on the next
     /// page's own two-line overlap — a count past the end just clamps at
     /// the last page, same as a single `Ctrl-F` already there.
-    fn ctrl_f<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
+    pub(crate) fn ctrl_f<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
         let mut line = self.primary_pos().line;
         for _ in 0..count {
             let (top, next_line) = scroll::page_down(buf, ctx, self.scroll_top);
@@ -1726,7 +1802,7 @@ impl VimEngine {
 
     /// `Ctrl-B`: `count` full pages backward — a count past the top just
     /// clamps at the first page, same as a single `Ctrl-B` already there.
-    fn ctrl_b<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
+    pub(crate) fn ctrl_b<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
         let mut moved = false;
         let mut line = self.primary_pos().line;
         for _ in 0..count {
@@ -1749,7 +1825,13 @@ impl VimEngine {
     /// `Ctrl-E`/`Ctrl-Y`: scroll `count` lines (positive `delta` =
     /// `Ctrl-E`), pulling the cursor back into view only if the scroll
     /// pushed it out.
-    fn ctrl_e_y<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize, down: bool) {
+    pub(crate) fn ctrl_e_y<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        ctx: &HostContext,
+        count: usize,
+        down: bool,
+    ) {
         let delta = if down { 1 } else { -1 };
         let (top, line) = scroll::scroll_viewport_with_cursor(
             buf,
@@ -1768,7 +1850,7 @@ impl VimEngine {
     }
 
     /// `H`: the `count`th line from the top of the window.
-    fn motion_h<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
+    pub(crate) fn motion_h<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
         let target = scroll::screen_top_target(buf, ctx, self.scroll_top, count);
         let want = self.curswant(buf, ctx);
         self.marks.record_jump(self.primary_pos(), target);
@@ -1779,7 +1861,7 @@ impl VimEngine {
     /// `M`: the middle of the lines actually visible. Unlike `H`/`L`, a
     /// count is accepted (so it doesn't leak into the next command) but
     /// ignored, matching Vim.
-    fn motion_m<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext) {
+    pub(crate) fn motion_m<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext) {
         let target = scroll::middle_visible_line(buf, ctx, self.scroll_top);
         let want = self.curswant(buf, ctx);
         self.marks.record_jump(self.primary_pos(), target);
@@ -1788,7 +1870,7 @@ impl VimEngine {
     }
 
     /// `L`: the `count`th line from the bottom of the window.
-    fn motion_l<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
+    pub(crate) fn motion_l<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
         let target = scroll::screen_bottom_target(buf, ctx, self.scroll_top, count);
         let want = self.curswant(buf, ctx);
         self.marks.record_jump(self.primary_pos(), target);
@@ -2053,6 +2135,68 @@ mod tests {
         engine.handle_key(&mut buf, &ctx, Key::Char('x'));
         assert_eq!(buf.text(), "abef");
         assert_eq!(engine.selections().primary().head, Pos::new(0, 2));
+    }
+
+    /// `` d`a `` — an unrecognised operator motion whose own key (`` ` ``)
+    /// always wants one more key in Normal mode: the whole three-key
+    /// attempt cancels together, so `a` is swallowed as `` ` ``'s own
+    /// (discarded) argument rather than running fresh as "insert after
+    /// the cursor".
+    #[test]
+    fn backtick_as_an_unknown_operator_motion_swallows_its_argument() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('`'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(engine.mode(), Mode::Normal);
+        assert!(!engine.has_pending_normal_input());
+    }
+
+    /// `zfjdd` — an unrecognised `z`-prefixed command (`zf`) whose own key
+    /// (`f`) always wants one more key: swallows `j` as `f`'s own argument
+    /// instead of letting it move the cursor, so the following `dd`
+    /// deletes the line the cursor started on.
+    #[test]
+    fn zfj_as_an_unknown_z_command_swallows_its_argument() {
+        let mut buf = VecBuffer::from_text("abc\ndef");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('z'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('f'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('j'));
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        assert_eq!(buf.text(), "def");
+    }
+
+    /// A `Ctrl`/`Alt`/`Cmd` chord while an operator is pending has no
+    /// motion grammar of its own — `d<C-w>` must cancel `d` rather than
+    /// run as `dw`.
+    #[test]
+    fn ctrl_chord_while_an_operator_is_pending_cancels_without_editing() {
+        let mut buf = VecBuffer::from_text("abc def");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key_mod(
+            &mut buf,
+            &ctx,
+            Key::Char('w'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(buf.text(), "abc def");
+        assert!(!engine.has_pending_normal_input());
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('w'));
+        assert_eq!(buf.text(), "def", "a plain `dw` still works afterwards");
     }
 
     #[test]
@@ -2413,6 +2557,69 @@ four five",
         Modifiers {
             ctrl: true,
             ..Modifiers::default()
+        }
+    }
+
+    /// `Ctrl-S` in Normal mode — this crate's own analogue of the issue's
+    /// `<C-s>` row: no binding, so no character is deleted and Insert
+    /// mode is never entered.
+    #[test]
+    fn ctrl_s_in_normal_mode_is_a_no_op() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        let effects = engine.handle_key_mod(&mut buf, &ctx, Key::Char('s'), ctrl_mods());
+        assert!(effects.is_empty());
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(engine.mode(), Mode::Normal);
+    }
+
+    /// Every `Ctrl`/`Alt`/`Cmd` + printable key in Normal mode either has a
+    /// binding already exercised by this module's other tests, or leaves
+    /// text, mode and registers untouched — the table-driven corpus this
+    /// issue's acceptance calls for. `Ctrl` is checked against this crate's
+    /// own bound set; `Alt`/`Cmd` have no Normal-mode bindings at all, so
+    /// every one of them must be a no-op.
+    #[test]
+    fn unbound_modifier_chords_in_normal_mode_never_edit_or_change_mode() {
+        const CTRL_BOUND: &[char] = &[
+            'a', 'x', 'o', 'i', 'r', 'd', 'u', 'f', 'b', 'e', 'y', 'w', 'v',
+        ];
+        let printable: Vec<char> = ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
+
+        for &mods in &[
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                cmd: true,
+                ..Modifiers::default()
+            },
+        ] {
+            for &c in &printable {
+                if mods.ctrl && CTRL_BOUND.contains(&c) {
+                    continue;
+                }
+                let mut buf = VecBuffer::from_text("abc");
+                let ctx = HostContext::default();
+                let mut engine = VimEngine::new();
+                engine.handle_key_mod(&mut buf, &ctx, Key::Char(c), mods);
+                assert_eq!(
+                    buf.text(),
+                    "abc",
+                    "{mods:?}+{c:?} edited the buffer in Normal mode"
+                );
+                assert_eq!(
+                    engine.mode(),
+                    Mode::Normal,
+                    "{mods:?}+{c:?} changed Normal mode"
+                );
+            }
         }
     }
 }

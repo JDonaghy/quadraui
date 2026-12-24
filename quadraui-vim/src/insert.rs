@@ -381,7 +381,7 @@ pub(crate) fn handle_insert_key<B: TextBuffer, R: RegisterStore>(
     key: Key,
     mods: Modifiers,
 ) -> Vec<Effect> {
-    if matches!(key, Key::Named(NamedKey::Escape)) {
+    if is_escape_chord(&key, mods) {
         return end_session(engine, buf, ctx);
     }
     if one_shot_active(engine) {
@@ -405,7 +405,7 @@ pub(crate) fn handle_replace_key<B: TextBuffer, R: RegisterStore>(
     key: Key,
     mods: Modifiers,
 ) -> Vec<Effect> {
-    if matches!(key, Key::Named(NamedKey::Escape)) {
+    if is_escape_chord(&key, mods) {
         return end_session(engine, buf, ctx);
     }
     if one_shot_active(engine) {
@@ -419,6 +419,14 @@ pub(crate) fn handle_replace_key<B: TextBuffer, R: RegisterStore>(
         state.recorded.push((key.clone(), mods));
     }
     type_replace_key(engine, buf, ctx, key, mods)
+}
+
+/// `<Esc>`, or its other spellings `Ctrl-C`/`Ctrl-[` (`:h i_CTRL-\_CTRL-N`'s
+/// general shape) — every one of them ends an Insert/Replace session the
+/// same way.
+fn is_escape_chord(key: &Key, mods: Modifiers) -> bool {
+    matches!(key, Key::Named(NamedKey::Escape))
+        || (mods.ctrl && matches!(key, Key::Char('c' | '[')))
 }
 
 fn one_shot_active(engine: &VimEngine) -> bool {
@@ -562,6 +570,10 @@ fn type_insert_key<B: TextBuffer>(
         Key::Named(NamedKey::Enter) => newline(engine, buf, ctx),
         Key::Named(NamedKey::Tab) => insert_tab(engine, buf, ctx),
         Key::Char(c) if mods.ctrl => return ctrl_char(engine, buf, ctx, c),
+        // `Alt`/`Cmd` have no Insert-mode bindings of their own — held
+        // alongside a character, that character must not be typed as a
+        // literal either (`Cmd-S`/`Cmd-V` must not insert `s`/`v`).
+        Key::Char(_) if mods.alt || mods.cmd => {}
         Key::Char(c) => insert_literal(engine, buf, ctx, c),
         _ => {}
     }
@@ -1243,6 +1255,9 @@ fn type_replace_key<B: TextBuffer>(
         Key::Named(NamedKey::Enter) => replace_newline(engine, buf),
         Key::Named(NamedKey::Tab) => replace_char(engine, buf, '\t'),
         Key::Char(c) if mods.ctrl => return ctrl_char(engine, buf, ctx, c),
+        // `Alt`/`Cmd` have no Replace-mode bindings of their own — see
+        // `type_insert_key`'s own matching arm.
+        Key::Char(_) if mods.alt || mods.cmd => {}
         Key::Char(c) => replace_char(engine, buf, c),
         _ => {}
     }
@@ -1346,6 +1361,22 @@ mod tests {
     fn ctrl() -> Modifiers {
         Modifiers {
             ctrl: true,
+            ..Modifiers::default()
+        }
+    }
+
+    /// `Alt-` held alongside whichever [`Key::Char`] the test sends next.
+    fn alt() -> Modifiers {
+        Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        }
+    }
+
+    /// `Cmd-` held alongside whichever [`Key::Char`] the test sends next.
+    fn cmd() -> Modifiers {
+        Modifiers {
+            cmd: true,
             ..Modifiers::default()
         }
     }
@@ -1957,5 +1988,49 @@ mod tests {
         ctx: &HostContext,
     ) -> Vec<quadraui_text::Effect> {
         engine.handle_key(buf, ctx, Key::Named(NamedKey::Escape))
+    }
+
+    /// `ix<C-c>dd` — this issue's own Insert-mode regression row: `Ctrl-C`
+    /// ends the session the same way `<Esc>` does, so `dd` runs as a fresh
+    /// Normal-mode delete-line rather than `d`/`d` being typed as literal
+    /// characters into the still-open session.
+    #[test]
+    fn ctrl_c_ends_insert_so_dd_deletes_the_line_instead_of_typing_it() {
+        let mut buf = VecBuffer::from_text("ab\ncd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "ix");
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('c'), ctrl());
+        assert_eq!(engine.mode(), Mode::Normal);
+        keys(&mut engine, &mut buf, &ctx, "dd");
+        assert_eq!(buf.text(), "cd");
+    }
+
+    /// `Ctrl-[` is Escape's other spelling — same effect as `Ctrl-C` above.
+    #[test]
+    fn ctrl_bracket_also_ends_an_insert_session() {
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "i");
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('['), ctrl());
+        assert_eq!(engine.mode(), Mode::Normal);
+        assert_eq!(buf.text(), "ab");
+    }
+
+    /// `Cmd-S`/`Cmd-V`-style chords must never type a literal character —
+    /// neither `Alt` nor `Cmd` has an Insert-mode binding of their own.
+    #[test]
+    fn alt_and_cmd_chords_in_insert_mode_never_type_a_literal() {
+        for mods in [alt(), cmd()] {
+            let mut buf = VecBuffer::from_text("");
+            let ctx = HostContext::default();
+            let mut engine = VimEngine::new();
+            keys(&mut engine, &mut buf, &ctx, "i");
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('s'), mods);
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), mods);
+            assert_eq!(buf.text(), "", "{mods:?} must not type a literal character");
+            esc(&mut engine, &mut buf, &ctx);
+        }
     }
 }
