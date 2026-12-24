@@ -60,6 +60,8 @@
   "scripts": {
     "build": "napi build --platform --release",
     "build:debug": "napi build --platform",
+    "build:native": "node scripts/build_native.ts",
+    "build:native:debug": "node scripts/build_native.ts --debug",
     "artifacts": "napi artifacts",
     "build:dist": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && node -e \"require('fs').copyFileSync('js/wire.d.ts','dist/wire.d.ts')\"",
     "prepack": "npm run build:dist",

@@ -15,9 +15,14 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+### Added
+
+- `npm run build:native`/`npm run build:native:debug`: builds the addon with this platform's own native-window feature (`macos` on macOS, `win` on Windows) instead of the headless/TUI-only addon `npm run build`/`build:debug` produce by default. Anything after `--` is forwarded to `napi build`, e.g. `npm run build:native -- --features gtk-ext` on Linux once `libgtk-4-dev` is installed (#3747).
+
 ### Fixed
 
 - `Column`/`Row` accept `null`/`undefined` items again, matching `Renderable`'s documented type: `Column([cond ? Text("x") : null])` no longer throws `TypeMismatchError: children[0] must be an object` -- the two constructors now drop a walked array's `null`/`undefined` slots before building the wire instead of forwarding them as-is (#3674).
+- `startNative`'s `NoNativeBackendError` on a from-source build with no native feature now names the exact feature and command to fix it on macOS/Windows (`npm run build:native`, or `--features macos`/`--features win` directly) instead of a generic "built with the gtk, macos, or win feature" message (#3747).
 
 ## [0.24.0] - 2026-12-23
 ### Added

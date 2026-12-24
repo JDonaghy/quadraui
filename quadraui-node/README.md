@@ -40,6 +40,22 @@ via `rustup`) on `PATH`; everything else it needs (`@napi-rs/cli`,
 `typescript`, …) comes from `npm install`. Use `npm run build:debug`
 instead for a faster, unoptimized build while iterating locally.
 
+`npm run build`/`npm run build:debug` enable none of the `gtk`/`macos`/`win`
+Cargo features, so the addon they produce is headless/TUI-only — `startNative`
+raises `NoNativeBackendError` even on a machine that could open a real window.
+Use `npm run build:native` (or `npm run build:native:debug`) instead to get
+one: it adds `--features macos` on macOS and `--features win` on Windows
+automatically. Linux has no default — GTK (`gtk-ext`) needs `libgtk-4-dev`
+>= 4.10 installed first, so opt in explicitly once it is:
+
+```bash
+npm run build:native -- --features gtk-ext
+```
+
+Anything after `--` is forwarded straight to `napi build`, letting it
+override the feature `build:native` would otherwise pick, or add a
+`--target` for cross-compiling.
+
 ## Run
 
 The examples live in this repo's `examples/` directory, which is not part of
@@ -93,15 +109,20 @@ For example, both `quadraui` crate `0.10.1` and `0.10.3` pair with any
 `npm install @quadraui/node` installs one of three prebuilt native addons as
 an optional dependency, matching the installing machine's platform:
 
-- **macOS (arm64)** — `@quadraui/node-darwin-arm64`
-- **Linux (x86_64, glibc)** — `@quadraui/node-linux-x64-gnu`
-- **Windows (x86_64)** — `@quadraui/node-win32-x64-msvc`
+- **macOS (arm64)** — `@quadraui/node-darwin-arm64`, built with the `macos`
+  feature — `startNative` opens a real AppKit window.
+- **Linux (x86_64, glibc)** — `@quadraui/node-linux-x64-gnu`, carrying both a
+  GTK-enabled addon and a GTK-free one; `js/index.ts`'s loader tries the GTK
+  build first and falls back to the GTK-free one if it fails to load (no
+  `libgtk-4.so.1`, or a GTK older than 4.10) — see that file's own doc.
+- **Windows (x86_64)** — `@quadraui/node-win32-x64-msvc`, built with the `win`
+  feature — `startNative` opens a real Direct2D/DirectWrite window.
 
-All three are headless/TUI builds — `startNative` raises `NoNativeBackendError`
-rather than opening a real window on any of them, the same as building from
-source with no native-window feature enabled. A different platform (Linux
-arm64, musl, macOS x86_64, Windows arm64, etc.) has no prebuilt binary;
-`npm install` still succeeds
+`QuiApp.nativeBackend()` reports which of `gtk`/`macos`/`win` the addon
+actually loaded with, or `null` on the GTK-free Linux fallback (or any
+from-source build with none of those features — see *From source* above).
+A different platform (Linux arm64, musl, macOS x86_64, Windows arm64, etc.)
+has no prebuilt binary; `npm install` still succeeds
 there (optional dependencies that don't match the install platform are
 silently skipped) but the generated loader then fails at runtime with
 "Failed to load native binding" — see *Install > From source* above.

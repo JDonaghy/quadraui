@@ -56,6 +56,33 @@ test(
   },
 );
 
+// On macOS/Windows the message names the exact feature this host could
+// build with (`macos`/`win`) and the `build:native` script that passes
+// it, rather than the generic three-feature list every other platform's
+// message still uses -- see `src/lib.rs`'s `start_native`'s own doc.
+test(
+  "NoNativeBackendError names the macos/win feature and build:native on macOS/Windows",
+  {
+    skip:
+      (nativeBackend !== null && `built with the ${nativeBackend} native feature`) ||
+      (process.platform !== "darwin" &&
+        process.platform !== "win32" &&
+        `not darwin/win32 (${process.platform})`),
+  },
+  () => {
+    const app = new QuiApp(10, 5);
+    const expectedFeature = process.platform === "darwin" ? "macos" : "win";
+    try {
+      app.startNative();
+      assert.fail("startNative did not raise");
+    } catch (err) {
+      assert.ok(err instanceof NoNativeBackendError);
+      assert.match((err as Error).message, /build:native/);
+      assert.match((err as Error).message, new RegExp(`\\b${expectedFeature}\\b`));
+    }
+  },
+);
+
 const indexPath = require.resolve("@quadraui/node");
 
 test(
