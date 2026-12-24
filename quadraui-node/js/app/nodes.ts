@@ -350,6 +350,17 @@ export interface ColumnOptions extends LayoutOptions {
 }
 
 /**
+ * Drops the `null`/`undefined` slots a walked items array carries for each
+ * `null`/`undefined` {@link Renderable} entry -- `Column`/`Row` take
+ * `Renderable[]`, which permits those, so `cond ? Text("x") : null` is a
+ * valid item and must not reach the wire as a hole the Rust decoder then
+ * rejects for not being an object.
+ */
+function compactChildren(items: unknown[]): unknown[] {
+  return items.filter((item) => item !== null && item !== undefined);
+}
+
+/**
  * A vertical stack. Unaddressable on the wire (`LayoutColumnNode` has no
  * `id` of its own), so it never takes callbacks. `items` is a plain array
  * rather than Python's variadic `*items` -- the idiomatic TS shape here,
@@ -360,7 +371,7 @@ export function Column(items: Renderable[], options: ColumnOptions = {}): Node {
   const { padding, margin, gap } = options;
 
   function build(_nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
-    const wire: Record<string, unknown> = { column: children.items };
+    const wire: Record<string, unknown> = { column: compactChildren(children.items as unknown[]) };
     if (padding !== undefined) wire.padding = padding;
     if (margin !== undefined) wire.margin = margin;
     if (gap !== undefined) wire.gap = gap;
@@ -381,7 +392,7 @@ export function Row(items: Renderable[], options: RowOptions = {}): Node {
   const { padding, margin, gap } = options;
 
   function build(_nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
-    const wire: Record<string, unknown> = { row: children.items };
+    const wire: Record<string, unknown> = { row: compactChildren(children.items as unknown[]) };
     if (padding !== undefined) wire.padding = padding;
     if (margin !== undefined) wire.margin = margin;
     if (gap !== undefined) wire.gap = gap;

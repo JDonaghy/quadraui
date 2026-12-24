@@ -1572,6 +1572,17 @@ pub const GROUP_CHROME_PX: f32 = 2.0;
 /// width reserved and the width painted into never disagree.
 pub const MENU_BUTTON_CARET_PX: f32 = 16.0;
 
+/// Fixed inset (px/DIPs) between a spec-backed [`ToolbarButton::Action`]'s
+/// slot edge and the pill `native_surface_paint::paint` actually fills —
+/// `native_surface_paint::pill_rect`'s own `PILL_FILL_MARGIN_PX`, hoisted
+/// here (ungated, unlike that `gtk`/`win`/`macos`-only module) so
+/// [`measure_button`] can count it too. A spec-backed action paints its
+/// content centred inside that shrunken pill, not the bare slot, so
+/// without this inset the slot's own `ACTION_H_PAD` clearance on each
+/// side shrinks by this margin once the pill is drawn — see
+/// [`measure_button`]'s own doc.
+pub(crate) const PILL_FILL_MARGIN_PX: f32 = 2.0;
+
 /// Format an `Action`'s rendered text: `"{icon} {label} ({hint})"`, with
 /// the icon and/or key-hint sections dropped when absent.
 ///
@@ -1626,16 +1637,30 @@ pub fn valign_offset_y(
 /// format with icon-only compaction and double-width-glyph awareness
 /// follows a different formula, in [`cell_item_width`].
 ///
-/// Measures only [`ToolbarButton::Action::label`]/`icon`/`key_hint` —
-/// it does not know about `spec`. A `spec`-backed action paints through
-/// `button::native_surface_paint::paint`, whose own content inset
-/// floors at `ButtonMetrics::resolve(style).padding_x`
-/// (`Style::default().padding` here); that happens to match this
-/// function's `ACTION_H_PAD` when `spec.label == label` and the spec
-/// carries no icon. A spec with an icon, or a label that differs from
-/// this action's own `label`, is sized by this function as if it were
-/// the plain label/icon/key_hint, so its painted content can clip
-/// against that narrower slot.
+/// A `spec`-backed [`ToolbarButton::Action`] (`spec: Some(..)`) is
+/// measured from that spec's own content —
+/// [`crate::primitives::button::ButtonSpec::content_width`]'s
+/// icon-glyph-plus-gap-plus-label total — plus [`ACTION_H_PAD`] on both
+/// sides for the button's own horizontal padding
+/// (`ButtonMetrics::resolve(style).padding_x` == `Style::default().padding`,
+/// which happens to match `ACTION_H_PAD`), plus [`PILL_FILL_MARGIN_PX`] on
+/// both sides again. That second inset matters because
+/// `button::native_surface_paint::paint` does not centre the spec's
+/// content inside this function's own slot — it centres inside the
+/// *pill*, the slot shrunk by `PILL_FILL_MARGIN_PX` on every edge
+/// (`native_surface_paint::pill_rect`). Leaving that shrink uncounted
+/// here would mean the slot's `ACTION_H_PAD` clearance shows up as only
+/// `ACTION_H_PAD - PILL_FILL_MARGIN_PX` once the pill is drawn, with
+/// `button_padding` at its default of `0`: the (rect.width - content_w) / 2
+/// gap the pill actually has left falls below `padding_x`'s floor, so the
+/// paint-side centring clamps asymmetrically instead of landing on an
+/// exact, equal clearance. Counting `PILL_FILL_MARGIN_PX` here keeps the
+/// pill exactly `ACTION_H_PAD` (plus any `button_padding`) wider than the
+/// content on both sides, so the slot keeps the same clearance on both
+/// sides with or without an icon, at any `button_padding >= 0`. A plain
+/// (`spec: None`) action keeps measuring its own `label`/`icon`/
+/// `key_hint` fields, unchanged — it paints centred on the bare slot
+/// `item`, never the shrunken pill, so it needs no such inset.
 pub fn measure_button(
     measure: &dyn crate::primitives::layout_metrics::TextMeasure,
     btn: &ToolbarButton,
@@ -1645,8 +1670,14 @@ pub fn measure_button(
             label,
             icon,
             key_hint,
+            spec,
             ..
         } => {
+            if let Some(spec) = spec {
+                return spec.content_width(measure)
+                    + 2.0 * ACTION_H_PAD
+                    + 2.0 * PILL_FILL_MARGIN_PX;
+            }
             let text = action_text(label, icon.as_deref(), key_hint.as_deref());
             measure.width_of(&text) + 2.0 * ACTION_H_PAD
         }
@@ -2832,7 +2863,7 @@ pub(crate) mod native_surface_paint {
     use super::{
         action_text, overflow_indicator_button, valign_offset_y, GroupChildBounds, Toolbar,
         ToolbarButton, ToolbarItemKind, ToolbarLayout, ToolbarPaintOptions, ToolbarRailStyle,
-        ToolbarVAlign,
+        ToolbarVAlign, PILL_FILL_MARGIN_PX,
     };
     use crate::backend::PressableVisual;
     use crate::event::{Point, Rect};
@@ -2846,13 +2877,12 @@ pub(crate) mod native_surface_paint {
     /// shared by every backend (see module doc).
     const CORNER_RADIUS: f32 = 4.0;
 
-    /// Fixed inset (px/DIPs) between an `item` slot's edge and its
-    /// painted highlight pill — the same margin regardless of
-    /// [`Toolbar::button_padding`], which instead grows the slot itself
-    /// ([`measure_button_slot`]'s own doc) so a bigger `button_padding`
-    /// widens/heightens the pill rather than shrinking it toward the
-    /// text.
-    const PILL_FILL_MARGIN_PX: f32 = 2.0;
+    // `PILL_FILL_MARGIN_PX` (the fixed inset between an `item` slot's
+    // edge and its painted highlight pill — the same margin regardless
+    // of `Toolbar::button_padding`, which instead grows the slot itself
+    // per `measure_button_slot`'s own doc) lives on `super`, ungated,
+    // so `measure_button` can count it for a spec-backed `Action`'s pill
+    // inset too — see its own doc.
     const PILL_RING_MARGIN_PX: f32 = 1.5;
 
     /// Resolve the highlight-pill rect for an `Action`/`MenuButton` slot:
@@ -4665,6 +4695,96 @@ pub(crate) mod native_surface_paint {
                 );
             }
         }
+
+        /// A spec-backed `Action`'s slot, measured through the real
+        /// `measure_button_slot` formula (not a fixed stand-in width,
+        /// which would hide an undercount), keeps equal left/right
+        /// clearance between its icon+label content and the pill it
+        /// paints into, with `button_padding` left at its `0.0` default.
+        /// An undercounted slot leaves the pill narrower than the
+        /// slot's own `ACTION_H_PAD` clearance promises, so
+        /// `button::native_surface_paint::paint`'s content-centring
+        /// floor (`metrics.padding_x`) clamps one side and not the
+        /// other.
+        #[test]
+        fn spec_backed_action_keeps_equal_pill_clearance_at_default_button_padding() {
+            struct SurfaceMeasure<'a>(&'a RecordingSurface);
+            impl crate::primitives::layout_metrics::TextMeasure for SurfaceMeasure<'_> {
+                fn width_of(&self, text: &str) -> f32 {
+                    self.0.surface_measure_text(text).0
+                }
+            }
+
+            let mut spec = crate::primitives::button::ButtonSpec::new("Run");
+            spec.variant = crate::primitives::button::ButtonVariant::Primary;
+            spec.icon = Some(crate::types::Icon::new("I", "I"));
+            let action = ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("tb:a"),
+                label: "Run".to_string(),
+                icon: None,
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            };
+            let bar = Toolbar {
+                id: WidgetId::new("tb"),
+                buttons: vec![action],
+                bg: None,
+                button_padding: 0.0,
+                ..Default::default()
+            };
+            let mut surface = RecordingSurface::default();
+            let layout = {
+                let measure = SurfaceMeasure(&surface);
+                bar.layout(0.0, 0.0, 200.0, 40.0, |btn| {
+                    ToolbarItemMeasure::new(crate::primitives::toolbar::measure_button_slot(
+                        &measure,
+                        btn,
+                        bar.button_padding,
+                    ))
+                })
+            };
+
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &Theme::default(),
+                &Style::default(),
+                None,
+                None,
+                ToolbarPaintOptions::default(),
+            );
+
+            // fills[0] is the bar's own background; fills[1] is the
+            // spec-backed action's own pill (`pill_rect`'s output), the
+            // same rect `button::native_surface_paint::paint` centres its
+            // icon/label content within.
+            let pill = surface.fills[1].0;
+            assert!(
+                !surface.text_runs.is_empty(),
+                "expected the icon and label text runs to have painted"
+            );
+            let left_clearance = surface
+                .text_runs
+                .iter()
+                .map(|(rect, _, _)| rect.x - pill.x)
+                .fold(f32::INFINITY, f32::min);
+            let right_clearance = surface
+                .text_runs
+                .iter()
+                .map(|(rect, _, _)| (pill.x + pill.width) - (rect.x + rect.width))
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                (left_clearance - right_clearance).abs() < 0.01,
+                "icon/label runs {:?} must sit with equal clearance from the \
+                 pill {pill:?}'s left ({left_clearance}) and right \
+                 ({right_clearance}) edges, not lopsided",
+                surface.text_runs,
+            );
+        }
     }
 }
 
@@ -5352,6 +5472,50 @@ mod tests {
         let padded = measure_button_slot(&FakeMeasure, &btn, 5.0);
         assert_eq!(plain, 12.0 + 2.0 * ACTION_H_PAD);
         assert_eq!(padded, plain + 2.0 * 5.0);
+    }
+
+    /// A `spec`-backed `Action` measures from the spec's own label/icon/
+    /// gap, not the action's plain `label`/`icon` fields — `spec.label`
+    /// deliberately differs from `label` and carries an icon the action's
+    /// own `icon` field doesn't, so a result that matched the plain
+    /// fields instead of the spec would prove this test is measuring the
+    /// wrong thing.
+    #[test]
+    fn measure_button_action_with_spec_measures_spec_icon_and_label() {
+        let spec_label = "Run"; // 3 chars * 6.0 = 18.0
+        let icon = "\u{f40a}"; // a codicon glyph, 1 char * 6.0 = 6.0
+        let btn = ToolbarButton::Action {
+            id: WidgetId::new("run"),
+            label: "x".into(),
+            icon: None,
+            key_hint: None,
+            enabled: true,
+            is_active: false,
+            tooltip: String::new(),
+            spec: Some(crate::ButtonSpec {
+                variant: crate::ButtonVariant::Primary,
+                icon: Some(crate::types::Icon::new(icon, icon)),
+                ..crate::ButtonSpec::new(spec_label)
+            }),
+        };
+        let w = measure_button(&FakeMeasure, &btn);
+        // icon_w (6.0) + icon_gap (default) + label_w (18.0)
+        // + 2 * ACTION_H_PAD + 2 * PILL_FILL_MARGIN_PX.
+        let spec = btn.resolved_button_spec().unwrap();
+        let expected_content = 6.0 + spec.icon_gap + 18.0;
+        assert_eq!(
+            w,
+            expected_content + 2.0 * ACTION_H_PAD + 2.0 * PILL_FILL_MARGIN_PX
+        );
+        // Wider than the plain label/icon/key_hint reading would give —
+        // a narrower result here would leave the spec's icon unaccounted
+        // for and clip against the pill's edge once painted.
+        let plain = mk_action("run", "x", true);
+        let plain_w = measure_button(&FakeMeasure, &plain);
+        assert!(
+            w > plain_w,
+            "spec-aware measure ({w}) must exceed the plain-field measure ({plain_w})"
+        );
     }
 
     /// A `Group`'s own children deliberately keep painting edge-to-edge

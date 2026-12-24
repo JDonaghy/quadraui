@@ -15,6 +15,9 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+### Fixed
+
+- `Column`/`Row` accept `null`/`undefined` items again, matching `Renderable`'s documented type: `Column([cond ? Text("x") : null])` no longer throws `TypeMismatchError: children[0] must be an object` -- the two constructors now drop a walked array's `null`/`undefined` slots before building the wire instead of forwarding them as-is (#3674).
 
 ## [0.24.0] - 2026-12-23
 ### Added

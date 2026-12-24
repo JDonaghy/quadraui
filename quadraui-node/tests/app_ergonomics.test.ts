@@ -254,6 +254,16 @@ test("Column children share space equally by default", () => {
   assert.equal(rowOf(app.screen(), "bottom"), 4);
 });
 
+test("Column accepts null/undefined children, as its Renderable[] item type allows", () => {
+  const h = harness(new App(20, 4, { view: () => Column([null, Text("kept"), undefined]) }));
+  assert.ok(h.contains("kept"));
+});
+
+test("Row accepts null/undefined children, as its Renderable[] item type allows", () => {
+  const h = harness(new App(20, 4, { view: () => Row([undefined, Text("kept"), null]) }));
+  assert.ok(h.contains("kept"));
+});
+
 test("a fixed size child takes exactly that many pixels", () => {
   const app = new App(20, 8, { view: () => Column([TextDisplay([line("top")], { size: 32 }), TextDisplay([line("bottom")])]) });
   assert.equal(rowOf(app.screen(), "bottom"), 2);

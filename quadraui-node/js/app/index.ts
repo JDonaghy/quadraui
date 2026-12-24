@@ -104,8 +104,8 @@ setNativeAppFactory({
   nativeInputPollMs: NATIVE_INPUT_POLL_MS,
 });
 
-export { App, ShellApp, WIRE_VERSION, keyName } from "./runtime";
-export type { ShellOptions } from "./runtime";
+export { App, ShellApp, WIRE_VERSION, keyName, keyInfo } from "./runtime";
+export type { ShellOptions, KeyInfo, KeyModifiers } from "./runtime";
 export { Component } from "./component";
 export { defineWidget } from "./widget";
 export { CodeEditor, Document } from "./codeEditor";
