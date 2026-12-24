@@ -52,9 +52,13 @@ automatically. Linux has no default — GTK (`gtk-ext`) needs `libgtk-4-dev`
 npm run build:native -- --features gtk-ext
 ```
 
-Anything after `--` is forwarded straight to `napi build`, letting it
-override the feature `build:native` would otherwise pick, or add a
-`--target` for cross-compiling.
+Anything after `--` is forwarded straight to `napi build`, for example to
+add a `--target` for cross-compiling. If what you pass includes your own
+`--features`/`-F`/`--all-features`, `build:native` leaves its own platform
+feature out entirely rather than adding it — `napi build` passes every
+`--features` occurrence through to cargo instead of keeping only the last
+one, so both would otherwise land together (e.g. `macos` *and* `gtk` on
+macOS) instead of your choice replacing the default.
 
 ## Run
 

@@ -14,25 +14,52 @@
 // platform -> feature table this reads (`macos` on `darwin`, `win` on
 // `win32`); any extra argument after `--` (e.g. `-- --features gtk-ext`
 // once Linux's own GTK dev headers are installed, or a cross-compile
-// `--target`) is forwarded to `napi build` verbatim, after the feature
-// flag this script already added -- napi-rs's own CLI takes the last
-// `--features` it sees, so a caller that wants a different feature than
-// this platform's default passes its own and it wins.
+// `--target`) is forwarded to `napi build` verbatim. `@napi-rs/cli`
+// declares `--features`/`-F` as an array option and passes every
+// occurrence through to cargo, so a second `--features` does not replace
+// the first one -- it adds to it. This script therefore skips adding its
+// own platform feature whenever the caller already passed `--features`,
+// `-F` or `--all-features`, so the caller's choice is the only one cargo
+// sees instead of being combined with this platform's default.
 const { spawnSync } = require("node:child_process");
 const { nativeFeatureForPlatform } = require("./native_feature.ts");
 
-function main(argv: string[]): number {
+function hasFeaturesOverride(args: string[]): boolean {
+  return args.some(
+    (arg) =>
+      arg === "--features" ||
+      arg === "-F" ||
+      arg.startsWith("--features=") ||
+      arg.startsWith("-F=") ||
+      arg === "--all-features",
+  );
+}
+
+// Pure assembly of the `napi build` argv, split out from `main` so the
+// debug/release, feature-injection and override rules are unit-testable
+// without spawning `napi`. `warn` receives the no-default-feature message
+// instead of calling `console.warn` directly, so a test can assert on it.
+function buildArgs(
+  argv: string[],
+  platform: NodeJS.Platform,
+  warn: (message: string) => void = console.warn,
+): string[] {
   const debug = argv.includes("--debug");
   const extra = argv.filter((arg) => arg !== "--debug");
-  const feature = nativeFeatureForPlatform(process.platform);
+  const feature = nativeFeatureForPlatform(platform);
+  const callerOverridesFeatures = hasFeaturesOverride(extra);
 
   const args = ["build", "--platform"];
   if (!debug) args.push("--release");
-  if (feature) {
+  if (callerOverridesFeatures) {
+    // Caller already named its own `--features`/`-F`/`--all-features`;
+    // adding this platform's feature too would not replace it, it would
+    // combine with it, so leave it out entirely.
+  } else if (feature) {
     args.push("--features", feature);
   } else {
-    console.warn(
-      `build:native: no default native feature for ${process.platform} -- this build will ` +
+    warn(
+      `build:native: no default native feature for ${platform} -- this build will ` +
         "stay headless/TUI-only unless you pass one yourself, e.g.\n" +
         "  npm run build:native -- --features gtk-ext\n" +
         "(needs libgtk-4-dev >= 4.10 and, to actually open a window, a display). " +
@@ -40,6 +67,11 @@ function main(argv: string[]): number {
     );
   }
   args.push(...extra);
+  return args;
+}
+
+function main(argv: string[]): number {
+  const args = buildArgs(argv, process.platform);
 
   // `npm run build`/`npm run build:debug` invoke `napi` directly (no
   // `npx`) for the same reason -- an `npm run` script's PATH already has
@@ -59,4 +91,4 @@ if (require.main === module) {
   process.exit(main(process.argv.slice(2)));
 }
 
-module.exports = { main };
+module.exports = { main, buildArgs, hasFeaturesOverride };
