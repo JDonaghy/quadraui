@@ -25,7 +25,7 @@ use quadraui_text::{
 };
 
 use crate::digraphs;
-use crate::engine::{HostContext, Mode, VimEngine};
+use crate::engine::{self, HostContext, Mode, VimEngine};
 use crate::motion;
 
 // ---------------------------------------------------------------------
@@ -421,8 +421,8 @@ pub(crate) fn handle_replace_key<B: TextBuffer, R: RegisterStore>(
     type_replace_key(engine, buf, ctx, key, mods)
 }
 
-/// `<Esc>`, or its other spellings `Ctrl-C`/`Ctrl-[` (`:h i_CTRL-\_CTRL-N`'s
-/// general shape) — every one of them ends an Insert/Replace session the
+/// `<Esc>`, or its other spellings `Ctrl-C` (`:h i_CTRL-C`) and `Ctrl-[`
+/// (`:h i_CTRL-[`) — every one of them ends an Insert/Replace session the
 /// same way.
 fn is_escape_chord(key: &Key, mods: Modifiers) -> bool {
     matches!(key, Key::Named(NamedKey::Escape))
@@ -569,11 +569,19 @@ fn type_insert_key<B: TextBuffer>(
         Key::Named(NamedKey::Delete) => delete_forward_char(engine, buf),
         Key::Named(NamedKey::Enter) => newline(engine, buf, ctx),
         Key::Named(NamedKey::Tab) => insert_tab(engine, buf, ctx),
-        Key::Char(c) if mods.ctrl => return ctrl_char(engine, buf, ctx, c),
+        // Windows AltGr reaches here as `Ctrl`+`Alt` together
+        // (`engine::is_composed_text`'s own doc) — excluded so its composed
+        // character (an umlaut, `{`, `@`, …) falls through to the literal
+        // arm below instead of `ctrl_char`'s own Ctrl-bound verbs.
+        Key::Char(c) if mods.ctrl && !engine::is_composed_text(&key, mods) => {
+            return ctrl_char(engine, buf, ctx, c)
+        }
         // `Alt`/`Cmd` have no Insert-mode bindings of their own — held
         // alongside a character, that character must not be typed as a
-        // literal either (`Cmd-S`/`Cmd-V` must not insert `s`/`v`).
-        Key::Char(_) if mods.alt || mods.cmd => {}
+        // literal either (`Cmd-S`/`Cmd-V` must not insert `s`/`v`) — unless
+        // it's macOS Option composing a printable character of its own
+        // (`engine::is_composed_text`), which must still type normally.
+        Key::Char(_) if engine::is_unbound_chord(&key, mods) => {}
         Key::Char(c) => insert_literal(engine, buf, ctx, c),
         _ => {}
     }
@@ -1254,10 +1262,12 @@ fn type_replace_key<B: TextBuffer>(
         Key::Named(NamedKey::Delete) => delete_forward_char(engine, buf),
         Key::Named(NamedKey::Enter) => replace_newline(engine, buf),
         Key::Named(NamedKey::Tab) => replace_char(engine, buf, '\t'),
-        Key::Char(c) if mods.ctrl => return ctrl_char(engine, buf, ctx, c),
+        Key::Char(c) if mods.ctrl && !engine::is_composed_text(&key, mods) => {
+            return ctrl_char(engine, buf, ctx, c)
+        }
         // `Alt`/`Cmd` have no Replace-mode bindings of their own — see
         // `type_insert_key`'s own matching arm.
-        Key::Char(_) if mods.alt || mods.cmd => {}
+        Key::Char(_) if engine::is_unbound_chord(&key, mods) => {}
         Key::Char(c) => replace_char(engine, buf, c),
         _ => {}
     }
@@ -2030,6 +2040,50 @@ mod tests {
             engine.handle_key_mod(&mut buf, &ctx, Key::Char('s'), mods);
             engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), mods);
             assert_eq!(buf.text(), "", "{mods:?} must not type a literal character");
+            esc(&mut engine, &mut buf, &ctx);
+        }
+    }
+
+    /// macOS Option composing a printable character (`alt` set, no `cmd`)
+    /// and Windows AltGr composing one (`ctrl`+`alt` together) must still
+    /// type as a literal in Insert *and* Replace mode — only `Cmd`, and
+    /// `Alt`/`Ctrl`-`Alt` held with an ASCII letter, have no binding and
+    /// are swallowed instead (`alt_and_cmd_chords_in_insert_mode_never_type_a_literal`
+    /// above covers that half).
+    #[test]
+    fn alt_composed_punctuation_still_types_in_insert_and_replace_mode() {
+        let composed = [
+            alt(),
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::default()
+            },
+        ];
+        for mods in composed {
+            let mut buf = VecBuffer::from_text("");
+            let ctx = HostContext::default();
+            let mut engine = VimEngine::new();
+            keys(&mut engine, &mut buf, &ctx, "i");
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('{'), mods);
+            assert_eq!(
+                buf.text(),
+                "{",
+                "{mods:?}+'{{' must type a literal character"
+            );
+            esc(&mut engine, &mut buf, &ctx);
+        }
+        for mods in composed {
+            let mut buf = VecBuffer::from_text("x");
+            let ctx = HostContext::default();
+            let mut engine = VimEngine::new();
+            engine.handle_key(&mut buf, &ctx, Key::Char('R'));
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('{'), mods);
+            assert_eq!(
+                buf.text(),
+                "{",
+                "{mods:?}+'{{' must overwrite as a literal character in Replace mode"
+            );
             esc(&mut engine, &mut buf, &ctx);
         }
     }

@@ -62,6 +62,15 @@ pub(crate) enum Op {
     /// `=` — host-owned reindent; emits `Effect::HostCommand` and makes no
     /// buffer edit of its own (`crate::operator_shift_join`).
     HostIndent,
+    /// `gq`/`gw`/`zf` — real Vim operators this crate doesn't implement.
+    /// Parses and discards a motion/text-object argument the same shape
+    /// every other operator here does, through the exact same dispatch and
+    /// range primitives, but neither edits the buffer nor touches a
+    /// register — so an unimplemented operator's full argument is consumed
+    /// cleanly (`gqap` must not leave `a`/`p` to run as unrelated fresh
+    /// commands) instead of swallowing a single key and leaving the rest
+    /// of the argument to run free.
+    Discard,
 }
 
 impl Op {
@@ -77,6 +86,10 @@ impl Op {
             Op::ShiftLeft => '<',
             Op::ShiftRight => '>',
             Op::HostIndent => '=',
+            // Never actually typed, so `{op}{op-key}`'s doubled-form check
+            // (`c == pending.op.key()`) never fires for an operator this
+            // crate doesn't otherwise know how to double.
+            Op::Discard => '\0',
         }
     }
 
@@ -313,6 +326,9 @@ pub(crate) fn apply_charwise<B: TextBuffer, R: RegisterStore>(
         Op::CaseToggle | Op::CaseLower | Op::CaseUpper | Op::Rot13 => {
             crate::operator_case::apply_case_charwise(engine, buf, pending.op, range, &text)
         }
+        // Parses the same range every other operator here does, but edits
+        // nothing — see [`Op::Discard`]'s own doc.
+        Op::Discard => Vec::new(),
         Op::ShiftLeft | Op::ShiftRight | Op::HostIndent => {
             unreachable!("Op::always_linewise redirects to apply_linewise before this match")
         }
@@ -393,6 +409,8 @@ pub(crate) fn apply_linewise<B: TextBuffer, R: RegisterStore>(
             1,
         ),
         Op::HostIndent => crate::operator_shift_join::host_indent(start_line, end_line),
+        // See the charwise match's own `Op::Discard` arm above.
+        Op::Discard => Vec::new(),
     }
 }
 

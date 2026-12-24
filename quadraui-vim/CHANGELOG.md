@@ -27,14 +27,22 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   delete text or enter Insert (`vj<C-d>` now scrolls instead of deleting
   the selection; `v<C-c>` now leaves Visual instead of deleting and
   entering Insert; `<C-s>` in Normal mode is now a no-op instead of
-  deleting a character and entering Insert). An unrecognised operator
-  motion or `g`/`z` command now cancels its whole chord, including the
-  argument of an `f`/`F`/`t`/`T`/`r`/`` ` ``/`'`/`"`/`m`/`q`/`@`-shaped
-  key, instead of leaving that argument to run as an unrelated fresh
-  command (`` d`a ``, `zfjdd`). `Ctrl-C` and `Ctrl-[` are now bound as
-  `Escape` in Insert, Replace and Visual mode. Visual mode now binds the
-  scroll keys `Ctrl-D`/`Ctrl-U`/`Ctrl-F`/`Ctrl-B`/`Ctrl-E`/`Ctrl-Y` and
-  `H`/`M`/`L` (#3768).
+  deleting a character and entering Insert) — a macOS Option- or Windows
+  AltGr-composed printable character (an umlaut, `{`, `@`, …) still types
+  or moves normally, since it is typed text rather than a chord. The same
+  guard now also covers every Normal-mode pending state waiting on its own
+  next key (`r`, `` ` ``/`'`, `m`, `q`, `"`), so `r<C-c>`/`vr<C-d>` cancel
+  instead of replacing. An unrecognised operator motion or `g`/`z` command
+  now cancels its whole chord, including the argument of an
+  `f`/`F`/`t`/`T`/`r`/`` ` ``/`'`/`"`/`m`/`q`/`@`-shaped key, instead of
+  leaving that argument to run as an unrelated fresh command (`` d`a ``);
+  an unimplemented operator-shaped `g`/`z` command (`gq`, `gw`, `zf`) now
+  parses and discards its full motion/text-object argument the same way
+  `d`/`y`/`c` do, instead of swallowing only one key (`gqap`, `gwap`,
+  `zfjdd`). `Ctrl-C` and `Ctrl-[` are now bound as `Escape` in Insert,
+  Replace and Visual mode. Visual mode now binds the scroll keys
+  `Ctrl-D`/`Ctrl-U`/`Ctrl-F`/`Ctrl-B`/`Ctrl-E`/`Ctrl-Y` and `H`/`M`/`L`
+  (#3768).
 
 ## [0.1.2] - 2026-12-23
 
