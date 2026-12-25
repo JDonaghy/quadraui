@@ -1293,6 +1293,7 @@ impl TabBar {
     {
         self.layout_at(
             self.scroll_offset,
+            false,
             bar_width,
             bar_height,
             scroll_arrow_width,
@@ -1304,9 +1305,17 @@ impl TabBar {
     /// [`Self::layout`] with `scroll_offset` standing in for
     /// [`Self::scroll_offset`], so a caller that resolves its own offset
     /// lays the bar out from it without cloning the descriptor.
+    ///
+    /// `keep_offset` applies only when scroll arrows are reserved: when
+    /// `true`, an overflowing strip starts at `scroll_offset` as long as
+    /// the active tab is visible from there, and falls back to
+    /// [`Self::fit_active_scroll_offset`] only when it is not. When
+    /// `false`, the arrow path always re-fits from the active tab.
+    #[allow(clippy::too_many_arguments)]
     fn layout_at<F1, F2>(
         &self,
         scroll_offset: usize,
+        keep_offset: bool,
         bar_width: f32,
         bar_height: f32,
         scroll_arrow_width: f32,
@@ -1348,47 +1357,55 @@ impl TabBar {
         let tab_area_no_scroll = (bar_width - right_area_width).max(0.0);
         let active_idx = self.tabs.iter().position(|t| t.is_active).unwrap_or(0);
 
-        let (resolved_scroll_offset, tab_start_x, tab_end_x, needs_left, needs_right) =
-            if self.tabs.is_empty() {
-                (0usize, 0.0, tab_area_no_scroll, false, false)
-            } else if total_tab_width <= tab_area_no_scroll + f32::EPSILON {
-                // Everything fits — no scroll, no arrows.
-                (0usize, 0.0, tab_area_no_scroll, false, false)
-            } else if scroll_arrow_width <= 0.0 {
-                // Scroll arrows disabled: the **caller** owns scroll
-                // (e.g. vimcode's TUI computes a scroll offset via
-                // `Engine::ensure_active_tab_visible` and stores it
-                // on `bar.scroll_offset`). Honour that value so the
-                // active tab actually appears, instead of clipping
-                // from index 0 and dropping it. Clamp to a valid
-                // index so callers can't push out-of-range values.
-                let offset = scroll_offset.min(self.tabs.len().saturating_sub(1));
-                (offset, 0.0, tab_area_no_scroll, false, false)
+        let (resolved_scroll_offset, tab_start_x, tab_end_x, needs_left, needs_right) = if self
+            .tabs
+            .is_empty()
+        {
+            (0usize, 0.0, tab_area_no_scroll, false, false)
+        } else if total_tab_width <= tab_area_no_scroll + f32::EPSILON {
+            // Everything fits — no scroll, no arrows.
+            (0usize, 0.0, tab_area_no_scroll, false, false)
+        } else if scroll_arrow_width <= 0.0 {
+            // Scroll arrows disabled: the **caller** owns scroll
+            // (e.g. vimcode's TUI computes a scroll offset via
+            // `Engine::ensure_active_tab_visible` and stores it
+            // on `bar.scroll_offset`). Honour that value so the
+            // active tab actually appears, instead of clipping
+            // from index 0 and dropping it. Clamp to a valid
+            // index so callers can't push out-of-range values.
+            let offset = scroll_offset.min(self.tabs.len().saturating_sub(1));
+            (offset, 0.0, tab_area_no_scroll, false, false)
+        } else {
+            // Need scroll arrows. Reserve space for two; even if only one
+            // ends up shown, the reserved width keeps `fit_active_scroll_offset`
+            // honest.
+            let tab_area_with_scroll = (tab_area_no_scroll - 2.0 * scroll_arrow_width).max(0.0);
+            let avail_usize = tab_area_with_scroll as usize;
+            let tab_cells = |i: usize| tab_measures[i].total_width.ceil() as usize;
+            let stored = scroll_offset.min(self.tabs.len() - 1);
+            let stored_shows_active = keep_offset
+                && stored <= active_idx
+                && (stored..=active_idx).map(tab_cells).sum::<usize>() <= avail_usize;
+            let scroll_offset = if stored_shows_active {
+                stored
             } else {
-                // Need scroll arrows. Reserve space for two; even if only one
-                // ends up shown, the reserved width keeps `fit_active_scroll_offset`
-                // honest.
-                let tab_area_with_scroll = (tab_area_no_scroll - 2.0 * scroll_arrow_width).max(0.0);
-                let avail_usize = tab_area_with_scroll as usize;
-                let scroll_offset =
-                    Self::fit_active_scroll_offset(active_idx, self.tabs.len(), avail_usize, |i| {
-                        tab_measures[i].total_width.ceil() as usize
-                    });
-                let sum_from_offset: f32 = tab_measures[scroll_offset..]
-                    .iter()
-                    .map(|m| m.total_width)
-                    .sum();
-                let needs_right = sum_from_offset > tab_area_with_scroll + f32::EPSILON;
-                let needs_left = scroll_offset > 0;
-                let tab_start = scroll_arrow_width;
-                (
-                    scroll_offset,
-                    tab_start,
-                    tab_start + tab_area_with_scroll,
-                    needs_left,
-                    needs_right,
-                )
+                Self::fit_active_scroll_offset(active_idx, self.tabs.len(), avail_usize, tab_cells)
             };
+            let sum_from_offset: f32 = tab_measures[scroll_offset..]
+                .iter()
+                .map(|m| m.total_width)
+                .sum();
+            let needs_right = sum_from_offset > tab_area_with_scroll + f32::EPSILON;
+            let needs_left = scroll_offset > 0;
+            let tab_start = scroll_arrow_width;
+            (
+                scroll_offset,
+                tab_start,
+                tab_start + tab_area_with_scroll,
+                needs_left,
+                needs_right,
+            )
+        };
 
         // ── Left scroll arrow ──────────────────────────────────────────
         let scroll_left = if needs_left {
@@ -3381,9 +3398,11 @@ pub mod cell_paint {
 ///   [`TabSeparator::None`].
 ///
 /// When the full tab set overflows the available width, the strip
-/// reserves [`TAB_SCROLL_ARROW_COLS`] per side and starts at whatever
-/// offset [`TabBar::fit_active_scroll_offset`] resolves for the active
-/// tab within that narrowed width, so the active tab is always painted;
+/// reserves [`TAB_SCROLL_ARROW_COLS`] per side. It starts at
+/// [`TabBar::scroll_offset`] while that offset shows the active tab within
+/// the narrowed width; otherwise it starts at the offset
+/// [`TabBar::fit_active_scroll_offset`] resolves, so the active tab is
+/// always painted;
 /// [`TabBarLayout::resolved_scroll_offset`] carries the offset to store
 /// for the next frame. `cell_paint::paint` fills each reserved column
 /// with a `‹`/`›` chevron ([`TabBarLayout::scroll_left`]/
@@ -3439,12 +3458,12 @@ pub(crate) fn cell_tab_bar_layout(
     let measure_segment = |i: usize| SegmentMeasure::new(bar.right_segments[i].width_cells as f32);
     // `TAB_SCROLL_ARROW_COLS` (not `0.0`) so an overflowing strip reserves
     // one column per side for a scroll chevron instead of silently
-    // clipping — `TabBar::layout`'s own overflow branch already walks
-    // back from the active tab to pick a scroll offset that keeps it
-    // visible within the reserved width, so no second pass is needed
-    // here the way the caller-owned (`scroll_arrow_width == 0.0`) path
-    // would require.
-    let layout = bar.layout(
+    // clipping. `keep_offset` makes the strip start at the stored
+    // `scroll_offset` while that still shows the active tab, and re-fit
+    // from the active tab only when it does not.
+    let layout = bar.layout_at(
+        bar.scroll_offset,
+        true,
         width,
         height,
         TAB_SCROLL_ARROW_COLS as f32,
