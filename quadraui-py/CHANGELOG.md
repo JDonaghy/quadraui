@@ -9,6 +9,14 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+### Added
+
+- `quadraui.app` typed-layer parity with the Node layer: `scroll_offset` + `on_scroll` on `Table`, `Tree`, `List` and `TreeTable` (`ScrollChanged`, or `ScrollOffsetChanged` for `List`); `scroll_px` on `Table`/`Tree`/`List`; `window` + `on_rows_requested` on `List` and `Tree`; `on_children_window_requested` on `TreeTable` (`ChildrenWindowRequested`, for a node's `children_window`); `min_total_width`/`h_scroll` on `Table` and `TreeTable`; `active_index`, `scroll_offset`, `focused_index`, `chrome` and `show_tab_close` on `Tabs`; `on_context_menu`/`on_middle_click` on `Tabs` and `TabBar` (`ContextMenuRequested`/`TabMiddleClicked`); `on_resize` on `Split`; and a `SplitTree` node (`SplitTreeLeaf`/`SplitTreeSplit`) with `on_resize(split_index, ratio)`.
+- `quadraui.testing.Harness`: `click_at(button=, clicks=, shift=, ...)`, `right_click_at`/`middle_click_at`/`double_click_at`, `right_click_text`/`middle_click_text`/`double_click_text`, `resize(width, height)` and `style_at(x, y)` (the painted `fg`/`bg` of one cell).
+
+### Changed
+
+- `App.set_on_event` adds a handler to a chain instead of replacing the constructor's `on_event`, matching Node's `setOnEvent`: handlers run in registration order until one returns `True`, the call returns an unsubscribe function, and `set_on_event(None)` clears every handler. Code that called it to swap the handler should call `set_on_event(None)` first.
 
 ## [0.24.0] - 2026-12-23
 ### Added
