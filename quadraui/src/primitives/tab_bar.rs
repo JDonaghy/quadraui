@@ -3472,11 +3472,34 @@ pub(crate) fn cell_tab_bar_layout(
     );
     if !bar.tabs.is_empty() && layout.visible_tabs.is_empty() {
         // The reserved arrow columns left no room for even the single
-        // narrowest tab (a bar so narrow that one tab alone exceeds it) —
-        // degrade to no reservation at all so that tab still paints,
-        // clipped on the right, rather than an empty strip with the
-        // active tab nowhere on screen.
-        return bar.layout(width, height, 0.0, measure_tab, measure_segment);
+        // narrowest tab (a bar so narrow that the active tab's own width
+        // exceeds the space left once two arrow columns are reserved) —
+        // degrade to no reservation at all. `bar.layout(.., 0.0, ..)`'s
+        // arrows-disabled path only clamps the *stored* `scroll_offset`
+        // (see its own doc), so when that stored value doesn't show the
+        // active tab either, re-fit from the active tab over the full
+        // (segment-less) width first, exactly as the arrow-reserving path
+        // above does — otherwise the degraded layout can paint some other
+        // tab while leaving the active one off screen.
+        let active_idx = bar.tabs.iter().position(|t| t.is_active).unwrap_or(0);
+        let segments_width: f32 = layout
+            .visible_segments
+            .iter()
+            .map(|vs| vs.bounds.width)
+            .sum();
+        let tab_area = (width - segments_width).max(0.0) as usize;
+        let tab_cells = |i: usize| tab_widths[i];
+        let fitted =
+            TabBar::fit_active_scroll_offset(active_idx, bar.tabs.len(), tab_area, tab_cells);
+        return bar.layout_at(
+            fitted,
+            false,
+            width,
+            height,
+            0.0,
+            measure_tab,
+            measure_segment,
+        );
     }
     layout
 }
@@ -3541,8 +3564,8 @@ mod cell_scroll_arrow_tests {
     /// A bar narrow enough that the active tab alone fits the full
     /// width (barely) but not alongside two reserved arrow columns
     /// degrades to no reservation at all, so that tab still paints
-    /// (clipped on the right) instead of an empty strip — see
-    /// `cell_tab_bar_layout`'s own fallback.
+    /// instead of an empty strip — see `cell_tab_bar_layout`'s own
+    /// fallback.
     #[test]
     fn pathologically_narrow_bar_still_paints_the_active_tab() {
         // Each tab is 8 label cells + 1 separator cell = 9 wide. Two of
@@ -3570,6 +3593,38 @@ mod cell_scroll_arrow_tests {
         assert!(
             !layout.layout.visible_tabs.is_empty(),
             "expected the active tab to paint even with no room for arrows"
+        );
+    }
+
+    /// Same pathologically narrow bar as above, but the *second* tab is
+    /// active — the fallback must re-fit from the active tab rather than
+    /// just clamping the stored `scroll_offset` (which is `0` here and
+    /// would otherwise paint tab 0, leaving the active tab off screen).
+    #[test]
+    fn pathologically_narrow_bar_fallback_paints_non_first_active_tab() {
+        let bar = TabBar {
+            id: WidgetId::new("tabs:narrow-active-1"),
+            tabs: vec![
+                TabItem {
+                    label: "a".repeat(8),
+                    is_active: false,
+                    ..Default::default()
+                },
+                TabItem {
+                    label: "b".repeat(8),
+                    is_active: true,
+                    ..Default::default()
+                },
+            ],
+            show_tab_close: false,
+            scroll_offset: 0,
+            ..Default::default()
+        };
+        let layout = layout_cells(&bar, 10);
+        assert!(
+            layout.layout.visible_tabs.iter().any(|vt| vt.tab_idx == 1),
+            "expected the active tab (index 1) to be among the visible tabs, got {:?}",
+            layout.layout.visible_tabs
         );
     }
 
