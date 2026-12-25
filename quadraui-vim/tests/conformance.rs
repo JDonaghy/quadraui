@@ -647,11 +647,10 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("ins", "ins:C-p completion"),
     ("ins", "ins:C-x C-l line completion"),
     ("ins", "ins:C-x C-f filename completion"),
-    // `Ctrl-R{reg}` in Insert mode reads `HostContext::register_lookup`, a
-    // host-supplied callback — never this crate's own register store, so a
-    // register an operator filled earlier in the same fixture is invisible
-    // to it.
-    ("ins", "ins:C-r register linewise mid line"),
+    // `Ctrl-R{reg}` reinserts a register's content char by char through
+    // `insert_char`, not through the same typed-key dispatch a literal
+    // `Tab` goes through — so an embedded tab stays a tab instead of
+    // expanding to spaces under `'expandtab'`.
     ("ins", "ins:C-r with tab in register"),
     // Word-wise/shifted arrows (`<C-Left>`/`<C-Right>`/`<S-Left>`/`<S-Right>`)
     // aren't in this crate's key notation at all — `parse_keys` has no
@@ -747,18 +746,13 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("op", "op:mb:x deletes combining-mark cluster"),
     ("op", "op:mb:x deletes decomposed hangul jamo cluster"),
     ("op", "op:mb:2x counts cells not codepoints"),
-    // `":`/`"/` (last command-line / last search pattern) — the special
-    // registers holding each, not this crate's engine-side
-    // `last_search_pattern` state `n`/`N` read; this crate has no command
-    // line at all, and no register reads `"/` yet either.
+    // `":`/`"/` (last command-line / last search pattern) are valid,
+    // read-only register names (naming either no longer cancels the `"`
+    // prefix), but still read back empty: neither this crate's engine-side
+    // `last_search_pattern` state (what `n`/`N` read) nor its `:` command
+    // line's own history is wired into `RegisterStore` yet.
     ("reg", "reg:\": last cmd"),
     ("reg", "reg:\"/ last search"),
-    // `Ctrl-R{reg}` in Insert mode — see the `ins:C-r ...` entries above;
-    // same host-callback seam, not this crate's register store.
-    ("reg", "reg:i C-r a"),
-    ("reg", "reg:i C-r \""),
-    ("reg", "reg:i C-r 0"),
-    ("reg", "reg:i C-r a linewise"),
     // `"ayy "ap` (a count on a visual-block-style named-register paste) —
     // not part of this issue.
     ("reg", "reg:\"ayy \"ap count in visual"),

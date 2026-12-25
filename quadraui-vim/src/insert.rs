@@ -2,10 +2,13 @@
 //! keys typed while in either (`<BS> <Del> Ctrl-W Ctrl-U Ctrl-H Ctrl-T
 //! Ctrl-D Ctrl-R{reg} Ctrl-A Ctrl-@ Ctrl-V{char} Ctrl-K{digraph}
 //! Ctrl-O{cmd}`, the arrows), and the host hooks their grammar reads
-//! ([`HostContext::autoindent`], [`HostContext::abbrev_lookup`],
-//! [`HostContext::register_lookup`]; completion keys are passed through
-//! verbatim as [`Effect::HostCommand`] since this crate owns no completion
-//! engine).
+//! ([`HostContext::autoindent`], [`HostContext::abbrev_lookup`]; completion
+//! keys are passed through verbatim as [`Effect::HostCommand`] since this
+//! crate owns no completion engine). `Ctrl-R{reg}` reads the same
+//! [`RegisterStore`] every other register read goes through (`reg`, passed
+//! down from [`crate::engine::VimEngine::handle_key_mod_with_registers`]),
+//! not a host callback — a register an operator filled earlier in the same
+//! session is visible to it.
 //!
 //! A session's typed keys are recorded (see [`InsertState`]) for the count
 //! given to its entry key (`3ix<Esc>` inserts `x` three times) —
@@ -341,10 +344,11 @@ fn replay_fits(typed_len: usize, times: usize) -> bool {
 /// line before each one when `entry` is `o`/`O` — a plain `i`/`a`/`A`
 /// repeat instead just continues typing wherever the previous one left the
 /// cursor.
-fn replay_repeats<B: TextBuffer>(
+fn replay_repeats<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
     entry: SessionEntry,
     times: usize,
     keys: &[(Key, Modifiers)],
@@ -360,7 +364,7 @@ fn replay_repeats<B: TextBuffer>(
             repeat_open_line(engine, buf, ctx, below);
         }
         for (key, mods) in keys {
-            apply_typed_key(engine, buf, ctx, key.clone(), *mods, is_replace);
+            apply_typed_key(engine, buf, ctx, reg, key.clone(), *mods, is_replace);
         }
     }
 }
@@ -369,18 +373,19 @@ fn replay_repeats<B: TextBuffer>(
 /// (`3ix<Esc>`'s second and third pass), returning only the undo-group
 /// effects it produced (an arrow key's `UndoGroupEnd` + `UndoGroupBegin`
 /// split) so each pass keeps the same undo grouping the first one had.
-fn apply_typed_key<B: TextBuffer>(
+fn apply_typed_key<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
     key: Key,
     mods: Modifiers,
     is_replace: bool,
 ) -> Vec<Effect> {
     let effects = if is_replace {
-        type_replace_key(engine, buf, ctx, key, mods)
+        type_replace_key(engine, buf, ctx, reg, key, mods)
     } else {
-        type_insert_key(engine, buf, ctx, key, mods)
+        type_insert_key(engine, buf, ctx, reg, key, mods)
     };
     effects
         .into_iter()
@@ -403,19 +408,19 @@ pub(crate) fn handle_insert_key<B: TextBuffer, R: RegisterStore>(
     mods: Modifiers,
 ) -> Vec<Effect> {
     if is_escape_chord(&key, mods) {
-        return end_session(engine, buf, ctx);
+        return end_session(engine, buf, ctx, reg);
     }
     if one_shot_active(engine) {
         return run_one_shot(engine, buf, ctx, reg, key);
     }
     if is_ctrl_at(engine, &key, mods) {
         reinsert(engine, buf, engine.last_inserted_text.clone());
-        return end_session(engine, buf, ctx);
+        return end_session(engine, buf, ctx, reg);
     }
     if let Some(state) = engine.insert.as_mut() {
         state.recorded.push((key.clone(), mods));
     }
-    type_insert_key(engine, buf, ctx, key, mods)
+    type_insert_key(engine, buf, ctx, reg, key, mods)
 }
 
 pub(crate) fn handle_replace_key<B: TextBuffer, R: RegisterStore>(
@@ -427,19 +432,19 @@ pub(crate) fn handle_replace_key<B: TextBuffer, R: RegisterStore>(
     mods: Modifiers,
 ) -> Vec<Effect> {
     if is_escape_chord(&key, mods) {
-        return end_session(engine, buf, ctx);
+        return end_session(engine, buf, ctx, reg);
     }
     if one_shot_active(engine) {
         return run_one_shot(engine, buf, ctx, reg, key);
     }
     if is_ctrl_at(engine, &key, mods) {
         reinsert(engine, buf, engine.last_inserted_text.clone());
-        return end_session(engine, buf, ctx);
+        return end_session(engine, buf, ctx, reg);
     }
     if let Some(state) = engine.insert.as_mut() {
         state.recorded.push((key.clone(), mods));
     }
-    type_replace_key(engine, buf, ctx, key, mods)
+    type_replace_key(engine, buf, ctx, reg, key, mods)
 }
 
 /// `<Esc>`, or its other spellings `Ctrl-C` (`:h i_CTRL-C`) and `Ctrl-[`
@@ -518,10 +523,11 @@ fn run_one_shot<B: TextBuffer, R: RegisterStore>(
 // Session end (`<Esc>`) and `.`.
 // ---------------------------------------------------------------------
 
-fn end_session<B: TextBuffer>(
+fn end_session<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
 ) -> Vec<Effect> {
     let Some(state) = engine.insert.clone() else {
         return Vec::new();
@@ -534,7 +540,7 @@ fn end_session<B: TextBuffer>(
     let repeats = if state.broken { 1 } else { state.count };
     let mut effects = Vec::new();
     if replay_fits(state.typed_text.len(), repeats) {
-        replay_repeats(engine, buf, ctx, state.entry, repeats, &state.recorded);
+        replay_repeats(engine, buf, ctx, reg, state.entry, repeats, &state.recorded);
     } else {
         effects.push(Effect::Message(format!(
             "insert repeat of {repeats} would exceed the {MAX_REPLAY_LEN}-byte limit; repeat cancelled"
@@ -563,14 +569,15 @@ fn end_session<B: TextBuffer>(
 // Insert mode's own keys.
 // ---------------------------------------------------------------------
 
-fn type_insert_key<B: TextBuffer>(
+fn type_insert_key<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
     key: Key,
     mods: Modifiers,
 ) -> Vec<Effect> {
-    if let Some(effects) = continue_pending(engine, buf, ctx, &key, false) {
+    if let Some(effects) = continue_pending(engine, buf, ctx, reg, &key, false) {
         return effects;
     }
     let mut effects = Vec::new();
@@ -1093,10 +1100,11 @@ fn build_indent(cols: usize, ctx: &HostContext) -> String {
 /// which mode's overwrite-vs-insert semantics apply to the final inserted
 /// text. `None` when `key` doesn't continue anything, so the caller falls
 /// through to its own per-key dispatch.
-fn continue_pending<B: TextBuffer>(
+fn continue_pending<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
     key: &Key,
     is_replace: bool,
 ) -> Option<Vec<Effect>> {
@@ -1107,12 +1115,12 @@ fn continue_pending<B: TextBuffer>(
             if let Some(state) = engine.insert.as_mut() {
                 state.pending = Pending::None;
             }
-            if let Key::Char(reg) = key {
-                let text = ctx
-                    .register_lookup
-                    .and_then(|f| f(*reg))
-                    .unwrap_or_default();
-                reinsert_mode_aware(engine, buf, text, is_replace);
+            if let Key::Char(name) = key {
+                if let Some((text, _shape)) =
+                    crate::register::read_shaped(reg, *name, &engine.last_inserted_text)
+                {
+                    reinsert_mode_aware(engine, buf, text, is_replace);
+                }
             }
         }
         Pending::CtrlV => {
@@ -1256,14 +1264,15 @@ fn reinsert_mode_aware<B: TextBuffer>(
 // Replace mode's own keys.
 // ---------------------------------------------------------------------
 
-fn type_replace_key<B: TextBuffer>(
+fn type_replace_key<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
     key: Key,
     mods: Modifiers,
 ) -> Vec<Effect> {
-    if let Some(effects) = continue_pending(engine, buf, ctx, &key, true) {
+    if let Some(effects) = continue_pending(engine, buf, ctx, reg, &key, true) {
         return effects;
     }
     let mut effects = Vec::new();
@@ -1808,19 +1817,21 @@ mod tests {
         assert_eq!(buf.text(), "@b");
     }
 
+    /// `Ctrl-R{reg}` reads this crate's own register store (`yw` filled
+    /// the unnamed register two keys earlier, in the same session) rather
+    /// than a host callback, which would have nothing to answer with
+    /// since no host ever set one up here.
     #[test]
-    fn ctrl_r_inserts_the_hosts_register_text() {
-        let mut buf = VecBuffer::from_text("ab");
-        let ctx = HostContext {
-            register_lookup: Some(|c| (c == '"').then(|| "XY".to_string())),
-            ..HostContext::default()
-        };
+    fn ctrl_r_inserts_the_registers_real_content() {
+        let mut buf = VecBuffer::from_text("hello world");
+        let ctx = HostContext::default();
         let mut engine = VimEngine::new();
-        keys(&mut engine, &mut buf, &ctx, "i");
+        keys(&mut engine, &mut buf, &ctx, "yw");
+        keys(&mut engine, &mut buf, &ctx, "A");
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('r'), ctrl());
         engine.handle_key(&mut buf, &ctx, Key::Char('"'));
         esc(&mut engine, &mut buf, &ctx);
-        assert_eq!(buf.text(), "XYab");
+        assert_eq!(buf.text(), "hello worldhello ");
     }
 
     #[test]

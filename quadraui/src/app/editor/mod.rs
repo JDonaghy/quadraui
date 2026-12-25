@@ -54,7 +54,8 @@ use quadraui_editor::{MapMode, Resolution, Rhs};
 #[cfg(feature = "syntax")]
 use quadraui_syntax::{Syntax, SyntaxLanguage};
 use quadraui_text::{
-    Edit, Effect, Key as TextKey, Modifiers as TextModifiers, Pos, Range, Selection, Selections,
+    Edit, Effect, Key as TextKey, Modifiers as TextModifiers, Pos, Range, RegisterStore, Selection,
+    Selections,
 };
 
 use super::node::{widget, Node};
@@ -642,13 +643,15 @@ impl EditorWidget {
             .map(|view| Ref::map(view, SessionView::selections))
     }
 
-    /// `name`'s current content in the active keymap's own register
-    /// store — under vim keys, its unnamed register (`'"'`) after a
-    /// `y`/`d`, a named one (`'a'`-`'z'`), a numbered one, … `None` both
-    /// when the register has never been written and under a keymap with
-    /// no register store of its own (VS Code keys).
+    /// `name`'s current content in the session's own shared register
+    /// store (`quadraui_editor::Editor::registers`) — under vim keys, its
+    /// unnamed register (`'"'`) after a `y`/`d`, a named one (`'a'`-`'z'`),
+    /// a numbered one, … `None` when the register has never been written.
+    /// The store is shared by every view and document the session holds,
+    /// so this answers the same regardless of which keymap is driving
+    /// `self.view` right now.
     pub fn register(&self, name: char) -> Option<(String, bool)> {
-        self.session_view().and_then(|v| v.register(name))
+        self.session.borrow().registers().get_register(name)
     }
 
     /// The keymap's name for its current mode (`"Normal"`, `"Insert"`, …);

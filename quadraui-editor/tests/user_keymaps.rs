@@ -13,7 +13,7 @@ use quadraui_editor::keymap::mapping::{
     MapMode, MappingTable, Resolution, Rhs, KEYMAPS_EDIT_COMMAND,
 };
 use quadraui_editor::keymap::VimHostContext;
-use quadraui_editor::{execute_line, Document, ExState, Keymap, UndoKind, VimKeymap};
+use quadraui_editor::{execute_line, Document, ExState, Keymap, Registers, UndoKind, VimKeymap};
 use quadraui_text::{Effect, Key, Modifiers, Selections};
 
 fn press(state: &ExState, mode: MapMode, key: char) -> Resolution {
@@ -138,6 +138,7 @@ fn a_keys_rhs_replays_through_a_live_vim_keymap_without_recursing() {
 
     let mut vim = VimKeymap::new(VimHostContext::default());
     let mut selections = Selections::default();
+    let mut registers = Registers::new();
     // Entering Insert mode for real, through the live keymap -- a host
     // only consults `state.mappings` once it already knows which mode
     // the keymap it's driving is in.
@@ -146,6 +147,7 @@ fn a_keys_rhs_replays_through_a_live_vim_keymap_without_recursing() {
         Modifiers::default(),
         &mut doc,
         &mut selections,
+        &mut registers,
     );
     assert_eq!(vim.mode(), quadraui_vim::Mode::Insert);
 
@@ -162,7 +164,13 @@ fn a_keys_rhs_replays_through_a_live_vim_keymap_without_recursing() {
     let Resolution::Matched(rhs) = state.mappings.resolve(MapMode::Insert, &chord) else {
         panic!("expected jk to resolve to a mapping");
     };
-    quadraui_editor::keymap::mapping::replay_keys(&rhs, &mut vim, &mut doc, &mut selections);
+    quadraui_editor::keymap::mapping::replay_keys(
+        &rhs,
+        &mut vim,
+        &mut doc,
+        &mut selections,
+        &mut registers,
+    );
     assert_eq!(
         vim.mode(),
         quadraui_vim::Mode::Normal,

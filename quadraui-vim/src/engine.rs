@@ -191,12 +191,6 @@ pub struct HostContext {
     /// host wanting abbreviations wires its own table through this hook.
     /// `None` (the default) means no abbreviations are defined.
     pub abbrev_lookup: Option<fn(&str) -> Option<String>>,
-    /// Host lookup for `Ctrl-R{reg}`'s named register: given the register
-    /// letter typed after `Ctrl-R`, returns its contents to insert, or
-    /// `None` if the register is empty/unknown. This crate owns no
-    /// register store yet (`:h registers>` is a separate, larger area) —
-    /// `None` (the default) means every register reads back empty.
-    pub register_lookup: Option<fn(char) -> Option<String>>,
     /// `'nrformats'` — which numeric literal shapes `Ctrl-A`/`Ctrl-X`
     /// recognise besides plain decimal, as Vim's own comma-separated
     /// keyword list (`:h 'nrformats'`): `"bin"` for `0b`/`0B`, `"octal"`
@@ -256,7 +250,6 @@ impl Default for HostContext {
             display_width: default_display_width,
             autoindent: Some(default_autoindent),
             abbrev_lookup: None,
-            register_lookup: None,
             nrformats: vec!["bin".to_string(), "hex".to_string()],
             ignorecase: false,
             smartcase: false,
@@ -381,6 +374,12 @@ pub struct VimEngine {
     /// [`VimEngine::submit_command_line`] directly instead of replaying
     /// the typed keys.
     pub(crate) pending_command_line: Option<String>,
+    /// `Ctrl-R` typed while [`Self::pending_command_line`] is collecting a
+    /// `:` line — waiting for the register-name character to insert
+    /// (`:h c_CTRL-R`), the command-line analogue of
+    /// [`crate::insert::Pending::RegisterWait`]. Always `false` outside
+    /// that collection.
+    pub(crate) pending_command_line_register: bool,
     /// First buffer row shown in the host's viewport — Vim's `w_topline`.
     /// Moved explicitly by the scroll commands (`Ctrl-D`/`Ctrl-U`/`Ctrl-F`/
     /// `Ctrl-B`/`Ctrl-E`/`Ctrl-Y`/`zt`/`zz`/`zb`) and otherwise kept
@@ -619,6 +618,7 @@ impl VimEngine {
             last_search_smartcase_applies: false,
             pending_search: None,
             pending_command_line: None,
+            pending_command_line_register: false,
             scroll_top: 0,
             remembered_scroll: None,
             insert_session_open: None,
@@ -675,6 +675,7 @@ impl VimEngine {
             last_search_smartcase_applies: false,
             pending_search: None,
             pending_command_line: None,
+            pending_command_line_register: false,
             scroll_top: 0,
             remembered_scroll: None,
             insert_session_open: None,
@@ -1206,6 +1207,22 @@ impl VimEngine {
         // collide with an unrelated Normal-mode command of the same
         // letter.
         if let Some(mut line) = self.pending_command_line.take() {
+            // `Ctrl-R{reg}` (`:h c_CTRL-R`): the key right after it names
+            // the register whose content is inserted into the line, read
+            // through `reg` — the same store a Normal-mode `p` and Insert's
+            // own `Ctrl-R` read.
+            if self.pending_command_line_register {
+                self.pending_command_line_register = false;
+                if let Key::Char(name) = key {
+                    if let Some((text, _)) =
+                        register::read_shaped(reg, name, &self.last_inserted_text)
+                    {
+                        line.push_str(&text);
+                    }
+                }
+                self.pending_command_line = Some(line);
+                return Vec::new();
+            }
             match key {
                 Key::Named(NamedKey::Enter) => return self.submit_command_line(&line),
                 Key::Named(NamedKey::Escape) => {}
@@ -1213,6 +1230,10 @@ impl VimEngine {
                     if line.pop().is_some() {
                         self.pending_command_line = Some(line);
                     }
+                }
+                Key::Char('r') if mods.ctrl => {
+                    self.pending_command_line_register = true;
+                    self.pending_command_line = Some(line);
                 }
                 Key::Char(c) => {
                     line.push(c);
@@ -1361,6 +1382,16 @@ impl VimEngine {
                     return Vec::new();
                 }
                 if let Key::Char(c) = key {
+                    // `"=` (the expression register) needs a value this
+                    // crate can evaluate, which it has no evaluator for —
+                    // surfaced as a message rather than silently cancelling
+                    // the prefix the way an unimplemented register name
+                    // does below.
+                    if c == '=' {
+                        return vec![Effect::Message(
+                            "no expression evaluator; \"= is not supported".to_string(),
+                        )];
+                    }
                     if register::is_valid_name(c) {
                         self.pending_register = Some(c);
                     }
@@ -3002,6 +3033,25 @@ four five",
             "abc",
             "every forwarded verb left the buffer alone"
         );
+    }
+
+    #[test]
+    fn colon_ctrl_r_inserts_a_registers_content_into_the_command_line() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        for c in "\"ayy".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(engine.register('a'), Some(("abc\n".to_string(), true)));
+
+        engine.handle_key(&mut buf, &ctx, Key::Char(':'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('s'));
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('r'), ctrl_mods());
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Enter));
+        assert_eq!(effects, vec![Effect::ExCommand("sabc\n".to_string())]);
     }
 
     fn ctrl_mods() -> Modifiers {
