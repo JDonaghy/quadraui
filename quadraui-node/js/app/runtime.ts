@@ -117,6 +117,7 @@ export interface NativeApp {
   stopLive(): boolean;
   armWakeNotify(callback: () => void): void;
   disarmWakeNotify(): void;
+  resize(width: number, height: number): void;
 }
 
 /** A `NativeApp.actions()` handle -- queued dialog/toast/overlay calls safe to make from inside a callback. */
@@ -2214,6 +2215,19 @@ export class App {
 
   screen(): string {
     return this.qui.screen();
+  }
+
+  /**
+   * Resizes the underlying headless cell grid to `width`x`height` and
+   * reflows -- the JS-side way to exercise a live-resize layout, since a
+   * headless app has no real window whose own resize a dispatched
+   * `WindowResized` could observe: nothing here turns one into a grid
+   * resize on its own. Raises if either is zero (`QuiApp.resize`'s own
+   * validation).
+   */
+  resize(width: number, height: number): void {
+    this.qui.resize(width, height);
+    this.step();
   }
 
   screenContains(needle: string): boolean {

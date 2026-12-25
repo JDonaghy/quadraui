@@ -404,6 +404,47 @@ test("a toolbar reports its buttons", () => {
   assert.throws(() => toolbar.button("Close"), /no toolbar button/);
 });
 
+// --- resizing ------------------------------------------------------------------
+
+test("Harness.resize reflows the grid to the new size", () => {
+  const app = new App(40, 6, { view: () => TextDisplay([line("hello")], { id: "t:out" }) });
+  const h = harness(app);
+
+  assert.equal(h.screenLines()[0]?.length, 40);
+  assert.equal(h.screenLines().length, 7); // 6 rows, plus the trailing empty `screen()`'s own newline splits off
+  h.resize(20, 3);
+  assert.equal(h.screenLines()[0]?.length, 20);
+  assert.equal(h.screenLines().length, 4);
+  assert.equal(h.contains("hello"), true);
+});
+
+test("App.resize reflows the grid the same way Harness.resize does", () => {
+  const app = new App(40, 6, { view: () => TextDisplay([line("hello")], { id: "t:out" }) });
+  const h = harness(app);
+
+  app.resize(20, 3);
+  h.refresh();
+  assert.equal(h.screenLines()[0]?.length, 20);
+  assert.equal(h.screenLines().length, 4);
+});
+
+test("Harness.resize works on a plain QuiApp too", () => {
+  const render = () => ({ id: "q:out", text_display: { id: "q:out", lines: [line("hello")] } });
+  const app = new QuiApp(40, 6);
+  app.setRender(render);
+  const h = harness(app, { render });
+
+  h.resize(20, 3);
+  assert.equal(h.screenLines()[0]?.length, 20);
+  assert.equal(h.screenLines().length, 4);
+});
+
+test("Harness.resize raises for a zero dimension, like QuiApp.resize does", () => {
+  const app = new App(40, 6, { view: () => TextDisplay([line("hello")], { id: "t:out" }) });
+  const h = harness(app);
+  assert.throws(() => h.resize(0, 3));
+});
+
 // --- timing ------------------------------------------------------------------
 
 test("Harness.tick advances time-driven state with no real sleep", () => {

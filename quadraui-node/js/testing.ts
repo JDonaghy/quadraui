@@ -863,6 +863,16 @@ export class Harness {
   }
 
   /**
+   * Resizes the headless grid to `width`x`height` cells and reflows -- the
+   * black-box way to test a live-resize layout. Raises if either is zero
+   * (`QuiApp.resize`'s own validation).
+   */
+  resize(width: number, height: number): void {
+    this.qui.resize(width, height);
+    this.step();
+  }
+
+  /**
    * Clicks one cell of the frame; the engine hit-tests it against whatever
    * actually painted there. `button` picks the mouse button (default
    * `"Left"`); `clicks: 2` sends a double-click the way a backend reports
