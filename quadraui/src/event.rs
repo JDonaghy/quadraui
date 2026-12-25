@@ -1234,11 +1234,18 @@ pub enum UiEvent {
     /// slot `MessageDialogResolved` uses) was clicked. Carries the
     /// action's own `WidgetId` ([`crate::ToastButton::id`]) — the same
     /// shape [`Self::ContextMenuItemActivated`] carries for a context-menu
-    /// selection. The dismiss `×` affordance does **not** route through
-    /// this event: it closes the toast directly in the engine that owns
-    /// it, since there is no app-side choice to report the way an action
-    /// click has.
+    /// selection. [`Self::ToastDismissed`] is the dismiss `×`'s own event,
+    /// not this one.
     ToastActionClicked(WidgetId),
+
+    /// An in-canvas [`crate::Toast`]'s dismiss `×` affordance was clicked,
+    /// closing it. Carries that toast's own `WidgetId` — lets an app drop
+    /// whatever record it kept of the toast (e.g. to stop an auto-expire
+    /// timer for it) without needing to poll whether it is still showing.
+    /// Not dispatched for a toast closed programmatically (a binding's own
+    /// `dismissOverlay`/`dismiss_toast`-style call): the caller that closed
+    /// it already knows.
+    ToastDismissed(WidgetId),
 
     /// An item in an in-canvas [`crate::Completions`] popup was activated
     /// by a click or Enter. `.0` is the popup's own `WidgetId`
