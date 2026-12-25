@@ -41,6 +41,12 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   content from the view's active keymap — `VimKeymap` delegates to
   `quadraui_vim::VimEngine::register`; `VsCodeKeymap` keeps the default
   `None` (#3805).
+- `Keymap::last_key_outcome`: reports whether the active keymap's most
+  recent key (or key sequence) was consumed, is still pending on more
+  keys, or matched no binding at all (`quadraui_text::KeyOutcome`) —
+  `VimKeymap`/`VsCodeKeymap` both delegate to their own L1 engine's
+  `last_key_outcome`, so a host gets one fallback path for running its
+  own bindings regardless of which keymap is active (#3772).
 
 ### Fixed
 

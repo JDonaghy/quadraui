@@ -21,6 +21,16 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- `Effect::ExCommand`: a `:`-command line an engine's own text-collecting
+  prompt gathered and submitted, distinct from `Effect::HostCommand` (a
+  bare key chord the engine has no grammar of its own for), so a host can
+  tell `:gd<CR>` apart from a bare `gd` keypress (#3772).
+- `KeyOutcome`: whether a key (or, mid-chord, the key sequence ending in
+  it) was dispatched to a complete command, is still pending on more
+  keys, or matches no binding in an engine's own grammar at all —
+  `KeyOutcome::Unhandled` names the full key sequence, for a host to run
+  its own bindings (a leader key, a Lua mapping, a command the engine
+  doesn't implement) for exactly the keys the engine declined (#3772).
 - Published to crates.io: `readme`, `documentation`, `keywords`,
   `categories` and a declared `rust-version` floor, plus the
   `LICENSE-MIT`/`LICENSE-APACHE` symlinks the packaged tarball needs

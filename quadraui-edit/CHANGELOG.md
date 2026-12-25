@@ -21,10 +21,23 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- `EditEngine::last_key_outcome`: reports whether the most recent key (or
+  key sequence) was consumed by a complete command, is still pending on
+  `Ctrl+K`'s second key, or matched no binding in this crate's grammar at
+  all (`quadraui_text::KeyOutcome`) — the same contract as
+  `quadraui-vim`'s `VimEngine::last_key_outcome`, so one bridge
+  (`quadraui_editor::Keymap::last_key_outcome`) serves both (#3772).
 - Published to crates.io: `readme`, `documentation`, `keywords`,
   `categories`, a declared `rust-version` floor and tarball `exclude`
   hygiene, plus the `LICENSE-MIT`/`LICENSE-APACHE` symlinks the packaged
   tarball needs (#3392).
+
+### Changed
+
+- `EditEngine` no longer derives `Copy`/`Eq`: tracking the running key
+  sequence for `last_key_outcome` needs an owned `Vec`, which can't be
+  `Copy`, and `quadraui_text::KeyOutcome` (one of its fields, transitively)
+  isn't `Eq` either, only `PartialEq` (#3772).
 
 ### Fixed
 

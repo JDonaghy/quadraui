@@ -19,7 +19,8 @@
 use std::collections::HashMap;
 
 use quadraui_text::{
-    Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, Selection, Selections, TextBuffer,
+    Edit, Effect, Key, KeyOutcome, Modifiers, NamedKey, Pos, Range, Selection, Selections,
+    TextBuffer,
 };
 
 use crate::comment::{self, CommentStyleOwned};
@@ -110,19 +111,55 @@ impl HostContext {
 /// awaiting the chord's second key. A later slice (a sticky goal column,
 /// …) grows this struct further; callers must not assume it stays this
 /// shape.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EditEngine {
     /// Set by a plain `Ctrl+K`; the next [`EditEngine::handle_key`] call
     /// consumes it (whether or not that key completes a known chord) and
     /// clears it, so a chord is never left pending across more than one
     /// further keystroke.
     pending_ctrl_k: bool,
+    /// Every key (with its modifiers) dispatched since the current attempt
+    /// began — cleared at the start of a fresh key whenever
+    /// [`Self::pending_ctrl_k`] was `false` beforehand, so it always holds
+    /// exactly the keys that led to whatever [`Self::last_outcome`] this
+    /// call ends up reporting.
+    chord_log: Vec<(Key, Modifiers)>,
+    /// [`Self::last_key_outcome`]'s backing field.
+    last_outcome: KeyOutcome,
+}
+
+impl Default for EditEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EditEngine {
     /// A fresh engine, with no `Ctrl+K` chord pending.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            pending_ctrl_k: false,
+            chord_log: Vec::new(),
+            last_outcome: KeyOutcome::Consumed,
+        }
+    }
+
+    /// Whether the key (or key sequence) the most recent
+    /// [`Self::handle_key`] call dispatched was consumed by a complete
+    /// command, is still pending on `Ctrl+K`'s second key, or matched no
+    /// binding in this crate's grammar at all — a host's fallback path for
+    /// running its own bindings for exactly the keys this crate declined,
+    /// rather than guessing from an empty effect list (which a recognised
+    /// no-op also returns). [`KeyOutcome::Consumed`] before the first
+    /// call.
+    pub fn last_key_outcome(&self) -> KeyOutcome {
+        self.last_outcome.clone()
+    }
+
+    /// Reports [`Self::chord_log`] as this call's [`KeyOutcome::Unhandled`]
+    /// result.
+    fn mark_unhandled(&mut self) {
+        self.last_outcome = KeyOutcome::Unhandled(self.chord_log.clone());
     }
 
     /// Handles one key (plus the modifiers held alongside it), moving
@@ -200,8 +237,25 @@ impl EditEngine {
         sel: &mut Selections,
         ctx: &HostContext,
     ) -> Vec<Effect> {
+        // [`Self::last_key_outcome`]'s bookkeeping: `Consumed` is this
+        // call's default, corrected below once dispatch has actually run.
+        // `Self::chord_log` tracks the running sequence, reset whenever the
+        // previous call left nothing pending (a fresh attempt starting).
+        if !self.pending_ctrl_k {
+            self.chord_log.clear();
+        }
+        self.chord_log.push((key.clone(), mods));
+        self.last_outcome = KeyOutcome::Consumed;
         if self.pending_ctrl_k {
             self.pending_ctrl_k = false;
+            let plain_ctrl = mods.ctrl && !mods.shift && !mods.alt && !mods.cmd;
+            if !(plain_ctrl && matches!(key, Key::Char('c' | 'C' | 'u' | 'U'))) {
+                // `Ctrl+K` followed by anything else: this crate
+                // implements no completion for it, so the whole chord is
+                // unhandled — a host runs its own `Ctrl+K`-prefixed
+                // binding for exactly these two keys.
+                self.mark_unhandled();
+            }
             return vscode_ctrl_k_dispatch(key, mods, buf, sel, ctx);
         }
         let shift = mods.shift;
@@ -306,7 +360,12 @@ impl EditEngine {
                 let mut encoded = [0u8; 4];
                 insert_at_each_selection(buf, sel, c.encode_utf8(&mut encoded));
             }
-            _ => {}
+            _ => self.mark_unhandled(),
+        }
+        if self.pending_ctrl_k {
+            // Takes precedence over whatever the match above set: still
+            // waiting on `Ctrl+K`'s second key always means `Pending`.
+            self.last_outcome = KeyOutcome::Pending;
         }
         Vec::new()
     }
@@ -3872,6 +3931,77 @@ mod tests {
         );
         assert_eq!(buf.text(), "!");
         assert_eq!(sel.len(), 1);
+    }
+
+    #[test]
+    fn a_bound_key_reports_consumed() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        engine.handle_key(
+            Key::Char('x'),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Consumed);
+    }
+
+    #[test]
+    fn ctrl_k_alone_is_pending_then_ctrl_k_ctrl_c_is_consumed() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+
+        engine.handle_key(Key::Char('k'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Pending);
+
+        engine.handle_key(Key::Char('c'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Consumed);
+    }
+
+    /// `Ctrl+K` followed by a key this crate has no `Ctrl+K`-chord binding
+    /// for reports the whole two-key chord unhandled, for a host that
+    /// implements its own `Ctrl+K`-prefixed bindings.
+    #[test]
+    fn ctrl_k_then_an_unbound_key_reports_unhandled_with_both_keys() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+
+        engine.handle_key(Key::Char('k'), ctrl(), &mut buf, &mut sel, &ctx);
+        engine.handle_key(Key::Char('z'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            engine.last_key_outcome(),
+            KeyOutcome::Unhandled(vec![(Key::Char('k'), ctrl()), (Key::Char('z'), ctrl()),])
+        );
+        assert_eq!(buf.text(), "abc");
+    }
+
+    /// A key with no binding at all in this crate's grammar reports
+    /// unhandled with just itself.
+    #[test]
+    fn an_unbound_named_key_reports_unhandled() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+
+        engine.handle_key(
+            Key::Named(NamedKey::Tab),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(
+            engine.last_key_outcome(),
+            KeyOutcome::Unhandled(vec![(Key::Named(NamedKey::Tab), Modifiers::default())])
+        );
     }
 }
 
