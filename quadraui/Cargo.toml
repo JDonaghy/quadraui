@@ -2021,6 +2021,11 @@ path = "examples/tui_tab_bar_reorder.rs"
 required-features = ["tui"]
 
 [[example]]
+name = "tui_tab_bar_overflow"
+path = "examples/tui_tab_bar_overflow.rs"
+required-features = ["tui"]
+
+[[example]]
 name = "gtk_tab_chrome"
 path = "examples/gtk_tab_chrome.rs"
 required-features = ["gtk"]

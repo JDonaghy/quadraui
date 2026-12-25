@@ -627,6 +627,14 @@ pub const TAB_SEPARATOR_CHAR: char = '│';
 /// on its last `×`/`●` glyph rather than blank space.
 pub const TAB_SEPARATOR_COLS: u16 = 1;
 
+/// Cell width reserved for each scroll arrow when a bar's tabs overflow
+/// the available width. [`cell_tab_bar_layout`] passes this as
+/// [`TabBar::layout`]'s `scroll_arrow_width` so TUI reserves one column
+/// per side (instead of disabling arrows, which only the caller-owned
+/// scroll path used — see that parameter's own doc) and `cell_paint::paint`
+/// fills each reserved column with a `‹`/`›` chevron.
+pub(crate) const TAB_SCROLL_ARROW_COLS: u16 = 1;
+
 /// Per-tab measurement supplied by the backend's layout caller.
 ///
 /// `total_width` is the tab's full visual width (label + padding + close
@@ -2891,6 +2899,14 @@ pub mod cell_paint {
     use crate::theme::Theme;
     use crate::types::{Color, Icon};
 
+    /// Scroll-left chevron painted into [`TabBarLayout::scroll_left`]'s
+    /// reserved column — the cell-grid counterpart of
+    /// [`super::native_surface_paint`]'s vector chevron.
+    const TAB_SCROLL_LEFT_CHAR: char = '‹';
+    /// Scroll-right chevron painted into
+    /// [`TabBarLayout::scroll_right`]'s reserved column.
+    const TAB_SCROLL_RIGHT_CHAR: char = '›';
+
     /// Resolve a [`TabBarGlyphs`] slot (the close or dirty override) to the
     /// single `char` this rasteriser paints, falling back to `default` when
     /// the slot is unset. Shared so the close-glyph and dirty-glyph
@@ -2965,6 +2981,9 @@ pub mod cell_paint {
     ///   its background tinted with [`Theme::list_hover_bg`] or the deeper
     ///   [`Theme::list_pressed_bg`] (pressed wins), the same tints the
     ///   pixel painter uses.
+    /// - **Scroll arrows:** `layout.scroll_left`/`layout.scroll_right`,
+    ///   when present, each paint a `‹`/`›` chevron in `tab_inactive_fg`
+    ///   on `tab_bar_bg`.
     ///
     /// Downstream: vimcode's `tab_hit_width` (`src/render.rs`) is
     /// deliberately pinned on a `.chars().count()` measure because it must
@@ -3278,6 +3297,24 @@ pub mod cell_paint {
             }
         }
 
+        // ── Scroll arrows (from layout) ─────────────────────────────────────
+        // Reserved only when the tabs overflow `area` — see
+        // `cell_tab_bar_layout`'s own doc for why TUI always passes a
+        // non-zero `scroll_arrow_width`.
+        if let Some(rect) = layout.scroll_left {
+            let x = area.x + rect.x.round() as u16;
+            surface.put_char(x, area.y, TAB_SCROLL_LEFT_CHAR, solid_style(btn_fg, bar_bg));
+        }
+        if let Some(rect) = layout.scroll_right {
+            let x = area.x + rect.x.round() as u16;
+            surface.put_char(
+                x,
+                area.y,
+                TAB_SCROLL_RIGHT_CHAR,
+                solid_style(btn_fg, bar_bg),
+            );
+        }
+
         hits.available_cols = tab_content_width;
         // The layout already resolved the offset that shows the active tab.
         hits.correct_scroll_offset = layout.resolved_scroll_offset;
@@ -3342,14 +3379,16 @@ pub mod cell_paint {
 ///   [`crate::tui::TAB_SEPARATOR_CHAR`]); nothing under
 ///   [`TabSeparator::None`].
 ///
-/// The strip starts at [`TabBar::scroll_offset`] while that offset shows
-/// the active tab. When it does not, the strip starts at
-/// [`TabBar::fit_active_scroll_offset`]'s answer instead, so the active tab
-/// is always painted and [`TabBarLayout::resolved_scroll_offset`] carries
-/// the offset to store for the next frame.
+/// When the full tab set overflows the available width, the strip
+/// reserves [`TAB_SCROLL_ARROW_COLS`] per side and starts at whatever
+/// offset [`TabBar::fit_active_scroll_offset`] resolves for the active
+/// tab within that narrowed width, so the active tab is always painted;
+/// [`TabBarLayout::resolved_scroll_offset`] carries the offset to store
+/// for the next frame. `cell_paint::paint` fills each reserved column
+/// with a `‹`/`›` chevron ([`TabBarLayout::scroll_left`]/
+/// [`TabBarLayout::scroll_right`]).
 ///
-/// The returned [`TabBarLayout`] is bar-relative, with no scroll arrows
-/// (TUI paints none).
+/// The returned [`TabBarLayout`] is bar-relative.
 #[cfg(feature = "tui")]
 pub(crate) fn cell_tab_bar_layout(
     bar: &TabBar,
@@ -3397,22 +3436,149 @@ pub(crate) fn cell_tab_bar_layout(
         _ => TabMeasure::new(tab_widths[i] as f32, 0.0),
     };
     let measure_segment = |i: usize| SegmentMeasure::new(bar.right_segments[i].width_cells as f32);
-    let layout = bar.layout(width, height, 0.0, measure_tab, measure_segment);
-    let Some(active) = bar.tabs.iter().position(|t| t.is_active) else {
-        return layout;
-    };
-    if layout.visible_tabs.iter().any(|vt| vt.tab_idx == active) {
-        return layout;
+    // `TAB_SCROLL_ARROW_COLS` (not `0.0`) so an overflowing strip reserves
+    // one column per side for a scroll chevron instead of silently
+    // clipping — `TabBar::layout`'s own overflow branch already walks
+    // back from the active tab to pick a scroll offset that keeps it
+    // visible within the reserved width, so no second pass is needed
+    // here the way the caller-owned (`scroll_arrow_width == 0.0`) path
+    // would require.
+    let layout = bar.layout(
+        width,
+        height,
+        TAB_SCROLL_ARROW_COLS as f32,
+        measure_tab,
+        measure_segment,
+    );
+    if !bar.tabs.is_empty() && layout.visible_tabs.is_empty() {
+        // The reserved arrow columns left no room for even the single
+        // narrowest tab (a bar so narrow that one tab alone exceeds it) —
+        // degrade to no reservation at all so that tab still paints,
+        // clipped on the right, rather than an empty strip with the
+        // active tab nowhere on screen.
+        return bar.layout(width, height, 0.0, measure_tab, measure_segment);
     }
-    let segments_width: f32 = layout
-        .visible_segments
-        .iter()
-        .map(|vs| vs.bounds.width)
-        .sum();
-    let tab_area = (width - segments_width).max(0.0) as usize;
-    let fitted =
-        TabBar::fit_active_scroll_offset(active, bar.tabs.len(), tab_area, |i| tab_widths[i]);
-    bar.layout_at(fitted, width, height, 0.0, measure_tab, measure_segment)
+    layout
+}
+
+#[cfg(all(test, feature = "tui"))]
+mod cell_scroll_arrow_tests {
+    use super::*;
+    use crate::primitive::{LayoutCtx, Primitive};
+
+    /// `n` plain, non-closable tabs (`t0`, `t1`, …), tab `active` marked
+    /// active — narrow enough per tab that a handful of them overflow any
+    /// bar width this module's tests use.
+    fn overflowing_bar(n: usize, active: usize) -> TabBar {
+        TabBar {
+            id: WidgetId::new("tabs:scroll-arrow-test"),
+            tabs: (0..n)
+                .map(|i| TabItem {
+                    label: format!("t{i}"),
+                    is_active: i == active,
+                    ..Default::default()
+                })
+                .collect(),
+            show_tab_close: false,
+            ..Default::default()
+        }
+    }
+
+    fn layout_cells(bar: &TabBar, width: u16) -> TabBarPrimitiveLayout {
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        Primitive::layout(bar, &ctx, Rect::new(0.0, 0.0, width as f32, 1.0))
+    }
+
+    /// 20 three-cell-wide tabs (label + separator) in a 20-column bar can
+    /// only show a handful, so the TUI layout must reserve
+    /// [`TAB_SCROLL_ARROW_COLS`] on each side that has hidden tabs
+    /// instead of silently clipping with no indicator.
+    #[test]
+    fn overflowing_cell_layout_reserves_both_scroll_arrows() {
+        let bar = overflowing_bar(20, 10);
+        let layout = layout_cells(&bar, 20);
+        assert!(
+            layout.layout.scroll_left.is_some(),
+            "tabs before the active one are hidden; expected a left arrow"
+        );
+        assert!(
+            layout.layout.scroll_right.is_some(),
+            "tabs after the active one are hidden; expected a right arrow"
+        );
+    }
+
+    /// A strip that fits in full reserves no arrow space at all — the
+    /// common case must paint identically to before this reservation
+    /// existed.
+    #[test]
+    fn non_overflowing_cell_layout_reserves_no_scroll_arrows() {
+        let bar = overflowing_bar(3, 0);
+        let layout = layout_cells(&bar, 40);
+        assert!(layout.layout.scroll_left.is_none());
+        assert!(layout.layout.scroll_right.is_none());
+    }
+
+    /// A bar narrow enough that the active tab alone fits the full
+    /// width (barely) but not alongside two reserved arrow columns
+    /// degrades to no reservation at all, so that tab still paints
+    /// (clipped on the right) instead of an empty strip — see
+    /// `cell_tab_bar_layout`'s own fallback.
+    #[test]
+    fn pathologically_narrow_bar_still_paints_the_active_tab() {
+        // Each tab is 8 label cells + 1 separator cell = 9 wide. Two of
+        // them overflow a 10-wide bar (18 > 10), but the reserved-arrow
+        // width (10 - 2 = 8) is narrower than even one tab (9), so the
+        // arrow-reserving layout can show neither and must fall back.
+        let bar = TabBar {
+            id: WidgetId::new("tabs:narrow"),
+            tabs: vec![
+                TabItem {
+                    label: "a".repeat(8),
+                    is_active: true,
+                    ..Default::default()
+                },
+                TabItem {
+                    label: "b".repeat(8),
+                    is_active: false,
+                    ..Default::default()
+                },
+            ],
+            show_tab_close: false,
+            ..Default::default()
+        };
+        let layout = layout_cells(&bar, 10);
+        assert!(
+            !layout.layout.visible_tabs.is_empty(),
+            "expected the active tab to paint even with no room for arrows"
+        );
+    }
+
+    /// Black-box: the reserved columns actually paint a `‹`/`›` chevron,
+    /// not just reserved blank space.
+    #[test]
+    fn overflowing_cell_paint_draws_both_chevrons() {
+        let bar = overflowing_bar(20, 10);
+        let width = 20u16;
+        let layout = layout_cells(&bar, width);
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, width, 1));
+        Primitive::paint_cells(
+            &bar,
+            &layout,
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            &crate::PaintEnv::new(&crate::theme::Theme::default(), &crate::Style::default()),
+        );
+        let row: String = (0..width)
+            .map(|x| buf[(x, 0)].symbol().to_string())
+            .collect();
+        assert!(
+            row.contains('‹'),
+            "expected a left chevron, row was {row:?}"
+        );
+        assert!(
+            row.contains('›'),
+            "expected a right chevron, row was {row:?}"
+        );
+    }
 }
 
 /// Translate every `Rect` inside a bar-relative [`TabBarLayout`] by

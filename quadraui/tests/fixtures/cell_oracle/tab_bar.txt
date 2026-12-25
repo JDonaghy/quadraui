@@ -69,14 +69,15 @@ area 0 0 72 2
 1 71..72 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 == narrow
 area 0 0 22 1
-| src: main.rs×    … ⇅|
-0 0..1 fg=Rgb(220, 100, 30) bg=Rgb(40, 44, 56) mod=NONE ul=Reset
-0 1..2 fg=Rgb(20, 22, 30) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-0 2..7 fg=Rgb(220, 220, 220) bg=Rgb(40, 44, 56) mod=NONE ul=Reset
-0 7..14 fg=Rgb(220, 220, 220) bg=Rgb(40, 44, 56) mod=UNDERLINED ul=Rgb(0, 140, 255)
-0 14..15 fg=Rgb(220, 220, 220) bg=Rgb(40, 44, 56) mod=NONE ul=Reset
-0 15..18 fg=Rgb(20, 22, 30) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
-0 18..21 fg=Rgb(140, 140, 150) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
+|  src: main.rs× › … ⇅|
+0 0..1 fg=Rgb(20, 22, 30) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
+0 1..2 fg=Rgb(220, 100, 30) bg=Rgb(40, 44, 56) mod=NONE ul=Reset
+0 2..3 fg=Rgb(20, 22, 30) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
+0 3..8 fg=Rgb(220, 220, 220) bg=Rgb(40, 44, 56) mod=NONE ul=Reset
+0 8..15 fg=Rgb(220, 220, 220) bg=Rgb(40, 44, 56) mod=UNDERLINED ul=Rgb(0, 140, 255)
+0 15..16 fg=Rgb(220, 220, 220) bg=Rgb(40, 44, 56) mod=NONE ul=Reset
+0 16..17 fg=Rgb(20, 22, 30) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
+0 17..21 fg=Rgb(140, 140, 150) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 0 21..22 fg=Rgb(220, 220, 220) bg=Rgb(20, 22, 30) mod=NONE ul=Reset
 == framed
 area 0 0 70 1
