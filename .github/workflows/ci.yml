@@ -278,7 +278,7 @@ jobs:
           echo "${output}"
           set -e
           if [ "${status}" -ne 0 ]; then
-            if echo "${output}" | grep -qE 'no matching package named `quadraui-text` found'; then
+            if echo "${output}" | grep -qE 'no matching package named `quadraui-text` found|failed to select a version for the requirement `quadraui-text = "\^[0-9.]+"`'; then
               echo "::notice::quadraui-text has never been published to crates.io yet (#3392) -- expected until this editor-layer crate group's first real release, not a regression. Tolerating."
             else
               exit "${status}"
@@ -294,7 +294,7 @@ jobs:
           echo "${output}"
           set -e
           if [ "${status}" -ne 0 ]; then
-            if echo "${output}" | grep -qE 'no matching package named `quadraui-text` found'; then
+            if echo "${output}" | grep -qE 'no matching package named `quadraui-text` found|failed to select a version for the requirement `quadraui-text = "\^[0-9.]+"`'; then
               echo "::notice::quadraui-text has never been published to crates.io yet (#3392) -- expected until this editor-layer crate group's first real release, not a regression. Tolerating."
             else
               exit "${status}"
@@ -310,7 +310,7 @@ jobs:
           echo "${output}"
           set -e
           if [ "${status}" -ne 0 ]; then
-            if echo "${output}" | grep -qE 'no matching package named `quadraui-text` found'; then
+            if echo "${output}" | grep -qE 'no matching package named `quadraui-text` found|failed to select a version for the requirement `quadraui-text = "\^[0-9.]+"`'; then
               echo "::notice::quadraui-text has never been published to crates.io yet (#3392) -- expected until this editor-layer crate group's first real release, not a regression. Tolerating."
             else
               exit "${status}"

@@ -37,7 +37,7 @@ rust-version = "1.92.0"
 exclude = ["tests/"]
 
 [dependencies]
-quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
+quadraui-text = { version = "0.1.2", path = "../quadraui-text" }
 
 [dev-dependencies]
 # The VS Code fixture-corpus runner (`tests/vscode_corpus.rs`) deserialises

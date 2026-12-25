@@ -35,7 +35,7 @@ rust-version = "1.92.0"
 syntax = ["dep:quadraui-syntax"]
 
 [dependencies]
-quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
+quadraui-text = { version = "0.1.2", path = "../quadraui-text" }
 quadraui-syntax = { version = "0.1.0", path = "../quadraui-syntax", optional = true, default-features = false, features = [
     "rust",
 ] }
