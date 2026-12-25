@@ -1200,17 +1200,8 @@ pub struct InteractionEngine {
     /// lives here; it answers [`EventHost::is_focused`] only while the
     /// backend's focus is still on that same leaf.
     dyn_widget_focus_sub: RefCell<Option<quadraui::FocusAddress>>,
-    /// The id [`Self::handle`] last saw holding `backend`'s focus, as of
-    /// the end of its own previous call — not `backend.focus_tree()`
-    /// itself, which a `FocusChanged` event's own cause (a click,
-    /// `quadraui::runtime::preprocess_event`'s cross-widget cycle) has
-    /// already updated to the event's own id by the time `handle` sees
-    /// it. Read at the top of the next call, before `Self::route` can
-    /// change it again, to tell a genuine arrival at a widget with
-    /// per-child focus stops apart from that same widget already
-    /// holding focus, and to recover which direction a Tab/Shift-Tab
-    /// cycle stepped from (see `Self::handle`'s own "Focus landing on a
-    /// widget" doc).
+    /// The id `backend`'s focus named at the end of the previous
+    /// [`Self::handle`] call: the stop a `FocusChanged` moved away from.
     last_focus_seen: Cell<Option<WidgetId>>,
 }
 
@@ -2147,24 +2138,33 @@ impl InteractionEngine {
     /// own state owns the edits. Returns whether one was open (`false`
     /// for a plain float or no float at all).
     pub fn set_popover_content(&mut self, content: LayoutNode) -> bool {
-        match self.overlays.iter_mut().find_map(|o| match o {
-            Overlay::Float(_, _, Some(FloatContent::Layout(c))) => Some(c),
-            _ => None,
-        }) {
-            Some(embedded) => {
-                *embedded.node.borrow_mut() = content;
-                true
-            }
-            None => false,
+        let open = self.layout_popover();
+        if let Some(embedded) = open {
+            *embedded.node.borrow_mut() = content;
         }
+        open.is_some()
+    }
+
+    /// The open `Layout`-content popover's content, if one is open.
+    fn layout_popover(&self) -> Option<&LayoutContent> {
+        self.overlays.iter().find_map(|o| match o {
+            Overlay::Float(_, _, Some(FloatContent::Layout(c))) => Some(&**c),
+            _ => None,
+        })
     }
 
     /// Whether a dialog opened via [`Self::open_layout_dialog`] is
     /// currently open.
     pub fn layout_dialog_open(&self) -> bool {
-        self.overlays
-            .iter()
-            .any(|o| matches!(o, Overlay::LayoutDialog(_)))
+        self.layout_dialog().is_some()
+    }
+
+    /// The dialog opened via [`Self::open_layout_dialog`], if one is open.
+    fn layout_dialog(&self) -> Option<&LayoutDialog> {
+        self.overlays.iter().find_map(|o| match o {
+            Overlay::LayoutDialog(embedded) => Some(&**embedded),
+            _ => None,
+        })
     }
 
     /// Opens `dialog` as a modal whose body hosts an arbitrary
@@ -2235,16 +2235,11 @@ impl InteractionEngine {
     /// [`Self::set_popover_content`]. Returns whether one was open.
     /// Takes `&self` so a binding's render pass can push re-walked content.
     pub fn set_layout_dialog_content(&self, content: LayoutNode) -> bool {
-        match self.overlays.iter().find_map(|o| match o {
-            Overlay::LayoutDialog(embedded) => Some(embedded),
-            _ => None,
-        }) {
-            Some(embedded) => {
-                *embedded.content.node.borrow_mut() = content;
-                true
-            }
-            None => false,
+        let open = self.layout_dialog();
+        if let Some(embedded) = open {
+            *embedded.content.node.borrow_mut() = content;
         }
+        open.is_some()
     }
 
     /// Closes the open float (if any), popping its
@@ -2435,30 +2430,16 @@ impl InteractionEngine {
     ///
     /// [`CellGrid`]: quadraui::CellGrid
     pub fn tab_stops(&self) -> Vec<(WidgetId, Rect)> {
-        if self.overlays.iter().any(|o| {
-            matches!(
-                o,
-                Overlay::Widget(WidgetOverlay {
-                    kind: WidgetOverlayKind::FormDialog,
-                    ..
-                })
-            )
-        }) {
+        if self.form_dialog_open() {
             return Vec::new();
         }
         let focused = *self.painted_focus.borrow();
-        if let Some(embedded) = self.overlays.iter().find_map(|o| match o {
-            Overlay::LayoutDialog(embedded) => Some(embedded),
-            _ => None,
-        }) {
+        if let Some(embedded) = self.layout_dialog() {
             let mut stops = stops_around_focused_children(&embedded.content.hits.borrow(), focused);
             stops.extend(embedded.button_stops.borrow().iter().copied());
             return stops;
         }
-        if let Some(content) = self.overlays.iter().find_map(|o| match o {
-            Overlay::Float(_, _, Some(FloatContent::Layout(content))) => Some(content),
-            _ => None,
-        }) {
+        if let Some(content) = self.layout_popover() {
             return stops_around_focused_children(&content.hits.borrow(), focused);
         }
         stops_around_focused_children(&self.hit_map.borrow(), focused)
@@ -2699,12 +2680,7 @@ impl InteractionEngine {
         // `Self::handle`'s own final `sink.dispatch`, so an app with a
         // modal up still sees its window get resized or closed.
         let layout_dialog_outcome = self
-            .overlays
-            .iter()
-            .find_map(|o| match o {
-                Overlay::LayoutDialog(embedded) => Some(embedded),
-                _ => None,
-            })
+            .layout_dialog()
             .map(|embedded| dispatch_layout_dialog(embedded, event, self, backend, sink));
         match layout_dialog_outcome {
             Some(LayoutDialogOutcome::Resolved(id)) => {
@@ -3370,130 +3346,47 @@ impl InteractionEngine {
         } else {
             quadraui::Reaction::Continue
         };
-        // Focus landing on a widget with per-child stops (a form) enters
-        // its first child (last, on a backward step), as Tab/Shift-Tab
-        // into it does, in two cases. First, focus pushed onto it from
-        // outside the backend's own focus cycle (a host `set_focus`
-        // request, whose `FocusChanged` arrives before the backend's
-        // focus tree names `id`). Second, every re-entry from a sibling
-        // stop, so a round trip away and back never leaves a stale child
-        // selected or skips every child on the way back out. A Tab cycle
-        // bringing a leaf into focus for the very first time ever
-        // (`previous_focus` still `None`, nothing was focused anywhere
-        // before) is neither: it starts with nothing to forget, and stays
-        // the documented two-Tab sequence ("lands on the leaf as a
-        // whole", then "the first Tab the leaf itself sees") instead of
-        // resolving a child on the very same key that first brought the
-        // leaf into focus. `Self::last_focus_seen`
-        // (not `backend.focus_tree()`, which whatever moved focus here
-        // -- a click, or `quadraui::runtime::preprocess_event`'s own
-        // cross-widget cycle -- already updated to `id`) is what tells a
-        // genuine arrival from elsewhere apart from a child-to-child
-        // move inside the very same leaf, which reaches here as a
-        // `KeyPressed` routed straight to the leaf, never as a
-        // `FocusChanged`.
-        let previous_focus = self.last_focus_seen.get();
+        // A per-child-stops widget (a form) that a host pushes focus onto, or
+        // that a layout dialog's cycle re-enters, forgets its last child and
+        // enters its edge child as Tab (or Shift-Tab, stepping back) would.
+        let (previous, dialog) = (self.last_focus_seen.get(), self.layout_dialog());
         let entering = match &event {
             UiEvent::FocusChanged(Some(id))
                 if backend.focus_tree().focused_id() != Some(id)
-                    || previous_focus.is_some_and(|from| from != *id) =>
+                    || (dialog.is_some() && previous.is_some_and(|from| from != *id)) =>
             {
-                dyn_widget_hit(&self.focus_hits(), *id).and_then(|(_, w)| {
-                    matches!(w.focus(), quadraui::FocusSpec::Children(s) if !s.is_empty())
-                        .then_some(*id)
-                })
+                let hits =
+                    dialog.map_or_else(|| self.hit_map.borrow(), |d| d.content.hits.borrow());
+                dyn_widget_hit(&hits, *id)
+                    .filter(|(_, w)| matches!(w.focus(), quadraui::FocusSpec::Children(s) if !s.is_empty()))
+                    .map(|_| *id)
             }
             _ => None,
         };
-        if let Some(id) = entering {
-            // Forgets whatever child this leaf last held onto, the same
-            // way a widget that has never painted before has nothing to
-            // remember -- so the synthetic key below lands on its first
-            // (or last) stop instead of continuing a stale one.
+        let mut key = NamedKey::Tab;
+        if let (Some(id), true) = (entering, dialog.is_some()) {
             self.widget_states.with(|states| states.remove(&id));
-            // `Self::dyn_widget_focus_sub` is this engine's own side
-            // channel for the same continuity, read by
-            // `Self::dyn_widget_focus` whenever the backend names no
-            // sub-part of its own (every call here: `Backend::set_focus`
-            // only ever carries a whole widget id). Left stale, it would
-            // report the leaf as still sitting on its last child before
-            // the synthetic key below ever gets to ask it, tripping
-            // `tab_past_child_stops`'s "already at the edge" check and
-            // escaping the leaf right back out without landing on a
-            // child at all.
-            let mut recorded = self.dyn_widget_focus_sub.borrow_mut();
-            if recorded.is_some_and(|(rid, _)| rid == id) {
-                *recorded = None;
+            self.dyn_widget_focus_sub.take();
+            let stops = self.tab_stops();
+            let pos = |x: WidgetId| stops.iter().position(|(s, _)| *s == x);
+            if let (Some(f), Some(t), n) = (previous.and_then(pos), pos(id), stops.len()) {
+                if f == (t + 1) % n && t != (f + 1) % n {
+                    key = NamedKey::BackTab;
+                }
             }
         }
-        let reaction = pointer.merge(self.route(event, backend, sink));
-        self.last_focus_seen
-            .set(backend.focus_tree().focused_id().copied());
-        let Some(id) = entering else {
-            return reaction;
-        };
-        let forward = previous_focus
-            .and_then(|from| self.focus_step_direction(from, id))
-            .unwrap_or(true);
-        let tab = UiEvent::KeyPressed {
-            key: Key::Named(if forward {
-                NamedKey::Tab
-            } else {
-                NamedKey::BackTab
-            }),
-            modifiers: Modifiers::default(),
-            repeat: false,
-        };
-        let reaction = reaction.merge(self.route(tab, backend, sink));
+        let mut reaction = pointer.merge(self.route(event, backend, sink));
+        if entering.is_some() {
+            let tab = UiEvent::KeyPressed {
+                key: Key::Named(key),
+                modifiers: Modifiers::default(),
+                repeat: false,
+            };
+            reaction = reaction.merge(self.route(tab, backend, sink));
+        }
         self.last_focus_seen
             .set(backend.focus_tree().focused_id().copied());
         reaction
-    }
-
-    /// The hits [`dyn_widget_hit`] should resolve a freshly-landed
-    /// `FocusChanged`'s id against: an open layout dialog's or popover's
-    /// own content hits (Tab is trapped inside one of those, so the leaf
-    /// it names lives there, never in [`Self::hit_map`]) when one is
-    /// open, the main tree's hits otherwise -- the same source
-    /// [`Self::tab_stops`] already picks from for the identical reason.
-    fn focus_hits(&self) -> Ref<'_, Vec<PaintedHit>> {
-        if let Some(embedded) = self.overlays.iter().find_map(|o| match o {
-            Overlay::LayoutDialog(embedded) => Some(embedded),
-            _ => None,
-        }) {
-            return embedded.content.hits.borrow();
-        }
-        if let Some(content) = self.overlays.iter().find_map(|o| match o {
-            Overlay::Float(_, _, Some(FloatContent::Layout(content))) => Some(content),
-            _ => None,
-        }) {
-            return content.hits.borrow();
-        }
-        self.hit_map.borrow()
-    }
-
-    /// Whether moving focus from `from` to `to` in [`Self::tab_stops`]'s
-    /// own order (captured before `from`'s `FocusChanged` is routed, so
-    /// it still names `from` as a stop rather than excluding it as the
-    /// newly-focused leaf) was a forward step (`to` sits right after
-    /// `from`, wrapping) or a backward one (`to` sits right before).
-    /// `None` when either id isn't a stop, or the two aren't adjacent --
-    /// a click, not a Tab/Shift-Tab cycle, moved focus there.
-    fn focus_step_direction(&self, from: WidgetId, to: WidgetId) -> Option<bool> {
-        let stops = self.tab_stops();
-        let len = stops.len();
-        if len < 2 {
-            return None;
-        }
-        let from_idx = stops.iter().position(|(id, _)| *id == from)?;
-        let to_idx = stops.iter().position(|(id, _)| *id == to)?;
-        if to_idx == (from_idx + 1) % len {
-            Some(true)
-        } else if from_idx == (to_idx + 1) % len {
-            Some(false)
-        } else {
-            None
-        }
     }
 
     /// The drag-out step of an armed [`Self::gesture_drag`] for a pointer
@@ -8953,16 +8846,11 @@ mod tests {
         );
     }
 
-    /// Regression coverage for a later-cycle re-entry skipping fields: a
-    /// `layout_dialog` Form's first Tab-driven cycle through its two
-    /// fields (`fa`, `fb`) visits both before reaching the dialog's
-    /// buttons, and so does every later cycle the same Tab key keeps
-    /// producing — before this is fixed, only the *first* cycle visits
-    /// every field, because the `InteractionEngine::dyn_widget_focus_sub`
-    /// cache (and the form's own persisted `focused_field`) keep
-    /// whatever child was focused when Tab last left the form, so a later
-    /// re-entry via the cross-widget cycle finds it already sitting on
-    /// its last field and escapes again immediately.
+    /// Every Tab-driven cycle through a `layout_dialog` Form's two fields
+    /// (`fa`, `fb`) visits both before reaching the dialog's buttons, not
+    /// just the first: re-entry forgets the child the form last held (and
+    /// `InteractionEngine::dyn_widget_focus_sub`'s record of it), so it
+    /// never lands on the last field and escapes again immediately.
     #[test]
     fn every_tab_cycle_through_a_layout_dialog_forms_fields_visits_both() {
         use quadraui::{DialogButton, FormEvent, StyledText};
