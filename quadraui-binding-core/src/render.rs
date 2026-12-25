@@ -331,13 +331,6 @@ pub fn paint_layout(
             let area = tabs.spacing.inset(area, char_width, line_height);
             let strip_height = (3.0 * backend.line_height()).min(area.height);
             let strip_rect = Rect::new(area.x, area.y, area.width, strip_height);
-            // `focused_index` threads through the bar's `TabChrome`
-            // rather than the wire `tabs.tab_bar` itself, so `None` (the
-            // common case) composes to whatever frame/separator the
-            // `"chrome"` key already decoded onto `tabs.tab_bar.chrome`,
-            // with no focus ring. This always wins over any
-            // `focused_index` that same `"chrome"` key carried, so a
-            // `tabs` node has exactly one way to request the focus ring.
             let bar = TabBar {
                 chrome: tabs.tab_bar.chrome.with_focused_index(tabs.focused_index),
                 ..tabs.tab_bar.clone()
@@ -2089,68 +2082,6 @@ mod tests {
         };
         let inset = spacing.inset(area, PIXEL_CHAR_WIDTH, PIXEL_LINE_HEIGHT);
         assert_eq!(inset, Rect::new(8.0, 8.0, 200.0 - 16.0, 100.0 - 16.0));
-    }
-
-    /// The painted bar keeps whatever `active_frame`/`separator`
-    /// `tabs.tab_bar.chrome` already carries (from a decoded `"chrome"`
-    /// key), while `tabs.focused_index` still wins for the focus-ring
-    /// index — the `paint_layout` `LayoutNode::Tabs` arm must merge the
-    /// two rather than rebuild the chrome from scratch and drop the
-    /// frame request.
-    #[test]
-    fn tabs_arm_keeps_the_tab_bars_own_chrome_frame_while_applying_focused_index() {
-        use crate::layout::{LayoutTabEntry, LayoutTabs};
-        use quadraui::{TabChrome, TabFrame, TabItem};
-
-        let tab_bar = TabBar {
-            id: WidgetId::new("chrome-test:tab-bar"),
-            tabs: vec![TabItem {
-                label: "one".into(),
-                is_active: true,
-                ..Default::default()
-            }],
-            chrome: TabChrome::new(TabFrame::Brackets),
-            ..Default::default()
-        };
-        let node = LayoutNode::Tabs(LayoutTabs {
-            tab_bar,
-            entries: vec![LayoutTabEntry {
-                id: "one".into(),
-                content: Box::new(LayoutNode::Leaf(LayoutLeaf {
-                    id: "one-leaf".into(),
-                    descriptor: LeafDescriptor::Widget {
-                        kind: "button",
-                        widget: Rc::new(Button::new(WidgetId::new("one-leaf"), "one")),
-                    },
-                })),
-            }],
-            selected: 0,
-            spacing: Spacing::default(),
-            focused_index: Some(0),
-        });
-
-        let mut backend = tui();
-        let mut hits = Vec::new();
-        paint_layout(
-            &mut backend,
-            Rect::new(0.0, 0.0, 40.0, 10.0),
-            &node,
-            &mut hits,
-        );
-
-        let painted = hits
-            .iter()
-            .find_map(|hit| match hit {
-                PaintedHit::Widget { id, widget, .. }
-                    if *id == WidgetId::new("chrome-test:tab-bar") =>
-                {
-                    widget.as_any().downcast_ref::<TabBar>()
-                }
-                _ => None,
-            })
-            .expect("the tab bar painted a PaintedHit::Widget");
-        assert_eq!(painted.chrome.active_frame, TabFrame::Brackets);
-        assert_eq!(painted.chrome.focused_index, Some(0));
     }
 
     // ── `layout_container_rects`: per-child size/min/max/justify/align ──

@@ -977,26 +977,12 @@ fn split_tree_node_from_value(
 
 /// Decodes a `"tabs"` node: `{"id", "tabs", "selected", "closable",
 /// "scroll_offset", "right_segments", "active_accent", "compact",
-/// "focused_index", "chrome"}`, where `"tabs"` is a non-empty `list` of
-/// `{"id", "title", "content", "closable", "is_dirty", "is_preview"}`
-/// entries and `"selected"` is the index of the entry whose `"content"`
-/// paints beneath the strip this frame. `"content"` is a full child node
-/// dict, recursively decoded by [`layout_node_from_value`]. An empty
-/// `"tabs"` list is a valid empty state rather than an error — a render
-/// callback that starts with zero tabs can still return a `tabs` node
-/// instead of special-casing the empty case itself, and `"selected"` is
-/// only validated against the tab count when there are tabs to select.
-/// `spacing` is the node's own `"padding"`/`"margin"` siblings, already
-/// decoded by [`spacing_from_value`] in the caller (`"gap"` is rejected
-/// there — a tab group has no second sibling to space it from).
-///
-/// `"chrome"` decodes straight into [`TabChrome`] (`{"active_frame",
-/// "separator"}`) and rides on [`LayoutTabs::tab_bar`]'s own `chrome`
-/// field, the same slot the standalone `"tab_bar"` leaf fills. Its
-/// `focused_index` is accepted but then overwritten: `crate::render`'s
-/// `LayoutNode::Tabs` arm always threads this node's own `"focused_index"`
-/// key into the painted bar's chrome instead, so there's exactly one way
-/// to request the keyboard-focus ring here, not two.
+/// "focused_index", "chrome"}`. `"tabs"` lists `{"id", "title", "content",
+/// "closable", "is_dirty", "is_preview"}` entries (an empty list is valid);
+/// `"selected"` indexes the one whose `"content"` child node paints beneath
+/// the strip. `spacing` is the caller-decoded `"padding"`/`"margin"`.
+/// `"chrome"` decodes into [`TabChrome`] on `tab_bar.chrome`; the node's
+/// own `"focused_index"` overrides the one it carries.
 fn layout_tabs_from_value(
     what: &str,
     value: &Value,
@@ -1136,10 +1122,7 @@ fn layout_tabs_from_value(
     };
     let compact = opt_bool(value, "compact", &context)?.unwrap_or(false);
     let chrome: TabChrome = match obj_get(value, "chrome") {
-        Some(v) => {
-            let chrome_value = must_be_dict(&context, v, "chrome")?;
-            decode_value(&context, chrome_value)?
-        }
+        Some(v) => decode_value(&context, must_be_dict(&context, v, "chrome")?)?,
         None => TabChrome::default(),
     };
 

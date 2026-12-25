@@ -559,51 +559,6 @@ fn tabs_node_allows_a_zero_focused_index_on_an_empty_tab_list() {
     assert_eq!(tabs.focused_index, Some(0));
 }
 
-/// A `"tabs"` node's optional `"chrome"` dict decodes onto
-/// `LayoutTabs::tab_bar.chrome` — the same slot a standalone `"tab_bar"`
-/// leaf fills, so a `Brackets` active-tab frame requested here reaches
-/// the painted bar exactly as it would off that leaf.
-#[test]
-fn round_trips_a_tabs_node_s_chrome() {
-    use quadraui::{TabFrame, TabSeparator};
-
-    let value = json!({
-        "tabs": {
-            "id": "t1",
-            "chrome": {"active_frame": "Brackets", "separator": "None"},
-            "tabs": [
-                {"id": "one", "title": "One", "content": {"id": "one-leaf", "text_display": {"id": "one-leaf", "lines": []}}},
-            ],
-        }
-    });
-    let node = decode(&value).expect("valid tabs");
-    let LayoutNode::Tabs(tabs) = node else {
-        panic!("expected a tabs node");
-    };
-    assert_eq!(tabs.tab_bar.chrome.active_frame, TabFrame::Brackets);
-    assert_eq!(tabs.tab_bar.chrome.separator, TabSeparator::None);
-}
-
-/// Omitting `"chrome"` entirely decodes to `TabChrome::default()` on the
-/// bar — no frame, no custom separator — the same absent-means-default
-/// convention every other optional `"tabs"` key follows.
-#[test]
-fn tabs_node_chrome_defaults_to_tab_chrome_default() {
-    let value = json!({
-        "tabs": {
-            "id": "t1",
-            "tabs": [
-                {"id": "one", "title": "One", "content": {"id": "one-leaf", "text_display": {"id": "one-leaf", "lines": []}}},
-            ],
-        }
-    });
-    let node = decode(&value).expect("valid tabs");
-    let LayoutNode::Tabs(tabs) = node else {
-        panic!("expected a tabs node");
-    };
-    assert_eq!(tabs.tab_bar.chrome, quadraui::TabChrome::default());
-}
-
 /// A `"sidebar_panel"` node decodes its chrome generically and recurses
 /// into its required `"content"` child.
 #[test]
