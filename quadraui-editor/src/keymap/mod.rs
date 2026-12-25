@@ -129,6 +129,22 @@ pub trait Keymap {
         let _ = name;
         None
     }
+
+    /// Whether the key (or key sequence) the most recent
+    /// [`Self::handle_key`] call dispatched was consumed by a complete
+    /// command, is still pending on more keys, or matched no binding in
+    /// this keymap's own grammar at all — the one bridge both adapters
+    /// answer through, delegating to their own L1 engine
+    /// (`quadraui_vim::VimEngine::last_key_outcome`/
+    /// `quadraui_edit::EditEngine::last_key_outcome`), so a host runs its
+    /// own binding for exactly the keys the active keymap declined (a
+    /// leader key, a Lua mapping, a command this crate doesn't implement)
+    /// without caring which engine is behind the trait object.
+    /// [`quadraui_text::KeyOutcome::Consumed`] before the first call —
+    /// matches both adapters' own L1 engine default.
+    fn last_key_outcome(&self) -> quadraui_text::KeyOutcome {
+        quadraui_text::KeyOutcome::Consumed
+    }
 }
 
 /// The [`Keymap::name`] of [`VimKeymap`], and the value `keymap.set` /
@@ -250,6 +266,10 @@ impl Keymap for VsCodeKeymap {
     ) -> Vec<Effect> {
         self.engine.paste(text, linewise, doc, selections)
     }
+
+    fn last_key_outcome(&self) -> quadraui_text::KeyOutcome {
+        self.engine.last_key_outcome()
+    }
 }
 
 /// Adapts `quadraui-vim`'s [`VimEngine`] to [`Keymap`]. `VimEngine` keeps
@@ -335,6 +355,10 @@ impl Keymap for VimKeymap {
 
     fn register(&self, name: char) -> Option<(String, bool)> {
         self.engine.register(name)
+    }
+
+    fn last_key_outcome(&self) -> quadraui_text::KeyOutcome {
+        self.engine.last_key_outcome()
     }
 }
 
@@ -429,6 +453,33 @@ mod tests {
     fn vscode_keymap_has_no_register_store_of_its_own() {
         let keymap = VsCodeKeymap::new(VsCodeHostContext::default());
         assert_eq!(keymap.register('"'), None);
+    }
+
+    /// Both adapters answer [`Keymap::last_key_outcome`] through their own
+    /// L1 engine — the one bridge this trait method's doc comment
+    /// promises, regardless of which engine is behind the trait object.
+    #[test]
+    fn both_keymaps_report_the_same_key_outcome_shape_through_their_own_engine() {
+        use quadraui_text::KeyOutcome;
+
+        let mut doc = Document::from_text("foo bar", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut vim = VimKeymap::new(VimHostContext::default());
+        assert_eq!(vim.last_key_outcome(), KeyOutcome::Consumed);
+        vim.handle_key(Key::Char('d'), Modifiers::default(), &mut doc, &mut sel);
+        assert_eq!(vim.last_key_outcome(), KeyOutcome::Pending);
+        vim.handle_key(Key::Char('w'), Modifiers::default(), &mut doc, &mut sel);
+        assert_eq!(vim.last_key_outcome(), KeyOutcome::Consumed);
+        vim.handle_key(Key::Char('K'), Modifiers::default(), &mut doc, &mut sel);
+        assert_eq!(
+            vim.last_key_outcome(),
+            KeyOutcome::Unhandled(vec![(Key::Char('K'), Modifiers::default())])
+        );
+
+        // `VsCodeKeymap`'s default never diverges from its own engine
+        // before any key has been handled.
+        let vscode = VsCodeKeymap::new(VsCodeHostContext::default());
+        assert_eq!(vscode.last_key_outcome(), KeyOutcome::Consumed);
     }
 
     #[test]

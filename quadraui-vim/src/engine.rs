@@ -23,9 +23,15 @@
 //! cursor, from `` `[ ``, before handing the effect off. `:` collects its
 //! command line a key at a time (ended by
 //! `<CR>`/`<Esc>`, same shape as `/`/`?`) and surfaces it verbatim as
-//! [`quadraui_text::Effect::HostCommand`] on `<CR>` — this crate has no
-//! ex-command grammar of its own, same as `gd`/`gr`/`Ctrl-W`/`g@`, which
-//! this crate doesn't interpret either and forwards the same way.
+//! [`quadraui_text::Effect::ExCommand`] on `<CR>` — this crate has no
+//! ex-command grammar of its own. `gd`/`gr`/`Ctrl-W`/`g@`, which this
+//! crate doesn't interpret either, forward the same bare keychord as
+//! [`quadraui_text::Effect::HostCommand`] instead, a different variant so
+//! a host can tell `:gd<CR>` apart from a bare `gd`. A key sequence this
+//! crate's own grammar has no binding for at all — `zo`, `gt`, `K`, `ZZ`,
+//! `gx`, `]c`, a leader key, a Lua mapping — answers
+//! [`quadraui_text::KeyOutcome::Unhandled`] instead, read back through
+//! [`VimEngine::last_key_outcome`] after the call.
 //! [`crate::scroll`] owns the viewport-relative motions
 //! (`Ctrl-D`/`Ctrl-U`/`Ctrl-F`/`Ctrl-B`/`Ctrl-E`/`Ctrl-Y`/`H`/`M`/`L`/`zt`/
 //! `zz`/`zb`), reading [`HostContext::viewport_rows`] and keeping
@@ -33,8 +39,8 @@
 //! key, the same way Vim's own redraw does.
 
 use quadraui_text::{
-    Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, RegisterStore, Selection, Selections,
-    TextBuffer,
+    Edit, Effect, Key, KeyOutcome, Modifiers, NamedKey, Pos, Range, RegisterStore, Selection,
+    Selections, TextBuffer,
 };
 
 use crate::addsub;
@@ -444,6 +450,21 @@ pub struct VimEngine {
     /// recursive macro is capped rather than recursing (and growing this
     /// engine's own Rust call stack) forever.
     pub(crate) macro_depth: usize,
+    /// Every key (with its modifiers) dispatched in Normal mode since the
+    /// current attempt began — cleared at the start of a fresh key
+    /// whenever [`Self::has_normal_pending`] was false beforehand, so it
+    /// always holds exactly the keys that led to whatever
+    /// [`Self::last_outcome`] this call ends up reporting. Read (cloned)
+    /// into [`KeyOutcome::Unhandled`] at a dead end — `gt`'s own report
+    /// names both `g` and `t`, not just `t`.
+    pub(crate) normal_key_log: Vec<(Key, Modifiers)>,
+    /// [`Self::last_key_outcome`]'s backing field — set at the top of
+    /// every [`Self::handle_key_mod_with_registers`] call to
+    /// [`KeyOutcome::Consumed`], then corrected to
+    /// [`KeyOutcome::Unhandled`] by a Normal-mode dead end or to
+    /// [`KeyOutcome::Pending`] once dispatch leaves something still
+    /// waiting on its next key.
+    pub(crate) last_outcome: KeyOutcome,
 }
 
 /// A Normal-mode command prefix waiting for the key that completes it.
@@ -488,21 +509,49 @@ enum Pending {
     /// (`` d`a `` must cancel across both `` ` `` and `a`, not land on `a`
     /// as a bare "insert after cursor"). See [`is_argument_shaped_key`].
     Swallow,
+    /// `Z`, `[` or `]`, typed bare — every one of real Vim's own bindings
+    /// starting with one of these three is at least two keys (`ZZ`/`ZQ`,
+    /// `[c`/`]c`, `[[`/`][`, …; none completes on the prefix character
+    /// alone), but this crate implements none of them. Waiting for the
+    /// key that would complete it rather than reporting the prefix alone
+    /// as unhandled, so a host sees the whole chord (`ZZ`, `]c`, …) in
+    /// one [`KeyOutcome::Unhandled`] report instead of two single-key
+    /// ones.
+    BarePrefix(char),
 }
 
 /// Whether `c`, typed bare in Normal mode, always waits for one more key of
 /// its own (`f{char}`, `m{name}`, `q{reg}`, …) regardless of whether this
 /// crate implements the specific command `c` would have started. Used to
-/// decide, when `c` turns up as an *unrecognised* continuation of some
-/// other pending chord (an operator's motion, a `g`/`z` prefix), whether
-/// cancelling that chord must also swallow one further key — the argument
-/// `c` would otherwise have consumed — rather than leaving it to be
-/// re-dispatched as an unrelated fresh command.
+/// decide, when `c` turns up as an *unrecognised* continuation of an
+/// operator's own motion, whether cancelling that operator must also
+/// swallow one further key — the argument `c` would otherwise have
+/// consumed — rather than leaving it to be re-dispatched as an unrelated
+/// fresh command.
 pub(crate) fn is_argument_shaped_key(c: char) -> bool {
     matches!(
         c,
         'f' | 'F' | 't' | 'T' | 'r' | '`' | '\'' | '"' | 'm' | 'q' | '@'
     )
+}
+
+/// Like [`is_argument_shaped_key`], but for an *unrecognised* continuation
+/// of a `g`/`z` prefix specifically (`handle_g_key`/`handle_z_key`'s own
+/// fallback arm) rather than an operator's motion — a narrower set, since
+/// several of [`is_argument_shaped_key`]'s bare-key letters name a real
+/// Vim command that's already *complete* at two keys once prefixed with
+/// `g` (`gf`/`gF`, `gt`/`gT`), not a third key's worth of argument the way
+/// the same letter's bare binding (`f{char}`, `t{char}`) is. Swallowing a
+/// key after one of those would wrongly eat the key after `gf`/`gt`
+/// instead of letting it run as its own fresh command, and would also
+/// stop `gf`/`gt` ever resolving to [`KeyOutcome::Unhandled`] at the two
+/// keys a host actually typed. Only the name/register-style letters kept
+/// here (`` ` ``/`'` mark name, `"` register name, `m` mark name) plausibly
+/// take a trailing argument the same way under a `g` prefix as they do
+/// bare; `r`/`q`/`@` never reach this fallback at all, since
+/// `handle_g_key` already binds `gr`/`gq`/`g@` explicitly.
+pub(crate) fn is_mark_or_register_shaped(c: char) -> bool {
+    matches!(c, '`' | '\'' | '"' | 'm')
 }
 
 /// Whether `key` under `mods` is the host's own keyboard-layout composing a
@@ -582,6 +631,8 @@ impl VimEngine {
             last_macro_register: None,
             command_failed: false,
             macro_depth: 0,
+            normal_key_log: Vec::new(),
+            last_outcome: KeyOutcome::Consumed,
         }
     }
 
@@ -636,6 +687,8 @@ impl VimEngine {
             last_macro_register: None,
             command_failed: false,
             macro_depth: 0,
+            normal_key_log: Vec::new(),
+            last_outcome: KeyOutcome::Consumed,
         }
     }
 
@@ -691,6 +744,29 @@ impl VimEngine {
     /// wrote, e.g. the unnamed register (`'"'`) after `y`/`d`.
     pub fn register(&self, name: char) -> Option<(String, bool)> {
         self.registers.get_register(name)
+    }
+
+    /// Whether the key (or key sequence) the most recent
+    /// [`Self::handle_key`]/[`Self::handle_key_mod`]/
+    /// [`Self::handle_key_mod_with_registers`] call dispatched was consumed
+    /// by a complete command, is still pending on more keys, or matched no
+    /// binding in this crate's grammar at all — a host's fallback path for
+    /// running its own bindings (`zo`, `gt`, `K`, `ZZ`, `gx`, `]c`, a
+    /// leader key, a Lua mapping, …) for exactly the keys this crate
+    /// declined, rather than guessing from an empty effect list (which a
+    /// recognised no-op, like `j` at the buffer's last line, also
+    /// returns). `KeyOutcome::Consumed` before the first call.
+    pub fn last_key_outcome(&self) -> KeyOutcome {
+        self.last_outcome.clone()
+    }
+
+    /// Reports [`Self::normal_key_log`] (the keys typed since the current
+    /// attempt began, in order) as this call's [`KeyOutcome::Unhandled`]
+    /// result — every Normal-mode dead end in [`Self::handle_normal_key`]
+    /// and its own `g`/`z`/bare-prefix continuations reach for this
+    /// instead of building the sequence by hand.
+    pub(crate) fn mark_unhandled(&mut self) {
+        self.last_outcome = KeyOutcome::Unhandled(self.normal_key_log.clone());
     }
 
     /// Closes an active Insert/Replace session's undo group immediately,
@@ -861,6 +937,23 @@ impl VimEngine {
             scroll::clamp_scroll_top(buf, ctx, self.scroll_top, self.primary_pos().line);
         let was_insert_like = matches!(self.mode, Mode::Insert | Mode::Replace);
         let dot_key = key.clone();
+        // [`Self::last_key_outcome`]'s bookkeeping: `Consumed` is this
+        // call's default, corrected below once dispatch has actually run.
+        // Only Normal mode's own dispatch ever reports `Unhandled` (Insert,
+        // Replace and Visual mode have no "no binding at all" case in this
+        // crate's current grammar — every key there either types/swallows
+        // something or is an unbound chord, both of which are legitimate,
+        // recognised no-ops) — [`Self::normal_key_log`] tracks the running
+        // sequence only while in Normal mode, reset whenever the previous
+        // call left nothing pending (a fresh attempt starting).
+        self.last_outcome = KeyOutcome::Consumed;
+        let was_normal = matches!(self.mode, Mode::Normal);
+        if was_normal {
+            if !self.has_normal_pending() {
+                self.normal_key_log.clear();
+            }
+            self.normal_key_log.push((dot_key.clone(), mods));
+        }
         let mut applied = Vec::new();
         let mut tracked = marks::TrackedBuffer::new(buf, &mut applied);
         let mut effects = match self.mode {
@@ -871,6 +964,12 @@ impl VimEngine {
                 crate::visual::handle_visual_key(self, &mut tracked, ctx, reg, key, mods)
             }
         };
+        if was_normal && self.has_normal_pending() {
+            // Takes precedence over whatever `handle_normal_key` itself set:
+            // still waiting on more keys always means `Pending`, regardless
+            // of what the dispatch below did on its way there.
+            self.last_outcome = KeyOutcome::Pending;
+        }
         let is_insert_like = matches!(self.mode, Mode::Insert | Mode::Replace);
         if !was_insert_like && is_insert_like {
             // Just entered Insert/Replace (`i`/`a`/`A`/`o`/`O`/`c{motion}`/
@@ -988,15 +1087,19 @@ impl VimEngine {
     }
 
     /// `:`'s own `<CR>`: surfaces `line` (the text typed after `:`, no
-    /// leading colon) verbatim as [`Effect::HostCommand`] for a host with
-    /// its own ex layer (`quadraui_editor::ex::execute_line`, say) to run
-    /// — this crate has no ex-command grammar of its own (`:s`, `:g`,
-    /// `:set`, … are a host's job, same as `=`'s `Effect::HostCommand`
-    /// for reindenting). Also callable directly by a host whose own
-    /// `:`-prompt widget already collected the line itself, instead of
-    /// replaying it key by key through [`Self::handle_key`].
+    /// leading colon) verbatim as [`Effect::ExCommand`] for a host with its
+    /// own ex layer (`quadraui_editor::ex::execute_line`, say) to parse and
+    /// run — this crate has no ex-command grammar of its own (`:s`, `:g`,
+    /// `:set`, … are a host's job). Deliberately a different variant from
+    /// [`Effect::HostCommand`] (`=`'s reindent, `gd`/`gr`/`Ctrl-W`/`g@`'s
+    /// bare-key forwards): `:gd<CR>` is ex syntax that happens to name a
+    /// command `gd`, not the same thing as the single `gd` keychord, and a
+    /// host matching on the effect's own variant can tell them apart. Also
+    /// callable directly by a host whose own `:`-prompt widget already
+    /// collected the line itself, instead of replaying it key by key
+    /// through [`Self::handle_key`].
     pub fn submit_command_line(&mut self, line: &str) -> Vec<Effect> {
-        vec![Effect::HostCommand(line.to_string(), Vec::new())]
+        vec![Effect::ExCommand(line.to_string())]
     }
 
     pub(crate) fn primary_pos(&self) -> Pos {
@@ -1194,7 +1297,21 @@ impl VimEngine {
                 self.handle_z_key(buf, ctx, key);
                 return Vec::new();
             }
-            Pending::Swallow => return Vec::new(),
+            Pending::Swallow => {
+                // An unrecognised argument-shaped continuation (`` d`a ``,
+                // `gfx`, …): the whole chord this crate declined, not just
+                // the swallowed argument, is what a host needs to run its
+                // own binding for.
+                self.mark_unhandled();
+                return Vec::new();
+            }
+            Pending::BarePrefix(_) => {
+                // `Z`/`[`/`]` followed by anything: this crate implements
+                // no completion for any of the three, so the whole 2-key
+                // chord is unhandled regardless of what follows.
+                self.mark_unhandled();
+                return Vec::new();
+            }
             Pending::CtrlW => {
                 if is_unbound_chord(&key, mods) {
                     return Vec::new();
@@ -1637,7 +1754,13 @@ impl VimEngine {
             Key::Char('R') => return insert::enter_replace(self, buf, ctx, count),
             Key::Char('v') => return crate::visual::enter(self, buf, VisualKind::Char),
             Key::Char('V') => return crate::visual::enter(self, buf, VisualKind::Line),
-            _ => {}
+            // `Z`/`[`/`]`: every real-Vim binding starting with one of
+            // these three needs at least one more key (`is_argument_shaped_key`'s
+            // own rationale, generalised to keys this crate's grammar
+            // never treats as a complete command on their own) — wait for
+            // it so the whole chord is reported unhandled together.
+            Key::Char(c @ ('Z' | '[' | ']')) => self.pending = Pending::BarePrefix(c),
+            _ => self.mark_unhandled(),
         }
         Vec::new()
     }
@@ -1744,12 +1867,15 @@ impl VimEngine {
                     register,
                 });
             }
-            // Unrecognised (`gf`, `gm`, …) — if the key itself always
-            // wants one more key of its own in Normal mode, swallow that
-            // one too rather than letting it start a fresh, unrelated
-            // command.
-            Key::Char(c) if is_argument_shaped_key(c) => self.pending = Pending::Swallow,
-            _ => {}
+            // An unrecognised mark/register-name continuation (`` g` ``,
+            // `g'`, `g"`, `gm`) swallows its own name argument rather than
+            // letting it start a fresh, unrelated command — see
+            // [`is_mark_or_register_shaped`]. Anything else unrecognised
+            // (`gf`, `gt`, `gx`, …) is a complete two-key chord this crate
+            // doesn't implement, reported [`KeyOutcome::Unhandled`]
+            // straight away.
+            Key::Char(c) if is_mark_or_register_shaped(c) => self.pending = Pending::Swallow,
+            _ => self.mark_unhandled(),
         }
         Vec::new()
     }
@@ -1779,11 +1905,12 @@ impl VimEngine {
                     register: None,
                 });
             }
-            // Unrecognised (`zm`, …) — see `handle_g_key`'s own matching
-            // arm: swallow the argument-shaped key's own next key too, so
-            // it isn't re-dispatched as a fresh command.
-            Key::Char(c) if is_argument_shaped_key(c) => self.pending = Pending::Swallow,
-            _ => {}
+            // See `handle_g_key`'s own matching arm: a mark/register-name
+            // continuation swallows its argument, anything else
+            // unrecognised (`zm`, …) is a complete two-key chord reported
+            // unhandled straight away.
+            Key::Char(c) if is_mark_or_register_shaped(c) => self.pending = Pending::Swallow,
+            _ => self.mark_unhandled(),
         }
     }
 
@@ -2800,10 +2927,7 @@ four five",
             assert!(engine.handle_key(&mut buf, &ctx, Key::Char(c)).is_empty());
         }
         let effects = engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Enter));
-        assert_eq!(
-            effects,
-            vec![Effect::HostCommand("s/a/b/".to_string(), Vec::new())]
-        );
+        assert_eq!(effects, vec![Effect::ExCommand("s/a/b/".to_string())]);
 
         engine.handle_key(&mut buf, &ctx, Key::Char('g'));
         let effects = engine.handle_key(&mut buf, &ctx, Key::Char('d'));
@@ -2850,6 +2974,152 @@ four five",
             ctrl: true,
             ..Modifiers::default()
         }
+    }
+
+    #[test]
+    fn colon_gd_and_bare_gd_produce_different_effect_variants() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        for c in ":gd".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        let ex_effects = engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Enter));
+        assert_eq!(ex_effects, vec![Effect::ExCommand("gd".to_string())]);
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('g'));
+        let bare_effects = engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        assert_eq!(
+            bare_effects,
+            vec![Effect::HostCommand("gd".to_string(), Vec::new())]
+        );
+
+        assert_ne!(ex_effects, bare_effects);
+    }
+
+    #[test]
+    fn d_alone_is_pending_dw_is_consumed() {
+        let mut buf = VecBuffer::from_text("foo bar");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Pending);
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('w'));
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Consumed);
+        assert_eq!(buf.text(), "bar");
+    }
+
+    /// `zo`, `gt`, `gx` and `]c` — each a two-key chord this crate
+    /// implements no completion for — report [`KeyOutcome::Unhandled`]
+    /// naming both keys typed, in order, and leave the buffer untouched.
+    #[test]
+    fn two_key_unimplemented_chords_report_unhandled_with_the_full_sequence() {
+        for (first, second) in [('z', 'o'), ('g', 't'), ('g', 'x')] {
+            let mut buf = VecBuffer::from_text("abc");
+            let ctx = HostContext::default();
+            let mut engine = VimEngine::new();
+
+            engine.handle_key(&mut buf, &ctx, Key::Char(first));
+            assert_eq!(
+                engine.last_key_outcome(),
+                KeyOutcome::Pending,
+                "{first}{second}: first key should still be pending"
+            );
+            engine.handle_key(&mut buf, &ctx, Key::Char(second));
+            assert_eq!(
+                engine.last_key_outcome(),
+                KeyOutcome::Unhandled(vec![
+                    (Key::Char(first), Modifiers::default()),
+                    (Key::Char(second), Modifiers::default()),
+                ]),
+                "{first}{second}: expected the full 2-key sequence"
+            );
+            assert_eq!(buf.text(), "abc", "{first}{second} must not edit");
+        }
+
+        // `]c`: `]` has no binding of its own in this crate's grammar
+        // either, same shape as `Z`/`[`.
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char(']'));
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Pending);
+        engine.handle_key(&mut buf, &ctx, Key::Char('c'));
+        assert_eq!(
+            engine.last_key_outcome(),
+            KeyOutcome::Unhandled(vec![
+                (Key::Char(']'), Modifiers::default()),
+                (Key::Char('c'), Modifiers::default()),
+            ])
+        );
+        assert_eq!(buf.text(), "abc");
+    }
+
+    /// `ZZ`: neither key has a binding of its own (`Z` is only ever half
+    /// of `ZZ`/`ZQ` in real Vim, both unimplemented here), so the pair is
+    /// reported unhandled together rather than as two single-key reports.
+    #[test]
+    fn zz_reports_unhandled_as_one_two_key_sequence() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('Z'));
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Pending);
+        engine.handle_key(&mut buf, &ctx, Key::Char('Z'));
+        assert_eq!(
+            engine.last_key_outcome(),
+            KeyOutcome::Unhandled(vec![
+                (Key::Char('Z'), Modifiers::default()),
+                (Key::Char('Z'), Modifiers::default()),
+            ])
+        );
+        assert_eq!(buf.text(), "abc");
+    }
+
+    /// `K`: a single bare key with no binding at all — reported unhandled
+    /// immediately, naming just itself.
+    #[test]
+    fn bare_k_reports_unhandled_with_a_single_key_sequence() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('K'));
+        assert_eq!(
+            engine.last_key_outcome(),
+            KeyOutcome::Unhandled(vec![(Key::Char('K'), Modifiers::default())])
+        );
+        assert_eq!(buf.text(), "abc");
+    }
+
+    /// `gf`'s own unrecognised-but-not-argument-shaped continuation: a
+    /// key typed right after it must run as its own fresh command, not be
+    /// swallowed as if it were `gf`'s argument.
+    #[test]
+    fn gf_is_unhandled_at_two_keys_and_does_not_swallow_the_next_one() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('g'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('f'));
+        assert_eq!(
+            engine.last_key_outcome(),
+            KeyOutcome::Unhandled(vec![
+                (Key::Char('g'), Modifiers::default()),
+                (Key::Char('f'), Modifiers::default()),
+            ])
+        );
+
+        // `x` right after `gf` deletes forward as its own fresh command,
+        // rather than being swallowed as `gf`'s own argument.
+        engine.handle_key(&mut buf, &ctx, Key::Char('x'));
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Consumed);
+        assert_eq!(buf.text(), "bc");
     }
 
     /// `Ctrl-S` in Normal mode — this crate's own analogue of the issue's

@@ -21,10 +21,30 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- `VimEngine::last_key_outcome`: reports whether the most recent key (or
+  key sequence) was consumed by a complete command, is still pending on
+  more keys, or matched no binding in this crate's grammar at all
+  (`quadraui_text::KeyOutcome`) — a host's fallback path for running its
+  own bindings (`zo`, `gt`, `K`, `ZZ`, `gx`, `]c`, a leader key, a Lua
+  mapping, …) for exactly the keys this crate declined (#3772).
 - `VimEngine::register`: reads a register's current content (text plus
   its linewise flag) from this engine's own default register store — for
   a host reading back what a `y`/`d` just wrote (the unnamed register,
   `'"'`) without driving a full operator through it itself.
+
+### Changed
+
+- `VimEngine::submit_command_line` (and `:`'s own `<CR>`) now surfaces the
+  typed line as `Effect::ExCommand` instead of `Effect::HostCommand`, so a
+  host can tell `:gd<CR>` (ex syntax that happens to name a command `gd`)
+  apart from the bare `gd` keychord, which still forwards as
+  `Effect::HostCommand` (#3772).
+- `gf`/`gF`/`gt`/`gT` (and any other unrecognised `g`/`z` continuation
+  that isn't a mark/register-name argument) no longer swallow the key
+  typed right after them — each is now a complete, unimplemented two-key
+  chord reported via `KeyOutcome::Unhandled` naming both keys, and the
+  next key runs as its own fresh command instead of being discarded
+  (#3772).
 
 ### Fixed
 
