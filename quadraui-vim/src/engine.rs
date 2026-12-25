@@ -939,17 +939,19 @@ impl VimEngine {
         let dot_key = key.clone();
         // [`Self::last_key_outcome`]'s bookkeeping: `Consumed` is this
         // call's default, corrected below once dispatch has actually run.
-        // Only Normal mode's own dispatch ever reports `Unhandled` (Insert,
-        // Replace and Visual mode have no "no binding at all" case in this
-        // crate's current grammar — every key there either types/swallows
-        // something or is an unbound chord, both of which are legitimate,
-        // recognised no-ops) — [`Self::normal_key_log`] tracks the running
-        // sequence only while in Normal mode, reset whenever the previous
-        // call left nothing pending (a fresh attempt starting).
+        // Only Normal mode's own dispatch currently reports `Unhandled`;
+        // Insert, Replace and Visual mode don't yet — not because every key
+        // there is a legitimate no-op (an unbound Insert-mode `Ctrl-N`/
+        // `Ctrl-X` or a Visual-mode `gc` is just as much a host-fallback
+        // case as a Normal-mode one), but because that reporting hasn't
+        // been added for those modes yet — [`Self::normal_key_log`] tracks
+        // the running sequence only while in Normal mode, reset whenever
+        // the previous call left nothing pending (a fresh attempt
+        // starting, including a bare count or register prefix).
         self.last_outcome = KeyOutcome::Consumed;
         let was_normal = matches!(self.mode, Mode::Normal);
         if was_normal {
-            if !self.has_normal_pending() {
+            if !self.has_normal_pending_or_prefix() {
                 self.normal_key_log.clear();
             }
             self.normal_key_log.push((dot_key.clone(), mods));
@@ -964,7 +966,7 @@ impl VimEngine {
                 crate::visual::handle_visual_key(self, &mut tracked, ctx, reg, key, mods)
             }
         };
-        if was_normal && self.has_normal_pending() {
+        if was_normal && self.has_normal_pending_or_prefix() {
             // Takes precedence over whatever `handle_normal_key` itself set:
             // still waiting on more keys always means `Pending`, regardless
             // of what the dispatch below did on its way there.
@@ -1149,6 +1151,18 @@ impl VimEngine {
             || self.pending_command_line.is_some()
     }
 
+    /// Like [`Self::has_normal_pending`], but also true for a count
+    /// (`3`) or register name (`"a`) already typed on their own, with
+    /// nothing else pending yet — what
+    /// [`Self::handle_key_mod_with_registers`]'s own `normal_key_log`/
+    /// `last_outcome` bookkeeping checks, so a bare count or register
+    /// prefix is neither reported `Consumed` on its own (it is still
+    /// waiting for the rest of the command) nor dropped from the log
+    /// before the key that completes the command arrives (`3gt`, `"aK`).
+    pub(crate) fn has_normal_pending_or_prefix(&self) -> bool {
+        self.has_normal_pending() || self.pending_count.is_some() || self.pending_register.is_some()
+    }
+
     /// Whether the next key would continue an in-progress command rather
     /// than start a fresh one: a pending `f`/`g`/`:` chord
     /// (`has_normal_pending`) or a count prefix already typed (`3` before
@@ -1218,6 +1232,7 @@ impl VimEngine {
         // chord here cancels the operator the same way it does below.
         if let Some((pending, kind, count)) = self.pending_find_operator.take() {
             if is_unbound_chord(&key, mods) {
+                self.mark_unhandled();
                 return Vec::new();
             }
             return operator::handle_operator_find_char(
@@ -1226,12 +1241,14 @@ impl VimEngine {
         }
         if let Some((pending, count)) = self.pending_g_operator.take() {
             if is_unbound_chord(&key, mods) {
+                self.mark_unhandled();
                 return Vec::new();
             }
             return operator::handle_operator_g_key(self, buf, ctx, reg, pending, count, key);
         }
         if let Some((pending, around, count)) = self.pending_operator_textobj.take() {
             if is_unbound_chord(&key, mods) {
+                self.mark_unhandled();
                 return Vec::new();
             }
             return operator_textobj::handle_operator_textobj(
@@ -1265,6 +1282,7 @@ impl VimEngine {
                 // rather than running `find_char` against the chord's bare
                 // letter (`f<C-c>` must not search for `c`).
                 if is_unbound_chord(&key, mods) {
+                    self.mark_unhandled();
                     return Vec::new();
                 }
                 if let Key::Char(target) = key {
@@ -1286,12 +1304,14 @@ impl VimEngine {
                 // than letting `handle_g_key` match the chord's bare letter
                 // as if the modifier had never been held.
                 if is_unbound_chord(&key, mods) {
+                    self.mark_unhandled();
                     return Vec::new();
                 }
                 return self.handle_g_key(buf, ctx, reg, key, count, register);
             }
             Pending::Z => {
                 if is_unbound_chord(&key, mods) {
+                    self.mark_unhandled();
                     return Vec::new();
                 }
                 self.handle_z_key(buf, ctx, key);
@@ -1314,6 +1334,7 @@ impl VimEngine {
             }
             Pending::CtrlW => {
                 if is_unbound_chord(&key, mods) {
+                    self.mark_unhandled();
                     return Vec::new();
                 }
                 if let Key::Char(c) = key {
@@ -1326,6 +1347,7 @@ impl VimEngine {
             }
             Pending::OperatorFunc => {
                 if is_unbound_chord(&key, mods) {
+                    self.mark_unhandled();
                     return Vec::new();
                 }
                 if let Key::Char(c) = key {
@@ -1335,6 +1357,7 @@ impl VimEngine {
             }
             Pending::Register => {
                 if is_unbound_chord(&key, mods) {
+                    self.mark_unhandled();
                     return Vec::new();
                 }
                 if let Key::Char(c) = key {
@@ -1353,6 +1376,7 @@ impl VimEngine {
                 // letter (`d<C-w>` must not run as `dw`).
                 if is_unbound_chord(&key, mods) {
                     self.pending_count = None;
+                    self.mark_unhandled();
                     return Vec::new();
                 }
                 return operator::handle_operator_motion(self, buf, ctx, reg, pending, key);
@@ -1362,12 +1386,14 @@ impl VimEngine {
                 // cursor alone, not replace it with the chord's own
                 // letter — same cancellation as every other pending here.
                 if is_unbound_chord(&key, mods) {
+                    self.mark_unhandled();
                     return Vec::new();
                 }
                 return operator_change::replace_chars(self, buf, count, key);
             }
             Pending::Mark => {
                 if is_unbound_chord(&key, mods) {
+                    self.mark_unhandled();
                     return Vec::new();
                 }
                 if let Key::Char(name) = key {
@@ -1377,6 +1403,7 @@ impl VimEngine {
             }
             Pending::JumpMark(exact) => {
                 if is_unbound_chord(&key, mods) {
+                    self.mark_unhandled();
                     return Vec::new();
                 }
                 if let Key::Char(name) = key {
@@ -1386,6 +1413,7 @@ impl VimEngine {
             }
             Pending::MacroRecord => {
                 if is_unbound_chord(&key, mods) {
+                    self.mark_unhandled();
                     return Vec::new();
                 }
                 if let Key::Char(name) = key {
@@ -1491,8 +1519,13 @@ impl VimEngine {
                 // never reaches the plain-key grammar below as its own
                 // unmodified letter: `Ctrl-S` must not fall through to `s`'s
                 // substitute-char binding, nor `Ctrl-C`/`Ctrl-[` to `c`'s
-                // change-operator or a bare `[`.
-                Key::Char(_) => return Vec::new(),
+                // change-operator or a bare `[`. Reported `Unhandled`, not a
+                // silent no-op: this is exactly the chord a host maps
+                // through its own leader/Lua bindings.
+                Key::Char(_) => {
+                    self.mark_unhandled();
+                    return Vec::new();
+                }
                 // A `Ctrl` + named key (`Ctrl-Left`, `Ctrl-Home`, …) has no
                 // binding of its own here — left to fall through to its
                 // bare/unmodified binding below (Vim's own `Ctrl-Home`/
@@ -1506,8 +1539,10 @@ impl VimEngine {
         // unmodified binding either. macOS Option can still compose a
         // printable character this way (`is_composed_text`'s own doc) —
         // skipped so it falls through to the plain-key match below as
-        // typed text instead.
+        // typed text instead. Reported `Unhandled`, not a silent no-op, for
+        // the same leader/Lua-mapping reason as the `Ctrl` chord above.
         if (mods.alt || mods.cmd) && !is_composed_text(&key, mods) {
+            self.mark_unhandled();
             return Vec::new();
         }
         match key {
@@ -3123,8 +3158,10 @@ four five",
     }
 
     /// `Ctrl-S` in Normal mode — this crate's own analogue of the issue's
-    /// `<C-s>` row: no binding, so no character is deleted and Insert
-    /// mode is never entered.
+    /// `<C-s>` row: no binding, so no character is deleted and Insert mode
+    /// is never entered, and it's reported `Unhandled` (not a silent
+    /// `Consumed` no-op) so a host can run its own leader/Lua binding for
+    /// it.
     #[test]
     fn ctrl_s_in_normal_mode_is_a_no_op() {
         let mut buf = VecBuffer::from_text("abc");
@@ -3134,6 +3171,97 @@ four five",
         assert!(effects.is_empty());
         assert_eq!(buf.text(), "abc");
         assert_eq!(engine.mode(), Mode::Normal);
+        assert_eq!(
+            engine.last_key_outcome(),
+            KeyOutcome::Unhandled(vec![(Key::Char('s'), ctrl_mods())])
+        );
+    }
+
+    /// An unbound `Alt`/`Cmd` chord reports `Unhandled` the same way an
+    /// unbound `Ctrl` chord does.
+    #[test]
+    fn unbound_alt_and_cmd_chords_report_unhandled() {
+        for mods in [
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                cmd: true,
+                ..Modifiers::default()
+            },
+        ] {
+            let mut buf = VecBuffer::from_text("abc");
+            let ctx = HostContext::default();
+            let mut engine = VimEngine::new();
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('x'), mods);
+            assert_eq!(
+                engine.last_key_outcome(),
+                KeyOutcome::Unhandled(vec![(Key::Char('x'), mods)]),
+                "{mods:?}+x should report Unhandled"
+            );
+        }
+    }
+
+    /// A count prefix on its own is still waiting on the command it
+    /// counts — `3` alone reports `Pending`, not `Consumed`, per
+    /// [`KeyOutcome::Pending`]'s own contract.
+    #[test]
+    fn a_bare_count_prefix_reports_pending() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('3'));
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Pending);
+    }
+
+    /// `3gt`: the count typed ahead of an unimplemented `g`-chord is kept
+    /// in the reported sequence, not dropped once `g` takes it — a host
+    /// running its own `gt` binding needs the count (`go to tab 3`).
+    #[test]
+    fn count_prefixed_unbound_chord_keeps_the_count_in_the_report() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('3'));
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Pending);
+        engine.handle_key(&mut buf, &ctx, Key::Char('g'));
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Pending);
+        engine.handle_key(&mut buf, &ctx, Key::Char('t'));
+        assert_eq!(
+            engine.last_key_outcome(),
+            KeyOutcome::Unhandled(vec![
+                (Key::Char('3'), Modifiers::default()),
+                (Key::Char('g'), Modifiers::default()),
+                (Key::Char('t'), Modifiers::default()),
+            ])
+        );
+        assert_eq!(buf.text(), "abc");
+    }
+
+    /// `"aK`: a named-register prefix ahead of an unbound bare key is also
+    /// kept in the reported sequence, the same as a count prefix.
+    #[test]
+    fn register_prefixed_unbound_key_keeps_the_register_in_the_report() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('"'));
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Pending);
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Pending);
+        engine.handle_key(&mut buf, &ctx, Key::Char('K'));
+        assert_eq!(
+            engine.last_key_outcome(),
+            KeyOutcome::Unhandled(vec![
+                (Key::Char('"'), Modifiers::default()),
+                (Key::Char('a'), Modifiers::default()),
+                (Key::Char('K'), Modifiers::default()),
+            ])
+        );
+        assert_eq!(buf.text(), "abc");
     }
 
     /// Every `Ctrl`/`Alt`/`Cmd` + printable key in Normal mode either has a
