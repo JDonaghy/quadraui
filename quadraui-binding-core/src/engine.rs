@@ -41,15 +41,6 @@ use crate::layout::LayoutNode;
 use crate::render::paint_layout;
 use crate::wire::DragRole;
 
-/// The fixed sentinel id [`InteractionEngine::open_context_menu`] builds
-/// every `Custom`-style context menu with. A real [`quadraui::Palette`]
-/// never carries this id, so [`InteractionEngine::route`] uses it to tell
-/// the backend-level backdrop-dismiss `UiEvent::Palette(id, Closed)`
-/// (`quadraui::dispatch::dispatch_click`'s own doc explains why that
-/// function can't tell modal kinds apart) apart from a real palette's
-/// own dismissal.
-const CONTEXT_MENU_WIDGET_ID: &str = "qui-context-menu";
-
 /// `backend.viewport()`, as a `(0, 0)`-origin [`Rect`] — the shape every
 /// anchored-overlay layout call here (`Tooltip`/`Completions`/`Float`/
 /// `RichTextPopup`/`ToastOverlay`) takes as its own viewport-clamp
@@ -1708,7 +1699,7 @@ impl InteractionEngine {
         backend: &mut dyn Backend,
     ) {
         let mut menu = ContextMenu {
-            id: WidgetId::new(CONTEXT_MENU_WIDGET_ID),
+            id: WidgetId::new("qui-context-menu"),
             items,
             selected_idx: 0,
             bg: None,
@@ -3463,20 +3454,11 @@ impl InteractionEngine {
     ) -> quadraui::Reaction {
         use quadraui::Reaction;
 
-        // The backend's own backdrop-dismiss dispatch
-        // (`quadraui::dispatch::dispatch_click`) emits this synthetic
-        // event for a click landing outside *any* open modal, Custom
-        // context menus included, because it only has a bare `WidgetId`
-        // to go on and can't tell a context menu from a real palette.
-        // `Self::dispatch_context_menu` below already reports this
-        // engine's own `UiEvent::ContextMenuDismissed` for the same
-        // click, so forwarding this one too would hand every app a
-        // stray `Palette` event it never opened. Swallowed here, before
-        // any other routing, rather than filtered once per call site.
-        if let UiEvent::Palette(id, quadraui::PaletteEvent::Closed) = &event {
-            if id.as_str() == CONTEXT_MENU_WIDGET_ID {
-                return Reaction::Continue;
-            }
+        // Backdrop dismiss can't tell this popup from a palette; it reports
+        // `ContextMenuDismissed` itself, so its stray `Palette` close is dropped.
+        if matches!(&event, UiEvent::Palette(id, quadraui::PaletteEvent::Closed) if id.as_str() == "qui-context-menu")
+        {
+            return Reaction::Continue;
         }
 
         // A tooltip auto-dismissed below: every return path redraws
@@ -3501,13 +3483,9 @@ impl InteractionEngine {
         // handling (e.g. `Self::dispatch_dyn_widget_key`'s).
         let mut captured_release_reaction = Reaction::Continue;
 
-        // A `MouseUp` always ends an armed divider/scrollbar drag, even
-        // when the menu-bar/context-menu routing just below reports the
-        // same event `Consumed` (e.g. a dropdown-item click, or the
-        // outside-click that dismisses an open dropdown/popup) and returns
-        // before reaching the `MouseUp` check that would otherwise sit
-        // after that routing — leaving a drag armed across the dismissal
-        // otherwise.
+        // A `MouseUp` always ends an armed divider/scrollbar drag here, ahead
+        // of the menu-bar/context-menu routing below, which can return
+        // `Consumed` (an item click, an outside-click dismissal) early.
         if matches!(event, UiEvent::MouseUp { .. }) {
             *self.active_drag.borrow_mut() = None;
             *self.scroll_drag.borrow_mut() = None;
@@ -12450,16 +12428,8 @@ mod tests {
         );
     }
 
-    /// A click landing outside an open [`InteractionEngine::open_context_menu`]
-    /// popup dismisses it with exactly `UiEvent::ContextMenuDismissed` —
-    /// no synthetic `UiEvent::Palette(_, PaletteEvent::Closed)` alongside
-    /// it. `TuiDriver::click` runs the full production pipeline
-    /// (`TuiBackend::translate_injected`, which is where
-    /// `quadraui::dispatch::dispatch_click`'s own backdrop-dismiss case
-    /// manufactures that `Palette` event for any open modal), so this
-    /// exercises the same path a real outside click takes, not just
-    /// `InteractionEngine::route` in isolation. Matches Escape's own
-    /// dismissal, which already emits only `ContextMenuDismissed`.
+    /// An outside click (through the full `TuiDriver` pipeline) dismisses a
+    /// context menu with only `ContextMenuDismissed`, as Escape does.
     #[test]
     fn context_menu_outside_click_dismisses_without_a_stray_palette_event() {
         use quadraui::ContextMenuItem;
@@ -12487,20 +12457,9 @@ mod tests {
         // Well outside the popup's own small bounds.
         driver.click(35.0, 18.0);
 
-        let dispatched: Vec<UiEvent> = driver
-            .app()
-            .sink
-            .borrow()
-            .dispatched
-            .iter()
-            .map(|(event, _)| event.clone())
-            .collect();
-        assert_eq!(
-            dispatched,
-            vec![UiEvent::ContextMenuDismissed],
-            "an outside click must report the same single event Escape does: {:?}",
-            dispatched
-        );
+        let sink = driver.app().sink.borrow();
+        let dispatched: Vec<&UiEvent> = sink.dispatched.iter().map(|(e, _)| e).collect();
+        assert_eq!(dispatched, vec![&UiEvent::ContextMenuDismissed]);
     }
 
     /// Tab must land focus on a standalone toolbar (a focus stop whenever
