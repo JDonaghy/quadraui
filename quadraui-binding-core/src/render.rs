@@ -2151,8 +2151,18 @@ mod tests {
             let rects = layout_container_rects(&mut tui(), area, &c, true);
             assert_eq!(rects[0].width, 10.0);
             let remainder = width - 10.0;
-            assert!((rects[1].width - remainder * 2.0 / 3.0).abs() < 0.01);
-            assert!((rects[2].width - remainder * 1.0 / 3.0).abs() < 0.01);
+            // Within one cell of the raw weight-ratio share: `TuiBackend`
+            // is a cell grid, so the two `Weight` children's sizes are
+            // snapped to whole cells (cumulative rounding, never off by
+            // more than one cell) rather than left at a fractional
+            // column width with no rendering meaning.
+            assert!((rects[1].width - remainder * 2.0 / 3.0).abs() < 1.0);
+            assert!((rects[2].width - remainder * 1.0 / 3.0).abs() < 1.0);
+            assert_eq!(
+                rects[1].width + rects[2].width,
+                remainder,
+                "the two Weight children must still consume exactly the remainder"
+            );
             // Every child still fills the full row height -- `Align::Stretch`.
             for r in &rects {
                 assert_eq!(r.height, 10.0);
@@ -2709,14 +2719,19 @@ mod tests {
     }
 
     /// A pre-per-child-sizing tree (every child defaults to `EqualShare`,
-    /// no min/max, `Justify::Start`/`Align::Stretch`) divides the row the
-    /// same way [`split_rects_with_gap`]'s plain equal-share split always
-    /// did — the backward-compatibility contract every default above
-    /// rests on. Compared with a small tolerance rather than exact
-    /// equality: the two now reach the same share width by different
-    /// floating-point paths (a weight-ratio division here, a direct
-    /// `(width - gap) / n` there), which can differ by a ULP or two
-    /// without being visually or behaviourally different.
+    /// no min/max, `Justify::Start`/`Align::Stretch`) divides a cell-grid
+    /// row (`TuiBackend`, whose `char_width()` is `1.0`) into whole cells
+    /// that sum to exactly the container's width
+    /// ([`quadraui::layout::stack::snap_to_cell_grid`]'s cumulative
+    /// rounding), each within one cell of
+    /// [`split_rects_with_gap`]'s plain fractional equal-share split
+    /// (`(width - gap) / n`, left unsnapped — see that function's own
+    /// doc) — the largest deviation cumulative rounding can ever
+    /// introduce for one child. This bound, not exact equality, is what a
+    /// pre-per-child-sizing tree's default now rests on: a plain
+    /// fractional equal-share split leaves each child's own area to be
+    /// rounded independently downstream, which can make two `EqualShare`
+    /// children together overshoot an odd-height parent by a whole row.
     #[test]
     fn default_container_matches_the_pre_per_child_sizing_equal_split() {
         for width in [80.0_f32, 40.0] {
@@ -2750,10 +2765,15 @@ mod tests {
             let got = layout_container_rects(&mut tui(), area, &c, true);
             let want = split_rects_with_gap(area, 3, true, 0.0, TUI_CHAR_WIDTH, TUI_LINE_HEIGHT);
             assert_eq!(got.len(), want.len());
+            let total_width: f32 = got.iter().map(|r| r.width).sum();
+            assert_eq!(
+                total_width, width,
+                "a cell-grid equal split must sum to exactly the container's width"
+            );
             for (g, w) in got.iter().zip(want.iter()) {
-                assert!((g.x - w.x).abs() < 0.001);
+                assert!((g.x - w.x).abs() < 1.0);
                 assert!((g.y - w.y).abs() < 0.001);
-                assert!((g.width - w.width).abs() < 0.001);
+                assert!((g.width - w.width).abs() < 1.0);
                 assert!((g.height - w.height).abs() < 0.001);
             }
         }

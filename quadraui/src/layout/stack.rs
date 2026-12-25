@@ -237,6 +237,36 @@ pub fn resolve_main_axis_sizes(
     out
 }
 
+/// Snaps a run of main-axis sizes to whole native units on a cell-grid
+/// backend ([`native_units`]'s `metric <= 1.0` branch), where a fractional
+/// row/column boundary has no meaning. Rounds each child's *cumulative*
+/// end position — [`f32::round`] on each successive running total, taking
+/// every child's own size as the difference from the previous rounded
+/// total — rather than rounding each size in isolation, so the sizes still
+/// sum to exactly `sizes.iter().sum().round()`: the last child's rounded
+/// end always lands exactly there, never past it. Rounding each size on
+/// its own (what every other quantiser in this module does for a `Fixed`/
+/// `min`/`max`/`gap` value already known to be whole) has no such
+/// guarantee — two `EqualShare` children splitting an odd number of rows
+/// each round their own half up independently, and the pair overshoots
+/// the container by a whole row. [`resolve_main_axis_sizes`] itself stays
+/// metric-agnostic (a pixel backend's fractional pixel boundaries are
+/// harmless, so nothing there needs to snap), so [`stack_rects`]/
+/// [`stack_rects_wrapped`] call this themselves, only once `main_metric <=
+/// 1.0` flags a cell-grid backend.
+fn snap_to_cell_grid(sizes: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(sizes.len());
+    let mut cumulative = 0.0_f32;
+    let mut previous_rounded = 0.0_f32;
+    for &size in sizes {
+        cumulative += size;
+        let rounded = cumulative.round();
+        out.push(rounded - previous_rounded);
+        previous_rounded = rounded;
+    }
+    out
+}
+
 /// Main-axis starting offset of each child, relative to the container's
 /// main-axis origin, once [`resolve_main_axis_sizes`] has resolved every
 /// `sizes[i]`. `gap` (native units) is inserted between every pair of
@@ -645,6 +675,16 @@ pub fn stack_rects(
         .collect();
 
     let sizes = resolve_main_axis_sizes(&specs, container_main, usable_main);
+    // A cell-grid backend's fractional row/column boundaries have no
+    // meaning: snap the whole run to whole units before it ever reaches a
+    // `Rect`, rather than leaving each child to round its own size
+    // independently later and risk the run overshooting the container
+    // (see [`snap_to_cell_grid`]).
+    let sizes = if main_metric <= 1.0 {
+        snap_to_cell_grid(&sizes)
+    } else {
+        sizes
+    };
     // `justify_starts` reinserts the full gap total itself, so it takes
     // the container's full main-axis extent rather than the gap-reduced
     // `usable_main`.
@@ -786,6 +826,14 @@ fn stack_rects_wrapped(
         let line_usable_main = (container_main - gap * (line.len() - 1) as f32).max(0.0);
         let line_specs: Vec<MainAxisSpec> = line.iter().map(|&i| specs[i]).collect();
         let sizes = resolve_main_axis_sizes(&line_specs, container_main, line_usable_main);
+        // See [`snap_to_cell_grid`]'s doc for why this run snaps to whole
+        // units before `justify_starts` places it, exactly like the
+        // unwrapped path in [`stack_rects`].
+        let sizes = if main_metric <= 1.0 {
+            snap_to_cell_grid(&sizes)
+        } else {
+            sizes
+        };
         let starts = justify_starts(&sizes, container_main, gap, style.justify);
         let line_cross = line
             .iter()
@@ -1383,6 +1431,58 @@ mod tests {
                 Rect::new(0.0, 0.0, 10.0, 4.0),
                 Rect::new(10.0, 0.0, 10.0, 4.0),
                 Rect::new(20.0, 0.0, 10.0, 4.0),
+            ]
+        );
+    }
+
+    /// Two `EqualShare` children splitting an odd cell-grid extent (19
+    /// rows) stay inside the container: the first takes the extra row
+    /// (`ceil`), the second gets the rest (`floor`), and together they
+    /// sum to exactly 19 rather than each independently rounding its own
+    /// 9.5-row half up to 10 and overshooting by one row.
+    #[test]
+    fn stack_rects_equal_share_children_stay_inside_an_odd_cell_grid_extent() {
+        let children = [StackChild::default(); 2];
+        let rects = stack_rects(
+            Rect::new(0.0, 0.0, 20.0, 19.0),
+            &children,
+            StackStyle::default(),
+            false,
+            TUI_CHAR_WIDTH,
+            TUI_LINE_HEIGHT,
+            &mut no_natural,
+        );
+        assert_eq!(
+            rects,
+            vec![
+                Rect::new(0.0, 0.0, 20.0, 10.0),
+                Rect::new(0.0, 10.0, 20.0, 9.0),
+            ]
+        );
+        let total: f32 = rects.iter().map(|r| r.height).sum();
+        assert_eq!(total, 19.0, "children must not overshoot the 19-row parent");
+    }
+
+    /// The same odd-extent overshoot, but on a pixel backend: fractional
+    /// pixel boundaries are left alone since there is no whole-cell grid
+    /// to snap to.
+    #[test]
+    fn stack_rects_equal_share_children_stay_fractional_on_a_pixel_backend() {
+        let children = [StackChild::default(); 2];
+        let rects = stack_rects(
+            Rect::new(0.0, 0.0, 20.0, 19.0),
+            &children,
+            StackStyle::default(),
+            false,
+            PIXEL_CHAR_WIDTH,
+            PIXEL_LINE_HEIGHT,
+            &mut no_natural,
+        );
+        assert_eq!(
+            rects,
+            vec![
+                Rect::new(0.0, 0.0, 20.0, 9.5),
+                Rect::new(0.0, 9.5, 20.0, 9.5),
             ]
         );
     }
