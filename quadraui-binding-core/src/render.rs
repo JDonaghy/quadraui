@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer};
 
 use quadraui::{
     Backend, Button, Rect, ScrollAxis, ScrollView, SectionSize, Split, SplitDirection, Style,
-    TabBar, TabChrome, Theme, WidgetId,
+    TabBar, Theme, WidgetId,
 };
 
 use quadraui::primitive::{DynWidget, LayoutCtx as DynLayoutCtx, Size as DynSize};
@@ -331,11 +331,8 @@ pub fn paint_layout(
             let area = tabs.spacing.inset(area, char_width, line_height);
             let strip_height = (3.0 * backend.line_height()).min(area.height);
             let strip_rect = Rect::new(area.x, area.y, area.width, strip_height);
-            // `focused_index` threads through the bar's `TabChrome`
-            // rather than the wire `tabs.tab_bar` itself, so `None` (the
-            // common case) composes to `TabChrome::default()`.
             let bar = TabBar {
-                chrome: TabChrome::default().with_focused_index(tabs.focused_index),
+                chrome: tabs.tab_bar.chrome.with_focused_index(tabs.focused_index),
                 ..tabs.tab_bar.clone()
             };
             paint_tab_bar(backend, strip_rect, bar, hits);

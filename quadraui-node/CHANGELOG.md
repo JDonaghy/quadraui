@@ -22,6 +22,9 @@ fragment step for this package (that mechanism, and
 - `@quadraui/node/testing`: `Harness.clickAt(x, y, { button, clicks, modifiers })` clicks a cell with any mouse button, as a single or double click, and `clickText` takes the same options. New wrappers: `rightClickAt`, `middleClickAt`, `doubleClickAt`, `rightClickText` and `doubleClickText`. A double-click is sent the way a backend reports one: a press and release, then a `DoubleClick` and its release (#3704).
 
 - `npm run build:native`/`npm run build:native:debug`: builds the addon with this platform's own native-window feature (`macos` on macOS, `win` on Windows) instead of the headless/TUI-only addon `npm run build`/`build:debug` produce by default. Anything after `--` is forwarded to `napi build`, e.g. `npm run build:native -- --features gtk-ext` on Linux once `libgtk-4-dev` is installed (#3747).
+- `RunHandle` (returned by `run()`, `App.runTui`, `App.runNative`) now carries `done: Promise<void>`, resolving once the run loop has stopped -- whether by `stop()` or by `step()` reporting the app already exited -- so a timer, poll loop or server an app owns can `await handle.done` to clean up instead of having to `unref()` every such handle up front (#3748).
+
+- `Tabs()` forwards `scrollOffset`, `focusedIndex`, `chrome` and `showTabClose` onto the `"tabs"` layout wire node, which now accepts a `"chrome"` key (decoded into `TabBar::chrome`, the same slot a standalone `tab_bar` leaf fills) -- an app no longer has to drop to a raw `tab_bar` leaf to request an active-tab frame, a keyboard-focus ring or a scroll position on a `Tabs` strip (#3680).
 
 ### Fixed
 

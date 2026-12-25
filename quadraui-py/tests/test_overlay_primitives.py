@@ -90,9 +90,10 @@ def test_show_overlay_toast_paints_over_base_content_and_action_click_routes():
     assert app.screen_contains("Saved")
 
 
-def test_toast_dismiss_click_closes_with_no_event():
-    # The dismiss `x` affordance closes the toast directly -- no event to
-    # route, unlike an action click.
+def test_toast_dismiss_click_closes_and_dispatches_toast_dismissed():
+    # The dismiss `x` affordance closes the toast and reports
+    # `ToastDismissed` carrying the toast's own id, so the app can drop
+    # whatever record it kept of it (e.g. an auto-expire timer).
     app = QuiApp(40, 20)
     received = []
     app.set_handler(lambda event: received.append(event))
@@ -102,7 +103,7 @@ def test_toast_dismiss_click_closes_with_no_event():
 
     _click(app, row, col)
 
-    assert received == []
+    assert received == [{"ToastDismissed": "toast:saved"}]
     assert not app.screen_contains("Saved")
 
 

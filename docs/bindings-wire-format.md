@@ -3094,6 +3094,7 @@ The sibling keys every node dict may carry.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `active_accent` | `Color \| null` | no |  |
+| `chrome` | `TabChrome \| null` | no |  |
 | `closable` | `boolean \| null` | no |  |
 | `compact` | `boolean \| null` | no |  |
 | `focused_index` | `number \| null` | no |  |
@@ -7486,6 +7487,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `ContextMenuItemActivated` | `WidgetId` | A right-click context menu — native (via `Backend::show_context_menu`) or in-window painted (via `crate::compose::ContextMenuController`) — had one of its items activated. |
 | `MessageDialogResolved` | `WidgetId` | An in-canvas message/alert/confirm `crate::Dialog` opened via `crate::compose::MessageDialog` was resolved — the user activated one of its buttons by click, Enter, or Escape resolving to the cancel/default button. |
 | `ToastActionClicked` | `WidgetId` | An action button on an in-canvas `crate::Toast` (painted via a binding's `show_toast`-style surface, on the same anchored-overlay slot `MessageDialogResolved` uses) was clicked. |
+| `ToastDismissed` | `WidgetId` | An in-canvas `crate::Toast`'s dismiss `×` affordance was clicked, closing it. |
 | `CompletionItemActivated` | `[WidgetId, number]` | An item in an in-canvas `crate::Completions` popup was activated by a click or Enter. |
 | `RichTextLinkClicked` | `[WidgetId, string]` | A clickable link inside an in-canvas `crate::RichTextPopup` was clicked. |
 | `TrayClicked` | `_UiEventTrayClicked` | The user clicked the app's tray/status-bar icon (`crate::backend::TrayService::set_icon`) with no menu currently intercepting the click. |
