@@ -86,6 +86,24 @@ test("showOverlay context_menu escape dismisses without item activation", () => 
   assert.ok(!app.screenContains("Copy"));
 });
 
+test("showOverlay context_menu outside click dismisses with the same single event Escape does", () => {
+  const app = new QuiApp(40, 20);
+  const received: unknown[] = [];
+  app.setHandler((event: unknown) => received.push(event));
+
+  app.showOverlay("context_menu", { items: contextMenuItems() }, { x: 2.0, y: 2.0 });
+  received.length = 0;
+
+  // Well outside the popup's own small bounds. The backend's own
+  // backdrop-dismiss dispatch used to also report a synthetic
+  // `{ Palette: ["qui-context-menu", "Closed"] }` alongside this —
+  // a stray event for a palette this app never opened.
+  click(app, 18, 35);
+
+  assert.deepEqual(received, ["ContextMenuDismissed"]);
+  assert.ok(!app.screenContains("Copy"));
+});
+
 test("showOverlay context_menu with a nested submenu opens by Right arrow and activates the nested item", () => {
   // An item's `submenu` nests through the same `"context_menu"` descriptor;
   // opening the child popup by Right arrow and activating its leaf
