@@ -2293,6 +2293,7 @@ class TreeTableControllerNode(TypedDict):
     """One node in `TreeTableController`'s hierarchical model: an app-level row, not yet flattened into a `TreeTableNode`/`DataRow` pair."""
     cells: NotRequired[List[StyledText]]
     children: NotRequired[Optional[List[TreeTableControllerNode]]]
+    children_window: NotRequired[Optional[ItemsWindow]]  # `children` is only the loaded slice `[start, start + children.len())` of `total` real children — see the module doc's *Row windowing* section.
     has_children: NotRequired[bool]
     icon: NotRequired[Optional[Icon]]
     id: str
@@ -2303,6 +2304,7 @@ class TreeTableControllerWireEvent(TypedDict):
     RowActivated: NotRequired[_TreeTableControllerWireEventRowActivated]  # Enter pressed, or a row/chevron double-clicked.
     ToggleExpand: NotRequired[_TreeTableControllerWireEventToggleExpand]  # A branch node's expand state flipped; its children were already loaded (or this collapses).
     ChildrenRequested: NotRequired[_TreeTableControllerWireEventChildrenRequested]  # A lazy branch (`has_children` with no `children`) was expanded for the first time.
+    ChildrenWindowRequested: NotRequired[_TreeTableControllerWireEventChildrenWindowRequested]  # A windowed branch's loaded children (`children_window` set on the node named `id`) don't cover the rows the scroll position around it needs.
     SortChanged: NotRequired[_TreeTableControllerWireEventSortChanged]  # A header click sorted every loaded level's children by `col`'s cell text.
     ContextMenuRequested: NotRequired[_TreeTableControllerWireEventContextMenuRequested]  # The user asked for `id`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in.
     HeaderContextMenuRequested: NotRequired[_TreeTableControllerWireEventHeaderContextMenuRequested]  # The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer.
@@ -3552,6 +3554,11 @@ class _TreeEventSelectionSet(TypedDict):
 
 class _TreeTableControllerWireEventChildrenRequested(TypedDict):
     id: str
+
+class _TreeTableControllerWireEventChildrenWindowRequested(TypedDict):
+    count: int
+    id: str
+    start: int
 
 class _TreeTableControllerWireEventColumnResized(TypedDict):
     col: int

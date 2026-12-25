@@ -1075,6 +1075,15 @@ export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
   onContextMenu?: (id: string, position: Point) => void;
   onColumnResized?: (col: number, overrides: (number | null)[]) => void;
   onRowsRequested?: (start: number, count: number) => void;
+  /**
+   * Fires once a windowed branch's own loaded children (a node whose
+   * `children_window` is set) no longer cover the rows the scroll
+   * position around it needs -- answer by re-sending that node with
+   * `children` set to the loaded slice `[start, start + count)` and
+   * `children_window.start` updated to match, the same protocol
+   * `onRowsRequested` follows for the top-level `window`.
+   */
+  onChildrenWindowRequested?: (id: string, start: number, count: number) => void;
   /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
   onScroll?: (scrollOffset: number) => void;
 }
@@ -1116,10 +1125,21 @@ export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
  * loaded slice `start..` of `total` real top-level nodes; the widget asks
  * for more through `onRowsRequested(start, count)` (`RowsRequested`) and
  * the app re-renders with that slice and `window: { start, ... }`, the
- * same protocol `Table`'s own `window` follows. `onScroll(scrollOffset)`
- * fires on `ScrollChanged` -- see `TreeTableOptions.scrollOffset`'s own
- * doc; write it back onto `scrollOffset` to keep the position across a
- * re-render, including one that remounts this id after it left the tree.
+ * same protocol `Table`'s own `window` follows. A single node in `nodes`
+ * can carry the same kind of window over its own `children`, through
+ * that node's `children_window` (an `ItemsWindow`) -- so a branch with
+ * far more children than fit on screen (a grouped layout's one expanded
+ * section, say) costs no more to send or flatten than the loaded slice
+ * itself; `onChildrenWindowRequested(id, start, count)` asks for more of
+ * that one node's children the same way `onRowsRequested` asks for more
+ * `nodes`. The widget pads the loaded children with a bounded run of
+ * empty placeholder rows on each side, so the wheel, Page Up/Down and
+ * the scrollbar scroll on past the loaded edge, and keeps the same child
+ * at the top of the viewport when the answer moves the slice.
+ * `onScroll(scrollOffset)` fires on `ScrollChanged` -- see
+ * `TreeTableOptions.scrollOffset`'s own doc; write it back onto
+ * `scrollOffset` to keep the position across a re-render, including one
+ * that remounts this id after it left the tree.
  *
  * `draggable`/`dropTarget`/`onDragStart`/`onDragOver`/`onDrop` are the
  * same generic drag-gesture surface `Table`'s own documents -- see
@@ -1160,6 +1180,7 @@ export function TreeTable(
     onContextMenu,
     onColumnResized,
     onRowsRequested,
+    onChildrenWindowRequested,
     onScroll,
   } = options;
   const wireSort = sortWire(sort);
@@ -1201,6 +1222,7 @@ export function TreeTable(
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_column_resized: onColumnResized as AnyCallback | undefined,
     on_rows_requested: onRowsRequested as AnyCallback | undefined,
+    on_children_window_requested: onChildrenWindowRequested as AnyCallback | undefined,
     on_scroll: onScroll as AnyCallback | undefined,
     ...dragRoleCallbacks(options),
   });
