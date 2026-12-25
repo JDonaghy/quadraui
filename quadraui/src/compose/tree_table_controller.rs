@@ -590,11 +590,18 @@ impl TreeTableController {
             // The branch's own row is immediately followed by its
             // (possibly windowed) children, so the scroll position
             // relative to the branch's own child range is the global
-            // scroll rebased past that one row.
+            // scroll rebased past that one row. That rebased value is an
+            // offset into the *loaded slice* [`flatten_into`] emits (it
+            // never pads unloaded rows), not an absolute index into the
+            // branch's real child collection, so `window.start` is added
+            // back before this reaches `rows_requested`, which expects an
+            // absolute index the same way `window.start`/`loaded_end`
+            // already are.
             let local_scroll = scroll.saturating_sub(branch_idx + 1);
+            let abs_scroll = window.start.saturating_add(local_scroll);
             let latch = self.window_requests.entry(id.clone()).or_default();
             if let Some(UiEvent::RowsRequested { start, count, .. }) =
-                latch.request(self.id, window, loaded_len, local_scroll, viewport_rows)
+                latch.request(self.id, window, loaded_len, abs_scroll, viewport_rows)
             {
                 return Some((id, start, count));
             }
@@ -1332,6 +1339,13 @@ impl TreeTableController {
     /// `start`, so a loaded child's [`TreePath`] carries its real position
     /// among the branch's whole (possibly far larger) child collection
     /// rather than its position within just the loaded slice.
+    ///
+    /// [`TreePath`] segments are `u16`, so a `children_window.start` (or a
+    /// loaded slice) past `u16::MAX` cannot be addressed exactly; every
+    /// arithmetic step here saturates at `u16::MAX` instead of overflowing
+    /// (a panic in an overflow-checked build) or silently wrapping, so
+    /// paths past that point clamp together rather than colliding with an
+    /// unrelated low sibling or crashing the app.
     fn flatten_into(
         nodes: &[TreeTableNodeData],
         indent: u16,
@@ -1342,7 +1356,8 @@ impl TreeTableController {
     ) {
         for (i, node) in nodes.iter().enumerate() {
             let mut path = prefix.to_vec();
-            path.push(index_offset + i as u16);
+            let i = u16::try_from(i).unwrap_or(u16::MAX);
+            path.push(index_offset.saturating_add(i));
             let is_expanded = node.has_children.then(|| expanded.contains(&node.id));
             out.push(FlatRow {
                 id: node.id.clone(),
@@ -1366,7 +1381,8 @@ impl TreeTableController {
                         children,
                         indent + 1,
                         &path,
-                        node.children_window.map_or(0, |w| w.start as u16),
+                        node.children_window
+                            .map_or(0, |w| u16::try_from(w.start).unwrap_or(u16::MAX)),
                         expanded,
                         out,
                     ),
@@ -2581,6 +2597,22 @@ mod tests {
     }
 
     #[test]
+    fn windowed_branch_past_u16_max_flattens_without_panicking() {
+        // `TreePath` segments are `u16`; a `children_window.start` past
+        // `u16::MAX` must saturate rather than overflow — a panicking add
+        // in any build with overflow checks on (the default dev profile)
+        // — or silently wrap and collide with an unrelated low sibling.
+        let c = windowed_section(70_000, 5, 100_000);
+        let rows = c.flatten_rows();
+        assert_eq!(rows.len(), 6, "the branch row plus its 5 loaded children");
+        assert_eq!(rows[1].id, "c70000");
+        assert!(
+            rows[1..].iter().all(|r| r.path[1] == u16::MAX),
+            "paths past u16::MAX clamp together instead of colliding with a real low index"
+        );
+    }
+
+    #[test]
     fn children_window_requested_asks_for_the_range_around_the_scroll() {
         let mut c = windowed_section(0, 30, 50_000);
         // Row 0 is the branch itself; rows `[1, 31)` are its 30 loaded
@@ -2602,6 +2634,38 @@ mod tests {
         let mut c = windowed_section(0, 10, 10);
         c.set_scroll_offset(0);
         assert_eq!(c.children_window_requested(10), None);
+    }
+
+    #[test]
+    fn children_window_requested_rebases_a_nonzero_window_start_to_an_absolute_scroll() {
+        // The loaded slice starts at 500, not 0: scrolling to the branch's
+        // own row (which the loaded slice already covers) must not be
+        // misread as scroll position 0 of the real collection and yank
+        // the request back to the start.
+        let mut c = windowed_section(500, 30, 50_000);
+        c.set_scroll_offset(0);
+        assert_eq!(
+            c.children_window_requested(10),
+            None,
+            "the loaded slice [500, 530) already covers the visible range around the branch row"
+        );
+    }
+
+    #[test]
+    fn children_window_requested_asks_around_the_absolute_scroll_past_a_nonzero_window_start() {
+        // Row 0 is the branch; rows [1, 31) are its 30 loaded children,
+        // the window [500, 530) of 50,000 real children. Scrolled to the
+        // last loaded child (row 29, local child index 28 => absolute
+        // 528), a 10-row viewport reaches absolute row 538 — past the
+        // loaded slice — so the request must be expressed in absolute
+        // terms (around 528), not rebased back to the loaded slice's own
+        // local offset (around 28).
+        let mut c = windowed_section(500, 30, 50_000);
+        c.set_scroll_offset(29);
+        assert_eq!(
+            c.children_window_requested(10),
+            Some(("section".to_string(), 518, 30))
+        );
     }
 
     #[test]
