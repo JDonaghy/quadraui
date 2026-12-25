@@ -186,7 +186,10 @@ impl Editor {
 
     /// Persists `view`'s document through `host` — a host's own save
     /// shortcut calls this directly; no `Effect` triggers it (see
-    /// [`crate::EditorHost::save`]).
+    /// [`crate::EditorHost::save`]). The text handed over keeps every
+    /// line's own terminator ([`crate::Document::to_text_with_endings`]);
+    /// a host that also needs the BOM writes
+    /// [`crate::Document::to_bytes`] instead.
     pub fn save(&mut self, host: &mut dyn EditorHost, view: ViewId) {
         let Some(doc_id) = self.views.get(&view).map(|v| v.document) else {
             return;
@@ -194,7 +197,7 @@ impl Editor {
         let Some(doc) = self.documents.get(&doc_id) else {
             return;
         };
-        host.save(doc_id, &doc.text());
+        host.save(doc_id, &doc.to_text_with_endings());
     }
 
     /// Handles one key for `view`: syncs the keymap's own viewport state

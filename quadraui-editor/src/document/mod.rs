@@ -7,12 +7,16 @@
 //! already defines.
 
 pub mod buffer;
+pub mod line_endings;
 pub mod marks;
 mod undo;
 
 use std::borrow::Cow;
 
 pub use buffer::RopeBuffer;
+pub use line_endings::{
+    DecodeError, DecodedText, Encoding, LineEnding, LineEndingSummary, LineEndings,
+};
 pub use marks::{Mark, MarkId, MarkSet};
 use quadraui_text::{Edit, EditError, Range, TextBuffer};
 use undo::UndoHistory;
@@ -22,28 +26,39 @@ pub use undo::UndoKind;
 use quadraui_syntax::Syntax;
 
 /// Everything undo/redo restores wholesale when jumping between committed
-/// states: the buffer's content and its marks. Deliberately private —
-/// [`Document`] already exposes each piece directly (`buffer()`,
-/// `marks()`); this type only exists to move both together as one undo
-/// step's before/after state.
+/// states: the buffer's content, its line endings and its marks.
+/// Deliberately private — [`Document`] already exposes each piece directly
+/// (`buffer()`, `line_endings()`, `marks()`); this type only exists to move
+/// them together as one undo step's before/after state.
 ///
 /// Holds a [`RopeBuffer`] clone rather than `buffer.text()`: `RopeBuffer`
 /// wraps a `ropey::Rope`, whose clone shares structure with the original in
-/// O(1) instead of reassembling every line into a fresh `String`, and it
-/// preserves the buffer's exact bytes (CRLF line endings, lone `\r`,
-/// `\x0C`, …) that joining lines with `"\n"` would otherwise normalise
-/// away.
+/// O(1) instead of reassembling every line into a fresh `String`.
+/// [`LineEndings`] is run-length encoded, so its clone is O(runs).
 #[derive(Debug, Clone, PartialEq)]
 struct Snapshot {
     buffer: RopeBuffer,
+    endings: LineEndings,
     marks: MarkSet,
 }
 
 /// A rope-backed document: buffer, undo history, marks, and (behind the
 /// `syntax` feature) an attached parse tree — everything an editor layer
 /// needs below its own key handling and rendering.
+///
+/// The buffer only ever holds `"\n"` line breaks; [`Self::text`] is that
+/// normalised view. The file's own terminators (`"\r\n"`, a lone `"\r"`,
+/// mixed per line), its final-newline presence and its encoding/BOM are
+/// kept alongside it and shifted with every edit, so [`Self::from_bytes`]
+/// followed by [`Self::to_bytes`] gives back the same bytes, and an edit to
+/// one line changes only that line's bytes.
 pub struct Document {
     buffer: RopeBuffer,
+    /// The terminator of every line break in [`Self::buffer`].
+    endings: LineEndings,
+    /// The file encoding [`Self::to_bytes`] writes. Not part of undo
+    /// history: it describes the file, not its content.
+    encoding: Encoding,
     marks: MarkSet,
     undo: UndoHistory<Snapshot>,
     #[cfg(feature = "syntax")]
@@ -103,9 +118,39 @@ impl Document {
 
     /// A document seeded with `text`, no undo history yet — the initial
     /// load point; undoing never goes further back than this.
+    ///
+    /// `"\r\n"` and lone `"\r"` breaks in `text` are normalised to `"\n"`
+    /// in the buffer and remembered per line, exactly as
+    /// [`Self::from_bytes`] does, so [`Self::to_text_with_endings`] returns
+    /// `text` unchanged. The encoding is [`Encoding::Utf8`].
     pub fn from_text(text: &str, kind: UndoKind) -> Self {
+        let (normalised, endings) = line_endings::split_line_endings(text);
+        Self::from_parts(&normalised, endings, Encoding::Utf8, kind)
+    }
+
+    /// Decodes a file's raw `bytes` into a document — see
+    /// [`line_endings::decode`] for what is accepted. The detected
+    /// encoding and every line's terminator are kept for
+    /// [`Self::to_bytes`].
+    ///
+    /// # Errors
+    /// [`DecodeError`] for binary (NUL-containing) input, invalid UTF-8,
+    /// or invalid UTF-16 after a UTF-16 BOM.
+    pub fn from_bytes(bytes: &[u8], kind: UndoKind) -> Result<Self, DecodeError> {
+        let decoded = line_endings::decode(bytes)?;
+        Ok(Self::from_parts(
+            &decoded.text,
+            decoded.endings,
+            decoded.encoding,
+            kind,
+        ))
+    }
+
+    fn from_parts(text: &str, endings: LineEndings, encoding: Encoding, kind: UndoKind) -> Self {
         Self {
             buffer: RopeBuffer::from_text(text),
+            endings,
+            encoding,
             marks: MarkSet::new(),
             undo: UndoHistory::new(kind),
             #[cfg(feature = "syntax")]
@@ -167,9 +212,85 @@ impl Document {
         self.buffer.line(index)
     }
 
-    /// The document's full text.
+    /// The document's full text, every line break normalised to `"\n"`.
+    /// See [`Self::to_text_with_endings`]/[`Self::to_bytes`] for the text
+    /// as the file holds it.
     pub fn text(&self) -> String {
         self.buffer.text()
+    }
+
+    /// The document's full text with every line's own terminator restored
+    /// (no BOM — that is [`Self::to_bytes`]'s concern).
+    pub fn to_text_with_endings(&self) -> String {
+        let lines = (0..self.buffer.line_count()).map(|i| self.buffer.line(i).unwrap_or_default());
+        line_endings::join_lines(lines, &self.endings)
+    }
+
+    /// The document as file bytes: [`Self::to_text_with_endings`] encoded
+    /// in [`Self::encoding`], BOM included. Byte-identical to what
+    /// [`Self::from_bytes`] read when nothing has been edited.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        line_endings::encode_text(&self.to_text_with_endings(), self.encoding)
+    }
+
+    /// The encoding [`Self::to_bytes`] writes.
+    pub fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    /// Changes the encoding [`Self::to_bytes`] writes — e.g. adding or
+    /// dropping a UTF-8 BOM. Not an undo step.
+    pub fn set_encoding(&mut self, encoding: Encoding) {
+        self.encoding = encoding;
+    }
+
+    /// Every line break's terminator, plus the default new ones get.
+    pub fn line_endings(&self) -> &LineEndings {
+        &self.endings
+    }
+
+    /// The document's line ending at a glance: uniform, or
+    /// [`LineEndingSummary::Mixed`].
+    pub fn line_ending(&self) -> LineEndingSummary {
+        self.endings.summary()
+    }
+
+    /// The terminator after line `index`; `None` for the last line, which
+    /// has none.
+    pub fn line_ending_at(&self, index: usize) -> Option<LineEnding> {
+        self.endings.get(index)
+    }
+
+    /// The terminator a newly inserted `"\n"` gets.
+    pub fn default_line_ending(&self) -> LineEnding {
+        self.endings.default_ending()
+    }
+
+    /// Sets the terminator newly inserted `"\n"`s get, leaving existing
+    /// lines alone.
+    pub fn set_default_line_ending(&mut self, ending: LineEnding) {
+        self.endings.set_default_ending(ending);
+    }
+
+    /// Converts every line's terminator (and the default for new ones) to
+    /// `ending`. One undo step of its own outside a
+    /// [`Self::begin_undo_group`], part of the open group inside one; a
+    /// no-op conversion records nothing.
+    pub fn convert_line_endings(&mut self, ending: LineEnding) {
+        if self.group_start.is_none() {
+            self.group_start = Some(self.snapshot());
+        }
+        self.endings.convert_to(ending);
+        if self.group_depth == 0 {
+            self.commit_group();
+        }
+    }
+
+    /// Whether the file ends with a line terminator — i.e. the buffer's
+    /// last line is empty and is not its only line.
+    pub fn has_final_newline(&self) -> bool {
+        let last = self.buffer.line_count() - 1;
+        last > 0 && self.buffer.line_len(last) == 0
     }
 
     /// Attaches `syntax`, parsing the document's current text into it
@@ -193,12 +314,14 @@ impl Document {
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             buffer: self.buffer.clone(),
+            endings: self.endings.clone(),
             marks: self.marks.clone(),
         }
     }
 
     fn restore(&mut self, snapshot: Snapshot) {
         self.buffer = snapshot.buffer;
+        self.endings = snapshot.endings;
         self.marks = snapshot.marks;
         #[cfg(feature = "syntax")]
         if let Some(syntax) = &mut self.syntax {
@@ -210,10 +333,24 @@ impl Document {
     /// attached syntax tree in sync, and — unless a [`Self::begin_undo_group`]
     /// is currently open — commits it as its own undo step immediately.
     ///
+    /// An insert's `"\r\n"` and lone `"\r"` breaks are normalised to
+    /// `"\n"` and remembered as that line's terminator; a bare `"\n"` gets
+    /// [`Self::default_line_ending`]. Marks, the syntax tree and
+    /// [`Self::take_pending_edits`] all see the normalised edit, so their
+    /// positions agree with the buffer's.
+    ///
     /// # Errors
     /// Returns [`EditError`] if `edit` names a position or range outside
     /// the buffer's current content; nothing is mutated.
     pub fn apply(&mut self, edit: Edit) -> Result<(), EditError> {
+        let (edit, inserted_endings) = match edit {
+            Edit::Insert { pos, text } => {
+                let (normalised, endings) = self.endings.normalise_inserted(&text);
+                let text = normalised.unwrap_or(text);
+                (Edit::insert(pos, text), endings)
+            }
+            other => (other, Vec::new()),
+        };
         // Only commit this snapshot into `group_start` once the edit it
         // guards has actually applied: a failed edit must leave undo state
         // exactly as it found it, whether that's "no group open" (so the
@@ -230,6 +367,7 @@ impl Document {
             }
             return Err(err);
         }
+        self.endings.apply_edit(&edit, &inserted_endings);
         self.marks.notify_edit(&edit);
         #[cfg(feature = "syntax")]
         if let Some(syntax) = &mut self.syntax {
@@ -531,24 +669,21 @@ mod tests {
         assert!(!doc.can_undo());
     }
 
-    /// `undo()`/`restore()` must give back the buffer's exact bytes, not a
-    /// line-joined approximation that drops the `\r` of a CRLF terminator.
-    /// `Document::text()` goes through `TextBuffer::text()`'s own line-join
-    /// (lossy for CRLF independent of this fix — a `quadraui-text` seam
-    /// concern, not a `Document` one), so this compares the buffer's raw
-    /// rope content directly rather than through that getter.
+    /// `undo()`/`restore()` must give back the line endings too, not an
+    /// LF-normalised approximation of a CRLF file.
     #[test]
     fn undo_round_trips_crlf_line_endings_exactly() {
         let mut doc = Document::from_text("a\r\nb\r\nc", UndoKind::Linear);
-        let before = doc.buffer().clone();
-        doc.apply(Edit::insert(pos(1, 0), "X")).unwrap();
-        assert_ne!(*doc.buffer(), before);
+        doc.apply(Edit::insert(pos(1, 0), "X\n")).unwrap();
+        assert_eq!(doc.to_text_with_endings(), "a\r\nX\r\nb\r\nc");
         assert!(doc.undo());
         assert_eq!(
-            *doc.buffer(),
-            before,
+            doc.to_text_with_endings(),
+            "a\r\nb\r\nc",
             "undo must restore the exact CRLF content, not an LF-normalised approximation"
         );
+        assert!(doc.redo());
+        assert_eq!(doc.to_text_with_endings(), "a\r\nX\r\nb\r\nc");
     }
 
     /// A failed `apply` must leave `group_start` exactly as it found it: if
@@ -609,6 +744,218 @@ mod tests {
             doc.apply(Edit::insert(pos(0, 0), "a")).unwrap();
         }
         assert_eq!(doc.take_pending_edits().len(), MAX_PENDING_EDITS);
+    }
+
+    /// Load/save fidelity: line endings, final newline and encoding survive
+    /// a `from_bytes` → edit → `to_bytes` round trip.
+    mod file_round_trip {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[test]
+        fn crlf_file_saves_as_crlf() {
+            let doc = Document::from_bytes(b"a\r\nb\r\n", UndoKind::Linear).unwrap();
+            assert_eq!(doc.text(), "a\nb\n");
+            assert_eq!(doc.line_count(), 3);
+            assert_eq!(doc.line(0).as_deref(), Some("a"));
+            assert_eq!(doc.to_bytes(), b"a\r\nb\r\n");
+            assert_eq!(doc.line_ending(), LineEndingSummary::Crlf);
+            assert!(doc.has_final_newline());
+        }
+
+        #[test]
+        fn no_final_newline_is_preserved() {
+            let doc = Document::from_bytes(b"a\r\nb", UndoKind::Linear).unwrap();
+            assert!(!doc.has_final_newline());
+            assert_eq!(doc.to_bytes(), b"a\r\nb");
+            assert!(!Document::from_text("", UndoKind::Linear).has_final_newline());
+        }
+
+        #[test]
+        fn bom_is_preserved_and_kept_out_of_the_text() {
+            let doc = Document::from_bytes(b"\xEF\xBB\xBFhi\n", UndoKind::Linear).unwrap();
+            assert_eq!(doc.encoding(), Encoding::Utf8Bom);
+            assert_eq!(doc.text(), "hi\n");
+            assert_eq!(doc.to_bytes(), b"\xEF\xBB\xBFhi\n");
+        }
+
+        #[test]
+        fn binary_and_invalid_utf8_are_refused() {
+            assert_eq!(
+                Document::from_bytes(b"a\0b", UndoKind::Linear).err(),
+                Some(DecodeError::NulByte)
+            );
+            assert_eq!(
+                Document::from_bytes(&[0x80, 0x81], UndoKind::Linear).err(),
+                Some(DecodeError::InvalidUtf8)
+            );
+        }
+
+        #[test]
+        fn from_text_keeps_endings_too() {
+            let doc = Document::from_text("a\r\nb\rc\nd", UndoKind::Linear);
+            assert_eq!(doc.text(), "a\nb\nc\nd");
+            assert_eq!(doc.to_text_with_endings(), "a\r\nb\rc\nd");
+            assert_eq!(doc.line_ending(), LineEndingSummary::Mixed);
+        }
+
+        #[test]
+        fn typed_newline_gets_the_documents_ending() {
+            let mut doc = Document::from_bytes(b"ab\r\ncd\r\n", UndoKind::Linear).unwrap();
+            doc.apply(Edit::insert(pos(0, 1), "\n")).unwrap();
+            assert_eq!(doc.to_bytes(), b"a\r\nb\r\ncd\r\n");
+        }
+
+        #[test]
+        fn pasted_crlf_and_cr_are_normalised_with_positions_agreeing() {
+            let mut doc = Document::from_text("xy", UndoKind::Linear);
+            let id = doc.insert_mark(range((0, 1), (0, 2)), None);
+            doc.apply(Edit::insert(pos(0, 1), "1\r\n2\r3")).unwrap();
+            assert_eq!(doc.text(), "x1\n2\n3y");
+            assert_eq!(doc.to_text_with_endings(), "x1\r\n2\r3y");
+            assert_eq!(doc.mark(id).unwrap().range, range((2, 1), (2, 2)));
+            assert_eq!(
+                doc.take_pending_edits(),
+                vec![Edit::insert(pos(0, 1), "1\n2\n3")]
+            );
+        }
+
+        #[test]
+        fn joining_lines_keeps_the_lower_lines_terminator() {
+            let mut doc = Document::from_bytes(b"a\nb\r\nc\rd", UndoKind::Linear).unwrap();
+            // `J` on line 0: delete the break between "a" and "b".
+            doc.apply(Edit::delete(range((0, 1), (1, 0)))).unwrap();
+            assert_eq!(doc.to_bytes(), b"ab\r\nc\rd");
+            // `dd` on line 1 ("c").
+            doc.apply(Edit::delete(range((1, 0), (2, 0)))).unwrap();
+            assert_eq!(doc.to_bytes(), b"ab\r\nd");
+        }
+
+        #[test]
+        fn convert_line_endings_is_one_undo_step() {
+            let mut doc = Document::from_bytes(b"a\r\nb\nc", UndoKind::Linear).unwrap();
+            doc.convert_line_endings(LineEnding::Lf);
+            assert_eq!(doc.to_bytes(), b"a\nb\nc");
+            assert_eq!(doc.line_ending(), LineEndingSummary::Lf);
+            assert_eq!(doc.default_line_ending(), LineEnding::Lf);
+            assert!(doc.undo());
+            assert_eq!(doc.to_bytes(), b"a\r\nb\nc");
+            doc.convert_line_endings(LineEnding::Crlf);
+            doc.convert_line_endings(LineEnding::Crlf);
+            assert!(doc.undo());
+            assert!(!doc.undo(), "a no-op conversion records no step");
+        }
+
+        #[test]
+        fn set_encoding_drops_a_bom_on_save() {
+            let mut doc = Document::from_bytes(b"\xEF\xBB\xBFhi", UndoKind::Linear).unwrap();
+            doc.set_encoding(Encoding::Utf8);
+            assert_eq!(doc.to_bytes(), b"hi");
+        }
+
+        #[test]
+        fn utf16_file_round_trips_through_a_document() {
+            let mut bytes = vec![0xFF, 0xFE];
+            for unit in "h\u{e9}\r\nx".encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            let doc = Document::from_bytes(&bytes, UndoKind::Linear).unwrap();
+            assert_eq!(doc.text(), "h\u{e9}\nx");
+            assert_eq!(doc.to_bytes(), bytes);
+        }
+
+        fn line_content() -> impl Strategy<Value = String> {
+            proptest::collection::vec(
+                prop_oneof![
+                    Just('a'),
+                    Just('z'),
+                    Just(' '),
+                    Just('\t'),
+                    Just('\u{e9}'),
+                    Just('\u{4e2d}'),
+                    Just('\u{1F600}'),
+                ],
+                0..6,
+            )
+            .prop_map(|chars| chars.into_iter().collect())
+        }
+
+        fn ending() -> impl Strategy<Value = &'static str> {
+            prop_oneof![Just("\n"), Just("\r\n"), Just("\r")]
+        }
+
+        /// `(lines, terminators, bom)`: one terminator per line, or one
+        /// fewer for a file with no final newline. Excludes the one shape
+        /// whose bytes don't say what it is: a lone `"\r"` followed by an
+        /// empty `"\n"`-terminated line reads back as a single `"\r\n"`.
+        fn file() -> impl Strategy<Value = (Vec<String>, Vec<&'static str>, bool)> {
+            (1usize..8, any::<bool>(), any::<bool>())
+                .prop_flat_map(|(n, bom, final_nl)| {
+                    let breaks = if final_nl { n } else { n - 1 };
+                    (
+                        proptest::collection::vec(line_content(), n),
+                        proptest::collection::vec(ending(), breaks),
+                        Just(bom),
+                    )
+                })
+                .prop_filter("lone CR then an empty LF line", |(lines, ends, _)| {
+                    !(0..ends.len().saturating_sub(1))
+                        .any(|i| ends[i] == "\r" && lines[i + 1].is_empty() && ends[i + 1] == "\n")
+                })
+        }
+
+        /// The file's bytes: optional UTF-8 BOM, then each line followed by
+        /// its terminator, if it has one.
+        fn assemble(lines: &[String], ends: &[&str], bom: bool) -> Vec<u8> {
+            let mut out = if bom {
+                b"\xEF\xBB\xBF".to_vec()
+            } else {
+                Vec::new()
+            };
+            for (i, line) in lines.iter().enumerate() {
+                out.extend_from_slice(line.as_bytes());
+                if let Some(end) = ends.get(i) {
+                    out.extend_from_slice(end.as_bytes());
+                }
+            }
+            out
+        }
+
+        proptest! {
+            /// Load then save with no edits is byte-identical, whatever mix
+            /// of terminators, BOM and final newline the file has.
+            #[test]
+            fn load_then_save_is_byte_identical((lines, ends, bom) in file()) {
+                let bytes = assemble(&lines, &ends, bom);
+                let doc = Document::from_bytes(&bytes, UndoKind::Linear).unwrap();
+                prop_assert_eq!(doc.to_bytes(), bytes);
+            }
+
+            /// Editing one line of a mixed file changes only that line's
+            /// bytes: every other line and every terminator stays put.
+            #[test]
+            fn editing_one_line_changes_only_that_lines_bytes(
+                (lines, ends, bom) in file(),
+                pick in any::<proptest::sample::Index>(),
+                delete_first in any::<bool>(),
+            ) {
+                let bytes = assemble(&lines, &ends, bom);
+                let mut doc = Document::from_bytes(&bytes, UndoKind::Linear).unwrap();
+                let target = pick.index(lines.len());
+                let mut expected_lines = lines.clone();
+                if delete_first && !lines[target].is_empty() {
+                    doc.apply(Edit::delete(range((target, 0), (target, 1)))).unwrap();
+                    expected_lines[target] = lines[target].chars().skip(1).collect();
+                } else {
+                    doc.apply(Edit::insert(pos(target, 0), "Q\u{e9}")).unwrap();
+                    expected_lines[target] = format!("Q\u{e9}{}", lines[target]);
+                }
+                let expected = assemble(&expected_lines, &ends, bom);
+                prop_assert_eq!(doc.to_bytes(), expected);
+                prop_assert!(doc.undo());
+                prop_assert_eq!(doc.to_bytes(), bytes);
+            }
+        }
     }
 
     /// A representative, deliberately translated subset of vimcode's
