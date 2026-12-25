@@ -17,6 +17,7 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Added
 
+- `List` and `Tree` take a `window`/`onRowsRequested` option, the same virtualised-collection protocol `Table`/`TreeTable` already follow: `items`/`rows` is the loaded slice `start..` of `total` real items, and the widget asks for more through `onRowsRequested(start, count)` once the loaded slice no longer covers the scroll position (#3670).
 - `npm run build:native`/`npm run build:native:debug`: builds the addon with this platform's own native-window feature (`macos` on macOS, `win` on Windows) instead of the headless/TUI-only addon `npm run build`/`build:debug` produce by default. Anything after `--` is forwarded to `napi build`, e.g. `npm run build:native -- --features gtk-ext` on Linux once `libgtk-4-dev` is installed (#3747).
 
 ### Fixed
