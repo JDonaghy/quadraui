@@ -41,6 +41,15 @@ use crate::layout::LayoutNode;
 use crate::render::paint_layout;
 use crate::wire::DragRole;
 
+/// The fixed sentinel id [`InteractionEngine::open_context_menu`] builds
+/// every `Custom`-style context menu with. A real [`quadraui::Palette`]
+/// never carries this id, so [`InteractionEngine::route`] uses it to tell
+/// the backend-level backdrop-dismiss `UiEvent::Palette(id, Closed)`
+/// (`quadraui::dispatch::dispatch_click`'s own doc explains why that
+/// function can't tell modal kinds apart) apart from a real palette's
+/// own dismissal.
+const CONTEXT_MENU_WIDGET_ID: &str = "qui-context-menu";
+
 /// `backend.viewport()`, as a `(0, 0)`-origin [`Rect`] — the shape every
 /// anchored-overlay layout call here (`Tooltip`/`Completions`/`Float`/
 /// `RichTextPopup`/`ToastOverlay`) takes as its own viewport-clamp
@@ -1699,7 +1708,7 @@ impl InteractionEngine {
         backend: &mut dyn Backend,
     ) {
         let mut menu = ContextMenu {
-            id: WidgetId::new("qui-context-menu"),
+            id: WidgetId::new(CONTEXT_MENU_WIDGET_ID),
             items,
             selected_idx: 0,
             bg: None,
@@ -3453,6 +3462,22 @@ impl InteractionEngine {
         sink: &mut dyn EventSink,
     ) -> quadraui::Reaction {
         use quadraui::Reaction;
+
+        // The backend's own backdrop-dismiss dispatch
+        // (`quadraui::dispatch::dispatch_click`) emits this synthetic
+        // event for a click landing outside *any* open modal, Custom
+        // context menus included, because it only has a bare `WidgetId`
+        // to go on and can't tell a context menu from a real palette.
+        // `Self::dispatch_context_menu` below already reports this
+        // engine's own `UiEvent::ContextMenuDismissed` for the same
+        // click, so forwarding this one too would hand every app a
+        // stray `Palette` event it never opened. Swallowed here, before
+        // any other routing, rather than filtered once per call site.
+        if let UiEvent::Palette(id, quadraui::PaletteEvent::Closed) = &event {
+            if id.as_str() == CONTEXT_MENU_WIDGET_ID {
+                return Reaction::Continue;
+            }
+        }
 
         // A tooltip auto-dismissed below: every return path redraws
         // (`continue_or_tooltip_redraw`) so it leaves the screen.
@@ -12422,6 +12447,59 @@ mod tests {
         assert_eq!(
             dispatched,
             vec![UiEvent::ContextMenuItemActivated(WidgetId::new("copy"))]
+        );
+    }
+
+    /// A click landing outside an open [`InteractionEngine::open_context_menu`]
+    /// popup dismisses it with exactly `UiEvent::ContextMenuDismissed` —
+    /// no synthetic `UiEvent::Palette(_, PaletteEvent::Closed)` alongside
+    /// it. `TuiDriver::click` runs the full production pipeline
+    /// (`TuiBackend::translate_injected`, which is where
+    /// `quadraui::dispatch::dispatch_click`'s own backdrop-dismiss case
+    /// manufactures that `Palette` event for any open modal), so this
+    /// exercises the same path a real outside click takes, not just
+    /// `InteractionEngine::route` in isolation. Matches Escape's own
+    /// dismissal, which already emits only `ContextMenuDismissed`.
+    #[test]
+    fn context_menu_outside_click_dismisses_without_a_stray_palette_event() {
+        use quadraui::ContextMenuItem;
+
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 40, 20);
+        {
+            let (backend, app) = driver.parts_mut();
+            let item = |id: &str, label: &str| ContextMenuItem {
+                id: Some(WidgetId::new(id)),
+                label: quadraui::types::StyledText::plain(label),
+                ..Default::default()
+            };
+            app.engine.open_context_menu(
+                vec![item("copy", "Copy"), item("paste", "Paste")],
+                Point::new(1.0, 1.0),
+                backend,
+            );
+        }
+        driver.render();
+        // Well outside the popup's own small bounds.
+        driver.click(35.0, 18.0);
+
+        let dispatched: Vec<UiEvent> = driver
+            .app()
+            .sink
+            .borrow()
+            .dispatched
+            .iter()
+            .map(|(event, _)| event.clone())
+            .collect();
+        assert_eq!(
+            dispatched,
+            vec![UiEvent::ContextMenuDismissed],
+            "an outside click must report the same single event Escape does: {:?}",
+            dispatched
         );
     }
 

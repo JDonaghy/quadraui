@@ -29,6 +29,7 @@ fragment step for this package (that mechanism, and
 
 ### Fixed
 
+- A context menu dismissed by an outside click now reports only `ContextMenuDismissed`, matching Escape -- it no longer also emits a stray `{ Palette: ["qui-context-menu", "Closed"] }`, which reached apps that use a real palette with its own id (#3694).
 - `Column`/`Row` accept `null`/`undefined` items again, matching `Renderable`'s documented type: `Column([cond ? Text("x") : null])` no longer throws `TypeMismatchError: children[0] must be an object` -- the two constructors now drop a walked array's `null`/`undefined` slots before building the wire instead of forwarding them as-is (#3674).
 - `startNative`'s `NoNativeBackendError` on a from-source build with no native feature now names the exact feature and command to fix it on macOS/Windows (`npm run build:native`, or `--features macos`/`--features win` directly) instead of a generic "built with the gtk, macos, or win feature" message (#3747).
 
