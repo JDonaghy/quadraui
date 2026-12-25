@@ -239,6 +239,8 @@ mod style_classes_demo;
 mod submenu_app;
 #[path = "../examples/common/switch_style_demo.rs"]
 mod switch_style_demo;
+#[path = "../examples/common/tab_bar_overflow_demo.rs"]
+mod tab_bar_overflow_demo;
 #[path = "../examples/common/tab_bar_reorder_demo.rs"]
 mod tab_bar_reorder_demo;
 #[path = "../examples/common/tab_chrome_demo.rs"]
@@ -351,6 +353,7 @@ use status_bar_priority_demo::StatusBarPriorityDemo;
 use style_classes_demo::StyleClassesDemo;
 use submenu_app::SubmenuApp;
 use switch_style_demo::SwitchStyleDemo;
+use tab_bar_overflow_demo::TabBarOverflowDemo;
 use tab_bar_reorder_demo::TabBarReorderDemo;
 use tab_chrome_demo::TabChromeDemo;
 use tab_group_demo::TabGroupDemo;
@@ -9463,6 +9466,76 @@ fn tab_bar_reorder_demo_drag_tab_0_past_tab_2_reorders_the_list() {
         "one.rs should have moved to index 2, shifting two.rs and \
          three.rs down by one:\n{screen}"
     );
+}
+
+// ─── TabBarOverflowDemo: scroll chevrons on an overflowing strip ──────────
+//
+// `cell_tab_bar_layout`: a TUI tab bar that overflows its width reserves
+// a column per side that has hidden tabs and paints a `‹`/`›` chevron
+// into it, driven through the real `event -> handle -> render` path
+// rather than calling the primitive's layout function directly.
+
+/// A width narrow enough that all twelve `fileNN.rs` tabs (each with its
+/// own close button) cannot possibly fit.
+const TAB_BAR_OVERFLOW_WIDTH: u16 = 60;
+
+#[test]
+fn tab_bar_overflow_demo_initial_screen_shows_only_a_right_arrow() {
+    let driver = TuiDriver::new(TabBarOverflowDemo::new(), TAB_BAR_OVERFLOW_WIDTH, 10);
+    let screen = driver.screen();
+    assert!(
+        screen.contains('›'),
+        "tabs after the active (first) one are hidden; expected a right arrow:\n{screen}"
+    );
+    assert!(
+        !screen.contains('‹'),
+        "the active tab is the first one; no left arrow is expected:\n{screen}"
+    );
+}
+
+#[test]
+fn tab_bar_overflow_demo_moving_active_tab_right_reveals_a_left_arrow_too() {
+    let mut driver = TuiDriver::new(TabBarOverflowDemo::new(), TAB_BAR_OVERFLOW_WIDTH, 10);
+    for _ in 0..5 {
+        driver.press_named(quadraui::NamedKey::Right);
+    }
+    let screen = driver.screen();
+    assert!(
+        screen.contains("active: tab 6 of 12"),
+        "five Right presses should land on tab index 5:\n{screen}"
+    );
+    assert!(
+        screen.contains('‹') && screen.contains('›'),
+        "tabs are hidden on both sides of the active tab; expected both arrows:\n{screen}"
+    );
+}
+
+#[test]
+fn tab_bar_overflow_demo_moving_to_the_last_tab_shows_only_a_left_arrow() {
+    let mut driver = TuiDriver::new(TabBarOverflowDemo::new(), TAB_BAR_OVERFLOW_WIDTH, 10);
+    for _ in 0..11 {
+        driver.press_named(quadraui::NamedKey::Right);
+    }
+    let screen = driver.screen();
+    assert!(
+        screen.contains("active: tab 12 of 12"),
+        "eleven Right presses should land on the last tab:\n{screen}"
+    );
+    assert!(
+        screen.contains('‹'),
+        "tabs before the active (last) one are hidden; expected a left arrow:\n{screen}"
+    );
+    assert!(
+        !screen.contains('›'),
+        "nothing is hidden past the last tab; no right arrow is expected:\n{screen}"
+    );
+}
+
+#[test]
+fn tab_bar_overflow_demo_q_exits() {
+    let mut driver = TuiDriver::new(TabBarOverflowDemo::new(), TAB_BAR_OVERFLOW_WIDTH, 10);
+    driver.type_char('q');
+    assert!(driver.exited(), "'q' should exit the tab bar overflow demo");
 }
 
 // ─── TabIconsDemo: per-tab icon glyphs through the sidecar ─────────────────
