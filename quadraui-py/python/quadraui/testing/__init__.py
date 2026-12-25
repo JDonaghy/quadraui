@@ -905,13 +905,63 @@ class Harness:
         widget_id = target.id if isinstance(target, Widget) else target
         self.dispatch({"FocusChanged": widget_id})
 
-    def click_at(self, x: float, y: float) -> None:
+    def resize(self, width: int, height: int) -> None:
+        """Resizes the headless grid to `width`x`height` cells and reflows
+        -- the black-box way to test a live-resize layout. Raises if either
+        is zero (`QuiApp.resize`'s own validation)."""
+        self.qui.resize(width, height)
+        self.step()
+
+    def style_at(self, x: int, y: int) -> Optional[Dict[str, Tuple[int, int, int]]]:
+        """The colours painted at one cell of the current frame, as
+        `{"fg": (r, g, b), "bg": (r, g, b)}`, or `None` outside the
+        viewport -- for asserting a selection highlight, a focus ring or a
+        theme change actually reached the screen."""
+        colors = self.qui.cell_colors(int(x), int(y))
+        if colors is None:
+            return None
+        fg, bg = colors
+        return {"fg": fg, "bg": bg}
+
+    def click_at(
+        self,
+        x: float,
+        y: float,
+        *,
+        button: str = "Left",
+        clicks: int = 1,
+        shift: bool = False,
+        ctrl: bool = False,
+        alt: bool = False,
+        meta: bool = False,
+    ) -> None:
         """Clicks one cell of the frame; the engine hit-tests it against
         whatever actually painted there. Press *and* release, so a widget
-        that paints a pressed state does not stay stuck in it."""
+        that paints a pressed state does not stay stuck in it. `button`
+        picks the mouse button (`"Left"`, `"Right"`, `"Middle"`, ...);
+        `clicks=2` sends a double-click the way a backend reports one: a
+        press and release, then a `DoubleClick` and its release."""
+        if clicks not in (1, 2):
+            raise ValueError(f"clicks must be 1 or 2, got {clicks}")
         position = {"x": float(x), "y": float(y)}
-        self.dispatch({"MouseDown": {"button": "Left", "position": position, "modifiers": {}}})
-        self.dispatch({"MouseUp": {"button": "Left", "position": position}})
+        modifiers = _modifiers(shift, ctrl, alt, meta)
+        self.dispatch({"MouseDown": {"button": button, "position": position, "modifiers": modifiers}})
+        self.dispatch({"MouseUp": {"button": button, "position": position}})
+        if clicks == 2:
+            self.dispatch({"DoubleClick": {"button": button, "position": position}})
+            self.dispatch({"MouseUp": {"button": button, "position": position}})
+
+    def right_click_at(self, x: float, y: float) -> None:
+        """Right-clicks one cell of the frame (a context-menu request)."""
+        self.click_at(x, y, button="Right")
+
+    def middle_click_at(self, x: float, y: float) -> None:
+        """Middle-clicks one cell of the frame."""
+        self.click_at(x, y, button="Middle")
+
+    def double_click_at(self, x: float, y: float) -> None:
+        """Double-clicks one cell of the frame with the left button."""
+        self.click_at(x, y, clicks=2)
 
     def drag_at(self, start, end) -> None:
         """Drags the left button from one cell to another: a press, a move
@@ -929,10 +979,11 @@ class Harness:
         as on every backend."""
         self.dispatch({"Scroll": {"position": {"x": float(x), "y": float(y)}, "delta": {"x": float(dx), "y": float(dy)}}})
 
-    def click_text(self, text: str, *, nth: int = 0) -> None:
+    def click_text(self, text: str, *, nth: int = 0, button: str = "Left", clicks: int = 1) -> None:
         """Clicks the middle of where `text` painted on the frame -- the
         way a user clicks a label, with no coordinate in the test. `nth`
-        picks between repeats of the same text, in reading order."""
+        picks between repeats of the same text, in reading order;
+        `button`/`clicks` are `click_at`'s."""
         found = self.locate_all(text)
         if len(found) <= nth:
             raise WidgetNotFound(
@@ -940,7 +991,19 @@ class Harness:
                 f"\n--- screen ---\n{self.screen()}"
             )
         x, y = found[nth]
-        self.click_at(x, y)
+        self.click_at(x, y, button=button, clicks=clicks)
+
+    def right_click_text(self, text: str, *, nth: int = 0) -> None:
+        """Right-clicks the middle of where `text` painted (a context-menu request)."""
+        self.click_text(text, nth=nth, button="Right")
+
+    def middle_click_text(self, text: str, *, nth: int = 0) -> None:
+        """Middle-clicks the middle of where `text` painted."""
+        self.click_text(text, nth=nth, button="Middle")
+
+    def double_click_text(self, text: str, *, nth: int = 0) -> None:
+        """Double-clicks the middle of where `text` painted."""
+        self.click_text(text, nth=nth, clicks=2)
 
     def locate_all(self, text: str) -> List[Tuple[float, float]]:
         """The centre cell of every place `text` painted, in reading

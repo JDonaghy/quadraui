@@ -72,6 +72,7 @@ if TYPE_CHECKING:
         StatusBarSegment,
         StyledText,
         TabBarSegment as TabBarSegmentDescriptor,
+        TabChrome,
         TabItem as TabItemDescriptor,
         TerminalCell as TerminalCellDescriptor,
         TerminalScrollbar as TerminalScrollbarDescriptor,
@@ -94,6 +95,9 @@ __all__ = [
     "Tab",
     "Tabs",
     "TabBar",
+    "SplitTree",
+    "SplitTreeLeaf",
+    "SplitTreeSplit",
     "Breadcrumbs",
     "Tree",
     "Table",
@@ -327,6 +331,7 @@ def Split(
     ratio: float = 0.5,
     first_min: Optional[float] = None,
     second_min: Optional[float] = None,
+    on_resize: Optional[Callable[[float], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -335,7 +340,12 @@ def Split(
     from the second frame on as long as every render resends the same
     literal -- a user drag then persists in the framework's own
     widget-state store with no state this layer needs to track; see
-    `QuiApp.widget_state`'s own doc."""
+    `QuiApp.widget_state`'s own doc.
+
+    `on_resize(ratio)` fires for each move of a divider drag
+    (`SplitDividerDragged`) with the new first-pane ratio, after the
+    framework has already applied it -- for an app that persists the
+    layout, or pins `ratio` from its own state."""
 
     def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -351,7 +361,115 @@ def Split(
             payload["second_min"] = second_min
         return {"split": payload}
 
-    return _sized(Node("split", id, {}, {"first": first, "second": second}, build), size, min, max)
+    callbacks = _callbacks(on_resize=_split_resize_adapter(on_resize))
+    return _sized(Node("split", id, callbacks, {"first": first, "second": second}, build), size, min, max)
+
+
+def _split_resize_adapter(on_resize: Optional[Callable[[float], Any]]) -> Optional[Callable[..., Any]]:
+    """`Split`'s `on_resize(ratio)` as the `(split_index, ratio)` callback
+    the runtime's `SplitDividerDragged` route calls for every split kind."""
+    if on_resize is None:
+        return None
+    resize = on_resize
+
+    def adapter(_split_index: int, ratio: float) -> Any:
+        return resize(ratio)
+
+    return adapter
+
+
+class _SplitTreeSpec:
+    """One `SplitTree` node: a leaf pane (`content` set) or a nested
+    split (`first`/`second` set) -- built by `SplitTreeLeaf` and
+    `SplitTreeSplit`, never directly."""
+
+    def __init__(
+        self,
+        content: Renderable = None,
+        first: Optional["_SplitTreeSpec"] = None,
+        second: Optional["_SplitTreeSpec"] = None,
+        orientation: str = "horizontal",
+        ratio: float = 0.5,
+    ) -> None:
+        self.content = content
+        self.first = first
+        self.second = second
+        self.orientation = orientation
+        self.ratio = ratio
+
+    def is_leaf(self) -> bool:
+        return self.first is None
+
+
+def SplitTreeLeaf(content: Renderable) -> _SplitTreeSpec:
+    """A `SplitTree` pane holding `content`."""
+    return _SplitTreeSpec(content=content)
+
+
+def SplitTreeSplit(
+    first: _SplitTreeSpec,
+    second: _SplitTreeSpec,
+    *,
+    orientation: str = "horizontal",
+    ratio: float = 0.5,
+) -> _SplitTreeSpec:
+    """A `SplitTree` divider between two sub-trees (each a `SplitTreeLeaf`
+    or another `SplitTreeSplit`). `ratio` is the first side's share, read
+    back as uncontrolled the same way `Split`'s own `ratio` is."""
+    return _SplitTreeSpec(first=first, second=second, orientation=orientation, ratio=ratio)
+
+
+def _split_tree_leaves(spec: _SplitTreeSpec, out: _List[Renderable]) -> None:
+    if spec.is_leaf():
+        out.append(spec.content)
+        return
+    assert spec.first is not None and spec.second is not None
+    _split_tree_leaves(spec.first, out)
+    _split_tree_leaves(spec.second, out)
+
+
+def _split_tree_wire(spec: _SplitTreeSpec, leaves: _List[Any], cursor: _List[int]) -> Dict[str, Any]:
+    if spec.is_leaf():
+        leaf = leaves[cursor[0]]
+        cursor[0] += 1
+        return {"leaf": leaf}
+    assert spec.first is not None and spec.second is not None
+    return {
+        "split": {
+            "orientation": spec.orientation,
+            "ratio": spec.ratio,
+            "first": _split_tree_wire(spec.first, leaves, cursor),
+            "second": _split_tree_wire(spec.second, leaves, cursor),
+        }
+    }
+
+
+def SplitTree(
+    root: _SplitTreeSpec,
+    *,
+    id: Optional[str] = None,
+    on_resize: Optional[Callable[[int, float], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """An N-pane tiling layout (`split_tree`): `root` is a
+    `SplitTreeLeaf(content)` or a `SplitTreeSplit(first, second,
+    orientation=..., ratio=...)` nesting more of either. Every divider is
+    draggable; a drag persists in the framework's widget-state store the
+    same way `Split`'s does. `on_resize(split_index, ratio)` fires for
+    each move of a divider drag (`SplitDividerDragged`), where
+    `split_index` is the pre-order index of the dragged split among
+    `root`'s `SplitTreeSplit` nodes."""
+
+    leaves: _List[Renderable] = []
+    _split_tree_leaves(root, leaves)
+
+    def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
+        return {"split_tree": {"id": node_id, "root": _split_tree_wire(root, children["leaves"], [0])}}
+
+    callbacks = _callbacks(on_resize=on_resize)
+    return _sized(Node("split_tree", id, callbacks, {"leaves": leaves}, build), size, min, max)
 
 
 def Column(
@@ -520,6 +638,11 @@ def Tabs(
     *,
     id: Optional[str] = None,
     closable: Optional[bool] = None,
+    show_tab_close: Optional[bool] = None,
+    active_index: Optional[int] = None,
+    scroll_offset: Optional[int] = None,
+    focused_index: Optional[int] = None,
+    chrome: Optional["TabChrome"] = None,
     right_segments: Optional[list["TabBarSegmentDescriptor"]] = None,
     active_accent: Optional["Color"] = None,
     compact: Optional[bool] = None,
@@ -527,6 +650,8 @@ def Tabs(
     on_activate: Optional[Callable[[int], None]] = None,
     on_reorder: Optional[Callable[[int, int], None]] = None,
     on_button_click: Optional[Callable[[str], None]] = None,
+    on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
+    on_middle_click: Optional[Callable[[int], None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -544,7 +669,23 @@ def Tabs(
     `tabs` and reorders its own list to keep the next render in sync.
     `on_button_click(id)` fires on `ButtonClicked` -- a click on a
     `right_segments` entry, with that segment's own id; it never activates
-    or closes a tab."""
+    or closes a tab. `on_context_menu(index, position)` fires on a
+    right-click on a tab's body (`ContextMenuRequested`) and
+    `on_middle_click(index)` on a middle-click (`TabMiddleClicked`, the
+    conventional "close this tab" gesture); neither changes the strip
+    itself.
+
+    `active_index` pins which tab is active from app state (the wire's
+    `selected`); omit it to leave the choice uncontrolled. Pass it on every
+    render, updating it from `on_activate` too, so a click and the pinned
+    value never fight. `scroll_offset` is the first visible tab when the
+    strip overflows (omit it to let the strip keep the active tab in
+    view); `focused_index` paints a keyboard-focus ring on that tab without
+    activating it; `chrome` is a `TabChrome` dict (active-tab framing,
+    close-glyph separator) whose own `focused_index` is ignored in favour
+    of this node's. `show_tab_close=False` hides every tab's close button
+    -- the same bar-wide switch `closable` writes; `closable` wins when
+    both are given."""
 
     def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
         wired_tabs = []
@@ -562,8 +703,17 @@ def Tabs(
                 entry["is_preview"] = spec.is_preview
             wired_tabs.append(entry)
         payload: Dict[str, Any] = {"id": node_id, "tabs": wired_tabs}
-        if closable is not None:
-            payload["closable"] = closable
+        show_close = closable if closable is not None else show_tab_close
+        if show_close is not None:
+            payload["closable"] = show_close
+        if active_index is not None:
+            payload["selected"] = active_index
+        if scroll_offset is not None:
+            payload["scroll_offset"] = scroll_offset
+        if focused_index is not None:
+            payload["focused_index"] = focused_index
+        if chrome is not None:
+            payload["chrome"] = chrome
         if right_segments is not None:
             payload["right_segments"] = right_segments
         if active_accent is not None:
@@ -577,6 +727,8 @@ def Tabs(
         on_activate=on_activate,
         on_reorder=on_reorder,
         on_button_click=on_button_click,
+        on_context_menu=on_context_menu,
+        on_middle_click=on_middle_click,
     )
     children = {"tabs": [spec.content for spec in tabs]}
     return _sized(Node("tabs", id, callbacks, children, build), size, min, max)
@@ -595,6 +747,8 @@ def TabBar(
     on_close: Optional[Callable[[int], None]] = None,
     on_reorder: Optional[Callable[[int, int], None]] = None,
     on_button_click: Optional[Callable[[str], None]] = None,
+    on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
+    on_middle_click: Optional[Callable[[int], None]] = None,
     draggable: Optional[bool] = None,
     drop_target: Optional["DropTarget"] = None,
     drag_payload_kind: Optional[str] = None,
@@ -622,8 +776,11 @@ def TabBar(
     `on_reorder(from_index, to_index)` on `TabReordered` (a press-drag-
     release gesture that moved one tab within this bar); `on_button_click(id)`
     on `ButtonClicked` -- a click on a `right_segments` entry, never
-    activating or closing a tab -- the same callback names `Tabs`' own
-    strip reports, since both wire kinds share one `UiEvent::TabBar` shape.
+    activating or closing a tab; `on_context_menu(index, position)` on
+    `ContextMenuRequested` (a right-click on a tab's body) and
+    `on_middle_click(index)` on `TabMiddleClicked` -- the same callback
+    names `Tabs`' own strip reports, since both wire kinds share one
+    `UiEvent::TabBar` shape.
 
     `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
     `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
@@ -654,6 +811,8 @@ def TabBar(
         on_close=on_close,
         on_reorder=on_reorder,
         on_button_click=on_button_click,
+        on_context_menu=on_context_menu,
+        on_middle_click=on_middle_click,
         **_drag_event_callbacks(
             on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
         ),
@@ -1208,6 +1367,11 @@ def Tree(
     on_select: Optional[Callable[[list[int]], None]] = None,
     on_selection: Optional[Callable[[list[list[int]]], None]] = None,
     on_context_menu: Optional[Callable[[list[int], Dict[str, float]], None]] = None,
+    scroll_offset: Optional[int] = None,
+    scroll_px: Optional[float] = None,
+    window: Optional["ItemsWindow"] = None,
+    on_scroll: Optional[Callable[[int], None]] = None,
+    on_rows_requested: Optional[Callable[[int, int], None]] = None,
     draggable: Optional[bool] = None,
     drop_target: Optional["DropTarget"] = None,
     drag_payload_kind: Optional[str] = None,
@@ -1229,8 +1393,25 @@ def Tree(
     `SelectionChanged`; `on_selection(paths)` on `SelectionSet` (with
     `selection_mode="Multi"`, a Ctrl/Cmd or Shift click);
     `on_context_menu(path, position)` on `ContextMenuRequested` (a
-    right-click). Scroll is framework-owned; nothing here ever needs to
-    read or write it.
+    right-click).
+
+    `scroll_offset` is the first visible row, uncontrolled unless pinned:
+    a wheel notch, a scrollbar gesture or a selection move into view
+    advances it on its own and reports the new value through
+    `on_scroll(scroll_offset)` (`ScrollChanged`, falling through to
+    `on_event` when `on_scroll` is unset). Pass a value on every render
+    only to drive it from app state; once sent it latches as controlled
+    for this widget id, so a remount keeps its place by passing the last
+    value `on_scroll` reported. `scroll_px` is a finer-than-a-row
+    position in the surface's native units (pixels on GUI backends, rows
+    on TUI) and wins over `scroll_offset` when set.
+
+    With `window={"start": ..., "total": ...}`, `rows` is the loaded slice
+    `start..` of `total` visible rows (one entry per row shown, not per
+    tree path) and the tree asks for more through
+    `on_rows_requested(start, count)` (`RowsRequested`) once that slice no
+    longer covers the scroll position -- the same protocol `Table`'s own
+    `window` follows.
 
     `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
     `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
@@ -1249,6 +1430,12 @@ def Tree(
             "has_focus": has_focus,
             "style": style if style is not None else _DEFAULT_TREE_STYLE,
         }
+        if scroll_offset is not None:
+            payload["scroll_offset"] = scroll_offset
+        if scroll_px is not None:
+            payload["scroll_px"] = scroll_px
+        if window is not None:
+            payload["items_window"] = window
         wire: Dict[str, Any] = {"id": node_id, "tree": payload}
         _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
         return wire
@@ -1260,6 +1447,8 @@ def Tree(
         on_select=on_select,
         on_selection=on_selection,
         on_context_menu=on_context_menu,
+        on_scroll=on_scroll,
+        on_rows_requested=on_rows_requested,
         **_drag_event_callbacks(
             on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
         ),
@@ -1323,12 +1512,17 @@ def Table(
     column_overrides: Optional[list[Optional[float]]] = None,
     footer: Optional["DataRowDescriptor"] = None,
     window: Optional["ItemsWindow"] = None,
+    scroll_offset: Optional[int] = None,
+    scroll_px: Optional[float] = None,
+    min_total_width: Optional[float] = None,
+    h_scroll: Optional[float] = None,
     selection_mode: str = "Single",
     selected_indices: Optional[list[int]] = None,
     on_activate: Optional[Callable[[int], None]] = None,
     on_select: Optional[Callable[[int], None]] = None,
     on_header_click: Optional[Callable[[int], None]] = None,
     on_sort: Optional[Callable[[int, bool], None]] = None,
+    on_scroll: Optional[Callable[[int], None]] = None,
     on_column_resized: Optional[Callable[[int, list[Optional[float]]], None]] = None,
     on_rows_requested: Optional[Callable[[int, int], None]] = None,
     on_selection: Optional[Callable[[list[int]], None]] = None,
@@ -1373,6 +1567,23 @@ def Table(
     is the loaded slice `start..` of `total` real rows; the table asks for
     more through `on_rows_requested(start, count)` (`RowsRequested`) and the
     app re-renders with that slice and `window={"start": start, ...}`.
+
+    `scroll_offset` is the first visible row, uncontrolled unless pinned:
+    a wheel notch, a scrollbar gesture or a selection move into view
+    advances it on its own and reports the new value through
+    `on_scroll(scroll_offset)` (`ScrollChanged`, falling through to `on_event` when
+    `on_scroll` is unset). Pass a value on every render only to drive it
+    from app state; once sent it latches as controlled for this widget id,
+    so a remount keeps its place by passing the last value `on_scroll`
+    reported. `scroll_px` is a finer-than-a-row position in the
+    surface's native units (pixels on GUI backends, rows on TUI) and wins
+    over `scroll_offset` when set.
+
+    `min_total_width` pins the columns to that total width even when the
+    viewport is narrower, so a wide table scrolls sideways instead of
+    crushing a `Flex` column to its minimum; `h_scroll` is the horizontal
+    scroll position into that wider content (pixels on GUI backends, cells
+    on TUI).
 
     With `selection_mode="Multi"`, Ctrl/Cmd and Shift clicks, Shift+Up/Down,
     Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection and fire
@@ -1443,6 +1654,14 @@ def Table(
             table["footer"] = footer
         if window is not None:
             table["items_window"] = window
+        if scroll_offset is not None:
+            table["scroll_offset"] = scroll_offset
+        if scroll_px is not None:
+            table["scroll_px"] = scroll_px
+        if min_total_width is not None:
+            table["min_total_width"] = min_total_width
+        if h_scroll is not None:
+            table["h_scroll"] = h_scroll
         wire: Dict[str, Any] = {"id": node_id, "data_table": table}
         _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
         return wire
@@ -1457,6 +1676,7 @@ def Table(
         on_context_menu=on_context_menu,
         on_header_context_menu=on_header_context_menu,
         on_click=on_click,
+        on_scroll=on_scroll,
         **_drag_event_callbacks(
             on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
         ),
@@ -1482,6 +1702,9 @@ def TreeTable(
     sort_override: Optional[bool] = None,
     striped: Optional[bool] = None,
     window: Optional["ItemsWindow"] = None,
+    scroll_offset: Optional[int] = None,
+    min_total_width: Optional[float] = None,
+    h_scroll: Optional[float] = None,
     on_toggle_expand: Optional[Callable[[str, bool], None]] = None,
     on_children_requested: Optional[Callable[[str], None]] = None,
     on_select: Optional[Callable[[str], None]] = None,
@@ -1492,6 +1715,8 @@ def TreeTable(
     on_header_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
     on_column_resized: Optional[Callable[[int, list[Optional[float]]], None]] = None,
     on_rows_requested: Optional[Callable[[int, int], None]] = None,
+    on_children_window_requested: Optional[Callable[[str, int, int], None]] = None,
+    on_scroll: Optional[Callable[[int], None]] = None,
     draggable: Optional[bool] = None,
     drop_target: Optional["DropTarget"] = None,
     drag_payload_kind: Optional[str] = None,
@@ -1557,7 +1782,24 @@ def TreeTable(
     nodes; the widget asks for more through `on_rows_requested(start,
     count)` (`RowsRequested`) and the app re-renders with that slice and
     `window={"start": start, ...}`, the same protocol `Table`'s own
-    `window` follows.
+    `window` follows. A single node in `nodes` can window its own
+    `children` the same way, through that node's `children_window` (an
+    `ItemsWindow`): once the loaded children no longer cover the rows the
+    scroll position needs, `on_children_window_requested(id, start,
+    count)` fires (`ChildrenWindowRequested`) and the app re-renders that
+    node with the requested `children` and `children_window.start`
+    updated to match.
+
+    `scroll_offset` is the first visible row, uncontrolled unless pinned:
+    a wheel notch, a scrollbar gesture or a selection move into view
+    advances it on its own and reports the new value through
+    `on_scroll(scroll_offset)` (`ScrollChanged`, falling through to `on_event` when
+    `on_scroll` is unset). Pass a value on every render only to drive it
+    from app state; once sent it latches as controlled for this widget id,
+    so a remount keeps its place by passing the last value `on_scroll`
+    reported.
+    `min_total_width`/`h_scroll` are the same fields `Table` takes,
+    forwarded to the flattened table.
 
     `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
     `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
@@ -1595,6 +1837,12 @@ def TreeTable(
             payload["striped"] = striped
         if window is not None:
             payload["items_window"] = window
+        if scroll_offset is not None:
+            payload["scroll_offset"] = scroll_offset
+        if min_total_width is not None:
+            payload["min_total_width"] = min_total_width
+        if h_scroll is not None:
+            payload["h_scroll"] = h_scroll
         wire: Dict[str, Any] = {"id": node_id, "tree_table_controller": payload}
         _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
         return wire
@@ -1610,6 +1858,8 @@ def TreeTable(
         on_header_context_menu=on_header_context_menu,
         on_column_resized=on_column_resized,
         on_rows_requested=on_rows_requested,
+        on_children_window_requested=on_children_window_requested,
+        on_scroll=on_scroll,
         **_drag_event_callbacks(
             on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
         ),
@@ -1838,11 +2088,16 @@ def List(
     title: Optional["StyledText"] = None,
     has_focus: bool = False,
     bordered: Optional[bool] = None,
+    scroll_offset: Optional[int] = None,
+    scroll_px: Optional[float] = None,
+    window: Optional["ItemsWindow"] = None,
     on_select: Optional[Callable[[int], None]] = None,
     on_activate: Optional[Callable[[int], None]] = None,
     on_selection: Optional[Callable[[list[int]], None]] = None,
     on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
     on_click: Optional[Callable[[int, str], None]] = None,
+    on_scroll: Optional[Callable[[int], None]] = None,
+    on_rows_requested: Optional[Callable[[int, int], None]] = None,
     draggable: Optional[bool] = None,
     drop_target: Optional["DropTarget"] = None,
     drag_payload_kind: Optional[str] = None,
@@ -1874,6 +2129,21 @@ def List(
     button)` on a middle or back/forward press (`ItemClicked`).
     `KeyPressed` falls through to `on_event`.
 
+    `scroll_offset` is the first visible row, uncontrolled unless pinned:
+    a wheel notch, a scrollbar gesture or a selection move into view
+    advances it on its own and reports the new value through
+    `on_scroll(scroll_offset)` (`ScrollOffsetChanged`, falling through to `on_event` when
+    `on_scroll` is unset). Pass a value on every render only to drive it
+    from app state; once sent it latches as controlled for this widget id,
+    so a remount keeps its place by passing the last value `on_scroll`
+    reported. `scroll_px` is a finer-than-a-row position in the
+    surface's native units and wins over `scroll_offset` when set.
+
+    With `window={"start": ..., "total": ...}`, `items` is the loaded slice
+    `start..` of `total` real items and the list asks for more through
+    `on_rows_requested(start, count)` (`RowsRequested`), the same protocol
+    `Table`'s own `window` follows.
+
     `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
     `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
     still work as aliases) are the same generic drag-gesture surface
@@ -1890,6 +2160,12 @@ def List(
             payload["title"] = title
         if bordered is not None:
             payload["bordered"] = bordered
+        if scroll_offset is not None:
+            payload["scroll_offset"] = scroll_offset
+        if scroll_px is not None:
+            payload["scroll_px"] = scroll_px
+        if window is not None:
+            payload["items_window"] = window
         wire: Dict[str, Any] = {"id": node_id, "list": payload}
         _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
         return wire
@@ -1900,6 +2176,8 @@ def List(
         on_selection=on_selection,
         on_context_menu=on_context_menu,
         on_click=on_click,
+        on_scroll=on_scroll,
+        on_rows_requested=on_rows_requested,
         **_drag_event_callbacks(
             on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
         ),

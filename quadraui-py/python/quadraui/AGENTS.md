@@ -15,7 +15,9 @@ or hand-rolling around a missing one. See the Rust crate's own
 on_event=self._handle)` — `view()` rebuilds the layout tree fresh every
 frame (read-only), `on_event(event)` is the fallback for anything no
 typed node callback claimed. Not inheritance; `App` takes two bound
-methods.
+methods. `app.set_on_event(handler)` *adds* another fallback after it
+(handlers run in order until one returns `True`) and returns an
+unsubscribe function; `set_on_event(None)` clears the whole chain.
 
 **The one rule that will bite you: never call back into `QuiApp` (or
 whatever holds your `App`'s underlying handle) from inside `view()` or an
@@ -35,10 +37,25 @@ Other patterns worth knowing before you reinvent them:
   `on_column_resized`/`on_rows_requested`/`on_context_menu` directly —
   register the callback on the node, don't pattern-match the event
   string in your own handler.
-- **Large collections: windowing, not full materialization.** Pass
-  `window={"start":..., "total":...}` plus `on_rows_requested` and answer
-  only the requested range — the widget's job, not yours, to decide what
-  to materialize.
+- **Large collections: windowing, not full materialization.** `Table`,
+  `TreeTable`, `List` and `Tree` take `window={"start":..., "total":...}`
+  plus `on_rows_requested` — answer only the requested range; the widget
+  decides what to materialize. A `TreeTable` node can window its own
+  children through `children_window`, answered by
+  `on_children_window_requested(id, start, count)`.
+- **Scroll position is uncontrolled unless pinned.** `Table`, `TreeTable`,
+  `List` and `Tree` report every scroll through `on_scroll(offset)`; pass
+  `scroll_offset=` only to drive it (e.g. restoring it after a remount).
+  `Table`/`TreeTable` scroll sideways with `min_total_width` + `h_scroll`.
+- **Tabs:** `active_index` pins the active tab (omit for uncontrolled),
+  `focused_index`/`scroll_offset`/`chrome`/`show_tab_close` shape the
+  strip, and `on_context_menu`/`on_middle_click` (also on `TabBar`)
+  report right- and middle-clicks on a tab.
+- **Layouts:** `Split(on_resize=...)` reports divider drags; `SplitTree`
+  (built from `SplitTreeLeaf`/`SplitTreeSplit`) tiles N panes.
+  `TabGroup` has no layout-node wire kind, so there is no typed node
+  for it. Toasts and popovers are overlays, not tree nodes: open them
+  with `app.actions.show_overlay("toast" | "popover", ...)`.
 - **A builder with no parameter for something you need:** set it on
   `.layout` after construction (e.g. `node.layout["gap"] = ...`) — but
   only on a real `Node` object. A bare dict nested inside another node is
@@ -49,7 +66,9 @@ Other patterns worth knowing before you reinvent them:
   every backend; only the final `run_tui()`/`run_native()` call differs.
 - **Test by driving the headless TUI backend and asserting on its
   rendered screen** (`screen()`/`screen_contains()`), not by asserting
-  ad hoc internal state.
+  ad hoc internal state. `quadraui.testing.harness(app)` adds
+  `click_text`/`right_click_text`/`double_click_text`, `click_at(button=,
+  clicks=)`, `resize(w, h)` and `style_at(x, y)` for painted colours.
 
 ## Reference app: a full SQL client
 
@@ -67,11 +86,11 @@ construct maps one-to-one to the Node version.
 
 Every place the Python binding lacked something is marked `# GAP:` in the
 file. Check those before assuming a capability is missing or present:
-no typed nodes for `Palette`/`CommandCenter`/`DiffView`/`Chart`/`Terminal`/
-`Progress` (the example builds them with a small raw-leaf helper); no
-`RadioGroup`/`NumberInput` form fields; `Widget.on_event` state does not
-persist between events (keep drag state on your own object); no timer hook
-on `App` (so no toast auto-dismiss); `CodeEditor` cannot hide its gutter.
+some of them predate typed nodes that now exist — `Palette`,
+`CommandCenter`, `DiffView`, `Chart`, `Terminal`, `Progress`, `RadioField`,
+`NumberField`, `Widget` local `state`, and `App(on_tick=...)` for timers
+are all available, so prefer them over the example's raw-leaf helpers.
+`CodeEditor` still cannot hide its gutter.
 
 Pixel-host traps: `CommandCenter` has no height (give it a fixed row); a
 painted `MenuBar` reserves a row on macOS; a row of buttons splits equally
