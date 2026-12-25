@@ -34,7 +34,7 @@
 //! or Visual state of its own to distinguish) should use, and the one a
 //! keymap-switch binding itself needs so it works from every keymap.
 
-use quadraui_text::{Effect, Key, Modifiers, NamedKey, Selections};
+use quadraui_text::{Effect, Key, Modifiers, NamedKey, RegisterStore, Selections};
 
 use crate::document::Document;
 use crate::keymap::Keymap;
@@ -430,11 +430,14 @@ pub fn replay_keys(
     keymap: &mut dyn Keymap,
     doc: &mut Document,
     selections: &mut Selections,
+    registers: &mut dyn RegisterStore,
 ) -> Vec<Effect> {
     match rhs {
         Rhs::Keys(keys) => keys
             .iter()
-            .flat_map(|(key, mods)| keymap.handle_key(key.clone(), *mods, doc, selections))
+            .flat_map(|(key, mods)| {
+                keymap.handle_key(key.clone(), *mods, doc, selections, registers)
+            })
             .collect(),
         Rhs::Ex(_) => Vec::new(),
     }
@@ -811,6 +814,7 @@ mod tests {
 
         let mut doc = Document::from_text("hi", UndoKind::Linear);
         let mut selections = Selections::default();
+        let mut regs = crate::registers::Registers::new();
         let mut vim = VimKeymap::new(VimHostContext::default());
 
         let Resolution::Matched(rhs) =
@@ -818,7 +822,7 @@ mod tests {
         else {
             panic!("expected B to resolve");
         };
-        replay_keys(&rhs, &mut vim, &mut doc, &mut selections);
+        replay_keys(&rhs, &mut vim, &mut doc, &mut selections, &mut regs);
 
         assert_eq!(
             doc.text(),

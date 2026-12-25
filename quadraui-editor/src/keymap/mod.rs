@@ -14,11 +14,19 @@
 //! the cursor in the same place across a vim <-> VS Code switch, since the
 //! view's own `Selections` (not either engine's) is what survives the
 //! swap.
+//!
+//! Registers are the opposite shape: [`crate::Editor`] owns the one
+//! [`quadraui_text::RegisterStore`] every view and document shares
+//! ([`crate::registers::Registers`]), and [`Keymap::handle_key`]/
+//! [`Keymap::paste`] take it by reference on every call rather than
+//! copying through a per-keymap field, so a register `yy` fills in one
+//! view is already there for `p` in another, and survives a runtime
+//! keymap swap that drops the [`VimKeymap`] holding it.
 
 pub mod mapping;
 
 use quadraui_edit::EditEngine;
-use quadraui_text::{Effect, Key, Modifiers, Selections};
+use quadraui_text::{Effect, Key, Modifiers, RegisterStore, Selections};
 use quadraui_vim::VimEngine;
 
 use crate::document::Document;
@@ -41,29 +49,38 @@ pub trait Keymap {
     /// Handles one key, applying any edit it makes to `doc` (so
     /// [`Document::apply`]'s own undo/mark bookkeeping sees it) and moving
     /// `selections` to match, returning the [`Effect`]s the host should
-    /// carry out.
+    /// carry out. `registers` is [`crate::Editor`]'s own register store,
+    /// shared by every view and document it holds — vim's `"`/numbered/
+    /// named registers (and `+`/`*`, which a host serves live through
+    /// [`crate::registers::Registers::set_clipboard_source`]) read and
+    /// write through it, so a register a key in one view fills is visible
+    /// to a later key in another. `VsCodeKeymap`'s grammar keeps no
+    /// register store of its own and ignores it.
     fn handle_key(
         &mut self,
         key: Key,
         mods: Modifiers,
         doc: &mut Document,
         selections: &mut Selections,
+        registers: &mut dyn RegisterStore,
     ) -> Vec<Effect>;
 
     /// Delivers clipboard text back to this keymap out-of-band, in
     /// response to the [`Effect::ClipboardGet`] a prior [`Self::handle_key`]
-    /// call returned. The default does nothing: a keymap whose grammar
-    /// has no paste of its own (`quadraui-vim`'s register store is later
-    /// work — see `quadraui_text::RegisterStore`) never emits
-    /// `ClipboardGet` in the first place, so this is never called for it.
+    /// call returned. `registers` is the same shared store
+    /// [`Self::handle_key`] reads/writes through. The default does
+    /// nothing: a keymap whose grammar has no paste of its own never
+    /// emits `ClipboardGet` in the first place, so this is never called
+    /// for it.
     fn paste(
         &mut self,
         text: &str,
         linewise: bool,
         doc: &mut Document,
         selections: &mut Selections,
+        registers: &mut dyn RegisterStore,
     ) -> Vec<Effect> {
-        let _ = (text, linewise, doc, selections);
+        let _ = (text, linewise, doc, selections, registers);
         Vec::new()
     }
 
@@ -117,16 +134,6 @@ pub trait Keymap {
     /// (`VsCodeKeymap`'s default), so the view's own scroll position (set
     /// by the host's wheel/scrollbar handling) is left untouched.
     fn scroll_top(&self) -> Option<usize> {
-        None
-    }
-
-    /// `name`'s current content in this keymap's own register store —
-    /// vim's unnamed register (`'"'`) after a `y`/`d`, a named one
-    /// (`'a'`-`'z'`), a numbered one, … `None` both when the register has
-    /// never been written and by default: `VsCodeKeymap`'s grammar keeps
-    /// no register store of its own.
-    fn register(&self, name: char) -> Option<(String, bool)> {
-        let _ = name;
         None
     }
 
@@ -252,7 +259,9 @@ impl Keymap for VsCodeKeymap {
         mods: Modifiers,
         doc: &mut Document,
         selections: &mut Selections,
+        registers: &mut dyn RegisterStore,
     ) -> Vec<Effect> {
+        let _ = registers;
         self.engine
             .handle_key(key, mods, doc, selections, &self.ctx)
     }
@@ -263,7 +272,9 @@ impl Keymap for VsCodeKeymap {
         linewise: bool,
         doc: &mut Document,
         selections: &mut Selections,
+        registers: &mut dyn RegisterStore,
     ) -> Vec<Effect> {
+        let _ = registers;
         self.engine.paste(text, linewise, doc, selections)
     }
 
@@ -317,9 +328,12 @@ impl Keymap for VimKeymap {
         mods: Modifiers,
         doc: &mut Document,
         selections: &mut Selections,
+        mut registers: &mut dyn RegisterStore,
     ) -> Vec<Effect> {
         self.engine.set_selections(selections.clone());
-        let effects = self.engine.handle_key_mod(doc, &self.ctx, key, mods);
+        let effects =
+            self.engine
+                .handle_key_mod_with_registers(doc, &self.ctx, &mut registers, key, mods);
         *selections = self.engine.selections().clone();
         // `quadraui-vim`'s own grammar has no multi-cursor commands of its
         // own (`VimEngine` doesn't add extra selections); the only way
@@ -353,10 +367,6 @@ impl Keymap for VimKeymap {
         Some(self.engine.scroll_top())
     }
 
-    fn register(&self, name: char) -> Option<(String, bool)> {
-        self.engine.register(name)
-    }
-
     fn last_key_outcome(&self) -> quadraui_text::KeyOutcome {
         self.engine.last_key_outcome()
     }
@@ -366,12 +376,14 @@ impl Keymap for VimKeymap {
 mod tests {
     use super::*;
     use crate::document::UndoKind;
+    use crate::registers::Registers;
     use quadraui_text::{NamedKey, Pos, Selection};
 
     #[test]
     fn vscode_keymap_moves_the_shared_selections() {
         let mut doc = Document::from_text("hello world", UndoKind::Linear);
         let mut sel = Selections::default();
+        let mut regs = Registers::new();
         let mut keymap = VsCodeKeymap::new(VsCodeHostContext::default());
         keymap.handle_key(
             Key::Named(NamedKey::Right),
@@ -381,6 +393,7 @@ mod tests {
             },
             &mut doc,
             &mut sel,
+            &mut regs,
         );
         assert_eq!(sel.primary().head, Pos::new(0, 6));
     }
@@ -395,19 +408,50 @@ mod tests {
             UndoKind::Linear,
         );
         let mut sel = Selections::default();
+        let mut regs = Registers::new();
         let mut vim = VimKeymap::new(VimHostContext::default());
         // A host that never calls `sync_viewport` sees the engine's own
         // default scroll position.
         assert_eq!(vim.scroll_top(), Some(0));
         vim.sync_viewport(0, 10);
         // `zz` centers the cursor's line in a 10-row window.
-        vim.handle_key(Key::Char('z'), Modifiers::default(), &mut doc, &mut sel);
-        vim.handle_key(Key::Char('z'), Modifiers::default(), &mut doc, &mut sel);
+        vim.handle_key(
+            Key::Char('z'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        vim.handle_key(
+            Key::Char('z'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
         assert_eq!(vim.scroll_top(), Some(0), "cursor at line 0 can't center");
 
-        vim.handle_key(Key::Char('G'), Modifiers::default(), &mut doc, &mut sel);
-        vim.handle_key(Key::Char('z'), Modifiers::default(), &mut doc, &mut sel);
-        vim.handle_key(Key::Char('z'), Modifiers::default(), &mut doc, &mut sel);
+        vim.handle_key(
+            Key::Char('G'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        vim.handle_key(
+            Key::Char('z'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        vim.handle_key(
+            Key::Char('z'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
         assert_eq!(
             vim.scroll_top(),
             Some(45),
@@ -428,31 +472,63 @@ mod tests {
         sel.push(Selection::cursor(Pos::new(0, 6)));
         assert_eq!(sel.len(), 2);
 
+        let mut regs = Registers::new();
         let mut vim = VimKeymap::new(VimHostContext::default());
         vim.handle_key(
             Key::Named(NamedKey::Escape),
             Modifiers::default(),
             &mut doc,
             &mut sel,
+            &mut regs,
         );
         assert_eq!(sel.len(), 1);
     }
 
     #[test]
-    fn vim_keymap_register_reads_back_what_a_yank_just_wrote() {
+    fn vim_keymap_fills_the_shared_register_store_a_yank_just_wrote() {
         let mut doc = Document::from_text("hello world", UndoKind::Linear);
         let mut sel = Selections::default();
+        let mut regs = Registers::new();
         let mut vim = VimKeymap::new(VimHostContext::default());
-        assert_eq!(vim.register('"'), None);
-        vim.handle_key(Key::Char('y'), Modifiers::default(), &mut doc, &mut sel);
-        vim.handle_key(Key::Char('y'), Modifiers::default(), &mut doc, &mut sel);
-        assert_eq!(vim.register('"'), Some(("hello world\n".to_string(), true)));
+        assert_eq!(regs.get_register('"'), None);
+        vim.handle_key(
+            Key::Char('y'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        vim.handle_key(
+            Key::Char('y'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        // The content lands in the store `handle_key` was given, not in
+        // any per-keymap field — so it's still there once `vim` itself is
+        // gone, e.g. across a different view's `VimKeymap` reading the
+        // same `Editor`-owned store.
+        assert_eq!(
+            regs.get_register('"'),
+            Some(("hello world\n".to_string(), true))
+        );
     }
 
     #[test]
-    fn vscode_keymap_has_no_register_store_of_its_own() {
-        let keymap = VsCodeKeymap::new(VsCodeHostContext::default());
-        assert_eq!(keymap.register('"'), None);
+    fn vscode_keymap_ignores_the_register_store_its_given() {
+        let mut doc = Document::from_text("hello world", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut regs = Registers::new();
+        let mut keymap = VsCodeKeymap::new(VsCodeHostContext::default());
+        keymap.handle_key(
+            Key::Char('y'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert_eq!(regs.get_register('"'), None);
     }
 
     /// Both adapters answer [`Keymap::last_key_outcome`] through their own
@@ -464,13 +540,32 @@ mod tests {
 
         let mut doc = Document::from_text("foo bar", UndoKind::Linear);
         let mut sel = Selections::default();
+        let mut regs = Registers::new();
         let mut vim = VimKeymap::new(VimHostContext::default());
         assert_eq!(vim.last_key_outcome(), KeyOutcome::Consumed);
-        vim.handle_key(Key::Char('d'), Modifiers::default(), &mut doc, &mut sel);
+        vim.handle_key(
+            Key::Char('d'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
         assert_eq!(vim.last_key_outcome(), KeyOutcome::Pending);
-        vim.handle_key(Key::Char('w'), Modifiers::default(), &mut doc, &mut sel);
+        vim.handle_key(
+            Key::Char('w'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
         assert_eq!(vim.last_key_outcome(), KeyOutcome::Consumed);
-        vim.handle_key(Key::Char('K'), Modifiers::default(), &mut doc, &mut sel);
+        vim.handle_key(
+            Key::Char('K'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
         assert_eq!(
             vim.last_key_outcome(),
             KeyOutcome::Unhandled(vec![(Key::Char('K'), Modifiers::default())])
@@ -486,8 +581,15 @@ mod tests {
     fn vim_keymap_drives_the_document_through_its_undo_history() {
         let mut doc = Document::from_text("hi", UndoKind::Linear);
         let mut sel = Selections::default();
+        let mut regs = Registers::new();
         let mut keymap = VimKeymap::new(VimHostContext::default());
-        keymap.handle_key(Key::Char('x'), Modifiers::default(), &mut doc, &mut sel);
+        keymap.handle_key(
+            Key::Char('x'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
         assert_eq!(doc.text(), "i");
         assert!(doc.can_undo());
         assert!(doc.undo());
@@ -500,6 +602,7 @@ mod tests {
         // `view::tests` covers the full `View::set_keymap` round trip.
         let mut doc = Document::from_text("hello world", UndoKind::Linear);
         let mut sel = Selections::default();
+        let mut regs = Registers::new();
 
         let mut vscode = VsCodeKeymap::new(VsCodeHostContext::default());
         vscode.handle_key(
@@ -510,6 +613,7 @@ mod tests {
             },
             &mut doc,
             &mut sel,
+            &mut regs,
         );
         assert_eq!(sel.primary().head, Pos::new(0, 6));
 
@@ -521,6 +625,7 @@ mod tests {
             Modifiers::default(),
             &mut doc,
             &mut sel,
+            &mut regs,
         );
         assert_eq!(sel.primary().head, Pos::new(0, 6));
         assert_eq!(vim.mode(), quadraui_vim::Mode::Normal);

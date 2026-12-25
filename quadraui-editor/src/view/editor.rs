@@ -219,10 +219,12 @@ impl Editor {
         key: Key,
         mods: Modifiers,
     ) -> Vec<Effect> {
-        let effects = self.drive_keymap(view, |v, doc| {
+        let effects = self.drive_keymap(view, |v, doc, registers| {
             let (rows, _) = v.viewport_size();
             v.keymap.sync_viewport(v.scroll_top, rows);
-            let effects = v.keymap.handle_key(key, mods, doc, &mut v.selections);
+            let effects = v
+                .keymap
+                .handle_key(key, mods, doc, &mut v.selections, registers);
             if let Some(top) = v.keymap.scroll_top() {
                 v.scroll_top = top;
             }
@@ -274,16 +276,19 @@ impl Editor {
     fn drive_keymap(
         &mut self,
         view_id: ViewId,
-        f: impl FnOnce(&mut View, &mut Document) -> Vec<Effect>,
+        f: impl FnOnce(&mut View, &mut Document, &mut Registers) -> Vec<Effect>,
     ) -> Vec<Effect> {
         self.with_document(view_id, |doc| doc.begin_undo_group());
         let effects = {
             let Editor {
-                views, documents, ..
+                views,
+                documents,
+                registers,
+                ..
             } = self;
             match views.get_mut(&view_id) {
                 Some(v) => match documents.get_mut(&v.document) {
-                    Some(doc) => f(v, doc),
+                    Some(doc) => f(v, doc, registers),
                     None => Vec::new(),
                 },
                 None => Vec::new(),
@@ -368,8 +373,9 @@ impl Editor {
                         .clipboard_get()
                         .or_else(|| self.local_clipboard.clone());
                     if let Some((text, linewise)) = clip {
-                        let paste_effects = self.drive_keymap(view_id, |v, doc| {
-                            v.keymap.paste(&text, linewise, doc, &mut v.selections)
+                        let paste_effects = self.drive_keymap(view_id, |v, doc, registers| {
+                            v.keymap
+                                .paste(&text, linewise, doc, &mut v.selections, registers)
                         });
                         self.finish_edit_for_view(view_id);
                         unhandled.extend(self.apply_effects(host, view_id, paste_effects));
@@ -998,6 +1004,66 @@ mod tests {
         assert_eq!(
             editor.document(doc).unwrap().line(head.line).unwrap(),
             format!("keep{CURSOR_OFFSET_IN_KEPT}")
+        );
+    }
+
+    /// `Editor` owns one register store shared by every view — a `yy` in
+    /// one view's vim keymap must already be there for a `p` in a
+    /// *different* view, even on a different document, not just the view
+    /// that wrote it.
+    #[test]
+    fn a_yank_in_one_view_pastes_in_another_views_different_document() {
+        let mut editor = Editor::new();
+        let doc_a = editor.open_document("hello world", UndoKind::Linear);
+        let doc_b = editor.open_document("second doc", UndoKind::Linear);
+        let a = editor.new_view(doc_a, Box::new(VimKeymap::new(VimHostContext::default())));
+        let b = editor.new_view(doc_b, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        // `yy` on view `a`'s document yanks its whole line into the
+        // unnamed register.
+        editor.handle_key(&mut host, a, Key::Char('y'), Modifiers::default());
+        editor.handle_key(&mut host, a, Key::Char('y'), Modifiers::default());
+
+        // `p` on view `b`, a different view on a different document,
+        // pastes it right back.
+        editor.handle_key(&mut host, b, Key::Char('p'), Modifiers::default());
+        assert_eq!(
+            editor.document(doc_b).unwrap().text(),
+            "second doc\nhello world"
+        );
+    }
+
+    /// A register a vim keymap wrote survives a round trip through a
+    /// different keymap and back — `Editor::set_keymap` always builds (or
+    /// is handed) a fresh `VimKeymap`/`VimEngine`, so this only holds
+    /// because the register content itself lives in `Editor`'s own
+    /// shared store, not in whichever `VimEngine` happened to write it.
+    #[test]
+    fn a_yank_survives_switching_the_keymap_away_and_back() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hello world", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.handle_key(&mut host, view, Key::Char('y'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('y'), Modifiers::default());
+
+        editor.set_keymap(
+            &mut host,
+            view,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        editor.set_keymap(
+            &mut host,
+            view,
+            Box::new(VimKeymap::new(VimHostContext::default())),
+        );
+
+        editor.handle_key(&mut host, view, Key::Char('p'), Modifiers::default());
+        assert_eq!(
+            editor.document(doc).unwrap().text(),
+            "hello world\nhello world"
         );
     }
 }
