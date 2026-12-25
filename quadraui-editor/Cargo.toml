@@ -49,3 +49,5 @@ ropey = { version = "1", default-features = false, features = ["simd"] }
 # nothing else in this crate needs either.
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.9"
+# Byte-identical load/save round-trip property tests in `document`.
+proptest = "1"

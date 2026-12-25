@@ -21,6 +21,18 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- `Document` keeps a file's line endings and encoding through load, edit
+  and save (#3783): `Document::from_bytes`/`to_bytes` round-trip LF,
+  CRLF, lone-CR and mixed per-line endings, final-newline presence and a
+  UTF-8 BOM (UTF-16 LE/BE behind a BOM too) byte-for-byte, refusing
+  binary or non-UTF-8 input with a `DecodeError`. `text()` stays the
+  `"\n"`-normalised view; `to_text_with_endings`, `line_ending`,
+  `line_ending_at`, `default_line_ending`, `convert_line_endings` (one
+  undo step), `encoding`/`set_encoding` and `has_final_newline` read and
+  change the file shape. New `document::line_endings` module
+  (`LineEnding`, `LineEndings`, `Encoding`, `decode`/`encode`).
+- `Editor::save` hands the host text with each line's own terminator
+  rather than an LF-joined one (#3783).
 - Published to crates.io: `readme`, `documentation`, `keywords`,
   `categories` and a declared `rust-version` floor (matching quadraui's
   own, since this crate is a member of quadraui's cargo workspace and

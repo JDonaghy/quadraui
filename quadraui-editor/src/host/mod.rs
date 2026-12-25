@@ -101,7 +101,8 @@ pub trait EditorHost {
         let _ = (text, linewise);
     }
 
-    /// Persists `doc`'s current `text` — called by [`crate::Editor::save`],
+    /// Persists `doc`'s current `text`, with each line's own terminator
+    /// (`"\r\n"`, `"\n"` or `"\r"`) — called by [`crate::Editor::save`],
     /// which a host's own save shortcut calls directly (no `Effect` names
     /// "save": neither L1 engine's `:`-command grammar is wired to one
     /// yet).
