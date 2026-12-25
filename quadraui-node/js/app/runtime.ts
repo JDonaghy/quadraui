@@ -703,6 +703,7 @@ const CONTAINER_EVENT_MAP: Record<
     RowActivated: ["on_activate", (p) => [p.id]],
     ToggleExpand: ["on_toggle_expand", (p) => [p.id, p.expand]],
     ChildrenRequested: ["on_children_requested", (p) => [p.id]],
+    ChildrenWindowRequested: ["on_children_window_requested", (p) => [p.id, p.start, p.count]],
     SortChanged: ["on_header_click", (p) => [p.col]],
     SelectionSet: ["on_selection", (p) => [p.ids]],
     ContextMenuRequested: ["on_context_menu", (p) => [p.id, p.position]],

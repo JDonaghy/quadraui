@@ -305,6 +305,49 @@ test("a windowed tree table asks for rows through onRowsRequested", () => {
   assert.equal(payload(h).get("nodes").length, count);
 });
 
+test("a windowed branch asks for more children through onChildrenWindowRequested", () => {
+  const total = 10_000;
+  const state = { start: 0, count: 10 };
+  const requests: Array<[string, number, number]> = [];
+
+  const view = () => {
+    const start = state.start;
+    const count = state.count;
+    const children = [];
+    for (let i = start; i < Math.min(total, start + count); i++) children.push(node(`c${i}`, `c${i}`));
+    const section = {
+      id: "section",
+      cells: [cell("section")],
+      has_children: true,
+      children,
+      children_window: { start, total },
+    };
+    return TreeTable(COLUMNS, [section], {
+      id: "tt",
+      expanded: ["section"],
+      onChildrenWindowRequested: (id: string, s: number, c: number) => {
+        requests.push([id, s, c]);
+        state.start = s;
+        state.count = c;
+      },
+    });
+  };
+
+  const h = harness(new App(40, 12, { view }));
+  assert.deepEqual(payload(h).get("nodes")[0].children_window, { start: 0, total });
+  h.press("Tab");
+  h.press("End");
+  h.step();
+  assert.equal(requests.length, 1, JSON.stringify(requests));
+  const [id, start, count] = requests[0];
+  assert.equal(id, "section");
+  assert.ok(count > 10, "the widget asks for more than the originally loaded 10 children");
+  assert.deepEqual(payload(h).get("nodes")[0].children_window, { start, total });
+  // The branch's own row plus the newly loaded slice -- never the
+  // 10,000-child real total.
+  assert.equal(payload(h).get("nodes")[0].children.length, count);
+});
+
 function manyNodes(n: number): unknown[] {
   return Array.from({ length: n }, (_, i) => node(`n${i}`, `n${i}`));
 }

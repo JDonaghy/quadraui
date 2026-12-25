@@ -45,10 +45,9 @@
 //!
 //! # Row windowing
 //!
-//! [`Self::set_items_window`] says `roots` (top-level nodes only — a
-//! deeper branch's own `children`, once loaded, are never further
-//! windowed) is the loaded slice `[start, start + roots.len())` of
-//! `total` real top-level nodes, mirroring [`crate::primitives::data_table::DataTable::items_window`].
+//! [`Self::set_items_window`] says `roots` (top-level nodes only) is the
+//! loaded slice `[start, start + roots.len())` of `total` real top-level
+//! nodes, mirroring [`crate::primitives::data_table::DataTable::items_window`].
 //! [`Self::rows_requested`] (what [`TreeTableModel::data_requested`]
 //! answers a [`crate::UiEvent::RowsRequested`] with) asks for the window
 //! around the current scroll position once the loaded slice no longer
@@ -56,6 +55,24 @@
 //! loaded slice are not navigable, the same way a
 //! [`TreeTableNodeData::lazy_branch`]'s not-yet-loaded children aren't:
 //! there is nothing loaded to select or activate there yet.
+//!
+//! A single branch's own children can carry the same kind of window —
+//! [`TreeTableNodeData::children_window`] says `children` is the loaded
+//! slice `[start, start + children.len())` of `window.total` real
+//! children, so a branch with thousands of children (a grouped layout's
+//! one expanded section, say) costs no more to flatten than the slice
+//! actually loaded, rather than every descendant crossing into a
+//! [`FlatRow`] (and, for a binding, the wire) on every frame. Flattening
+//! never walks past what's loaded: an unloaded stretch past `children`'s
+//! end is simply absent from [`Self::flatten`]'s output, the same way the
+//! real collection past a windowed `roots`' own loaded slice is.
+//! [`Self::children_window_requested`] is this per-branch window's own
+//! [`Self::rows_requested`] — what [`TreeTableModel::data_requested`]
+//! answers with a [`TreeTableModelEvent::ChildrenWindowRequested`] once an
+//! expanded, windowed branch's loaded children no longer cover the scroll
+//! position around it. Answer it by re-[`Self::set_children`]ing that
+//! branch with the new slice and updating its
+//! [`Self::set_children_window`].
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -112,6 +129,12 @@ pub struct TreeTableNodeData {
     has_children: bool,
     #[serde(default)]
     children: Option<Vec<TreeTableNodeData>>,
+    /// `children` is only the loaded slice `[start, start + children.len())`
+    /// of `total` real children — see the module doc's *Row windowing*
+    /// section. `None` means `children` (when loaded at all) already is
+    /// the whole set.
+    #[serde(default)]
+    children_window: Option<ItemsWindow>,
 }
 
 impl TreeTableNodeData {
@@ -124,6 +147,7 @@ impl TreeTableNodeData {
             icon: None,
             has_children: false,
             children: None,
+            children_window: None,
         }
     }
 
@@ -137,6 +161,7 @@ impl TreeTableNodeData {
             icon: None,
             has_children: true,
             children: Some(children),
+            children_window: None,
         }
     }
 
@@ -152,6 +177,27 @@ impl TreeTableNodeData {
             icon: None,
             has_children: true,
             children: None,
+            children_window: None,
+        }
+    }
+
+    /// A branch node whose `children` is only the window
+    /// `[window.start, window.start + children.len())` of `window.total`
+    /// real children — see the module doc's *Row windowing* section.
+    #[must_use]
+    pub fn windowed_branch(
+        id: impl Into<NodeId>,
+        cells: Vec<StyledText>,
+        window: ItemsWindow,
+        children: Vec<Self>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            cells,
+            icon: None,
+            has_children: true,
+            children: Some(children),
+            children_window: Some(window),
         }
     }
 
@@ -173,6 +219,11 @@ impl TreeTableNodeData {
     /// arrived yet (or a leaf, for which the question doesn't apply).
     pub fn children(&self) -> Option<&[Self]> {
         self.children.as_deref()
+    }
+
+    /// See [`Self::children_window`]'s own field doc.
+    pub fn children_window(&self) -> Option<ItemsWindow> {
+        self.children_window
     }
 
     fn find_mut<'a>(nodes: &'a mut [Self], id: &NodeId) -> Option<&'a mut Self> {
@@ -344,6 +395,9 @@ pub struct TreeTableController {
     /// Per-controller repeat suppression for the row-window request
     /// [`Self::rows_requested`] computes.
     rows_requested: RowsRequestLatch,
+    /// Per-branch repeat suppression for [`Self::children_window_requested`],
+    /// keyed by the windowed branch's own [`NodeId`].
+    window_requests: std::collections::HashMap<NodeId, RowsRequestLatch>,
 }
 
 impl TreeTableController {
@@ -372,6 +426,7 @@ impl TreeTableController {
             striped: false,
             items_window: None,
             rows_requested: RowsRequestLatch::default(),
+            window_requests: std::collections::HashMap::new(),
         }
     }
 
@@ -397,6 +452,19 @@ impl TreeTableController {
             node.children = Some(children);
         }
         self.requested.remove(id);
+    }
+
+    /// Mark `id`'s [`Self::set_children`] as the window `[window.start,
+    /// window.start + children.len())` of `window.total` real children, or
+    /// clear a windowed branch back to fully loaded with `None` — see the
+    /// module doc's *Row windowing* section. Answers a
+    /// [`TreeTableModelEvent::ChildrenWindowRequested`]/
+    /// [`Self::children_window_requested`] alongside a [`Self::set_children`]
+    /// call. A no-op (never panics) if `id` isn't found.
+    pub fn set_children_window(&mut self, id: &NodeId, window: Option<ItemsWindow>) {
+        if let Some(node) = TreeTableNodeData::find_mut(&mut self.roots, id) {
+            node.children_window = window;
+        }
     }
 
     /// Folders-before-files tie-break for [`Self::header_clicked`]'s
@@ -462,6 +530,76 @@ impl TreeTableController {
                 UiEvent::RowsRequested { start, count, .. } => (start, count),
                 _ => unreachable!("RowsRequestLatch::request only ever returns RowsRequested"),
             })
+    }
+
+    /// Every expanded, windowed branch — `(id, children_window, loaded
+    /// child count)` — [`Self::children_window_requested`] checks, found
+    /// by walking only as deep as each branch's own
+    /// [`TreeTableNodeData::children_window`]: a windowed branch's own
+    /// (necessarily small) loaded slice is never searched for a nested
+    /// windowed branch of its own, so this costs no more than the number
+    /// of expanded branches, never the number of loaded rows.
+    fn collect_windowed_branches<'a>(
+        nodes: &'a [TreeTableNodeData],
+        expanded: &HashSet<NodeId>,
+        out: &mut Vec<(&'a NodeId, ItemsWindow, usize)>,
+    ) {
+        for node in nodes {
+            if !node.has_children || !expanded.contains(&node.id) {
+                continue;
+            }
+            if let Some(window) = node.children_window {
+                let loaded_len = node.children.as_ref().map_or(0, Vec::len);
+                out.push((&node.id, window, loaded_len));
+                continue;
+            }
+            if let Some(children) = &node.children {
+                Self::collect_windowed_branches(children, expanded, out);
+            }
+        }
+    }
+
+    /// The `(id, start, count)` of an expanded, windowed branch's own
+    /// children ([`TreeTableNodeData::children_window`]) the host should
+    /// load next through [`Self::set_children`]/[`Self::set_children_window`],
+    /// or `None` while no expanded branch is windowed or every windowed
+    /// branch's loaded slice already covers the visible range around it
+    /// — the per-branch counterpart of [`Self::rows_requested`], what
+    /// [`TreeTableModel::data_requested`] answers a
+    /// [`TreeTableModelEvent::ChildrenWindowRequested`] with. See the
+    /// module doc's *Row windowing* section.
+    pub fn children_window_requested(
+        &mut self,
+        viewport_rows: usize,
+    ) -> Option<(NodeId, usize, usize)> {
+        let mut windowed = Vec::new();
+        Self::collect_windowed_branches(&self.roots, &self.expanded, &mut windowed);
+        if windowed.is_empty() {
+            return None;
+        }
+        let windowed: Vec<(NodeId, ItemsWindow, usize)> = windowed
+            .into_iter()
+            .map(|(id, window, loaded_len)| (id.clone(), window, loaded_len))
+            .collect();
+        let rows = self.flatten_rows();
+        let scroll = self.scroll_offset();
+        for (id, window, loaded_len) in windowed {
+            let Some(branch_idx) = rows.iter().position(|r| r.id == id) else {
+                continue;
+            };
+            // The branch's own row is immediately followed by its
+            // (possibly windowed) children, so the scroll position
+            // relative to the branch's own child range is the global
+            // scroll rebased past that one row.
+            let local_scroll = scroll.saturating_sub(branch_idx + 1);
+            let latch = self.window_requests.entry(id.clone()).or_default();
+            if let Some(UiEvent::RowsRequested { start, count, .. }) =
+                latch.request(self.id, window, loaded_len, local_scroll, viewport_rows)
+            {
+                return Some((id, start, count));
+            }
+        }
+        None
     }
 
     // ── State accessors ───────────────────────────────────────────────
@@ -1184,20 +1322,27 @@ impl TreeTableController {
 
     fn flatten_rows_of(&self, roots: &[TreeTableNodeData]) -> Vec<FlatRow> {
         let mut out = Vec::new();
-        Self::flatten_into(roots, 0, &[], &self.expanded, &mut out);
+        Self::flatten_into(roots, 0, &[], 0, &self.expanded, &mut out);
         out
     }
 
+    /// `nodes`' own flattened rows, indexed from `index_offset` — `0`
+    /// except when `nodes` is itself a windowed branch's loaded slice
+    /// ([`TreeTableNodeData::children_window`]), where it's the window's
+    /// `start`, so a loaded child's [`TreePath`] carries its real position
+    /// among the branch's whole (possibly far larger) child collection
+    /// rather than its position within just the loaded slice.
     fn flatten_into(
         nodes: &[TreeTableNodeData],
         indent: u16,
         prefix: &[u16],
+        index_offset: u16,
         expanded: &HashSet<NodeId>,
         out: &mut Vec<FlatRow>,
     ) {
         for (i, node) in nodes.iter().enumerate() {
             let mut path = prefix.to_vec();
-            path.push(i as u16);
+            path.push(index_offset + i as u16);
             let is_expanded = node.has_children.then(|| expanded.contains(&node.id));
             out.push(FlatRow {
                 id: node.id.clone(),
@@ -1211,9 +1356,20 @@ impl TreeTableController {
             });
             if node.has_children && expanded.contains(&node.id) {
                 match &node.children {
-                    Some(children) => {
-                        Self::flatten_into(children, indent + 1, &path, expanded, out)
-                    }
+                    // A windowed branch's loaded slice is flattened as-is
+                    // — never padded with placeholders for the rest of
+                    // `children_window`'s real total, so this costs no
+                    // more than the slice actually loaded regardless of
+                    // how many more children are still unloaded. See the
+                    // module doc's *Row windowing* section.
+                    Some(children) => Self::flatten_into(
+                        children,
+                        indent + 1,
+                        &path,
+                        node.children_window.map_or(0, |w| w.start as u16),
+                        expanded,
+                        out,
+                    ),
                     None => {
                         let mut loading_path = path.clone();
                         loading_path.push(0);
@@ -1450,6 +1606,9 @@ impl TreeTableModelState {
             TreeTableNodeData::find(roots, id)
                 .is_some_and(|n| n.has_children && n.children.is_none())
         });
+        ctl.window_requests.retain(|id, _| {
+            TreeTableNodeData::find(roots, id).is_some_and(|n| n.children_window.is_some())
+        });
         self.adopted_selection = adopted;
         self.adopted_selected_ids = adopted_ids;
         ctl
@@ -1673,7 +1832,8 @@ impl Interactive for TreeTableModel {
     /// the same node would already have fired — else, when
     /// [`TreeTableModel::items_window`] is set and the loaded roots no
     /// longer cover the visible range, [`TreeTableController::rows_requested`]'s
-    /// own request.
+    /// own request — else an expanded, windowed branch's
+    /// [`TreeTableController::children_window_requested`].
     fn data_requested(
         &self,
         state: &mut TreeTableModelState,
@@ -1686,12 +1846,18 @@ impl Interactive for TreeTableModel {
             }
         }
         let viewport_rows = layout.inner.layout.table.visible_rows;
-        let (start, count) = ctl.rows_requested(viewport_rows)?;
-        Some(UiEvent::RowsRequested {
-            id: self.id,
-            start,
-            count,
-        })
+        if let Some((start, count)) = ctl.rows_requested(viewport_rows) {
+            return Some(UiEvent::RowsRequested {
+                id: self.id,
+                start,
+                count,
+            });
+        }
+        let (id, start, count) = ctl.children_window_requested(viewport_rows)?;
+        Some(
+            TreeTableModelEvent::ChildrenWindowRequested { id, start, count }
+                .into_ui_event(self.id),
+        )
     }
 
     fn a11y_actions(&self, state: &TreeTableModelState) -> Vec<crate::a11y::A11yAction> {
@@ -2366,6 +2532,87 @@ mod tests {
         let mut c = controller(nodes);
         c.set_scroll_offset(25);
         assert_eq!(c.rows_requested(10), None);
+    }
+
+    /// A windowed branch's loaded slice at `start` of `total` — the
+    /// `children_window_requested_*` tests' shared fixture: one root
+    /// `"section"`, already expanded, whose own children are the window
+    /// `[start, start + count)` of 10,000 real children.
+    fn windowed_section(start: usize, count: usize, total: usize) -> TreeTableController {
+        let children: Vec<TreeTableNodeData> = (start..start + count)
+            .map(|i| leaf(&format!("c{i}"), &i.to_string()))
+            .collect();
+        let section = TreeTableNodeData::windowed_branch(
+            "section",
+            vec![StyledText::plain("section")],
+            ItemsWindow::new(start, total),
+            children,
+        );
+        let mut c = controller(vec![section]);
+        c.set_expanded("section".into(), true);
+        c
+    }
+
+    #[test]
+    fn windowed_branch_flattens_only_its_loaded_slice() {
+        // 10,000 real children, only 100 loaded: flattening never walks
+        // (or materialises a placeholder for) the other 9,900 — the whole
+        // point of a branch-level window.
+        let c = windowed_section(0, 100, 10_000);
+        let table = c.flatten(columns());
+        // The branch's own row, plus exactly the 100 loaded children —
+        // not 10,000.
+        assert_eq!(table.table.rows.len(), 101);
+        assert_eq!(labels(&table)[1], "0");
+        assert_eq!(labels(&table)[100], "99");
+    }
+
+    #[test]
+    fn windowed_branch_children_carry_their_absolute_window_position() {
+        // A loaded slice that starts partway through the real collection
+        // still addresses its rows by their true position, not their
+        // position within just the loaded slice.
+        let c = windowed_section(500, 10, 10_000);
+        let rows = c.flatten_rows();
+        assert_eq!(rows[1].id, "c500");
+        assert_eq!(rows[1].path, vec![0, 500]);
+        assert_eq!(rows[10].id, "c509");
+        assert_eq!(rows[10].path, vec![0, 509]);
+    }
+
+    #[test]
+    fn children_window_requested_asks_for_the_range_around_the_scroll() {
+        let mut c = windowed_section(0, 30, 50_000);
+        // Row 0 is the branch itself; rows `[1, 31)` are its 30 loaded
+        // children. Scrolled to 25, a 10-row viewport reaches row 35 —
+        // past the loaded slice — so more of the branch's own children
+        // are requested, bounded by the viewport, never by the 50,000
+        // total.
+        c.set_scroll_offset(25);
+        assert_eq!(
+            c.children_window_requested(10),
+            Some(("section".to_string(), 14, 30))
+        );
+        // Repeating the same request before anything changes is a no-op.
+        assert_eq!(c.children_window_requested(10), None);
+    }
+
+    #[test]
+    fn children_window_requested_is_none_once_the_loaded_slice_covers_the_total() {
+        let mut c = windowed_section(0, 10, 10);
+        c.set_scroll_offset(0);
+        assert_eq!(c.children_window_requested(10), None);
+    }
+
+    #[test]
+    fn children_window_requested_is_none_without_an_expanded_windowed_branch() {
+        let mut c = controller(vec![branch(
+            "section",
+            "section",
+            vec![leaf("a", "a"), leaf("b", "b")],
+        )]);
+        c.set_expanded("section".into(), true);
+        assert_eq!(c.children_window_requested(10), None);
     }
 
     // ── `handle` — scrollbar drag + wheel scroll ──────────────────────
@@ -3083,6 +3330,48 @@ mod tests {
                     assert!(start < 50_000);
                 }
                 other => panic!("expected RowsRequested, got {other:?}"),
+            }
+            // Asking again against the same, unanswered window is a no-op.
+            assert_eq!(Interactive::data_requested(&m, &mut state, &lay), None);
+        }
+
+        #[test]
+        fn children_window_requested_surfaces_through_the_model() {
+            let children: Vec<TreeTableNodeData> = (0..30)
+                .map(|i| leaf(&i.to_string(), &i.to_string()))
+                .collect();
+            let section = TreeTableNodeData::windowed_branch(
+                "section",
+                vec![StyledText::plain("section")],
+                ItemsWindow::new(0, 50_000),
+                children,
+            );
+            let mut m = model(vec![section]);
+            m.expanded = vec!["section".into()];
+            let mut state = TreeTableModelState::default();
+            // A sync (any event) stands in for the host's first render.
+            let _ = run(&m, &mut state, key(Key::Named(NamedKey::Down)));
+            state.controller.as_mut().unwrap().set_scroll_offset(28);
+            let lay = layout(&m, &state);
+            let requested = Interactive::data_requested(&m, &mut state, &lay);
+            match requested {
+                Some(crate::UiEvent::TreeTableModel(
+                    id,
+                    TreeTableModelEvent::ChildrenWindowRequested {
+                        id: node_id,
+                        start,
+                        count,
+                    },
+                )) => {
+                    assert_eq!(id, m.id);
+                    assert_eq!(node_id, "section");
+                    // Only "section"'s own loaded children plus a
+                    // viewport's worth of margin, not anywhere near the
+                    // 50,000-row total.
+                    assert!(count < 200, "bounded by the viewport: {count}");
+                    assert!(start < 50_000);
+                }
+                other => panic!("expected ChildrenWindowRequested, got {other:?}"),
             }
             // Asking again against the same, unanswered window is a no-op.
             assert_eq!(Interactive::data_requested(&m, &mut state, &lay), None);
