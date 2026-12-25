@@ -95,9 +95,9 @@ test("showOverlay context_menu outside click dismisses with the same single even
   received.length = 0;
 
   // Well outside the popup's own small bounds. The backend's own
-  // backdrop-dismiss dispatch used to also report a synthetic
-  // `{ Palette: ["qui-context-menu", "Closed"] }` alongside this —
-  // a stray event for a palette this app never opened.
+  // backdrop-dismiss dispatch also manufactures a synthetic
+  // `{ Palette: ["qui-context-menu", "Closed"] }` for this click; the
+  // engine swallows it, so the app sees no palette event it never opened.
   click(app, 18, 35);
 
   assert.deepEqual(received, ["ContextMenuDismissed"]);
