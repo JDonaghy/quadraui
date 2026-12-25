@@ -662,6 +662,15 @@ export interface TreeOptions extends LayoutOptions {
   onContextMenu?: (path: TreePath, position: Point) => void;
   /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
   onScroll?: (scrollOffset: number) => void;
+  /**
+   * `rows` is the loaded slice `start..` of `total` real rows -- `start`
+   * and `total` count flattened, currently visible rows (one per expanded
+   * node shown, not per tree path), the same sequence `scrollOffset`
+   * indexes into.
+   */
+  window?: ItemsWindow;
+  /** With `window` set, fires on `RowsRequested` once the loaded slice no longer covers the scroll position. */
+  onRowsRequested?: (start: number, count: number) => void;
 }
 
 /**
@@ -674,6 +683,10 @@ export interface TreeOptions extends LayoutOptions {
  * Ctrl/Cmd or Shift click); `onContextMenu(path, position)` on
  * `ContextMenuRequested` (a right-click); `onScroll(scrollOffset)` on
  * `ScrollChanged` -- see `scrollOffset`'s own doc.
+ *
+ * With `window` set, the tree asks for more rows through
+ * `onRowsRequested(start, count)` (`RowsRequested`), the same protocol
+ * `Table`'s own `window` follows.
  */
 export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node {
   const {
@@ -684,6 +697,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     style,
     scrollOffset,
     scrollPx,
+    window,
     onClick,
     onToggleExpand,
     onActivate,
@@ -691,6 +705,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     onSelection,
     onContextMenu,
     onScroll,
+    onRowsRequested,
   } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
@@ -704,6 +719,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     };
     if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
     if (scrollPx !== undefined) payload.scroll_px = scrollPx;
+    if (window !== undefined) payload.items_window = window;
     return { id: nodeId, tree: payload };
   }
 
@@ -715,6 +731,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     on_selection: onSelection as AnyCallback | undefined,
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_scroll: onScroll as AnyCallback | undefined,
+    on_rows_requested: onRowsRequested as AnyCallback | undefined,
   });
   return sized({ kind: "tree", id, callbacks, children: {}, build }, options);
 }
@@ -1186,6 +1203,10 @@ export interface ListOptions extends LayoutOptions, DragRoleOptions {
   onClick?: (idx: number, button: MouseButton) => void;
   /** `onScroll(scrollOffset)` fires on `ScrollOffsetChanged` -- see `scrollOffset`'s own doc. */
   onScroll?: (scrollOffset: number) => void;
+  /** `items` is the loaded slice `start..` of `total` real items. */
+  window?: ItemsWindow;
+  /** With `window` set, fires on `RowsRequested` once the loaded slice no longer covers the scroll position. */
+  onRowsRequested?: (start: number, count: number) => void;
 }
 
 /**
@@ -1201,6 +1222,10 @@ export interface ListOptions extends LayoutOptions, DragRoleOptions {
  * `ScrollOffsetChanged` -- see `scrollOffset`'s own doc. `KeyPressed`
  * falls through to `onEvent`.
  *
+ * With `window` set, the list asks for more items through
+ * `onRowsRequested(start, count)` (`RowsRequested`), the same protocol
+ * `Table`'s own `window` follows.
+ *
  * `draggable`/`dropTarget`/`onDragStart`/`onDragOver`/`onDrop` are the
  * same generic drag-gesture surface `Table`'s own documents -- see
  * {@link DragRoleOptions}.
@@ -1214,12 +1239,14 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     bordered,
     scrollOffset,
     scrollPx,
+    window,
     onSelect,
     onActivate,
     onSelection,
     onContextMenu,
     onClick,
     onScroll,
+    onRowsRequested,
   } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
@@ -1233,6 +1260,7 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     if (bordered !== undefined) payload.bordered = bordered;
     if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
     if (scrollPx !== undefined) payload.scroll_px = scrollPx;
+    if (window !== undefined) payload.items_window = window;
     const wire: Record<string, unknown> = { id: nodeId, list: payload };
     dragRoleWire(wire, options);
     return wire;
@@ -1245,6 +1273,7 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_click: onClick as AnyCallback | undefined,
     on_scroll: onScroll as AnyCallback | undefined,
+    on_rows_requested: onRowsRequested as AnyCallback | undefined,
     ...dragRoleCallbacks(options),
   });
   return sized({ kind: "list", id, callbacks, children: {}, build }, options);

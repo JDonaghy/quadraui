@@ -17,9 +17,11 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Added
 
+- `List` and `Tree` take a `window`/`onRowsRequested` option, the same virtualised-collection protocol `Table`/`TreeTable` already follow: `items`/`rows` is the loaded slice `start..` of `total` real items, and the widget asks for more through `onRowsRequested(start, count)` once the loaded slice no longer covers the scroll position (#3670).
 - `@quadraui/node/testing`: `Harness.clickAt(x, y, { button, clicks, modifiers })` clicks a cell with any mouse button, as a single or double click, and `clickText` takes the same options. New wrappers: `rightClickAt`, `middleClickAt`, `doubleClickAt`, `rightClickText` and `doubleClickText`. A double-click is sent the way a backend reports one: a press and release, then a `DoubleClick` and its release (#3704).
 
 - `npm run build:native`/`npm run build:native:debug`: builds the addon with this platform's own native-window feature (`macos` on macOS, `win` on Windows) instead of the headless/TUI-only addon `npm run build`/`build:debug` produce by default. Anything after `--` is forwarded to `napi build`, e.g. `npm run build:native -- --features gtk-ext` on Linux once `libgtk-4-dev` is installed (#3747).
+- `RunHandle` (returned by `run()`, `App.runTui`, `App.runNative`) now carries `done: Promise<void>`, resolving once the run loop has stopped -- whether by `stop()` or by `step()` reporting the app already exited -- so a timer, poll loop or server an app owns can `await handle.done` to clean up instead of having to `unref()` every such handle up front (#3748).
 
 ### Fixed
 
