@@ -662,7 +662,12 @@ export interface TreeOptions extends LayoutOptions {
   onContextMenu?: (path: TreePath, position: Point) => void;
   /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
   onScroll?: (scrollOffset: number) => void;
-  /** `rows` is the loaded slice `start..` of `total` real rows. */
+  /**
+   * `rows` is the loaded slice `start..` of `total` real rows -- `start`
+   * and `total` count flattened, currently visible rows (one per expanded
+   * node shown, not per tree path), the same sequence `scrollOffset`
+   * indexes into.
+   */
   window?: ItemsWindow;
   /** With `window` set, fires on `RowsRequested` once the loaded slice no longer covers the scroll position. */
   onRowsRequested?: (start: number, count: number) => void;
