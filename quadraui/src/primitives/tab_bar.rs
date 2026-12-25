@@ -633,6 +633,7 @@ pub const TAB_SEPARATOR_COLS: u16 = 1;
 /// per side (instead of disabling arrows, which only the caller-owned
 /// scroll path used — see that parameter's own doc) and `cell_paint::paint`
 /// fills each reserved column with a `‹`/`›` chevron.
+#[cfg(feature = "tui")]
 pub(crate) const TAB_SCROLL_ARROW_COLS: u16 = 1;
 
 /// Per-tab measurement supplied by the backend's layout caller.
