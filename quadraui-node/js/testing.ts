@@ -149,6 +149,12 @@ export type RowSelector = string | { index?: number; path?: ReadonlyArray<number
 
 export type HarnessOptions = { render?: () => unknown };
 
+/** A mouse button as the wire names it. */
+export type MouseButtonName = "Left" | "Right" | "Middle" | "X1" | "X2";
+
+/** How `Harness.clickAt` clicks: which button, how many times (1 or 2), with which modifiers held. */
+export type ClickOptions = { button?: MouseButtonName; clicks?: 1 | 2; modifiers?: Modifiers };
+
 /** The wire `Key` for a key named the way a person says it: `"Down"`, `"Enter"`, `"F2"`, or any single character. */
 function keyPayload(key: string): unknown {
   const fn = /^[fF]([1-9][0-9]?)$/.exec(key);
@@ -856,11 +862,40 @@ export class Harness {
     this.dispatch({ FocusChanged: id });
   }
 
-  /** Clicks one cell of the frame; the engine hit-tests it against whatever actually painted there. */
-  clickAt(x: number, y: number): void {
+  /**
+   * Clicks one cell of the frame; the engine hit-tests it against whatever
+   * actually painted there. `button` picks the mouse button (default
+   * `"Left"`); `clicks: 2` sends a double-click the way a backend reports
+   * one: a press and release, then a `DoubleClick` and its release.
+   */
+  clickAt(x: number, y: number, options: ClickOptions = {}): void {
     const position = { x, y };
-    this.dispatch({ MouseDown: { button: "Left", position, modifiers: {} } });
-    this.dispatch({ MouseUp: { button: "Left", position } });
+    const button = options.button ?? "Left";
+    const clicks = options.clicks ?? 1;
+    if (clicks !== 1 && clicks !== 2) {
+      throw new RangeError(`clicks must be 1 or 2, got ${clicks}`);
+    }
+    this.dispatch({ MouseDown: { button, position, modifiers: wireModifiers(options.modifiers) } });
+    this.dispatch({ MouseUp: { button, position } });
+    if (clicks === 2) {
+      this.dispatch({ DoubleClick: { button, position } });
+      this.dispatch({ MouseUp: { button, position } });
+    }
+  }
+
+  /** Right-clicks one cell of the frame (a context-menu request). */
+  rightClickAt(x: number, y: number, modifiers?: Modifiers): void {
+    this.clickAt(x, y, { button: "Right", modifiers });
+  }
+
+  /** Middle-clicks one cell of the frame. */
+  middleClickAt(x: number, y: number, modifiers?: Modifiers): void {
+    this.clickAt(x, y, { button: "Middle", modifiers });
+  }
+
+  /** Double-clicks one cell of the frame with the left button. */
+  doubleClickAt(x: number, y: number, modifiers?: Modifiers): void {
+    this.clickAt(x, y, { clicks: 2, modifiers });
   }
 
   /**
@@ -879,8 +914,11 @@ export class Harness {
     this.dispatch({ Scroll: { position: { x, y }, delta: { x: dx, y: dy } } });
   }
 
-  /** Clicks the middle of where `text` painted on the frame, with no coordinate in the test. */
-  clickText(text: string, nth = 0): void {
+  /**
+   * Clicks the middle of where `text` painted on the frame, with no
+   * coordinate in the test; `options` is `clickAt`'s.
+   */
+  clickText(text: string, nth = 0, options: ClickOptions = {}): void {
     const found = this.locateAll(text);
     const at = found[nth];
     if (at === undefined) {
@@ -889,7 +927,17 @@ export class Harness {
           `\n--- screen ---\n${this.screen()}`,
       );
     }
-    this.clickAt(at[0], at[1]);
+    this.clickAt(at[0], at[1], options);
+  }
+
+  /** Right-clicks the middle of where `text` painted on the frame (a context-menu request). */
+  rightClickText(text: string, nth = 0): void {
+    this.clickText(text, nth, { button: "Right" });
+  }
+
+  /** Double-clicks the middle of where `text` painted on the frame. */
+  doubleClickText(text: string, nth = 0): void {
+    this.clickText(text, nth, { clicks: 2 });
   }
 
   /** The centre cell of every place `text` painted, in reading order. */

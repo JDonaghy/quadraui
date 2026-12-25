@@ -297,6 +297,46 @@ test("a button is clicked through the engine's own hit test", () => {
   assert.deepEqual(clicks, ["save"]);
 });
 
+test("clickAt sends right, middle and double clicks at a cell", () => {
+  const log: unknown[] = [];
+  const app = new App(30, 6, {
+    view: () =>
+      Tree([treeRow([0], "alpha"), treeRow([1], "beta")], {
+        id: "c:tree",
+        onClick: (path: number[], button: unknown) => log.push(["click", path, button]),
+        onActivate: (path: number[]) => log.push(["activate", path]),
+        onContextMenu: (path: number[]) => log.push(["context", path]),
+      }),
+  });
+  const h = harness(app);
+  const [x, y] = h.locateAll("beta")[0];
+
+  h.rightClickAt(x, y);
+  assert.deepEqual(log, [["context", [1]]]);
+
+  log.length = 0;
+  h.middleClickAt(x, y);
+  assert.deepEqual(log, [["click", [1], "Middle"]]);
+
+  log.length = 0;
+  h.doubleClickAt(x, y);
+  assert.deepEqual(log.at(-1), ["activate", [1]]);
+
+  log.length = 0;
+  h.clickAt(x, y, { button: "Right" });
+  h.rightClickText("alpha");
+  assert.deepEqual(log, [
+    ["context", [1]],
+    ["context", [0]],
+  ]);
+
+  log.length = 0;
+  h.doubleClickText("alpha");
+  assert.deepEqual(log.at(-1), ["activate", [0]]);
+
+  assert.throws(() => h.clickAt(x, y, { clicks: 3 }), /clicks must be 1 or 2/);
+});
+
 test("clickText reports where a label is not on screen", () => {
   const h = harness(new App(30, 6, { view: () => TextDisplay([line("hello")], { id: "t:out" }) }));
 
