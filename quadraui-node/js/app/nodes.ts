@@ -1090,7 +1090,10 @@ export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
  * section, say) costs no more to send or flatten than the loaded slice
  * itself; `onChildrenWindowRequested(id, start, count)` asks for more of
  * that one node's children the same way `onRowsRequested` asks for more
- * `nodes`.
+ * `nodes`. The widget pads the loaded children with a bounded run of
+ * empty placeholder rows on each side, so the wheel, Page Up/Down and
+ * the scrollbar scroll on past the loaded edge, and keeps the same child
+ * at the top of the viewport when the answer moves the slice.
  * `onScroll(scrollOffset)` fires on `ScrollChanged` -- see
  * `TreeTableOptions.scrollOffset`'s own doc; write it back onto
  * `scrollOffset` to keep the position across a re-render, including one
