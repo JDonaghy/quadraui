@@ -1227,6 +1227,7 @@ export interface LayoutTabsNode {
 
 export interface LayoutTabsPayload {
   active_accent?: Color | null;
+  chrome?: TabChrome | null;
   closable?: boolean | null;
   compact?: boolean | null;
   focused_index?: number | null;

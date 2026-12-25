@@ -1261,6 +1261,7 @@ LayoutTabsNode = TypedDict(
 
 class LayoutTabsPayload(TypedDict):
     active_accent: NotRequired[Optional[Color]]
+    chrome: NotRequired[Optional[TabChrome]]
     closable: NotRequired[Optional[bool]]
     compact: NotRequired[Optional[bool]]
     focused_index: NotRequired[Optional[int]]

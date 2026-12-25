@@ -749,6 +749,50 @@ test("ComboBox opens its popup on a real click once the app applies its controll
   assert.ok(!app.screenContains("Apricot"), "picking an option closes the list again");
 });
 
+test("Tabs forwards scrollOffset/focusedIndex/chrome/showTabClose to the layout tabs wire payload", () => {
+  const node = Tabs([Tab(TextDisplay([], { id: "t:c0" }), { title: "one" })], {
+    id: "t:tabs",
+    scrollOffset: 1,
+    focusedIndex: 0,
+    chrome: { active_frame: "Brackets" },
+    showTabClose: false,
+  });
+  const built = node.build("t:tabs", { tabs: [{ text_display: { id: "t:c0", lines: [] } }] }) as {
+    tabs: Record<string, unknown>;
+  };
+  assert.equal(built.tabs.scroll_offset, 1);
+  assert.equal(built.tabs.focused_index, 0);
+  assert.deepEqual(built.tabs.chrome, { active_frame: "Brackets" });
+  assert.equal(built.tabs.closable, false, "showTabClose forwards onto the same wire key closable already does");
+});
+
+test("Tabs' closable wins over showTabClose when both are set", () => {
+  const node = Tabs([Tab(TextDisplay([], { id: "t:c0" }), { title: "one" })], {
+    id: "t:tabs",
+    closable: true,
+    showTabClose: false,
+  });
+  const built = node.build("t:tabs", { tabs: [{ text_display: { id: "t:c0", lines: [] } }] }) as {
+    tabs: Record<string, unknown>;
+  };
+  assert.equal(built.tabs.closable, true);
+});
+
+test("a Tabs node with scrollOffset/focusedIndex/chrome/showTabClose set renders through a real App with no decode error", () => {
+  const app = new App(20, 5, {
+    view: () =>
+      Tabs([Tab(TextDisplay([], { id: "t:c0" }), { title: "one" })], {
+        id: "t:tabs",
+        scrollOffset: 0,
+        focusedIndex: 0,
+        chrome: { active_frame: "Brackets" },
+        showTabClose: false,
+      }),
+  });
+  app.step();
+  assert.ok(app.screenContains("one"), "the tab's own title still paints with chrome/showTabClose set");
+});
+
 test("tabs closed dispatches onClose with the index", () => {
   const closed: unknown[] = [];
 

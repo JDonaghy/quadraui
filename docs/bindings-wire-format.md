@@ -3093,6 +3093,7 @@ The sibling keys every node dict may carry.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `active_accent` | `Color \| null` | no |  |
+| `chrome` | `TabChrome \| null` | no |  |
 | `closable` | `boolean \| null` | no |  |
 | `compact` | `boolean \| null` | no |  |
 | `focused_index` | `number \| null` | no |  |
