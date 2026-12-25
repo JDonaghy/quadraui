@@ -2644,23 +2644,18 @@ impl InteractionEngine {
 
         if self.overlays.iter().any(|o| matches!(o, Overlay::Toast(_))) {
             if let UiEvent::MouseDown { position, .. } = event {
-                match self.toast_layout(backend).hit_test(position.x, position.y) {
+                let toast_event = match self.toast_layout(backend).hit_test(position.x, position.y)
+                {
                     ToastHit::Dismiss(id) => {
                         self.dismiss_toast(id);
-                        return Some(
-                            Reaction::Redraw
-                                .merge(sink.dispatch(&UiEvent::ToastDismissed(id), None)),
-                        );
+                        Some(UiEvent::ToastDismissed(id))
                     }
-                    ToastHit::Action(action_id) => {
-                        return Some(
-                            Reaction::Redraw.merge(
-                                sink.dispatch(&UiEvent::ToastActionClicked(action_id), None),
-                            ),
-                        );
-                    }
+                    ToastHit::Action(action_id) => Some(UiEvent::ToastActionClicked(action_id)),
                     ToastHit::Body(_) => return Some(Reaction::Continue),
-                    ToastHit::Empty => {}
+                    ToastHit::Empty => None,
+                };
+                if let Some(e) = toast_event {
+                    return Some(Reaction::Redraw.merge(sink.dispatch(&e, None)));
                 }
             }
         }
