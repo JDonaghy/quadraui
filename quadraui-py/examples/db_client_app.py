@@ -132,7 +132,9 @@ APP_THEME = {
 
 SEPARATOR = "#3a3a3a"
 SIDEBAR_HEADER_PX_HEIGHT = 30
-TOOLBAR_PX_HEIGHT = 35
+TOOLBAR_PX_HEIGHT = 40
+TOOLBAR_PX_BUTTON_HEIGHT = 28
+TOOLBAR_PX_BUTTON_PADDING = 6
 COMMAND_CENTER_PX_HEIGHT = 34
 TICK_SECONDS = 0.1
 TOAST_SECONDS = 4.0
@@ -1173,14 +1175,11 @@ class DbClientApp:
     # --- the query toolbar ---------------------------------------------------------
 
     def toolbar_view(self) -> Node:
-        """One non-exclusive group (Save, Run, Auto-run, Format), a
-        separator, then New Conn and Export; folds into a menu when narrow."""
+        """Save, Run, Auto-run and Format, a separator, then New Conn and
+        Export; folds into a menu when narrow."""
 
         def action(id: str, label: str, tooltip: str, *, variant: str = "Ghost", icon: Optional["Icon"] = None, **extra: Any) -> Dict[str, Any]:
-            # GAP: the toolbar has no spacing between items, so on a pixel host the
-            # label carries its own padding, with extra trailing room when an icon shares the
-            # button (its width is not counted). A terminal draws brackets and needs none.
-            shown = (f"  {label}      " if icon is not None else f"  {label}  ") if self.pixel_host else label
+            shown = label
             # The icon rides on the spec: a spec-backed action paints from the spec alone.
             spec: Dict[str, Any] = {"label": shown, "variant": variant}
             if icon is not None:
@@ -1188,32 +1187,26 @@ class DbClientApp:
             return {"Action": {"id": id, "label": shown, "tooltip": tooltip, "spec": spec, **extra}}
 
         buttons: List[Any] = [
-            {
-                "Group": {
-                    "id": "db:toolbar:actions",
-                    "label": "Query actions",
-                    "exclusive": False,
-                    "items": [
-                        action("db:save", "Save", "Save query"),
-                        action("db:run", "Run", "Run the current query", variant="Primary",
-                               icon={"codicon": "play", "fallback": "\u25b6"}),
-                        action("db:autorun", "Auto-run \u2713" if self.auto_run else "Auto-run",
-                               "Run automatically on every edit", is_active=self.auto_run),
-                        action("db:format", "Format", "Format the SQL"),
-                    ],
-                }
-            },
+            action("db:save", "Save", "Save query"),
+            action("db:run", "Run", "Run the current query", variant="Primary",
+                   icon={"codicon": "play", "fallback": "\u25b6"}),
+            action("db:autorun", "Auto-run \u2713" if self.auto_run else "Auto-run",
+                   "Run automatically on every edit", is_active=self.auto_run),
+            action("db:format", "Format", "Format the SQL"),
             "Separator",
             action("db:new-conn", "New Conn", "Add a connection"),
             action("db:export", "Export", "Export the results", icon={"codicon": "arrow-down", "fallback": "v"}),
         ]
-        return ToolbarStrip(
+        strip = ToolbarStrip(
             buttons,
             id="db:toolbar",
             overflow="Menu",
             bg=cast("Dict[str, int]", TOOLBAR_BG),
             # Pixel hosts get the theme's toolbar height; a terminal keeps one row.
             size=TOOLBAR_PX_HEIGHT if self.pixel_host else "content",
+            valign="Center" if self.pixel_host else None,
+            button_height=TOOLBAR_PX_BUTTON_HEIGHT if self.pixel_host else None,
+            button_padding=TOOLBAR_PX_BUTTON_PADDING if self.pixel_host else None,
             on_click=lambda id, _active: self.toolbar_action(id),
             # GAP: the overflow event names no position, so the menu opens at
             # the top of the main content instead of under the chevron.
@@ -1221,6 +1214,7 @@ class DbClientApp:
                 [(f"db:ctx:toolbar:{id}", label) for id, label in TOOLBAR_ACTIONS], {"x": 0, "y": 3}
             ),
         )
+        return strip
 
     def toolbar_action(self, id: str) -> None:
         """Runs a toolbar action from its button or from the overflow menu."""
