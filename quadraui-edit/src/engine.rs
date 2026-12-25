@@ -3977,7 +3977,7 @@ mod tests {
         engine.handle_key(Key::Char('z'), ctrl(), &mut buf, &mut sel, &ctx);
         assert_eq!(
             engine.last_key_outcome(),
-            KeyOutcome::Unhandled(vec![(Key::Char('k'), ctrl()), (Key::Char('z'), ctrl()),])
+            KeyOutcome::Unhandled(vec![(Key::Char('k'), ctrl()), (Key::Char('z'), ctrl())])
         );
         assert_eq!(buf.text(), "abc");
     }

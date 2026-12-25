@@ -45,6 +45,11 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   chord reported via `KeyOutcome::Unhandled` naming both keys, and the
   next key runs as its own fresh command instead of being discarded
   (#3772).
+- `Z`/`[`/`]` now also swallow their own next key as a two-key
+  `KeyOutcome::Unhandled` chord, the same as `g`/`z`. This is a visible
+  behaviour change for the few bindings this crate didn't already
+  implement under those prefixes (`[{`, `]}`, `[M`, …): the second key no
+  longer runs as an unrelated fresh command (#3772).
 
 ### Fixed
 
