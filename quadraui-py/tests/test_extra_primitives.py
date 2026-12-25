@@ -1637,7 +1637,9 @@ def test_tab_cycles_focus_across_every_newly_wired_extra_in_paint_order():
     # itself: once `settings` holds focus it walks its own fields, so the
     # next `Tab` moves onto its first field, and a further `Tab` past its
     # last field yields back to the engine's cycle. A sixth `Tab` then
-    # wraps the whole lap back to `settings`, proving the cycle is closed.
+    # wraps the whole lap back to `settings`, proving the cycle is closed;
+    # that re-entry lands straight on its first field again, so a later
+    # lap visits every field just as the first one did.
     # The form's own event arrives with the `widget_body` hit every
     # generic leaf's event carries. A
     # flat render-callback dict's generic-widget slots (`WIDGET_KINDS`) are
@@ -1686,6 +1688,10 @@ def test_tab_cycles_focus_across_every_newly_wired_extra_in_paint_order():
         {"FocusChanged": "combo:1"},
         {"FocusChanged": "date:1"},
         {"FocusChanged": "settings"},
+        {
+            "Form": ("settings", {"FocusChanged": {"id": "name"}}),
+            "hit": {"kind": "widget_body"},
+        },
     ]
 
 

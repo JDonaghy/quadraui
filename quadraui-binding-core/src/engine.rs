@@ -3370,18 +3370,21 @@ impl InteractionEngine {
         } else {
             quadraui::Reaction::Continue
         };
-        // Focus landing on a widget with per-child stops (a form) from
-        // another widget it held previously enters its first child
-        // (last, on a backward step), as Tab/Shift-Tab into it does --
-        // every re-entry from a sibling stop, so a round trip away and
-        // back never leaves a stale child selected or skips every child
-        // on the way back out. Not the very first time ever a leaf gets
-        // focus (`previous_focus` still `None`, nothing was focused
-        // anywhere before): that case already starts with nothing to
-        // forget, and stays the documented two-Tab sequence ("lands on
-        // the leaf as a whole", then "the first Tab the leaf itself
-        // sees") instead of resolving a child on the very same key that
-        // first brought the leaf into focus. `Self::last_focus_seen`
+        // Focus landing on a widget with per-child stops (a form) enters
+        // its first child (last, on a backward step), as Tab/Shift-Tab
+        // into it does, in two cases. First, focus pushed onto it from
+        // outside the backend's own focus cycle (a host `set_focus`
+        // request, whose `FocusChanged` arrives before the backend's
+        // focus tree names `id`). Second, every re-entry from a sibling
+        // stop, so a round trip away and back never leaves a stale child
+        // selected or skips every child on the way back out. A Tab cycle
+        // bringing a leaf into focus for the very first time ever
+        // (`previous_focus` still `None`, nothing was focused anywhere
+        // before) is neither: it starts with nothing to forget, and stays
+        // the documented two-Tab sequence ("lands on the leaf as a
+        // whole", then "the first Tab the leaf itself sees") instead of
+        // resolving a child on the very same key that first brought the
+        // leaf into focus. `Self::last_focus_seen`
         // (not `backend.focus_tree()`, which whatever moved focus here
         // -- a click, or `quadraui::runtime::preprocess_event`'s own
         // cross-widget cycle -- already updated to `id`) is what tells a
@@ -3391,7 +3394,10 @@ impl InteractionEngine {
         // `FocusChanged`.
         let previous_focus = self.last_focus_seen.get();
         let entering = match &event {
-            UiEvent::FocusChanged(Some(id)) if previous_focus.is_some_and(|from| from != *id) => {
+            UiEvent::FocusChanged(Some(id))
+                if backend.focus_tree().focused_id() != Some(id)
+                    || previous_focus.is_some_and(|from| from != *id) =>
+            {
                 dyn_widget_hit(&self.focus_hits(), *id).and_then(|(_, w)| {
                     matches!(w.focus(), quadraui::FocusSpec::Children(s) if !s.is_empty())
                         .then_some(*id)
