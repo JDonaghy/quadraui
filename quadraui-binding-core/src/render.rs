@@ -2131,12 +2131,19 @@ mod tests {
 
         let mut backend = tui();
         let mut hits = Vec::new();
-        paint_layout(&mut backend, Rect::new(0.0, 0.0, 40.0, 10.0), &node, &mut hits);
+        paint_layout(
+            &mut backend,
+            Rect::new(0.0, 0.0, 40.0, 10.0),
+            &node,
+            &mut hits,
+        );
 
         let painted = hits
             .iter()
             .find_map(|hit| match hit {
-                PaintedHit::Widget { id, widget, .. } if *id == WidgetId::new("chrome-test:tab-bar") => {
+                PaintedHit::Widget { id, widget, .. }
+                    if *id == WidgetId::new("chrome-test:tab-bar") =>
+                {
                     widget.as_any().downcast_ref::<TabBar>()
                 }
                 _ => None,
