@@ -3698,6 +3698,7 @@ class _UiEventDict(TypedDict):
     ContextMenuItemActivated: NotRequired[WidgetId]  # A right-click context menu — native (via `Backend::show_context_menu`) or in-window painted (via `crate::compose::ContextMenuController`) — had one of its items activated.
     MessageDialogResolved: NotRequired[WidgetId]  # An in-canvas message/alert/confirm `crate::Dialog` opened via `crate::compose::MessageDialog` was resolved — the user activated one of its buttons by click, Enter, or Escape resolving to the cancel/default button.
     ToastActionClicked: NotRequired[WidgetId]  # An action button on an in-canvas `crate::Toast` (painted via a binding's `show_toast`-style surface, on the same anchored-overlay slot `MessageDialogResolved` uses) was clicked.
+    ToastDismissed: NotRequired[WidgetId]  # An in-canvas `crate::Toast`'s dismiss `×` affordance was clicked, closing it.
     CompletionItemActivated: NotRequired[Tuple[WidgetId, int]]  # An item in an in-canvas `crate::Completions` popup was activated by a click or Enter.
     RichTextLinkClicked: NotRequired[Tuple[WidgetId, str]]  # A clickable link inside an in-canvas `crate::RichTextPopup` was clicked.
     TrayClicked: NotRequired[_UiEventTrayClicked]  # The user clicked the app's tray/status-bar icon (`crate::backend::TrayService::set_icon`) with no menu currently intercepting the click.

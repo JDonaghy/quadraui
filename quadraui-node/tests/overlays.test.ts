@@ -292,7 +292,11 @@ test("showOverlay toast paints over base content and action click routes", () =>
   assert.ok(app.screenContains("Saved"));
 });
 
-test("toast dismiss click closes with no event", () => {
+test("toast dismiss click closes and dispatches ToastDismissed", () => {
+  // The dismiss `x` affordance closes the toast and reports
+  // `ToastDismissed` carrying the toast's own id, so the app can drop
+  // whatever record it kept of it (e.g. an auto-expire timer) instead of
+  // having to poll whether it is still showing.
   const app = new QuiApp(40, 20);
   const received: unknown[] = [];
   app.setHandler((event: unknown) => received.push(event));
@@ -302,8 +306,26 @@ test("toast dismiss click closes with no event", () => {
 
   click(app, row, col);
 
-  assert.deepEqual(received, []);
+  assert.deepEqual(received, [{ ToastDismissed: "toast:saved" }]);
   assert.ok(!app.screenContains("Saved"));
+});
+
+test("showOverlay toast with a short title widens past the title so a long body is not truncated", () => {
+  // A toast's box must not clamp to its title's own width when the body
+  // needs more room to read than that -- the box widens (and the body
+  // wraps inside it) so the body's tail stays reachable instead of being
+  // cut short at the title's width with an ellipsis.
+  const app = new QuiApp(40, 20);
+  app.showOverlay(
+    "toast",
+    {
+      id: "toast:t",
+      title: "Hi",
+      body: "a fairly long body that needs more than ten columns to read",
+    },
+    null,
+  );
+  assert.ok(app.screenContains("to read"), "the end of the body should be reachable");
 });
 
 test("dismissOverlay toast by id closes without input", () => {

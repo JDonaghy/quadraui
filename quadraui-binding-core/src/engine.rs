@@ -2654,7 +2654,10 @@ impl InteractionEngine {
                 match self.toast_layout(backend).hit_test(position.x, position.y) {
                     ToastHit::Dismiss(id) => {
                         self.dismiss_toast(id);
-                        return Some(Reaction::Redraw);
+                        return Some(
+                            Reaction::Redraw
+                                .merge(sink.dispatch(&UiEvent::ToastDismissed(id), None)),
+                        );
                     }
                     ToastHit::Action(action_id) => {
                         return Some(
