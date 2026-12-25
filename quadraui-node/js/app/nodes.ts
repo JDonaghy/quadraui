@@ -71,6 +71,7 @@ import type {
   StatusBarSegment,
   StyledText,
   TabBarSegment as TabBarSegmentDescriptor,
+  TabChrome as TabChromeDescriptor,
   TerminalCell as TerminalCellDescriptor,
   TerminalScrollbar as TerminalScrollbarDescriptor,
   TextDisplayLine as TextDisplayLineDescriptor,
@@ -505,9 +506,42 @@ export interface TabsOptions extends LayoutOptions {
    * the way `quadraui-py`'s `QuiAppActions.apply_tab_activated` does.
    */
   activeIndex?: number;
+  /**
+   * Index of the first visible tab when the strip overflows -- the wire's
+   * `LayoutTabsPayload.scroll_offset`. Omit it (the default, `0`) to let
+   * the strip's own layout correct a stale value toward whichever tab is
+   * active, the same `TabBar::fit_active_scroll_offset` behaviour the
+   * standalone `tab_bar` leaf gets.
+   */
+  scrollOffset?: number;
+  /**
+   * Index into `tabs` of the keyboard-focused tab, independent of
+   * {@link TabsOptions.activeIndex} -- the wire's
+   * `LayoutTabsPayload.focused_index`. Paints a focus-visible ring
+   * (reverse-video on TUI) on that tab via `TabChrome.focused_index`;
+   * never activates it. Omit it to paint no focus ring at all.
+   */
+  focusedIndex?: number;
+  /**
+   * Active-tab framing (e.g. a bracket frame) and the close-glyph
+   * separator -- the wire's `LayoutTabsPayload.chrome`, the same
+   * {@link TabChromeDescriptor} shape the standalone `tab_bar` leaf's own
+   * `chrome` field takes. Its own `focused_index` is accepted but ignored:
+   * {@link TabsOptions.focusedIndex} is this node's one way to request the
+   * focus ring.
+   */
+  chrome?: TabChromeDescriptor;
   rightSegments?: TabBarSegmentDescriptor[];
   activeAccent?: Color;
   compact?: boolean;
+  /**
+   * When `false`, suppresses every tab's close button (`×`/`●`) -- the
+   * wire's `LayoutTabsPayload.closable`, the same bar-wide switch
+   * {@link TabsOptions.closable} already writes (`show_tab_close` on the
+   * raw `TabBar` descriptor). A clearer name for that one switch; set
+   * either, not both -- `closable` wins if both are present.
+   */
+  showTabClose?: boolean;
   onClose?: (index: number) => void;
   onActivate?: (index: number) => void;
   /**
@@ -550,7 +584,11 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
   const {
     id = null,
     closable,
+    showTabClose,
     activeIndex,
+    scrollOffset,
+    focusedIndex,
+    chrome,
     rightSegments,
     activeAccent,
     compact,
@@ -576,8 +614,12 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
       return entry;
     });
     const payload: Record<string, unknown> = { id: nodeId, tabs: wiredTabs };
-    if (closable !== undefined) payload.closable = closable;
+    const showClose = closable ?? showTabClose;
+    if (showClose !== undefined) payload.closable = showClose;
     if (activeIndex !== undefined) payload.selected = activeIndex;
+    if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
+    if (focusedIndex !== undefined) payload.focused_index = focusedIndex;
+    if (chrome !== undefined) payload.chrome = chrome;
     if (rightSegments !== undefined) payload.right_segments = rightSegments;
     if (activeAccent !== undefined) payload.active_accent = activeAccent;
     if (compact !== undefined) payload.compact = compact;
