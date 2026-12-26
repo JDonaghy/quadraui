@@ -119,7 +119,13 @@ pub(crate) struct Pending {
 /// `VimEngine::handle_key`'s own `saturating_mul`/`saturating_add`) must
 /// still combine without panicking in a debug build or wrapping in a
 /// release one.
-fn combine_counts(a: Option<usize>, b: Option<usize>) -> usize {
+///
+/// `pub(crate)`: also [`crate::engine::VimEngine::submit_search_with_registers`]'s
+/// own combination of an operator's count with whatever motion count was
+/// still accumulating when a host took over a `/`/`?` prompt
+/// (`VimEngine::host_may_open_prompt`) instead of letting this module see
+/// the keypress at all.
+pub(crate) fn combine_counts(a: Option<usize>, b: Option<usize>) -> usize {
     a.unwrap_or(1).saturating_mul(b.unwrap_or(1))
 }
 

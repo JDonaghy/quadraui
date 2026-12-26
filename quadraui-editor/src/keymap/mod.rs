@@ -114,6 +114,50 @@ pub trait Keymap {
         let _ = keys;
     }
 
+    /// Whether the host may take `trigger` (`:`, `/` or `?`) over the
+    /// instant it's pressed — opening its own prompt widget instead of
+    /// handing the key to [`Self::handle_key`], which would otherwise
+    /// start this keymap's own key-by-key collection for it — and, once
+    /// the host's widget hands the finished line back, calling
+    /// [`Self::submit_prompt`] instead of replaying it key by key.
+    /// Letting the host own the prompt keeps any `d`/`y`/`c` operator
+    /// already pending (`d` before `/`/`?`) alive for [`Self::submit_prompt`]
+    /// to apply once the host submits. `false` by default: `VsCodeKeymap`'s
+    /// grammar has no `:`/`/`/`?` prompt of its own to hand off.
+    fn host_may_open_prompt(&self, trigger: char) -> bool {
+        let _ = trigger;
+        false
+    }
+
+    /// Submits a `:`/`/`/`?` prompt's finished text after the host took
+    /// `trigger` over via [`Self::host_may_open_prompt`] instead of
+    /// forwarding it to [`Self::handle_key`] — applying any `d`/`y`/`c`
+    /// operator that was still pending when the host did, the same way
+    /// typing the line straight through this keymap's own collection
+    /// would have. The default does nothing and returns no effects: a
+    /// keymap whose [`Self::host_may_open_prompt`] never returns `true`
+    /// is never asked for this.
+    fn submit_prompt(
+        &mut self,
+        trigger: char,
+        text: &str,
+        doc: &mut Document,
+        selections: &mut Selections,
+        registers: &mut dyn RegisterStore,
+    ) -> Vec<Effect> {
+        let _ = (trigger, text, doc, selections, registers);
+        Vec::new()
+    }
+
+    /// Drops whatever operator/count [`Self::host_may_open_prompt`] kept
+    /// alive for a prompt the host abandoned without submitting (`<Esc>`
+    /// on the host's own widget), instead of calling [`Self::submit_prompt`]
+    /// — the same clean cancel typing `<Esc>` into this keymap's own
+    /// prompt collection would give. The default does nothing: a keymap
+    /// whose [`Self::host_may_open_prompt`] never returns `true` has
+    /// nothing to drop.
+    fn cancel_prompt(&mut self) {}
+
     /// Delivers clipboard text back to this keymap out-of-band, in
     /// response to the [`Effect::ClipboardGet`] a prior [`Self::handle_key`]
     /// call returned. `registers` is the same shared store
@@ -442,6 +486,30 @@ impl Keymap for VimKeymap {
         self.engine.record_keys(keys);
     }
 
+    fn host_may_open_prompt(&self, trigger: char) -> bool {
+        self.engine.host_may_open_prompt(trigger)
+    }
+
+    fn submit_prompt(
+        &mut self,
+        trigger: char,
+        text: &str,
+        doc: &mut Document,
+        selections: &mut Selections,
+        mut registers: &mut dyn RegisterStore,
+    ) -> Vec<Effect> {
+        self.drive(selections, |engine, ctx| match trigger {
+            '/' => engine.submit_search_with_registers(doc, ctx, &mut registers, text, true, 1),
+            '?' => engine.submit_search_with_registers(doc, ctx, &mut registers, text, false, 1),
+            ':' => engine.submit_command_line(text),
+            _ => Vec::new(),
+        })
+    }
+
+    fn cancel_prompt(&mut self) {
+        self.engine.cancel_prompt();
+    }
+
     fn detach(&mut self) -> Vec<Effect> {
         self.engine.abandon_insert_session()
     }
@@ -686,6 +754,86 @@ mod tests {
         assert!(doc.can_undo());
         assert!(doc.undo());
         assert_eq!(doc.text(), "hi");
+    }
+
+    /// `d/baz<CR>`, but with the host taking `/` over the instant it's
+    /// pressed instead of letting `VimKeymap`'s own grammar collect the
+    /// pattern a key at a time — a minimal stand-in for a host with its
+    /// own `/`/`?`/`:` prompt widget: `d` still reaches `handle_key`
+    /// normally, `host_may_open_prompt('/')` tells the host it may take
+    /// the next key over, and the finished pattern reaches the keymap
+    /// through `submit_prompt` once the host's own widget collects it.
+    #[test]
+    fn vim_keymap_lets_a_host_owned_prompt_keep_a_pending_operator_alive() {
+        let mut doc = Document::from_text("foo bar baz", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut regs = Registers::new();
+        let mut keymap = VimKeymap::new(VimHostContext::default());
+
+        keymap.handle_key(
+            Key::Char('d'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert!(
+            keymap.host_may_open_prompt('/'),
+            "a host may take `/` over with `d` still pending"
+        );
+
+        let effects = keymap.submit_prompt('/', "baz", &mut doc, &mut sel, &mut regs);
+
+        assert_eq!(doc.text(), "baz");
+        assert_eq!(sel.primary().head, Pos::new(0, 0));
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::UndoGroupBegin)),
+            "expected the delete's own undo group: {effects:?}"
+        );
+        // The deleted text landed in the register store every other
+        // `Keymap` call shares, not some store private to the prompt.
+        assert_eq!(
+            regs.get_register('"'),
+            Some(("foo bar ".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn vim_keymap_cancel_prompt_drops_a_hosts_abandoned_operator() {
+        let mut doc = Document::from_text("foo bar baz", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut regs = Registers::new();
+        let mut keymap = VimKeymap::new(VimHostContext::default());
+
+        keymap.handle_key(
+            Key::Char('d'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert!(keymap.host_may_open_prompt('/'));
+        keymap.cancel_prompt();
+
+        // `d`'s operator is gone, so a plain `x` right after deletes just
+        // the character under the cursor instead of running as `d`'s
+        // motion.
+        keymap.handle_key(
+            Key::Char('x'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert_eq!(doc.text(), "oo bar baz");
+    }
+
+    #[test]
+    fn vscode_keymap_never_lets_a_host_own_its_prompt() {
+        let keymap = VsCodeKeymap::new(VsCodeHostContext::default());
+        for trigger in [':', '/', '?'] {
+            assert!(!keymap.host_may_open_prompt(trigger));
+        }
     }
 
     #[test]
