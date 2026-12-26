@@ -377,13 +377,16 @@ pub(crate) fn apply_linewise<B: TextBuffer, R: RegisterStore>(
     }
     engine.curswant = None;
     let text = text_of_lines(buf, start_line, end_line);
-    let col = engine.primary_pos().col;
+    // Vim keeps the display column, not the character column, across a
+    // linewise operator (`:h 'startofline'`) — same target `shift_lines`
+    // uses for `<`/`>`, captured before the edit so a tab-heavy source
+    // line's column still lines up on whatever line the cursor lands on.
+    let target_vcol = motion::display_col(buf, ctx, engine.primary_pos());
     match pending.op {
         Op::Yank => {
             let effects = register::record_yank(reg, pending.register, &text, true);
             let line = start_line.min(buf.line_count().saturating_sub(1));
-            let max_col = buf.line_len(line).saturating_sub(1);
-            engine.set_primary_cursor(Pos::new(line, col.min(max_col)));
+            engine.set_primary_cursor(motion::line_jump(buf, ctx, line, target_vcol));
             effects
         }
         Op::Delete => {
@@ -397,8 +400,7 @@ pub(crate) fn apply_linewise<B: TextBuffer, R: RegisterStore>(
             ));
             if delete_lines(buf, start_line, end_line).is_ok() {
                 let line = start_line.min(buf.line_count().saturating_sub(1));
-                let max_col = buf.line_len(line).saturating_sub(1);
-                engine.set_primary_cursor(Pos::new(line, col.min(max_col)));
+                engine.set_primary_cursor(motion::line_jump(buf, ctx, line, target_vcol));
             }
             effects.push(Effect::UndoGroupEnd);
             effects
@@ -1391,6 +1393,33 @@ mod tests {
         }
     }
 
+    /// `dd` lands the cursor on the display column the deleted line's
+    /// cursor was sitting on, not its raw character column — a tab on
+    /// the deleted line and none on the line it lands on makes the two
+    /// diverge (`:h 'startofline'`, off by Neovim's default).
+    #[test]
+    fn dd_keeps_the_display_column_not_the_character_column() {
+        let mut buf = RecordingBuffer {
+            inner: VecBuffer::from_text("\tabc\nabcdefghijkl"),
+            applied: Vec::new(),
+        };
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        // Char col 3 ('c'), display col 10 (one tab to col 8, plus "ab").
+        engine.set_primary_cursor(Pos::new(0, 3));
+        apply_doubled(
+            &mut engine,
+            &mut buf,
+            &HostContext::default(),
+            &mut reg,
+            pending(Op::Delete),
+            1,
+        );
+        assert_eq!(buf.inner.text(), "abcdefghijkl");
+        // Display col 10 on the remaining line, tab-free, is char col 10.
+        assert_eq!(engine.primary_pos(), Pos::new(0, 10));
+    }
+
     #[test]
     fn dw_deletes_one_word() {
         let mut buf = RecordingBuffer {
@@ -1425,6 +1454,29 @@ mod tests {
             buf.applied,
             vec![Edit::delete(Range::new(Pos::new(0, 0), Pos::new(0, 4)))]
         );
+    }
+
+    #[test]
+    fn c_brace_on_the_last_paragraph_takes_the_final_character() {
+        // The buffer's one paragraph has no trailing blank line to close
+        // it: `}` must still land past "c" so the whole line is taken,
+        // not just up to it.
+        let mut buf = RecordingBuffer {
+            inner: VecBuffer::from_text("abc"),
+            applied: Vec::new(),
+        };
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        engine.move_to(Pos::new(0, 0));
+        handle_operator_motion(
+            &mut engine,
+            &mut buf,
+            &HostContext::default(),
+            &mut reg,
+            pending(Op::Change),
+            Key::Char('}'),
+        );
+        assert_eq!(buf.inner.text(), "");
     }
 
     #[test]

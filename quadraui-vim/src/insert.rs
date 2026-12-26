@@ -206,6 +206,22 @@ pub(crate) fn enter_insert_at<B: TextBuffer>(
     begin_session(engine, target, SessionEntry::Insert(EntryKind::I), count)
 }
 
+/// Registers `indent` on `line` as the just-entered session's own
+/// [`InsertState::pending_autoindent`], for a caller (`cc`/`S`'s
+/// [`crate::operator_change::change_lines`]) that kept it itself rather
+/// than through [`insert_open_line`] — same cleanup `open_line`
+/// registers for `o`/`O`: `<Esc>` with nothing else typed removes it
+/// again (`:h 'autoindent'`). A no-op once `indent` is empty, or with no
+/// session open to register it against.
+pub(crate) fn remember_pending_autoindent(engine: &mut VimEngine, line: usize, indent: String) {
+    if indent.is_empty() {
+        return;
+    }
+    if let Some(state) = engine.insert.as_mut() {
+        state.pending_autoindent = Some((line, indent));
+    }
+}
+
 /// `R` with `count`.
 pub(crate) fn enter_replace<B: TextBuffer>(
     engine: &mut VimEngine,

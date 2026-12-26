@@ -331,6 +331,22 @@ impl Editor {
     /// around themselves instead: Vim's own `u`/`Ctrl-R` during a replay
     /// syncs the changes made so far, undoes/redoes them, and lets the
     /// replay keep accumulating a fresh block afterward.
+    ///
+    /// [`Self::finish_edit_for_view`]'s own clamp normally runs *before*
+    /// [`Self::apply_effects`], same order [`Self::edit_document`] uses —
+    /// but an `Effect::Undo`/`Effect::Redo` in `effects` hasn't restored
+    /// the document yet at that point (unlike `edit_document`'s `f`,
+    /// which already has, by the time its own `finish_edit` call runs):
+    /// the keymap already computed where its *own* cursor belongs once
+    /// the restored snapshot lands (`quadraui_vim::VimEngine`'s own
+    /// undo/redo cursor stacks), but a clamp against the still-unrestored
+    /// buffer right now would cut that back down to size regardless, and
+    /// `apply_effects`'s own clamp afterward could only ever shrink it
+    /// further, never recover it. Deferring the call until after
+    /// `apply_effects` has actually restored the snapshot avoids that —
+    /// `edits` is empty either way (`Document::undo`/`Document::redo`
+    /// make none), so nothing here skips the shifting this call also
+    /// does for every *other* view on the same document.
     fn drive_view_keymap(
         &mut self,
         host: &mut dyn EditorHost,
@@ -347,8 +363,16 @@ impl Editor {
             }
             effects
         });
-        self.finish_edit_for_view(view);
+        let restores_a_snapshot = effects
+            .iter()
+            .any(|e| matches!(e, Effect::Undo { .. } | Effect::Redo { .. }));
+        if !restores_a_snapshot {
+            self.finish_edit_for_view(view);
+        }
         let unhandled = self.apply_effects(host, view, effects);
+        if restores_a_snapshot {
+            self.finish_edit_for_view(view);
+        }
         if !self.has_pending_replay(view) {
             self.close_replay_group(view);
         }

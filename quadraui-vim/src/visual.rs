@@ -250,7 +250,11 @@ pub(crate) fn reselect<B: TextBuffer + ?Sized>(engine: &mut VimEngine, buf: &B) 
 
 /// The active selection's size as `:h visual-repeat` reapplies it —
 /// `None` outside Visual mode.
-fn current_extent(engine: &VimEngine) -> Option<VisualExtent> {
+fn current_extent<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    engine: &VimEngine,
+) -> Option<VisualExtent> {
     let Mode::Visual(kind) = engine.mode else {
         return None;
     };
@@ -261,7 +265,7 @@ fn current_extent(engine: &VimEngine) -> Option<VisualExtent> {
         VisualKind::Char => hi.col + 1,
         VisualKind::Line => 0,
         VisualKind::Block => {
-            let (_, _, left, right) = block_bounds(engine);
+            let (_, _, left, right) = block_bounds(buf, ctx, engine);
             right - left
         }
     };
@@ -303,14 +307,42 @@ pub(crate) fn select_extent<B: TextBuffer + ?Sized>(
 // Block-mode row spans.
 // ---------------------------------------------------------------------
 
-/// The current block selection's row range and column bounds (`right`
-/// exclusive), before clamping any one row to its own length.
-fn block_bounds(engine: &VimEngine) -> (usize, usize, usize, usize) {
+/// The current block selection's row range and left/right *display*
+/// columns (`right` exclusive) — `:h blockwise-visual`: a block selects
+/// by screen column, not character index, so a tab on one row shifts
+/// which characters of *another* row fall inside it. [`block_bounds`]
+/// and [`block_rows`] each translate these back into character columns,
+/// per row, with [`motion::col_for_display_col`].
+fn block_vcols<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    engine: &VimEngine,
+) -> (usize, usize, usize, usize) {
     let sel = *engine.selections.primary();
     let top = sel.anchor.line.min(sel.head.line);
     let bottom = sel.anchor.line.max(sel.head.line);
-    let left = sel.anchor.col.min(sel.head.col);
-    let right = sel.anchor.col.max(sel.head.col) + 1;
+    let anchor_vcol = motion::display_col(buf, ctx, sel.anchor);
+    let head_vcol = motion::display_col(buf, ctx, sel.head);
+    let left = anchor_vcol.min(head_vcol);
+    let right = anchor_vcol.max(head_vcol) + 1;
+    (top, bottom, left, right)
+}
+
+/// [`block_vcols`]'s bounds translated onto the selection's own top
+/// row, in character columns — what every caller that lands the cursor
+/// or measures the block's own width (for `.`'s [`VisualExtent`]) wants:
+/// the character the block's left/right display column falls on for
+/// that one row. [`block_rows`] does its own per-row translation
+/// instead, since a tab on a different row shifts where the same
+/// display column lands.
+fn block_bounds<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    engine: &VimEngine,
+) -> (usize, usize, usize, usize) {
+    let (top, bottom, left_vcol, right_vcol) = block_vcols(buf, ctx, engine);
+    let left = motion::col_for_display_col(buf, ctx, top, left_vcol);
+    let right = motion::col_for_display_col(buf, ctx, top, right_vcol.saturating_sub(1)) + 1;
     (top, bottom, left, right)
 }
 
@@ -324,14 +356,35 @@ fn block_ragged(engine: &VimEngine) -> bool {
 /// One `(line, left, right)` span per row of the current block selection,
 /// `right` exclusive and clamped to that row's own length — `left` beyond
 /// a short row's length leaves `left == right`, an empty span callers skip.
-fn block_rows<B: TextBuffer + ?Sized>(buf: &B, engine: &VimEngine) -> Vec<(usize, usize, usize)> {
-    let (top, bottom, left, right) = block_bounds(engine);
+/// Each row maps [`block_vcols`]'s shared display-column bounds back onto
+/// *its own* characters, so a tab elsewhere in the block doesn't shift a
+/// tab-free row's own columns (`:h blockwise-visual`).
+fn block_rows<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    engine: &VimEngine,
+) -> Vec<(usize, usize, usize)> {
+    let (top, bottom, left_vcol, right_vcol) = block_vcols(buf, ctx, engine);
     let ragged = block_ragged(engine);
     (top..=bottom)
         .map(|line| {
             let len = buf.line_len(line);
-            let l = left.min(len);
-            let r = if ragged { len } else { right.min(len) };
+            // The row's own total display width (one past its last used
+            // cell) — a bound at or past this means the row has nothing
+            // at that display column at all, not "clamp to its last
+            // character" ([`motion::col_for_display_col`]'s own
+            // Normal-mode-cursor clamp, wrong for a selection edge).
+            let total_vcol = motion::display_col(buf, ctx, Pos::new(line, len));
+            let l = if left_vcol >= total_vcol {
+                len
+            } else {
+                motion::col_for_display_col(buf, ctx, line, left_vcol)
+            };
+            let r = if ragged || right_vcol.saturating_sub(1) >= total_vcol {
+                len
+            } else {
+                motion::col_for_display_col(buf, ctx, line, right_vcol.saturating_sub(1)) + 1
+            };
             (line, l, r.max(l))
         })
         .collect()
@@ -410,7 +463,7 @@ pub(crate) fn handle_visual_key<B: TextBuffer, R: RegisterStore>(
     mods: Modifiers,
 ) -> Vec<Effect> {
     let before = engine.mode;
-    let extent = current_extent(engine);
+    let extent = current_extent(buf, ctx, engine);
     if engine.visual_pending == Pending::None && engine.pending_search.is_none() {
         repeat::note_visual_command_start(engine);
     }
@@ -513,7 +566,7 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
             if crate::engine::is_unbound_chord(&key, mods) {
                 return Vec::new();
             }
-            return apply_replace(engine, buf, key);
+            return apply_replace(engine, buf, ctx, key);
         }
         Pending::JumpMark(exact) => {
             if crate::engine::is_unbound_chord(&key, mods) {
@@ -692,7 +745,7 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
             None => engine.command_failed = true,
         },
         Key::Char(c @ ('{' | '}')) => match motion::paragraph(buf, pos, count, c == '}') {
-            Some(to) => engine.move_to(to),
+            Some(to) => engine.move_to(operator::clamp_cursor_col(buf, to)),
             None => engine.command_failed = true,
         },
         Key::Char('G') => {
@@ -780,7 +833,7 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         Key::Char('I') => return block_insert(engine, buf, ctx, false, count),
         Key::Char('A') => return block_insert(engine, buf, ctx, true, count),
         Key::Char('p') | Key::Char('P') => {
-            return paste_over_selection(engine, buf, reg, named_register)
+            return paste_over_selection(engine, buf, ctx, reg, named_register)
         }
         _ => {}
     }
@@ -1073,7 +1126,12 @@ fn join_selection<B: TextBuffer>(
 /// `r{char}`/`r<CR>`: replaces every selected character with `char`
 /// (`<CR>` — a literal carriage return for charwise/linewise, `:h r<CR>`'s
 /// "really special" case), never crossing an actual line break.
-fn apply_replace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, key: Key) -> Vec<Effect> {
+fn apply_replace<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    key: Key,
+) -> Vec<Effect> {
     let kind = match engine.mode {
         Mode::Visual(kind) => kind,
         _ => return Vec::new(),
@@ -1089,8 +1147,8 @@ fn apply_replace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, key: Key) -
 
     let mut effects = vec![Effect::UndoGroupBegin];
     let landing = if kind == VisualKind::Block {
-        let rows = block_rows(buf, engine);
-        let (top, _, left, _) = block_bounds(engine);
+        let rows = block_rows(buf, ctx, engine);
+        let (top, _, left, _) = block_bounds(buf, ctx, engine);
         // Bottom-to-top: a `<CR>` split inserts a line below its own row,
         // shifting every *later* row's line number down by one — working
         // from the end keeps every not-yet-processed row's own index valid.
@@ -1169,6 +1227,7 @@ fn apply_replace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, key: Key) -
 fn paste_over_selection<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
+    ctx: &HostContext,
     reg: &mut R,
     register: Option<char>,
 ) -> Vec<Effect> {
@@ -1177,18 +1236,20 @@ fn paste_over_selection<B: TextBuffer, R: RegisterStore>(
         _ => return Vec::new(),
     };
     let name = register.unwrap_or(crate::register::UNNAMED);
-    let Some((paste_text, paste_shape)) =
+    // `:h v_p`: pasting an empty (or unreadable) register over a
+    // selection still deletes it — Vim's own put of zero characters,
+    // not a no-op the way a *Normal*-mode `p` from an empty register is
+    // (nothing to put, nothing to replace either).
+    let (paste_text, paste_shape) =
         crate::register::read_shaped(reg, name, &engine.last_inserted_text)
-    else {
-        return Vec::new();
-    };
+            .unwrap_or_else(|| (String::new(), register::Shape::Char));
     let paste_linewise = paste_shape == register::Shape::Line;
 
     exit_for_operator(engine);
     let mut effects = vec![Effect::UndoGroupBegin];
     let (deleted, start) = if kind == VisualKind::Block {
-        let rows = block_rows(buf, engine);
-        let (top, _, left, _) = block_bounds(engine);
+        let rows = block_rows(buf, ctx, engine);
+        let (top, _, left, _) = block_bounds(buf, ctx, engine);
         let mut text = String::new();
         for (i, (line, l, r)) in rows.iter().enumerate() {
             if i > 0 {
@@ -1235,7 +1296,15 @@ fn paste_over_selection<B: TextBuffer, R: RegisterStore>(
     ));
 
     engine.curswant = None;
-    if paste_shape == register::Shape::Block && kind != VisualKind::Line {
+    if paste_text.is_empty() {
+        // Nothing to put back — the delete above already did the whole
+        // job, land where a plain Visual `d` would.
+        engine.set_primary_cursor(if kind == VisualKind::Line {
+            motion::first_non_blank(buf, start.line)
+        } else {
+            operator::clamp_cursor_col(buf, start)
+        });
+    } else if paste_shape == register::Shape::Block && kind != VisualKind::Line {
         // `:h v_p`: a blockwise register over a charwise/blockwise
         // selection puts back as a block, its top-left corner where the
         // selection started. Over a linewise selection it falls through
@@ -1311,7 +1380,7 @@ fn block_insert<B: TextBuffer>(
         // linewise Visual have no binding for them.
         return Vec::new();
     }
-    let (top, bottom, left, right) = block_bounds(engine);
+    let (top, bottom, left, right) = block_bounds(buf, ctx, engine);
     let ragged = block_ragged(engine);
     let mut targets = Vec::new();
     for line in top..=bottom {
@@ -1442,7 +1511,7 @@ fn block_operator<B: TextBuffer, R: RegisterStore>(
         Op::HostIndent => {
             // `=` is host-owned reindentation, always linewise — a column
             // doesn't mean anything to a syntax-aware indenter.
-            let (top, bottom, _, _) = block_bounds(engine);
+            let (top, bottom, _, _) = block_bounds(buf, ctx, engine);
             exit_for_operator(engine);
             let pending = operator::Pending {
                 op,
@@ -1457,7 +1526,7 @@ fn block_operator<B: TextBuffer, R: RegisterStore>(
             // own left column* — `>` inserts one `'shiftwidth'` there, `<`
             // removes up to one `'shiftwidth'` of literal whitespace
             // starting there, stopping at the first non-blank.
-            let (top, bottom, left, _) = block_bounds(engine);
+            let (top, bottom, left, _) = block_bounds(buf, ctx, engine);
             exit_for_operator(engine);
             let mut effects = vec![Effect::UndoGroupBegin];
             if op == Op::ShiftRight {
@@ -1473,8 +1542,8 @@ fn block_operator<B: TextBuffer, R: RegisterStore>(
         _ => {}
     }
 
-    let rows = block_rows(buf, engine);
-    let (top, _, left, _) = block_bounds(engine);
+    let rows = block_rows(buf, ctx, engine);
+    let (top, _, left, _) = block_bounds(buf, ctx, engine);
     exit_for_operator(engine);
     let mut text = String::new();
     for (i, (line, l, r)) in rows.iter().enumerate() {
@@ -1621,13 +1690,13 @@ fn addsub_selection<B: TextBuffer>(
     // (`:h v_CTRL-A`), not wherever the last row's own edit left it —
     // Block's start is its top-left corner, Char/Line's is `lo`.
     let start_pos = if kind == VisualKind::Block {
-        let (top, _, left, _) = block_bounds(engine);
+        let (top, _, left, _) = block_bounds(buf, ctx, engine);
         Pos::new(top, left)
     } else {
         bounds(engine).0
     };
     let rows: Vec<(usize, usize, usize)> = if kind == VisualKind::Block {
-        block_rows(buf, engine)
+        block_rows(buf, ctx, engine)
     } else {
         let (lo, hi) = bounds(engine);
         (lo.line..=hi.line)
@@ -1830,6 +1899,48 @@ mod tests {
         assert_eq!(buf.text(), "ab\ncd\nxay\n c");
         assert_eq!(engine.primary_pos(), Pos::new(2, 1));
         assert_eq!(history.undo().as_deref(), Some("ab\ncd\nxy"));
+    }
+
+    #[test]
+    fn v_p_with_an_empty_register_still_deletes_the_selection() {
+        // `:h v_p` with nothing in the unnamed register: a no-op `p`
+        // would leave the selection untouched, but Vim still carries out
+        // the delete half of the put.
+        let mut buf = VecBuffer::from_text("foo bar baz");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.move_to(Pos::new(0, 4));
+        for c in "vp".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "foo ar baz");
+        assert_eq!(engine.primary_pos(), Pos::new(0, 4));
+
+        let mut buf = VecBuffer::from_text("foo bar baz");
+        let mut engine = VimEngine::new();
+        for c in "Vp".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "");
+    }
+
+    #[test]
+    fn blockwise_delete_uses_display_columns_not_character_columns() {
+        // `:h blockwise-visual`: a tab on one row shifts which characters
+        // of another, tab-free row the same display columns cover —
+        // started on `b` (display column 8) and widened one column right
+        // by `l`, the two display columns 8..9 land on `bc` where row 0's
+        // tab pushes everything right, but on `op` (columns 8..9 of its
+        // own, tab-free text) on row 1 — not the character columns 2..3
+        // `b`/`c` themselves sit at.
+        let mut buf = VecBuffer::from_text("a\tbcdef\nghijklmnop");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.move_to(Pos::new(0, 2));
+        for (k, mods) in [ctrl('v'), key('j'), key('l'), key('d')] {
+            engine.handle_key_mod(&mut buf, &ctx, k, mods);
+        }
+        assert_eq!(buf.text(), "a\tdef\nghijklmn");
     }
 
     #[test]

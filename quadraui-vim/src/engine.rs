@@ -663,6 +663,28 @@ pub struct VimEngine {
     /// apart, later, from one recorded while it held a different one —
     /// see [`crate::marks`]'s own module doc.
     pub(crate) document_id: Option<String>,
+    /// Where the cursor sat right before each still-undoable change —
+    /// pushed in [`Self::dispatch_key`] whenever a key's own effects open
+    /// a fresh undo step ([`quadraui_text::Effect::UndoGroupBegin`]),
+    /// popped by `u`/`U` so the cursor lands back where Vim's own `u`
+    /// puts it (where it was *before* the change), not at the edit's own
+    /// `` `[ `` mark (`:h undo-redo`). Each pop is pushed onto
+    /// [`Self::redo_cursor_stack`] so `Ctrl-R` can return the favour.
+    pub(crate) undo_cursor_stack: Vec<Pos>,
+    /// [`Self::undo_cursor_stack`]'s mirror for `Ctrl-R`: where the
+    /// cursor sat right before each `u`/`U` that popped it, so redoing
+    /// that change lands the cursor back where it was when the undo ran.
+    pub(crate) redo_cursor_stack: Vec<Pos>,
+    /// Where the cursor sat the last time [`Self::dispatch_key`] found
+    /// the engine neutral ([`repeat::is_neutral`]) — refreshed right
+    /// before every key that's free to start a brand new command, kept
+    /// as-is through every key that only continues one already in
+    /// progress (a Visual selection's own motion, an operator's
+    /// argument, an Insert session's typing, …). What
+    /// [`Self::undo_cursor_stack`] records a step against, since the key
+    /// that actually opens the step is often not the first one the user
+    /// typed for it.
+    pub(crate) cmd_start_pos: Pos,
 }
 
 /// A Normal-mode command prefix waiting for the key that completes it.
@@ -835,6 +857,9 @@ impl VimEngine {
             normal_key_log: Vec::new(),
             last_outcome: KeyOutcome::Consumed,
             document_id: None,
+            undo_cursor_stack: Vec::new(),
+            redo_cursor_stack: Vec::new(),
+            cmd_start_pos: Pos::default(),
         }
     }
 
@@ -895,6 +920,9 @@ impl VimEngine {
             normal_key_log: Vec::new(),
             last_outcome: KeyOutcome::Consumed,
             document_id: None,
+            undo_cursor_stack: Vec::new(),
+            redo_cursor_stack: Vec::new(),
+            cmd_start_pos: start,
         }
     }
 
@@ -1261,6 +1289,9 @@ impl VimEngine {
         // this back after each replayed keystroke to flush the rest of the
         // replay the same way Vim's own bell-on-failure does.
         self.command_failed = false;
+        // Where the cursor sits right now — feeds `Self::cmd_start_pos`
+        // below if this key turns out to start a fresh command.
+        let pos_before_this_key = self.primary_pos();
         // Captured *before* dispatch, so the `q`/register-name pair that
         // starts a fresh recording (recording is still `None` for both)
         // and the `q` that stops one (dispatch below clears it before
@@ -1300,6 +1331,16 @@ impl VimEngine {
             return Vec::new();
         }
         let dot_was_neutral = repeat::is_neutral(self);
+        if dot_was_neutral {
+            // This key is free to start a brand new logical command (no
+            // operator/count/Visual selection/Insert session already in
+            // progress) — remember where the cursor sat right now, for
+            // `Self::undo_cursor_stack` below to credit to whichever key
+            // in this command (possibly several keys later: a Visual
+            // selection's own motions, an operator's `f`/`/` argument, …)
+            // actually ends up opening the undo step.
+            self.cmd_start_pos = pos_before_this_key;
+        }
         // Vim's own redraw-before-every-command: keeps `scroll_top`
         // minimally in view of the cursor before this key does anything,
         // the same way a plain cursor motion (`j`, `G`, …) in real Vim
@@ -1347,6 +1388,73 @@ impl VimEngine {
             self.last_outcome = KeyOutcome::Pending;
         }
         effects.extend(self.finish_edit_batch(buf, &applied, was_insert_like));
+        // This key's own effects just opened a fresh undo step (an
+        // operator, a put, an Insert session's first edit, …) — record
+        // where the cursor was right as that step opened, for `u`/`U` to
+        // land back on (see `Self::undo_cursor_stack`'s own doc
+        // comment). Which position that is depends on *why* the step
+        // opened, since the cursor can legitimately have moved for
+        // reasons that aren't part of the undone change itself:
+        //
+        // - Just opened Insert/Replace (`i`/`a`/`A`/`o`/`cw`, …): the
+        //   splice point [`Self::insert_session_open`] already tracks
+        //   for `` `[ `` — `A` lands the cursor at the end of the line
+        //   *before* the undo group opens, so a bare "before this key"
+        //   snapshot would miss it, same reasoning `finish_edit_batch`'s
+        //   own doc comment gives for `` `[ ``.
+        // - A fresh `Effect::UndoGroupEnd` immediately followed by a new
+        //   `Effect::UndoGroupBegin` (an Insert session's own
+        //   [`insert::break_session`], an arrow key splitting it into a
+        //   fresh step): the cursor *after* this key's own motion, since
+        //   the arrow key that triggered the split is itself the thing
+        //   that moves the cursor to where the fresh step's own edits
+        //   start from.
+        // - Anything else — a bare `Begin` with no preceding `End`, an
+        //   operator or a Visual change: [`Self::cmd_start_pos`], not
+        //   this key's own `pos_before_this_key` — a Visual selection's
+        //   own motion (`vjc`) or an operator's argument (`d/pat<CR>`)
+        //   can move the cursor several keys before the one that
+        //   actually opens the step.
+        // - This key's own `UndoGroupEnd` just *closed* an Insert/Replace
+        //   session (`was_insert_like && !is_insert_like`): any further
+        //   `Begin` in these same effects is a continuation of that same
+        //   session rather than a fresh logical command — blockwise
+        //   Visual `I`/`A`'s [`visual::replay_block_insert`] reopens a
+        //   group on the very same key that closes the first row's own
+        //   session, to paint the typed text onto the other rows. The
+        //   first row's session already pushed the right target; a
+        //   second push here would only shadow it with the stale
+        //   position from before the whole session began.
+        let is_insert_like = matches!(self.mode, Mode::Insert | Mode::Replace);
+        let just_opened_insert = !was_insert_like && is_insert_like;
+        let just_closed_insert = was_insert_like && !is_insert_like;
+        let split_mid_session = effects.windows(2).any(|w| {
+            matches!(w[0], Effect::UndoGroupEnd) && matches!(w[1], Effect::UndoGroupBegin)
+        });
+        if !just_closed_insert {
+            for _ in effects
+                .iter()
+                .filter(|e| matches!(e, Effect::UndoGroupBegin))
+            {
+                let target = if just_opened_insert {
+                    self.insert_session_open.unwrap_or(pos_before_this_key)
+                } else if split_mid_session {
+                    // The arrow key that split the session is the one
+                    // moving the cursor here, so the fresh step's own
+                    // splice point is wherever it landed, not wherever
+                    // it started from.
+                    self.primary_pos()
+                } else {
+                    self.cmd_start_pos
+                };
+                self.undo_cursor_stack.push(target);
+                // A fresh change past this point is a new branch: the old
+                // redo future (if any) is no longer where `Ctrl-R` would
+                // land, same as it stops being `:h redo`-able once a new
+                // change is made.
+                self.redo_cursor_stack.clear();
+            }
+        }
         // Folds this keystroke into the in-progress dot-repeat candidate
         // (`crate::repeat::record_keystroke`'s own doc comment) — after
         // everything above, so a keystroke that opens or closes an Insert
@@ -2115,8 +2223,21 @@ impl VimEngine {
                 Key::Char('o') => return self.jump_list_navigate(buf, count, false),
                 Key::Char('i') => return self.jump_list_navigate(buf, count, true),
                 Key::Char('r') => {
-                    if let Some(open) = self.marks.get('[') {
-                        self.set_primary_cursor(open);
+                    // `Self::undo_cursor_stack`'s own doc comment: undoes
+                    // `u`/`U`'s own cursor landing, one popped
+                    // `redo_cursor_stack` entry per step redone.
+                    let mut current = self.primary_pos();
+                    let mut target = None;
+                    for _ in 0..count.max(1) {
+                        let Some(before) = self.redo_cursor_stack.pop() else {
+                            break;
+                        };
+                        self.undo_cursor_stack.push(current);
+                        current = before;
+                        target = Some(before);
+                    }
+                    if let Some(pos) = target.or_else(|| self.marks.get('[')) {
+                        self.set_primary_cursor(pos);
                     }
                     return vec![Effect::Redo { count }];
                 }
@@ -2267,7 +2388,7 @@ impl VimEngine {
             Key::Char(c @ ('{' | '}')) => match motion::paragraph(buf, pos, count, c == '}') {
                 Some(to) => {
                     self.record_jump(pos, to.line);
-                    self.move_to(to);
+                    self.move_to(crate::operator::clamp_cursor_col(buf, to));
                 }
                 None => self.command_failed = true,
             },
@@ -2283,16 +2404,30 @@ impl VimEngine {
             Key::Char('M') => self.motion_m(buf, ctx),
             Key::Char('L') => self.motion_l(buf, ctx, count),
             Key::Char('u' | 'U') => {
-                // The cursor lands on the start of whatever edit is about
-                // to be undone — this crate's own `` `[ `` mark, set by
-                // every edit this engine makes — exactly as Vim's own `u`
-                // does; the host's generic `Effect::Undo`/`Redo` handling
-                // then clamps it into whatever bounds the restored buffer
-                // actually has. `U` is treated as a plain `u` here rather
-                // than Vim's real per-line undo-and-redo toggle, which
-                // needs undo storage this crate doesn't own.
-                if let Some(open) = self.marks.get('[') {
-                    self.set_primary_cursor(open);
+                // The cursor lands back where it was *before* the change
+                // being undone, same as Vim's own `u` (`:h undo-redo`) —
+                // `Self::undo_cursor_stack`'s own doc comment. `count`
+                // undoes that many steps in one go, so only the oldest
+                // step's pre-change position in this batch is the one
+                // that ends up landing; each one popped is pushed onto
+                // `Self::redo_cursor_stack` so `Ctrl-R` can return here.
+                //
+                // A step this engine never saw open (edited by the host
+                // directly, or from before this engine's own session
+                // started) falls back to this crate's own `` `[ `` mark,
+                // clamped by the host's generic `Effect::Undo` handling.
+                let mut current = self.primary_pos();
+                let mut target = None;
+                for _ in 0..count.max(1) {
+                    let Some(before) = self.undo_cursor_stack.pop() else {
+                        break;
+                    };
+                    self.redo_cursor_stack.push(current);
+                    current = before;
+                    target = Some(before);
+                }
+                if let Some(pos) = target.or_else(|| self.marks.get('[')) {
+                    self.set_primary_cursor(pos);
                 }
                 return vec![Effect::Undo { count }];
             }
@@ -3880,6 +4015,37 @@ four five",
         assert_eq!(ends, 1, "expected exactly one UndoGroupEnd: {effects:?}");
         assert_eq!(buf.text(), "hi baz");
         assert_eq!(engine.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn ddu_restores_the_cursor_to_where_it_was_before_dd_not_column_0() {
+        // Vim's own `u` (`:h undo-redo`): the cursor returns to wherever
+        // it sat before the undone change, not the start of the deleted
+        // line (`` `[ ``) — confirmed against Neovim via vimfuzz.
+        let mut buf = VecBuffer::from_text("the quick brown fox jumps over the lazy dog");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.move_to(Pos::new(0, 10));
+        for c in "dd".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "");
+        engine.handle_key(&mut buf, &ctx, Key::Char('u'));
+        assert_eq!(engine.primary_pos(), Pos::new(0, 10));
+    }
+
+    #[test]
+    fn ddu_on_the_last_of_several_lines_restores_the_original_line_too() {
+        let mut buf = VecBuffer::from_text("one\ntwo\nthree");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.move_to(Pos::new(2, 0));
+        for c in "dd".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "one\ntwo");
+        engine.handle_key(&mut buf, &ctx, Key::Char('u'));
+        assert_eq!(engine.primary_pos(), Pos::new(2, 0));
     }
 
     #[test]

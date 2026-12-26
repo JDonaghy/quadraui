@@ -896,9 +896,18 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("undo", "undo:U"),
     ("undo", "undo:UU"),
     // `Ctrl-G u` (start a new undo-able change without leaving Insert
-    // mode) and a cursor key breaking the current Insert session's undo
-    // in two — neither is a key this crate's Insert-mode grammar binds.
+    // mode) isn't a key this crate's Insert-mode grammar binds.
     ("undo", "undo:C-g u splits"),
+    // An arrow key mid-Insert does split the session into two engine-level
+    // `Effect::UndoGroupBegin`/`End` groups (`insert::break_session`), but
+    // `drive_key_through_history`'s own outer wrap — the same one
+    // `Editor::drive_view_keymap`'s `open_replay_group`/`close_replay_group`
+    // give every key in a real host — opens *before* the key runs and
+    // closes *after*, so the split's own `End` only brings its nesting
+    // depth back to the outer wrap's floor, never to zero: the two groups
+    // commit as one. Un-deferring this needs the outer wrap itself to stop
+    // nesting around a group that's still open from an *earlier* key,
+    // which is a shared `quadraui-editor` mechanism outside this crate.
     ("undo", "undo:arrow breaks undo"),
     // `:%s` actually substituting — this crate forwards `:`-command text
     // verbatim as `Effect::HostCommand` rather than running an ex layer
