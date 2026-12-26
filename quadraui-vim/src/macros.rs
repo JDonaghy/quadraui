@@ -111,6 +111,20 @@ pub(crate) struct Recording {
     text: String,
 }
 
+impl Recording {
+    /// The register name a host's own "recording @a"/"recording @A"
+    /// indicator shows — uppercase when this recording is appending
+    /// (`q{A-Z}`), lowercase (this struct's own [`Self::register`])
+    /// otherwise, the same spelling the user typed after `q`.
+    pub(crate) fn display_name(&self) -> char {
+        if self.append {
+            self.register.to_ascii_uppercase()
+        } else {
+            self.register
+        }
+    }
+}
+
 /// Starts recording into `name` (`:h q`'s `{0-9a-zA-Z}`) — called once
 /// [`VimEngine::handle_normal_key`]'s `Pending::MacroRecord` arm has the
 /// register-name key. Does nothing for a name outside that set.
