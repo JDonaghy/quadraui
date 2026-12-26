@@ -35,6 +35,7 @@ use quadraui_text::{Edit, EditError, Effect, Key, Pos, Range, RegisterStore, Tex
 use crate::engine::{HostContext, VimEngine};
 use crate::motion::{self, FindKind};
 use crate::register::{self, Shape};
+use crate::scroll;
 
 /// Every charwise/linewise operator this crate implements, each combined
 /// with a motion through the same dispatch ([`handle_operator_motion`] and
@@ -436,6 +437,10 @@ pub(crate) fn apply_linewise<B: TextBuffer, R: RegisterStore>(
 /// from the cursor. Vim aborts the whole command (touching nothing) when
 /// the cursor is already on the last line and `count` asks for more lines
 /// below it than exist; otherwise it clamps to however many lines remain.
+/// [`scroll::fold_widen`] then grows that span to cover any closed fold
+/// its first/last line sits inside (`:h fold-behavior`): `dd` on a closed
+/// fold's header takes the fold's whole hidden body, not just the one
+/// line the fold shows.
 fn apply_doubled<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -450,6 +455,7 @@ fn apply_doubled<B: TextBuffer, R: RegisterStore>(
         return Vec::new();
     }
     let end = (line + count.saturating_sub(1)).min(last);
+    let (line, end) = scroll::fold_widen(ctx, line, end);
     apply_linewise(engine, buf, ctx, reg, pending, line, end)
 }
 
@@ -1465,6 +1471,46 @@ mod tests {
             false,
         );
         assert_eq!(buf.text(), "a\na\nb");
+    }
+
+    /// A stateful [`HostHooks`] impl reporting a single, fixed fold —
+    /// the kind of per-call-site state (a view's own fold list) a bare
+    /// `fn` pointer has no way to capture.
+    #[derive(Debug)]
+    struct FixedFold(Range);
+
+    impl crate::engine::HostHooks for FixedFold {
+        fn fold_query(&self, pos: Pos) -> Option<Range> {
+            (pos.line >= self.0.start.line && pos.line <= self.0.end.line).then_some(self.0)
+        }
+    }
+
+    #[test]
+    fn dd_on_a_closed_fold_from_a_stateful_host_deletes_every_line() {
+        let fold = Range::new(Pos::new(1, 0), Pos::new(3, 0));
+        let ctx = HostContext {
+            hooks: Some(std::rc::Rc::new(FixedFold(fold))),
+            ..HostContext::default()
+        };
+        let mut buf = VecBuffer::from_text("one\ntwo\nthree\nfour\nfive");
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        engine.move_to(Pos::new(1, 0));
+        apply_doubled(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut reg,
+            pending(Op::Delete),
+            1,
+        );
+        // The fold spans lines 1..=3 ("two"/"three"/"four"); `dd` on its
+        // header takes the whole hidden span, leaving only "one"/"five".
+        assert_eq!(buf.text(), "one\nfive");
+        assert_eq!(
+            reg.get_register('"'),
+            Some(("two\nthree\nfour\n".to_string(), true))
+        );
     }
 
     #[test]

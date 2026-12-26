@@ -39,6 +39,7 @@
 //! key, the same way Vim's own redraw does.
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use quadraui_text::{
     Edit, Effect, Key, KeyOutcome, Modifiers, NamedKey, Pos, Range, RegisterStore, Selection,
@@ -126,10 +127,52 @@ enum ZLanding {
 
 /// A host-supplied query for the fold (if any) containing `pos`, returned
 /// as the fold's buffer range. A plain function pointer rather than a
-/// closure: every field on [`HostContext`] stays `Clone`/`PartialEq`/
-/// `Debug` without hand-written impls, and a fold query has no need to
-/// capture per-call state beyond what `pos` already carries.
+/// closure: every field on [`HostContext`] stays `Clone`/`Debug` without
+/// hand-written impls, and a fold query has no need to capture per-call
+/// state beyond what `pos` already carries.
+///
+/// Deprecated in favor of [`HostHooks::fold_query`] — see
+/// [`HostContext::fold_query`].
+#[deprecated(
+    since = "0.1.4",
+    note = "use `HostContext::hooks` (`HostHooks::fold_query`) instead — it can capture a host's own view/fold state, where a bare `fn` pointer can only read `pos`"
+)]
 pub type FoldQuery = fn(Pos) -> Option<Range>;
+
+/// Host hooks for `fold_query`/`autoindent`/`abbrev_lookup`, carried by
+/// [`HostContext::hooks`] as `Rc<dyn HostHooks>` in place of the bare `fn`
+/// pointers [`HostContext::fold_query`]/[`HostContext::autoindent`]/
+/// [`HostContext::abbrev_lookup`] held (now `#[deprecated]`): a trait
+/// object can capture a host's own view, buffer or abbreviation table —
+/// state a stateless function pointer has no way to reach. Every method
+/// defaults to exactly what those deprecated fields defaulted to, so a
+/// host overrides only the one(s) it actually has state for.
+pub trait HostHooks: std::fmt::Debug {
+    /// The fold (if any) containing `pos`, as its buffer range — for
+    /// fold-aware motions (`zj`/`zk`, a line-wise motion skipping a closed
+    /// fold). `None` (this trait's default) means no folding.
+    fn fold_query(&self, pos: Pos) -> Option<Range> {
+        let _ = pos;
+        None
+    }
+
+    /// `'autoindent'`: the indent text the new line `<CR>`/`o`/`O` leaves
+    /// starts with, given the text of the line it's leaving. This trait's
+    /// default is [`default_autoindent`] (Vim's own `'autoindent'`,
+    /// copying the leading whitespace); a host that wants
+    /// `'noautoindent'` overrides this to return `None`.
+    fn autoindent(&self, line: &str) -> Option<String> {
+        Some(default_autoindent(line))
+    }
+
+    /// An `:iabbrev`/`:cabbrev`-style abbreviation's expansion for the
+    /// word just typed, or `None` if the word isn't one. `None` (this
+    /// trait's default) means no abbreviations are defined.
+    fn abbrev_lookup(&self, word: &str) -> Option<String> {
+        let _ = word;
+        None
+    }
+}
 
 /// Host options Vim's grammar reads, named after their `:h` option.
 ///
@@ -172,6 +215,17 @@ pub struct HostContext {
     /// Query for the fold (if any) containing a position, for fold-aware
     /// motions (`zj`/`zk`, line-wise motions skipping a closed fold).
     /// `None` when the host has no folding.
+    ///
+    /// Deprecated: a host that needs to capture its own view/fold state
+    /// (rather than reaching it through `pos` alone) sets [`Self::hooks`]
+    /// instead — this field's own value stops mattering once `hooks` is
+    /// `Some`. Read, not deleted, when `hooks` is `None`, so an existing
+    /// host that only sets this keeps working unchanged.
+    #[deprecated(
+        since = "0.1.4",
+        note = "use `HostContext::hooks` (`HostHooks::fold_query`) instead — it can capture a host's own view/fold state"
+    )]
+    #[allow(deprecated)] // its own type, `FoldQuery`, is `#[deprecated]` too.
     pub fold_query: Option<FoldQuery>,
     /// Display cells a (non-tab) character occupies — `2` for a wide CJK
     /// character or emoji, `1` for most others. Tabs are expanded with
@@ -186,13 +240,36 @@ pub struct HostContext {
     /// field's default, so a host that wants something smarter (an LSP
     /// formatter, a language-aware indenter) overrides the function
     /// pointer; one that wants `'noautoindent'` sets it to `None`.
+    ///
+    /// Deprecated: see [`Self::fold_query`]'s own note — [`Self::hooks`]
+    /// is the capturing replacement, read first when `Some`.
+    #[deprecated(
+        since = "0.1.4",
+        note = "use `HostContext::hooks` (`HostHooks::autoindent`) instead — it can capture a host's own buffer/language state"
+    )]
     pub autoindent: Option<fn(&str) -> String>,
     /// Host lookup for an `:iabbrev`/`:cabbrev`-style abbreviation: given
     /// the word just typed, returns its expansion, or `None` if the word
     /// isn't an abbreviation. This crate owns no abbreviation table — a
     /// host wanting abbreviations wires its own table through this hook.
     /// `None` (the default) means no abbreviations are defined.
+    ///
+    /// Deprecated: see [`Self::fold_query`]'s own note — [`Self::hooks`]
+    /// is the capturing replacement, read first when `Some`.
+    #[deprecated(
+        since = "0.1.4",
+        note = "use `HostContext::hooks` (`HostHooks::abbrev_lookup`) instead — it can capture a host's own abbreviation table"
+    )]
     pub abbrev_lookup: Option<fn(&str) -> Option<String>>,
+    /// Host hooks for [`HostHooks::fold_query`]/[`HostHooks::autoindent`]/
+    /// [`HostHooks::abbrev_lookup`], replacing [`Self::fold_query`]/
+    /// [`Self::autoindent`]/[`Self::abbrev_lookup`] above: an
+    /// `Rc<dyn HostHooks>` can capture a host's own view, buffer or
+    /// abbreviation table, where those bare `fn` pointers cannot capture
+    /// anything. `None` (the default) falls back to the three deprecated
+    /// fields above, so an existing host that only sets them keeps
+    /// working unchanged.
+    pub hooks: Option<Rc<dyn HostHooks>>,
     /// `'nrformats'` — which numeric literal shapes `Ctrl-A`/`Ctrl-X`
     /// recognise besides plain decimal, as Vim's own comma-separated
     /// keyword list (`:h 'nrformats'`): `"bin"` for `0b`/`0B`, `"octal"`
@@ -237,6 +314,7 @@ impl Default for HostContext {
     /// Neovim's defaults for every option above — the corpus this crate is
     /// verified against is recorded from Neovim, whose `'startofline'` is
     /// off (Vim's is on).
+    #[allow(deprecated)] // sets every deprecated field's own default, same as before `hooks` existed.
     fn default() -> Self {
         Self {
             shiftwidth: 8,
@@ -252,6 +330,7 @@ impl Default for HostContext {
             display_width: default_display_width,
             autoindent: Some(default_autoindent),
             abbrev_lookup: None,
+            hooks: None,
             nrformats: vec!["bin".to_string(), "hex".to_string()],
             ignorecase: false,
             smartcase: false,
@@ -264,6 +343,41 @@ impl HostContext {
     /// Whether `'whichwrap'` contains `flag`.
     pub(crate) fn wraps(&self, flag: &str) -> bool {
         self.whichwrap.split(',').any(|f| f == flag)
+    }
+
+    /// The fold (if any) containing `pos`, via [`Self::hooks`] when set,
+    /// else the deprecated [`Self::fold_query`] function pointer — the
+    /// single read site every fold-aware motion goes through, so a
+    /// stateful host's [`HostHooks::fold_query`] and a plain host's old
+    /// function pointer behave identically to every caller.
+    #[allow(deprecated)] // `Self::fold_query`'s own fallback, once `hooks` is unset.
+    pub(crate) fn resolve_fold_query(&self, pos: Pos) -> Option<Range> {
+        match &self.hooks {
+            Some(hooks) => hooks.fold_query(pos),
+            None => self.fold_query.and_then(|query| query(pos)),
+        }
+    }
+
+    /// `'autoindent'`'s resolved value for `line`, via [`Self::hooks`]
+    /// when set, else the deprecated [`Self::autoindent`] function
+    /// pointer — see [`Self::resolve_fold_query`]'s own note.
+    #[allow(deprecated)] // `Self::autoindent`'s own fallback, once `hooks` is unset.
+    pub(crate) fn resolve_autoindent(&self, line: &str) -> Option<String> {
+        match &self.hooks {
+            Some(hooks) => hooks.autoindent(line),
+            None => self.autoindent.map(|f| f(line)),
+        }
+    }
+
+    /// An abbreviation's expansion for `word`, via [`Self::hooks`] when
+    /// set, else the deprecated [`Self::abbrev_lookup`] function pointer —
+    /// see [`Self::resolve_fold_query`]'s own note.
+    #[allow(deprecated)] // `Self::abbrev_lookup`'s own fallback, once `hooks` is unset.
+    pub(crate) fn resolve_abbrev_lookup(&self, word: &str) -> Option<String> {
+        match &self.hooks {
+            Some(hooks) => hooks.abbrev_lookup(word),
+            None => self.abbrev_lookup.and_then(|f| f(word)),
+        }
     }
 }
 
@@ -2115,9 +2229,9 @@ impl VimEngine {
     }
 
     /// `j` (`down`) / `k`: `count` lines, keeping `curswant`. Fold-aware
-    /// via [`HostContext::fold_query`]: a closed fold occupies exactly one
-    /// visible row, so `j`/`k` step over its whole hidden body rather than
-    /// landing inside it — [`scroll::next_visible_line`]/
+    /// via [`HostContext::resolve_fold_query`]: a closed fold occupies
+    /// exactly one visible row, so `j`/`k` step over its whole hidden body
+    /// rather than landing inside it — [`scroll::next_visible_line`]/
     /// [`scroll::prev_visible_line`] in place of [`motion::line_offset`].
     /// No move at all when already on the last (`j`) or first (`k`) line,
     /// same as [`motion::vertical`].
@@ -2965,6 +3079,39 @@ abcdefgh",
         assert_eq!(head(&engine), Pos::new(1, 1));
         keys(&mut engine, &mut buf, &ctx, "j");
         assert_eq!(head(&engine), Pos::new(2, 5));
+    }
+
+    /// A stateful [`HostHooks`] impl reporting a single, fixed fold —
+    /// a view's own fold list, the kind of per-host state a bare `fn`
+    /// pointer has no way to capture.
+    #[derive(Debug)]
+    struct FixedFold(Range);
+
+    impl HostHooks for FixedFold {
+        fn fold_query(&self, pos: Pos) -> Option<Range> {
+            (pos.line >= self.0.start.line && pos.line <= self.0.end.line).then_some(self.0)
+        }
+    }
+
+    #[test]
+    fn j_and_k_skip_a_closed_fold_from_a_stateful_host() {
+        let fold = Range::new(Pos::new(1, 0), Pos::new(3, 0));
+        let ctx = HostContext {
+            hooks: Some(std::rc::Rc::new(FixedFold(fold))),
+            ..HostContext::default()
+        };
+        let mut buf = VecBuffer::from_text("one\ntwo\nthree\nfour\nfive");
+        let mut engine = VimEngine::new();
+        // `j` from the fold's header steps straight to the first line
+        // past its hidden body, not into "three"/"four".
+        keys(&mut engine, &mut buf, &ctx, "j");
+        assert_eq!(head(&engine), Pos::new(1, 0));
+        keys(&mut engine, &mut buf, &ctx, "j");
+        assert_eq!(head(&engine), Pos::new(4, 0));
+        // `k` back from there lands on the fold's header, same as `j`
+        // only ever stopping on it rather than any line it hides.
+        keys(&mut engine, &mut buf, &ctx, "k");
+        assert_eq!(head(&engine), Pos::new(1, 0));
     }
 
     #[test]

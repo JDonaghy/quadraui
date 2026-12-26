@@ -2,9 +2,9 @@
 //! keys typed while in either (`<BS> <Del> Ctrl-W Ctrl-U Ctrl-H Ctrl-T
 //! Ctrl-D Ctrl-R{reg} Ctrl-A Ctrl-@ Ctrl-V{char} Ctrl-K{digraph}
 //! Ctrl-O{cmd}`, the arrows), and the host hooks their grammar reads
-//! ([`HostContext::autoindent`], [`HostContext::abbrev_lookup`]; completion
-//! keys are passed through verbatim as [`Effect::HostCommand`] since this
-//! crate owns no completion engine). `Ctrl-R{reg}` reads the same
+//! ([`HostContext::resolve_autoindent`], [`HostContext::resolve_abbrev_lookup`];
+//! completion keys are passed through verbatim as [`Effect::HostCommand`]
+//! since this crate owns no completion engine). `Ctrl-R{reg}` reads the same
 //! [`RegisterStore`] every other register read goes through (`reg`, passed
 //! down from [`crate::engine::VimEngine::handle_key_mod_with_registers`]),
 //! not a host callback — a register an operator filled earlier in the same
@@ -232,10 +232,11 @@ fn begin_session(
 
 /// The shared edit behind `o`/`O`: inserts a new, empty line below/above
 /// `line`, auto-indented from its current text
-/// ([`HostContext::autoindent`]), and moves the cursor onto it. Returns
-/// the new line's number and its indent text, or `None` if the edit
-/// failed. Used both for a fresh `o`/`O` entry and for each later repeat
-/// of a counted or `.`-repeated one ([`repeat_open_line`], [`reenter`]).
+/// ([`HostContext::resolve_autoindent`]), and moves the cursor onto it.
+/// Returns the new line's number and its indent text, or `None` if the
+/// edit failed. Used both for a fresh `o`/`O` entry and for each later
+/// repeat of a counted or `.`-repeated one ([`repeat_open_line`],
+/// [`reenter`]).
 fn insert_open_line<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -244,8 +245,7 @@ fn insert_open_line<B: TextBuffer>(
     below: bool,
 ) -> Option<(usize, String)> {
     let indent = ctx
-        .autoindent
-        .map(|f| f(&buf.line(line).unwrap_or_default()))
+        .resolve_autoindent(&buf.line(line).unwrap_or_default())
         .unwrap_or_default();
     let (insert_at, text) = if below {
         let mut text = String::from('\n');
@@ -664,21 +664,19 @@ fn insert_literal<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &Host
     }
 }
 
-/// `HostContext::abbrev_lookup`'s trigger: right before a non-keyword
-/// character (this fn's caller) or a session boundary (`<CR>`/`<Esc>`)
-/// would otherwise land next to the word just typed, looks it up and, if
-/// it names an abbreviation, replaces it with the expansion in place. A
-/// `Ctrl-V`-escaped character never reaches here (it inserts through its
-/// own path), which is what suppresses expansion right after one.
+/// [`HostContext::resolve_abbrev_lookup`]'s trigger: right before a
+/// non-keyword character (this fn's caller) or a session boundary
+/// (`<CR>`/`<Esc>`) would otherwise land next to the word just typed,
+/// looks it up and, if it names an abbreviation, replaces it with the
+/// expansion in place. A `Ctrl-V`-escaped character never reaches here
+/// (it inserts through its own path), which is what suppresses expansion
+/// right after one.
 fn maybe_expand_abbrev<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
     kw: &motion::Keyword,
 ) {
-    let Some(lookup) = ctx.abbrev_lookup else {
-        return;
-    };
     let pos = engine.primary_pos();
     let chars: Vec<char> = buf.line(pos.line).unwrap_or_default().chars().collect();
     if pos.col == 0 || pos.col > chars.len() {
@@ -693,7 +691,7 @@ fn maybe_expand_abbrev<B: TextBuffer>(
         start -= 1;
     }
     let word: String = chars[start..pos.col].iter().collect();
-    let Some(expansion) = lookup(&word) else {
+    let Some(expansion) = ctx.resolve_abbrev_lookup(&word) else {
         return;
     };
     let from = Pos::new(pos.line, start);
@@ -716,10 +714,7 @@ fn newline<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &HostContext
 
     let pos_before = engine.primary_pos();
     let indent_source = buf.line(pos_before.line).unwrap_or_default().into_owned();
-    let indent = ctx
-        .autoindent
-        .map(|f| f(&indent_source))
-        .unwrap_or_default();
+    let indent = ctx.resolve_autoindent(&indent_source).unwrap_or_default();
 
     strip_stale_autoindent(engine, buf);
     let pos = engine.primary_pos();
@@ -1393,9 +1388,11 @@ fn replace_backspace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use quadraui_text::{Effect, Key, Modifiers, NamedKey, Pos, Selection, TextBuffer, VecBuffer};
 
-    use crate::{HostContext, Mode, VimEngine};
+    use crate::{HostContext, HostHooks, Mode, VimEngine};
 
     fn keys(engine: &mut VimEngine, buf: &mut VecBuffer, ctx: &HostContext, s: &str) {
         for c in s.chars() {
@@ -1959,13 +1956,31 @@ mod tests {
         assert_eq!(buf.text(), "    foo\n\n    x");
     }
 
+    /// A stateful [`HostHooks`] impl — an abbreviation table built at
+    /// construction time, the kind of per-host state a bare `fn` pointer
+    /// has no way to carry.
+    #[derive(Debug)]
+    struct AbbrevTable(HashMap<&'static str, &'static str>);
+
+    impl HostHooks for AbbrevTable {
+        fn abbrev_lookup(&self, word: &str) -> Option<String> {
+            self.0.get(word).map(|expansion| (*expansion).to_string())
+        }
+    }
+
+    fn abbrev_ctx() -> HostContext {
+        let mut table = HashMap::new();
+        table.insert("teh", "the");
+        HostContext {
+            hooks: Some(std::rc::Rc::new(AbbrevTable(table))),
+            ..HostContext::default()
+        }
+    }
+
     #[test]
     fn abbrev_lookup_expands_on_a_trigger_character() {
         let mut buf = VecBuffer::from_text("");
-        let ctx = HostContext {
-            abbrev_lookup: Some(|w| (w == "teh").then(|| "the".to_string())),
-            ..HostContext::default()
-        };
+        let ctx = abbrev_ctx();
         let mut engine = VimEngine::new();
         keys(&mut engine, &mut buf, &ctx, "iteh ");
         esc(&mut engine, &mut buf, &ctx);
@@ -1975,14 +1990,25 @@ mod tests {
     #[test]
     fn abbrev_lookup_expands_on_esc_with_nothing_typed_after() {
         let mut buf = VecBuffer::from_text("");
+        let ctx = abbrev_ctx();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "iteh");
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "the");
+    }
+
+    #[test]
+    #[allow(deprecated)] // proves `HostContext::abbrev_lookup` still works as `hooks`'s fallback.
+    fn abbrev_lookup_deprecated_field_still_expands_as_a_fallback() {
+        let mut buf = VecBuffer::from_text("");
         let ctx = HostContext {
             abbrev_lookup: Some(|w| (w == "teh").then(|| "the".to_string())),
             ..HostContext::default()
         };
         let mut engine = VimEngine::new();
-        keys(&mut engine, &mut buf, &ctx, "iteh");
+        keys(&mut engine, &mut buf, &ctx, "iteh ");
         esc(&mut engine, &mut buf, &ctx);
-        assert_eq!(buf.text(), "the");
+        assert_eq!(buf.text(), "the ");
     }
 
     #[test]

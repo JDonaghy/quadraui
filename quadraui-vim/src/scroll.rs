@@ -6,9 +6,10 @@
 //! `screen_top_target`/`screen_bottom_target`/`middle_visible_line`
 //! (`src/core/engine/motions.rs`, `src/core/engine/accessors.rs`),
 //! re-expressed as pure functions over [`HostContext::viewport_rows`] and
-//! [`HostContext::fold_query`] instead of vimcode's own `View::scroll_top`
-//! field and `View::folds` list — [`crate::VimEngine`] keeps the
-//! persistent `scroll_top` state itself and calls these to move it.
+//! [`HostContext::resolve_fold_query`] instead of vimcode's own
+//! `View::scroll_top` field and `View::folds` list — [`crate::VimEngine`]
+//! keeps the persistent `scroll_top` state itself and calls these to move
+//! it.
 //!
 //! Every function here is stateless and fold-aware: a closed fold occupies
 //! exactly one screen row regardless of how many buffer lines it spans, so
@@ -21,11 +22,22 @@ use quadraui_text::{Pos, TextBuffer};
 use crate::engine::HostContext;
 
 /// The fold (if any, as its buffer line span) containing `line` — `None`
-/// when [`HostContext::fold_query`] is unset or `line` isn't inside one.
+/// when [`HostContext::resolve_fold_query`] reports no fold hook, or
+/// `line` isn't inside one.
 fn fold_span(ctx: &HostContext, line: usize) -> Option<(usize, usize)> {
-    let query = ctx.fold_query?;
-    let range = query(Pos::new(line, 0))?;
+    let range = ctx.resolve_fold_query(Pos::new(line, 0))?;
     Some((range.start.line, range.end.line))
+}
+
+/// Widens `start..=end` to cover any fold its boundary lines are inside —
+/// `:h fold-behavior`'s "most commands ... behave as if the fold is one
+/// line": a linewise operator doubled on a folded line (`dd`, `yy`) takes
+/// the fold's whole hidden span, not just the one line its header
+/// occupies on screen.
+pub(crate) fn fold_widen(ctx: &HostContext, start: usize, end: usize) -> (usize, usize) {
+    let start = fold_span(ctx, start).map_or(start, |(span_start, _)| span_start);
+    let end = fold_span(ctx, end).map_or(end, |(_, span_end)| span_end);
+    (start, end)
 }
 
 /// The viewport height, never `0` (a `0`-row viewport can't show anything,
@@ -48,10 +60,18 @@ pub(crate) fn next_visible_line<B: TextBuffer + ?Sized>(
         if line >= max_line {
             return max_line;
         }
-        line += 1;
+        line = match fold_span(ctx, line) {
+            // Already sitting on this fold's one visible row (its
+            // header) — its whole body is hidden, so one more visible
+            // row leaves the fold entirely rather than landing inside it.
+            Some((_, end)) => end + 1,
+            None => line + 1,
+        };
+        // Landing inside a (different) closed fold from outside it: snap
+        // back to its header, the one row that fold is visible on.
         if let Some((start, end)) = fold_span(ctx, line) {
             if line > start && line <= end {
-                line = end;
+                line = start;
             }
         }
         line = line.min(max_line);
@@ -67,7 +87,12 @@ pub(crate) fn prev_visible_line(ctx: &HostContext, from: usize, count: usize) ->
         if line == 0 {
             return 0;
         }
-        line -= 1;
+        line = match fold_span(ctx, line) {
+            // Already sitting on this fold's one visible row — one more
+            // visible row leaves it entirely, landing just above it.
+            Some((start, _)) => start.saturating_sub(1),
+            None => line - 1,
+        };
         if let Some((start, end)) = fold_span(ctx, line) {
             if line > start && line <= end {
                 line = start;
