@@ -261,7 +261,7 @@ jobs:
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           TAG_VERSION: ${{ needs.check-version.outputs.version }}
-          DISPATCH_VERSION: ${{ inputs.version }}
+          DISPATCH_VERSION: ${{ github.event.inputs.version }}
         run: |
           if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
             # The tag this run just published; check-version already
