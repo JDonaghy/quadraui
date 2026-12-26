@@ -1,0 +1,100 @@
+.palette-backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--color-backdrop);
+  backdrop-filter: blur(1px);
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: 14vh;
+  z-index: 110;
+  animation: dialog-fade-in var(--duration-base) var(--ease-standard);
+}
+
+.palette-box {
+  width: 560px;
+  max-width: calc(100vw - 48px);
+  max-height: 60vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-raised-bg);
+  border: 1px solid var(--color-widget-border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  animation: dialog-pop-in var(--duration-base) var(--ease-standard);
+}
+
+.palette-box__search-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--color-seam);
+}
+
+.palette-box__search-icon {
+  color: var(--color-fg-muted);
+  flex: none;
+}
+
+.palette-box__input {
+  flex: 1;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--color-fg);
+  font-size: 15px;
+}
+
+.palette-box__input::placeholder {
+  color: var(--color-fg-muted);
+}
+
+.palette-box__list {
+  overflow-y: auto;
+  padding: var(--space-1);
+}
+
+.palette-box__item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 8px var(--space-3);
+  border-radius: var(--radius-input);
+  font-size: var(--font-size-control);
+  cursor: pointer;
+}
+
+.palette-box__item-icon {
+  color: var(--color-fg-muted);
+  flex: none;
+}
+
+.palette-box__item--active .palette-box__item-icon {
+  color: var(--color-accent);
+}
+
+.palette-box__item-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palette-box__item-detail {
+  color: var(--color-fg-muted);
+  font-size: var(--font-size-small);
+}
+
+.palette-box__item:hover,
+.palette-box__item--active {
+  background: var(--color-selection-bg-soft);
+}
+
+.palette-box__empty {
+  padding: var(--space-4);
+  text-align: center;
+  color: var(--color-fg-muted);
+  font-size: var(--font-size-control);
+}

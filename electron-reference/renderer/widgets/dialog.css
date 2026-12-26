@@ -1,0 +1,99 @@
+.dialog-backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--color-backdrop);
+  backdrop-filter: blur(1px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+  animation: dialog-fade-in var(--duration-base) var(--ease-standard);
+}
+
+@keyframes dialog-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.dialog-box {
+  width: 420px;
+  max-width: calc(100vw - 48px);
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  background: var(--color-raised-bg);
+  border: 1px solid var(--color-widget-border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+  animation: dialog-pop-in var(--duration-base) var(--ease-standard);
+}
+
+@keyframes dialog-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.dialog-box__header {
+  padding: var(--space-3) var(--space-4);
+  font-weight: 600;
+  font-size: var(--font-size-base);
+  border-bottom: 1px solid var(--color-seam);
+}
+
+.dialog-box__body {
+  padding: var(--space-4);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.dialog-box__intro {
+  margin: 0 0 var(--space-3) 0;
+  color: var(--color-fg-muted);
+  font-size: var(--font-size-control);
+}
+
+.dialog-box__footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--color-seam);
+}
+
+.dialog-box__btn {
+  height: 30px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-input);
+  border: 1px solid var(--color-input-border);
+  background: transparent;
+  color: var(--color-fg);
+  font-size: var(--font-size-control);
+  font-weight: 500;
+  transition: background var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.dialog-box__btn:hover {
+  background: var(--color-hover-bg);
+  border-color: #5a5a5a;
+}
+
+.dialog-box__btn--default {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: #ffffff;
+}
+
+.dialog-box__btn--default:hover {
+  background: var(--color-accent-hover);
+}

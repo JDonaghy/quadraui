@@ -1,0 +1,51 @@
+.mock-terminal {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-small);
+}
+
+.mock-terminal__scrollback {
+  flex: 1;
+  overflow-y: auto;
+  padding-bottom: 4px;
+}
+
+.mock-terminal__line {
+  padding: 1px 0;
+  white-space: pre-wrap;
+  color: var(--color-fg-muted);
+}
+
+.mock-terminal__line--command {
+  color: var(--color-fg);
+}
+
+.mock-terminal__line--command::before {
+  content: "psql=# ";
+  color: var(--color-success);
+}
+
+.mock-terminal__input-row {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.mock-terminal__prompt {
+  color: var(--color-success);
+  flex: none;
+}
+
+.mock-terminal__input {
+  flex: 1;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--color-fg);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-small);
+}
