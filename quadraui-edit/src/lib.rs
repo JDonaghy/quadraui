@@ -25,9 +25,12 @@
 //! already generic over however many selections `Selections` holds, since
 //! each operates on the whole set rather than on one cursor it owns
 //! itself. This engine keeps no undo history of its own: every call
-//! applies its edits straight to the buffer it's handed, and grouping
-//! those into one undo step (so a host's `Ctrl+Z` reverts a whole
-//! multi-cursor edit at once) is the host's own job.
+//! applies its edits straight to the buffer it's handed. `Ctrl+Z`/`Ctrl+Y`
+//! return [`quadraui_text::Effect::Undo`]/[`quadraui_text::Effect::Redo`]
+//! for the host's history to carry out, and typing returns
+//! `UndoGroupBegin`/`UndoGroupEnd` effects so a whole burst (at every
+//! cursor) undoes as one step, with VS Code's own undo stops; keeping
+//! each call's own edits in one step is the host's job.
 //!
 //! # Example
 //!
