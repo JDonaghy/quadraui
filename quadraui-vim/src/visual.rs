@@ -50,6 +50,7 @@ use crate::operator_case;
 use crate::operator_change;
 use crate::operator_shift_join;
 use crate::register;
+use crate::repeat::{self, VisualExtent};
 use crate::textobj;
 
 /// A multi-key Visual-mode command waiting for its next key —
@@ -177,6 +178,7 @@ pub(crate) fn enter<B: TextBuffer + ?Sized>(
             let pos = engine.primary_pos();
             engine.selections = Selections::single(Selection::cursor(pos));
             engine.mode = Mode::Visual(kind);
+            repeat::clear_replay_extent(engine);
             // A Normal-mode `$` leaves `curswant` sticky for `j`/`k`'s own
             // sake — it doesn't also mean *this* fresh selection is
             // ragged-to-EOL (`:h v_$`'s stickiness is a property of
@@ -238,10 +240,62 @@ pub(crate) fn reselect<B: TextBuffer + ?Sized>(engine: &mut VimEngine, buf: &B) 
     let head = clamp_to_buffer(buf, end);
     engine.selections = Selections::single(Selection::new(anchor, head));
     engine.mode = Mode::Visual(kind);
+    repeat::clear_replay_extent(engine);
     // Same reasoning as a fresh entry (`enter`): whatever `curswant` was
     // doing in Normal mode before `gv` has no bearing on this reselected
     // span.
     engine.curswant = None;
+    vec![Effect::ModeChanged(engine.mode.to_string())]
+}
+
+/// The active selection's size as `:h visual-repeat` reapplies it —
+/// `None` outside Visual mode.
+fn current_extent(engine: &VimEngine) -> Option<VisualExtent> {
+    let Mode::Visual(kind) = engine.mode else {
+        return None;
+    };
+    let (lo, hi) = bounds(engine);
+    let lines = hi.line - lo.line + 1;
+    let cols = match kind {
+        VisualKind::Char if lines == 1 => hi.col - lo.col + 1,
+        VisualKind::Char => hi.col + 1,
+        VisualKind::Line => 0,
+        VisualKind::Block => {
+            let (_, _, left, right) = block_bounds(engine);
+            right - left
+        }
+    };
+    Some(VisualExtent {
+        kind,
+        lines,
+        cols,
+        to_eol: engine.curswant == Some(CURSWANT_EOL),
+    })
+}
+
+/// Selects `extent` starting at the cursor and enters its Visual kind —
+/// the selection a `.` repeating a Visual operator applies that operator
+/// to (`:h visual-repeat`). The end is clamped to the buffer's last line
+/// and, charwise, to its line's last character; a block keeps its width
+/// past a short last row, which [`block_rows`] clamps per row.
+pub(crate) fn select_extent<B: TextBuffer + ?Sized>(
+    engine: &mut VimEngine,
+    buf: &B,
+    extent: VisualExtent,
+) -> Vec<Effect> {
+    let start = clamp_to_buffer(buf, engine.primary_pos());
+    let end_line = (start.line + extent.lines.max(1) - 1).min(buf.line_count().saturating_sub(1));
+    let last_col = buf.line_len(end_line).saturating_sub(1);
+    let end_col = match extent.kind {
+        _ if extent.to_eol => last_col,
+        VisualKind::Line => start.col.min(last_col),
+        VisualKind::Char if extent.lines <= 1 => (start.col + extent.cols.max(1) - 1).min(last_col),
+        VisualKind::Char => extent.cols.saturating_sub(1).min(last_col),
+        VisualKind::Block => start.col + extent.cols.max(1) - 1,
+    };
+    engine.selections = Selections::single(Selection::new(start, Pos::new(end_line, end_col)));
+    engine.mode = Mode::Visual(extent.kind);
+    engine.curswant = extent.to_eol.then_some(CURSWANT_EOL);
     vec![Effect::ModeChanged(engine.mode.to_string())]
 }
 
@@ -356,7 +410,17 @@ pub(crate) fn handle_visual_key<B: TextBuffer, R: RegisterStore>(
     mods: Modifiers,
 ) -> Vec<Effect> {
     let before = engine.mode;
+    let extent = current_extent(engine);
+    if engine.visual_pending == Pending::None && engine.pending_search.is_none() {
+        repeat::note_visual_command_start(engine);
+    }
     let mut effects = dispatch_visual_key(engine, buf, ctx, reg, key, mods);
+    if !matches!(engine.mode, Mode::Visual(_)) {
+        if let Some(measured) = extent {
+            let extent = repeat::replay_extent(engine).unwrap_or(measured);
+            repeat::note_visual_exit(engine, extent);
+        }
+    }
     if engine.mode != before {
         let name = engine.mode.to_string();
         let reported = effects

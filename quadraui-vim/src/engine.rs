@@ -312,6 +312,10 @@ pub struct VimEngine {
     /// buffer yet — [`crate::repeat::record_keystroke`] only finalizes a
     /// candidate as the new [`Self::last_change`] once this is true.
     pub(crate) dot_scratch_any_change: bool,
+    /// The Visual-mode extent bookkeeping for the candidate in
+    /// [`Self::dot_scratch`] and for a `.` replaying one — see
+    /// [`crate::repeat::VisualDot`].
+    pub(crate) dot_visual: repeat::VisualDot,
     /// `"x` typed in Normal mode: the register the next command (an
     /// operator, `x`/`X`/`D`/`Y`, or `p`/`P`/`gp`/`gP`) reads/writes
     /// instead of the unnamed one. Taken (and so cleared) by whichever
@@ -612,6 +616,7 @@ impl VimEngine {
             last_change: None,
             dot_scratch: Vec::new(),
             dot_scratch_any_change: false,
+            dot_visual: repeat::VisualDot::default(),
             pending_register: None,
             pending_find_operator: None,
             pending_g_operator: None,
@@ -670,6 +675,7 @@ impl VimEngine {
             last_change: None,
             dot_scratch: Vec::new(),
             dot_scratch_any_change: false,
+            dot_visual: repeat::VisualDot::default(),
             pending_register: None,
             pending_find_operator: None,
             pending_g_operator: None,
@@ -958,7 +964,7 @@ impl VimEngine {
         // `.` queues `self.last_change`'s keys for replay
         // (`crate::repeat::take_dot_trigger`) rather than being
         // dispatched as an ordinary key below.
-        if let Some(effects) = repeat::take_dot_trigger(self, &key, mods) {
+        if let Some(effects) = repeat::take_dot_trigger(self, &*buf, &key, mods) {
             if was_recording {
                 macros::record_keystroke(self, &key, mods);
             }

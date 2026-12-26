@@ -53,6 +53,16 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Fixed
 
+- `.` after a Visual-mode change applies the operator to the same amount of
+  text as the original selection, starting at the cursor, as `:h
+  visual-repeat` specifies (#3846): the same number of characters on one
+  line, the same number of lines (ending at the same column) across lines,
+  or the same rows and width blockwise, with a `$`-extended selection
+  reaching each line's end. It no longer re-runs the keys that built the
+  selection, so `viwdw.` on `a bb ccc` deletes one character of `bb`, the
+  size `iw` selected on `a`. A count typed before such a `.` is ignored, as
+  in Vim.
+
 - An unbound `Ctrl`/`Alt`/`Cmd` chord in Normal, Visual, operator-pending,
   Insert or Replace mode is now consumed as "not handled" instead of
   falling through to its unmodified letter's own binding, which could
