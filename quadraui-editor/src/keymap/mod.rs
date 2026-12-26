@@ -799,6 +799,39 @@ mod tests {
     }
 
     #[test]
+    fn vim_keymap_host_owned_prompt_keeps_the_operator_dot_repeatable() {
+        // Continues `vim_keymap_lets_a_host_owned_prompt_keep_a_pending_
+        // operator_alive` with a `.`: the host-owned path must leave the
+        // engine's dot-repeat state set the same way typing `d/baz<CR>`
+        // straight through would, not an abandoned `d` glued onto
+        // whatever key runs next.
+        let mut doc = Document::from_text("foo X bar X baz", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut regs = Registers::new();
+        let mut keymap = VimKeymap::new(VimHostContext::default());
+
+        keymap.handle_key(
+            Key::Char('d'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert!(keymap.host_may_open_prompt('/'));
+        keymap.submit_prompt('/', "X", &mut doc, &mut sel, &mut regs);
+        assert_eq!(doc.text(), "X bar X baz");
+
+        keymap.handle_key(
+            Key::Char('.'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert_eq!(doc.text(), "X baz");
+    }
+
+    #[test]
     fn vim_keymap_cancel_prompt_drops_a_hosts_abandoned_operator() {
         let mut doc = Document::from_text("foo bar baz", UndoKind::Linear);
         let mut sel = Selections::default();
@@ -826,6 +859,18 @@ mod tests {
             &mut regs,
         );
         assert_eq!(doc.text(), "oo bar baz");
+
+        // `.` must repeat only that `x` — not the abandoned `d` followed
+        // by `x` misread as its motion, which would leave `last_change`
+        // as an unrecognized `[d, x]` that deletes nothing.
+        keymap.handle_key(
+            Key::Char('.'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert_eq!(doc.text(), "o bar baz");
     }
 
     #[test]

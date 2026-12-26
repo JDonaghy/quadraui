@@ -1152,6 +1152,40 @@ impl VimEngine {
             // of what the dispatch below did on its way there.
             self.last_outcome = KeyOutcome::Pending;
         }
+        effects.extend(self.finish_edit_batch(buf, &applied, was_insert_like));
+        // Folds this keystroke into the in-progress dot-repeat candidate
+        // (`crate::repeat::record_keystroke`'s own doc comment) — after
+        // everything above, so a keystroke that opens or closes an Insert
+        // session is recorded with the mark/block-insert bookkeeping that
+        // belongs to it already applied.
+        repeat::record_keystroke(self, &dot_key, mods, dot_was_neutral, !applied.is_empty());
+        if was_recording {
+            macros::record_keystroke(self, &dot_key, mods);
+        }
+        effects
+    }
+
+    /// The mark/Insert-session half of a key's bookkeeping, shared by
+    /// [`Self::dispatch_key`] (one real keystroke) and
+    /// [`Self::submit_search_with_registers`] (a host-owned prompt's
+    /// `<CR>`, which can likewise land a pending `c` operator's motion and
+    /// enter Insert). `applied` is every [`Edit`] the key just produced
+    /// ([`marks::TrackedBuffer`]'s own doc comment); `was_insert_like` is
+    /// whether [`Self::mode`] was [`Mode::Insert`]/[`Mode::Replace`]
+    /// *before* that edit.
+    ///
+    /// Notes where an Insert/Replace session just opened (so `` `[ `` can
+    /// be pulled back to it once the session closes), folds every edit
+    /// into [`Self::marks`] (shifting marks and setting `` `[ ``/`` `] ``
+    /// for the batch), and — if the session just closed — fixes up
+    /// `` `[ `` and replays a blockwise Insert onto the rest of its block.
+    fn finish_edit_batch<B: TextBuffer>(
+        &mut self,
+        buf: &mut B,
+        applied: &[(Edit, Option<marks::DeleteLineLens>)],
+        was_insert_like: bool,
+    ) -> Vec<Effect> {
+        let mut effects = Vec::new();
         let is_insert_like = matches!(self.mode, Mode::Insert | Mode::Replace);
         if !was_insert_like && is_insert_like {
             // Just entered Insert/Replace (`i`/`a`/`A`/`o`/`O`/`c{motion}`/
@@ -1185,7 +1219,7 @@ impl VimEngine {
         // edit's own close.
         let mut batch_open = None;
         let mut batch_close = None;
-        for (edit, lens) in &applied {
+        for (edit, lens) in applied {
             if let Some(open) = batch_open.as_mut() {
                 *open = marks::shift_batch_open(edit, *open);
             }
@@ -1219,16 +1253,31 @@ impl VimEngine {
                 effects.extend(crate::visual::replay_block_insert(self, buf, &rows));
             }
         }
-        // Folds this keystroke into the in-progress dot-repeat candidate
-        // (`crate::repeat::record_keystroke`'s own doc comment) — after
-        // everything above, so a keystroke that opens or closes an Insert
-        // session is recorded with the mark/block-insert bookkeeping that
-        // belongs to it already applied.
-        repeat::record_keystroke(self, &dot_key, mods, dot_was_neutral, !applied.is_empty());
-        if was_recording {
-            macros::record_keystroke(self, &dot_key, mods);
-        }
         effects
+    }
+
+    /// Folds one key a host's own prompt widget already consumed (never
+    /// reaching [`Self::dispatch_key`]) into this engine's dot-repeat
+    /// candidate, and into a `q{reg}` recording in progress — the same
+    /// bookkeeping [`Self::dispatch_key`] runs after every key it
+    /// dispatches itself, replicated here for
+    /// [`Self::submit_search_with_registers`]'s synthetic `/`/`?`,
+    /// pattern and `<CR>` keys so `.` and `q{reg}` see them exactly as if
+    /// they had been typed through this engine's own `/`/`?` collection.
+    /// `was_neutral` is [`repeat::is_neutral`] from just before this key;
+    /// `did_change` is whether it actually edited the buffer.
+    fn record_host_prompt_keystroke(
+        &mut self,
+        key: &Key,
+        mods: Modifiers,
+        was_recording: bool,
+        was_neutral: bool,
+        did_change: bool,
+    ) {
+        repeat::record_keystroke(self, key, mods, was_neutral, did_change);
+        if was_recording {
+            macros::record_keystroke(self, key, mods);
+        }
     }
 
     /// Notifies the engine that the host applied `edit` directly to the
@@ -1297,12 +1346,39 @@ impl VimEngine {
         forward: bool,
         count: usize,
     ) -> Vec<Effect> {
+        let was_recording = self.recording.is_some();
+        let mods = Modifiers::default();
+        // The trigger and every typed character, buffered into the
+        // dot-repeat candidate and a `q{reg}` recording in progress exactly
+        // as this engine's own key-by-key `/`/`?` collection would have —
+        // nothing about `self.pending`/`self.pending_count` changes until
+        // the `<CR>` below actually submits, so [`repeat::is_neutral`]
+        // reads the same "still mid-command" state on every one of these
+        // keys that it would for a typed `d`/`/`/pattern still waiting on
+        // its own `<CR>`.
+        let trigger = Key::Char(if forward { '/' } else { '?' });
+        let was_neutral = repeat::is_neutral(self);
+        self.record_host_prompt_keystroke(&trigger, mods, was_recording, was_neutral, false);
+        for c in text.chars() {
+            let was_neutral = repeat::is_neutral(self);
+            self.record_host_prompt_keystroke(
+                &Key::Char(c),
+                mods,
+                was_recording,
+                was_neutral,
+                false,
+            );
+        }
+
         // Whatever count and operator were still pending when the host
         // took the trigger key over instead of forwarding it here (see
         // `Self::host_may_open_prompt`) — `take`n the same way this
         // engine's own key dispatch always does before running a command,
         // so neither is left stuck pending for whatever key the host
-        // forwards next.
+        // forwards next. Captured before either is taken, the same point
+        // a real `<CR>` keystroke would capture it at.
+        let was_neutral = repeat::is_neutral(self);
+        let was_insert_like = matches!(self.mode, Mode::Insert | Mode::Replace);
         let motion_count = self.pending_count.take();
         let operator = match std::mem::replace(&mut self.pending, Pending::None) {
             Pending::Operator(op) => Some(op),
@@ -1320,7 +1396,24 @@ impl VimEngine {
             }
             None => crate::search::PendingSearch::with_text(forward, text, combined),
         };
-        crate::search::submit(self, buf, ctx, reg, pending)
+
+        // Routed through `TrackedBuffer` the same way `Self::dispatch_key`
+        // routes every real keystroke, so the operator's edit (if any)
+        // shifts `self.marks` and opens an Insert session (`c/pat<CR>`)
+        // the same way a `c{motion}` typed straight through would.
+        let mut applied = Vec::new();
+        let mut tracked = marks::TrackedBuffer::new(buf, &mut applied);
+        let mut effects = crate::search::submit(self, &mut tracked, ctx, reg, pending);
+        effects.extend(self.finish_edit_batch(buf, &applied, was_insert_like));
+
+        self.record_host_prompt_keystroke(
+            &Key::Named(NamedKey::Enter),
+            mods,
+            was_recording,
+            was_neutral,
+            !applied.is_empty(),
+        );
+        effects
     }
 
     /// `:`'s own `<CR>`: surfaces `line` (the text typed after `:`, no
@@ -1406,9 +1499,19 @@ impl VimEngine {
     /// prompt widget without submitting (`<Esc>`) instead of calling
     /// [`Self::submit_search`] — the same clean cancel a plain `<Esc>` on
     /// this engine's own key-by-key `pending_search` collection gives.
+    ///
+    /// Also drops whatever the operator's own keystrokes buffered into the
+    /// dot-repeat candidate ([`Self::dot_scratch`]) and the running
+    /// Normal-mode log ([`Self::normal_key_log`]), the same way dispatching
+    /// a real `<Esc>` on a pending operator would: an abandoned `d` must
+    /// not leave `d` sitting in either, ready to be stitched onto whatever
+    /// unrelated key the host forwards next.
     pub fn cancel_prompt(&mut self) {
         self.pending = Pending::None;
         self.pending_count = None;
+        self.dot_scratch.clear();
+        self.dot_scratch_any_change = false;
+        self.normal_key_log.clear();
     }
 
     pub(crate) fn primary_pos(&self) -> Pos {
@@ -3523,6 +3626,109 @@ four five",
         // motion.
         engine.handle_key(&mut buf, &ctx, Key::Char('x'));
         assert_eq!(buf.text(), "oo bar baz");
+    }
+
+    #[test]
+    fn cancel_prompt_drops_the_operator_a_host_abandoned_then_dot_repeats_only_x() {
+        // Continues `cancel_prompt_drops_the_operator_a_host_abandoned`
+        // with a `.`: the abandoned `d` must not still be sitting in
+        // `dot_scratch`, ready to be stitched onto `x` as an unrecognized
+        // `[d, x]` that deletes nothing once replayed.
+        let mut buf = VecBuffer::from_text("foo bar baz");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        assert!(engine.host_may_open_prompt('/'));
+        engine.cancel_prompt();
+        engine.handle_key(&mut buf, &ctx, Key::Char('x'));
+        assert_eq!(buf.text(), "oo bar baz");
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('.'));
+        assert_eq!(buf.text(), "o bar baz");
+    }
+
+    #[test]
+    fn submit_search_with_registers_d_slash_pat_cr_is_dot_repeatable() {
+        // `d/X<CR>` through a host-owned prompt must leave `.` able to
+        // repeat it, exactly as if this engine had collected the pattern
+        // itself a key at a time — checked by comparing against an engine
+        // that actually typed it straight through.
+        let ctx = HostContext::default();
+        let mut regs = register::EngineRegisters::default();
+
+        let mut host_buf = VecBuffer::from_text("aXbXcXd");
+        let mut host_engine = VimEngine::new();
+        assert!(host_engine
+            .handle_key(&mut host_buf, &ctx, Key::Char('d'))
+            .is_empty());
+        assert!(host_engine.host_may_open_prompt('/'));
+        host_engine.submit_search_with_registers(&mut host_buf, &ctx, &mut regs, "X", true, 1);
+
+        let mut typed_buf = VecBuffer::from_text("aXbXcXd");
+        let mut typed_engine = VimEngine::new();
+        for c in "d/X".chars() {
+            typed_engine.handle_key(&mut typed_buf, &ctx, Key::Char(c));
+        }
+        typed_engine.handle_key(&mut typed_buf, &ctx, Key::Named(NamedKey::Enter));
+
+        assert_eq!(host_buf.text(), typed_buf.text());
+        assert_eq!(
+            host_engine.selections().primary().head,
+            typed_engine.selections().primary().head
+        );
+
+        // `.` repeats the delete again at the new cursor — the point of
+        // this test: the host-owned path must leave `last_change` set the
+        // same way the typed path does.
+        host_engine.handle_key(&mut host_buf, &ctx, Key::Char('.'));
+        typed_engine.handle_key(&mut typed_buf, &ctx, Key::Char('.'));
+        assert_eq!(host_buf.text(), typed_buf.text());
+    }
+
+    #[test]
+    fn submit_search_with_registers_applies_a_pending_change_operator_and_opens_insert_session() {
+        // `c/X<CR>Y<Esc>`, but with the host taking `/` over the instant
+        // it's pressed — same shape as
+        // `submit_search_with_registers_applies_a_pending_operator_a_host_kept_alive`,
+        // but for `c`, whose motion lands the engine in Insert mode
+        // instead of finishing the command outright, and must leave
+        // `Self::insert_session_open` tracked the same way a `c{motion}`
+        // typed straight through does (so `` `[ `` names the change's own
+        // start once `<Esc>` closes it) and `.` repeatable as one change.
+        let ctx = HostContext::default();
+        let mut regs = register::EngineRegisters::default();
+
+        let mut host_buf = VecBuffer::from_text("aXbXcXd");
+        let mut host_engine = VimEngine::new();
+        assert!(host_engine
+            .handle_key(&mut host_buf, &ctx, Key::Char('c'))
+            .is_empty());
+        assert!(host_engine.host_may_open_prompt('/'));
+        host_engine.submit_search_with_registers(&mut host_buf, &ctx, &mut regs, "X", true, 1);
+        assert_eq!(host_engine.mode(), Mode::Insert);
+        host_engine.handle_key(&mut host_buf, &ctx, Key::Char('Y'));
+        host_engine.handle_key(&mut host_buf, &ctx, Key::Named(NamedKey::Escape));
+
+        let mut typed_buf = VecBuffer::from_text("aXbXcXd");
+        let mut typed_engine = VimEngine::new();
+        for c in "c/X".chars() {
+            typed_engine.handle_key(&mut typed_buf, &ctx, Key::Char(c));
+        }
+        typed_engine.handle_key(&mut typed_buf, &ctx, Key::Named(NamedKey::Enter));
+        typed_engine.handle_key(&mut typed_buf, &ctx, Key::Char('Y'));
+        typed_engine.handle_key(&mut typed_buf, &ctx, Key::Named(NamedKey::Escape));
+
+        assert_eq!(host_buf.text(), typed_buf.text());
+        assert_eq!(host_engine.marks.get('['), typed_engine.marks.get('['));
+
+        // `.` repeats the whole `c/X<CR>Y<Esc>` as one change at the new
+        // cursor.
+        host_engine.handle_key(&mut host_buf, &ctx, Key::Char('w'));
+        typed_engine.handle_key(&mut typed_buf, &ctx, Key::Char('w'));
+        host_engine.handle_key(&mut host_buf, &ctx, Key::Char('.'));
+        typed_engine.handle_key(&mut typed_buf, &ctx, Key::Char('.'));
+        assert_eq!(host_buf.text(), typed_buf.text());
     }
 
     fn ctrl_mods() -> Modifiers {
