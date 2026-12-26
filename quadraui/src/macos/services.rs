@@ -1225,7 +1225,7 @@ pub struct MacClipboard {
 }
 
 impl MacClipboard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: RefCell::new(arboard::Clipboard::new().ok()),
         }

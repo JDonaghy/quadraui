@@ -14740,6 +14740,123 @@ fn editor_widget_user_mapping_runs_a_command_and_unmap_clears_it() {
     );
 }
 
+/// `UiEvent::ClipboardPaste` — a terminal's bracketed paste, or the
+/// runtime's own Ctrl-V/Cmd-V interception ahead of this widget — inserts
+/// at the cursor in VS Code mode, vim's Normal mode and vim's Insert
+/// mode alike, since it bypasses either keymap's own paste grammar
+/// entirely. Dispatched directly here rather than through a real OS
+/// clipboard (see `quadraui/docs/CLIPBOARD.md`: that leg is operator-
+/// verified only, not something a headless driver test can assert on).
+#[test]
+fn editor_widget_clipboard_paste_inserts_in_vscode_mode() {
+    let mut driver = TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::with_startup_keymap("vscode")),
+        60,
+        12,
+    );
+    focus_editor(&mut driver);
+    driver.dispatch(UiEvent::ClipboardPaste("PASTED".to_string()));
+    assert!(driver.app().editor.text().starts_with("PASTED"));
+    assert!(driver.screen_contains("PASTED"), "{}", driver.screen());
+}
+
+#[test]
+fn editor_widget_clipboard_paste_inserts_in_vim_normal_mode() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    assert!(
+        driver.screen_contains("-- Normal --"),
+        "starts in vim's Normal mode:\n{}",
+        driver.screen()
+    );
+    driver.dispatch(UiEvent::ClipboardPaste("PASTED".to_string()));
+    assert!(driver.app().editor.text().starts_with("PASTED"));
+    assert!(driver.screen_contains("PASTED"), "{}", driver.screen());
+}
+
+#[test]
+fn editor_widget_clipboard_paste_inserts_in_vim_insert_mode() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('i');
+    assert!(
+        driver.screen_contains("-- Insert --"),
+        "{}",
+        driver.screen()
+    );
+    driver.dispatch(UiEvent::ClipboardPaste("PASTED".to_string()));
+    assert!(driver.app().editor.text().starts_with("PASTED"));
+    assert!(
+        driver.screen_contains("-- Insert --"),
+        "a paste mid-session doesn't close vim's own Insert undo group:\n{}",
+        driver.screen()
+    );
+    // The rest of the Insert session still types normally afterward.
+    for c in "!!".chars() {
+        driver.type_char(c);
+    }
+    assert!(driver.app().editor.text().starts_with("PASTED!!"));
+}
+
+/// An in-memory clipboard standing in for the system one, shared by the
+/// runtime's Ctrl-V interception and the editor's own OS clipboard leg.
+#[derive(Default)]
+struct FakeClipboard {
+    contents: std::cell::RefCell<Option<String>>,
+}
+
+impl quadraui::backend::Clipboard for FakeClipboard {
+    fn read_text(&self) -> Option<String> {
+        self.contents.borrow().clone()
+    }
+
+    fn write_text(&self, text: &str) {
+        *self.contents.borrow_mut() = Some(text.to_string());
+    }
+}
+
+/// VS Code's `Ctrl+C` with no selection copies the whole line; the
+/// runtime intercepts the following `Ctrl+V` and hands the editor the
+/// clipboard text as `UiEvent::ClipboardPaste`, which must still paste it
+/// as a whole line above the cursor's line, not spliced in mid-line.
+#[test]
+fn editor_widget_vscode_whole_line_copy_pastes_as_a_line_through_the_runtime() {
+    let fake = std::rc::Rc::new(FakeClipboard::default());
+    quadraui::app::install_os_clipboard(fake.clone());
+    let mut driver = TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::with_startup_keymap("vscode")),
+        60,
+        12,
+    );
+    assert!(driver.install_clipboard(fake.clone()));
+    focus_editor(&mut driver);
+    driver.press_named(NamedKey::Down);
+    for _ in 0..4 {
+        driver.press_named(NamedKey::Right);
+    }
+
+    driver.ctrl_char('c');
+    assert_eq!(
+        fake.contents.borrow().as_deref(),
+        Some("    let greeting = \"hello\";\n"),
+        "Ctrl+C with no selection copies the whole cursor line"
+    );
+
+    driver.ctrl_char('v');
+    assert_eq!(
+        driver.app().editor.text(),
+        "fn main() {\n    let greeting = \"hello\";\n    let greeting = \"hello\";\n    \
+         println!(\"{greeting}\");\n}\n",
+        "the copied line lands whole, above the cursor's line"
+    );
+    let rows = driver
+        .screen()
+        .lines()
+        .filter(|l| l.contains("let greeting"))
+        .count();
+    assert_eq!(rows, 2, "{}", driver.screen());
+}
+
 // ─── DbClientApp: Beekeeper-Studio-shaped SQL client showcase ──────────────
 //
 // One end-to-end pass over the shape the showcase exists to prove: the
