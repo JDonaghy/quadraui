@@ -73,6 +73,12 @@ jobs:
     name: Build wheels
     needs: check-version
     uses: ./.github/workflows/quadraui-py-wheels.yml
+    # Turns on that workflow's `gate` job, which fails this run when a
+    # scheduled wheel-build leg (e.g. the macOS leg `vars.RELEASE_SKIP_MACOS`
+    # drops) didn't succeed -- explicit here even though it is also the
+    # input's own default, since this is the one caller it matters for.
+    with:
+      is_release: true
 
   sdist:
     name: Build sdist
@@ -191,6 +197,26 @@ jobs:
         with:
           name: quadraui-py-sdist
           path: dist
+      # PyPI wheel filenames are fixed by the wheel spec -- this can't
+      # rename them -- so a partial release is marked the way it's actually
+      # visible here: a workflow warning annotation and a job summary
+      # banner on this run, surfaced wherever the run is linked from (the
+      # tag, a release-tracking issue, ...).
+      - name: Report wheel-leg gate status
+        env:
+          PARTIAL: ${{ needs.wheels.outputs.partial }}
+          GATE_SUMMARY: ${{ needs.wheels.outputs.summary }}
+        run: |
+          if [ "${PARTIAL}" = "true" ]; then
+            echo "::warning::publishing a PARTIAL quadraui-py release: ${GATE_SUMMARY}"
+            {
+              echo "## :warning: Partial release"
+              echo
+              echo "${GATE_SUMMARY}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "wheel-leg gate: ${GATE_SUMMARY}"
+          fi
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:

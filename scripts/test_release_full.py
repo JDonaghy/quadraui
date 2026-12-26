@@ -857,5 +857,122 @@ class BumpShapeWorkflowGatingTests(unittest.TestCase):
         )
 
 
+def _extract_gate_check_script(workflow_text: str) -> str:
+    """The `python3 - <<'PY' ... PY` body of `quadraui-py-wheels.yml`'s
+    `gate` job's "Check every scheduled wheel-build leg succeeded" step,
+    dedented back to real Python indentation.
+
+    Runs that body as a real subprocess (`PyWheelsGateScriptTests` below)
+    instead of only asserting the job is wired up (`BumpShapeWorkflowGatingTests`
+    above) -- wiring can be right while the script's own branching (skip vs.
+    fail vs. partial-and-warn) is wrong, which only running it catches.
+    """
+    match = re.search(r"python3 - <<'PY'\n(.*?)\n( *)PY\n", workflow_text, re.DOTALL)
+    assert match is not None, "gate job's embedded `python3 - <<'PY'` script not found"
+    body, indent = match.group(1), match.group(2)
+    lines = []
+    for line in body.split("\n"):
+        assert line.startswith(indent) or not line.strip(), (
+            f"gate script line not indented to {len(indent)} cols: {line!r}"
+        )
+        lines.append(line[len(indent):])
+    return "\n".join(lines)
+
+
+class PyWheelsGateScriptTests(unittest.TestCase):
+    """Runs `quadraui-py-wheels.yml`'s `gate` job's check script for real,
+    the way GitHub Actions would invoke it, against the env var combinations
+    its own branches depend on (#3868): skip outside a release, pass when
+    every scheduled leg succeeded, fail (no override) when
+    `RELEASE_SKIP_MACOS` dropped a leg, warn-and-pass when
+    `RELEASE_ALLOW_PARTIAL` is also set, and fail unconditionally -- no
+    override -- when a leg actually failed rather than being dropped.
+    """
+
+    _REAL_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        workflow_path = (
+            cls._REAL_REPO_ROOT / ".github" / "workflows" / "quadraui-py-wheels.yml"
+        )
+        cls.script = _extract_gate_check_script(workflow_path.read_text(encoding="utf-8"))
+
+    def _run(self, env_overrides: dict[str, str]) -> tuple[int, dict[str, str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            github_output = Path(tmp) / "github_output"
+            github_output.write_text("", encoding="utf-8")
+            env = dict(os.environ)
+            env["GITHUB_OUTPUT"] = str(github_output)
+            for key in ("IS_RELEASE", "RELEASE_SKIP_MACOS", "ALLOW_PARTIAL", "BUILD_RESULT", "LINUX_GTK_RESULT"):
+                env.pop(key, None)
+            env.update(env_overrides)
+            proc = subprocess.run(
+                [sys.executable, "-c", self.script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            outputs = dict(
+                line.split("=", 1)
+                for line in github_output.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            return proc.returncode, outputs
+
+    def test_skips_outside_a_release_run(self):
+        code, outputs = self._run({"RELEASE_SKIP_MACOS": "true"})
+        self.assertEqual(code, 0)
+        self.assertEqual(outputs["ok"], "true")
+        self.assertEqual(outputs["partial"], "false")
+
+    def test_passes_when_every_leg_ran_and_succeeded(self):
+        code, outputs = self._run({
+            "IS_RELEASE": "true",
+            "BUILD_RESULT": "success",
+            "LINUX_GTK_RESULT": "success",
+        })
+        self.assertEqual(code, 0)
+        self.assertEqual(outputs["ok"], "true")
+        self.assertEqual(outputs["partial"], "false")
+
+    def test_fails_when_release_skip_macos_drops_a_leg_without_override(self):
+        code, outputs = self._run({
+            "IS_RELEASE": "true",
+            "RELEASE_SKIP_MACOS": "true",
+            "BUILD_RESULT": "success",
+            "LINUX_GTK_RESULT": "success",
+        })
+        self.assertEqual(code, 1)
+        self.assertEqual(outputs["ok"], "false")
+        self.assertEqual(outputs["partial"], "false")
+        self.assertIn("macos-latest", outputs["summary"])
+
+    def test_publishes_partial_when_allow_partial_is_set(self):
+        code, outputs = self._run({
+            "IS_RELEASE": "true",
+            "RELEASE_SKIP_MACOS": "true",
+            "ALLOW_PARTIAL": "true",
+            "BUILD_RESULT": "success",
+            "LINUX_GTK_RESULT": "success",
+        })
+        self.assertEqual(code, 0)
+        self.assertEqual(outputs["ok"], "true")
+        self.assertEqual(outputs["partial"], "true")
+        self.assertIn("macos-latest", outputs["summary"])
+
+    def test_fails_on_a_real_build_failure_even_with_allow_partial(self):
+        code, outputs = self._run({
+            "IS_RELEASE": "true",
+            "ALLOW_PARTIAL": "true",
+            "BUILD_RESULT": "failure",
+            "LINUX_GTK_RESULT": "success",
+        })
+        self.assertEqual(code, 1)
+        self.assertEqual(outputs["ok"], "false")
+        self.assertEqual(outputs["partial"], "false")
+
+
 if __name__ == "__main__":
     unittest.main()
