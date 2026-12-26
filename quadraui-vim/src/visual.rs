@@ -353,6 +353,50 @@ fn block_ragged(engine: &VimEngine) -> bool {
     engine.curswant == Some(CURSWANT_EOL)
 }
 
+/// The character column on `line` that display column `want_vcol` maps to,
+/// padding with single-width spaces past the line's own end when
+/// `want_vcol` reaches there. Unlike [`motion::col_for_display_col`] (which
+/// clamps a too-far `want_vcol` to the last *existing* character, the right
+/// splice point for a Normal-mode cursor), this lands exactly `want_vcol`
+/// cells past the line — the splice point block `A`'s own padding needs to
+/// land on, and block `I`'s own callers use only once they've checked the
+/// row reaches that far at all ([`block_left_cols`]).
+fn vcol_target<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    line: usize,
+    want_vcol: usize,
+) -> usize {
+    let len = buf.line_len(line);
+    let total_vcol = motion::display_col(buf, ctx, Pos::new(line, len));
+    if want_vcol >= total_vcol {
+        len + (want_vcol - total_vcol)
+    } else {
+        motion::col_for_display_col(buf, ctx, line, want_vcol)
+    }
+}
+
+/// Each row of the current block selection mapped to its own character
+/// column for the block's left display-column edge — omitting a row too
+/// short to reach it at all (`:h v_b_>`'s "left alone", `:h v_b_I`'s "skipped
+/// entirely"). Shared by block `I`, `<` and `>`, whose column is always the
+/// left edge and which all skip a too-short row rather than padding it the
+/// way block `A`'s own right edge does.
+fn block_left_cols<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    engine: &VimEngine,
+) -> Vec<(usize, usize)> {
+    let (top, bottom, left_vcol, _) = block_vcols(buf, ctx, engine);
+    (top..=bottom)
+        .filter_map(|line| {
+            let len = buf.line_len(line);
+            let total_vcol = motion::display_col(buf, ctx, Pos::new(line, len));
+            (left_vcol <= total_vcol).then(|| (line, vcol_target(buf, ctx, line, left_vcol)))
+        })
+        .collect()
+}
+
 /// One `(line, left, right)` span per row of the current block selection,
 /// `right` exclusive and clamped to that row's own length — `left` beyond
 /// a short row's length leaves `left == right`, an empty span callers skip.
@@ -391,44 +435,29 @@ fn block_rows<B: TextBuffer + ?Sized>(
 }
 
 /// Block `>` (`:h v_b_>`): inserts one `'shiftwidth'` of indent at the
-/// block's own `left` column on every row — unlike Char/Line Visual's `<`/
-/// `>`, this ignores each line's existing indent entirely. A row shorter
-/// than `left` is left alone (nothing to insert in front of).
-fn indent_block<B: TextBuffer>(
-    buf: &mut B,
-    ctx: &HostContext,
-    top: usize,
-    bottom: usize,
-    left: usize,
-) {
+/// block's own left display column on every row — unlike Char/Line
+/// Visual's `<`/`>`, this ignores each line's existing indent entirely.
+/// `rows` ([`block_left_cols`]) already omits a row too short to reach
+/// that column at all, leaving it alone.
+fn indent_block<B: TextBuffer>(buf: &mut B, ctx: &HostContext, rows: &[(usize, usize)]) {
     let sw = ctx.shiftwidth.max(1);
     let pad = crate::operator_shift_join::build_indent(sw, ctx.tabstop.max(1), ctx.expandtab);
-    for line in top..=bottom {
-        if buf.line_len(line) >= left {
-            let _ = buf.apply(Edit::insert(Pos::new(line, left), pad.clone()));
-        }
+    for &(line, left) in rows {
+        let _ = buf.apply(Edit::insert(Pos::new(line, left), pad.clone()));
     }
 }
 
 /// Block `<` (`:h v_b_<`): removes up to one `'shiftwidth'` of *literal*
-/// whitespace characters starting at the block's own `left` column,
-/// stopping at the first non-blank — not the whole line's leading indent,
-/// which may sit entirely to the left of the block and so is untouched.
-fn dedent_block<B: TextBuffer>(
-    buf: &mut B,
-    ctx: &HostContext,
-    top: usize,
-    bottom: usize,
-    left: usize,
-) {
+/// whitespace characters starting at the block's own left display column
+/// on each row of `rows` ([`block_left_cols`]), stopping at the first
+/// non-blank — not the whole line's leading indent, which may sit
+/// entirely to the left of the block and so is untouched.
+fn dedent_block<B: TextBuffer>(buf: &mut B, ctx: &HostContext, rows: &[(usize, usize)]) {
     let sw = ctx.shiftwidth.max(1);
-    for line in top..=bottom {
+    for &(line, left) in rows {
         let Some(text) = buf.line(line) else {
             continue;
         };
-        if left >= text.chars().count() {
-            continue;
-        }
         let remove = text
             .chars()
             .skip(left)
@@ -1380,24 +1409,33 @@ fn block_insert<B: TextBuffer>(
         // linewise Visual have no binding for them.
         return Vec::new();
     }
-    let (top, bottom, left, right) = block_bounds(buf, ctx, engine);
+    let (top, bottom, left_vcol, right_vcol) = block_vcols(buf, ctx, engine);
+    let (_, _, left, _) = block_bounds(buf, ctx, engine);
     let ragged = block_ragged(engine);
     let mut targets = Vec::new();
     for line in top..=bottom {
         let len = buf.line_len(line);
-        let col = if append {
-            if ragged {
+        if append {
+            // `A` always pads a short row out to the block's own right
+            // edge rather than skipping it (`:h v_b_A`) — [`vcol_target`]
+            // extends past the row's own end with single-width spaces for
+            // exactly that, rather than [`block_rows`]' own clamp to `len`
+            // (right for a *delete*/*yank* span, which has nothing past
+            // the row's own text to select).
+            let col = if ragged {
                 len
             } else {
-                right
-            }
+                vcol_target(buf, ctx, line, right_vcol)
+            };
+            targets.push((line, col));
         } else {
-            left
-        };
-        if !append && col > len {
-            continue;
+            // `I` skips a row too short to reach the block's left edge at
+            // all (`:h v_b_I`), rather than padding it the way `A` does.
+            let total_vcol = motion::display_col(buf, ctx, Pos::new(line, len));
+            if left_vcol <= total_vcol {
+                targets.push((line, vcol_target(buf, ctx, line, left_vcol)));
+            }
         }
-        targets.push((line, col));
     }
     exit_for_operator(engine);
     if targets.is_empty() {
@@ -1526,13 +1564,14 @@ fn block_operator<B: TextBuffer, R: RegisterStore>(
             // own left column* — `>` inserts one `'shiftwidth'` there, `<`
             // removes up to one `'shiftwidth'` of literal whitespace
             // starting there, stopping at the first non-blank.
-            let (top, bottom, left, _) = block_bounds(buf, ctx, engine);
+            let (top, _, left, _) = block_bounds(buf, ctx, engine);
+            let rows = block_left_cols(buf, ctx, engine);
             exit_for_operator(engine);
             let mut effects = vec![Effect::UndoGroupBegin];
             if op == Op::ShiftRight {
-                indent_block(buf, ctx, top, bottom, left);
+                indent_block(buf, ctx, &rows);
             } else {
-                dedent_block(buf, ctx, top, bottom, left);
+                dedent_block(buf, ctx, &rows);
             }
             let landing = operator::clamp_cursor_col(buf, Pos::new(top, left));
             engine.set_primary_cursor(landing);
@@ -2058,6 +2097,47 @@ mod tests {
             close.line, 2,
             "`]` spans the whole block through the replay, not just the first row"
         );
+    }
+
+    #[test]
+    fn block_append_pads_a_short_top_row_without_shifting_a_longer_row() {
+        // `:h v_b_A`: a block from a short top row still appends every
+        // row at the block's own right display column — padding the top
+        // row out to it, never clamping every *other* row down to the top
+        // row's own (short) length.
+        let mut buf = VecBuffer::from_text("ab\nabcdefgh");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        engine.move_to(Pos::new(0, 1));
+        for k in [
+            ctrl('v'),
+            key('j'),
+            key('l'),
+            key('l'),
+            key('l'),
+            key('l'),
+            key('A'),
+            key('X'),
+            esc(),
+        ] {
+            engine.handle_key_mod(&mut buf, &ctx, k.0, k.1);
+        }
+        assert_eq!(buf.text(), "ab    X\nabcdefXgh");
+    }
+
+    #[test]
+    fn block_insert_left_edge_maps_per_row_not_from_the_top_rows_tab() {
+        // `:h v_b_I`: a tab on the top row shifts where that row's own
+        // display column lands, but must not shift a different, tab-free
+        // row's own left edge along with it.
+        let mut buf = VecBuffer::from_text("a\tbcdef\nghijklmnop");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        engine.move_to(Pos::new(0, 2));
+        for k in [ctrl('v'), key('j'), key('I'), key('X'), esc()] {
+            engine.handle_key_mod(&mut buf, &ctx, k.0, k.1);
+        }
+        assert_eq!(buf.text(), "a\tXbcdef\nghijklmnXop");
     }
 
     #[test]

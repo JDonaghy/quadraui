@@ -2037,3 +2037,104 @@ mod regs_and_scroll_top_tests {
         assert_eq!(run_fixture(&zt_fixture(None)), Ok(()));
     }
 }
+
+// ---------------------------------------------------------------------
+// `VimEngine`'s own undo-cursor stack: `u`/`U` must land back on the
+// specific change being undone, kept in step with the host's own undo
+// history (`quadraui_vim::engine`'s `undo_cursor_stack` doc comment) —
+// neither fixture here comes from the vendored corpus, so they pin the
+// behaviour directly the way `gate_tests`/`regs_and_scroll_top_tests` do.
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod undo_cursor_stack_tests {
+    use super::*;
+
+    fn run_keys(
+        engine: &mut VimEngine,
+        buf: &mut VecBuffer,
+        ctx: &HostContext,
+        history: &mut UndoHistory,
+        keys: &str,
+    ) {
+        for (key, mods) in parse_keys(keys).expect("valid key notation") {
+            let remaining = drive_key_through_history(engine, buf, ctx, history, key, mods);
+            apply_undo_redo_effects(engine, buf, history, remaining);
+        }
+    }
+
+    #[test]
+    fn a_no_op_shift_between_two_real_edits_does_not_shift_undos_cursor() {
+        // `<<` on an unindented line still opens and closes its own
+        // `UndoGroupBegin`/`End` even though nothing changes
+        // (`operator_shift_join::shift_lines` always emits the pair), and
+        // `Document::commit_group` drops a group whose `before == after`
+        // — the engine's own undo-cursor stack must skip it too, or
+        // `dd`'s own `u` lands on the no-op's position instead of `dd`'s.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("zero\none\ntwotwotwo");
+        let start = Pos::new(2, 5);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "ddgg<<");
+        assert_eq!(buf.text(), "zero\none");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "zero\none\ntwotwotwo");
+        assert_eq!(
+            engine.selections().primary().head,
+            start,
+            "`u` restores `dd`'s own cursor, not the no-op `<<`'s"
+        );
+    }
+
+    #[test]
+    fn an_arrow_split_insert_session_commits_and_undoes_as_one_step() {
+        // An arrow key mid-Insert splits the session's own
+        // `UndoGroupBegin`/`End` into two pairs (`insert::break_session`),
+        // but the host never actually commits between them (this file's
+        // own `undo:arrow breaks undo` deviation comment) — the engine's
+        // undo-cursor stack must record one step for the whole session,
+        // not two, or a later `dd`'s own `u`/`u` pair lands one step off
+        // for the rest of the session.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("xyz\nsecond");
+        let session_start = Pos::new(0, 1);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(session_start, session_start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut history,
+            "ipq<Left>rs<Esc>",
+        );
+        assert_eq!(buf.text(), "xprsqyz\nsecond");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "dd");
+        assert_eq!(buf.text(), "second");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "xprsqyz\nsecond", "first `u` undoes `dd` alone");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(
+            buf.text(),
+            "xyz\nsecond",
+            "second `u` undoes the whole split insert session in one step"
+        );
+        assert_eq!(
+            engine.selections().primary().head,
+            session_start,
+            "lands back where the insert session began, not the arrow key's split point"
+        );
+    }
+}

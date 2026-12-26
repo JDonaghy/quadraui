@@ -1388,71 +1388,58 @@ impl VimEngine {
             self.last_outcome = KeyOutcome::Pending;
         }
         effects.extend(self.finish_edit_batch(buf, &applied, was_insert_like));
-        // This key's own effects just opened a fresh undo step (an
-        // operator, a put, an Insert session's first edit, …) — record
-        // where the cursor was right as that step opened, for `u`/`U` to
-        // land back on (see `Self::undo_cursor_stack`'s own doc
-        // comment). Which position that is depends on *why* the step
-        // opened, since the cursor can legitimately have moved for
-        // reasons that aren't part of the undone change itself:
+        // Record where the cursor sat when this key opened a fresh,
+        // host-visible undo step, for `u`/`U` to land back on (see
+        // [`Self::undo_cursor_stack`]'s own doc comment). The target
+        // depends on why the step opened: entering Insert/Replace for the
+        // first time uses [`Self::insert_session_open`] (the splice point
+        // `` `[ `` tracks, since e.g. `A` moves the cursor before the
+        // group opens); anything else uses [`Self::cmd_start_pos`], since
+        // a Visual motion or an operator's `f`/`/` argument can move the
+        // cursor several keys before the one that opens the step.
         //
-        // - Just opened Insert/Replace (`i`/`a`/`A`/`o`/`cw`, …): the
-        //   splice point [`Self::insert_session_open`] already tracks
-        //   for `` `[ `` — `A` lands the cursor at the end of the line
-        //   *before* the undo group opens, so a bare "before this key"
-        //   snapshot would miss it, same reasoning `finish_edit_batch`'s
-        //   own doc comment gives for `` `[ ``.
-        // - A fresh `Effect::UndoGroupEnd` immediately followed by a new
-        //   `Effect::UndoGroupBegin` (an Insert session's own
-        //   [`insert::break_session`], an arrow key splitting it into a
-        //   fresh step): the cursor *after* this key's own motion, since
-        //   the arrow key that triggered the split is itself the thing
-        //   that moves the cursor to where the fresh step's own edits
-        //   start from.
-        // - Anything else — a bare `Begin` with no preceding `End`, an
-        //   operator or a Visual change: [`Self::cmd_start_pos`], not
-        //   this key's own `pos_before_this_key` — a Visual selection's
-        //   own motion (`vjc`) or an operator's argument (`d/pat<CR>`)
-        //   can move the cursor several keys before the one that
-        //   actually opens the step.
-        // - This key's own `UndoGroupEnd` just *closed* an Insert/Replace
-        //   session (`was_insert_like && !is_insert_like`): any further
-        //   `Begin` in these same effects is a continuation of that same
-        //   session rather than a fresh logical command — blockwise
-        //   Visual `I`/`A`'s [`visual::replay_block_insert`] reopens a
-        //   group on the very same key that closes the first row's own
-        //   session, to paint the typed text onto the other rows. The
-        //   first row's session already pushed the right target; a
-        //   second push here would only shadow it with the stale
-        //   position from before the whole session began.
+        // Two cases must *not* push here even though `effects` holds a
+        // `Begin`:
+        // - An Insert/Replace session already open before this key and
+        //   still open after it (`insert::break_session`'s own
+        //   `End`+`Begin` on an arrow key): the host's per-key undo wrap
+        //   never lets that `End` reach zero depth while the surrounding
+        //   session stays open, so it is still the same host-visible step
+        //   the session's own opening already recorded.
+        // - This key's `UndoGroupEnd` just closed an Insert/Replace
+        //   session: a further `Begin` in the same effects only continues
+        //   it (blockwise Visual `I`/`A`'s [`visual::replay_block_insert`]
+        //   painting onto the other rows), and the session's own opening
+        //   already recorded the right target.
+        //
+        // A `Begin`/`End` pair that closes within this same key but never
+        // actually changed the buffer (`<<` on an unindented line, a
+        // no-op `x`/`r`/`J`) is skipped too: [`Document::commit_group`]
+        // drops a group whose `before == after`, so pushing here would
+        // leave a stale entry for a change the host never committed.
         let is_insert_like = matches!(self.mode, Mode::Insert | Mode::Replace);
         let just_opened_insert = !was_insert_like && is_insert_like;
         let just_closed_insert = was_insert_like && !is_insert_like;
-        let split_mid_session = effects.windows(2).any(|w| {
-            matches!(w[0], Effect::UndoGroupEnd) && matches!(w[1], Effect::UndoGroupBegin)
-        });
-        if !just_closed_insert {
-            for _ in effects
+        let continues_open_session = was_insert_like && is_insert_like;
+        if !just_closed_insert && !continues_open_session {
+            let begin_count = effects
                 .iter()
                 .filter(|e| matches!(e, Effect::UndoGroupBegin))
-            {
-                let target = if just_opened_insert {
-                    self.insert_session_open.unwrap_or(pos_before_this_key)
-                } else if split_mid_session {
-                    // The arrow key that split the session is the one
-                    // moving the cursor here, so the fresh step's own
-                    // splice point is wherever it landed, not wherever
-                    // it started from.
-                    self.primary_pos()
-                } else {
-                    self.cmd_start_pos
-                };
-                self.undo_cursor_stack.push(target);
-                // A fresh change past this point is a new branch: the old
-                // redo future (if any) is no longer where `Ctrl-R` would
-                // land, same as it stops being `:h redo`-able once a new
-                // change is made.
-                self.redo_cursor_stack.clear();
+                .count();
+            if begin_count > 0 && (just_opened_insert || !applied.is_empty()) {
+                for _ in 0..begin_count {
+                    let target = if just_opened_insert {
+                        self.insert_session_open.unwrap_or(pos_before_this_key)
+                    } else {
+                        self.cmd_start_pos
+                    };
+                    self.undo_cursor_stack.push(target);
+                    // A fresh change past this point is a new branch: the
+                    // old redo future (if any) is no longer where
+                    // `Ctrl-R` would land, same as it stops being
+                    // `:h redo`-able once a new change is made.
+                    self.redo_cursor_stack.clear();
+                }
             }
         }
         // Folds this keystroke into the in-progress dot-repeat candidate
