@@ -50,6 +50,19 @@ impl Editor {
         self.documents.get(&id)
     }
 
+    /// Closes `document` and every [`View`] still open on it — leaving
+    /// one behind would orphan it: nothing could ever reach it through
+    /// [`Self::view`]/[`Self::view_mut`] again, since a closed document's
+    /// id names nothing any view could be re-pointed at. `false` if
+    /// `document` wasn't open.
+    pub fn close_document(&mut self, document: DocumentId) -> bool {
+        if self.documents.remove(&document).is_none() {
+            return false;
+        }
+        self.views.retain(|_, v| v.document != document);
+        true
+    }
+
     /// Deprecated direct document access: nothing drains, shifts or
     /// clamps whatever this mutates, so an edit made through it sits
     /// un-propagated in the document's own pending-edits queue until some
@@ -95,6 +108,12 @@ impl Editor {
         f: impl FnOnce(&mut Document) -> R,
     ) -> Option<R> {
         let doc = self.documents.get_mut(&document)?;
+        // Tags every undo-group/apply call `f` makes with `from_view`'s own
+        // id, so an edit it makes while a *different* view's group is open
+        // (an Insert session another pane left mid-flight, say) closes
+        // that group and starts its own step instead of silently joining
+        // it — see `Document::apply`/`Document::close_foreign_group`.
+        doc.set_edit_owner(from_view.map(|v| v.0));
         let result = f(doc);
         self.finish_edit(document, from_view);
         Some(result)
@@ -166,6 +185,20 @@ impl Editor {
 
     pub fn view_mut(&mut self, id: ViewId) -> Option<&mut View> {
         self.views.get_mut(&id)
+    }
+
+    /// Closes `view`. If its document has an undo group still open on
+    /// `view`'s behalf (an Insert session this view never got to close),
+    /// it is committed first — see [`Document::forget_owner`] — rather
+    /// than silently dropped. `false` if `view` wasn't open.
+    pub fn close_view(&mut self, view: ViewId) -> bool {
+        let Some(v) = self.views.remove(&view) else {
+            return false;
+        };
+        if let Some(doc) = self.documents.get_mut(&v.document) {
+            doc.forget_owner(view.0);
+        }
+        true
     }
 
     pub fn registers(&self) -> &Registers {
@@ -393,7 +426,10 @@ impl Editor {
             } = self;
             match views.get_mut(&view_id) {
                 Some(v) => match documents.get_mut(&v.document) {
-                    Some(doc) => f(v, doc, registers),
+                    Some(doc) => {
+                        doc.set_edit_owner(Some(view_id.0));
+                        f(v, doc, registers)
+                    }
                     None => Vec::new(),
                 },
                 None => Vec::new(),
@@ -542,13 +578,18 @@ impl Editor {
         unhandled
     }
 
+    /// Runs `f` against `view_id`'s document, first tagging it as this
+    /// view's edit so `Document` can tell its own undo-group state apart
+    /// from any other view's — see [`Document::set_edit_owner`].
     fn with_document<R>(
         &mut self,
         view_id: ViewId,
         f: impl FnOnce(&mut Document) -> R,
     ) -> Option<R> {
         let doc_id = self.views.get(&view_id)?.document;
-        self.documents.get_mut(&doc_id).map(f)
+        let doc = self.documents.get_mut(&doc_id)?;
+        doc.set_edit_owner(Some(view_id.0));
+        Some(f(doc))
     }
 
     fn handle_jump(
@@ -965,6 +1006,125 @@ mod tests {
         assert_eq!(editor.view(view).unwrap().keymap_name(), "vscode");
 
         assert!(editor.document_mut(doc).unwrap().undo());
+        assert_eq!(editor.document(doc).unwrap().text(), "hi");
+    }
+
+    /// Two views on one document: `A` enters vim Insert and types two
+    /// characters, leaving its own undo group open (no `<Esc>` yet). `B`,
+    /// a completely different view, then makes its own edit. `B`'s edit
+    /// must close `A`'s open group as its own step rather than joining
+    /// it, and `undo()` from `B` must succeed right away rather than
+    /// being blocked by a group it has no part in — the two bugs #3779
+    /// describes.
+    #[test]
+    fn an_edit_from_another_view_closes_the_open_group_as_its_own_step() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hi", UndoKind::Linear);
+        let a = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let b = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.handle_key(&mut host, a, Key::Char('i'), Modifiers::default());
+        editor.handle_key(&mut host, a, Key::Char('a'), Modifiers::default());
+        editor.handle_key(&mut host, a, Key::Char('b'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "abhi");
+
+        // `B`'s cursor sits on the 'h' `A`'s insert pushed along; `x`
+        // deletes it — `B`'s own edit, from a view with no group of its
+        // own open.
+        editor
+            .view_mut(b)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(0, 2)));
+        editor.handle_key(&mut host, b, Key::Char('x'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "abi");
+
+        // The bug: `undo()` from `B` must succeed right now, even though
+        // `A`'s own Insert session is still open underneath — it must
+        // not be blocked by a group it has no part in.
+        assert!(editor.document(doc).unwrap().can_undo());
+        let unhandled = editor.apply_effects(&mut host, b, vec![Effect::Undo { count: 1 }]);
+        assert!(unhandled.is_empty());
+        assert_eq!(
+            editor.document(doc).unwrap().text(),
+            "abhi",
+            "the first undo must revert only B's delete, not A's typed text too"
+        );
+
+        // A second undo reverts A's whole typed session as one step —
+        // proving B's edit split it off rather than merging into it.
+        let unhandled = editor.apply_effects(&mut host, b, vec![Effect::Undo { count: 1 }]);
+        assert!(unhandled.is_empty());
+        assert_eq!(editor.document(doc).unwrap().text(), "hi");
+
+        // `A`'s own Insert session is still open underneath all this;
+        // ending it now records no further step, since nothing has
+        // changed since `B`'s interruption flushed it.
+        editor.handle_key(
+            &mut host,
+            a,
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        );
+        assert!(!editor.document(doc).unwrap().can_undo());
+    }
+
+    /// `close_view` drops the view immediately; a document with other
+    /// views still open on it survives. `close_document` takes every
+    /// remaining view on it down too, leaving no orphan that could ever
+    /// be reached again.
+    #[test]
+    fn closing_the_last_view_and_document_frees_them() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hi", UndoKind::Linear);
+        let a = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        let b = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+
+        assert!(editor.close_view(a));
+        assert!(editor.view(a).is_none());
+        assert!(!editor.close_view(a), "closing an already-closed view");
+        // `b` and the document itself are untouched.
+        assert!(editor.view(b).is_some());
+        assert!(editor.document(doc).is_some());
+
+        assert!(editor.close_document(doc));
+        assert!(editor.document(doc).is_none());
+        assert!(
+            editor.view(b).is_none(),
+            "closing a document must take every view still open on it down too"
+        );
+        assert!(
+            !editor.close_document(doc),
+            "closing an already-closed document"
+        );
+    }
+
+    /// Closing a view with its own undo group still open (an Insert
+    /// session that never saw its `<Esc>`) commits what it had
+    /// accumulated rather than silently dropping it — a later undo from
+    /// any other view on the document must still be able to reach it.
+    #[test]
+    fn closing_a_view_mid_insert_commits_its_open_group_first() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hi", UndoKind::Linear);
+        let a = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let b = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.handle_key(&mut host, a, Key::Char('i'), Modifiers::default());
+        editor.handle_key(&mut host, a, Key::Char('x'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "xhi");
+
+        assert!(editor.close_view(a));
+
+        let unhandled = editor.apply_effects(&mut host, b, vec![Effect::Undo { count: 1 }]);
+        assert!(unhandled.is_empty());
         assert_eq!(editor.document(doc).unwrap().text(), "hi");
     }
 

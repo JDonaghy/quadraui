@@ -34,6 +34,9 @@ use std::collections::VecDeque;
 pub(crate) struct UndoStack<T> {
     past: VecDeque<T>,
     future: Vec<T>,
+    /// [`Self::set_limit`]'s current value — `None` (the default) keeps
+    /// every committed step for the stack's whole lifetime.
+    limit: Option<usize>,
 }
 
 impl<T> UndoStack<T> {
@@ -41,6 +44,7 @@ impl<T> UndoStack<T> {
         Self {
             past: VecDeque::new(),
             future: Vec::new(),
+            limit: None,
         }
     }
 
@@ -49,6 +53,28 @@ impl<T> UndoStack<T> {
     fn record(&mut self, before: T) {
         self.past.push_back(before);
         self.future.clear();
+        self.trim();
+    }
+
+    /// Caps [`Self::past`] at `limit` entries, oldest dropped first —
+    /// `None` removes the cap. Applied immediately, so lowering the limit
+    /// trims existing history right away rather than waiting for the next
+    /// commit.
+    fn set_limit(&mut self, limit: Option<usize>) {
+        self.limit = limit;
+        self.trim();
+    }
+
+    fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    fn trim(&mut self) {
+        if let Some(limit) = self.limit {
+            while self.past.len() > limit {
+                self.past.pop_front();
+            }
+        }
     }
 
     /// Undo one step. `current` is the caller's live state — pushed onto
@@ -104,14 +130,26 @@ struct UndoNode<T> {
 }
 
 /// A tree of every state ever committed, arena-indexed; see the module
-/// doc. Nodes are never removed — their arena index (`usize`) is a stable
-/// id a caller can hold onto and jump back to with
-/// [`UndoHistory::tree_jump_to`] even after the active branch has moved
-/// elsewhere.
+/// doc. A node's arena index (`usize`) is a stable id a caller can hold
+/// onto and jump back to with [`UndoHistory::tree_jump_to`] even after
+/// the active branch has moved elsewhere — *unless* [`Self::set_limit`]
+/// has since trimmed it, in which case that id simply no longer names
+/// anything (see [`Self::trim`]): a slot [`Self::trim`] drops is left as
+/// `None` (a tombstone) rather than removed, so every other id keeps its
+/// original meaning.
 #[derive(Debug, Clone)]
 pub(crate) struct UndoTree<T> {
-    nodes: Vec<UndoNode<T>>,
+    nodes: Vec<Option<UndoNode<T>>>,
     current: usize,
+    /// The tree's current root — not always index `0` once [`Self::trim`]
+    /// has advanced it past one or more tombstoned ancestors.
+    root: usize,
+    /// [`Self::set_limit`]'s current value.
+    limit: Option<usize>,
+    /// Count of live (non-tombstoned) nodes — tracked separately from
+    /// `nodes.len()`, which never shrinks, so [`Self::trim`] has a cheap
+    /// way to tell when it's done.
+    live: usize,
 }
 
 impl<T: Clone> UndoTree<T> {
@@ -119,7 +157,18 @@ impl<T: Clone> UndoTree<T> {
         Self {
             nodes: Vec::new(),
             current: 0,
+            root: 0,
+            limit: None,
+            live: 0,
         }
+    }
+
+    fn node(&self, id: usize) -> Option<&UndoNode<T>> {
+        self.nodes.get(id)?.as_ref()
+    }
+
+    fn node_mut(&mut self, id: usize) -> Option<&mut UndoNode<T>> {
+        self.nodes.get_mut(id)?.as_mut()
     }
 
     /// Seeds the root (the state before any edit) the first time this tree
@@ -128,13 +177,15 @@ impl<T: Clone> UndoTree<T> {
         if !self.nodes.is_empty() {
             return;
         }
-        self.nodes.push(UndoNode {
+        self.nodes.push(Some(UndoNode {
             parent: None,
             children: Vec::new(),
             last_child: None,
             state,
-        });
+        }));
         self.current = 0;
+        self.root = 0;
+        self.live = 1;
     }
 
     /// Commits `state` as a new child of the current node, and moves onto
@@ -142,61 +193,103 @@ impl<T: Clone> UndoTree<T> {
     fn commit(&mut self, state: T) {
         let parent = self.current;
         let idx = self.nodes.len();
-        self.nodes.push(UndoNode {
+        self.nodes.push(Some(UndoNode {
             parent: Some(parent),
             children: Vec::new(),
             last_child: None,
             state,
-        });
-        self.nodes[parent].children.push(idx);
-        self.nodes[parent].last_child = Some(idx);
+        }));
+        self.live += 1;
+        if let Some(p) = self.node_mut(parent) {
+            p.children.push(idx);
+            p.last_child = Some(idx);
+        }
         self.current = idx;
+        self.trim();
+    }
+
+    /// Caps the tree at `limit` live nodes — `None` removes the cap.
+    /// Applied immediately, same as [`UndoStack::set_limit`].
+    fn set_limit(&mut self, limit: Option<usize>) {
+        self.limit = limit;
+        self.trim();
+    }
+
+    fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    /// Drops the tree's oldest history until it fits [`Self::limit`] —
+    /// only ever by tombstoning a purely linear prefix from the root:
+    /// once a root has more than one child, which branch to keep isn't
+    /// this cap's call, so trimming stops there even past the limit. If
+    /// [`Self::current`] is sitting at the root being dropped (nothing
+    /// left to undo back to past this point anyway), it moves forward
+    /// onto the new root along with it.
+    fn trim(&mut self) {
+        let Some(limit) = self.limit else { return };
+        while self.live > limit {
+            let Some(root) = self.node(self.root) else {
+                break;
+            };
+            if root.children.len() != 1 {
+                break;
+            }
+            let only_child = root.children[0];
+            if self.current == self.root {
+                self.current = only_child;
+            }
+            self.nodes[self.root] = None;
+            self.live -= 1;
+            if let Some(child) = self.node_mut(only_child) {
+                child.parent = None;
+            }
+            self.root = only_child;
+        }
     }
 
     fn undo(&mut self) -> Option<T> {
-        let parent = self.nodes.get(self.current)?.parent?;
+        let parent = self.node(self.current)?.parent?;
         self.current = parent;
-        Some(self.nodes[parent].state.clone())
+        Some(self.node(parent)?.state.clone())
     }
 
     fn redo(&mut self) -> Option<T> {
-        let node = self.nodes.get(self.current)?;
+        let node = self.node(self.current)?;
         let target = node.last_child.or_else(|| node.children.last().copied())?;
         self.current = target;
-        Some(self.nodes[target].state.clone())
+        Some(self.node(target)?.state.clone())
     }
 
     fn can_undo(&self) -> bool {
-        self.nodes
-            .get(self.current)
-            .is_some_and(|n| n.parent.is_some())
+        self.node(self.current).is_some_and(|n| n.parent.is_some())
     }
 
     fn can_redo(&self) -> bool {
-        self.nodes
-            .get(self.current)
+        self.node(self.current)
             .is_some_and(|n| !n.children.is_empty())
     }
 
     fn current_id(&self) -> Option<usize> {
-        (!self.nodes.is_empty()).then_some(self.current)
+        (self.live > 0).then_some(self.current)
     }
 
     fn children_of_current(&self) -> Vec<usize> {
-        self.nodes
-            .get(self.current)
+        self.node(self.current)
             .map(|n| n.children.clone())
             .unwrap_or_default()
     }
 
     /// Jumps straight to node `id`, however far from the current node it
     /// is — including a sibling branch a later edit abandoned. `None` if
-    /// `id` doesn't name a node.
+    /// `id` doesn't name a node, including one [`Self::trim`] has since
+    /// tombstoned.
     fn jump_to(&mut self, id: usize) -> Option<T> {
-        let node = self.nodes.get(id)?;
-        let state = node.state.clone();
-        if let Some(parent) = node.parent {
-            self.nodes[parent].last_child = Some(id);
+        let state = self.node(id)?.state.clone();
+        if let Some(parent) = self.node(id)?.parent {
+            if let Some(p) = self.node_mut(parent) {
+                p.last_child = Some(id);
+            }
         }
         self.current = id;
         Some(state)
@@ -272,10 +365,32 @@ impl<T: Clone> UndoHistory<T> {
         }
     }
 
+    /// Drops all history. [`Self::set_limit`]'s own value survives this —
+    /// it configures the backend, not a piece of the history itself.
     pub(crate) fn clear(&mut self) {
         match self {
             Self::Linear(stack) => stack.clear(),
-            Self::Tree(tree) => *tree = UndoTree::new(),
+            Self::Tree(tree) => {
+                let limit = tree.limit;
+                *tree = UndoTree::new();
+                tree.limit = limit;
+            }
+        }
+    }
+
+    /// Caps committed history at `limit` steps — `None` removes the cap.
+    /// See [`UndoStack::set_limit`]/[`UndoTree::set_limit`].
+    pub(crate) fn set_limit(&mut self, limit: Option<usize>) {
+        match self {
+            Self::Linear(stack) => stack.set_limit(limit),
+            Self::Tree(tree) => tree.set_limit(limit),
+        }
+    }
+
+    pub(crate) fn limit(&self) -> Option<usize> {
+        match self {
+            Self::Linear(stack) => stack.limit(),
+            Self::Tree(tree) => tree.limit(),
         }
     }
 
@@ -370,5 +485,74 @@ mod tests {
         assert_eq!(history.undo(1), Some(0));
         history.commit(0, 2); // fresh edit after an undo
         assert!(!history.can_redo(), "a new edit must drop the redo branch");
+    }
+
+    #[test]
+    fn linear_backend_caps_history_at_the_configured_limit() {
+        let mut history = UndoHistory::new(UndoKind::Linear);
+        assert_eq!(history.limit(), None, "unbounded by default");
+        history.set_limit(Some(2));
+        history.commit(0, 1);
+        history.commit(1, 2);
+        history.commit(2, 3);
+        // Only the last two steps survive; the oldest (0 -> 1) was
+        // dropped straight off the tail.
+        assert_eq!(history.undo(3), Some(2));
+        assert_eq!(history.undo(2), Some(1));
+        assert_eq!(
+            history.undo(1),
+            None,
+            "the oldest step must have been dropped"
+        );
+    }
+
+    #[test]
+    fn lowering_the_limit_trims_existing_history_immediately() {
+        let mut history = UndoHistory::new(UndoKind::Linear);
+        history.commit(0, 1);
+        history.commit(1, 2);
+        history.set_limit(Some(1));
+        assert_eq!(history.undo(2), Some(1));
+        assert_eq!(
+            history.undo(1),
+            None,
+            "set_limit must trim right away, not wait for the next commit"
+        );
+    }
+
+    #[test]
+    fn tree_backend_trims_a_linear_prefix_at_the_configured_limit() {
+        let mut history = UndoHistory::new(UndoKind::Tree);
+        history.set_limit(Some(2));
+        history.commit(0, 1);
+        let first = history.tree_current_id().unwrap();
+        history.commit(1, 2);
+        history.commit(2, 3);
+        // A pure chain only ever keeps `limit` live nodes; the original
+        // root and `first` are gone.
+        assert_eq!(history.tree_jump_to(first), None);
+        assert_eq!(history.undo(3), Some(2));
+        assert_eq!(
+            history.undo(2),
+            None,
+            "the trimmed root must not be reachable"
+        );
+    }
+
+    /// Once a root has more than one child, trimming can't drop it
+    /// without choosing which branch to keep — not this cap's call — so
+    /// it stops there even past the configured limit.
+    #[test]
+    fn tree_backend_stops_trimming_at_a_branch_point() {
+        let mut history = UndoHistory::new(UndoKind::Tree);
+        history.commit(0, 1); // root(0) -> A(1)
+        history.undo(1); // back to root
+        history.commit(0, 2); // root(0) -> B(2), abandoning A: root now branches
+        history.set_limit(Some(1)); // 3 live nodes, over the cap
+        assert_eq!(
+            history.undo(2),
+            Some(0),
+            "the root must survive since trimming it would have to pick a branch"
+        );
     }
 }

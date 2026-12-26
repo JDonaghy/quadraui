@@ -12,6 +12,7 @@ pub mod marks;
 mod undo;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 pub use buffer::RopeBuffer;
 pub use line_endings::{
@@ -63,15 +64,38 @@ pub struct Document {
     undo: UndoHistory<Snapshot>,
     #[cfg(feature = "syntax")]
     syntax: Option<Syntax>,
-    /// Depth of nested [`Self::begin_undo_group`] calls. `0` means no
-    /// group is open, so [`Self::apply`] commits its own edit immediately
-    /// as a one-edit group — the common case (a single keystroke outside
-    /// Insert mode, say).
-    group_depth: usize,
-    /// Snapshot taken just before the group currently being accumulated
-    /// (explicit or the implicit one-edit kind) made its first change.
-    /// `None` between groups.
-    group_start: Option<Snapshot>,
+    /// Nesting depth of each owner's open [`Self::begin_undo_group`]
+    /// calls, keyed by the opaque per-view owner [`Self::set_edit_owner`]
+    /// names (`crate::view::ViewId`'s own id). `None` is the shared
+    /// bucket every caller that never names an owner uses — an ex
+    /// command, a host editing a document with no view attached — which
+    /// reproduces exactly the single global depth counter this type had
+    /// before the per-owner concept existed, since none of those callers
+    /// ever change [`Self::current_owner`] away from its `None` default.
+    /// An owner missing from this map, or mapped to `0`, has no explicit
+    /// group open: its own edit closes as its own one-edit undo step
+    /// immediately, whether or not some *other* owner's group is open —
+    /// see [`Self::apply`].
+    group_depth: HashMap<Option<u64>, usize>,
+    /// The owner [`Self::current_owner`] named, and the snapshot taken,
+    /// when the group currently being accumulated (explicit or the
+    /// implicit one-edit kind) made its first change. `None` between
+    /// groups. An [`Self::apply`]/[`Self::begin_undo_group`] call made on
+    /// behalf of any *other* owner than the one recorded here force-
+    /// commits this early, splitting it into its own step, before that
+    /// other owner's own edit starts accumulating — see
+    /// [`Self::close_foreign_group`].
+    group_start: Option<(Option<u64>, Snapshot)>,
+    /// Whoever `crate::view::Editor` is driving right now, named through
+    /// [`Self::set_edit_owner`] right before it calls into a view's
+    /// keymap or runs an edit on that view's behalf. Read (never written
+    /// outside that setter) by [`Self::apply`], [`Self::begin_undo_group`],
+    /// [`Self::end_undo_group`], [`Self::undo`], [`Self::redo`] and
+    /// [`Self::undo_tree_jump_to`] to know whose [`Self::group_depth`]
+    /// entry applies and whether a group left open by a *different* owner
+    /// needs closing first. `None` is the default every caller outside
+    /// `crate::view::Editor` keeps using.
+    current_owner: Option<u64>,
     /// Every [`Edit`] applied through [`Self::apply`] since the last
     /// [`Self::take_pending_edits`] call. `crate::view::Editor` drains
     /// this after every top-level call (see
@@ -155,8 +179,9 @@ impl Document {
             undo: UndoHistory::new(kind),
             #[cfg(feature = "syntax")]
             syntax: None,
-            group_depth: 0,
+            group_depth: HashMap::new(),
             group_start: None,
+            current_owner: None,
             pending_edits: Vec::new(),
             has_editor: false,
         }
@@ -171,9 +196,53 @@ impl Document {
         self.has_editor = true;
     }
 
+    /// Names the owner every following [`Self::apply`]/
+    /// [`Self::begin_undo_group`]/[`Self::end_undo_group`]/[`Self::undo`]/
+    /// [`Self::redo`]/[`Self::undo_tree_jump_to`] call is made on behalf
+    /// of, until the next call to this. `crate::view::Editor` calls this
+    /// with a view's own id right before driving it, and with `None`
+    /// before an edit that names no view (a host editing a document with
+    /// no view open on it at all). Nothing outside `crate::view::Editor`
+    /// ever calls this, so every other caller — an ex command, a direct
+    /// `Document` user with no `Editor` in the mix — keeps sharing the
+    /// `None` default: today's one global undo-group state, unaffected
+    /// by any view's own group.
+    pub(crate) fn set_edit_owner(&mut self, owner: Option<u64>) {
+        self.current_owner = owner;
+    }
+
+    /// Drops `owner`'s own undo-group bookkeeping — `crate::view::Editor`
+    /// calls this from `close_view` once nothing will ever drive a
+    /// mutation tagged with that view's id again, so its
+    /// [`Self::group_depth`] entry doesn't sit in the map forever. Flushes
+    /// (commits) `owner`'s currently open group first, if it has one,
+    /// rather than discarding whatever it had accumulated.
+    pub(crate) fn forget_owner(&mut self, owner: u64) {
+        let owner = Some(owner);
+        if matches!(&self.group_start, Some((o, _)) if *o == owner) {
+            self.commit_group();
+        }
+        self.group_depth.remove(&owner);
+    }
+
     /// Which undo backend this document uses.
     pub fn undo_kind(&self) -> UndoKind {
         self.undo.kind()
+    }
+
+    /// Caps committed undo history at `limit` steps, oldest dropped first
+    /// — `None` (the default) keeps every step for the document's whole
+    /// lifetime. A linear backend drops straight off the tail of its undo
+    /// stack; a tree backend only ever trims a purely linear prefix from
+    /// its root (a branch point stops it, since which branch to keep past
+    /// that point isn't this cap's call) — see [`undo::UndoTree`].
+    pub fn set_history_limit(&mut self, limit: Option<usize>) {
+        self.undo.set_limit(limit);
+    }
+
+    /// [`Self::set_history_limit`]'s current value.
+    pub fn history_limit(&self) -> Option<usize> {
+        self.undo.limit()
     }
 
     pub fn buffer(&self) -> &RopeBuffer {
@@ -277,11 +346,13 @@ impl Document {
     /// [`Self::begin_undo_group`], part of the open group inside one; a
     /// no-op conversion records nothing.
     pub fn convert_line_endings(&mut self, ending: LineEnding) {
+        let owner = self.current_owner;
+        self.close_foreign_group(owner);
         if self.group_start.is_none() {
-            self.group_start = Some(self.snapshot());
+            self.group_start = Some((owner, self.snapshot()));
         }
         self.endings.convert_to(ending);
-        if self.group_depth == 0 {
+        if self.depth_for(owner) == 0 {
             self.commit_group();
         }
     }
@@ -330,8 +401,16 @@ impl Document {
     }
 
     /// Applies `edit` to the buffer, shifts marks for it, keeps an
-    /// attached syntax tree in sync, and — unless a [`Self::begin_undo_group`]
-    /// is currently open — commits it as its own undo step immediately.
+    /// attached syntax tree in sync, and — unless [`Self::current_owner`]
+    /// has a [`Self::begin_undo_group`] currently open — commits it as its
+    /// own undo step immediately.
+    ///
+    /// If a *different* owner's group is currently accumulating (set
+    /// through [`Self::set_edit_owner`] before this call), that group is
+    /// force-committed first — see [`Self::close_foreign_group`] — so this
+    /// edit always starts its own step (or its own owner's still-open
+    /// group) rather than silently joining whichever other view's Insert
+    /// session happened to be in progress.
     ///
     /// An insert's `"\r\n"` and lone `"\r"` breaks are normalised to
     /// `"\n"` and remembered as that line's terminator; a bare `"\n"` gets
@@ -351,6 +430,8 @@ impl Document {
             }
             other => (other, Vec::new()),
         };
+        let owner = self.current_owner;
+        self.close_foreign_group(owner);
         // Only commit this snapshot into `group_start` once the edit it
         // guards has actually applied: a failed edit must leave undo state
         // exactly as it found it, whether that's "no group open" (so the
@@ -359,7 +440,7 @@ impl Document {
         // untouched either way, since `group_start` is `Some` already).
         let opened_implicit_group = self.group_start.is_none();
         if opened_implicit_group {
-            self.group_start = Some(self.snapshot());
+            self.group_start = Some((owner, self.snapshot()));
         }
         if let Err(err) = self.buffer.apply(edit.clone()) {
             if opened_implicit_group {
@@ -381,7 +462,7 @@ impl Document {
         if !self.has_editor && self.pending_edits.len() > MAX_PENDING_EDITS {
             self.pending_edits.remove(0);
         }
-        if self.group_depth == 0 {
+        if self.depth_for(owner) == 0 {
             self.commit_group();
         }
         Ok(())
@@ -400,26 +481,57 @@ impl Document {
         std::mem::take(&mut self.pending_edits)
     }
 
-    /// Starts (or extends) a group of edits the undo history treats as one
-    /// step — driven by [`quadraui_text::Effect::UndoGroupBegin`].
-    pub fn begin_undo_group(&mut self) {
-        if self.group_depth == 0 && self.group_start.is_none() {
-            self.group_start = Some(self.snapshot());
-        }
-        self.group_depth += 1;
+    /// [`Self::current_owner`]'s own nesting depth of open
+    /// [`Self::begin_undo_group`] calls — `0` if it has none open, whether
+    /// or not some *other* owner does.
+    fn depth_for(&self, owner: Option<u64>) -> usize {
+        self.group_depth.get(&owner).copied().unwrap_or(0)
     }
 
-    /// Ends the innermost open group — [`quadraui_text::Effect::UndoGroupEnd`].
-    /// Commits the group once every matching `begin_undo_group` has ended.
+    /// If a group is currently accumulating for an owner other than
+    /// `owner`, force-commits it now as its own step, so `owner`'s next
+    /// edit never silently joins it. A no-op when no group is open, or
+    /// the open one already belongs to `owner` — e.g. two calls in a row
+    /// from the same view mid-Insert, which must keep accumulating into
+    /// the *same* group rather than each splitting it.
+    fn close_foreign_group(&mut self, owner: Option<u64>) {
+        if matches!(&self.group_start, Some((o, _)) if *o != owner) {
+            self.commit_group();
+        }
+    }
+
+    /// Starts (or extends) a group of edits the undo history treats as one
+    /// step — driven by [`quadraui_text::Effect::UndoGroupBegin`]. Scoped
+    /// to [`Self::current_owner`]: if a *different* owner's group is
+    /// currently open, it is force-committed first, so this owner's group
+    /// starts clean from the document's state right now rather than
+    /// absorbing whatever the other owner had already accumulated.
+    pub fn begin_undo_group(&mut self) {
+        let owner = self.current_owner;
+        self.close_foreign_group(owner);
+        if self.depth_for(owner) == 0 && self.group_start.is_none() {
+            self.group_start = Some((owner, self.snapshot()));
+        }
+        *self.group_depth.entry(owner).or_insert(0) += 1;
+    }
+
+    /// Ends [`Self::current_owner`]'s innermost open group —
+    /// [`quadraui_text::Effect::UndoGroupEnd`]. Commits the group once
+    /// every matching `begin_undo_group` for this owner has ended. A
+    /// no-op for an owner with no group open.
     pub fn end_undo_group(&mut self) {
-        self.group_depth = self.group_depth.saturating_sub(1);
-        if self.group_depth == 0 {
+        let owner = self.current_owner;
+        let Some(depth) = self.group_depth.get_mut(&owner) else {
+            return;
+        };
+        *depth = depth.saturating_sub(1);
+        if *depth == 0 {
             self.commit_group();
         }
     }
 
     fn commit_group(&mut self) {
-        let Some(before) = self.group_start.take() else {
+        let Some((_, before)) = self.group_start.take() else {
             return;
         };
         let after = self.snapshot();
@@ -429,11 +541,16 @@ impl Document {
     }
 
     /// Undoes one step (or one whole group). `false` if there's nothing to
-    /// undo, or a [`Self::begin_undo_group`] is still open.
+    /// undo, or [`Self::current_owner`] still has a [`Self::begin_undo_group`]
+    /// open — a *different* owner's open group does not block this: it is
+    /// force-committed first (see [`Self::close_foreign_group`]), so its
+    /// progress so far becomes the very step this call may then undo.
     pub fn undo(&mut self) -> bool {
-        if self.group_depth > 0 {
+        let owner = self.current_owner;
+        if self.depth_for(owner) > 0 {
             return false;
         }
+        self.close_foreign_group(owner);
         match self.undo.undo(self.snapshot()) {
             Some(prior) => {
                 self.restore(prior);
@@ -443,12 +560,16 @@ impl Document {
         }
     }
 
-    /// Redoes one step. `false` if there's nothing to redo, or a
-    /// [`Self::begin_undo_group`] is still open.
+    /// Redoes one step. `false` if there's nothing to redo, or
+    /// [`Self::current_owner`] still has a [`Self::begin_undo_group`] open
+    /// — see [`Self::undo`] for why a *different* owner's open group
+    /// doesn't block this either.
     pub fn redo(&mut self) -> bool {
-        if self.group_depth > 0 {
+        let owner = self.current_owner;
+        if self.depth_for(owner) > 0 {
             return false;
         }
+        self.close_foreign_group(owner);
         match self.undo.redo(self.snapshot()) {
             Some(next) => {
                 self.restore(next);
@@ -461,7 +582,8 @@ impl Document {
     /// Whether the committed history behind [`Self::undo`] isn't empty.
     /// Stays accurate while a [`Self::begin_undo_group`] is open: closing
     /// a group only ever adds to this history, so `true` here already
-    /// guarantees [`Self::undo`] will succeed once the group closes.
+    /// guarantees [`Self::undo`] will succeed once the group closes (or,
+    /// for a *different* owner, right away).
     pub fn can_undo(&self) -> bool {
         self.undo.can_undo()
     }
@@ -479,7 +601,7 @@ impl Document {
     pub fn clear_undo_history(&mut self) {
         self.undo.clear();
         self.group_start = None;
-        self.group_depth = 0;
+        self.group_depth.clear();
     }
 
     /// The undo tree's current node id — `None` on [`UndoKind::Linear`],
@@ -496,11 +618,15 @@ impl Document {
 
     /// Jumps straight to undo-tree node `id`, across branches if needed —
     /// the primitive `:earlier`/`:later` parity is built on. `false` on
-    /// [`UndoKind::Linear`], an unknown `id`, or a still-open undo group.
+    /// [`UndoKind::Linear`], an unknown `id`, or a still-open undo group
+    /// of [`Self::current_owner`]'s own — see [`Self::undo`] for why a
+    /// *different* owner's open group doesn't block this either.
     pub fn undo_tree_jump_to(&mut self, id: usize) -> bool {
-        if self.group_depth > 0 {
+        let owner = self.current_owner;
+        if self.depth_for(owner) > 0 {
             return false;
         }
+        self.close_foreign_group(owner);
         match self.undo.tree_jump_to(id) {
             Some(state) => {
                 self.restore(state);
@@ -744,6 +870,73 @@ mod tests {
             doc.apply(Edit::insert(pos(0, 0), "a")).unwrap();
         }
         assert_eq!(doc.take_pending_edits().len(), MAX_PENDING_EDITS);
+    }
+
+    #[test]
+    fn set_history_limit_caps_how_far_undo_can_go_back() {
+        let mut doc = Document::from_text("", UndoKind::Linear);
+        assert_eq!(doc.history_limit(), None, "unbounded by default");
+        doc.set_history_limit(Some(2));
+        assert_eq!(doc.history_limit(), Some(2));
+        for ch in ["a", "b", "c"] {
+            doc.apply(Edit::insert(pos(0, doc.line(0).unwrap().len()), ch))
+                .unwrap();
+        }
+        assert_eq!(doc.text(), "abc");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "ab");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "a");
+        assert!(
+            !doc.undo(),
+            "the oldest step (inserting \"a\") must have been dropped by the cap"
+        );
+    }
+
+    /// An edit from a *different* owner than whoever has the currently
+    /// open explicit group must close that group as its own step instead
+    /// of joining it, and `undo()` from that different owner must not be
+    /// blocked by the open group either — `crate::view::Editor` tags each
+    /// view's own edits with [`Document::set_edit_owner`]; this exercises
+    /// the same mechanism directly at the `Document` level.
+    #[test]
+    fn an_edit_from_a_different_owner_closes_the_open_group() {
+        let mut doc = Document::from_text("hi", UndoKind::Linear);
+
+        doc.set_edit_owner(Some(1));
+        doc.begin_undo_group();
+        doc.apply(Edit::insert(pos(0, 0), "a")).unwrap();
+        doc.apply(Edit::insert(pos(0, 1), "b")).unwrap();
+        assert_eq!(doc.text(), "abhi");
+
+        // Owner 1's group is still open; owner 2 is a different view
+        // making its own edit.
+        doc.set_edit_owner(Some(2));
+        doc.apply(Edit::delete(range((0, 2), (0, 3)))).unwrap(); // delete 'h'
+        assert_eq!(doc.text(), "abi");
+
+        // The bug: undo from owner 2 must succeed right now, not be
+        // blocked by owner 1's still-open group.
+        assert!(doc.undo());
+        assert_eq!(
+            doc.text(),
+            "abhi",
+            "the first undo must revert only owner 2's delete"
+        );
+        assert!(doc.undo());
+        assert_eq!(
+            doc.text(),
+            "hi",
+            "the second undo must revert owner 1's whole typed session, \
+             proving it was split into its own step rather than merged \
+             with owner 2's edit"
+        );
+
+        // Owner 1 resumes and ends its group: nothing changed since the
+        // interruption, so this records no further step.
+        doc.set_edit_owner(Some(1));
+        doc.end_undo_group();
+        assert!(!doc.can_undo());
     }
 
     /// Load/save fidelity: line endings, final newline and encoding survive
