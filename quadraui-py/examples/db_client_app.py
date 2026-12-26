@@ -132,6 +132,8 @@ APP_THEME = {
 
 SEPARATOR = "#3a3a3a"
 SIDEBAR_HEADER_PX_HEIGHT = 30
+# Inset of the sidebar header label and the connection picker's value from their edges.
+SIDEBAR_INSET_PX = 8
 TOOLBAR_PX_HEIGHT = 35
 COMMAND_CENTER_PX_HEIGHT = 34
 TICK_SECONDS = 0.1
@@ -1743,10 +1745,15 @@ class DbClientApp:
             view_button("Grid", "db:sidebar:view:grid", "Grid", {"codicon": "table", "fallback": "G"}, "Grid view"),
         ]
         # The label and the two view toggles share one row on a pixel host, as in the reference.
+        # The label is inset from the sidebar edge and centred in the fixed-height header.
         toggle = (
-            Row(Text(" CONNECTIONS", size=None), *buttons, size=SIDEBAR_HEADER_PX_HEIGHT)
+            Row(
+                Text("CONNECTIONS", padding={"x": SIDEBAR_INSET_PX}, valign="Center", size=None),
+                *buttons,
+                size=SIDEBAR_HEADER_PX_HEIGHT,
+            )
             if px
-            else Column(Text(" CONNECTIONS"), Row(*buttons, size="content"))
+            else Column(Text("CONNECTIONS", padding={"x": SIDEBAR_INSET_PX}), Row(*buttons, size="content"))
         )
         if self.sidebar_view_mode == "Grid":
             grid = IconGrid(
@@ -1775,6 +1782,8 @@ class DbClientApp:
             self.combo_text,
             id="db:connection",
             size="content",
+            # Native units: pixels inside the field on a pixel host; the TUI border already insets it.
+            padding_x=SIDEBAR_INSET_PX if px else None,
             committed=self.connection.name,
             open=self.combo_open,
             highlighted=self.combo_highlighted,

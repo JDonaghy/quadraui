@@ -2291,18 +2291,59 @@ def StatusBar(
     return _sized(Node("status_bar", id, callbacks, {}, build), size, min, max)
 
 
+TextVAlign = Literal["Top", "Center", "Bottom"]
+
+_VALIGN_JUSTIFY = {"Top": "start", "Center": "center", "Bottom": "end"}
+
+
+def _inset_text(
+    leaf: Node,
+    padding: Any,
+    valign: Optional[str],
+    size: "SizeSpec",
+    min: Optional[float],
+    max: Optional[float],
+) -> Node:
+    """Places a text leaf in its slot: a `Column` around `leaf` carrying
+    `padding` (the same number / `{"x", "y"}` / per-edge shape a `Column`'s
+    own `padding` takes) and justifying it per `valign`, so the slot's
+    `size`/`min`/`max` belong to the column and the leaf keeps its own
+    content height inside it."""
+    if valign is not None and valign not in _VALIGN_JUSTIFY:
+        raise ValueError(f"valign must be one of {sorted(_VALIGN_JUSTIFY)}, got {valign!r}")
+
+    def build(_node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
+        wire: Dict[str, Any] = {"column": children["items"]}
+        if padding is not None:
+            wire["padding"] = padding
+        if valign is not None:
+            wire["justify"] = _VALIGN_JUSTIFY[valign]
+        return wire
+
+    return _sized(Node("column", None, {}, {"items": [leaf]}, build), size, min, max)
+
+
 def TextDisplay(
     lines: list["TextDisplayLineDescriptor"],
     *,
     id: Optional[str] = None,
     show_scrollbar: bool = False,
+    padding: Any = None,
+    valign: Optional[TextVAlign] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
 ) -> Node:
     """A `TextDisplay` leaf -- plain read-only text. It is not a Tab stop;
     `show_scrollbar=True` paints a scrollbar and makes the pane a Tab stop
-    the keyboard can scroll, as in Rust."""
+    the keyboard can scroll, as in Rust.
+
+    `padding` insets the text from its slot's edges: a number for every
+    side, `{"x": .., "y": ..}` for an axis pair, or per-edge
+    `{"left": .., "top": .., ...}`, in the same portable pixels a
+    `Column`'s `padding` takes (quantised to whole cells on TUI). `valign` (`"Top"`, `"Center"` or `"Bottom"`) positions the
+    lines vertically in a slot taller than they are; with it set, the
+    display takes its content height rather than filling the slot."""
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"id": node_id, "lines": lines}
@@ -2310,13 +2351,20 @@ def TextDisplay(
             payload["show_scrollbar"] = True
         return {"id": node_id, "text_display": payload}
 
-    return _sized(Node("text_display", id, {}, {}, build), size, min, max)
+    leaf = Node("text_display", id, {}, {}, build)
+    if padding is None and valign is None:
+        return _sized(leaf, size, min, max)
+    if valign is not None:
+        _sized(leaf, "content", None, None)
+    return _inset_text(leaf, padding, valign, size, min, max)
 
 
 def Text(
     text: str,
     *,
     id: Optional[str] = None,
+    padding: Any = None,
+    valign: Optional[TextVAlign] = None,
     size: SizeSpec = "content",
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -2324,9 +2372,18 @@ def Text(
     """Plain text: a `TextDisplay` with one unstyled line per `\\n`-separated
     line of `text`. Sized to its content by default, so a label in a
     `Column` takes one row rather than an equal share; pass `size=None` for
-    an equal share instead."""
+    an equal share instead.
+
+    `padding` and `valign` place the label in its slot as `TextDisplay`
+    documents -- e.g. `Text("CONNECTIONS", padding={"x": 8}, valign="Center",
+    size=32)` for a section header inset from the edge and centred in a
+    fixed-height strip. A padded `Text` sized `"content"` grows by its
+    padding."""
     lines: list["TextDisplayLineDescriptor"] = [{"spans": [{"text": line}]} for line in text.split("\n")]
-    return TextDisplay(lines, id=id, size=size, min=min, max=max)
+    if padding is None and valign is None:
+        return TextDisplay(lines, id=id, size=size, min=min, max=max)
+    leaf = TextDisplay(lines, id=id, size="content")
+    return _inset_text(leaf, padding, valign, size, min, max)
 
 
 def Button(
@@ -2848,6 +2905,7 @@ def ComboBox(
     highlighted: Optional[int] = None,
     disabled: Optional[bool] = None,
     focused: Optional[bool] = None,
+    padding_x: Optional[float] = None,
     on_text_change: Optional[Callable[[str], None]] = None,
     on_highlight_change: Optional[Callable[[int], None]] = None,
     on_commit: Optional[Callable[[str], None]] = None,
@@ -2885,10 +2943,16 @@ def ComboBox(
     Skip the round-trip (e.g. `ComboBox(choices, "", on_commit=...)` with
     nothing else wired) and the field opens on a click but never shows a
     row, because nothing ever sets `open`/`text`; Up/Down does nothing,
-    because nothing ever sets `highlighted` or `focused`."""
+    because nothing ever sets `highlighted` or `focused`.
+
+    `padding_x` insets the field's text from its left and right edges
+    (pixels on a native backend, whole cells inside the border on TUI)
+    and widens the field's natural width to match."""
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"id": node_id, "options": list(choices), "text": text}
+        if padding_x is not None:
+            payload["padding_x"] = padding_x
         if committed is not None:
             payload["committed"] = committed
         if open is not None:

@@ -2306,6 +2306,9 @@ export interface ComboBoxOptions extends LayoutOptions {
   /** Keyboard focus. The widget only reads this; `handle_key` ignores every key, including
    * Enter/Escape/Up/Down, until the app sets it `true` (typically from `FocusChanged`). */
   focused?: boolean;
+  /** Inset of the field's text from its left and right edges (pixels on a native backend,
+   * whole cells inside the border on TUI); widens the field's natural width to match. */
+  paddingX?: number;
   /** Fires on `FormEvent::ComboBoxTextChanged` -- every keystroke in the live edit buffer,
    * and also the field's own click-to-open affordance (the event carries the unchanged
    * `text`). Apply contract: set `text` to the given value *and* `open = true`. */
@@ -2346,6 +2349,7 @@ export function ComboBox(choices: string[], text: string, options: ComboBoxOptio
     highlighted,
     disabled,
     focused,
+    paddingX,
     onTextChange,
     onHighlightChange,
     onCommit,
@@ -2359,6 +2363,7 @@ export function ComboBox(choices: string[], text: string, options: ComboBoxOptio
     if (highlighted !== undefined) payload.highlighted = highlighted;
     if (disabled !== undefined) payload.disabled = disabled;
     if (focused !== undefined) payload.focused = focused;
+    if (paddingX !== undefined) payload.padding_x = paddingX;
     return { id: nodeId, combo_box: payload };
   }
 
@@ -2452,19 +2457,53 @@ export function StatusBar(
   return sized({ kind: "status_bar", id, callbacks, children: {}, build }, options);
 }
 
+/** Where a {@link TextDisplay}/{@link Text} sits vertically in a slot taller than its lines. */
+export type TextVAlign = "Top" | "Center" | "Bottom";
+
+const VALIGN_JUSTIFY: Record<TextVAlign, string> = { Top: "start", Center: "center", Bottom: "end" };
+
 export interface TextDisplayOptions extends LayoutOptions {
   id?: string;
   /** Paint a scrollbar and make the pane a Tab stop the keyboard can scroll. */
   showScrollbar?: boolean;
+  /** Inset from the slot's edges: a number for every side, `{ x, y }` for an axis pair, or
+   * per-edge `{ left, top, right, bottom }`, in the same portable pixels a `Column`'s
+   * `padding` takes (quantised to whole cells on TUI). */
+  padding?: PaddingValue;
+  /** Vertical position of the lines in a slot taller than they are. With it set, the
+   * display takes its content height rather than filling the slot. */
+  valign?: TextVAlign;
+}
+
+/**
+ * Places a text leaf in its slot: a `Column` around `leaf` carrying
+ * `padding` and justifying it per `valign`, so the slot's `size`/`min`/`max`
+ * belong to the column and the leaf keeps its own content height inside it.
+ */
+function insetText(leaf: Node, options: TextDisplayOptions): Node {
+  const { padding, valign } = options;
+  if (valign !== undefined && !(valign in VALIGN_JUSTIFY)) {
+    throw new TypeError(`valign must be one of Top, Center, Bottom, not ${String(valign)}`);
+  }
+
+  function build(_nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
+    const wire: Record<string, unknown> = { column: compactChildren(children.items as unknown[]) };
+    if (padding !== undefined) wire.padding = padding;
+    if (valign !== undefined) wire.justify = VALIGN_JUSTIFY[valign];
+    return wire;
+  }
+
+  return sized({ kind: "column", id: null, callbacks: {}, children: { items: [leaf] }, build }, options);
 }
 
 /**
  * A `TextDisplay` leaf -- plain read-only text. It is not a Tab stop;
  * `showScrollbar: true` paints a scrollbar and makes the pane a Tab stop
- * the keyboard can scroll, as in Rust.
+ * the keyboard can scroll, as in Rust. `padding` insets the text from its
+ * slot's edges and `valign` positions it vertically within the slot.
  */
 export function TextDisplay(lines: TextDisplayLineDescriptor[], options: TextDisplayOptions = {}): Node {
-  const { id = null, showScrollbar = false } = options;
+  const { id = null, showScrollbar = false, padding, valign } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = { id: nodeId, lines };
@@ -2472,18 +2511,26 @@ export function TextDisplay(lines: TextDisplayLineDescriptor[], options: TextDis
     return { id: nodeId, text_display: payload };
   }
 
-  return sized({ kind: "text_display", id, callbacks: {}, children: {}, build }, options);
+  const leaf: Node = { kind: "text_display", id, callbacks: {}, children: {}, build };
+  if (padding === undefined && valign === undefined) return sized(leaf, options);
+  return insetText(valign === undefined ? leaf : sized(leaf, { size: "content" }), options);
 }
 
 /**
  * Plain text: a {@link TextDisplay} with one unstyled line per
  * `\n`-separated line of `text`. Sized to its content by default, so a
  * label in a `Column` takes one row rather than an equal share; pass
- * `size: "EqualShare"` for an equal share instead.
+ * `size: "EqualShare"` for an equal share instead. `padding`/`valign`
+ * place the label in its slot -- e.g. `Text("CONNECTIONS", { padding: { x: 8 },
+ * valign: "Center", size: 32 })` for a header inset from the edge and
+ * centred in a fixed-height strip.
  */
 export function Text(text: string, options: TextDisplayOptions = {}): Node {
   const lines = text.split("\n").map((line) => ({ spans: [{ text: line }] }));
-  return TextDisplay(lines, { size: "content", ...options });
+  const { padding, valign, ...rest } = { size: "content" as SizeSpec, ...options };
+  if (padding === undefined && valign === undefined) return TextDisplay(lines, rest);
+  const leaf = TextDisplay(lines, { id: rest.id, showScrollbar: rest.showScrollbar, size: "content" });
+  return insetText(leaf, { padding, valign, size: rest.size, min: rest.min, max: rest.max });
 }
 
 export interface ButtonOptions extends LayoutOptions {
