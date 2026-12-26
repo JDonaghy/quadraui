@@ -9,6 +9,8 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+
+## [0.25.0] - 2026-12-26
 ### Added
 
 - `QuiApp.run_native(icon=...)` takes the app's icon as an `ImageSource` dict (`{"Bytes": png_bytes}` or `{"Path": "/path/to/icon.png"}`, the same shape `set_tray_icon` takes): the Dock/Cmd-Tab icon on macOS, the taskbar/Alt-Tab/title-bar icon on Windows and the window icon on GTK, so a pip-installed app no longer shows the Python interpreter's icon. `run_native`'s doc also explains how the GTK `app_id` maps to a `<app_id>.desktop` file, which is what GNOME/KDE docks show (#3850).
