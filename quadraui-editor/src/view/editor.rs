@@ -405,6 +405,23 @@ impl Editor {
         unhandled
     }
 
+    /// Closes the undo group `view`'s keymap holds open across keys
+    /// ([`Keymap::close_undo_burst`] — a VS Code typing burst), so a host
+    /// undoing or redoing without a key (a menu item, a toolbar button)
+    /// acts on the burst as a committed step. Returns whichever effects
+    /// default handling didn't recognise, same as [`Self::handle_key`].
+    pub fn close_undo_burst(&mut self, host: &mut dyn EditorHost, view: ViewId) -> Vec<Effect> {
+        let Some(effects) = self
+            .views
+            .get_mut(&view)
+            .map(|v| v.keymap.close_undo_burst())
+        else {
+            return Vec::new();
+        };
+        self.record_cursor_state(view);
+        self.apply_effects(host, view, effects)
+    }
+
     /// Runs `f` — a call into `view`'s keymap ([`Keymap::handle_key`] or
     /// [`Keymap::paste`]) — with the document's undo group held open around
     /// it, closing exactly as wide as `f` made it. Any `Effect::UndoGroupBegin`/
