@@ -1332,17 +1332,30 @@ fn drive_key_through_history(
 ) -> Vec<Effect> {
     history.begin_group(buf.text());
     let effects = engine.handle_key_mod(buf, ctx, key, mods);
+    // `Editor::run_keymap_effects`'s `commit_at_floor`: an `End` followed
+    // by a group still open when the key returns (an arrow key's split)
+    // closes and reopens the wrap's own level too, so the step before the
+    // split commits on its own; every other `End` commits with the wrap.
+    let mut opens_after = vec![0isize; effects.len()];
+    let mut net = 0isize;
+    for (i, effect) in effects.iter().enumerate().rev() {
+        opens_after[i] = net;
+        match effect {
+            Effect::UndoGroupBegin => net += 1,
+            Effect::UndoGroupEnd => net -= 1,
+            _ => {}
+        }
+    }
     let mut remaining = Vec::with_capacity(effects.len());
-    for effect in effects {
+    for (effect, opens_after) in effects.into_iter().zip(opens_after) {
         match effect {
             Effect::UndoGroupBegin => history.begin_group(buf.text()),
             Effect::UndoGroupEnd => {
-                // `Editor::run_keymap_effects`'s `commit_at_floor`: the
-                // wrap's own level closes and reopens too, so a group the
-                // keymap opened on an earlier key commits when it ends.
                 history.end_group(buf.text());
-                history.end_group(buf.text());
-                history.begin_group(buf.text());
+                if opens_after > 0 {
+                    history.end_group(buf.text());
+                    history.begin_group(buf.text());
+                }
             }
             other => remaining.push(other),
         }
@@ -2136,6 +2149,38 @@ mod undo_cursor_stack_tests {
             "third `u` undoes the typing before it"
         );
         assert_eq!(engine.selections().primary().head, session_start);
+    }
+
+    #[test]
+    fn a_block_insert_and_its_replay_undo_as_one_step() {
+        // `<Esc>` closes the first row's session and replays onto the other
+        // rows as its own `Begin`/`End` pair within the same key: one host
+        // step, one undo-cursor entry.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("a\na\na\nend");
+        let start = Pos::new(3, 2);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut history,
+            "xgg<C-v>jjIfoo<Esc>",
+        );
+        assert_eq!(buf.text(), "fooa\nfooa\nfooa\nen");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "a\na\na\nen", "one `u` undoes every row");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "a\na\na\nend", "the next `u` reaches `x`");
+        assert_eq!(engine.selections().primary().head, start);
     }
 
     #[test]
