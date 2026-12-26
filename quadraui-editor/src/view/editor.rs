@@ -220,7 +220,9 @@ impl Editor {
     /// effects default handling leaves unhandled (an
     /// [`Effect::ExCommand`], say) come back only once the replay has
     /// finished; a host that must run those between replayed keys too
-    /// drives [`Self::handle_key_stepped`] + [`Self::step_replay`] itself.
+    /// drives [`Self::handle_key_stepped`] + [`Self::step_replay`] itself —
+    /// `quadraui`'s `EditorWidget` is the only in-tree host that does, to
+    /// interleave a macro's own `:` command lines.
     pub fn handle_key(
         &mut self,
         host: &mut dyn EditorHost,
@@ -280,16 +282,29 @@ impl Editor {
     }
 
     /// [`Self::handle_key_stepped`]/[`Self::step_replay`]'s shared body:
-    /// syncs the viewport in, runs `f` against `view`'s keymap inside
-    /// [`Self::drive_keymap`]'s undo group, copies the scroll position
-    /// back, propagates the edits and applies default effect handling.
+    /// syncs the viewport in, runs `f` against `view`'s keymap, copies the
+    /// scroll position back, propagates the edits and applies default
+    /// effect handling.
+    ///
+    /// Holds one undo group open across every call this makes for `view`
+    /// while [`Self::has_pending_replay`] stays true — opening it on the
+    /// call that starts a macro/dot-repeat replay ([`Self::open_replay_group`])
+    /// and closing it ([`Self::close_replay_group`]) only once the replay's
+    /// last step has run, so a whole `@{reg}`/`.` commits as one undo step
+    /// the way Vim's own unsynced macro/repeat execution does, not one step
+    /// per replayed key. `Effect::Undo`/`Effect::Redo` reaching
+    /// [`Self::apply_effects`] mid-replay close and reopen that group
+    /// around themselves instead: Vim's own `u`/`Ctrl-R` during a replay
+    /// syncs the changes made so far, undoes/redoes them, and lets the
+    /// replay keep accumulating a fresh block afterward.
     fn drive_view_keymap(
         &mut self,
         host: &mut dyn EditorHost,
         view: ViewId,
         f: impl FnOnce(&mut dyn Keymap, &mut Document, &mut Selections, &mut Registers) -> Vec<Effect>,
     ) -> Vec<Effect> {
-        let effects = self.drive_keymap(view, |v, doc, registers| {
+        self.open_replay_group(view);
+        let effects = self.run_keymap_effects(view, |v, doc, registers| {
             let (rows, _) = v.viewport_size();
             v.keymap.sync_viewport(v.scroll_top, rows);
             let effects = f(v.keymap.as_mut(), doc, &mut v.selections, registers);
@@ -299,7 +314,11 @@ impl Editor {
             effects
         });
         self.finish_edit_for_view(view);
-        self.apply_effects(host, view, effects)
+        let unhandled = self.apply_effects(host, view, effects);
+        if !self.has_pending_replay(view) {
+            self.close_replay_group(view);
+        }
+        unhandled
     }
 
     /// Swaps which [`Keymap`] drives `view`, keeping its [`View::selections`]
@@ -347,6 +366,24 @@ impl Editor {
         f: impl FnOnce(&mut View, &mut Document, &mut Registers) -> Vec<Effect>,
     ) -> Vec<Effect> {
         self.with_document(view_id, |doc| doc.begin_undo_group());
+        let remaining = self.run_keymap_effects(view_id, f);
+        self.with_document(view_id, |doc| doc.end_undo_group());
+        remaining
+    }
+
+    /// [`Self::drive_keymap`]'s inner half, without either side's own
+    /// group open/close: runs `f` against `view`'s keymap and document,
+    /// then applies every `Effect::UndoGroupBegin`/`Effect::UndoGroupEnd`
+    /// it returned (nesting inside whatever group the caller already has
+    /// open), returning every other effect unchanged. Shared by
+    /// [`Self::drive_keymap`] (which wraps one call in its own group) and
+    /// [`Self::drive_view_keymap`] (which holds a group open across many
+    /// calls instead — see [`View::replay_undo_open`]).
+    fn run_keymap_effects(
+        &mut self,
+        view_id: ViewId,
+        f: impl FnOnce(&mut View, &mut Document, &mut Registers) -> Vec<Effect>,
+    ) -> Vec<Effect> {
         let effects = {
             let Editor {
                 views,
@@ -374,8 +411,36 @@ impl Editor {
                 other => remaining.push(other),
             }
         }
-        self.with_document(view_id, |doc| doc.end_undo_group());
         remaining
+    }
+
+    /// Opens an undo group that stays open across every further
+    /// [`Self::drive_view_keymap`] call for `view` until
+    /// [`Self::close_replay_group`] closes it — a no-op if one is already
+    /// open, so a replay's every step can call this without nesting an
+    /// extra level per key. See [`View::replay_undo_open`].
+    fn open_replay_group(&mut self, view_id: ViewId) {
+        let already_open = self.views.get(&view_id).is_some_and(|v| v.replay_undo_open);
+        if already_open {
+            return;
+        }
+        self.with_document(view_id, |doc| doc.begin_undo_group());
+        if let Some(v) = self.views.get_mut(&view_id) {
+            v.replay_undo_open = true;
+        }
+    }
+
+    /// Closes the undo group [`Self::open_replay_group`] opened, committing
+    /// whatever it collected as one undo step — a no-op if none is open.
+    fn close_replay_group(&mut self, view_id: ViewId) {
+        let was_open = self.views.get(&view_id).is_some_and(|v| v.replay_undo_open);
+        if !was_open {
+            return;
+        }
+        if let Some(v) = self.views.get_mut(&view_id) {
+            v.replay_undo_open = false;
+        }
+        self.with_document(view_id, |doc| doc.end_undo_group());
     }
 
     /// Clamps every view on `document` back into its current content —
@@ -417,19 +482,33 @@ impl Editor {
                     self.with_document(view_id, |doc| doc.end_undo_group());
                 }
                 Effect::Undo { count } => {
+                    let replaying = self.views.get(&view_id).is_some_and(|v| v.replay_undo_open);
+                    if replaying {
+                        self.close_replay_group(view_id);
+                    }
                     for _ in 0..count {
                         self.with_document(view_id, |doc| doc.undo());
                     }
                     if let Some(document) = self.views.get(&view_id).map(|v| v.document) {
                         self.clamp_views_to_document(document);
                     }
+                    if replaying {
+                        self.open_replay_group(view_id);
+                    }
                 }
                 Effect::Redo { count } => {
+                    let replaying = self.views.get(&view_id).is_some_and(|v| v.replay_undo_open);
+                    if replaying {
+                        self.close_replay_group(view_id);
+                    }
                     for _ in 0..count {
                         self.with_document(view_id, |doc| doc.redo());
                     }
                     if let Some(document) = self.views.get(&view_id).map(|v| v.document) {
                         self.clamp_views_to_document(document);
+                    }
+                    if replaying {
+                        self.open_replay_group(view_id);
                     }
                 }
                 Effect::ClipboardSet { text, linewise } => {
@@ -704,14 +783,36 @@ mod tests {
     /// together, the way one vim `u` would.
     #[test]
     fn a_macros_undo_runs_before_its_next_key() {
-        // Neovim: `qqxxuq` leaves one net delete, and `@q` repeats exactly
-        // that — the `u` undoes only the second `x`, because it runs
-        // between the macro's keys rather than after the whole macro.
+        // Neovim (checked with headless `feedkeys(..., 'tx')`): recording
+        // `qqxxuq` types `x`, `x`, `u` as three separate synced commands —
+        // each its own undo step — leaving `register q` = "xxu" and the
+        // buffer at "bcdef" (the `u` undid the second `x`). `@q` then
+        // replays "xxu" unsynced: the two `x`s delete two more characters
+        // ("cdef", then "def"), and the macro's own `u` syncs that
+        // unsynced pair into one step and undoes it — landing back on
+        // "bcdef", the state the macro replay started from, not "cdef".
         let mut editor = Editor::new();
         let doc = editor.open_document("abcdef", UndoKind::Linear);
         let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
         let mut host = NullHost;
         for c in "qqxxuq@q".chars() {
+            editor.handle_key(&mut host, view, Key::Char(c), Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "bcdef");
+        assert!(!editor.has_pending_replay(view));
+    }
+
+    /// A macro recorded with no `u` of its own (`register q` = "xx") is one
+    /// unsynced block end to end, so a `u` typed *after* `@q` undoes the
+    /// whole macro, not just its last key. Neovim (checked with headless
+    /// `feedkeys(..., 'tx')`): `qqxxq@qu` on "abcdef" gives "cdef".
+    #[test]
+    fn undo_after_a_macro_undoes_the_whole_macro_not_just_its_last_key() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("abcdef", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+        for c in "qqxxq@qu".chars() {
             editor.handle_key(&mut host, view, Key::Char(c), Modifiers::default());
         }
         assert_eq!(editor.document(doc).unwrap().text(), "cdef");
@@ -757,6 +858,45 @@ mod tests {
             editor.document(doc).unwrap().text(),
             "hi",
             "one undo must remove the whole o/type/Esc session, not just the typed text"
+        );
+    }
+
+    /// `.` replaying a multi-key session (`ofoo<Esc>`) holds the same one
+    /// undo group open across every replayed key that a typed `@{reg}`
+    /// macro does — a dot-repeat is one undo step whatever key sequence it
+    /// replays, not one step per key.
+    #[test]
+    fn dot_repeat_of_an_insert_session_undoes_as_one_step() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hi", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        for key in [
+            Key::Char('o'),
+            Key::Char('f'),
+            Key::Char('o'),
+            Key::Char('o'),
+            Key::Named(NamedKey::Escape),
+        ] {
+            editor.handle_key(&mut host, view, key, Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "hi\nfoo");
+
+        editor.handle_key(&mut host, view, Key::Char('.'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "hi\nfoo\nfoo");
+
+        assert!(editor.document_mut(doc).unwrap().undo());
+        assert_eq!(
+            editor.document(doc).unwrap().text(),
+            "hi\nfoo",
+            "one undo must remove the whole `.` replay, not just its last replayed key"
+        );
+        assert!(editor.document_mut(doc).unwrap().undo());
+        assert_eq!(
+            editor.document(doc).unwrap().text(),
+            "hi",
+            "the original session is still its own, separate undo step"
         );
     }
 

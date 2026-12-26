@@ -2490,9 +2490,15 @@ mod tests {
     }
 
     #[test]
-    fn vim_macro_undo_undoes_only_the_change_before_it() {
-        // `xxu` deletes two characters and undoes the second: Neovim's
-        // `@q` repeats exactly that, a net one-character delete.
+    fn vim_macro_replay_undoes_as_one_unsynced_block() {
+        // Neovim (checked with headless `feedkeys(..., 'tx')`): recording
+        // `qqxxuq` types `x`, `x`, `u` as three separate synced commands,
+        // leaving `register q` = "xxu" and the buffer at "bcdef" (the `u`
+        // undid the second `x`). `@q` replays "xxu" unsynced: the two
+        // `x`s delete two more characters, and the macro's own `u` syncs
+        // that unsynced pair into one step and undoes it — landing back
+        // on "bcdef", the state the replay started from, not a net
+        // one-character delete from the pre-macro buffer.
         let mut ed = EditorWidget::vim("e", "abcdef");
         for c in "qqxxuq".chars() {
             ed.update(key(c));
@@ -2500,6 +2506,20 @@ mod tests {
         assert_eq!(ed.text(), "bcdef");
         ed.update(key('@'));
         ed.update(key('q'));
+        assert_eq!(ed.text(), "bcdef");
+    }
+
+    #[test]
+    fn vim_undo_after_a_macro_undoes_the_whole_macro_not_just_its_last_key() {
+        // A macro recorded with no `u` of its own (`register q` = "xx") is
+        // one unsynced block end to end, so a `u` typed *after* `@q` undoes
+        // the whole macro, not just its last replayed key. Neovim (checked
+        // with headless `feedkeys(..., 'tx')`): `qqxxq@qu` on "abcdef"
+        // gives "cdef".
+        let mut ed = EditorWidget::vim("e", "abcdef");
+        for c in "qqxxq@qu".chars() {
+            ed.update(key(c));
+        }
         assert_eq!(ed.text(), "cdef");
     }
 

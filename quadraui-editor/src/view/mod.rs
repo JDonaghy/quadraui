@@ -74,6 +74,13 @@ pub struct View {
     /// soft-wrapped line at a word boundary at or before the wrap column
     /// over splitting mid-word. No-op when `wrap` is off.
     pub(crate) linebreak: bool,
+    /// Whether this view has an undo group open that spans more than the
+    /// one `handle_key_stepped`/`step_replay` call that opened it — held
+    /// across a `has_pending_replay` stretch (a macro or dot-repeat
+    /// replay) in `crate::view::Editor` so every key it plays back commits
+    /// as one undo step instead of one per key. `false` once that
+    /// stretch's last step closes it, or once nothing is replaying.
+    pub(crate) replay_undo_open: bool,
 }
 
 impl View {
@@ -92,6 +99,7 @@ impl View {
             fold_defs: Vec::new(),
             wrap: false,
             linebreak: false,
+            replay_undo_open: false,
         }
     }
 
