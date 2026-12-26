@@ -1314,7 +1314,19 @@ impl VimEngine {
     /// everything the prompt collected after that leading delimiter,
     /// offset and all (`"bar/e+1"` for what typing `/bar/e+1<CR>` here
     /// would collect); `count` repeats the resulting jump that many times
-    /// (`:h count-search`).
+    /// (`:h count-search`), combined with whatever count and `d`/`y`/`c`
+    /// operator were already pending on this engine when the host took
+    /// the keypress over (see [`Self::host_may_open_prompt`]) — a host
+    /// that intercepts only the trigger key itself, leaving every digit
+    /// and operator key before it to reach this engine normally, passes
+    /// `1` here and still gets `d2/pat<CR>`'s combined count right;
+    /// `count` is a plain multiplier on top of that for a host that
+    /// tracks a count of its own instead.
+    ///
+    /// Registers go through this engine's own default store — see
+    /// [`Self::submit_search_with_registers`] for a host supplying its
+    /// own, the same split as [`Self::handle_key_mod`]/
+    /// [`Self::handle_key_mod_with_registers`].
     pub fn submit_search<B: TextBuffer>(
         &mut self,
         buf: &mut B,
@@ -1324,10 +1336,53 @@ impl VimEngine {
         count: usize,
     ) -> Vec<Effect> {
         let mut registers = std::mem::take(&mut self.registers);
-        let pending = crate::search::PendingSearch::with_text(forward, text, count);
-        let effects = crate::search::submit(self, buf, ctx, &mut registers, pending);
+        let effects =
+            self.submit_search_with_registers(buf, ctx, &mut registers, text, forward, count);
         self.registers = registers;
         effects
+    }
+
+    /// Like [`Self::submit_search`], but reads/writes registers through
+    /// `reg` instead of this engine's own default store — what a pending
+    /// `d`/`y`/`c` operator's own register write (`d/pat<CR>` shifting the
+    /// numbered register, same as any other delete) needs to land in a
+    /// host-shared store (`quadraui_editor::keymap::VimKeymap`'s own
+    /// `Keymap::submit_prompt`), the same reason
+    /// [`Self::handle_key_mod_with_registers`] exists alongside
+    /// [`Self::handle_key_mod`].
+    pub fn submit_search_with_registers<B: TextBuffer, R: RegisterStore>(
+        &mut self,
+        buf: &mut B,
+        ctx: &HostContext,
+        reg: &mut R,
+        text: &str,
+        forward: bool,
+        count: usize,
+    ) -> Vec<Effect> {
+        // Whatever count and operator were still pending when the host
+        // took the trigger key over instead of forwarding it here (see
+        // `Self::host_may_open_prompt`) — `take`n the same way this
+        // engine's own key dispatch always does before running a command,
+        // so neither is left stuck pending for whatever key the host
+        // forwards next.
+        let motion_count = self.pending_count.take();
+        let operator = match std::mem::replace(&mut self.pending, Pending::None) {
+            Pending::Operator(op) => Some(op),
+            other => {
+                self.pending = other;
+                None
+            }
+        };
+        let combined =
+            operator::combine_counts(operator.as_ref().and_then(|op| op.count), motion_count)
+                .saturating_mul(count.max(1));
+        let pending = match operator {
+            Some(op) => {
+                crate::search::PendingSearch::for_operator_with_text(forward, text, op, combined)
+            }
+            None => crate::search::PendingSearch::with_text(forward, text, combined),
+        };
+        crate::search::submit(self, buf, ctx, reg, pending)
     }
 
     /// `:`'s own `<CR>`: surfaces `line` (the text typed after `:`, no
@@ -1342,8 +1397,80 @@ impl VimEngine {
     /// callable directly by a host whose own `:`-prompt widget already
     /// collected the line itself, instead of replaying it key by key
     /// through [`Self::handle_key`].
+    ///
+    /// Drops any count or named register still pending on this engine the
+    /// same way this engine's own `:` key dispatch always does — neither
+    /// composes with an ex command line. `:` never composes with a
+    /// pending `d`/`y`/`c` operator either (real Vim cancels it the same
+    /// way an unbound key would), so [`Self::host_may_open_prompt`] never
+    /// lets a host take `:` over while one is still waiting; this clears
+    /// it anyway rather than leaving it stuck if a host does.
     pub fn submit_command_line(&mut self, line: &str) -> Vec<Effect> {
+        self.pending_count = None;
+        self.pending_register = None;
+        self.pending = Pending::None;
         vec![Effect::ExCommand(line.to_string())]
+    }
+
+    /// Whether the host may take `trigger` (`:`, `/` or `?`) over the
+    /// instant it's pressed — opening its own prompt widget instead of
+    /// letting this engine collect the line itself a key at a time
+    /// ([`Self::handle_key`]'s own `pending_search`/`pending_command_line`,
+    /// ended by `<CR>`/`<Esc>`) — and, once the host's widget hands the
+    /// finished line back, calling [`Self::submit_search`]/
+    /// [`Self::submit_search_with_registers`]/[`Self::submit_command_line`]
+    /// rather than replaying it key by key.
+    ///
+    /// `true` exactly when intercepting `trigger` here instead would not
+    /// eat a key this engine is already waiting on for an unrelated
+    /// reason — every other multi-key chord in Normal mode (`r`'s
+    /// replacement character, `f`/`t`'s find target, `` ` ``/`'`/`"`/`m`/
+    /// `q`/`@`'s name, a `g`/`z` prefix, an operator's own `f`/`g`/`i`/`a`
+    /// continuation) must still see its own next key land on it rather
+    /// than open a prompt. A `d`/`y`/`c` operator waiting for its own
+    /// motion is the one exception for `/`/`?` (not `:`, which real Vim
+    /// doesn't compose an operator with — see [`Self::submit_command_line`]'s
+    /// own note): a host that takes `/`/`?` over there must pass that
+    /// same operator back out once it submits, which
+    /// [`Self::submit_search`]/[`Self::submit_search_with_registers`] do
+    /// on their own by reading this engine's still-pending operator, so
+    /// the host needs nothing more from this method than the `bool`
+    /// itself. A host that takes the keypress over and then abandons the
+    /// prompt without submitting (`<Esc>` on its own widget) calls
+    /// [`Self::cancel_prompt`] to drop that operator and count cleanly,
+    /// the same way this engine's own `<Esc>` on `pending_search` does.
+    ///
+    /// Outside [`Mode::Normal`] (Visual's own `/`/`?`, Insert/Replace,
+    /// which have no `:`/`/`/`?` of their own), always `false`: this
+    /// engine still collects those itself.
+    pub fn host_may_open_prompt(&self, trigger: char) -> bool {
+        if !matches!(self.mode, Mode::Normal) {
+            return false;
+        }
+        if self.pending_find_operator.is_some()
+            || self.pending_g_operator.is_some()
+            || self.pending_operator_textobj.is_some()
+            || self.pending_search.is_some()
+            || self.pending_command_line.is_some()
+        {
+            return false;
+        }
+        match &self.pending {
+            Pending::None => true,
+            Pending::Operator(_) => trigger != ':',
+            _ => false,
+        }
+    }
+
+    /// Drops a `d`/`y`/`c` operator and count still pending on this engine
+    /// from before a host took a `/`/`?` keypress over (see
+    /// [`Self::host_may_open_prompt`]), for a host that abandons its own
+    /// prompt widget without submitting (`<Esc>`) instead of calling
+    /// [`Self::submit_search`] — the same clean cancel a plain `<Esc>` on
+    /// this engine's own key-by-key `pending_search` collection gives.
+    pub fn cancel_prompt(&mut self) {
+        self.pending = Pending::None;
+        self.pending_count = None;
     }
 
     pub(crate) fn primary_pos(&self) -> Pos {
@@ -3354,6 +3481,110 @@ four five",
         engine.handle_key(&mut buf, &ctx, Key::Char('a'));
         let effects = engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Enter));
         assert_eq!(effects, vec![Effect::ExCommand("sabc\n".to_string())]);
+    }
+
+    #[test]
+    fn host_may_open_prompt_allows_slash_with_a_pending_operator_but_not_colon() {
+        let mut buf = VecBuffer::from_text("foo bar baz");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        assert!(engine.host_may_open_prompt('/'));
+        assert!(engine.host_may_open_prompt('?'));
+        assert!(engine.host_may_open_prompt(':'));
+
+        // `d` alone still composes with a search motion a host takes
+        // over, but real Vim's `:` doesn't compose with a pending
+        // operator at all — a host must leave that key for this engine
+        // to run (and cancel the operator) instead of opening its own
+        // prompt.
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        assert!(engine.host_may_open_prompt('/'));
+        assert!(engine.host_may_open_prompt('?'));
+        assert!(!engine.host_may_open_prompt(':'));
+
+        // A chord waiting on an unrelated argument (`r`'s replacement
+        // character) must not be mistaken for an operator a host can
+        // take `/`/`?` over.
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Escape));
+        engine.handle_key(&mut buf, &ctx, Key::Char('r'));
+        assert!(!engine.host_may_open_prompt('/'));
+    }
+
+    #[test]
+    fn submit_search_with_registers_applies_a_pending_operator_a_host_kept_alive() {
+        // `d/baz<CR>`, but with the host taking `/` over the instant it's
+        // pressed instead of letting this engine collect the pattern
+        // itself — `d` alone still reaches `handle_key` normally.
+        let mut buf = VecBuffer::from_text("foo bar baz");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        let mut regs = register::EngineRegisters::default();
+
+        assert!(engine.handle_key(&mut buf, &ctx, Key::Char('d')).is_empty());
+        assert!(engine.host_may_open_prompt('/'));
+
+        let effects =
+            engine.submit_search_with_registers(&mut buf, &ctx, &mut regs, "baz", true, 1);
+
+        assert_eq!(buf.text(), "baz");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::UndoGroupBegin)),
+            "expected the delete's own undo group: {effects:?}"
+        );
+        // The deleted text landed in the register store this call was
+        // given, not this engine's own default one.
+        assert_eq!(
+            regs.get_register('"'),
+            Some(("foo bar ".to_string(), false))
+        );
+
+        // The operator is gone now that it's been applied — a stray
+        // `/`/`?` right after doesn't try to run it again.
+        assert!(!matches!(engine.pending, Pending::Operator(_)));
+    }
+
+    #[test]
+    fn submit_search_with_registers_combines_counts_typed_around_the_operator() {
+        // `2d3/x<CR>` (the operator's own count and a motion count typed
+        // between it and the search, both of which reach this engine
+        // normally): deletes through the 6th `/x/` match ahead of the
+        // cursor, the same combined count `handle_operator_motion` itself
+        // would compute for `dn`/`d/x<CR>` typed straight through.
+        let text = "x ".repeat(10);
+        let mut buf = VecBuffer::from_text(text.trim_end());
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        let mut regs = register::EngineRegisters::default();
+
+        for c in "2d3".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert!(engine.host_may_open_prompt('/'));
+
+        engine.submit_search_with_registers(&mut buf, &ctx, &mut regs, "x", true, 1);
+
+        // 6 jumps past the cursor's own "x" land on the 7th one; the
+        // delete runs from the start up to (but not including) that
+        // match, leaving the last 4 "x"s.
+        assert_eq!(buf.text(), "x x x x");
+    }
+
+    #[test]
+    fn cancel_prompt_drops_the_operator_a_host_abandoned() {
+        let mut buf = VecBuffer::from_text("foo bar baz");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        assert!(engine.host_may_open_prompt('/'));
+        engine.cancel_prompt();
+
+        // `d`'s operator is gone, so a plain `x` right after deletes just
+        // the character under the cursor instead of running as `d`'s
+        // motion.
+        engine.handle_key(&mut buf, &ctx, Key::Char('x'));
+        assert_eq!(buf.text(), "oo bar baz");
     }
 
     fn ctrl_mods() -> Modifiers {

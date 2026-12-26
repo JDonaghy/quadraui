@@ -80,6 +80,27 @@ impl PendingSearch {
             count: count.max(1),
         }
     }
+
+    /// Like [`Self::with_text`], but also carries the operator that was
+    /// still pending when a host's own prompt widget took over the `/`/`?`
+    /// keypress (`VimEngine::host_may_open_prompt`) instead of letting
+    /// [`handle_pending_search_key`] collect the pattern itself —
+    /// [`crate::engine::VimEngine::submit_search_with_registers`]'s own
+    /// counterpart to [`Self::for_operator`] for that case, so `d/pat<CR>`
+    /// still deletes through the match once the host hands `pat` back.
+    pub(crate) fn for_operator_with_text(
+        forward: bool,
+        text: &str,
+        operator: operator::Pending,
+        count: usize,
+    ) -> Self {
+        Self {
+            forward,
+            text: text.to_string(),
+            operator: Some(operator),
+            count: count.max(1),
+        }
+    }
 }
 
 /// The key after `/`/`?` while [`PendingSearch`] is collecting its pattern —
