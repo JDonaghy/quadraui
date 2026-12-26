@@ -61,6 +61,267 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-26
+### Added
+- `quadraui-node`'s `Table`/`TreeTable` app nodes gained `minTotalWidth`,
+  `hScroll` and (on `Table`) `showScrollbar` options, wired to
+  `DataTable::min_total_width`/`h_scroll`/`show_scrollbar`; a narrow
+  viewport now scrolls horizontally instead of crushing a `Flex` column to
+  one cell. `TreeTableModel`/`TreeTableController` gained the matching
+  `min_total_width`/`h_scroll` fields, forwarded to the flattened
+  `DataTable` (#3671).
+- `quadraui-node`'s `Tabs()` helper forwards `scrollOffset`, `focusedIndex`,
+  `chrome` and `showTabClose`, and the `"tabs"` layout wire node now accepts
+  a `"chrome"` key (decoded into `TabBar::chrome`, the same slot a standalone
+  `"tab_bar"` leaf fills) — the active-tab frame, keyboard-focus ring and
+  scroll position a tab strip needs no longer require dropping to a raw
+  `tab_bar` leaf (#3680).
+- `TabBarEvent::ContextMenuRequested { index, position }` on a right-click and
+  `TabBarEvent::TabMiddleClicked { index }` on a middle-click, so a tab's
+  context menu and middle-click-to-close carry which tab they landed on
+  instead of only reaching an app as `{MouseDown: {button: "Right", ...}}`
+  with no tab index (#3681).
+- Split dividers can paint in a double (`║`/`═`) or heavy (`┃`/`━`)
+  line family on a cell grid, with that family's junction glyphs:
+  `Split::divider`, `SplitTree::with_divider`/`SplitTree::divider_lines`,
+  an optional `"divider"` key on the `"split"` and `"split_tree"` wire
+  nodes, and a `divider` option on `quadraui-node`'s `Split`
+  (`"square" | "rounded" | "double" | "heavy"`). `BorderSet` now derives
+  `Default` (`Square`) and `Serialize`/`Deserialize` (snake case) (#3687).
+- `UiEvent::ToastDismissed(WidgetId)`: clicking an in-canvas `Toast`'s dismiss
+  `×` now reports the closed toast's own id, so an app can drop whatever
+  record it kept of it (e.g. an auto-expire timer) instead of only ever
+  seeing a raw mouse event with no widget (#3696).
+- `MessageDialog` buttons answer a keyboard mnemonic: a button whose label ends in a one-character `(x)` hint (e.g. `"Defer (n)"`) is activated by pressing that key, case-insensitively and without Ctrl/Alt/Cmd, exactly like a click. New `DialogButton::mnemonic` and `Dialog::mnemonic_button_id` expose the parse. Reaches `@quadraui/node`/`quadraui-py` `message_dialog` overlays unchanged.
+- `quadraui-vim`: read accessors for pending keys and count, the recording register, the last search, marks, the jump list and the last change; global marks and jump-list entries carry a document identity, so `` `A `` and `Ctrl-O` emit an `Effect::Jump` naming another file. `VimEngine::push_jump`, `Keymap::record_jump` and `View::record_jump` let a host record its own jumps. `EditorWidget`'s `/`/`?` searches, `n`/`N` and `:<n>` line jumps now push the jump list, so ` `` ` and `Ctrl-O` return from them.
+- `quadraui::app::install_os_clipboard` lets a host install its own
+  `Clipboard` (a test's in-memory fake, or a backend's real platform
+  service) as the OS leg every `EditorWidget` on the current thread
+  reaches through, instead of the one `EditorWidget` defaults to on first
+  use. `EditorWidget::take_copied_text` reports the text a keymap-driven
+  copy (VS Code's `Ctrl+C`/`Ctrl+X`, vim's `"+`/`"*` yanks) or a menu
+  action (`EditorWidget::copy`/`cut`) just left on the clipboard, so a
+  host can show its own copy confirmation;
+  `EditorWidget::take_copied_event` wraps that same drain as
+  `UiEvent::TextCopied` for a host built directly on `AppLogic` to
+  dispatch exactly as the runtime's own Ctrl-C interception does for a
+  plain text field's copy. `TuiDriver::install_clipboard` swaps the
+  backend's system clipboard for an in-memory fake, so a driver test can
+  exercise the runtime's Ctrl-C/Ctrl-V interception (#3782).
+- `EditorWidget::register`: reads a register's current content (text
+  plus its linewise flag) from the active keymap — under vim keys, the
+  unnamed register (`"`) after a `y`/`d`, a named one, a numbered one, …
+  — for a host reading back what an edit just wrote (#3805).
+- `TreeTableController`/`TreeTableControllerDescriptor`: `TreeTableNodeData::children_window`
+  (wire `children_window`) windows a single branch's own `children` the same
+  way the model's own `items_window` already windows its top-level `nodes`,
+  so a branch with far more children than fit on screen (a grouped layout's
+  one expanded section, say) costs no more to flatten or send across a
+  binding than the loaded slice itself. `TreeTableModelEvent::ChildrenWindowRequested`
+  (`quadraui-node`'s `TreeTable`'s `onChildrenWindowRequested`) asks for more
+  of that branch's children the same way `RowsRequested`/`onRowsRequested`
+  asks for more top-level nodes. The loaded children are padded with at most
+  `WINDOW_PAD_ROWS` placeholder rows on each side, so wheel, keyboard and
+  scrollbar scrolling reach every child of the branch, and the scroll stays
+  on the same child when an answer moves the loaded slice (#3822).
+- `ComboBox::padding_x` (`Option<f32>`, serde-defaulted): a horizontal
+  inset between the field's edge and its text, in surface-native units
+  (pixels on GTK/macOS/Win, whole cells inside the border on TUI), which
+  also widens the field's natural width (#3838). `None` keeps today's
+  placement.
+- `Toolbar` button tooltips now show on hover in the Python/Node bindings
+  (#3843): an `Action`'s `tooltip` (or its `spec.tooltip`), top-level or a
+  `Group` child, appears after `tooltip_delay_ms` anchored to that button,
+  and the synthesized `MouseEntered`/`MouseLeft` over a toolbar carry
+  `"hit": {"kind": "widget_part", "part": "<button id>"}` naming the button
+  under the pointer. New defaulted `Interactive::sub_region_id` /
+  `Interactive::sub_region_tooltip` hooks let any widget name its item
+  sub-parts and their tooltips the same way.
+- `gtk::RunConfig::with_window_icon(ImageSource)` (and the `window_icon` field) sets a GTK window's icon from PNG/JPEG/SVG bytes or a path, for an app with no icon installed in an icon theme (#3850).
+- `quadraui-vim`'s `HostContext::hooks` (a `HostHooks` trait object) lets a host capture its own view/buffer/abbreviation-table state for `fold_query`/`autoindent`/`abbrev_lookup`, where the bare `fn` pointers those three now-deprecated fields held could not (#3856).
+- `quadraui-vim`'s `HostHooks` gains `before_insert_char` (an autopairs seam run just before an Insert-mode character lands) and `completion_trigger` (`Ctrl-N`/`Ctrl-P`/`Ctrl-X{sub}`, falling back to the existing `Effect::HostCommand` when no hook claims it) — both edit the buffer directly, inside the same keystroke's own dispatch, so a buffer edit either hook makes folds into dot-repeat (`.`) the same way a typed character does (#3857).
+- `quadraui-vim`'s `VimEngine::host_may_open_prompt`/`submit_search_with_registers`/`cancel_prompt` let a host take a `:`/`/`/`?` keypress over and open its own prompt widget instead of this crate's own key-by-key collection, keeping a `d`/`y`/`c` operator already pending (`d` before `/`/`?`) alive for `submit_search`/`submit_search_with_registers` to apply once the host's prompt hands the finished pattern back; `quadraui-editor`'s `Keymap` trait grows the matching `host_may_open_prompt`/`submit_prompt`/`cancel_prompt` methods, implemented by `VimKeymap` (#3858).
+
+### Changed
+- **Breaking:** `Split` gained a `divider: BorderSet` field, so a `Split`
+  struct literal must now set it (`divider: BorderSet::Square` keeps the
+  single-line `│`/`─` divider). Serialized `Split`s without the key still
+  deserialize, to `Square` (#3687).
+- `quadraui-node`'s `App.setOnEvent` now adds a global `onEvent` handler
+  alongside `AppOptions.onEvent` and earlier registrations instead of
+  silently replacing them, and returns an unsubscribe function (#3707).
+  Handlers run in registration order and the first to return `true` claims
+  the event; `setOnEvent(undefined)` still clears every handler. Code that
+  wrapped the previous handler before calling `setOnEvent` should drop the
+  wrapper, or it will run that handler twice.
+Bump `quadraui-editor` to 0.1.3: it gains `Editor::edit_document`, the clamping edit entry point the `app` editor layer now routes through.
+- `EditorWidget` under the VS Code keymap no longer intercepts
+  `Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z` itself: they reach `VsCodeKeymap`, so
+  typing undoes in word-sized bursts and undo/redo puts every cursor back
+  with the text (#3788). `EditorWidget::undo`/`redo` close an open typing
+  burst first, and `EditorWidget::can_undo` counts it as a step.
+
+### Deprecated
+- `quadraui-vim`'s `HostContext::fold_query`/`HostContext::autoindent`/`HostContext::abbrev_lookup` function-pointer fields are deprecated in favor of `HostContext::hooks` (the `HostHooks` trait); they still work as `hooks`'s fallback until a follow-up shim-removal issue lands (#3856).
+
+### Fixed
+- `quadraui-py`: `RenderCtx` (the object `quadraui.current_ctx()` hands a
+  `render`/`view` callback) is no longer `unsendable`. A `RenderCtx` trapped in
+  a Python reference cycle could only be freed by the cyclic garbage
+  collector, which can run on any thread holding the GIL — so any call into
+  `quadraui` from a background thread (e.g. `icon_for_path`/`thumbnail_for_path`
+  called from a `ThreadPoolExecutor`, as in #3652) could incidentally collect
+  a stale `RenderCtx` from a live app's render loop and raise `RuntimeError:
+  quadraui_py::RenderCtx is unsendable, but is being dropped on another
+  thread`. A live backend access from the wrong thread still raises
+  `StaleRenderCtxError`, now via an explicit creation-thread check instead of
+  relying on `unsendable`'s own guard (#3652).
+- `DataTable`/`TreeTable`'s TUI focus ring no longer overpaints an
+  unbordered (`bordered: false`, the default) table's header or first
+  column (#3672): `Interactive::focus_ring` now narrows to the selected
+  row's own bounds instead of the whole widget, and reports
+  `FocusIndicator::Own` (no host ring) when nothing is selected. A
+  `bordered: true` table is unaffected — its reserved margin already
+  carries the whole-bounds ring safely.
+- A `Row`/`Column`'s `EqualShare`/`Weight` children no longer overshoot the
+  parent on a cell-grid backend (TUI) when the container's main-axis extent
+  doesn't divide evenly: each child's size now snaps to whole cells by
+  cumulative rounding across the whole run instead of being rounded
+  independently downstream, so an odd-height `Column` of two equal-share
+  children (e.g. two bordered `Table`s) sums to exactly the parent's extent
+  instead of the last child's bottom border landing one row past it (#3675).
+- A `Chart`'s bottom y-tick label (the one at `y_range`'s minimum) no longer
+  paints one row below the chart's own rect on TUI: its screen row sat
+  exactly on the plot area's lower edge — one row past the last cell row on
+  a continuous axis — so it's now clamped into the plot area's own rows
+  before painting, matching the horizontal grid line painter's existing
+  edge clamp (#3676).
+- `DataTable`'s `Primitive::measure` (used by `size: "content"` and other
+  content-sizing containers) now reserves the header row, every data row,
+  the footer (when set) and the border frame (when `bordered`) — the same
+  rows `Primitive::layout` then lays out — instead of just `row_count()`
+  rows. A content-sized table used to come up one row short, clipping its
+  last data row (#3677).
+- `TabBar`'s TUI layout now reserves a column per side and paints a
+  `‹`/`›` scroll chevron whenever the tab strip overflows its width,
+  instead of silently clipping with no indicator (#3682). A
+  pathologically narrow bar (not even the active tab fits alongside the
+  two reserved columns) falls back to painting the active tab with no
+  arrow reservation at all, as before.
+- `TabBar::measure` (`Primitive::measure`) now reports one text row on a
+  cell grid instead of a hard-coded three — the pixel-backend "top border,
+  labels, bottom border" height never applied to TUI, where
+  `cell_paint::paint` only ever fills a single row, so a content-sized
+  `TabBar` wasted two extra rows above whatever it was stacked with (#3683).
+- `TextDisplay`'s `KeyPressed` event now reports an unclaimed character key
+  with the same plain spelling every other widget's `KeyPressed` already
+  used (`"w"`) instead of Rust's `Debug` spelling (`"Char('w')"`), so a
+  `quadraui-node`/`quadraui-py` app's own key dispatch reads one key-name
+  shape no matter which widget has focus (#3689). `quadraui-node`'s
+  `@quadraui/node/app` also exports a new `keyInfo(event)` helper
+  (`{ key, modifiers, bare }`) alongside `keyName` for an app's own
+  modifier-aware chord matching (e.g. Ctrl-W).
+- `Form` (TUI): a field's validation message now paints on its own row below
+  the control, instead of only the one-character `!`/`⚠` indicator with the
+  message text nowhere on screen. A field's `hint` paints on that same row
+  when there is no validation message to show instead (#3695).
+- `Toast` (TUI): a toast's box no longer clamps to its title's own width
+  when its body needs more room to read than that — the box now also
+  widens to fit the body wrapped across its usual line cap, so a short
+  title ("Hi") with a long body no longer renders a box ten columns wide
+  with the body cut short at the title's width (#3696).
+- `ToolbarStrip`: a spec-backed `Action` (any variant other than the default,
+  or one carrying an icon) now honours `button_padding`, `button_height` and
+  `valign` the same way a plain action's highlight pill does — its filled
+  chrome paints at the padding/height-resolved pill rect instead of the bare
+  slot, so a `Primary` button no longer fills the whole slot and ignores
+  `button_height` (#3753).
+- `Toolbar`: a `spec`-backed `Action` with an icon is now measured from its
+  resolved spec's label, icon width/gap, and the button's own horizontal
+  padding, instead of the action's plain `label`/`icon`/`key_hint` fields
+  — fixes a Primary action with an icon (e.g. a toolbar's Run button)
+  painting into a slot too narrow for its icon, clipping the label against
+  the pill's edge (#3757).
+- Vim keymap registers are now backed by `Editor`'s own shared
+  `Registers` store instead of each `VimKeymap`'s private copy: a `yy` in
+  one view's `p` lands in another view's document, and toggling the
+  keymap away and back no longer loses a yank, a recording macro, a
+  global mark or dot-repeat state (`View` now parks the displaced keymap
+  instance and resumes it instead of building a fresh one). Insert-mode
+  and command-line `Ctrl-R{reg}` read that same store instead of a host
+  callback that always answered empty, so `yiwo<C-r>"<Esc>` and `:<C-r>a`
+  now actually insert the register's content. `"+p`/`"*p` call a new
+  `Registers::set_clipboard_source` hook on every read, so a host wired
+  to the real OS clipboard serves whatever another application just put
+  there instead of only what this engine itself last yanked. `"/`, `":`
+  are now valid (if still empty) register names instead of silently
+  cancelling the `"` prefix, and `"=` reports "no expression evaluator"
+  instead of doing the same (#3771).
+- `EditorWidget`: an ex `:d`-style delete, `set_text`, `cut`/`copy`/`paste`,
+  undo/redo and a sibling view's own edit all now route through
+  `quadraui_editor::Editor::edit_document`, which re-maps every other
+  view's selections and fold regions by the edit and then clamps every
+  view — including the one that made the edit — back inside the
+  document's current content; `Document::pending_edits` also caps its own
+  growth so a `Document` driven with no `Editor` attached holds bounded
+  memory — fixes `G` then `:2,$d<CR>` (or another view's `set_text`)
+  leaving the cursor out of range, after which `x`/`ia<Esc>` silently did
+  nothing (#3778).
+- `EditorWidget` now inserts `UiEvent::ClipboardPaste` (a terminal's
+  bracketed paste, the runtime's own Ctrl-V/Cmd-V interception, or a
+  GTK/macOS/Win paste menu item) at the cursor as one undo step, in VS
+  Code mode and in both of vim's Normal and Insert modes — it was
+  previously dropped silently, and while the built-in `:`/`/`/`?` prompt
+  is open it now types into the prompt instead of the buffer behind it,
+  the same as a typed key already did. VS Code's
+  `Ctrl+C`/`Ctrl+X`/`Ctrl+V` and vim's `"+`/`"*` registers, and the
+  keymap-neutral `EditorWidget::copy`/`cut`/`paste`, now read and write
+  the real OS clipboard on a build with `tui`, `gtk` or `macos` enabled,
+  instead of only an in-process mirror no other application could see or
+  populate (#3782). That OS leg goes through the crate's own `Clipboard`
+  platform service rather than a bare `arboard` client: on `tui` it
+  writes through `TuiClipboard`'s OSC 52 and native-tool
+  (`wl-copy`/`xclip`/`xsel`) legs too, so a vim `"+yy`, VS Code `Ctrl+C`,
+  or a menu/toolbar copy reaches the real clipboard over SSH or inside
+  tmux, not just on the local desktop.
+- A whole-line copy made in `EditorWidget` (VS Code's `Ctrl+C` with no
+  selection) pasted back through `UiEvent::ClipboardPaste` — the
+  runtime's own Ctrl-V/Cmd-V interception — or `EditorWidget::paste`
+  now lands as a whole line above the cursor's line, as VS Code's own
+  paste does, instead of being spliced in mid-line (#3782).
+- macOS `icon_for_path`/`thumbnail_for_path` (and the `quadraui-py`
+  `quadraui.icon_for_path`/`quadraui.thumbnail_for_path` functions that wrap
+  them) no longer block for up to 10 seconds and return nothing on a plain
+  folder path: Quick Look has no content generator for a folder, and
+  `qlmanage -t` doesn't fail fast on one, it stalls for the full deadline
+  every single call -- now short-circuited before `qlmanage` ever runs. A
+  package directory (`.app`, `.bundle`, `.rtfd`, an iWork/Photos library,
+  …) is not short-circuited: Quick Look does generate icons and
+  thumbnails for those. The deadline itself also drops from 10s to 2s,
+  bounding the same stall for any other content type with no installed
+  Quick Look generator. `quadraui-py`
+  adds `QuiAppWaker.request_icon(path, size_px)`/`.request_thumbnail(path,
+  size_px)`, which run the lookup on a spawned background thread and deliver
+  the result as a `{"path": ..., "bytes": ...}` `User` event, for a caller
+  that must never block its own thread on the remaining worst case (#3799).
+- Vim macros (`@{reg}`) and dot-repeat (`.`) in `EditorWidget` now carry out
+  each replayed key's undo/redo, `:` command line and host command before
+  the next replayed key runs, matching Neovim (#3844): a macro containing
+  `:s/a/b/<CR>` runs the substitution before its later keys. A macro or
+  dot-repeat replay also now commits as one undo step end to end, the way
+  Vim's own unsynced execution does, instead of one step per replayed key —
+  `u`/`Ctrl-R` reaching a step mid-replay syncs the changes made so far,
+  undoes/redoes them, and lets the replay keep accumulating a fresh block
+  afterward, so `qqxxq@qu` on `abcdef` undoes the whole macro back to
+  `cdef` rather than just its last key. A `:`/`/`/`?` line typed into the
+  widget's own prompt while recording is now recorded into the macro too.
+  New, additive API for hosts that step the replay themselves:
+  `VimEngine::handle_key_stepped`/`has_pending_replay`/`step_replay`/
+  `record_keys`, `Keymap::handle_key_stepped`/`has_pending_replay`/
+  `step_replay`/`record_keys` (default no-ops), and
+  `Editor::handle_key_stepped`/`has_pending_replay`/`step_replay`/
+  `record_keys`.
+
 ## [0.24.1] - 2026-12-23
 ### Changed
 - `quadraui-vim` 0.1.2 is published to crates.io with `item_search`

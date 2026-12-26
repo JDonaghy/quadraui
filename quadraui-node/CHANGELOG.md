@@ -15,6 +15,8 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+
+## [0.25.0] - 2026-12-26
 ### Added
 
 - `@quadraui/node/app`: `Text`/`TextDisplay` take `padding` (a number, `{ x, y }` or per-edge, in the same portable pixels as `Column`'s) and `valign` (`"Top"`/`"Center"`/`"Bottom"`, typed `TextVAlign`) to inset a label and centre it in a taller slot without space characters; `ComboBox` takes `paddingX` to inset its value from the field edge (#3838).
