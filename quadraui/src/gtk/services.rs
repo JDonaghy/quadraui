@@ -1085,7 +1085,11 @@ pub struct GtkClipboard {
 }
 
 impl GtkClipboard {
-    fn new() -> Self {
+    /// `pub(crate)`: [`crate::app::editor`]'s own OS-clipboard leg builds
+    /// one directly (its `default_os_clipboard`) when no `tui` leg is
+    /// available, so `EditorWidget`'s clipboard goes through this same
+    /// struct rather than a second, narrower `arboard` client.
+    pub(crate) fn new() -> Self {
         Self {
             inner: RefCell::new(arboard::Clipboard::new().ok()),
             #[cfg(test)]

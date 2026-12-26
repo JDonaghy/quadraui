@@ -34,9 +34,15 @@
 //! [`quadraui_editor::registers::Registers::set_clipboard_source`] for
 //! vim's `"+p`/`"*p` reads, which bypass `Effect` entirely. Both legs read
 //! and write the real OS clipboard on a build with `tui`, `gtk` or
-//! `macos` enabled (`win` has no leg here yet — see `os_clipboard`'s own
-//! doc) and fall back to this widget's in-process mirror otherwise, the
-//! same one every other build always used.
+//! `macos` enabled (`win` has no leg here yet — see [`os_clipboard_handle`]'s
+//! own doc) and fall back to this widget's in-process mirror otherwise,
+//! the same one every other build always used. [`install_os_clipboard`]
+//! lets a host (or a test, with a fake — see `tests::FakeClipboard`)
+//! install the exact [`crate::backend::Clipboard`] this leg reaches
+//! through instead of the default one built the first time it's needed;
+//! [`EditorWidget::take_copied_text`] reports the text any copy —
+//! keymap-driven or [`EditorWidget::copy`]/[`EditorWidget::cut`] — just
+//! left there, for a host that wants its own copy confirmation.
 //!
 //! Layered on top of that, in vim's Normal mode, `:`/`/`/`?` open a
 //! built-in [`cmdline::Prompt`] (see [`EditorWidget::prompt_kind`]/
@@ -177,6 +183,10 @@ pub struct EditorWidget {
     /// separate semantic events (a `:w`-style "command" vs. this
     /// "host_command") tells them apart by which of the two it came from.
     host_commands: Vec<(String, Vec<String>)>,
+    /// The text a copy left on the clipboard since the last
+    /// [`EditorWidget::take_copied_text`] call — see that method's own
+    /// doc.
+    copied_text: Option<String>,
     /// The palette [`EditorWidget::with_language`] maps a
     /// [`quadraui_syntax::Syntax`] scope name through, when the document
     /// carries one and no [`EditorWidget::with_highlighter`] override is
@@ -317,6 +327,11 @@ struct Host {
     message: Option<String>,
     host_commands: Vec<(String, Vec<String>)>,
     clipboard: Clipboard,
+    /// The text a `ClipboardSet` effect just wrote, for
+    /// [`EditorWidget::take_copied_text`] — see that method's own doc for
+    /// why a keymap-driven copy needs this and [`EditorWidget::copy`]/
+    /// [`EditorWidget::cut`] don't.
+    copied_text: Option<String>,
 }
 
 /// The widget's in-process clipboard entry: text plus whether it is
@@ -353,15 +368,7 @@ fn session_clipboard(session: &Rc<RefCell<Session>>) -> Clipboard {
 
 impl EditorHost for Host {
     fn clipboard_get(&mut self) -> Option<(String, bool)> {
-        #[cfg(all(
-            not(test),
-            any(
-                feature = "tui",
-                feature = "gtk",
-                all(feature = "macos", target_os = "macos")
-            )
-        ))]
-        if let Some((text, linewise)) = os_clipboard::read() {
+        if let Some((text, linewise)) = os_clipboard_read() {
             // The OS clipboard carries no line-wise flag of its own. When
             // it still holds exactly what this editor last wrote there,
             // answer with the shape that write carried rather than the
@@ -381,15 +388,8 @@ impl EditorHost for Host {
     }
 
     fn clipboard_set(&mut self, text: String, linewise: bool) {
-        #[cfg(all(
-            not(test),
-            any(
-                feature = "tui",
-                feature = "gtk",
-                all(feature = "macos", target_os = "macos")
-            )
-        ))]
-        os_clipboard::write(&text);
+        os_clipboard_write(&text);
+        self.copied_text = Some(text.clone());
         *self.clipboard.borrow_mut() = Some((text, linewise));
     }
 
@@ -402,21 +402,65 @@ impl EditorHost for Host {
     }
 }
 
-/// The real OS clipboard, when this build carries a backend that gives
-/// one — the leg [`Host::clipboard_get`]/[`Host::clipboard_set`] (VS
-/// Code's `Ctrl+C`/`Ctrl+X`/`Ctrl+V`, and vim's `"+`/`"*` writes, which
-/// route through the same [`quadraui_text::Effect::ClipboardSet`]) and
-/// [`EditorWidget::from_shared_session`]'s own
-/// [`quadraui_editor::registers::ClipboardSource`] wiring (vim's `"+p`/
-/// `"*p` reads) both reach through. A `win` build has no leg here yet —
-/// `arboard` isn't one of its dependencies — so it keeps the in-process
-/// clipboard every other build falls back to when this one returns
-/// `None` (no display, over SSH with no terminal integration, …).
-///
-/// Compiled out of this crate's own unit-test build: those tests run in
-/// parallel threads of one process, and a real clipboard is shared across
-/// all of them (and with the developer's desktop), so one test's copy
-/// would land in another's paste. They exercise the in-process mirror.
+thread_local! {
+    /// The OS clipboard [`Host::clipboard_get`]/[`Host::clipboard_set`]
+    /// (VS Code's `Ctrl+C`/`Ctrl+X`/`Ctrl+V`, and vim's `"+`/`"*` writes,
+    /// which route through the same [`quadraui_text::Effect::ClipboardSet`])
+    /// and [`EditorWidget::from_shared_session`]'s own
+    /// [`quadraui_editor::registers::ClipboardSource`] wiring (vim's
+    /// `"+p`/`"*p` reads) both reach through [`os_clipboard_read`]/
+    /// [`os_clipboard_write`] — the crate's own
+    /// [`crate::backend::Clipboard`] trait object, the same one every
+    /// platform service's `clipboard()` answers with, rather than a
+    /// second, narrower clipboard client: a build with `tui` enabled gets
+    /// [`crate::tui::services::TuiClipboard`]'s OSC 52 and native-tool
+    /// legs (the ones a terminal over SSH or inside tmux needs), not just
+    /// a local-desktop-only `arboard` handle.
+    ///
+    /// `None` until something is here: [`install_os_clipboard`] sets one
+    /// explicitly (a test's fake — see `tests::FakeClipboard` — or a host
+    /// that wants the exact instance `backend.services().clipboard()`
+    /// already uses), and [`os_clipboard_handle`] falls back to building
+    /// the real per-backend default itself the first time nothing has
+    /// been installed. That fallback never runs under this crate's own
+    /// unit-test build (see [`default_os_clipboard`]'s own `cfg`): those
+    /// tests run in parallel threads of one process, and a real
+    /// clipboard is shared across all of them (and with the developer's
+    /// desktop), so one test's copy would land in another's paste. A test
+    /// that wants the OS leg covered installs its own fake instead (see
+    /// `tests::FakeClipboard`); every other test keeps exercising the
+    /// in-process mirror, exactly as before.
+    static OS_CLIPBOARD: RefCell<Option<Rc<dyn crate::backend::Clipboard>>> =
+        const { RefCell::new(None) };
+}
+
+/// Installs `clipboard` as the OS leg every [`EditorWidget`] on this
+/// thread reaches through from now on, replacing whatever was installed
+/// (or defaulted — see [`default_os_clipboard`]) before. A test installs
+/// an in-memory fake (`tests::FakeClipboard`) to cover
+/// [`Host::clipboard_get`]/[`Host::clipboard_set`] and the vim `"+p`/
+/// `"*p` register read without ever touching the real desktop clipboard;
+/// a host embedding [`EditorWidget`] installs the real
+/// [`crate::backend::Clipboard`] its own backend already built (from
+/// `backend.services().clipboard()`'s own concrete type) instead of
+/// [`default_os_clipboard`]'s freshly-opened one, when it wants this leg
+/// to be the exact live instance rather than a second handle onto the
+/// same clipboard.
+pub fn install_os_clipboard(clipboard: Rc<dyn crate::backend::Clipboard>) {
+    OS_CLIPBOARD.with(|cell| *cell.borrow_mut() = Some(clipboard));
+}
+
+/// The real per-backend [`crate::backend::Clipboard`] this build ships,
+/// built once per thread the first time [`os_clipboard_handle`] finds
+/// nothing installed: [`crate::tui::services::TuiClipboard`]'s OSC 52 and
+/// native-tool legs when `tui` is enabled (the terminal-reachable one,
+/// preferred over the other two since a `tui` build is the one case this
+/// leg matters most for), [`crate::gtk::services::GtkClipboard`]'s
+/// local-desktop one otherwise, then
+/// [`crate::macos::services::MacClipboard`]'s. A `win` build (no
+/// `arboard` dependency) and this crate's own unit-test build (see
+/// [`maybe_default_os_clipboard`]) never call this at all, leaving the OS
+/// leg `None` until something installs one.
 #[cfg(all(
     not(test),
     any(
@@ -425,45 +469,96 @@ impl EditorHost for Host {
         all(feature = "macos", target_os = "macos")
     )
 ))]
-mod os_clipboard {
-    use std::cell::RefCell;
-
-    thread_local! {
-        /// Opened once per thread — `arboard::Clipboard::new()` is the
-        /// expensive part (it probes the display server), so every read
-        /// and write after the first reuses this handle rather than
-        /// reopening it. `None` when the probe failed (no display): every
-        /// call below is then a silent no-op, matching
-        /// `crate::tui::services::TuiClipboard`'s own "best-effort, never
-        /// panics" contract for the same leg.
-        static CLIPBOARD: RefCell<Option<arboard::Clipboard>> =
-            RefCell::new(arboard::Clipboard::new().ok());
+fn default_os_clipboard() -> Rc<dyn crate::backend::Clipboard> {
+    #[cfg(feature = "tui")]
+    {
+        Rc::new(crate::tui::services::TuiClipboard::new())
     }
-
-    /// The OS clipboard's current plain text, and whether it reads as
-    /// vim's line-wise shape — inferred from a trailing `'\n'`, the same
-    /// convention [`super::EditorWidget::selected_text`]'s own line-wise
-    /// branch writes a copy with. `None` when no clipboard is reachable
-    /// on this thread or it holds nothing readable as text.
-    pub(super) fn read() -> Option<(String, bool)> {
-        CLIPBOARD.with(|cell| {
-            let mut cell = cell.borrow_mut();
-            let text = cell.as_mut()?.get_text().ok()?;
-            let linewise = text.ends_with('\n');
-            Some((text, linewise))
-        })
+    #[cfg(all(not(feature = "tui"), feature = "gtk"))]
+    {
+        Rc::new(crate::gtk::services::GtkClipboard::new())
     }
+    #[cfg(all(
+        not(feature = "tui"),
+        not(feature = "gtk"),
+        feature = "macos",
+        target_os = "macos"
+    ))]
+    {
+        Rc::new(crate::macos::services::MacClipboard::new())
+    }
+}
 
-    /// Writes `text` to the OS clipboard. Best-effort and silent on
-    /// failure, same as every other leg this crate's own OS clipboard
-    /// integration documents (`quadraui/docs/CLIPBOARD.md`): there is no
-    /// way to confirm another application will ever read it back.
-    pub(super) fn write(text: &str) {
-        CLIPBOARD.with(|cell| {
-            if let Some(cb) = cell.borrow_mut().as_mut() {
-                let _ = cb.set_text(text.to_string());
-            }
-        });
+/// [`default_os_clipboard`], when this build would ever call it (outside
+/// this crate's own unit-test build, with at least one of `tui`/`gtk`/
+/// `macos` enabled) — `None` otherwise. Kept separate so
+/// [`os_clipboard_handle`] has one unconditional assignment to make
+/// rather than a call cfg'd out entirely, which would leave its `RefMut`
+/// binding's own `mut` unused on a `win` build or this crate's own
+/// unit-test build.
+#[cfg(all(
+    not(test),
+    any(
+        feature = "tui",
+        feature = "gtk",
+        all(feature = "macos", target_os = "macos")
+    )
+))]
+fn maybe_default_os_clipboard() -> Option<Rc<dyn crate::backend::Clipboard>> {
+    Some(default_os_clipboard())
+}
+
+#[cfg(not(all(
+    not(test),
+    any(
+        feature = "tui",
+        feature = "gtk",
+        all(feature = "macos", target_os = "macos")
+    )
+)))]
+fn maybe_default_os_clipboard() -> Option<Rc<dyn crate::backend::Clipboard>> {
+    None
+}
+
+/// The OS clipboard leg [`os_clipboard_read`]/[`os_clipboard_write`] call
+/// through — see [`OS_CLIPBOARD`]'s own doc. Builds and installs
+/// [`default_os_clipboard`] on first use outside this crate's own
+/// unit-test build; inside it, stays `None` until a test installs its own
+/// fake through [`install_os_clipboard`].
+fn os_clipboard_handle() -> Option<Rc<dyn crate::backend::Clipboard>> {
+    OS_CLIPBOARD.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = maybe_default_os_clipboard();
+        }
+        slot.clone()
+    })
+}
+
+/// The OS clipboard's current plain text, and whether it reads as vim's
+/// line-wise shape — inferred from a trailing `'\n'`, the same convention
+/// [`EditorWidget::selected_text`]'s own line-wise branch writes a copy
+/// with. `None` when no clipboard is installed or reachable, or it holds
+/// nothing readable as text. A bare `fn`, so it doubles as
+/// [`quadraui_editor::registers::ClipboardSource`] for
+/// [`EditorWidget::from_shared_session`]'s own wiring — the OS leg it
+/// reaches through is [`OS_CLIPBOARD`]'s thread-local, not a capture this
+/// signature has no room to carry.
+fn os_clipboard_read() -> Option<(String, bool)> {
+    let handle = os_clipboard_handle()?;
+    let text = handle.read_text()?;
+    let linewise = text.ends_with('\n');
+    Some((text, linewise))
+}
+
+/// Writes `text` to the OS clipboard leg, when one is installed or
+/// defaulted — see [`os_clipboard_handle`]. A no-op otherwise. Best-effort
+/// and silent on failure, same as every other leg this crate's own OS
+/// clipboard integration documents (`quadraui/docs/CLIPBOARD.md`): there
+/// is no way to confirm another application will ever read it back.
+fn os_clipboard_write(text: &str) {
+    if let Some(handle) = os_clipboard_handle() {
+        handle.write_text(text);
     }
 }
 
@@ -571,22 +666,15 @@ impl EditorWidget {
     pub fn from_shared_session(id: &str, session: Rc<RefCell<Session>>, view: ViewId) -> Self {
         // Vim's `"+p`/`"*p` read through `Registers::get_register`, not
         // through `Host` — wiring the same OS clipboard leg `Host` uses
-        // here too, so both read the one real clipboard. A no-op (and a
-        // harmless re-set) when this build has no leg at all, or when a
-        // second widget shares `session`: the one that got there first
-        // already set it to the same function.
-        #[cfg(all(
-            not(test),
-            any(
-                feature = "tui",
-                feature = "gtk",
-                all(feature = "macos", target_os = "macos")
-            )
-        ))]
+        // here too (`os_clipboard_read`, a no-op until something is
+        // installed or defaulted — see that function's own doc), so both
+        // read the one real clipboard. A harmless re-set when a second
+        // widget shares `session`: the one that got there first already
+        // set it to the same function.
         session
             .borrow_mut()
             .registers_mut()
-            .set_clipboard_source(os_clipboard::read);
+            .set_clipboard_source(os_clipboard_read);
         Self {
             id: WidgetId::new(id),
             clipboard: session_clipboard(&session),
@@ -601,6 +689,7 @@ impl EditorWidget {
             search: None,
             auto_prompt: true,
             host_commands: Vec::new(),
+            copied_text: None,
             #[cfg(feature = "syntax")]
             theme: Theme::default(),
         }
@@ -1554,6 +1643,9 @@ impl EditorWidget {
             self.message = host.message;
         }
         self.host_commands.extend(host.host_commands);
+        if host.copied_text.is_some() {
+            self.copied_text = host.copied_text;
+        }
     }
 
     /// Drains the `Effect::HostCommand`s the active keymap sent straight to
@@ -1563,6 +1655,23 @@ impl EditorWidget {
     /// directly instead.
     pub fn take_host_commands(&mut self) -> Vec<(String, Vec<String>)> {
         std::mem::take(&mut self.host_commands)
+    }
+
+    /// Drains the text a copy since the last call left on the clipboard —
+    /// a keymap-driven one (VS Code's `Ctrl+C`/`Ctrl+X`, vim's `"+`/`"*`
+    /// yanks) via [`Self::update`], or a menu/toolbar one via
+    /// [`Self::copy`]/[`Self::cut`] — so a host can show its own copy
+    /// confirmation the way [`crate::runtime`]'s own Ctrl-C interception
+    /// lets a plain text field's host do by reacting to
+    /// [`crate::UiEvent::TextCopied`]: call this after [`Self::update`]
+    /// (or right after [`Self::copy`]/[`Self::cut`] returns `true`) and,
+    /// if it answers `Some`, react to it exactly as that broadcast event,
+    /// e.g. by dispatching [`crate::UiEvent::TextCopied`] onward through
+    /// a [`crate::runner::AppLogic`] built directly on this widget, or by
+    /// setting the same "Copied!" status a [`super::View`] would show for
+    /// one. `None` when nothing has been copied since the last call.
+    pub fn take_copied_text(&mut self) -> Option<String> {
+        self.copied_text.take()
     }
 
     /// Replaces the whole document's text in one undo step, placing the
@@ -1665,6 +1774,7 @@ impl EditorWidget {
         let Some((text, linewise)) = self.selected_text() else {
             return false;
         };
+        self.copied_text = Some(text.clone());
         *self.clipboard.borrow_mut() = Some((text, linewise));
         true
     }
@@ -1702,6 +1812,7 @@ impl EditorWidget {
         if !deleted {
             return false;
         }
+        self.copied_text = Some(text.clone());
         *self.clipboard.borrow_mut() = Some((text, linewise));
         self.jump_to(start);
         self.scroll_to_cursor();
@@ -2582,9 +2693,124 @@ fn selection_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::Clipboard as _;
 
     fn key(c: char) -> EditorInput {
         EditorInput::key(Key::Char(c), Modifiers::default())
+    }
+
+    /// An in-memory stand-in for the real OS clipboard
+    /// [`install_os_clipboard`] installs in production (see
+    /// [`default_os_clipboard`]) — lets a test drive `Host::clipboard_get`/
+    /// `clipboard_set` and the vim `"+p`/`"*p` register read without
+    /// touching the real desktop clipboard several parallel test threads
+    /// would otherwise share, or racing [`default_os_clipboard`]'s own
+    /// lazy install (which this crate's own unit-test build never runs —
+    /// see that function's own doc).
+    #[derive(Default)]
+    struct FakeClipboard {
+        contents: RefCell<Option<String>>,
+    }
+
+    impl crate::backend::Clipboard for FakeClipboard {
+        fn read_text(&self) -> Option<String> {
+            self.contents.borrow().clone()
+        }
+
+        fn write_text(&self, text: &str) {
+            *self.contents.borrow_mut() = Some(text.to_string());
+        }
+    }
+
+    /// Installs a [`FakeClipboard`] as this thread's OS clipboard leg for
+    /// the duration of the guard, resetting the slot back to empty when
+    /// it drops — including on a panicking assertion — so one test's fake
+    /// never leaks into another's that happens to share the same OS
+    /// thread across `cargo test`'s own thread-pool reuse.
+    struct InstalledFakeClipboard;
+
+    impl InstalledFakeClipboard {
+        fn new(fake: &Rc<FakeClipboard>) -> Self {
+            install_os_clipboard(Rc::clone(fake) as Rc<dyn crate::backend::Clipboard>);
+            Self
+        }
+    }
+
+    impl Drop for InstalledFakeClipboard {
+        fn drop(&mut self) {
+            OS_CLIPBOARD.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn vim_plus_yy_writes_the_fake_os_clipboard() {
+        let fake = Rc::new(FakeClipboard::default());
+        let _clipboard = InstalledFakeClipboard::new(&fake);
+
+        let mut ed = EditorWidget::vim("e", "hello\nworld");
+        // `"+yy`: select register `+`, then yank the current line.
+        for c in "\"+yy".chars() {
+            ed.update(key(c));
+        }
+        assert_eq!(
+            fake.read_text(),
+            Some("hello\n".to_string()),
+            "vim's \"+yy must write the whole line, through the OS clipboard leg"
+        );
+    }
+
+    #[test]
+    fn vim_plus_p_reads_text_placed_there_externally() {
+        let fake = Rc::new(FakeClipboard::default());
+        // Simulate another application populating the clipboard, with no
+        // write from this widget at all.
+        fake.write_text("from another app");
+        let _clipboard = InstalledFakeClipboard::new(&fake);
+
+        let mut ed = EditorWidget::vim("e", "hello");
+        // `"+p`: select register `+`, then paste after the cursor.
+        for c in "\"+p".chars() {
+            ed.update(key(c));
+        }
+        assert_eq!(
+            ed.text(),
+            "hfrom another appello",
+            "vim's \"+p pastes whatever another application just put on the OS \
+             clipboard, not only what this engine itself last wrote there"
+        );
+    }
+
+    #[test]
+    fn vscode_ctrl_c_ctrl_v_round_trip_through_the_fake_os_clipboard() {
+        let fake = Rc::new(FakeClipboard::default());
+        let _clipboard = InstalledFakeClipboard::new(&fake);
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut ed = EditorWidget::vscode("e", "hello world");
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 5),
+            )));
+        }
+        ed.update(EditorInput::key(Key::Char('c'), ctrl));
+        assert_eq!(
+            fake.read_text(),
+            Some("hello".to_string()),
+            "VS Code's Ctrl+C must write the OS clipboard leg, not only the \
+             widget's own in-process mirror"
+        );
+
+        ed.place_cursor(0, 11, false);
+        ed.update(EditorInput::key(Key::Char('v'), ctrl));
+        assert_eq!(
+            ed.text(),
+            "hello worldhello",
+            "VS Code's Ctrl+V must read back through the same OS clipboard leg"
+        );
     }
 
     #[test]
@@ -3661,6 +3887,61 @@ mod tests {
             ed.text(),
             "worldhello world",
             "a key-driven Ctrl+V pastes what the menu's copy stored"
+        );
+    }
+
+    #[test]
+    fn take_copied_text_reports_a_keymap_driven_copy_and_the_menu_actions() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut ed = EditorWidget::vscode("e", "hello world");
+        assert_eq!(ed.take_copied_text(), None, "nothing has been copied yet");
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 5),
+            )));
+        }
+        ed.update(EditorInput::key(Key::Char('c'), ctrl));
+        assert_eq!(
+            ed.take_copied_text(),
+            Some("hello".to_string()),
+            "a host can see a keymap-driven Ctrl+C the same way it would see \
+             the runtime's own Ctrl-C interception's TextCopied"
+        );
+        assert_eq!(
+            ed.take_copied_text(),
+            None,
+            "draining takes it — a second call with nothing new sees None"
+        );
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 6),
+                Pos::new(0, 11),
+            )));
+        }
+        assert!(ed.copy());
+        assert_eq!(
+            ed.take_copied_text(),
+            Some("world".to_string()),
+            "a menu/toolbar copy() reports the same way"
+        );
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 5),
+            )));
+        }
+        assert!(ed.cut());
+        assert_eq!(
+            ed.take_copied_text(),
+            Some("hello".to_string()),
+            "cut() reports the text it left on the clipboard too"
         );
     }
 

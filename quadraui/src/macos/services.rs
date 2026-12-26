@@ -1225,7 +1225,11 @@ pub struct MacClipboard {
 }
 
 impl MacClipboard {
-    fn new() -> Self {
+    /// `pub(crate)`: [`crate::app::editor`]'s own OS-clipboard leg builds
+    /// one directly (its `default_os_clipboard`) when neither `tui` nor
+    /// `gtk` is available, so `EditorWidget`'s clipboard goes through this
+    /// same struct rather than a second, narrower `arboard` client.
+    pub(crate) fn new() -> Self {
         Self {
             inner: RefCell::new(arboard::Clipboard::new().ok()),
         }

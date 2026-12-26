@@ -794,7 +794,12 @@ pub struct TuiClipboard {
 }
 
 impl TuiClipboard {
-    fn new() -> Self {
+    /// `pub(crate)`: [`crate::app::editor`]'s own OS-clipboard leg builds
+    /// one directly (its `default_os_clipboard`) so a vim `"+yy`/VS Code
+    /// `Ctrl+C` in a TUI build writes through this struct's own OSC 52
+    /// and native-tool legs, not a bare `arboard` client that can't reach
+    /// a terminal over SSH or inside tmux.
+    pub(crate) fn new() -> Self {
         Self {
             inner: RefCell::new(arboard::Clipboard::new().ok()),
         }
