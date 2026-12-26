@@ -9,8 +9,8 @@
 use serde_json::Value;
 
 use quadraui::{
-    BorderSet, Color, ScrollAxis, SectionSize, SidebarPanel, Split, SplitDirection, SplitTree,
-    TabBar, TabBarSegment, TabChrome, TabItem, WidgetId,
+    BorderSet, Color, Icon, ScrollAxis, SectionSize, SidebarPanel, Split, SplitDirection,
+    SplitTree, TabBar, TabBarSegment, TabChrome, TabIcon, TabItem, WidgetId,
 };
 
 use quadraui::layout::GridTrack;
@@ -1001,14 +1001,26 @@ fn split_tree_node_from_value(
     ))
 }
 
+/// Per-tab icon colour when the `"icon"` dict omits its own `"color"` --
+/// [`Icon::color`] is optional (`None` means "inherit the surrounding
+/// row's foreground"), but [`TabIcon::color`] is mandatory, since a tab's
+/// icon paints in its own identity colour regardless of the tab's
+/// active/inactive state. White is as neutral a default as any fixed
+/// colour can be against both light and dark themes.
+const DEFAULT_TAB_ICON_COLOR: Color = Color::rgb(255, 255, 255);
+
 /// Decodes a `"tabs"` node: `{"id", "tabs", "selected", "closable",
 /// "scroll_offset", "right_segments", "active_accent", "compact",
 /// "focused_index", "chrome"}`. `"tabs"` lists `{"id", "title", "content",
-/// "closable", "is_dirty", "is_preview"}` entries (an empty list is valid);
-/// `"selected"` indexes the one whose `"content"` child node paints beneath
-/// the strip. `spacing` is the caller-decoded `"padding"`/`"margin"`.
+/// "closable", "is_dirty", "is_preview", "icon"}` entries (an empty list is
+/// valid); `"selected"` indexes the one whose `"content"` child node paints
+/// beneath the strip. `spacing` is the caller-decoded `"padding"`/`"margin"`.
 /// `"chrome"` decodes into [`TabChrome`] on `tab_bar.chrome`; the node's
-/// own `"focused_index"` overrides the one it carries.
+/// own `"focused_index"` overrides the one it carries. A tab's `"icon"`
+/// decodes as the same [`Icon`] dict shape every other leaf accepts, and
+/// lands on `tab_bar.icons` -- a list parallel to `tab_bar.tabs` -- as a
+/// [`TabIcon`]; see [`DEFAULT_TAB_ICON_COLOR`] for the colour an `"icon"`
+/// with no `"color"` of its own gets.
 fn layout_tabs_from_value(
     what: &str,
     value: &Value,
@@ -1046,6 +1058,7 @@ fn layout_tabs_from_value(
     let tabs_list = required_list(value, "tabs", &context)?;
     let mut items = Vec::with_capacity(tabs_list.len());
     let mut entries = Vec::with_capacity(tabs_list.len());
+    let mut icons: Vec<Option<TabIcon>> = Vec::with_capacity(tabs_list.len());
     for (index, entry) in tabs_list.iter().enumerate() {
         let entry_context = format!("{context} › tabs[{index}]");
         if !entry.is_object() {
@@ -1067,6 +1080,7 @@ fn layout_tabs_from_value(
                 "closable",
                 "is_dirty",
                 "is_preview",
+                "icon",
             ],
         )?;
         let tab_id = required_str(entry, "id", &entry_context)?;
@@ -1082,6 +1096,17 @@ fn layout_tabs_from_value(
         let is_closable = opt_bool(entry, "closable", &tab_context)?.unwrap_or(true);
         let is_dirty = opt_bool(entry, "is_dirty", &tab_context)?.unwrap_or(false);
         let is_preview = opt_bool(entry, "is_preview", &tab_context)?.unwrap_or(false);
+        let icon: Option<TabIcon> = match obj_get(entry, "icon") {
+            Some(v) => {
+                let icon_value = must_be_dict(&tab_context, v, "icon")?;
+                let icon: Icon = decode_value(&tab_context, icon_value)?;
+                Some(TabIcon {
+                    glyph: icon.glyph,
+                    color: icon.color.unwrap_or(DEFAULT_TAB_ICON_COLOR),
+                })
+            }
+            None => None,
+        };
 
         items.push(TabItem {
             label: title,
@@ -1094,6 +1119,7 @@ fn layout_tabs_from_value(
             id: tab_id,
             content: Box::new(content),
         });
+        icons.push(icon);
     }
 
     let selected = opt_usize(value, "selected", &context)?.unwrap_or(0);
@@ -1156,6 +1182,7 @@ fn layout_tabs_from_value(
         tab_bar: TabBar {
             id: WidgetId::new(id),
             tabs: items,
+            icons,
             scroll_offset,
             right_segments,
             active_accent,
@@ -1190,7 +1217,7 @@ pub mod schema {
 
     use schemars::{JsonSchema, Schema, SchemaGenerator};
 
-    use quadraui::{Color, SectionSize, TabBarSegment, TabChrome, Toolbar};
+    use quadraui::{Color, Icon, SectionSize, TabBarSegment, TabChrome, Toolbar};
 
     /// A `"padding"` value: one number for every side, an `{x, y}` pair,
     /// or per-side numbers.
@@ -1475,6 +1502,8 @@ pub mod schema {
         pub is_dirty: Option<bool>,
         #[serde(default)]
         pub is_preview: Option<bool>,
+        #[serde(default)]
+        pub icon: Option<Icon>,
     }
 
     #[derive(JsonSchema)]

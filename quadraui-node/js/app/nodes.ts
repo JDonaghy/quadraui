@@ -477,6 +477,7 @@ interface TabSpec {
   closable?: boolean;
   isDirty?: boolean;
   isPreview?: boolean;
+  icon?: Icon;
 }
 
 export interface TabOptions {
@@ -485,6 +486,14 @@ export interface TabOptions {
   closable?: boolean;
   isDirty?: boolean;
   isPreview?: boolean;
+  /**
+   * Leading icon painted before the tab's title -- the wire's
+   * `LayoutTabEntryNode.icon`, which lands on `TabBar.icons` (a list
+   * parallel to `TabBar.tabs`, index-aligned with {@link Tabs}'s own
+   * `tabs` array). Omit it (the default) to leave this tab plain; a tab
+   * with no `icon` never shifts the icons of the tabs around it.
+   */
+  icon?: Icon;
 }
 
 /**
@@ -493,8 +502,8 @@ export interface TabOptions {
  * its siblings doesn't change, the same rule `Node`'s own auto-id follows.
  */
 export function Tab(content: Renderable, options: TabOptions): TabSpec {
-  const { title, id, closable, isDirty, isPreview } = options;
-  return { content, title, id, closable, isDirty, isPreview };
+  const { title, id, closable, isDirty, isPreview, icon } = options;
+  return { content, title, id, closable, isDirty, isPreview, icon };
 }
 
 export interface TabsOptions extends LayoutOptions {
@@ -619,6 +628,7 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
       if (spec.closable !== undefined) entry.closable = spec.closable;
       if (spec.isDirty !== undefined) entry.is_dirty = spec.isDirty;
       if (spec.isPreview !== undefined) entry.is_preview = spec.isPreview;
+      if (spec.icon !== undefined) entry.icon = spec.icon;
       return entry;
     });
     const payload: Record<string, unknown> = { id: nodeId, tabs: wiredTabs };

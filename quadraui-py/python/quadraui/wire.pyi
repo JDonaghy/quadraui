@@ -1243,6 +1243,7 @@ class LayoutSplitTreePayload(TypedDict):
 class LayoutTabEntryNode(TypedDict):
     closable: NotRequired[Optional[bool]]
     content: LayoutNode
+    icon: NotRequired[Optional[Icon]]
     id: str
     is_dirty: NotRequired[Optional[bool]]
     is_preview: NotRequired[Optional[bool]]
