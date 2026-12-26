@@ -14740,6 +14740,64 @@ fn editor_widget_user_mapping_runs_a_command_and_unmap_clears_it() {
     );
 }
 
+/// `UiEvent::ClipboardPaste` — a terminal's bracketed paste, or the
+/// runtime's own Ctrl-V/Cmd-V interception ahead of this widget — inserts
+/// at the cursor in VS Code mode, vim's Normal mode and vim's Insert
+/// mode alike, since it bypasses either keymap's own paste grammar
+/// entirely. Dispatched directly here rather than through a real OS
+/// clipboard (see `quadraui/docs/CLIPBOARD.md`: that leg is operator-
+/// verified only, not something a headless driver test can assert on).
+#[test]
+fn editor_widget_clipboard_paste_inserts_in_vscode_mode() {
+    let mut driver = TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::with_startup_keymap("vscode")),
+        60,
+        12,
+    );
+    focus_editor(&mut driver);
+    driver.dispatch(UiEvent::ClipboardPaste("PASTED".to_string()));
+    assert!(driver.app().editor.text().starts_with("PASTED"));
+    assert!(driver.screen_contains("PASTED"), "{}", driver.screen());
+}
+
+#[test]
+fn editor_widget_clipboard_paste_inserts_in_vim_normal_mode() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    assert!(
+        driver.screen_contains("-- Normal --"),
+        "starts in vim's Normal mode:\n{}",
+        driver.screen()
+    );
+    driver.dispatch(UiEvent::ClipboardPaste("PASTED".to_string()));
+    assert!(driver.app().editor.text().starts_with("PASTED"));
+    assert!(driver.screen_contains("PASTED"), "{}", driver.screen());
+}
+
+#[test]
+fn editor_widget_clipboard_paste_inserts_in_vim_insert_mode() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('i');
+    assert!(
+        driver.screen_contains("-- Insert --"),
+        "{}",
+        driver.screen()
+    );
+    driver.dispatch(UiEvent::ClipboardPaste("PASTED".to_string()));
+    assert!(driver.app().editor.text().starts_with("PASTED"));
+    assert!(
+        driver.screen_contains("-- Insert --"),
+        "a paste mid-session doesn't close vim's own Insert undo group:\n{}",
+        driver.screen()
+    );
+    // The rest of the Insert session still types normally afterward.
+    for c in "!!".chars() {
+        driver.type_char(c);
+    }
+    assert!(driver.app().editor.text().starts_with("PASTED!!"));
+}
+
 // ─── DbClientApp: Beekeeper-Studio-shaped SQL client showcase ──────────────
 //
 // One end-to-end pass over the shape the showcase exists to prove: the

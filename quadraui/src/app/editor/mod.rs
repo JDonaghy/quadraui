@@ -12,14 +12,31 @@
 //! selection. Paint, hit-testing and pointer routing are the primitive's
 //! own; this module only translates between the two models.
 //!
-//! Input reaches the session two ways. A key press while the editor holds
+//! Input reaches the session three ways. A key press while the editor holds
 //! keyboard focus goes through the view's [`quadraui_editor::Keymap`]
 //! ([`quadraui_editor::Editor::handle_key`]), so undo, mode switches and
 //! clipboard all follow the keymap's own grammar. A pointer press places
 //! the primary cursor (Shift extends the selection, a drag extends it
-//! further), and the wheel scrolls. Each input carries the size the
-//! editor was placed at, so the scroll position follows the cursor at the
-//! real viewport size.
+//! further), and the wheel scrolls. [`crate::UiEvent::ClipboardPaste`] —
+//! the runtime's own Ctrl-V/Cmd-V interception, a terminal's bracketed
+//! paste, or a host feeding [`EditorInput::paste`] directly — inserts at
+//! the primary cursor with no keymap grammar in the way at all (see
+//! [`EditorWidget::paste_clipboard_text`]), since by the time it arrives
+//! the raw key press that triggered it never reached either keymap.
+//! Each input carries the size the editor was placed at, so the scroll
+//! position follows the cursor at the real viewport size.
+//!
+//! The reverse direction — this widget's own clipboard reaching the OS —
+//! goes through [`Host::clipboard_get`]/[`Host::clipboard_set`] for VS
+//! Code's `Ctrl+C`/`Ctrl+X`/`Ctrl+V` and vim's `"+`/`"*` writes (every one
+//! of which the active keymap turns into
+//! [`quadraui_text::Effect::ClipboardSet`]/`ClipboardGet`), and through
+//! [`quadraui_editor::registers::Registers::set_clipboard_source`] for
+//! vim's `"+p`/`"*p` reads, which bypass `Effect` entirely. Both legs read
+//! and write the real OS clipboard on a build with `tui`, `gtk` or
+//! `macos` enabled (`win` has no leg here yet — see `os_clipboard`'s own
+//! doc) and fall back to this widget's in-process mirror otherwise, the
+//! same one every other build always used.
 //!
 //! Layered on top of that, in vim's Normal mode, `:`/`/`/`?` open a
 //! built-in [`cmdline::Prompt`] (see [`EditorWidget::prompt_kind`]/
@@ -201,6 +218,12 @@ enum InputKind {
     Scroll {
         lines: isize,
     },
+    /// Text that arrived from outside the process — a terminal's
+    /// bracketed paste, a native Ctrl-V/Cmd-V, or a GTK/macOS/Win paste
+    /// menu item — to insert at the primary cursor as one undo step,
+    /// independent of the active keymap's own paste grammar. See
+    /// [`EditorWidget::paste_clipboard_text`].
+    Paste(String),
 }
 
 impl EditorInput {
@@ -264,6 +287,17 @@ impl EditorInput {
             viewport: None,
         }
     }
+
+    /// `text` arriving from outside the process — [`UiEvent::ClipboardPaste`]
+    /// — to insert at the primary cursor as one undo step.
+    ///
+    /// See [`EditorInput::place`] for who this is for.
+    pub fn paste(text: String) -> Self {
+        Self {
+            kind: InputKind::Paste(text),
+            viewport: None,
+        }
+    }
 }
 
 /// Collects the session's status messages and whatever `Effect::HostCommand`
@@ -319,10 +353,37 @@ fn session_clipboard(session: &Rc<RefCell<Session>>) -> Clipboard {
 
 impl EditorHost for Host {
     fn clipboard_get(&mut self) -> Option<(String, bool)> {
+        #[cfg(any(
+            feature = "tui",
+            feature = "gtk",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        if let Some((text, linewise)) = os_clipboard::read() {
+            // The OS clipboard carries no line-wise flag of its own. When
+            // it still holds exactly what this editor last wrote there,
+            // answer with the shape that write carried rather than the
+            // trailing-`\n` heuristic a foreign write is read back
+            // through — a char-wise copy of a bare line round-trips
+            // unchanged either way, but keeping the known shape is never
+            // wrong, where the heuristic would misread one ending in its
+            // own newline.
+            if let Some((own_text, own_linewise)) = self.clipboard.borrow().clone() {
+                if own_text == text {
+                    return Some((own_text, own_linewise));
+                }
+            }
+            return Some((text, linewise));
+        }
         self.clipboard.borrow().clone()
     }
 
     fn clipboard_set(&mut self, text: String, linewise: bool) {
+        #[cfg(any(
+            feature = "tui",
+            feature = "gtk",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        os_clipboard::write(&text);
         *self.clipboard.borrow_mut() = Some((text, linewise));
     }
 
@@ -332,6 +393,63 @@ impl EditorHost for Host {
 
     fn unknown_command(&mut self, name: String, args: Vec<String>) {
         self.host_commands.push((name, args));
+    }
+}
+
+/// The real OS clipboard, when this build carries a backend that gives
+/// one — the leg [`Host::clipboard_get`]/[`Host::clipboard_set`] (VS
+/// Code's `Ctrl+C`/`Ctrl+X`/`Ctrl+V`, and vim's `"+`/`"*` writes, which
+/// route through the same [`quadraui_text::Effect::ClipboardSet`]) and
+/// [`EditorWidget::from_shared_session`]'s own
+/// [`quadraui_editor::registers::ClipboardSource`] wiring (vim's `"+p`/
+/// `"*p` reads) both reach through. A `win` build has no leg here yet —
+/// `arboard` isn't one of its dependencies — so it keeps the in-process
+/// clipboard every other build falls back to when this one returns
+/// `None` (no display, over SSH with no terminal integration, …).
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    all(feature = "macos", target_os = "macos")
+))]
+mod os_clipboard {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Opened once per thread — `arboard::Clipboard::new()` is the
+        /// expensive part (it probes the display server), so every read
+        /// and write after the first reuses this handle rather than
+        /// reopening it. `None` when the probe failed (no display): every
+        /// call below is then a silent no-op, matching
+        /// `crate::tui::services::TuiClipboard`'s own "best-effort, never
+        /// panics" contract for the same leg.
+        static CLIPBOARD: RefCell<Option<arboard::Clipboard>> =
+            RefCell::new(arboard::Clipboard::new().ok());
+    }
+
+    /// The OS clipboard's current plain text, and whether it reads as
+    /// vim's line-wise shape — inferred from a trailing `'\n'`, the same
+    /// convention [`super::EditorWidget::selected_text`]'s own line-wise
+    /// branch writes a copy with. `None` when no clipboard is reachable
+    /// on this thread or it holds nothing readable as text.
+    pub(super) fn read() -> Option<(String, bool)> {
+        CLIPBOARD.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            let text = cell.as_mut()?.get_text().ok()?;
+            let linewise = text.ends_with('\n');
+            Some((text, linewise))
+        })
+    }
+
+    /// Writes `text` to the OS clipboard. Best-effort and silent on
+    /// failure, same as every other leg this crate's own OS clipboard
+    /// integration documents (`quadraui/docs/CLIPBOARD.md`): there is no
+    /// way to confirm another application will ever read it back.
+    pub(super) fn write(text: &str) {
+        CLIPBOARD.with(|cell| {
+            if let Some(cb) = cell.borrow_mut().as_mut() {
+                let _ = cb.set_text(text.to_string());
+            }
+        });
     }
 }
 
@@ -437,6 +555,21 @@ impl EditorWidget {
     /// `Editor`; this only lets two widgets share that one `Editor`
     /// instance instead of each requiring its own.
     pub fn from_shared_session(id: &str, session: Rc<RefCell<Session>>, view: ViewId) -> Self {
+        // Vim's `"+p`/`"*p` read through `Registers::get_register`, not
+        // through `Host` — wiring the same OS clipboard leg `Host` uses
+        // here too, so both read the one real clipboard. A no-op (and a
+        // harmless re-set) when this build has no leg at all, or when a
+        // second widget shares `session`: the one that got there first
+        // already set it to the same function.
+        #[cfg(any(
+            feature = "tui",
+            feature = "gtk",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        session
+            .borrow_mut()
+            .registers_mut()
+            .set_clipboard_source(os_clipboard::read);
         Self {
             id: WidgetId::new(id),
             clipboard: session_clipboard(&session),
@@ -893,6 +1026,11 @@ impl EditorWidget {
             InputKind::Scroll { lines } => {
                 self.pending_mapping_keys.clear();
                 self.scroll_by(lines);
+                return Vec::new();
+            }
+            InputKind::Paste(text) => {
+                self.pending_mapping_keys.clear();
+                self.paste_clipboard_text(&text);
                 return Vec::new();
             }
         };
@@ -1553,26 +1691,50 @@ impl EditorWidget {
         true
     }
 
-    /// Inserts the widget's clipboard text (see [`Self::clipboard`]) at the primary
-    /// cursor, replacing the primary selection first if it isn't a bare
-    /// cursor, as one undo step — VS Code's own `Ctrl+V`, reachable with
-    /// no key to synthesize, and the counterpart of [`Self::copy`]/
-    /// [`Self::cut`]. The selection it replaces is computed the same way
-    /// [`Self::cut`]'s deletion is, so pasting over a vim Visual-mode
-    /// selection clears the whole thing, inclusive `head` and all, rather
-    /// than leaving its last character behind. Over a vim Visual-line
-    /// selection it replaces the selected lines' content in place, as
-    /// vim's own `Vp` does: the pasted text takes their place as whole
-    /// lines (a line-wise entry's own trailing `\n` dropped, since the
-    /// replaced lines' line break stays), so neither the line after the
-    /// selection nor the one before it is joined onto the paste. `false`
-    /// (a no-op) if the clipboard is empty — nothing has been copied or
-    /// cut yet, through this path or a keymap's own, in the session's
-    /// lifetime.
+    /// Inserts the widget's clipboard text (see [`Self::clipboard`]) at the
+    /// primary cursor — VS Code's own `Ctrl+V`, reachable with no key to
+    /// synthesize, and the counterpart of [`Self::copy`]/[`Self::cut`].
+    /// See [`Self::paste_into_primary`] for exactly where it lands.
+    /// `false` (a no-op) if the clipboard is empty — nothing has been
+    /// copied or cut yet, through this path or a keymap's own, in the
+    /// session's lifetime.
     pub fn paste(&mut self) -> bool {
         let Some((text, linewise)) = self.clipboard() else {
             return false;
         };
+        self.paste_into_primary(&text, linewise)
+    }
+
+    /// `text` arriving from outside the process ([`UiEvent::ClipboardPaste`]
+    /// — a terminal's bracketed paste, a native Ctrl-V/Cmd-V the runtime
+    /// intercepted ahead of this widget, a GTK/macOS/Win paste menu item,
+    /// or a host feeding [`EditorInput::paste`] directly) at the primary
+    /// cursor, as one undo step, independent of the active keymap's own
+    /// paste grammar — the same insert-over-the-selection shape
+    /// [`Self::paste`] gives VS Code's `Ctrl+V`, but reached with no `"+`/
+    /// `"*` register or keymap binding in the way, so it applies the same
+    /// in vim's Insert and Normal modes too (the driver test
+    /// `docs/PRIMITIVE_RULES.md`'s "ship a `tui_*` test" rule asks for).
+    /// Always char-wise: text from outside this process carries no vim
+    /// line-wise shape to preserve, unlike [`Self::paste`]'s own clipboard
+    /// entry.
+    fn paste_clipboard_text(&mut self, text: &str) -> bool {
+        self.paste_into_primary(text, false)
+    }
+
+    /// The shared body of [`Self::paste`]/[`Self::paste_clipboard_text`]:
+    /// inserts `text` at the primary cursor, replacing the primary
+    /// selection first if it isn't a bare cursor, as one undo step. The
+    /// selection it replaces is computed the same way [`Self::cut`]'s
+    /// deletion is, so pasting over a vim Visual-mode selection clears the
+    /// whole thing, inclusive `head` and all, rather than leaving its last
+    /// character behind. Over a vim Visual-line selection it replaces the
+    /// selected lines' content in place, as vim's own `Vp` does: the
+    /// pasted text takes their place as whole lines (`linewise`'s own
+    /// trailing `\n` dropped, since the replaced lines' line break stays),
+    /// so neither the line after the selection nor the one before it is
+    /// joined onto the paste. `false` (a no-op) if `text` is empty.
+    fn paste_into_primary(&mut self, text: &str, linewise: bool) -> bool {
         if text.is_empty() {
             return false;
         }
@@ -1584,7 +1746,7 @@ impl EditorWidget {
         let (lo, hi) = ordered(*view.selections().primary());
         let mut ranges = self.visual_edit_ranges(&view);
         drop(view);
-        let mut insert = text.as_str();
+        let mut insert = text;
         if line_kind {
             ranges = vec![Range::new(
                 Pos::new(lo.line, 0),
@@ -2222,6 +2384,7 @@ fn input_for(id: WidgetId, focused: bool, event: &UiEvent) -> Option<InputKind> 
             key: Key::Char(*c),
             mods: Modifiers::default(),
         }),
+        UiEvent::ClipboardPaste(text) if focused => Some(InputKind::Paste(text.clone())),
         UiEvent::Editor(target, event) if *target == id => match event {
             EditorEvent::Pointer {
                 hit,
@@ -3481,6 +3644,70 @@ mod tests {
             ed.text(),
             "worldhello world",
             "a key-driven Ctrl+V pastes what the menu's copy stored"
+        );
+    }
+
+    #[test]
+    fn clipboard_paste_input_inserts_as_one_undo_step_in_vscode_mode() {
+        let mut ed = EditorWidget::vscode("e", "hello world");
+        ed.update(EditorInput::paste("XX".to_string()));
+        assert_eq!(ed.text(), "XXhello world");
+        assert!(ed.undo(), "the paste undoes as one step");
+        assert_eq!(ed.text(), "hello world");
+    }
+
+    #[test]
+    fn clipboard_paste_input_inserts_in_vim_normal_mode() {
+        let mut ed = EditorWidget::vim("e", "hello world");
+        ed.update(EditorInput::paste("XX".to_string()));
+        assert_eq!(ed.text(), "XXhello world");
+        assert!(ed.undo(), "the paste undoes as one step");
+        assert_eq!(ed.text(), "hello world");
+    }
+
+    #[test]
+    fn clipboard_paste_input_inserts_in_vim_insert_mode_without_closing_the_session() {
+        let mut ed = EditorWidget::vim("e", "hello world");
+        ed.update(key('i'));
+        assert_eq!(ed.mode_label(), "Insert");
+        ed.update(EditorInput::paste("XX".to_string()));
+        assert_eq!(ed.text(), "XXhello world");
+        assert_eq!(
+            ed.mode_label(),
+            "Insert",
+            "an external paste mid-Insert-session doesn't close vim's own undo group"
+        );
+    }
+
+    #[test]
+    fn clipboard_paste_input_replaces_an_active_selection() {
+        let mut ed = EditorWidget::vscode("e", "one two");
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 3),
+            )));
+        }
+        ed.update(EditorInput::paste("ZZ".to_string()));
+        assert_eq!(
+            ed.text(),
+            "ZZ two",
+            "the paste replaces the selection first"
+        );
+    }
+
+    #[test]
+    fn input_for_maps_clipboard_paste_to_paste_input_while_focused_only() {
+        let id = WidgetId::new("e");
+        let event = UiEvent::ClipboardPaste("hi".to_string());
+        assert_eq!(
+            input_for(id, true, &event),
+            Some(InputKind::Paste("hi".to_string()))
+        );
+        assert_eq!(
+            input_for(id, false, &event),
+            None,
+            "paste is focus-routed, like every other keyboard input"
         );
     }
 
