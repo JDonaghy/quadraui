@@ -8,11 +8,14 @@ name: quadraui-py wheels
 # Each OS gets the native-window feature it can actually ship as a clean
 # abi3 wheel:
 #   - macOS: `macos` (Core Graphics/AppKit via `objc2`) links against system
-#     frameworks every Mac already has -- no bundling problem. Built twice,
-#     once per architecture (`macos-latest` for arm64, `macos-13` for
-#     x86_64, both GitHub-hosted native runners) rather than as a single
-#     universal2 wheel, so each leg stays a plain native build with no
-#     cross-target rustup setup or `lipo` step.
+#     frameworks every Mac already has -- no bundling problem. Built once, as
+#     a `universal2` wheel on `macos-latest` (an arm64 host): Apple's Xcode
+#     toolchain can link for `x86_64-apple-darwin` on an arm64 host with no
+#     extra setup beyond the two rustup targets, so `maturin`'s
+#     `universal2-apple-darwin` target produces both architectures in one
+#     `lipo`-merged binary without a second runner. This also sidesteps
+#     GitHub's `macos-13` (x86_64) hosted image, a shrinking Intel pool
+#     GitHub has been winding down.
 #   - Windows: `win` (Direct2D/DirectWrite) links against system DLLs every
 #     Windows install already has -- same story, also built twice
 #     (`windows-latest` for x86_64, `windows-11-arm` for arm64).
@@ -123,19 +126,21 @@ jobs:
             "${{ github.event.pull_request.head.sha }}"
       # GitHub's hosted macOS arm64 pool regularly fails to assign a runner
       # at all ("not acquired by Runner of type hosted"), which leaves a PR
-      # unmergeable until someone reruns it. `macos-13` (x86_64) and
-      # `windows-11-arm` share the same risk: the former is a shrinking
-      # Intel pool GitHub is winding down, the latter a preview-tier arm64
-      # pool with no capacity guarantee. A PR into `develop` therefore never
-      # builds any of the three: the Test stage compiles `quadraui-py` with
-      # `--features macos`/`--features win` on a Mac/Windows host before
-      # review, and every `develop`/`main` push and every promotion PR into
-      # `main` still builds every wheel, so a packaging break on any of them
-      # surfaces on the post-merge `develop` run and blocks the promotion.
+      # unmergeable until someone reruns it. `windows-11-arm` shares the same
+      # risk: a preview-tier arm64 pool with no capacity guarantee, and
+      # (per GitHub's docs) only available to public repositories. A PR into
+      # `develop` therefore never builds either: the Test stage compiles
+      # `quadraui-py` with `--features macos`/`--features win` on a Mac/
+      # x86_64 Windows host before review -- an arm64-only Windows break
+      # (an aarch64-msvc linker problem, or a `windows`-crate cfg) still only
+      # surfaces on the post-merge `develop` run, same as the macOS and
+      # Windows arm64 legs themselves. Every `develop`/`main` push and every
+      # promotion PR into `main` still builds every wheel, so a packaging
+      # break on either surfaces there and blocks the promotion.
       - name: Pick wheel OS legs
         id: legs
         run: |
-          all='["ubuntu-latest","ubuntu-24.04-arm","macos-latest","macos-13","windows-latest","windows-11-arm"]'
+          all='["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest","windows-11-arm"]'
           if [ "${{ github.base_ref }}" = main ]; then
             echo "wheel_os=$all" >> "$GITHUB_OUTPUT"
           else
@@ -158,15 +163,21 @@ jobs:
         # settings are derived from `matrix.os` in the job `env:` below rather
         # than attached with `include:`, because an `include:` entry for an
         # OS missing from this list would add that OS back as a new leg.
-        # `ubuntu-24.04-arm` builds the aarch64 Linux wheel natively; so do
-        # `macos-13` (x86_64 macOS) and `windows-11-arm` (arm64 Windows)
-        # for their own architectures, alongside `macos-latest` (arm64) and
+        # `ubuntu-24.04-arm` builds the aarch64 Linux wheel natively; so does
+        # `windows-11-arm` (arm64 Windows), alongside `macos-latest`
+        # (universal2: arm64 + x86_64 in one wheel, see the file header) and
         # `windows-latest` (x86_64).
-        # The repository variable `RELEASE_SKIP_MACOS=true` drops both macOS
-        # legs outside PRs, for when hosted macOS runners have no capacity.
-        # The `gate` job below fails a release run that drops a leg this way
-        # unless `RELEASE_ALLOW_PARTIAL=true` is also set.
-        os: ${{ fromJSON(needs.bump-shape.outputs.wheel_os || (vars.RELEASE_SKIP_MACOS == 'true' && '["ubuntu-latest","ubuntu-24.04-arm","windows-latest","windows-11-arm"]' || '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","macos-13","windows-latest","windows-11-arm"]')) }}
+        # The repository variables `RELEASE_SKIP_MACOS`/`RELEASE_SKIP_WIN_ARM64`
+        # (each `== 'true'`) drop the macOS leg / the `windows-11-arm` leg
+        # outside PRs, for when that hosted pool has no capacity. The `gate`
+        # job below fails a release run that drops a leg this way unless
+        # `RELEASE_ALLOW_PARTIAL=true` is also set.
+        os: >-
+          ${{ fromJSON(needs.bump-shape.outputs.wheel_os ||
+          (vars.RELEASE_SKIP_MACOS == 'true' && vars.RELEASE_SKIP_WIN_ARM64 == 'true' && '["ubuntu-latest","ubuntu-24.04-arm","windows-latest"]') ||
+          (vars.RELEASE_SKIP_MACOS == 'true' && '["ubuntu-latest","ubuntu-24.04-arm","windows-latest","windows-11-arm"]') ||
+          (vars.RELEASE_SKIP_WIN_ARM64 == 'true' && '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest"]') ||
+          '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest","windows-11-arm"]') }}
     env:
       # `pyo3/extension-module` is listed explicitly in every leg's
       # features (duplicating `pyproject.toml`'s `[tool.maturin] features`)
@@ -176,10 +187,8 @@ jobs:
       # (rather than override it) is an assumption not worth making. This
       # job's Linux wheel has no native feature; the GTK-enabled Linux wheel
       # comes from the `linux-gtk` job below. `startsWith` rather than an
-      # exact match on `matrix.os` so both macOS legs (`macos-latest`,
-      # `macos-13`) and both Windows legs (`windows-latest`,
-      # `windows-11-arm`) pick up their native feature without a fourth
-      # branch each.
+      # exact match on `matrix.os` so both Windows legs (`windows-latest`,
+      # `windows-11-arm`) pick up the `win` feature without a third branch.
       CARGO_FEATURES: ${{ startsWith(matrix.os, 'macos') && 'pyo3/extension-module,macos' || (startsWith(matrix.os, 'windows') && 'pyo3/extension-module,win' || 'pyo3/extension-module') }}
       HAS_RUN_NATIVE: ${{ !startsWith(matrix.os, 'ubuntu') }}
     runs-on: ${{ matrix.os }}
@@ -189,15 +198,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          # `macos-latest` builds the `universal2-apple-darwin` maturin
+          # target below, which needs both Darwin triples installed; the
+          # host-default install (`aarch64-apple-darwin` only) can't cross
+          # to x86_64. Every other leg leaves this empty, keeping the
+          # existing host-only install.
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          # `windows-11-arm` is an arm64 host; without this, setup-python can
+          # resolve an x64 CPython running under emulation, which would then
+          # reject (or mismatch) the native `win_arm64` wheel installed below.
+          architecture: ${{ matrix.os == 'windows-11-arm' && 'arm64' || '' }}
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         with:
           working-directory: quadraui-py
           args: --release --out dist --features ${{ env.CARGO_FEATURES }}
-          target: ${{ matrix.os == 'ubuntu-24.04-arm' && 'aarch64' || '' }}
+          target: ${{ matrix.os == 'ubuntu-24.04-arm' && 'aarch64' || (matrix.os == 'macos-latest' && 'universal2-apple-darwin' || (matrix.os == 'windows-11-arm' && 'aarch64-pc-windows-msvc' || '')) }}
           # `auto` picks the oldest manylinux maturin supports on Linux and
           # is a no-op on macOS/Windows; there is no GTK dependency here to
           # make manylinux's older glibc/toolchain a problem.
@@ -238,6 +258,22 @@ jobs:
                           print(f"{wheel}: {hits[0]} ok")
           sys.exit(1 if failed else 0)
           PY
+      # The arm64 `macos-latest` runner can only execute the arm64 slice of
+      # the universal2 wheel natively (the `Import the built wheel` step
+      # below), so this is the only check that the x86_64 slice maturin
+      # cross-built actually made it into the binary.
+      - name: Check the universal2 wheel carries both macOS architectures
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel=$(ls quadraui-py/dist/*.whl)
+          tmp=$(mktemp -d)
+          python -m zipfile -e "$wheel" "$tmp"
+          so=$(find "$tmp/quadraui" -maxdepth 1 -name '_quadraui*.abi3.so')
+          lipo -info "$so"
+          lipo -info "$so" | grep -q x86_64
+          lipo -info "$so" | grep -q arm64
       - name: Import the built wheel
         shell: bash
         run: |
@@ -470,17 +506,17 @@ jobs:
               print(f"::error::{summary}")
               sys.exit(1)
 
-          # `scheduled` mirrors `build`'s own `matrix.os` expression exactly.
-          # Each entry maps a skip variable to the os legs it drops; a
-          # future leg guarded by a skip variable just needs adding to
-          # `SKIP_GROUPS` here to stay covered.
+          # `full_matrix` mirrors `build`'s own `matrix.os` expression
+          # exactly. Each `SKIP_GROUPS` entry maps a skip variable to the os
+          # legs it drops; a future leg guarded by a skip variable just
+          # needs adding here to stay covered.
           full_matrix = [
               "ubuntu-latest", "ubuntu-24.04-arm",
-              "macos-latest", "macos-13",
+              "macos-latest",
               "windows-latest", "windows-11-arm",
           ]
           SKIP_GROUPS = {
-              "RELEASE_SKIP_MACOS": ["macos-latest", "macos-13"],
+              "RELEASE_SKIP_MACOS": ["macos-latest"],
               "RELEASE_SKIP_WIN_ARM64": ["windows-11-arm"],
           }
           dropped = {
@@ -489,8 +525,7 @@ jobs:
               if os.environ.get(var_name) == "true"
               for os_name in os_names
           }
-          scheduled = [os_name for os_name in full_matrix if os_name not in dropped]
-          missing = [os_name for os_name in full_matrix if os_name not in scheduled]
+          missing = [os_name for os_name in full_matrix if os_name in dropped]
 
           if not missing:
               write("true", "false", "every scheduled wheel leg succeeded")

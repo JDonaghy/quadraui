@@ -857,6 +857,44 @@ class BumpShapeWorkflowGatingTests(unittest.TestCase):
         )
 
 
+def _extract_build_os_expression(workflow_text: str) -> str:
+    """The `os: >-` folded scalar driving `quadraui-py-wheels.yml`'s `build`
+    job matrix, joined back the way YAML's `>-` folds it, so
+    `BuildMatrixOsExpressionTests` can evaluate it for each
+    RELEASE_SKIP_MACOS/RELEASE_SKIP_WIN_ARM64 combination without a full
+    GitHub Actions expression parser.
+    """
+    match = re.search(r"\n        os: >-\n((?: {10}.*\n)+)", workflow_text)
+    assert match is not None, "build job's `os: >-` matrix expression not found"
+    lines = [line[10:] for line in match.group(1).splitlines()]
+    return " ".join(lines)
+
+
+def _eval_build_os_expression(
+    expr: str, *, wheel_os: str, skip_macos: str, skip_win_arm64: str
+) -> str:
+    """Evaluates the `${{ fromJSON(...) }}` text `_extract_build_os_expression`
+    returns for the small subset of GitHub Actions expression syntax it
+    actually uses -- `||`, `&&`, `==`, string literals, and the `vars.*`/
+    `needs.*` reads this file depends on -- by rewriting it to the
+    equivalent Python and evaluating that in a namespace exposing only the
+    three inputs. Actions' `||`/`&&` fall back on a falsy *value* (not just
+    booleans) the same way Python's `or`/`and` do, so the rewrite is a
+    straight token swap.
+    """
+    body = expr.strip()
+    assert body.startswith("${{") and body.endswith("}}"), body
+    body = body[len("${{"):-len("}}")].strip()
+    assert body.startswith("fromJSON(") and body.endswith(")"), body
+    inner = body[len("fromJSON("):-1]
+    inner = inner.replace("needs.bump-shape.outputs.wheel_os", "wheel_os")
+    inner = inner.replace("vars.RELEASE_SKIP_MACOS", "skip_macos")
+    inner = inner.replace("vars.RELEASE_SKIP_WIN_ARM64", "skip_win_arm64")
+    inner = inner.replace("&&", " and ").replace("||", " or ")
+    namespace = {"wheel_os": wheel_os, "skip_macos": skip_macos, "skip_win_arm64": skip_win_arm64}
+    return eval(inner, {"__builtins__": {}}, namespace)  # noqa: S307
+
+
 def _extract_gate_check_script(workflow_text: str) -> str:
     """The `python3 - <<'PY' ... PY` body of `quadraui-py-wheels.yml`'s
     `gate` job's "Check every scheduled wheel-build leg succeeded" step,
@@ -972,6 +1010,62 @@ class PyWheelsGateScriptTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(outputs["ok"], "false")
         self.assertEqual(outputs["partial"], "false")
+
+
+class BuildMatrixOsExpressionTests(unittest.TestCase):
+    """`quadraui-py-wheels.yml`'s `build` job matrix must drop the
+    `windows-11-arm` leg when `RELEASE_SKIP_WIN_ARM64` is set, and the
+    `macos-latest` leg when `RELEASE_SKIP_MACOS` is set, independently of
+    each other (#3869) -- otherwise `gate`'s `SKIP_GROUPS` check (above)
+    reports a leg "missing" that `build` still scheduled and failed on, or
+    vice versa.
+    """
+
+    _REAL_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        workflow_path = (
+            cls._REAL_REPO_ROOT / ".github" / "workflows" / "quadraui-py-wheels.yml"
+        )
+        cls.expr = _extract_build_os_expression(workflow_path.read_text(encoding="utf-8"))
+
+    def _os_list(self, *, skip_macos: str = "", skip_win_arm64: str = "") -> list[str]:
+        result = _eval_build_os_expression(
+            self.expr, wheel_os="", skip_macos=skip_macos, skip_win_arm64=skip_win_arm64
+        )
+        return json.loads(result)
+
+    def test_full_matrix_when_nothing_skipped(self):
+        self.assertEqual(
+            self._os_list(),
+            ["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest", "windows-11-arm"],
+        )
+
+    def test_release_skip_macos_drops_only_the_macos_leg(self):
+        legs = self._os_list(skip_macos="true")
+        self.assertNotIn("macos-latest", legs)
+        self.assertIn("windows-11-arm", legs)
+
+    def test_release_skip_win_arm64_drops_only_the_windows_arm64_leg(self):
+        legs = self._os_list(skip_win_arm64="true")
+        self.assertNotIn("windows-11-arm", legs)
+        self.assertIn("macos-latest", legs)
+
+    def test_both_skip_variables_drop_both_legs(self):
+        legs = self._os_list(skip_macos="true", skip_win_arm64="true")
+        self.assertNotIn("macos-latest", legs)
+        self.assertNotIn("windows-11-arm", legs)
+        self.assertEqual(legs, ["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"])
+
+    def test_bump_shape_wheel_os_overrides_the_skip_variables(self):
+        result = _eval_build_os_expression(
+            self.expr,
+            wheel_os='["ubuntu-latest"]',
+            skip_macos="true",
+            skip_win_arm64="true",
+        )
+        self.assertEqual(json.loads(result), ["ubuntu-latest"])
 
 
 if __name__ == "__main__":
