@@ -1049,6 +1049,17 @@ impl VimEngine {
         self.marks.jump_list_index()
     }
 
+    /// Records a jump a host made itself, outside this engine's own key
+    /// handling, from `from` to `to` in [`Self::document_id`]'s document:
+    /// a `/`/`?` search or `n`/`N` the host's own prompt ran, or a `:<n>`
+    /// line jump from its own ex command line. Like every in-buffer jump
+    /// motion, this sets the pcmark (so ` `` ` / `''` return to `from`)
+    /// and, when `to` is on a different line, appends `from` to the jump
+    /// list `Ctrl-O` walks.
+    pub fn push_jump(&mut self, from: Pos, to: Pos) {
+        self.record_jump(from, to.line);
+    }
+
     /// `name`'s current content in this engine's own default register
     /// store (`None` when [`Self::handle_key_mod_with_registers`] is
     /// what's actually driving every key instead, since that leaves this
@@ -3259,6 +3270,28 @@ mod tests {
                 pos: Pos::new(0, 0),
             }]
         );
+    }
+
+    #[test]
+    fn push_jump_records_a_host_jump_in_the_jump_list_and_pcmark() {
+        let mut buf = VecBuffer::from_text("a\nb\nc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_document_id(Some("doc-1".to_string()));
+
+        // The host moves the cursor itself (its own `/` prompt), telling
+        // the engine through `push_jump`; `j`/`j` stand in for that move.
+        engine.push_jump(Pos::new(0, 0), Pos::new(2, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('j'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('j'));
+        assert_eq!(
+            engine.jump_list(),
+            &[(Pos::new(0, 0), Some("doc-1".to_string()))]
+        );
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('`'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('`'));
+        assert_eq!(engine.primary_pos(), Pos::new(0, 0));
     }
 
     #[test]
