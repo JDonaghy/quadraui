@@ -172,6 +172,45 @@ pub trait HostHooks: std::fmt::Debug {
         let _ = word;
         None
     }
+
+    /// Called in Insert mode, just before a typed character would be
+    /// inserted literally at `pos` — an autopairs host's own seam: it may
+    /// edit `buf` itself (insert `c` plus a matching closer, or nothing at
+    /// all to skip over a closer already sitting at `pos`) and report back
+    /// the cursor position its edit leaves, which `crate::insert` then sets
+    /// instead of inserting `c` on its own. `None` (this trait's default)
+    /// means no autopairs host, or this character isn't one it cares
+    /// about — `crate::insert` inserts `c` the ordinary way.
+    ///
+    /// Called through `HostContext::resolve_before_insert_char`, never
+    /// `.`'s own replay logic: a dot-repeat of the key that triggered this
+    /// hook re-dispatches the same key, which calls this hook again, live,
+    /// at the new cursor — the same way a plain typed character's dot-
+    /// repeat re-types it rather than replaying stored text.
+    fn before_insert_char(&self, buf: &mut dyn TextBuffer, pos: Pos, c: char) -> Option<Pos> {
+        let _ = (buf, pos, c);
+        None
+    }
+
+    /// Called for an Insert/Replace-mode completion-trigger key (`Ctrl-N`/
+    /// `Ctrl-P`/`Ctrl-X{sub}`), before this crate's own fallback of
+    /// forwarding the same trigger as a bare [`quadraui_text::Effect::HostCommand`]
+    /// (`"completion.next"`/`"completion.prev"`/`"completion.{sub}"`) for a
+    /// host with no completion engine of its own. `trigger` names which
+    /// one, in that same string form; `pos` is the cursor position the key
+    /// was pressed at. A host that owns a completion engine edits `buf`
+    /// directly from here and reports back the cursor position its edit
+    /// leaves — landing that edit inside this keystroke's own dispatch, so
+    /// `crate::repeat`'s dot-repeat records and replays it the same way
+    /// it would a typed character, rather than an `Effect::HostCommand` the
+    /// host would otherwise carry out asynchronously, outside this
+    /// keystroke's own dot-repeat span. `None` (this trait's default) means
+    /// no host completion engine; the caller then falls back to
+    /// `Effect::HostCommand`, unchanged from before this hook existed.
+    fn completion_trigger(&self, buf: &mut dyn TextBuffer, pos: Pos, trigger: &str) -> Option<Pos> {
+        let _ = (buf, pos, trigger);
+        None
+    }
 }
 
 /// Host options Vim's grammar reads, named after their `:h` option.
@@ -378,6 +417,29 @@ impl HostContext {
             Some(hooks) => hooks.abbrev_lookup(word),
             None => self.abbrev_lookup.and_then(|f| f(word)),
         }
+    }
+
+    /// [`HostHooks::before_insert_char`]'s resolved value, via [`Self::hooks`]
+    /// — no deprecated fallback field exists for this hook, since it has no
+    /// equivalent among the bare `fn` pointers [`Self::hooks`] replaces.
+    pub(crate) fn resolve_before_insert_char(
+        &self,
+        buf: &mut dyn TextBuffer,
+        pos: Pos,
+        c: char,
+    ) -> Option<Pos> {
+        self.hooks.as_ref()?.before_insert_char(buf, pos, c)
+    }
+
+    /// [`HostHooks::completion_trigger`]'s resolved value, via [`Self::hooks`] —
+    /// see [`Self::resolve_before_insert_char`]'s own note.
+    pub(crate) fn resolve_completion_trigger(
+        &self,
+        buf: &mut dyn TextBuffer,
+        pos: Pos,
+        trigger: &str,
+    ) -> Option<Pos> {
+        self.hooks.as_ref()?.completion_trigger(buf, pos, trigger)
     }
 }
 
