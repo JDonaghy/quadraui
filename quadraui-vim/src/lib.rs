@@ -54,6 +54,17 @@
 //! pattern) calls [`VimEngine::submit_search`] directly with the already-
 //! typed text instead of replaying it key by key.
 //!
+//! `@{reg}` and `.` replay by **host-driven stepping**: the key that
+//! completes one queues its keys, and the host runs them one per
+//! [`VimEngine::step_replay`] call ([`VimEngine::handle_key_stepped`] +
+//! [`VimEngine::has_pending_replay`]), carrying out each key's effects
+//! (an undo, a `:` line's [`quadraui_text::Effect::ExCommand`], a
+//! [`quadraui_text::Effect::HostCommand`]) before the next one runs — the
+//! order Vim itself runs a macro in. [`VimEngine::handle_key_mod_with_registers`]
+//! drains the queue before returning, for a host with nothing to
+//! interleave. `macros`' module doc explains why stepping rather than an
+//! inline effect callback.
+//!
 //! # Example
 //!
 //! Drives `i`, some text, `<Esc>`, and a motion through [`VimEngine`]

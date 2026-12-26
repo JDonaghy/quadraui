@@ -38,6 +38,8 @@
 //! [`VimEngine::scroll_top`] minimally in view of the cursor after every
 //! key, the same way Vim's own redraw does.
 
+use std::collections::VecDeque;
+
 use quadraui_text::{
     Edit, Effect, Key, KeyOutcome, Modifiers, NamedKey, Pos, Range, RegisterStore, Selection,
     Selections, TextBuffer,
@@ -439,16 +441,20 @@ pub struct VimEngine {
     pub(crate) last_macro_register: Option<char>,
     /// Whether the most recently dispatched key failed to do anything (a
     /// `f`/`F`/`t`/`T` target not found, `j`/`k` already at the buffer's
-    /// last/first line, …) — reset at the top of every
-    /// [`Self::handle_key_mod_with_registers`] call, read back by
-    /// [`crate::macros::play`] to abort the rest of a macro invocation
-    /// the same way Vim's own bell-on-failure does.
+    /// last/first line, …) — reset at the top of every key's dispatch,
+    /// read back by [`crate::macros::step`] to flush the rest of
+    /// [`Self::replay`] the same way Vim's own bell-on-failure flushes
+    /// its typeahead.
     pub(crate) command_failed: bool,
-    /// `@{reg}` nesting depth — incremented for the duration of each
-    /// [`crate::macros::play`] call, so a self-referential or mutually
-    /// recursive macro is capped rather than recursing (and growing this
-    /// engine's own Rust call stack) forever.
-    pub(crate) macro_depth: usize,
+    /// Keys a `@{reg}` or `.` still has to replay, front first — Vim's
+    /// own typeahead buffer. Drained one key per
+    /// [`Self::step_replay`] call; see [`crate::macros`]'s module doc.
+    pub(crate) replay: VecDeque<macros::ReplayItem>,
+    /// How many `@{reg}` expansions the replay started by the current
+    /// typed key has run — capped by [`crate::macros`] so a
+    /// self-referential macro with no failing command in it stops rather
+    /// than replaying forever.
+    pub(crate) replay_expansions: usize,
     /// Every key (with its modifiers) dispatched in Normal mode since the
     /// current attempt began — cleared at the start of a fresh key
     /// whenever [`Self::has_normal_pending`] was false beforehand, so it
@@ -630,7 +636,8 @@ impl VimEngine {
             recording: None,
             last_macro_register: None,
             command_failed: false,
-            macro_depth: 0,
+            replay: VecDeque::new(),
+            replay_expansions: 0,
             normal_key_log: Vec::new(),
             last_outcome: KeyOutcome::Consumed,
         }
@@ -687,7 +694,8 @@ impl VimEngine {
             recording: None,
             last_macro_register: None,
             command_failed: false,
-            macro_depth: 0,
+            replay: VecDeque::new(),
+            replay_expansions: 0,
             normal_key_log: Vec::new(),
             last_outcome: KeyOutcome::Consumed,
         }
@@ -829,6 +837,14 @@ impl VimEngine {
     /// `reg` instead of this engine's own default store — for a host that
     /// owns register storage above any single `VimEngine` (e.g. one
     /// `quadraui_text::RegisterStore` shared by every buffer it has open).
+    ///
+    /// A `@{reg}` or `.` this key completes is replayed to the end before
+    /// this returns, with every replayed key's effects appended in order —
+    /// so the host sees them only after the whole replay has run. A host
+    /// that carries out [`Effect::Undo`]/[`Effect::Redo`]/
+    /// [`Effect::ExCommand`]/[`Effect::HostCommand`] itself and needs each
+    /// one done before the next replayed key runs uses
+    /// [`Self::handle_key_stepped`] + [`Self::step_replay`] instead.
     pub fn handle_key_mod_with_registers<B: TextBuffer, R: RegisterStore>(
         &mut self,
         buf: &mut B,
@@ -837,10 +853,99 @@ impl VimEngine {
         key: Key,
         mods: Modifiers,
     ) -> Vec<Effect> {
-        // Reset ahead of this key's own dispatch — `crate::macros::play`
-        // reads this back after each replayed keystroke to abort the
-        // rest of a macro invocation the same way Vim's own
-        // bell-on-failure does.
+        let mut effects = self.handle_key_stepped(buf, ctx, reg, key, mods);
+        while self.has_pending_replay() {
+            effects.extend(self.step_replay(buf, ctx, reg));
+        }
+        effects
+    }
+
+    /// Like [`Self::handle_key_mod_with_registers`], but runs only the key
+    /// the host typed: when that key completes a `@{reg}` or `.`, the keys
+    /// it replays are queued instead of run, and [`Self::has_pending_replay`]
+    /// turns true. The host then calls [`Self::step_replay`] until it turns
+    /// false again, carrying out each call's effects before the next — the
+    /// way an `u`, `:s/a/b/<CR>`, `=` or `Ctrl-W` inside a macro has
+    /// already happened by the time the macro's next key runs, as it has in
+    /// Vim. Any replay still queued from an earlier key is run to the end
+    /// first (its effects lead the returned list), so a host that types
+    /// ahead without stepping loses nothing.
+    pub fn handle_key_stepped<B: TextBuffer, R: RegisterStore>(
+        &mut self,
+        buf: &mut B,
+        ctx: &HostContext,
+        reg: &mut R,
+        key: Key,
+        mods: Modifiers,
+    ) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        while self.has_pending_replay() {
+            effects.extend(self.step_replay(buf, ctx, reg));
+        }
+        self.replay_expansions = 0;
+        effects.extend(self.dispatch_key(buf, ctx, reg, key, mods, false));
+        effects
+    }
+
+    /// Whether a `@{reg}` or `.` still has keys queued for
+    /// [`Self::step_replay`] — see [`Self::handle_key_stepped`].
+    pub fn has_pending_replay(&self) -> bool {
+        !self.replay.is_empty()
+    }
+
+    /// Appends `keys` to the `q{reg}` recording in progress (if any), as
+    /// though each had been typed and dispatched — for keys a host
+    /// consumed itself before they reached [`Self::handle_key`] (a `:`
+    /// line its own prompt widget collected, sent here as `:`, the line's
+    /// characters and `<CR>`), so the recorded macro still replays them
+    /// through this engine's own `:`/`/`/`?` collection. Does nothing
+    /// outside a recording.
+    pub fn record_keys(&mut self, keys: &[(Key, Modifiers)]) {
+        for (key, mods) in keys {
+            macros::record_keystroke(self, key, *mods);
+        }
+    }
+
+    /// Runs the next queued replay key (expanding a nested `@{reg}` into
+    /// its own keys first, when that is what comes next) and returns its
+    /// effects. A key that fails (a `f{char}` with no target, `j` on the
+    /// last line, …) flushes everything still queued, the way Vim's bell
+    /// aborts a macro. Returns nothing once [`Self::has_pending_replay`] is
+    /// false.
+    pub fn step_replay<B: TextBuffer, R: RegisterStore>(
+        &mut self,
+        buf: &mut B,
+        ctx: &HostContext,
+        reg: &mut R,
+    ) -> Vec<Effect> {
+        match macros::next_replay_key(self, reg) {
+            Some((key, mods)) => {
+                let effects = self.dispatch_key(buf, ctx, reg, key, mods, true);
+                if self.command_failed {
+                    self.replay.clear();
+                }
+                effects
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Dispatches one key — typed by the host, or (`replayed`) taken off
+    /// [`Self::replay`] by [`Self::step_replay`]. A replayed key is never
+    /// folded into a `q{reg}` recording in progress: only the `@{reg}`/`.`
+    /// keys that started the replay belong there, not what they play.
+    fn dispatch_key<B: TextBuffer, R: RegisterStore>(
+        &mut self,
+        buf: &mut B,
+        ctx: &HostContext,
+        reg: &mut R,
+        key: Key,
+        mods: Modifiers,
+        replayed: bool,
+    ) -> Vec<Effect> {
+        // Reset ahead of this key's own dispatch — `step_replay` reads
+        // this back after each replayed keystroke to flush the rest of the
+        // replay the same way Vim's own bell-on-failure does.
         self.command_failed = false;
         // Captured *before* dispatch, so the `q`/register-name pair that
         // starts a fresh recording (recording is still `None` for both)
@@ -849,62 +954,20 @@ impl VimEngine {
         // excluded from the recorded text the same way — only a key
         // dispatched while a recording was *already* running gets
         // folded into it.
-        let was_recording = self.recording.is_some();
-        // `.` replays `self.last_change` through this same function, one
-        // keystroke at a time (`crate::repeat::take_dot_trigger`), rather
-        // than being dispatched as an ordinary key below — intercepted
-        // ahead of everything else (including the `scroll_top` clamp,
-        // which each replayed keystroke's own call does for itself) so a
-        // replay is indistinguishable from the host typing the same keys
-        // live. Its own nested replay of the underlying keys must not be
-        // recorded a second time (`qax.jq` would record the deletion
-        // twice instead of recording the literal `.`), so recording is
-        // hidden for the replay's duration — mirroring
-        // `repeat::take_dot_trigger`'s own trigger condition rather than
-        // reaching into its replay loop, since only that condition, not
-        // the replay itself, needs repeating here.
-        //
-        // `@{reg}`'s own replay (`crate::macros::play`, below) needs the
-        // same hiding for the same reason: it re-dispatches through this
-        // function for every key the macro plays, and without hiding
-        // `self.recording` across that, a `q{reg}` in progress when a
-        // nested `@{reg}` plays would record the macro's whole expansion
-        // in addition to the `@{reg}` keystroke itself (`qb@ajq` would
-        // store `@xaj` instead of `@aj` for `a = "x"`) — only the `@`
-        // chord's own keys belong in the outer recording, not what it
-        // plays.
-        let is_dot_trigger =
-            mods == Modifiers::default() && key == Key::Char('.') && repeat::is_neutral(self);
-        let is_macro_play = matches!(self.pending, Pending::MacroPlay(_));
-        let saved_recording = if is_dot_trigger || is_macro_play {
-            self.recording.take()
-        } else {
-            None
-        };
-        if let Some(effects) = repeat::take_dot_trigger(self, buf, ctx, reg, &key, mods) {
-            if self.recording.is_none() {
-                self.recording = saved_recording;
-            }
+        let was_recording = !replayed && self.recording.is_some();
+        // `.` queues `self.last_change`'s keys for replay
+        // (`crate::repeat::take_dot_trigger`) rather than being
+        // dispatched as an ordinary key below.
+        if let Some(effects) = repeat::take_dot_trigger(self, &key, mods) {
             if was_recording {
                 macros::record_keystroke(self, &key, mods);
             }
             return effects;
         }
-        debug_assert!(
-            !is_dot_trigger,
-            "is_dot_trigger mirrors take_dot_trigger's own guard"
-        );
         // `@{reg}`'s completion key (the register name after a bare `@`)
-        // is intercepted here too, ahead of `marks::TrackedBuffer`'s own
-        // wrapping below: `crate::macros::play` re-dispatches through
-        // this same function for every key the macro replays, and each
-        // of *those* calls wraps `buf` again — nesting a `@a` inside
-        // itself (a recursive macro) would otherwise grow
-        // `TrackedBuffer<TrackedBuffer<...>>` one layer per call and blow
-        // the compiler's monomorphization limit, the same reason `.`'s
-        // own replay above runs before any wrapping. `self.pending` is
-        // taken (not just read) so the replayed keys below start from a
-        // clean prefix state, same as any other completed chord; the
+        // queues the register's content for replay. `self.pending` is
+        // taken (not just read) so the replayed keys start from a clean
+        // prefix state, same as any other completed chord; the
         // `@`/register-name pair itself is never a dot-repeatable command
         // (`:h .` repeats the macro's *own* last change, not the `@`
         // that ran it), so whatever was accumulated for it — a count
@@ -914,17 +977,13 @@ impl VimEngine {
             self.pending = Pending::None;
             self.dot_scratch.clear();
             self.dot_scratch_any_change = false;
-            let effects = match key {
-                Key::Char(name) => macros::handle_play_key(self, buf, ctx, reg, name, count),
-                _ => Vec::new(),
-            };
-            if self.recording.is_none() {
-                self.recording = saved_recording;
+            if let Key::Char(name) = key {
+                macros::handle_play_key(self, name, count);
             }
             if was_recording {
                 macros::record_keystroke(self, &key, mods);
             }
-            return effects;
+            return Vec::new();
         }
         let dot_was_neutral = repeat::is_neutral(self);
         // Vim's own redraw-before-every-command: keeps `scroll_top`

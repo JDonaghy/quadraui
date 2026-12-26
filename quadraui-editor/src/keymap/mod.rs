@@ -65,6 +65,55 @@ pub trait Keymap {
         registers: &mut dyn RegisterStore,
     ) -> Vec<Effect>;
 
+    /// Like [`Self::handle_key`], but when the key starts a replay of
+    /// keys this keymap's own grammar queues (vim's `@{reg}` and `.`), only
+    /// the typed key runs here: the replayed keys wait for
+    /// [`Self::step_replay`], one per call, so the host carries out each
+    /// one's effects (an undo, an ex command, a host command) before the
+    /// next runs. The default is [`Self::handle_key`] itself: a keymap
+    /// with no replay of its own has nothing to queue.
+    fn handle_key_stepped(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        doc: &mut Document,
+        selections: &mut Selections,
+        registers: &mut dyn RegisterStore,
+    ) -> Vec<Effect> {
+        self.handle_key(key, mods, doc, selections, registers)
+    }
+
+    /// Whether [`Self::step_replay`] still has queued keys to run — see
+    /// [`Self::handle_key_stepped`]. `false` by default.
+    fn has_pending_replay(&self) -> bool {
+        false
+    }
+
+    /// Runs the next key a replay queued (see
+    /// [`Self::handle_key_stepped`]) against `doc`/`selections`/
+    /// `registers`, the same way [`Self::handle_key`] runs a typed one,
+    /// and returns its effects. The default does nothing, since
+    /// [`Self::has_pending_replay`] is never true for it.
+    fn step_replay(
+        &mut self,
+        doc: &mut Document,
+        selections: &mut Selections,
+        registers: &mut dyn RegisterStore,
+    ) -> Vec<Effect> {
+        let _ = (doc, selections, registers);
+        Vec::new()
+    }
+
+    /// Appends `keys` to a macro recording this keymap has in progress, as
+    /// though they had been typed into it — for keys a host consumed
+    /// itself instead of handing to [`Self::handle_key`] (a `:`/`/`/`?`
+    /// line its own prompt widget collected), which a recorded macro must
+    /// still replay. The default does nothing: a keymap with no macro
+    /// recording has nothing to append to.
+    fn record_keys(&mut self, keys: &[(Key, Modifiers)]) {
+        let _ = keys;
+    }
+
     /// Delivers clipboard text back to this keymap out-of-band, in
     /// response to the [`Effect::ClipboardGet`] a prior [`Self::handle_key`]
     /// call returned. `registers` is the same shared store
@@ -315,6 +364,32 @@ impl VimKeymap {
     pub fn mode(&self) -> quadraui_vim::Mode {
         self.engine.mode()
     }
+
+    /// Runs `f` against the engine with the view's `selections` copied in
+    /// first and the engine's copied back out after — every
+    /// [`Keymap`] entry point that dispatches a key goes through this.
+    fn drive(
+        &mut self,
+        selections: &mut Selections,
+        f: impl FnOnce(&mut VimEngine, &VimHostContext) -> Vec<Effect>,
+    ) -> Vec<Effect> {
+        self.engine.set_selections(selections.clone());
+        let effects = f(&mut self.engine, &self.ctx);
+        *selections = self.engine.selections().clone();
+        // `quadraui-vim`'s own grammar has no multi-cursor commands of its
+        // own (`VimEngine` doesn't add extra selections); the only way
+        // more than one can reach here is inherited from `VsCodeKeymap`
+        // across a runtime keymap swap (e.g. a `Ctrl+D` multi-cursor edit,
+        // then switching to vim mid-session). Vim mode's own documented
+        // policy for that case is to collapse back to the primary as soon
+        // as it returns to Normal — the one mode every vim command leaves
+        // the engine in between keystrokes, so this is never visible
+        // mid-chord, only once a command has actually finished.
+        if self.engine.mode() == quadraui_vim::Mode::Normal && selections.len() > 1 {
+            selections.retain_primary_only();
+        }
+        effects
+    }
 }
 
 impl Keymap for VimKeymap {
@@ -330,24 +405,41 @@ impl Keymap for VimKeymap {
         selections: &mut Selections,
         mut registers: &mut dyn RegisterStore,
     ) -> Vec<Effect> {
-        self.engine.set_selections(selections.clone());
-        let effects =
-            self.engine
-                .handle_key_mod_with_registers(doc, &self.ctx, &mut registers, key, mods);
-        *selections = self.engine.selections().clone();
-        // `quadraui-vim`'s own grammar has no multi-cursor commands of its
-        // own (`VimEngine` doesn't add extra selections); the only way
-        // more than one can reach here is inherited from `VsCodeKeymap`
-        // across a runtime keymap swap (e.g. a `Ctrl+D` multi-cursor edit,
-        // then switching to vim mid-session). Vim mode's own documented
-        // policy for that case is to collapse back to the primary as soon
-        // as it returns to Normal — the one mode every vim command leaves
-        // the engine in between keystrokes, so this is never visible
-        // mid-chord, only once a command has actually finished.
-        if self.engine.mode() == quadraui_vim::Mode::Normal && selections.len() > 1 {
-            selections.retain_primary_only();
-        }
-        effects
+        self.drive(selections, |engine, ctx| {
+            engine.handle_key_mod_with_registers(doc, ctx, &mut registers, key, mods)
+        })
+    }
+
+    fn handle_key_stepped(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        doc: &mut Document,
+        selections: &mut Selections,
+        mut registers: &mut dyn RegisterStore,
+    ) -> Vec<Effect> {
+        self.drive(selections, |engine, ctx| {
+            engine.handle_key_stepped(doc, ctx, &mut registers, key, mods)
+        })
+    }
+
+    fn has_pending_replay(&self) -> bool {
+        self.engine.has_pending_replay()
+    }
+
+    fn step_replay(
+        &mut self,
+        doc: &mut Document,
+        selections: &mut Selections,
+        mut registers: &mut dyn RegisterStore,
+    ) -> Vec<Effect> {
+        self.drive(selections, |engine, ctx| {
+            engine.step_replay(doc, ctx, &mut registers)
+        })
+    }
+
+    fn record_keys(&mut self, keys: &[(Key, Modifiers)]) {
+        self.engine.record_keys(keys);
     }
 
     fn detach(&mut self) -> Vec<Effect> {

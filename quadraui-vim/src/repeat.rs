@@ -1,8 +1,8 @@
 //! Dot-repeat (`.`): records every keystroke between one "neutral" moment
 //! (`:h .`) — Normal mode, nothing still waiting on a motion, text object,
 //! find-char or register name — and the next, and replays it the same
-//! way it ran the first time: literally, key by key, through
-//! [`VimEngine::handle_key_mod_with_registers`] itself. Re-dispatching the
+//! way it ran the first time: literally, key by key, through the engine's
+//! own per-key dispatch. Re-dispatching the
 //! actual keys re-derives an operator's motion, a text object's range, or
 //! an Insert session's own entry behaviour (autoindent, blockwise fan-out,
 //! …) live at the new cursor, so this one mechanism covers every
@@ -18,11 +18,15 @@
 //! — a bare motion, `u`/`Ctrl-R`, a yank or a search never touches
 //! [`VimEngine::last_change`], since none of them call `TextBuffer::apply`.
 //! [`take_dot_trigger`] intercepts `.` itself ahead of that dispatch (it
-//! replays a command, it isn't one) and performs the replay.
+//! replays a command, it isn't one) and queues the replay on
+//! [`VimEngine::replay`], which the host drains one key at a time through
+//! [`VimEngine::step_replay`] — the same host-driven stepping `@{reg}`
+//! uses (see [`crate::macros`]'s module doc).
 
-use quadraui_text::{Effect, Key, Modifiers, RegisterStore, TextBuffer};
+use quadraui_text::{Effect, Key, Modifiers};
 
-use crate::engine::{HostContext, Mode, VimEngine};
+use crate::engine::{Mode, VimEngine};
+use crate::macros;
 
 /// What `.` replays: the last completed command's keys, with any leading
 /// count digits split out into `count` so a count typed directly before
@@ -46,18 +50,16 @@ pub(crate) fn is_neutral(engine: &VimEngine) -> bool {
     engine.mode == Mode::Normal && !engine.has_normal_pending()
 }
 
-/// Intercepted ahead of [`VimEngine::handle_key_mod_with_registers`]'s own
-/// dispatch: `.` pressed from a neutral state replays [`VimEngine::last_change`]
+/// Intercepted ahead of the engine's own per-key dispatch: `.` pressed
+/// from a neutral state queues [`VimEngine::last_change`] for replay
 /// instead of being dispatched as an ordinary Normal-mode key (there is no
-/// Normal-mode binding for `.` itself). Returns `None` for every other key,
-/// or for `.` pressed while something is still pending (`d.` with `.` as an
+/// Normal-mode binding for `.` itself), returning the (empty) effects of
+/// the `.` key itself. Returns `None` for every other key, or for `.`
+/// pressed while something is still pending (`d.` with `.` as an
 /// unrecognized motion target, say), leaving the caller's own dispatch to
 /// run as usual.
-pub(crate) fn take_dot_trigger<B: TextBuffer, R: RegisterStore>(
+pub(crate) fn take_dot_trigger(
     engine: &mut VimEngine,
-    buf: &mut B,
-    ctx: &HostContext,
-    reg: &mut R,
     key: &Key,
     mods: Modifiers,
 ) -> Option<Vec<Effect>> {
@@ -70,51 +72,38 @@ pub(crate) fn take_dot_trigger<B: TextBuffer, R: RegisterStore>(
     // `dot_scratch` to survive as a prefix for whatever command follows it
     // (the same path `2dd` relies on). `.` *is* that command, consuming the
     // count itself, so the buffered digits must not also replay as part of
-    // it — otherwise `replay`'s own keystrokes land on top of the stale
-    // scratch and get recorded as a new `LastChange` with the digits
+    // it — otherwise `queue_replay`'s own keystrokes land on top of the
+    // stale scratch and get recorded as a new `LastChange` with the digits
     // doubled (`3.` followed by another `.` would redo `33` of the command
     // instead of `3`).
     engine.dot_scratch.clear();
     engine.dot_scratch_any_change = false;
-    Some(replay(engine, buf, ctx, reg, count_override))
+    queue_replay(engine, count_override);
+    Some(Vec::new())
 }
 
-/// Replays [`VimEngine::last_change`] (if any), `count_override` times —
-/// or [`LastChange::count`] times if `count_override` is `None` — by
-/// feeding `count_override.or(last.count)`'s decimal digits followed by
-/// `last.keys` back through [`VimEngine::handle_key_mod_with_registers`],
-/// one keystroke at a time, exactly as if the host had typed them: a
+/// Queues [`VimEngine::last_change`] (if any) for replay through
+/// [`VimEngine::step_replay`] — `count_override.or(last.count)`'s decimal
+/// digits followed by `last.keys`, at the front of [`VimEngine::replay`]
+/// so a `.` inside a macro runs before the macro's own next key. Each
+/// replayed key is dispatched exactly as if the host had typed it: a
 /// leading count combines with an operator's own pending count
 /// ([`operator::handle_operator_motion`]'s `combine_counts`) the same way
 /// it would for a freshly-typed command, so overriding `d2fx`'s count with
 /// `5.` finds the 5th `x` rather than running `d2fx` five times over.
-fn replay<B: TextBuffer, R: RegisterStore>(
-    engine: &mut VimEngine,
-    buf: &mut B,
-    ctx: &HostContext,
-    reg: &mut R,
-    count_override: Option<usize>,
-) -> Vec<Effect> {
+fn queue_replay(engine: &mut VimEngine, count_override: Option<usize>) {
     let Some(last) = engine.last_change.clone() else {
-        return Vec::new();
+        return;
     };
-    let effective_count = count_override.or(last.count);
-    let mut effects = Vec::new();
-    if let Some(n) = effective_count {
-        for c in n.to_string().chars() {
-            effects.extend(engine.handle_key_mod_with_registers(
-                buf,
-                ctx,
-                reg,
-                Key::Char(c),
-                Modifiers::default(),
-            ));
-        }
-    }
-    for (key, mods) in &last.keys {
-        effects.extend(engine.handle_key_mod_with_registers(buf, ctx, reg, key.clone(), *mods));
-    }
-    effects
+    let digits = count_override
+        .or(last.count)
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    let digit_keys = digits
+        .chars()
+        .map(|c| (Key::Char(c), Modifiers::default()))
+        .collect::<Vec<_>>();
+    macros::queue_keys(engine, digit_keys.into_iter().chain(last.keys));
 }
 
 /// Folds one dispatched keystroke (anything but the `.` trigger itself —
@@ -205,6 +194,7 @@ mod tests {
 
     use super::*;
     use crate::engine::HostContext;
+    use quadraui_text::TextBuffer;
 
     fn ctx() -> HostContext {
         HostContext::default()

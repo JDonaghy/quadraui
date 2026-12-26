@@ -27,29 +27,60 @@
 //! round-trips through [`play`] the same way a real `q`-recorded one
 //! does.
 //!
-//! [`play`]'s own replayed keystrokes are dispatched through
-//! [`VimEngine::handle_key_mod_with_registers`] exactly like a live
-//! keystroke, so a nested `@a` (a recursive or self-modifying macro), a
-//! dot-repeat, and an edit's own register bookkeeping all fall out for
-//! free from that one dispatch path rather than needing a second replay
-//! mechanism here. [`VimEngine::command_failed`] is this module's own
-//! abort signal: a replayed motion that fails to move (`crate::motion`'s
-//! `f`/`F`/`t`/`T` not finding its target, `j`/`k` already at the
-//! buffer's last/first line) sets it, and [`play`] stops the rest of that
-//! macro invocation — and any outstanding repeat count — right there,
-//! the same way Vim's own bell-on-failure does; this is also what makes a
-//! self-referential macro terminate at the buffer's edge instead of
-//! recursing forever.
+//! # Replay is host-driven stepping
+//!
+//! `@{reg}` and `.` do not run their keys inside the call that typed
+//! them. They push the keys onto [`VimEngine::replay`] — Vim's own
+//! typeahead buffer — and the host drains it one key per
+//! [`VimEngine::step_replay`] call, carrying out each key's effects
+//! before asking for the next. That ordering is what Vim gives a macro:
+//! an `u`, a `:s/a/b/<CR>`, an `=` or a `Ctrl-W` inside it has already
+//! happened (undo restored the buffer, the ex command ran, the host
+//! reindented) when the macro's next key runs. The engine can't carry
+//! those effects out itself — undo history, the ex layer and window
+//! commands are the host's — and handing the host a callback to run
+//! mid-replay would need the host's whole editor state borrowed while
+//! the engine still holds its buffer, so the engine yields instead,
+//! like vimcode's own `advance_macro_playback`.
+//! [`VimEngine::handle_key_mod_with_registers`] drains the queue itself
+//! before returning, for a host with no effect of its own to interleave.
+//!
+//! A nested `@{reg}` reached during replay queues a [`ReplayItem::Register`]
+//! at the front, expanded into the register's keys only when
+//! [`next_replay_key`] reaches it, so each of `n@a`'s repeats re-reads the
+//! register fresh (a self-modifying macro's later repeats see its own
+//! earlier append), and a tail-recursive macro (`qqxw@qq@q`) never nests
+//! any deeper than one queued item. Each replayed key runs through the
+//! same per-key dispatch a typed key does, so a dot-repeat, an edit's
+//! register bookkeeping and `.`'s own recording all behave as if the
+//! host had typed it. [`VimEngine::command_failed`] is the abort signal:
+//! a replayed key that fails (`crate::motion`'s `f`/`F`/`t`/`T` not
+//! finding its target, `j`/`k` already at the buffer's last/first line)
+//! sets it, and [`VimEngine::step_replay`] flushes the whole queue — the
+//! rest of that macro, any remaining count, and any outer macro that
+//! played it — the same way Vim's bell-on-failure flushes typeahead.
+//! This is what makes a self-referential macro stop at the buffer's
+//! edge; [`MAX_MACRO_EXPANSIONS`] is the backstop for one with no
+//! failing key in it.
 
-use quadraui_text::{Effect, Key, Modifiers, NamedKey, RegisterStore, TextBuffer};
+use quadraui_text::{Key, Modifiers, NamedKey, RegisterStore};
 
-use crate::engine::{HostContext, VimEngine};
+use crate::engine::VimEngine;
 
-/// Recursion/repeat-nesting guard for `@{reg}` (a self-referential or
-/// mutually-recursive macro) — matches vimcode's own
-/// `MAX_MACRO_RECURSION`, comfortably above any legitimate nesting depth
-/// this crate's grammar produces.
-const MAX_MACRO_RECURSION: usize = 100;
+/// How many `@{reg}` expansions one typed key's replay may run before it
+/// is treated as failed — the backstop for a self-referential macro with
+/// no failing key to stop it (`:let @a = "@a"`), which Vim itself would
+/// replay until interrupted.
+const MAX_MACRO_EXPANSIONS: usize = 10_000;
+
+/// One entry in [`VimEngine::replay`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ReplayItem {
+    /// A key to dispatch as if typed.
+    Key(Key, Modifiers),
+    /// `count` more plays of `register`, read when this item is reached.
+    Register { register: char, count: usize },
+}
 
 const ESCAPE: char = '\u{1b}';
 const ENTER: char = '\r';
@@ -139,73 +170,79 @@ pub(crate) fn record_keystroke(engine: &mut VimEngine, key: &Key, mods: Modifier
 /// plays that register (case-insensitively, same as `"Q`/`"q` naming the
 /// same register — only *writing* distinguishes them), and anything else
 /// is not part of this grammar.
-pub(crate) fn handle_play_key<B: TextBuffer, R: RegisterStore>(
-    engine: &mut VimEngine,
-    buf: &mut B,
-    ctx: &HostContext,
-    reg: &mut R,
-    name: char,
-    count: usize,
-) -> Vec<Effect> {
+pub(crate) fn handle_play_key(engine: &mut VimEngine, name: char, count: usize) {
     match name {
-        '@' => match engine.last_macro_register {
-            Some(register) => play(engine, buf, ctx, reg, register, count),
-            None => Vec::new(),
-        },
-        c if c.is_ascii_alphanumeric() => {
-            play(engine, buf, ctx, reg, c.to_ascii_lowercase(), count)
+        '@' => {
+            if let Some(register) = engine.last_macro_register {
+                play(engine, register, count);
+            }
         }
-        _ => Vec::new(),
+        c if c.is_ascii_alphanumeric() => play(engine, c.to_ascii_lowercase(), count),
+        _ => {}
     }
 }
 
-/// Plays `register`'s content `count` times (`:h @`), each time re-reading
-/// the register fresh (a self-modifying macro's later repeats see its own
-/// earlier append) and replaying its decoded keys one at a time through
-/// [`VimEngine::handle_key_mod_with_registers`] — the same dispatch a live
-/// keystroke uses, so a nested `@a`, a `.` inside the macro, and the
-/// macro's own register/mark bookkeeping all run exactly as if the host
-/// had typed them. Stops early — the rest of the current invocation *and*
-/// any remaining count — the moment a replayed key sets
-/// [`VimEngine::command_failed`], the same way Vim's own bell-on-failure
-/// aborts a macro (`:h recording`): this is what makes a self-referential
-/// macro's recursion terminate at a buffer edge instead of looping
-/// forever, and [`MAX_MACRO_RECURSION`] is the backstop for one that
-/// doesn't hit a failing motion first.
-pub(crate) fn play<B: TextBuffer, R: RegisterStore>(
+/// Queues `count` plays of `register` (`:h @`) at the front of
+/// [`VimEngine::replay`], ahead of whatever an outer macro still has to
+/// replay — the keys a `@a` inside a macro plays run in its place, before
+/// the outer macro's own next key.
+pub(crate) fn play(engine: &mut VimEngine, register: char, count: usize) {
+    if count > 0 {
+        engine
+            .replay
+            .push_front(ReplayItem::Register { register, count });
+    }
+}
+
+/// Queues `keys` at the front of [`VimEngine::replay`], in order — `.`'s
+/// own replay ([`crate::repeat`]).
+pub(crate) fn queue_keys(
     engine: &mut VimEngine,
-    buf: &mut B,
-    ctx: &HostContext,
-    reg: &mut R,
-    register: char,
-    count: usize,
-) -> Vec<Effect> {
-    let mut effects = Vec::new();
-    for _ in 0..count {
-        if engine.macro_depth >= MAX_MACRO_RECURSION {
-            engine.command_failed = true;
-            break;
-        }
-        let Some((text, _linewise)) = reg.get_register(register) else {
-            break;
-        };
-        if text.is_empty() {
-            break;
-        }
-        engine.last_macro_register = Some(register);
-        engine.macro_depth += 1;
-        for (key, mods) in decode(&text) {
-            effects.extend(engine.handle_key_mod_with_registers(buf, ctx, reg, key, mods));
-            if engine.command_failed {
-                break;
+    keys: impl DoubleEndedIterator<Item = (Key, Modifiers)>,
+) {
+    for (key, mods) in keys.rev() {
+        engine.replay.push_front(ReplayItem::Key(key, mods));
+    }
+}
+
+/// Pops the next key to replay off [`VimEngine::replay`], first expanding
+/// any [`ReplayItem::Register`] at the front into that register's decoded
+/// keys (followed by the item itself again, one count lower, when more
+/// plays remain). An empty or unset register plays nothing (its remaining
+/// count included); passing [`MAX_MACRO_EXPANSIONS`] flushes the whole
+/// replay and sets [`VimEngine::command_failed`]. `None` once nothing is left to replay.
+pub(crate) fn next_replay_key(
+    engine: &mut VimEngine,
+    reg: &impl RegisterStore,
+) -> Option<(Key, Modifiers)> {
+    loop {
+        match engine.replay.pop_front()? {
+            ReplayItem::Key(key, mods) => return Some((key, mods)),
+            ReplayItem::Register { register, count } => {
+                if engine.replay_expansions >= MAX_MACRO_EXPANSIONS {
+                    engine.command_failed = true;
+                    engine.replay.clear();
+                    return None;
+                }
+                let text = reg
+                    .get_register(register)
+                    .map(|(text, _)| text)
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    continue;
+                }
+                engine.replay_expansions += 1;
+                engine.last_macro_register = Some(register);
+                if count > 1 {
+                    engine.replay.push_front(ReplayItem::Register {
+                        register,
+                        count: count - 1,
+                    });
+                }
+                queue_keys(engine, decode(&text).into_iter());
             }
         }
-        engine.macro_depth -= 1;
-        if engine.command_failed {
-            break;
-        }
     }
-    effects
 }
 
 /// Encodes one keystroke the way a macro register stores it — see this
@@ -292,7 +329,7 @@ fn decode_one(c: char) -> (Key, Modifiers) {
 mod tests {
     use std::collections::HashMap;
 
-    use quadraui_text::{NamedKey, VecBuffer};
+    use quadraui_text::{Effect, NamedKey, TextBuffer, VecBuffer};
 
     use super::*;
     use crate::engine::HostContext;
@@ -436,5 +473,105 @@ mod tests {
         feed(&mut engine, &mut buf, &c, "qa0f,xjq");
         feed(&mut engine, &mut buf, &c, "10@a");
         assert_eq!(buf.text(), "ab\ncd\ne f\ng,h");
+    }
+
+    fn step_all<B: TextBuffer>(
+        engine: &mut VimEngine,
+        buf: &mut B,
+        c: &HostContext,
+        reg: &mut MapStore,
+    ) -> Vec<Vec<Effect>> {
+        let mut steps = Vec::new();
+        while engine.has_pending_replay() {
+            steps.push(engine.step_replay(buf, c, reg));
+        }
+        steps
+    }
+
+    #[test]
+    fn stepped_play_runs_one_replayed_key_per_step() {
+        let mut buf = VecBuffer::from_text("abcdef");
+        let c = ctx();
+        let mut engine = VimEngine::new();
+        let mut reg = MapStore::default();
+        feed_with_registers(&mut engine, &mut buf, &c, &mut reg, "qqxuq");
+        let mods = Modifiers::default();
+        engine.handle_key_stepped(&mut buf, &c, &mut reg, Key::Char('@'), mods);
+        let effects = engine.handle_key_stepped(&mut buf, &c, &mut reg, Key::Char('q'), mods);
+        assert!(effects.is_empty());
+        assert!(engine.has_pending_replay());
+        let before = buf.text();
+        let first = engine.step_replay(&mut buf, &c, &mut reg);
+        assert!(!first.contains(&Effect::Undo { count: 1 }));
+        assert_ne!(buf.text(), before, "the first step ran the macro's `x`");
+        // The `u` arrives on a step of its own, after the `x` and with
+        // nothing still queued behind it, so a host carries it out at the
+        // point in the macro where it was typed.
+        let rest = step_all(&mut engine, &mut buf, &c, &mut reg);
+        assert_eq!(rest, vec![vec![Effect::Undo { count: 1 }]]);
+    }
+
+    #[test]
+    fn a_nested_play_runs_before_the_outer_macros_next_key() {
+        let mut buf = VecBuffer::from_text("abc");
+        let c = ctx();
+        let mut engine = VimEngine::new();
+        let mut reg = MapStore::default();
+        reg.set_register('a', "x".to_string(), false);
+        reg.set_register('b', "@aA!\u{1b}".to_string(), false);
+        feed_with_registers(&mut engine, &mut buf, &c, &mut reg, "@b");
+        assert_eq!(buf.text(), "bc!");
+    }
+
+    #[test]
+    fn a_self_referential_macro_with_no_failing_key_is_capped() {
+        let mut buf = VecBuffer::from_text("abc");
+        let c = ctx();
+        let mut engine = VimEngine::new();
+        let mut reg = MapStore::default();
+        reg.set_register('a', "@a".to_string(), false);
+        feed_with_registers(&mut engine, &mut buf, &c, &mut reg, "@a");
+        assert!(!engine.has_pending_replay());
+        assert_eq!(buf.text(), "abc");
+    }
+
+    #[test]
+    fn stepped_dot_replays_its_keys_one_per_step() {
+        let mut buf = VecBuffer::from_text("a b c");
+        let c = ctx();
+        let mut engine = VimEngine::new();
+        let mut reg = MapStore::default();
+        feed_with_registers(&mut engine, &mut buf, &c, &mut reg, "dw");
+        assert_eq!(buf.text(), "b c");
+        engine.handle_key_stepped(&mut buf, &c, &mut reg, Key::Char('.'), Modifiers::default());
+        assert_eq!(buf.text(), "b c", "nothing runs until the host steps");
+        let steps = step_all(&mut engine, &mut buf, &c, &mut reg);
+        assert_eq!(steps.len(), 2, "`d` and `w`");
+        assert_eq!(buf.text(), "c");
+    }
+
+    #[test]
+    fn record_keys_appends_host_consumed_keys_to_the_recording() {
+        let mut buf = VecBuffer::from_text("ab");
+        let c = ctx();
+        let mut engine = VimEngine::new();
+        let mut reg = MapStore::default();
+        feed_with_registers(&mut engine, &mut buf, &c, &mut reg, "qa");
+        engine.record_keys(&[
+            (Key::Char(':'), Modifiers::default()),
+            (Key::Char('w'), Modifiers::default()),
+            (Key::Named(NamedKey::Enter), Modifiers::default()),
+        ]);
+        feed_with_registers(&mut engine, &mut buf, &c, &mut reg, "q");
+        assert_eq!(
+            reg.get_register('a').map(|(text, _)| text).as_deref(),
+            Some(":w\r")
+        );
+        // Outside a recording it is a no-op.
+        engine.record_keys(&[(Key::Char('x'), Modifiers::default())]);
+        assert_eq!(
+            reg.get_register('a').map(|(text, _)| text).as_deref(),
+            Some(":w\r")
+        );
     }
 }
