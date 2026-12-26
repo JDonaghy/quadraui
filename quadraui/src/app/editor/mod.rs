@@ -1031,17 +1031,17 @@ impl EditorWidget {
         self.take_host(host);
     }
 
-    /// Whether the active keymap is holding a document undo group open
-    /// across `handle_key` calls: only a vim Insert/Replace session does,
-    /// until its `<Esc>`. VS Code's keymap and any other keymap commit
-    /// each edit as it makes it.
+    /// Whether a vim Insert/Replace session is holding a document undo
+    /// group open across `handle_key` calls, until its `<Esc>`. VS Code's
+    /// typing burst is the other group held open this way; it closes
+    /// without a key, through `Editor::close_undo_burst`.
     fn has_open_insert_session(&self) -> bool {
         self.keymap_name() == quadraui_editor::keymap::VIM_KEYMAP_NAME
             && matches!(self.mode_label().as_str(), "Insert" | "Replace")
     }
 
-    /// Closes an open vim Insert/Replace session
-    /// ([`Self::has_open_insert_session`]) so [`Document::undo`]/
+    /// Closes an open VS Code typing burst, then an open vim
+    /// Insert/Replace session ([`Self::has_open_insert_session`]), so [`Document::undo`]/
     /// [`Document::redo`], which both refuse while its undo group is
     /// open, can act. It sends the session's own `<Esc>` straight to the
     /// keymap, bypassing [`ExState::mappings`], so the same keymap
@@ -1051,6 +1051,14 @@ impl EditorWidget {
     /// Any chord buffered in [`Self::pending_mapping_keys`] is dropped.
     /// In every other state this does nothing at all.
     fn close_open_group(&mut self) {
+        let mut host = self.new_host();
+        // A burst's close is only an `UndoGroupEnd`, which leaves nothing
+        // unhandled.
+        let _ = self
+            .session
+            .borrow_mut()
+            .close_undo_burst(&mut host, self.view);
+        self.take_host(host);
         if !self.has_open_insert_session() {
             return;
         }
@@ -1149,12 +1157,6 @@ impl EditorWidget {
                     self.scroll_to_cursor();
                     return Vec::new();
                 }
-                if let Some(undo) = self.vscode_history_step(&key, mods) {
-                    self.pending_mapping_keys.clear();
-                    self.step_history(undo);
-                    self.scroll_to_cursor();
-                    return Vec::new();
-                }
                 self.dispatch_key(key, mods)
             }
             InputKind::Place { line, col, extend } => {
@@ -1188,30 +1190,6 @@ impl EditorWidget {
         unhandled
     }
 
-    /// Whether `key` is VS Code's undo (`Some(true)`) or redo
-    /// (`Some(false)`) binding — `Ctrl-Z` and `Ctrl-Y`/`Ctrl-Shift-Z`.
-    /// `quadraui-edit`'s `EditEngine` has no undo/redo key of its own, so
-    /// the widget runs these straight against the document's own undo
-    /// history. Vim's `u`/`Ctrl-R`/`U` need no such seam: `VimEngine`
-    /// binds them itself and answers with `Effect::Undo`/`Effect::Redo`,
-    /// which `quadraui_editor::Editor::apply_effects` already handles —
-    /// this widget never sees them.
-    fn vscode_history_step(&self, key: &Key, mods: Modifiers) -> Option<bool> {
-        let Key::Char(c) = key else {
-            return None;
-        };
-        let c = c.to_ascii_lowercase();
-        let ctrl = (mods.ctrl || mods.cmd) && !mods.alt;
-        match self.keymap_name() {
-            "vscode" => match c {
-                'z' if ctrl => Some(!mods.shift),
-                'y' if ctrl && !mods.shift => Some(false),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     /// Which [`MapMode`] a key press resolves against right now. Only a
     /// vim-keymap session has the Normal/Insert/Visual states
     /// `n`/`i`/`v` distinguish between: `VsCodeKeymap` never reports a
@@ -1237,8 +1215,8 @@ impl EditorWidget {
     }
 
     /// Routes one key not already claimed by
-    /// [`EditorWidget::prompt_trigger`]/[`EditorWidget::repeat_search_key`]/
-    /// [`EditorWidget::vscode_history_step`]: resolves it against
+    /// [`EditorWidget::prompt_trigger`]/[`EditorWidget::repeat_search_key`]:
+    /// resolves it against
     /// [`ExState::mappings`] first, buffering a growing chord across
     /// calls in [`Self::pending_mapping_keys`] while
     /// [`Resolution::Pending`] keeps it open (a multi-key lhs like
@@ -1652,12 +1630,11 @@ impl EditorWidget {
 
     /// Undoes (`undo`) or redoes one step of the document's history and
     /// pulls the selections back inside the restored text, reporting
-    /// whether there was a step to take — shared by
-    /// [`Self::vscode_history_step`]'s own key-driven `Ctrl-Z`/`Ctrl-Y`/
-    /// `Ctrl-Shift-Z` path and the keymap-neutral [`Self::undo`]/
-    /// [`Self::redo`]. Closes an open vim Insert/Replace session first
-    /// ([`Self::close_open_group`]), since [`Document::undo`]/
-    /// [`Document::redo`] both refuse while its undo group is open.
+    /// whether there was a step to take — behind the keymap-neutral
+    /// [`Self::undo`]/[`Self::redo`]. Closes an open vim Insert/Replace
+    /// session or VS Code typing burst first ([`Self::close_open_group`]),
+    /// since [`Document::undo`]/[`Document::redo`] both refuse while its
+    /// undo group is open.
     fn step_history(&mut self, undo: bool) -> bool {
         let Some(doc_id) = self.session_view().map(|v| v.document()) else {
             return false;
@@ -1796,9 +1773,8 @@ impl EditorWidget {
 
     /// Undoes one step of the document's history, independent of the
     /// active keymap — the same [`Document::undo`] vim's `u`/`Ctrl-R` and
-    /// VS Code's `Ctrl-Z` already reach (the latter through
-    /// [`Self::vscode_history_step`]'s own key-driven call into
-    /// [`Self::step_history`]), callable directly for a host's own
+    /// VS Code's `Ctrl-Z` reach through their keymaps' own
+    /// `Effect::Undo`/`Effect::Redo` — callable directly for a host's own
     /// menu/toolbar with no key to synthesize. Returns whether there was
     /// anything to undo; see [`Self::can_undo`] to check first.
     pub fn undo(&mut self) -> bool {
@@ -3914,6 +3890,73 @@ mod tests {
         assert!(ed.redo());
         assert_eq!(ed.text(), "hellox");
         assert!(!ed.can_redo(), "already at the newest change");
+    }
+
+    #[test]
+    fn vscode_ctrl_z_undoes_a_typing_burst_per_word_and_restores_the_cursor() {
+        let mut ed = EditorWidget::vscode("e", "");
+        for c in "ab cd".chars() {
+            ed.update(EditorInput::key(Key::Char(c), Modifiers::default()));
+        }
+        assert!(ed.can_undo(), "the open burst counts as an undo step");
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        ed.update(EditorInput::key(Key::Char('z'), ctrl));
+        assert_eq!(ed.text(), "ab");
+        assert_eq!(
+            ed.selections().expect("view").primary().head,
+            Pos::new(0, 2)
+        );
+        ed.update(EditorInput::key(Key::Char('z'), ctrl));
+        assert_eq!(ed.text(), "");
+        assert!(!ed.can_undo());
+        ed.update(EditorInput::key(Key::Char('y'), ctrl));
+        assert_eq!(ed.text(), "ab");
+        assert_eq!(
+            ed.selections().expect("view").primary().head,
+            Pos::new(0, 2)
+        );
+    }
+
+    #[test]
+    fn vscode_cmd_z_undoes_and_cmd_shift_z_or_cmd_y_redoes() {
+        // macOS sends `Cmd`, not `Ctrl`, for these chords
+        // (`crate::macos::backend`'s `Modifiers { cmd: true }`); VS Code
+        // mode's undo/redo accept it the same as `Ctrl`.
+        let mut ed = EditorWidget::vscode("e", "");
+        for c in "ab cd".chars() {
+            ed.update(EditorInput::key(Key::Char(c), Modifiers::default()));
+        }
+        assert!(ed.can_undo(), "the open burst counts as an undo step");
+        let cmd = Modifiers {
+            cmd: true,
+            ..Modifiers::default()
+        };
+        ed.update(EditorInput::key(Key::Char('z'), cmd));
+        assert_eq!(ed.text(), "ab");
+        assert_eq!(
+            ed.selections().expect("view").primary().head,
+            Pos::new(0, 2)
+        );
+        ed.update(EditorInput::key(Key::Char('z'), cmd));
+        assert_eq!(ed.text(), "");
+        assert!(!ed.can_undo());
+
+        let cmd_shift = Modifiers {
+            cmd: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        ed.update(EditorInput::key(Key::Char('Z'), cmd_shift));
+        assert_eq!(ed.text(), "ab");
+        assert_eq!(
+            ed.selections().expect("view").primary().head,
+            Pos::new(0, 2)
+        );
+        ed.update(EditorInput::key(Key::Char('y'), cmd));
+        assert_eq!(ed.text(), "ab cd");
     }
 
     #[test]

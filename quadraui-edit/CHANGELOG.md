@@ -21,6 +21,30 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- `HostContext::platform` (`Platform::WindowsLinux`, the default, or
+  `Platform::Mac`, with `Platform::native`) reads keys through VS Code's
+  macOS table: `Cmd` for `Ctrl`, `Option` word motions and deletes,
+  `Cmd+Left`/`Right`/`Up`/`Down` line and document edges,
+  `Cmd+Backspace`/`Cmd+Delete`, and the Emacs-style `Ctrl` keys (#3789).
+- Auto-closing pairs: typing an opener inserts its closer, typing a closer
+  steps over an auto-inserted one, `Backspace` between such a pair deletes
+  both, and an opener over a selection surrounds it. Each rule has its own
+  switch: `HostContext::auto_closing_brackets`, `auto_closing_quotes`,
+  `auto_closing_overtype`, `auto_closing_delete`, `auto_surround` (#3789).
+- `Ctrl+Shift+\` jump to bracket, `Shift+Alt+Right`/`Left` expand/shrink
+  selection, `Shift+Alt+A` block comment, `Ctrl+U` cursor undo,
+  `Ctrl+Shift+Alt+` arrow column selection, `Shift+Alt+I` cursors at line
+  ends, `Ctrl+F2`, `Ctrl+K Ctrl+D`, `Ctrl+K Ctrl+X`, `Shift+Delete`/
+  `Ctrl+Insert`/`Shift+Insert`, and `Escape` collapsing a selection (#3789).
+- `Ctrl+Z` returns `Effect::Undo`, `Ctrl+Y`/`Ctrl+Shift+Z` `Effect::Redo`.
+  Typing groups into one undo step per burst at every cursor, with VS
+  Code's undo stops (a non-typing key, a host-moved cursor, switching
+  between typing/space/delete kinds, so `hello world` undoes as ` world`
+  then `hello`), via `UndoGroupBegin`/`UndoGroupEnd` effects held open
+  across calls. New `EditEngine::undo_effects_before_key` (group effects
+  to apply before the key's edit lands), `EditEngine::close_undo_group`,
+  and `HostContext::undo_stop_pause` (optional pause stop, default off)
+  (#3788).
 - `Tab` inserts spaces up to the next `indent_size` stop (or a `\t`) at
   every cursor, and indents every touched line when a selection spans
   lines or covers a whole line; `Shift+Tab` (and `BackTab`) outdents
@@ -45,6 +69,17 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Changed
 
+- `Ctrl+Right` lands on the end of the word (VS Code's
+  `cursorWordEndRight`) instead of the next word's start, `Ctrl+Left` skips
+  a lone separator before a word, and both stop at a blank line.
+  `Ctrl+Delete`/`Ctrl+Backspace` delete to that word edge, only a run of
+  two or more blanks, or at a line edge only the line break (#3789).
+- `Left`/`Right`/`Backspace`/`Delete` step by grapheme cluster, so a
+  combining accent or a joined emoji is never split (#3789).
+- `Ctrl+Up`/`Down`, `Ctrl+PageUp`/`PageDown`, `Alt+PageUp`/`PageDown` and
+  `Alt+Left`/`Right` no longer move the cursor: they report
+  `KeyOutcome::Unhandled`, leaving the viewport scroll or editor switch
+  VS Code binds them to the host (#3789).
 - `Up`/`Down`/`PageUp`/`PageDown` keep a goal column per cursor, so
   moving through a short or blank line no longer loses the column; any
   other key resets it (#3787).

@@ -41,7 +41,7 @@ mod reference;
 mod registers;
 mod selection;
 
-pub use buffer::TextBuffer;
+pub use buffer::{next_grapheme_col, prev_grapheme_col, TextBuffer};
 pub use edit::{Edit, EditError};
 pub use effect::{Effect, KeyOutcome};
 pub use key::{Key, Modifiers, NamedKey};

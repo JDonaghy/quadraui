@@ -19,7 +19,7 @@ pub use line_endings::{
     DecodeError, DecodedText, Encoding, LineEnding, LineEndingSummary, LineEndings,
 };
 pub use marks::{Mark, MarkId, MarkSet};
-use quadraui_text::{Edit, EditError, Range, TextBuffer};
+use quadraui_text::{Edit, EditError, Range, Selections, TextBuffer};
 use undo::UndoHistory;
 pub use undo::UndoKind;
 
@@ -36,12 +36,29 @@ use quadraui_syntax::Syntax;
 /// wraps a `ropey::Rope`, whose clone shares structure with the original in
 /// O(1) instead of reassembling every line into a fresh `String`.
 /// [`LineEndings`] is run-length encoded, so its clone is O(runs).
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Also carries [`Document::cursor_state`] as it stood when the snapshot
+/// was taken, so undo/redo hands back the selections that went with the
+/// restored text. It plays no part in equality: a group that only moved
+/// the cursor changed nothing worth an undo step.
+#[derive(Debug, Clone)]
 struct Snapshot {
     buffer: RopeBuffer,
     endings: LineEndings,
     marks: MarkSet,
+    cursors: Option<CursorState>,
 }
+
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.buffer == other.buffer && self.endings == other.endings && self.marks == other.marks
+    }
+}
+
+/// One view's selections, tagged with that view's owner id (the same id
+/// [`Document::set_edit_owner`] takes) — what `crate::view::Editor` records
+/// with every undo snapshot so undo/redo can put that view's cursors back.
+pub(crate) type CursorState = (u64, Selections);
 
 /// A rope-backed document: buffer, undo history, marks, and (behind the
 /// `syntax` feature) an attached parse tree — everything an editor layer
@@ -122,6 +139,11 @@ pub struct Document {
     /// capped-while-undrained queue would desync every other view mid
     /// multi-edit ex command.
     has_editor: bool,
+    /// The selections `crate::view::Editor` last reported for the view
+    /// it is editing on behalf of, recorded into every snapshot taken from
+    /// here on and replaced by the restored snapshot's own on undo/redo.
+    /// `None` for an edit no view made.
+    cursor_state: Option<CursorState>,
 }
 
 /// [`Document::pending_edits`]'s cap, applied only to a document with no
@@ -184,6 +206,7 @@ impl Document {
             current_owner: None,
             pending_edits: Vec::new(),
             has_editor: false,
+            cursor_state: None,
         }
     }
 
@@ -223,6 +246,20 @@ impl Document {
             self.commit_group();
         }
         self.group_depth.remove(&owner);
+    }
+
+    /// Sets the selections the next undo snapshot records — see
+    /// [`Self::cursor_state`].
+    pub(crate) fn set_cursor_state(&mut self, state: Option<CursorState>) {
+        self.cursor_state = state;
+    }
+
+    /// The selections recorded alongside the document's current state:
+    /// after [`Self::undo`]/[`Self::redo`]/[`Self::undo_tree_jump_to`],
+    /// the ones the restored snapshot was taken with — the editing view's
+    /// selections before the undone step, or after the redone one.
+    pub(crate) fn cursor_state(&self) -> Option<&CursorState> {
+        self.cursor_state.as_ref()
     }
 
     /// Which undo backend this document uses.
@@ -387,6 +424,7 @@ impl Document {
             buffer: self.buffer.clone(),
             endings: self.endings.clone(),
             marks: self.marks.clone(),
+            cursors: self.cursor_state.clone(),
         }
     }
 
@@ -394,6 +432,7 @@ impl Document {
         self.buffer = snapshot.buffer;
         self.endings = snapshot.endings;
         self.marks = snapshot.marks;
+        self.cursor_state = snapshot.cursors;
         #[cfg(feature = "syntax")]
         if let Some(syntax) = &mut self.syntax {
             syntax.reparse(&self.buffer.text());
@@ -579,13 +618,18 @@ impl Document {
         }
     }
 
-    /// Whether the committed history behind [`Self::undo`] isn't empty.
-    /// Stays accurate while a [`Self::begin_undo_group`] is open: closing
-    /// a group only ever adds to this history, so `true` here already
-    /// guarantees [`Self::undo`] will succeed once the group closes (or,
-    /// for a *different* owner, right away).
+    /// Whether [`Self::undo`] has a step to take once any open
+    /// [`Self::begin_undo_group`] closes: the committed history isn't
+    /// empty, or an open group has already changed the document (closing
+    /// it commits that change as a step). For the group's own owner,
+    /// `undo` still refuses until the group closes; for a *different*
+    /// owner, it force-commits the group and succeeds right away.
     pub fn can_undo(&self) -> bool {
         self.undo.can_undo()
+            || self
+                .group_start
+                .as_ref()
+                .is_some_and(|(_, before)| *before != self.snapshot())
     }
 
     /// [`Self::can_undo`]'s counterpart. Unlike it, this can go stale
@@ -708,6 +752,19 @@ mod tests {
         assert!(doc.undo());
         assert_eq!(doc.text(), "");
         assert!(!doc.can_undo());
+    }
+
+    #[test]
+    fn can_undo_counts_an_open_group_only_once_it_has_changed_the_text() {
+        let mut doc = Document::from_text("", UndoKind::Linear);
+        doc.begin_undo_group();
+        assert!(!doc.can_undo(), "an empty open group commits nothing");
+        doc.apply(Edit::insert(pos(0, 0), "foo")).unwrap();
+        assert!(doc.can_undo());
+        assert!(!doc.undo(), "the group's own owner must close it first");
+        doc.end_undo_group();
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "");
     }
 
     #[test]
