@@ -37,3 +37,6 @@ categories = ["text-editors", "data-structures"]
 rust-version = "1.92.0"
 
 [dependencies]
+# Grapheme-cluster boundaries for `next_grapheme_col`/`prev_grapheme_col`,
+# so a cursor never lands inside a combining sequence or a joined emoji.
+unicode-segmentation = "1.13"
