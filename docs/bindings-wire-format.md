@@ -3077,6 +3077,7 @@ The sibling keys every node dict may carry.
 | --- | --- | --- | --- |
 | `closable` | `boolean \| null` | no |  |
 | `content` | `LayoutNode` | yes |  |
+| `icon` | `Icon \| null` | no |  |
 | `id` | `string` | yes |  |
 | `is_dirty` | `boolean \| null` | no |  |
 | `is_preview` | `boolean \| null` | no |  |

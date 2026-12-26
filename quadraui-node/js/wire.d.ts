@@ -1211,6 +1211,7 @@ export interface LayoutSplitTreePayload {
 export interface LayoutTabEntryNode {
   closable?: boolean | null;
   content: LayoutNode;
+  icon?: Icon | null;
   id: string;
   is_dirty?: boolean | null;
   is_preview?: boolean | null;
