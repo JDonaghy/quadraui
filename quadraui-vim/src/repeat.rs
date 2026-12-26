@@ -345,14 +345,31 @@ fn finalize(engine: &mut VimEngine) {
 
 #[cfg(test)]
 mod tests {
-    use quadraui_text::{NamedKey, VecBuffer};
+    use quadraui_text::{Edit, NamedKey, Pos, VecBuffer};
 
     use super::*;
     use crate::engine::HostContext;
+    use crate::HostHooks;
     use quadraui_text::TextBuffer;
 
     fn ctx() -> HostContext {
         HostContext::default()
+    }
+
+    /// A stateful [`HostHooks`] autopairs impl, for proving a host edit
+    /// made from [`HostHooks::before_insert_char`] folds into `.`'s own
+    /// dot-repeat recording the same way a typed character does.
+    #[derive(Debug, Default)]
+    struct AutoPairs;
+
+    impl HostHooks for AutoPairs {
+        fn before_insert_char(&self, buf: &mut dyn TextBuffer, pos: Pos, c: char) -> Option<Pos> {
+            if c != '(' {
+                return None;
+            }
+            buf.apply(Edit::insert(pos, "()".to_string())).ok()?;
+            Some(Pos::new(pos.line, pos.col + 1))
+        }
     }
 
     #[test]
@@ -444,6 +461,26 @@ mod tests {
         engine.handle_key(&mut buf, &c, Key::Char('w'));
         engine.handle_key(&mut buf, &c, Key::Char('.'));
         assert_eq!(buf.text(), "X X baz");
+    }
+
+    #[test]
+    fn dot_repeats_an_autopairs_hosts_edit_at_the_new_cursor() {
+        // `i(<Esc>` with an autopairs `HostHooks` impl inserts "()" rather
+        // than a bare "(" — `.` on another line must replay that same
+        // host-made edit, live, at the new cursor, not just a literal "(".
+        let mut buf = VecBuffer::from_text("a\nb");
+        let c = HostContext {
+            hooks: Some(std::rc::Rc::new(AutoPairs)),
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &c, Key::Char('i'));
+        engine.handle_key(&mut buf, &c, Key::Char('('));
+        engine.handle_key(&mut buf, &c, Key::Named(NamedKey::Escape));
+        assert_eq!(buf.text(), "()a\nb");
+        engine.handle_key(&mut buf, &c, Key::Char('j'));
+        engine.handle_key(&mut buf, &c, Key::Char('.'));
+        assert_eq!(buf.text(), "()a\n()b");
     }
 
     #[test]

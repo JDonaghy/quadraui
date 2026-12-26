@@ -2,9 +2,12 @@
 //! keys typed while in either (`<BS> <Del> Ctrl-W Ctrl-U Ctrl-H Ctrl-T
 //! Ctrl-D Ctrl-R{reg} Ctrl-A Ctrl-@ Ctrl-V{char} Ctrl-K{digraph}
 //! Ctrl-O{cmd}`, the arrows), and the host hooks their grammar reads
-//! ([`HostContext::resolve_autoindent`], [`HostContext::resolve_abbrev_lookup`];
-//! completion keys are passed through verbatim as [`Effect::HostCommand`]
-//! since this crate owns no completion engine). `Ctrl-R{reg}` reads the same
+//! ([`HostContext::resolve_autoindent`], [`HostContext::resolve_abbrev_lookup`],
+//! [`HostContext::resolve_before_insert_char`] (autopairs, run just before a
+//! literal character lands) and [`HostContext::resolve_completion_trigger`]
+//! (`Ctrl-N`/`Ctrl-P`/`Ctrl-X{sub}`); a completion-trigger key falls back to
+//! [`Effect::HostCommand`] when no host hook claims it, since this crate
+//! owns no completion engine of its own). `Ctrl-R{reg}` reads the same
 //! [`RegisterStore`] every other register read goes through (`reg`, passed
 //! down from [`crate::engine::VimEngine::handle_key_mod_with_registers`]),
 //! not a host callback — a register an operator filled earlier in the same
@@ -15,9 +18,13 @@
 //! `.`'s own repeat is a generic keystroke replay owned by
 //! [`crate::repeat`], which treats the whole entry key plus this session's
 //! typed keys plus `<Esc>` as one recorded command, the same as any other.
-//! The count repeat is cancelled by an arrow key during the session — Vim
-//! can't safely re-expand a session whose cursor moved around inside it —
-//! which also closes the session's undo group early
+//! A buffer edit `before_insert_char`/`completion_trigger` makes lands
+//! inside the same keystroke's dispatch, so it folds into that same
+//! recording with no special-casing: `.` replaying the triggering key
+//! calls the hook again, live, at the new cursor, the same as it re-types
+//! a plain character. The count repeat is cancelled by an arrow key during
+//! the session — Vim can't safely re-expand a session whose cursor moved
+//! around inside it — which also closes the session's undo group early
 //! ([`Effect::UndoGroupEnd`]) and opens a fresh one, so edits typed after
 //! the arrow still end up inside a group `<Esc>` can close.
 
@@ -657,7 +664,18 @@ fn insert_literal<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &Host
     if motion::utf_class(c, &kw) != 2 {
         maybe_expand_abbrev(engine, buf, ctx, &kw);
     }
-    engine.insert_char(buf, c);
+    // `HostHooks::before_insert_char`'s autopairs seam: an autopairs host
+    // edits `buf` itself (a matching closer alongside `c`, or nothing at
+    // all to skip over one already there) and reports back the cursor
+    // position that edit leaves, in place of this crate's own literal
+    // insert — landed inside this same keystroke's dispatch, so a later
+    // `.` replaying the key that triggered it calls the hook again, live,
+    // at the new cursor, rather than needing its own replay logic.
+    let pos = engine.primary_pos();
+    match ctx.resolve_before_insert_char(buf, pos, c) {
+        Some(new_pos) => engine.set_primary_cursor(new_pos),
+        None => engine.insert_char(buf, c),
+    }
     if let Some(state) = engine.insert.as_mut() {
         state.typed_text.push(c);
         state.pending_autoindent = None;
@@ -916,8 +934,8 @@ fn ctrl_char<B: TextBuffer>(
             }
             Vec::new()
         }
-        'n' => vec![Effect::HostCommand("completion.next".into(), Vec::new())],
-        'p' => vec![Effect::HostCommand("completion.prev".into(), Vec::new())],
+        'n' => trigger_completion(engine, buf, ctx, "completion.next"),
+        'p' => trigger_completion(engine, buf, ctx, "completion.prev"),
         'x' | 'X' => {
             if let Some(state) = engine.insert.as_mut() {
                 state.pending = Pending::CtrlX;
@@ -932,6 +950,30 @@ fn ctrl_char<B: TextBuffer>(
         // `Ctrl-E`/`Ctrl-Y` (scroll a character in from the line below/above)
         // aren't implemented.
         _ => Vec::new(),
+    }
+}
+
+/// [`HostHooks::completion_trigger`]'s call site, shared by `Ctrl-N`/
+/// `Ctrl-P` here and `Ctrl-X{sub}` in [`continue_pending`]: a host
+/// completion engine edits `buf` directly and reports back the cursor
+/// position to land on, landed inside this keystroke's own dispatch so
+/// dot-repeat folds it in the same way a typed character is; with no
+/// such host hook (or one that declines), falls back to forwarding
+/// `trigger` as [`Effect::HostCommand`], unchanged from before this hook
+/// existed.
+fn trigger_completion<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    trigger: &str,
+) -> Vec<Effect> {
+    let pos = engine.primary_pos();
+    match ctx.resolve_completion_trigger(buf, pos, trigger) {
+        Some(new_pos) => {
+            engine.set_primary_cursor(new_pos);
+            Vec::new()
+        }
+        None => vec![Effect::HostCommand(trigger.to_string(), Vec::new())],
     }
 }
 
@@ -1224,10 +1266,12 @@ fn continue_pending<B: TextBuffer, R: RegisterStore>(
                 Key::Char(c) if is_ctrl_x_char(ctx, c) => c.to_string(),
                 _ => "custom".to_string(),
             };
-            return Some(vec![Effect::HostCommand(
-                format!("completion.{sub}"),
-                Vec::new(),
-            )]);
+            return Some(trigger_completion(
+                engine,
+                buf,
+                ctx,
+                &format!("completion.{sub}"),
+            ));
         }
     }
     Some(Vec::new())
@@ -1390,7 +1434,9 @@ fn replace_backspace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
 mod tests {
     use std::collections::HashMap;
 
-    use quadraui_text::{Effect, Key, Modifiers, NamedKey, Pos, Selection, TextBuffer, VecBuffer};
+    use quadraui_text::{
+        Edit, Effect, Key, Modifiers, NamedKey, Pos, Selection, TextBuffer, VecBuffer,
+    };
 
     use crate::{HostContext, HostHooks, Mode, VimEngine};
 
@@ -2026,6 +2072,117 @@ mod tests {
             )]
         );
         assert_eq!(buf.text(), "foo");
+        esc(&mut engine, &mut buf, &ctx);
+    }
+
+    /// A stateful [`HostHooks`] autopairs impl: `(` inserts the matching
+    /// `)` right after itself and leaves the cursor between them; typing
+    /// `)` where one is already sitting skips over it instead of
+    /// duplicating it.
+    #[derive(Debug, Default)]
+    struct AutoPairs;
+
+    impl HostHooks for AutoPairs {
+        fn before_insert_char(&self, buf: &mut dyn TextBuffer, pos: Pos, c: char) -> Option<Pos> {
+            match c {
+                '(' => {
+                    buf.apply(Edit::insert(pos, "()".to_string())).ok()?;
+                    Some(Pos::new(pos.line, pos.col + 1))
+                }
+                ')' if buf.char_at(pos) == Some(')') => Some(Pos::new(pos.line, pos.col + 1)),
+                _ => None,
+            }
+        }
+    }
+
+    fn autopairs_ctx() -> HostContext {
+        HostContext {
+            hooks: Some(std::rc::Rc::new(AutoPairs)),
+            ..HostContext::default()
+        }
+    }
+
+    #[test]
+    fn before_insert_char_hook_autopairs_a_closer_and_leaves_the_cursor_between() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = autopairs_ctx();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "i(");
+        assert_eq!(buf.text(), "()");
+        assert_eq!(head(&engine), Pos::new(0, 1));
+        esc(&mut engine, &mut buf, &ctx);
+    }
+
+    #[test]
+    fn before_insert_char_hook_skips_over_a_matching_closer_already_there() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = autopairs_ctx();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "i(");
+        assert_eq!(buf.text(), "()");
+        keys(&mut engine, &mut buf, &ctx, ")");
+        assert_eq!(buf.text(), "()", "skip-over must not duplicate the closer");
+        assert_eq!(head(&engine), Pos::new(0, 2));
+        esc(&mut engine, &mut buf, &ctx);
+    }
+
+    /// A stateful [`HostHooks`] completion impl: `Ctrl-N` inserts a fixed
+    /// completion, editing the buffer itself rather than leaving it to a
+    /// host-driven [`Effect::HostCommand`].
+    #[derive(Debug, Default)]
+    struct FixedCompletion;
+
+    impl HostHooks for FixedCompletion {
+        fn completion_trigger(
+            &self,
+            buf: &mut dyn TextBuffer,
+            pos: Pos,
+            trigger: &str,
+        ) -> Option<Pos> {
+            if trigger != "completion.next" {
+                return None;
+            }
+            buf.apply(Edit::insert(pos, "oo".to_string())).ok()?;
+            Some(Pos::new(pos.line, pos.col + 2))
+        }
+    }
+
+    #[test]
+    fn completion_trigger_hook_edits_the_buffer_and_emits_no_host_command() {
+        let mut buf = VecBuffer::from_text("f");
+        let ctx = HostContext {
+            hooks: Some(std::rc::Rc::new(FixedCompletion)),
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('A'));
+        let effects = engine.handle_key_mod(&mut buf, &ctx, Key::Char('n'), ctrl());
+        assert_eq!(effects, Vec::new());
+        assert_eq!(buf.text(), "foo");
+        assert_eq!(head(&engine), Pos::new(0, 3));
+        esc(&mut engine, &mut buf, &ctx);
+    }
+
+    /// A completion hook that declines (returns `None`) still falls back
+    /// to [`Effect::HostCommand`], the same as having no hook at all.
+    #[test]
+    fn completion_trigger_hook_declining_falls_back_to_host_command() {
+        let mut buf = VecBuffer::from_text("f");
+        let ctx = HostContext {
+            hooks: Some(std::rc::Rc::new(FixedCompletion)),
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('A'));
+        let effects = engine.handle_key_mod(&mut buf, &ctx, Key::Char('p'), ctrl());
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand(
+                "completion.prev".to_string(),
+                Vec::new()
+            )]
+        );
+        assert_eq!(buf.text(), "f");
         esc(&mut engine, &mut buf, &ctx);
     }
 
