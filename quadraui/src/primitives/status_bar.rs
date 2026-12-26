@@ -119,6 +119,20 @@ pub struct StatusBar {
 
 /// One styled segment in a `StatusBar`.
 ///
+/// `fg`/`bg` are literal colours the app resolves itself before building
+/// the segment — descriptor fields hold state the app owns and sets, not
+/// state a rasteriser derives for itself. A Rust app reads a `Theme` field
+/// directly
+/// (`theme.foreground`, `theme.accent_bg`, …); `quadraui-node`/`quadraui-py`
+/// apps have no such compile-time field access, so each binding's
+/// `RenderCtx` exposes the same fields by name instead — `themeToken`
+/// (node) / `theme_token` (python) returns `{r, g, b, a}` for a `Theme`
+/// field name, ready to assign straight to `fg`/`bg`. Calling it inside
+/// the `view`/`statusBarView` callback that builds the bar (reached every
+/// render with a live `RenderCtx`) keeps the bar following `setTheme`
+/// the same way any other binding-side descriptor does, with no separate
+/// "theme token" field needed on `StatusBarSegment` itself.
+///
 /// The `action_id` is an opaque app-defined string. The primitive does
 /// not interpret it beyond echoing it back in `StatusBarEvent`. Apps
 /// typically namespace (e.g. `"status:goto_line"`) per plugin invariant #4.

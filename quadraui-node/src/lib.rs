@@ -1288,6 +1288,14 @@ impl RenderCtx {
     /// `{"r":.., "g":.., "b":.., "a":..}` object, or `null` if `name` isn't
     /// a real field. A snapshot, like [`Self::cell_grid`] -- reads the same
     /// value all frame no matter how many times it's called.
+    ///
+    /// This is how a descriptor whose colour fields are literal `Color`
+    /// values -- e.g. [`quadraui::StatusBarSegment`]'s `fg`/`bg` -- follows
+    /// the active theme from JS: resolve the field it wants (say
+    /// `themeToken("foreground")`) into that `{r,g,b,a}` object and assign
+    /// it straight to `fg`/`bg` inside the `view`/`statusBarView` callback
+    /// that builds the bar, which reruns every frame with a fresh
+    /// `RenderCtx`.
     #[napi(js_name = "themeToken")]
     pub fn theme_token(&self, name: String) -> Option<serde_json::Value> {
         quadraui_binding_core::theme_token(&self.theme, &name)
