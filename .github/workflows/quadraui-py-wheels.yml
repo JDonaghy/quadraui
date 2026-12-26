@@ -198,13 +198,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          # `macos-latest` builds the `universal2-apple-darwin` maturin
-          # target below, which needs both Darwin triples installed; the
-          # host-default install (`aarch64-apple-darwin` only) can't cross
-          # to x86_64. Every other leg leaves this empty, keeping the
-          # existing host-only install.
-          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      # `macos-latest` builds the `universal2-apple-darwin` maturin target,
+      # which needs both Darwin triples. Installed via `rustup` in the
+      # checkout so the `rust-toolchain.toml` pin receives the rust-std.
+      - name: Add Darwin targets
+        if: matrix.os == 'macos-latest'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
