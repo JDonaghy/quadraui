@@ -132,6 +132,9 @@ APP_THEME = {
 
 SEPARATOR = "#3a3a3a"
 SIDEBAR_HEADER_PX_HEIGHT = 30
+# The sidebar header's view-toggle buttons: a fixed pill height, shorter than the header row
+# itself, centred in it via `Button`'s own `height`/`valign` rather than stretching full height.
+SIDEBAR_HEADER_BUTTON_PX_HEIGHT = 22
 # Inset of the sidebar header label and the connection picker's value from their edges.
 SIDEBAR_INSET_PX = 8
 TOOLBAR_PX_HEIGHT = 35
@@ -1736,8 +1739,12 @@ class DbClientApp:
 
         def view_button(mode: str, id: str, label: str, icon: "Icon", tooltip: str) -> Node:
             # Icon-only on a pixel host; a terminal keeps a text label (icons need a Nerd Font).
+            # `height`/`valign` keep the pill at SIDEBAR_HEADER_BUTTON_PX_HEIGHT, centred in the
+            # taller header row, rather than stretching to the row's own SIDEBAR_HEADER_PX_HEIGHT.
             return Button("" if px else label, id=id, icon=icon, tooltip=tooltip, size="content",
                           variant="Primary" if self.sidebar_view_mode == mode else "Secondary",
+                          height=SIDEBAR_HEADER_BUTTON_PX_HEIGHT if px else None,
+                          valign="Center" if px else None,
                           on_click=lambda: setattr(self, "sidebar_view_mode", mode))
 
         buttons = [
