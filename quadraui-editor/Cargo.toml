@@ -39,7 +39,7 @@ quadraui-text = { version = "0.1.2", path = "../quadraui-text" }
 quadraui-syntax = { version = "0.1.0", path = "../quadraui-syntax", optional = true, default-features = false, features = [
     "rust",
 ] }
-quadraui-edit = { version = "0.1.0", path = "../quadraui-edit" }
+quadraui-edit = { version = "0.1.1", path = "../quadraui-edit" }
 quadraui-vim = { version = "0.1.3", path = "../quadraui-vim" }
 ropey = { version = "1", default-features = false, features = ["simd"] }
 
