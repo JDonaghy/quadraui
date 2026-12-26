@@ -185,11 +185,39 @@ pub trait Keymap {
     /// dropping the keymap mid-session without closing it would leave
     /// [`Document`]'s undo depth stuck above zero for good. Returns the
     /// effects that closing needs, applied through the same default
-    /// handling as [`Self::handle_key`]'s. The default does nothing: a
-    /// keymap with no cross-call state to close (`VsCodeKeymap`) never
-    /// needs it.
+    /// handling as [`Self::handle_key`]'s; `VsCodeKeymap` closes a typing
+    /// burst's group the same way. The default does nothing: a keymap
+    /// with no cross-call state to close never needs it.
     fn detach(&mut self) -> Vec<Effect> {
         Vec::new()
+    }
+
+    /// The undo-group effects (`Effect::UndoGroupBegin`/
+    /// `Effect::UndoGroupEnd`) `key` needs applied *before* the
+    /// [`Self::handle_key`] call that runs it, which [`crate::Editor`]
+    /// calls right after this with the same `key`, `mods` and
+    /// `selections` — so a keymap that keeps a group open across calls
+    /// (`VsCodeKeymap`'s typing bursts) can end it before this key's edit
+    /// lands, rather than after. The default returns nothing: a keymap
+    /// that returns its group effects from [`Self::handle_key`] itself
+    /// needs no earlier hook.
+    fn undo_effects_before_key(
+        &mut self,
+        key: &Key,
+        mods: Modifiers,
+        selections: &Selections,
+    ) -> Vec<Effect> {
+        let _ = (key, mods, selections);
+        Vec::new()
+    }
+
+    /// Whether undo/redo puts this keymap's view's selections back where
+    /// they were before the undone step (or after the redone one), as VS
+    /// Code does — [`crate::Editor`] records them with every undo step.
+    /// `false` by default, which only clamps them into the restored text:
+    /// vim's own grammar places its cursor after `u`/`Ctrl-R` itself.
+    fn undo_restores_selections(&self) -> bool {
+        false
     }
 
     /// Whether the next key would continue an in-progress multi-key
@@ -395,6 +423,25 @@ impl Keymap for VsCodeKeymap {
     ) -> Vec<Effect> {
         let _ = registers;
         self.engine.paste(text, linewise, doc, selections)
+    }
+
+    fn undo_effects_before_key(
+        &mut self,
+        key: &Key,
+        mods: Modifiers,
+        selections: &Selections,
+    ) -> Vec<Effect> {
+        self.engine
+            .undo_effects_before_key(key, mods, selections, &self.ctx)
+    }
+
+    fn undo_restores_selections(&self) -> bool {
+        true
+    }
+
+    /// Closes a typing burst's undo group the engine still has open.
+    fn detach(&mut self) -> Vec<Effect> {
+        self.engine.close_undo_group()
     }
 
     fn last_key_outcome(&self) -> quadraui_text::KeyOutcome {

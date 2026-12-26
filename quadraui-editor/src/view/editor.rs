@@ -107,7 +107,13 @@ impl Editor {
         from_view: Option<ViewId>,
         f: impl FnOnce(&mut Document) -> R,
     ) -> Option<R> {
+        let cursors = from_view.and_then(|v| {
+            self.views
+                .get(&v)
+                .map(|view| (v.0, view.selections.clone()))
+        });
         let doc = self.documents.get_mut(&document)?;
+        doc.set_cursor_state(cursors);
         // Tags every undo-group/apply call `f` makes with `from_view`'s own
         // id, so an edit it makes while a *different* view's group is open
         // (an Insert session another pane left mid-flight, say) closes
@@ -283,9 +289,23 @@ impl Editor {
         key: Key,
         mods: Modifiers,
     ) -> Vec<Effect> {
-        self.drive_view_keymap(host, view, |keymap, doc, selections, registers| {
-            keymap.handle_key_stepped(key, mods, doc, selections, registers)
-        })
+        // Group effects the keymap needs before this key's edit (a typing
+        // burst it ends) apply first, so the edit lands in the right step.
+        self.record_cursor_state(view);
+        let before = self
+            .views
+            .get_mut(&view)
+            .map(|v| v.keymap.undo_effects_before_key(&key, mods, &v.selections))
+            .unwrap_or_default();
+        let mut unhandled = self.apply_effects(host, view, before);
+        unhandled.extend(self.drive_view_keymap(
+            host,
+            view,
+            |keymap, doc, selections, registers| {
+                keymap.handle_key_stepped(key, mods, doc, selections, registers)
+            },
+        ));
+        unhandled
     }
 
     /// Whether `view`'s keymap still has replayed keys queued for
@@ -337,6 +357,7 @@ impl Editor {
         view: ViewId,
         f: impl FnOnce(&mut dyn Keymap, &mut Document, &mut Selections, &mut Registers) -> Vec<Effect>,
     ) -> Vec<Effect> {
+        self.record_cursor_state(view);
         self.open_replay_group(view);
         let effects = self.run_keymap_effects(view, |v, doc, registers| {
             let (rows, _) = v.viewport_size();
@@ -345,6 +366,7 @@ impl Editor {
             if let Some(top) = v.keymap.scroll_top() {
                 v.scroll_top = top;
             }
+            doc.set_cursor_state(Some((view.0, v.selections.clone())));
             effects
         });
         self.finish_edit_for_view(view);
@@ -400,10 +422,47 @@ impl Editor {
         view_id: ViewId,
         f: impl FnOnce(&mut View, &mut Document, &mut Registers) -> Vec<Effect>,
     ) -> Vec<Effect> {
+        self.record_cursor_state(view_id);
         self.with_document(view_id, |doc| doc.begin_undo_group());
-        let remaining = self.run_keymap_effects(view_id, f);
+        let remaining = self.run_keymap_effects(view_id, |v, doc, registers| {
+            let effects = f(v, doc, registers);
+            doc.set_cursor_state(Some((view_id.0, v.selections.clone())));
+            effects
+        });
         self.with_document(view_id, |doc| doc.end_undo_group());
         remaining
+    }
+
+    /// Records `view_id`'s current selections as its document's
+    /// [`Document::cursor_state`], so the next undo snapshot taken (a
+    /// group about to open, or one about to commit) carries them.
+    fn record_cursor_state(&mut self, view_id: ViewId) {
+        let Some(view) = self.views.get(&view_id) else {
+            return;
+        };
+        let state = Some((view_id.0, view.selections.clone()));
+        if let Some(doc) = self.documents.get_mut(&view.document) {
+            doc.set_cursor_state(state);
+        }
+    }
+
+    /// After an undo/redo restored `document`'s snapshot, puts the
+    /// selections recorded with it back onto the view that made them,
+    /// when that view's keymap asks for it
+    /// ([`Keymap::undo_restores_selections`]).
+    fn restore_cursor_state(&mut self, document: DocumentId) {
+        let Some((owner, selections)) = self
+            .documents
+            .get(&document)
+            .and_then(|doc| doc.cursor_state().cloned())
+        else {
+            return;
+        };
+        if let Some(view) = self.views.get_mut(&ViewId(owner)) {
+            if view.document == document && view.keymap.undo_restores_selections() {
+                view.selections = selections;
+            }
+        }
     }
 
     /// [`Self::drive_keymap`]'s inner half, without either side's own
@@ -524,10 +583,14 @@ impl Editor {
                     if replaying {
                         self.close_replay_group(view_id);
                     }
+                    let mut restored = false;
                     for _ in 0..count {
-                        self.with_document(view_id, |doc| doc.undo());
+                        restored |= self.with_document(view_id, |doc| doc.undo()) == Some(true);
                     }
                     if let Some(document) = self.views.get(&view_id).map(|v| v.document) {
+                        if restored {
+                            self.restore_cursor_state(document);
+                        }
                         self.clamp_views_to_document(document);
                     }
                     if replaying {
@@ -539,10 +602,14 @@ impl Editor {
                     if replaying {
                         self.close_replay_group(view_id);
                     }
+                    let mut restored = false;
                     for _ in 0..count {
-                        self.with_document(view_id, |doc| doc.redo());
+                        restored |= self.with_document(view_id, |doc| doc.redo()) == Some(true);
                     }
                     if let Some(document) = self.views.get(&view_id).map(|v| v.document) {
+                        if restored {
+                            self.restore_cursor_state(document);
+                        }
                         self.clamp_views_to_document(document);
                     }
                     if replaying {
@@ -1537,5 +1604,153 @@ mod tests {
             editor.document(doc).unwrap().text(),
             "hello world\nhello world"
         );
+    }
+
+    fn vscode_editor(text: &str) -> (Editor, DocumentId, ViewId) {
+        let mut editor = Editor::new();
+        let doc = editor.open_document(text, UndoKind::Linear);
+        let view = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        (editor, doc, view)
+    }
+
+    fn type_text(editor: &mut Editor, view: ViewId, text: &str) {
+        for c in text.chars() {
+            editor.handle_key(&mut NullHost, view, Key::Char(c), Modifiers::default());
+        }
+    }
+
+    fn cursors(editor: &Editor, view: ViewId) -> Vec<Pos> {
+        editor
+            .view(view)
+            .unwrap()
+            .selections
+            .iter()
+            .map(|s| s.head)
+            .collect()
+    }
+
+    /// VS Code's undo stops: typing `hello world` undoes as ` world`, then
+    /// `hello` — word-sized bursts, not one letter at a time — and each
+    /// undo/redo puts the cursor back with the text.
+    #[test]
+    fn vscode_typing_undoes_in_word_sized_bursts_and_restores_the_cursor() {
+        let (mut editor, doc, view) = vscode_editor("");
+        type_text(&mut editor, view, "hello world");
+        assert_eq!(editor.document(doc).unwrap().text(), "hello world");
+
+        editor.handle_key(&mut NullHost, view, Key::Char('z'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "hello");
+        assert_eq!(cursors(&editor, view), vec![Pos::new(0, 5)]);
+
+        editor.handle_key(&mut NullHost, view, Key::Char('z'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "");
+        assert_eq!(cursors(&editor, view), vec![Pos::new(0, 0)]);
+
+        editor.handle_key(&mut NullHost, view, Key::Char('y'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "hello");
+        assert_eq!(cursors(&editor, view), vec![Pos::new(0, 5)]);
+
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        editor.handle_key(&mut NullHost, view, Key::Char('Z'), ctrl_shift);
+        assert_eq!(editor.document(doc).unwrap().text(), "hello world");
+        assert_eq!(cursors(&editor, view), vec![Pos::new(0, 11)]);
+    }
+
+    /// Typing at three cursors is one undo step, and undoing it puts all
+    /// three cursors back where they were.
+    #[test]
+    fn vscode_multi_cursor_typing_undoes_in_one_step_and_restores_every_cursor() {
+        let (mut editor, doc, view) = vscode_editor("a\nb\nc");
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+        sel.push(Selection::cursor(Pos::new(1, 1)));
+        sel.push(Selection::cursor(Pos::new(2, 1)));
+        editor.view_mut(view).unwrap().set_selections(sel.clone());
+
+        type_text(&mut editor, view, "xyz");
+        assert_eq!(editor.document(doc).unwrap().text(), "axyz\nbxyz\ncxyz");
+        let typed = editor.view(view).unwrap().selections.clone();
+
+        editor.handle_key(&mut NullHost, view, Key::Char('z'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "a\nb\nc");
+        assert_eq!(editor.view(view).unwrap().selections, sel);
+        assert!(!editor.document(doc).unwrap().can_undo());
+
+        editor.handle_key(&mut NullHost, view, Key::Char('y'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "axyz\nbxyz\ncxyz");
+        assert_eq!(editor.view(view).unwrap().selections, typed);
+    }
+
+    /// A cursor the host moves itself between keys (a mouse click) ends the
+    /// burst: the next character starts a step of its own, and undoing it
+    /// leaves the first burst's text alone.
+    #[test]
+    fn vscode_a_host_cursor_move_ends_the_typing_burst() {
+        let (mut editor, doc, view) = vscode_editor("");
+        type_text(&mut editor, view, "abc");
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(0, 1)));
+        type_text(&mut editor, view, "X");
+        assert_eq!(editor.document(doc).unwrap().text(), "aXbc");
+
+        editor.handle_key(&mut NullHost, view, Key::Char('z'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "abc");
+        assert_eq!(cursors(&editor, view), vec![Pos::new(0, 1)]);
+        editor.handle_key(&mut NullHost, view, Key::Char('z'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "");
+    }
+
+    /// `Enter` and a motion are undo stops of their own; consecutive
+    /// `Backspace`s coalesce into one step.
+    #[test]
+    fn vscode_enter_motions_and_deletes_each_end_a_burst() {
+        let (mut editor, doc, view) = vscode_editor("");
+        type_text(&mut editor, view, "ab");
+        editor.handle_key(
+            &mut NullHost,
+            view,
+            Key::Named(NamedKey::Enter),
+            Modifiers::default(),
+        );
+        type_text(&mut editor, view, "cd");
+        for _ in 0..2 {
+            editor.handle_key(
+                &mut NullHost,
+                view,
+                Key::Named(NamedKey::Backspace),
+                Modifiers::default(),
+            );
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "ab\n");
+
+        let mut seen = Vec::new();
+        while editor.document(doc).unwrap().can_undo() {
+            editor.handle_key(&mut NullHost, view, Key::Char('z'), ctrl());
+            seen.push(editor.document(doc).unwrap().text());
+        }
+        assert_eq!(seen, vec!["ab\ncd", "ab\n", "ab", ""]);
+    }
+
+    /// Switching away from the VS Code keymap mid-burst commits the burst,
+    /// rather than leaving its undo group open for good.
+    #[test]
+    fn switching_keymaps_mid_vscode_typing_burst_closes_its_group() {
+        let (mut editor, doc, view) = vscode_editor("");
+        type_text(&mut editor, view, "abc");
+        editor.set_keymap(
+            &mut NullHost,
+            view,
+            Box::new(VimKeymap::new(VimHostContext::default())),
+        );
+        assert!(editor.document_mut(doc).unwrap().undo());
+        assert_eq!(editor.document(doc).unwrap().text(), "");
     }
 }

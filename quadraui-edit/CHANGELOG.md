@@ -21,6 +21,15 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- `Ctrl+Z` returns `Effect::Undo`, `Ctrl+Y`/`Ctrl+Shift+Z` `Effect::Redo`.
+  Typing groups into one undo step per burst at every cursor, with VS
+  Code's undo stops (a non-typing key, a host-moved cursor, switching
+  between typing/space/delete kinds, so `hello world` undoes as ` world`
+  then `hello`), via `UndoGroupBegin`/`UndoGroupEnd` effects held open
+  across calls. New `EditEngine::undo_effects_before_key` (group effects
+  to apply before the key's edit lands), `EditEngine::close_undo_group`,
+  and `HostContext::undo_stop_pause` (optional pause stop, default off)
+  (#3788).
 - `Tab` inserts spaces up to the next `indent_size` stop (or a `\t`) at
   every cursor, and indents every touched line when a selection spans
   lines or covers a whole line; `Shift+Tab` (and `BackTab`) outdents

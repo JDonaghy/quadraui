@@ -14,11 +14,19 @@
 //! comment toggling (`Ctrl+/`, plus the `Ctrl+K` chord's `Ctrl+C`/`Ctrl+U`),
 //! and `Ctrl+G` go-to-line, handed to the host as an [`Effect::HostCommand`]
 //! since this engine has no text input of its own to collect a line number.
-//! Undo effects are later work on top of this same loop.
+//!
+//! Undo: `Ctrl+Z` returns [`Effect::Undo`], `Ctrl+Y`/`Ctrl+Shift+Z`
+//! [`Effect::Redo`]. Typing coalesces into one undo step per burst, with
+//! VS Code's own undo stops: a burst is bracketed by
+//! [`Effect::UndoGroupBegin`]/[`Effect::UndoGroupEnd`] left open across
+//! calls, and ends at any non-typing key, a cursor the host moved itself,
+//! a switch between typing, typing a space and deleting, or (when
+//! [`HostContext::undo_stop_pause`] is set) a pause.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use quadraui_text::{
     Edit, Effect, Key, KeyOutcome, Modifiers, NamedKey, Pos, Range, Selection, Selections,
@@ -73,6 +81,11 @@ pub struct HostContext {
     /// the built-in bracket rule (see [`EnterRule`]). `None` uses the
     /// built-in rule alone.
     pub enter_rule: Option<EnterRule>,
+    /// How long a pause in typing ends the current undo step, so the next
+    /// key starts a fresh one. `None` (the default, matching VS Code) means
+    /// no pause ever does: only the undo stops [`EditEngine::handle_key`]
+    /// documents end a burst.
+    pub undo_stop_pause: Option<Duration>,
 }
 
 impl Default for HostContext {
@@ -90,6 +103,7 @@ impl Default for HostContext {
             language_id: String::new(),
             comment_overrides: HashMap::new(),
             enter_rule: None,
+            undo_stop_pause: None,
         }
     }
 }
@@ -219,6 +233,59 @@ pub struct EditEngine {
     /// selections itself between calls simply starts a fresh goal. Every
     /// key that is not a vertical motion clears it.
     goals: Vec<(Pos, usize)>,
+    /// The typing burst whose [`Effect::UndoGroupBegin`] this engine has
+    /// returned without a matching [`Effect::UndoGroupEnd`] yet — `None`
+    /// when no burst's group is open.
+    burst: Option<TypingBurst>,
+    /// Set by [`Self::undo_effects_before_key`]: the [`TypingKind`] it
+    /// resolved for the key the next [`Self::handle_key`] call runs (`None`
+    /// inside for a key that is not typing), so that call doesn't resolve
+    /// the undo stop a second time. `None` when no such call is pending.
+    prepared: Option<Option<TypingKind>>,
+}
+
+/// What kind of typing edit a key makes, for VS Code's undo stops — its
+/// `EditOperationType` for typing and deleting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypingKind {
+    /// Any typed character other than a space.
+    Other,
+    /// A space typed after something that was not a space.
+    FirstSpace,
+    /// A space typed right after another space.
+    ConsecutiveSpace,
+    /// Plain `Backspace`.
+    DeletingLeft,
+    /// Plain `Delete`.
+    DeletingRight,
+}
+
+impl TypingKind {
+    /// VS Code's `normalizeOperationType`: both space kinds compare equal.
+    fn normalized(self) -> Self {
+        match self {
+            Self::FirstSpace | Self::ConsecutiveSpace => Self::FirstSpace,
+            other => other,
+        }
+    }
+
+    /// VS Code's `shouldPushStackElementBetween` for two typing edits in a
+    /// row: no stop right after a first space (`abc |d` stays one step),
+    /// otherwise a stop wherever the normalized kind changes.
+    fn stops_before(self, next: Self) -> bool {
+        self != Self::FirstSpace && self.normalized() != next.normalized()
+    }
+}
+
+/// The burst [`EditEngine::burst`] has open: the kind of its last edit,
+/// the selections that edit left (a host moving them itself ends the
+/// burst), and when it was made, kept only while
+/// [`HostContext::undo_stop_pause`] is set.
+#[derive(Debug, Clone, PartialEq)]
+struct TypingBurst {
+    kind: TypingKind,
+    selections: Selections,
+    at: Option<Instant>,
 }
 
 impl Default for EditEngine {
@@ -235,7 +302,103 @@ impl EditEngine {
             chord_log: Vec::new(),
             last_outcome: KeyOutcome::Consumed,
             goals: Vec::new(),
+            burst: None,
+            prepared: None,
         }
+    }
+
+    /// The undo-group effects `key` needs *before* its edit lands, for a
+    /// host whose effects are applied after [`Self::handle_key`] returns
+    /// and whose undo groups would otherwise take the edit into the wrong
+    /// step: an [`Effect::UndoGroupEnd`] closing the typing burst this key
+    /// ends, then an [`Effect::UndoGroupBegin`] if `key` starts a new one.
+    /// Call it with the same `key`, `mods`, `sel` and `ctx` right before
+    /// [`Self::handle_key`], and apply what it returns first; that
+    /// `handle_key` call then returns no undo-group effects of its own. A
+    /// host that never calls this gets the same effects at the front of
+    /// `handle_key`'s own result instead.
+    pub fn undo_effects_before_key(
+        &mut self,
+        key: &Key,
+        mods: Modifiers,
+        sel: &Selections,
+        ctx: &HostContext,
+    ) -> Vec<Effect> {
+        let (effects, kind) = self.resolve_undo_stop(key, mods, sel, ctx);
+        self.prepared = Some(kind);
+        effects
+    }
+
+    /// Closes the typing burst's undo group, if one is open — returning the
+    /// [`Effect::UndoGroupEnd`] that does it — for a host about to stop
+    /// driving this engine (a keymap switch), which would otherwise leave
+    /// the group open for good.
+    pub fn close_undo_group(&mut self) -> Vec<Effect> {
+        self.prepared = None;
+        match self.burst.take() {
+            Some(_) => vec![Effect::UndoGroupEnd],
+            None => Vec::new(),
+        }
+    }
+
+    /// The [`TypingKind`] `key` makes, or `None` when it is not a typing
+    /// edit (a command, a motion, `Enter`, `Tab`, the second key of a
+    /// `Ctrl+K` chord). A space's kind depends on the burst before it.
+    fn typing_kind(&self, key: &Key, mods: Modifiers) -> Option<TypingKind> {
+        if self.pending_ctrl_k || mods.ctrl || mods.alt || mods.cmd {
+            return None;
+        }
+        match key {
+            Key::Char(' ') => Some(match self.burst.as_ref().map(|b| b.kind) {
+                Some(TypingKind::FirstSpace | TypingKind::ConsecutiveSpace) => {
+                    TypingKind::ConsecutiveSpace
+                }
+                _ => TypingKind::FirstSpace,
+            }),
+            Key::Char(_) => Some(TypingKind::Other),
+            Key::Named(NamedKey::Backspace) => Some(TypingKind::DeletingLeft),
+            Key::Named(NamedKey::Delete) => Some(TypingKind::DeletingRight),
+            _ => None,
+        }
+    }
+
+    /// Decides whether `key` continues the open typing burst, returning
+    /// the undo-group effects that must apply before its edit and the
+    /// [`TypingKind`] it makes. A burst continues only while the next key
+    /// is typing too, `sel` is exactly where the burst's last edit left
+    /// it, the kinds don't call for a stop between them
+    /// ([`TypingKind::stops_before`]), and no
+    /// [`HostContext::undo_stop_pause`] has passed since.
+    fn resolve_undo_stop(
+        &mut self,
+        key: &Key,
+        mods: Modifiers,
+        sel: &Selections,
+        ctx: &HostContext,
+    ) -> (Vec<Effect>, Option<TypingKind>) {
+        let kind = self.typing_kind(key, mods);
+        let continues = match (&self.burst, kind) {
+            (Some(burst), Some(next)) => {
+                burst.selections == *sel
+                    && !burst.kind.stops_before(next)
+                    && match (ctx.undo_stop_pause, burst.at) {
+                        (Some(pause), Some(at)) => at.elapsed() < pause,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    }
+            }
+            _ => false,
+        };
+        let mut effects = Vec::new();
+        if !continues {
+            if self.burst.take().is_some() {
+                effects.push(Effect::UndoGroupEnd);
+            }
+            if kind.is_some() {
+                effects.push(Effect::UndoGroupBegin);
+            }
+        }
+        (effects, kind)
     }
 
     /// Whether the key (or key sequence) the most recent
@@ -339,7 +502,49 @@ impl EditEngine {
     /// same column. `Escape` with more than one selection drops every
     /// extra one, keeping only the primary — VS Code's own
     /// "Remove Secondary Cursors".
+    ///
+    /// `Ctrl+Z` returns [`Effect::Undo`] and `Ctrl+Y`/`Ctrl+Shift+Z`
+    /// [`Effect::Redo`], one step each; the host keeps the history. Typing
+    /// (plain characters, plain `Backspace`/`Delete`) groups into one undo
+    /// step per burst, at every cursor at once: the burst's first key
+    /// returns [`Effect::UndoGroupBegin`] and the group stays open across
+    /// calls until a key ends it, which returns [`Effect::UndoGroupEnd`]
+    /// first. VS Code's undo stops end a burst: any key that is not typing
+    /// (a motion, a command, `Enter`, `Tab`, `Ctrl+Z` itself), `sel` no
+    /// longer being where the burst's last edit left it (the host moved the
+    /// cursor), a switch between typing and deleting or between `Backspace`
+    /// and `Delete`, a space typed after a non-space (so `hello world`
+    /// undoes as ` world`, then `hello`), a non-space typed after two or
+    /// more spaces, and a pause of [`HostContext::undo_stop_pause`]. The
+    /// undo-group effects come first in the result; a host that applies
+    /// effects only after the edit has landed calls
+    /// [`Self::undo_effects_before_key`] first instead.
     pub fn handle_key<B: TextBuffer>(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        buf: &mut B,
+        sel: &mut Selections,
+        ctx: &HostContext,
+    ) -> Vec<Effect> {
+        let (mut effects, kind) = match self.prepared.take() {
+            Some(kind) => (Vec::new(), kind),
+            None => self.resolve_undo_stop(&key, mods, sel, ctx),
+        };
+        effects.extend(self.dispatch_key(key, mods, buf, sel, ctx));
+        if let Some(kind) = kind {
+            self.burst = Some(TypingBurst {
+                kind,
+                selections: sel.clone(),
+                at: ctx.undo_stop_pause.map(|_| Instant::now()),
+            });
+        }
+        effects
+    }
+
+    /// [`Self::handle_key`]'s dispatch, after the undo stop for `key` has
+    /// been resolved.
+    fn dispatch_key<B: TextBuffer>(
         &mut self,
         key: Key,
         mods: Modifiers,
@@ -398,6 +603,17 @@ impl EditEngine {
             }
             Key::Named(NamedKey::Up) if ctrl_alt => vscode_add_cursor_above(buf, sel),
             Key::Named(NamedKey::Down) if ctrl_alt => vscode_add_cursor_below(buf, sel),
+            Key::Char('z') | Key::Char('Z') if plain_ctrl => {
+                return vec![Effect::Undo { count: 1 }];
+            }
+            Key::Char('y') | Key::Char('Y') if plain_ctrl => {
+                return vec![Effect::Redo { count: 1 }];
+            }
+            Key::Char('z') | Key::Char('Z')
+                if mods.ctrl && mods.shift && !mods.alt && !mods.cmd =>
+            {
+                return vec![Effect::Redo { count: 1 }];
+            }
             Key::Char('c') | Key::Char('C') if plain_ctrl => {
                 return vscode_copy(buf, sel);
             }
@@ -572,6 +788,11 @@ impl EditEngine {
     /// `Ctrl+C`/`Ctrl+X` with the same cursor count (see [`vscode_copy`]),
     /// so each selection gets its own piece, in `sel`'s own order, rather
     /// than the whole joined text repeated at every one of them.
+    ///
+    /// A paste is never part of a typing burst: when one is still open
+    /// (the `Ctrl+V` that requested the clipboard normally closes it
+    /// already), the result starts with the [`Effect::UndoGroupEnd`] that
+    /// closes it.
     pub fn paste<B: TextBuffer>(
         &mut self,
         text: &str,
@@ -579,6 +800,7 @@ impl EditEngine {
         buf: &mut B,
         sel: &mut Selections,
     ) -> Vec<Effect> {
+        let effects = self.close_undo_group();
         if linewise {
             transform_each_selection_descending(buf, sel, |_buf, s| {
                 let mut edits = Vec::new();
@@ -593,7 +815,7 @@ impl EditEngine {
                 edits.push(Edit::insert(insert_at, text));
                 (edits, Selection::cursor(insert_at))
             });
-            return Vec::new();
+            return effects;
         }
         let pieces: Vec<&str> = text.split('\n').collect();
         let distribute = sel.len() > 1 && pieces.len() == sel.len();
@@ -612,7 +834,7 @@ impl EditEngine {
             edits.push(Edit::insert(at, piece));
             (edits, Selection::cursor(end_of_inserted(at, piece)))
         });
-        Vec::new()
+        effects
     }
 }
 
@@ -4270,6 +4492,188 @@ mod tests {
         // cursor gets the whole text.
         engine.paste("X\nY\nZ", false, &mut buf, &mut sel);
         assert_eq!(buf.text(), "aX\nY\nZ\nbX\nY\nZ");
+    }
+
+    // ── Undo ─────────────────────────────────────────────────────────────
+
+    /// The undo-group effects (only) each key of `keys` returns.
+    fn group_effects(
+        engine: &mut EditEngine,
+        buf: &mut VecBuffer,
+        sel: &mut Selections,
+        ctx: &HostContext,
+        keys: &[Key],
+    ) -> Vec<Vec<Effect>> {
+        keys.iter()
+            .map(|key| {
+                engine
+                    .handle_key(key.clone(), Modifiers::default(), buf, sel, ctx)
+                    .into_iter()
+                    .filter(|e| matches!(e, Effect::UndoGroupBegin | Effect::UndoGroupEnd))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn chars(text: &str) -> Vec<Key> {
+        text.chars().map(Key::Char).collect()
+    }
+
+    #[test]
+    fn ctrl_z_undoes_and_ctrl_y_or_ctrl_shift_z_redoes() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            engine.handle_key(Key::Char('z'), ctrl(), &mut buf, &mut sel, &ctx),
+            vec![Effect::Undo { count: 1 }]
+        );
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Consumed);
+        assert_eq!(
+            engine.handle_key(Key::Char('y'), ctrl(), &mut buf, &mut sel, &ctx),
+            vec![Effect::Redo { count: 1 }]
+        );
+        assert_eq!(
+            engine.handle_key(Key::Char('Z'), ctrl_shift, &mut buf, &mut sel, &ctx),
+            vec![Effect::Redo { count: 1 }]
+        );
+        assert_eq!(buf.text(), "abc");
+    }
+
+    /// `hello world`: one group for `hello`, a stop before the space, and
+    /// ` world` continuing the space's group.
+    #[test]
+    fn typing_stops_before_a_first_space_but_not_after_it() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        let fx = group_effects(&mut engine, &mut buf, &mut sel, &ctx, &chars("hello world"));
+        let mut expected = vec![Vec::new(); 11];
+        expected[0] = vec![Effect::UndoGroupBegin];
+        expected[5] = vec![Effect::UndoGroupEnd, Effect::UndoGroupBegin];
+        assert_eq!(fx, expected);
+        assert_eq!(buf.text(), "hello world");
+    }
+
+    /// `a  b`: two spaces in a row stay one group with the space, and the
+    /// word after them starts its own.
+    #[test]
+    fn a_word_after_consecutive_spaces_starts_a_new_group() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        let fx = group_effects(&mut engine, &mut buf, &mut sel, &ctx, &chars("a  b"));
+        let stop = vec![Effect::UndoGroupEnd, Effect::UndoGroupBegin];
+        assert_eq!(
+            fx,
+            vec![vec![Effect::UndoGroupBegin], stop.clone(), vec![], stop]
+        );
+    }
+
+    #[test]
+    fn deleting_after_typing_and_a_non_typing_key_each_end_the_burst() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        let keys = vec![
+            Key::Char('a'),
+            Key::Named(NamedKey::Backspace),
+            Key::Named(NamedKey::Backspace),
+            Key::Named(NamedKey::Left),
+            Key::Char('b'),
+        ];
+        let stop = vec![Effect::UndoGroupEnd, Effect::UndoGroupBegin];
+        assert_eq!(
+            group_effects(&mut engine, &mut buf, &mut sel, &ctx, &keys),
+            vec![
+                vec![Effect::UndoGroupBegin],
+                stop,
+                vec![],
+                vec![Effect::UndoGroupEnd],
+                vec![Effect::UndoGroupBegin],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_host_cursor_move_ends_the_burst() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        group_effects(&mut engine, &mut buf, &mut sel, &ctx, &chars("ab"));
+        sel = Selections::cursor(Pos::new(0, 0));
+        assert_eq!(
+            group_effects(&mut engine, &mut buf, &mut sel, &ctx, &chars("c")),
+            vec![vec![Effect::UndoGroupEnd, Effect::UndoGroupBegin]]
+        );
+    }
+
+    #[test]
+    fn a_pause_past_undo_stop_pause_ends_the_burst() {
+        let mut buf = VecBuffer::from_text("");
+        let mut ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        let stop = vec![Effect::UndoGroupEnd, Effect::UndoGroupBegin];
+
+        ctx.undo_stop_pause = Some(Duration::ZERO);
+        assert_eq!(
+            group_effects(&mut engine, &mut buf, &mut sel, &ctx, &chars("ab")),
+            vec![vec![Effect::UndoGroupBegin], stop]
+        );
+
+        ctx.undo_stop_pause = Some(Duration::from_secs(3600));
+        assert_eq!(
+            group_effects(&mut engine, &mut buf, &mut sel, &ctx, &chars("cd")),
+            vec![vec![], vec![]]
+        );
+    }
+
+    /// A host that calls `undo_effects_before_key` first gets the group
+    /// effects from it, and none again from the `handle_key` that follows.
+    #[test]
+    fn undo_effects_before_key_moves_the_group_effects_ahead_of_the_edit() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        let none = Modifiers::default();
+
+        let before = engine.undo_effects_before_key(&Key::Char('a'), none, &sel, &ctx);
+        assert_eq!(before, vec![Effect::UndoGroupBegin]);
+        assert!(engine
+            .handle_key(Key::Char('a'), none, &mut buf, &mut sel, &ctx)
+            .is_empty());
+
+        let z = Key::Char('z');
+        let before = engine.undo_effects_before_key(&z, ctrl(), &sel, &ctx);
+        assert_eq!(before, vec![Effect::UndoGroupEnd]);
+        assert_eq!(
+            engine.handle_key(z, ctrl(), &mut buf, &mut sel, &ctx),
+            vec![Effect::Undo { count: 1 }]
+        );
+        assert!(engine.close_undo_group().is_empty());
+    }
+
+    #[test]
+    fn close_undo_group_ends_an_open_burst_once() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        group_effects(&mut engine, &mut buf, &mut sel, &ctx, &chars("a"));
+        assert_eq!(engine.close_undo_group(), vec![Effect::UndoGroupEnd]);
+        assert!(engine.close_undo_group().is_empty());
     }
 
     #[test]
