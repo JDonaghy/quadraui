@@ -212,6 +212,15 @@ impl Editor {
     /// `Effect` the keymap returned. Returns whichever effects default
     /// handling didn't recognise, for a host that wants to act on them
     /// itself.
+    ///
+    /// A replay the key starts (vim's `@{reg}`/`.`) runs to the end here,
+    /// one key at a time through [`Self::step_replay`], so an undo/redo,
+    /// clipboard, jump or [`EditorHost::unknown_command`] one replayed key
+    /// asks for is carried out before the next replayed key runs. The
+    /// effects default handling leaves unhandled (an
+    /// [`Effect::ExCommand`], say) come back only once the replay has
+    /// finished; a host that must run those between replayed keys too
+    /// drives [`Self::handle_key_stepped`] + [`Self::step_replay`] itself.
     pub fn handle_key(
         &mut self,
         host: &mut dyn EditorHost,
@@ -219,12 +228,71 @@ impl Editor {
         key: Key,
         mods: Modifiers,
     ) -> Vec<Effect> {
+        let mut unhandled = self.handle_key_stepped(host, view, key, mods);
+        while self.has_pending_replay(view) {
+            unhandled.extend(self.step_replay(host, view));
+        }
+        unhandled
+    }
+
+    /// Like [`Self::handle_key`], but runs only the key typed: a replay
+    /// it starts (see [`Keymap::handle_key_stepped`]) is left queued, with
+    /// [`Self::has_pending_replay`] true until the host has drained it
+    /// through [`Self::step_replay`], handling each step's unhandled
+    /// effects before taking the next.
+    pub fn handle_key_stepped(
+        &mut self,
+        host: &mut dyn EditorHost,
+        view: ViewId,
+        key: Key,
+        mods: Modifiers,
+    ) -> Vec<Effect> {
+        self.drive_view_keymap(host, view, |keymap, doc, selections, registers| {
+            keymap.handle_key_stepped(key, mods, doc, selections, registers)
+        })
+    }
+
+    /// Whether `view`'s keymap still has replayed keys queued for
+    /// [`Self::step_replay`].
+    pub fn has_pending_replay(&self, view: ViewId) -> bool {
+        self.views
+            .get(&view)
+            .is_some_and(|v| v.keymap.has_pending_replay())
+    }
+
+    /// Runs `view`'s next queued replay key ([`Keymap::step_replay`])
+    /// with the same viewport sync, edit propagation and default effect
+    /// handling [`Self::handle_key`] gives a typed key, returning the
+    /// effects default handling didn't recognise.
+    pub fn step_replay(&mut self, host: &mut dyn EditorHost, view: ViewId) -> Vec<Effect> {
+        self.drive_view_keymap(host, view, |keymap, doc, selections, registers| {
+            keymap.step_replay(doc, selections, registers)
+        })
+    }
+
+    /// Appends `keys` to a macro recording `view`'s keymap has in
+    /// progress ([`Keymap::record_keys`]) — for keys a host's own prompt
+    /// consumed before they could reach [`Self::handle_key`].
+    pub fn record_keys(&mut self, view: ViewId, keys: &[(Key, Modifiers)]) {
+        if let Some(v) = self.views.get_mut(&view) {
+            v.keymap.record_keys(keys);
+        }
+    }
+
+    /// [`Self::handle_key_stepped`]/[`Self::step_replay`]'s shared body:
+    /// syncs the viewport in, runs `f` against `view`'s keymap inside
+    /// [`Self::drive_keymap`]'s undo group, copies the scroll position
+    /// back, propagates the edits and applies default effect handling.
+    fn drive_view_keymap(
+        &mut self,
+        host: &mut dyn EditorHost,
+        view: ViewId,
+        f: impl FnOnce(&mut dyn Keymap, &mut Document, &mut Selections, &mut Registers) -> Vec<Effect>,
+    ) -> Vec<Effect> {
         let effects = self.drive_keymap(view, |v, doc, registers| {
             let (rows, _) = v.viewport_size();
             v.keymap.sync_viewport(v.scroll_top, rows);
-            let effects = v
-                .keymap
-                .handle_key(key, mods, doc, &mut v.selections, registers);
+            let effects = f(v.keymap.as_mut(), doc, &mut v.selections, registers);
             if let Some(top) = v.keymap.scroll_top() {
                 v.scroll_top = top;
             }
@@ -634,6 +702,38 @@ mod tests {
     /// effect is even returned (`quadraui-vim`'s `open_line`), so a single
     /// `Document::undo()` must remove the new line and the typed text
     /// together, the way one vim `u` would.
+    #[test]
+    fn a_macros_undo_runs_before_its_next_key() {
+        // Neovim: `qqxxuq` leaves one net delete, and `@q` repeats exactly
+        // that — the `u` undoes only the second `x`, because it runs
+        // between the macro's keys rather than after the whole macro.
+        let mut editor = Editor::new();
+        let doc = editor.open_document("abcdef", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+        for c in "qqxxuq@q".chars() {
+            editor.handle_key(&mut host, view, Key::Char(c), Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "cdef");
+        assert!(!editor.has_pending_replay(view));
+    }
+
+    #[test]
+    fn handle_key_stepped_leaves_the_replay_for_step_replay() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("abc", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+        editor.handle_key(&mut host, view, Key::Char('x'), Modifiers::default());
+        editor.handle_key_stepped(&mut host, view, Key::Char('.'), Modifiers::default());
+        assert!(editor.has_pending_replay(view));
+        assert_eq!(editor.document(doc).unwrap().text(), "bc");
+        while editor.has_pending_replay(view) {
+            editor.step_replay(&mut host, view);
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "c");
+    }
+
     #[test]
     fn vim_open_line_then_escape_undoes_as_one_step() {
         let mut editor = Editor::new();

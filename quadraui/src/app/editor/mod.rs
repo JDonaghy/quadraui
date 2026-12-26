@@ -984,14 +984,44 @@ impl EditorWidget {
     /// never resolve into a second mapping (see
     /// [`quadraui_editor::keymap::mapping`]'s own module doc for why
     /// that's the rule every mapping here follows).
+    ///
+    /// A `@{reg}`/`.` the key starts is stepped here one replayed key at
+    /// a time ([`Session::handle_key_stepped`] + [`Session::step_replay`]),
+    /// and every [`Effect::ExCommand`] a step produces — a macro's own
+    /// `:s/a/b/<CR>`, which the engine collects itself because replayed
+    /// keys never reach this widget's `:` prompt — runs through
+    /// [`EditorWidget::run_command_line`] before the next replayed key,
+    /// the same order Vim runs them in.
     fn dispatch_key_to_keymap(&mut self, key: TextKey, mods: TextModifiers) -> Vec<Effect> {
         let mut host = self.new_host();
         let effects = self
             .session
             .borrow_mut()
-            .handle_key(&mut host, self.view, key, mods);
+            .handle_key_stepped(&mut host, self.view, key, mods);
         self.take_host(host);
-        effects
+        let mut unhandled = self.run_ex_commands(effects);
+        while self.session.borrow().has_pending_replay(self.view) {
+            let mut host = self.new_host();
+            let effects = self.session.borrow_mut().step_replay(&mut host, self.view);
+            self.take_host(host);
+            unhandled.extend(self.run_ex_commands(effects));
+        }
+        unhandled
+    }
+
+    /// Runs each [`Effect::ExCommand`] in `effects` through
+    /// [`EditorWidget::run_command_line`], in order, returning every other
+    /// effect (and whatever the command lines themselves leave unhandled)
+    /// for the app.
+    fn run_ex_commands(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
+        let mut unhandled = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::ExCommand(line) => unhandled.extend(self.run_command_line(&line)),
+                other => unhandled.push(other),
+            }
+        }
+        unhandled
     }
 
     /// Carries out one [`Resolution::Matched`] mapping's rhs: an
@@ -1107,8 +1137,27 @@ impl EditorWidget {
     /// through [`EditorWidget::run_command_line`], or starts (or
     /// restarts, for an empty line re-using the last pattern — vim's own
     /// convention) a `/`/`?` search.
+    ///
+    /// The keys the prompt consumed (`:`/`/`/`?`, the line, `<CR>`) never
+    /// reached the keymap, so they are handed to
+    /// [`Session::record_keys`] first: a vim macro being recorded keeps
+    /// them, and replays them through the engine's own command line.
     fn submit_prompt(&mut self, prompt: Prompt) -> Vec<Effect> {
         let text = prompt.text();
+        let trigger = match prompt.kind {
+            PromptKind::Command => ':',
+            PromptKind::SearchForward => '/',
+            PromptKind::SearchBackward => '?',
+        };
+        let keys: Vec<(TextKey, TextModifiers)> = std::iter::once(trigger)
+            .chain(text.chars())
+            .map(|c| (TextKey::Char(c), TextModifiers::default()))
+            .chain(std::iter::once((
+                TextKey::Named(quadraui_text::NamedKey::Enter),
+                TextModifiers::default(),
+            )))
+            .collect();
+        self.session.borrow_mut().record_keys(self.view, &keys);
         match prompt.kind {
             PromptKind::Command => self.run_command_line(&text),
             PromptKind::SearchForward => {
@@ -2408,6 +2457,50 @@ mod tests {
         assert_eq!(ed.mode_label(), "Normal");
         ed.update(key('u'));
         assert_eq!(ed.text(), "hello");
+    }
+
+    fn enter() -> EditorInput {
+        EditorInput::key(Key::Named(NamedKey::Enter), Modifiers::default())
+    }
+
+    #[test]
+    fn vim_macro_runs_its_ex_command_before_its_next_key() {
+        // Recorded through the `:` prompt: `:s/a/X/<CR>` turns `ba` into
+        // `bX`, then `0fX` finds the new `X` and `x` deletes it. Replayed
+        // with `@q`, the `fX` only finds its target if the `:s` has
+        // already run — otherwise it fails and aborts the macro.
+        let mut ed = EditorWidget::vim("e", "ba\nba\nba");
+        ed.update(key('q'));
+        ed.update(key('q'));
+        ed.update(key(':'));
+        for c in "s/a/X/".chars() {
+            ed.update(key(c));
+        }
+        ed.update(enter());
+        for c in "0fXxjq".chars() {
+            ed.update(key(c));
+        }
+        assert_eq!(ed.text(), "b\nba\nba");
+        ed.update(key('@'));
+        ed.update(key('q'));
+        assert_eq!(ed.text(), "b\nb\nba");
+        ed.update(key('@'));
+        ed.update(key('@'));
+        assert_eq!(ed.text(), "b\nb\nb");
+    }
+
+    #[test]
+    fn vim_macro_undo_undoes_only_the_change_before_it() {
+        // `xxu` deletes two characters and undoes the second: Neovim's
+        // `@q` repeats exactly that, a net one-character delete.
+        let mut ed = EditorWidget::vim("e", "abcdef");
+        for c in "qqxxuq".chars() {
+            ed.update(key(c));
+        }
+        assert_eq!(ed.text(), "bcdef");
+        ed.update(key('@'));
+        ed.update(key('q'));
+        assert_eq!(ed.text(), "cdef");
     }
 
     #[test]
