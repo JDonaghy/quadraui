@@ -131,6 +131,7 @@ const AREAS: &[(&str, &str)] = &[
     ("lines", include_str!("corpus/lines.toml")),
     ("comment", include_str!("corpus/comment.toml")),
     ("multicursor", include_str!("corpus/multicursor.toml")),
+    ("indent", include_str!("corpus/indent.toml")),
 ];
 
 /// Cases whose `expect` records VS Code's real behaviour (per
@@ -204,14 +205,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     (
         "motion",
         "motion:ctrl+left from a line's start stops on a blank line above it",
-    ),
-    // VS Code's `ShiftCommand` keeps a selection's start column unchanged
-    // when it begins at or before the line's first non-blank column,
-    // rather than shifting it right with the newly inserted indent;
-    // `EditEngine`'s `Ctrl+]` shifts every selection endpoint uniformly.
-    (
-        "lines",
-        "lines:ctrl+] indents every touched line with spaces by default",
     ),
 ];
 
@@ -417,6 +410,7 @@ fn host_context_from_setup(setup: &str) -> Result<HostContext, String> {
             "wordSeparators" => ctx.word_separators = value.to_string(),
             "viewportRows" => ctx.viewport_rows = parse_usize(name, value)?,
             "indentSize" => ctx.indent_size = parse_usize(name, value)?,
+            "tabSize" => ctx.tab_size = parse_usize(name, value)?,
             "insertSpaces" => ctx.insert_spaces = parse_bool(name, value)?,
             "languageId" => ctx.language_id = value.to_string(),
             // `editor.commentOverrides.<lang>.<field>=<value>`, `field` one

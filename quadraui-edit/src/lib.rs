@@ -55,4 +55,4 @@ mod comment;
 mod engine;
 
 pub use comment::CommentStyleOwned;
-pub use engine::{EditEngine, HostContext};
+pub use engine::{EditEngine, EnterContext, EnterRule, HostContext, IndentAction};

@@ -52,12 +52,23 @@ selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 label = "motion:up and down clamp the column to the destination line's length"
 lines = ["abcdef", "hi"]
 selections = [{ anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } }]
+keys = "<Down>"
+
+[case.expect]
+lines = ["abcdef", "hi"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } }]
+
+[[case]]
+label = "motion:up after down returns to the goal column a short line clamped"
+lines = ["abcdef", "hi"]
+selections = [{ anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } }]
 keys = "<Down><Up>"
 
 [case.expect]
 lines = ["abcdef", "hi"]
 mode = "insert"
-selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+selections = [{ anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } }]
 
 [[case]]
 label = "motion:up is a no-op on the first line"
@@ -411,13 +422,12 @@ selections = [
 ]
 
 [[case]]
-# `Tab` has no grammar of its own yet — every plain character is now typed
-# in place (see multicursor.toml's "typing" cases), so this corpus needs a
-# key that's still genuinely unhandled to pin that "do nothing" case.
+# `Escape` with a single cursor has nothing to do (with several it drops
+# the extras), so it pins this "do nothing" case.
 label = "motion:an unhandled key leaves selections untouched"
 lines = ["abc"]
 selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
-keys = "<Tab>"
+keys = "<Esc>"
 
 [case.expect]
 lines = ["abc"]
