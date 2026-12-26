@@ -137,6 +137,9 @@ pub(crate) fn submit<B: TextBuffer, R: RegisterStore>(
         parsed.pattern
     };
     if pattern.is_empty() {
+        // Vim's own bell-on-failure — read back by a macro replay to abort
+        // (`crate::macros`), the same as any other failing motion.
+        engine.command_failed = true;
         return vec![Effect::Message(
             "E35: No previous regular expression".to_string(),
         )];
@@ -177,6 +180,9 @@ pub(crate) fn step<B: TextBuffer + ?Sized>(
     count: usize,
 ) -> Vec<Effect> {
     if engine.last_search_pattern.is_empty() {
+        // Vim's own bell-on-failure — read back by a macro replay to abort
+        // (`crate::macros`), the same as any other failing motion.
+        engine.command_failed = true;
         return Vec::new();
     }
     let pattern = engine.last_search_pattern.clone();
@@ -202,16 +208,22 @@ pub(crate) fn step<B: TextBuffer + ?Sized>(
                 effects.push(Effect::Message(no_match_in_direction_message(
                     forward, &pattern,
                 )));
+                // Vim's own bell-on-failure — read back by a macro replay
+                // to abort (`crate::macros`), the same as any other
+                // failing motion.
+                engine.command_failed = true;
                 break;
             }
             Ok(Hit::NoMatchAtAll) => {
                 effects.push(Effect::Message(format!(
                     "E486: Pattern not found: {pattern}"
                 )));
+                engine.command_failed = true;
                 break;
             }
             Err(msg) => {
                 effects.push(Effect::Message(msg));
+                engine.command_failed = true;
                 break;
             }
         }
@@ -239,6 +251,9 @@ pub(crate) fn search_word_under_cursor<B: TextBuffer + ?Sized>(
 ) -> Vec<Effect> {
     let pos = engine.primary_pos();
     let Some((word, start)) = star_word_under_cursor(buf, ctx, pos) else {
+        // Vim's own bell-on-failure — read back by a macro replay to abort
+        // (`crate::macros`), the same as any other failing motion.
+        engine.command_failed = true;
         return vec![Effect::Message("E348: No string under cursor".to_string())];
     };
     // Vim places the cursor on the identified word's start first, so the
@@ -729,6 +744,39 @@ mod tests {
                 .any(|e| matches!(e, Effect::Message(m) if m.contains("search hit BOTTOM"))),
             "expected a wrap message, got {effects:?}"
         );
+    }
+
+    #[test]
+    fn slash_with_no_match_sets_command_failed() {
+        let mut buf = VecBuffer::from_text("foo bar");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        for c in "/nope".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Enter));
+        // Vim's own bell-on-failure, read back by `crate::macros::play` to
+        // abort a macro right here instead of running its later keys as if
+        // the search had landed somewhere.
+        assert!(engine.command_failed);
+    }
+
+    #[test]
+    fn n_with_no_previous_pattern_sets_command_failed() {
+        let mut buf = VecBuffer::from_text("foo bar");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('n'));
+        assert!(engine.command_failed);
+    }
+
+    #[test]
+    fn star_with_no_word_under_cursor_sets_command_failed() {
+        let mut buf = VecBuffer::from_text("   ");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('*'));
+        assert!(engine.command_failed);
     }
 
     #[test]

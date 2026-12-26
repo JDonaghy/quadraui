@@ -7,7 +7,13 @@
 //! `current_tagblock`) for the non-Visual case — what an operator such as
 //! `d`/`c`/`y` applies the object to. A function returns `None` exactly
 //! where Vim's routine fails (and the pending operator is cancelled): too
-//! large a count, no enclosing bracket/quote/tag, and so on.
+//! large a count, no enclosing bracket/quote/tag, and so on. `None` is
+//! also [`crate::engine::VimEngine::command_failed`]'s own signal: every
+//! caller ([`crate::operator_textobj::handle_operator_textobj`],
+//! [`crate::visual`]'s own text-object handling) sets the flag right
+//! there, the same way a failing motion or search does, so a macro
+//! replaying `di(` against text with no enclosing parens aborts instead
+//! of running its later keys as if the delete had happened.
 
 use quadraui_text::{Pos, Range, TextBuffer};
 
@@ -874,5 +880,37 @@ mod tests {
         );
         assert_eq!(sel(text, p(0, 25), 9, false, 't'), None);
         assert_eq!(sel("<a></a>", p(0, 1), 1, false, 't').as_deref(), Some(""));
+    }
+
+    #[test]
+    fn di_round_bracket_with_no_enclosing_bracket_sets_command_failed() {
+        use crate::engine::VimEngine;
+        use quadraui_text::Key;
+
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        for c in "di(".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        // Vim's own bell-on-failure, read back by `crate::macros::play` to
+        // abort a macro right here instead of running its later keys as if
+        // the delete had happened.
+        assert!(engine.command_failed);
+        assert_eq!(buf.text(), "abc");
+    }
+
+    #[test]
+    fn vi_round_bracket_with_no_enclosing_bracket_sets_command_failed() {
+        use crate::engine::VimEngine;
+        use quadraui_text::Key;
+
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        for c in "vi(".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert!(engine.command_failed);
     }
 }

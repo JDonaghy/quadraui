@@ -875,7 +875,9 @@ fn bckend_word<B: TextBuffer + ?Sized>(
 
 /// `w` (`big == false`) / `W`: the start of the `count`-th next word. An
 /// empty line counts as a word; at the last word of the buffer the cursor
-/// stops on its last character.
+/// stops on its last character. Returns `pos` itself, unmoved, exactly when
+/// there is nowhere left to go (already on the buffer's last character) —
+/// the caller's own signal to fail the command (`:h bell-off`).
 pub fn word_forward<B: TextBuffer + ?Sized>(
     buf: &B,
     ctx: &HostContext,
@@ -894,7 +896,10 @@ pub fn word_forward<B: TextBuffer + ?Sized>(
     }
 }
 
-/// `b` / `B`: the start of the `count`-th previous word.
+/// `b` / `B`: the start of the `count`-th previous word. Returns `pos`
+/// itself, unmoved, when the buffer's start is reached before the full
+/// count completes — the caller's own signal to fail the command (`:h
+/// bell-off`).
 pub fn word_backward<B: TextBuffer + ?Sized>(
     buf: &B,
     ctx: &HostContext,
@@ -914,7 +919,9 @@ pub fn word_backward<B: TextBuffer + ?Sized>(
 }
 
 /// `e` / `E`: the end of the `count`-th word forward (the current one when
-/// the cursor is inside it but not on its last character).
+/// the cursor is inside it but not on its last character). Returns `pos`
+/// itself, unmoved, when already on the buffer's last character — the
+/// caller's own signal to fail the command (`:h bell-off`).
 pub fn word_end<B: TextBuffer + ?Sized>(
     buf: &B,
     ctx: &HostContext,
@@ -934,7 +941,9 @@ pub fn word_end<B: TextBuffer + ?Sized>(
 }
 
 /// `ge` / `gE`: the end of the `count`-th previous word. An empty line
-/// counts as a word.
+/// counts as a word. Returns `pos` itself, unmoved, when the buffer's
+/// start is reached before the full count completes — the caller's own
+/// signal to fail the command (`:h bell-off`).
 pub fn word_end_backward<B: TextBuffer + ?Sized>(
     buf: &B,
     ctx: &HostContext,
@@ -1512,6 +1521,59 @@ mod tests {
     }
 
     #[test]
+    fn w_at_the_buffers_last_word_sets_command_failed() {
+        use crate::engine::VimEngine;
+        use quadraui_text::Key;
+
+        let mut buf = VecBuffer::from_text("foo bar");
+        let ctx = ctx();
+        let mut engine = VimEngine::new();
+        // "foo" -> "bar"'s start, then "bar"'s start -> its last char: both
+        // real moves, not failures.
+        engine.handle_key(&mut buf, &ctx, Key::Char('w'));
+        assert!(!engine.command_failed);
+        engine.handle_key(&mut buf, &ctx, Key::Char('w'));
+        assert!(!engine.command_failed);
+        // Nowhere left to go: Vim's own bell-on-failure, read back by a
+        // macro replay (`crate::macros::play`) to abort right here instead
+        // of running one step past the buffer's last character.
+        engine.handle_key(&mut buf, &ctx, Key::Char('w'));
+        assert!(engine.command_failed);
+    }
+
+    #[test]
+    fn recursive_macro_over_w_stops_exactly_where_neovim_does() {
+        // `qqxw@qq@q` (`:h recursive-macro`): deletes the char under the
+        // cursor and steps a word forward, recursing into itself, until a
+        // `w` can't move any further — Neovim's own bell-on-failure aborts
+        // that invocation (and every pending one above it) right there,
+        // one `x` short of running off the buffer's last character.
+        use crate::engine::VimEngine;
+        use crate::register::EngineRegisters;
+        use quadraui_text::Key;
+
+        let mut buf = VecBuffer::from_text("aa bb cc");
+        let ctx = ctx();
+        let mut engine = VimEngine::new();
+        let mut reg = EngineRegisters::default();
+        for c in "qqxw@qq@q".chars() {
+            engine.handle_key_mod_with_registers(
+                &mut buf,
+                &ctx,
+                &mut reg,
+                Key::Char(c),
+                Default::default(),
+            );
+        }
+        // Without this abort signal, the recursion never stops failing to
+        // move far enough to cancel itself and instead keeps going until
+        // `MAX_MACRO_RECURSION` cuts it off, deleting the whole buffer —
+        // `w`'s own bell-on-failure at "c"'s last character is what stops
+        // it exactly one `x` short of that, matching Neovim.
+        assert_eq!(buf.text(), "a b c");
+    }
+
+    #[test]
     fn word_motions_stop_where_the_script_changes() {
         let buf = VecBuffer::from_text("abc日本語def");
         assert_eq!(word_forward(&buf, &ctx(), p(0, 0), 1, false), p(0, 3));
@@ -1643,5 +1705,34 @@ mod tests {
         assert_eq!(paragraph(&buf, p(0, 0), 9, true), None);
         assert_eq!(paragraph(&buf, p(8, 0), 1, false), Some(p(7, 0)));
         assert_eq!(paragraph(&buf, p(1, 0), 1, false), Some(p(0, 0)));
+    }
+
+    #[test]
+    fn percent_sentence_and_paragraph_set_command_failed_on_no_match() {
+        use crate::engine::VimEngine;
+        use quadraui_text::Key;
+
+        // `%` with no bracket under the cursor.
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = ctx();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('%'));
+        assert!(engine.command_failed);
+
+        // `2)`: only one sentence in the buffer, so a second one fails.
+        let mut buf = VecBuffer::from_text("One");
+        let mut engine = VimEngine::new();
+        for c in "2)".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert!(engine.command_failed);
+
+        // `9}`: fewer than 9 paragraphs in the buffer.
+        let mut buf = VecBuffer::from_text("a\nb\n\nc");
+        let mut engine = VimEngine::new();
+        for c in "9}".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert!(engine.command_failed);
     }
 }

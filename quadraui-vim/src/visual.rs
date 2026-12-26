@@ -579,22 +579,28 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         Key::Char('j') | Key::Named(NamedKey::Down) => engine.move_v(buf, ctx, count, true),
         Key::Char('k') | Key::Named(NamedKey::Up) => engine.move_v(buf, ctx, count, false),
         Key::Char(c @ ('w' | 'W')) => {
-            engine.move_to(motion::word_forward(buf, ctx, pos, count, c == 'W'))
+            let to = motion::word_forward(buf, ctx, pos, count, c == 'W');
+            engine.move_to_or_fail(pos, to);
         }
         Key::Char(c @ ('b' | 'B')) => {
-            engine.move_to(motion::word_backward(buf, ctx, pos, count, c == 'B'))
+            let to = motion::word_backward(buf, ctx, pos, count, c == 'B');
+            engine.move_to_or_fail(pos, to);
         }
         Key::Char(c @ ('e' | 'E')) => {
-            engine.move_to(motion::word_end(buf, ctx, pos, count, c == 'E'))
+            let to = motion::word_end(buf, ctx, pos, count, c == 'E');
+            engine.move_to_or_fail(pos, to);
         }
         Key::Char('0') | Key::Named(NamedKey::Home) => engine.move_to(Pos::new(pos.line, 0)),
         Key::Char('^') => engine.move_to(motion::first_non_blank(buf, pos.line)),
-        Key::Char('$') | Key::Named(NamedKey::End) => {
-            if let Some(to) = motion::line_end(buf, pos, count) {
+        Key::Char('$') | Key::Named(NamedKey::End) => match motion::line_end(buf, pos, count) {
+            Some(to) => {
                 engine.set_primary_cursor(to);
+                engine.curswant = Some(CURSWANT_EOL);
             }
-            engine.curswant = Some(CURSWANT_EOL);
-        }
+            // Vim's own bell-on-failure, read back by `crate::macros::play`
+            // to abort a macro right here.
+            None => engine.command_failed = true,
+        },
         Key::Char('|') => {
             engine.set_primary_cursor(motion::column(buf, ctx, pos, count));
             engine.curswant = Some(count - 1);
@@ -607,26 +613,24 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         Key::Char(c @ (';' | ',')) => {
             if let Some((kind, target)) = engine.last_find {
                 let kind = if c == ',' { kind.reversed() } else { kind };
-                if let Some(to) = motion::find_char(buf, pos, kind, target, count, true) {
-                    engine.move_to(to);
+                match motion::find_char(buf, pos, kind, target, count, true) {
+                    Some(to) => engine.move_to(to),
+                    None => engine.command_failed = true,
                 }
             }
         }
-        Key::Char('%') => {
-            if let Some(to) = motion::match_pair(buf, pos) {
-                engine.move_to(to);
-            }
-        }
-        Key::Char(c @ ('(' | ')')) => {
-            if let Some(to) = motion::sentence(buf, pos, count, c == ')') {
-                engine.move_to(to);
-            }
-        }
-        Key::Char(c @ ('{' | '}')) => {
-            if let Some(to) = motion::paragraph(buf, pos, count, c == '}') {
-                engine.move_to(to);
-            }
-        }
+        Key::Char('%') => match motion::match_pair(buf, pos) {
+            Some(to) => engine.move_to(to),
+            None => engine.command_failed = true,
+        },
+        Key::Char(c @ ('(' | ')')) => match motion::sentence(buf, pos, count, c == ')') {
+            Some(to) => engine.move_to(to),
+            None => engine.command_failed = true,
+        },
+        Key::Char(c @ ('{' | '}')) => match motion::paragraph(buf, pos, count, c == '}') {
+            Some(to) => engine.move_to(to),
+            None => engine.command_failed = true,
+        },
         Key::Char('G') => {
             let want = engine.curswant(buf, ctx);
             let to = motion::goto_line(buf, ctx, explicit_count, true, want);
@@ -751,13 +755,13 @@ fn handle_g_key<B: TextBuffer, R: RegisterStore>(
             engine.line_jump_to(ctx, to, want);
         }
         Key::Char(c @ ('e' | 'E')) => {
-            engine.move_to(motion::word_end_backward(buf, ctx, pos, 1, c == 'E'))
+            let to = motion::word_end_backward(buf, ctx, pos, 1, c == 'E');
+            engine.move_to_or_fail(pos, to);
         }
-        Key::Char('_') => {
-            if let Some(to) = motion::last_non_blank(buf, pos, 1) {
-                engine.move_to(to);
-            }
-        }
+        Key::Char('_') => match motion::last_non_blank(buf, pos, 1) {
+            Some(to) => engine.move_to(to),
+            None => engine.command_failed = true,
+        },
         Key::Char('~') => return apply_charwise_op(engine, buf, ctx, reg, Op::CaseToggle, None, 1),
         Key::Char('u') => return apply_charwise_op(engine, buf, ctx, reg, Op::CaseLower, None, 1),
         Key::Char('U') => return apply_charwise_op(engine, buf, ctx, reg, Op::CaseUpper, None, 1),
@@ -834,6 +838,9 @@ fn handle_textobj<B: TextBuffer>(
         use_count = try_count;
     }
     let Some(object) = textobj::select(buf, ctx, pos, use_count, around, obj) else {
+        // Vim's own bell-on-failure — read back by a macro replay to abort
+        // (`crate::macros`), the same as a failing motion or search.
+        engine.command_failed = true;
         return Vec::new();
     };
     if object.range.start >= object.range.end {
