@@ -168,7 +168,9 @@ use crate::runtime::{self, ReactionSink, RESIZE_SETTLE};
 // module — keeps working unchanged after the type moved to
 // `crate::runtime`.
 pub(crate) use crate::runtime::EventOutcome;
-use crate::{ButtonMask, Key, Modifiers, MouseButton, Point, RunError, SystemTheme, UiEvent};
+use crate::{
+    ButtonMask, ImageSource, Key, Modifiers, MouseButton, Point, RunError, SystemTheme, UiEvent,
+};
 
 /// Default window size, in DIPs, used when [`RunConfig::initial_size`] is
 /// unset. Feeds the `ApplicationWindow` builder's
@@ -271,6 +273,22 @@ pub struct RunConfig {
     /// `(width, height)` in DIPs the window opens at; `None` (the default)
     /// means 800x600. Only the starting size — the window stays resizable.
     pub initial_size: Option<(u32, u32)>,
+    /// Window icon image (PNG/JPEG/SVG bytes or a path), for an app with
+    /// no icon installed in an icon theme. GTK 4 only sets window icons by
+    /// themed name, so the window opens with this image saved as a PNG
+    /// in a per-process directory added to the display's `IconTheme`
+    /// search path, under the name `<app_id>.window-icon`. Takes
+    /// precedence over [`Self::icon_name`]; an image GTK can't decode is
+    /// reported as a GLib warning and the window falls back to `icon_name`. Set
+    /// via [`Self::with_window_icon`].
+    ///
+    /// This is the window's own icon (X11 `_NET_WM_ICON`, and Wayland
+    /// compositors that support `xdg-toplevel-icon`). A GNOME Shell /
+    /// KDE dock or taskbar instead matches the window's `app_id` to an
+    /// installed `<app_id>.desktop` file (in `~/.local/share/applications`
+    /// or `/usr/share/applications`) and shows that file's `Icon=` —
+    /// without one, it shows a generic icon whatever this is set to.
+    pub window_icon: Option<ImageSource>,
 }
 
 impl RunConfig {
@@ -284,6 +302,7 @@ impl RunConfig {
             icon_name: None,
             single_instance: true,
             initial_size: None,
+            window_icon: None,
         }
     }
 
@@ -323,6 +342,24 @@ impl RunConfig {
         self.icon_name = Some(icon_name.into());
         self
     }
+
+    /// Set the window icon from an image — see [`Self::window_icon`].
+    pub fn with_window_icon(mut self, icon: ImageSource) -> Self {
+        self.window_icon = Some(icon);
+        self
+    }
+
+    /// The icon `activate` gives the window: [`Self::window_icon`] (with
+    /// the app id it is named after) and [`Self::icon_name`].
+    fn window_icon_spec(&self) -> WindowIcon {
+        WindowIcon {
+            name: self.icon_name.clone(),
+            image: self
+                .window_icon
+                .clone()
+                .map(|image| (format!("{}.window-icon", self.app_id), image)),
+        }
+    }
 }
 
 /// Whether `app_id` is a syntactically valid `GApplication` id — ASCII,
@@ -352,6 +389,7 @@ impl Default for RunConfig {
             icon_name: None,
             single_instance: true,
             initial_size: None,
+            window_icon: None,
         }
     }
 }
@@ -399,8 +437,8 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
     let smoke = SmokeConfig::from_env(SMOKE_MS_VAR, SMOKE_PASTE_VAR);
     let smoke_failed = Rc::new(Cell::new(false));
     let window_size = config.window_size();
+    let icon = config.window_icon_spec();
     let title = config.title;
-    let icon_name = config.icon_name;
     // Fetched here (before `gapp` even exists) rather than inside
     // `activate` alone, so `connect_open` below can push
     // `UiEvent::OpenRequested` onto the same queue regardless of whether
@@ -431,7 +469,7 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
         let smoke = smoke.clone();
         let smoke_failed = smoke_failed.clone();
         let title = title.clone();
-        let icon_name = icon_name.clone();
+        let icon = icon.clone();
         gapp.connect_activate(move |gapp| {
             activate(
                 gapp,
@@ -442,7 +480,7 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
                 // No control channel here; `GtkRunner::new_with` has one.
                 ControlSlot::default(),
                 title.clone(),
-                icon_name.clone(),
+                icon.clone(),
                 window_size,
             );
         });
@@ -458,7 +496,7 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
         let smoke = smoke.clone();
         let smoke_failed = smoke_failed.clone();
         let title = title.clone();
-        let icon_name = icon_name.clone();
+        let icon = icon.clone();
         let events_handle = events_handle.clone();
         gapp.connect_open(move |gapp, files, _hint| {
             if gapp.windows().is_empty() {
@@ -470,7 +508,7 @@ pub fn run_with<A: AppLogic + 'static>(app: A, config: RunConfig) -> Result<(), 
                     smoke_failed.clone(),
                     ControlSlot::default(),
                     title.clone(),
-                    icon_name.clone(),
+                    icon.clone(),
                     window_size,
                 );
             }
@@ -669,6 +707,7 @@ impl GtkRunner {
         let smoke = SmokeConfig::from_env(SMOKE_MS_VAR, SMOKE_PASTE_VAR);
         let smoke_failed = Rc::new(Cell::new(false));
         let window_size = config.window_size();
+        let icon = config.window_icon_spec();
 
         let mut flags = gtk4::gio::ApplicationFlags::HANDLES_OPEN;
         if !config.single_instance {
@@ -710,7 +749,7 @@ impl GtkRunner {
             smoke_failed,
             control_slot.clone(),
             config.title,
-            config.icon_name,
+            icon,
             window_size,
         );
 
@@ -1023,6 +1062,76 @@ struct ControlSlot {
     port: Rc<RefCell<Option<control::ControlPort>>>,
 }
 
+/// The window icon `activate` sets: an image to install under a generated
+/// icon name, falling back to a themed icon name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowIcon {
+    /// [`RunConfig::icon_name`].
+    name: Option<String>,
+    /// [`RunConfig::window_icon`] with the icon name it is installed as.
+    image: Option<(String, ImageSource)>,
+}
+
+impl WindowIcon {
+    /// The themed icon name for the window. When an image is set this
+    /// saves it as `<name>.png` in a per-process directory and adds that
+    /// directory to the default display's `IconTheme` search path, so the
+    /// name resolves to the image; if that fails it is reported as a GLib
+    /// warning and [`Self::name`] is used instead. Needs GTK initialised.
+    fn resolve(&self) -> Option<String> {
+        let Some((name, image)) = &self.image else {
+            return self.name.clone();
+        };
+        match install_window_icon(name, image) {
+            Ok(()) => Some(name.clone()),
+            Err(err) => {
+                glib::g_warning!("quadraui", "window icon not set: {err}");
+                self.name.clone()
+            }
+        }
+    }
+}
+
+/// The directory window icons are installed into: one per process under
+/// the user's runtime directory, so concurrent apps never overwrite each
+/// other's image.
+fn window_icon_dir() -> std::path::PathBuf {
+    glib::user_runtime_dir()
+        .join("quadraui-window-icons")
+        .join(std::process::id().to_string())
+}
+
+/// Decode `image` (any format GTK's texture loader reads), save it as
+/// `<name>.png` in [`window_icon_dir`], add that directory to the default
+/// display's icon theme, and check the theme now resolves `name`.
+fn install_window_icon(name: &str, image: &ImageSource) -> Result<(), String> {
+    let bytes = match image {
+        ImageSource::Bytes(bytes) => bytes.clone(),
+        ImageSource::Path(path) => {
+            std::fs::read(path).map_err(|err| format!("reading {}: {err}", path.display()))?
+        }
+    };
+    let texture = gtk4::gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes))
+        .map_err(|err| format!("decoding image: {err}"))?;
+    let dir = window_icon_dir();
+    std::fs::create_dir_all(&dir).map_err(|err| format!("creating {}: {err}", dir.display()))?;
+    let file = dir.join(format!("{name}.png"));
+    std::fs::write(&file, texture.save_to_png_bytes())
+        .map_err(|err| format!("writing {}: {err}", file.display()))?;
+    let display = gtk4::gdk::Display::default().ok_or_else(|| "no default display".to_string())?;
+    let theme = gtk4::IconTheme::for_display(&display);
+    if !theme.search_path().iter().any(|p| p == &dir) {
+        theme.add_search_path(&dir);
+    }
+    if !theme.has_icon(name) {
+        return Err(format!(
+            "icon theme does not resolve {name} from {}",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn activate<A: AppLogic + 'static>(
     gapp: &Application,
@@ -1032,7 +1141,7 @@ fn activate<A: AppLogic + 'static>(
     smoke_failed: Rc<Cell<bool>>,
     control_slot: ControlSlot,
     title: String,
-    icon_name: Option<String>,
+    icon: WindowIcon,
     (window_width, window_height): (i32, i32),
 ) {
     let mut window_builder = ApplicationWindow::builder()
@@ -1042,7 +1151,7 @@ fn activate<A: AppLogic + 'static>(
         .default_height(window_height);
     // Themed icon lookup, independent of the app-id ↔
     // `.desktop` file match — see `RunConfig::icon_name`'s doc comment.
-    if let Some(icon_name) = icon_name {
+    if let Some(icon_name) = icon.resolve() {
         window_builder = window_builder.icon_name(icon_name);
     }
     let window = window_builder.build();
@@ -2676,6 +2785,76 @@ mod run_config_tests {
             config.icon_name,
             Some("io.github.jdonaghy.vimcode".to_string())
         );
+    }
+
+    /// `with_window_icon` stores the image, and the window installs it
+    /// under a name derived from the app id rather than `icon_name`.
+    #[test]
+    fn with_window_icon_names_the_image_after_the_app_id() {
+        let config = RunConfig::new("a.b.c", "Title")
+            .with_icon_name("themed")
+            .with_window_icon(ImageSource::Bytes(vec![1, 2]));
+        assert_eq!(config.window_icon, Some(ImageSource::Bytes(vec![1, 2])));
+        let spec = config.window_icon_spec();
+        assert_eq!(spec.name.as_deref(), Some("themed"));
+        assert_eq!(
+            spec.image,
+            Some((
+                "a.b.c.window-icon".to_string(),
+                ImageSource::Bytes(vec![1, 2])
+            ))
+        );
+        assert_eq!(RunConfig::default().window_icon, None);
+    }
+
+    /// With no image the themed name is used as-is, and an image GTK
+    /// can't decode falls back to it instead of leaving the window bare.
+    #[test]
+    fn window_icon_resolve_falls_back_to_the_themed_name() {
+        let no_image = WindowIcon {
+            name: Some("themed".into()),
+            image: None,
+        };
+        assert_eq!(no_image.resolve().as_deref(), Some("themed"));
+        let garbage = WindowIcon {
+            name: Some("themed".into()),
+            image: Some((
+                "garbage.window-icon".into(),
+                ImageSource::Bytes(b"not an image".to_vec()),
+            )),
+        };
+        assert_eq!(garbage.resolve().as_deref(), Some("themed"));
+        let missing = WindowIcon {
+            name: None,
+            image: Some((
+                "missing.window-icon".into(),
+                ImageSource::Path("/nonexistent/quadraui-icon.png".into()),
+            )),
+        };
+        assert_eq!(missing.resolve(), None);
+    }
+
+    /// A decodable image (here a path to a PNG) is re-encoded as
+    /// `<name>.png` in the per-process icon directory.
+    #[test]
+    fn install_window_icon_writes_the_png_into_the_icon_dir() {
+        let pixels = glib::Bytes::from_owned(vec![255u8; 4 * 4 * 4]);
+        let png =
+            gtk4::gdk::MemoryTexture::new(4, 4, gtk4::gdk::MemoryFormat::R8g8b8a8, &pixels, 16)
+                .save_to_png_bytes();
+        let src = std::env::temp_dir().join(format!(
+            "quadraui-window-icon-src-{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&src, &png).unwrap();
+        // Without GTK initialised there is no default display, so this
+        // stops at the icon-theme step — after the file is written.
+        let _ = install_window_icon("written.window-icon", &ImageSource::Path(src.clone()));
+        let written = window_icon_dir().join("written.window-icon.png");
+        let bytes = std::fs::read(&written).expect("icon file written");
+        assert!(bytes.starts_with(b"\x89PNG"));
+        let _ = std::fs::remove_file(written);
+        let _ = std::fs::remove_file(src);
     }
 }
 

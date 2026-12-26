@@ -4573,9 +4573,8 @@ impl QuiApp {
     /// first instance with no window and no event, not GTK's usual "bring
     /// the existing window forward" behaviour. `MacRunner` has no
     /// `gio::Application`-style id or single-instance concept, and no
-    /// equivalent of GTK's `icon_name` — its `RunConfig::app_icon` takes a
-    /// `quadraui` `ImageSource`, not an icon-theme name a string could be
-    /// forwarded to — so on the `macos` feature (with `gtk` not also
+    /// equivalent of GTK's `icon_name` — its icon comes from `icon` (see
+    /// below) — so on the `macos` feature (with `gtk` not also
     /// enabled) `app_id`, `icon_name` and `single_instance` are accepted but
     /// silently ignored. `WinRunner` is in the same position as
     /// `MacRunner` here, for a different reason: `RunConfig::single_instance`
@@ -4625,6 +4624,33 @@ impl QuiApp {
     /// `windows::core::Error` message it carries, since there is no more
     /// specific exception this binding can distinguish it into up front the
     /// way the `gtk`/`macos` preflight checks above can.
+    ///
+    /// `icon` is the app's own icon as an [`ImageSource`] dict — the same
+    /// shape `set_tray_icon` takes: `{"Bytes": png_bytes}` or
+    /// `{"Path": "/path/to/icon.png"}` (PNG, JPEG or SVG). On `macos` it
+    /// becomes the application icon (`macos::RunConfig::with_app_icon`:
+    /// Dock, Cmd-Tab); on `win` the window icon
+    /// (`win::RunConfig::with_app_icon`: taskbar, Alt-Tab, title bar); on
+    /// `gtk` the window icon (`gtk::RunConfig::with_window_icon`), taking
+    /// precedence over `icon_name`. Without it a pip-installed app shows
+    /// the Python interpreter's icon on macOS and Windows. A dict that is
+    /// not an `ImageSource` raises `InvalidDescriptorError` before any
+    /// window opens; an image the backend can't decode leaves the default
+    /// icon in place.
+    ///
+    /// On GTK the window icon is not what a GNOME Shell or KDE dock and
+    /// taskbar show. They match the window's `app_id` (the Wayland app id,
+    /// X11 `WM_CLASS`) to an installed desktop entry named
+    /// `<app_id>.desktop` — e.g. `~/.local/share/applications/
+    /// org.example.MyApp.desktop` for `app_id="org.example.MyApp"` — and
+    /// show its `Icon=` key, which names an icon installed in a theme
+    /// (`~/.local/share/icons/hicolor/256x256/apps/org.example.MyApp.png`
+    /// for `Icon=org.example.MyApp`). That entry needs at least `[Desktop
+    /// Entry]`, `Type=Application`, `Name=`, `Exec=` and `Icon=`; adding
+    /// `StartupWMClass=<app_id>` helps X11 docks that match on
+    /// `WM_CLASS`. With no matching entry the dock shows a generic icon,
+    /// whatever `icon`/`icon_name` say. `icon_name` names such a themed
+    /// icon directly for the window.
     ///
     /// `width` and `height` set the window's starting size in DIPs on GTK
     /// (`gtk::RunConfig::with_initial_size`) and on Windows
@@ -4746,7 +4772,8 @@ impl QuiApp {
         single_instance=false,
         client_side_titlebar=false,
         width=None,
-        height=None
+        height=None,
+        icon=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn run_native(
@@ -4759,7 +4786,18 @@ impl QuiApp {
         client_side_titlebar: bool,
         width: Option<u32>,
         height: Option<u32>,
+        icon: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        // Decoded before anything else so a malformed `icon` raises the
+        // same way on every backend, display or not.
+        let icon: Option<ImageSource> = icon
+            .filter(|icon| !icon.is_none())
+            .map(|icon| {
+                pythonize::depythonize(icon).map_err(|err| {
+                    InvalidDescriptorError::new_err(format!("run_native: invalid icon: {err}"))
+                })
+            })
+            .transpose()?;
         // Only the macOS runner has an initial-size option so far.
         #[cfg(not(feature = "macos"))]
         let _ = (width, height);
@@ -4814,6 +4852,9 @@ impl QuiApp {
                 );
                 if let Some(icon_name) = icon_name {
                     config = config.with_icon_name(icon_name);
+                }
+                if let Some(icon) = icon {
+                    config = config.with_window_icon(icon);
                 }
                 config = config.with_single_instance(single_instance);
                 // Both dimensions or neither: a lone `width`/`height` has
@@ -4898,10 +4939,9 @@ impl QuiApp {
             {
                 // `app_id`/`icon_name`/`single_instance` have no macOS
                 // analog; accepted for signature parity with the `gtk`
-                // build and silently ignored here. `width`/`height` are
-                // accepted and ignored too: `macos::RunConfig` has no
-                // initial-size setting.
-                let _ = (&app_id, &icon_name, single_instance, width, height);
+                // build and silently ignored here. `icon` is the
+                // application icon (Dock, Cmd-Tab) instead.
+                let _ = (&app_id, &icon_name, single_instance);
 
                 // `MacBootstrap`/`MacRunner::new_with` call
                 // `MainThreadMarker::new().expect(...)`, which panics off
@@ -4929,11 +4969,14 @@ impl QuiApp {
                 // outside `MacRunner` can reach it again once this call
                 // returns.
                 let captured_waker = app_logic.logic().captured_waker.clone();
-                let config = quadraui::macos::RunConfig::new(
+                let mut config = quadraui::macos::RunConfig::new(
                     title.unwrap_or(quadraui::macos::RunConfig::default().title),
                 )
                 .with_client_side_titlebar(client_side_titlebar)
                 .with_initial_size(width.unwrap_or(0), height.unwrap_or(0));
+                if let Some(icon) = icon {
+                    config = config.with_app_icon(icon);
+                }
                 // Built before `py.detach` below (not inside its closure)
                 // specifically so this call can read `captured_waker` back
                 // and swap it onto `app.current_waker` for the pump loop's
@@ -5032,6 +5075,7 @@ impl QuiApp {
                     &title,
                     width,
                     height,
+                    &icon,
                 );
                 Err(InternalError::new_err(
                     "run_native with the `macos` feature requires building for a \
@@ -5046,11 +5090,11 @@ impl QuiApp {
                 not(feature = "macos")
             ))]
             {
-                // `app_id`/`icon_name` have no Windows analog
-                // (`RunConfig::with_app_icon` takes an `ImageSource`, not an
-                // icon-theme name, and Windows has no GTK-style
-                // application-id concept); accepted for signature parity
-                // with the `gtk` build and silently ignored here.
+                // `app_id`/`icon_name` have no Windows analog (Windows has
+                // no GTK-style application id or icon theme); accepted for
+                // signature parity with the `gtk` build and silently
+                // ignored here. `icon` is the window icon (taskbar,
+                // Alt-Tab, title bar) instead.
                 // `single_instance` is accepted and ignored too:
                 // `RunConfig::single_instance` is only ever consumed by
                 // `win::run::run` (the mutex guard and `WM_COPYDATA`
@@ -5082,6 +5126,9 @@ impl QuiApp {
                 // — mirrors the `gtk` arm's identical pairing above.
                 if let (Some(width), Some(height)) = (width, height) {
                     config = config.with_initial_size(width, height);
+                }
+                if let Some(icon) = icon {
+                    config = config.with_app_icon(icon);
                 }
                 // SAFETY: `new_with`/`pump` require constructing and
                 // stepping the runner on the same OS thread for its whole
@@ -5186,6 +5233,7 @@ impl QuiApp {
                     &title,
                     width,
                     height,
+                    &icon,
                 );
                 Err(InternalError::new_err(
                     "run_native with the `win` feature requires building for a \
