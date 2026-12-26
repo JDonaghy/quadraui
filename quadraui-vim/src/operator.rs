@@ -534,11 +534,15 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
             )
         }
         'e' | 'E' => {
+            // `:h WORD`: `end_word()` itself can FAIL (the cursor is
+            // already on the last word's last character) and still land
+            // on `pos` unmoved, but Vim only bells on that when no
+            // operator is pending (`nv_wordcmd`'s `clearopbeep` runs only
+            // for `OP_NOP`) — with one pending, `adjust_cursor` makes the
+            // motion inclusive and it applies to that one character, so
+            // `de`/`ye`/`ce` on a buffer's last character still acts
+            // instead of aborting.
             let to = motion::word_end(buf, ctx, pos, count, c == 'E');
-            if to == pos {
-                engine.command_failed = true;
-                return Vec::new();
-            }
             apply_charwise(
                 engine,
                 buf,
@@ -1409,6 +1413,32 @@ mod tests {
             buf.applied,
             vec![Edit::delete(Range::new(Pos::new(0, 0), Pos::new(0, 4)))]
         );
+    }
+
+    #[test]
+    fn de_on_the_buffers_last_character_still_deletes_it() {
+        // `:h WORD`: `end_word()` FAILs with the cursor already on the
+        // buffer's last character, but Vim's bell-on-failure only fires
+        // with no operator pending — `de` still deletes that one
+        // character instead of aborting, matching Neovim.
+        let mut buf = RecordingBuffer {
+            inner: VecBuffer::from_text("foo"),
+            applied: Vec::new(),
+        };
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        engine.move_to(Pos::new(0, 2));
+        let effects = handle_operator_motion(
+            &mut engine,
+            &mut buf,
+            &HostContext::default(),
+            &mut reg,
+            pending(Op::Delete),
+            Key::Char('e'),
+        );
+        assert_eq!(buf.inner.text(), "fo");
+        assert!(!engine.command_failed);
+        assert!(!effects.is_empty());
     }
 
     #[test]
