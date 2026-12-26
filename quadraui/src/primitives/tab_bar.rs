@@ -3738,9 +3738,13 @@ impl crate::primitive::Primitive for TabBar {
         Some(&self.id)
     }
 
-    /// Every tab label's width side by side, three rows tall (top border,
-    /// labels, bottom border) — what a container sizing this bar to its
-    /// content gives it.
+    /// Every tab label's width side by side; the height is the strip's own
+    /// natural height on the backend that is laying it out — one text row
+    /// on a cell grid ([`cell_paint::paint`] only ever fills `area.y`, with
+    /// no separate border row), three rows (top border, labels, bottom
+    /// border) on a pixel backend. Same TUI-vs-pixel-backend discriminator
+    /// [`Self::primitive_layout`] uses, so a container sizing this bar to
+    /// its content never disagrees with what the rasteriser then paints.
     fn measure(
         &self,
         ctx: &crate::primitive::LayoutCtx,
@@ -3752,7 +3756,12 @@ impl crate::primitive::Primitive for TabBar {
             .iter()
             .map(|tab| tab.label.chars().count() as f32 * ctx.char_width.max(1.0))
             .sum::<f32>();
-        crate::NaturalSize::new(Some(width), Some(3.0 * ctx.line_height.max(1.0)))
+        let rows = if matches!(ctx.units(), crate::primitive::Units::Cells) {
+            1.0
+        } else {
+            3.0
+        };
+        crate::NaturalSize::new(Some(width), Some(rows * ctx.line_height.max(1.0)))
     }
 
     /// Round-trips through [`crate::frame::OwnedContent::TabBar`], so a
@@ -5846,6 +5855,7 @@ mod hit_test_diff_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::primitive::Primitive;
 
     #[test]
     fn tab_bar_roundtrip_serde() {
@@ -6726,6 +6736,43 @@ mod tests {
         // `None`, not a hard error — the additive-knob contract.
         let legacy: TabChrome = serde_json::from_str(r#"{"active_frame":"None"}"#).unwrap();
         assert_eq!(legacy.focused_index, None);
+    }
+
+    // ── Measure matches what the backend actually paints ────────────────
+
+    #[test]
+    fn measure_on_a_cell_grid_is_one_text_row() {
+        let bar = TabBar {
+            id: WidgetId::new("tabbar:measure"),
+            tabs: vec![TabItem {
+                label: "a".to_string(),
+                is_active: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ctx = crate::primitive::LayoutCtx::new(1.0, 1.0, false);
+        let size = Primitive::measure(&bar, &ctx, crate::primitive::Size::new(40.0, 10.0));
+        // `cell_paint::paint` only ever fills `area.y` — one row — so a
+        // content-sized strip must measure one text row, not a bordered
+        // widget's three.
+        assert_eq!(size.height, Some(1.0));
+    }
+
+    #[test]
+    fn measure_on_a_pixel_backend_reserves_border_rows() {
+        let bar = TabBar {
+            id: WidgetId::new("tabbar:measure-pixel"),
+            tabs: vec![TabItem {
+                label: "a".to_string(),
+                is_active: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ctx = crate::primitive::LayoutCtx::new(22.0, 8.0, false);
+        let size = Primitive::measure(&bar, &ctx, crate::primitive::Size::new(400.0, 100.0));
+        assert_eq!(size.height, Some(3.0 * 22.0));
     }
 }
 
