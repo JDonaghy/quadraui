@@ -209,6 +209,17 @@ pub enum HitDetail {
     /// own sub-regions in [`DynWidget::handle`], which
     /// [`crate::engine::InteractionEngine::handle`] routes the event to.
     WidgetBody,
+    /// The pointer is over the item sub-part `part` of a
+    /// [`crate::layout::LeafDescriptor::Widget`] — a toolbar button's own
+    /// id, say, as the widget's
+    /// [`quadraui::interactive::Interactive::sub_region_id`] names it.
+    /// Reported only on the synthesized `MouseEntered`/`MouseLeft` hover
+    /// pair, so moving from one item to the next within the same widget
+    /// is a hover change; clicks still carry [`Self::WidgetBody`]. A point
+    /// on the widget that is over no named item stays [`Self::WidgetBody`].
+    WidgetPart {
+        part: WidgetId,
+    },
     /// Landed inside a [`crate::layout::LayoutNode::Scroll`]'s viewport but
     /// on no more specific descendant hit — e.g. empty space between
     /// stacked content items. Carries no sub-region detail, mirroring

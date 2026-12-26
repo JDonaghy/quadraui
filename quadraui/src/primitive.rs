@@ -1369,6 +1369,32 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
     /// [`Interactive::sub_region_name`].
     fn sub_region_name(&self, sub: crate::interactive::SubTarget) -> Option<&'static str>;
 
+    /// The item id sub-part `sub` of `layout` stands for — see
+    /// [`Interactive::sub_region_id`]. `None` when `layout` isn't this
+    /// widget's own layout type. Defaulted for the same reason as
+    /// [`Self::caret_rect`]; the blanket impl always overrides it.
+    fn sub_region_id(
+        &self,
+        layout: &dyn PrimitiveLayout,
+        sub: crate::interactive::SubTarget,
+    ) -> Option<WidgetId> {
+        let _ = (layout, sub);
+        None
+    }
+
+    /// The hover tooltip of sub-part `sub` of `layout` — see
+    /// [`Interactive::sub_region_tooltip`]. `None` when `layout` isn't
+    /// this widget's own layout type. Defaulted for the same reason as
+    /// [`Self::caret_rect`]; the blanket impl always overrides it.
+    fn sub_region_tooltip(
+        &self,
+        layout: &dyn PrimitiveLayout,
+        sub: crate::interactive::SubTarget,
+    ) -> Option<String> {
+        let _ = (layout, sub);
+        None
+    }
+
     /// A fresh, default-valued interaction state for this widget — the
     /// type-erased counterpart of [`Interactive::State::default`].
     fn new_state(&self) -> Box<dyn std::any::Any>;
@@ -1566,6 +1592,22 @@ where
 
     fn sub_region_name(&self, sub: crate::interactive::SubTarget) -> Option<&'static str> {
         Interactive::sub_region_name(self, sub)
+    }
+
+    fn sub_region_id(
+        &self,
+        layout: &dyn PrimitiveLayout,
+        sub: crate::interactive::SubTarget,
+    ) -> Option<WidgetId> {
+        Interactive::sub_region_id(self, layout.downcast_ref::<W::Layout>()?, sub)
+    }
+
+    fn sub_region_tooltip(
+        &self,
+        layout: &dyn PrimitiveLayout,
+        sub: crate::interactive::SubTarget,
+    ) -> Option<String> {
+        Interactive::sub_region_tooltip(self, layout.downcast_ref::<W::Layout>()?, sub)
     }
 
     fn hover_on_sub_regions_only(&self) -> bool {
@@ -1823,6 +1865,22 @@ macro_rules! forward_interactive_to_widget {
 
         fn sub_region_name(&self, sub: crate::interactive::SubTarget) -> Option<&'static str> {
             self.widget.sub_region_name(sub)
+        }
+
+        fn sub_region_id(
+            &self,
+            layout: &W::Layout,
+            sub: crate::interactive::SubTarget,
+        ) -> Option<WidgetId> {
+            self.widget.sub_region_id(layout, sub)
+        }
+
+        fn sub_region_tooltip(
+            &self,
+            layout: &W::Layout,
+            sub: crate::interactive::SubTarget,
+        ) -> Option<String> {
+            self.widget.sub_region_tooltip(layout, sub)
         }
 
         fn popups(&self, state: &W::State, layout: &W::Layout) -> Vec<crate::popup::Popup> {
