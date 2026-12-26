@@ -3733,6 +3733,42 @@ impl crate::interactive::Interactive for DataTable {
         out
     }
 
+    /// [`Self::bordered`] already reserves a margin for the default
+    /// [`crate::interactive::FocusIndicator::Bounds`] ring to land in, so
+    /// a bordered table keeps it unchanged. An unbordered one narrows the
+    /// ring to the selected row's own bounds instead — framing the whole
+    /// rect would otherwise put border glyphs directly on the header and
+    /// first column, since no margin was reserved for them. A body row
+    /// is exactly one unit tall on a cell grid, so
+    /// [`crate::tui::draw_focus_ring`] underlines it rather than boxing
+    /// it, leaving every glyph — including the header — alone.
+    ///
+    /// [`crate::interactive::FocusIndicator::Own`] — no host ring — when
+    /// nothing is selected or the selection has scrolled out of view,
+    /// rather than falling back to `Bounds` and reintroducing the same
+    /// overwrite.
+    fn focus_ring(&self, layout: &Self::Layout) -> crate::interactive::FocusIndicator {
+        if self.bordered {
+            return crate::interactive::FocusIndicator::Bounds;
+        }
+        let live = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
+            let state = state.and_then(|s| s.downcast_ref::<DataTableState>());
+            match self.live(state) {
+                std::borrow::Cow::Owned(live) => Some(live),
+                std::borrow::Cow::Borrowed(_) => None,
+            }
+        });
+        let live = live.as_ref().unwrap_or(self);
+        live.selected_idx
+            .and_then(|idx| {
+                self.sub_regions(layout)
+                    .into_iter()
+                    .find(|(_, sub)| *sub == DataTableSubPart::Row(idx).sub_target())
+            })
+            .map(|(rect, _)| crate::interactive::FocusIndicator::At(rect))
+            .unwrap_or(crate::interactive::FocusIndicator::Own)
+    }
+
     fn handle(
         &self,
         state: &mut DataTableState,
