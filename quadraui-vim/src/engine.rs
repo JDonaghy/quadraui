@@ -650,6 +650,19 @@ pub struct VimEngine {
     /// [`KeyOutcome::Pending`] once dispatch leaves something still
     /// waiting on its next key.
     pub(crate) last_outcome: KeyOutcome,
+    /// This engine's own idea of which document its buffer currently is —
+    /// set by [`Self::set_document_id`]. `None` is a host with only one
+    /// document, or one that hasn't told this engine anything yet.
+    ///
+    /// A host that opens more than one file through the same engine (a
+    /// jump across files keeps the same engine driving the view, only the
+    /// buffer/document under it changes — `quadraui_editor::view::Editor`'s
+    /// own `handle_jump`) calls [`Self::set_document_id`] every time that
+    /// buffer swap happens, so a global mark (`m{A-Z}`) or jump-list entry
+    /// recorded while *this* value held one document's id can be told
+    /// apart, later, from one recorded while it held a different one —
+    /// see [`crate::marks`]'s own module doc.
+    pub(crate) document_id: Option<String>,
 }
 
 /// A Normal-mode command prefix waiting for the key that completes it.
@@ -821,6 +834,7 @@ impl VimEngine {
             replay_expansions: 0,
             normal_key_log: Vec::new(),
             last_outcome: KeyOutcome::Consumed,
+            document_id: None,
         }
     }
 
@@ -880,6 +894,7 @@ impl VimEngine {
             replay_expansions: 0,
             normal_key_log: Vec::new(),
             last_outcome: KeyOutcome::Consumed,
+            document_id: None,
         }
     }
 
@@ -926,6 +941,112 @@ impl VimEngine {
     /// its own value on every call.
     pub fn set_scroll_top(&mut self, scroll_top: usize) {
         self.scroll_top = scroll_top;
+    }
+
+    /// This engine's own idea of which document its buffer currently is —
+    /// `None` for a host with only one document, or one that hasn't called
+    /// [`Self::set_document_id`] yet.
+    pub fn document_id(&self) -> Option<&str> {
+        self.document_id.as_deref()
+    }
+
+    /// Tells this engine which document its buffer now is — a host that
+    /// drives more than one document through the same engine (a cross-file
+    /// jump keeps the same engine, only the document under it changes)
+    /// calls this every time that happens, so a global mark (`m{A-Z}`) or
+    /// jump-list entry recorded afterward is tagged with the right
+    /// document, and one recorded under a *previous* `id` reads back as
+    /// naming a different document than the current one — see
+    /// [`crate::marks`]'s own module doc and [`Self::jump_to_mark`].
+    pub fn set_document_id(&mut self, id: Option<String>) {
+        self.document_id = id;
+    }
+
+    /// The count typed so far in Normal mode (`3` before `dw`, say),
+    /// still waiting for the rest of the command — `None` once the key
+    /// that completes (or abandons) it has run. A host showing Vim's own
+    /// `'showcmd'` reads this alongside [`Self::pending_keys`].
+    pub fn pending_count(&self) -> Option<usize> {
+        self.pending_count
+    }
+
+    /// `"{name}` typed in Normal mode, still waiting for the command that
+    /// reads/writes it (an operator, `x`/`X`/`D`/`Y`, `p`/`P`/`gp`/`gP`) —
+    /// `None` once that command has run (or once an unrelated key dropped
+    /// it). Part of Vim's own `'showcmd'` display alongside
+    /// [`Self::pending_keys`].
+    pub fn pending_register(&self) -> Option<char> {
+        self.pending_register
+    }
+
+    /// The keys dispatched since the current Normal-mode command attempt
+    /// began (Vim's own `'showcmd'`: the partial chord a host shows while
+    /// waiting for more input, e.g. `2d` mid-`2dw`) — check
+    /// [`Self::has_pending_normal_input`] first, since this is left exactly
+    /// as the most recently *completed* attempt's own keys until a fresh
+    /// one starts, same as [`Self::last_key_outcome`].
+    pub fn pending_keys(&self) -> &[(Key, Modifiers)] {
+        &self.normal_key_log
+    }
+
+    /// The register a `q{reg}` recording in progress is capturing into —
+    /// uppercase when it's appending (`q{A-Z}`) rather than overwriting,
+    /// the same spelling a host's own "recording @a"/"recording @A"
+    /// indicator (Vim's own) would show. `None` outside a recording.
+    pub fn recording_register(&self) -> Option<char> {
+        self.recording.as_ref().map(macros::Recording::display_name)
+    }
+
+    /// The pattern [`Self::handle_key`]/[`Self::submit_search`] last
+    /// searched for (`/`, `?`, `*`, `#`, `g*`, `g#`) — what `n`/`N` repeat,
+    /// and what a host highlighting every match of the last search reads.
+    /// Empty when no search has run yet.
+    pub fn last_search_pattern(&self) -> &str {
+        &self.last_search_pattern
+    }
+
+    /// The direction [`Self::last_search_pattern`] was last searched in —
+    /// `true` for `/`/`*`/`g*`, `false` for `?`/`#`/`g#`. `n` repeats this
+    /// direction, `N` reverses it.
+    pub fn last_search_forward(&self) -> bool {
+        self.last_search_forward
+    }
+
+    /// Whether `.` has a recorded change to repeat yet — `false` until the
+    /// first buffer-changing command (or Insert/Replace session) completes.
+    pub fn has_last_change(&self) -> bool {
+        self.last_change.is_some()
+    }
+
+    /// Every named mark (`a`-`z`/`A`-`Z`) this engine currently holds, each
+    /// with its position and the document it was set in (`None` for one
+    /// set before [`Self::set_document_id`] was ever called, or by a host
+    /// with only one document) — for a host's own `:marks`-style display.
+    pub fn marks(&self) -> impl Iterator<Item = (char, Pos, Option<&str>)> + '_ {
+        self.marks.named_entries()
+    }
+
+    /// `name`'s current position, if it's set — any mark this engine
+    /// resolves (`a`-`z`/`A`-`Z`, the automatic marks, the pcmark, `^`),
+    /// but not the document a global mark may carry; read
+    /// [`Self::marks`] for that.
+    pub fn mark(&self, name: char) -> Option<Pos> {
+        self.resolve_mark(name)
+    }
+
+    /// The persistent jump list `Ctrl-O`/`Ctrl-I` walk, oldest first, each
+    /// entry with the document it was recorded in (`None` the same way
+    /// [`Self::marks`]'s own documents can be) — for a host's own
+    /// jump-list display. [`Self::jump_list_index`] is the index into this
+    /// slice the next `Ctrl-O` lands before and the next `Ctrl-I` lands
+    /// after.
+    pub fn jump_list(&self) -> &[(Pos, Option<String>)] {
+        self.marks.jump_list_entries()
+    }
+
+    /// See [`Self::jump_list`].
+    pub fn jump_list_index(&self) -> usize {
+        self.marks.jump_list_index()
     }
 
     /// `name`'s current content in this engine's own default register
@@ -1899,7 +2020,8 @@ impl VimEngine {
                     return Vec::new();
                 }
                 if let Key::Char(name) = key {
-                    self.marks.set(name, self.primary_pos());
+                    self.marks
+                        .set(name, self.primary_pos(), self.document_id.clone());
                 }
                 return Vec::new();
             }
@@ -2109,7 +2231,7 @@ impl VimEngine {
                 };
                 match to {
                     Some(to) => {
-                        self.marks.record_jump(pos, to.line);
+                        self.record_jump(pos, to.line);
                         if explicit_count.is_some() {
                             let want = self.curswant(buf, ctx);
                             self.line_jump_to(ctx, to, want);
@@ -2124,14 +2246,14 @@ impl VimEngine {
             }
             Key::Char(c @ ('(' | ')')) => match motion::sentence(buf, pos, count, c == ')') {
                 Some(to) => {
-                    self.marks.record_jump(pos, to.line);
+                    self.record_jump(pos, to.line);
                     self.move_to(to);
                 }
                 None => self.command_failed = true,
             },
             Key::Char(c @ ('{' | '}')) => match motion::paragraph(buf, pos, count, c == '}') {
                 Some(to) => {
-                    self.marks.record_jump(pos, to.line);
+                    self.record_jump(pos, to.line);
                     self.move_to(to);
                 }
                 None => self.command_failed = true,
@@ -2139,7 +2261,7 @@ impl VimEngine {
             Key::Char('G') => {
                 let want = self.curswant(buf, ctx);
                 let to = motion::goto_line(buf, ctx, explicit_count, true, want);
-                self.marks.record_jump(pos, to.line);
+                self.record_jump(pos, to.line);
                 self.line_jump_to(ctx, to, want);
             }
             Key::Char('g') => self.pending = Pending::G(explicit_count, named_register),
@@ -2332,7 +2454,7 @@ impl VimEngine {
             Key::Char('g') => {
                 let want = self.curswant(buf, ctx);
                 let to = motion::goto_line(buf, ctx, count, false, want);
-                self.marks.record_jump(pos, to.line);
+                self.record_jump(pos, to.line);
                 self.line_jump_to(ctx, to, want);
             }
             Key::Char(c @ ('e' | 'E')) => {
@@ -2678,7 +2800,7 @@ impl VimEngine {
     pub(crate) fn motion_h<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
         let target = scroll::screen_top_target(buf, ctx, self.scroll_top, count);
         let want = self.curswant(buf, ctx);
-        self.marks.record_jump(self.primary_pos(), target);
+        self.record_jump(self.primary_pos(), target);
         let to = motion::line_jump(buf, ctx, target, want);
         self.line_jump_to(ctx, to, want);
     }
@@ -2689,7 +2811,7 @@ impl VimEngine {
     pub(crate) fn motion_m<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext) {
         let target = scroll::middle_visible_line(buf, ctx, self.scroll_top);
         let want = self.curswant(buf, ctx);
-        self.marks.record_jump(self.primary_pos(), target);
+        self.record_jump(self.primary_pos(), target);
         let to = motion::line_jump(buf, ctx, target, want);
         self.line_jump_to(ctx, to, want);
     }
@@ -2698,7 +2820,7 @@ impl VimEngine {
     pub(crate) fn motion_l<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, count: usize) {
         let target = scroll::screen_bottom_target(buf, ctx, self.scroll_top, count);
         let want = self.curswant(buf, ctx);
-        self.marks.record_jump(self.primary_pos(), target);
+        self.record_jump(self.primary_pos(), target);
         let to = motion::line_jump(buf, ctx, target, want);
         self.line_jump_to(ctx, to, want);
     }
@@ -2765,25 +2887,51 @@ impl VimEngine {
         self.move_to(Pos::new(pos.line, pos.col.min(max_col)));
     }
 
+    /// [`MarkTable::record_jump`] with this engine's own [`Self::document_id`]
+    /// as the position's document — every in-buffer motion that pushes a
+    /// jump-list entry (`G`, `%`, `(`/`)`, `{`/`}`, `gg`, `H`/`M`/`L`, …) is
+    /// leaving *this* engine's current document, so that's always the id
+    /// `from` is tagged with.
+    pub(crate) fn record_jump(&mut self, from: Pos, dest_line: usize) {
+        self.marks
+            .record_jump(from, dest_line, self.document_id.clone());
+    }
+
     /// `` `{name} ``/`'{name}`: jumps to the mark `name` names, linewise
     /// (onto its line's first non-blank) unless `exact`. A no-op when
     /// `name` names nothing (`:h 'z`'s "mark not set" — this crate reports
-    /// it by simply not moving, rather than an error effect). `name`
-    /// uppercase also returns [`Effect::Jump`], since an uppercase mark
-    /// may have been set in a document other than the one open now —
-    /// [`VimEngine`] itself only ever resolves it against its own buffer,
-    /// the same way a lowercase mark does, but a host tracking more than
-    /// one document gets the chance to override that with its own
-    /// cross-document mark store.
+    /// it by simply not moving, rather than an error effect).
+    ///
+    /// `name` uppercase and recorded in a document other than
+    /// [`Self::document_id`]'s current value doesn't move the cursor at
+    /// all: it records a jump-list entry for leaving the current document
+    /// at `pos`, then returns [`Effect::Jump`] naming the mark's own
+    /// document for the host to switch to — `buf` has nothing to clamp
+    /// the target against, since it's a different document's buffer.
+    /// Every other case (a lowercase mark, or an uppercase one recorded in
+    /// the document still open) moves the cursor locally the same way a
+    /// motion does; an uppercase mark still returns [`Effect::Jump`] even
+    /// then (naming the current document), since a host may want to react
+    /// to an explicit global-mark jump regardless of whether it crossed a
+    /// file.
     pub(crate) fn jump_to_mark<B: TextBuffer>(
         &mut self,
         buf: &B,
         name: char,
         exact: bool,
     ) -> Vec<Effect> {
-        let Some(target) = self.resolve_mark(name) else {
+        let Some((target, mark_doc)) = self.resolve_mark_with_doc(name) else {
             return Vec::new();
         };
+        let pos = self.primary_pos();
+        if name.is_ascii_uppercase() && mark_doc != self.document_id {
+            self.marks
+                .record_cross_file_jump(pos, self.document_id.clone());
+            return vec![Effect::Jump {
+                file: mark_doc,
+                pos: target,
+            }];
+        }
         let dest = if exact {
             target
         } else {
@@ -2791,8 +2939,7 @@ impl VimEngine {
             motion::first_non_blank(buf, line)
         };
         let dest = self.clamp_to_buffer(buf, dest);
-        let pos = self.primary_pos();
-        self.marks.record_jump(pos, dest.line);
+        self.record_jump(pos, dest.line);
         self.move_to(dest);
         if name.is_ascii_uppercase() {
             vec![Effect::Jump {
@@ -2807,12 +2954,21 @@ impl VimEngine {
     /// Resolves any mark name a motion can jump to: every name
     /// [`MarkTable::get`] owns, plus `^` — [`Self::last_insert_left_pos`],
     /// which this engine already tracks for `gi` and so doesn't duplicate
-    /// into [`MarkTable`].
+    /// into [`MarkTable`]. Drops the document a named mark may carry — a
+    /// caller that needs to tell a same-document mark apart from a
+    /// cross-file one reads [`Self::resolve_mark_with_doc`] instead.
     pub(crate) fn resolve_mark(&self, name: char) -> Option<Pos> {
+        self.resolve_mark_with_doc(name).map(|(pos, _)| pos)
+    }
+
+    /// Like [`Self::resolve_mark`], but also returns the document identity
+    /// recorded alongside a named mark (`a`-`z`/`A`-`Z`) — `None` for `^`
+    /// and every mark [`MarkTable`] itself never tags with a document.
+    pub(crate) fn resolve_mark_with_doc(&self, name: char) -> Option<(Pos, Option<String>)> {
         if name == '^' {
-            return self.last_insert_left_pos;
+            return self.last_insert_left_pos.map(|pos| (pos, None));
         }
-        self.marks.get(name)
+        self.marks.get_with_doc(name)
     }
 
     /// Clamps `pos` into `buf`'s current bounds — a mark/jump-list/
@@ -2829,7 +2985,12 @@ impl VimEngine {
     /// `Ctrl-O` (`forward == false`) / `Ctrl-I` (`forward == true`),
     /// repeated `count` times — stops early once the jump list has
     /// nothing further in that direction, same as Vim's own "already at
-    /// oldest/newest" behaviour.
+    /// oldest/newest" behaviour, or once an entry names a document other
+    /// than [`Self::document_id`]'s current value: that one returns
+    /// [`Effect::Jump`] for the host to switch documents, and any further
+    /// repeats of the same `Ctrl-O`/`Ctrl-I` are left for the next key —
+    /// this engine's own jump list has nothing further to walk until the
+    /// host's switch actually lands and a later key re-enters here.
     fn jump_list_navigate<B: TextBuffer>(
         &mut self,
         buf: &B,
@@ -2841,10 +3002,13 @@ impl VimEngine {
             let target = if forward {
                 self.marks.jump_forward()
             } else {
-                self.marks.jump_back(current)
+                self.marks.jump_back(current, self.document_id.clone())
             };
             match target {
-                Some(to) => self.move_to(self.clamp_to_buffer(buf, to)),
+                Some((to, doc)) if doc == self.document_id => {
+                    self.move_to(self.clamp_to_buffer(buf, to));
+                }
+                Some((to, doc)) => return vec![Effect::Jump { file: doc, pos: to }],
                 None => break,
             }
         }
@@ -2904,6 +3068,158 @@ mod tests {
         assert_eq!(
             engine.register('"'),
             Some(("hello world\n".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn pending_count_and_keys_report_a_mid_chord_count_and_operator() {
+        let mut buf = VecBuffer::from_text("hello world");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        assert_eq!(engine.pending_count(), None);
+        assert!(engine.pending_keys().is_empty());
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('2'));
+        assert_eq!(engine.pending_count(), Some(2));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        assert_eq!(
+            engine.pending_keys(),
+            &[
+                (Key::Char('2'), Modifiers::default()),
+                (Key::Char('d'), Modifiers::default()),
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_register_reports_a_named_register_still_waiting_on_its_command() {
+        let mut buf = VecBuffer::from_text("hello world");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('"'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        assert_eq!(engine.pending_register(), Some('a'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('y'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('y'));
+        assert_eq!(engine.pending_register(), None);
+        assert_eq!(
+            engine.register('a'),
+            Some(("hello world\n".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn recording_register_reports_the_in_progress_macro_name() {
+        let mut buf = VecBuffer::from_text("hello");
+        let ctx = HostContext::default();
+        let mut reg = register::EngineRegisters::default();
+        let mut engine = VimEngine::new();
+        assert_eq!(engine.recording_register(), None);
+
+        engine.handle_key_mod_with_registers(
+            &mut buf,
+            &ctx,
+            &mut reg,
+            Key::Char('q'),
+            Modifiers::default(),
+        );
+        engine.handle_key_mod_with_registers(
+            &mut buf,
+            &ctx,
+            &mut reg,
+            Key::Char('A'),
+            Modifiers::default(),
+        );
+        assert_eq!(engine.recording_register(), Some('A'));
+
+        engine.handle_key_mod_with_registers(
+            &mut buf,
+            &ctx,
+            &mut reg,
+            Key::Char('l'),
+            Modifiers::default(),
+        );
+        engine.handle_key_mod_with_registers(
+            &mut buf,
+            &ctx,
+            &mut reg,
+            Key::Char('q'),
+            Modifiers::default(),
+        );
+        assert_eq!(engine.recording_register(), None);
+    }
+
+    #[test]
+    fn last_search_accessors_report_the_pattern_and_direction() {
+        let mut buf = VecBuffer::from_text("foo bar foo");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        assert_eq!(engine.last_search_pattern(), "");
+
+        engine.submit_search(&mut buf, &ctx, "bar", true, 1);
+        assert_eq!(engine.last_search_pattern(), "bar");
+        assert!(engine.last_search_forward());
+
+        engine.submit_search(&mut buf, &ctx, "foo", false, 1);
+        assert_eq!(engine.last_search_pattern(), "foo");
+        assert!(!engine.last_search_forward());
+    }
+
+    #[test]
+    fn has_last_change_becomes_true_once_a_change_completes() {
+        let mut buf = VecBuffer::from_text("hello world");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        assert!(!engine.has_last_change());
+        engine.handle_key(&mut buf, &ctx, Key::Char('x'));
+        assert!(engine.has_last_change());
+    }
+
+    #[test]
+    fn marks_accessor_lists_every_named_mark_with_its_document() {
+        let mut buf = VecBuffer::from_text("a\nb\nc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_document_id(Some("doc-1".to_string()));
+        engine.handle_key(&mut buf, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        assert_eq!(engine.mark('a'), Some(Pos::new(0, 0)));
+        let entries: Vec<_> = engine.marks().collect();
+        assert_eq!(entries, vec![('a', Pos::new(0, 0), Some("doc-1"))]);
+    }
+
+    #[test]
+    fn jump_list_accessor_reports_entries_and_the_current_index() {
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        assert!(engine.jump_list().is_empty());
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('G'));
+        assert_eq!(engine.jump_list(), &[(Pos::new(0, 0), None)]);
+        assert_eq!(engine.jump_list_index(), 1);
+    }
+
+    #[test]
+    fn a_global_mark_set_in_one_document_jumps_across_to_another() {
+        let mut buf = VecBuffer::from_text("a\nb\nc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_document_id(Some("doc-1".to_string()));
+        engine.handle_key(&mut buf, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('A'));
+
+        // The host now shows a different document through the same engine
+        // (a view's own document swap, keeping its keymap/engine alive).
+        engine.set_document_id(Some("doc-2".to_string()));
+        engine.handle_key(&mut buf, &ctx, Key::Char('`'));
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('A'));
+        assert_eq!(
+            effects,
+            vec![Effect::Jump {
+                file: Some("doc-1".to_string()),
+                pos: Pos::new(0, 0),
+            }]
         );
     }
 

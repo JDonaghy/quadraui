@@ -14,6 +14,20 @@
 //! crate's Normal mode doesn't yet enter Visual mode
 //! (`Mode::Visual(_) => Vec::new()` in
 //! [`VimEngine::handle_key_mod_with_registers`](crate::VimEngine::handle_key_mod_with_registers)).
+//!
+//! A named mark (`a`-`z`/`A`-`Z`) and every jump-list entry carry the
+//! document identity ([`VimEngine::document_id`](crate::VimEngine::document_id))
+//! that was current when they were set, alongside their [`Pos`] — a global
+//! mark (`A`-`Z`) or a jump-list entry recorded while a *different*
+//! document was open than the one open now names a document other than
+//! the current one, which [`VimEngine::jump_to_mark`](crate::VimEngine::jump_to_mark)/
+//! [`VimEngine::jump_list_navigate`] read back to decide between moving the
+//! cursor locally and asking the host to switch documents first
+//! ([`quadraui_text::Effect::Jump`]'s own `file` field). A lowercase mark's
+//! document is tracked the same way for symmetry, even though Vim's own
+//! lowercase marks never name another file in practice: the host's engine
+//! never switches documents mid-lowercase-mark-name on its own.
+//!
 //! Every stored position shifts as edits happen through [`ShiftPos`], the
 //! one position-shifting algorithm in this crate (mirroring
 //! `quadraui-editor`'s own `Document::MarkSet::notify_edit`, which shifts
@@ -122,8 +136,10 @@ fn shift_pos_for_delete(pos: Pos, range: Range) -> Pos {
 /// [`VimEngine`]: crate::VimEngine
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct MarkTable {
-    /// `m{a-z}`/`m{A-Z}`.
-    named: HashMap<char, Pos>,
+    /// `m{a-z}`/`m{A-Z}`, each with the document identity
+    /// ([`VimEngine::document_id`](crate::VimEngine::document_id)) that was
+    /// current when it was set — see this module's own doc comment.
+    named: HashMap<char, (Pos, Option<String>)>,
     /// `` `. ``/`'.`: the position of the last change.
     change_mark: Option<Pos>,
     /// `` `[ ``/`'[`: the start of the last changed or yanked text.
@@ -138,8 +154,10 @@ pub(crate) struct MarkTable {
     /// recent jump, toggled by every further jump (including a jump to
     /// this very mark: `:h ''`).
     last_jump_pos: Option<Pos>,
-    /// The persistent jump list `Ctrl-O`/`Ctrl-I` walk, oldest first.
-    jump_list: Vec<Pos>,
+    /// The persistent jump list `Ctrl-O`/`Ctrl-I` walk, oldest first, each
+    /// entry carrying the document identity that was current when it was
+    /// recorded — see this module's own doc comment.
+    jump_list: Vec<(Pos, Option<String>)>,
     /// Index into [`Self::jump_list`] the next `Ctrl-O` lands before and
     /// the next `Ctrl-I` lands after; equal to `jump_list.len()` at the
     /// "live" end (no backward navigation done yet).
@@ -161,8 +179,10 @@ const MAX_LIST_LEN: usize = 100;
 
 /// Pushes `entry` onto `list`, dropping its oldest entry once that would
 /// put it over [`MAX_LIST_LEN`] — the cap both [`MarkTable::append_jump_entry`]
-/// and [`MarkTable::jump_back`]'s live-end push share.
-fn push_capped(list: &mut Vec<Pos>, entry: Pos) {
+/// and [`MarkTable::jump_back`]'s live-end push share. Generic over the
+/// jump list's `(Pos, Option<String>)` entries and the change list's bare
+/// `Pos` ones.
+fn push_capped<T>(list: &mut Vec<T>, entry: T) {
     list.push(entry);
     if list.len() > MAX_LIST_LEN {
         list.remove(0);
@@ -178,12 +198,13 @@ impl MarkTable {
         }
     }
 
-    /// `m{name}`: records the current cursor position under `name`. Only
-    /// `a`-`z`/`A`-`Z` are valid mark names (`:h mark-motions`); any other
-    /// character is ignored.
-    pub(crate) fn set(&mut self, name: char, pos: Pos) {
+    /// `m{name}`: records the current cursor position under `name`, tagged
+    /// with `doc` (the document it was recorded in — see this module's own
+    /// doc comment). Only `a`-`z`/`A`-`Z` are valid mark names
+    /// (`:h mark-motions`); any other character is ignored.
+    pub(crate) fn set(&mut self, name: char, pos: Pos, doc: Option<String>) {
         if name.is_ascii_alphabetic() {
-            self.named.insert(name, pos);
+            self.named.insert(name, (pos, doc));
         }
     }
 
@@ -193,35 +214,66 @@ impl MarkTable {
     /// position) isn't resolved here — [`crate::VimEngine`] already tracks
     /// it as `last_insert_left_pos`, so a caller reads that directly
     /// instead of this table growing a second copy of the same state.
+    ///
+    /// Drops a named mark's own document — a caller that needs to tell a
+    /// same-document mark apart from a cross-file one (`` `A ``/`'A`) reads
+    /// [`Self::get_with_doc`] instead.
     pub(crate) fn get(&self, name: char) -> Option<Pos> {
+        self.get_with_doc(name).map(|(pos, _)| pos)
+    }
+
+    /// Like [`Self::get`], but also returns the document identity recorded
+    /// alongside a named mark (`a`-`z`/`A`-`Z`) — `None` for every other
+    /// mark name, which this table never tags with a document.
+    pub(crate) fn get_with_doc(&self, name: char) -> Option<(Pos, Option<String>)> {
         match name {
-            'a'..='z' | 'A'..='Z' => self.named.get(&name).copied(),
-            '.' => self.change_mark,
-            '[' => self.bracket_open,
-            ']' => self.bracket_close,
-            '<' => self.visual_start,
-            '>' => self.visual_end,
-            '`' | '\'' => self.last_jump_pos,
+            'a'..='z' | 'A'..='Z' => self.named.get(&name).cloned(),
+            '.' => self.change_mark.map(|p| (p, None)),
+            '[' => self.bracket_open.map(|p| (p, None)),
+            ']' => self.bracket_close.map(|p| (p, None)),
+            '<' => self.visual_start.map(|p| (p, None)),
+            '>' => self.visual_end.map(|p| (p, None)),
+            '`' | '\'' => self.last_jump_pos.map(|p| (p, None)),
             _ => None,
         }
     }
 
-    /// Records that a jump is about to move the cursor from `from` to a
-    /// position on `dest_line`: unconditionally toggles the pcmark to
-    /// `from` (`:h ''`), and — only when the jump actually changes line,
-    /// matching real Neovim's `getjumplist()` for a same-line `` ` ``/`%`/
-    /// `(`/`)` — appends `from` to the persistent jump list.
-    pub(crate) fn record_jump(&mut self, from: Pos, dest_line: usize) {
+    /// Every named mark (`a`-`z`/`A`-`Z`) this table currently holds, with
+    /// its position and the document it was set in — for a host's own
+    /// `:marks` display (`VimEngine::marks`).
+    pub(crate) fn named_entries(&self) -> impl Iterator<Item = (char, Pos, Option<&str>)> + '_ {
+        self.named
+            .iter()
+            .map(|(&name, (pos, doc))| (name, *pos, doc.as_deref()))
+    }
+
+    /// Records that a jump is about to move the cursor from `from` (in
+    /// document `doc`) to a position on `dest_line`: unconditionally
+    /// toggles the pcmark to `from` (`:h ''`), and — only when the jump
+    /// actually changes line, matching real Neovim's `getjumplist()` for a
+    /// same-line `` ` ``/`%`/`(`/`)` — appends `from` to the persistent
+    /// jump list.
+    pub(crate) fn record_jump(&mut self, from: Pos, dest_line: usize, doc: Option<String>) {
         self.last_jump_pos = Some(from);
         if dest_line == from.line {
             return;
         }
-        self.append_jump_entry(from);
+        self.append_jump_entry((from, doc));
     }
 
-    fn append_jump_entry(&mut self, entry: Pos) {
+    /// Records that a jump is about to move the cursor from `from` (in
+    /// document `doc`) to a *different* document — unlike [`Self::record_jump`],
+    /// always toggles the pcmark and always appends a jump-list entry,
+    /// since "same line" is meaningless once the destination is a
+    /// different document's buffer.
+    pub(crate) fn record_cross_file_jump(&mut self, from: Pos, doc: Option<String>) {
+        self.last_jump_pos = Some(from);
+        self.append_jump_entry((from, doc));
+    }
+
+    fn append_jump_entry(&mut self, entry: (Pos, Option<String>)) {
         self.jump_list.truncate(self.jump_list_pos);
-        if self.jump_list.last() == Some(&entry) {
+        if self.jump_list.last().map(|(pos, _)| pos) == Some(&entry.0) {
             return;
         }
         push_capped(&mut self.jump_list, entry);
@@ -230,36 +282,53 @@ impl MarkTable {
 
     /// `Ctrl-O`: the previous entry in the jump list, or `None` when
     /// already at the oldest one (including an empty, never-seeded list).
-    pub(crate) fn jump_back(&mut self, current: Pos) -> Option<Pos> {
+    /// `current`/`current_doc` are this engine's own position and document,
+    /// pushed onto the live end of the list the first time it's walked.
+    pub(crate) fn jump_back(
+        &mut self,
+        current: Pos,
+        current_doc: Option<String>,
+    ) -> Option<(Pos, Option<String>)> {
         self.seed_startup_entry(current);
         if self.jump_list_pos == self.jump_list.len() {
             if self.jump_list.is_empty() {
                 return None;
             }
-            if self.jump_list.last() != Some(&current) {
-                push_capped(&mut self.jump_list, current);
+            if self.jump_list.last().map(|(pos, _)| pos) != Some(&current) {
+                push_capped(&mut self.jump_list, (current, current_doc));
             }
             if self.jump_list.len() < 2 {
                 return None;
             }
             self.jump_list_pos = self.jump_list.len() - 2;
-            return self.jump_list.get(self.jump_list_pos).copied();
+            return self.jump_list.get(self.jump_list_pos).cloned();
         }
         if self.jump_list_pos == 0 {
             return None;
         }
         self.jump_list_pos -= 1;
-        self.jump_list.get(self.jump_list_pos).copied()
+        self.jump_list.get(self.jump_list_pos).cloned()
     }
 
     /// `Ctrl-I`: the next entry in the jump list, or `None` when already at
     /// the newest ("live") position.
-    pub(crate) fn jump_forward(&mut self) -> Option<Pos> {
+    pub(crate) fn jump_forward(&mut self) -> Option<(Pos, Option<String>)> {
         if self.jump_list_pos + 1 >= self.jump_list.len() {
             return None;
         }
         self.jump_list_pos += 1;
-        self.jump_list.get(self.jump_list_pos).copied()
+        self.jump_list.get(self.jump_list_pos).cloned()
+    }
+
+    /// Every entry in the persistent jump list, oldest first, with the
+    /// index [`Self::jump_back`]/[`Self::jump_forward`] would read/write
+    /// next — for a host's own jump-list display (`VimEngine::jump_list`).
+    pub(crate) fn jump_list_entries(&self) -> &[(Pos, Option<String>)] {
+        &self.jump_list
+    }
+
+    pub(crate) fn jump_list_index(&self) -> usize {
+        self.jump_list_pos
     }
 
     /// Seeds the jump list with the startup position the first time
@@ -267,13 +336,16 @@ impl MarkTable {
     /// yet — but only once the cursor has actually left the startup line;
     /// a line-changing-but-not-jump-worthy motion (`j`/`k`, even `20j`)
     /// still leaves a bare `Ctrl-O` able to return to where editing began.
+    /// The startup position was always recorded before this table could
+    /// have known any document identity, so it seeds with `None` — never
+    /// itself read as a cross-file entry.
     fn seed_startup_entry(&mut self, current: Pos) {
         if !self.jump_list.is_empty() {
             return;
         }
         if let Some(start) = self.startup_pos {
             if start.line != current.line {
-                self.jump_list.push(start);
+                self.jump_list.push((start, None));
                 self.jump_list_pos = self.jump_list.len();
             }
         }
@@ -373,7 +445,7 @@ impl MarkTable {
     /// the next line then counts as removing a whole line.
     pub(crate) fn notify_edit(&mut self, edit: &Edit, lens: Option<DeleteLineLens>) {
         if let Edit::Delete { range } = edit {
-            self.named.retain(|_, pos| {
+            self.named.retain(|_, (pos, _doc)| {
                 let line = pos.line;
                 let runs_past_line = range.end.line > line;
                 let takes_rest_of_last_line = range.start.line < line
@@ -390,7 +462,7 @@ impl MarkTable {
                 !whole_line_deleted
             });
         } else {
-            for pos in self.named.values_mut() {
+            for (pos, _doc) in self.named.values_mut() {
                 *pos = edit.shift_pos(*pos);
             }
         }
@@ -408,7 +480,10 @@ impl MarkTable {
         {
             *p = edit.shift_pos(*p);
         }
-        for pos in self.jump_list.iter_mut().chain(self.change_list.iter_mut()) {
+        for (pos, _doc) in self.jump_list.iter_mut() {
+            *pos = edit.shift_pos(*pos);
+        }
+        for pos in self.change_list.iter_mut() {
             *pos = edit.shift_pos(*pos);
         }
     }
@@ -594,7 +669,7 @@ mod tests {
     #[test]
     fn mark_below_an_inserted_line_shifts_down_one_line() {
         let mut marks = MarkTable::new(pos(0, 0));
-        marks.set('a', pos(2, 1));
+        marks.set('a', pos(2, 1), None);
         marks.notify_edit(&Edit::insert(pos(0, 0), "x\n"), None);
         assert_eq!(marks.get('a'), Some(pos(3, 1)));
     }
@@ -606,7 +681,7 @@ mod tests {
         // collapses the mark, same as every other position — it does not
         // destroy it.
         let mut marks = MarkTable::new(pos(0, 0));
-        marks.set('a', pos(0, 3));
+        marks.set('a', pos(0, 3), None);
         marks.notify_edit(&Edit::delete(range((0, 1), (0, 5))), None);
         assert_eq!(marks.get('a'), Some(pos(0, 1)));
     }
@@ -618,7 +693,7 @@ mod tests {
         // automatic marks/jump-change lists, a named mark doesn't survive
         // collapsed to the deletion point.
         let mut marks = MarkTable::new(pos(0, 0));
-        marks.set('a', pos(1, 0));
+        marks.set('a', pos(1, 0), None);
         marks.notify_edit(&Edit::delete(range((1, 0), (2, 0))), None);
         assert_eq!(marks.get('a'), None);
     }
@@ -628,7 +703,7 @@ mod tests {
         // `dd` on the buffer's last line deletes from the end of the line
         // above through the end of the marked line.
         let mut marks = MarkTable::new(pos(0, 0));
-        marks.set('a', pos(1, 2));
+        marks.set('a', pos(1, 2), None);
         marks.notify_edit(
             &Edit::delete(range((0, 3), (1, 5))),
             Some(DeleteLineLens { start: 3, end: 5 }),
@@ -641,7 +716,7 @@ mod tests {
         // A charwise delete from mid-line through the end of the next line
         // joins the two in Vim; the second line's mark moves, it isn't lost.
         let mut marks = MarkTable::new(pos(0, 0));
-        marks.set('a', pos(1, 2));
+        marks.set('a', pos(1, 2), None);
         marks.notify_edit(
             &Edit::delete(range((0, 1), (1, 5))),
             Some(DeleteLineLens { start: 3, end: 5 }),
@@ -656,7 +731,7 @@ mod tests {
         // starting at column 0 but not spanning onto the next line, so the
         // mark it sits under is kept, collapsed to the line's start.
         let mut marks = MarkTable::new(pos(0, 0));
-        marks.set('a', pos(0, 2));
+        marks.set('a', pos(0, 2), None);
         marks.notify_edit(&Edit::delete(range((0, 0), (0, 4))), None);
         marks.notify_edit(&Edit::insert(pos(0, 0), "        "), None);
         assert_eq!(marks.get('a'), Some(pos(0, 8)));
@@ -668,7 +743,7 @@ mod tests {
         // the toggled-case text — a charwise delete through the middle of
         // the line, which keeps a mark anywhere on that line.
         let mut marks = MarkTable::new(pos(0, 0));
-        marks.set('a', pos(0, 0));
+        marks.set('a', pos(0, 0), None);
         marks.notify_edit(&Edit::delete(range((0, 2), (0, 3))), None);
         marks.notify_edit(&Edit::insert(pos(0, 2), "X"), None);
         assert_eq!(marks.get('a'), Some(pos(0, 0)));
@@ -677,7 +752,7 @@ mod tests {
     #[test]
     fn mark_wholly_before_an_edit_is_untouched() {
         let mut marks = MarkTable::new(pos(0, 0));
-        marks.set('a', pos(0, 0));
+        marks.set('a', pos(0, 0), None);
         marks.notify_edit(&Edit::delete(range((0, 5), (0, 8))), None);
         assert_eq!(marks.get('a'), Some(pos(0, 0)));
     }
@@ -691,7 +766,7 @@ mod tests {
     #[test]
     fn only_ascii_letters_are_settable_mark_names() {
         let mut marks = MarkTable::new(pos(0, 0));
-        marks.set('.', pos(1, 1));
+        marks.set('.', pos(1, 1), None);
         assert_eq!(marks.get('.'), None);
     }
 
@@ -708,30 +783,30 @@ mod tests {
     #[test]
     fn a_jump_toggles_the_pcmark() {
         let mut marks = MarkTable::new(pos(0, 0));
-        marks.record_jump(pos(0, 0), 2);
+        marks.record_jump(pos(0, 0), 2, None);
         assert_eq!(marks.get('\''), Some(pos(0, 0)));
-        marks.record_jump(pos(2, 0), 0);
+        marks.record_jump(pos(2, 0), 0, None);
         assert_eq!(marks.get('`'), Some(pos(2, 0)));
     }
 
     #[test]
     fn same_line_jump_updates_pcmark_but_not_the_jump_list() {
         let mut marks = MarkTable::new(pos(0, 0));
-        marks.record_jump(pos(0, 5), 0);
+        marks.record_jump(pos(0, 5), 0, None);
         assert_eq!(marks.get('\''), Some(pos(0, 5)));
-        assert_eq!(marks.jump_back(pos(0, 2)), None);
+        assert_eq!(marks.jump_back(pos(0, 2), None), None);
     }
 
     #[test]
     fn jump_back_and_forward_walk_the_list() {
         let mut marks = MarkTable::new(pos(0, 0));
-        marks.record_jump(pos(0, 0), 1);
-        marks.record_jump(pos(1, 0), 2);
-        assert_eq!(marks.jump_back(pos(2, 0)), Some(pos(1, 0)));
-        assert_eq!(marks.jump_back(pos(1, 0)), Some(pos(0, 0)));
-        assert_eq!(marks.jump_back(pos(0, 0)), None);
-        assert_eq!(marks.jump_forward(), Some(pos(1, 0)));
-        assert_eq!(marks.jump_forward(), Some(pos(2, 0)));
+        marks.record_jump(pos(0, 0), 1, None);
+        marks.record_jump(pos(1, 0), 2, None);
+        assert_eq!(marks.jump_back(pos(2, 0), None), Some((pos(1, 0), None)));
+        assert_eq!(marks.jump_back(pos(1, 0), None), Some((pos(0, 0), None)));
+        assert_eq!(marks.jump_back(pos(0, 0), None), None);
+        assert_eq!(marks.jump_forward(), Some((pos(1, 0), None)));
+        assert_eq!(marks.jump_forward(), Some((pos(2, 0), None)));
         assert_eq!(marks.jump_forward(), None);
     }
 
@@ -740,13 +815,34 @@ mod tests {
         let mut marks = MarkTable::new(pos(0, 0));
         // No real jump recorded yet, but 20 plain `j`s left the startup
         // line — `Ctrl-O` should still return to where editing began.
-        assert_eq!(marks.jump_back(pos(20, 0)), Some(pos(0, 0)));
+        assert_eq!(marks.jump_back(pos(20, 0), None), Some((pos(0, 0), None)));
     }
 
     #[test]
     fn jump_back_does_not_seed_when_still_on_the_startup_line() {
         let mut marks = MarkTable::new(pos(0, 0));
-        assert_eq!(marks.jump_back(pos(0, 5)), None);
+        assert_eq!(marks.jump_back(pos(0, 5), None), None);
+    }
+
+    #[test]
+    fn a_global_mark_carries_the_document_it_was_set_in() {
+        let mut marks = MarkTable::new(pos(0, 0));
+        marks.set('A', pos(3, 1), Some("doc-1".to_string()));
+        assert_eq!(
+            marks.get_with_doc('A'),
+            Some((pos(3, 1), Some("doc-1".to_string())))
+        );
+        assert_eq!(marks.get('A'), Some(pos(3, 1)));
+    }
+
+    #[test]
+    fn a_jump_list_entry_carries_the_document_it_was_recorded_in() {
+        let mut marks = MarkTable::new(pos(0, 0));
+        marks.record_jump(pos(0, 0), 1, Some("doc-1".to_string()));
+        assert_eq!(
+            marks.jump_list_entries(),
+            &[(pos(0, 0), Some("doc-1".to_string()))]
+        );
     }
 
     #[test]

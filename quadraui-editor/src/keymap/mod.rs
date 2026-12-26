@@ -245,6 +245,22 @@ pub trait Keymap {
     fn last_key_outcome(&self) -> quadraui_text::KeyOutcome {
         quadraui_text::KeyOutcome::Consumed
     }
+
+    /// Tells this keymap which document its buffer now is — called by
+    /// [`crate::Editor`] whenever the [`crate::View`] it drives opens a
+    /// fresh document (a new view, a runtime keymap swap) or switches to a
+    /// different one under the same view (an [`quadraui_text::Effect::Jump`]
+    /// naming another file: the view keeps its keymap, only the document
+    /// under it changes). `VimKeymap` forwards this to
+    /// [`quadraui_vim::VimEngine::set_document_id`], so a global mark
+    /// (`m{A-Z}`) or jump-list entry recorded under one id reads back,
+    /// later, as naming a different document than one recorded under a
+    /// different id — see that method's own doc comment. The default does
+    /// nothing: `VsCodeKeymap`'s grammar has no document-crossing marks or
+    /// jump list of its own to tag.
+    fn set_document_id(&mut self, id: Option<String>) {
+        let _ = id;
+    }
 }
 
 /// The [`Keymap::name`] of [`VimKeymap`], and the value `keymap.set` /
@@ -529,6 +545,10 @@ impl Keymap for VimKeymap {
 
     fn last_key_outcome(&self) -> quadraui_text::KeyOutcome {
         self.engine.last_key_outcome()
+    }
+
+    fn set_document_id(&mut self, id: Option<String>) {
+        self.engine.set_document_id(id);
     }
 }
 

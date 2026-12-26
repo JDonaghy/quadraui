@@ -253,7 +253,7 @@ pub(crate) fn step<B: TextBuffer + ?Sized>(
     // entry once per command, regardless of `count` (`:h jumplist`) — a
     // no-op when the search failed outright (`pos` never moved) or landed
     // on the same line it started from.
-    engine.marks.record_jump(original, pos.line);
+    engine.record_jump(original, pos.line);
     engine.set_primary_cursor(pos);
     engine.curswant = None;
     effects

@@ -172,9 +172,10 @@ impl Editor {
 
     /// Opens a new view onto `document`, driven by `keymap`, returning its
     /// id. `document` must already be open (from [`Self::open_document`]).
-    pub fn new_view(&mut self, document: DocumentId, keymap: Box<dyn Keymap>) -> ViewId {
+    pub fn new_view(&mut self, document: DocumentId, mut keymap: Box<dyn Keymap>) -> ViewId {
         let id = ViewId(self.next_view);
         self.next_view += 1;
+        keymap.set_document_id(Some(document_id_string(document)));
         self.views.insert(id, View::new(document, keymap));
         id
     }
@@ -368,13 +369,14 @@ impl Editor {
         &mut self,
         host: &mut dyn EditorHost,
         view: ViewId,
-        keymap: Box<dyn Keymap>,
+        mut keymap: Box<dyn Keymap>,
     ) -> Vec<Effect> {
         let Some(detach_effects) = self.views.get_mut(&view).map(|v| v.keymap.detach()) else {
             return Vec::new();
         };
         let unhandled = self.apply_effects(host, view, detach_effects);
         if let Some(v) = self.views.get_mut(&view) {
+            keymap.set_document_id(Some(document_id_string(v.document)));
             v.set_keymap(keymap);
             v.mode_label.clear();
         }
@@ -599,21 +601,44 @@ impl Editor {
         file: Option<String>,
         pos: Pos,
     ) {
-        if file.is_none() {
+        let Some(file) = file else {
             if let Some(v) = self.views.get_mut(&view_id) {
                 v.selections = Selections::cursor(pos);
             }
             return;
-        }
-        if let Some(doc_id) = host.jump(file, pos) {
+        };
+        // A document id this `Editor` minted itself (`document_id_string`,
+        // fed to every keymap by `Self::new_view`/`Self::set_keymap`/this
+        // method) resolves directly against `self.documents` — a jump that
+        // never left this `Editor`'s own open documents (`quadraui-vim`'s
+        // own cross-file global marks/jumplist) needs no host round-trip.
+        // Anything else (a real file path, `gf`-style) still goes through
+        // `host.jump`.
+        let doc_id = file
+            .parse::<u64>()
+            .ok()
+            .map(DocumentId)
+            .filter(|id| self.documents.contains_key(id))
+            .or_else(|| host.jump(Some(file), pos));
+        if let Some(doc_id) = doc_id {
             if self.documents.contains_key(&doc_id) {
                 if let Some(v) = self.views.get_mut(&view_id) {
                     v.document = doc_id;
                     v.selections = Selections::cursor(pos);
+                    v.keymap.set_document_id(Some(document_id_string(doc_id)));
                 }
             }
         }
     }
+}
+
+/// This crate's own stable identity string for `id` — what
+/// [`Keymap::set_document_id`] is fed on every view/keymap that names
+/// `id`, and what [`Editor::handle_jump`] parses back to resolve a jump
+/// that never left this `Editor`'s own documents, without a host
+/// round-trip.
+fn document_id_string(id: DocumentId) -> String {
+    id.0.to_string()
 }
 
 #[cfg(test)]
@@ -630,6 +655,54 @@ mod tests {
             ctrl: true,
             ..Modifiers::default()
         }
+    }
+
+    /// `mA` set while a view shows document 1, then `` `A `` typed once
+    /// that same view has moved on to document 2 (keeping its keymap —
+    /// `Editor::handle_jump`'s own cross-file policy for a real jump),
+    /// switches the view's document straight back to document 1: its vim
+    /// engine's own document id (fed by [`Editor::new_view`]/
+    /// [`document_id_string`]) told the global mark's document apart from
+    /// the one open when `` `A `` ran, so it reported
+    /// [`quadraui_text::Effect::Jump`] naming document 1 instead of moving
+    /// the cursor inside document 2 — and [`Editor::handle_jump`] resolved
+    /// that jump with no host configured at all, since it names a
+    /// document this `Editor` already has open itself.
+    #[test]
+    fn a_global_mark_set_in_one_document_jumps_the_same_view_back_to_it() {
+        let mut editor = Editor::new();
+        let doc1 = editor.open_document("doc one\nsecond line", UndoKind::Linear);
+        let doc2 = editor.open_document("doc two", UndoKind::Linear);
+        let view = editor.new_view(doc1, Box::new(VimKeymap::new(VimHostContext::default())));
+
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(1, 0)));
+        let mut host = NullHost;
+        editor.handle_key(&mut host, view, Key::Char('m'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('A'), Modifiers::default());
+
+        // The view moves on to document 2 under the same keymap/engine —
+        // exactly what a real `Effect::Jump` would do through
+        // `Editor::handle_jump`, reproduced directly here since nothing
+        // else in this crate yet emits one that names another open
+        // document.
+        {
+            let v = editor.views.get_mut(&view).unwrap();
+            v.document = doc2;
+            v.keymap.set_document_id(Some(document_id_string(doc2)));
+            v.selections = Selections::cursor(Pos::new(0, 3));
+        }
+
+        editor.handle_key(&mut host, view, Key::Char('`'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('A'), Modifiers::default());
+
+        assert_eq!(editor.view(view).unwrap().document(), doc1);
+        assert_eq!(
+            editor.view(view).unwrap().selections().primary().head,
+            Pos::new(1, 0)
+        );
     }
 
     #[test]
