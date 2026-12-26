@@ -1,0 +1,94 @@
+.sql-editor {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  background: var(--color-editor-bg);
+  border-top: 2px solid transparent;
+  transition: border-color var(--duration-base) var(--ease-standard);
+}
+
+.sql-editor--focused {
+  border-top-color: var(--color-accent);
+}
+
+.sql-editor__gutter {
+  flex: none;
+  width: 44px;
+  padding: var(--space-2) 6px 0 0;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-control);
+  line-height: 1.6;
+  color: #6a6a6a;
+  background: rgba(255, 255, 255, 0.02);
+  overflow: hidden;
+  user-select: none;
+}
+
+.sql-editor__textarea {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--color-fg);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-control);
+  line-height: 1.6;
+  padding: var(--space-2) var(--space-3) var(--space-2) var(--space-2);
+  caret-color: var(--color-accent);
+  user-select: text;
+}
+
+.sql-editor__textarea::placeholder {
+  color: var(--color-fg-muted);
+}
+
+.sql-editor__drop-zone {
+  position: absolute;
+  inset: var(--space-2);
+  left: 52px;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 1.5px dashed var(--color-input-border);
+  border-radius: var(--radius-sm);
+  color: var(--color-fg-muted);
+  font-size: var(--font-size-control);
+  text-align: center;
+  pointer-events: none;
+  transition: border-color var(--duration-fast) var(--ease-standard),
+    background var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.sql-editor--empty .sql-editor__drop-zone {
+  display: flex;
+}
+
+.sql-editor--drag-over {
+  background: var(--color-selection-bg-soft);
+}
+
+.sql-editor--drag-over .sql-editor__drop-zone {
+  border-color: var(--color-accent);
+  background: rgba(0, 120, 212, 0.08);
+  color: var(--color-fg);
+}
+
+.sql-editor__drop-zone .svg-icon {
+  color: var(--color-fg-muted);
+}
+
+.sql-editor--drag-over .sql-editor__drop-zone .svg-icon {
+  color: var(--color-accent);
+}
+
+.sql-editor__drop-zone strong {
+  font-family: var(--font-mono);
+  color: var(--color-fg);
+}

@@ -1,0 +1,92 @@
+.perf-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-editor-bg);
+}
+
+.perf-view__toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-seam);
+  background: #232323;
+}
+
+.perf-view__run-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-accent);
+  background: var(--color-accent);
+  color: #ffffff;
+  border-radius: var(--radius-input);
+  font-size: var(--font-size-control);
+  font-weight: 600;
+  transition: background var(--duration-fast) var(--ease-standard);
+}
+
+.perf-view__run-btn:hover:not(:disabled) {
+  background: var(--color-accent-hover);
+}
+
+.perf-view__run-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.perf-view__spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.4);
+  border-top-color: #ffffff;
+  animation: perf-spin 0.7s linear infinite;
+}
+
+@keyframes perf-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.perf-view__summary {
+  color: var(--color-fg-muted);
+  font-size: var(--font-size-control);
+}
+
+.perf-view__chart-host {
+  flex: 1;
+  min-height: 0;
+  padding: var(--space-4);
+}
+
+.perf-view__chart-host svg {
+  width: 100%;
+  height: 100%;
+}
+
+.perf-bar {
+  transition: height var(--duration-base) var(--ease-standard), y var(--duration-base) var(--ease-standard);
+}
+
+.perf-bar-label,
+.perf-bar-value {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  fill: var(--color-fg-muted);
+}
+
+.perf-bar-value {
+  fill: var(--color-fg);
+}
+
+.perf-gridline {
+  stroke: var(--color-seam);
+  stroke-width: 1;
+}

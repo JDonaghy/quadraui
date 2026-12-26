@@ -1,0 +1,49 @@
+.er-diagram {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  background: var(--color-editor-bg);
+  overflow: hidden;
+}
+
+.er-diagram__canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+}
+
+.er-diagram__canvas--panning {
+  cursor: grabbing;
+}
+
+.er-diagram__hint {
+  position: absolute;
+  left: var(--space-3);
+  bottom: var(--space-3);
+  padding: 6px 10px;
+  background: var(--color-overlay-bg);
+  border: 1px solid var(--color-widget-border);
+  border-radius: var(--radius-sm);
+  color: var(--color-fg-muted);
+  font-size: var(--font-size-small);
+  pointer-events: none;
+}
+
+.er-diagram__reset {
+  position: absolute;
+  right: var(--space-3);
+  bottom: var(--space-3);
+  height: 28px;
+  padding: 0 var(--space-3);
+  background: var(--color-raised-bg);
+  border: 1px solid var(--color-widget-border);
+  border-radius: var(--radius-input);
+  color: var(--color-fg);
+  font-size: var(--font-size-control);
+  transition: background var(--duration-fast) var(--ease-standard);
+}
+
+.er-diagram__reset:hover {
+  background: var(--color-hover-bg);
+}
