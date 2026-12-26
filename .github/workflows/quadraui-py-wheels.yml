@@ -46,10 +46,33 @@ on:
       - ".github/workflows/quadraui-py-wheels.yml"
   workflow_dispatch: {}
   # Lets `quadraui-py-release.yml` build this same matrix for a tagged
-  # release instead of duplicating the build-and-smoke-test steps. No
-  # inputs/secrets needed — the caller only cares about the uploaded
-  # `quadraui-py-wheel-*` artifacts this workflow already produces.
-  workflow_call: {}
+  # release instead of duplicating the build-and-smoke-test steps. The
+  # `gate` job below only runs its strict "every scheduled leg succeeded"
+  # check when `is_release` is set, so a plain `push`/`pull_request`/bare
+  # `workflow_dispatch` run of this file (where `inputs.is_release` is
+  # simply absent) never trips it.
+  workflow_call:
+    inputs:
+      is_release:
+        description: >-
+          Set by quadraui-py-release.yml to turn on the gate job's check
+          that every scheduled wheel-build leg (including the macOS leg
+          the RELEASE_SKIP_MACOS repository variable can drop) succeeded.
+        required: false
+        type: boolean
+        default: true
+    outputs:
+      all_legs_ok:
+        description: "'true' unless the gate job failed the run."
+        value: ${{ jobs.gate.outputs.ok }}
+      partial:
+        description: >-
+          'true' when the RELEASE_ALLOW_PARTIAL repository variable let a
+          missing wheel-build leg through instead of failing the run.
+        value: ${{ jobs.gate.outputs.partial }}
+      summary:
+        description: Human-readable list of what's missing, if anything.
+        value: ${{ jobs.gate.outputs.summary }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -129,7 +152,9 @@ jobs:
         # OS missing from this list would add that OS back as a new leg.
         # `ubuntu-24.04-arm` builds the aarch64 Linux wheel natively.
         # The repository variable `RELEASE_SKIP_MACOS=true` drops the macOS
-        # leg outside PRs, for when hosted macOS arm64 runners have no capacity.
+        # leg outside PRs, for when hosted macOS arm64 runners have no
+        # capacity. The `gate` job below fails a release run that drops a
+        # leg this way unless `RELEASE_ALLOW_PARTIAL=true` is also set.
         os: ${{ fromJSON(needs.bump-shape.outputs.wheel_os || (vars.RELEASE_SKIP_MACOS == 'true' && '["ubuntu-latest","ubuntu-24.04-arm","windows-latest"]' || '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest"]')) }}
     env:
       # `pyo3/extension-module` is listed explicitly in every leg's
@@ -353,6 +378,103 @@ jobs:
           name: quadraui-py-wheel-linux-gtk-${{ matrix.arch }}
           path: quadraui-py/dist/*.whl
           if-no-files-found: error
+
+  gate:
+    # Fails a release run (`is_release: true`, set only by the
+    # `workflow_call` from `quadraui-py-release.yml`) when a scheduled
+    # wheel-build leg didn't succeed -- including a leg `RELEASE_SKIP_MACOS`
+    # dropped from the matrix entirely, which otherwise leaves `build` and
+    # `linux-gtk` reporting a clean `success` with no macOS wheel built.
+    # Reads the matrix shape from the same `vars.RELEASE_SKIP_MACOS`
+    # expression `build`'s own `matrix.os` uses, rather than a leg count
+    # fixed at however many platforms this file happens to target today, so
+    # a future leg (another macOS arch, `win_arm64`, ...) is covered the
+    # moment it's added to that expression. Outside a release run --
+    # `push`/`pull_request`/a bare `workflow_dispatch` of this file, where
+    # `inputs.is_release` is absent -- this check is skipped; those contexts
+    # already drop legs on purpose (hosted macOS runner capacity on PRs) and
+    # a release never gates on them.
+    name: Verify every scheduled wheel leg succeeded
+    needs: [bump-shape, build, linux-gtk]
+    if: ${{ !cancelled() && needs.bump-shape.outputs.is_bump != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ok: ${{ steps.check.outputs.ok }}
+      partial: ${{ steps.check.outputs.partial }}
+      summary: ${{ steps.check.outputs.summary }}
+    steps:
+      - name: Check every scheduled wheel-build leg succeeded
+        id: check
+        env:
+          IS_RELEASE: ${{ inputs.is_release == true && 'true' || '' }}
+          RELEASE_SKIP_MACOS: ${{ vars.RELEASE_SKIP_MACOS }}
+          # Repository variable an operator sets deliberately (same shape as
+          # `RELEASE_SKIP_MACOS` itself) to publish anyway when a leg is
+          # missing, e.g. while a hosted macOS runner outage is ongoing.
+          ALLOW_PARTIAL: ${{ vars.RELEASE_ALLOW_PARTIAL }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          LINUX_GTK_RESULT: ${{ needs.linux-gtk.result }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+
+          github_output = os.environ["GITHUB_OUTPUT"]
+
+          def write(ok: str, partial: str, summary: str) -> None:
+              with open(github_output, "a") as f:
+                  f.write(f"ok={ok}\n")
+                  f.write(f"partial={partial}\n")
+                  f.write(f"summary={summary}\n")
+
+          if os.environ.get("IS_RELEASE") != "true":
+              write("true", "false", "not a release run; skipping the full-platform check")
+              print("not a release run (is_release input unset); skipping the gate")
+              sys.exit(0)
+
+          build_result = os.environ.get("BUILD_RESULT", "")
+          linux_gtk_result = os.environ.get("LINUX_GTK_RESULT", "")
+          failed = [
+              name for name, result in (("build", build_result), ("linux-gtk", linux_gtk_result))
+              if result != "success"
+          ]
+          if failed:
+              # A real job failure already fails this workflow run outright
+              # (GitHub marks the whole run `failure` the moment any job in
+              # it fails), so `RELEASE_ALLOW_PARTIAL` cannot rescue `publish`
+              # here regardless of what this step reports -- it only covers
+              # a leg dropped from the matrix on purpose, below.
+              summary = f"wheel job(s) did not succeed: {', '.join(failed)}"
+              write("false", "false", summary)
+              print(f"::error::{summary}")
+              sys.exit(1)
+
+          # `scheduled` mirrors `build`'s own `matrix.os` expression exactly:
+          # the only way today's matrix shrinks outside a PR is
+          # `RELEASE_SKIP_MACOS` dropping `macos-latest`. A future leg this
+          # repository variable (or a new one like it) drops just needs
+          # adding to `scheduled` here to stay covered.
+          full_matrix = ["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]
+          skip_macos = os.environ.get("RELEASE_SKIP_MACOS") == "true"
+          scheduled = [os_name for os_name in full_matrix if not (skip_macos and os_name == "macos-latest")]
+          missing = [os_name for os_name in full_matrix if os_name not in scheduled]
+
+          if not missing:
+              write("true", "false", "every scheduled wheel leg succeeded")
+              print("every scheduled wheel leg succeeded")
+              sys.exit(0)
+
+          summary = f"wheel-build leg(s) dropped from the release matrix: {', '.join(missing)} (RELEASE_SKIP_MACOS)"
+          allow_partial = os.environ.get("ALLOW_PARTIAL") == "true"
+          if allow_partial:
+              write("true", "true", summary)
+              print(f"::warning::publishing a PARTIAL release (RELEASE_ALLOW_PARTIAL set): {summary}")
+          else:
+              write("false", "false", summary)
+              print(f"::error::{summary} -- set the RELEASE_ALLOW_PARTIAL repository variable to publish a partial release anyway")
+              sys.exit(1)
+          PY
 
   linux-smoke:
     # Installs from a directory holding both Linux wheels into clean distro
