@@ -211,6 +211,18 @@ pub trait Keymap {
         Vec::new()
     }
 
+    /// Closes an undo group this keymap holds open across
+    /// [`Self::handle_key`] calls (`VsCodeKeymap`'s typing burst), for a
+    /// host about to undo, redo or otherwise end the current step without
+    /// a key — returning the `Effect::UndoGroupEnd` that does it, applied
+    /// through the same default handling as [`Self::handle_key`]'s. The
+    /// default returns nothing: a keymap whose groups only stay open
+    /// inside a mode the user leaves with a key (vim's Insert) has no
+    /// burst to close this way.
+    fn close_undo_burst(&mut self) -> Vec<Effect> {
+        Vec::new()
+    }
+
     /// Whether undo/redo puts this keymap's view's selections back where
     /// they were before the undone step (or after the redone one), as VS
     /// Code does — [`crate::Editor`] records them with every undo step.
@@ -441,6 +453,10 @@ impl Keymap for VsCodeKeymap {
 
     /// Closes a typing burst's undo group the engine still has open.
     fn detach(&mut self) -> Vec<Effect> {
+        self.engine.close_undo_group()
+    }
+
+    fn close_undo_burst(&mut self) -> Vec<Effect> {
         self.engine.close_undo_group()
     }
 

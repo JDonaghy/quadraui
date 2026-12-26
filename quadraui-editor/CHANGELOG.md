@@ -28,7 +28,10 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   `Keymap::undo_restores_selections` is `true`. New default-method
   `Keymap::undo_effects_before_key`, which `Editor::handle_key` applies
   before the key runs; `VsCodeKeymap::detach` closes an open typing burst
-  (#3788).
+  (#3788). New `Editor::close_undo_burst` (backed by the default-method
+  `Keymap::close_undo_burst`) closes that burst without a key, and
+  `Document::can_undo` now also answers `true` for an open undo group that
+  has already changed the text.
 - `Document` keeps a file's line endings and encoding through load, edit
   and save (#3783): `Document::from_bytes`/`to_bytes` round-trip LF,
   CRLF, lone-CR and mixed per-line endings, final-newline presence and a

@@ -618,13 +618,18 @@ impl Document {
         }
     }
 
-    /// Whether the committed history behind [`Self::undo`] isn't empty.
-    /// Stays accurate while a [`Self::begin_undo_group`] is open: closing
-    /// a group only ever adds to this history, so `true` here already
-    /// guarantees [`Self::undo`] will succeed once the group closes (or,
-    /// for a *different* owner, right away).
+    /// Whether [`Self::undo`] has a step to take once any open
+    /// [`Self::begin_undo_group`] closes: the committed history isn't
+    /// empty, or an open group has already changed the document (closing
+    /// it commits that change as a step). For the group's own owner,
+    /// `undo` still refuses until the group closes; for a *different*
+    /// owner, it force-commits the group and succeeds right away.
     pub fn can_undo(&self) -> bool {
         self.undo.can_undo()
+            || self
+                .group_start
+                .as_ref()
+                .is_some_and(|(_, before)| *before != self.snapshot())
     }
 
     /// [`Self::can_undo`]'s counterpart. Unlike it, this can go stale
@@ -747,6 +752,19 @@ mod tests {
         assert!(doc.undo());
         assert_eq!(doc.text(), "");
         assert!(!doc.can_undo());
+    }
+
+    #[test]
+    fn can_undo_counts_an_open_group_only_once_it_has_changed_the_text() {
+        let mut doc = Document::from_text("", UndoKind::Linear);
+        doc.begin_undo_group();
+        assert!(!doc.can_undo(), "an empty open group commits nothing");
+        doc.apply(Edit::insert(pos(0, 0), "foo")).unwrap();
+        assert!(doc.can_undo());
+        assert!(!doc.undo(), "the group's own owner must close it first");
+        doc.end_undo_group();
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "");
     }
 
     #[test]
