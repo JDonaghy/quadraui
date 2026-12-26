@@ -657,7 +657,7 @@ fn split_node_decodes_its_divider_line() {
     assert_eq!(line(&split(Some("heavy"))), quadraui::BorderSet::Heavy);
     let error = err(decode(&split(Some("dotted")))).to_string();
     assert!(
-        error.contains("divider") && error.contains("double"),
+        error.contains("divider") && error.contains("must be one of") && error.contains("dotted"),
         "{error}"
     );
 }
