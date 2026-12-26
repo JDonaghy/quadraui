@@ -1848,6 +1848,7 @@ Declarative description of an editable combo box: free text plus a filtered drop
 | `id` | `WidgetId` | yes |  |
 | `open` | `boolean` | no | Whether the filtered dropdown is currently shown. |
 | `options` | `string[]` | yes | Fixed candidate list `ComboBox::filtered_indices` matches against. |
+| `padding_x` | `number \| null` | no | Horizontal inset between the field's edge and its text, in surface-native units — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell, added inside the frame's own border column). |
 | `text` | `string` | no | Live edit buffer — what the field currently displays. |
 
 <a id="wire-commandcenter"></a>

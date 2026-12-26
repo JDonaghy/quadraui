@@ -191,6 +191,7 @@ export type {
   EditorPos,
   StatusBarOptions,
   TextDisplayOptions,
+  TextVAlign,
   ButtonOptions,
   ToolbarOptions,
   MenuBarOptions,

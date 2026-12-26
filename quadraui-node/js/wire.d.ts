@@ -453,6 +453,7 @@ export interface ComboBox {
   id: WidgetId;
   open?: boolean; // Whether the filtered dropdown is currently shown.
   options: string[]; // Fixed candidate list `ComboBox::filtered_indices` matches against.
+  padding_x?: number | null; // Horizontal inset between the field's edge and its text, in surface-native units — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell, added inside the frame's own border column).
   text?: string; // Live edit buffer — what the field currently displays.
 }
 
