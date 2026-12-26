@@ -43,8 +43,8 @@ use quadraui::{
     Theme, Tooltip, UiEvent, WidgetId,
 };
 
-use crate::engine::InteractionEngine;
-use crate::hit::PaintedHit;
+use crate::engine::{widget_part_tooltip, InteractionEngine};
+use crate::hit::{HitDetail, PaintedHit};
 use crate::layout::{LayoutNode, LayoutTabs, LeafDescriptor, StyleSets};
 use crate::render::{
     layout_container_rects, natural_main_length, scroll_content_slots, scroll_viewport_and_track,
@@ -300,6 +300,13 @@ impl BindingHost {
     /// `AppLogic`, since a binding's `render` call is what populated that
     /// descriptor in the first place.
     ///
+    /// A hover over an item sub-part of a widget leaf
+    /// ([`HitDetail::WidgetPart`] — a toolbar button) shows that part's own
+    /// tooltip instead, from the widget's
+    /// [`quadraui::interactive::Interactive::sub_region_tooltip`], anchored
+    /// to the part's rect and keyed by the part's id, so moving from one
+    /// button to the next restarts the delay for the new button.
+    ///
     /// Call this once per `handle`/`tick` dispatch, after `engine.handle`/
     /// [`InteractionEngine::set_hits`] has already run for the frame, with
     /// the same `now_ms` headless clock [`crate::engine::InteractionEngine`]'s
@@ -374,9 +381,20 @@ impl BindingHost {
             self.tooltip_tracker.dismiss();
         }
 
-        let hovered = engine
-            .hovered()
-            .and_then(|(id, _)| self.hover_tooltip_text(id).map(|text| (id, text)));
+        let (hovered, anchor) = match engine.hovered() {
+            Some((id, HitDetail::WidgetPart { part })) => {
+                let resolved = widget_part_tooltip(&engine.hit_map(), id, part, backend);
+                match resolved {
+                    Some((text, rect)) => (Some((part, text)), Some(rect)),
+                    None => (None, None),
+                }
+            }
+            Some((id, _)) => match self.hover_tooltip_text(id) {
+                Some(text) => (Some((id, text)), Self::hover_anchor(engine, id)),
+                None => (None, None),
+            },
+            None => (None, None),
+        };
         let hovered_id = hovered.as_ref().map(|(id, _)| *id);
 
         let mut reaction = if self.tooltip_tracker.on_hover(hovered_id, now_ms) {
@@ -386,9 +404,6 @@ impl BindingHost {
             Reaction::Continue
         };
 
-        let anchor = hovered
-            .as_ref()
-            .and_then(|(id, _)| Self::hover_anchor(engine, *id));
         if anchor.is_some() && self.tooltip_tracker.tick(delay_ms, now_ms) {
             if let (Some((id, text)), Some(anchor)) = (hovered, anchor) {
                 engine.show_tooltip(Tooltip::new(id, text), anchor);
@@ -3234,6 +3249,181 @@ mod tests {
         assert!(
             !driver.screen_contains("Tooltip for Alpha"),
             "the first leaf's tooltip must stay hidden"
+        );
+    }
+
+    /// Records every synthesized `MouseEntered` with the hit detail it
+    /// carried, for the toolbar hover tests below.
+    type HoverLog = Rc<RefCell<Vec<(UiEvent, Option<crate::hit::HitDetail>)>>>;
+
+    #[derive(Clone, Default)]
+    struct HoverLogSink(HoverLog);
+
+    impl EventSink for HoverLogSink {
+        fn dispatch(
+            &mut self,
+            event: &UiEvent,
+            hit_detail: Option<&crate::hit::HitDetail>,
+        ) -> Reaction {
+            if matches!(
+                event,
+                UiEvent::MouseEntered { .. } | UiEvent::MouseLeft { .. }
+            ) {
+                self.0
+                    .borrow_mut()
+                    .push((event.clone(), hit_detail.cloned()));
+            }
+            Reaction::Continue
+        }
+    }
+
+    fn toolbar_action(id: &str, label: &str, tooltip: &str) -> quadraui::ToolbarButton {
+        quadraui::ToolbarButton::Action {
+            id: WidgetId::new(id),
+            label: label.into(),
+            icon: None,
+            key_hint: None,
+            enabled: true,
+            is_active: false,
+            tooltip: tooltip.into(),
+            spec: None,
+        }
+    }
+
+    /// A `Toolbar` leaf with two top-level actions and an exclusive
+    /// two-child `Group`, every one carrying its own tooltip, and one
+    /// action (`Help`) whose tooltip comes from its `ButtonSpec`.
+    fn toolbar_hover_logic(
+        clock: Rc<Cell<u64>>,
+        delay_ms: u64,
+    ) -> TreeHoverHostLogic<HoverLogSink> {
+        let mut help_spec = quadraui::ButtonSpec::new("Help");
+        help_spec.tooltip = Some("Open the manual".to_string());
+        let mut help = toolbar_action("view:help", "Help", "");
+        if let quadraui::ToolbarButton::Action { spec, .. } = &mut help {
+            *spec = Some(help_spec);
+        }
+        let toolbar = quadraui::Toolbar::new(WidgetId::new("strip")).with_buttons(vec![
+            toolbar_action("view:grid", "Grid", "as Icons"),
+            toolbar_action("view:list", "List", "as List"),
+            quadraui::ToolbarButton::Group {
+                id: WidgetId::new("view:mode"),
+                items: vec![
+                    toolbar_action("view:cols", "Cols", "as Columns"),
+                    toolbar_action("view:flow", "Flow", "as Gallery"),
+                ],
+                exclusive: true,
+                label: None,
+                caption: None,
+            },
+            help,
+        ]);
+        TreeHoverHostLogic {
+            host: BindingHost::default(),
+            engine: InteractionEngine::default(),
+            sink: RefCell::new(HoverLogSink::default()),
+            clock_ms: clock,
+            delay_ms,
+            tree: LayoutNode::Row(LayoutContainer::new(
+                vec![LayoutNode::Leaf(LayoutLeaf {
+                    id: "leaf:strip".to_string(),
+                    descriptor: LeafDescriptor::Widget {
+                        kind: "toolbar",
+                        widget: Rc::new(toolbar),
+                    },
+                })],
+                Spacing::default(),
+            )),
+        }
+    }
+
+    fn hover_at(driver: &mut TuiDriver<TreeHoverHostLogic<HoverLogSink>>, label: &str) {
+        let (x, y) = driver
+            .find(label)
+            .unwrap_or_else(|| panic!("toolbar label {label:?} must be painted"));
+        driver.dispatch(UiEvent::MouseMoved {
+            position: Point::new(x, y),
+            buttons: ButtonMask::default(),
+        });
+        driver.render();
+    }
+
+    /// Hovering a toolbar's `Action`s — top-level, a `Group` child, and one
+    /// whose tooltip lives on its `ButtonSpec` — shows each one's own
+    /// tooltip after the delay and hides it when the pointer moves to the
+    /// next button, which restarts the delay.
+    #[test]
+    fn drive_hover_tooltip_shows_each_toolbar_buttons_own_tooltip() {
+        const DELAY_MS: u64 = 500;
+        let clock = Rc::new(Cell::new(0u64));
+        let mut driver = TuiDriver::new(toolbar_hover_logic(clock.clone(), DELAY_MS), 80, 10);
+        driver.render();
+
+        let steps = [
+            ("Grid", "as Icons"),
+            ("List", "as List"),
+            ("Cols", "as Columns"),
+            ("Help", "Open the manual"),
+        ];
+        let mut now = 0;
+        let mut previous: Option<&str> = None;
+        for (label, tooltip) in steps {
+            hover_at(&mut driver, label);
+            assert!(
+                !driver.screen_contains(tooltip),
+                "{label}: the tooltip must not show the instant the pointer lands"
+            );
+            if let Some(previous) = previous {
+                assert!(
+                    !driver.screen_contains(previous),
+                    "{label}: the previous button's tooltip {previous:?} must hide \
+                     when the pointer moves on"
+                );
+            }
+            now += DELAY_MS;
+            clock.set(now);
+            driver.tick();
+            assert!(
+                driver.screen_contains(tooltip),
+                "{label}: its own tooltip {tooltip:?} must show after the delay"
+            );
+            previous = Some(tooltip);
+        }
+    }
+
+    /// The synthesized hover pair over a toolbar names the button under
+    /// the pointer as a `widget_part` hit, so moving between two buttons of
+    /// the same strip is a `MouseLeft`/`MouseEntered` pair, each naming its
+    /// button.
+    #[test]
+    fn toolbar_hover_events_name_the_button_under_the_pointer() {
+        use crate::hit::HitDetail;
+        let logic = toolbar_hover_logic(Rc::new(Cell::new(0)), 500);
+        let log = logic.sink.borrow().0.clone();
+        let mut driver = TuiDriver::new(logic, 80, 10);
+        driver.render();
+
+        hover_at(&mut driver, "Grid");
+        hover_at(&mut driver, "Cols");
+
+        let strip = WidgetId::new("leaf:strip");
+        let part = |id: &str| {
+            Some(HitDetail::WidgetPart {
+                part: WidgetId::new(id),
+            })
+        };
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                (UiEvent::MouseEntered { widget: strip }, part("view:grid")),
+                (UiEvent::MouseLeft { widget: strip }, part("view:grid")),
+                (UiEvent::MouseEntered { widget: strip }, part("view:cols")),
+            ]
+        );
+        let json = serde_json::to_value(part("view:cols").unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "widget_part", "part": "view:cols"})
         );
     }
 

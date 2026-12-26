@@ -931,7 +931,7 @@ HeaderHit = Union[Literal['Chevron', 'TitleArea'], _HeaderHitDict]
 HelpOverlayAction = Literal['Opened', 'Closed']
 
 # The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself.
-HitDetail = Union[_HitDetailSplitFirstPane, _HitDetailSplitSecondPane, _HitDetailSplitDivider, _HitDetailSplitTreeDivider, _HitDetailWidgetBody, _HitDetailScrollBody, _HitDetailScrollScrollbarTrackBefore, _HitDetailScrollScrollbarThumb, _HitDetailScrollScrollbarTrackAfter, _HitDetailRow, _HitDetailContainerBody]
+HitDetail = Union[_HitDetailSplitFirstPane, _HitDetailSplitSecondPane, _HitDetailSplitDivider, _HitDetailSplitTreeDivider, _HitDetailWidgetBody, _HitDetailWidgetPart, _HitDetailScrollBody, _HitDetailScrollScrollbarTrackBefore, _HitDetailScrollScrollbarThumb, _HitDetailScrollScrollbarTrackAfter, _HitDetailRow, _HitDetailContainerBody]
 
 # `Icon`'s two accepted wire shapes. `serde` tries an `#[serde(untagged)]` enum's variants in declaration order, so `Codicon` (the only shape with a `codicon` field) is listed first.
 Icon = Union[_Icon1, _Icon2]
@@ -3033,6 +3033,11 @@ class _HitDetailSplitTreeDivider(TypedDict):
 class _HitDetailWidgetBody(TypedDict):
     """Landed on a `crate::layout::LeafDescriptor::Widget`'s whole painted area. Carries no sub-region detail: the widget resolves its own sub-regions in `DynWidget::handle`, which `crate::engine::InteractionEngine::handle` routes the event to."""
     kind: Literal['widget_body']
+
+class _HitDetailWidgetPart(TypedDict):
+    """The pointer is over the item sub-part `part` of a `crate::layout::LeafDescriptor::Widget` — a toolbar button's own id, say, as the widget's `quadraui::interactive::Interactive::sub_region_id` names it. Reported only on the synthesized `MouseEntered`/`MouseLeft` hover pair, so moving from one item to the next within the same widget is a hover change; clicks still carry `Self::WidgetBody`. A point on the widget that is over no named item stays `Self::WidgetBody`."""
+    kind: Literal['widget_part']
+    part: WidgetId
 
 class _Icon1(TypedDict):
     codicon: str

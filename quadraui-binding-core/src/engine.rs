@@ -531,6 +531,49 @@ fn drag_row_detail(
     }
 }
 
+/// Refines a [`HitDetail::WidgetBody`] hover on widget leaf `id` to the
+/// [`HitDetail::WidgetPart`] under `point` that the widget names
+/// ([`DynWidget::sub_region_id_at`]); any other detail, or a point over no
+/// named part, comes back unchanged.
+fn hover_part_detail(
+    hit_map: &[PaintedHit],
+    (id, detail): (WidgetId, HitDetail),
+    point: Point,
+    backend: &mut dyn Backend,
+) -> (WidgetId, HitDetail) {
+    let part = (detail == HitDetail::WidgetBody)
+        .then(|| dyn_widget_hit(hit_map, id))
+        .flatten()
+        .and_then(|(area, widget)| {
+            let (_, layout) = dyn_widget_layout(id, widget.as_ref(), area, backend);
+            let local = Point::new(point.x - area.x, point.y - area.y);
+            widget.sub_region_id_at(layout.as_ref(), local)
+        });
+    (
+        id,
+        part.map_or(detail, |part| HitDetail::WidgetPart { part }),
+    )
+}
+
+/// The tooltip for item `part` of the widget leaf hovered as `id`
+/// ([`DynWidget::sub_region_tooltip_for`]), with the part's absolute rect
+/// to anchor it against. `None` when the leaf did not paint this frame or
+/// that part has no tooltip.
+pub(crate) fn widget_part_tooltip(
+    hit_map: &[PaintedHit],
+    id: WidgetId,
+    part: WidgetId,
+    backend: &mut dyn Backend,
+) -> Option<(String, Rect)> {
+    let (area, widget) = dyn_widget_hit(hit_map, id)?;
+    let (_, layout) = dyn_widget_layout(id, widget.as_ref(), area, backend);
+    let (text, r) = widget.sub_region_tooltip_for(layout.as_ref(), &part)?;
+    Some((
+        text,
+        Rect::new(r.x + area.x, r.y + area.y, r.width, r.height),
+    ))
+}
+
 /// The key a generic leaf's persistent state is stored under: the
 /// widget's own id, which is what [`quadraui::DrawsPrimitives::draw_dyn`]
 /// reads the state back by at paint time, else the leaf's tree-address id
@@ -3711,12 +3754,12 @@ impl InteractionEngine {
         // Synthesizes `UiEvent::MouseEntered`/`UiEvent::MouseLeft` through
         // `sink` so a binding's own handler gets a real hit-tested hover
         // signal instead of re-deriving hit-testing itself from the raw
-        // `MouseMoved` position, at `hit_test_painted`'s full granularity
-        // (toolbar button, tree row, list item, details-pane body, ...). Each
-        // synthesized event carries its own `HitDetail` the same way a
-        // click would, so a row-to-row move within the same `Tree` (same
-        // `WidgetId`, different detail) still reaches the binding as a
-        // hover change. Skipped while a divider/scrollbar/column drag is
+        // `MouseMoved` position, at `hit_test_painted`'s granularity refined
+        // by `hover_part_detail` to the item sub-part a widget names (a
+        // toolbar button's id). Each synthesized event carries that
+        // `HitDetail`, so a button-to-button move within the same toolbar
+        // (same `WidgetId`, different `WidgetPart`) still reaches the
+        // binding as a hover change. Skipped while a divider/scrollbar/column drag is
         // armed — the `MouseMoved` below is about to become that drag's
         // own semantic substitute (`SplitDividerDragged`/
         // `ScrollOffsetChanged`/`ColumnResized`), not a real pointer move
@@ -3729,7 +3772,10 @@ impl InteractionEngine {
             || self.gesture_drag.borrow().is_some();
         if let UiEvent::MouseMoved { position, .. } = &event {
             if !drag_armed {
-                let hit_now = hit_test_painted(&self.hit_map.borrow(), *position);
+                let hits = self.hit_map.borrow();
+                let hit_now = hit_test_painted(&hits, *position)
+                    .map(|hit| hover_part_detail(&hits, hit, *position, backend));
+                drop(hits);
                 let changed = *self.hover.borrow() != hit_now;
                 if changed {
                     if let Some((old_id, old_detail)) = self.hover.borrow_mut().take() {
@@ -3754,7 +3800,8 @@ impl InteractionEngine {
                     }
                 }
                 let widget_now = self.hover.borrow().as_ref().and_then(|(id, detail)| {
-                    matches!(detail, HitDetail::WidgetBody).then_some(*id)
+                    matches!(detail, HitDetail::WidgetBody | HitDetail::WidgetPart { .. })
+                        .then_some(*id)
                 });
                 hover_reaction = hover_reaction
                     .merge(self.route_dyn_widget_hover(widget_now, *position, backend, sink));

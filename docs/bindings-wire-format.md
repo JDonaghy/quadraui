@@ -897,6 +897,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_HitDetailSplitSecondPane`](#wire-_hitdetailsplitsecondpane)
 - [`_HitDetailSplitTreeDivider`](#wire-_hitdetailsplittreedivider)
 - [`_HitDetailWidgetBody`](#wire-_hitdetailwidgetbody)
+- [`_HitDetailWidgetPart`](#wire-_hitdetailwidgetpart)
 - [`_Icon1`](#wire-_icon1)
 - [`_Icon2`](#wire-_icon2)
 - [`_IconGridEventContextMenuRequested`](#wire-_icongrideventcontextmenurequested)
@@ -2649,7 +2650,7 @@ Alias for `"Opened" | "Closed"`.
 
 The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself.
 
-Alias for `_HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter | _HitDetailRow | _HitDetailContainerBody`.
+Alias for `_HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailWidgetPart | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter | _HitDetailRow | _HitDetailContainerBody`.
 
 <a id="wire-icon"></a>
 #### `Icon`
@@ -6155,6 +6156,16 @@ Landed on a `crate::layout::LeafDescriptor::Widget`'s whole painted area. Carrie
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `kind` | `"widget_body"` | yes |  |
+
+<a id="wire-_hitdetailwidgetpart"></a>
+#### `_HitDetailWidgetPart`
+
+The pointer is over the item sub-part `part` of a `crate::layout::LeafDescriptor::Widget` — a toolbar button's own id, say, as the widget's `quadraui::interactive::Interactive::sub_region_id` names it. Reported only on the synthesized `MouseEntered`/`MouseLeft` hover pair, so moving from one item to the next within the same widget is a hover change; clicks still carry `Self::WidgetBody`. A point on the widget that is over no named item stays `Self::WidgetBody`.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `kind` | `"widget_part"` | yes |  |
+| `part` | `WidgetId` | yes |  |
 
 <a id="wire-_icon1"></a>
 #### `_Icon1`
