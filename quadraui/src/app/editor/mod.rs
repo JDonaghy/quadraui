@@ -388,14 +388,20 @@ fn clipboard_entry(own: &Clipboard) -> Option<(String, bool)> {
         // unchanged either way, but keeping the known shape is never
         // wrong, where the heuristic would misread one ending in its
         // own newline.
-        if let Some((own_text, own_linewise)) = own.borrow().clone() {
-            if own_text == text {
-                return Some((own_text, own_linewise));
-            }
-        }
+        let linewise = own_shape(own, &text).unwrap_or(linewise);
         return Some((text, linewise));
     }
     own.borrow().clone()
+}
+
+/// The line-wise flag `own` holds for `text`, when `text` is exactly
+/// what this editor last wrote to the clipboard — `None` for text some
+/// other application put there.
+fn own_shape(own: &Clipboard, text: &str) -> Option<bool> {
+    match own.borrow().as_ref() {
+        Some((own_text, linewise)) if own_text == text => Some(*linewise),
+        _ => None,
+    }
 }
 
 /// Writes `text` to `own` and, when one is reachable, the OS clipboard —
@@ -1917,11 +1923,13 @@ impl EditorWidget {
     /// `"*` register or keymap binding in the way, so it applies the same
     /// in vim's Insert and Normal modes too (the driver test
     /// `docs/PRIMITIVE_RULES.md`'s "ship a `tui_*` test" rule asks for).
-    /// Always char-wise: text from outside this process carries no vim
-    /// line-wise shape to preserve, unlike [`Self::paste`]'s own clipboard
-    /// entry.
+    /// Char-wise, unless `text` is exactly what this editor itself last
+    /// copied: then it keeps that copy's line-wise shape, so a VS Code
+    /// whole-line `Ctrl+C` pasted back through the runtime's own Ctrl-V
+    /// interception still lands as a whole line.
     fn paste_clipboard_text(&mut self, text: &str) -> bool {
-        self.paste_into_primary(text, false)
+        let linewise = own_shape(&self.clipboard, text).unwrap_or(false);
+        self.paste_into_primary(text, linewise)
     }
 
     /// The shared body of [`Self::paste`]/[`Self::paste_clipboard_text`]:
@@ -1935,7 +1943,10 @@ impl EditorWidget {
     /// pasted text takes their place as whole lines (`linewise`'s own
     /// trailing `\n` dropped, since the replaced lines' line break stays),
     /// so neither the line after the selection nor the one before it is
-    /// joined onto the paste. `false` (a no-op) if `text` is empty.
+    /// joined onto the paste. Anywhere else a `linewise` paste goes in as
+    /// whole line(s) above the cursor's line, as VS Code's own paste of a
+    /// whole-line copy does, landing the cursor at the first pasted line's
+    /// start. `false` (a no-op) if `text` is empty.
     fn paste_into_primary(&mut self, text: &str, linewise: bool) -> bool {
         if text.is_empty() {
             return false;
@@ -1958,9 +1969,13 @@ impl EditorWidget {
                 insert = insert.strip_suffix('\n').unwrap_or(insert);
             }
         }
-        let Some(start) = ranges.first().map(|r| r.start) else {
+        let Some(mut start) = ranges.first().map(|r| r.start) else {
             return false;
         };
+        let above = linewise && !line_kind;
+        if above {
+            start = Pos::new(start.line, 0);
+        }
         let inserted = self
             .edit_doc(doc_id, |doc| {
                 doc.begin_undo_group();
@@ -1980,7 +1995,7 @@ impl EditorWidget {
         if !inserted {
             return false;
         }
-        self.jump_to(if line_kind {
+        self.jump_to(if line_kind || above {
             start
         } else {
             insert_end_pos(start, insert)
@@ -2885,6 +2900,30 @@ mod tests {
             "hello worldhello",
             "VS Code's Ctrl+V must read back through the same OS clipboard leg"
         );
+    }
+
+    #[test]
+    fn clipboard_paste_of_the_editors_own_whole_line_copy_lands_as_a_line() {
+        let fake = Rc::new(FakeClipboard::default());
+        let _clipboard = InstalledFakeClipboard::new(&fake);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut ed = EditorWidget::vscode("e", "one\ntwo");
+        ed.place_cursor(1, 1, false);
+        ed.update(EditorInput::key(Key::Char('c'), ctrl));
+        assert_eq!(fake.read_text().as_deref(), Some("two\n"));
+
+        ed.update(EditorInput::paste("two\n".to_string()));
+        assert_eq!(ed.text(), "one\ntwo\ntwo");
+
+        // The same text from another application, with no copy of its
+        // own behind it, stays char-wise.
+        let mut other = EditorWidget::vscode("e", "one\ntwo");
+        other.place_cursor(1, 1, false);
+        other.update(EditorInput::paste("x\n".to_string()));
+        assert_eq!(other.text(), "one\ntx\nwo");
     }
 
     #[test]

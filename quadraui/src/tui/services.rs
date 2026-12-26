@@ -1737,6 +1737,8 @@ mod notification_osc_tests {
 /// Default `PlatformServices` impl for the TUI backend.
 pub struct TuiPlatformServices {
     clipboard: TuiClipboard,
+    /// A test's fake, set by [`Self::install_clipboard`].
+    installed_clipboard: std::cell::OnceCell<Rc<dyn Clipboard>>,
     /// Shared handle onto the live paint target for the nested dialog
     /// loop — see the module doc's "Dialogs" section.
     /// `None` until [`Self::set_dialog_surface`] is called (and in unit
@@ -1759,6 +1761,7 @@ impl TuiPlatformServices {
     pub fn new() -> Self {
         Self {
             clipboard: TuiClipboard::new(),
+            installed_clipboard: std::cell::OnceCell::new(),
             dialog_surface: RefCell::new(None),
             scripted_dialog_events: RefCell::new(None),
             terminal_suspend: RefCell::new(None),
@@ -1789,18 +1792,20 @@ impl TuiPlatformServices {
     /// way to be fed more input mid-call. See the module doc's
     /// "Dialogs" section and this module's `dialog_tests`.
     ///
-    /// Not `#[cfg(test)]`: [`crate::tui::testing::TuiDriver::queue_dialog_events`]
-    /// forwards to this from an ordinary (non-`cfg(test)`) build of this
-    /// crate — `TuiDriver` is `pub`, used by *downstream* crates' own
-    /// `cargo test` runs, which never set `cfg(test)` on quadraui itself
-    /// (only on their own crate). A `#[cfg(test)]` gate here would make
-    /// `TuiDriver::queue_dialog_events` silently uncompilable the moment
-    /// it tried to call this.
+    /// Not `#[cfg(test)]`: the `pub` [`crate::tui::testing::TuiDriver`]
+    /// forwards to this from downstream crates' tests, which never set
+    /// `cfg(test)` on quadraui itself.
     pub(crate) fn queue_dialog_events(&self, events: impl IntoIterator<Item = UiEvent>) {
         self.scripted_dialog_events
             .borrow_mut()
             .get_or_insert_with(VecDeque::new)
             .extend(events);
+    }
+
+    /// Answer [`PlatformServices::clipboard`] with `clipboard` from now
+    /// on; the first install wins. Not `#[cfg(test)]`, as above.
+    pub(crate) fn install_clipboard(&self, clipboard: Rc<dyn Clipboard>) -> bool {
+        self.installed_clipboard.set(clipboard).is_ok()
     }
 
     /// Get the next batch of `UiEvent`s for a nested dialog loop —
@@ -1960,7 +1965,9 @@ impl Default for TuiPlatformServices {
 
 impl PlatformServices for TuiPlatformServices {
     fn clipboard(&self) -> &dyn Clipboard {
-        &self.clipboard
+        self.installed_clipboard
+            .get()
+            .map_or(&self.clipboard, |installed| &**installed)
     }
 
     /// Nested draw-and-read loop over a [`FilePicker`] in
