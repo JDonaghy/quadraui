@@ -345,3 +345,91 @@ def test_run_native_no_display_raises_clear_error(tmp_path):
             f"stdout={result.stdout!r} stderr={result.stderr!r}"
         )
     assert "NO_DISPLAY_RAISED:run_native found no display" in result.stdout
+
+
+# A 2x2 opaque red PNG, built by hand so the scripts below need no imaging
+# library.
+_PNG_SNIPPET = (
+    "import struct, zlib\n"
+    "def _chunk(kind, data):\n"
+    "    body = kind + data\n"
+    "    return struct.pack('>I', len(data)) + body + struct.pack('>I', zlib.crc32(body))\n"
+    "_rows = b''.join(b'\\x00' + b'\\xff\\x00\\x00\\xff' * 2 for _ in range(2))\n"
+    "PNG = (b'\\x89PNG\\r\\n\\x1a\\n'\n"
+    "       + _chunk(b'IHDR', struct.pack('>IIBBBBB', 2, 2, 8, 6, 0, 0, 0))\n"
+    "       + _chunk(b'IDAT', zlib.compress(_rows))\n"
+    "       + _chunk(b'IEND', b''))\n"
+)
+
+
+def _icon_script(icon_expr):
+    # `XDG_RUNTIME_DIR` is pointed at a per-test directory, so the icon the
+    # GTK runner installs for the window lands where the script can find it.
+    return (
+        "import os\n"
+        "from quadraui import QuiApp, NoDisplayError\n"
+        + _PNG_SNIPPET
+        + "app = QuiApp(40, 20)\n"
+        'app.set_render(lambda: {"button": {"id": "demo:ok", "label": "OK", "focused": True}})\n'
+        "try:\n"
+        f'    app.run_native(title="icon test", app_id="org.quadraui.IconTest", icon={icon_expr})\n'
+        "except NoDisplayError as exc:\n"
+        "    print(f'NO_DISPLAY_RAISED:{exc}')\n"
+        "    raise SystemExit(0)\n"
+        "icon = os.path.join(os.environ['XDG_RUNTIME_DIR'], 'quadraui-window-icons',\n"
+        "                    str(os.getpid()), 'org.quadraui.IconTest.window-icon.png')\n"
+        "with open(icon, 'rb') as f:\n"
+        "    head = f.read(8)\n"
+        "print('ICON_INSTALLED' if head == PNG[:8] else f'ICON_NOT_PNG:{head!r}')\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "icon_expr",
+    ['{"Bytes": PNG}', '{"Path": os.environ["ICON_PATH"]}'],
+    ids=["bytes", "path"],
+)
+def test_run_native_icon_sets_the_window_icon(tmp_path, icon_expr):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    icon_path = tmp_path / "icon.png"
+    # Same PNG as the script's own `PNG`, written for the `Path` variant.
+    exec(_PNG_SNIPPET, namespace := {})
+    icon_path.write_bytes(namespace["PNG"])
+    env = dict(os.environ)
+    env["QUADRAUI_GTK_SMOKE_MS"] = "200"
+    env["XDG_RUNTIME_DIR"] = str(runtime)
+    env["ICON_PATH"] = str(icon_path)
+
+    result = _run_script(tmp_path, "run_icon.py", _icon_script(icon_expr), env)
+
+    _skip_if_no_display(result)
+    assert result.returncode == 0, (
+        f"rc={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert "ICON_INSTALLED" in result.stdout, result.stdout
+    assert "window icon not set" not in result.stderr, result.stderr
+
+
+def test_run_native_invalid_icon_raises_before_opening_a_window(tmp_path):
+    # `icon` is decoded before the display check, so this needs no display.
+    env = dict(os.environ)
+    for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+        env.pop(var, None)
+
+    body = (
+        "from quadraui import QuiApp, InvalidDescriptorError, NoDisplayError\n"
+        "app = QuiApp(10, 5)\n"
+        "try:\n"
+        "    app.run_native(title='bad icon', icon={'Url': 'https://example.com/x.png'})\n"
+        "    print('RUN_NATIVE_DID_NOT_RAISE')\n"
+        "except InvalidDescriptorError as exc:\n"
+        "    print(f'INVALID_ICON_RAISED:{exc}')\n"
+        "except NoDisplayError as exc:\n"
+        "    print(f'NO_DISPLAY_RAISED:{exc}')\n"
+    )
+    result = _run_script(tmp_path, "run_bad_icon.py", body, env)
+
+    assert "INVALID_ICON_RAISED:run_native: invalid icon" in result.stdout, (
+        f"rc={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
