@@ -26,7 +26,7 @@
 pub mod mapping;
 
 use quadraui_edit::EditEngine;
-use quadraui_text::{Effect, Key, Modifiers, RegisterStore, Selections};
+use quadraui_text::{Effect, Key, Modifiers, Pos, RegisterStore, Selections};
 use quadraui_vim::VimEngine;
 
 use crate::document::Document;
@@ -260,6 +260,16 @@ pub trait Keymap {
     /// jump list of its own to tag.
     fn set_document_id(&mut self, id: Option<String>) {
         let _ = id;
+    }
+
+    /// Records a jump the host made itself from `from` to `to` (a search
+    /// its own prompt ran, a `:<n>` line jump from its own command line),
+    /// so the keymap's jump history sees it the same as one of its own
+    /// jump motions. `VimKeymap` forwards this to
+    /// [`quadraui_vim::VimEngine::push_jump`]. The default does nothing:
+    /// `VsCodeKeymap`'s grammar keeps no jump history.
+    fn record_jump(&mut self, from: Pos, to: Pos) {
+        let _ = (from, to);
     }
 }
 
@@ -549,6 +559,10 @@ impl Keymap for VimKeymap {
 
     fn set_document_id(&mut self, id: Option<String>) {
         self.engine.set_document_id(id);
+    }
+
+    fn record_jump(&mut self, from: Pos, to: Pos) {
+        self.engine.push_jump(from, to);
     }
 }
 

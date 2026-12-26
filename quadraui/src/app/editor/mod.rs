@@ -1519,7 +1519,7 @@ impl EditorWidget {
         let mut unhandled = Vec::new();
         for effect in effects {
             match effect {
-                Effect::Jump { file: None, pos } => self.jump_to(pos),
+                Effect::Jump { file: None, pos } => self.jump_recording(pos),
                 Effect::Message(text) => self.message = Some(text),
                 other => unhandled.push(other),
             }
@@ -1533,6 +1533,19 @@ impl EditorWidget {
     /// also used by a bare `:<n>` range and a `/`/`?` search match.
     fn jump_to(&mut self, pos: Pos) {
         if let Some(mut view) = self.session_view_mut() {
+            view.set_selections(Selections::cursor(pos));
+        }
+    }
+
+    /// [`EditorWidget::jump_to`] for a jump the keymap's jump history
+    /// records (a `/`/`?` match, `n`/`N`, a bare `:<n>` range): tells the
+    /// view's keymap through [`SessionView::record_jump`] that the cursor
+    /// is leaving its current position, so vim's ` `` ` and `Ctrl-O` come
+    /// back to it.
+    fn jump_recording(&mut self, pos: Pos) {
+        if let Some(mut view) = self.session_view_mut() {
+            let from = view.selections().primary().head;
+            view.record_jump(from, pos);
             view.set_selections(Selections::cursor(pos));
         }
     }
@@ -1579,7 +1592,7 @@ impl EditorWidget {
             quadraui_editor::find_match(&doc, from, &pattern, forward)
         };
         match pos {
-            Some(pos) => self.jump_to(pos),
+            Some(pos) => self.jump_recording(pos),
             None => self.message = Some(format!("E486: Pattern not found: {pattern}")),
         }
     }
@@ -3708,6 +3721,67 @@ mod tests {
         assert!(matches!(ed.mode_label().as_str(), "" | "Normal"));
         let primary = *ed.selections().expect("view").primary();
         assert_eq!(primary.head, Pos::new(0, 8), "jumps past the first match");
+    }
+
+    #[test]
+    fn a_slash_search_records_a_jump_backtick_backtick_returns_to() {
+        let mut ed = EditorWidget::vim("e", "start here\nskip\nthe end");
+        ed.update(key('l'));
+        ed.update(key('/'));
+        type_str(&mut ed, "the");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.selections().unwrap().primary().head, Pos::new(2, 0));
+        ed.update(key('`'));
+        ed.update(key('`'));
+        assert_eq!(
+            ed.selections().unwrap().primary().head,
+            Pos::new(0, 1),
+            "`` returns to where the search started"
+        );
+    }
+
+    #[test]
+    fn a_same_line_slash_search_still_sets_the_pcmark() {
+        let mut ed = EditorWidget::vim("e", "a the b");
+        ed.update(key('/'));
+        type_str(&mut ed, "the");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.selections().unwrap().primary().head, Pos::new(0, 2));
+        ed.update(key('`'));
+        ed.update(key('`'));
+        assert_eq!(ed.selections().unwrap().primary().head, Pos::new(0, 0));
+    }
+
+    #[test]
+    fn n_records_a_jump_ctrl_o_walks_back_through() {
+        let mut ed = EditorWidget::vim("e", "x\nfoo\ny\nfoo");
+        ed.update(key('/'));
+        type_str(&mut ed, "foo");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.selections().unwrap().primary().head, Pos::new(1, 0));
+        ed.update(key('n'));
+        assert_eq!(ed.selections().unwrap().primary().head, Pos::new(3, 0));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        ed.update(EditorInput::key(Key::Char('o'), ctrl));
+        assert_eq!(ed.selections().unwrap().primary().head, Pos::new(1, 0));
+        ed.update(EditorInput::key(Key::Char('o'), ctrl));
+        assert_eq!(ed.selections().unwrap().primary().head, Pos::new(0, 0));
+    }
+
+    #[test]
+    fn an_ex_line_jump_records_a_jump_backtick_backtick_returns_to() {
+        let mut ed = EditorWidget::vim("e", "one\ntwo\nthree\nfour");
+        ed.update(key('j'));
+        ed.update(key(':'));
+        type_str(&mut ed, "4");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.selections().unwrap().primary().head.line, 3);
+        ed.update(key('`'));
+        ed.update(key('`'));
+        assert_eq!(ed.selections().unwrap().primary().head, Pos::new(1, 0));
     }
 
     #[test]

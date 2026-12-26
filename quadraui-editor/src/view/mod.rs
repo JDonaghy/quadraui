@@ -20,7 +20,7 @@ pub use editor::Editor;
 pub use folds::FoldRegion;
 pub use wrap::{row_index_for, VisualRow};
 
-use quadraui_text::Selections;
+use quadraui_text::{Pos, Selections};
 
 use crate::keymap::Keymap;
 
@@ -196,6 +196,13 @@ impl View {
     /// fresh one — see [`Keymap::has_pending_normal_input`].
     pub fn has_pending_normal_input(&self) -> bool {
         self.keymap.has_pending_normal_input()
+    }
+
+    /// Tells the active keymap about a jump the host made itself from
+    /// `from` to `to` in this view's document — see
+    /// [`Keymap::record_jump`].
+    pub fn record_jump(&mut self, from: Pos, to: Pos) {
+        self.keymap.record_jump(from, to);
     }
 }
 
