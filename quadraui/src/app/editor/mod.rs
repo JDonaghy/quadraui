@@ -353,10 +353,13 @@ fn session_clipboard(session: &Rc<RefCell<Session>>) -> Clipboard {
 
 impl EditorHost for Host {
     fn clipboard_get(&mut self) -> Option<(String, bool)> {
-        #[cfg(any(
-            feature = "tui",
-            feature = "gtk",
-            all(feature = "macos", target_os = "macos")
+        #[cfg(all(
+            not(test),
+            any(
+                feature = "tui",
+                feature = "gtk",
+                all(feature = "macos", target_os = "macos")
+            )
         ))]
         if let Some((text, linewise)) = os_clipboard::read() {
             // The OS clipboard carries no line-wise flag of its own. When
@@ -378,10 +381,13 @@ impl EditorHost for Host {
     }
 
     fn clipboard_set(&mut self, text: String, linewise: bool) {
-        #[cfg(any(
-            feature = "tui",
-            feature = "gtk",
-            all(feature = "macos", target_os = "macos")
+        #[cfg(all(
+            not(test),
+            any(
+                feature = "tui",
+                feature = "gtk",
+                all(feature = "macos", target_os = "macos")
+            )
         ))]
         os_clipboard::write(&text);
         *self.clipboard.borrow_mut() = Some((text, linewise));
@@ -406,10 +412,18 @@ impl EditorHost for Host {
 /// `arboard` isn't one of its dependencies — so it keeps the in-process
 /// clipboard every other build falls back to when this one returns
 /// `None` (no display, over SSH with no terminal integration, …).
-#[cfg(any(
-    feature = "tui",
-    feature = "gtk",
-    all(feature = "macos", target_os = "macos")
+///
+/// Compiled out of this crate's own unit-test build: those tests run in
+/// parallel threads of one process, and a real clipboard is shared across
+/// all of them (and with the developer's desktop), so one test's copy
+/// would land in another's paste. They exercise the in-process mirror.
+#[cfg(all(
+    not(test),
+    any(
+        feature = "tui",
+        feature = "gtk",
+        all(feature = "macos", target_os = "macos")
+    )
 ))]
 mod os_clipboard {
     use std::cell::RefCell;
@@ -561,10 +575,13 @@ impl EditorWidget {
         // harmless re-set) when this build has no leg at all, or when a
         // second widget shares `session`: the one that got there first
         // already set it to the same function.
-        #[cfg(any(
-            feature = "tui",
-            feature = "gtk",
-            all(feature = "macos", target_os = "macos")
+        #[cfg(all(
+            not(test),
+            any(
+                feature = "tui",
+                feature = "gtk",
+                all(feature = "macos", target_os = "macos")
+            )
         ))]
         session
             .borrow_mut()
