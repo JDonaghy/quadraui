@@ -1406,7 +1406,8 @@ impl VimEngine {
             if let Some(open) = batch_open.as_mut() {
                 *open = marks::shift_batch_open(edit, *open);
             }
-            self.marks.notify_edit(edit, *lens);
+            self.marks
+                .notify_edit(edit, *lens, self.document_id.as_deref());
             let (open, close) = marks::edit_bracket_marks(edit, *lens);
             batch_open.get_or_insert(open);
             batch_close = Some(close);
@@ -1472,7 +1473,8 @@ impl VimEngine {
     pub fn notify_edit(&mut self, edit: &Edit) {
         self.selections
             .map(|sel| Selection::new(edit.shift_pos(sel.anchor), edit.shift_pos(sel.head)));
-        self.marks.notify_edit(edit, None);
+        self.marks
+            .notify_edit(edit, None, self.document_id.as_deref());
     }
 
     /// Runs a search whose pattern a host's own command-line UI already
@@ -3218,6 +3220,42 @@ mod tests {
             effects,
             vec![Effect::Jump {
                 file: Some("doc-1".to_string()),
+                pos: Pos::new(0, 0),
+            }]
+        );
+    }
+
+    #[test]
+    fn an_edit_in_another_document_does_not_move_or_drop_a_global_mark() {
+        let mut buf1 = VecBuffer::from_text("a\nb\nc");
+        let mut buf2 = VecBuffer::from_text("x\ny\nz");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        // `mA` in doc 1, on line 0.
+        engine.set_document_id(Some("doc-1".to_string()));
+        engine.handle_key(&mut buf1, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf1, &ctx, Key::Char('A'));
+
+        // Switch to doc 2 and delete its own line 0 (`ggdd`) — the same
+        // line number `A` sits on in doc 1, so an edit that doesn't filter
+        // by document would shift or drop it outright.
+        engine.set_document_id(Some("doc-2".to_string()));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('g'));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('g'));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('d'));
+        assert_eq!(buf2.text(), "y\nz");
+
+        // Back in doc 1, `` `A `` must still land where it was set.
+        engine.set_document_id(Some("doc-1".to_string()));
+        assert_eq!(engine.mark('A'), Some(Pos::new(0, 0)));
+        engine.handle_key(&mut buf1, &ctx, Key::Char('`'));
+        let effects = engine.handle_key(&mut buf1, &ctx, Key::Char('A'));
+        assert_eq!(
+            effects,
+            vec![Effect::Jump {
+                file: None,
                 pos: Pos::new(0, 0),
             }]
         );
