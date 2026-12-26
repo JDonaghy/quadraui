@@ -21,6 +21,10 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- `next_grapheme_col`/`prev_grapheme_col`: the char column of the next
+  or previous grapheme-cluster boundary on a line, so a motion or a
+  one-character delete never splits a combining sequence or a joined
+  emoji (#3789).
 - `Effect::ExCommand`: a `:`-command line an engine's own text-collecting
   prompt gathered and submitted, distinct from `Effect::HostCommand` (a
   bare key chord the engine has no grammar of its own for), so a host can

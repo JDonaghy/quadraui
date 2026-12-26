@@ -332,7 +332,12 @@ mod tests {
         Selections::single(Selection::cursor(Pos::new(0, col)))
     }
 
-    fn type_all(buf: &mut VecBuffer, sel: &mut Selections, ctx: &HostContext, s: &str) -> PairState {
+    fn type_all(
+        buf: &mut VecBuffer,
+        sel: &mut Selections,
+        ctx: &HostContext,
+        s: &str,
+    ) -> PairState {
         let mut state = PairState::default();
         for c in s.chars() {
             type_char(buf, sel, ctx, c, &mut state);
@@ -419,10 +424,12 @@ mod tests {
 
     #[test]
     fn every_pair_rule_can_be_switched_off() {
-        let mut ctx = HostContext::default();
-        ctx.auto_closing_brackets = false;
-        ctx.auto_closing_quotes = false;
-        ctx.auto_surround = false;
+        let ctx = HostContext {
+            auto_closing_brackets: false,
+            auto_closing_quotes: false,
+            auto_surround: false,
+            ..HostContext::default()
+        };
         let mut buf = VecBuffer::from_text("");
         let mut sel = cursor_at(0);
         type_all(&mut buf, &mut sel, &ctx, "(\"");
@@ -436,9 +443,11 @@ mod tests {
 
     #[test]
     fn overtype_and_delete_can_be_switched_off() {
-        let mut ctx = HostContext::default();
-        ctx.auto_closing_overtype = false;
-        ctx.auto_closing_delete = false;
+        let ctx = HostContext {
+            auto_closing_overtype: false,
+            auto_closing_delete: false,
+            ..HostContext::default()
+        };
         let mut buf = VecBuffer::from_text("");
         let mut sel = cursor_at(0);
         let mut state = type_all(&mut buf, &mut sel, &ctx, "()");
