@@ -2296,7 +2296,7 @@ TextVAlign = Literal["Top", "Center", "Bottom"]
 _VALIGN_JUSTIFY = {"Top": "start", "Center": "center", "Bottom": "end"}
 
 
-def _inset_text(
+def _inset_leaf(
     leaf: Node,
     padding: Any,
     valign: Optional[str],
@@ -2304,11 +2304,13 @@ def _inset_text(
     min: Optional[float],
     max: Optional[float],
 ) -> Node:
-    """Places a text leaf in its slot: a `Column` around `leaf` carrying
+    """Places any leaf in its slot: a `Column` around `leaf` carrying
     `padding` (the same number / `{"x", "y"}` / per-edge shape a `Column`'s
     own `padding` takes) and justifying it per `valign`, so the slot's
     `size`/`min`/`max` belong to the column and the leaf keeps its own
-    content height inside it."""
+    main-axis extent inside it -- its natural content height for a `Text`/
+    `TextDisplay` leaf, or an explicit fixed height a caller (`Button`) set
+    on `leaf` itself before calling this."""
     if valign is not None and valign not in _VALIGN_JUSTIFY:
         raise ValueError(f"valign must be one of {sorted(_VALIGN_JUSTIFY)}, got {valign!r}")
 
@@ -2356,7 +2358,7 @@ def TextDisplay(
         return _sized(leaf, size, min, max)
     if valign is not None:
         _sized(leaf, "content", None, None)
-    return _inset_text(leaf, padding, valign, size, min, max)
+    return _inset_leaf(leaf, padding, valign, size, min, max)
 
 
 def Text(
@@ -2383,7 +2385,7 @@ def Text(
     if padding is None and valign is None:
         return TextDisplay(lines, id=id, size=size, min=min, max=max)
     leaf = TextDisplay(lines, id=id, size="content")
-    return _inset_text(leaf, padding, valign, size, min, max)
+    return _inset_leaf(leaf, padding, valign, size, min, max)
 
 
 def Button(
@@ -2396,6 +2398,9 @@ def Button(
     tooltip: Optional[str] = None,
     focused: Optional[bool] = None,
     disabled: Optional[bool] = None,
+    height: Optional[int] = None,
+    valign: Optional[TextVAlign] = None,
+    padding: Any = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -2407,7 +2412,22 @@ def Button(
     `quadraui.app.runtime.App` itself, from that activation or -- for a
     button this layer marked `focused` without the engine's own focus tree
     agreeing -- from a raw `Enter`/`Space` `KeyPressed` (the same paths
-    `examples/tui_interactive_demo.py` hand-rolls)."""
+    `examples/tui_interactive_demo.py` hand-rolls).
+
+    `height` fixes the button's own vertical extent in portable pixels --
+    e.g. a 24px pill in a `Row` whose cross-axis slot (the row's own
+    height) is taller -- instead of stretching to fill whatever slot its
+    container hands it (a `Row`'s cross-axis default is to stretch every
+    child to its own full height, which is what makes an icon-only button
+    balloon to match a taller label alongside it). `valign` (`"Top"`,
+    `"Center"` or `"Bottom"`) positions that pill within the slot, and
+    `padding` insets it further. Giving any of `height`/`valign`/`padding`
+    without `height` itself sizes the button to its own natural content
+    height first, so it reads as a pill rather than staying stretched.
+    All three place the leaf through the same `Column`-wrapping trick
+    `Text`'s own `padding`/`valign` already use, and are a no-op unless
+    the enclosing container hands this button a taller slot than its own
+    resolved height."""
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"id": node_id, "label": label}
@@ -2423,7 +2443,11 @@ def Button(
         return {"id": node_id, "button": payload}
 
     callbacks = _callbacks(on_click=on_click)
-    return _sized(Node("button", id, callbacks, {}, build), size, min, max)
+    leaf = Node("button", id, callbacks, {}, build)
+    if height is None and valign is None and padding is None:
+        return _sized(leaf, size, min, max)
+    _sized(leaf, height if height is not None else "content", None, None)
+    return _inset_leaf(leaf, padding, valign, size, min, max)
 
 
 _toolbar_auto_ids = itertools.count()

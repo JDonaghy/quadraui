@@ -2475,12 +2475,20 @@ export interface TextDisplayOptions extends LayoutOptions {
   valign?: TextVAlign;
 }
 
+interface InsetLeafOptions extends LayoutOptions {
+  padding?: PaddingValue;
+  valign?: TextVAlign;
+}
+
 /**
- * Places a text leaf in its slot: a `Column` around `leaf` carrying
- * `padding` and justifying it per `valign`, so the slot's `size`/`min`/`max`
- * belong to the column and the leaf keeps its own content height inside it.
+ * Places any leaf in its slot: a `Column` around `leaf` carrying `padding`
+ * and justifying it per `valign`, so the slot's `size`/`min`/`max` belong
+ * to the column and the leaf keeps its own main-axis extent inside it --
+ * its natural content height for a `Text`/`TextDisplay` leaf, or an
+ * explicit fixed height a caller ({@link Button}) already set on `leaf`
+ * itself before calling this.
  */
-function insetText(leaf: Node, options: TextDisplayOptions): Node {
+function insetLeaf(leaf: Node, options: InsetLeafOptions): Node {
   const { padding, valign } = options;
   if (valign !== undefined && !(valign in VALIGN_JUSTIFY)) {
     throw new TypeError(`valign must be one of Top, Center, Bottom, not ${String(valign)}`);
@@ -2513,7 +2521,7 @@ export function TextDisplay(lines: TextDisplayLineDescriptor[], options: TextDis
 
   const leaf: Node = { kind: "text_display", id, callbacks: {}, children: {}, build };
   if (padding === undefined && valign === undefined) return sized(leaf, options);
-  return insetText(valign === undefined ? leaf : sized(leaf, { size: "content" }), options);
+  return insetLeaf(valign === undefined ? leaf : sized(leaf, { size: "content" }), options);
 }
 
 /**
@@ -2530,7 +2538,7 @@ export function Text(text: string, options: TextDisplayOptions = {}): Node {
   const { padding, valign, ...rest } = { size: "content" as SizeSpec, ...options };
   if (padding === undefined && valign === undefined) return TextDisplay(lines, rest);
   const leaf = TextDisplay(lines, { id: rest.id, showScrollbar: rest.showScrollbar, size: "content" });
-  return insetText(leaf, { padding, valign, size: rest.size, min: rest.min, max: rest.max });
+  return insetLeaf(leaf, { padding, valign, size: rest.size, min: rest.min, max: rest.max });
 }
 
 export interface ButtonOptions extends LayoutOptions {
@@ -2542,6 +2550,11 @@ export interface ButtonOptions extends LayoutOptions {
   tooltip?: string;
   focused?: boolean;
   disabled?: boolean;
+  /** Fixed vertical extent in portable pixels, independent of a taller
+   * `Row`'s cross-axis slot -- see {@link Button}'s own doc. */
+  height?: number;
+  valign?: TextVAlign;
+  padding?: PaddingValue;
 }
 
 /**
@@ -2552,9 +2565,25 @@ export interface ButtonOptions extends LayoutOptions {
  * `App` itself, from that activation or -- for a button this layer marked
  * `focused` without the engine's own focus tree agreeing -- from a raw
  * `Enter`/`Space` `KeyPressed`.
+ *
+ * `height` fixes the button's own vertical extent in portable pixels --
+ * e.g. a 24px pill in a `Row` whose cross-axis slot (the row's own
+ * height) is taller -- instead of stretching to fill whatever slot its
+ * container hands it (a `Row`'s cross-axis default is to stretch every
+ * child to its own full height, which is what makes an icon-only button
+ * balloon to match a taller label alongside it). `valign` (`"Top"`,
+ * `"Center"` or `"Bottom"`) positions that pill within the slot, and
+ * `padding` insets it further. Giving any of `height`/`valign`/`padding`
+ * without `height` itself sizes the button to its own natural content
+ * height first, so it reads as a pill rather than staying stretched. All
+ * three place the leaf through the same `Column`-wrapping trick `Text`'s
+ * own `padding`/`valign` already use, and are a no-op unless the
+ * enclosing container hands this button a taller slot than its own
+ * resolved height.
  */
 export function Button(label: string, options: ButtonOptions = {}): Node {
-  const { id = null, onClick, variant, icon, iconPosition, tooltip, focused, disabled } = options;
+  const { id = null, onClick, variant, icon, iconPosition, tooltip, focused, disabled, height, valign, padding } =
+    options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = { id: nodeId, label };
@@ -2568,7 +2597,12 @@ export function Button(label: string, options: ButtonOptions = {}): Node {
   }
 
   const callbacks = callbacksFrom({ on_click: onClick as AnyCallback | undefined });
-  return sized({ kind: "button", id, callbacks, children: {}, build }, options);
+  const leaf: Node = { kind: "button", id, callbacks, children: {}, build };
+  if (height === undefined && valign === undefined && padding === undefined) {
+    return sized(leaf, options);
+  }
+  const sizedLeaf = sized(leaf, { size: height ?? "content" });
+  return insetLeaf(sizedLeaf, { padding, valign, size: options.size, min: options.min, max: options.max });
 }
 
 let toolbarAutoIds = 0;
