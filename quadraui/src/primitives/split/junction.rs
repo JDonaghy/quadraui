@@ -94,8 +94,11 @@ fn glyph_for(up: bool, down: bool, left: bool, right: bool, vertical: bool) -> c
 
 /// Read a cell's glyph, treating anything outside the surface as blank:
 /// a clipped run's neighbour coordinates can land outside.
-/// A double- or heavy-line divider glyph reads as its single-line
-/// equivalent, so [`connections`] sees every family.
+/// A double- or heavy-line glyph reads as its single-line equivalent, so
+/// [`connections`] sees every family regardless of whether the glyph is
+/// a divider's own or a neighbouring widget's border (e.g. a
+/// `BorderSet::Double` frame next to the divider also grows a junction
+/// into it, the same way a single-line border already does).
 fn cell_char(cells: &dyn CellSurface, x: u16, y: u16) -> char {
     cells.get(x, y).map_or(' ', |(ch, _)| single_line(ch))
 }
