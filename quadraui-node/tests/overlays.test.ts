@@ -245,6 +245,32 @@ test("showOverlay message_dialog enter resolves the default button", () => {
   assert.deepEqual(received, [{ MessageDialogResolved: "save" }]);
 });
 
+test("showOverlay message_dialog resolves a button by the (x) mnemonic in its label", () => {
+  const app = new QuiApp(40, 20);
+  const received: unknown[] = [];
+  app.setHandler((event: unknown) => received.push(event));
+
+  app.showOverlay(
+    "message_dialog",
+    {
+      title: "Offer",
+      body: "Start review?",
+      buttons: [
+        { id: "defer", label: "Defer (n)", is_cancel: true },
+        { id: "go", label: "Start", is_default: true },
+      ],
+    },
+    null,
+  );
+  app.pushEvent({
+    KeyPressed: { key: { Char: "N" }, modifiers: {}, repeat: false },
+  });
+  app.run(1);
+
+  assert.deepEqual(received, [{ MessageDialogResolved: "defer" }]);
+  assert.ok(!app.screenContains("Defer (n)"));
+});
+
 test("showOverlay message_dialog rejects an empty buttons array", () => {
   const app = new QuiApp(40, 20);
   assert.throws(

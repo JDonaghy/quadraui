@@ -341,6 +341,20 @@ pub struct DialogButton {
 }
 
 impl DialogButton {
+    /// The keyboard mnemonic this button's label advertises: the single
+    /// alphanumeric character of a trailing `(x)` hint, lowercased —
+    /// `'n'` for `"Defer (n)"`, `'y'` for `"Yes (Y)"`. `None` when the
+    /// label carries no such hint. The hint is ordinary label text, so it
+    /// is painted as-is and the user sees which key activates the button.
+    pub fn mnemonic(&self) -> Option<char> {
+        let inner = self.label.trim_end().strip_suffix(')')?.rsplit_once('(')?.1;
+        let mut chars = inner.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) if c.is_alphanumeric() => c.to_lowercase().next(),
+            _ => None,
+        }
+    }
+
     /// This button's explicit [`Self::spec`] override when set, otherwise
     /// one derived from its legacy `is_default` field (default → primary,
     /// otherwise secondary) — see that field's own "deprecate-first" doc.
@@ -635,6 +649,16 @@ impl Dialog {
     /// `is_cancel = true`).
     pub fn cancel_button_id(&self) -> Option<&WidgetId> {
         self.buttons.iter().find(|b| b.is_cancel).map(|b| &b.id)
+    }
+
+    /// The id of the first button whose [`DialogButton::mnemonic`] is
+    /// `key`, compared case-insensitively.
+    pub fn mnemonic_button_id(&self, key: char) -> Option<&WidgetId> {
+        let key = key.to_lowercase().next()?;
+        self.buttons
+            .iter()
+            .find(|b| b.mnemonic() == Some(key))
+            .map(|b| &b.id)
     }
 
     /// Derive a [`DialogMeasure`] from `char_width` and `line_height`
