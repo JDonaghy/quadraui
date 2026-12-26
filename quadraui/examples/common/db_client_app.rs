@@ -7179,6 +7179,7 @@ impl DbClientApp {
             ratio: self.split_main_ratio,
             first_min: 3.0,
             second_min: 3.0,
+            divider: Default::default(),
         }
     }
 
@@ -7189,6 +7190,7 @@ impl DbClientApp {
             ratio: self.split_results_ratio,
             first_min: 10.0,
             second_min: 10.0,
+            divider: Default::default(),
         }
     }
 

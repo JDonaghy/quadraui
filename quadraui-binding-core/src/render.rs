@@ -1501,6 +1501,7 @@ mod tests {
                     ratio: 0.01,
                     first_min: self.min,
                     second_min: self.min,
+                    divider: Default::default(),
                 },
                 first: Box::new(empty_row()),
                 second: Box::new(empty_row()),
@@ -2025,6 +2026,7 @@ mod tests {
             ratio: 0.5,
             first_min: 0.0,
             second_min: 0.0,
+            divider: Default::default(),
         };
         let mut layout = split.layout(draw_area, SplitMeasure::new(1.0));
         apply_split_gap(&mut layout, true, gap);

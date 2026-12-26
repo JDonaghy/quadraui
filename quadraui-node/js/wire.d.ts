@@ -674,6 +674,9 @@ export interface DiffView {
 /** What a `DiffView` reports. `scroll_offset` and `focused_pane` are the app's: it writes each back onto the descriptor. */
 export type DiffViewEvent = { Scrolled: _DiffViewEventScrolled; } | { PaneFocused: _DiffViewEventPaneFocused; };
 
+/** A split divider's cell-grid line family. */
+export type DividerValue = "square" | "rounded" | "double" | "heavy";
+
 /** Wire-shaped drag-gesture event `crate::engine::InteractionEngine::handle` dispatches through `crate::engine::EventSink::dispatch_drag_gesture`, a default method on that trait: it defaults to ignoring the event and reporting `quadraui::Reaction::Continue`, so every existing `crate::engine::EventSink` impl keeps compiling unchanged until a binding deliberately overrides it to thread this to its own callback. `modifiers` is always `GestureDrag::modifiers`'s own frozen snapshot — the arming `MouseDown` is the only point in a gesture's lifetime a backend reports modifier state, so a continuation or ending event carries whatever was held down at the start, never a later change; on TUI that is only ever what SGR mouse reporting carries (Shift/Alt/Ctrl, never `cmd`). Derives `Serialize` only, not `Deserialize`: this crate has no reverse (host -> engine) decode path for it. */
 export type DragGestureWireEvent = _DragGestureWireEventDragStarted | _DragGestureWireEventDragOver | _DragGestureWireEventDropped | _DragGestureWireEventDragCancelled;
 
@@ -1179,6 +1182,7 @@ export interface LayoutSplitNode {
 }
 
 export interface LayoutSplitPayload {
+  divider?: DividerValue | null;
   first: LayoutNode;
   first_min?: number | null;
   id: string;
@@ -1768,6 +1772,7 @@ export type SplitDirection = "Horizontal" | "Vertical";
 export type SplitTreeNode = { leaf: LayoutNode; } | { split: SplitTreeSplitPayload; };
 
 export interface SplitTreeSplitPayload {
+  divider?: DividerValue | null;
   first: SplitTreeNode;
   orientation: OrientationValue;
   ratio: number;

@@ -74,6 +74,7 @@ impl SplitDemo {
             ratio: self.ratio,
             first_min: 0.0,
             second_min: 0.0,
+            divider: Default::default(),
         }
     }
 

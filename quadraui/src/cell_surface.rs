@@ -68,9 +68,19 @@ pub struct CellStyle {
 /// with. Terminal emulators ship all four as part of the standard Unicode
 /// box-drawing block, so this is a closed, terminal-native set rather
 /// than an open-ended "pick any glyphs" parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// It is also the line family a split divider paints with
+/// ([`crate::Split::divider`], [`crate::SplitTree::with_divider`]): a
+/// divider has no corners, so `Square` and `Rounded` both paint the
+/// single-line `│`/`─`, `Double` paints `║`/`═` and `Heavy` paints
+/// `┃`/`━`, each with that family's junction glyphs. On the wire it is
+/// the snake-case variant name (`"double"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
 pub enum BorderSet {
     /// `┌─┐│└─┘` — sharp corners.
+    #[default]
     Square,
     /// `╭─╮│╰─╯` — the rounded corners the TUI dialog, board, tree and
     /// focus-ring borders paint.

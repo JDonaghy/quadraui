@@ -1999,6 +1999,7 @@ mod tests {
             ratio: 0.3,
             first_min: 0.0,
             second_min: 0.0,
+            divider: Default::default(),
         };
         // The first frame resolves the descriptor's own starting ratio.
         resolve_split_ratio(widget_state, &split);
@@ -2092,6 +2093,7 @@ mod tests {
             ratio: 0.5,
             first_min: 0.0,
             second_min: 0.0,
+            divider: Default::default(),
         };
         let logic = ResolvedSplitLogic {
             split,
@@ -3563,6 +3565,7 @@ mod tests {
             ratio,
             first_min: 0.0,
             second_min: 0.0,
+            divider: Default::default(),
         }
     }
 

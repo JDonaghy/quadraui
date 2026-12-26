@@ -1360,6 +1360,7 @@ mod tests {
             ratio: 0.5,
             first_min: 0.0,
             second_min: 0.0,
+            divider: Default::default(),
         };
         let bounds = Rect::new(0.0, 0.0, 41.0, 10.0);
         let layout = split.layout(bounds, SplitMeasure::new(1.0));

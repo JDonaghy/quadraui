@@ -547,6 +547,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`DiffRowKind`](#wire-diffrowkind)
 - [`DiffView`](#wire-diffview)
 - [`DiffViewEvent`](#wire-diffviewevent)
+- [`DividerValue`](#wire-dividervalue)
 - [`DragGestureWireEvent`](#wire-draggesturewireevent)
 - [`DrawOp`](#wire-drawop)
 - [`DropEdge`](#wire-dropedge)
@@ -2222,6 +2223,13 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `Scrolled` | `_DiffViewEventScrolled` | A wheel notch or PageUp/PageDown scrolled the view to `scroll_offset`, already clamped so the last line stays reachable. |
 | `PaneFocused` | `_DiffViewEventPaneFocused` | Tab or a click moved keyboard focus to `pane` (side-by-side mode). |
 
+<a id="wire-dividervalue"></a>
+#### `DividerValue`
+
+A split divider's cell-grid line family.
+
+Alias for `"square" | "rounded" | "double" | "heavy"`.
+
 <a id="wire-draggesturewireevent"></a>
 #### `DragGestureWireEvent`
 
@@ -3030,6 +3038,7 @@ The sibling keys every node dict may carry.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `divider` | `DividerValue \| null` | no |  |
 | `first` | `LayoutNode` | yes |  |
 | `first_min` | `number \| null` | no |  |
 | `id` | `string` | yes |  |
@@ -4022,6 +4031,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `divider` | `DividerValue \| null` | no |  |
 | `first` | `SplitTreeNode` | yes |  |
 | `orientation` | `OrientationValue` | yes |  |
 | `ratio` | `number` | yes |  |

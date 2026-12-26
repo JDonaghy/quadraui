@@ -670,6 +670,9 @@ class DiffViewEvent(TypedDict):
     Scrolled: NotRequired[_DiffViewEventScrolled]  # A wheel notch or PageUp/PageDown scrolled the view to `scroll_offset`, already clamped so the last line stays reachable.
     PaneFocused: NotRequired[_DiffViewEventPaneFocused]  # Tab or a click moved keyboard focus to `pane` (side-by-side mode).
 
+# A split divider's cell-grid line family.
+DividerValue = Literal['square', 'rounded', 'double', 'heavy']
+
 # Wire-shaped drag-gesture event `crate::engine::InteractionEngine::handle` dispatches through `crate::engine::EventSink::dispatch_drag_gesture`, a default method on that trait: it defaults to ignoring the event and reporting `quadraui::Reaction::Continue`, so every existing `crate::engine::EventSink` impl keeps compiling unchanged until a binding deliberately overrides it to thread this to its own callback. `modifiers` is always `GestureDrag::modifiers`'s own frozen snapshot — the arming `MouseDown` is the only point in a gesture's lifetime a backend reports modifier state, so a continuation or ending event carries whatever was held down at the start, never a later change; on TUI that is only ever what SGR mouse reporting carries (Shift/Alt/Ctrl, never `cmd`). Derives `Serialize` only, not `Deserialize`: this crate has no reverse (host -> engine) decode path for it.
 DragGestureWireEvent = Union[_DragGestureWireEventDragStarted, _DragGestureWireEventDragOver, _DragGestureWireEventDropped, _DragGestureWireEventDragCancelled]
 
@@ -1210,6 +1213,7 @@ LayoutSplitNode = TypedDict(
 """The sibling keys every node dict may carry."""
 
 class LayoutSplitPayload(TypedDict):
+    divider: NotRequired[Optional[DividerValue]]
     first: LayoutNode
     first_min: NotRequired[Optional[float]]
     id: str
@@ -1810,6 +1814,7 @@ class SplitTreeNode(TypedDict):
     split: NotRequired[SplitTreeSplitPayload]
 
 class SplitTreeSplitPayload(TypedDict):
+    divider: NotRequired[Optional[DividerValue]]
     first: SplitTreeNode
     orientation: OrientationValue
     ratio: float
