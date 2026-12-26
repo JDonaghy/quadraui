@@ -531,85 +531,46 @@ fn drag_row_detail(
     }
 }
 
-/// The item sub-part of widget leaf `widget` (painted at `area`) under the
-/// absolute `point`: the first of the
-/// widget's own [`DynWidget::sub_regions`] containing `point` — the same
-/// most-specific-first order [`quadraui::primitive::painted_hit`] reads —
-/// when [`DynWidget::sub_region_id`] names an item for it. `layout` is the
-/// widget's layout for `area`.
-fn widget_part_at(
-    widget: &dyn DynWidget,
-    layout: &dyn quadraui::primitive::PrimitiveLayout,
-    area: Rect,
-    point: Point,
-) -> Option<WidgetId> {
-    let local = Point::new(point.x - area.x, point.y - area.y);
-    let (_, sub) = widget
-        .sub_regions(layout)
-        .into_iter()
-        .find(|(rect, _)| rect.contains(local))?;
-    widget.sub_region_id(layout, sub)
-}
-
 /// Refines a [`HitDetail::WidgetBody`] hover on widget leaf `id` to the
-/// [`HitDetail::WidgetPart`] under `point`, when the widget names one —
-/// see [`widget_part_at`]. Any other detail, or a point over no named
-/// part, comes back unchanged.
+/// [`HitDetail::WidgetPart`] under `point` that the widget names
+/// ([`DynWidget::sub_region_id_at`]); any other detail, or a point over no
+/// named part, comes back unchanged.
 fn hover_part_detail(
     hit_map: &[PaintedHit],
-    id: WidgetId,
-    detail: HitDetail,
+    (id, detail): (WidgetId, HitDetail),
     point: Point,
     backend: &mut dyn Backend,
-) -> HitDetail {
-    if detail != HitDetail::WidgetBody {
-        return detail;
-    }
-    let Some((area, widget)) = dyn_widget_hit_topmost(hit_map, id) else {
-        return detail;
-    };
-    let (_, layout) = dyn_widget_layout(id, widget.as_ref(), area, backend);
-    widget_part_at(widget.as_ref(), layout.as_ref(), area, point)
-        .map_or(detail, |part| HitDetail::WidgetPart { part })
+) -> (WidgetId, HitDetail) {
+    let part = (detail == HitDetail::WidgetBody)
+        .then(|| dyn_widget_hit(hit_map, id))
+        .flatten()
+        .and_then(|(area, widget)| {
+            let (_, layout) = dyn_widget_layout(id, widget.as_ref(), area, backend);
+            let local = Point::new(point.x - area.x, point.y - area.y);
+            widget.sub_region_id_at(layout.as_ref(), local)
+        });
+    (
+        id,
+        part.map_or(detail, |part| HitDetail::WidgetPart { part }),
+    )
 }
 
-/// The last-painted [`PaintedHit::Widget`] for `id` — the one
-/// [`hit_test_painted`]'s reverse-paint-order walk resolves a point to.
-fn dyn_widget_hit_topmost(
-    hit_map: &[PaintedHit],
-    id: WidgetId,
-) -> Option<(Rect, Rc<dyn DynWidget>)> {
-    hit_map.iter().rev().find_map(|hit| match hit {
-        PaintedHit::Widget {
-            id: hit_id,
-            area,
-            widget,
-        } if *hit_id == id => Some((*area, Rc::clone(widget))),
-        _ => None,
-    })
-}
-
-/// The tooltip for item `part` of the widget leaf hovered as `id`, with
-/// the part's absolute rect to anchor it against: the widget's
-/// [`DynWidget::sub_region_tooltip`] for whichever of its sub-regions
-/// [`DynWidget::sub_region_id`] names `part`. `None` when the leaf did not
-/// paint this frame or that part has no tooltip.
+/// The tooltip for item `part` of the widget leaf hovered as `id`
+/// ([`DynWidget::sub_region_tooltip_for`]), with the part's absolute rect
+/// to anchor it against. `None` when the leaf did not paint this frame or
+/// that part has no tooltip.
 pub(crate) fn widget_part_tooltip(
     hit_map: &[PaintedHit],
     id: WidgetId,
     part: WidgetId,
     backend: &mut dyn Backend,
 ) -> Option<(String, Rect)> {
-    let (area, widget) = dyn_widget_hit_topmost(hit_map, id)?;
+    let (area, widget) = dyn_widget_hit(hit_map, id)?;
     let (_, layout) = dyn_widget_layout(id, widget.as_ref(), area, backend);
-    let (rect, sub) = widget
-        .sub_regions(layout.as_ref())
-        .into_iter()
-        .find(|(_, sub)| widget.sub_region_id(layout.as_ref(), *sub) == Some(part))?;
-    let text = widget.sub_region_tooltip(layout.as_ref(), sub)?;
+    let (text, r) = widget.sub_region_tooltip_for(layout.as_ref(), &part)?;
     Some((
         text,
-        Rect::new(rect.x + area.x, rect.y + area.y, rect.width, rect.height),
+        Rect::new(r.x + area.x, r.y + area.y, r.width, r.height),
     ))
 }
 
@@ -3811,17 +3772,10 @@ impl InteractionEngine {
             || self.gesture_drag.borrow().is_some();
         if let UiEvent::MouseMoved { position, .. } = &event {
             if !drag_armed {
-                let hit_now =
-                    hit_test_painted(&self.hit_map.borrow(), *position).map(|(id, detail)| {
-                        let detail = hover_part_detail(
-                            &self.hit_map.borrow(),
-                            id,
-                            detail,
-                            *position,
-                            backend,
-                        );
-                        (id, detail)
-                    });
+                let hits = self.hit_map.borrow();
+                let hit_now = hit_test_painted(&hits, *position)
+                    .map(|hit| hover_part_detail(&hits, hit, *position, backend));
+                drop(hits);
                 let changed = *self.hover.borrow() != hit_now;
                 if changed {
                     if let Some((old_id, old_detail)) = self.hover.borrow_mut().take() {

@@ -1395,6 +1395,38 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
         None
     }
 
+    /// The item id ([`Self::sub_region_id`]) of the first of this
+    /// widget's [`Self::sub_regions`] containing widget-local `local` —
+    /// the same most-specific-first order [`painted_hit`] reads — or
+    /// `None` when that sub-part names no item, or no sub-part is there.
+    fn sub_region_id_at(
+        &self,
+        layout: &dyn PrimitiveLayout,
+        local: crate::event::Point,
+    ) -> Option<WidgetId> {
+        let (_, sub) = self
+            .sub_regions(layout)
+            .into_iter()
+            .find(|(rect, _)| rect.contains(local))?;
+        self.sub_region_id(layout, sub)
+    }
+
+    /// The [`Self::sub_region_tooltip`] of the sub-part
+    /// [`Self::sub_region_id`] names `part`, with that sub-part's
+    /// widget-local rect to anchor it against. `None` when no sub-part is
+    /// `part` or it has no tooltip.
+    fn sub_region_tooltip_for(
+        &self,
+        layout: &dyn PrimitiveLayout,
+        part: &WidgetId,
+    ) -> Option<(String, Rect)> {
+        let (rect, sub) = self
+            .sub_regions(layout)
+            .into_iter()
+            .find(|(_, sub)| self.sub_region_id(layout, *sub).as_ref() == Some(part))?;
+        Some((self.sub_region_tooltip(layout, sub)?, rect))
+    }
+
     /// A fresh, default-valued interaction state for this widget — the
     /// type-erased counterpart of [`Interactive::State::default`].
     fn new_state(&self) -> Box<dyn std::any::Any>;
