@@ -2184,6 +2184,79 @@ mod undo_cursor_stack_tests {
     }
 
     #[test]
+    fn a_macro_replaying_several_changes_undoes_as_one_step() {
+        // The host commits a whole `@{reg}` replay as one undo step, so the
+        // replay gets one undo-cursor entry, not one per replayed change:
+        // otherwise every `u` after it lands one change off.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("abc\ndef\nghi");
+        let start = Pos::new(0, 0);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "qaxjxq");
+        assert_eq!(buf.text(), "bc\nef\nghi");
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "@a");
+        assert_eq!(buf.text(), "bc\nf\nhi");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "bc\nef\nghi", "one `u` undoes the whole macro");
+        assert_eq!(
+            engine.selections().primary().head,
+            Pos::new(1, 0),
+            "lands where the macro's first change started"
+        );
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "bc\ndef\nghi");
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "abc\ndef\nghi");
+        assert_eq!(engine.selections().primary().head, start);
+    }
+
+    #[test]
+    fn dot_repeating_an_arrow_split_insert_undoes_as_one_step() {
+        // The typed session is two host steps (the arrow key splits it), but
+        // `.` replays it inside one host step, so it gets one entry.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("xyz\nsecond");
+        let start = Pos::new(0, 0);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut history,
+            "ifoo<Left>bar<Esc>",
+        );
+        assert_eq!(buf.text(), "fobaroxyz\nsecond");
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "j0.");
+        assert_eq!(buf.text(), "fobaroxyz\nfobarosecond");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "fobaroxyz\nsecond", "one `u` undoes the `.`");
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "fooxyz\nsecond");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 2));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "xyz\nsecond");
+        assert_eq!(engine.selections().primary().head, start);
+    }
+
+    #[test]
     fn an_unedited_insert_step_leaves_no_undo_cursor_entry() {
         // `i<Left>` closes a step that typed nothing, and `i<Esc>` opens and
         // closes one: the host commits neither, so neither may leave an

@@ -691,6 +691,22 @@ pub struct VimEngine {
     /// that actually opens the step is often not the first one the user
     /// typed for it.
     pub(crate) cmd_start_pos: Pos,
+    /// `Some` while a `@{reg}` or `.` replay is running. The host commits
+    /// a whole replay as one undo step, so its replayed keys push nothing
+    /// onto [`Self::undo_cursor_stack`] themselves; the replay as a whole
+    /// gets one entry once it ends ([`Self::finish_replay_undo`]).
+    pub(crate) replay_undo: Option<ReplayUndo>,
+}
+
+/// [`VimEngine::replay_undo`]'s bookkeeping for the replay in progress.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReplayUndo {
+    /// Where the cursor sat before the replay's first change (or the
+    /// Insert session it opened) — what `u` lands on for the replay's
+    /// undo step.
+    pub(crate) start: Option<Pos>,
+    /// Whether the replay has changed the buffer since `start` was taken.
+    pub(crate) changed: bool,
 }
 
 /// A Normal-mode command prefix waiting for the key that completes it.
@@ -867,6 +883,7 @@ impl VimEngine {
             redo_cursor_stack: Vec::new(),
             insert_segment_entry: None,
             cmd_start_pos: Pos::default(),
+            replay_undo: None,
         }
     }
 
@@ -931,6 +948,7 @@ impl VimEngine {
             redo_cursor_stack: Vec::new(),
             insert_segment_entry: None,
             cmd_start_pos: start,
+            replay_undo: None,
         }
     }
 
@@ -1274,9 +1292,45 @@ impl VimEngine {
                 if self.command_failed {
                     self.replay.clear();
                 }
+                if !self.has_pending_replay() {
+                    self.finish_replay_undo();
+                }
                 effects
             }
-            None => Vec::new(),
+            None => {
+                self.finish_replay_undo();
+                Vec::new()
+            }
+        }
+    }
+
+    /// Starts [`Self::replay_undo`]'s tracking when a `@{reg}`/`.` has
+    /// just queued a replay and none is already being tracked (a `.` or
+    /// `@{reg}` inside a macro belongs to the outer replay's undo step).
+    fn start_replay_undo(&mut self) {
+        if self.replay_undo.is_none() && self.has_pending_replay() {
+            self.replay_undo = Some(ReplayUndo::default());
+        }
+    }
+
+    /// Ends [`Self::replay_undo`]'s tracking: a replay that changed the
+    /// buffer gets one [`Self::undo_cursor_stack`] entry, the same single
+    /// step the host commits it as. A replay that ends inside an Insert
+    /// session gets its entry regardless, since that session goes on into
+    /// the same host step, and [`Self::insert_segment_entry`] picks up
+    /// from there so `<Esc>` drops the entry if nothing was ever changed.
+    fn finish_replay_undo(&mut self) {
+        let Some(r) = self.replay_undo.take() else {
+            return;
+        };
+        let in_insert = matches!(self.mode, Mode::Insert | Mode::Replace);
+        if let Some(start) = r.start {
+            if r.changed || in_insert {
+                self.push_undo_cursor(start);
+                if in_insert {
+                    self.insert_segment_entry = Some(r.changed);
+                }
+            }
         }
     }
 
@@ -1312,6 +1366,7 @@ impl VimEngine {
         // (`crate::repeat::take_dot_trigger`) rather than being
         // dispatched as an ordinary key below.
         if let Some(effects) = repeat::take_dot_trigger(self, &*buf, &key, mods) {
+            self.start_replay_undo();
             if was_recording {
                 macros::record_keystroke(self, &key, mods);
             }
@@ -1333,6 +1388,7 @@ impl VimEngine {
             if let Key::Char(name) = key {
                 macros::handle_play_key(self, name, count);
             }
+            self.start_replay_undo();
             if was_recording {
                 macros::record_keystroke(self, &key, mods);
             }
@@ -1416,7 +1472,19 @@ impl VimEngine {
             .iter()
             .filter(|e| matches!(e, Effect::UndoGroupBegin))
             .count();
-        if !was_insert_like && is_insert_like {
+        if let Some(r) = self.replay_undo.as_mut().filter(|_| replayed) {
+            if r.start.is_none() {
+                if !was_insert_like && is_insert_like && begin_count > 0 {
+                    r.start = Some(self.insert_session_open.unwrap_or(pos_before_this_key));
+                } else if !applied.is_empty() {
+                    r.start = Some(self.cmd_start_pos);
+                }
+            }
+            r.changed |= !applied.is_empty();
+            if !is_insert_like {
+                self.insert_segment_entry = None;
+            }
+        } else if !was_insert_like && is_insert_like {
             if begin_count > 0 {
                 let target = self.insert_session_open.unwrap_or(pos_before_this_key);
                 self.push_undo_cursor(target);
@@ -2410,13 +2478,28 @@ impl VimEngine {
                 // that ends up landing; each one popped is pushed onto
                 // `Self::redo_cursor_stack` so `Ctrl-R` can return here.
                 //
-                // A step this engine never saw open (edited by the host
-                // directly, or from before this engine's own session
-                // started) falls back to this crate's own `` `[ `` mark,
-                // clamped by the host's generic `Effect::Undo` handling.
+                // Only once the stack is empty does `u` fall back to this
+                // crate's own `` `[ `` mark, clamped by the host's generic
+                // `Effect::Undo` handling. A step the host commits without
+                // this engine opening it (an ex command, `=`, a host edit)
+                // has no entry of its own, so a `u` on it pops the entry
+                // of the change before it.
+                // A `u` inside a replay first undoes the replay's own
+                // changes so far, which the host commits as their own step
+                // right before it undoes (`Self::replay_undo`).
                 let mut current = self.primary_pos();
                 let mut target = None;
-                for _ in 0..count.max(1) {
+                let mut steps = count.max(1);
+                if let Some(r) = self.replay_undo.as_mut() {
+                    if let (Some(start), true) = (r.start, r.changed) {
+                        *r = ReplayUndo::default();
+                        self.redo_cursor_stack.push(current);
+                        current = start;
+                        target = Some(start);
+                        steps -= 1;
+                    }
+                }
+                for _ in 0..steps {
                     let Some(before) = self.undo_cursor_stack.pop() else {
                         break;
                     };

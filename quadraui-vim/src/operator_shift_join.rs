@@ -220,8 +220,8 @@ pub(crate) fn host_indent(start_line: usize, end_line: usize) -> Vec<Effect> {
 /// `J` with `count`: joins `count` lines (so plain `J`, `count == 1`,
 /// joins 2) starting at the cursor, collapsing each pair's newline (plus
 /// the next line's leading whitespace) into one space — none at all when
-/// the next line is blank or starts with `)`/`]`/`}`, or the current line
-/// already ends in whitespace; two when `'joinspaces'` is set and the
+/// the next line is blank or starts with `)`, or the current line is empty
+/// or already ends in whitespace; two when `'joinspaces'` is set and the
 /// current line ends in `.`/`!`/`?`. A `count` reaching past the buffer's
 /// last line just joins however many lines remain, it does not abort.
 pub(crate) fn join_lines<B: TextBuffer>(

@@ -1072,6 +1072,31 @@ mod tests {
         assert!(!editor.has_pending_replay(view));
     }
 
+    /// A macro that makes several changes is one host undo step, so each
+    /// `u` after it lands where its own step started: the macro's first
+    /// change, then each recorded change in turn.
+    #[test]
+    fn undo_after_a_multi_change_macro_keeps_every_later_undo_cursor_in_step() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("abc\ndef\nghi", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+        for c in "qaxjxq@a".chars() {
+            editor.handle_key(&mut host, view, Key::Char(c), Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "bc\nf\nhi");
+        let head = |editor: &Editor| editor.view(view).unwrap().selections().primary().head;
+        for (text, pos) in [
+            ("bc\nef\nghi", Pos::new(1, 0)),
+            ("bc\ndef\nghi", Pos::new(1, 0)),
+            ("abc\ndef\nghi", Pos::new(0, 0)),
+        ] {
+            editor.handle_key(&mut host, view, Key::Char('u'), Modifiers::default());
+            assert_eq!(editor.document(doc).unwrap().text(), text);
+            assert_eq!(head(&editor), pos, "after `u` back to {text:?}");
+        }
+    }
+
     #[test]
     fn handle_key_stepped_leaves_the_replay_for_step_replay() {
         let mut editor = Editor::new();
