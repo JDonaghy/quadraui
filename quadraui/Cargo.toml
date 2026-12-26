@@ -665,7 +665,7 @@ regex = "1"
 # view holds. Unconditional, like `regex`: the app layer is backend-neutral
 # core. Neither crate depends back on this one, so there is no package
 # cycle.
-quadraui-editor = { version = "0.1.4", path = "../quadraui-editor" }
+quadraui-editor = { version = "0.1.5", path = "../quadraui-editor" }
 quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
 # Optional (`syntax` feature): `SyntaxLanguage`/`Syntax` for
 # `app::EditorWidget::with_language`. `default-features = false` plus
