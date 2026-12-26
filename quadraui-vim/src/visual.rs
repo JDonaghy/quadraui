@@ -1853,10 +1853,29 @@ mod tests {
     ) {
         history.begin(buf.text());
         let effects = engine.handle_key_mod(buf, &HostContext::default(), k.0, k.1);
-        for effect in effects {
+        // `Editor::run_keymap_effects`'s split rule: an `End` followed by a
+        // group still open when the key returns also closes and reopens the
+        // wrap's own level; every other `End` commits with the wrap.
+        let mut opens_after = vec![0isize; effects.len()];
+        let mut net = 0isize;
+        for (i, effect) in effects.iter().enumerate().rev() {
+            opens_after[i] = net;
+            match effect {
+                Effect::UndoGroupBegin => net += 1,
+                Effect::UndoGroupEnd => net -= 1,
+                _ => {}
+            }
+        }
+        for (effect, opens_after) in effects.into_iter().zip(opens_after) {
             match effect {
                 Effect::UndoGroupBegin => history.begin(buf.text()),
-                Effect::UndoGroupEnd => history.end(buf.text()),
+                Effect::UndoGroupEnd => {
+                    history.end(buf.text());
+                    if opens_after > 0 {
+                        history.end(buf.text());
+                        history.begin(buf.text());
+                    }
+                }
                 _ => {}
             }
         }
