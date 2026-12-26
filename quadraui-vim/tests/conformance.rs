@@ -1166,6 +1166,7 @@ mod key_notation_tests {
 // name mappings this crate doesn't implement and are left unmapped).
 // ---------------------------------------------------------------------
 
+#[allow(deprecated)] // `vim.o.autoindent=` toggles `HostContext::autoindent` directly; see its own `#[deprecated]` note.
 fn host_context_from_setup(setup: &str) -> HostContext {
     let mut ctx = HostContext::default();
     for line in setup.lines() {

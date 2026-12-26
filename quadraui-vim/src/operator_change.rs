@@ -71,11 +71,12 @@ pub(crate) fn clear_lines_to_one<B: TextBuffer>(
 // ---------------------------------------------------------------------
 
 /// `cc`/`S` with `count`: change `count` lines starting at the cursor,
-/// keeping the first line's leading indent when [`HostContext::autoindent`]
-/// is set (`:h cc`'s "special case" — a plain `c` + a linewise motion does
-/// *not* keep it, see [`crate::operator::Op::Change`]'s `apply_linewise`
-/// arm). Clamps to however many lines exist rather than aborting when
-/// `count` overruns the buffer (unlike `[count]dd`).
+/// keeping the first line's leading indent when
+/// [`HostContext::resolve_autoindent`] reports one (`:h cc`'s "special
+/// case" — a plain `c` + a linewise motion does *not* keep it, see
+/// [`crate::operator::Op::Change`]'s `apply_linewise` arm). Clamps to
+/// however many lines exist rather than aborting when `count` overruns
+/// the buffer (unlike `[count]dd`).
 pub(crate) fn change_lines<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -88,8 +89,7 @@ pub(crate) fn change_lines<B: TextBuffer, R: RegisterStore>(
     let last = buf.line_count().saturating_sub(1);
     let end_line = (start_line + count.saturating_sub(1)).min(last);
     let indent = ctx
-        .autoindent
-        .map(|f| f(&buf.line(start_line).unwrap_or_default()))
+        .resolve_autoindent(&buf.line(start_line).unwrap_or_default())
         .unwrap_or_default();
     let text = operator::text_of_lines(buf, start_line, end_line);
     let mut effects = register::record_delete(reg, register, &text, true, true);
