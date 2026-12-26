@@ -9,8 +9,8 @@
 use serde_json::Value;
 
 use quadraui::{
-    Color, ScrollAxis, SectionSize, SidebarPanel, Split, SplitDirection, SplitTree, TabBar,
-    TabBarSegment, TabChrome, TabItem, WidgetId,
+    BorderSet, Color, ScrollAxis, SectionSize, SidebarPanel, Split, SplitDirection, SplitTree,
+    TabBar, TabBarSegment, TabChrome, TabItem, WidgetId,
 };
 
 use quadraui::layout::GridTrack;
@@ -47,6 +47,34 @@ fn split_direction(context: &str, orientation: &str) -> Result<SplitDirection, D
             "orientation",
             orientation,
             &SPLIT_ORIENTATIONS,
+        )),
+    }
+}
+
+/// The `"divider"` spellings a `"split"` node (top-level or inside a
+/// `"split_tree"`) accepts — [`BorderSet`]'s own snake-case serde names.
+const SPLIT_DIVIDERS: [&str; 4] = ["square", "rounded", "double", "heavy"];
+
+/// Optional `"divider"` → the [`BorderSet`] line family the split's
+/// divider paints with on a cell grid; absent is `BorderSet::Square`
+/// (`│`/`─`).
+fn split_divider(value: &Value, context: &str) -> Result<BorderSet, DecodeError> {
+    let Some(v) = obj_get(value, "divider") else {
+        return Ok(BorderSet::default());
+    };
+    let name = v
+        .as_str()
+        .ok_or_else(|| DecodeError::type_mismatch(context, "divider", "a string"))?;
+    match name {
+        "square" => Ok(BorderSet::Square),
+        "rounded" => Ok(BorderSet::Rounded),
+        "double" => Ok(BorderSet::Double),
+        "heavy" => Ok(BorderSet::Heavy),
+        _ => Err(DecodeError::unknown_variant(
+            context,
+            "divider",
+            name,
+            &SPLIT_DIVIDERS,
         )),
     }
 }
@@ -569,7 +597,8 @@ fn edge_insets_from_value(value: &Value, context: &str) -> Result<EdgeInsets, De
     ))
 }
 /// Decodes a `"split"` node: `{"id", "orientation", "ratio", "first",
-/// "second"}`, with `"first_min"`/`"second_min"` optional (defaulting to
+/// "second"}`, with `"divider"` optional (see [`split_divider`]) and
+/// `"first_min"`/`"second_min"` optional (defaulting to
 /// `0.0`, in the same portable surface-native-pixel unit [`Spacing`]'s own
 /// fields use — [`crate::render::paint_layout`]'s `LayoutNode::Split` arm
 /// quantises each into the backend's native unit on the axis it actually
@@ -606,6 +635,7 @@ fn layout_split_from_value(
             "ratio",
             "first_min",
             "second_min",
+            "divider",
             "first",
             "second",
         ],
@@ -616,6 +646,7 @@ fn layout_split_from_value(
     let ratio = required_f32(value, "ratio", &context)?;
     let first_min = opt_f32(value, "first_min", &context)?.unwrap_or(0.0);
     let second_min = opt_f32(value, "second_min", &context)?.unwrap_or(0.0);
+    let divider = split_divider(value, &context)?;
 
     let first_value = required_dict(value, "first", &context)?;
     let first = layout_node_from_value(
@@ -639,6 +670,7 @@ fn layout_split_from_value(
             ratio,
             first_min,
             second_min,
+            divider,
         },
         first: Box::new(first),
         second: Box::new(second),
@@ -873,8 +905,9 @@ fn layout_scroll_from_value(
 
 /// Decodes a `"split_tree"` node: `{"id", "root"}`, where `"root"` is
 /// recursively either `{"leaf": <child node dict>}` or `{"split":
-/// {"orientation", "ratio", "first", "second"}}` (the same `"orientation"`
-/// spelling and values as a top-level `"split"` node). Each `"leaf"`
+/// {"orientation", "ratio", "first", "second"}}` plus an optional
+/// `"divider"` (the same `"orientation"`/`"divider"` spellings and values
+/// as a top-level `"split"` node). Each `"leaf"`
 /// becomes one position in the `quadraui::SplitTree` geometry built
 /// alongside it, addressed by a synthetic, internal-only id; its decoded
 /// content node is pushed onto the matching [`LayoutSplitTree::leaves`] in
@@ -941,12 +974,13 @@ fn split_tree_node_from_value(
             &context,
             "split",
             split_value,
-            &["orientation", "ratio", "first", "second"],
+            &["orientation", "ratio", "divider", "first", "second"],
         )?;
 
         let orientation = required_str(split_value, "orientation", &context)?;
         let direction = split_direction(&context, &orientation)?;
         let ratio = required_f32(split_value, "ratio", &context)?;
+        let divider = split_divider(split_value, &context)?;
 
         let first_value = required_dict(split_value, "first", &context)?;
         let first = split_tree_node_from_value(
@@ -967,7 +1001,7 @@ fn split_tree_node_from_value(
             diagnostics,
         )?;
 
-        return Ok(SplitTree::split(direction, ratio, first, second));
+        return Ok(SplitTree::split(direction, ratio, first, second).with_divider(divider));
     }
     Err(DecodeError::borrow(
         what,
@@ -1331,6 +1365,16 @@ pub mod schema {
         Vertical,
     }
 
+    /// A split divider's cell-grid line family.
+    #[derive(JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DividerValue {
+        Square,
+        Rounded,
+        Double,
+        Heavy,
+    }
+
     #[derive(JsonSchema)]
     #[serde(rename_all = "snake_case")]
     pub enum ScrollAxisValue {
@@ -1409,6 +1453,8 @@ pub mod schema {
         pub first_min: Option<f32>,
         #[serde(default)]
         pub second_min: Option<f32>,
+        #[serde(default)]
+        pub divider: Option<DividerValue>,
         pub first: Box<LayoutNode>,
         pub second: Box<LayoutNode>,
     }
@@ -1523,6 +1569,8 @@ pub mod schema {
     pub struct SplitTreeSplitPayload {
         pub orientation: OrientationValue,
         pub ratio: f32,
+        #[serde(default)]
+        pub divider: Option<DividerValue>,
         pub first: Box<SplitTreeNode>,
         pub second: Box<SplitTreeNode>,
     }

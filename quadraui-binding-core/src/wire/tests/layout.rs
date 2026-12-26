@@ -631,6 +631,68 @@ fn sidebar_panel_rejects_non_bool_or_outer_level_drag_role_keys() {
     );
 }
 
+/// A `"split"` node's optional `"divider"` names the line family its
+/// divider paints with; absent decodes to `BorderSet::Square`.
+#[test]
+fn split_node_decodes_its_divider_line() {
+    let split = |divider: Option<&str>| {
+        let mut payload = json!({
+            "id": "s1",
+            "orientation": "horizontal",
+            "ratio": 0.5,
+            "first": {"id": "a", "button": {"id": "a", "label": "A"}},
+            "second": {"id": "b", "button": {"id": "b", "label": "B"}},
+        });
+        if let Some(d) = divider {
+            payload["divider"] = json!(d);
+        }
+        json!({ "split": payload })
+    };
+    let line = |value: &serde_json::Value| match decode(value).expect("valid split") {
+        LayoutNode::Split(split) => split.split.divider,
+        _ => panic!("expected a split node"),
+    };
+    assert_eq!(line(&split(None)), quadraui::BorderSet::Square);
+    assert_eq!(line(&split(Some("double"))), quadraui::BorderSet::Double);
+    assert_eq!(line(&split(Some("heavy"))), quadraui::BorderSet::Heavy);
+    let error = err(decode(&split(Some("dotted")))).to_string();
+    assert!(
+        error.contains("divider") && error.contains("double"),
+        "{error}"
+    );
+}
+
+/// A `"split_tree"` node's nested `"split"` carries its own `"divider"`.
+#[test]
+fn split_tree_node_decodes_each_split_s_divider_line() {
+    let value = json!({
+        "split_tree": {
+            "id": "st1",
+            "root": {
+                "split": {
+                    "orientation": "horizontal",
+                    "ratio": 0.5,
+                    "divider": "double",
+                    "first": {"leaf": {"id": "a", "button": {"id": "a", "label": "A"}}},
+                    "second": {"split": {
+                        "orientation": "vertical",
+                        "ratio": 0.5,
+                        "first": {"leaf": {"id": "b", "button": {"id": "b", "label": "B"}}},
+                        "second": {"leaf": {"id": "c", "button": {"id": "c", "label": "C"}}},
+                    }},
+                }
+            },
+        }
+    });
+    let LayoutNode::SplitTree(split_tree) = decode(&value).expect("valid split_tree") else {
+        panic!("expected a split_tree node");
+    };
+    assert_eq!(
+        split_tree.tree.divider_lines(),
+        vec![quadraui::BorderSet::Double, quadraui::BorderSet::Square]
+    );
+}
+
 /// A `"split_tree"` node builds a `SplitTree` geometry with one leaf
 /// per `{"leaf": ...}` entry, in pre-order.
 #[test]

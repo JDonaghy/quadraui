@@ -18,6 +18,7 @@ import type {
   BreadcrumbsOverflow,
   ButtonIconPosition,
   ButtonVariant,
+  DividerValue,
   Cell as CellDescriptor,
   Chart as ChartDescriptor,
   ChartKind,
@@ -317,6 +318,12 @@ export interface SplitOptions extends LayoutOptions {
   ratio?: number;
   firstMin?: number;
   secondMin?: number;
+  /**
+   * The divider's line family on a cell grid: `"square"` (the default)
+   * and `"rounded"` paint `│`/`─`, `"double"` paints `║`/`═`, `"heavy"`
+   * paints `┃`/`━`. Pixel backends paint their thin sash regardless.
+   */
+  divider?: DividerValue;
 }
 
 /**
@@ -326,7 +333,7 @@ export interface SplitOptions extends LayoutOptions {
  * no state this layer needs to track; see `QuiApp.widgetState`'s own doc.
  */
 export function Split(first: Renderable, second: Renderable, options: SplitOptions = {}): Node {
-  const { id = null, orientation = "horizontal", ratio = 0.5, firstMin, secondMin } = options;
+  const { id = null, orientation = "horizontal", ratio = 0.5, firstMin, secondMin, divider } = options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = {
@@ -338,6 +345,7 @@ export function Split(first: Renderable, second: Renderable, options: SplitOptio
     };
     if (firstMin !== undefined) payload.first_min = firstMin;
     if (secondMin !== undefined) payload.second_min = secondMin;
+    if (divider !== undefined) payload.divider = divider;
     return { split: payload };
   }
 

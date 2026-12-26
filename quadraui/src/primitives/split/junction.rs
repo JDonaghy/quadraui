@@ -7,8 +7,46 @@
 //! an already-painted perpendicular divider — to the matching
 //! box-drawing junction glyph (`┼ ├ ┤ ┬ ┴`), so a cell-grid consumer
 //! needs no divider rasteriser of its own.
+//!
+//! The junction logic works on the single-line family; [`in_line`] maps
+//! each glyph it writes into the run's [`BorderSet`] (`║ ═ ╬ …`,
+//! `┃ ━ ╋ …`), and [`single_line`] maps a neighbour back before reading
+//! its connections, so runs of different families still join.
 
-use crate::cell_surface::{CellStyle, CellSurface};
+use crate::cell_surface::{BorderSet, CellStyle, CellSurface};
+
+/// The single-line glyphs [`connections`] and [`glyph_for`] speak, in the
+/// same order as [`DOUBLE`] and [`HEAVY`].
+const SINGLE: [char; 7] = ['│', '─', '┼', '┬', '┴', '├', '┤'];
+/// [`SINGLE`] in the double-line family.
+const DOUBLE: [char; 7] = ['║', '═', '╬', '╦', '╩', '╠', '╣'];
+/// [`SINGLE`] in the heavy-line family.
+const HEAVY: [char; 7] = ['┃', '━', '╋', '┳', '┻', '┣', '┫'];
+
+/// A single-line divider glyph `ch` in line family `line`. `Square` and
+/// `Rounded` share the single-line family; a glyph outside [`SINGLE`] is
+/// returned unchanged.
+pub(crate) fn in_line(ch: char, line: BorderSet) -> char {
+    let family = match line {
+        BorderSet::Square | BorderSet::Rounded => return ch,
+        BorderSet::Double => &DOUBLE,
+        BorderSet::Heavy => &HEAVY,
+    };
+    SINGLE
+        .iter()
+        .position(|&c| c == ch)
+        .map_or(ch, |i| family[i])
+}
+
+/// The single-line equivalent of a divider glyph in any family — the
+/// inverse of [`in_line`]. Anything else is returned unchanged.
+fn single_line(ch: char) -> char {
+    DOUBLE
+        .iter()
+        .position(|&c| c == ch)
+        .or_else(|| HEAVY.iter().position(|&c| c == ch))
+        .map_or(ch, |i| SINGLE[i])
+}
 
 const UP: u8 = 0b0001;
 const DOWN: u8 = 0b0010;
@@ -56,8 +94,10 @@ fn glyph_for(up: bool, down: bool, left: bool, right: bool, vertical: bool) -> c
 
 /// Read a cell's glyph, treating anything outside the surface as blank:
 /// a clipped run's neighbour coordinates can land outside.
+/// A double- or heavy-line divider glyph reads as its single-line
+/// equivalent, so [`connections`] sees every family.
 fn cell_char(cells: &dyn CellSurface, x: u16, y: u16) -> char {
-    cells.get(x, y).map_or(' ', |(ch, _)| ch)
+    cells.get(x, y).map_or(' ', |(ch, _)| single_line(ch))
 }
 
 /// Upgrade every cell in a just-painted straight divider run to its
@@ -70,7 +110,8 @@ fn cell_char(cells: &dyn CellSurface, x: u16, y: u16) -> char {
 /// row). `vertical` says whether the run itself travels along the y-axis
 /// (a `'│'` column, so its *own* connections are UP/DOWN) or the x-axis
 /// (a `'─'` row, own connections LEFT/RIGHT); perpendicular neighbours are
-/// always read from the other axis.
+/// always read from the other axis. Every glyph is written in `line`'s
+/// family ([`in_line`]).
 ///
 /// Safe to call regardless of paint order relative to other divider runs
 /// sharing the same surface: it only ever *reads* a cell's perpendicular
@@ -90,6 +131,7 @@ pub(crate) fn upgrade_junctions(
     cells: &mut dyn CellSurface,
     run: &[(u16, u16)],
     vertical: bool,
+    line: BorderSet,
     style: CellStyle,
 ) {
     for (i, &(x, y)) in run.iter().enumerate() {
@@ -116,7 +158,7 @@ pub(crate) fn upgrade_junctions(
         }
         right = right || (connections(cell_char(&*cells, x + 1, y)) & LEFT) != 0;
 
-        let glyph = glyph_for(up, down, left, right, vertical);
+        let glyph = in_line(glyph_for(up, down, left, right, vertical), line);
         cells.put_char(x, y, glyph, style);
     }
 }
@@ -150,6 +192,7 @@ mod tests {
             &mut BufferCellSurface::new(buf),
             run,
             vertical,
+            BorderSet::Square,
             style(fg, bg),
         );
     }

@@ -6126,6 +6126,7 @@ mod tests {
             ratio: 0.5,
             first_min: 0.0,
             second_min: 0.0,
+            divider: Default::default(),
         };
         let rect = Rect::new(0.0, 0.0, W as f32, H as f32);
 

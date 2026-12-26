@@ -15,6 +15,7 @@
 //! app updates `ratio` on the primitive for the next frame. Clicks on
 //! either pane resolve as `SplitHit::FirstPane` / `SplitHit::SecondPane`.
 
+use crate::cell_surface::BorderSet;
 use crate::event::{Point, Rect};
 use crate::primitives::split_tree::{SplitTree, SplitTreeMeasure};
 use crate::types::WidgetId;
@@ -31,7 +32,7 @@ pub use contract::{SplitDividerDrag, SplitState, SplitTreeState};
 /// # Examples
 ///
 /// ```
-/// use quadraui::{Rect, Split, SplitDirection, SplitHit, SplitMeasure, WidgetId};
+/// use quadraui::{BorderSet, Rect, Split, SplitDirection, SplitHit, SplitMeasure, WidgetId};
 ///
 /// let split = Split {
 ///     id: WidgetId::new("split:editor"),
@@ -39,6 +40,7 @@ pub use contract::{SplitDividerDrag, SplitState, SplitTreeState};
 ///     ratio: 0.3,
 ///     first_min: 0.0,
 ///     second_min: 0.0,
+///     divider: BorderSet::Square,
 /// };
 ///
 /// let bounds = Rect::new(0.0, 0.0, 100.0, 40.0);
@@ -62,6 +64,12 @@ pub struct Split {
     /// Minimum size of the second pane. `0.0` = no minimum.
     #[serde(default)]
     pub second_min: f32,
+    /// Line family the cell painter draws the divider with:
+    /// `BorderSet::Square` (the default) paints `│`/`─`,
+    /// `BorderSet::Double` paints `║`/`═`, `BorderSet::Heavy` paints
+    /// `┃`/`━`. Pixel backends paint their thin sash regardless.
+    #[serde(default)]
+    pub divider: BorderSet,
 }
 
 /// Orientation of a `Split`.
@@ -298,6 +306,7 @@ impl Split {
             SplitTree::leaf(self.id),
         )
         .with_min_sizes(self.first_min, self.second_min)
+        .with_divider(self.divider)
     }
 }
 
@@ -439,6 +448,7 @@ pub(crate) mod native_surface_paint {
                 ratio: 0.5,
                 first_min: 0.0,
                 second_min: 0.0,
+                divider: Default::default(),
             }
         }
 
@@ -539,6 +549,7 @@ mod tests {
             ratio: 0.5,
             first_min: 0.0,
             second_min: 0.0,
+            divider: Default::default(),
         };
         let bounds = Rect::new(0.0, 0.0, 202.0, 100.0);
         let layout = s.layout(bounds, SplitMeasure::new(2.0));
@@ -558,6 +569,7 @@ mod tests {
             ratio: 0.1, // too small; clamped up to first_min
             first_min: 30.0,
             second_min: 20.0,
+            divider: Default::default(),
         };
         let bounds = Rect::new(0.0, 0.0, 100.0, 101.0);
         let layout = s.layout(bounds, SplitMeasure::new(1.0));
@@ -575,6 +587,7 @@ mod tests {
             ratio: 0.5,
             first_min: 0.0,
             second_min: 0.0,
+            divider: Default::default(),
         };
         let bounds = Rect::new(0.0, 0.0, 200.0, 100.0);
         let layout = s.layout(bounds, SplitMeasure::new(2.0));
@@ -603,6 +616,7 @@ mod tests {
             ratio: 0.0, // would collapse first pane
             first_min: 50.0,
             second_min: 0.0,
+            divider: Default::default(),
         };
         let bounds = Rect::new(0.0, 0.0, 201.0, 100.0);
         let layout = s.layout(bounds, SplitMeasure::new(1.0));
