@@ -575,6 +575,13 @@ impl EditEngine {
         }
         let shift = mods.shift;
         let plain_ctrl = mods.ctrl && !mods.shift && !mods.alt && !mods.cmd;
+        // Undo/redo accept `Cmd` alongside `Ctrl` (without `Alt`) so macOS's
+        // own `Cmd+Z`/`Cmd+Shift+Z`/`Cmd+Y` keep working, matching
+        // `EditIntent::from_key`'s convention for undo elsewhere in the
+        // repo.
+        let ctrl_or_cmd = (mods.ctrl || mods.cmd) && !mods.alt;
+        let plain_ctrl_or_cmd = ctrl_or_cmd && !mods.shift;
+        let shift_ctrl_or_cmd = ctrl_or_cmd && mods.shift;
         let plain_alt = mods.alt && !mods.ctrl && !mods.shift && !mods.cmd;
         let shift_alt = mods.alt && mods.shift && !mods.ctrl && !mods.cmd;
         let ctrl_alt = mods.ctrl && mods.alt && !mods.cmd;
@@ -603,15 +610,13 @@ impl EditEngine {
             }
             Key::Named(NamedKey::Up) if ctrl_alt => vscode_add_cursor_above(buf, sel),
             Key::Named(NamedKey::Down) if ctrl_alt => vscode_add_cursor_below(buf, sel),
-            Key::Char('z') | Key::Char('Z') if plain_ctrl => {
+            Key::Char('z') | Key::Char('Z') if plain_ctrl_or_cmd => {
                 return vec![Effect::Undo { count: 1 }];
             }
-            Key::Char('y') | Key::Char('Y') if plain_ctrl => {
+            Key::Char('y') | Key::Char('Y') if plain_ctrl_or_cmd => {
                 return vec![Effect::Redo { count: 1 }];
             }
-            Key::Char('z') | Key::Char('Z')
-                if mods.ctrl && mods.shift && !mods.alt && !mods.cmd =>
-            {
+            Key::Char('z') | Key::Char('Z') if shift_ctrl_or_cmd => {
                 return vec![Effect::Redo { count: 1 }];
             }
             Key::Char('c') | Key::Char('C') if plain_ctrl => {
@@ -2455,6 +2460,21 @@ mod tests {
     fn ctrl_shift() -> Modifiers {
         Modifiers {
             ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn cmd() -> Modifiers {
+        Modifiers {
+            cmd: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn cmd_shift() -> Modifiers {
+        Modifiers {
+            cmd: true,
             shift: true,
             ..Modifiers::default()
         }
@@ -4541,6 +4561,31 @@ mod tests {
         );
         assert_eq!(
             engine.handle_key(Key::Char('Z'), ctrl_shift, &mut buf, &mut sel, &ctx),
+            vec![Effect::Redo { count: 1 }]
+        );
+        assert_eq!(buf.text(), "abc");
+    }
+
+    /// macOS sends `Cmd` rather than `Ctrl` for undo/redo
+    /// (`crate::macos::backend`'s `Modifiers { cmd: true }`); the engine
+    /// accepts it exactly like `Ctrl`.
+    #[test]
+    fn cmd_z_undoes_and_cmd_y_or_cmd_shift_z_redoes() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        assert_eq!(
+            engine.handle_key(Key::Char('z'), cmd(), &mut buf, &mut sel, &ctx),
+            vec![Effect::Undo { count: 1 }]
+        );
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Consumed);
+        assert_eq!(
+            engine.handle_key(Key::Char('y'), cmd(), &mut buf, &mut sel, &ctx),
+            vec![Effect::Redo { count: 1 }]
+        );
+        assert_eq!(
+            engine.handle_key(Key::Char('Z'), cmd_shift(), &mut buf, &mut sel, &ctx),
             vec![Effect::Redo { count: 1 }]
         );
         assert_eq!(buf.text(), "abc");
