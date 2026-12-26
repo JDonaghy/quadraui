@@ -48,6 +48,9 @@ pub(crate) fn handle_operator_textobj<B: TextBuffer, R: RegisterStore>(
     };
     let pos = engine.primary_pos();
     let Some(object) = textobj::select(buf, ctx, pos, count, around, obj) else {
+        // Vim's own bell-on-failure — read back by a macro replay to abort
+        // (`crate::macros`), the same as a failing motion or search.
+        engine.command_failed = true;
         // `aw`/`aW` always need a neighbouring word to pair with; when that
         // fails (the count asks for more words than exist, or the line is
         // pure whitespace), Vim aborts the operator with no edit, but the

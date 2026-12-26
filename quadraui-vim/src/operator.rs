@@ -516,6 +516,12 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         'w' | 'W' => apply_word_forward(engine, buf, ctx, reg, pending, count, c == 'W'),
         'b' | 'B' => {
             let to = motion::word_backward(buf, ctx, pos, count, c == 'B');
+            if to == pos {
+                // Vim's own bell-on-failure, read back by
+                // `crate::macros::play` to abort a macro right here.
+                engine.command_failed = true;
+                return Vec::new();
+            }
             apply_charwise(
                 engine,
                 buf,
@@ -529,6 +535,10 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         }
         'e' | 'E' => {
             let to = motion::word_end(buf, ctx, pos, count, c == 'E');
+            if to == pos {
+                engine.command_failed = true;
+                return Vec::new();
+            }
             apply_charwise(
                 engine,
                 buf,
@@ -565,6 +575,7 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         }
         '$' => {
             let Some(end) = motion::line_end(buf, pos, count) else {
+                engine.command_failed = true;
                 return Vec::new();
             };
             apply_charwise(
@@ -625,6 +636,9 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         'j' => {
             let last = buf.line_count().saturating_sub(1);
             if pos.line >= last {
+                // Vim's own bell-on-failure, read back by
+                // `crate::macros::play` to abort a macro right here.
+                engine.command_failed = true;
                 return Vec::new();
             }
             let end = (pos.line + count).min(last);
@@ -632,6 +646,7 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         }
         'k' => {
             if pos.line == 0 {
+                engine.command_failed = true;
                 return Vec::new();
             }
             let start = pos.line.saturating_sub(count);
@@ -669,12 +684,14 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
             if let Some(n) = combined_count_opt(pending.count, motion_count) {
                 let want = engine.curswant(buf, ctx);
                 let Some(target) = motion::percent_line(buf, ctx, n, want) else {
+                    engine.command_failed = true;
                     return Vec::new();
                 };
                 let (start, end) = order_lines(pos.line, target.line);
                 return apply_linewise(engine, buf, ctx, reg, pending, start, end);
             }
             let Some(end) = motion::match_pair(buf, pos) else {
+                engine.command_failed = true;
                 return Vec::new();
             };
             let (lo, hi) = order(pos, end);
@@ -693,6 +710,7 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         }
         '(' | ')' => {
             let Some(to) = motion::sentence(buf, pos, count, c == ')') else {
+                engine.command_failed = true;
                 return Vec::new();
             };
             let (lo, hi) = order(pos, to);
@@ -713,6 +731,7 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
             // `:h exclusive-linewise` adjustment decide whether the paragraph
             // boundary's landing line is included.
             let Some(to) = motion::paragraph(buf, pos, count, c == '}') else {
+                engine.command_failed = true;
                 return Vec::new();
             };
             let (lo, hi) = order(pos, to);
@@ -808,6 +827,12 @@ fn apply_word_forward<B: TextBuffer, R: RegisterStore>(
 ) -> Vec<Effect> {
     let pos = engine.primary_pos();
     let end = word_forward_end(buf, ctx, pos, count, big);
+    if end == pos {
+        // Vim's own bell-on-failure, read back by `crate::macros::play` to
+        // abort a macro right here.
+        engine.command_failed = true;
+        return Vec::new();
+    }
     apply_charwise(
         engine,
         buf,
@@ -861,6 +886,9 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
         'e' | 'E' => {
             let to = motion::word_end_backward(buf, ctx, pos, n, c == 'E');
             if to >= pos {
+                // Vim's own bell-on-failure, read back by
+                // `crate::macros::play` to abort a macro right here.
+                engine.command_failed = true;
                 return Vec::new();
             }
             apply_charwise(
@@ -876,6 +904,7 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
         }
         '_' => {
             let Some(to) = motion::last_non_blank(buf, pos, n) else {
+                engine.command_failed = true;
                 return Vec::new();
             };
             let (lo, hi) = order(pos, to);

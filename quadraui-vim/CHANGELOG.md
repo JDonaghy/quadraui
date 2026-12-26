@@ -90,6 +90,16 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   count returns as soon as further paging has no effect instead of
   spinning through the rest of it, and every operator/motion count
   combination saturates instead of overflowing (#3769).
+- Every motion, search and text object that fails to find its target or
+  move now sets `VimEngine::command_failed`, matching Neovim's
+  bell-on-failure semantics — previously only `f`/`F`/`t`/`T` and `j`/`k`
+  did. `w`/`W`/`b`/`B`/`e`/`E`/`ge`/`gE`, `%`, `(`/`)`, `{`/`}`, `$`/`g_`
+  with a count past the buffer's end, `/`/`?`/`n`/`N`/`*`/`#` with no
+  match, and every `i`/`a` text object with no enclosing word, sentence,
+  paragraph, bracket, quote or tag now abort a macro replay or dot-repeat
+  right there instead of running its later keys as if the failed command
+  had succeeded — this is what makes a self-referential macro like
+  `qqxw@qq@q` terminate exactly where Neovim does (#3845).
 
 ## [0.1.2] - 2026-12-23
 

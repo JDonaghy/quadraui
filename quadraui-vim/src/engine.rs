@@ -1647,22 +1647,28 @@ impl VimEngine {
             Key::Char('j') | Key::Named(NamedKey::Down) => self.move_v(buf, ctx, count, true),
             Key::Char('k') | Key::Named(NamedKey::Up) => self.move_v(buf, ctx, count, false),
             Key::Char(c @ ('w' | 'W')) => {
-                self.move_to(motion::word_forward(buf, ctx, pos, count, c == 'W'))
+                let to = motion::word_forward(buf, ctx, pos, count, c == 'W');
+                self.move_to_or_fail(pos, to);
             }
             Key::Char(c @ ('b' | 'B')) => {
-                self.move_to(motion::word_backward(buf, ctx, pos, count, c == 'B'))
+                let to = motion::word_backward(buf, ctx, pos, count, c == 'B');
+                self.move_to_or_fail(pos, to);
             }
             Key::Char(c @ ('e' | 'E')) => {
-                self.move_to(motion::word_end(buf, ctx, pos, count, c == 'E'))
+                let to = motion::word_end(buf, ctx, pos, count, c == 'E');
+                self.move_to_or_fail(pos, to);
             }
             Key::Char('0') | Key::Named(NamedKey::Home) => self.move_to(Pos::new(pos.line, 0)),
             Key::Char('^') => self.move_to(motion::first_non_blank(buf, pos.line)),
-            Key::Char('$') | Key::Named(NamedKey::End) => {
-                if let Some(to) = motion::line_end(buf, pos, count) {
+            Key::Char('$') | Key::Named(NamedKey::End) => match motion::line_end(buf, pos, count) {
+                Some(to) => {
                     self.set_primary_cursor(to);
+                    self.curswant = Some(motion::CURSWANT_EOL);
                 }
-                self.curswant = Some(motion::CURSWANT_EOL);
-            }
+                // Vim's own bell-on-failure, read back by
+                // `crate::macros::play` to abort a macro right here.
+                None => self.command_failed = true,
+            },
             Key::Char('|') => {
                 self.set_primary_cursor(motion::column(buf, ctx, pos, count));
                 self.curswant = Some(count - 1);
@@ -1689,28 +1695,35 @@ impl VimEngine {
                     }
                     None => motion::match_pair(buf, pos),
                 };
-                if let Some(to) = to {
-                    self.marks.record_jump(pos, to.line);
-                    if explicit_count.is_some() {
-                        let want = self.curswant(buf, ctx);
-                        self.line_jump_to(ctx, to, want);
-                    } else {
-                        self.move_to(to);
+                match to {
+                    Some(to) => {
+                        self.marks.record_jump(pos, to.line);
+                        if explicit_count.is_some() {
+                            let want = self.curswant(buf, ctx);
+                            self.line_jump_to(ctx, to, want);
+                        } else {
+                            self.move_to(to);
+                        }
                     }
+                    // Vim's own bell-on-failure, read back by
+                    // `crate::macros::play` to abort a macro right here.
+                    None => self.command_failed = true,
                 }
             }
-            Key::Char(c @ ('(' | ')')) => {
-                if let Some(to) = motion::sentence(buf, pos, count, c == ')') {
+            Key::Char(c @ ('(' | ')')) => match motion::sentence(buf, pos, count, c == ')') {
+                Some(to) => {
                     self.marks.record_jump(pos, to.line);
                     self.move_to(to);
                 }
-            }
-            Key::Char(c @ ('{' | '}')) => {
-                if let Some(to) = motion::paragraph(buf, pos, count, c == '}') {
+                None => self.command_failed = true,
+            },
+            Key::Char(c @ ('{' | '}')) => match motion::paragraph(buf, pos, count, c == '}') {
+                Some(to) => {
                     self.marks.record_jump(pos, to.line);
                     self.move_to(to);
                 }
-            }
+                None => self.command_failed = true,
+            },
             Key::Char('G') => {
                 let want = self.curswant(buf, ctx);
                 let to = motion::goto_line(buf, ctx, explicit_count, true, want);
@@ -1911,13 +1924,15 @@ impl VimEngine {
                 self.line_jump_to(ctx, to, want);
             }
             Key::Char(c @ ('e' | 'E')) => {
-                self.move_to(motion::word_end_backward(buf, ctx, pos, n, c == 'E'))
+                let to = motion::word_end_backward(buf, ctx, pos, n, c == 'E');
+                self.move_to_or_fail(pos, to);
             }
-            Key::Char('_') => {
-                if let Some(to) = motion::last_non_blank(buf, pos, n) {
-                    self.move_to(to);
-                }
-            }
+            Key::Char('_') => match motion::last_non_blank(buf, pos, n) {
+                Some(to) => self.move_to(to),
+                // Vim's own bell-on-failure, read back by
+                // `crate::macros::play` to abort a macro right here.
+                None => self.command_failed = true,
+            },
             Key::Char('i') => {
                 let target = self.last_insert_left_pos.unwrap_or(pos);
                 return insert::enter_insert_at(self, buf, ctx, target, n);
@@ -2051,6 +2066,19 @@ impl VimEngine {
     pub(crate) fn move_to(&mut self, pos: Pos) {
         self.set_primary_cursor(pos);
         self.curswant = None;
+    }
+
+    /// [`Self::move_to`], but for a motion (`w`/`b`/`e`/`ge`/`gE`) whose own
+    /// failure signal is landing back on `from` unmoved
+    /// ([`motion::word_forward`] and its siblings' own doc comments) —
+    /// Vim's own bell-on-failure, read back by [`crate::macros::play`] to
+    /// abort a macro at exactly the key that couldn't move.
+    pub(crate) fn move_to_or_fail(&mut self, from: Pos, to: Pos) {
+        if to == from {
+            self.command_failed = true;
+        } else {
+            self.move_to(to);
+        }
     }
 
     /// Moves the cursor for a line-wise jump (`gg`, `G`, `N%`): without
