@@ -424,6 +424,18 @@ impl MarkTable {
     /// Shifts every position this table holds for `edit`, the same `Edit`
     /// just applied to the buffer it's anchored to — see [`ShiftPos`].
     ///
+    /// `current_doc` is the document `edit` was actually applied to (this
+    /// engine's own [`VimEngine::document_id`](crate::VimEngine::document_id)
+    /// at the time). A named mark or jump-list entry tagged with a
+    /// *different* document (or no document at all, while this one names
+    /// one) names a position in a buffer `edit` never touched, so it is
+    /// left exactly where it is — neither shifted nor dropped. The
+    /// untagged automatic marks (`.`/`[`/`]`/`<`/`>`, the pcmark, the
+    /// startup position) and the change list always shift: this table
+    /// never tags them with a document (see this module's own doc
+    /// comment), so they are only ever meaningful for whichever document
+    /// is open when `edit` lands.
+    ///
     /// A named (`a`-`z`/`A`-`Z`) mark whose *entire line* a `Delete` range
     /// removes is dropped outright (`:h mark-motions`: Vim's own
     /// `mark_adjust` only deletes a lowercase mark when its whole line is
@@ -443,9 +455,17 @@ impl MarkTable {
     /// last line) count as removing that line too. `None` when the caller
     /// can't know them (a host-originated edit): only a delete running onto
     /// the next line then counts as removing a whole line.
-    pub(crate) fn notify_edit(&mut self, edit: &Edit, lens: Option<DeleteLineLens>) {
+    pub(crate) fn notify_edit(
+        &mut self,
+        edit: &Edit,
+        lens: Option<DeleteLineLens>,
+        current_doc: Option<&str>,
+    ) {
         if let Edit::Delete { range } = edit {
-            self.named.retain(|_, (pos, _doc)| {
+            self.named.retain(|_, (pos, doc)| {
+                if doc.as_deref() != current_doc {
+                    return true;
+                }
                 let line = pos.line;
                 let runs_past_line = range.end.line > line;
                 let takes_rest_of_last_line = range.start.line < line
@@ -462,8 +482,10 @@ impl MarkTable {
                 !whole_line_deleted
             });
         } else {
-            for (pos, _doc) in self.named.values_mut() {
-                *pos = edit.shift_pos(*pos);
+            for (pos, doc) in self.named.values_mut() {
+                if doc.as_deref() == current_doc {
+                    *pos = edit.shift_pos(*pos);
+                }
             }
         }
         for p in [
@@ -480,8 +502,10 @@ impl MarkTable {
         {
             *p = edit.shift_pos(*p);
         }
-        for (pos, _doc) in self.jump_list.iter_mut() {
-            *pos = edit.shift_pos(*pos);
+        for (pos, doc) in self.jump_list.iter_mut() {
+            if doc.as_deref() == current_doc {
+                *pos = edit.shift_pos(*pos);
+            }
         }
         for pos in self.change_list.iter_mut() {
             *pos = edit.shift_pos(*pos);
@@ -584,10 +608,14 @@ pub(crate) fn edit_bracket_marks(edit: &Edit, lens: Option<DeleteLineLens>) -> (
 /// the block's own top-left corner, `` `] ``/`.`/the change list move to
 /// wherever this batch's own last edit landed — the whole replay reads as
 /// one change spanning the block, not two.
-pub(crate) fn extend_edit_batch(table: &mut MarkTable, applied: &[(Edit, Option<DeleteLineLens>)]) {
+pub(crate) fn extend_edit_batch(
+    table: &mut MarkTable,
+    applied: &[(Edit, Option<DeleteLineLens>)],
+    current_doc: Option<&str>,
+) {
     let mut close = None;
     for (edit, lens) in applied {
-        table.notify_edit(edit, *lens);
+        table.notify_edit(edit, *lens, current_doc);
         close = Some(edit_bracket_marks(edit, *lens).1);
     }
     if let Some(close) = close {
@@ -670,7 +698,7 @@ mod tests {
     fn mark_below_an_inserted_line_shifts_down_one_line() {
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('a', pos(2, 1), None);
-        marks.notify_edit(&Edit::insert(pos(0, 0), "x\n"), None);
+        marks.notify_edit(&Edit::insert(pos(0, 0), "x\n"), None, None);
         assert_eq!(marks.get('a'), Some(pos(3, 1)));
     }
 
@@ -682,7 +710,7 @@ mod tests {
         // destroy it.
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('a', pos(0, 3), None);
-        marks.notify_edit(&Edit::delete(range((0, 1), (0, 5))), None);
+        marks.notify_edit(&Edit::delete(range((0, 1), (0, 5))), None, None);
         assert_eq!(marks.get('a'), Some(pos(0, 1)));
     }
 
@@ -694,7 +722,7 @@ mod tests {
         // collapsed to the deletion point.
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('a', pos(1, 0), None);
-        marks.notify_edit(&Edit::delete(range((1, 0), (2, 0))), None);
+        marks.notify_edit(&Edit::delete(range((1, 0), (2, 0))), None, None);
         assert_eq!(marks.get('a'), None);
     }
 
@@ -707,6 +735,7 @@ mod tests {
         marks.notify_edit(
             &Edit::delete(range((0, 3), (1, 5))),
             Some(DeleteLineLens { start: 3, end: 5 }),
+            None,
         );
         assert_eq!(marks.get('a'), None);
     }
@@ -720,6 +749,7 @@ mod tests {
         marks.notify_edit(
             &Edit::delete(range((0, 1), (1, 5))),
             Some(DeleteLineLens { start: 3, end: 5 }),
+            None,
         );
         assert_eq!(marks.get('a'), Some(pos(0, 1)));
     }
@@ -732,8 +762,8 @@ mod tests {
         // mark it sits under is kept, collapsed to the line's start.
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('a', pos(0, 2), None);
-        marks.notify_edit(&Edit::delete(range((0, 0), (0, 4))), None);
-        marks.notify_edit(&Edit::insert(pos(0, 0), "        "), None);
+        marks.notify_edit(&Edit::delete(range((0, 0), (0, 4))), None, None);
+        marks.notify_edit(&Edit::insert(pos(0, 0), "        "), None, None);
         assert_eq!(marks.get('a'), Some(pos(0, 8)));
     }
 
@@ -744,8 +774,8 @@ mod tests {
         // the line, which keeps a mark anywhere on that line.
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('a', pos(0, 0), None);
-        marks.notify_edit(&Edit::delete(range((0, 2), (0, 3))), None);
-        marks.notify_edit(&Edit::insert(pos(0, 2), "X"), None);
+        marks.notify_edit(&Edit::delete(range((0, 2), (0, 3))), None, None);
+        marks.notify_edit(&Edit::insert(pos(0, 2), "X"), None, None);
         assert_eq!(marks.get('a'), Some(pos(0, 0)));
     }
 
@@ -753,7 +783,7 @@ mod tests {
     fn mark_wholly_before_an_edit_is_untouched() {
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('a', pos(0, 0), None);
-        marks.notify_edit(&Edit::delete(range((0, 5), (0, 8))), None);
+        marks.notify_edit(&Edit::delete(range((0, 5), (0, 8))), None, None);
         assert_eq!(marks.get('a'), Some(pos(0, 0)));
     }
 
@@ -843,6 +873,44 @@ mod tests {
             marks.jump_list_entries(),
             &[(pos(0, 0), Some("doc-1".to_string()))]
         );
+    }
+
+    #[test]
+    fn an_edit_in_another_document_does_not_shift_or_drop_this_documents_mark() {
+        // `mA` in doc 1, switch to doc 2, delete doc 2's line 0 (the same
+        // line number `A` sits on in doc 1), switch back to doc 1 — `A`
+        // must be untouched: it belongs to a different buffer than the one
+        // the delete just applied to.
+        let mut marks = MarkTable::new(pos(0, 0));
+        marks.set('A', pos(0, 3), Some("doc-1".to_string()));
+        marks.notify_edit(
+            &Edit::delete(range((0, 0), (1, 0))),
+            Some(DeleteLineLens { start: 5, end: 0 }),
+            Some("doc-2"),
+        );
+        assert_eq!(
+            marks.get_with_doc('A'),
+            Some((pos(0, 3), Some("doc-1".to_string())))
+        );
+    }
+
+    #[test]
+    fn an_edit_in_another_document_does_not_shift_this_documents_jump_list_entry() {
+        let mut marks = MarkTable::new(pos(0, 0));
+        marks.record_jump(pos(2, 1), 5, Some("doc-1".to_string()));
+        marks.notify_edit(&Edit::insert(pos(0, 0), "x\n"), None, Some("doc-2"));
+        assert_eq!(
+            marks.jump_list_entries(),
+            &[(pos(2, 1), Some("doc-1".to_string()))]
+        );
+    }
+
+    #[test]
+    fn an_edit_in_the_same_document_still_shifts_and_drops_its_own_mark() {
+        let mut marks = MarkTable::new(pos(0, 0));
+        marks.set('A', pos(1, 0), Some("doc-1".to_string()));
+        marks.notify_edit(&Edit::delete(range((1, 0), (2, 0))), None, Some("doc-1"));
+        assert_eq!(marks.get_with_doc('A'), None);
     }
 
     #[test]

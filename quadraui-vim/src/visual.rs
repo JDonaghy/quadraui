@@ -1416,7 +1416,7 @@ pub(crate) fn replay_block_insert<B: TextBuffer>(
             let _ = tracked.apply(Edit::insert(target, text.clone()));
         }
         effects.push(Effect::UndoGroupEnd);
-        crate::marks::extend_edit_batch(&mut engine.marks, &applied);
+        crate::marks::extend_edit_batch(&mut engine.marks, &applied, engine.document_id.as_deref());
     }
     // `:h v_b_I`/`:h v_b_A`: the cursor always lands on the block's own
     // top-left corner, never wherever the typed text ended up.
