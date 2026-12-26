@@ -187,10 +187,6 @@ label = "clipboard:ctrl+delete stops at the current word's own end"
 # Starting on a word character, it deletes only that word's own run
 # (`is_word` while-loop), stopping before the separator run after it,
 # same as VS Code's `deleteWordRight` (`WordEnd`).
-# `EditEngine::handle_key`'s `Ctrl+Delete` currently reuses its
-# "start of the next word" `word_forward` wholesale, over-deleting the trailing
-# space too (producing "bar.baz" instead of " bar.baz") — see
-# KNOWN_DEVIATIONS.
 lines = ["foo bar.baz"]
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 keys = "<C-Delete>"
@@ -228,9 +224,7 @@ label = "clipboard:ctrl+delete from mid-line does not cross into a following bla
 # Same "current word's own run only" rule as the case above: starting
 # inside "foo" (not already at the line's end), it deletes just "foo",
 # leaving the line empty rather than also consuming the blank line after
-# it. `EditEngine` currently reuses `word_forward`'s full move semantics
-# here too, swallowing the blank line and landing on "bar" — see
-# KNOWN_DEVIATIONS.
+# it.
 lines = ["foo", "", "bar"]
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 keys = "<C-Delete>"
@@ -246,9 +240,6 @@ label = "clipboard:ctrl+delete at end of line only joins with the next line"
 # Starting exactly at a line's end (`col >= line_len`) is its own case:
 # it deletes only the newline, joining with the next line, however blank
 # that next line is — it never continues past it into the word beyond.
-# `EditEngine`'s `word_forward`-based `Ctrl+Delete` skips the *whole*
-# blank-line run instead of stopping after the first line break — see
-# KNOWN_DEVIATIONS.
 lines = ["foo", "", "bar"]
 selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
 keys = "<C-Delete>"
@@ -260,6 +251,10 @@ selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
 
 [[case]]
 label = "clipboard:ctrl+backspace deletes the word behind every cursor"
+# source: microsoft/vscode cursorWordOperations.ts#deleteWordLeft (WordStart):
+# at column 0 there is no previous word on the line, so the cursor on line 1
+# deletes only the line break before it, joining "foo" and "bar"; the cursor
+# after "baz" deletes "baz".
 lines = ["foo", "bar", "baz"]
 selections = [
   { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
@@ -268,10 +263,10 @@ selections = [
 keys = "<C-BS>"
 
 [case.expect]
-lines = ["bar", ""]
+lines = ["foobar", ""]
 mode = "insert"
 selections = [
-  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
+  { anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } },
   { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
 ]
 

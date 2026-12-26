@@ -56,6 +56,7 @@
 
 mod comment;
 mod engine;
+mod pairs;
 
 pub use comment::CommentStyleOwned;
 pub use engine::{EditEngine, EnterContext, EnterRule, HostContext, IndentAction};
