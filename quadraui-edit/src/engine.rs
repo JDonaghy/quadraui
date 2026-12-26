@@ -17,6 +17,8 @@
 //! Undo effects are later work on top of this same loop.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
 
 use quadraui_text::{
     Edit, Effect, Key, KeyOutcome, Modifiers, NamedKey, Pos, Range, Selection, Selections,
@@ -42,9 +44,15 @@ pub struct HostContext {
     pub word_separators: String,
     /// Visible rows in the host's viewport, for `PageUp`/`PageDown`.
     pub viewport_rows: usize,
-    /// `editor.indentSize` — columns one `Ctrl+]`/`Ctrl+[` step adds or
-    /// removes when a line's leading whitespace is spaces.
+    /// `editor.indentSize` — columns one `Ctrl+]`/`Ctrl+[`/`Tab`/
+    /// `Shift+Tab` step adds or removes when a line's leading whitespace is
+    /// spaces, and the spacing of the stops `Tab` inserts spaces up to.
     pub indent_size: usize,
+    /// `editor.tabSize` — how many columns a `\t` occupies on screen. Read
+    /// wherever a visual column matters: the tab stop `Tab` inserts up to,
+    /// and the goal column `Up`/`Down`/`PageUp`/`PageDown` hold across
+    /// lines indented with a mix of tabs and spaces.
+    pub tab_size: usize,
     /// `editor.insertSpaces` — `Ctrl+]` inserts `indent_size` spaces when
     /// `true`, or a single `\t` when `false`. `Ctrl+[` always removes a
     /// leading `\t` first regardless of this setting (a tab-indented line
@@ -61,6 +69,10 @@ pub struct HostContext {
     /// built-in table — a host's own language configuration (or one this
     /// crate's table doesn't yet name) takes precedence this way.
     pub comment_overrides: HashMap<String, CommentStyleOwned>,
+    /// The host's language rule for `Enter`'s auto-indent, consulted before
+    /// the built-in bracket rule (see [`EnterRule`]). `None` uses the
+    /// built-in rule alone.
+    pub enter_rule: Option<EnterRule>,
 }
 
 impl Default for HostContext {
@@ -73,12 +85,86 @@ impl Default for HostContext {
             word_separators: "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?".to_string(),
             viewport_rows: 24,
             indent_size: 4,
+            tab_size: 4,
             insert_spaces: true,
             language_id: String::new(),
             comment_overrides: HashMap::new(),
+            enter_rule: None,
         }
     }
 }
+
+/// How `Enter` adjusts the new line's indentation relative to the line it
+/// splits — VS Code's `IndentAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IndentAction {
+    /// The new line keeps the current line's indentation.
+    None,
+    /// The new line is indented one level deeper than the current line.
+    Indent,
+    /// The cursor lands on a new line indented one level deeper, and the
+    /// text after the cursor moves to a further line at the current
+    /// line's indentation — `Enter` between `{` and `}`.
+    IndentOutdent,
+    /// The new line is indented one level shallower than the current line.
+    Outdent,
+}
+
+/// What an [`EnterRule`] sees of the line `Enter` is about to split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EnterContext<'a> {
+    /// [`HostContext::language_id`].
+    pub language_id: &'a str,
+    /// The line's text before the cursor (before the selection's start,
+    /// when the selection is non-empty).
+    pub before: &'a str,
+    /// The line's text after the cursor (after the selection's end).
+    pub after: &'a str,
+}
+
+/// The closure an [`EnterRule`] wraps.
+type EnterRuleFn = dyn Fn(&EnterContext<'_>) -> Option<IndentAction> + Send + Sync;
+
+/// A host's language-specific `Enter` rule — VS Code's `onEnterRules`.
+/// Returns the [`IndentAction`] for the line described by its
+/// [`EnterContext`], or `None` to fall back to the built-in rule (indent
+/// after a line ending in `(`, `[` or `{`, and split an empty bracket pair
+/// across three lines).
+///
+/// Two `EnterRule`s compare equal only when they are clones of the same
+/// rule.
+#[derive(Clone)]
+pub struct EnterRule(Arc<EnterRuleFn>);
+
+impl EnterRule {
+    /// Wraps `rule` as a [`HostContext::enter_rule`].
+    pub fn new(
+        rule: impl Fn(&EnterContext<'_>) -> Option<IndentAction> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(rule))
+    }
+
+    /// Runs the rule on `cx`.
+    pub fn apply(&self, cx: &EnterContext<'_>) -> Option<IndentAction> {
+        (self.0)(cx)
+    }
+}
+
+impl fmt::Debug for EnterRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EnterRule(..)")
+    }
+}
+
+impl PartialEq for EnterRule {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for EnterRule {}
 
 /// A position's character class for word motions: whitespace, a "word"
 /// character (anything not whitespace and not a configured word
@@ -106,11 +192,10 @@ impl HostContext {
 
 /// The edit engine. Holds no buffer or selections of its own — every call
 /// takes the host's [`TextBuffer`] and [`Selections`] by reference, so one
-/// engine can drive any buffer/selection pair — but does hold the one bit
-/// of state a multi-key chord needs: whether the previous key was `Ctrl+K`,
-/// awaiting the chord's second key. A later slice (a sticky goal column,
-/// …) grows this struct further; callers must not assume it stays this
-/// shape.
+/// engine can drive any buffer/selection pair — but does hold the state
+/// that spans keystrokes: whether the previous key was `Ctrl+K`, awaiting
+/// the chord's second key, and each cursor's goal column for vertical
+/// motion. Callers must not assume it stays this shape.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditEngine {
     /// Set by a plain `Ctrl+K`; the next [`EditEngine::handle_key`] call
@@ -126,6 +211,14 @@ pub struct EditEngine {
     chord_log: Vec<(Key, Modifiers)>,
     /// [`Self::last_key_outcome`]'s backing field.
     last_outcome: KeyOutcome,
+    /// The sticky goal column of every selection, by index, after the most
+    /// recent vertical motion: the `head` that motion left and the visual
+    /// column it is aiming for. A further vertical motion reuses an entry
+    /// only while the selection count is unchanged and that selection's
+    /// `head` is still where the motion left it, so a host that moves the
+    /// selections itself between calls simply starts a fresh goal. Every
+    /// key that is not a vertical motion clears it.
+    goals: Vec<(Pos, usize)>,
 }
 
 impl Default for EditEngine {
@@ -141,6 +234,7 @@ impl EditEngine {
             pending_ctrl_k: false,
             chord_log: Vec::new(),
             last_outcome: KeyOutcome::Consumed,
+            goals: Vec::new(),
         }
     }
 
@@ -221,6 +315,22 @@ impl EditEngine {
     /// modifiers) delete one character behind/ahead of each cursor, or
     /// that selection's own span if it's non-empty.
     ///
+    /// `Up`/`Down`/`PageUp`/`PageDown` keep a goal column per cursor: each
+    /// cursor aims for the visual column (per [`HostContext::tab_size`]) it
+    /// had when the run of vertical motions began, so passing through a
+    /// short or blank line doesn't lose it. Any other key ends the run.
+    ///
+    /// `Tab` inserts spaces up to the next [`HostContext::indent_size`]
+    /// stop (or a `\t` when [`HostContext::insert_spaces`] is `false`) at
+    /// every cursor, replacing a selection within one line; when any
+    /// selection spans more than one line, or covers a whole line, it
+    /// indents every touched line instead, the same as `Ctrl+]`.
+    /// `Shift+Tab` (or a backend's `BackTab`) outdents every touched line,
+    /// the same as `Ctrl+[`. Plain `Enter` copies the current line's
+    /// indentation onto the new line and applies an [`IndentAction`] from
+    /// [`HostContext::enter_rule`] or, failing that, the built-in bracket
+    /// rule.
+    ///
     /// `Ctrl+D` adds the next occurrence of the primary selection's text as
     /// a new, primary selection (selecting the word under the cursor
     /// first, if the primary is still a plain cursor); `Ctrl+Shift+L`
@@ -264,6 +374,16 @@ impl EditEngine {
         let shift_alt = mods.alt && mods.shift && !mods.ctrl && !mods.cmd;
         let ctrl_alt = mods.ctrl && mods.alt && !mods.cmd;
         let no_text_mods = !mods.ctrl && !mods.alt && !mods.cmd;
+        let vertical = !mods.ctrl
+            && !mods.alt
+            && !mods.cmd
+            && matches!(
+                key,
+                Key::Named(NamedKey::Up | NamedKey::Down | NamedKey::PageUp | NamedKey::PageDown)
+            );
+        if !vertical {
+            self.goals.clear();
+        }
         match key {
             Key::Named(NamedKey::Escape) if sel.len() > 1 => {
                 sel.retain_primary_only();
@@ -311,12 +431,32 @@ impl EditEngine {
             Key::Named(NamedKey::Right) => {
                 move_or_collapse(sel, shift, Edge::End, |pos| move_char_right(buf, pos))
             }
+            Key::Named(NamedKey::Up) if vertical => {
+                self.move_vertically(buf, sel, ctx, shift, |line| line.checked_sub(1));
+            }
+            Key::Named(NamedKey::Down) if vertical => {
+                let count = buf.line_count();
+                self.move_vertically(buf, sel, ctx, shift, |line| {
+                    (line + 1 < count).then_some(line + 1)
+                });
+            }
             Key::Named(NamedKey::Up) => move_or_extend(sel, shift, |pos| move_line_up(buf, pos)),
             Key::Named(NamedKey::Down) => {
                 move_or_extend(sel, shift, |pos| move_line_down(buf, pos))
             }
             Key::Named(NamedKey::Home) => move_or_extend(sel, shift, |pos| smart_home(buf, pos)),
             Key::Named(NamedKey::End) => move_or_extend(sel, shift, |pos| line_end(buf, pos)),
+            Key::Named(NamedKey::PageUp) if vertical => {
+                let rows = ctx.viewport_rows;
+                self.move_vertically(buf, sel, ctx, shift, |line| Some(line.saturating_sub(rows)));
+            }
+            Key::Named(NamedKey::PageDown) if vertical => {
+                let rows = ctx.viewport_rows;
+                let max_line = buf.line_count().saturating_sub(1);
+                self.move_vertically(buf, sel, ctx, shift, |line| {
+                    Some((line + rows).min(max_line))
+                });
+            }
             Key::Named(NamedKey::PageUp) => {
                 move_or_extend(sel, shift, |pos| page_up(buf, ctx, pos))
             }
@@ -347,9 +487,10 @@ impl EditEngine {
             Key::Char('k') | Key::Char('K') if plain_ctrl => {
                 self.pending_ctrl_k = true;
             }
-            Key::Named(NamedKey::Enter) if no_text_mods => {
-                insert_at_each_selection(buf, sel, "\n");
-            }
+            Key::Named(NamedKey::Enter) if no_text_mods => vscode_enter(buf, sel, ctx),
+            Key::Named(NamedKey::Tab) if no_text_mods && !shift => vscode_tab(buf, sel, ctx),
+            Key::Named(NamedKey::Tab) if no_text_mods => vscode_outdent(buf, sel, ctx),
+            Key::Named(NamedKey::BackTab) if no_text_mods => vscode_outdent(buf, sel, ctx),
             Key::Named(NamedKey::Backspace) if no_text_mods => {
                 vscode_backspace(buf, sel);
             }
@@ -368,6 +509,47 @@ impl EditEngine {
             self.last_outcome = KeyOutcome::Pending;
         }
         Vec::new()
+    }
+
+    /// `Up`/`Down`/`PageUp`/`PageDown`: moves every selection's `head` to
+    /// the line `target` names for its current line (`None` leaves the
+    /// head where it is — `Up` on the first line), at the column closest to
+    /// that selection's goal column, extending with `shift` like
+    /// [`move_or_extend`]. The goal is the one [`Self::goals`] recorded for
+    /// this head, or the head's own visual column when the run starts
+    /// here; either way it is recorded again for the next vertical motion.
+    fn move_vertically<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        sel: &mut Selections,
+        ctx: &HostContext,
+        shift: bool,
+        target: impl Fn(usize) -> Option<usize>,
+    ) {
+        let reuse = self.goals.len() == sel.len();
+        let previous = std::mem::take(&mut self.goals);
+        let mut goals = Vec::with_capacity(sel.len());
+        let mut index = 0;
+        sel.map(|s| {
+            let goal = previous
+                .get(index)
+                .filter(|(head, _)| reuse && *head == s.head)
+                .map_or_else(|| visual_col(buf, s.head, ctx.tab_size), |(_, g)| *g);
+            index += 1;
+            let head = match target(s.head.line) {
+                Some(line) if line != s.head.line => {
+                    Pos::new(line, col_for_visual(buf, line, goal, ctx.tab_size))
+                }
+                _ => s.head,
+            };
+            goals.push((head, goal));
+            if shift {
+                Selection::new(s.anchor, head)
+            } else {
+                Selection::cursor(head)
+            }
+        });
+        self.goals = goals;
     }
 
     /// Delivers clipboard text back to the engine after `Ctrl+V` requested
@@ -515,8 +697,8 @@ fn move_char_right<B: TextBuffer>(buf: &B, pos: Pos) -> Pos {
     step_forward(buf, pos).unwrap_or(pos)
 }
 
-/// `Up` — one line up, clamping the column to the destination line's
-/// length (no sticky goal column yet). No-op on the first line.
+/// `Up` with `Ctrl` held — one line up, clamping the column to the
+/// destination line's length. No-op on the first line.
 fn move_line_up<B: TextBuffer>(buf: &B, pos: Pos) -> Pos {
     match pos.line.checked_sub(1) {
         Some(line) => Pos::new(line, pos.col.min(buf.line_len(line))),
@@ -524,8 +706,8 @@ fn move_line_up<B: TextBuffer>(buf: &B, pos: Pos) -> Pos {
     }
 }
 
-/// `Down` — one line down, clamping the column to the destination line's
-/// length. No-op on the last line.
+/// `Down` with `Ctrl` held — one line down, clamping the column to the
+/// destination line's length. No-op on the last line.
 fn move_line_down<B: TextBuffer>(buf: &B, pos: Pos) -> Pos {
     let next = pos.line + 1;
     if next < buf.line_count() {
@@ -566,15 +748,15 @@ fn doc_end<B: TextBuffer>(buf: &B) -> Pos {
     Pos::new(last, buf.line_len(last))
 }
 
-/// `PageUp` — `ctx.viewport_rows` lines up, clamping the column to the
-/// destination line's length.
+/// `PageUp` with `Ctrl` held — `ctx.viewport_rows` lines up, clamping
+/// the column to the destination line's length.
 fn page_up<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Pos {
     let line = pos.line.saturating_sub(ctx.viewport_rows);
     Pos::new(line, pos.col.min(buf.line_len(line)))
 }
 
-/// `PageDown` — `ctx.viewport_rows` lines down, clamped to the last line
-/// and with the column clamped to its length.
+/// `PageDown` with `Ctrl` held — `ctx.viewport_rows` lines down, clamped
+/// to the last line and with the column clamped to its length.
 fn page_down<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Pos {
     let max_line = buf.line_count().saturating_sub(1);
     let line = (pos.line + ctx.viewport_rows).min(max_line);
@@ -1639,17 +1821,6 @@ fn vscode_insert_line_above<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
     });
 }
 
-/// The text one `Ctrl+]` step inserts at a line's start —
-/// [`HostContext::indent_size`] spaces when [`HostContext::insert_spaces`]
-/// is `true`, or a single `\t` otherwise.
-fn indent_unit(ctx: &HostContext) -> String {
-    if ctx.insert_spaces {
-        " ".repeat(ctx.indent_size)
-    } else {
-        "\t".to_string()
-    }
-}
-
 /// How many leading characters `Ctrl+[` removes from `line`: one `\t` if
 /// the line starts with one (regardless of [`HostContext::insert_spaces`]
 /// — a tab-indented line dedents the same way either way), else up to
@@ -1667,22 +1838,226 @@ fn dedent_width<B: TextBuffer>(buf: &B, line: usize, ctx: &HostContext) -> usize
     }
 }
 
-/// `Ctrl+]` — indents every line every merged block of selections touches
-/// by [`indent_unit`], shifting every selection's own columns on an
-/// affected line right by its width. Two selections sharing a line merge
-/// into one block via [`transform_line_blocks`], so that line is indented
-/// once no matter how many cursors sit on it.
+/// The number of leading whitespace characters on `line`.
+fn first_non_blank_col<B: TextBuffer>(buf: &B, line: usize) -> usize {
+    buf.line(line)
+        .unwrap_or_default()
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .count()
+}
+
+/// The visual column `pos` sits at: its char column, with every `\t`
+/// before it advancing to the next multiple of `tab_size`.
+fn visual_col<B: TextBuffer>(buf: &B, pos: Pos, tab_size: usize) -> usize {
+    let tab_size = tab_size.max(1);
+    buf.line(pos.line)
+        .unwrap_or_default()
+        .chars()
+        .take(pos.col)
+        .fold(0, |vcol, c| {
+            if c == '\t' {
+                (vcol / tab_size + 1) * tab_size
+            } else {
+                vcol + 1
+            }
+        })
+}
+
+/// The char column on `line` whose [`visual_col`] is closest to `goal`
+/// (the earlier one on a tie, which only a `\t` spanning `goal` produces),
+/// or the line's end when `goal` lies past it.
+fn col_for_visual<B: TextBuffer>(buf: &B, line: usize, goal: usize, tab_size: usize) -> usize {
+    let tab_size = tab_size.max(1);
+    let mut vcol = 0;
+    let text = buf.line(line).unwrap_or_default();
+    for (col, c) in text.chars().enumerate() {
+        let next = if c == '\t' {
+            (vcol / tab_size + 1) * tab_size
+        } else {
+            vcol + 1
+        };
+        if next > goal {
+            return if next - goal < goal - vcol {
+                col + 1
+            } else {
+                col
+            };
+        }
+        vcol = next;
+    }
+    text.chars().count()
+}
+
+/// The text `Ctrl+]`/`Tab` adds to the start of a line indented
+/// `indent_width` visual columns: with [`HostContext::insert_spaces`], the
+/// spaces that bring it to the next [`HostContext::indent_size`] stop (a
+/// line indented off the grid lands back on it), otherwise one `\t`.
+fn indent_step(ctx: &HostContext, indent_width: usize) -> String {
+    if ctx.insert_spaces {
+        let size = ctx.indent_size.max(1);
+        " ".repeat(size - indent_width % size)
+    } else {
+        "\t".to_string()
+    }
+}
+
+/// `Ctrl+]` (and `Tab` over a multi-line selection) — indents every line
+/// every merged block of selections touches by [`indent_step`], shifting
+/// every selection's own columns on an affected line right by its width.
+/// Two selections sharing a line merge into one block via
+/// [`transform_line_blocks`], so that line is indented once no matter how
+/// many cursors sit on it.
+///
+/// Two rules of VS Code's `ShiftCommand` apply: an empty line inside a
+/// block spanning several lines is left empty rather than given trailing
+/// whitespace, and a non-empty selection that starts at or before its first
+/// line's first non-blank column keeps that start where it is, so a
+/// whole-line selection doesn't creep right on every press.
 fn vscode_indent<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: &HostContext) {
-    let unit = indent_unit(ctx);
-    transform_line_blocks(buf, sel, false, |_buf, start, end| {
+    let staying_starts: Vec<Pos> = sel
+        .iter()
+        .filter(|s| !s.is_cursor())
+        .map(|s| s.range().start)
+        .filter(|start| start.col <= first_non_blank_col(buf, start.line))
+        .collect();
+    transform_line_blocks(buf, sel, false, |buf, start, end| {
         let edits: Vec<Edit> = (start..=end)
-            .map(|line| Edit::insert(Pos::new(line, 0), unit.clone()))
+            .filter(|&line| start == end || buf.line_len(line) > 0)
+            .map(|line| {
+                let indent = Pos::new(line, first_non_blank_col(buf, line));
+                let width = visual_col(buf, indent, ctx.tab_size);
+                Edit::insert(Pos::new(line, 0), indent_step(ctx, width))
+            })
             .collect();
         let remap_edits = edits.clone();
+        let staying = staying_starts.clone();
         (
             edits,
-            Box::new(move |pos: Pos| shift_through(pos, &remap_edits)) as Box<dyn Fn(Pos) -> Pos>,
+            Box::new(move |pos: Pos| {
+                if staying.contains(&pos) {
+                    pos
+                } else {
+                    shift_through(pos, &remap_edits)
+                }
+            }) as Box<dyn Fn(Pos) -> Pos>,
         )
+    });
+}
+
+/// `Tab` — when any selection spans more than one line or covers one
+/// whole line, indents every touched line via [`vscode_indent`]. Otherwise
+/// replaces every selection (a cursor has nothing to replace) with the
+/// spaces that reach the next [`HostContext::indent_size`] stop from the
+/// selection's start visual column, or a `\t` when
+/// [`HostContext::insert_spaces`] is `false`, and lands each cursor after
+/// it.
+fn vscode_tab<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: &HostContext) {
+    let indents_lines = sel.iter().any(|s| {
+        let range = s.range();
+        range.start.line != range.end.line
+            || (!s.is_cursor()
+                && range.start.col == 0
+                && range.end.col == buf.line_len(range.end.line))
+    });
+    if indents_lines {
+        vscode_indent(buf, sel, ctx);
+        return;
+    }
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let range = s.range();
+        let text = indent_step(ctx, visual_col(buf, range.start, ctx.tab_size));
+        let mut edits = Vec::new();
+        if !s.is_cursor() {
+            edits.push(Edit::delete(range));
+        }
+        let cursor = end_of_inserted(range.start, &text);
+        edits.push(Edit::insert(range.start, text));
+        (edits, Selection::cursor(cursor))
+    });
+}
+
+/// `indent` with one level removed from its end: a trailing `\t`, or up to
+/// [`HostContext::indent_size`] trailing spaces.
+fn outdented(indent: &str, ctx: &HostContext) -> String {
+    if let Some(rest) = indent.strip_suffix('\t') {
+        return rest.to_string();
+    }
+    let spaces = indent
+        .chars()
+        .rev()
+        .take(ctx.indent_size)
+        .take_while(|c| *c == ' ')
+        .count();
+    indent[..indent.len() - spaces].to_string()
+}
+
+/// The built-in `Enter` rule: [`IndentAction::IndentOutdent`] between an
+/// opening bracket and its own closer (`{|}`), [`IndentAction::Indent`]
+/// after a line ending in `(`, `[` or `{`, else [`IndentAction::None`].
+fn bracket_enter_action(before: &str, after: &str) -> IndentAction {
+    let closer = match before.trim_end().chars().last() {
+        Some('(') => ')',
+        Some('[') => ']',
+        Some('{') => '}',
+        _ => return IndentAction::None,
+    };
+    if after.trim_start().starts_with(closer) {
+        IndentAction::IndentOutdent
+    } else {
+        IndentAction::Indent
+    }
+}
+
+/// `Enter` — replaces every selection with a line break, starting the new
+/// line with the current line's indentation (only as much of it as lies
+/// before the cursor), adjusted by the [`IndentAction`] that
+/// [`HostContext::enter_rule`] returns or, when it returns `None` or is
+/// unset, by [`bracket_enter_action`]. Each cursor lands at the end of the
+/// new indentation.
+fn vscode_enter<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: &HostContext) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let range = s.range();
+        let start_line = buf.line(range.start.line).unwrap_or_default();
+        let before: String = start_line.chars().take(range.start.col).collect();
+        let after: String = buf
+            .line(range.end.line)
+            .unwrap_or_default()
+            .chars()
+            .skip(range.end.col)
+            .collect();
+        let indent: String = before
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let cx = EnterContext {
+            language_id: &ctx.language_id,
+            before: &before,
+            after: &after,
+        };
+        let action = ctx
+            .enter_rule
+            .as_ref()
+            .and_then(|rule| rule.apply(&cx))
+            .unwrap_or_else(|| bracket_enter_action(&before, &after));
+        let deeper = || {
+            let indent_end = Pos::new(range.start.line, indent.chars().count());
+            let width = visual_col(buf, indent_end, ctx.tab_size);
+            format!("{indent}{}", indent_step(ctx, width))
+        };
+        let (new_indent, tail) = match action {
+            IndentAction::Indent => (deeper(), String::new()),
+            IndentAction::IndentOutdent => (deeper(), format!("\n{indent}")),
+            IndentAction::Outdent => (outdented(&indent, ctx), String::new()),
+            _ => (indent.clone(), String::new()),
+        };
+        let cursor = Pos::new(range.start.line + 1, new_indent.chars().count());
+        let mut edits = Vec::new();
+        if !s.is_cursor() {
+            edits.push(Edit::delete(range));
+        }
+        edits.push(Edit::insert(range.start, format!("\n{new_indent}{tail}")));
+        (edits, Selection::cursor(cursor))
     });
 }
 
@@ -1970,7 +2345,7 @@ mod tests {
     }
 
     #[test]
-    fn up_and_down_clamp_the_column_to_the_destination_line() {
+    fn up_and_down_clamp_the_column_and_keep_the_goal_column() {
         let mut buf = VecBuffer::from_text("abcdef\nhi");
         let ctx = HostContext::default();
         let mut engine = EditEngine::new();
@@ -1994,7 +2369,7 @@ mod tests {
             &mut sel,
             &ctx,
         );
-        assert_eq!(sel.primary().head, Pos::new(0, 2));
+        assert_eq!(sel.primary().head, Pos::new(0, 5));
     }
 
     #[test]
@@ -2360,15 +2735,14 @@ mod tests {
 
     #[test]
     fn an_unhandled_key_leaves_selections_untouched() {
-        // `Tab` has no grammar of its own yet (unlike every plain character,
-        // which `handle_key` now inserts).
+        // `F5` has no binding in this keymap.
         let mut buf = VecBuffer::from_text("abc");
         let ctx = HostContext::default();
         let mut engine = EditEngine::new();
         let mut sel = Selections::cursor(Pos::new(0, 1));
 
         let effects = engine.handle_key(
-            Key::Named(NamedKey::Tab),
+            Key::Named(NamedKey::F(5)),
             Modifiers::default(),
             &mut buf,
             &mut sel,
@@ -3208,7 +3582,9 @@ mod tests {
 
         engine.handle_key(Key::Char(']'), ctrl(), &mut buf, &mut sel, &ctx);
         assert_eq!(buf.text(), "    a\n    b");
-        assert_eq!(sel.primary().anchor, Pos::new(0, 4));
+        // The selection starts at the first line's indentation, so its
+        // start stays put (VS Code's `ShiftCommand`).
+        assert_eq!(sel.primary().anchor, Pos::new(0, 0));
         assert_eq!(sel.primary().head, Pos::new(1, 5));
     }
 
@@ -3992,7 +4368,7 @@ mod tests {
         let mut sel = Selections::default();
 
         engine.handle_key(
-            Key::Named(NamedKey::Tab),
+            Key::Named(NamedKey::F(5)),
             Modifiers::default(),
             &mut buf,
             &mut sel,
@@ -4000,8 +4376,112 @@ mod tests {
         );
         assert_eq!(
             engine.last_key_outcome(),
-            KeyOutcome::Unhandled(vec![(Key::Named(NamedKey::Tab), Modifiers::default())])
+            KeyOutcome::Unhandled(vec![(Key::Named(NamedKey::F(5)), Modifiers::default())])
         );
+    }
+
+    fn plain(engine: &mut EditEngine, key: NamedKey, buf: &mut VecBuffer, sel: &mut Selections) {
+        engine.handle_key(
+            Key::Named(key),
+            Modifiers::default(),
+            buf,
+            sel,
+            &HostContext::default(),
+        );
+    }
+
+    #[test]
+    fn tab_inserts_spaces_to_the_next_stop() {
+        let mut buf = VecBuffer::from_text("ab");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+        plain(&mut engine, NamedKey::Tab, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "a   b");
+        assert_eq!(sel.primary().head, Pos::new(0, 4));
+    }
+
+    #[test]
+    fn tab_measures_the_stop_from_the_visual_column_after_a_tab() {
+        let mut buf = VecBuffer::from_text("\tab");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 2));
+        plain(&mut engine, NamedKey::Tab, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "\ta   b");
+    }
+
+    #[test]
+    fn tab_over_several_lines_indents_them_and_back_tab_outdents() {
+        let mut buf = VecBuffer::from_text("a\n\nb");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::single(Selection::new(Pos::new(0, 0), Pos::new(2, 1)));
+        plain(&mut engine, NamedKey::Tab, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "    a\n\n    b");
+        plain(&mut engine, NamedKey::BackTab, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "a\n\nb");
+    }
+
+    #[test]
+    fn enter_keeps_the_indent_and_indents_after_an_open_bracket() {
+        let mut buf = VecBuffer::from_text("    if x {");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 10));
+        plain(&mut engine, NamedKey::Enter, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "    if x {\n        ");
+        assert_eq!(sel.primary().head, Pos::new(1, 8));
+    }
+
+    #[test]
+    fn enter_between_brackets_splits_them_over_three_lines() {
+        let mut buf = VecBuffer::from_text("f(){}");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 4));
+        plain(&mut engine, NamedKey::Enter, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "f(){\n    \n}");
+        assert_eq!(sel.primary().head, Pos::new(1, 4));
+    }
+
+    #[test]
+    fn a_host_enter_rule_overrides_the_bracket_rule() {
+        let mut buf = VecBuffer::from_text("    return x");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 12));
+        let mut ctx = HostContext {
+            language_id: "python".to_string(),
+            ..HostContext::default()
+        };
+        ctx.enter_rule = Some(EnterRule::new(|cx| {
+            (cx.language_id == "python" && cx.before.trim_start().starts_with("return"))
+                .then_some(IndentAction::Outdent)
+        }));
+        engine.handle_key(
+            Key::Named(NamedKey::Enter),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "    return x\n");
+        assert_eq!(sel.primary().head, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn the_goal_column_survives_a_blank_line_and_clears_on_a_horizontal_move() {
+        let mut buf = VecBuffer::from_text("abcdefghij\n\nabcdefghij\nabcdefghij");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 8));
+        plain(&mut engine, NamedKey::Down, &mut buf, &mut sel);
+        assert_eq!(sel.primary().head, Pos::new(1, 0));
+        plain(&mut engine, NamedKey::Down, &mut buf, &mut sel);
+        assert_eq!(sel.primary().head, Pos::new(2, 8));
+        plain(&mut engine, NamedKey::Left, &mut buf, &mut sel);
+        plain(&mut engine, NamedKey::Up, &mut buf, &mut sel);
+        plain(&mut engine, NamedKey::Up, &mut buf, &mut sel);
+        // `Left` restarted the run from column 7.
+        assert_eq!(sel.primary().head, Pos::new(0, 7));
+        plain(&mut engine, NamedKey::Down, &mut buf, &mut sel);
+        plain(&mut engine, NamedKey::Down, &mut buf, &mut sel);
+        plain(&mut engine, NamedKey::Down, &mut buf, &mut sel);
+        assert_eq!(sel.primary().head, Pos::new(3, 7));
     }
 }
 

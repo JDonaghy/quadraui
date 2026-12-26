@@ -2,8 +2,8 @@
 
 The `*.toml` files in this directory are a hand-written fixture corpus for
 `EditEngine`, one conformance area per file (`motion.toml`, `clipboard.toml`,
-`lines.toml`, `comment.toml`, `multicursor.toml`). Each holds a list of
-`[[case]]` fixtures:
+`lines.toml`, `comment.toml`, `multicursor.toml`, `indent.toml`). Each
+holds a list of `[[case]]` fixtures:
 
 ```toml
 [[case]]
@@ -72,8 +72,8 @@ key; a second `<...>` token completes it, e.g. `<C-k><C-c>`).
 
 `setup`'s `editor.<name>=<value>` lines map to `HostContext` fields read by
 this corpus: `editor.wordSeparators`, `editor.viewportRows`,
-`editor.indentSize`, `editor.insertSpaces`, `editor.languageId`, and
-`editor.commentOverrides.<lang>.<field>=<value>` (`field` one of
+`editor.indentSize`, `editor.tabSize`, `editor.insertSpaces`,
+`editor.languageId`, and `editor.commentOverrides.<lang>.<field>=<value>` (`field` one of
 `line`/`blockOpen`/`blockClose`) for a `HostContext::comment_overrides`
 entry. A line naming anything else is ignored rather than rejected, so a
 future corpus addition can use a new one without this crate's parser
