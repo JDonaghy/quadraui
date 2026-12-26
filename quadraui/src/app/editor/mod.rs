@@ -1943,10 +1943,12 @@ impl EditorWidget {
     /// pasted text takes their place as whole lines (`linewise`'s own
     /// trailing `\n` dropped, since the replaced lines' line break stays),
     /// so neither the line after the selection nor the one before it is
-    /// joined onto the paste. Anywhere else a `linewise` paste goes in as
+    /// joined onto the paste. At a bare cursor a `linewise` paste goes in as
     /// whole line(s) above the cursor's line, as VS Code's own paste of a
     /// whole-line copy does, landing the cursor at the first pasted line's
-    /// start. `false` (a no-op) if `text` is empty.
+    /// start; over any other non-empty selection it replaces that selection
+    /// in place, like a char-wise paste. `false` (a no-op) if `text` is
+    /// empty.
     fn paste_into_primary(&mut self, text: &str, linewise: bool) -> bool {
         if text.is_empty() {
             return false;
@@ -1972,7 +1974,7 @@ impl EditorWidget {
         let Some(mut start) = ranges.first().map(|r| r.start) else {
             return false;
         };
-        let above = linewise && !line_kind;
+        let above = linewise && !line_kind && ranges.iter().all(|r| r.start == r.end);
         if above {
             start = Pos::new(start.line, 0);
         }
@@ -2924,6 +2926,34 @@ mod tests {
         other.place_cursor(1, 1, false);
         other.update(EditorInput::paste("x\n".to_string()));
         assert_eq!(other.text(), "one\ntx\nwo");
+    }
+
+    #[test]
+    fn own_whole_line_paste_over_a_selection_replaces_it_in_place() {
+        let fake = Rc::new(FakeClipboard::default());
+        let _clipboard = InstalledFakeClipboard::new(&fake);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut ed = EditorWidget::vscode("e", "foo\nhello world");
+        ed.place_cursor(0, 1, false);
+        ed.update(EditorInput::key(Key::Char('c'), ctrl));
+        assert_eq!(fake.read_text().as_deref(), Some("foo\n"));
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(1, 6),
+                Pos::new(1, 11),
+            )));
+        }
+        ed.update(EditorInput::paste("foo\n".to_string()));
+        assert_eq!(
+            ed.text(),
+            "foo\nhello foo\n",
+            "a whole-line paste over a real selection replaces that selection \
+             where it is, not at the start of its line"
+        );
     }
 
     #[test]
