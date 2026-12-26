@@ -158,35 +158,19 @@ impl<A: AppLogic> TuiDriver<A> {
             Terminal::new(TestBackend::new(width, height)).expect("TestBackend terminal");
         let terminal = Rc::new(RefCell::new(terminal));
         let mut backend = TuiBackend::new();
-        // Wire the same `Terminal` this driver renders through as the
-        // nested dialog loop's paint target — see
-        // `tui::services`'s module doc, "Dialogs" section. Lets a test
-        // drive `PlatformServices::show_file_open_dialog` et al. through
-        // a real `AppLogic` via [`Self::queue_dialog_events`], the same
-        // shape `super::run::run_with` wires for the live runner.
+        // The nested dialog loop paints through this driver's own
+        // `Terminal`, as `super::run::run_with` wires the live runner.
         let dialog_surface: Rc<RefCell<dyn crate::tui::services::DialogSurface>> = terminal.clone();
         backend.tui_services().set_dialog_surface(dialog_surface);
-        // Default to **scripted** dialog mode with an empty queue, not
-        // "read real crossterm input": an empty
-        // `scripted_dialog_events` still synthesizes a single Escape on
-        // the nested loop's first iteration (see
-        // `TuiPlatformServices::next_dialog_events`), so a dialog opened
-        // without a prior `Self::queue_dialog_events` call resolves
-        // immediately via Escape instead of blocking on
-        // `crossterm::event::poll` against this *process's* real stdin —
-        // which under `cargo test` has no controlling terminal and would
-        // otherwise spin the nested loop forever (`poll` erroring
-        // immediately, over and over, with nothing to wait on). A test
-        // that wants real scripted input calls `queue_dialog_events`
-        // before triggering the dialog, same as always.
+        // Scripted dialog mode with an empty queue: a dialog opened with
+        // no `Self::queue_dialog_events` call resolves via one synthesized
+        // Escape (`TuiPlatformServices::next_dialog_events`) instead of
+        // polling this process's terminal-less stdin forever.
         backend
             .tui_services()
             .queue_dialog_events(std::iter::empty());
-        // Seed the viewport from the driver's terminal size BEFORE setup,
-        // exactly as the live runner does. Without this,
-        // `app.setup()` would read the default 80×24 viewport instead of
-        // the requested `width`×`height`, so any setup-time sizing (e.g.
-        // `TerminalApp` spawning its PTY) would use the wrong dimensions.
+        // Seed the viewport before setup, as the live runner does, so
+        // setup-time sizing sees `width`×`height`, not the 80×24 default.
         backend.begin_frame(crate::Viewport::new(width as f32, height as f32, 1.0));
         let mut app = app;
         app.setup(&mut backend);
@@ -210,6 +194,15 @@ impl<A: AppLogic> TuiDriver<A> {
             .backend()
             .tui_services()
             .queue_dialog_events(events);
+    }
+
+    /// Swap the backend's system clipboard for `clipboard` (a fake) for
+    /// the runtime's Ctrl-C/Ctrl-V; the first install wins.
+    pub fn install_clipboard(&self, clipboard: Rc<dyn crate::backend::Clipboard>) -> bool {
+        self.core
+            .backend()
+            .tui_services()
+            .install_clipboard(clipboard)
     }
 
     /// Repaint one frame through the shared production render path.

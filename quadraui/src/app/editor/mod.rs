@@ -12,14 +12,39 @@
 //! selection. Paint, hit-testing and pointer routing are the primitive's
 //! own; this module only translates between the two models.
 //!
-//! Input reaches the session two ways. A key press while the editor holds
+//! Input reaches the session three ways. A key press while the editor holds
 //! keyboard focus goes through the view's [`quadraui_editor::Keymap`]
 //! ([`quadraui_editor::Editor::handle_key`]), so undo, mode switches and
 //! clipboard all follow the keymap's own grammar. A pointer press places
 //! the primary cursor (Shift extends the selection, a drag extends it
-//! further), and the wheel scrolls. Each input carries the size the
-//! editor was placed at, so the scroll position follows the cursor at the
-//! real viewport size.
+//! further), and the wheel scrolls. [`crate::UiEvent::ClipboardPaste`] —
+//! the runtime's own Ctrl-V/Cmd-V interception, a terminal's bracketed
+//! paste, or a host feeding [`EditorInput::paste`] directly — inserts at
+//! the primary cursor with no keymap grammar in the way at all (see
+//! [`EditorWidget::paste_clipboard_text`]), since by the time it arrives
+//! the raw key press that triggered it never reached either keymap.
+//! Each input carries the size the editor was placed at, so the scroll
+//! position follows the cursor at the real viewport size.
+//!
+//! The reverse direction — this widget's own clipboard reaching the OS —
+//! goes through [`Host::clipboard_get`]/[`Host::clipboard_set`] for VS
+//! Code's `Ctrl+C`/`Ctrl+X`/`Ctrl+V` and vim's `"+`/`"*` writes (every one
+//! of which the active keymap turns into
+//! [`quadraui_text::Effect::ClipboardSet`]/`ClipboardGet`), through
+//! [`quadraui_editor::registers::Registers::set_clipboard_source`] for
+//! vim's `"+p`/`"*p` reads, which bypass `Effect` entirely, and through
+//! the same leg for the keymap-neutral [`EditorWidget::copy`]/
+//! [`EditorWidget::cut`]/[`EditorWidget::paste`]. Every leg reads and
+//! writes the real OS clipboard on a build with `tui`, `gtk` or `macos`
+//! enabled (`win` has no leg here yet — see [`os_clipboard_handle`]'s own
+//! doc) and falls back to this widget's in-process mirror otherwise, the
+//! same one every other build always used. [`install_os_clipboard`] lets
+//! a host (or a test, with a fake — see `tests::FakeClipboard`) install
+//! the exact [`crate::backend::Clipboard`] this leg reaches through
+//! instead of the default one built the first time it's needed;
+//! [`EditorWidget::take_copied_text`] reports the text any copy —
+//! keymap-driven or [`EditorWidget::copy`]/[`EditorWidget::cut`] — just
+//! left there, for a host that wants its own copy confirmation.
 //!
 //! Layered on top of that, in vim's Normal mode, `:`/`/`/`?` open a
 //! built-in [`cmdline::Prompt`] (see [`EditorWidget::prompt_kind`]/
@@ -160,6 +185,10 @@ pub struct EditorWidget {
     /// separate semantic events (a `:w`-style "command" vs. this
     /// "host_command") tells them apart by which of the two it came from.
     host_commands: Vec<(String, Vec<String>)>,
+    /// The text a copy left on the clipboard since the last
+    /// [`EditorWidget::take_copied_text`] call — see that method's own
+    /// doc.
+    copied_text: Option<String>,
     /// The palette [`EditorWidget::with_language`] maps a
     /// [`quadraui_syntax::Syntax`] scope name through, when the document
     /// carries one and no [`EditorWidget::with_highlighter`] override is
@@ -201,6 +230,16 @@ enum InputKind {
     Scroll {
         lines: isize,
     },
+    /// Text that arrived from outside the process — a terminal's
+    /// bracketed paste, a native Ctrl-V/Cmd-V, or a GTK/macOS/Win paste
+    /// menu item — to insert at the primary cursor as one undo step,
+    /// independent of the active keymap's own paste grammar. See
+    /// [`EditorWidget::paste_clipboard_text`]. While the `:`/`/`/`?`
+    /// prompt is open, this types into the prompt instead (its newlines
+    /// and carriage returns dropped, since the prompt is always one
+    /// line), the same as [`InputKind::Key`] already does for a typed
+    /// character.
+    Paste(String),
 }
 
 impl EditorInput {
@@ -264,6 +303,17 @@ impl EditorInput {
             viewport: None,
         }
     }
+
+    /// `text` arriving from outside the process — [`UiEvent::ClipboardPaste`]
+    /// — to insert at the primary cursor as one undo step.
+    ///
+    /// See [`EditorInput::place`] for who this is for.
+    pub fn paste(text: String) -> Self {
+        Self {
+            kind: InputKind::Paste(text),
+            viewport: None,
+        }
+    }
 }
 
 /// Collects the session's status messages and whatever `Effect::HostCommand`
@@ -283,6 +333,11 @@ struct Host {
     message: Option<String>,
     host_commands: Vec<(String, Vec<String>)>,
     clipboard: Clipboard,
+    /// The text a `ClipboardSet` effect just wrote, for
+    /// [`EditorWidget::take_copied_text`] — see that method's own doc for
+    /// why a keymap-driven copy needs this and [`EditorWidget::copy`]/
+    /// [`EditorWidget::cut`] don't.
+    copied_text: Option<String>,
 }
 
 /// The widget's in-process clipboard entry: text plus whether it is
@@ -317,13 +372,58 @@ fn session_clipboard(session: &Rc<RefCell<Session>>) -> Clipboard {
     })
 }
 
+/// `own`'s entry (see [`EditorWidget::clipboard`]), preferring the OS
+/// clipboard when one is reachable — shared by [`Host::clipboard_get`]
+/// (the keymap's `"+p`/`"*p`/`Ctrl+V`) and [`EditorWidget::paste`] (the
+/// keymap-neutral menu/toolbar action), so a paste through either path
+/// sees whatever another application just put on the real clipboard, not
+/// only what this widget itself last wrote to `own`.
+fn clipboard_entry(own: &Clipboard) -> Option<(String, bool)> {
+    if let Some((text, linewise)) = os_clipboard_read() {
+        // The OS clipboard carries no line-wise flag of its own. When
+        // it still holds exactly what this editor last wrote there,
+        // answer with the shape that write carried rather than the
+        // trailing-`\n` heuristic a foreign write is read back
+        // through — a char-wise copy of a bare line round-trips
+        // unchanged either way, but keeping the known shape is never
+        // wrong, where the heuristic would misread one ending in its
+        // own newline.
+        let linewise = own_shape(own, &text).unwrap_or(linewise);
+        return Some((text, linewise));
+    }
+    own.borrow().clone()
+}
+
+/// The line-wise flag `own` holds for `text`, when `text` is exactly
+/// what this editor last wrote to the clipboard — `None` for text some
+/// other application put there.
+fn own_shape(own: &Clipboard, text: &str) -> Option<bool> {
+    match own.borrow().as_ref() {
+        Some((own_text, linewise)) if own_text == text => Some(*linewise),
+        _ => None,
+    }
+}
+
+/// Writes `text` to `own` and, when one is reachable, the OS clipboard —
+/// shared by [`Host::clipboard_set`] (the keymap's `Ctrl+C`/`Ctrl+X`/`"+`/
+/// `"*`) and [`EditorWidget::copy`]/[`EditorWidget::cut`] (the
+/// keymap-neutral menu/toolbar actions), so a copy through either path
+/// reaches the same real clipboard another application can read back.
+/// Returns `text` unchanged, for a caller that also wants it for
+/// [`EditorWidget::copied_text`]/[`Host::copied_text`].
+fn set_clipboard_entry(own: &Clipboard, text: String, linewise: bool) -> String {
+    os_clipboard_write(&text);
+    *own.borrow_mut() = Some((text.clone(), linewise));
+    text
+}
+
 impl EditorHost for Host {
     fn clipboard_get(&mut self) -> Option<(String, bool)> {
-        self.clipboard.borrow().clone()
+        clipboard_entry(&self.clipboard)
     }
 
     fn clipboard_set(&mut self, text: String, linewise: bool) {
-        *self.clipboard.borrow_mut() = Some((text, linewise));
+        self.copied_text = Some(set_clipboard_entry(&self.clipboard, text, linewise));
     }
 
     fn message(&mut self, text: String) {
@@ -332,6 +432,166 @@ impl EditorHost for Host {
 
     fn unknown_command(&mut self, name: String, args: Vec<String>) {
         self.host_commands.push((name, args));
+    }
+}
+
+thread_local! {
+    /// The OS clipboard [`Host::clipboard_get`]/[`Host::clipboard_set`]
+    /// (VS Code's `Ctrl+C`/`Ctrl+X`/`Ctrl+V`, and vim's `"+`/`"*` writes,
+    /// which route through the same [`quadraui_text::Effect::ClipboardSet`])
+    /// and [`EditorWidget::from_shared_session`]'s own
+    /// [`quadraui_editor::registers::ClipboardSource`] wiring (vim's
+    /// `"+p`/`"*p` reads) both reach through [`os_clipboard_read`]/
+    /// [`os_clipboard_write`] — the crate's own
+    /// [`crate::backend::Clipboard`] trait object, the same one every
+    /// platform service's `clipboard()` answers with, rather than a
+    /// second, narrower clipboard client: a build with `tui` enabled gets
+    /// [`crate::tui::services::TuiClipboard`]'s OSC 52 and native-tool
+    /// legs (the ones a terminal over SSH or inside tmux needs), not just
+    /// a local-desktop-only `arboard` handle.
+    ///
+    /// `None` until something is here: [`install_os_clipboard`] sets one
+    /// explicitly (a test's fake — see `tests::FakeClipboard` — or a host
+    /// that wants the exact instance `backend.services().clipboard()`
+    /// already uses), and [`os_clipboard_handle`] falls back to building
+    /// the real per-backend default itself the first time nothing has
+    /// been installed. That fallback never runs under this crate's own
+    /// unit-test build (see [`default_os_clipboard`]'s own `cfg`): those
+    /// tests run in parallel threads of one process, and a real
+    /// clipboard is shared across all of them (and with the developer's
+    /// desktop), so one test's copy would land in another's paste. A test
+    /// that wants the OS leg covered installs its own fake instead (see
+    /// `tests::FakeClipboard`); every other test keeps exercising the
+    /// in-process mirror, exactly as before.
+    static OS_CLIPBOARD: RefCell<Option<Rc<dyn crate::backend::Clipboard>>> =
+        const { RefCell::new(None) };
+}
+
+/// Installs `clipboard` as the OS leg every [`EditorWidget`] on this
+/// thread reaches through from now on, replacing whatever was installed
+/// (or defaulted — see [`default_os_clipboard`]) before. A test installs
+/// an in-memory fake (`tests::FakeClipboard`) to cover
+/// [`Host::clipboard_get`]/[`Host::clipboard_set`] and the vim `"+p`/
+/// `"*p` register read without ever touching the real desktop clipboard;
+/// a host embedding [`EditorWidget`] installs the real
+/// [`crate::backend::Clipboard`] its own backend already built (from
+/// `backend.services().clipboard()`'s own concrete type) instead of
+/// [`default_os_clipboard`]'s freshly-opened one, when it wants this leg
+/// to be the exact live instance rather than a second handle onto the
+/// same clipboard.
+pub fn install_os_clipboard(clipboard: Rc<dyn crate::backend::Clipboard>) {
+    OS_CLIPBOARD.with(|cell| *cell.borrow_mut() = Some(clipboard));
+}
+
+/// The real per-backend [`crate::backend::Clipboard`] this build ships,
+/// built once per thread the first time [`os_clipboard_handle`] finds
+/// nothing installed: [`crate::tui::services::TuiClipboard`]'s OSC 52 and
+/// native-tool legs when `tui` is enabled (the terminal-reachable one,
+/// preferred over the other two since a `tui` build is the one case this
+/// leg matters most for), [`crate::gtk::services::GtkClipboard`]'s
+/// local-desktop one otherwise, then
+/// [`crate::macos::services::MacClipboard`]'s. A `win` build (no
+/// `arboard` dependency) and this crate's own unit-test build (see
+/// [`maybe_default_os_clipboard`]) never call this at all, leaving the OS
+/// leg `None` until something installs one.
+#[cfg(all(
+    not(test),
+    any(
+        feature = "tui",
+        feature = "gtk",
+        all(feature = "macos", target_os = "macos")
+    )
+))]
+fn default_os_clipboard() -> Rc<dyn crate::backend::Clipboard> {
+    #[cfg(feature = "tui")]
+    {
+        Rc::new(crate::tui::services::TuiClipboard::new())
+    }
+    #[cfg(all(not(feature = "tui"), feature = "gtk"))]
+    {
+        Rc::new(crate::gtk::services::GtkClipboard::new())
+    }
+    #[cfg(all(
+        not(feature = "tui"),
+        not(feature = "gtk"),
+        feature = "macos",
+        target_os = "macos"
+    ))]
+    {
+        Rc::new(crate::macos::services::MacClipboard::new())
+    }
+}
+
+/// [`default_os_clipboard`], when this build would ever call it (outside
+/// this crate's own unit-test build, with at least one of `tui`/`gtk`/
+/// `macos` enabled) — `None` otherwise. Kept separate so
+/// [`os_clipboard_handle`] has one unconditional assignment to make
+/// rather than a call cfg'd out entirely, which would leave its `RefMut`
+/// binding's own `mut` unused on a `win` build or this crate's own
+/// unit-test build.
+#[cfg(all(
+    not(test),
+    any(
+        feature = "tui",
+        feature = "gtk",
+        all(feature = "macos", target_os = "macos")
+    )
+))]
+fn maybe_default_os_clipboard() -> Option<Rc<dyn crate::backend::Clipboard>> {
+    Some(default_os_clipboard())
+}
+
+#[cfg(not(all(
+    not(test),
+    any(
+        feature = "tui",
+        feature = "gtk",
+        all(feature = "macos", target_os = "macos")
+    )
+)))]
+fn maybe_default_os_clipboard() -> Option<Rc<dyn crate::backend::Clipboard>> {
+    None
+}
+
+/// The OS clipboard leg [`os_clipboard_read`]/[`os_clipboard_write`] call
+/// through — see [`OS_CLIPBOARD`]'s own doc. Builds and installs
+/// [`default_os_clipboard`] on first use outside this crate's own
+/// unit-test build; inside it, stays `None` until a test installs its own
+/// fake through [`install_os_clipboard`].
+fn os_clipboard_handle() -> Option<Rc<dyn crate::backend::Clipboard>> {
+    OS_CLIPBOARD.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = maybe_default_os_clipboard();
+        }
+        slot.clone()
+    })
+}
+
+/// The OS clipboard's current plain text, and whether it reads as vim's
+/// line-wise shape — inferred from a trailing `'\n'`, the same convention
+/// [`EditorWidget::selected_text`]'s own line-wise branch writes a copy
+/// with. `None` when no clipboard is installed or reachable, or it holds
+/// nothing readable as text. A bare `fn`, so it doubles as
+/// [`quadraui_editor::registers::ClipboardSource`] for
+/// [`EditorWidget::from_shared_session`]'s own wiring — the OS leg it
+/// reaches through is [`OS_CLIPBOARD`]'s thread-local, not a capture this
+/// signature has no room to carry.
+fn os_clipboard_read() -> Option<(String, bool)> {
+    let handle = os_clipboard_handle()?;
+    let text = handle.read_text()?;
+    let linewise = text.ends_with('\n');
+    Some((text, linewise))
+}
+
+/// Writes `text` to the OS clipboard leg, when one is installed or
+/// defaulted — see [`os_clipboard_handle`]. A no-op otherwise. Best-effort
+/// and silent on failure, same as every other leg this crate's own OS
+/// clipboard integration documents (`quadraui/docs/CLIPBOARD.md`): there
+/// is no way to confirm another application will ever read it back.
+fn os_clipboard_write(text: &str) {
+    if let Some(handle) = os_clipboard_handle() {
+        handle.write_text(text);
     }
 }
 
@@ -437,6 +697,17 @@ impl EditorWidget {
     /// `Editor`; this only lets two widgets share that one `Editor`
     /// instance instead of each requiring its own.
     pub fn from_shared_session(id: &str, session: Rc<RefCell<Session>>, view: ViewId) -> Self {
+        // Vim's `"+p`/`"*p` read through `Registers::get_register`, not
+        // through `Host` — wiring the same OS clipboard leg `Host` uses
+        // here too (`os_clipboard_read`, a no-op until something is
+        // installed or defaulted — see that function's own doc), so both
+        // read the one real clipboard. A harmless re-set when a second
+        // widget shares `session`: the one that got there first already
+        // set it to the same function.
+        session
+            .borrow_mut()
+            .registers_mut()
+            .set_clipboard_source(os_clipboard_read);
         Self {
             id: WidgetId::new(id),
             clipboard: session_clipboard(&session),
@@ -451,6 +722,7 @@ impl EditorWidget {
             search: None,
             auto_prompt: true,
             host_commands: Vec::new(),
+            copied_text: None,
             #[cfg(feature = "syntax")]
             theme: Theme::default(),
         }
@@ -464,9 +736,14 @@ impl EditorWidget {
         }
     }
 
-    /// The widget's clipboard entry — the text [`Self::copy`]/[`Self::cut`]
-    /// (or the keymap's own copy/cut keys) last stored, and whether it is
-    /// vim's line-wise shape. `None` until something has been copied.
+    /// The widget's own in-process clipboard entry — the text
+    /// [`Self::copy`]/[`Self::cut`] (or the keymap's own copy/cut keys)
+    /// last stored, and whether it is vim's line-wise shape. `None` until
+    /// something has been copied through this widget. Deliberately
+    /// narrower than [`Self::paste`]'s own read (which also sees the real
+    /// OS clipboard when one is reachable): this is "what this widget
+    /// itself last put there", for a host that wants that distinction
+    /// rather than the merged view a paste acts on.
     pub fn clipboard(&self) -> Option<(String, bool)> {
         self.clipboard.borrow().clone()
     }
@@ -893,6 +1170,17 @@ impl EditorWidget {
             InputKind::Scroll { lines } => {
                 self.pending_mapping_keys.clear();
                 self.scroll_by(lines);
+                return Vec::new();
+            }
+            InputKind::Paste(text) => {
+                self.pending_mapping_keys.clear();
+                if let Some(prompt) = self.prompt.as_mut() {
+                    for c in text.chars().filter(|c| *c != '\n' && *c != '\r') {
+                        prompt.push(c);
+                    }
+                } else {
+                    self.paste_clipboard_text(&text);
+                }
                 return Vec::new();
             }
         };
@@ -1399,6 +1687,9 @@ impl EditorWidget {
             self.message = host.message;
         }
         self.host_commands.extend(host.host_commands);
+        if host.copied_text.is_some() {
+            self.copied_text = host.copied_text;
+        }
     }
 
     /// Drains the `Effect::HostCommand`s the active keymap sent straight to
@@ -1408,6 +1699,56 @@ impl EditorWidget {
     /// directly instead.
     pub fn take_host_commands(&mut self) -> Vec<(String, Vec<String>)> {
         std::mem::take(&mut self.host_commands)
+    }
+
+    /// Drains the text a copy since the last call left on the clipboard —
+    /// a keymap-driven one (VS Code's `Ctrl+C`/`Ctrl+X`, vim's `"+`/`"*`
+    /// yanks) via [`Self::update`], or a menu/toolbar one via
+    /// [`Self::copy`]/[`Self::cut`] — so a host can show its own copy
+    /// confirmation the way [`crate::runtime`]'s own Ctrl-C interception
+    /// lets a plain text field's host do by reacting to
+    /// [`crate::UiEvent::TextCopied`]: call this after [`Self::update`]
+    /// (or right after [`Self::copy`]/[`Self::cut`] returns `true`) and,
+    /// if it answers `Some`, react to it exactly as that broadcast event,
+    /// e.g. by dispatching [`crate::UiEvent::TextCopied`] onward through
+    /// a [`crate::runner::AppLogic`] built directly on this widget, or by
+    /// setting the same "Copied!" status a [`super::View`] would show for
+    /// one. `None` when nothing has been copied since the last call.
+    pub fn take_copied_text(&mut self) -> Option<String> {
+        self.copied_text.take()
+    }
+
+    /// [`Self::take_copied_text`], wrapped as the broadcast event itself
+    /// — [`crate::UiEvent::TextCopied`] — rather than the bare `String` a
+    /// host would otherwise wrap by hand. For a host built directly on
+    /// [`crate::runner::AppLogic`], which already holds a `&mut dyn
+    /// Backend` inside `handle` to dispatch through: call this right
+    /// after [`Self::update`] (or [`Self::copy`]/[`Self::cut`]) and, if
+    /// it answers `Some`, dispatch it through `app.handle(event,
+    /// backend)` exactly as [`crate::runtime`]'s own Ctrl-C interception
+    /// dispatches a plain text field's copy. A [`super::View`] has no
+    /// `&mut dyn Backend` inside its own `update` to dispatch an event
+    /// through — see [`Self::take_copied_text`]'s own doc for that case
+    /// instead (reacting to the drained text directly, e.g. a "Copied!"
+    /// status). `None` when nothing has been copied since the last call.
+    ///
+    /// ```
+    /// use quadraui::app::EditorWidget;
+    /// use quadraui::backend::Backend;
+    /// use quadraui::runner::AppLogic;
+    ///
+    /// fn confirm_copy(
+    ///     editor: &mut EditorWidget,
+    ///     app: &mut dyn AppLogic<AreaId = ()>,
+    ///     backend: &mut dyn Backend,
+    /// ) {
+    ///     if let Some(event) = editor.take_copied_event() {
+    ///         app.handle(event, backend);
+    ///     }
+    /// }
+    /// ```
+    pub fn take_copied_event(&mut self) -> Option<crate::UiEvent> {
+        self.take_copied_text().map(crate::UiEvent::TextCopied)
     }
 
     /// Replaces the whole document's text in one undo step, placing the
@@ -1494,7 +1835,8 @@ impl EditorWidget {
     }
 
     /// Copies the primary selection's text onto the session's in-process
-    /// clipboard (see [`Self::clipboard`]) —
+    /// clipboard (see [`Self::clipboard`]) and, when one is reachable,
+    /// the real OS clipboard (see [`os_clipboard_write`]'s own doc) —
     /// independent of the active keymap: the same text a keymap-driven
     /// `Ctrl-C`/vim `y` would leave there, reachable with no key to
     /// synthesize. In vim's Visual modes this is the exact text the
@@ -1510,7 +1852,7 @@ impl EditorWidget {
         let Some((text, linewise)) = self.selected_text() else {
             return false;
         };
-        *self.clipboard.borrow_mut() = Some((text, linewise));
+        self.copied_text = Some(set_clipboard_entry(&self.clipboard, text, linewise));
         true
     }
 
@@ -1547,32 +1889,67 @@ impl EditorWidget {
         if !deleted {
             return false;
         }
-        *self.clipboard.borrow_mut() = Some((text, linewise));
+        self.copied_text = Some(set_clipboard_entry(&self.clipboard, text, linewise));
         self.jump_to(start);
         self.scroll_to_cursor();
         true
     }
 
-    /// Inserts the widget's clipboard text (see [`Self::clipboard`]) at the primary
-    /// cursor, replacing the primary selection first if it isn't a bare
-    /// cursor, as one undo step — VS Code's own `Ctrl+V`, reachable with
-    /// no key to synthesize, and the counterpart of [`Self::copy`]/
-    /// [`Self::cut`]. The selection it replaces is computed the same way
-    /// [`Self::cut`]'s deletion is, so pasting over a vim Visual-mode
-    /// selection clears the whole thing, inclusive `head` and all, rather
-    /// than leaving its last character behind. Over a vim Visual-line
-    /// selection it replaces the selected lines' content in place, as
-    /// vim's own `Vp` does: the pasted text takes their place as whole
-    /// lines (a line-wise entry's own trailing `\n` dropped, since the
-    /// replaced lines' line break stays), so neither the line after the
-    /// selection nor the one before it is joined onto the paste. `false`
-    /// (a no-op) if the clipboard is empty — nothing has been copied or
-    /// cut yet, through this path or a keymap's own, in the session's
-    /// lifetime.
+    /// Inserts the widget's clipboard text at the primary cursor — VS
+    /// Code's own `Ctrl+V`, reachable with no key to synthesize, and the
+    /// counterpart of [`Self::copy`]/[`Self::cut`]. Reads through
+    /// [`clipboard_entry`], the same OS-aware lookup the keymap's own
+    /// `"+p`/`"*p`/`Ctrl+V` use (see [`Self::clipboard`]'s own doc for
+    /// why [`Self::clipboard`] itself stays the narrower in-process-only
+    /// read), so this also pastes back whatever another application just
+    /// put on the real clipboard. See [`Self::paste_into_primary`] for
+    /// exactly where it lands. `false` (a no-op) if the clipboard is
+    /// empty — nothing has been copied or cut yet, through this path, a
+    /// keymap's own, or another application, in the session's lifetime.
     pub fn paste(&mut self) -> bool {
-        let Some((text, linewise)) = self.clipboard() else {
+        let Some((text, linewise)) = clipboard_entry(&self.clipboard) else {
             return false;
         };
+        self.paste_into_primary(&text, linewise)
+    }
+
+    /// `text` arriving from outside the process ([`UiEvent::ClipboardPaste`]
+    /// — a terminal's bracketed paste, a native Ctrl-V/Cmd-V the runtime
+    /// intercepted ahead of this widget, a GTK/macOS/Win paste menu item,
+    /// or a host feeding [`EditorInput::paste`] directly) at the primary
+    /// cursor, as one undo step, independent of the active keymap's own
+    /// paste grammar — the same insert-over-the-selection shape
+    /// [`Self::paste`] gives VS Code's `Ctrl+V`, but reached with no `"+`/
+    /// `"*` register or keymap binding in the way, so it applies the same
+    /// in vim's Insert and Normal modes too (the driver test
+    /// `docs/PRIMITIVE_RULES.md`'s "ship a `tui_*` test" rule asks for).
+    /// Char-wise, unless `text` is exactly what this editor itself last
+    /// copied: then it keeps that copy's line-wise shape, so a VS Code
+    /// whole-line `Ctrl+C` pasted back through the runtime's own Ctrl-V
+    /// interception still lands as a whole line.
+    fn paste_clipboard_text(&mut self, text: &str) -> bool {
+        let linewise = own_shape(&self.clipboard, text).unwrap_or(false);
+        self.paste_into_primary(text, linewise)
+    }
+
+    /// The shared body of [`Self::paste`]/[`Self::paste_clipboard_text`]:
+    /// inserts `text` at the primary cursor, replacing the primary
+    /// selection first if it isn't a bare cursor, as one undo step. The
+    /// selection it replaces is computed the same way [`Self::cut`]'s
+    /// deletion is, so pasting over a vim Visual-mode selection clears the
+    /// whole thing, inclusive `head` and all, rather than leaving its last
+    /// character behind. Over a vim Visual-line selection it replaces the
+    /// selected lines' content in place, as vim's own `Vp` does: the
+    /// pasted text takes their place as whole lines (`linewise`'s own
+    /// trailing `\n` dropped, since the replaced lines' line break stays),
+    /// so neither the line after the selection nor the one before it is
+    /// joined onto the paste. At a bare cursor a `linewise` paste goes in as
+    /// whole line(s) above the cursor's line, as VS Code's own paste of a
+    /// whole-line copy does, landing the cursor at the first pasted line's
+    /// start; over any other non-empty selection it replaces that selection
+    /// in place, like a char-wise paste. `false` (a no-op) if `text` is
+    /// empty.
+    fn paste_into_primary(&mut self, text: &str, linewise: bool) -> bool {
         if text.is_empty() {
             return false;
         }
@@ -1584,7 +1961,7 @@ impl EditorWidget {
         let (lo, hi) = ordered(*view.selections().primary());
         let mut ranges = self.visual_edit_ranges(&view);
         drop(view);
-        let mut insert = text.as_str();
+        let mut insert = text;
         if line_kind {
             ranges = vec![Range::new(
                 Pos::new(lo.line, 0),
@@ -1594,9 +1971,13 @@ impl EditorWidget {
                 insert = insert.strip_suffix('\n').unwrap_or(insert);
             }
         }
-        let Some(start) = ranges.first().map(|r| r.start) else {
+        let Some(mut start) = ranges.first().map(|r| r.start) else {
             return false;
         };
+        let above = linewise && !line_kind && ranges.iter().all(|r| r.start == r.end);
+        if above {
+            start = Pos::new(start.line, 0);
+        }
         let inserted = self
             .edit_doc(doc_id, |doc| {
                 doc.begin_undo_group();
@@ -1616,7 +1997,7 @@ impl EditorWidget {
         if !inserted {
             return false;
         }
-        self.jump_to(if line_kind {
+        self.jump_to(if line_kind || above {
             start
         } else {
             insert_end_pos(start, insert)
@@ -2222,6 +2603,7 @@ fn input_for(id: WidgetId, focused: bool, event: &UiEvent) -> Option<InputKind> 
             key: Key::Char(*c),
             mods: Modifiers::default(),
         }),
+        UiEvent::ClipboardPaste(text) if focused => Some(InputKind::Paste(text.clone())),
         UiEvent::Editor(target, event) if *target == id => match event {
             EditorEvent::Pointer {
                 hit,
@@ -2402,9 +2784,223 @@ fn selection_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::Clipboard as _;
 
     fn key(c: char) -> EditorInput {
         EditorInput::key(Key::Char(c), Modifiers::default())
+    }
+
+    /// An in-memory stand-in for the real OS clipboard
+    /// [`install_os_clipboard`] installs in production (see
+    /// [`default_os_clipboard`]) — lets a test drive `Host::clipboard_get`/
+    /// `clipboard_set` and the vim `"+p`/`"*p` register read without
+    /// touching the real desktop clipboard several parallel test threads
+    /// would otherwise share, or racing [`default_os_clipboard`]'s own
+    /// lazy install (which this crate's own unit-test build never runs —
+    /// see that function's own doc).
+    #[derive(Default)]
+    struct FakeClipboard {
+        contents: RefCell<Option<String>>,
+    }
+
+    impl crate::backend::Clipboard for FakeClipboard {
+        fn read_text(&self) -> Option<String> {
+            self.contents.borrow().clone()
+        }
+
+        fn write_text(&self, text: &str) {
+            *self.contents.borrow_mut() = Some(text.to_string());
+        }
+    }
+
+    /// Installs a [`FakeClipboard`] as this thread's OS clipboard leg for
+    /// the duration of the guard, resetting the slot back to empty when
+    /// it drops — including on a panicking assertion — so one test's fake
+    /// never leaks into another's that happens to share the same OS
+    /// thread across `cargo test`'s own thread-pool reuse.
+    struct InstalledFakeClipboard;
+
+    impl InstalledFakeClipboard {
+        fn new(fake: &Rc<FakeClipboard>) -> Self {
+            install_os_clipboard(Rc::clone(fake) as Rc<dyn crate::backend::Clipboard>);
+            Self
+        }
+    }
+
+    impl Drop for InstalledFakeClipboard {
+        fn drop(&mut self) {
+            OS_CLIPBOARD.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn vim_plus_yy_writes_the_fake_os_clipboard() {
+        let fake = Rc::new(FakeClipboard::default());
+        let _clipboard = InstalledFakeClipboard::new(&fake);
+
+        let mut ed = EditorWidget::vim("e", "hello\nworld");
+        // `"+yy`: select register `+`, then yank the current line.
+        for c in "\"+yy".chars() {
+            ed.update(key(c));
+        }
+        assert_eq!(
+            fake.read_text(),
+            Some("hello\n".to_string()),
+            "vim's \"+yy must write the whole line, through the OS clipboard leg"
+        );
+    }
+
+    #[test]
+    fn vim_plus_p_reads_text_placed_there_externally() {
+        let fake = Rc::new(FakeClipboard::default());
+        // Simulate another application populating the clipboard, with no
+        // write from this widget at all.
+        fake.write_text("from another app");
+        let _clipboard = InstalledFakeClipboard::new(&fake);
+
+        let mut ed = EditorWidget::vim("e", "hello");
+        // `"+p`: select register `+`, then paste after the cursor.
+        for c in "\"+p".chars() {
+            ed.update(key(c));
+        }
+        assert_eq!(
+            ed.text(),
+            "hfrom another appello",
+            "vim's \"+p pastes whatever another application just put on the OS \
+             clipboard, not only what this engine itself last wrote there"
+        );
+    }
+
+    #[test]
+    fn vscode_ctrl_c_ctrl_v_round_trip_through_the_fake_os_clipboard() {
+        let fake = Rc::new(FakeClipboard::default());
+        let _clipboard = InstalledFakeClipboard::new(&fake);
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut ed = EditorWidget::vscode("e", "hello world");
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 5),
+            )));
+        }
+        ed.update(EditorInput::key(Key::Char('c'), ctrl));
+        assert_eq!(
+            fake.read_text(),
+            Some("hello".to_string()),
+            "VS Code's Ctrl+C must write the OS clipboard leg, not only the \
+             widget's own in-process mirror"
+        );
+
+        ed.place_cursor(0, 11, false);
+        ed.update(EditorInput::key(Key::Char('v'), ctrl));
+        assert_eq!(
+            ed.text(),
+            "hello worldhello",
+            "VS Code's Ctrl+V must read back through the same OS clipboard leg"
+        );
+    }
+
+    #[test]
+    fn clipboard_paste_of_the_editors_own_whole_line_copy_lands_as_a_line() {
+        let fake = Rc::new(FakeClipboard::default());
+        let _clipboard = InstalledFakeClipboard::new(&fake);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut ed = EditorWidget::vscode("e", "one\ntwo");
+        ed.place_cursor(1, 1, false);
+        ed.update(EditorInput::key(Key::Char('c'), ctrl));
+        assert_eq!(fake.read_text().as_deref(), Some("two\n"));
+
+        ed.update(EditorInput::paste("two\n".to_string()));
+        assert_eq!(ed.text(), "one\ntwo\ntwo");
+
+        // The same text from another application, with no copy of its
+        // own behind it, stays char-wise.
+        let mut other = EditorWidget::vscode("e", "one\ntwo");
+        other.place_cursor(1, 1, false);
+        other.update(EditorInput::paste("x\n".to_string()));
+        assert_eq!(other.text(), "one\ntx\nwo");
+    }
+
+    #[test]
+    fn own_whole_line_paste_over_a_selection_replaces_it_in_place() {
+        let fake = Rc::new(FakeClipboard::default());
+        let _clipboard = InstalledFakeClipboard::new(&fake);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut ed = EditorWidget::vscode("e", "foo\nhello world");
+        ed.place_cursor(0, 1, false);
+        ed.update(EditorInput::key(Key::Char('c'), ctrl));
+        assert_eq!(fake.read_text().as_deref(), Some("foo\n"));
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(1, 6),
+                Pos::new(1, 11),
+            )));
+        }
+        ed.update(EditorInput::paste("foo\n".to_string()));
+        assert_eq!(
+            ed.text(),
+            "foo\nhello foo\n",
+            "a whole-line paste over a real selection replaces that selection \
+             where it is, not at the start of its line"
+        );
+    }
+
+    #[test]
+    fn copy_cut_and_paste_menu_actions_round_trip_through_the_fake_os_clipboard() {
+        let fake = Rc::new(FakeClipboard::default());
+        let _clipboard = InstalledFakeClipboard::new(&fake);
+
+        let mut ed = EditorWidget::vscode("e", "hello world");
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 5),
+            )));
+        }
+        assert!(ed.copy());
+        assert_eq!(
+            fake.read_text(),
+            Some("hello".to_string()),
+            "the keymap-neutral copy() must write the OS clipboard leg too, \
+             not only the widget's own in-process mirror"
+        );
+
+        // Another application changes the clipboard; paste() must see its
+        // text, not just whatever copy() last wrote to the in-process
+        // mirror.
+        fake.write_text("from another app");
+        ed.place_cursor(0, 11, false);
+        assert!(ed.paste());
+        assert_eq!(
+            ed.text(),
+            "hello worldfrom another app",
+            "the keymap-neutral paste() must read back through the OS \
+             clipboard leg, seeing another application's own write"
+        );
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 5),
+            )));
+        }
+        assert!(ed.cut());
+        assert_eq!(
+            fake.read_text(),
+            Some("hello".to_string()),
+            "the keymap-neutral cut() must write the OS clipboard leg too"
+        );
     }
 
     #[test]
@@ -3481,6 +4077,252 @@ mod tests {
             ed.text(),
             "worldhello world",
             "a key-driven Ctrl+V pastes what the menu's copy stored"
+        );
+    }
+
+    #[test]
+    fn take_copied_text_reports_a_keymap_driven_copy_and_the_menu_actions() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut ed = EditorWidget::vscode("e", "hello world");
+        assert_eq!(ed.take_copied_text(), None, "nothing has been copied yet");
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 5),
+            )));
+        }
+        ed.update(EditorInput::key(Key::Char('c'), ctrl));
+        assert_eq!(
+            ed.take_copied_text(),
+            Some("hello".to_string()),
+            "a host can see a keymap-driven Ctrl+C the same way it would see \
+             the runtime's own Ctrl-C interception's TextCopied"
+        );
+        assert_eq!(
+            ed.take_copied_text(),
+            None,
+            "draining takes it — a second call with nothing new sees None"
+        );
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 6),
+                Pos::new(0, 11),
+            )));
+        }
+        assert!(ed.copy());
+        assert_eq!(
+            ed.take_copied_text(),
+            Some("world".to_string()),
+            "a menu/toolbar copy() reports the same way"
+        );
+
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 5),
+            )));
+        }
+        assert!(ed.cut());
+        assert_eq!(
+            ed.take_copied_text(),
+            Some("hello".to_string()),
+            "cut() reports the text it left on the clipboard too"
+        );
+    }
+
+    /// A minimal [`crate::runner::AppLogic`] wrapping one [`EditorWidget`]
+    /// — the "host built directly on `AppLogic`" case
+    /// [`EditorWidget::take_copied_event`]'s own doc describes, rather
+    /// than [`super::super::View`]. `drive_copy` runs `f` against the
+    /// held editor, then dispatches whatever [`EditorWidget::take_copied_event`]
+    /// drained back through `self.handle` exactly as `crate::runtime`'s
+    /// own Ctrl-C interception dispatches a plain text field's copy
+    /// (`UiEvent::TextCopied`'s own doc, `runtime.rs`'s Ctrl-C leg) —
+    /// so `copied` ends up holding every `UiEvent::TextCopied` payload
+    /// this host's own `handle` ever received, proving the event really
+    /// is produced and really does reach `AppLogic::handle`, not just a
+    /// `String` a host has to wrap by hand.
+    #[cfg(feature = "tui")]
+    struct CopyConfirmingHost {
+        editor: EditorWidget,
+        copied: Vec<String>,
+    }
+
+    #[cfg(feature = "tui")]
+    impl CopyConfirmingHost {
+        fn drive_copy(
+            &mut self,
+            backend: &mut dyn crate::backend::Backend,
+            f: impl FnOnce(&mut EditorWidget),
+        ) {
+            use crate::runner::AppLogic as _;
+            f(&mut self.editor);
+            if let Some(event) = self.editor.take_copied_event() {
+                self.handle(event, backend);
+            }
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    impl crate::runner::AppLogic for CopyConfirmingHost {
+        type AreaId = ();
+
+        fn render(&self, _backend: &mut dyn crate::backend::Backend, _area: ()) {}
+
+        fn handle(
+            &mut self,
+            event: UiEvent,
+            _backend: &mut dyn crate::backend::Backend,
+        ) -> crate::runner::Reaction {
+            match event {
+                UiEvent::TextCopied(text) => {
+                    self.copied.push(text);
+                    crate::runner::Reaction::Redraw
+                }
+                _ => crate::runner::Reaction::Continue,
+            }
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn take_copied_event_dispatches_text_copied_through_an_app_logic_host() {
+        let mut host = CopyConfirmingHost {
+            editor: EditorWidget::vscode("e", "hello world"),
+            copied: Vec::new(),
+        };
+        let mut backend = crate::tui::TuiBackend::new();
+
+        host.drive_copy(&mut backend, |ed| {
+            if let Some(mut view) = ed.session_view_mut() {
+                view.set_selections(Selections::single(Selection::new(
+                    Pos::new(0, 0),
+                    Pos::new(0, 5),
+                )));
+            }
+            assert!(ed.copy());
+        });
+        assert_eq!(
+            host.copied,
+            vec!["hello".to_string()],
+            "copy() must reach the host's own AppLogic::handle as a real \
+             UiEvent::TextCopied, exactly as the runtime's own Ctrl-C \
+             interception reaches a plain text field's host"
+        );
+
+        host.drive_copy(&mut backend, |ed| {
+            if let Some(mut view) = ed.session_view_mut() {
+                view.set_selections(Selections::single(Selection::new(
+                    Pos::new(0, 6),
+                    Pos::new(0, 11),
+                )));
+            }
+            assert!(ed.cut());
+        });
+        assert_eq!(
+            host.copied,
+            vec!["hello".to_string(), "world".to_string()],
+            "cut() dispatches TextCopied the same way"
+        );
+    }
+
+    #[test]
+    fn clipboard_paste_input_inserts_as_one_undo_step_in_vscode_mode() {
+        let mut ed = EditorWidget::vscode("e", "hello world");
+        ed.update(EditorInput::paste("XX".to_string()));
+        assert_eq!(ed.text(), "XXhello world");
+        assert!(ed.undo(), "the paste undoes as one step");
+        assert_eq!(ed.text(), "hello world");
+    }
+
+    #[test]
+    fn clipboard_paste_input_inserts_in_vim_normal_mode() {
+        let mut ed = EditorWidget::vim("e", "hello world");
+        ed.update(EditorInput::paste("XX".to_string()));
+        assert_eq!(ed.text(), "XXhello world");
+        assert!(ed.undo(), "the paste undoes as one step");
+        assert_eq!(ed.text(), "hello world");
+    }
+
+    #[test]
+    fn clipboard_paste_input_inserts_in_vim_insert_mode_without_closing_the_session() {
+        let mut ed = EditorWidget::vim("e", "hello world");
+        ed.update(key('i'));
+        assert_eq!(ed.mode_label(), "Insert");
+        ed.update(EditorInput::paste("XX".to_string()));
+        assert_eq!(ed.text(), "XXhello world");
+        assert_eq!(
+            ed.mode_label(),
+            "Insert",
+            "an external paste mid-Insert-session doesn't close vim's own undo group"
+        );
+    }
+
+    #[test]
+    fn clipboard_paste_input_replaces_an_active_selection() {
+        let mut ed = EditorWidget::vscode("e", "one two");
+        if let Some(mut view) = ed.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(
+                Pos::new(0, 0),
+                Pos::new(0, 3),
+            )));
+        }
+        ed.update(EditorInput::paste("ZZ".to_string()));
+        assert_eq!(
+            ed.text(),
+            "ZZ two",
+            "the paste replaces the selection first"
+        );
+    }
+
+    #[test]
+    fn clipboard_paste_input_while_the_colon_prompt_is_open_types_into_the_prompt() {
+        let mut ed = EditorWidget::vim("e", "hello world");
+        ed.open_command_line();
+        ed.update(EditorInput::paste("s/hello/bye".to_string()));
+        assert_eq!(
+            ed.prompt_input().as_deref(),
+            Some("s/hello/bye"),
+            "a paste while the prompt is open must type into it, not the buffer"
+        );
+        assert_eq!(
+            ed.text(),
+            "hello world",
+            "the document itself must be untouched"
+        );
+        // Enter still submits the pasted command line normally.
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Enter),
+            Modifiers::default(),
+        ));
+        assert_eq!(ed.text(), "bye world");
+    }
+
+    #[test]
+    fn clipboard_paste_input_while_a_prompt_is_open_drops_embedded_newlines() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.open_search(true);
+        ed.update(EditorInput::paste("a\nb\r\nc".to_string()));
+        assert_eq!(ed.prompt_input().as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn input_for_maps_clipboard_paste_to_paste_input_while_focused_only() {
+        let id = WidgetId::new("e");
+        let event = UiEvent::ClipboardPaste("hi".to_string());
+        assert_eq!(
+            input_for(id, true, &event),
+            Some(InputKind::Paste("hi".to_string()))
+        );
+        assert_eq!(
+            input_for(id, false, &event),
+            None,
+            "paste is focus-routed, like every other keyboard input"
         );
     }
 
