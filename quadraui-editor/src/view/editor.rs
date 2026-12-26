@@ -1014,8 +1014,7 @@ mod tests {
     /// a completely different view, then makes its own edit. `B`'s edit
     /// must close `A`'s open group as its own step rather than joining
     /// it, and `undo()` from `B` must succeed right away rather than
-    /// being blocked by a group it has no part in — the two bugs #3779
-    /// describes.
+    /// being blocked by a group it has no part in.
     #[test]
     fn an_edit_from_another_view_closes_the_open_group_as_its_own_step() {
         let mut editor = Editor::new();

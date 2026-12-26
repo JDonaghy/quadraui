@@ -208,8 +208,9 @@ impl<T: Clone> UndoTree<T> {
         self.trim();
     }
 
-    /// Caps the tree at `limit` live nodes — `None` removes the cap.
-    /// Applied immediately, same as [`UndoStack::set_limit`].
+    /// Caps the tree at `limit` undoable steps (`limit + 1` live nodes,
+    /// counting the root) — `None` removes the cap. Applied immediately,
+    /// same as [`UndoStack::set_limit`].
     fn set_limit(&mut self, limit: Option<usize>) {
         self.limit = limit;
         self.trim();
@@ -222,23 +223,29 @@ impl<T: Clone> UndoTree<T> {
     /// Drops the tree's oldest history until it fits [`Self::limit`] —
     /// only ever by tombstoning a purely linear prefix from the root:
     /// once a root has more than one child, which branch to keep isn't
-    /// this cap's call, so trimming stops there even past the limit. If
-    /// [`Self::current`] is sitting at the root being dropped (nothing
-    /// left to undo back to past this point anyway), it moves forward
-    /// onto the new root along with it.
+    /// this cap's call, so trimming stops there even past the limit. The
+    /// root itself is never a "step" — it's the state before any edit —
+    /// so the cap keeps `limit + 1` live nodes, matching
+    /// [`UndoStack::set_limit`]'s `limit` *undoable steps*. If
+    /// [`Self::current`] is sitting at the root that would be dropped
+    /// next, trimming stops: that node is the document's live state, and
+    /// can't be dropped just because the limit says so — a later edit
+    /// from there must still be committed as its child, not as a child
+    /// of a node the document was never actually sitting on.
     fn trim(&mut self) {
         let Some(limit) = self.limit else { return };
-        while self.live > limit {
+        let cap = limit.saturating_add(1);
+        while self.live > cap {
             let Some(root) = self.node(self.root) else {
                 break;
             };
             if root.children.len() != 1 {
                 break;
             }
-            let only_child = root.children[0];
             if self.current == self.root {
-                self.current = only_child;
+                break;
             }
+            let only_child = root.children[0];
             self.nodes[self.root] = None;
             self.live -= 1;
             if let Some(child) = self.node_mut(only_child) {
@@ -525,18 +532,46 @@ mod tests {
         let mut history = UndoHistory::new(UndoKind::Tree);
         history.set_limit(Some(2));
         history.commit(0, 1);
-        let first = history.tree_current_id().unwrap();
         history.commit(1, 2);
         history.commit(2, 3);
-        // A pure chain only ever keeps `limit` live nodes; the original
-        // root and `first` are gone.
-        assert_eq!(history.tree_jump_to(first), None);
+        // `limit` undoable steps survive — the root is a node, not a
+        // step, so the cap keeps `limit + 1` live nodes, matching the
+        // linear backend's `limit` undoable steps.
         assert_eq!(history.undo(3), Some(2));
+        assert_eq!(history.undo(2), Some(1));
         assert_eq!(
-            history.undo(2),
+            history.undo(1),
             None,
-            "the trimmed root must not be reachable"
+            "only `limit` undoable steps must survive"
         );
+    }
+
+    /// Lowering the limit while the user has undone all the way back to
+    /// the root must not move `current` onto the still-live child: the
+    /// document's live state really is the root's, so a later edit from
+    /// there has to be committed as the root's own child, and undoing it
+    /// must land back on the root — not skip past a child the user had
+    /// already undone.
+    #[test]
+    fn trim_does_not_advance_current_past_the_users_live_state() {
+        let mut history = UndoHistory::new(UndoKind::Tree);
+        history.commit(0, 1);
+        history.commit(1, 2);
+        assert_eq!(history.undo(2), Some(1));
+        assert_eq!(history.undo(1), Some(0));
+        history.set_limit(Some(1));
+
+        // Redo from the root must still land on the direct child's state
+        // (1), not skip ahead to the grandchild (2) the way it would if
+        // trimming had wrongly advanced `current` onto that child.
+        assert_eq!(history.redo(0), Some(1));
+        assert_eq!(history.undo(1), Some(0), "undo the redo back to the root");
+
+        // A fresh edit made from the root is committed as the root's own
+        // child, so undoing it lands back on the root rather than on the
+        // edit the user had already undone.
+        history.commit(0, 3);
+        assert_eq!(history.undo(3), Some(0));
     }
 
     /// Once a root has more than one child, trimming can't drop it
