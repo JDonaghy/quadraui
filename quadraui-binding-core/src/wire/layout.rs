@@ -51,16 +51,24 @@ fn split_direction(context: &str, orientation: &str) -> Result<SplitDirection, D
     }
 }
 
+/// `"square"`/`"rounded"`/`"double"`/`"heavy"` → [`BorderSet`], the same
+/// snake-case spelling [`BorderSet`]'s own `serde` derive uses.
+const SPLIT_DIVIDERS: [&str; 4] = ["square", "rounded", "double", "heavy"];
+
 /// Optional `"divider"` → the [`BorderSet`] line family the split's
 /// divider paints with on a cell grid, decoded through `BorderSet`'s own
-/// snake-case serde names; absent is `BorderSet::Square` (`│`/`─`).
+/// snake-case serde names; absent is `BorderSet::Square` (`│`/`─`). A
+/// string outside [`SPLIT_DIVIDERS`] is an [`DecodeError::unknown_variant`];
+/// a non-string value is a [`DecodeError::type_mismatch`].
 fn split_divider(value: &Value, context: &str) -> Result<BorderSet, DecodeError> {
-    obj_get(value, "divider").map_or(Ok(BorderSet::default()), |v| {
-        serde_json::from_value(v.clone()).map_err(|_| {
-            let expected = "\"square\", \"rounded\", \"double\" or \"heavy\"";
-            DecodeError::type_mismatch(context, "divider", expected)
-        })
-    })
+    let Some(v) = obj_get(value, "divider") else {
+        return Ok(BorderSet::default());
+    };
+    let Some(name) = v.as_str() else {
+        return Err(DecodeError::type_mismatch(context, "divider", "a string"));
+    };
+    serde_json::from_value(Value::String(name.to_string()))
+        .map_err(|_| DecodeError::unknown_variant(context, "divider", name, &SPLIT_DIVIDERS))
 }
 
 /// Rejects `value` carrying either of [`DRAG_ROLE_KEYS`] when it is also
