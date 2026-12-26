@@ -887,7 +887,7 @@ mod tests {
         editor.handle_key(&mut host, view, Key::Named(NamedKey::Right), ctrl());
         assert_eq!(
             editor.view(view).unwrap().selections().primary().head,
-            Pos::new(0, 6)
+            Pos::new(0, 5)
         );
 
         editor
@@ -899,14 +899,14 @@ mod tests {
         // has even handled a key.
         assert_eq!(
             editor.view(view).unwrap().selections().primary().head,
-            Pos::new(0, 6)
+            Pos::new(0, 5)
         );
 
-        // `x` under vim deletes the character the cursor landed on
-        // ('w' in "world"), proving the vim engine picked up that exact
+        // `x` under vim deletes the character the cursor landed on (the
+        // space after "hello"), proving the vim engine picked up that exact
         // position rather than resetting to (0, 0).
         editor.handle_key(&mut host, view, Key::Char('x'), Modifiers::default());
-        assert_eq!(editor.document(doc).unwrap().text(), "hello orld");
+        assert_eq!(editor.document(doc).unwrap().text(), "helloworld");
     }
 
     #[test]

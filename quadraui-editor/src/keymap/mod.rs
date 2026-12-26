@@ -652,7 +652,7 @@ mod tests {
             &mut sel,
             &mut regs,
         );
-        assert_eq!(sel.primary().head, Pos::new(0, 6));
+        assert_eq!(sel.primary().head, Pos::new(0, 5));
     }
 
     #[test]
@@ -997,7 +997,7 @@ mod tests {
             &mut sel,
             &mut regs,
         );
-        assert_eq!(sel.primary().head, Pos::new(0, 6));
+        assert_eq!(sel.primary().head, Pos::new(0, 5));
 
         // Switching to vim: a fresh `VimKeymap` reads `sel` (unchanged by
         // the switch itself) on its first call.
@@ -1009,7 +1009,7 @@ mod tests {
             &mut sel,
             &mut regs,
         );
-        assert_eq!(sel.primary().head, Pos::new(0, 6));
+        assert_eq!(sel.primary().head, Pos::new(0, 5));
         assert_eq!(vim.mode(), quadraui_vim::Mode::Normal);
     }
 

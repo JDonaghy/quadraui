@@ -128,10 +128,9 @@ engine (that's the point: a passing suite is a real conformance check), but
 where they don't, the case stays in the corpus with VS Code's real behaviour
 as `expect` and its label is added to `tests/vscode_corpus.rs`'s
 `KNOWN_DEVIATIONS` constant, with a comment there explaining the divergence —
-e.g. `Ctrl+Delete`/`Ctrl+Backspace` reuse `Ctrl+Right`/`Ctrl+Left`'s full
-word-motion (which also skips the separator run after the word) instead of
-stopping at the current run's own end the way VS Code's `deleteWordRight`
-does. `KNOWN_DEVIATIONS` is bidirectional with the suite (see
+e.g. `Ctrl+X` with a cursor beside a selection on the same line cuts the
+whole line, where VS Code's `getPlainTextToCopy` drops the empty range and
+cuts only the selection. `KNOWN_DEVIATIONS` is bidirectional with the suite (see
 `tests/vscode_corpus.rs`'s module doc): a listed label that starts passing,
 or one that's never run at all, fails the suite too, so the list can only
 shrink honestly as `EditEngine` bugs get fixed elsewhere.
