@@ -353,8 +353,9 @@ impl Editor {
         view: ViewId,
         f: impl FnOnce(&mut dyn Keymap, &mut Document, &mut Selections, &mut Registers) -> Vec<Effect>,
     ) -> Vec<Effect> {
+        let mid_replay = self.views.get(&view).is_some_and(|v| v.replay_undo_open);
         self.open_replay_group(view);
-        let effects = self.run_keymap_effects(view, |v, doc, registers| {
+        let effects = self.run_keymap_effects(view, !mid_replay, |v, doc, registers| {
             let (rows, _) = v.viewport_size();
             v.keymap.sync_viewport(v.scroll_top, rows);
             let effects = f(v.keymap.as_mut(), doc, &mut v.selections, registers);
@@ -425,7 +426,7 @@ impl Editor {
         f: impl FnOnce(&mut View, &mut Document, &mut Registers) -> Vec<Effect>,
     ) -> Vec<Effect> {
         self.with_document(view_id, |doc| doc.begin_undo_group());
-        let remaining = self.run_keymap_effects(view_id, f);
+        let remaining = self.run_keymap_effects(view_id, true, f);
         self.with_document(view_id, |doc| doc.end_undo_group());
         remaining
     }
@@ -438,9 +439,19 @@ impl Editor {
     /// [`Self::drive_keymap`] (which wraps one call in its own group) and
     /// [`Self::drive_view_keymap`] (which holds a group open across many
     /// calls instead — see [`View::replay_undo_open`]).
+    ///
+    /// With `commit_at_floor`, every `Effect::UndoGroupEnd` also closes and
+    /// reopens the caller's own wrapping level, so a keymap group that
+    /// opened on an earlier key (vim's Insert session) commits its step
+    /// when it ends — and an `End`+`Begin` pair splits it into two steps
+    /// (vim's arrow key mid-Insert) — rather than the wrapper holding the
+    /// depth above zero until the key returns. A level nested deeper than
+    /// the wrapper is left uncommitted. A multi-key replay passes `false`,
+    /// so the whole replay stays one step.
     fn run_keymap_effects(
         &mut self,
         view_id: ViewId,
+        commit_at_floor: bool,
         f: impl FnOnce(&mut View, &mut Document, &mut Registers) -> Vec<Effect>,
     ) -> Vec<Effect> {
         let effects = {
@@ -468,7 +479,13 @@ impl Editor {
                     self.with_document(view_id, |doc| doc.begin_undo_group());
                 }
                 Effect::UndoGroupEnd => {
-                    self.with_document(view_id, |doc| doc.end_undo_group());
+                    self.with_document(view_id, |doc| {
+                        doc.end_undo_group();
+                        if commit_at_floor {
+                            doc.end_undo_group();
+                            doc.begin_undo_group();
+                        }
+                    });
                 }
                 other => remaining.push(other),
             }
@@ -997,6 +1014,43 @@ mod tests {
             "hi",
             "one undo must remove the whole o/type/Esc session, not just the typed text"
         );
+    }
+
+    /// An arrow key mid-Insert starts a new undo step (`:h ins-special-special`):
+    /// the session's `End`+`Begin` commits the typing so far, even though
+    /// the session's group opened on an earlier key. Neovim:
+    /// `ifoo<Left>bar<Esc>u` on "ab" gives "fooab".
+    #[test]
+    fn vim_arrow_key_mid_insert_starts_a_new_undo_step() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("ab", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        for key in [
+            Key::Char('i'),
+            Key::Char('f'),
+            Key::Char('o'),
+            Key::Char('o'),
+            Key::Named(NamedKey::Left),
+            Key::Char('b'),
+            Key::Char('a'),
+            Key::Char('r'),
+            Key::Named(NamedKey::Escape),
+        ] {
+            editor.handle_key(&mut host, view, key, Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "fobaroab");
+
+        editor.handle_key(&mut host, view, Key::Char('u'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "fooab");
+        assert_eq!(
+            editor.view(view).unwrap().selections.primary().head,
+            Pos::new(0, 2)
+        );
+
+        editor.handle_key(&mut host, view, Key::Char('u'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "ab");
     }
 
     /// `.` replaying a multi-key session (`ofoo<Esc>`) holds the same one

@@ -898,17 +898,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `Ctrl-G u` (start a new undo-able change without leaving Insert
     // mode) isn't a key this crate's Insert-mode grammar binds.
     ("undo", "undo:C-g u splits"),
-    // An arrow key mid-Insert does split the session into two engine-level
-    // `Effect::UndoGroupBegin`/`End` groups (`insert::break_session`), but
-    // `drive_key_through_history`'s own outer wrap — the same one
-    // `Editor::drive_view_keymap`'s `open_replay_group`/`close_replay_group`
-    // give every key in a real host — opens *before* the key runs and
-    // closes *after*, so the split's own `End` only brings its nesting
-    // depth back to the outer wrap's floor, never to zero: the two groups
-    // commit as one. Un-deferring this needs the outer wrap itself to stop
-    // nesting around a group that's still open from an *earlier* key,
-    // which is a shared `quadraui-editor` mechanism outside this crate.
-    ("undo", "undo:arrow breaks undo"),
     // `:%s` actually substituting — this crate forwards `:`-command text
     // verbatim as `Effect::HostCommand` rather than running an ex layer
     // (`:h :s`), so nothing happens for `u` to undo.
@@ -1347,7 +1336,14 @@ fn drive_key_through_history(
     for effect in effects {
         match effect {
             Effect::UndoGroupBegin => history.begin_group(buf.text()),
-            Effect::UndoGroupEnd => history.end_group(buf.text()),
+            Effect::UndoGroupEnd => {
+                // `Editor::run_keymap_effects`'s `commit_at_floor`: the
+                // wrap's own level closes and reopens too, so a group the
+                // keymap opened on an earlier key commits when it ends.
+                history.end_group(buf.text());
+                history.end_group(buf.text());
+                history.begin_group(buf.text());
+            }
             other => remaining.push(other),
         }
     }
@@ -2093,14 +2089,10 @@ mod undo_cursor_stack_tests {
     }
 
     #[test]
-    fn an_arrow_split_insert_session_commits_and_undoes_as_one_step() {
-        // An arrow key mid-Insert splits the session's own
-        // `UndoGroupBegin`/`End` into two pairs (`insert::break_session`),
-        // but the host never actually commits between them (this file's
-        // own `undo:arrow breaks undo` deviation comment) — the engine's
-        // undo-cursor stack must record one step for the whole session,
-        // not two, or a later `dd`'s own `u`/`u` pair lands one step off
-        // for the rest of the session.
+    fn an_arrow_key_splits_an_insert_session_into_two_undo_steps() {
+        // `insert::break_session`'s `End`+`Begin` commits the typing so far
+        // as its own step; the undo-cursor stack records one entry per step
+        // so a later `dd`'s `u`/`u`/`u` each land on their own change.
         let ctx = HostContext::default();
         let mut buf = VecBuffer::from_text("xyz\nsecond");
         let session_start = Pos::new(0, 1);
@@ -2128,13 +2120,55 @@ mod undo_cursor_stack_tests {
         run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
         assert_eq!(
             buf.text(),
-            "xyz\nsecond",
-            "second `u` undoes the whole split insert session in one step"
+            "xpqyz\nsecond",
+            "second `u` undoes only the typing after the arrow key"
         );
         assert_eq!(
             engine.selections().primary().head,
-            session_start,
-            "lands back where the insert session began, not the arrow key's split point"
+            Pos::new(0, 2),
+            "lands on the arrow key's split point"
         );
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(
+            buf.text(),
+            "xyz\nsecond",
+            "third `u` undoes the typing before it"
+        );
+        assert_eq!(engine.selections().primary().head, session_start);
+    }
+
+    #[test]
+    fn an_unedited_insert_step_leaves_no_undo_cursor_entry() {
+        // `i<Left>` closes a step that typed nothing, and `i<Esc>` opens and
+        // closes one: the host commits neither, so neither may leave an
+        // entry for an older `u` to pop by mistake.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("xyz\nsecond");
+        let start = Pos::new(1, 3);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "xggll");
+        assert_eq!(buf.text(), "xyz\nsecnd");
+        run_keys(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut history,
+            "i<Esc>i<Left>b<Esc>",
+        );
+        assert_eq!(buf.text(), "bxyz\nsecnd");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "xyz\nsecnd");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "xyz\nsecond", "`u` reaches `x`'s own change");
+        assert_eq!(engine.selections().primary().head, start);
     }
 }

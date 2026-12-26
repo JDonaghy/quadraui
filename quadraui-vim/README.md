@@ -47,7 +47,7 @@ the full, one-reason-per-case list.
 | SCROLL | 72/81 | `Ctrl-D`/`Ctrl-U`/`Ctrl-F`/`Ctrl-B`/`Ctrl-E`/`Ctrl-Y`, `H`/`M`/`L`, `zt`/`zz`/`zb` | `dM` (as an operator's motion), `'scrolloff'`, horizontal scroll (`zl`/`zh`/`zL`/`zH`/`ze`/`zs`) |
 | SEARCH | 74/85 | `/`, `?`, `n`, `N`, `*`, `#`, `g*`, `g#`, search offsets, operator-composed search | `'ignorecase'`/`'smartcase'` combined with `:s`, `gn`/`gN`/`gd`, `* then :s//` |
 | TO | 121/122 | Operator + text-object composition | `=ip` (same missing-indenter gap as `OP`'s `=`) |
-| UNDO | 37/44 | `u`/`Ctrl-R`/`U` with counts, undo groups | `U`'s real per-line toggle semantics, `Ctrl-G u`/arrow-breaks-undo, `u` after `:%s` (ex layer), `g-`/`g+` undo-tree branches |
+| UNDO | 38/44 | `u`/`Ctrl-R`/`U` with counts, undo groups, an arrow key mid-Insert starting a new undo step | `U`'s real per-line toggle semantics, `Ctrl-G u`, `u` after `:%s` (ex layer), `g-`/`g+` undo-tree branches |
 | VB | 54/54 | Visual-block (`Ctrl-V`) `d`/`I`/`A`/`$A`/… | — |
 | VIS | 97/101 | Charwise/linewise/blockwise Visual with operators | `:normal`/a bare range-then-command inside Visual, Visual-mode `=`, `gq` |
 
