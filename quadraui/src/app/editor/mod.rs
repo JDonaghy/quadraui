@@ -3921,6 +3921,45 @@ mod tests {
     }
 
     #[test]
+    fn vscode_cmd_z_undoes_and_cmd_shift_z_or_cmd_y_redoes() {
+        // macOS sends `Cmd`, not `Ctrl`, for these chords
+        // (`crate::macos::backend`'s `Modifiers { cmd: true }`); VS Code
+        // mode's undo/redo accept it the same as `Ctrl`.
+        let mut ed = EditorWidget::vscode("e", "");
+        for c in "ab cd".chars() {
+            ed.update(EditorInput::key(Key::Char(c), Modifiers::default()));
+        }
+        assert!(ed.can_undo(), "the open burst counts as an undo step");
+        let cmd = Modifiers {
+            cmd: true,
+            ..Modifiers::default()
+        };
+        ed.update(EditorInput::key(Key::Char('z'), cmd));
+        assert_eq!(ed.text(), "ab");
+        assert_eq!(
+            ed.selections().expect("view").primary().head,
+            Pos::new(0, 2)
+        );
+        ed.update(EditorInput::key(Key::Char('z'), cmd));
+        assert_eq!(ed.text(), "");
+        assert!(!ed.can_undo());
+
+        let cmd_shift = Modifiers {
+            cmd: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        ed.update(EditorInput::key(Key::Char('Z'), cmd_shift));
+        assert_eq!(ed.text(), "ab");
+        assert_eq!(
+            ed.selections().expect("view").primary().head,
+            Pos::new(0, 2)
+        );
+        ed.update(EditorInput::key(Key::Char('y'), cmd));
+        assert_eq!(ed.text(), "ab cd");
+    }
+
+    #[test]
     fn undo_with_nothing_to_undo_is_a_reported_no_op() {
         let mut ed = EditorWidget::vim("e", "hello");
         assert!(!ed.can_undo());
