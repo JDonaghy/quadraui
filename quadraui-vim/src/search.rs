@@ -29,9 +29,10 @@
 //! typed `/`/`?` pattern does (`:h 'smartcase'`).
 //!
 //! An operator composed with a search motion (`d/pat<CR>`, `dn`) always
-//! shifts the numbered register (`:h registers`, like `%`), funnels through
-//! the same [`crate::operator::apply_charwise`]/
-//! [`crate::operator::apply_linewise`] every other operator range does, and
+//! shifts the numbered register (`:h registers`, like `%`), is an entry in
+//! the same motion table every other motion is (`n`/`N` through
+//! [`repeat_motion`]) and funnels through [`crate::operator::apply_motion`]
+//! like them — so `v`/`V`/`Ctrl-V` force it too — and
 //! an `e[+-N]` search offset makes the range inclusive of the match's last
 //! character instead of the usual exclusive motion.
 
@@ -185,11 +186,17 @@ pub(crate) fn submit<B: TextBuffer, R: RegisterStore>(
     let mut effects = step(engine, buf, ctx, pending.forward, pending.count);
 
     if let Some(op) = pending.operator {
+        // The operator's range runs from where the cursor started — put it
+        // back there (the search already moved it), so a linewise `y`
+        // restores the column it started on.
         let end = engine.primary_pos();
-        let offset = engine.last_search_offset.clone();
-        effects.extend(apply_operator_over_motion(
-            engine, buf, ctx, reg, op, start, end, &offset,
-        ));
+        engine.set_primary_cursor(start);
+        if end != start {
+            let m = search_motion(end, &engine.last_search_offset, Vec::new());
+            effects.extend(operator::apply_motion(
+                engine, buf, ctx, reg, op, start, m,
+            ));
+        }
     }
 
     if let Some((forward, rest)) = parsed.chained {
@@ -210,16 +217,39 @@ pub(crate) fn step<B: TextBuffer + ?Sized>(
     forward: bool,
     count: usize,
 ) -> Vec<Effect> {
+    let original = engine.primary_pos();
+    let (pos, effects) = step_target(engine, buf, ctx, forward, count);
+    // `/`, `?`, `n`, `N`, `*`, `#` all set the pcmark and push a jump-list
+    // entry once per command, regardless of `count` (`:h jumplist`) — a
+    // no-op when the search failed outright (`pos` never moved) or landed
+    // on the same line it started from.
+    engine.record_jump(original, pos.line);
+    engine.set_primary_cursor(pos);
+    engine.curswant = None;
+    effects
+}
+
+/// Where [`step`] lands, without moving the cursor: the last match found
+/// before any failure (the cursor's own position when the first one
+/// fails), and the messages on the way. A failure sets
+/// [`VimEngine::command_failed`].
+fn step_target<B: TextBuffer + ?Sized>(
+    engine: &mut VimEngine,
+    buf: &B,
+    ctx: &HostContext,
+    forward: bool,
+    count: usize,
+) -> (Pos, Vec<Effect>) {
+    let original = engine.primary_pos();
     if engine.last_search_pattern.is_empty() {
         // Vim's own bell-on-failure — read back by a macro replay to abort
         // (`crate::macros`), the same as any other failing motion.
         engine.command_failed = true;
-        return Vec::new();
+        return (original, Vec::new());
     }
     let pattern = engine.last_search_pattern.clone();
     let offset = engine.last_search_offset.clone();
     let smartcase_applies = engine.last_search_smartcase_applies;
-    let original = engine.primary_pos();
     let mut pos = original;
     let mut effects = Vec::new();
     for _ in 0..count.max(1) {
@@ -259,14 +289,42 @@ pub(crate) fn step<B: TextBuffer + ?Sized>(
             }
         }
     }
-    // `/`, `?`, `n`, `N`, `*`, `#` all set the pcmark and push a jump-list
-    // entry once per command, regardless of `count` (`:h jumplist`) — a
-    // no-op when the search failed outright (`pos` never moved) or landed
-    // on the same line it started from.
-    engine.record_jump(original, pos.line);
-    engine.set_primary_cursor(pos);
-    engine.curswant = None;
-    effects
+    (pos, effects)
+}
+
+/// `n`/`N` as an entry in the motion table ([`operator::resolve_key`]):
+/// the last search repeated `count` times from the cursor. Nothing to move
+/// to when it lands back where it started.
+pub(crate) fn repeat_motion<B: TextBuffer + ?Sized>(
+    engine: &mut VimEngine,
+    buf: &B,
+    ctx: &HostContext,
+    forward: bool,
+    count: usize,
+) -> operator::Resolved {
+    let from = engine.primary_pos();
+    let (to, effects) = step_target(engine, buf, ctx, forward, count);
+    if to == from {
+        return operator::Resolved::Failed(effects);
+    }
+    operator::Resolved::Motion(search_motion(to, &engine.last_search_offset, effects))
+}
+
+/// A search landing on `to` as a motion (`:h search-offset`): linewise
+/// exactly when the offset is a line offset (`/pat/+1`), inclusive with an
+/// `e[+-N]` offset, otherwise exclusive. Always shifts the numbered
+/// register, even on one line (`:h registers`, same as `%`).
+fn search_motion(to: Pos, offset: &str, effects: Vec<Effect>) -> operator::Motion {
+    let kind = if search_offset_is_linewise(offset) {
+        operator::MotionKind::Linewise
+    } else if offset.trim().starts_with('e') {
+        operator::MotionKind::Inclusive
+    } else {
+        operator::MotionKind::Exclusive
+    };
+    let mut m = operator::Motion::new(to, kind, operator::Landing::Jump).numbered();
+    m.effects = effects;
+    m
 }
 
 /// `*`/`#` (`whole_word`) or `g*`/`g#` (not) — builds a pattern from the
@@ -301,87 +359,6 @@ pub(crate) fn search_word_under_cursor<B: TextBuffer + ?Sized>(
     engine.last_search_smartcase_applies = false;
     engine.last_search_forward = forward;
     step(engine, buf, ctx, forward, count)
-}
-
-/// `dn`/`dN`/`cn`/`cN`/`yn`/`yN`: repeats the last search `count` times and
-/// applies `pending`'s operator over the jump, the same way a fresh
-/// `d/pat<CR>` would.
-pub(crate) fn apply_operator_over_repeat<B: TextBuffer, R: RegisterStore>(
-    engine: &mut VimEngine,
-    buf: &mut B,
-    ctx: &HostContext,
-    reg: &mut R,
-    pending: operator::Pending,
-    forward: bool,
-    count: usize,
-) -> Vec<Effect> {
-    let start = engine.primary_pos();
-    let mut effects = step(engine, buf, ctx, forward, count);
-    let end = engine.primary_pos();
-    let offset = engine.last_search_offset.clone();
-    effects.extend(apply_operator_over_motion(
-        engine, buf, ctx, reg, pending, start, end, &offset,
-    ));
-    effects
-}
-
-/// Applies `pending`'s operator over the motion from `start` (wherever the
-/// cursor sat before the search) to `end` (wherever it landed) —
-/// `d/pat<CR>`, `dn`/`dN`'s shared tail. Linewise exactly when the active
-/// search offset is a line offset (`/pat/+1`); an `e[+-N]` offset makes an
-/// otherwise-exclusive charwise motion inclusive of the match's last
-/// character instead (`:h search-offset`). Always shifts the numbered
-/// register, even when the motion stays on one line (`:h registers`, same
-/// as `%`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_operator_over_motion<B: TextBuffer, R: RegisterStore>(
-    engine: &mut VimEngine,
-    buf: &mut B,
-    ctx: &HostContext,
-    reg: &mut R,
-    pending: operator::Pending,
-    start: Pos,
-    end: Pos,
-    offset: &str,
-) -> Vec<Effect> {
-    // The column a linewise `y`'s cursor restores to is read from wherever
-    // the engine's cursor sits when `apply_linewise` runs — put it back to
-    // where the motion started (the search already moved it to `end`).
-    engine.set_primary_cursor(start);
-    if start == end {
-        return Vec::new();
-    }
-    let (lo, hi) = if start <= end {
-        (start, end)
-    } else {
-        (end, start)
-    };
-    if search_offset_is_linewise(offset) {
-        return operator::apply_linewise(engine, buf, ctx, reg, pending, lo.line, hi.line);
-    }
-    if offset.trim().starts_with('e') {
-        let hi_stepped = operator::step_right(buf, hi);
-        return operator::apply_charwise(
-            engine,
-            buf,
-            ctx,
-            reg,
-            pending,
-            Range::new(lo, hi_stepped),
-            true,
-            true,
-        );
-    }
-    operator::apply_charwise(
-        engine,
-        buf,
-        ctx,
-        reg,
-        pending,
-        Range::new(lo, hi),
-        false,
-        true,
-    )
 }
 
 /// `gn`/`gN`'s own match, `count` times — like [`step`], but reports the
@@ -468,6 +445,61 @@ pub(crate) fn gn_select<B: TextBuffer + ?Sized>(
     engine.mode = Mode::Visual(VisualKind::Char);
     engine.curswant = None;
     vec![Effect::ModeChanged(engine.mode.to_string())]
+}
+
+/// Visual-mode `gn`/`gN` (`:h gn`): extends the selection's `head` to the
+/// last character of the next match (`gn`) or the start of the previous
+/// one (`gN`), keeping the anchor and the Visual kind. A match the head
+/// already sits inside, short of the end it extends to, is the one it
+/// extends over; each repeat moves on to the next.
+pub(crate) fn gn_extend<B: TextBuffer + ?Sized>(
+    engine: &mut VimEngine,
+    buf: &B,
+    ctx: &HostContext,
+    forward: bool,
+    count: usize,
+) -> Vec<Effect> {
+    if engine.last_search_pattern.is_empty() {
+        engine.command_failed = true;
+        return Vec::new();
+    }
+    let pattern = engine.last_search_pattern.clone();
+    let smartcase_applies = engine.last_search_smartcase_applies;
+    let matches = match find_matches(buf, ctx, &pattern, smartcase_applies) {
+        Ok(matches) if !matches.is_empty() => matches,
+        Ok(_) | Err(_) => {
+            engine.command_failed = true;
+            return Vec::new();
+        }
+    };
+    let mut head = engine.primary_pos();
+    for _ in 0..count.max(1) {
+        let next = if forward {
+            matches
+                .iter()
+                .map(|&(_, end)| last_char_of(buf, end))
+                .find(|&last| last > head)
+                .or_else(|| {
+                    ctx.wrapscan
+                        .then(|| last_char_of(buf, matches[0].1))
+                })
+        } else {
+            matches
+                .iter()
+                .rev()
+                .map(|&(start, _)| start)
+                .find(|&start| start < head)
+                .or_else(|| ctx.wrapscan.then(|| matches.last().expect("non-empty").0))
+        };
+        let Some(next) = next else {
+            engine.command_failed = true;
+            return Vec::new();
+        };
+        head = next;
+    }
+    engine.set_primary_cursor(head);
+    engine.curswant = None;
+    Vec::new()
 }
 
 /// `dgn`/`cgn`/`ygn` and their `gN` equivalents: applies `pending`'s
