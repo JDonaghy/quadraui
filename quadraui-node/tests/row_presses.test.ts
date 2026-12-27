@@ -78,8 +78,8 @@ test("two quick right-clicks on a row are two context-menu requests", () => {
   assert.deepEqual(
     menus.map((p) => p.ContextMenuRequested),
     [
-      { idx: 2, position: { x: 2.0, y: 3.0 } },
-      { idx: 2, position: { x: 2.0, y: 3.0 } },
+      { idx: 2, col: 0, position: { x: 2.0, y: 3.0 } },
+      { idx: 2, col: 0, position: { x: 2.0, y: 3.0 } },
     ],
   );
   assert.ok(!payloads(received).some((p) => p.RowDoubleClicked || p.RowSelected), JSON.stringify(received));
@@ -90,7 +90,7 @@ test("a middle-click on a row reports its button", () => {
   press(app, 3, "Middle");
   assert.deepEqual(
     payloads(received).filter((p) => p.RowClicked),
-    [{ RowClicked: { idx: 2, button: "Middle", modifiers: NO_MODS } }],
+    [{ RowClicked: { idx: 2, col: 0, button: "Middle", modifiers: NO_MODS } }],
   );
 });
 

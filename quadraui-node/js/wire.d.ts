@@ -2520,6 +2520,7 @@ export interface _DataTableEventColumnResized {
 }
 
 export interface _DataTableEventContextMenuRequested {
+  col?: number | null;
   idx: number;
   position: Point;
 }
@@ -2544,6 +2545,7 @@ export interface _DataTableEventRowActivated {
 
 export interface _DataTableEventRowClicked {
   button: MouseButton;
+  col?: number | null;
   idx: number;
   modifiers: Modifiers;
 }
@@ -3621,6 +3623,7 @@ export interface _TreeTableControllerWireEventColumnResized {
 }
 
 export interface _TreeTableControllerWireEventContextMenuRequested {
+  col?: number | null;
   id: string;
   position: Point;
 }
@@ -3667,6 +3670,7 @@ export interface _TreeTableEventColumnResized {
 }
 
 export interface _TreeTableEventContextMenuRequested {
+  col?: number | null;
   idx: number;
   path: number[];
   position: Point;
@@ -3689,6 +3693,7 @@ export interface _TreeTableEventRowActivated {
 
 export interface _TreeTableEventRowClicked {
   button: MouseButton;
+  col?: number | null;
   idx: number;
   modifiers: Modifiers;
   path: number[];

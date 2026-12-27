@@ -475,10 +475,14 @@ pub enum DataTableEvent {
     /// Left/Right moved the keyboard's column cursor to `col`.
     ColumnFocused { col: usize },
     /// The user asked for row `idx`'s context menu (right-click);
-    /// `position` is where, in the same coordinates the table was laid
-    /// out in.
+    /// `col` is the column under the pointer ([`DataTableLayout::column_hit`]),
+    /// `None` when the press landed outside every column (a bordered
+    /// table's reserved margin, or past the last column on a table with no
+    /// `min_total_width`); `position` is where, in the same coordinates
+    /// the table was laid out in.
     ContextMenuRequested {
         idx: usize,
+        col: Option<usize>,
         position: crate::event::Point,
     },
     /// The user right-clicked the header strip itself rather than a row —
@@ -494,9 +498,12 @@ pub enum DataTableEvent {
     /// secondary ones — middle (open in a new tab), `X1`/`X2` (back /
     /// forward) or a backend-specific button. A left press selects
     /// ([`Self::RowSelected`] / [`Self::SelectionSet`]); a right press asks
-    /// for the context menu ([`Self::ContextMenuRequested`]).
+    /// for the context menu ([`Self::ContextMenuRequested`]). `col` is the
+    /// column under the pointer, `None` under the same conditions as
+    /// [`Self::ContextMenuRequested`]'s own `col`.
     RowClicked {
         idx: usize,
+        col: Option<usize>,
         button: crate::event::MouseButton,
         modifiers: Modifiers,
     },
@@ -513,10 +520,14 @@ pub enum DataTableEvent {
 impl DataTableEvent {
     /// The event a press on row `idx`, resolved by
     /// [`crate::SelectionCore::press`], reports. `position` is the press
-    /// point in the coordinates the table was laid out in.
+    /// point in the coordinates the table was laid out in; `col` is the
+    /// column under that point ([`DataTableLayout::column_hit`]), carried
+    /// onto [`Self::ContextMenuRequested`]/[`Self::RowClicked`] only — a
+    /// plain select/multi-select move has no use for it.
     pub fn from_row_press(
         press: crate::RowPress,
         idx: usize,
+        col: Option<usize>,
         modifiers: Modifiers,
         position: crate::event::Point,
     ) -> Self {
@@ -524,9 +535,10 @@ impl DataTableEvent {
         match press {
             RowPress::Select => Self::RowSelected { idx },
             RowPress::Set(indices) => Self::SelectionSet { indices },
-            RowPress::ContextMenu => Self::ContextMenuRequested { idx, position },
+            RowPress::ContextMenu => Self::ContextMenuRequested { idx, col, position },
             RowPress::Click(button) => Self::RowClicked {
                 idx,
+                col,
                 button,
                 modifiers,
             },
@@ -3625,6 +3637,7 @@ impl DataTable {
         &self,
         state: &mut DataTableState,
         idx: usize,
+        col: Option<usize>,
         button: crate::event::MouseButton,
         mods: Modifiers,
         position: crate::event::Point,
@@ -3638,7 +3651,9 @@ impl DataTable {
             state.cursor = Some(idx);
             state.selected.set(&self.selected_idx, Some(idx));
         }
-        crate::Handled::Event(DataTableEvent::from_row_press(press, idx, mods, position))
+        crate::Handled::Event(DataTableEvent::from_row_press(
+            press, idx, col, mods, position,
+        ))
     }
 
     /// Left press on the scrollbar track: the thumb starts a captured
@@ -3832,9 +3847,14 @@ impl crate::interactive::Interactive for DataTable {
                     DataTableHit::Header { col } => {
                         Handled::Event(DataTableEvent::HeaderClicked { col })
                     }
-                    DataTableHit::Row { idx } => {
-                        self.handle_row_press(state, idx, MouseButton::Left, *mods, abs(local))
-                    }
+                    DataTableHit::Row { idx } => self.handle_row_press(
+                        state,
+                        idx,
+                        layout.layout.column_hit(local.x),
+                        MouseButton::Left,
+                        *mods,
+                        abs(local),
+                    ),
                     DataTableHit::Footer | DataTableHit::Empty => Handled::Consumed,
                 }
             }
@@ -3854,9 +3874,14 @@ impl crate::interactive::Interactive for DataTable {
                 mods,
                 ..
             } => match hit(local) {
-                DataTableHit::Row { idx } => {
-                    self.handle_row_press(state, idx, *button, *mods, abs(local))
-                }
+                DataTableHit::Row { idx } => self.handle_row_press(
+                    state,
+                    idx,
+                    layout.layout.column_hit(local.x),
+                    *button,
+                    *mods,
+                    abs(local),
+                ),
                 DataTableHit::Header { col } if *button == MouseButton::Right => {
                     Handled::Event(DataTableEvent::HeaderContextMenuRequested {
                         col,

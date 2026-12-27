@@ -697,13 +697,14 @@ impl TreeTable {
             DataTableEvent::RowDoubleClicked { idx } => row_event(idx, |idx, path| {
                 TreeTableEvent::RowDoubleClicked { idx, path }
             }),
-            DataTableEvent::ContextMenuRequested { idx, position } => {
+            DataTableEvent::ContextMenuRequested { idx, col, position } => {
                 if self.is_placeholder(idx) {
                     Handled::Consumed
                 } else {
                     Handled::Event(TreeTableEvent::ContextMenuRequested {
                         idx,
                         path: self.path_of(idx),
+                        col,
                         position,
                     })
                 }
@@ -728,11 +729,13 @@ impl TreeTable {
             }
             DataTableEvent::RowClicked {
                 idx,
+                col,
                 button,
                 modifiers,
             } if !self.is_placeholder(idx) => Handled::Event(TreeTableEvent::RowClicked {
                 idx,
                 path: self.path_of(idx),
+                col,
                 button,
                 modifiers,
             }),

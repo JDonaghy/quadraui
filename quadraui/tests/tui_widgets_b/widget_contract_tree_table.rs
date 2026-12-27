@@ -315,6 +315,33 @@ fn right_click_on_the_header_requests_its_context_menu() {
     ));
 }
 
+/// A row's own context menu carries the column under the pointer —
+/// relayed from the wrapped `DataTable` unchanged.
+#[test]
+fn right_click_on_a_row_requests_its_context_menu_with_the_column() {
+    let mut driver = driver();
+    driver.right_click(TABLE.x + 10.0, row_y(&driver, 2));
+    assert!(matches!(
+        applied(&driver).last(),
+        Some(TreeTableEvent::ContextMenuRequested {
+            idx: 2,
+            col: Some(0),
+            ..
+        })
+    ));
+    // The "Size" column is the fixed, right-aligned 6-cell strip at the
+    // end of the table.
+    driver.right_click(TABLE.x + TABLE.width - 2.0, row_y(&driver, 2));
+    assert!(matches!(
+        applied(&driver).last(),
+        Some(TreeTableEvent::ContextMenuRequested {
+            idx: 2,
+            col: Some(1),
+            ..
+        })
+    ));
+}
+
 #[test]
 fn wheel_scrolls_and_the_scrollbar_track_pages() {
     let mut driver = driver();
