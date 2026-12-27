@@ -218,11 +218,12 @@ fn fixed_weight_min_and_max_resolve_through_the_stack_solver() {
     assert_eq!(rect("c"), (14.0, 0.0, 30.0, 1.0));
     // Rows 2 and 3 share the two rows left and split 44 cells equally
     // before the clamps: `max(32.0)` caps D at four cells, so E follows it
-    // at once, and `min(240.0)` raises F to thirty.
+    // at once, and `min(240.0)` raises F to thirty. G keeps its share
+    // but is cut at the row's right edge, so it stays inside the 44 cells.
     assert_eq!(rect("d"), (0.0, 1.0, 4.0, 1.0));
     assert_eq!(rect("e"), (4.0, 1.0, 22.0, 1.0));
     assert_eq!(rect("f"), (0.0, 2.0, 30.0, 1.0));
-    assert_eq!(rect("g"), (30.0, 2.0, 22.0, 1.0));
+    assert_eq!(rect("g"), (30.0, 2.0, 14.0, 1.0));
 }
 
 struct Label;
