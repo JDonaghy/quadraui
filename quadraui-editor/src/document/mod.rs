@@ -12,6 +12,7 @@ pub mod marks;
 mod undo;
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 
 pub use buffer::RopeBuffer;
@@ -39,20 +40,21 @@ use quadraui_syntax::Syntax;
 ///
 /// Also carries [`Document::cursor_state`] as it stood when the snapshot
 /// was taken, so undo/redo hands back the selections that went with the
-/// restored text. It plays no part in equality: a group that only moved
-/// the cursor changed nothing worth an undo step.
+/// restored text.
+///
+/// Whether a group built around a `Snapshot` is worth an undo step is
+/// tracked separately, by [`Document::group_dirty`] — not by comparing a
+/// `Snapshot` against another one. Content equality on a whole document
+/// (`RopeBuffer`'s `ropey::Rope` included) is O(document size); doing that
+/// on every key, even a pure cursor motion that opens and closes an empty
+/// group, is the cost [`Document::commit_group`] used to pay per key
+/// regardless of document size.
 #[derive(Debug, Clone)]
 struct Snapshot {
     buffer: RopeBuffer,
     endings: LineEndings,
     marks: MarkSet,
     cursors: Option<CursorState>,
-}
-
-impl PartialEq for Snapshot {
-    fn eq(&self, other: &Self) -> bool {
-        self.buffer == other.buffer && self.endings == other.endings && self.marks == other.marks
-    }
 }
 
 /// One view's selections, tagged with that view's owner id (the same id
@@ -103,6 +105,20 @@ pub struct Document {
     /// other owner's own edit starts accumulating — see
     /// [`Self::close_foreign_group`].
     group_start: Option<(Option<u64>, Snapshot)>,
+    /// Whether anything worth an undo step has happened since
+    /// [`Self::group_start`] was taken — set by [`Self::apply`] on every
+    /// edit it successfully applies, and by [`Self::convert_line_endings`]/
+    /// [`Self::insert_mark`]/[`Self::remove_mark`] when they actually
+    /// change something while a group is open. [`Self::commit_group`]
+    /// reads this instead of comparing the before/after [`Snapshot`]s by
+    /// content, which is what let a key that makes no edit at all (a pure
+    /// motion, wrapped in its own group by `crate::view::Editor::
+    /// drive_keymap` just like any other key) walk the whole buffer twice
+    /// to learn what this flag already knows for free. Reset to `false`
+    /// whenever a fresh group opens ([`Self::group_start`] goes from
+    /// `None` to `Some`), so it never carries a stale `true` from the
+    /// group before into the one now starting.
+    group_dirty: bool,
     /// Whoever `crate::view::Editor` is driving right now, named through
     /// [`Self::set_edit_owner`] right before it calls into a view's
     /// keymap or runs an edit on that view's behalf. Read (never written
@@ -144,6 +160,11 @@ pub struct Document {
     /// here on and replaced by the restored snapshot's own on undo/redo.
     /// `None` for an edit no view made.
     cursor_state: Option<CursorState>,
+    /// [`Self::max_line_chars`]'s cache — `None` whenever it needs
+    /// recomputing. Cell'd rather than plain, so a render path reading
+    /// this every frame through a `&Document` (not `&mut`) still only
+    /// pays the O(line count) scan once per edit, not once per frame.
+    max_line_chars: Cell<Option<usize>>,
 }
 
 /// [`Document::pending_edits`]'s cap, applied only to a document with no
@@ -203,10 +224,12 @@ impl Document {
             syntax: None,
             group_depth: HashMap::new(),
             group_start: None,
+            group_dirty: false,
             current_owner: None,
             pending_edits: Vec::new(),
             has_editor: false,
             cursor_state: None,
+            max_line_chars: Cell::new(None),
         }
     }
 
@@ -290,9 +313,16 @@ impl Document {
         &self.marks
     }
 
-    /// Adds a mark over `range`, optionally painted with `hl_group`.
+    /// Adds a mark over `range`, optionally painted with `hl_group`. Always
+    /// a real change, so flags [`Self::group_dirty`] while a group is open
+    /// — see [`Self::remove_mark`] for why only "while a group is open"
+    /// matters.
     pub fn insert_mark(&mut self, range: Range, hl_group: Option<String>) -> MarkId {
-        self.marks.insert(range, hl_group)
+        let id = self.marks.insert(range, hl_group);
+        if self.group_start.is_some() {
+            self.group_dirty = true;
+        }
+        id
     }
 
     pub fn mark(&self, id: MarkId) -> Option<&Mark> {
@@ -302,9 +332,18 @@ impl Document {
     /// Removes a mark directly. Like any other change made outside
     /// [`Self::apply`]/[`Self::begin_undo_group`], this is not itself an
     /// undo step: it simply becomes part of whatever snapshot the next
-    /// commit (or undo/redo jump) captures or restores.
+    /// commit (or undo/redo jump) captures or restores. If a group
+    /// happens to be open right now, the removal flags
+    /// [`Self::group_dirty`] so that group's eventual commit records it;
+    /// with none open, there is nothing to flag — the removal just
+    /// becomes part of the baseline the next group's own snapshot starts
+    /// from, exactly as it did before this flag existed.
     pub fn remove_mark(&mut self, id: MarkId) -> Option<Mark> {
-        self.marks.remove(id)
+        let removed = self.marks.remove(id);
+        if removed.is_some() && self.group_start.is_some() {
+            self.group_dirty = true;
+        }
+        removed
     }
 
     /// Number of lines in the buffer. Always `>= 1`.
@@ -316,6 +355,25 @@ impl Document {
     /// [`TextBuffer::line`] for why this borrows only when it can.
     pub fn line(&self, index: usize) -> Option<Cow<'_, str>> {
         self.buffer.line(index)
+    }
+
+    /// The longest line's `char` count — e.g. a host's "how far right can
+    /// this view scroll with wrap off" bound. Cached: recomputed by
+    /// walking every line only the first time it's asked for after an
+    /// edit ([`Self::apply`]/[`Self::undo`]/[`Self::redo`]/
+    /// [`Self::undo_tree_jump_to`] all invalidate it), not on every call
+    /// — a render path reading this once per frame no longer pays
+    /// O(line count) on every unedited frame between keys.
+    pub fn max_line_chars(&self) -> usize {
+        if let Some(cached) = self.max_line_chars.get() {
+            return cached;
+        }
+        let max = (0..self.buffer.line_count())
+            .map(|line| self.buffer.line_len(line))
+            .max()
+            .unwrap_or(0);
+        self.max_line_chars.set(Some(max));
+        max
     }
 
     /// The document's full text, every line break normalised to `"\n"`.
@@ -381,14 +439,23 @@ impl Document {
     /// Converts every line's terminator (and the default for new ones) to
     /// `ending`. One undo step of its own outside a
     /// [`Self::begin_undo_group`], part of the open group inside one; a
-    /// no-op conversion records nothing.
+    /// no-op conversion records nothing. [`LineEndings`] is run-length
+    /// encoded, so comparing it before/after here to tell whether anything
+    /// actually changed costs O(runs), not O(lines) — cheap enough to keep
+    /// doing directly, unlike the whole-buffer compare [`Self::group_dirty`]
+    /// replaces for [`Self::apply`]'s own, much hotter, path.
     pub fn convert_line_endings(&mut self, ending: LineEnding) {
         let owner = self.current_owner;
         self.close_foreign_group(owner);
         if self.group_start.is_none() {
             self.group_start = Some((owner, self.snapshot()));
+            self.group_dirty = false;
         }
+        let before = self.endings.clone();
         self.endings.convert_to(ending);
+        if self.endings != before {
+            self.group_dirty = true;
+        }
         if self.depth_for(owner) == 0 {
             self.commit_group();
         }
@@ -433,6 +500,7 @@ impl Document {
         self.endings = snapshot.endings;
         self.marks = snapshot.marks;
         self.cursor_state = snapshot.cursors;
+        self.max_line_chars.set(None);
         #[cfg(feature = "syntax")]
         if let Some(syntax) = &mut self.syntax {
             syntax.reparse(&self.buffer.text());
@@ -480,6 +548,7 @@ impl Document {
         let opened_implicit_group = self.group_start.is_none();
         if opened_implicit_group {
             self.group_start = Some((owner, self.snapshot()));
+            self.group_dirty = false;
         }
         if let Err(err) = self.buffer.apply(edit.clone()) {
             if opened_implicit_group {
@@ -487,6 +556,15 @@ impl Document {
             }
             return Err(err);
         }
+        // An edit just landed on the buffer: whatever group is open around
+        // it is worth an undo step. `commit_group` reads this flag instead
+        // of comparing the group's before/after `Snapshot`s, which would
+        // otherwise walk the whole buffer on every single key.
+        self.group_dirty = true;
+        // The edit may have changed which line is longest (or shortened
+        // the line that used to hold that title) — `Self::max_line_chars`
+        // recomputes lazily from here, not eagerly on every edit.
+        self.max_line_chars.set(None);
         self.endings.apply_edit(&edit, &inserted_endings);
         self.marks.notify_edit(&edit);
         #[cfg(feature = "syntax")]
@@ -550,6 +628,7 @@ impl Document {
         self.close_foreign_group(owner);
         if self.depth_for(owner) == 0 && self.group_start.is_none() {
             self.group_start = Some((owner, self.snapshot()));
+            self.group_dirty = false;
         }
         *self.group_depth.entry(owner).or_insert(0) += 1;
     }
@@ -569,12 +648,18 @@ impl Document {
         }
     }
 
+    /// Commits the currently open group, if [`Self::group_dirty`] says it
+    /// actually changed anything — an O(1) check, replacing a before/after
+    /// [`Snapshot`] content comparison that used to cost O(document size)
+    /// on every single call, including the common case of a key that opens
+    /// and closes an empty group around a pure cursor motion.
     fn commit_group(&mut self) {
         let Some((_, before)) = self.group_start.take() else {
             return;
         };
-        let after = self.snapshot();
-        if before != after {
+        let dirty = std::mem::take(&mut self.group_dirty);
+        if dirty {
+            let after = self.snapshot();
             self.undo.commit(before, after);
         }
     }
@@ -625,11 +710,7 @@ impl Document {
     /// `undo` still refuses until the group closes; for a *different*
     /// owner, it force-commits the group and succeeds right away.
     pub fn can_undo(&self) -> bool {
-        self.undo.can_undo()
-            || self
-                .group_start
-                .as_ref()
-                .is_some_and(|(_, before)| *before != self.snapshot())
+        self.undo.can_undo() || (self.group_start.is_some() && self.group_dirty)
     }
 
     /// [`Self::can_undo`]'s counterpart. Unlike it, this can go stale
@@ -794,13 +875,31 @@ mod tests {
     }
 
     #[test]
-    fn a_no_op_group_records_no_undo_step() {
+    fn a_group_whose_edits_cancel_out_still_commits_a_step() {
+        // `commit_group` now commits on whether an edit was *applied*, not
+        // on comparing the group's before/after content: catching this
+        // exact cancellation would mean comparing the whole buffer on
+        // every group, including the empty ones a pure motion opens and
+        // closes on every key. A group that calls `apply` at all is
+        // committed, even when, as here, its net effect on the text is
+        // nothing.
         let mut doc = Document::from_text("abc", UndoKind::Linear);
         doc.begin_undo_group();
         doc.apply(Edit::insert(pos(0, 0), "x")).unwrap();
         doc.apply(Edit::delete(range((0, 0), (0, 1)))).unwrap();
         doc.end_undo_group();
         assert_eq!(doc.text(), "abc");
+        assert!(doc.can_undo());
+    }
+
+    #[test]
+    fn a_group_with_no_apply_call_records_no_undo_step() {
+        // The common case `a_group_whose_edits_cancel_out_still_commits_a_step`
+        // is the exception to: a group opened and closed around a pure
+        // motion, with no `apply` call at all, still commits nothing.
+        let mut doc = Document::from_text("abc", UndoKind::Linear);
+        doc.begin_undo_group();
+        doc.end_undo_group();
         assert!(!doc.can_undo());
     }
 
@@ -867,6 +966,21 @@ mod tests {
         );
         assert!(doc.redo());
         assert_eq!(doc.to_text_with_endings(), "a\r\nX\r\nb\r\nc");
+    }
+
+    #[test]
+    fn max_line_chars_invalidates_on_edit_and_on_undo() {
+        let mut doc = Document::from_text("short\nlongest line", UndoKind::Linear);
+        assert_eq!(doc.max_line_chars(), 12);
+        doc.apply(Edit::insert(pos(0, 5), " now even longer"))
+            .unwrap();
+        assert_eq!(doc.max_line_chars(), 21, "the cache must not go stale");
+        assert!(doc.undo());
+        assert_eq!(
+            doc.max_line_chars(),
+            12,
+            "undo must invalidate the cache too, not just a fresh apply"
+        );
     }
 
     /// A failed `apply` must leave `group_start` exactly as it found it: if
