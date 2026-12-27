@@ -71,6 +71,13 @@ pub struct SubTarget(pub u64);
 /// field, the same way every existing `compose::*Controller::handle_event`
 /// caller already attaches the controller's id to the `Handled::Event`
 /// payload it gets back.
+///
+/// The [`UiEvent`] this produces **replaces** the raw input `Interactive::handle`
+/// was answering, rather than arriving alongside it — a `MouseDown`/
+/// `DoubleClick`/`KeyPressed` a widget turns into `Handled::Event(action)`
+/// never also reaches the app as itself (see [`UiEvent::MouseDown`]'s own
+/// doc). An app that needs "which widget this press landed on" reads it off
+/// this event's own `id`, not off an assumed-raw `MouseDown` that follows it.
 pub trait WidgetAction {
     /// Turn `self` into the [`UiEvent`] this widget's owner (`id`) produced.
     fn into_ui_event(self, id: WidgetId) -> UiEvent;
@@ -467,6 +474,12 @@ pub trait Interactive: Primitive {
     /// Handle one [`RoutedEvent`] against `layout` (as produced by
     /// [`Primitive::layout`]), reading/updating `state` and reaching
     /// through `cx` for focus/capture/cursor/emit.
+    ///
+    /// Returning [`crate::compose::Handled::Event`] for a
+    /// [`RoutedEvent::Pointer`]/`Key` replaces the raw press/key the app's
+    /// handler sees with [`Self::Action::into_ui_event`]'s result — see
+    /// [`WidgetAction`]'s own doc for what that means for a host that
+    /// expects every `MouseDown` to arrive as itself.
     fn handle(
         &self,
         state: &mut Self::State,
