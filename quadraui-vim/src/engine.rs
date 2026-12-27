@@ -2472,7 +2472,7 @@ impl VimEngine {
                         self.record_jump(pos, to.line);
                         if explicit_count.is_some() {
                             let want = self.curswant(buf, ctx);
-                            self.line_jump_to(ctx, to, want);
+                            self.line_jump_to(buf, ctx, to, want);
                         } else {
                             self.move_to(to);
                         }
@@ -2500,7 +2500,7 @@ impl VimEngine {
                 let want = self.curswant(buf, ctx);
                 let to = motion::goto_line(buf, ctx, explicit_count, true, want);
                 self.record_jump(pos, to.line);
-                self.line_jump_to(ctx, to, want);
+                self.line_jump_to(buf, ctx, to, want);
             }
             Key::Char('g') => self.pending = Pending::G(explicit_count, named_register),
             Key::Char('z') => self.pending = Pending::Z,
@@ -2728,7 +2728,7 @@ impl VimEngine {
                 let want = self.curswant(buf, ctx);
                 let to = motion::goto_line(buf, ctx, count, false, want);
                 self.record_jump(pos, to.line);
-                self.line_jump_to(ctx, to, want);
+                self.line_jump_to(buf, ctx, to, want);
             }
             Key::Char(c @ ('e' | 'E')) => {
                 let to = motion::word_end_backward(buf, ctx, pos, n, c == 'E');
@@ -2902,13 +2902,22 @@ impl VimEngine {
 
     /// Moves the cursor for a line-wise jump (`gg`, `G`, `N%`): without
     /// `'startofline'` it lands on the remembered display column `want`,
-    /// which it keeps even when the line is too short to reach it; with
-    /// it, on the first non-blank, which resets it.
-    pub(crate) fn line_jump_to(&mut self, ctx: &HostContext, pos: Pos, want: usize) {
+    /// which it keeps even when the line is too short to reach it (in
+    /// Visual mode, one past the line's last char — see
+    /// [`Self::visual_one_more_col`]); with `'startofline'`, on the first
+    /// non-blank, which resets it.
+    pub(crate) fn line_jump_to<B: TextBuffer + ?Sized>(
+        &mut self,
+        buf: &B,
+        ctx: &HostContext,
+        pos: Pos,
+        want: usize,
+    ) {
         if ctx.startofline {
             self.move_to(pos);
         } else {
-            self.set_primary_cursor(pos);
+            let col = self.visual_one_more_col(buf, ctx, pos.line, want);
+            self.set_primary_cursor(Pos::new(pos.line, col));
             self.curswant = Some(want);
         }
     }
@@ -2980,18 +2989,32 @@ impl VimEngine {
         } else {
             scroll::prev_visible_line(ctx, pos.line, count)
         };
+        let col = self.visual_one_more_col(buf, ctx, line, want);
+        Some(Pos::new(line, col))
+    }
+
+    /// The column display column `want` lands on `line` for a cursor
+    /// motion whose landing column comes from `want` — [`motion::col_for_display_col`],
+    /// except that in Visual mode the cursor may rest one past a line's
+    /// last char (Vim's `coladvance` with `'selection'` inclusive), so a
+    /// selection keeps its column across a shorter row instead of
+    /// collapsing onto that row's last char. Shared by [`Self::vertical_target`]'s
+    /// `j`/`k` and [`Self::line_jump_to`]'s `gg`/`G`/`N%`.
+    fn visual_one_more_col<B: TextBuffer + ?Sized>(
+        &self,
+        buf: &B,
+        ctx: &HostContext,
+        line: usize,
+        want: usize,
+    ) -> usize {
         let mut col = motion::col_for_display_col(buf, ctx, line, want);
-        // Visual mode lets the cursor rest one past a line's last char
-        // (Vim's `coladvance` with `'selection'` inclusive), so a block
-        // keeps its column across a shorter row instead of collapsing
-        // onto that row's last char.
         if matches!(self.mode, Mode::Visual(_)) {
             let len = buf.line_len(line);
             if col + 1 == len && motion::display_col(buf, ctx, Pos::new(line, len)) <= want {
                 col = len;
             }
         }
-        Some(Pos::new(line, col))
+        col
     }
 
     /// `Ctrl-D`/`Ctrl-U`: Vim's `'scroll'` option — an explicit count sets
@@ -3022,7 +3045,7 @@ impl VimEngine {
         self.scroll_top = top;
         let want = self.curswant(buf, ctx);
         let to = motion::line_jump(buf, ctx, line, want);
-        self.line_jump_to(ctx, to, want);
+        self.line_jump_to(buf, ctx, to, want);
     }
 
     /// `Ctrl-F`: `count` full pages forward, each landing on the next
@@ -3045,7 +3068,7 @@ impl VimEngine {
         }
         let want = self.curswant(buf, ctx);
         let to = motion::line_jump(buf, ctx, line, want);
-        self.line_jump_to(ctx, to, want);
+        self.line_jump_to(buf, ctx, to, want);
     }
 
     /// `Ctrl-B`: `count` full pages backward — a count past the top just
@@ -3066,7 +3089,7 @@ impl VimEngine {
         if moved {
             let want = self.curswant(buf, ctx);
             let to = motion::line_jump(buf, ctx, line, want);
-            self.line_jump_to(ctx, to, want);
+            self.line_jump_to(buf, ctx, to, want);
         }
     }
 
@@ -3093,7 +3116,7 @@ impl VimEngine {
         if line != self.primary_pos().line {
             let want = self.curswant(buf, ctx);
             let to = motion::line_jump(buf, ctx, line, want);
-            self.line_jump_to(ctx, to, want);
+            self.line_jump_to(buf, ctx, to, want);
         }
     }
 
@@ -3103,7 +3126,7 @@ impl VimEngine {
         let want = self.curswant(buf, ctx);
         self.record_jump(self.primary_pos(), target);
         let to = motion::line_jump(buf, ctx, target, want);
-        self.line_jump_to(ctx, to, want);
+        self.line_jump_to(buf, ctx, to, want);
     }
 
     /// `M`: the middle of the lines actually visible. Unlike `H`/`L`, a
@@ -3114,7 +3137,7 @@ impl VimEngine {
         let want = self.curswant(buf, ctx);
         self.record_jump(self.primary_pos(), target);
         let to = motion::line_jump(buf, ctx, target, want);
-        self.line_jump_to(ctx, to, want);
+        self.line_jump_to(buf, ctx, to, want);
     }
 
     /// `L`: the `count`th line from the bottom of the window.
@@ -3123,7 +3146,7 @@ impl VimEngine {
         let want = self.curswant(buf, ctx);
         self.record_jump(self.primary_pos(), target);
         let to = motion::line_jump(buf, ctx, target, want);
-        self.line_jump_to(ctx, to, want);
+        self.line_jump_to(buf, ctx, to, want);
     }
 
     /// `zt`/`zz`/`zb` and their first-non-blank `z<CR>`/`z.`/`z-` forms:

@@ -105,7 +105,7 @@ impl Op {
     /// Whether this operator is always linewise regardless of its motion's
     /// own type (`:h <`) — `<`/`>`/`=`, unlike every other [`Op`], which
     /// keep their motion's natural charwise/linewise shape.
-    fn always_linewise(self) -> bool {
+    pub(crate) fn always_linewise(self) -> bool {
         matches!(self, Op::ShiftLeft | Op::ShiftRight | Op::HostIndent)
     }
 }
@@ -182,6 +182,29 @@ pub(crate) fn step_right<B: TextBuffer + ?Sized>(buf: &B, pos: Pos) -> Pos {
 pub(crate) fn clamp_cursor_col<B: TextBuffer + ?Sized>(buf: &B, pos: Pos) -> Pos {
     let max = buf.line_len(pos.line).saturating_sub(1);
     Pos::new(pos.line, pos.col.min(max))
+}
+
+/// `}`/`)` (and their backward kin, unaffected) land past the buffer's own
+/// last character when no further paragraph/sentence boundary exists —
+/// [`motion::paragraph`]'s own doc comment. For a plain cursor that's
+/// already the right landing once [`clamp_cursor_col`] pulls it back onto
+/// the last real character, but an operator needs Vim's own internal
+/// sentinel instead: a *virtual* line one past the buffer's last, column
+/// `0`, so [`apply_charwise`]'s `:h exclusive-linewise` adjustment (which
+/// only ever triggers on a motion landing at column `0` of a real line)
+/// also fires here and the operator takes the buffer's last line whole
+/// instead of leaving it a half-deleted leftover. Only when the motion
+/// actually crossed onto that last line from an earlier one — a motion
+/// landing one past the last character of the *line it started on* (never
+/// having crossed anything) stays exactly as it is, the ordinary
+/// end-of-line case every other exclusive motion already handles.
+fn eof_sentinel<B: TextBuffer + ?Sized>(buf: &B, from_line: usize, to: Pos) -> Pos {
+    let last = buf.line_count().saturating_sub(1);
+    if to.line == last && to.line > from_line && to.col != 0 && to.col == buf.line_len(to.line) {
+        Pos::new(to.line + 1, 0)
+    } else {
+        to
+    }
 }
 
 /// The text a [`Range`] spans, lines joined with `\n` (never the buffer's
@@ -285,20 +308,42 @@ pub(crate) fn apply_charwise<B: TextBuffer, R: RegisterStore>(
     force_numbered: bool,
 ) -> Vec<Effect> {
     let Range { start: lo, end: hi } = range;
-    if lo >= hi {
-        return Vec::new();
-    }
     if pending.op.always_linewise() {
         // `:h <`: `<`/`>`/`=` act on every line their motion's range
         // touches, never a partial line — skip the exclusive/inclusive
         // adjustment below entirely and hand the whole span to
-        // `apply_linewise` as lines.
+        // `apply_linewise` as lines. Checked ahead of the `lo >= hi`
+        // bail-out below: a text object that resolves to a zero-width
+        // range right at the cursor (`:h i(` on an empty `()`) still
+        // names a valid line for these operators, unlike `d`/`y`/`c`,
+        // which truly have nothing to act on.
+        if lo > hi {
+            return Vec::new();
+        }
         let end_line = if hi.col == 0 && hi.line > lo.line {
             hi.line - 1
         } else {
             hi.line
         };
         return apply_linewise(engine, buf, ctx, reg, pending, lo.line, end_line);
+    }
+    if lo >= hi {
+        // `:h cw`: `c` + an inclusive motion that selected nothing (`ce`
+        // with the cursor already on a word's last character, most often
+        // an empty line) still records an empty delete and opens Insert
+        // right there — the only operator here that does, unlike `d`/`y`,
+        // which are pure no-ops when their motion selects nothing. Reached
+        // only through a motion that opts out of operator-pending's
+        // usual bell-on-no-movement (`e`/`E`'s own doc comment), never a
+        // motion that genuinely failed.
+        if pending.op == Op::Change {
+            let mut effects = register::record_delete(reg, pending.register, "", false, false);
+            effects.extend(crate::operator_change::begin_change_insert(
+                engine, buf, ctx, lo,
+            ));
+            return effects;
+        }
+        return Vec::new();
     }
     engine.curswant = None;
     // `:h exclusive-linewise`: an exclusive motion whose end lands exactly
@@ -655,7 +700,12 @@ pub(crate) fn resolve_key<B: TextBuffer>(
             let to = if for_op {
                 Pos::new(pos.line, (pos.col + n).min(buf.line_len(pos.line)))
             } else {
-                motion::right(buf, ctx, pos, n, "l")
+                // Visual mode's own `l` ([`MotionUse::Cursor`]'s only
+                // caller) — unlike Normal mode's, which never reaches
+                // here at all (its own `l` calls [`motion::right`]
+                // directly) and so never gets the one-past-the-end rest
+                // [`motion::right_visual`] allows.
+                motion::right_visual(buf, ctx, pos, n)
             };
             motion(to, Exclusive, Landing::Keep)
         }
@@ -775,12 +825,15 @@ pub(crate) fn resolve_key<B: TextBuffer>(
                 None => bell(engine),
             }
         }
-        '(' | ')' => found(
-            motion::sentence(buf, pos, n, c == ')'),
-            engine,
-            Exclusive,
-            Landing::Reset,
-        ),
+        '(' | ')' => {
+            let to = motion::sentence(buf, pos, n, c == ')');
+            let to = if for_op {
+                to.map(|to| eof_sentinel(buf, pos.line, to))
+            } else {
+                to
+            };
+            found(to, engine, Exclusive, Landing::Reset)
+        }
         '{' | '}' => {
             // Exclusive, not linewise (`:h exclusive`): `apply_charwise`'s
             // `:h exclusive-linewise` adjustment decides whether the
@@ -788,7 +841,7 @@ pub(crate) fn resolve_key<B: TextBuffer>(
             // line's last character.
             let to = motion::paragraph(buf, pos, n, c == '}');
             let to = if for_op {
-                to
+                to.map(|to| eof_sentinel(buf, pos.line, to))
             } else {
                 to.map(|to| clamp_cursor_col(buf, to))
             };
