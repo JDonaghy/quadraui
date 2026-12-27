@@ -2932,12 +2932,6 @@ impl DataTable {
     }
 }
 
-#[cfg(any(
-    feature = "gtk",
-    feature = "tui",
-    feature = "win",
-    all(feature = "macos", target_os = "macos")
-))]
 impl DataTable {
     /// [`Self::row_height`] resolved against the backend's own row height:
     /// the override when set and positive, else `backend` unchanged. Every
@@ -2957,6 +2951,45 @@ impl DataTable {
         self.row_height.filter(|h| *h > 0.0).unwrap_or(backend)
     }
 
+    /// The content height [`Primitive::measure`] and a container sizing
+    /// this table to its content both need: the header row, every row of
+    /// the real collection ([`Self::row_count`], not
+    /// [`Self::rows`]`.len()`, so a windowed table counts its full
+    /// collection rather than only its loaded band), the footer (when set)
+    /// and the border frame (when [`Self::bordered`]), all at `row_height`
+    /// resolved through [`Self::effective_row_height`].
+    ///
+    /// `cells` selects the header multiplier: one row height on a cell
+    /// grid, `1.2 ×` on a pixel surface — mirrors
+    /// `layout_metrics::pixel_data_table_layout_with_header`'s
+    /// `header_height` and the literal `1.0`
+    /// `paint_cells::cell_data_table_layout` passes on a cell-grid one.
+    ///
+    /// [`Primitive::measure`]: crate::primitive::Primitive::measure
+    pub(crate) fn measured_height(&self, row_height: f32, cells: bool) -> f32 {
+        let row_height = self.effective_row_height(row_height).max(1.0);
+        let header_height = if cells {
+            row_height
+        } else {
+            (row_height * 1.2).round()
+        };
+        let footer_height = if self.footer.is_some() {
+            row_height * 2.0
+        } else {
+            0.0
+        };
+        let border_height = if self.bordered { 2.0 } else { 0.0 };
+        header_height + self.row_count() as f32 * row_height + footer_height + border_height
+    }
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl DataTable {
     /// The unwindowed layout at an explicit sub-row `scroll_px`.
     fn layout_at(
         &self,
@@ -3158,23 +3191,8 @@ impl crate::primitive::Primitive for DataTable {
         avail: crate::primitive::Size,
     ) -> crate::NaturalSize {
         let _ = avail;
-        let row_height = self.effective_row_height(ctx.line_height).max(1.0);
-        // Mirrors `layout_metrics::pixel_data_table_layout_with_header`'s
-        // `header_height` on a pixel backend, and the literal `1.0`
-        // `paint_cells::cell_data_table_layout` passes on a cell-grid one.
-        let header_height = if ctx.units() == crate::primitive::Units::Cells {
-            row_height
-        } else {
-            (row_height * 1.2).round()
-        };
-        let footer_height = if self.footer.is_some() {
-            row_height * 2.0
-        } else {
-            0.0
-        };
-        let border_height = if self.bordered { 2.0 } else { 0.0 };
-        let height =
-            header_height + self.row_count() as f32 * row_height + footer_height + border_height;
+        let cells = ctx.units() == crate::primitive::Units::Cells;
+        let height = self.measured_height(ctx.line_height, cells);
         crate::NaturalSize::new(None, Some(height))
     }
 

@@ -523,7 +523,7 @@ fn table_view() -> MultiSectionView {
         scroll_px: None,
         sort: None,
         has_focus: false,
-        show_scrollbar: false,
+        show_scrollbar: true,
         min_total_width: None,
         h_scroll: 0.0,
         column_overrides: Vec::new(),
