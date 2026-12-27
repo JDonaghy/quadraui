@@ -514,6 +514,12 @@ pub struct VimEngine {
     /// own pending state, kept outside [`Pending`] for the same reason as
     /// [`Self::pending_find_operator`].
     pub(crate) pending_operator_textobj: Option<(operator::Pending, bool, usize)>,
+    /// `d`/`y`/`c`/… + `` ` ``/`'`, waiting for the mark name that
+    /// completes it (`` d`a ``, `d'a`) — `true` is `` ` `` (exclusive
+    /// charwise, `:h `a`), `false` is `'` (linewise, `:h 'a`).
+    /// [`operator::handle_operator_mark`]'s own pending state, kept outside
+    /// [`Pending`] for the same reason as [`Self::pending_find_operator`].
+    pub(crate) pending_mark_operator: Option<(operator::Pending, bool)>,
     /// This engine's own default register store, used by
     /// [`Self::handle_key`]/[`Self::handle_key_mod`] — see
     /// [`register::EngineRegisters`]'s own doc comment for when a host
@@ -854,6 +860,7 @@ impl VimEngine {
             pending_find_operator: None,
             pending_g_operator: None,
             pending_operator_textobj: None,
+            pending_mark_operator: None,
             registers: register::EngineRegisters::default(),
             marks: MarkTable::new(Pos::default()),
             last_search_pattern: String::new(),
@@ -919,6 +926,7 @@ impl VimEngine {
             pending_find_operator: None,
             pending_g_operator: None,
             pending_operator_textobj: None,
+            pending_mark_operator: None,
             registers: register::EngineRegisters::default(),
             marks: MarkTable::new(start),
             last_search_pattern: String::new(),
@@ -1851,6 +1859,7 @@ impl VimEngine {
         if self.pending_find_operator.is_some()
             || self.pending_g_operator.is_some()
             || self.pending_operator_textobj.is_some()
+            || self.pending_mark_operator.is_some()
             || self.pending_search.is_some()
             || self.pending_command_line.is_some()
         {
@@ -1927,6 +1936,7 @@ impl VimEngine {
             || self.pending_find_operator.is_some()
             || self.pending_g_operator.is_some()
             || self.pending_operator_textobj.is_some()
+            || self.pending_mark_operator.is_some()
             || self.pending_search.is_some()
             || self.pending_command_line.is_some()
     }
@@ -2055,6 +2065,13 @@ impl VimEngine {
                 self, buf, ctx, reg, pending, around, count, key,
             );
         }
+        if let Some((pending, exact)) = self.pending_mark_operator.take() {
+            if is_unbound_chord(&key, mods) {
+                self.mark_unhandled();
+                return Vec::new();
+            }
+            return operator::handle_operator_mark(self, buf, ctx, reg, pending, exact, key);
+        }
 
         // A count typed after an operator (`2` in `d2w`, the second `2` in
         // `2d2w`) accumulates the same way a leading count does, without
@@ -2178,8 +2195,29 @@ impl VimEngine {
                 return Vec::new();
             }
             Pending::Operator(pending) => {
+                // `v`/`V`/`Ctrl-V` force the still-pending operator's
+                // motion type (`:h o_v`) rather than naming a motion of
+                // their own — the operator stays pending with the force
+                // recorded on it, so it reaches every motion the motion
+                // table resolves, counts and continuations included. Checked
+                // ahead of the `Ctrl`/`Alt`/`Cmd` cancellation below, since
+                // `Ctrl-V` is this grammar's one bound chord.
+                if key == Key::Char('v') && mods.ctrl {
+                    self.pending = Pending::Operator(pending.forced(operator::Force::Block));
+                    return Vec::new();
+                }
+                if !is_unbound_chord(&key, mods) {
+                    if key == Key::Char('v') {
+                        self.pending = Pending::Operator(pending.forced(operator::Force::Char));
+                        return Vec::new();
+                    }
+                    if key == Key::Char('V') {
+                        self.pending = Pending::Operator(pending.forced(operator::Force::Line));
+                        return Vec::new();
+                    }
+                }
                 // Same cancellation as a held modifier after a bare `g`/`z`
-                // prefix above: an operator's motion grammar has no
+                // prefix above: an operator's motion grammar has no other
                 // `Ctrl`/`Alt`/`Cmd` chords of its own, so one held here
                 // must cancel the operator rather than reach
                 // `handle_operator_motion`'s match on the chord's bare
@@ -2550,6 +2588,7 @@ impl VimEngine {
                     op: operator::Op::Delete,
                     count: explicit_count,
                     register: named_register,
+                    force: None,
                 });
             }
             Key::Char('y') => {
@@ -2557,6 +2596,7 @@ impl VimEngine {
                     op: operator::Op::Yank,
                     count: explicit_count,
                     register: named_register,
+                    force: None,
                 });
             }
             Key::Char('c') => {
@@ -2564,6 +2604,7 @@ impl VimEngine {
                     op: operator::Op::Change,
                     count: explicit_count,
                     register: named_register,
+                    force: None,
                 });
             }
             Key::Char('<') => {
@@ -2571,6 +2612,7 @@ impl VimEngine {
                     op: operator::Op::ShiftLeft,
                     count: explicit_count,
                     register: named_register,
+                    force: None,
                 });
             }
             Key::Char('>') => {
@@ -2578,6 +2620,7 @@ impl VimEngine {
                     op: operator::Op::ShiftRight,
                     count: explicit_count,
                     register: named_register,
+                    force: None,
                 });
             }
             Key::Char('=') => {
@@ -2585,6 +2628,7 @@ impl VimEngine {
                     op: operator::Op::HostIndent,
                     count: explicit_count,
                     register: named_register,
+                    force: None,
                 });
             }
             Key::Char('r') => self.pending = Pending::Replace(count),
@@ -2714,6 +2758,7 @@ impl VimEngine {
                     op: operator::Op::CaseToggle,
                     count,
                     register,
+                    force: None,
                 });
             }
             Key::Char('u') => {
@@ -2721,6 +2766,7 @@ impl VimEngine {
                     op: operator::Op::CaseLower,
                     count,
                     register,
+                    force: None,
                 });
             }
             Key::Char('U') => {
@@ -2728,6 +2774,7 @@ impl VimEngine {
                     op: operator::Op::CaseUpper,
                     count,
                     register,
+                    force: None,
                 });
             }
             Key::Char('?') => {
@@ -2735,6 +2782,7 @@ impl VimEngine {
                     op: operator::Op::Rot13,
                     count,
                     register,
+                    force: None,
                 });
             }
             Key::Char('J') => return operator_shift_join::join_lines_no_space(self, buf, n),
@@ -2742,6 +2790,12 @@ impl VimEngine {
             Key::Char(',') => self.change_list_navigate(buf, n, true),
             Key::Char(c @ ('*' | '#')) => {
                 return crate::search::search_word_under_cursor(self, buf, ctx, c == '*', false, n)
+            }
+            // `gn`/`gN` (`:h gn`): selects the next/previous search match
+            // as a Visual selection, the same direction rule as `n`/`N`.
+            Key::Char(c @ ('n' | 'N')) => {
+                let forward = (c == 'n') == self.last_search_forward;
+                return crate::search::gn_select(self, buf, ctx, forward, n);
             }
             // `gd`/`gr`: host-owned (an LSP go-to-definition/references),
             // same as `=`'s `Effect::HostCommand` for reindenting — this
@@ -2768,6 +2822,7 @@ impl VimEngine {
                     op: operator::Op::Discard,
                     count,
                     register,
+                    force: None,
                 });
             }
             // An unrecognised mark/register-name continuation (`` g` ``,
@@ -2806,6 +2861,7 @@ impl VimEngine {
                     op: operator::Op::Discard,
                     count: None,
                     register: None,
+                    force: None,
                 });
             }
             // See `handle_g_key`'s own matching arm: a mark/register-name
@@ -2886,6 +2942,29 @@ impl VimEngine {
         down: bool,
     ) {
         let want = self.curswant(buf, ctx);
+        match self.vertical_target(buf, ctx, count, down) {
+            Some(to) => self.set_primary_cursor(to),
+            // Already at the buffer's last/first line — Vim's own
+            // bell-on-failure, read back by a macro replay to abort
+            // (`crate::macros`); this is what stops a self-referential
+            // `j @a`-style recursive macro at a buffer edge instead of
+            // recursing forever.
+            None => self.command_failed = true,
+        }
+        self.curswant = Some(want);
+    }
+
+    /// Where [`Self::move_v`] lands, without moving — `None` when already
+    /// on the last (`down`) or first line. The motion table's cursor-side
+    /// `j`/`k` ([`operator::resolve_key`]).
+    pub(crate) fn vertical_target<B: TextBuffer>(
+        &self,
+        buf: &B,
+        ctx: &HostContext,
+        count: usize,
+        down: bool,
+    ) -> Option<Pos> {
+        let want = self.curswant(buf, ctx);
         let pos = self.primary_pos();
         let max_line = buf.line_count().saturating_sub(1);
         let can_move = if down {
@@ -2893,33 +2972,26 @@ impl VimEngine {
         } else {
             pos.line > 0
         };
-        if can_move {
-            let line = if down {
-                scroll::next_visible_line(buf, ctx, pos.line, count)
-            } else {
-                scroll::prev_visible_line(ctx, pos.line, count)
-            };
-            let mut col = motion::col_for_display_col(buf, ctx, line, want);
-            // Visual mode lets the cursor rest one past a line's last char
-            // (Vim's `coladvance` with `'selection'` inclusive), so a block
-            // keeps its column across a shorter row instead of collapsing
-            // onto that row's last char.
-            if matches!(self.mode, Mode::Visual(_)) {
-                let len = buf.line_len(line);
-                if col + 1 == len && motion::display_col(buf, ctx, Pos::new(line, len)) <= want {
-                    col = len;
-                }
-            }
-            self.set_primary_cursor(Pos::new(line, col));
-        } else {
-            // Already at the buffer's last/first line — Vim's own
-            // bell-on-failure, read back by a macro replay to abort
-            // (`crate::macros`); this is what stops a self-referential
-            // `j @a`-style recursive macro at a buffer edge instead of
-            // recursing forever.
-            self.command_failed = true;
+        if !can_move {
+            return None;
         }
-        self.curswant = Some(want);
+        let line = if down {
+            scroll::next_visible_line(buf, ctx, pos.line, count)
+        } else {
+            scroll::prev_visible_line(ctx, pos.line, count)
+        };
+        let mut col = motion::col_for_display_col(buf, ctx, line, want);
+        // Visual mode lets the cursor rest one past a line's last char
+        // (Vim's `coladvance` with `'selection'` inclusive), so a block
+        // keeps its column across a shorter row instead of collapsing
+        // onto that row's last char.
+        if matches!(self.mode, Mode::Visual(_)) {
+            let len = buf.line_len(line);
+            if col + 1 == len && motion::display_col(buf, ctx, Pos::new(line, len)) <= want {
+                col = len;
+            }
+        }
+        Some(Pos::new(line, col))
     }
 
     /// `Ctrl-D`/`Ctrl-U`: Vim's `'scroll'` option — an explicit count sets

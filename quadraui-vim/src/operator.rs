@@ -15,11 +15,16 @@
 //! through; [`apply_charwise`] also makes the one adjustment
 //! `:h exclusive-linewise` describes on top of a plain exclusive range.
 //!
-//! `v`/`V`/`Ctrl-V` forcing a pending operator's motion mode (`:h o_v`)
-//! isn't implemented yet — see `KNOWN_DEVIATIONS` in
-//! `tests/conformance.rs`. A blockwise register (a `Ctrl-V` yank/delete,
-//! [`register::Shape::Block`]) puts back as a block through
-//! [`put_blockwise`].
+//! Every motion resolves through one table ([`resolve_key`],
+//! [`resolve_g_key`], [`resolve_mark`], [`find_motion`] and
+//! [`crate::search::repeat_motion`]), shared with Visual mode's own
+//! dispatcher: each entry names the motion's landing and natural type, and
+//! [`apply_motion`] turns that into a range — by the natural type, or by
+//! the one `v`/`V`/`Ctrl-V` forced onto it (`:h o_v`, [`Pending::force`]),
+//! so forcing works over every motion. [`Force::Block`] reuses
+//! [`crate::visual::block_operator`] over a synthetic blockwise selection.
+//! A blockwise register (a `Ctrl-V` yank/delete, [`register::Shape::Block`])
+//! puts back as a block through [`put_blockwise`].
 //!
 //! `c` (change), `g~`/`gu`/`gU`/`g?` (case) and `<`/`>`/`=` (shift/indent)
 //! are later operators (`crate::operator_change`, `crate::operator_case`,
@@ -30,12 +35,15 @@
 //! motion's range themselves — each just adds an [`Op`] variant and a match
 //! arm in those two primitives.
 
-use quadraui_text::{Edit, EditError, Effect, Key, Pos, Range, RegisterStore, TextBuffer};
+use quadraui_text::{
+    Edit, EditError, Effect, Key, Pos, Range, RegisterStore, Selection, Selections, TextBuffer,
+};
 
-use crate::engine::{HostContext, VimEngine};
+use crate::engine::{HostContext, Mode, VimEngine, VisualKind};
 use crate::motion::{self, FindKind};
 use crate::register::{self, Shape};
 use crate::scroll;
+use crate::visual;
 
 /// Every charwise/linewise operator this crate implements, each combined
 /// with a motion through the same dispatch ([`handle_operator_motion`] and
@@ -110,6 +118,19 @@ pub(crate) struct Pending {
     /// The count typed before the operator (`2` in `2dw`).
     pub(crate) count: Option<usize>,
     pub(crate) register: Option<char>,
+    /// `v`/`V`/`Ctrl-V` typed after the operator (`:h o_v`), overriding
+    /// its motion's natural type.
+    pub(crate) force: Option<Force>,
+}
+
+impl Pending {
+    /// This operator with its motion type forced by `v`/`V`/`Ctrl-V`.
+    pub(crate) fn forced(self, force: Force) -> Self {
+        Self {
+            force: Some(force),
+            ..self
+        }
+    }
 }
 
 /// `a * b`, Vim's rule for combining an operator's own count with its
@@ -144,14 +165,6 @@ fn combined_count_opt(a: Option<usize>, b: Option<usize>) -> Option<usize> {
 }
 
 pub(crate) fn order(a: Pos, b: Pos) -> (Pos, Pos) {
-    if a <= b {
-        (a, b)
-    } else {
-        (b, a)
-    }
-}
-
-pub(crate) fn order_lines(a: usize, b: usize) -> (usize, usize) {
     if a <= b {
         (a, b)
     } else {
@@ -468,11 +481,532 @@ fn apply_doubled<B: TextBuffer, R: RegisterStore>(
 }
 
 // ---------------------------------------------------------------------
-// `d`/`y` + motion dispatch.
+// The motion table: every Normal-mode motion's landing and natural type,
+// shared by operator-pending (`d{motion}`, `dv{motion}`, …) and Visual.
 // ---------------------------------------------------------------------
 
-/// The key after a pending `d`/`y` — [`crate::engine::VimEngine::handle_normal_key`]'s
-/// dispatch once [`crate::engine::Pending::Operator`] is waiting.
+/// A motion's own natural type (`:h exclusive`, `:h inclusive`,
+/// `:h linewise`), before `v`/`V`/`Ctrl-V` overrides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MotionKind {
+    Exclusive,
+    Inclusive,
+    Linewise,
+}
+
+/// Which dispatcher a motion is resolved for. The two agree on every
+/// motion's natural type; they differ only where Vim's own landing does:
+/// an operator's `w`/`W` stops at the end of its starting line and its `l`
+/// may land one past the line's last character (`:h word-motions`,
+/// `:h o_v`), and an operator's `e`/`E` applies to the character under the
+/// cursor instead of failing, while a cursor motion stays on a real
+/// character and bells when it can't move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MotionUse {
+    Operator,
+    Cursor,
+}
+
+/// How a motion moves the cursor when it isn't feeding an operator — the
+/// `curswant` and jump-list side effect each motion has (`:h curswant`,
+/// `:h jumplist`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Landing {
+    /// Lands and resets `curswant`.
+    Reset,
+    /// Lands and keeps `curswant` (`h`/`l`).
+    Keep,
+    /// Lands and pins `curswant` to end-of-line (`$`).
+    Eol,
+    /// Lands and sets `curswant` to this display column (`|`, and `j`/`k`
+    /// keeping the one they aimed for).
+    Want(usize),
+    /// A line jump (`G`/`gg`/`H`/`M`/`L`/`N%`) through
+    /// [`VimEngine::line_jump_to`], recording a jump-list entry first when
+    /// `record`.
+    LineJump { want: usize, record: bool },
+    /// A jump (`n`/`N`) that records a jump-list entry, then resets
+    /// `curswant`.
+    Jump,
+}
+
+/// One resolved motion: where it lands, its natural type, and how a cursor
+/// that follows it lands.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Motion {
+    pub(crate) to: Pos,
+    pub(crate) kind: MotionKind,
+    /// `:h registers`'s special case for `%`, `(`, `)`, `` ` ``, `/`, `?`,
+    /// `n`, `N`, `{` and `}`: a delete over one of these always shifts the
+    /// numbered ring. This crate applies it to `%` and the searches.
+    pub(crate) numbered: bool,
+    pub(crate) landing: Landing,
+    /// Messages the motion produced on its way (a search's wrap notice).
+    pub(crate) effects: Vec<Effect>,
+}
+
+impl Motion {
+    pub(crate) fn new(to: Pos, kind: MotionKind, landing: Landing) -> Self {
+        Self {
+            to,
+            kind,
+            numbered: false,
+            landing,
+            effects: Vec::new(),
+        }
+    }
+
+    pub(crate) fn numbered(mut self) -> Self {
+        self.numbered = true;
+        self
+    }
+}
+
+/// A motion key that names a motion only once more input arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Continuation {
+    /// `f`/`F`/`t`/`T`, waiting on its target character.
+    Find(FindKind),
+    /// `g`, waiting on its second key.
+    G,
+    /// `` ` `` (`true`) or `'`, waiting on a mark name.
+    Mark(bool),
+    /// `/` (`true`) or `?`, waiting on a pattern.
+    Search(bool),
+}
+
+/// The outcome of looking one key up in the motion table.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Resolved {
+    Motion(Motion),
+    /// The motion names nothing to move to. [`VimEngine::command_failed`]
+    /// is already set when that's Vim's bell; the effects are any messages
+    /// it produced.
+    Failed(Vec<Effect>),
+    Wait(Continuation),
+    /// Not a motion key.
+    Unknown,
+}
+
+/// An operator's own count and its motion's — `[count]op[count]motion`.
+/// Visual mode has only the motion's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub(crate) op: Option<usize>,
+    pub(crate) motion: Option<usize>,
+}
+
+impl Counts {
+    /// Both counts multiplied, absent ones as `1`.
+    pub(crate) fn n(self) -> usize {
+        combine_counts(self.op, self.motion)
+    }
+
+    /// Both counts multiplied, `None` when neither was typed — `G`/`gg`/
+    /// `%` switch to a different landing with no count at all.
+    pub(crate) fn explicit(self) -> Option<usize> {
+        combined_count_opt(self.op, self.motion)
+    }
+}
+
+fn bell(engine: &mut VimEngine) -> Resolved {
+    engine.command_failed = true;
+    Resolved::Failed(Vec::new())
+}
+
+fn found(to: Option<Pos>, engine: &mut VimEngine, kind: MotionKind, landing: Landing) -> Resolved {
+    match to {
+        Some(to) => Resolved::Motion(Motion::new(to, kind, landing)),
+        None => bell(engine),
+    }
+}
+
+/// `f`/`F`/`t`/`T` (and `;`/`,`) landing on `to`: forward kinds are
+/// inclusive, backward kinds exclusive (`:h f`, `:h t`).
+pub(crate) fn find_motion(to: Pos, kind: FindKind) -> Motion {
+    let natural = match kind {
+        FindKind::Forward | FindKind::TillForward => MotionKind::Inclusive,
+        FindKind::Backward | FindKind::TillBackward => MotionKind::Exclusive,
+    };
+    Motion::new(to, natural, Landing::Reset)
+}
+
+/// The motion table: looks up the single-key motion `c` from the cursor.
+pub(crate) fn resolve_key<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &B,
+    ctx: &HostContext,
+    c: char,
+    counts: Counts,
+    usage: MotionUse,
+) -> Resolved {
+    use MotionKind::{Exclusive, Inclusive, Linewise};
+    let pos = engine.primary_pos();
+    let n = counts.n();
+    let for_op = usage == MotionUse::Operator;
+    let motion = |to, kind, landing| Resolved::Motion(Motion::new(to, kind, landing));
+    match c {
+        'h' => motion(
+            motion::left(buf, ctx, pos, n, "h"),
+            Exclusive,
+            Landing::Keep,
+        ),
+        'l' => {
+            let to = if for_op {
+                Pos::new(pos.line, (pos.col + n).min(buf.line_len(pos.line)))
+            } else {
+                motion::right(buf, ctx, pos, n, "l")
+            };
+            motion(to, Exclusive, Landing::Keep)
+        }
+        'w' | 'W' => {
+            let to = if for_op {
+                word_forward_end(buf, ctx, pos, n, c == 'W')
+            } else {
+                motion::word_forward(buf, ctx, pos, n, c == 'W')
+            };
+            if to == pos {
+                return bell(engine);
+            }
+            motion(to, Exclusive, Landing::Reset)
+        }
+        'b' | 'B' => {
+            let to = motion::word_backward(buf, ctx, pos, n, c == 'B');
+            if to == pos {
+                return bell(engine);
+            }
+            motion(to, Exclusive, Landing::Reset)
+        }
+        'e' | 'E' => {
+            // `:h WORD`: `end_word()` can fail and land on `pos` unmoved,
+            // but Vim bells on that only with no operator pending
+            // (`nv_wordcmd`'s `clearopbeep` runs for `OP_NOP` alone) — with
+            // one, the motion is inclusive of that one character.
+            let to = motion::word_end(buf, ctx, pos, n, c == 'E');
+            if !for_op && to == pos {
+                return bell(engine);
+            }
+            motion(to, Inclusive, Landing::Reset)
+        }
+        '0' => motion(Pos::new(pos.line, 0), Exclusive, Landing::Reset),
+        '^' => motion(
+            motion::first_non_blank(buf, pos.line),
+            Exclusive,
+            Landing::Reset,
+        ),
+        '$' => found(
+            motion::line_end(buf, pos, n),
+            engine,
+            Inclusive,
+            Landing::Eol,
+        ),
+        '|' => motion(
+            motion::column(buf, ctx, pos, n),
+            Exclusive,
+            Landing::Want(n - 1),
+        ),
+        'j' | 'k' => {
+            let down = c == 'j';
+            // Both land on the remembered display column, so a
+            // charwise-forced `dvj` keeps an in-bounds column; a cursor
+            // also steps over closed folds and keeps that column.
+            let want = engine.curswant(buf, ctx);
+            let to = if for_op {
+                motion::vertical(buf, ctx, pos, want, n, down)
+            } else {
+                engine.vertical_target(buf, ctx, n, down)
+            };
+            found(to, engine, Linewise, Landing::Want(want))
+        }
+        'G' => {
+            // `2dG`/`d2G`/`2d2G`: both counts multiply into one absolute
+            // line; with neither, the last line.
+            let want = engine.curswant(buf, ctx);
+            let to = motion::goto_line(buf, ctx, counts.explicit(), true, want);
+            motion(
+                to,
+                Linewise,
+                Landing::LineJump {
+                    want,
+                    record: false,
+                },
+            )
+        }
+        'H' | 'M' | 'L' => {
+            let line = match c {
+                'H' => scroll::screen_top_target(buf, ctx, engine.scroll_top, n),
+                'M' => scroll::middle_visible_line(buf, ctx, engine.scroll_top),
+                _ => scroll::screen_bottom_target(buf, ctx, engine.scroll_top, n),
+            };
+            let want = engine.curswant(buf, ctx);
+            motion(
+                motion::line_jump(buf, ctx, line, want),
+                Linewise,
+                Landing::LineJump { want, record: true },
+            )
+        }
+        '_' | '+' | '-' => {
+            // `:h _`: `[count]_` is `count - 1` lines down, unlike `+`/`-`,
+            // which take `count` itself.
+            let (offset, down) = match c {
+                '_' => (n - 1, true),
+                '+' => (n, true),
+                _ => (n, false),
+            };
+            let to = motion::line_offset(buf, pos.line, offset, down)
+                .map(|line| motion::first_non_blank(buf, line));
+            found(to, engine, Linewise, Landing::Reset)
+        }
+        '%' => {
+            // `:h N%`: with a count, a linewise jump to that percentage of
+            // the buffer; with none, the charwise bracket match.
+            if let Some(percent) = counts.explicit() {
+                let want = engine.curswant(buf, ctx);
+                let to = motion::percent_line(buf, ctx, percent, want);
+                return found(
+                    to,
+                    engine,
+                    Linewise,
+                    Landing::LineJump { want, record: true },
+                );
+            }
+            match motion::match_pair(buf, pos) {
+                Some(to) => Resolved::Motion(Motion::new(to, Inclusive, Landing::Reset).numbered()),
+                None => bell(engine),
+            }
+        }
+        '(' | ')' => found(
+            motion::sentence(buf, pos, n, c == ')'),
+            engine,
+            Exclusive,
+            Landing::Reset,
+        ),
+        '{' | '}' => {
+            // Exclusive, not linewise (`:h exclusive`): `apply_charwise`'s
+            // `:h exclusive-linewise` adjustment decides whether the
+            // boundary line is included. A cursor can't rest past its
+            // line's last character.
+            let to = motion::paragraph(buf, pos, n, c == '}');
+            let to = if for_op {
+                to
+            } else {
+                to.map(|to| clamp_cursor_col(buf, to))
+            };
+            found(to, engine, Exclusive, Landing::Reset)
+        }
+        ';' | ',' => {
+            // Repeats the last `f`/`F`/`t`/`T` without overwriting it
+            // (`:h ;`).
+            let Some((kind, target)) = engine.last_find else {
+                return bell(engine);
+            };
+            let kind = if c == ',' { kind.reversed() } else { kind };
+            match motion::find_char(buf, pos, kind, target, n, true) {
+                Some(to) => Resolved::Motion(find_motion(to, kind)),
+                None => bell(engine),
+            }
+        }
+        'n' | 'N' => {
+            let forward = (c == 'n') == engine.last_search_forward;
+            crate::search::repeat_motion(engine, buf, ctx, forward, n)
+        }
+        'f' | 'F' | 't' | 'T' => match FindKind::from_key(c) {
+            Some(kind) => Resolved::Wait(Continuation::Find(kind)),
+            None => Resolved::Unknown,
+        },
+        'g' => Resolved::Wait(Continuation::G),
+        '`' | '\'' => Resolved::Wait(Continuation::Mark(c == '`')),
+        '/' | '?' => Resolved::Wait(Continuation::Search(c == '/')),
+        _ => Resolved::Unknown,
+    }
+}
+
+/// The motion table's `g`-prefixed half: `gg`, `ge`/`gE`, `g_`.
+pub(crate) fn resolve_g_key<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &B,
+    ctx: &HostContext,
+    c: char,
+    counts: Counts,
+) -> Resolved {
+    let pos = engine.primary_pos();
+    let n = counts.n();
+    match c {
+        'g' => {
+            let want = engine.curswant(buf, ctx);
+            let to = motion::goto_line(buf, ctx, counts.explicit(), false, want);
+            Resolved::Motion(Motion::new(
+                to,
+                MotionKind::Linewise,
+                Landing::LineJump {
+                    want,
+                    record: false,
+                },
+            ))
+        }
+        'e' | 'E' => {
+            let to = motion::word_end_backward(buf, ctx, pos, n, c == 'E');
+            if to >= pos {
+                return bell(engine);
+            }
+            Resolved::Motion(Motion::new(to, MotionKind::Inclusive, Landing::Reset))
+        }
+        '_' => found(
+            motion::last_non_blank(buf, pos, n),
+            engine,
+            MotionKind::Inclusive,
+            Landing::Reset,
+        ),
+        _ => Resolved::Unknown,
+    }
+}
+
+/// The motion table's mark half: `` `{name} `` (`exact`, exclusive onto the
+/// mark itself) or `'{name}` (linewise, onto its line's first non-blank).
+/// A mark that names nothing, or an uppercase mark recorded in another
+/// document, fails (`:h 'z`): Vim has no cross-file operator target. The
+/// target is clamped into `buf`, so a stale mark past the end of a shrunk
+/// buffer can't build an out-of-bounds range.
+pub(crate) fn resolve_mark<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &B,
+    name: char,
+    exact: bool,
+) -> Resolved {
+    let Some((raw_target, mark_doc)) = engine.resolve_mark_with_doc(name) else {
+        return bell(engine);
+    };
+    if name.is_ascii_uppercase() && mark_doc != engine.document_id {
+        return bell(engine);
+    }
+    let target = engine.clamp_to_buffer(buf, raw_target);
+    if exact {
+        Resolved::Motion(Motion::new(target, MotionKind::Exclusive, Landing::Jump))
+    } else {
+        let to = motion::first_non_blank(buf, target.line);
+        Resolved::Motion(Motion::new(to, MotionKind::Linewise, Landing::Jump))
+    }
+}
+
+/// Applies `pending`'s operator over the motion from `from` to `m.to`: by
+/// the motion's own natural type, or by the type `v`/`V`/`Ctrl-V` forced
+/// onto it (`:h o_v`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_motion<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    pending: Pending,
+    from: Pos,
+    m: Motion,
+) -> Vec<Effect> {
+    let Motion {
+        to,
+        kind,
+        numbered,
+        landing,
+        mut effects,
+    } = m;
+    if landing == Landing::Jump {
+        // `n`/`N` and an exact mark (`` `a ``/``'a``) set the pcmark and
+        // push a jump-list entry whether or not an operator is pending
+        // (`nv_next` passes `SEARCH_MARK` regardless, `nv_cursormark` calls
+        // `setpcmark()` before the operator ever runs) — `:h jumplist`.
+        engine.record_jump(from, to.line);
+    }
+    let (lo, hi) = order(from, to);
+    let inclusive = Range::new(lo, step_right(buf, hi));
+    let exclusive = Range::new(lo, hi);
+    let applied = match (pending.force, kind) {
+        (None, MotionKind::Linewise) | (Some(Force::Line), _) => {
+            apply_linewise(engine, buf, ctx, reg, pending, lo.line, hi.line)
+        }
+        (None, MotionKind::Exclusive) => {
+            apply_charwise(engine, buf, ctx, reg, pending, exclusive, false, numbered)
+        }
+        // `v` toggles an exclusive motion inclusive of its landing
+        // character.
+        (None, MotionKind::Inclusive) | (Some(Force::Char), MotionKind::Exclusive) => {
+            apply_charwise(engine, buf, ctx, reg, pending, inclusive, true, numbered)
+        }
+        // `v` toggles an inclusive motion exclusive, and turns a linewise
+        // one into an exclusive charwise one between its own raw
+        // endpoints, not expanded to whole lines.
+        (Some(Force::Char), MotionKind::Inclusive | MotionKind::Linewise) => {
+            apply_charwise(engine, buf, ctx, reg, pending, exclusive, false, numbered)
+        }
+        (Some(Force::Block), _) => {
+            // The same state a real `Ctrl-V{motion}` selection would have,
+            // handed to `block_operator` without recording it as the last
+            // Visual selection — the user never made one, so `gv` and
+            // `'<`/`'>` stay as they were.
+            engine.curswant = (landing == Landing::Eol).then_some(motion::CURSWANT_EOL);
+            engine.selections = Selections::single(Selection::new(from, to));
+            engine.mode = Mode::Visual(VisualKind::Block);
+            visual::block_operator(engine, buf, ctx, reg, pending.op, pending.register, false)
+        }
+    };
+    effects.extend(applied);
+    effects
+}
+
+// ---------------------------------------------------------------------
+// Operator-pending dispatch over the motion table.
+// ---------------------------------------------------------------------
+
+/// What every operator continuation does with one [`Resolved`] entry:
+/// applies a motion, reports a failure, waits on the motion's next key, or
+/// — for a key that isn't a motion — swallows the argument it would have
+/// read, if it reads one, rather than cancel after just this key (`` d`a ``
+/// must not leave `a` to run as "insert after").
+#[allow(clippy::too_many_arguments)]
+fn dispatch_resolved<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    pending: Pending,
+    from: Pos,
+    counts: Counts,
+    c: char,
+    resolved: Resolved,
+) -> Vec<Effect> {
+    match resolved {
+        Resolved::Motion(m) => apply_motion(engine, buf, ctx, reg, pending, from, m),
+        Resolved::Failed(effects) => effects,
+        Resolved::Wait(Continuation::Find(kind)) => {
+            engine.pending_find_operator = Some((pending, kind, counts.n()));
+            Vec::new()
+        }
+        Resolved::Wait(Continuation::G) => {
+            engine.pending_g_operator = Some((pending, counts.motion));
+            Vec::new()
+        }
+        Resolved::Wait(Continuation::Mark(exact)) => {
+            engine.pending_mark_operator = Some((pending, exact));
+            Vec::new()
+        }
+        Resolved::Wait(Continuation::Search(forward)) => {
+            engine.pending_search = Some(crate::search::PendingSearch::for_operator(
+                forward,
+                pending,
+                counts.n(),
+            ));
+            Vec::new()
+        }
+        Resolved::Unknown => {
+            if crate::engine::is_argument_shaped_key(c) {
+                engine.request_argument_swallow();
+            }
+            Vec::new()
+        }
+    }
+}
+
+/// The key after a pending operator —
+/// [`crate::engine::VimEngine::handle_normal_key`]'s dispatch once
+/// [`crate::engine::Pending::Operator`] is waiting.
 pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -489,10 +1023,13 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
     let Key::Char(c) = key else {
         return Vec::new();
     };
-    let count = combine_counts(pending.count, motion_count);
-    let pos = engine.primary_pos();
+    let counts = Counts {
+        op: pending.count,
+        motion: motion_count,
+    };
+    let count = counts.n();
 
-    if c == pending.op.key() {
+    if pending.force.is_none() && c == pending.op.key() {
         // `cc` (unlike every other doubled operator here) keeps its first
         // line's indent — `crate::operator_change::change_lines` owns that,
         // not the generic `apply_doubled` + `apply_linewise::Op::Change`
@@ -506,297 +1043,22 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
     }
 
     // `:h cw`: a change starting on a non-blank acts like `ce`, not `de` —
-    // intercepted ahead of the generic `'w'`/`'W'` dispatch below, which is
+    // intercepted ahead of the motion table's own `w`/`W`, which is
     // `dw`/`yw`'s shape.
-    if pending.op == Op::Change && matches!(c, 'w' | 'W') {
+    if pending.op == Op::Change && pending.force.is_none() && matches!(c, 'w' | 'W') {
         return crate::operator_change::handle_cw(engine, buf, ctx, reg, pending, count, c == 'W');
     }
 
-    match c {
-        'f' | 'F' | 't' | 'T' => {
-            if let Some(kind) = FindKind::from_key(c) {
-                engine.pending_find_operator = Some((pending, kind, count));
-            }
-            Vec::new()
-        }
-        'g' => {
-            engine.pending_g_operator = Some((pending, motion_count));
-            Vec::new()
-        }
-        'i' | 'a' => {
-            engine.pending_operator_textobj = Some((pending, c == 'a', count));
-            Vec::new()
-        }
-        'w' | 'W' => apply_word_forward(engine, buf, ctx, reg, pending, count, c == 'W'),
-        'b' | 'B' => {
-            let to = motion::word_backward(buf, ctx, pos, count, c == 'B');
-            if to == pos {
-                // Vim's own bell-on-failure, read back by
-                // `crate::macros::play` to abort a macro right here.
-                engine.command_failed = true;
-                return Vec::new();
-            }
-            apply_charwise(
-                engine,
-                buf,
-                ctx,
-                reg,
-                pending,
-                Range::new(to, pos),
-                false,
-                false,
-            )
-        }
-        'e' | 'E' => {
-            // `:h WORD`: `end_word()` itself can FAIL (the cursor is
-            // already on the last word's last character) and still land
-            // on `pos` unmoved, but Vim only bells on that when no
-            // operator is pending (`nv_wordcmd`'s `clearopbeep` runs only
-            // for `OP_NOP`) — with one pending, `adjust_cursor` makes the
-            // motion inclusive and it applies to that one character, so
-            // `de`/`ye`/`ce` on a buffer's last character still acts
-            // instead of aborting.
-            let to = motion::word_end(buf, ctx, pos, count, c == 'E');
-            apply_charwise(
-                engine,
-                buf,
-                ctx,
-                reg,
-                pending,
-                Range::new(pos, step_right(buf, to)),
-                true,
-                false,
-            )
-        }
-        '0' => apply_charwise(
-            engine,
-            buf,
-            ctx,
-            reg,
-            pending,
-            Range::new(Pos::new(pos.line, 0), pos),
-            false,
-            false,
-        ),
-        '^' => {
-            let (lo, hi) = order(motion::first_non_blank(buf, pos.line), pos);
-            apply_charwise(
-                engine,
-                buf,
-                ctx,
-                reg,
-                pending,
-                Range::new(lo, hi),
-                false,
-                false,
-            )
-        }
-        '$' => {
-            let Some(end) = motion::line_end(buf, pos, count) else {
-                engine.command_failed = true;
-                return Vec::new();
-            };
-            apply_charwise(
-                engine,
-                buf,
-                ctx,
-                reg,
-                pending,
-                Range::new(pos, step_right(buf, end)),
-                true,
-                false,
-            )
-        }
-        '|' => {
-            let to = motion::column(buf, ctx, pos, count);
-            let (lo, hi) = order(pos, to);
-            apply_charwise(
-                engine,
-                buf,
-                ctx,
-                reg,
-                pending,
-                Range::new(lo, hi),
-                false,
-                false,
-            )
-        }
-        'h' => {
-            let to = motion::left(buf, ctx, pos, count, "h");
-            apply_charwise(
-                engine,
-                buf,
-                ctx,
-                reg,
-                pending,
-                Range::new(to, pos),
-                false,
-                false,
-            )
-        }
-        'l' => {
-            // Operator-pending `l` isn't clamped to the last valid cursor
-            // column the way normal-mode `l` is (`:h v_l`) — it may land one
-            // past the last character, same as any other exclusive motion,
-            // so `dl` at end-of-line still deletes that last character.
-            let end = Pos::new(pos.line, (pos.col + count).min(buf.line_len(pos.line)));
-            apply_charwise(
-                engine,
-                buf,
-                ctx,
-                reg,
-                pending,
-                Range::new(pos, end),
-                false,
-                false,
-            )
-        }
-        'j' => {
-            let last = buf.line_count().saturating_sub(1);
-            if pos.line >= last {
-                // Vim's own bell-on-failure, read back by
-                // `crate::macros::play` to abort a macro right here.
-                engine.command_failed = true;
-                return Vec::new();
-            }
-            let end = (pos.line + count).min(last);
-            apply_linewise(engine, buf, ctx, reg, pending, pos.line, end)
-        }
-        'k' => {
-            if pos.line == 0 {
-                engine.command_failed = true;
-                return Vec::new();
-            }
-            let start = pos.line.saturating_sub(count);
-            apply_linewise(engine, buf, ctx, reg, pending, start, pos.line)
-        }
-        'G' => {
-            // `2dG`/`d2G`/`2d2G`: the operator's own count and `G`'s own
-            // count multiply into one absolute target line (`:h o_v`'s
-            // generic count-combination rule applies to `G`'s N just like
-            // every other motion's), not `G`'s count alone — with neither
-            // given, `G`'s usual default of the last line.
-            let target = combined_count_opt(pending.count, motion_count)
-                .map(|n| n.saturating_sub(1).min(buf.line_count().saturating_sub(1)))
-                .unwrap_or_else(|| buf.line_count().saturating_sub(1));
-            let (start, end) = order_lines(pos.line, target);
-            apply_linewise(engine, buf, ctx, reg, pending, start, end)
-        }
-        'H' => {
-            let target = crate::scroll::screen_top_target(buf, ctx, engine.scroll_top, count);
-            let (start, end) = order_lines(pos.line, target);
-            apply_linewise(engine, buf, ctx, reg, pending, start, end)
-        }
-        'L' => {
-            let target = crate::scroll::screen_bottom_target(buf, ctx, engine.scroll_top, count);
-            let (start, end) = order_lines(pos.line, target);
-            apply_linewise(engine, buf, ctx, reg, pending, start, end)
-        }
-        '%' => {
-            // `:h N%`: with a count, `%` is a linewise jump to that
-            // percentage of the buffer rather than the matching bracket —
-            // the operator's own count and the motion's multiply into that
-            // percentage the same as every other counted motion. With
-            // neither, it's the charwise bracket match, unaffected by any
-            // count.
-            if let Some(n) = combined_count_opt(pending.count, motion_count) {
-                let want = engine.curswant(buf, ctx);
-                let Some(target) = motion::percent_line(buf, ctx, n, want) else {
-                    engine.command_failed = true;
-                    return Vec::new();
-                };
-                let (start, end) = order_lines(pos.line, target.line);
-                return apply_linewise(engine, buf, ctx, reg, pending, start, end);
-            }
-            let Some(end) = motion::match_pair(buf, pos) else {
-                engine.command_failed = true;
-                return Vec::new();
-            };
-            let (lo, hi) = order(pos, end);
-            // `:h registers`: a `%`-motion delete always shifts the
-            // numbered ring, even for a same-line match.
-            apply_charwise(
-                engine,
-                buf,
-                ctx,
-                reg,
-                pending,
-                Range::new(lo, step_right(buf, hi)),
-                true,
-                true,
-            )
-        }
-        '(' | ')' => {
-            let Some(to) = motion::sentence(buf, pos, count, c == ')') else {
-                engine.command_failed = true;
-                return Vec::new();
-            };
-            let (lo, hi) = order(pos, to);
-            apply_charwise(
-                engine,
-                buf,
-                ctx,
-                reg,
-                pending,
-                Range::new(lo, hi),
-                false,
-                false,
-            )
-        }
-        '{' | '}' => {
-            // `{`/`}` are exclusive motions (`:h exclusive`), not linewise —
-            // routing through `apply_charwise` lets its own
-            // `:h exclusive-linewise` adjustment decide whether the paragraph
-            // boundary's landing line is included.
-            let Some(to) = motion::paragraph(buf, pos, count, c == '}') else {
-                engine.command_failed = true;
-                return Vec::new();
-            };
-            let (lo, hi) = order(pos, to);
-            apply_charwise(
-                engine,
-                buf,
-                ctx,
-                reg,
-                pending,
-                Range::new(lo, hi),
-                false,
-                false,
-            )
-        }
-        '/' | '?' => {
-            engine.pending_search = Some(crate::search::PendingSearch::for_operator(
-                c == '/',
-                pending,
-                count,
-            ));
-            Vec::new()
-        }
-        'n' | 'N' => {
-            let forward = (c == 'n') == engine.last_search_forward;
-            crate::search::apply_operator_over_repeat(
-                engine, buf, ctx, reg, pending, forward, count,
-            )
-        }
-        // Unrecognised motion (`` d` ``, `dm`, `dq`, …) — if `c` itself
-        // always wants one more key of its own in Normal mode, swallow
-        // that one too rather than cancel after just `c`, so the argument
-        // it would have read isn't left to be re-dispatched as an
-        // unrelated fresh command (`` d`a `` must not leave `a` to run as
-        // "insert after").
-        _ if crate::engine::is_argument_shaped_key(c) => {
-            engine.request_argument_swallow();
-            Vec::new()
-        }
-        _ => Vec::new(),
+    if matches!(c, 'i' | 'a') {
+        engine.pending_operator_textobj = Some((pending, c == 'a', count));
+        return Vec::new();
     }
+
+    let from = engine.primary_pos();
+    let resolved = resolve_key(engine, buf, ctx, c, counts, MotionUse::Operator);
+    dispatch_resolved(engine, buf, ctx, reg, pending, from, counts, c, resolved)
 }
 
-/// `dw`/`yw`/`dW`/`yW`: like `b`/`e`, but the *last* word-step of a
-/// multi-count motion stops at the end of the line it started on instead of
-/// crossing into the next one (`:h word-motions`) — [`motion::fwd_word`]'s
-/// own `eol` flag, called directly rather than through
-/// [`motion::word_forward`] (which always crosses).
 /// `w`/`W`'s own range for an operator starting at `pos` — the *last*
 /// word-step of a multi-count motion stops at the end of the line it
 /// started on instead of crossing into the next one (`:h word-motions`),
@@ -834,37 +1096,9 @@ pub(crate) fn word_forward_end<B: TextBuffer + ?Sized>(
     end
 }
 
-fn apply_word_forward<B: TextBuffer, R: RegisterStore>(
-    engine: &mut VimEngine,
-    buf: &mut B,
-    ctx: &HostContext,
-    reg: &mut R,
-    pending: Pending,
-    count: usize,
-    big: bool,
-) -> Vec<Effect> {
-    let pos = engine.primary_pos();
-    let end = word_forward_end(buf, ctx, pos, count, big);
-    if end == pos {
-        // Vim's own bell-on-failure, read back by `crate::macros::play` to
-        // abort a macro right here.
-        engine.command_failed = true;
-        return Vec::new();
-    }
-    apply_charwise(
-        engine,
-        buf,
-        ctx,
-        reg,
-        pending,
-        Range::new(pos, end),
-        false,
-        false,
-    )
-}
-
-/// The key after `d`/`y` + `g` — `dgg`/`ygg`, `dge`/`yge`, `dgE`/`ygE`,
-/// `dg_`/`yg_`. `count` is whatever was typed between the operator and `g`.
+/// The key after an operator + `g` — `dgg`, `dge`/`dgE`, `dg_`, `dgn`/`dgN`
+/// and the alternate doubled spelling `g~g~`/`gugu`/…. `count` is whatever
+/// was typed between the operator and `g`.
 pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -877,80 +1111,37 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
     let Key::Char(c) = key else {
         return Vec::new();
     };
-    let pos = engine.primary_pos();
-    // The operator's own count and whatever was typed between it and `g`
-    // multiply into one, same as every motion `handle_operator_motion`
-    // dispatches directly (`2dge` deletes back 4 words, not 2).
-    let n = combine_counts(pending.count, count);
-    // `g~g~`/`gugu`/`gUgU`/`g?g?`: the alternate spelling of a case
-    // operator's doubled form (`:h g~~`) — same effect as typing the
-    // operator's own key twice in a row (`g~~`), which
-    // `handle_operator_motion`'s own doubled check already covers; this is
-    // the other way to spell it, reached through the `g` prefix again
-    // instead.
+    let counts = Counts {
+        op: pending.count,
+        motion: count,
+    };
+    // `g~g~`/`gugu`/`gUgU`/`g?g?` (`:h g~~`): the same doubled form as
+    // `g~~`, reached through the `g` prefix again.
     if c == pending.op.key() {
-        return apply_doubled(engine, buf, ctx, reg, pending, n);
+        return apply_doubled(engine, buf, ctx, reg, pending, counts.n());
     }
-    match c {
-        'g' => {
-            // `2dgg`/`dgg` with a count typed between `g` and `g`: same
-            // absolute-target combination as `G` above.
-            let target = combined_count_opt(pending.count, count)
-                .map(|n| n.saturating_sub(1).min(buf.line_count().saturating_sub(1)))
-                .unwrap_or(0);
-            let (start, end) = order_lines(pos.line, target);
-            apply_linewise(engine, buf, ctx, reg, pending, start, end)
-        }
-        'e' | 'E' => {
-            let to = motion::word_end_backward(buf, ctx, pos, n, c == 'E');
-            if to >= pos {
-                // Vim's own bell-on-failure, read back by
-                // `crate::macros::play` to abort a macro right here.
-                engine.command_failed = true;
-                return Vec::new();
-            }
-            apply_charwise(
-                engine,
-                buf,
-                ctx,
-                reg,
-                pending,
-                Range::new(to, step_right(buf, pos)),
-                true,
-                false,
-            )
-        }
-        '_' => {
-            let Some(to) = motion::last_non_blank(buf, pos, n) else {
-                engine.command_failed = true;
-                return Vec::new();
-            };
-            let (lo, hi) = order(pos, to);
-            apply_charwise(
-                engine,
-                buf,
-                ctx,
-                reg,
-                pending,
-                Range::new(lo, step_right(buf, hi)),
-                true,
-                false,
-            )
-        }
-        // Unrecognised (`dgr`, `dgm`, …) — see `handle_operator_motion`'s
-        // own matching arm.
-        _ if crate::engine::is_argument_shaped_key(c) => {
-            engine.request_argument_swallow();
-            Vec::new()
-        }
-        _ => Vec::new(),
+    // `dgn`/`cgn`/`ygn`/`dgN`/… (`:h gn`): the next/previous search match
+    // as a text object, not a motion.
+    if matches!(c, 'n' | 'N') {
+        let forward = (c == 'n') == engine.last_search_forward;
+        return crate::search::apply_operator_over_gn(
+            engine,
+            buf,
+            ctx,
+            reg,
+            pending,
+            forward,
+            counts.n(),
+        );
     }
+    let from = engine.primary_pos();
+    let resolved = resolve_g_key(engine, buf, ctx, c, counts);
+    dispatch_resolved(engine, buf, ctx, reg, pending, from, counts, c, resolved)
 }
 
-/// The character after `d`/`y` + `f`/`F`/`t`/`T` — `df{char}`, `dF{char}`,
-/// `dt{char}`, `dT{char}` and their `y` equivalents. `count` already
-/// combines the operator's own count with whatever was typed before the
-/// find key.
+/// The character after an operator + `f`/`F`/`t`/`T` — `df{char}`,
+/// `dvf{char}`, …. `count` already combines the operator's own count with
+/// whatever was typed before the find key.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_operator_find_char<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
@@ -970,28 +1161,48 @@ pub(crate) fn handle_operator_find_char<B: TextBuffer, R: RegisterStore>(
         return Vec::new();
     };
     engine.last_find = Some((kind, target));
-    match kind {
-        FindKind::Forward | FindKind::TillForward => apply_charwise(
-            engine,
-            buf,
-            ctx,
-            reg,
-            pending,
-            Range::new(pos, step_right(buf, to)),
-            true,
-            false,
-        ),
-        FindKind::Backward | FindKind::TillBackward => apply_charwise(
-            engine,
-            buf,
-            ctx,
-            reg,
-            pending,
-            Range::new(to, pos),
-            false,
-            false,
-        ),
+    apply_motion(engine, buf, ctx, reg, pending, pos, find_motion(to, kind))
+}
+
+/// The character after an operator + `` ` ``/`'` — `` d`a ``, `d'a`,
+/// `dv'a`, … ([`resolve_mark`]).
+pub(crate) fn handle_operator_mark<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    pending: Pending,
+    exact: bool,
+    key: Key,
+) -> Vec<Effect> {
+    let Key::Char(name) = key else {
+        engine.command_failed = true;
+        return Vec::new();
+    };
+    let from = engine.primary_pos();
+    match resolve_mark(engine, buf, name, exact) {
+        Resolved::Motion(m) => apply_motion(engine, buf, ctx, reg, pending, from, m),
+        Resolved::Failed(effects) => effects,
+        Resolved::Wait(_) | Resolved::Unknown => Vec::new(),
     }
+}
+
+/// `v`/`V`/`Ctrl-V` typed right after a pending operator, overriding
+/// whatever type the motion that follows would otherwise have
+/// (`:h o_v`) — carried on [`Pending::force`] through every continuation
+/// the motion table has, so it applies over every motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Force {
+    /// `v` — charwise: toggles inclusive/exclusive on an already-charwise
+    /// motion, or reinterprets a linewise motion's own raw landing
+    /// position as an exclusive charwise one, without expanding to whole
+    /// lines.
+    Char,
+    /// `V` — linewise, over every line the motion's own landing touches.
+    Line,
+    /// `Ctrl-V` — blockwise, the rectangle `pos` and the motion's own
+    /// landing corner.
+    Block,
 }
 
 // ---------------------------------------------------------------------
@@ -1346,7 +1557,236 @@ fn put_linewise<B: TextBuffer>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quadraui_text::VecBuffer;
+    use quadraui_text::{Modifiers, VecBuffer};
+
+    fn ctrl_mods() -> Modifiers {
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        }
+    }
+
+    #[test]
+    fn backtick_mark_motion_is_exclusive_charwise() {
+        let mut buf = VecBuffer::from_text("abc def");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 4));
+        engine.handle_key(&mut buf, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        engine.set_primary_cursor(Pos::new(0, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('`'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        assert_eq!(buf.text(), "def");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+    }
+
+    #[test]
+    fn apostrophe_mark_motion_is_linewise() {
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(2, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        engine.set_primary_cursor(Pos::new(0, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('\''));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        assert_eq!(buf.text(), "d");
+    }
+
+    #[test]
+    fn a_mark_that_names_nothing_cancels_the_operator() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('`'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('z'));
+        assert_eq!(buf.text(), "abc");
+        assert!(engine.command_failed);
+    }
+
+    #[test]
+    fn a_global_mark_set_in_another_document_cancels_the_operator() {
+        // `mA` in doc-1, then switch to doc-2 and try `d'A`/`` d`A ``:
+        // Vim has no cross-file operator target, so this must cancel
+        // rather than delete doc-2's own unrelated text or clobber the
+        // register with it (`:h 'z`, same guard as `jump_to_mark`).
+        let mut buf1 = VecBuffer::from_text("abc\ndef");
+        let mut buf2 = VecBuffer::from_text("xyz\n0123456789");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_document_id(Some("doc-1".to_string()));
+        engine.handle_key(&mut buf1, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf1, &ctx, Key::Char('A'));
+
+        engine.set_document_id(Some("doc-2".to_string()));
+        engine.set_primary_cursor(Pos::new(1, 3));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('\''));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('A'));
+        assert_eq!(buf2.text(), "xyz\n0123456789");
+        assert!(engine.command_failed);
+        assert_eq!(engine.register('"'), None);
+
+        engine.command_failed = false;
+        engine.handle_key(&mut buf2, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('`'));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('A'));
+        assert_eq!(buf2.text(), "xyz\n0123456789");
+        assert!(engine.command_failed);
+        assert_eq!(engine.register('"'), None);
+    }
+
+    #[test]
+    fn a_global_mark_past_the_buffers_end_clamps_instead_of_failing() {
+        // A lowercase mark set further down the buffer than it currently
+        // extends (the lines below it were since deleted): the operator
+        // clamps the target into the buffer's own bounds rather than
+        // building a range `apply` rejects as out of bounds.
+        let mut buf = VecBuffer::from_text("a\nb\nc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(2, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        // Shrink the buffer out from under the mark.
+        buf.apply(Edit::delete(Range::new(Pos::new(1, 0), Pos::new(2, 1))))
+            .unwrap();
+        assert_eq!(buf.text(), "a\n");
+        engine.set_primary_cursor(Pos::new(0, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('\''));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        assert_eq!(buf.text(), "");
+        assert!(!engine.command_failed);
+    }
+
+    #[test]
+    fn semicolon_repeats_the_last_find_as_an_operator_motion() {
+        let mut buf = VecBuffer::from_text("a,b,c,d");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('f'));
+        engine.handle_key(&mut buf, &ctx, Key::Char(','));
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char(';'));
+        assert_eq!(buf.text(), "a,c,d");
+    }
+
+    #[test]
+    fn comma_repeats_the_last_find_reversed_as_an_operator_motion() {
+        let mut buf = VecBuffer::from_text("a,b,c,d");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('2'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('f'));
+        engine.handle_key(&mut buf, &ctx, Key::Char(','));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char(','));
+        assert_eq!(buf.text(), "a,c,d");
+    }
+
+    #[test]
+    fn v_forces_a_linewise_j_motion_charwise() {
+        let mut buf = VecBuffer::from_text("abc\ndef");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 1));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('v'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('j'));
+        assert_eq!(buf.text(), "aef");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 1));
+    }
+
+    #[test]
+    fn v_forces_a_j_motion_onto_a_shorter_target_line_clamped() {
+        // `dvj` from column 5 of `"abcdef"` onto `"ab"` (only 2 columns):
+        // the landing column clamps to the target line's last character
+        // instead of building an out-of-bounds range.
+        let mut buf = VecBuffer::from_text("abcdef\nab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 5));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('v'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('j'));
+        assert_eq!(buf.text(), "abcdeb");
+        assert!(!engine.command_failed);
+    }
+
+    #[test]
+    fn capital_v_forces_a_charwise_w_motion_linewise() {
+        let mut buf = VecBuffer::from_text("abc def\nghi");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('V'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('w'));
+        assert_eq!(buf.text(), "ghi");
+    }
+
+    #[test]
+    fn ctrl_v_forces_a_j_motion_blockwise() {
+        let mut buf = VecBuffer::from_text("abcde\nfghij");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 1));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), ctrl_mods());
+        engine.handle_key(&mut buf, &ctx, Key::Char('j'));
+        assert_eq!(buf.text(), "acde\nfhij");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 1));
+        assert_eq!(engine.mode(), crate::engine::Mode::Normal);
+    }
+
+    #[test]
+    fn d_underscore_is_linewise_count_minus_one() {
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('2'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('_'));
+        assert_eq!(buf.text(), "c\nd");
+    }
+
+    #[test]
+    fn d_minus_is_linewise_upward() {
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(2, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('-'));
+        assert_eq!(buf.text(), "a\nd");
+    }
+
+    #[test]
+    fn d_plus_is_linewise_downward() {
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('+'));
+        assert_eq!(buf.text(), "c\nd");
+    }
+
+    #[test]
+    fn d_capital_m_is_linewise_to_the_middle_visible_line() {
+        let lines: Vec<String> = (1..=60).map(|n| format!("L{n}")).collect();
+        let mut buf = VecBuffer::from_text(&lines.join("\n"));
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('M'));
+        assert_eq!(buf.text().lines().next(), Some("L12"));
+    }
 
     #[derive(Default)]
     struct SpyStore {
@@ -1390,6 +1830,7 @@ mod tests {
             op,
             count: None,
             register: None,
+            force: None,
         }
     }
 
@@ -1428,14 +1869,13 @@ mod tests {
         };
         let mut reg = SpyStore::default();
         let mut engine = VimEngine::new();
-        let effects = apply_word_forward(
+        let effects = handle_operator_motion(
             &mut engine,
             &mut buf,
             &HostContext::default(),
             &mut reg,
             pending(Op::Delete),
-            1,
-            false,
+            Key::Char('w'),
         );
         assert_eq!(buf.inner.text(), "bar");
         assert_eq!(effects[0], Effect::UndoGroupBegin);
@@ -1588,6 +2028,7 @@ mod tests {
                 op: Op::Delete,
                 count: None,
                 register: Some('a'),
+                force: None,
             },
             1,
         );
@@ -1693,6 +2134,7 @@ mod tests {
                 op: Op::Delete,
                 count: Some(2),
                 register: None,
+                force: None,
             },
             Key::Char('H'),
         );
@@ -1719,6 +2161,7 @@ mod tests {
                 op: Op::Delete,
                 count: Some(2),
                 register: None,
+                force: None,
             },
             Key::Char('L'),
         );
@@ -1747,6 +2190,7 @@ mod tests {
                 op: Op::Delete,
                 count: Some(2),
                 register: None,
+                force: None,
             },
             Key::Char('%'),
         );

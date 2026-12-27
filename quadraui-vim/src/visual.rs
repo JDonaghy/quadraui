@@ -45,7 +45,7 @@ use quadraui_text::{
 use crate::engine::{HostContext, Mode, VimEngine, VisualKind};
 use crate::insert;
 use crate::motion::{self, FindKind, CURSWANT_EOL};
-use crate::operator::{self, Op};
+use crate::operator::{self, Continuation, Landing, MotionUse, Op, Resolved};
 use crate::operator_case;
 use crate::operator_change;
 use crate::operator_shift_join;
@@ -216,6 +216,18 @@ fn exit_for_operator(engine: &mut VimEngine) {
         engine.last_visual_kind = Some(kind);
     }
     engine.mode = Mode::Normal;
+}
+
+/// [`exit_for_operator`] for [`block_operator`], which also serves a
+/// forced `d<C-v>{motion}` (`:h o_CTRL-V`): that selection was never one
+/// the user made, so it leaves `gv`'s marks and kind alone (`record`
+/// false) and only changes mode.
+fn exit_block(engine: &mut VimEngine, record: bool) {
+    if record {
+        exit_for_operator(engine);
+    } else {
+        engine.mode = Mode::Normal;
+    }
 }
 
 fn record_visual_marks(engine: &mut VimEngine) {
@@ -564,7 +576,7 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
                 engine.last_find = Some((kind, target));
                 let pos = engine.primary_pos();
                 if let Some(to) = motion::find_char(buf, pos, kind, target, count, false) {
-                    engine.move_to(to);
+                    return move_head(engine, ctx, pos, operator::find_motion(to, kind));
                 }
             }
             return Vec::new();
@@ -704,106 +716,43 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         return Vec::new();
     }
 
+    // Motions: the same table operator-pending resolves through, moving
+    // the selection's `head`.
+    if let Some(c) = motion_char(&key) {
+        let counts = operator::Counts {
+            op: None,
+            motion: explicit_count,
+        };
+        match operator::resolve_key(engine, buf, ctx, c, counts, MotionUse::Cursor) {
+            Resolved::Motion(m) => return move_head(engine, ctx, pos, m),
+            Resolved::Failed(effects) => return effects,
+            Resolved::Wait(Continuation::Find(kind)) => {
+                engine.visual_pending = Pending::Find(kind, count);
+                return Vec::new();
+            }
+            Resolved::Wait(Continuation::G) => {
+                engine.visual_pending = Pending::G(explicit_count);
+                return Vec::new();
+            }
+            Resolved::Wait(Continuation::Mark(exact)) => {
+                engine.visual_pending = Pending::JumpMark(exact);
+                return Vec::new();
+            }
+            Resolved::Wait(Continuation::Search(forward)) => {
+                engine.pending_search = Some(crate::search::PendingSearch::new(forward, count));
+                return Vec::new();
+            }
+            Resolved::Unknown => {}
+        }
+    }
+
     match key {
         Key::Char('v') => return enter(engine, buf, VisualKind::Char),
         Key::Char('V') => return enter(engine, buf, VisualKind::Line),
 
-        // Motions — identical dispatch to Normal mode's own, landing
-        // through the same `pub(crate)` engine methods.
-        //
-        // `h`/`l` alone leave `curswant` untouched rather than resetting
-        // it through `move_to`: `:h v_$`'s sticky `$` survives a same-line
-        // `h`/`l` in real Vim (`v$hd` still deletes the *whole* line, not
-        // just up to where `h` left the head) — only a motion that lands
-        // on a genuinely different target column ends it.
-        Key::Char('h') | Key::Named(NamedKey::Backspace) | Key::Named(NamedKey::Left) => {
-            engine.set_primary_cursor(motion::left(buf, ctx, pos, count, "h"))
-        }
-        Key::Char('l') | Key::Char(' ') | Key::Named(NamedKey::Right) => {
-            engine.set_primary_cursor(motion::right(buf, ctx, pos, count, "l"))
-        }
-        Key::Char('j') | Key::Named(NamedKey::Down) => engine.move_v(buf, ctx, count, true),
-        Key::Char('k') | Key::Named(NamedKey::Up) => engine.move_v(buf, ctx, count, false),
-        Key::Char(c @ ('w' | 'W')) => {
-            let to = motion::word_forward(buf, ctx, pos, count, c == 'W');
-            engine.move_to_or_fail(pos, to);
-        }
-        Key::Char(c @ ('b' | 'B')) => {
-            let to = motion::word_backward(buf, ctx, pos, count, c == 'B');
-            engine.move_to_or_fail(pos, to);
-        }
-        Key::Char(c @ ('e' | 'E')) => {
-            let to = motion::word_end(buf, ctx, pos, count, c == 'E');
-            engine.move_to_or_fail(pos, to);
-        }
-        Key::Char('0') | Key::Named(NamedKey::Home) => engine.move_to(Pos::new(pos.line, 0)),
-        Key::Char('^') => engine.move_to(motion::first_non_blank(buf, pos.line)),
-        Key::Char('$') | Key::Named(NamedKey::End) => match motion::line_end(buf, pos, count) {
-            Some(to) => {
-                engine.set_primary_cursor(to);
-                engine.curswant = Some(CURSWANT_EOL);
-            }
-            // Vim's own bell-on-failure, read back by `crate::macros::play`
-            // to abort a macro right here.
-            None => engine.command_failed = true,
-        },
-        Key::Char('|') => {
-            engine.set_primary_cursor(motion::column(buf, ctx, pos, count));
-            engine.curswant = Some(count - 1);
-        }
-        Key::Char(c @ ('f' | 'F' | 't' | 'T')) => {
-            if let Some(kind) = FindKind::from_key(c) {
-                engine.visual_pending = Pending::Find(kind, count);
-            }
-        }
-        Key::Char(c @ (';' | ',')) => {
-            if let Some((kind, target)) = engine.last_find {
-                let kind = if c == ',' { kind.reversed() } else { kind };
-                match motion::find_char(buf, pos, kind, target, count, true) {
-                    Some(to) => engine.move_to(to),
-                    None => engine.command_failed = true,
-                }
-            }
-        }
-        Key::Char('%') => match motion::match_pair(buf, pos) {
-            Some(to) => engine.move_to(to),
-            None => engine.command_failed = true,
-        },
-        Key::Char(c @ ('(' | ')')) => match motion::sentence(buf, pos, count, c == ')') {
-            Some(to) => engine.move_to(to),
-            None => engine.command_failed = true,
-        },
-        Key::Char(c @ ('{' | '}')) => match motion::paragraph(buf, pos, count, c == '}') {
-            Some(to) => engine.move_to(operator::clamp_cursor_col(buf, to)),
-            None => engine.command_failed = true,
-        },
-        Key::Char('G') => {
-            let want = engine.curswant(buf, ctx);
-            let to = motion::goto_line(buf, ctx, explicit_count, true, want);
-            engine.line_jump_to(ctx, to, want);
-        }
-        Key::Char('H') => engine.motion_h(buf, ctx, count),
-        Key::Char('M') => engine.motion_m(buf, ctx),
-        Key::Char('L') => engine.motion_l(buf, ctx, count),
-        Key::Char('_') => engine.move_to_line_start(buf, pos, count - 1, true),
-        Key::Char('+') | Key::Named(NamedKey::Enter) => {
-            engine.move_to_line_start(buf, pos, count, true)
-        }
-        Key::Char('-') => engine.move_to_line_start(buf, pos, count, false),
-        Key::Char('`') => engine.visual_pending = Pending::JumpMark(true),
-        Key::Char('\'') => engine.visual_pending = Pending::JumpMark(false),
-        Key::Char(c @ ('/' | '?')) => {
-            engine.pending_search = Some(crate::search::PendingSearch::new(c == '/', count));
-        }
-        Key::Char(c @ ('n' | 'N')) => {
-            let forward = (c == 'n') == engine.last_search_forward;
-            return crate::search::step(engine, buf, ctx, forward, count);
-        }
         Key::Char(c @ ('*' | '#')) => {
             return crate::search::search_word_under_cursor(engine, buf, ctx, c == '*', true, count)
         }
-        Key::Char('g') => engine.visual_pending = Pending::G(explicit_count),
-
         // Text objects.
         Key::Char('i') => engine.visual_pending = Pending::TextObj(false, count),
         Key::Char('a') => engine.visual_pending = Pending::TextObj(true, count),
@@ -869,6 +818,56 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
     Vec::new()
 }
 
+/// The motion-table key a Visual-mode keypress names, its named-key
+/// aliases (`<Left>`, `<BS>`, `<Home>`, `<CR>`, …) folded onto the letter
+/// they stand for.
+fn motion_char(key: &Key) -> Option<char> {
+    match key {
+        Key::Char(' ') | Key::Named(NamedKey::Right) => Some('l'),
+        Key::Char(c) => Some(*c),
+        Key::Named(NamedKey::Backspace) | Key::Named(NamedKey::Left) => Some('h'),
+        Key::Named(NamedKey::Down) => Some('j'),
+        Key::Named(NamedKey::Up) => Some('k'),
+        Key::Named(NamedKey::Home) => Some('0'),
+        Key::Named(NamedKey::End) => Some('$'),
+        Key::Named(NamedKey::Enter) => Some('+'),
+        _ => None,
+    }
+}
+
+/// Moves the selection's `head` onto a resolved motion from `from`, with
+/// that motion's own `curswant`/jump-list side effect ([`Landing`]).
+fn move_head(
+    engine: &mut VimEngine,
+    ctx: &HostContext,
+    from: Pos,
+    m: operator::Motion,
+) -> Vec<Effect> {
+    match m.landing {
+        Landing::Reset => engine.move_to(m.to),
+        Landing::Keep => engine.set_primary_cursor(m.to),
+        Landing::Eol => {
+            engine.set_primary_cursor(m.to);
+            engine.curswant = Some(CURSWANT_EOL);
+        }
+        Landing::Want(col) => {
+            engine.set_primary_cursor(m.to);
+            engine.curswant = Some(col);
+        }
+        Landing::LineJump { want, record } => {
+            if record {
+                engine.record_jump(from, m.to.line);
+            }
+            engine.line_jump_to(ctx, m.to, want);
+        }
+        Landing::Jump => {
+            engine.record_jump(from, m.to.line);
+            engine.move_to(m.to);
+        }
+    }
+    m.effects
+}
+
 /// The key after a Visual-mode `g` prefix.
 fn handle_g_key<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
@@ -894,20 +893,24 @@ fn handle_g_key<B: TextBuffer, R: RegisterStore>(
     if (mods.alt || mods.cmd) && !crate::engine::is_composed_text(&key, mods) {
         return Vec::new();
     }
+    if let Key::Char(c) = key {
+        let counts = operator::Counts {
+            op: None,
+            motion: count,
+        };
+        match operator::resolve_g_key(engine, buf, ctx, c, counts) {
+            Resolved::Motion(m) => return move_head(engine, ctx, pos, m),
+            Resolved::Failed(effects) => return effects,
+            Resolved::Wait(_) | Resolved::Unknown => {}
+        }
+    }
     match key {
-        Key::Char('g') => {
-            let want = engine.curswant(buf, ctx);
-            let to = motion::goto_line(buf, ctx, count, false, want);
-            engine.line_jump_to(ctx, to, want);
+        // `:h gn`: Visual `gn`/`gN` extends the selection to the end (or,
+        // `gN`, the start) of the next match.
+        Key::Char(c @ ('n' | 'N')) => {
+            let forward = (c == 'n') == engine.last_search_forward;
+            return crate::search::gn_extend(engine, buf, ctx, forward, count.unwrap_or(1));
         }
-        Key::Char(c @ ('e' | 'E')) => {
-            let to = motion::word_end_backward(buf, ctx, pos, 1, c == 'E');
-            engine.move_to_or_fail(pos, to);
-        }
-        Key::Char('_') => match motion::last_non_blank(buf, pos, 1) {
-            Some(to) => engine.move_to(to),
-            None => engine.command_failed = true,
-        },
         Key::Char('~') => return apply_charwise_op(engine, buf, ctx, reg, Op::CaseToggle, None, 1),
         Key::Char('u') => return apply_charwise_op(engine, buf, ctx, reg, Op::CaseLower, None, 1),
         Key::Char('U') => return apply_charwise_op(engine, buf, ctx, reg, Op::CaseUpper, None, 1),
@@ -1052,7 +1055,7 @@ fn apply_charwise_op<B: TextBuffer, R: RegisterStore>(
         _ => return Vec::new(),
     };
     if kind == VisualKind::Block {
-        return block_operator(engine, buf, ctx, reg, op, register);
+        return block_operator(engine, buf, ctx, reg, op, register, true);
     }
     if matches!(op, Op::ShiftLeft | Op::ShiftRight) {
         // `:h v_<`: a count before Visual's own `<`/`>` means this many
@@ -1075,6 +1078,7 @@ fn apply_charwise_op<B: TextBuffer, R: RegisterStore>(
         op,
         count: None,
         register,
+        force: None,
     };
     if kind == VisualKind::Line {
         if op == Op::Change {
@@ -1115,6 +1119,7 @@ fn apply_forced_linewise<B: TextBuffer, R: RegisterStore>(
         op,
         count: None,
         register,
+        force: None,
     };
     operator::apply_linewise(engine, buf, ctx, reg, pending, start, end)
 }
@@ -1537,24 +1542,26 @@ pub(crate) fn replay_block_insert<B: TextBuffer>(
 // Block operators: `d`/`x`/`y`/`c`/`s`/`r`/`~`/`u`/`U`/`<`/`>`/`=`.
 // ---------------------------------------------------------------------
 
-fn block_operator<B: TextBuffer, R: RegisterStore>(
+pub(crate) fn block_operator<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
     reg: &mut R,
     op: Op,
     register: Option<char>,
+    record: bool,
 ) -> Vec<Effect> {
     match op {
         Op::HostIndent => {
             // `=` is host-owned reindentation, always linewise — a column
             // doesn't mean anything to a syntax-aware indenter.
             let (top, bottom, _, _) = block_bounds(buf, ctx, engine);
-            exit_for_operator(engine);
+            exit_block(engine, record);
             let pending = operator::Pending {
                 op,
                 count: None,
                 register,
+                force: None,
             };
             return operator::apply_linewise(engine, buf, ctx, reg, pending, top, bottom);
         }
@@ -1566,7 +1573,7 @@ fn block_operator<B: TextBuffer, R: RegisterStore>(
             // starting there, stopping at the first non-blank.
             let (top, _, left, _) = block_bounds(buf, ctx, engine);
             let rows = block_left_cols(buf, ctx, engine);
-            exit_for_operator(engine);
+            exit_block(engine, record);
             let mut effects = vec![Effect::UndoGroupBegin];
             if op == Op::ShiftRight {
                 indent_block(buf, ctx, &rows);
@@ -1583,7 +1590,7 @@ fn block_operator<B: TextBuffer, R: RegisterStore>(
 
     let rows = block_rows(buf, ctx, engine);
     let (top, _, left, _) = block_bounds(buf, ctx, engine);
-    exit_for_operator(engine);
+    exit_block(engine, record);
     let mut text = String::new();
     for (i, (line, l, r)) in rows.iter().enumerate() {
         if i > 0 {

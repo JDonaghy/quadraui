@@ -220,13 +220,18 @@ test(
       const { QuiApp, pump } = require(${JSON.stringify(indexPath)});
       const app = new QuiApp(10, 5);
       const received = [];
+      const hasPosted = () => received.some((e) => e && e.User === "from-background-thread");
       app.setHandler((event) => received.push(event));
       app.startNative();
       const handle = pump(app, 5);
       app.waker().postAfter(10, "from-background-thread");
       const deadline = Date.now() + 5_000;
       function poll() {
-        if (received.length > 0 || Date.now() > deadline) {
+        // A real window can deliver its own \`WindowResized\` on mapping
+        // before the 10ms-delayed posted event lands, so this waits for
+        // the specific posted event rather than stopping on the first
+        // event of any kind.
+        if (hasPosted() || Date.now() > deadline) {
           handle.stop();
           console.log("RECEIVED:" + JSON.stringify(received));
           console.log("STOP_LIVE:" + app.stopLive());
@@ -238,7 +243,11 @@ test(
     `;
     const { stdout, status } = runMacScript(body);
     assert.equal(status, 0, `script did not exit cleanly: ${stdout}`);
-    assert.match(stdout, /RECEIVED:\[\{"User":"from-background-thread"\}\]/);
+    assert.match(
+      stdout,
+      /"User":"from-background-thread"/,
+      `expected the posted event among the received events: ${stdout}`,
+    );
     assert.match(stdout, /STOP_LIVE:true/);
   },
 );

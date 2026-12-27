@@ -666,32 +666,12 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("ins", "ins:C-Left in macro"),
     // ---------------------------------------------------------------
     // `op`/`reg`: everything beyond this issue's `d`/`y`/`c`/text-object
-    // (+ `x`/`X`/`D`/`Y`) and `p`/`P`/`gp`/`gP` — Ctrl-A/Ctrl-X, the
-    // ex/search/mark motions as operator targets, `v`/`V`/`Ctrl-V` forcing a
-    // pending operator's motion type, and the expression/command/search
-    // registers. Each is its own later issue (#3493 `Ctrl-A`/`Ctrl-X`);
-    // none is `d`/`y`/`c`/`p`/`P` or a text object itself.
+    // (+ `x`/`X`/`D`/`Y`) and `p`/`P`/`gp`/`gP` — Ctrl-A/Ctrl-X and the
+    // expression/command/search registers. Each is its own later issue
+    // (#3493 `Ctrl-A`/`Ctrl-X`); none is `d`/`y`/`c`/`p`/`P` or a text
+    // object itself.
     // ---------------------------------------------------------------
 
-    // Mark motions (`` ` ``, `'`) as an operator's target — a different
-    // motion family from the search motions (`/`, `?`, `n`, `N`) this
-    // crate's operator-pending grammar now also composes with.
-    ("op", "op:d'a"),
-    ("op", "op:d`a"),
-    // `;`/`,` repeating the last `f`/`F`/`t`/`T` as an operator's own motion
-    // (rather than as a plain cursor move) — not part of this issue's
-    // `f`/`F`/`t`/`T` operator support.
-    ("op", "op:d;"),
-    ("op", "op:d,"),
-    // Visual mode (`v`/`V`/`Ctrl-V`) — including forcing a pending
-    // operator's motion type onto a different kind (`:h o_v`) and a
-    // blockwise register's own put — not part of this issue.
-    ("op", "op:dvj charwise force"),
-    ("op", "op:dVw linewise force"),
-    ("op", "op:dVj linewise force"),
-    ("op", "op:dve exclusive force"),
-    ("op", "op:dv$"),
-    ("op", "op:d<C-v>j blockwise force"),
     // `]p`/`[p` (indent-adjusted put) — a different feature from plain
     // `p`/`P`.
     ("op", "op:]p"),
@@ -797,17 +777,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `marks::TrackedBuffer` to see; `` `[ ``/`` `] `` only update from an
     // edit-producing command (a put, an operator, …) here.
     ("mark", "mark:`] after yank"),
-    // `d'a`/`` c`a `` — marks aren't an operator's motion target yet, same
-    // gap as `op:d'a`/`` op:d`a `` already on the `op` list. `y'a`/
-    // `` y`a `` aren't listed: an operator-pending `` ` ``/`'` with no
-    // mark-motion support cancels the whole `{op}{mark-char}{name}` chord
-    // rather than leaving `{name}` to run as a fresh command, and for a
-    // yank — which never edits — that cancellation is indistinguishable
-    // from a real mark-motion yank whenever the cursor doesn't move,
-    // which both `mark:y'a cursor`'s and `` op:y`a cursor ``'s starting
-    // position satisfies.
-    ("mark", "mark:d'a linewise"),
-    ("mark", "mark:c`a"),
     // `:s` — this crate has no command line yet, same gap as every
     // `ins:C-o :s`-style fixture already on the `ins` list.
     ("mark", "mark:`[ `] after :s"),
@@ -832,19 +801,17 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `* then :s//` / `/ then :s//` — `:s` itself, same gap as above.
     ("search", "search:* then :s//"),
     ("search", "search:/ then :s//"),
-    // `gn`/`gN` (select the next/previous search match as a Visual
-    // selection or an operator's own text object, `:h gn`) and `gd` (jump
-    // to the identifier's local declaration, `:h gd`) — different
-    // primitives from the plain `/`/`?`/`n`/`N`/`*`/`#`/`g*`/`g#` motions
-    // and operator-composed search this issue covers; `gn`/`gN` also need
-    // Visual mode for their selecting half, same gap as the
-    // `op:p charwise multiline`/`op:dvj charwise force`/… group.
+    // `gd` (jump to the identifier's local declaration, `:h gd`) — a
+    // different primitive from `gn`/`gN` and the plain
+    // `/`/`?`/`n`/`N`/`*`/`#`/`g*`/`g#` motions this issue covers; needs a
+    // host-side notion of "declaration" this crate has none of.
     ("search", "search:gd"),
-    ("search", "search:gn selects"),
-    ("search", "search:cgn ."),
-    ("search", "search:dgn"),
-    ("search", "search:gN"),
-    ("search", "search:gn wraps when wrapscan on"),
+    // `:set nowrapscan<CR>` embedded in `keys` — same no-command-line gap
+    // as `search:ic` above; the option never actually changes, so `gn`
+    // runs against `ctx.wrapscan`'s own default (`true`) and wraps instead
+    // of stopping with "no match" the way real Neovim's actually-applied
+    // `nowrapscan` does.
+    ("search", "search:gn respects nowrapscan"),
     // ---------------------------------------------------------------
     // `scroll`: scroll and screen motions (this issue's own area). Every
     // failure here falls into a gap this crate already deviates on
@@ -853,9 +820,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `zt`/`zz`/`zb` list.
     // ---------------------------------------------------------------
 
-    // `dM` — `M` as an operator's own motion needs `operator.rs`'s `Op`/
-    // `apply_linewise` to know about it, unlike `dH`/`dL`, which do.
-    ("scroll", "scroll:dM"),
     // `'scrolloff'` — not a `HostContext` option this issue adds, and
     // `:set so=5` never runs anyway (no ex layer; see every `:`-embedded
     // `ins:C-o :s`-style fixture above).
@@ -2288,5 +2252,189 @@ mod undo_cursor_stack_tests {
         run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
         assert_eq!(buf.text(), "xyz\nsecond", "`u` reaches `x`'s own change");
         assert_eq!(engine.selections().primary().head, start);
+    }
+}
+
+// ---------------------------------------------------------------------
+// `:h o_v` forcing over every motion the motion table resolves, `d<C-v>`
+// leaving `gv` alone, and Visual-mode `gn` — hand-written cases with no
+// vendored-corpus counterpart, each run through the same `run_fixture`
+// the corpus uses.
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod forced_motion_tests {
+    use super::*;
+
+    fn pos(line: usize, col: usize) -> PosSpec {
+        PosSpec { line, col }
+    }
+
+    fn check(
+        lines: &[&str],
+        start: (usize, usize),
+        keys: &str,
+        want_lines: &[&str],
+        mode: &str,
+        want_sel: ((usize, usize), (usize, usize)),
+    ) {
+        let fixture = Fixture {
+            label: format!("forced:{keys}"),
+            lines: lines.iter().map(|l| l.to_string()).collect(),
+            keys: keys.to_string(),
+            setup: String::new(),
+            selections: vec![SelectionSpec {
+                anchor: pos(start.0, start.1),
+                head: pos(start.0, start.1),
+            }],
+            expect: Expect {
+                lines: want_lines.iter().map(|l| l.to_string()).collect(),
+                selections: vec![SelectionSpec {
+                    anchor: pos(want_sel.0 .0, want_sel.0 .1),
+                    head: pos(want_sel.1 .0, want_sel.1 .1),
+                }],
+                mode: mode.to_string(),
+                regs: BTreeMap::new(),
+                scroll_top: None,
+                effects: None,
+            },
+        };
+        assert_eq!(run_fixture(&fixture), Ok(()), "keys {keys:?}");
+    }
+
+    fn normal(
+        lines: &[&str],
+        start: (usize, usize),
+        keys: &str,
+        want_lines: &[&str],
+        cursor: (usize, usize),
+    ) {
+        check(lines, start, keys, want_lines, "normal", (cursor, cursor));
+    }
+
+    #[test]
+    fn dv_capital_g_deletes_charwise_exclusive_to_the_landing() {
+        normal(&["abcd", "efgh", " ijk"], (0, 1), "dvG", &["aijk"], (0, 1));
+    }
+
+    #[test]
+    fn dv_close_brace_is_inclusive_of_the_blank_line() {
+        normal(
+            &["abc", "def", "", "ghi"],
+            (0, 1),
+            "dv}",
+            &["a", "ghi"],
+            (0, 0),
+        );
+    }
+
+    #[test]
+    fn dv_open_brace_includes_the_cursor_character() {
+        normal(
+            &["abc", "", "def", "ghi"],
+            (3, 1),
+            "dv{",
+            &["abc", "i"],
+            (1, 0),
+        );
+    }
+
+    #[test]
+    fn d_capital_v_find_deletes_the_whole_line() {
+        // A linewise delete keeps the display column (`'nostartofline'`).
+        normal(&["abc def", "ghi"], (0, 1), "dVfd", &["ghi"], (0, 1));
+    }
+
+    #[test]
+    fn dv_percent_is_exclusive_of_the_matching_bracket() {
+        normal(&["(ab) x"], (0, 0), "dv%", &[") x"], (0, 0));
+    }
+
+    #[test]
+    fn dvn_is_inclusive_of_the_match_start() {
+        normal(
+            &["a foo b foo"],
+            (0, 0),
+            "/foo<CR>0dvn",
+            &["oo b foo"],
+            (0, 0),
+        );
+    }
+
+    #[test]
+    fn dv_apostrophe_mark_is_charwise_to_the_marks_first_non_blank() {
+        normal(
+            &["abc", "  def", "ghi"],
+            (0, 1),
+            "jmakdv'a",
+            &["adef", "ghi"],
+            (0, 1),
+        );
+    }
+
+    #[test]
+    fn dv_search_is_inclusive_of_the_match_start() {
+        normal(&["a foo b"], (0, 0), "dv/foo<CR>", &["oo b"], (0, 0));
+    }
+
+    #[test]
+    fn operator_over_n_sets_the_pcmark_at_the_motions_own_start() {
+        // `/foo<CR>` already sets `''` to (0, 0); `j` then moves the cursor
+        // without touching it. `yn`'s own jump (line 2 to line 3) must
+        // overwrite `''` to line 2 — where `yn` started — not leave it at
+        // the stale (0, 0) from the search (`:h jumplist`, `nv_next`).
+        normal(
+            &["foo", "foo", "foo", "foo"],
+            (0, 0),
+            "/foo<CR>jyn''",
+            &["foo", "foo", "foo", "foo"],
+            (2, 0),
+        );
+    }
+
+    #[test]
+    fn d_ctrl_v_j_leaves_gv_on_the_last_real_selection() {
+        check(
+            &["abcd", "efgh", "ijkl"],
+            (2, 0),
+            "vl<Esc>gg0ld<C-v>jgv",
+            &["acd", "egh", "ijkl"],
+            "visual",
+            ((2, 0), (2, 1)),
+        );
+    }
+
+    #[test]
+    fn d_ctrl_v_j_with_no_earlier_selection_leaves_gv_with_nothing() {
+        normal(
+            &["abcd", "efgh", "ijkl"],
+            (0, 1),
+            "d<C-v>jgv",
+            &["acd", "egh", "ijkl"],
+            (0, 1),
+        );
+    }
+
+    #[test]
+    fn visual_gn_extends_the_selection_to_the_end_of_the_next_match() {
+        check(
+            &["xx foo bar foo"],
+            (0, 0),
+            "/foo<CR>0vgn",
+            &["xx foo bar foo"],
+            "visual",
+            ((0, 0), (0, 5)),
+        );
+    }
+
+    #[test]
+    fn visual_gn_then_d_deletes_through_the_match() {
+        normal(
+            &["xx foo bar foo"],
+            (0, 0),
+            "/foo<CR>0vgnd",
+            &[" bar foo"],
+            (0, 0),
+        );
     }
 }
