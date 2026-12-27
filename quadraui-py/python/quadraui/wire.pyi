@@ -3694,7 +3694,7 @@ class _UiEventDict(TypedDict):
     CharTyped: NotRequired[str]  # An IME **committed** the composed text for one character.
     CompositionUpdated: NotRequired[_UiEventCompositionUpdated]  # The in-progress composition's preedit text changed.
     CompositionCommitted: NotRequired[str]  # The composition finished and produced text.
-    MouseDown: NotRequired[_UiEventMouseDown]
+    MouseDown: NotRequired[_UiEventMouseDown]  # `widget` is the painted leaf the press landed on (`None` over empty space), filled in by hit-testing before dispatch.
     MouseUp: NotRequired[_UiEventMouseUp]
     MouseMoved: NotRequired[_UiEventMouseMoved]
     MouseEntered: NotRequired[_UiEventMouseEntered]  # Optional capability — hover state is a real, likely-future desktop need (tooltip auto-show, hover highlighting) that has no substitute mechanism.

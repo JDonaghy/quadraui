@@ -7486,7 +7486,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `CharTyped` | `string` | An IME **committed** the composed text for one character. |
 | `CompositionUpdated` | `_UiEventCompositionUpdated` | The in-progress composition's preedit text changed. |
 | `CompositionCommitted` | `string` | The composition finished and produced text. |
-| `MouseDown` | `_UiEventMouseDown` |  |
+| `MouseDown` | `_UiEventMouseDown` | `widget` is the painted leaf the press landed on (`None` over empty space), filled in by hit-testing before dispatch. |
 | `MouseUp` | `_UiEventMouseUp` |  |
 | `MouseMoved` | `_UiEventMouseMoved` |  |
 | `MouseEntered` | `_UiEventMouseEntered` | Optional capability — hover state is a real, likely-future desktop need (tooltip auto-show, hover highlighting) that has no substitute mechanism. |
