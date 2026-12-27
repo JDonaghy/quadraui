@@ -11,11 +11,11 @@
 
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{
-    AppLogic, Backend, EmptyBody, FieldKind, Form, FormEvent, FormField, FrameTree, InlineInput,
-    MsvAxis, MultiSectionView, MultiSectionViewEvent, NamedKey, Point, Reaction, Rect,
-    ScreenLayout, ScrollDelta, ScrollMode, Section, SectionAux, SectionBody, SectionHeader,
-    SectionSize, SelectionMode, StyledText, Surface, TreeEvent, TreeRow, TreeView, UiEvent,
-    WidgetId,
+    AppLogic, Backend, Column, ColumnAlign, ColumnWidth, DataRow, DataTable, DataTableEvent,
+    Decoration, EmptyBody, FieldKind, Form, FormEvent, FormField, FrameTree, InlineInput, MsvAxis,
+    MultiSectionView, MultiSectionViewEvent, NamedKey, Point, Reaction, Rect, ScreenLayout,
+    ScrollDelta, ScrollMode, Section, SectionAux, SectionBody, SectionHeader, SectionSize,
+    SelectionMode, StyledText, Surface, TreeEvent, TreeRow, TreeView, UiEvent, WidgetId,
 };
 
 const COLS: u16 = 40;
@@ -271,7 +271,7 @@ fn driver() -> TuiDriver<SidebarApp> {
     TuiDriver::new(SidebarApp::new(), COLS, ROWS)
 }
 
-fn at(driver: &TuiDriver<SidebarApp>, needle: &str) -> (f32, f32) {
+fn at<A: AppLogic>(driver: &TuiDriver<A>, needle: &str) -> (f32, f32) {
     let b = driver
         .find_bounds(needle)
         .unwrap_or_else(|| panic!("{needle} on screen:\n{}", driver.screen()));
@@ -477,4 +477,215 @@ fn typing_into_the_search_input_reports_its_new_text() {
             text: "rs".into(),
         })
     );
+}
+
+// ── A `Table` body: `SectionBody::Table` ────────────────────────────────
+
+const TABLE_AREA: Rect = Rect::new(2.0, 1.0, 30.0, 10.0);
+
+fn table_id() -> WidgetId {
+    WidgetId::new("msv:results")
+}
+
+fn result_row(name: &str, size: &str) -> DataRow {
+    DataRow {
+        cells: vec![StyledText::plain(name), StyledText::plain(size)],
+        decoration: Decoration::default(),
+    }
+}
+
+/// One section, a sortable two-column, eight-row `DataTable` body, in a
+/// viewport too short to show every row -- exercises the shared gutter
+/// the same way the tree body's own overflow test does.
+fn table_view() -> MultiSectionView {
+    let table = DataTable {
+        id: table_id(),
+        columns: vec![
+            Column {
+                title: "Name".to_string(),
+                width: ColumnWidth::default(),
+                align: ColumnAlign::default(),
+            },
+            Column {
+                title: "Size".to_string(),
+                width: ColumnWidth::default(),
+                align: ColumnAlign::default(),
+            },
+        ],
+        rows: (0..20)
+            .map(|i| result_row(&format!("row{i:02}"), "1"))
+            .collect(),
+        selected_idx: None,
+        selection_mode: SelectionMode::Single,
+        selected_indices: Vec::new(),
+        scroll_offset: 0,
+        items_window: None,
+        scroll_px: None,
+        sort: None,
+        has_focus: false,
+        show_scrollbar: false,
+        min_total_width: None,
+        h_scroll: 0.0,
+        column_overrides: Vec::new(),
+        footer: None,
+        bordered: false,
+        striped: false,
+        glyphs: None,
+        row_height: None,
+        cell_padding_x: None,
+    };
+    MultiSectionView {
+        id: view_id(),
+        sections: vec![section(
+            "results",
+            "RESULTS",
+            SectionBody::Table(table),
+            SectionSize::EqualShare,
+        )],
+        active_section: None,
+        axis: MsvAxis::Vertical,
+        allow_resize: false,
+        allow_collapse: true,
+        scroll_mode: ScrollMode::PerSection,
+        has_focus: false,
+        panel_scroll: 0.0,
+    }
+}
+
+struct TableApp {
+    view: MultiSectionView,
+    events: Vec<MultiSectionViewEvent>,
+}
+
+impl TableApp {
+    fn new() -> Self {
+        Self {
+            view: table_view(),
+            events: Vec::new(),
+        }
+    }
+
+    fn table(&self) -> &DataTable {
+        match &self.view.sections[0].body {
+            SectionBody::Table(t) => t,
+            other => panic!("section 0 is a table, got {other:?}"),
+        }
+    }
+}
+
+impl AppLogic for TableApp {
+    type AreaId = ();
+
+    fn render(&self, backend: &mut dyn Backend, _area: ()) {
+        let mut frame = ScreenLayout::new();
+        frame.push(Surface::Widget {
+            rect: TABLE_AREA,
+            widget: Box::new(self.view.clone()),
+        });
+        frame.draw(backend);
+    }
+
+    fn frame_tree(&self, _area: ()) -> FrameTree {
+        let mut tree = FrameTree::new();
+        tree.push(self.view.id, TABLE_AREA, Box::new(self.view.clone()));
+        tree
+    }
+
+    fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+        if let UiEvent::MultiSectionView(id, event) = &event {
+            assert_eq!(*id, view_id());
+            if let MultiSectionViewEvent::Body(0, inner) = event {
+                if let UiEvent::DataTable(id, table_event) = inner.as_ref() {
+                    assert_eq!(*id, table_id());
+                    if let SectionBody::Table(t) = &mut self.view.sections[0].body {
+                        match table_event {
+                            DataTableEvent::RowSelected { idx } => t.selected_idx = Some(*idx),
+                            DataTableEvent::ScrollChanged { scroll_offset } => {
+                                t.scroll_offset = *scroll_offset;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let MultiSectionViewEvent::ScrollChanged {
+                section: Some(0),
+                offset,
+            } = event
+            {
+                if let SectionBody::Table(t) = &mut self.view.sections[0].body {
+                    t.scroll_offset = *offset as usize;
+                }
+            }
+            self.events.push(event.clone());
+        }
+        Reaction::Redraw
+    }
+}
+
+fn table_driver() -> TuiDriver<TableApp> {
+    TuiDriver::new(TableApp::new(), COLS, ROWS)
+}
+
+#[test]
+fn a_table_body_paints_its_header_and_rows_inside_the_view() {
+    let d = table_driver();
+    assert!(d.screen_contains("RESULTS"), "{}", d.screen());
+    assert!(d.screen_contains("Name"), "{}", d.screen());
+    assert!(d.screen_contains("row00"), "{}", d.screen());
+    assert!(
+        !d.screen_contains("row19"),
+        "the gutter's viewport is too short for every row:\n{}",
+        d.screen()
+    );
+}
+
+#[test]
+fn the_section_gutter_is_the_only_scrollbar_beside_an_overflowing_table() {
+    let d = table_driver();
+    let gutter_x = (TABLE_AREA.x + TABLE_AREA.width - 1.0) as u16;
+    let thumb_and_track: Vec<char> = (2..8)
+        .map(|dy| d.styled_row(TABLE_AREA.y as u16 + dy)[gutter_x as usize].0)
+        .collect();
+    assert!(
+        thumb_and_track.iter().all(|c| matches!(c, '█' | '░')),
+        "the gutter column holds the section scrollbar: {thumb_and_track:?}\n{}",
+        d.screen()
+    );
+}
+
+#[test]
+fn a_click_on_a_table_row_routes_through_the_data_table_widget() {
+    let mut d = table_driver();
+    let (x, y) = at(&d, "row02");
+    d.click(x, y);
+
+    assert!(
+        d.app().events.iter().any(|e| matches!(
+            e,
+            MultiSectionViewEvent::Body(0, inner)
+                if matches!(
+                    inner.as_ref(),
+                    UiEvent::DataTable(id, DataTableEvent::RowSelected { idx: 2 })
+                        if *id == table_id()
+                )
+        )),
+        "the table reports the click under its own id: {:?}",
+        d.app().events
+    );
+    assert_eq!(d.app().table().selected_idx, Some(2));
+}
+
+#[test]
+fn the_wheel_over_the_table_scrolls_it_through_the_table_widget() {
+    let mut d = table_driver();
+    let (x, y) = at(&d, "row01");
+    d.dispatch(UiEvent::Scroll {
+        widget: None,
+        delta: ScrollDelta::new(0.0, -1.0),
+        position: Point::new(x, y),
+    });
+
+    assert!(d.app().table().scroll_offset > 0, "{:?}", d.app().events);
+    assert!(!d.screen_contains("row00"), "{}", d.screen());
 }

@@ -44,6 +44,7 @@ import type {
   EditorSelection,
   EditorStyledSpan,
   FormSpacing,
+  HeaderAction as HeaderActionDescriptor,
   Icon,
   IconGridItem as IconGridItemDescriptor,
   ImageFit,
@@ -936,11 +937,22 @@ function nextSortAscending(sort: [number, SortDirection] | null, col: number): b
  * crushing a `Flex` column to its minimum; `hScroll` is the scroll
  * position along it.
  */
-export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], options: TableOptions = {}): Node {
+/**
+ * The `DataTable` wire object {@link Table}'s own `build` embeds under
+ * `data_table`, and {@link TableBody} embeds under `SectionBody::Table`'s
+ * `Table` tag for a `MultiSectionView` section -- the two places a
+ * `DataTable` descriptor is built from this module's typed options,
+ * sharing one field list rather than two copies of it.
+ */
+function dataTablePayload(
+  widgetId: string,
+  columns: ColumnDescriptor[],
+  rows: DataRowDescriptor[],
+  options: TableOptions,
+  wireSort: [number, SortDirection] | null,
+): Record<string, unknown> {
   const {
-    id = null,
     selected,
-    sort,
     hasFocus = false,
     striped,
     bordered,
@@ -956,42 +968,39 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     selectedIndices,
     scrollOffset,
     scrollPx,
-    onActivate,
-    onSelect,
-    onHeaderClick,
-    onSort,
-    onColumnResized,
-    onRowsRequested,
-    onSelection,
-    onContextMenu,
-    onClick,
-    onScroll,
   } = options;
+  const table: Record<string, unknown> = {
+    id: widgetId,
+    columns,
+    rows,
+    selection_mode: selectionMode,
+    has_focus: hasFocus,
+  };
+  if (selected !== undefined) table.selected_idx = selected;
+  if (selectedIndices !== undefined) table.selected_indices = selectedIndices;
+  if (wireSort !== null) table.sort = wireSort;
+  if (striped !== undefined) table.striped = striped;
+  if (bordered !== undefined) table.bordered = bordered;
+  if (showScrollbar !== undefined) table.show_scrollbar = showScrollbar;
+  if (minTotalWidth !== undefined) table.min_total_width = minTotalWidth;
+  if (hScroll !== undefined) table.h_scroll = hScroll;
+  if (rowHeight !== undefined) table.row_height = rowHeight;
+  if (cellPaddingX !== undefined) table.cell_padding_x = cellPaddingX;
+  if (columnOverrides !== undefined) table.column_overrides = columnOverrides;
+  if (footer !== undefined) table.footer = footer;
+  if (window !== undefined) table.items_window = window;
+  if (scrollOffset !== undefined) table.scroll_offset = scrollOffset;
+  if (scrollPx !== undefined) table.scroll_px = scrollPx;
+  return table;
+}
+
+export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], options: TableOptions = {}): Node {
+  const { id = null, sort, onActivate, onSelect, onHeaderClick, onSort, onColumnResized, onRowsRequested, onSelection, onContextMenu, onClick, onScroll } =
+    options;
   const wireSort = sortWire(sort);
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
-    const table: Record<string, unknown> = {
-      id: nodeId,
-      columns,
-      rows,
-      selection_mode: selectionMode,
-      has_focus: hasFocus,
-    };
-    if (selected !== undefined) table.selected_idx = selected;
-    if (selectedIndices !== undefined) table.selected_indices = selectedIndices;
-    if (wireSort !== null) table.sort = wireSort;
-    if (striped !== undefined) table.striped = striped;
-    if (bordered !== undefined) table.bordered = bordered;
-    if (showScrollbar !== undefined) table.show_scrollbar = showScrollbar;
-    if (minTotalWidth !== undefined) table.min_total_width = minTotalWidth;
-    if (hScroll !== undefined) table.h_scroll = hScroll;
-    if (rowHeight !== undefined) table.row_height = rowHeight;
-    if (cellPaddingX !== undefined) table.cell_padding_x = cellPaddingX;
-    if (columnOverrides !== undefined) table.column_overrides = columnOverrides;
-    if (footer !== undefined) table.footer = footer;
-    if (window !== undefined) table.items_window = window;
-    if (scrollOffset !== undefined) table.scroll_offset = scrollOffset;
-    if (scrollPx !== undefined) table.scroll_px = scrollPx;
+    const table = dataTablePayload(nodeId, columns, rows, options, wireSort);
     const wire: Record<string, unknown> = { id: nodeId, data_table: table };
     dragRoleWire(wire, options);
     return wire;
@@ -1018,6 +1027,228 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     ...dragRoleCallbacks(options),
   });
   return sized({ kind: "data_table", id, callbacks, children: {}, build }, options);
+}
+
+/**
+ * A `MultiSectionView` section body built by one of this module's body
+ * functions ({@link TableBody}, ...): the already-tagged `SectionBody`
+ * wire value (e.g. `{Table: {...}}`), plus the body widget's own id and
+ * `on*` callbacks, if it has any of its own. {@link MultiSectionView}
+ * collects `id`/`callbacks` into its own `extraCallbacks` (keyed by this
+ * body's id, not the view's), so a click or selection inside the body
+ * dispatches to this function's own option exactly like it would for a
+ * standalone {@link Table}/{@link Tree}/... node -- `_dispatch` recurses
+ * into the body's own `UiEvent` through `MultiSectionViewEvent::Body`
+ * before falling back to the view's own `onBodyEvent`. A plain object
+ * (already in `SectionBody` wire shape, e.g. `{Text: [...]}`) works too,
+ * for a body kind with no helper of its own yet; it just carries no
+ * callbacks.
+ */
+export interface MsvBody {
+  wire: Record<string, unknown>;
+  id?: string;
+  callbacks?: Record<string, AnyCallback>;
+}
+
+export type TableBodyOptions = Omit<TableOptions, keyof LayoutOptions | keyof DragRoleOptions> & { id: string };
+
+/**
+ * A `DataTable` section body for a `MultiSectionView`'s
+ * {@link MsvSectionOptions.body} -- the wire-level `SectionBody::Table` a
+ * section's `body` key carries, sized and scrolled by the view itself
+ * (collapse, the shared per-section scrollbar gutter) rather than this
+ * table's own chrome. Every option here is the same one {@link Table}
+ * documents; `id` is required (there is no tree position to derive an
+ * auto-id from, since a section's body is not its own `Node` in the
+ * tree) and every `on*` callback here fires exactly as it would for a
+ * standalone {@link Table}, routed by `MultiSectionView`'s own
+ * `extraCallbacks`.
+ */
+export function TableBody(columns: ColumnDescriptor[], rows: DataRowDescriptor[], options: TableBodyOptions): MsvBody {
+  const { id, sort, onActivate, onSelect, onHeaderClick, onSort, onColumnResized, onRowsRequested, onSelection, onContextMenu, onClick, onScroll } =
+    options;
+  const wireSort = sortWire(sort);
+  const headerClick =
+    onSort === undefined
+      ? onHeaderClick
+      : (col: number): void => {
+          onHeaderClick?.(col);
+          onSort(col, nextSortAscending(wireSort, col));
+        };
+  const callbacks = callbacksFrom({
+    on_activate: onActivate as AnyCallback | undefined,
+    on_select: onSelect as AnyCallback | undefined,
+    on_header_click: headerClick as AnyCallback | undefined,
+    on_column_resized: onColumnResized as AnyCallback | undefined,
+    on_rows_requested: onRowsRequested as AnyCallback | undefined,
+    on_selection: onSelection as AnyCallback | undefined,
+    on_context_menu: onContextMenu as AnyCallback | undefined,
+    on_click: onClick as AnyCallback | undefined,
+    on_scroll: onScroll as AnyCallback | undefined,
+  });
+  return { wire: { Table: dataTablePayload(id, columns, rows, options, wireSort) }, id, callbacks };
+}
+
+/**
+ * One `MultiSectionView` section: a header (`title`, optionally `icon`/
+ * `badge`/right-aligned `actions`) over a `body` -- an {@link MsvBody}
+ * from a body function ({@link TableBody}, ...) or an already-tagged
+ * `SectionBody` object for a kind with no helper of its own yet
+ * (`{Tree: {...}}`, `{Text: [...]}`, `{Empty: {...}}`, ...).
+ *
+ * `aux` is a raw, already-tagged `SectionAux` object (`{Input: {...}}`/
+ * `{Toolbar: [...]}`/`{Search: {...}}`/`{Custom: "widget:id"}`) rendered
+ * between the header and the body. `size` takes the same {@link SizeSpec}
+ * a `Column`/`Row` child does. `minSize`/`maxSize` clamp the resolved
+ * size, in the same units as a numeric `size`. `collapsed` is read back
+ * from `MultiSectionView`'s own `onCollapse`; pass the latest value on
+ * every render to keep it controlled.
+ */
+export interface MsvSectionOptions {
+  id: string;
+  title: string | StyledText;
+  body: MsvBody | Record<string, unknown>;
+  icon?: Icon;
+  badge?: string | StyledText;
+  actions?: HeaderActionDescriptor[];
+  showChevron?: boolean;
+  aux?: Record<string, unknown>;
+  size?: SizeSpec;
+  collapsed?: boolean;
+  minSize?: number;
+  maxSize?: number;
+}
+
+function styledTextWire(value: string | StyledText): StyledText {
+  return typeof value === "string" ? { spans: [{ text: value }] } : value;
+}
+
+export interface MultiSectionViewOptions extends LayoutOptions {
+  id?: string;
+  activeSection?: number;
+  axis?: "Vertical" | "Horizontal";
+  allowResize?: boolean;
+  allowCollapse?: boolean;
+  scrollMode?: "PerSection" | "WholePanel";
+  hasFocus?: boolean;
+  panelScroll?: number;
+  onHeaderActivate?: (section: number, hit: unknown) => void;
+  onCollapse?: (section: number, collapsed: boolean) => void;
+  onResize?: (above: number, aboveSize: number, below: number, belowSize: number) => void;
+  onScroll?: (section: number | null, offset: number) => void;
+  onAuxActivate?: (section: number, hit: unknown) => void;
+  onAuxChange?: (section: number, text: string, caret: number) => void;
+  onAuxSubmit?: (section: number, text: string) => void;
+  onBodyEvent?: (section: number, event: unknown) => void;
+}
+
+/**
+ * A `MultiSectionView`: stacked, individually collapsible sections, each
+ * its own scrollable body -- VSCode-style Explorer/Source-Control
+ * sidebars, or a SQL client's stacked query results, one {@link TableBody}
+ * per result set. Collapse, each section's own scroll and the panel
+ * scroll (`scrollMode: "WholePanel"`) are descriptor fields this node
+ * keeps controlled the same way `Tabs`' `activeIndex` is: pass the latest
+ * value from the matching `on*` callback on every render.
+ *
+ * `onHeaderActivate(section, hit)`/`onAuxActivate(section, hit)` fire
+ * with the raw `HeaderHit`/`AuxHit` wire value (`"Chevron"`,
+ * `"TitleArea"`, or `{Action: "action:id"}`) for a click or keyboard
+ * activation this layer leaves for the app to interpret; `onCollapse(
+ * section, collapsed)` fires right alongside a title/chevron activation
+ * that one already toggled, with the state to write back as that
+ * section's own `collapsed`. `onResize(above, aboveSize, below,
+ * belowSize)` fires on a divider drag (`allowResize: true`), with both
+ * sides' new `Fixed` sizes. `onScroll(section, offset)` fires for a
+ * scrollbar gesture -- `section` is `null` for a `WholePanel` scroll,
+ * else that section's index. `onAuxChange(section, text, caret)`/
+ * `onAuxSubmit(section, text)` fire for an `Input`/`Search` aux's own
+ * edits and Enter.
+ *
+ * A body's own event (a {@link TableBody}'s `onSelect`, say) reaches that
+ * same option with no change -- `MultiSectionViewEvent::Body` routes to
+ * it before this node's own dispatch ever sees it. `onBodyEvent(section,
+ * event)` is the fallback for a body with no helper-registered callbacks
+ * of its own (a raw `SectionBody` object, or a body event shape this
+ * layer hasn't special-cased): the body's full `UiEvent` wire value,
+ * unclaimed by its own id's callbacks.
+ */
+export function MultiSectionView(sections: MsvSectionOptions[], options: MultiSectionViewOptions = {}): Node {
+  const {
+    id = null,
+    activeSection,
+    axis = "Vertical",
+    allowResize = false,
+    allowCollapse = true,
+    scrollMode = "PerSection",
+    hasFocus = false,
+    panelScroll,
+    onHeaderActivate,
+    onCollapse,
+    onResize,
+    onScroll,
+    onAuxActivate,
+    onAuxChange,
+    onAuxSubmit,
+    onBodyEvent,
+  } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const wiredSections = sections.map((section) => {
+      const header: Record<string, unknown> = { title: styledTextWire(section.title) };
+      if (section.icon !== undefined) header.icon = section.icon;
+      if (section.badge !== undefined) header.badge = styledTextWire(section.badge);
+      if (section.actions !== undefined) header.actions = section.actions;
+      if (section.showChevron === false) header.show_chevron = false;
+      const bodyWire = "wire" in section.body ? (section.body as MsvBody).wire : section.body;
+      const entry: Record<string, unknown> = {
+        id: section.id,
+        header,
+        body: bodyWire,
+        size: section.size !== undefined ? sizeWire(section.size) : "EqualShare",
+      };
+      if (section.aux !== undefined) entry.aux = section.aux;
+      if (section.collapsed) entry.collapsed = true;
+      if (section.minSize !== undefined) entry.min_size = section.minSize;
+      if (section.maxSize !== undefined) entry.max_size = section.maxSize;
+      return entry;
+    });
+    const payload: Record<string, unknown> = {
+      id: nodeId,
+      sections: wiredSections,
+      axis,
+      scroll_mode: scrollMode,
+      has_focus: hasFocus,
+    };
+    if (activeSection !== undefined) payload.active_section = activeSection;
+    if (allowResize) payload.allow_resize = true;
+    if (!allowCollapse) payload.allow_collapse = false;
+    if (panelScroll !== undefined) payload.panel_scroll = panelScroll;
+    return { id: nodeId, multi_section_view: payload };
+  }
+
+  function extraCallbacks(_nodeId: string): Record<string, Record<string, AnyCallback>> {
+    const result: Record<string, Record<string, AnyCallback>> = {};
+    for (const section of sections) {
+      const body = section.body as MsvBody;
+      if (body.id !== undefined && body.callbacks !== undefined && Object.keys(body.callbacks).length > 0) {
+        result[body.id] = body.callbacks;
+      }
+    }
+    return result;
+  }
+
+  const callbacks = callbacksFrom({
+    on_header_activate: onHeaderActivate as AnyCallback | undefined,
+    on_collapse: onCollapse as AnyCallback | undefined,
+    on_resize: onResize as AnyCallback | undefined,
+    on_scroll: onScroll as AnyCallback | undefined,
+    on_aux_activate: onAuxActivate as AnyCallback | undefined,
+    on_aux_change: onAuxChange as AnyCallback | undefined,
+    on_aux_submit: onAuxSubmit as AnyCallback | undefined,
+    on_body_event: onBodyEvent as AnyCallback | undefined,
+  });
+  return sized({ kind: "multi_section_view", id, callbacks, children: {}, build, extraCallbacks }, options);
 }
 
 export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {

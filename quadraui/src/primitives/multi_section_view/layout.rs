@@ -585,6 +585,7 @@ fn body_scroll_state(body: &SectionBody) -> Option<(usize, usize)> {
             let title_row = if l.title.is_some() { 1 } else { 0 };
             Some((l.scroll_offset, l.items.len() + title_row))
         }
+        SectionBody::Table(t) => Some((t.scroll_offset, t.rows.len())),
         _ => None,
     }
 }
@@ -922,6 +923,7 @@ impl BodyLineHeights {
                 let title_h = if l.title.is_some() { self.rows } else { 0.0 };
                 title_h + l.items.len() as f32 * self.rows
             }
+            SectionBody::Table(t) => self.rows + t.rows.len() as f32 * self.rows,
             SectionBody::Form(f) => f.fields.len() as f32 * row_item_h,
             SectionBody::Chart(c) => {
                 if matches!(c.kind, crate::primitives::chart::ChartKind::Sparkline) {
@@ -1004,6 +1006,7 @@ mod contract_layout {
     use crate::event::Rect;
     use crate::primitive::{LayoutCtx, Primitive, Units};
     use crate::primitives::chart::ChartPrimitiveLayout;
+    use crate::primitives::data_table::DataTablePrimitiveLayout;
     use crate::primitives::form::FormPrimitiveLayout;
     use crate::primitives::list::ListViewPrimitiveLayout;
     use crate::primitives::message_list::MessageListLayout;
@@ -1095,6 +1098,7 @@ mod contract_layout {
     pub enum SectionBodyLayout {
         Tree(TreeViewPrimitiveLayout),
         List(ListViewPrimitiveLayout),
+        Table(DataTablePrimitiveLayout),
         Form(FormPrimitiveLayout),
         Terminal(TerminalLayout),
         MessageList(MessageListLayout),
@@ -1235,6 +1239,12 @@ mod contract_layout {
                     l.scroll_offset = l.scroll_offset.saturating_add(skipped);
                     Some(SectionBody::List(l))
                 }
+                SectionBody::Table(t) if (gutter && t.show_scrollbar) || skipped > 0 => {
+                    let mut t = t.clone();
+                    t.show_scrollbar &= !gutter;
+                    t.scroll_offset = t.scroll_offset.saturating_add(skipped);
+                    Some(SectionBody::Table(t))
+                }
                 _ => None,
             };
             let body = adjusted.as_ref().unwrap_or(&section.body);
@@ -1248,6 +1258,7 @@ mod contract_layout {
                 }
                 SectionBody::Tree(t) => SectionBodyLayout::Tree(Primitive::layout(t, ctx, rect)),
                 SectionBody::List(l) => SectionBodyLayout::List(Primitive::layout(l, ctx, rect)),
+                SectionBody::Table(t) => SectionBodyLayout::Table(Primitive::layout(t, ctx, rect)),
                 SectionBody::Form(f) => SectionBodyLayout::Form(Primitive::layout(f, ctx, rect)),
                 SectionBody::Terminal(t) => {
                     SectionBodyLayout::Terminal(Primitive::layout(t, ctx, rect))

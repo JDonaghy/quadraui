@@ -1698,6 +1698,7 @@ class SectionBody(TypedDict):
     """Body content of a section. Composes existing quadraui primitives; `Custom` is the escape hatch for app-defined widgets the rasteriser can't paint (host paints in returned `SectionLayout::body_bounds`)."""
     Tree: NotRequired[TreeView]
     List: NotRequired[ListView]
+    Table: NotRequired[DataTable]  # Sortable, selectable table — a result set, a resource list with columns, anything with rows and a header.
     Form: NotRequired[Form]
     Terminal: NotRequired[Terminal]
     MessageList: NotRequired[MessageList]

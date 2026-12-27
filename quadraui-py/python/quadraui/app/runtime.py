@@ -441,6 +441,22 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "Scrolled": ("on_scroll", lambda p: (p["scroll_offset"],)),
         "PaneFocused": ("on_pane_focus", lambda p: (p["pane"],)),
     },
+    # `Body` isn't here -- its payload is itself a full `UiEvent`, not a
+    # fixed-arity argument tuple, so `_dispatch` special-cases it (right
+    # before this map's own loop) by recursing into `_dispatch` with that
+    # inner event instead.
+    "MultiSectionView": {
+        "HeaderActivated": ("on_header_activate", lambda p: (p["section"], p["hit"])),
+        "CollapseChanged": ("on_collapse", lambda p: (p["section"], p["collapsed"])),
+        "SectionResized": (
+            "on_resize",
+            lambda p: (p["above"], p["above_size"], p["below"], p["below_size"]),
+        ),
+        "ScrollChanged": ("on_scroll", lambda p: (p.get("section"), p["offset"])),
+        "AuxActivated": ("on_aux_activate", lambda p: (p["section"], p["hit"])),
+        "AuxInputChanged": ("on_aux_change", lambda p: (p["section"], p["text"], p["caret"])),
+        "AuxInputSubmitted": ("on_aux_submit", lambda p: (p["section"], p["text"])),
+    },
 }
 
 
@@ -1760,6 +1776,29 @@ class App:
                     n = _bindable_prefix_len(callback, full_args)
                     self._invoke_callback(callback, *full_args[:n])
                     return True
+
+        # A `MultiSectionView` section body's own event, wrapped under
+        # `MultiSectionViewEvent::Body(section, Box<UiEvent>)`: recurse
+        # into `_dispatch` with that inner `UiEvent` first, so a body
+        # built by `TableBody`/... (registered under its own id through
+        # `MultiSectionView`'s `extra_callbacks`) dispatches exactly like
+        # a standalone node of that same kind would. Falls back to the
+        # view's own `on_body_event(section, event)` for a body with no
+        # callback of its own registered for this event -- a raw
+        # `SectionBody` dict, or a shape this layer hasn't special-cased.
+        # Doesn't `return` for any other `MultiSectionViewEvent` variant,
+        # so those still reach `_CONTAINER_EVENT_MAP`'s own entry below.
+        if "MultiSectionView" in event:
+            widget_id, activation = event["MultiSectionView"]
+            if isinstance(activation, dict) and "Body" in activation:
+                section_idx, inner = activation["Body"]
+                if self._dispatch(inner):
+                    return True
+                callback = self._registry.get(widget_id, {}).get("on_body_event")
+                if callback is not None:
+                    self._invoke_callback(callback, section_idx, inner)
+                    return True
+                return False
 
         for container, variants in _CONTAINER_EVENT_MAP.items():
             if container not in event:

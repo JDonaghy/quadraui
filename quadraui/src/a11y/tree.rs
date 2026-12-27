@@ -2288,6 +2288,10 @@ fn section_body_child(body: &SectionBody) -> Option<A11yChild> {
             A11yChild::new("body".to_string(), list.a11y_info())
                 .with_children(list.a11y_children()),
         ),
+        SectionBody::Table(table) => Some(
+            A11yChild::new("body".to_string(), table.a11y_info())
+                .with_children(table.a11y_children()),
+        ),
         SectionBody::Form(form) => Some(
             A11yChild::new("body".to_string(), form.a11y_info())
                 .with_children(form.a11y_children()),
@@ -3563,6 +3567,51 @@ mod tests {
                     max_size: None,
                 },
                 Section {
+                    id: "table".to_string(),
+                    header: SectionHeader {
+                        icon: None,
+                        title: StyledText::plain("Table"),
+                        badge: None,
+                        actions: Vec::new(),
+                        show_chevron: true,
+                    },
+                    body: SectionBody::Table(DataTable {
+                        id: WidgetId::new("results"),
+                        columns: vec![Column {
+                            title: "Name".to_string(),
+                            width: ColumnWidth::default(),
+                            align: ColumnAlign::default(),
+                        }],
+                        rows: vec![DataRow {
+                            cells: vec![StyledText::plain("row0")],
+                            decoration: Decoration::default(),
+                        }],
+                        selected_idx: None,
+                        selection_mode: SelectionMode::Single,
+                        selected_indices: Vec::new(),
+                        scroll_offset: 0,
+                        items_window: None,
+                        scroll_px: None,
+                        sort: None,
+                        has_focus: false,
+                        show_scrollbar: false,
+                        min_total_width: None,
+                        h_scroll: 0.0,
+                        column_overrides: Vec::new(),
+                        footer: None,
+                        bordered: false,
+                        striped: false,
+                        glyphs: None,
+                        row_height: None,
+                        cell_padding_x: None,
+                    }),
+                    aux: None,
+                    size: SectionSize::Weight(1.0),
+                    collapsed: false,
+                    min_size: None,
+                    max_size: None,
+                },
+                Section {
                     id: "form".to_string(),
                     header: SectionHeader {
                         icon: None,
@@ -3696,21 +3745,27 @@ mod tests {
         assert_eq!(
             tree.to_snapshot(),
             "window \"quadraui\" [focused]\n  \
-             group \"Multi-section view\" [size=6]\n    \
-             group \"Tree\" [expanded pos=1/6]\n      \
+             group \"Multi-section view\" [size=7]\n    \
+             group \"Tree\" [expanded pos=1/7]\n      \
              tree [size=1]\n        \
              tree_item \"root\" [level=1 pos=1/1]\n    \
-             group \"List\" [expanded pos=2/6]\n      \
+             group \"List\" [expanded pos=2/7]\n      \
              list \"Notes\" [size=1]\n        \
              list_item \"Buy milk\" [pos=1/1]\n    \
-             group \"Form\" [expanded pos=3/6]\n      \
+             group \"Table\" [expanded pos=3/7]\n      \
+             table \"Table\" [size=1]\n        \
+             row \"Header\"\n          \
+             cell \"Name\" [pos=1/1]\n        \
+             row [pos=1/1]\n          \
+             cell \"row0\" [pos=1/1]\n    \
+             group \"Form\" [expanded pos=4/7]\n      \
              form \"Form\" [size=0]\n    \
-             group \"Terminal\" [expanded pos=4/6]\n      \
+             group \"Terminal\" [expanded pos=5/7]\n      \
              terminal [value=\"$\"]\n    \
-             group \"Messages\" [expanded pos=5/6]\n      \
+             group \"Messages\" [expanded pos=6/7]\n      \
              list \"Message list\" [size=1]\n        \
              list_item \"Connected\" [pos=1/1]\n    \
-             group \"Chart\" [expanded pos=6/6]\n      \
+             group \"Chart\" [expanded pos=7/7]\n      \
              chart\n"
         );
     }
