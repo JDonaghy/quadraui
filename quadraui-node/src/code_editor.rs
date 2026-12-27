@@ -175,13 +175,13 @@ impl CodeEditorHandle {
     /// anything to undo.
     #[napi]
     pub fn undo(&mut self) -> bool {
-        self.widget.undo()
+        self.inner.undo()
     }
 
     /// [`CodeEditorHandle::undo`]'s counterpart — see `EditorWidget::redo`.
     #[napi]
     pub fn redo(&mut self) -> bool {
-        self.widget.redo()
+        self.inner.redo()
     }
 
     /// Replaces every selection with one spanning the whole document —
@@ -189,7 +189,7 @@ impl CodeEditorHandle {
     /// either keymap's own grammar — see `EditorWidget::select_all`.
     #[napi(js_name = "selectAll")]
     pub fn select_all(&mut self) {
-        self.widget.select_all();
+        self.inner.select_all();
     }
 
     /// The primary selection's plain text, or `None` for a bare cursor —
@@ -199,7 +199,7 @@ impl CodeEditorHandle {
     /// see `EditorWidget::selected_text`.
     #[napi(js_name = "selectedText")]
     pub fn selected_text(&self) -> Option<String> {
-        self.widget.selected_text().map(|(text, _)| text)
+        self.inner.selected_text()
     }
 
     /// Marks the primary selection's text copied on the session's own
@@ -210,7 +210,7 @@ impl CodeEditorHandle {
     /// bare cursor — see `EditorWidget::copy`.
     #[napi]
     pub fn copy(&mut self) -> bool {
-        self.widget.copy()
+        self.inner.copy()
     }
 
     /// [`CodeEditorHandle::copy`]'s text, then deletes it as one undo
@@ -218,7 +218,7 @@ impl CodeEditorHandle {
     /// `EditorWidget::cut`.
     #[napi]
     pub fn cut(&mut self) -> bool {
-        self.widget.cut()
+        self.inner.cut()
     }
 
     /// Inserts `text` at the primary cursor, replacing the primary
@@ -230,9 +230,7 @@ impl CodeEditorHandle {
     /// actually changed (`false` for empty `text`).
     #[napi]
     pub fn paste(&mut self, text: String) -> bool {
-        let before = self.widget.text();
-        self.widget.update(EditorInput::paste(text));
-        self.widget.text() != before
+        self.inner.paste(text)
     }
 
     /// The `quadraui::primitives::editor::Editor` descriptor for the

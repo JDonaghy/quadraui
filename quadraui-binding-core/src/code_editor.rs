@@ -469,6 +469,74 @@ impl CodeEditorHandle {
         self.widget.set_viewport_size(rows, cols);
     }
 
+    /// Undoes one step of the document's history, independent of the
+    /// active keymap — the same session `u` (vim) or `Ctrl-Z` (VS Code)
+    /// reach through their own keymap grammar, callable directly for a
+    /// host's own Edit-menu/toolbar item with no key to synthesize — see
+    /// `EditorWidget::undo`. Returns whether there was anything to undo.
+    pub fn undo(&mut self) -> bool {
+        let changed = self.widget.undo();
+        self.discard_last_edits();
+        changed
+    }
+
+    /// [`Self::undo`]'s counterpart — see `EditorWidget::redo`.
+    pub fn redo(&mut self) -> bool {
+        let changed = self.widget.redo();
+        self.discard_last_edits();
+        changed
+    }
+
+    /// Replaces every selection with one spanning the whole document —
+    /// see `EditorWidget::select_all`.
+    pub fn select_all(&mut self) {
+        self.widget.select_all();
+    }
+
+    /// The primary selection's plain text, or `None` for a bare cursor —
+    /// for a host's own Copy/Cut menu action to hand to its real system
+    /// clipboard alongside [`Self::copy`]/[`Self::cut`] — see
+    /// `EditorWidget::selected_text`.
+    pub fn selected_text(&self) -> Option<String> {
+        self.widget.selected_text().map(|(text, _)| text)
+    }
+
+    /// Marks the primary selection's text copied on the session's own
+    /// in-process clipboard, mirroring what a keymap-driven `Ctrl-C`/`y`
+    /// leaves there, so a later keymap-driven paste sees it. `false` (a
+    /// no-op) for a bare cursor — see `EditorWidget::copy`.
+    pub fn copy(&mut self) -> bool {
+        self.widget.copy()
+    }
+
+    /// [`Self::copy`]'s text, then deletes it as one undo step. `false`
+    /// (a no-op) under the same condition as [`Self::copy`] — see
+    /// `EditorWidget::cut`.
+    pub fn cut(&mut self) -> bool {
+        let changed = self.widget.cut();
+        self.discard_last_edits();
+        changed
+    }
+
+    /// Inserts `text` at the primary cursor, replacing the primary
+    /// selection first if there is one, as one undo step — the same
+    /// shape a `ClipboardPaste` event feeds a focused editor through.
+    /// Returns whether the document's text actually changed (`false` for
+    /// empty `text`).
+    pub fn paste(&mut self, text: String) -> bool {
+        let revision_before = self.revision();
+        self.widget.update(EditorInput::paste(text));
+        self.discard_last_edits();
+        self.revision() != revision_before
+    }
+
+    /// Drops the edits a direct (non-key) mutation left in the session's
+    /// last-edits buffer, so the next [`Self::handle_event`] reports only
+    /// the edits its own key made.
+    fn discard_last_edits(&mut self) {
+        let _ = self.take_last_edits();
+    }
+
     /// The `quadraui::primitives::editor::Editor` descriptor for the
     /// session's current state, serialized straight off that struct — the
     /// same fields a binding's own `Editor()` hand-assembles into its own
@@ -787,5 +855,41 @@ mod tests {
         assert!(!result.consumed);
         assert!(result.text.is_none());
         assert!(result.edits.is_empty());
+    }
+
+    /// The Edit-menu methods mutate the document directly, with no key:
+    /// select-all + paste + undo + redo round-trip, and a later
+    /// `handle_event` reports only the edits its own key made, not
+    /// leftovers from those direct mutations. `copy`/`cut` stay out of
+    /// this test because outside `quadraui`'s own test build they write
+    /// the real OS clipboard.
+    #[test]
+    fn edit_menu_methods_round_trip_and_leave_no_stale_edits() {
+        let mut handle =
+            CodeEditorHandle::new("hello", Some("vscode"), None, None, true).expect("valid");
+        assert_eq!(handle.selected_text(), None);
+
+        handle.select_all();
+        assert_eq!(handle.selected_text().as_deref(), Some("hello"));
+        assert!(
+            handle.paste("world".to_string()),
+            "paste replaces the selection"
+        );
+        assert_eq!(handle.text(), "world");
+        assert!(!handle.paste(String::new()), "empty paste changes nothing");
+
+        assert!(handle.undo());
+        assert_eq!(handle.text(), "hello");
+        assert!(handle.redo());
+        assert_eq!(handle.text(), "world");
+
+        let typed = handle.handle_event(&char_event('!'), false);
+        assert!(typed.text_changed);
+        assert_eq!(
+            typed.edits.len(),
+            1,
+            "only the typed key's own edit, none from the direct mutations"
+        );
+        assert_eq!(handle.text().len(), "world!".len());
     }
 }
