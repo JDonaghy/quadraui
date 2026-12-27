@@ -112,14 +112,6 @@ fn resolve_undo_kind(name: Option<&str>) -> Result<UndoKind, CodeEditorError> {
     }
 }
 
-/// `"linear"`/`"tree"` for whichever [`UndoKind`] names `kind`.
-fn undo_kind_name(kind: UndoKind) -> &'static str {
-    match kind {
-        UndoKind::Linear => "linear",
-        UndoKind::Tree => "tree",
-    }
-}
-
 /// Resolves a `keymap=`/`set_keymap` string to the fresh [`Keymap`] it
 /// names — shared by [`CodeEditorHandle::new`] (where `keymap.unwrap_or("vim")`
 /// is the name to resolve) and [`CodeEditorHandle::set_keymap`].
@@ -380,8 +372,10 @@ impl CodeEditorHandle {
     /// `"tree"` — see [`Self::new`]'s own `undo` doc.
     pub fn undo_kind(&self) -> Option<&'static str> {
         let doc_id = doc_id_of(&self.widget)?;
-        let kind = self.widget.session().document(doc_id)?.undo_kind();
-        Some(undo_kind_name(kind))
+        match self.widget.session().document(doc_id)?.undo_kind() {
+            UndoKind::Linear => Some("linear"),
+            UndoKind::Tree => Some("tree"),
+        }
     }
 
     /// The LSP-style id (`"rust"`, `"sql"`, …) of the language currently
@@ -414,31 +408,24 @@ impl CodeEditorHandle {
     /// Without this crate's `syntax` feature (the `wasm32` build, where the
     /// tree-sitter C grammars don't compile) this accepts any name and
     /// leaves the document as plain text.
-    #[cfg(feature = "syntax")]
     pub fn set_language(&mut self, language: Option<&str>) -> Result<(), CodeEditorError> {
-        let resolved = language.map(resolve_language).transpose()?;
-        let Some(mut doc) = document_mut(&mut self.widget) else {
-            return Ok(());
-        };
-        let current = doc.syntax().map(|syntax| syntax.language());
-        if current == resolved {
-            return Ok(());
-        }
-        match resolved {
-            Some(lang) => doc.attach_syntax(Syntax::new_for_language(lang)),
-            None => {
-                doc.detach_syntax();
+        #[cfg(not(feature = "syntax"))]
+        let _ = language;
+        #[cfg(feature = "syntax")]
+        {
+            let resolved = language.map(resolve_language).transpose()?;
+            let Some(mut doc) = document_mut(&mut self.widget) else {
+                return Ok(());
+            };
+            if doc.syntax().map(|syntax| syntax.language()) != resolved {
+                match resolved {
+                    Some(lang) => doc.attach_syntax(Syntax::new_for_language(lang)),
+                    None => {
+                        doc.detach_syntax();
+                    }
+                }
             }
         }
-        Ok(())
-    }
-
-    /// Plain-text stand-in for the highlighting `set_language` in a build
-    /// without this crate's `syntax` feature: accepts any name, attaches
-    /// nothing.
-    #[cfg(not(feature = "syntax"))]
-    pub fn set_language(&mut self, language: Option<&str>) -> Result<(), CodeEditorError> {
-        let _ = language;
         Ok(())
     }
 
@@ -601,13 +588,8 @@ impl CodeEditorHandle {
     /// The document's [`Document::revision`] right now, or `0` if the
     /// session/view this handle was built with is somehow gone.
     fn revision(&self) -> u64 {
-        let Some(doc_id) = doc_id_of(&self.widget) else {
-            return 0;
-        };
-        let session = self.widget.session();
-        session
-            .document(doc_id)
-            .map(|doc| doc.revision())
+        doc_id_of(&self.widget)
+            .and_then(|doc_id| self.widget.session().document(doc_id).map(|d| d.revision()))
             .unwrap_or(0)
     }
 
@@ -667,12 +649,13 @@ impl CodeEditorHandle {
         let edits = self.take_last_edits();
         let edits_complete = !self.take_last_edits_overflowed();
 
-        let mut commands = Vec::new();
-        for effect in effects {
-            if let Effect::HostCommand(name, args) = effect {
-                commands.push(CommandWire { name, args });
-            }
-        }
+        let commands: Vec<CommandWire> = effects
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::HostCommand(name, args) => Some(CommandWire { name, args }),
+                _ => None,
+            })
+            .collect();
         let host_commands: Vec<CommandWire> = host_commands
             .into_iter()
             .map(|(name, args)| CommandWire { name, args })
@@ -689,11 +672,7 @@ impl CodeEditorHandle {
             edits: edits.iter().map(EditWire::from).collect(),
             edits_complete,
             text_changed,
-            text: if include_text {
-                Some(self.widget.text())
-            } else {
-                None
-            },
+            text: include_text.then(|| self.widget.text()),
             selection_changed: selection_after != selection_before,
             selection: selection_after,
             mode_changed: mode_after != mode_before,
