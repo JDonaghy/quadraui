@@ -520,11 +520,6 @@ pub struct VimEngine {
     /// [`operator::handle_operator_mark`]'s own pending state, kept outside
     /// [`Pending`] for the same reason as [`Self::pending_find_operator`].
     pub(crate) pending_mark_operator: Option<(operator::Pending, bool)>,
-    /// `d`/`y`/`c`/… + `v`/`V`/`Ctrl-V`, waiting for the motion whose type
-    /// it overrides (`:h o_v`) — [`operator::handle_operator_force`]'s own
-    /// pending state, kept outside [`Pending`] for the same reason as
-    /// [`Self::pending_find_operator`].
-    pub(crate) pending_force_operator: Option<(operator::Pending, operator::Force)>,
     /// This engine's own default register store, used by
     /// [`Self::handle_key`]/[`Self::handle_key_mod`] — see
     /// [`register::EngineRegisters`]'s own doc comment for when a host
@@ -866,7 +861,6 @@ impl VimEngine {
             pending_g_operator: None,
             pending_operator_textobj: None,
             pending_mark_operator: None,
-            pending_force_operator: None,
             registers: register::EngineRegisters::default(),
             marks: MarkTable::new(Pos::default()),
             last_search_pattern: String::new(),
@@ -933,7 +927,6 @@ impl VimEngine {
             pending_g_operator: None,
             pending_operator_textobj: None,
             pending_mark_operator: None,
-            pending_force_operator: None,
             registers: register::EngineRegisters::default(),
             marks: MarkTable::new(start),
             last_search_pattern: String::new(),
@@ -1867,7 +1860,6 @@ impl VimEngine {
             || self.pending_g_operator.is_some()
             || self.pending_operator_textobj.is_some()
             || self.pending_mark_operator.is_some()
-            || self.pending_force_operator.is_some()
             || self.pending_search.is_some()
             || self.pending_command_line.is_some()
         {
@@ -1945,7 +1937,6 @@ impl VimEngine {
             || self.pending_g_operator.is_some()
             || self.pending_operator_textobj.is_some()
             || self.pending_mark_operator.is_some()
-            || self.pending_force_operator.is_some()
             || self.pending_search.is_some()
             || self.pending_command_line.is_some()
     }
@@ -2081,13 +2072,6 @@ impl VimEngine {
             }
             return operator::handle_operator_mark(self, buf, ctx, reg, pending, exact, key);
         }
-        if let Some((pending, force)) = self.pending_force_operator.take() {
-            if is_unbound_chord(&key, mods) {
-                self.mark_unhandled();
-                return Vec::new();
-            }
-            return operator::handle_operator_force(self, buf, ctx, reg, pending, force, key);
-        }
 
         // A count typed after an operator (`2` in `d2w`, the second `2` in
         // `2d2w`) accumulates the same way a leading count does, without
@@ -2213,21 +2197,22 @@ impl VimEngine {
             Pending::Operator(pending) => {
                 // `v`/`V`/`Ctrl-V` force the still-pending operator's
                 // motion type (`:h o_v`) rather than naming a motion of
-                // their own — waits for the motion key itself, same shape
-                // as every other operator continuation above. Checked
+                // their own — the operator stays pending with the force
+                // recorded on it, so it reaches every motion the motion
+                // table resolves, counts and continuations included. Checked
                 // ahead of the `Ctrl`/`Alt`/`Cmd` cancellation below, since
                 // `Ctrl-V` is this grammar's one bound chord.
                 if key == Key::Char('v') && mods.ctrl {
-                    self.pending_force_operator = Some((pending, operator::Force::Block));
+                    self.pending = Pending::Operator(pending.forced(operator::Force::Block));
                     return Vec::new();
                 }
                 if !is_unbound_chord(&key, mods) {
                     if key == Key::Char('v') {
-                        self.pending_force_operator = Some((pending, operator::Force::Char));
+                        self.pending = Pending::Operator(pending.forced(operator::Force::Char));
                         return Vec::new();
                     }
                     if key == Key::Char('V') {
-                        self.pending_force_operator = Some((pending, operator::Force::Line));
+                        self.pending = Pending::Operator(pending.forced(operator::Force::Line));
                         return Vec::new();
                     }
                 }
@@ -2603,6 +2588,7 @@ impl VimEngine {
                     op: operator::Op::Delete,
                     count: explicit_count,
                     register: named_register,
+                    force: None,
                 });
             }
             Key::Char('y') => {
@@ -2610,6 +2596,7 @@ impl VimEngine {
                     op: operator::Op::Yank,
                     count: explicit_count,
                     register: named_register,
+                    force: None,
                 });
             }
             Key::Char('c') => {
@@ -2617,6 +2604,7 @@ impl VimEngine {
                     op: operator::Op::Change,
                     count: explicit_count,
                     register: named_register,
+                    force: None,
                 });
             }
             Key::Char('<') => {
@@ -2624,6 +2612,7 @@ impl VimEngine {
                     op: operator::Op::ShiftLeft,
                     count: explicit_count,
                     register: named_register,
+                    force: None,
                 });
             }
             Key::Char('>') => {
@@ -2631,6 +2620,7 @@ impl VimEngine {
                     op: operator::Op::ShiftRight,
                     count: explicit_count,
                     register: named_register,
+                    force: None,
                 });
             }
             Key::Char('=') => {
@@ -2638,6 +2628,7 @@ impl VimEngine {
                     op: operator::Op::HostIndent,
                     count: explicit_count,
                     register: named_register,
+                    force: None,
                 });
             }
             Key::Char('r') => self.pending = Pending::Replace(count),
@@ -2767,6 +2758,7 @@ impl VimEngine {
                     op: operator::Op::CaseToggle,
                     count,
                     register,
+                    force: None,
                 });
             }
             Key::Char('u') => {
@@ -2774,6 +2766,7 @@ impl VimEngine {
                     op: operator::Op::CaseLower,
                     count,
                     register,
+                    force: None,
                 });
             }
             Key::Char('U') => {
@@ -2781,6 +2774,7 @@ impl VimEngine {
                     op: operator::Op::CaseUpper,
                     count,
                     register,
+                    force: None,
                 });
             }
             Key::Char('?') => {
@@ -2788,6 +2782,7 @@ impl VimEngine {
                     op: operator::Op::Rot13,
                     count,
                     register,
+                    force: None,
                 });
             }
             Key::Char('J') => return operator_shift_join::join_lines_no_space(self, buf, n),
@@ -2827,6 +2822,7 @@ impl VimEngine {
                     op: operator::Op::Discard,
                     count,
                     register,
+                    force: None,
                 });
             }
             // An unrecognised mark/register-name continuation (`` g` ``,
@@ -2865,6 +2861,7 @@ impl VimEngine {
                     op: operator::Op::Discard,
                     count: None,
                     register: None,
+                    force: None,
                 });
             }
             // See `handle_g_key`'s own matching arm: a mark/register-name
@@ -2945,6 +2942,29 @@ impl VimEngine {
         down: bool,
     ) {
         let want = self.curswant(buf, ctx);
+        match self.vertical_target(buf, ctx, count, down) {
+            Some(to) => self.set_primary_cursor(to),
+            // Already at the buffer's last/first line — Vim's own
+            // bell-on-failure, read back by a macro replay to abort
+            // (`crate::macros`); this is what stops a self-referential
+            // `j @a`-style recursive macro at a buffer edge instead of
+            // recursing forever.
+            None => self.command_failed = true,
+        }
+        self.curswant = Some(want);
+    }
+
+    /// Where [`Self::move_v`] lands, without moving — `None` when already
+    /// on the last (`down`) or first line. The motion table's cursor-side
+    /// `j`/`k` ([`operator::resolve_key`]).
+    pub(crate) fn vertical_target<B: TextBuffer>(
+        &self,
+        buf: &B,
+        ctx: &HostContext,
+        count: usize,
+        down: bool,
+    ) -> Option<Pos> {
+        let want = self.curswant(buf, ctx);
         let pos = self.primary_pos();
         let max_line = buf.line_count().saturating_sub(1);
         let can_move = if down {
@@ -2952,33 +2972,26 @@ impl VimEngine {
         } else {
             pos.line > 0
         };
-        if can_move {
-            let line = if down {
-                scroll::next_visible_line(buf, ctx, pos.line, count)
-            } else {
-                scroll::prev_visible_line(ctx, pos.line, count)
-            };
-            let mut col = motion::col_for_display_col(buf, ctx, line, want);
-            // Visual mode lets the cursor rest one past a line's last char
-            // (Vim's `coladvance` with `'selection'` inclusive), so a block
-            // keeps its column across a shorter row instead of collapsing
-            // onto that row's last char.
-            if matches!(self.mode, Mode::Visual(_)) {
-                let len = buf.line_len(line);
-                if col + 1 == len && motion::display_col(buf, ctx, Pos::new(line, len)) <= want {
-                    col = len;
-                }
-            }
-            self.set_primary_cursor(Pos::new(line, col));
-        } else {
-            // Already at the buffer's last/first line — Vim's own
-            // bell-on-failure, read back by a macro replay to abort
-            // (`crate::macros`); this is what stops a self-referential
-            // `j @a`-style recursive macro at a buffer edge instead of
-            // recursing forever.
-            self.command_failed = true;
+        if !can_move {
+            return None;
         }
-        self.curswant = Some(want);
+        let line = if down {
+            scroll::next_visible_line(buf, ctx, pos.line, count)
+        } else {
+            scroll::prev_visible_line(ctx, pos.line, count)
+        };
+        let mut col = motion::col_for_display_col(buf, ctx, line, want);
+        // Visual mode lets the cursor rest one past a line's last char
+        // (Vim's `coladvance` with `'selection'` inclusive), so a block
+        // keeps its column across a shorter row instead of collapsing
+        // onto that row's last char.
+        if matches!(self.mode, Mode::Visual(_)) {
+            let len = buf.line_len(line);
+            if col + 1 == len && motion::display_col(buf, ctx, Pos::new(line, len)) <= want {
+                col = len;
+            }
+        }
+        Some(Pos::new(line, col))
     }
 
     /// `Ctrl-D`/`Ctrl-U`: Vim's `'scroll'` option — an explicit count sets
