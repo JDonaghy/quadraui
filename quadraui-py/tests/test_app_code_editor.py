@@ -398,6 +398,111 @@ def test_code_editor_line_numbers_follow_a_settings_switch_across_renders():
     assert _has_digit(app.screen())
 
 
+def test_document_undo_redo_cut_copy_paste_select_all_work_with_no_keys_to_synthesize():
+    """`Document.undo`/`redo`/`cut`/`copy`/`paste`/`select_all`/`selected_text`:
+    a host's own Edit-menu action calling these directly, with no
+    `KeyPressed` for `handle_key` to feed the keymap."""
+    doc = Document("hello world", "vim")
+
+    doc.select_all()
+    assert doc.get_selection() == {"anchor": {"line": 0, "col": 0}, "head": {"line": 0, "col": 11}}
+    assert doc.selected_text() == "hello world"
+
+    # A host's Copy action: read the text for its own clipboard, then
+    # mark it copied on the session so a later keymap `p`/Ctrl-V still
+    # sees it.
+    assert doc.copy() is True
+
+    # A host's Cut action: the same read, then delete as one undo step.
+    assert doc.cut() is True
+    assert doc.get_text() == ""
+    assert doc.selected_text() is None, "a bare cursor has nothing selected"
+
+    assert doc.undo() is True
+    assert doc.get_text() == "hello world"
+
+    assert doc.redo() is True
+    assert doc.get_text() == ""
+
+    assert doc.paste("goodbye") is True
+    assert doc.get_text() == "goodbye"
+
+    # An empty paste is a reported no-op, not a zero-width edit.
+    assert doc.paste("") is False
+    assert doc.get_text() == "goodbye"
+
+    # Undoing past the oldest change is also a reported no-op.
+    for _ in range(10):
+        doc.undo()
+    assert doc.undo() is False
+
+
+def _edit_menu_app(doc, item_id, action):
+    """The literal gap `examples/db_client_app.py`'s own `&Edit` menu
+    names (`"GAP: the Edit menu stays disabled"`): an `on_activate`
+    handler for a real `MenuBar` click can now call straight through to
+    `Document.select_all`/`cut`/`undo`, with no `take_injected_events`-style
+    key synthesis in between. A fresh `App`/harness per click, like every
+    other `MenuBar` driver test -- reopening the same dropdown a second
+    time in one harness is `MenuBar`'s own click-routing quirk, unrelated
+    to this binding."""
+    from quadraui.app import Menu, MenuBar, MenuItem
+
+    def view():
+        return Column(
+            MenuBar(
+                [Menu("&Edit", [MenuItem("Do It", id=item_id)], id="menu:edit")],
+                id="menubar:main",
+                on_activate=lambda activated_id: activated_id == item_id and action(),
+            ),
+            CodeEditor(doc, id="ed", keymap="vim"),
+        )
+
+    app = App(60, 20, view=view, on_event=lambda e: app._focused_id == "ed" and doc.handle_key(e))
+    return app
+
+
+def _click_the_only_edit_item(ui):
+    ui.focus("menubar:main")
+    ui.press("F10")
+    ui.press("Enter")
+    ui.click_text("Do It")
+
+
+def test_edit_menu_click_select_all_drives_the_document_with_no_keys_to_synthesize():
+    from quadraui.testing import harness
+
+    doc = Document("hello", "vim")
+    app = _edit_menu_app(doc, "menu:edit:select-all", doc.select_all)
+    ui = harness(app)
+    _click_the_only_edit_item(ui)
+    assert doc.get_selection() == {"anchor": {"line": 0, "col": 0}, "head": {"line": 0, "col": 5}}
+
+
+def test_edit_menu_click_cut_drives_the_document_with_no_keys_to_synthesize():
+    from quadraui.testing import harness
+
+    doc = Document("hello", "vim")
+    doc.select_all()
+    app = _edit_menu_app(doc, "menu:edit:cut", doc.cut)
+    ui = harness(app)
+    _click_the_only_edit_item(ui)
+    assert doc.get_text() == ""
+
+
+def test_edit_menu_click_undo_drives_the_document_with_no_keys_to_synthesize():
+    from quadraui.testing import harness
+
+    doc = Document("hello", "vim")
+    doc.select_all()
+    doc.cut()
+    assert doc.get_text() == ""
+    app = _edit_menu_app(doc, "menu:edit:undo", doc.undo)
+    ui = harness(app)
+    _click_the_only_edit_item(ui)
+    assert doc.get_text() == "hello"
+
+
 def test_document_line_numbers_kwarg_and_setter_without_a_render_override():
     doc = Document("alpha\nbeta", "vim", line_numbers=False)
     app = _editor_app(doc)

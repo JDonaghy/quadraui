@@ -169,6 +169,70 @@ export class Document {
   }
 
   /**
+   * Undoes one step of the document's history, independent of the
+   * active keymap -- for an Edit menu/toolbar item with no key to
+   * synthesize. Returns whether there was anything to undo.
+   */
+  undo(): boolean {
+    return this._handle.undo();
+  }
+
+  /** {@link Document.undo}'s counterpart. */
+  redo(): boolean {
+    return this._handle.redo();
+  }
+
+  /**
+   * Replaces every selection with one spanning the whole document -- the
+   * "Select All" an Edit menu wants, independent of either keymap's own
+   * grammar.
+   */
+  selectAll(): void {
+    this._handle.selectAll();
+  }
+
+  /**
+   * The primary selection's plain text, or `null` for a bare cursor
+   * (nothing selected) -- for an Edit menu's Copy/Cut action to hand to
+   * the host's own clipboard integration (e.g. Electron's `clipboard`);
+   * this binding has no system clipboard access of its own. Call before
+   * {@link Document.cut}, which deletes the selection.
+   */
+  selectedText(): string | null {
+    return this._handle.selectedText();
+  }
+
+  /**
+   * Marks the primary selection's text copied on the session's own
+   * in-process clipboard, so a later keymap-driven paste (vim's `p`, VS
+   * Code's `Ctrl-V`) sees it even when the host never calls
+   * {@link Document.paste} itself. `false` (a no-op) if the primary
+   * selection is a bare cursor.
+   */
+  copy(): boolean {
+    return this._handle.copy();
+  }
+
+  /**
+   * {@link Document.copy}'s text, then deletes it as one undo step.
+   * `false` (a no-op) under the same condition as `copy()`.
+   */
+  cut(): boolean {
+    return this._handle.cut();
+  }
+
+  /**
+   * Inserts `text` at the primary cursor, replacing the primary selection
+   * first if there is one, as one undo step -- for an Edit menu's Paste
+   * action to feed in whatever the host's own system clipboard holds.
+   * Returns whether the document's text actually changed (`false` for an
+   * empty `text`).
+   */
+  paste(text: string): boolean {
+    return this._handle.paste(text);
+  }
+
+  /**
    * Feeds one raw app event into the session, firing whichever of
    * `onChange`/`onSelectionChange`/`onModeChanged`/`onCommand`/
    * `onHostCommand` the most recent `CodeEditor(doc, options)` render

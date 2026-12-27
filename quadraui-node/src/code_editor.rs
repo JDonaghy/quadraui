@@ -313,6 +313,74 @@ impl CodeEditorHandle {
         self.widget.set_viewport_size(rows as usize, cols as usize);
     }
 
+    /// Undoes one step of the document's history, independent of the
+    /// active keymap — the same session `u`/`Ctrl-R` (vim) or `Ctrl-Z`
+    /// (VS Code) reach through their own keymap grammar, callable
+    /// directly for a host's own Edit-menu/toolbar item with no key to
+    /// synthesize — see `EditorWidget::undo`. Returns whether there was
+    /// anything to undo.
+    #[napi]
+    pub fn undo(&mut self) -> bool {
+        self.widget.undo()
+    }
+
+    /// [`CodeEditorHandle::undo`]'s counterpart — see `EditorWidget::redo`.
+    #[napi]
+    pub fn redo(&mut self) -> bool {
+        self.widget.redo()
+    }
+
+    /// Replaces every selection with one spanning the whole document —
+    /// the "Select All" a host's own Edit menu wants, independent of
+    /// either keymap's own grammar — see `EditorWidget::select_all`.
+    #[napi(js_name = "selectAll")]
+    pub fn select_all(&mut self) {
+        self.widget.select_all();
+    }
+
+    /// The primary selection's plain text, or `None` for a bare cursor —
+    /// for a host's own Copy/Cut menu action to hand to its real system
+    /// clipboard (there is no clipboard access through this binding
+    /// itself) alongside [`CodeEditorHandle::copy`]/[`CodeEditorHandle::cut`] —
+    /// see `EditorWidget::selected_text`.
+    #[napi(js_name = "selectedText")]
+    pub fn selected_text(&self) -> Option<String> {
+        self.widget.selected_text().map(|(text, _)| text)
+    }
+
+    /// Marks the primary selection's text copied on the session's own
+    /// in-process clipboard, mirroring what a keymap-driven `Ctrl-C`/`y`
+    /// would leave there — so a later keymap-driven paste (vim's `p`, VS
+    /// Code's `Ctrl-V`) sees it even when the host never calls
+    /// `paste()` itself. `False` (a no-op) if the primary selection is a
+    /// bare cursor — see `EditorWidget::copy`.
+    #[napi]
+    pub fn copy(&mut self) -> bool {
+        self.widget.copy()
+    }
+
+    /// [`CodeEditorHandle::copy`]'s text, then deletes it as one undo
+    /// step. `False` (a no-op) under the same condition as `copy()` — see
+    /// `EditorWidget::cut`.
+    #[napi]
+    pub fn cut(&mut self) -> bool {
+        self.widget.cut()
+    }
+
+    /// Inserts `text` at the primary cursor, replacing the primary
+    /// selection first if there is one, as one undo step — the same
+    /// shape a `ClipboardPaste` event feeds a focused editor through,
+    /// reachable here with no key to synthesize and no register of its
+    /// own to read: a host's Edit-menu Paste calls this with whatever its
+    /// real system clipboard holds. Returns whether the document's text
+    /// actually changed (`false` for empty `text`).
+    #[napi]
+    pub fn paste(&mut self, text: String) -> bool {
+        let before = self.widget.text();
+        self.widget.update(EditorInput::paste(text));
+        self.widget.text() != before
+    }
+
     /// The `quadraui::primitives::editor::Editor` descriptor for the
     /// session's current state, serialized straight off that struct — the
     /// same fields `Editor()` (`js/app/nodes.ts`) hand-assembles into its
