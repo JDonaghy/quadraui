@@ -1537,7 +1537,7 @@ pub(crate) fn replay_block_insert<B: TextBuffer>(
 // Block operators: `d`/`x`/`y`/`c`/`s`/`r`/`~`/`u`/`U`/`<`/`>`/`=`.
 // ---------------------------------------------------------------------
 
-fn block_operator<B: TextBuffer, R: RegisterStore>(
+pub(crate) fn block_operator<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,

@@ -1,7 +1,15 @@
 //! Search motions on top of [`crate::vim_regex`]: `/`, `?`, `n`, `N`, `*`,
 //! `#`, `g*`, `g#`, search offsets (`/pat/e+1`, `:h search-offset`), and
 //! `d`/`y`/`c`/… composed with any of these as an operator's motion
-//! (`d/pat<CR>`, `dn`).
+//! (`d/pat<CR>`, `dn`). `gn`/`gN` ([`gn_select`]/[`apply_operator_over_gn`],
+//! `:h gn`) are a different motion family from `n`/`N`: if the cursor
+//! already sits inside the last search pattern's match, that match is the
+//! one they act on (in either direction); otherwise they search like
+//! `n`/`N` and act on whatever they land on. Standalone, they select the
+//! match as a Visual selection; `dgn`/`cgn`/`ygn` take it as the
+//! operator's own text object, and (being a plain motion replayed by
+//! keystroke, not a cached range) `cgn`/`dgn` dot-repeat onto the *next*
+//! match the same way Neovim's own `*cgnX<Esc>.` does.
 //!
 //! `/` and `?` collect their pattern a key at a time in Normal mode
 //! ([`PendingSearch`], driven by [`handle_pending_search_key`]) ended by
@@ -27,9 +35,11 @@
 //! an `e[+-N]` search offset makes the range inclusive of the match's last
 //! character instead of the usual exclusive motion.
 
-use quadraui_text::{Effect, Key, NamedKey, Pos, Range, RegisterStore, TextBuffer};
+use quadraui_text::{
+    Effect, Key, NamedKey, Pos, Range, RegisterStore, Selection, Selections, TextBuffer,
+};
 
-use crate::engine::{HostContext, VimEngine};
+use crate::engine::{HostContext, Mode, VimEngine, VisualKind};
 use crate::motion;
 use crate::operator;
 use crate::vim_regex;
@@ -372,6 +382,137 @@ pub(crate) fn apply_operator_over_motion<B: TextBuffer, R: RegisterStore>(
         false,
         true,
     )
+}
+
+/// `gn`/`gN`'s own match, `count` times — like [`step`], but reports the
+/// match's own span (for selecting/operating on its exact text) rather
+/// than moving the cursor there. `None` on the same failures `step` has
+/// (no pattern, no match in the requested direction without `'wrapscan'`,
+/// no match anywhere), having already set [`VimEngine::command_failed`].
+///
+/// Differs from a plain `/`/`n`/`N` in one way (`:h gn`): if the cursor
+/// already sits *inside* a match — not just at its start — that match is
+/// the one `gn`/`gN` act on, in either direction, rather than a plain
+/// `n`/`N`'s own "always skip whatever's under the cursor" rule. Only the
+/// *first* of a counted `gn`/`gN` checks this; every repeat after that
+/// must move past whatever it just found, same as `n`/`N` always do.
+fn gn_match<B: TextBuffer + ?Sized>(
+    engine: &mut VimEngine,
+    buf: &B,
+    ctx: &HostContext,
+    forward: bool,
+    count: usize,
+) -> Option<(Pos, Pos)> {
+    if engine.last_search_pattern.is_empty() {
+        engine.command_failed = true;
+        return None;
+    }
+    let pattern = engine.last_search_pattern.clone();
+    let smartcase_applies = engine.last_search_smartcase_applies;
+    let matches = match find_matches(buf, ctx, &pattern, smartcase_applies) {
+        Ok(matches) if !matches.is_empty() => matches,
+        Ok(_) => {
+            engine.command_failed = true;
+            return None;
+        }
+        Err(_) => {
+            engine.command_failed = true;
+            return None;
+        }
+    };
+    let mut pos = engine.primary_pos();
+    let mut found = None;
+    for i in 0..count.max(1) {
+        let on_match = (i == 0)
+            .then(|| {
+                matches
+                    .iter()
+                    .find(|&&(start, end)| pos >= start && pos < end)
+            })
+            .flatten();
+        let next = on_match.copied().or_else(|| {
+            if forward {
+                matches
+                    .iter()
+                    .find(|(start, _)| *start > pos)
+                    .copied()
+                    .or_else(|| ctx.wrapscan.then(|| matches[0]))
+            } else {
+                matches
+                    .iter()
+                    .rev()
+                    .find(|(start, _)| *start < pos)
+                    .copied()
+                    .or_else(|| ctx.wrapscan.then(|| *matches.last().expect("non-empty")))
+            }
+        });
+        let Some((start, end)) = next else {
+            engine.command_failed = true;
+            return None;
+        };
+        found = Some((start, end));
+        pos = start;
+    }
+    found
+}
+
+/// Standalone `gn`/`gN` (`:h gn`): selects the match as a Visual selection,
+/// the same as a fresh `v{motion}` would.
+pub(crate) fn gn_select<B: TextBuffer + ?Sized>(
+    engine: &mut VimEngine,
+    buf: &B,
+    ctx: &HostContext,
+    forward: bool,
+    count: usize,
+) -> Vec<Effect> {
+    let Some((start, end)) = gn_match(engine, buf, ctx, forward, count) else {
+        return Vec::new();
+    };
+    engine.selections = Selections::single(Selection::new(start, last_char_of(buf, end)));
+    engine.mode = Mode::Visual(VisualKind::Char);
+    engine.curswant = None;
+    vec![Effect::ModeChanged(engine.mode.to_string())]
+}
+
+/// `dgn`/`cgn`/`ygn` and their `gN` equivalents: applies `pending`'s
+/// operator over the match's own exact span, inclusive both ends — never
+/// the `:h exclusive-linewise` adjustment a plain exclusive motion gets,
+/// since a search match is never promoted to linewise.
+pub(crate) fn apply_operator_over_gn<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    pending: operator::Pending,
+    forward: bool,
+    count: usize,
+) -> Vec<Effect> {
+    let Some((start, end)) = gn_match(engine, buf, ctx, forward, count) else {
+        return Vec::new();
+    };
+    operator::apply_charwise(
+        engine,
+        buf,
+        ctx,
+        reg,
+        pending,
+        Range::new(start, end),
+        true,
+        false,
+    )
+}
+
+/// `end` (exclusive, possibly at column 0 of the line after the match's
+/// last character) pulled back onto the match's own last character —
+/// [`gn_select`]'s own Visual `head`, which (unlike an operator's
+/// exclusive-end `Range`) names a character, not a splice point.
+fn last_char_of<B: TextBuffer + ?Sized>(buf: &B, end: Pos) -> Pos {
+    if end.col == 0 && end.line > 0 {
+        let prev = end.line - 1;
+        Pos::new(prev, buf.line_len(prev).saturating_sub(1))
+    } else {
+        Pos::new(end.line, end.col.saturating_sub(1))
+    }
 }
 
 // ---------------------------------------------------------------------

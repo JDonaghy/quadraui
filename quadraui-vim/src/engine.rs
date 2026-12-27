@@ -514,6 +514,17 @@ pub struct VimEngine {
     /// own pending state, kept outside [`Pending`] for the same reason as
     /// [`Self::pending_find_operator`].
     pub(crate) pending_operator_textobj: Option<(operator::Pending, bool, usize)>,
+    /// `d`/`y`/`c`/… + `` ` ``/`'`, waiting for the mark name that
+    /// completes it (`` d`a ``, `d'a`) — `true` is `` ` `` (exclusive
+    /// charwise, `:h `a`), `false` is `'` (linewise, `:h 'a`).
+    /// [`operator::handle_operator_mark`]'s own pending state, kept outside
+    /// [`Pending`] for the same reason as [`Self::pending_find_operator`].
+    pub(crate) pending_mark_operator: Option<(operator::Pending, bool)>,
+    /// `d`/`y`/`c`/… + `v`/`V`/`Ctrl-V`, waiting for the motion whose type
+    /// it overrides (`:h o_v`) — [`operator::handle_operator_force`]'s own
+    /// pending state, kept outside [`Pending`] for the same reason as
+    /// [`Self::pending_find_operator`].
+    pub(crate) pending_force_operator: Option<(operator::Pending, operator::Force)>,
     /// This engine's own default register store, used by
     /// [`Self::handle_key`]/[`Self::handle_key_mod`] — see
     /// [`register::EngineRegisters`]'s own doc comment for when a host
@@ -854,6 +865,8 @@ impl VimEngine {
             pending_find_operator: None,
             pending_g_operator: None,
             pending_operator_textobj: None,
+            pending_mark_operator: None,
+            pending_force_operator: None,
             registers: register::EngineRegisters::default(),
             marks: MarkTable::new(Pos::default()),
             last_search_pattern: String::new(),
@@ -919,6 +932,8 @@ impl VimEngine {
             pending_find_operator: None,
             pending_g_operator: None,
             pending_operator_textobj: None,
+            pending_mark_operator: None,
+            pending_force_operator: None,
             registers: register::EngineRegisters::default(),
             marks: MarkTable::new(start),
             last_search_pattern: String::new(),
@@ -1851,6 +1866,8 @@ impl VimEngine {
         if self.pending_find_operator.is_some()
             || self.pending_g_operator.is_some()
             || self.pending_operator_textobj.is_some()
+            || self.pending_mark_operator.is_some()
+            || self.pending_force_operator.is_some()
             || self.pending_search.is_some()
             || self.pending_command_line.is_some()
         {
@@ -1927,6 +1944,8 @@ impl VimEngine {
             || self.pending_find_operator.is_some()
             || self.pending_g_operator.is_some()
             || self.pending_operator_textobj.is_some()
+            || self.pending_mark_operator.is_some()
+            || self.pending_force_operator.is_some()
             || self.pending_search.is_some()
             || self.pending_command_line.is_some()
     }
@@ -2055,6 +2074,20 @@ impl VimEngine {
                 self, buf, ctx, reg, pending, around, count, key,
             );
         }
+        if let Some((pending, exact)) = self.pending_mark_operator.take() {
+            if is_unbound_chord(&key, mods) {
+                self.mark_unhandled();
+                return Vec::new();
+            }
+            return operator::handle_operator_mark(self, buf, ctx, reg, pending, exact, key);
+        }
+        if let Some((pending, force)) = self.pending_force_operator.take() {
+            if is_unbound_chord(&key, mods) {
+                self.mark_unhandled();
+                return Vec::new();
+            }
+            return operator::handle_operator_force(self, buf, ctx, reg, pending, force, key);
+        }
 
         // A count typed after an operator (`2` in `d2w`, the second `2` in
         // `2d2w`) accumulates the same way a leading count does, without
@@ -2178,8 +2211,28 @@ impl VimEngine {
                 return Vec::new();
             }
             Pending::Operator(pending) => {
+                // `v`/`V`/`Ctrl-V` force the still-pending operator's
+                // motion type (`:h o_v`) rather than naming a motion of
+                // their own — waits for the motion key itself, same shape
+                // as every other operator continuation above. Checked
+                // ahead of the `Ctrl`/`Alt`/`Cmd` cancellation below, since
+                // `Ctrl-V` is this grammar's one bound chord.
+                if key == Key::Char('v') && mods.ctrl {
+                    self.pending_force_operator = Some((pending, operator::Force::Block));
+                    return Vec::new();
+                }
+                if !is_unbound_chord(&key, mods) {
+                    if key == Key::Char('v') {
+                        self.pending_force_operator = Some((pending, operator::Force::Char));
+                        return Vec::new();
+                    }
+                    if key == Key::Char('V') {
+                        self.pending_force_operator = Some((pending, operator::Force::Line));
+                        return Vec::new();
+                    }
+                }
                 // Same cancellation as a held modifier after a bare `g`/`z`
-                // prefix above: an operator's motion grammar has no
+                // prefix above: an operator's motion grammar has no other
                 // `Ctrl`/`Alt`/`Cmd` chords of its own, so one held here
                 // must cancel the operator rather than reach
                 // `handle_operator_motion`'s match on the chord's bare
@@ -2742,6 +2795,12 @@ impl VimEngine {
             Key::Char(',') => self.change_list_navigate(buf, n, true),
             Key::Char(c @ ('*' | '#')) => {
                 return crate::search::search_word_under_cursor(self, buf, ctx, c == '*', false, n)
+            }
+            // `gn`/`gN` (`:h gn`): selects the next/previous search match
+            // as a Visual selection, the same direction rule as `n`/`N`.
+            Key::Char(c @ ('n' | 'N')) => {
+                let forward = (c == 'n') == self.last_search_forward;
+                return crate::search::gn_select(self, buf, ctx, forward, n);
             }
             // `gd`/`gr`: host-owned (an LSP go-to-definition/references),
             // same as `=`'s `Effect::HostCommand` for reindenting — this

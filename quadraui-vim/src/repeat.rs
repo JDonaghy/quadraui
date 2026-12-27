@@ -498,6 +498,31 @@ mod tests {
     }
 
     #[test]
+    fn star_cgn_dot_replays_cgn_at_the_next_match_like_neovim() {
+        // `*cgnX<Esc>.` (`:h gn`'s own worked example): `*` sets the last
+        // search pattern to the word under the cursor and jumps to its
+        // next occurrence; `cgn` changes that match; `.` replays the exact
+        // keystrokes (`c`, `g`, `n`, the typed text, `<Esc>`) rather than a
+        // cached range, so it lands on the *next* remaining match instead
+        // of repeating the first one in place.
+        let mut buf = VecBuffer::from_text("foo bar foo baz foo");
+        let c = ctx();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &c, Key::Char('*'));
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 8));
+
+        engine.handle_key(&mut buf, &c, Key::Char('c'));
+        engine.handle_key(&mut buf, &c, Key::Char('g'));
+        engine.handle_key(&mut buf, &c, Key::Char('n'));
+        engine.handle_key(&mut buf, &c, Key::Char('X'));
+        engine.handle_key(&mut buf, &c, Key::Named(NamedKey::Escape));
+        assert_eq!(buf.text(), "foo bar X baz foo");
+
+        engine.handle_key(&mut buf, &c, Key::Char('.'));
+        assert_eq!(buf.text(), "foo bar X baz X");
+    }
+
+    #[test]
     fn a_shift_operator_is_repeated_by_dot() {
         let mut buf = VecBuffer::from_text("a\nb");
         let c = HostContext {
