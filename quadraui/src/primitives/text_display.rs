@@ -580,7 +580,9 @@ impl TextDisplay {
                 used += h;
                 offset = cand;
             }
-            offset
+            // A last line taller than the whole viewport still shows,
+            // from its top, cut at the viewport's bottom edge.
+            offset.min(self.lines.len() - 1)
         } else {
             crate::primitives::scrollbar::clamp_scroll_offset(self.scroll_offset, self.lines.len())
         };
@@ -2813,6 +2815,35 @@ mod cell_paint_tests {
         assert_eq!(row0, "line7");
         assert_eq!(row1, "line8");
         assert_eq!(row2, "line9");
+    }
+
+    /// One wrapped line taller than the viewport paints its first rows,
+    /// cut at the bottom edge, rather than leaving the viewport blank.
+    #[test]
+    fn auto_scroll_shows_a_last_line_taller_than_the_viewport() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 4));
+        let display = TextDisplay {
+            id: WidgetId::new("td"),
+            lines: vec![line("alpha beta gamma delta epsilon zeta eta theta")],
+            scroll_offset: 0,
+            items_window: None,
+            auto_scroll: true,
+            max_lines: 0,
+            has_focus: false,
+            title: None,
+            show_scrollbar: false,
+        };
+        draw_text_display(
+            &mut buf,
+            Rect::new(0, 0, 10, 2),
+            &display,
+            &Theme::default(),
+        );
+        let row0: String = (0..5).map(|x| cell_char(&buf, x, 0)).collect();
+        assert_eq!(row0, "alpha");
+        assert!(cell_char(&buf, 0, 1) == '↳', "second row is a wrap row");
+        let row2: String = (0..10).map(|x| cell_char(&buf, x, 2)).collect();
+        assert_eq!(row2.trim(), "", "nothing painted below the viewport");
     }
 
     #[test]
