@@ -53,9 +53,9 @@ gtk-ext = ["gtk"]
 #
 # `quadraui/syntax` (tree-sitter highlighting for `EditorWidget::with_language`)
 # isn't named here: `quadraui-binding-core`'s own `CodeEditorHandle` turns
-# it on unconditionally now (it owns the one `language` implementation
+# it on through its default `syntax` feature (it owns the one `language` implementation
 # every binding wraps), and Cargo's feature unification means this crate
-# sees it enabled regardless, same as before this crate named it directly.
+# sees it enabled regardless.
 # Mirrors `quadraui-py/Cargo.toml`'s own reasoning for the same line.
 quadraui = { path = "../quadraui", features = ["tui", "tui-images"] }
 # The language-neutral interaction engine (hit testing, semantic event

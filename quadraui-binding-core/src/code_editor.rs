@@ -43,15 +43,17 @@
 //! calls [`CodeEditorHandle::text`] on request; the default keeps a
 //! 100k-line document's full text off the wire on every keystroke.
 
+#[cfg(feature = "syntax")]
 use std::cell::RefMut;
 use std::fmt;
 
-use quadraui::app::quadraui_editor::{
-    Document, DocumentId, Keymap, UndoKind, VimKeymap, VsCodeKeymap,
-};
+#[cfg(feature = "syntax")]
+use quadraui::app::quadraui_editor::Document;
+use quadraui::app::quadraui_editor::{DocumentId, Keymap, UndoKind, VimKeymap, VsCodeKeymap};
 use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::event::{Key, Rect, UiEvent};
 use quadraui::types::Modifiers;
+#[cfg(feature = "syntax")]
 use quadraui_syntax::{Syntax, SyntaxLanguage};
 use quadraui_text::{Edit, Effect, Pos};
 use serde::Serialize;
@@ -134,6 +136,7 @@ fn resolve_keymap(name: &str) -> Result<Box<dyn Keymap>, CodeEditorError> {
 /// build has a grammar for — `Err` names every language this build
 /// actually has compiled in, so an unsupported language is a clear error
 /// rather than a silent "no highlighting".
+#[cfg(feature = "syntax")]
 fn resolve_language(name: &str) -> Result<SyntaxLanguage, CodeEditorError> {
     SyntaxLanguage::from_language_id(name)
         .or_else(|| SyntaxLanguage::from_name(name))
@@ -155,6 +158,7 @@ fn doc_id_of(widget: &EditorWidget) -> Option<DocumentId> {
 
 /// The document `widget`'s session view shows, mutably — see
 /// [`doc_id_of`] for when this is `None`.
+#[cfg(feature = "syntax")]
 fn document_mut(widget: &mut EditorWidget) -> Option<RefMut<'_, Document>> {
     let doc_id = doc_id_of(widget)?;
     RefMut::filter_map(widget.session_mut(), |s| s.document_mut(doc_id)).ok()
@@ -163,6 +167,7 @@ fn document_mut(widget: &mut EditorWidget) -> Option<RefMut<'_, Document>> {
 /// The LSP-style language id (`"rust"`, `"sql"`, …) of whatever
 /// [`Syntax`] `widget`'s document currently has attached, or `None` if it
 /// has none.
+#[cfg(feature = "syntax")]
 fn language_id_of(widget: &EditorWidget) -> Option<String> {
     let doc_id = doc_id_of(widget)?;
     widget
@@ -296,8 +301,8 @@ pub struct HandleEventResult {
     /// The document's whole text after this call — only present when the
     /// caller passed `include_text: true` to
     /// [`CodeEditorHandle::handle_event`]. `None` otherwise, including
-    /// when `!text_changed`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// when `!text_changed`; always serialized (as `null` when `None`) so
+    /// every binding's result carries the key.
     pub text: Option<String>,
     pub selection_changed: bool,
     pub selection: serde_json::Value,
@@ -358,12 +363,16 @@ impl CodeEditorHandle {
     ) -> Result<Self, CodeEditorError> {
         let undo_kind = resolve_undo_kind(undo)?;
         let keymap_box = resolve_keymap(keymap.unwrap_or("vim"))?;
-        let mut widget =
+        let widget =
             EditorWidget::new_with_undo_kind(CODE_EDITOR_HANDLE_ID, text, keymap_box, undo_kind)
                 .with_line_numbers(line_numbers);
-        if let Some(language) = language {
-            widget = widget.with_language(resolve_language(language)?);
-        }
+        #[cfg(feature = "syntax")]
+        let widget = match language {
+            Some(language) => widget.with_language(resolve_language(language)?),
+            None => widget,
+        };
+        #[cfg(not(feature = "syntax"))]
+        let _ = language;
         Ok(Self { widget })
     }
 
@@ -377,8 +386,13 @@ impl CodeEditorHandle {
 
     /// The LSP-style id (`"rust"`, `"sql"`, …) of the language currently
     /// highlighted, or `None` if none is attached.
+    ///
+    /// Always `None` in a build without this crate's `syntax` feature.
     pub fn language(&self) -> Option<String> {
-        language_id_of(&self.widget)
+        #[cfg(feature = "syntax")]
+        return language_id_of(&self.widget);
+        #[cfg(not(feature = "syntax"))]
+        None
     }
 
     /// Attaches tree-sitter highlighting for `language` (an LSP-style id
@@ -396,6 +410,11 @@ impl CodeEditorHandle {
     /// re-resolves `language=` every render never rebuilds the
     /// highlighter or reparses from scratch. `Err` names every language
     /// this build has a grammar compiled in for.
+    ///
+    /// Without this crate's `syntax` feature (the `wasm32` build, where the
+    /// tree-sitter C grammars don't compile) this accepts any name and
+    /// leaves the document as plain text.
+    #[cfg(feature = "syntax")]
     pub fn set_language(&mut self, language: Option<&str>) -> Result<(), CodeEditorError> {
         let resolved = language.map(resolve_language).transpose()?;
         let Some(mut doc) = document_mut(&mut self.widget) else {
@@ -411,6 +430,15 @@ impl CodeEditorHandle {
                 doc.detach_syntax();
             }
         }
+        Ok(())
+    }
+
+    /// Plain-text stand-in for the highlighting `set_language` in a build
+    /// without this crate's `syntax` feature: accepts any name, attaches
+    /// nothing.
+    #[cfg(not(feature = "syntax"))]
+    pub fn set_language(&mut self, language: Option<&str>) -> Result<(), CodeEditorError> {
+        let _ = language;
         Ok(())
     }
 
@@ -703,6 +731,7 @@ mod tests {
     /// fresh `Syntax` (and reparse the whole document from scratch) every
     /// time. `Syntax::stats().full_parses` only increments on a from-scratch
     /// parse, never on a no-op, so it's the signal this test reads.
+    #[cfg(feature = "syntax")]
     #[test]
     fn set_language_is_idempotent_across_aliases_for_the_same_language() {
         let mut handle = CodeEditorHandle::new("print(1)", None, None, None, true)
