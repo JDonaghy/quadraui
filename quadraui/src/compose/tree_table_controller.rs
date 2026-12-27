@@ -299,9 +299,11 @@ pub enum TreeTableControllerEvent {
     SortChanged { col: usize, ascending: bool },
     /// The user asked for `id`'s context menu (right-click); `position` is
     /// where, in the coordinates [`TreeTableController::render`] laid the
-    /// table out in.
+    /// table out in. See [`crate::DataTableEvent::ContextMenuRequested`]
+    /// for `col`.
     ContextMenuRequested {
         id: NodeId,
+        col: Option<usize>,
         position: crate::event::Point,
     },
     /// The user right-clicked the header strip itself rather than a row —
@@ -1075,8 +1077,10 @@ impl TreeTableController {
             TreeTableEvent::ColumnResized { col, overrides } => {
                 TreeTableControllerEvent::ColumnResized { col, overrides }
             }
-            TreeTableEvent::ContextMenuRequested { idx, position, .. } => match id_at(idx) {
-                Some(id) => TreeTableControllerEvent::ContextMenuRequested { id, position },
+            TreeTableEvent::ContextMenuRequested {
+                idx, col, position, ..
+            } => match id_at(idx) {
+                Some(id) => TreeTableControllerEvent::ContextMenuRequested { id, col, position },
                 None => TreeTableControllerEvent::Consumed,
             },
             TreeTableEvent::HeaderContextMenuRequested { col, position } => {
@@ -2033,8 +2037,8 @@ impl Interactive for TreeTableModel {
             TreeTableControllerEvent::SortChanged { col, ascending } => {
                 Some(TreeTableModelEvent::SortChanged { col, ascending })
             }
-            TreeTableControllerEvent::ContextMenuRequested { id, position } => {
-                Some(TreeTableModelEvent::ContextMenuRequested { id, position })
+            TreeTableControllerEvent::ContextMenuRequested { id, col, position } => {
+                Some(TreeTableModelEvent::ContextMenuRequested { id, col, position })
             }
             TreeTableControllerEvent::HeaderContextMenuRequested { col, position } => {
                 Some(TreeTableModelEvent::HeaderContextMenuRequested { col, position })
@@ -3134,6 +3138,7 @@ mod tests {
                 ev,
                 TreeTableControllerEvent::ContextMenuRequested {
                     id: "beta".into(),
+                    col: Some(0),
                     position: Point::new(2.0, 2.0),
                 }
             );
@@ -3871,6 +3876,7 @@ mod tests {
                 run(&m, &mut state, right_click),
                 Handled::Event(TreeTableModelEvent::ContextMenuRequested {
                     id: "b".into(),
+                    col: Some(0),
                     position,
                 })
             );

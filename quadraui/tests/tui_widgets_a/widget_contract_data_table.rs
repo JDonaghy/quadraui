@@ -398,7 +398,30 @@ fn right_click_requests_the_rows_context_menu() {
     driver.right_click(TABLE.x + 2.0, y);
     assert!(matches!(
         applied(&driver).last(),
-        Some(DataTableEvent::ContextMenuRequested { idx: 2, .. })
+        Some(DataTableEvent::ContextMenuRequested {
+            idx: 2,
+            col: Some(0),
+            ..
+        })
+    ));
+}
+
+/// `col` names the column under the pointer, not just the row — a right
+/// click past the first column's width resolves to its own `col`.
+#[test]
+fn right_click_on_a_later_column_reports_its_own_col() {
+    let mut driver = driver();
+    let y = row_y(&driver, 2);
+    // Three `Flex(1.0)` columns split the table's 40-wide body evenly, so
+    // an `x` past two thirds of it lands in the third column.
+    driver.right_click(TABLE.x + 35.0, y);
+    assert!(matches!(
+        applied(&driver).last(),
+        Some(DataTableEvent::ContextMenuRequested {
+            idx: 2,
+            col: Some(2),
+            ..
+        })
     ));
 }
 

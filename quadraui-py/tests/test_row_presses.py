@@ -89,7 +89,7 @@ def test_a_right_click_on_a_table_row_requests_its_context_menu():
     _press(app, 3, button="Right")  # row 2
 
     menus = [p["ContextMenuRequested"] for p in _payloads(received) if "ContextMenuRequested" in p]
-    assert menus == [{"idx": 2, "position": {"x": 2.0, "y": 3.0}}], received
+    assert menus == [{"idx": 2, "col": 0, "position": {"x": 2.0, "y": 3.0}}], received
     assert not any("RowSelected" in p for p in _payloads(received)), received
 
 
@@ -108,7 +108,7 @@ def test_a_middle_click_reports_its_button():
     _press(app, 3, button="Middle")
 
     clicks = [p["RowClicked"] for p in _payloads(received) if "RowClicked" in p]
-    assert clicks == [{"idx": 2, "button": "Middle", "modifiers": _NO_MODS}], received
+    assert clicks == [{"idx": 2, "col": 0, "button": "Middle", "modifiers": _NO_MODS}], received
 
 
 def test_multi_table_grows_a_selection_from_clicks_and_keys():

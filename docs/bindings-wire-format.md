@@ -2032,7 +2032,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `SelectionSet` | `_DataTableEventSelectionSet` | The full multi-selection changed (`SelectionMode::Multi`): Ctrl/Cmd click toggled a row, Shift click/extend selected a range, or a keyboard extension grew the set. |
 | `ScrollChanged` | `_DataTableEventScrollChanged` | The widget scrolled — a wheel, a scrollbar gesture, or a cursor move brought its row into view. |
 | `ColumnFocused` | `_DataTableEventColumnFocused` | Left/Right moved the keyboard's column cursor to `col`. |
-| `ContextMenuRequested` | `_DataTableEventContextMenuRequested` | The user asked for row `idx`'s context menu (right-click); `position` is where, in the same coordinates the table was laid out in. |
+| `ContextMenuRequested` | `_DataTableEventContextMenuRequested` | The user asked for row `idx`'s context menu (right-click); `col` is the column under the pointer (`DataTableLayout::column_hit`), `None` when the press landed outside every column (a bordered table's reserved margin, or past the last column on a table with no `min_total_width`); `position` is where, in the same coordinates the table was laid out in. |
 | `HeaderContextMenuRequested` | `_DataTableEventHeaderContextMenuRequested` | The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer, `position` is where, in the same coordinates the table was laid out in. |
 | `RowClicked` | `_DataTableEventRowClicked` | Row `idx` was pressed with a button other than the primary and secondary ones — middle (open in a new tab), `X1`/`X2` (back / forward) or a backend-specific button. |
 | `KeyPressed` | `_DataTableEventKeyPressed` | A key was pressed while the table had focus. |
@@ -5332,6 +5332,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `col` | `number \| null` | no |  |
 | `idx` | `number` | yes |  |
 | `position` | `Point` | yes |  |
 
@@ -5371,6 +5372,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `button` | `MouseButton` | yes |  |
+| `col` | `number \| null` | no |  |
 | `idx` | `number` | yes |  |
 | `modifiers` | `Modifiers` | yes |  |
 
@@ -7266,6 +7268,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `col` | `number \| null` | no |  |
 | `id` | `string` | yes |  |
 | `position` | `Point` | yes |  |
 
@@ -7342,6 +7345,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `col` | `number \| null` | no |  |
 | `idx` | `number` | yes |  |
 | `path` | `number[]` | yes |  |
 | `position` | `Point` | yes |  |
@@ -7376,6 +7380,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `button` | `MouseButton` | yes |  |
+| `col` | `number \| null` | no |  |
 | `idx` | `number` | yes |  |
 | `modifiers` | `Modifiers` | yes |  |
 | `path` | `number[]` | yes |  |

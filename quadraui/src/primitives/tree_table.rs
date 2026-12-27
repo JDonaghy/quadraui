@@ -529,9 +529,11 @@ pub enum TreeTableEvent {
     ChildrenRequested { idx: usize, path: TreePath },
     /// The user asked for row `idx`'s context menu (right-click);
     /// `position` is where, in the coordinates the table was laid out in.
+    /// See [`crate::DataTableEvent::ContextMenuRequested`] for `col`.
     ContextMenuRequested {
         idx: usize,
         path: TreePath,
+        col: Option<usize>,
         position: crate::event::Point,
     },
     /// Row `idx` was pressed with a button other than the primary and
@@ -539,6 +541,7 @@ pub enum TreeTableEvent {
     RowClicked {
         idx: usize,
         path: TreePath,
+        col: Option<usize>,
         button: crate::event::MouseButton,
         modifiers: Modifiers,
     },
@@ -610,9 +613,11 @@ pub enum TreeTableModelEvent {
     /// order with `sort_override` set.
     SortChanged { col: usize, ascending: bool },
     /// The user asked for `id`'s context menu (right-click); `position` is
-    /// where, in the coordinates the table was laid out in.
+    /// where, in the coordinates the table was laid out in. See
+    /// [`crate::DataTableEvent::ContextMenuRequested`] for `col`.
     ContextMenuRequested {
         id: String,
+        col: Option<usize>,
         position: crate::event::Point,
     },
     /// The user right-clicked the header strip itself rather than a row —
