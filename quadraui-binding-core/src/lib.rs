@@ -15,6 +15,7 @@
 //! inherits this engine's behavior (including its bug fixes) for free.
 #![allow(rustdoc::private_intra_doc_links)]
 
+pub mod code_editor;
 pub mod deferred;
 pub mod drag;
 pub mod engine;
@@ -267,6 +268,10 @@ where
         .map_err(|err| DecodeError::borrow(what, format!("invalid descriptor: {err}")))
 }
 
+pub use code_editor::{
+    CodeEditorError, CodeEditorHandle, CommandWire, EditWire, HandleEventResult, PosWire,
+    CODE_EDITOR_HANDLE_ID,
+};
 pub use deferred::{
     apply_deferred_action, apply_pending_layout_dialog_content, DeferredAction, DeferredError,
 };

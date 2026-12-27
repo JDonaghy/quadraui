@@ -3607,6 +3607,8 @@ version = "0.25.0"
 dependencies = [
  "jsonschema",
  "quadraui",
+ "quadraui-syntax",
+ "quadraui-text",
  "ratatui",
  "schemars",
  "serde",
@@ -3707,8 +3709,6 @@ dependencies = [
  "objc2",
  "quadraui",
  "quadraui-binding-core",
- "quadraui-syntax",
- "quadraui-text",
  "serde",
  "serde_json",
 ]
@@ -3730,8 +3730,6 @@ dependencies = [
  "pythonize",
  "quadraui",
  "quadraui-binding-core",
- "quadraui-syntax",
- "quadraui-text",
  "serde",
  "serde_json",
 ]

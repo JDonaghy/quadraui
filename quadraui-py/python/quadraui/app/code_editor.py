@@ -197,8 +197,14 @@ class Document:
                 view=lambda: CodeEditor(doc, id="ed", keymap="vim", on_command=on_command),
                 on_event=lambda e: app._focused_id == "ed" and doc.handle_key(e),
             )
+
+        Only fetches the native handle's full document text (an
+        O(document size) copy) when `on_change` is actually registered --
+        a host with no `on_change` (or one that reads `doc.get_text()`
+        itself instead) never pays that cost per key, even typing in a
+        very large document.
         """
-        result = self._handle.handle_event(event)
+        result = self._handle.handle_event(event, include_text=self._on_change is not None)
         if not result.get("consumed", False):
             return False
         if result.get("text_changed") and self._on_change is not None:

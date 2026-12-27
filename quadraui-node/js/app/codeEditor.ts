@@ -57,8 +57,10 @@ export interface DocCommand {
 
 type HandleEventResult = {
   consumed: boolean;
+  version?: number;
+  edits?: unknown[];
   textChanged?: boolean;
-  text?: string;
+  text?: string | null;
   selectionChanged?: boolean;
   selection?: DocSelection | null;
   modeChanged?: boolean;
@@ -246,9 +248,15 @@ export class Document {
    *   onEvent: (e) => app._focusedId === "ed" && doc.handleKey(e),
    * });
    * ```
+   *
+   * Only fetches the native handle's full document text (an
+   * O(document size) copy across the N-API boundary) when `onChange` is
+   * actually registered -- a host with no `onChange` (or one that reads
+   * `doc.getText()` itself instead) never pays that cost per key, even
+   * typing in a very large document.
    */
   handleKey(event: unknown): boolean {
-    const result = this._handle.handleEvent(event) as HandleEventResult;
+    const result = this._handle.handleEvent(event, this._onChange !== undefined) as HandleEventResult;
     if (!result.consumed) {
       return false;
     }
