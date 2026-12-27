@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use quadraui_text::{Effect, Key, Modifiers, Pos, Selection, Selections};
+use quadraui_text::{Effect, Key, Modifiers, Pos, Selection, Selections, TextBuffer};
 
 use super::{DocumentId, View, ViewId};
 use crate::document::marks::shift_pos_for_edit;
@@ -712,7 +712,10 @@ impl Editor {
                     }
                 }
                 Effect::HostCommand(name, args) => host.unknown_command(name, args),
-                Effect::Jump { file, pos } => self.handle_jump(host, view_id, file, pos),
+                Effect::Jump { file, pos } => self.handle_jump(host, view_id, file, pos, false),
+                Effect::JumpLinewise { file, pos } => {
+                    self.handle_jump(host, view_id, file, pos, true)
+                }
                 other => unhandled.push(other),
             }
         }
@@ -733,12 +736,19 @@ impl Editor {
         Some(f(doc))
     }
 
+    /// `linewise` is whether `pos` names a linewise target
+    /// ([`Effect::JumpLinewise`]) rather than an exact one ([`Effect::Jump`]):
+    /// once the destination document is known, this resolves onto its
+    /// line's first non-blank instead of `pos`'s own column, the same
+    /// rule `quadraui_vim::motion::first_non_blank` applies to a
+    /// same-document jump before it ever reaches here.
     fn handle_jump(
         &mut self,
         host: &mut dyn EditorHost,
         view_id: ViewId,
         file: Option<String>,
         pos: Pos,
+        linewise: bool,
     ) {
         let Some(file) = file else {
             if let Some(v) = self.views.get_mut(&view_id) {
@@ -760,15 +770,36 @@ impl Editor {
             .filter(|id| self.documents.contains_key(id))
             .or_else(|| host.jump(Some(file), pos));
         if let Some(doc_id) = doc_id {
-            if self.documents.contains_key(&doc_id) {
+            if let Some(doc) = self.documents.get(&doc_id) {
+                let dest = clamp_cross_document_jump(doc, pos, linewise);
                 if let Some(v) = self.views.get_mut(&view_id) {
                     v.document = doc_id;
-                    v.selections = Selections::cursor(pos);
+                    v.selections = Selections::cursor(dest);
                     v.keymap.set_document_id(Some(document_id_string(doc_id)));
                 }
             }
         }
     }
+}
+
+/// `pos`, as named by a jump landing in `doc` — a mark or jump-list entry
+/// recorded in a different document than the one open when it was set can
+/// still name a line or column `doc` no longer has (it may have shrunk, or
+/// never had that many lines to begin with), so this clamps into `doc`'s
+/// own bounds the same defensive way every same-document jump in
+/// `quadraui-vim` itself already does before it ever reaches here. A
+/// linewise jump (`` 'A ``, [`Effect::JumpLinewise`]) additionally moves
+/// onto `pos.line`'s first non-blank, clamped the same way, instead of
+/// keeping `pos`'s own column (`` `A ``, [`Effect::Jump`]).
+fn clamp_cross_document_jump(doc: &Document, pos: Pos, linewise: bool) -> Pos {
+    let line = pos.line.min(doc.line_count().saturating_sub(1));
+    let pos = if linewise {
+        quadraui_vim::motion::first_non_blank(doc, line)
+    } else {
+        Pos::new(line, pos.col)
+    };
+    let col = pos.col.min(doc.line_len(pos.line).saturating_sub(1));
+    Pos::new(pos.line, col)
 }
 
 /// This crate's own stable identity string for `id` — what
@@ -832,6 +863,89 @@ mod tests {
             v.document = doc2;
             v.keymap.set_document_id(Some(document_id_string(doc2)));
             v.selections = Selections::cursor(Pos::new(0, 3));
+        }
+
+        editor.handle_key(&mut host, view, Key::Char('`'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('A'), Modifiers::default());
+
+        assert_eq!(editor.view(view).unwrap().document(), doc1);
+        assert_eq!(
+            editor.view(view).unwrap().selections().primary().head,
+            Pos::new(1, 0)
+        );
+    }
+
+    /// Same cross-document setup as the exact-mark test above, but with
+    /// `'A` (apostrophe, linewise) instead of `` `A ``: the destination
+    /// line has leading whitespace, so landing on its first non-blank
+    /// (rather than the mark's own column, which was 0) is the only way
+    /// to tell this apart from an exact jump.
+    #[test]
+    fn a_linewise_global_mark_jump_lands_on_the_destination_lines_first_non_blank() {
+        let mut editor = Editor::new();
+        let doc1 = editor.open_document("   indented\nsecond line", UndoKind::Linear);
+        let doc2 = editor.open_document("doc two", UndoKind::Linear);
+        let view = editor.new_view(doc1, Box::new(VimKeymap::new(VimHostContext::default())));
+
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(0, 0)));
+        let mut host = NullHost;
+        editor.handle_key(&mut host, view, Key::Char('m'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('A'), Modifiers::default());
+
+        {
+            let v = editor.views.get_mut(&view).unwrap();
+            v.document = doc2;
+            v.keymap.set_document_id(Some(document_id_string(doc2)));
+            v.selections = Selections::cursor(Pos::new(0, 3));
+        }
+
+        editor.handle_key(&mut host, view, Key::Char('\''), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('A'), Modifiers::default());
+
+        assert_eq!(editor.view(view).unwrap().document(), doc1);
+        assert_eq!(
+            editor.view(view).unwrap().selections().primary().head,
+            Pos::new(0, 3)
+        );
+    }
+
+    /// A mark set in document 1, then document 1 shrinking out from under
+    /// it (a different view's edit, say) while the view that set the mark
+    /// is looking at document 2 — the cross-file `` `A `` that eventually
+    /// returns to document 1 has nothing of its own to clamp against
+    /// until `Editor::handle_jump` resolves the destination document, so
+    /// it must do the clamping itself rather than trusting the mark's
+    /// stale line.
+    #[test]
+    fn a_cross_document_jump_past_the_destinations_end_clamps_to_its_last_line() {
+        let mut editor = Editor::new();
+        let doc1 = editor.open_document("a\nb\nc\nd\ne", UndoKind::Linear);
+        let doc2 = editor.open_document("only line", UndoKind::Linear);
+        let view = editor.new_view(doc1, Box::new(VimKeymap::new(VimHostContext::default())));
+
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(4, 0)));
+        let mut host = NullHost;
+        editor.handle_key(&mut host, view, Key::Char('m'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('A'), Modifiers::default());
+
+        editor
+            .documents
+            .get_mut(&doc1)
+            .unwrap()
+            .apply(Edit::delete(Range::new(Pos::new(1, 0), Pos::new(4, 0))))
+            .expect("delete within doc1's own bounds");
+
+        {
+            let v = editor.views.get_mut(&view).unwrap();
+            v.document = doc2;
+            v.keymap.set_document_id(Some(document_id_string(doc2)));
+            v.selections = Selections::cursor(Pos::new(0, 0));
         }
 
         editor.handle_key(&mut host, view, Key::Char('`'), Modifiers::default());
