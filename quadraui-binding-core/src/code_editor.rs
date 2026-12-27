@@ -118,6 +118,17 @@ fn undo_kind_name(kind: UndoKind) -> &'static str {
     }
 }
 
+/// Resolves a `keymap=`/`set_keymap` string to the fresh [`Keymap`] it
+/// names — shared by [`CodeEditorHandle::new`] (where `keymap.unwrap_or("vim")`
+/// is the name to resolve) and [`CodeEditorHandle::set_keymap`].
+fn resolve_keymap(name: &str) -> Result<Box<dyn Keymap>, CodeEditorError> {
+    match name {
+        "vim" => Ok(Box::new(VimKeymap::new(Default::default()))),
+        "vscode" => Ok(Box::new(VsCodeKeymap::new(Default::default()))),
+        other => Err(CodeEditorError::InvalidKeymap(other.to_string())),
+    }
+}
+
 /// Resolves a `language=` string (an LSP-style id like `"rust"`, or a
 /// markdown fence name like `"py"`/`"js"`) to a [`SyntaxLanguage`] this
 /// build has a grammar for — `Err` names every language this build
@@ -257,8 +268,9 @@ pub struct CommandWire {
 #[serde(rename_all = "snake_case")]
 pub struct HandleEventResult {
     /// Whether `event` was a `KeyPressed`/`CharTyped` this session
-    /// consumed. Every other field is this call's prior value (`text`
-    /// excepted, which stays `None`) when this is `false`.
+    /// consumed. Every other field is a harmless default (`0`/`""`/
+    /// empty/`null`), not this call's prior value, when this is
+    /// `false` — see [`HandleEventResult::not_consumed`].
     pub consumed: bool,
     /// The document's [`Document::revision`] after this call — unchanged
     /// from before the call when `!text_changed`.
@@ -268,6 +280,18 @@ pub struct HandleEventResult {
     /// restores a whole snapshot rather than replaying edits) even
     /// though `text_changed` is `true` for one — see [`version`](Self::version).
     pub edits: Vec<EditWire>,
+    /// Whether `edits` is the complete, in-order record of every edit
+    /// this call's key made — `false` means one key produced more edits
+    /// than the session's internal buffer keeps (a huge multi-cursor
+    /// operation, a `:%s/…/…/g` across a very large document), the
+    /// oldest of which were dropped before this call could report them.
+    /// A caller applying `edits` incrementally to its own mirror of the
+    /// document must treat `false` the same way it already treats an
+    /// undo/redo's always-empty `edits`: the mirror is now wrong, so
+    /// re-fetch the whole document with [`CodeEditorHandle::text`] (or
+    /// pass `include_text: true` next time) instead of trusting `edits`
+    /// alone.
+    pub edits_complete: bool,
     pub text_changed: bool,
     /// The document's whole text after this call — only present when the
     /// caller passed `include_text: true` to
@@ -287,13 +311,15 @@ pub struct HandleEventResult {
 impl HandleEventResult {
     /// The result for an `event` that wasn't a `KeyPressed`/`CharTyped`
     /// this session has anything to do with — every other field left at
-    /// a harmless default, since a caller must check `consumed` before
-    /// reading any of them.
+    /// a harmless default (`0`/`""`/empty/`null`), not this call's prior
+    /// value, since a caller must check `consumed` before reading any of
+    /// them.
     fn not_consumed() -> Self {
         HandleEventResult {
             consumed: false,
             version: 0,
             edits: Vec::new(),
+            edits_complete: true,
             text_changed: false,
             text: None,
             selection_changed: false,
@@ -331,11 +357,7 @@ impl CodeEditorHandle {
         line_numbers: bool,
     ) -> Result<Self, CodeEditorError> {
         let undo_kind = resolve_undo_kind(undo)?;
-        let keymap_box: Box<dyn Keymap> = match keymap.unwrap_or("vim") {
-            "vim" => Box::new(VimKeymap::new(Default::default())),
-            "vscode" => Box::new(VsCodeKeymap::new(Default::default())),
-            other => return Err(CodeEditorError::InvalidKeymap(other.to_string())),
-        };
+        let keymap_box = resolve_keymap(keymap.unwrap_or("vim"))?;
         let mut widget =
             EditorWidget::new_with_undo_kind(CODE_EDITOR_HANDLE_ID, text, keymap_box, undo_kind)
                 .with_line_numbers(line_numbers);
@@ -414,9 +436,15 @@ impl CodeEditorHandle {
     }
 
     /// Replaces the whole document's text in one undo step — see
-    /// `EditorWidget::set_text`.
+    /// `EditorWidget::set_text`. Discards the whole-document
+    /// delete-then-insert `EditorWidget::set_text` leaves in the
+    /// session's last-edits buffer, the same way every other direct
+    /// (non-key) mutation here does — see [`Self::discard_last_edits`] —
+    /// so the next [`Self::handle_event`] reports only the edit its own
+    /// key made, not this call's whole-document replacement ahead of it.
     pub fn set_text(&mut self, text: &str) {
         self.widget.set_text(text);
+        self.discard_last_edits();
     }
 
     /// `{"anchor": {"line", "col"}, "head": {"line", "col"}}` for the
@@ -448,15 +476,7 @@ impl CodeEditorHandle {
     /// `"vscode"`. A no-op (`EditorWidget::set_keymap` is called
     /// regardless) when `keymap` already names the active one.
     pub fn set_keymap(&mut self, keymap: &str) -> Result<(), CodeEditorError> {
-        match keymap {
-            "vim" => self
-                .widget
-                .set_keymap(Box::new(VimKeymap::new(Default::default()))),
-            "vscode" => self
-                .widget
-                .set_keymap(Box::new(VsCodeKeymap::new(Default::default()))),
-            other => return Err(CodeEditorError::InvalidKeymap(other.to_string())),
-        }
+        self.widget.set_keymap(resolve_keymap(keymap)?);
         Ok(())
     }
 
@@ -532,9 +552,12 @@ impl CodeEditorHandle {
 
     /// Drops the edits a direct (non-key) mutation left in the session's
     /// last-edits buffer, so the next [`Self::handle_event`] reports only
-    /// the edits its own key made.
+    /// the edits its own key made (and, if that mutation itself produced
+    /// more edits than the buffer keeps, doesn't carry a stale overflow
+    /// flag forward onto a later, unrelated key's [`HandleEventResult::edits_complete`]).
     fn discard_last_edits(&mut self) {
         let _ = self.take_last_edits();
+        let _ = self.take_last_edits_overflowed();
     }
 
     /// The `quadraui::primitives::editor::Editor` descriptor for the
@@ -576,6 +599,12 @@ impl CodeEditorHandle {
         self.widget.session_mut().take_last_edits()
     }
 
+    /// Whether [`Self::take_last_edits`] is about to come back (or just
+    /// came back) short — see [`HandleEventResult::edits_complete`].
+    fn take_last_edits_overflowed(&mut self) -> bool {
+        self.widget.session_mut().take_last_edits_overflowed()
+    }
+
     /// Feeds one app-level `UiEvent` (as a binding's own event handler,
     /// or a test harness, already shapes it — a JSON value mirroring
     /// `UiEvent`'s own tagged representation) into the session — a
@@ -608,6 +637,7 @@ impl CodeEditorHandle {
         let effects = self.widget.update(EditorInput::key(key, mods));
         let host_commands = self.widget.take_host_commands();
         let edits = self.take_last_edits();
+        let edits_complete = !self.take_last_edits_overflowed();
 
         let mut commands = Vec::new();
         for effect in effects {
@@ -629,6 +659,7 @@ impl CodeEditorHandle {
             consumed: true,
             version,
             edits: edits.iter().map(EditWire::from).collect(),
+            edits_complete,
             text_changed,
             text: if include_text {
                 Some(self.widget.text())
@@ -891,5 +922,65 @@ mod tests {
             "only the typed key's own edit, none from the direct mutations"
         );
         assert_eq!(handle.text().len(), "world!".len());
+    }
+
+    /// `set_text` replaces the whole buffer as one whole-document
+    /// delete-then-insert, exactly like a direct Edit-menu mutation — the
+    /// next [`CodeEditorHandle::handle_event`] must report only its own
+    /// key's edit, not `set_text`'s leftovers ahead of it. A caller
+    /// replaying `edits` incrementally would otherwise see the entire
+    /// previous document's text shipped across the wire on the very next
+    /// keystroke, defeating the lean-edits payload for exactly the large
+    /// document it is meant to protect.
+    #[test]
+    fn set_text_leaves_no_stale_edits_for_the_next_handle_event() {
+        let mut handle =
+            CodeEditorHandle::new("hello", Some("vscode"), None, None, true).expect("valid");
+
+        handle.set_text("a brand new document");
+        assert_eq!(handle.text(), "a brand new document");
+
+        let typed = handle.handle_event(&char_event('!'), false);
+        assert!(typed.consumed);
+        assert!(typed.text_changed);
+        assert_eq!(
+            typed.edits.len(),
+            1,
+            "only the typed key's own edit, none left over from set_text's whole-document replace"
+        );
+        match &typed.edits[0] {
+            EditWire::Insert { text, .. } => assert_eq!(text, "!"),
+            other => panic!("expected the typed insert, got {other:?}"),
+        }
+    }
+
+    /// `quadraui_editor::Editor::last_edits`'s own cap (`MAX_LAST_EDITS`,
+    /// private to that crate — `4096` as of this writing) drops the
+    /// oldest un-drained edit once more than that many pile up between
+    /// two [`CodeEditorHandle::handle_event`] calls. `edits_complete`
+    /// must report that loss: a caller applying `edits` incrementally
+    /// needs to know its mirror of the document is now wrong rather than
+    /// silently missing the session's oldest edits.
+    #[test]
+    fn handle_event_reports_edits_complete_false_after_an_overflow() {
+        let mut handle =
+            CodeEditorHandle::new("", Some("vscode"), None, None, true).expect("valid");
+
+        // One key producing more single-char edits than the session's
+        // buffer keeps, with no drain in between -- the same shape a
+        // multi-cursor operation or a `:%s/…/…/g` across a very large
+        // document would, just driven directly here instead.
+        for _ in 0..4100 {
+            handle
+                .widget
+                .update(EditorInput::key(Key::Char('x'), Modifiers::default()));
+        }
+
+        let result = handle.handle_event(&char_event('!'), false);
+        assert!(result.consumed);
+        assert!(
+            !result.edits_complete,
+            "more single-char edits piled up than the session's last-edits buffer keeps"
+        );
     }
 }

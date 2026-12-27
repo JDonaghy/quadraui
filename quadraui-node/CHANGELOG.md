@@ -25,9 +25,15 @@ fragment step for this package (that mechanism, and
 
 - A `confirm`/`alert` opened over a `showDialog` dialog now stacks on top of it instead of silently closing it: answering the confirm returns to the dialog, with its content, its close callback and `closeDialog()` still working. The same holds for the raw `message_dialog`, `form_dialog` and `layout_dialog` overlays (#3693).
 - A context menu opened over a popover, completions list or rich-text popup paints on top of it and takes input first, instead of being hidden underneath (#3693).
+- `CodeEditorHandle`/`Document` gain `lineNumbers()`/`setLineNumbers()` and a `lineNumbers` constructor/`CodeEditor` option (default `true`), matching `quadraui-py`'s `Document(line_numbers=)` -- the gutter is now toggleable from Node the same way. `Document.setViewportSize(rows, cols)` and `CodeEditor`'s `size` option tell the session its real rendered viewport so scroll-to-cursor and wrap use the host's actual layout instead of the view's pre-layout default. `handleEvent`'s result also carries `editsComplete`: `false` means a key produced more edits than the session's buffer keeps, so `edits` is missing its oldest entries and a caller applying them incrementally should re-fetch `text()` instead.
+
 ### Changed
 
 - `CodeEditorHandle.handleEvent` takes an optional second `includeText` argument (default `true`): `false` carries the key's own `edits` (`{op: "insert"|"delete", ...}`) and the document's new `version` instead of fetching the whole document into `text` on every call, so typing in a very large document no longer marshals it per keystroke. `Document.handleKey` now passes `includeText: false` when no `onChange` handler is registered. `CodeEditorHandle`'s implementation moved to `quadraui-binding-core`, shared with `quadraui-py`; its behaviour is unchanged for an existing `onChange`/`getText()` caller.
+
+### Fixed
+
+- `Document.setText` no longer leaves its whole-document delete-then-insert in the session's last-edits buffer for the next `handleEvent` call to report ahead of that key's own edit.
 
 ## [0.25.0] - 2026-12-26
 ### Added

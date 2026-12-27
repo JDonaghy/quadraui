@@ -5,9 +5,32 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 
 const { App, CodeEditor, Column, Document, Menu, MenuBar, MenuItem, MenuSeparator } = require("@quadraui/node/app");
+const { CodeEditorHandle } = require("@quadraui/node");
 const { harness } = require("@quadraui/node/testing");
+
+// One case list, shared verbatim with `quadraui-py`'s
+// `test_app_code_editor.py` -- see that fixture's own `_comment` for the
+// shape. Keeping the wire-contract cases (lean `edits`/`version`,
+// `includeText`/`text: null`) in one file means a future change to
+// `CodeEditorHandle::handle_event`'s result shape can't drift between the
+// two bindings' tests without this file (and its Python twin) failing.
+const HANDLE_EVENT_CASES: Array<{
+  name: string;
+  initial_text: string;
+  keymap: string;
+  include_text: boolean;
+  events: unknown[];
+  expect: Record<string, unknown>;
+}> = JSON.parse(
+  fs.readFileSync(
+    path.join(__dirname, "..", "..", "quadraui-binding-core", "tests", "fixtures", "code_editor_handle_event_cases.json"),
+    "utf8",
+  ),
+).cases;
 
 function editorApp(doc: InstanceType<typeof Document>, handlers: Record<string, unknown> = {}, language?: string) {
   // `_renderCtx` captures the most recent frame's `RenderCtx` so a
@@ -402,4 +425,82 @@ test("CodeEditor language set after construction keeps spans correct through edi
   h = harness(app);
   const [gx, gy] = locateText(h.qui, '"hi"');
   assert.deepEqual(h.qui.cellColors(gx, gy)[0], stringFg);
+});
+
+for (const testCase of HANDLE_EVENT_CASES) {
+  test(`CodeEditor handleEvent shared case: ${testCase.name}`, () => {
+    const handle = new CodeEditorHandle(testCase.initial_text, testCase.keymap, null, null, true);
+    let result: any;
+    for (const event of testCase.events) {
+      result = handle.handleEvent(event, testCase.include_text);
+    }
+    const expect = testCase.expect;
+    if ("consumed" in expect) {
+      assert.equal(result.consumed, expect.consumed, JSON.stringify(result));
+    }
+    if ("text_changed" in expect) {
+      assert.equal(result.textChanged, expect.text_changed, JSON.stringify(result));
+    }
+    if ("text_is_none" in expect) {
+      assert.equal(result.text === null, expect.text_is_none, JSON.stringify(result));
+    }
+    if ("text" in expect) {
+      assert.equal(result.text, expect.text, JSON.stringify(result));
+    }
+    if ("version" in expect) {
+      assert.equal(result.version, expect.version, JSON.stringify(result));
+    }
+    if ("edits" in expect) {
+      assert.deepEqual(result.edits, expect.edits, JSON.stringify(result));
+    }
+    if ("edits_complete" in expect) {
+      assert.equal(result.editsComplete, expect.edits_complete, JSON.stringify(result));
+    }
+  });
+}
+
+test("Document setViewportSize feeds scroll-to-cursor the real rows", () => {
+  // `Document.setViewportSize` (and `CodeEditor`'s `size` option) is the
+  // host's way to tell the session its real rendered size -- without it
+  // the session scrolls to keep the cursor visible within its own
+  // pre-layout default, not the host's actual, possibly much smaller,
+  // viewport. `G` (vim: go to the last line) forces a scroll-into-view; a
+  // 5-row viewport must land much further down than the untouched
+  // default does for the same jump.
+  const lines = Array.from({ length: 50 }, (_, i) => `line${String(i).padStart(2, "0")}`);
+  const text = lines.join("\n");
+
+  const defaultDoc = new Document(text, "vim");
+  const defaultApp = editorApp(defaultDoc);
+  const defaultH = harness(defaultApp);
+  defaultH.focus("ed");
+  defaultH.press("G");
+  const defaultScrollTop = (defaultDoc._handle.descriptorJson() as Record<string, unknown>).scroll_top as number;
+
+  const narrowDoc = new Document(text, "vim");
+  narrowDoc.setViewportSize(5, 40);
+  const narrowApp = editorApp(narrowDoc);
+  const narrowH = harness(narrowApp);
+  narrowH.focus("ed");
+  narrowH.press("G");
+  const narrowScrollTop = (narrowDoc._handle.descriptorJson() as Record<string, unknown>).scroll_top as number;
+
+  assert.ok(narrowScrollTop > defaultScrollTop, `${narrowScrollTop} vs ${defaultScrollTop}`);
+  assert.ok(narrowScrollTop >= lines.length - 5);
+});
+
+test("CodeEditor size option drives the same viewport as setViewportSize", () => {
+  const doc = new Document(
+    Array.from({ length: 50 }, (_, i) => `line${String(i).padStart(2, "0")}`).join("\n"),
+    "vim",
+  );
+  const app: any = new App(40, 10, {
+    view: () => Column([CodeEditor(doc, { id: "ed", keymap: "vim", size: [5, 40] })]),
+    onEvent: (e: unknown) => app._focusedId === "ed" && doc.handleKey(e),
+  });
+  const h = harness(app);
+  h.focus("ed");
+  h.press("G");
+  const descriptor = doc._handle.descriptorJson() as Record<string, unknown>;
+  assert.ok((descriptor.scroll_top as number) >= 45);
 });

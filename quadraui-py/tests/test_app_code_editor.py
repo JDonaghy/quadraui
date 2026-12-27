@@ -9,11 +9,31 @@ Run against a built wheel/extension, e.g.:
     pytest quadraui-py/tests/test_app_code_editor.py
 """
 
+import json
+import pathlib
+
 import pytest
 
+from quadraui import CodeEditorHandle
 from quadraui.app import App, CodeEditor, Column, Document
 
 _NO_MODS = {"shift": False, "ctrl": False, "alt": False, "cmd": False}
+
+# One case list, shared verbatim with `quadraui-node`'s
+# `app_code_editor_node.test.ts` -- see that fixture's own `_comment` for
+# the shape. Keeping the wire-contract cases (lean `edits`/`version`,
+# `include_text`/`text: None`) in one file means a future change to
+# `CodeEditorHandle::handle_event`'s result shape can't drift between the
+# two bindings' tests without this file (and its Node twin) failing.
+_HANDLE_EVENT_CASES = json.loads(
+    (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "quadraui-binding-core"
+        / "tests"
+        / "fixtures"
+        / "code_editor_handle_event_cases.json"
+    ).read_text()
+)["cases"]
 
 
 def _char(c, mods=None):
@@ -503,6 +523,33 @@ def test_edit_menu_click_undo_drives_the_document_with_no_keys_to_synthesize():
     assert doc.get_text() == "hello"
 
 
+@pytest.mark.parametrize("case", _HANDLE_EVENT_CASES, ids=lambda c: c["name"])
+def test_code_editor_handle_event_shared_cases(case):
+    """Runs the language-neutral case list both bindings share --
+    `quadraui-node`'s `app_code_editor_node.test.ts` runs the exact same
+    JSON file. Checks `case["expect"]` against the result of the *last*
+    event in `case["events"]` only."""
+    handle = CodeEditorHandle(case["initial_text"], case["keymap"], None, None, True)
+    result = None
+    for event in case["events"]:
+        result = handle.handle_event(event, include_text=case["include_text"])
+    expect = case["expect"]
+    if "consumed" in expect:
+        assert result["consumed"] == expect["consumed"], result
+    if "text_changed" in expect:
+        assert result["text_changed"] == expect["text_changed"], result
+    if "text_is_none" in expect:
+        assert (result["text"] is None) == expect["text_is_none"], result
+    if "text" in expect:
+        assert result["text"] == expect["text"], result
+    if "version" in expect:
+        assert result["version"] == expect["version"], result
+    if "edits" in expect:
+        assert result["edits"] == expect["edits"], result
+    if "edits_complete" in expect:
+        assert result["edits_complete"] == expect["edits_complete"], result
+
+
 def test_document_line_numbers_kwarg_and_setter_without_a_render_override():
     doc = Document("alpha\nbeta", "vim", line_numbers=False)
     app = _editor_app(doc)
@@ -511,3 +558,47 @@ def test_document_line_numbers_kwarg_and_setter_without_a_render_override():
     assert doc.get_line_numbers() is True
     _focus(app, "ed")  # any stepped event repaints the frame
     assert _has_digit(app.screen()), app.screen()
+
+
+def test_document_set_viewport_size_feeds_scroll_to_cursor_the_real_rows():
+    """`Document.set_viewport_size` (and `CodeEditor`'s `size=` kwarg)
+    is the host's way to tell the session its real rendered size --
+    without it the session scrolls to keep the cursor visible within
+    its own pre-layout default, not the host's actual, possibly much
+    smaller, viewport. `G` (vim: go to the last line) forces a
+    scroll-into-view; a 5-row viewport must land much further down than
+    the untouched default does for the same jump."""
+    lines = [f"line{i:02}" for i in range(50)]
+    text = "\n".join(lines)
+
+    default_doc = Document(text, "vim")
+    default_app = _editor_app(default_doc)
+    _focus(default_app, "ed")
+    default_app.push_event(_char("G"))
+    default_app.step()
+    default_scroll_top = default_doc._handle.descriptor_json()["scroll_top"]
+
+    narrow_doc = Document(text, "vim")
+    narrow_doc.set_viewport_size(5, 40)
+    narrow_app = _editor_app(narrow_doc)
+    _focus(narrow_app, "ed")
+    narrow_app.push_event(_char("G"))
+    narrow_app.step()
+    narrow_scroll_top = narrow_doc._handle.descriptor_json()["scroll_top"]
+
+    assert narrow_scroll_top > default_scroll_top, (narrow_scroll_top, default_scroll_top)
+    assert narrow_scroll_top >= len(lines) - 5
+
+
+def test_code_editor_size_kwarg_drives_the_same_viewport_as_the_setter():
+    doc = Document("\n".join(f"line{i:02}" for i in range(50)), "vim")
+    app = App(
+        40,
+        10,
+        view=lambda: Column(CodeEditor(doc, id="ed", keymap="vim", size=(5, 40))),
+        on_event=lambda e: app._focused_id == "ed" and doc.handle_key(e),
+    )
+    _focus(app, "ed")
+    app.push_event(_char("G"))
+    app.step()
+    assert doc._handle.descriptor_json()["scroll_top"] >= 45

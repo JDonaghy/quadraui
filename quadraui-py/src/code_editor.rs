@@ -240,6 +240,7 @@ impl CodeEditorHandle {
     ///   "version": int,
     ///   "edits": [{"op": "insert", "pos": {"line","col"}, "text": str}
     ///             | {"op": "delete", "start": {"line","col"}, "end": {"line","col"}}],
+    ///   "edits_complete": bool,  # False: "edits" is missing its oldest entries -- re-fetch text() instead
     ///   "text_changed": bool, "text": str | None,   # only present if include_text
     ///   "selection_changed": bool, "selection": Selection,
     ///   "mode_changed": bool, "mode": str,

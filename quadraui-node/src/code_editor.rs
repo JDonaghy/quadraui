@@ -43,6 +43,7 @@ fn camel_case_result(result: HandleEventResult) -> serde_json::Value {
         "consumed": result.consumed,
         "version": result.version,
         "edits": result.edits,
+        "editsComplete": result.edits_complete,
         "textChanged": result.text_changed,
         "text": result.text,
         "selectionChanged": result.selection_changed,
@@ -66,23 +67,39 @@ impl CodeEditorHandle {
     /// `"vscode"`, defaulting to `"vim"`), with `undo` (`"linear"` or
     /// `"tree"`, defaulting to `"linear"`) as the document's undo
     /// backend. `language`, if given, attaches tree-sitter highlighting
-    /// for it up front — see [`Self::set_language`].
+    /// for it up front — see [`Self::set_language`]. `lineNumbers`
+    /// (default `true`) shows or hides the line-number gutter — see
+    /// [`Self::set_line_numbers`].
     #[napi(constructor)]
     pub fn new(
         text: String,
         keymap: Option<String>,
         language: Option<String>,
         undo: Option<String>,
+        line_numbers: Option<bool>,
     ) -> Result<Self> {
         let inner = CoreHandle::new(
             &text,
             keymap.as_deref(),
             language.as_deref(),
             undo.as_deref(),
-            true,
+            line_numbers.unwrap_or(true),
         )
         .map_err(code_editor_error)?;
         Ok(Self { inner })
+    }
+
+    /// Whether the line-number gutter is shown.
+    #[napi(js_name = "lineNumbers")]
+    pub fn line_numbers(&self) -> bool {
+        self.inner.line_numbers()
+    }
+
+    /// Shows or hides the line-number gutter. Takes effect on the next
+    /// `descriptorJson`.
+    #[napi(js_name = "setLineNumbers")]
+    pub fn set_line_numbers(&mut self, line_numbers: bool) {
+        self.inner.set_line_numbers(line_numbers);
     }
 
     /// Which undo backend this session's document uses: `"linear"` or
@@ -259,6 +276,7 @@ impl CodeEditorHandle {
     ///   version: number,
     ///   edits: [{op: "insert", pos: {line, col}, text: string}
     ///          | {op: "delete", start: {line, col}, end: {line, col}}],
+    ///   editsComplete: bool,  // false: "edits" is missing its oldest entries -- re-fetch text() instead
     ///   textChanged: bool, text: string | null,   // only non-null if includeText
     ///   selectionChanged: bool, selection: Selection,
     ///   modeChanged: bool, mode: string,

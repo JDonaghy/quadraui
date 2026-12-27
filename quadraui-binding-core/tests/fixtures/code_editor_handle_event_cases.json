@@ -1,0 +1,98 @@
+{
+  "_comment": [
+    "One shared list of CodeEditorHandle::handle_event scenarios, run by",
+    "both quadraui-py (test_app_code_editor.py) and quadraui-node",
+    "(app_code_editor_node.test.ts) against the raw CodeEditorHandle, so",
+    "the lean-edits/include_text/version wire contract stays identical in",
+    "both languages rather than drifting across two hand-written suites.",
+    "Each case builds a fresh CodeEditorHandle(initial_text, keymap, None,",
+    "None, true), feeds every entry of `events` to handle_event in order",
+    "(each event is the literal UiEvent wire shape handle_event already",
+    "accepts), and checks `expect` against the LAST event's result only.",
+    "`expect.edits`/`expect.text`/`expect.edits_complete`, when present,",
+    "must match exactly; `expect.text_is_none`, when present, asserts",
+    "`result.text is None` (Python) / `result.text === null` (Node)",
+    "instead of a value compare."
+  ],
+  "cases": [
+    {
+      "name": "typing_without_include_text_never_carries_the_full_document",
+      "initial_text": "",
+      "keymap": "vscode",
+      "include_text": false,
+      "events": [{ "CharTyped": "h" }],
+      "expect": {
+        "consumed": true,
+        "text_changed": true,
+        "text_is_none": true,
+        "version": 1,
+        "edits": [{ "op": "insert", "pos": { "line": 0, "col": 0 }, "text": "h" }],
+        "edits_complete": true
+      }
+    },
+    {
+      "name": "include_text_true_carries_the_full_document",
+      "initial_text": "",
+      "keymap": "vscode",
+      "include_text": true,
+      "events": [{ "CharTyped": "h" }],
+      "expect": {
+        "consumed": true,
+        "text_changed": true,
+        "text_is_none": false,
+        "text": "h",
+        "version": 1
+      }
+    },
+    {
+      "name": "non_key_event_is_not_consumed",
+      "initial_text": "hi",
+      "keymap": "vim",
+      "include_text": true,
+      "events": [{ "FocusChanged": null }],
+      "expect": {
+        "consumed": false,
+        "text_is_none": true,
+        "edits": [],
+        "edits_complete": true
+      }
+    },
+    {
+      "name": "undo_reports_text_changed_with_empty_edits",
+      "initial_text": "",
+      "keymap": "vscode",
+      "include_text": false,
+      "events": [
+        { "CharTyped": "h" },
+        {
+          "KeyPressed": {
+            "key": { "Char": "z" },
+            "modifiers": { "shift": false, "ctrl": true, "alt": false, "cmd": false },
+            "repeat": false
+          }
+        }
+      ],
+      "expect": {
+        "consumed": true,
+        "text_changed": true,
+        "edits": []
+      }
+    },
+    {
+      "name": "a_delete_edit_reports_its_start_and_end",
+      "initial_text": "",
+      "keymap": "vscode",
+      "include_text": false,
+      "events": [
+        { "CharTyped": "h" },
+        { "CharTyped": "i" },
+        { "KeyPressed": { "key": { "Named": "Backspace" }, "modifiers": { "shift": false, "ctrl": false, "alt": false, "cmd": false }, "repeat": false } }
+      ],
+      "expect": {
+        "consumed": true,
+        "text_changed": true,
+        "edits": [{ "op": "delete", "start": { "line": 0, "col": 1 }, "end": { "line": 0, "col": 2 } }]
+      }
+    }
+  ]
+}

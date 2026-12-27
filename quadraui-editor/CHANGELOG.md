@@ -34,6 +34,13 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   so a host with no view of its own to resync (`quadraui::app::EditorWidget`,
   wrapping exactly one view) would otherwise see an empty queue by the
   time its own top-level call returns; this is the copy kept for it.
+- `Editor::take_last_edits_overflowed`: drains whether `Editor::last_edits`
+  has dropped an un-drained edit off its front (more edits piled up
+  between two `take_last_edits` calls than its `MAX_LAST_EDITS` cap
+  keeps) since this was last called -- lets a host applying
+  `take_last_edits` incrementally to its own mirror of the document
+  detect that the mirror is now wrong, instead of silently missing the
+  session's oldest edits.
 - `VsCodeKeymap` undoes/redoes on `Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z`,
   coalesces typing bursts into one step, and restores every cursor with
   the text: undo snapshots now record the editing view's selections, put
