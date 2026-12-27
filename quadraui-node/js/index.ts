@@ -15,7 +15,7 @@
 // against that same `dist/` build.
 declare function require(id: string): unknown;
 
-import type { Chat, ChatEvent } from "./wire";
+import type { Chat, ChatEvent, StyledText } from "./wire";
 import * as host from "./app/host";
 
 type NativeModule = typeof import("../index.js");
@@ -596,6 +596,26 @@ export function registerScriptedWidget(
 export function chatApply(chat: Chat, event: ChatEvent): Chat {
   try {
     return native.chatApply(chat, event) as Chat;
+  } catch (err) {
+    throw toQuadrauiError(err);
+  }
+}
+
+/**
+ * Renders `markdown` into a {@link StyledText} object (the library's own
+ * `render_markdown_to_styled`, the same adapter
+ * `quadraui::compose::Chat::push_turn_markdown` uses). Headings,
+ * bold/italic, inline code, bullet/numbered lists and fenced code blocks
+ * all keep their formatting; the result is exactly the shape
+ * {@link ChatModel.pushTurn} (`@quadraui/node/app`) accepts as a turn's
+ * `text`, so an app can show a markdown-formatted AI reply in a chat
+ * transcript without losing its formatting. `theme` is an optional
+ * `Theme` override object (the same shape `app.theme()`/`app.setTheme()`
+ * use); omitted, it renders against the library's default theme.
+ */
+export function markdownToStyled(markdown: string, theme?: Record<string, unknown>): StyledText {
+  try {
+    return native.markdownToStyled(markdown, theme) as StyledText;
   } catch (err) {
     throw toQuadrauiError(err);
   }

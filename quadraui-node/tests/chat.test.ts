@@ -7,6 +7,7 @@ const assert = require("node:assert/strict");
 
 const { App, Chat, ChatModel, Column, Text } = require("@quadraui/node/app");
 const { harness } = require("@quadraui/node/testing");
+const { QuiApp, markdownToStyled } = require("@quadraui/node");
 
 function build(model: any, options: Record<string, unknown> = {}) {
   const app = new App(70, 20, {
@@ -136,4 +137,52 @@ test("clearInput empties the composer", () => {
   model.clearInput();
   assert.equal(model.inputText, "");
   assert.deepEqual(model.fields.input_cursor, [0, 0]);
+});
+
+test("markdownToStyled covers headings, emphasis, inline code, lists and fences", () => {
+  // `markdownToStyled` reuses the library's own `render_markdown_to_styled`
+  // adapter (the same one `Chat::push_turn_markdown` uses on the Rust side),
+  // not a second parser -- so every construct its module doc table lists
+  // keeps its formatting as a `StyledText` span.
+  const styled = markdownToStyled("# Title\n**bold** and *italic* and `code`\n- item\n```\nfn f() {}\n```");
+  const spans: Array<{ text: string; bold: boolean; italic: boolean; fg: unknown }> = styled.spans;
+
+  assert.ok(spans.some((s) => s.bold && s.text === "Title"), JSON.stringify(spans));
+  assert.ok(spans.some((s) => s.bold && s.text === "bold"), JSON.stringify(spans));
+  assert.ok(spans.some((s) => s.italic && s.text === "italic"), JSON.stringify(spans));
+  assert.ok(spans.some((s) => s.text === "code" && s.fg !== null), JSON.stringify(spans));
+  assert.ok(spans.some((s) => s.text.includes("\u2022")), JSON.stringify(spans));
+  assert.ok(spans.some((s) => s.text.includes("fn f() {}")), JSON.stringify(spans));
+  // Lines are joined with a literal "\n" separator span, the same assembly
+  // `Chat::push_turn_markdown` performs.
+  assert.ok(spans.some((s) => s.text === "\n"), JSON.stringify(spans));
+  // No raw markdown syntax leaks through unconsumed.
+  const joined = spans.map((s) => s.text).join("");
+  assert.ok(!joined.includes("# Title"));
+  assert.ok(!joined.includes("**bold**"));
+  assert.ok(!joined.includes("```"));
+});
+
+test("markdownToStyled's result feeds ChatModel.pushTurn and renders", () => {
+  const model = new ChatModel();
+  model.pushTurn("Assistant", markdownToStyled("# Title\n- one\n- two"));
+  const app = new App(70, 20, { view: () => Chat(model, { id: "ai" }) });
+  const h = harness(app);
+  h.assertText("Title", "one", "two");
+});
+
+test("markdownToStyled honours an explicit theme", () => {
+  // `theme` takes a whole `Theme` object -- the same shape `QuiApp.theme()`
+  // returns -- not a partial override.
+  const customTheme = new QuiApp(10, 5).theme();
+  customTheme.accent_fg = { r: 1, g: 2, b: 3, a: 255 };
+
+  const defaultCode = markdownToStyled("`code`").spans[0];
+  const customCode = markdownToStyled("`code`", customTheme).spans[0];
+  assert.notDeepEqual(defaultCode.fg, customCode.fg);
+  assert.deepEqual(customCode.fg, { r: 1, g: 2, b: 3, a: 255 });
+});
+
+test("markdownToStyled rejects a malformed theme", () => {
+  assert.throws(() => markdownToStyled("text", { accent_fg: "not-a-color" }), /theme/);
 });

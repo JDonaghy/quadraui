@@ -9,6 +9,9 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+### Added
+
+- `markdown_to_styled(markdown, theme=None)`: renders markdown into a `StyledText` dict through the library's own `render_markdown_to_styled` adapter (headings, bold/italic, inline code, bullet/numbered lists and fenced code blocks), the same shape `ChatModel.push_turn` accepts as a turn's `text` -- so an AI chat reply can keep its markdown formatting in the transcript instead of falling back to plain text (#3738).
 
 ## [0.25.0] - 2026-12-26
 ### Added
