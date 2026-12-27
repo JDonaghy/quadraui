@@ -908,6 +908,13 @@ pub(crate) fn apply_motion<B: TextBuffer, R: RegisterStore>(
         landing,
         mut effects,
     } = m;
+    if landing == Landing::Jump {
+        // `n`/`N` and an exact mark (`` `a ``/``'a``) set the pcmark and
+        // push a jump-list entry whether or not an operator is pending
+        // (`nv_next` passes `SEARCH_MARK` regardless, `nv_cursormark` calls
+        // `setpcmark()` before the operator ever runs) — `:h jumplist`.
+        engine.record_jump(from, to.line);
+    }
     let (lo, hi) = order(from, to);
     let inclusive = Range::new(lo, step_right(buf, hi));
     let exclusive = Range::new(lo, hi);

@@ -2378,6 +2378,21 @@ mod forced_motion_tests {
     }
 
     #[test]
+    fn operator_over_n_sets_the_pcmark_at_the_motions_own_start() {
+        // `/foo<CR>` already sets `''` to (0, 0); `j` then moves the cursor
+        // without touching it. `yn`'s own jump (line 2 to line 3) must
+        // overwrite `''` to line 2 — where `yn` started — not leave it at
+        // the stale (0, 0) from the search (`:h jumplist`, `nv_next`).
+        normal(
+            &["foo", "foo", "foo", "foo"],
+            (0, 0),
+            "/foo<CR>jyn''",
+            &["foo", "foo", "foo", "foo"],
+            (2, 0),
+        );
+    }
+
+    #[test]
     fn d_ctrl_v_j_leaves_gv_on_the_last_real_selection() {
         check(
             &["abcd", "efgh", "ijkl"],
