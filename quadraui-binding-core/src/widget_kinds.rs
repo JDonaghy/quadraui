@@ -313,7 +313,7 @@ mod tests {
             ..quadraui::Theme::default()
         };
         let value =
-            markdown_to_styled("`code`", Some(serde_json::to_value(&custom).unwrap())).unwrap();
+            markdown_to_styled("`code`", Some(serde_json::to_value(custom).unwrap())).unwrap();
         let text: quadraui::StyledText = serde_json::from_value(value).unwrap();
         let code_span = text
             .spans
