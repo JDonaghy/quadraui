@@ -3831,6 +3831,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- |
 | `Tree` | `TreeView` |  |
 | `List` | `ListView` |  |
+| `Table` | `DataTable` | Sortable, selectable table — a result set, a resource list with columns, anything with rows and a header. |
 | `Form` | `Form` |  |
 | `Terminal` | `Terminal` |  |
 | `MessageList` | `MessageList` |  |

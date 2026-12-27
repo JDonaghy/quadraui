@@ -1670,7 +1670,7 @@ export interface Section {
 export type SectionAux = { Input: InlineInput; } | { Toolbar: HeaderAction[]; } | { Search: InlineInput; } | { Custom: WidgetId; };
 
 /** Body content of a section. Composes existing quadraui primitives; `Custom` is the escape hatch for app-defined widgets the rasteriser can't paint (host paints in returned `SectionLayout::body_bounds`). */
-export type SectionBody = { Tree: TreeView; } | { List: ListView; } | { Form: Form; } | { Terminal: Terminal; } | { MessageList: MessageList; } | { Text: StyledText[]; } | { Chart: Chart; } | { Empty: EmptyBody; } | { Custom: WidgetId; };
+export type SectionBody = { Tree: TreeView; } | { List: ListView; } | { Table: DataTable; } | { Form: Form; } | { Terminal: Terminal; } | { MessageList: MessageList; } | { Text: StyledText[]; } | { Chart: Chart; } | { Empty: EmptyBody; } | { Custom: WidgetId; };
 
 /** Header row content for a section. */
 export interface SectionHeader {

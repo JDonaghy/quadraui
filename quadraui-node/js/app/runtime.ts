@@ -795,6 +795,19 @@ const CONTAINER_EVENT_MAP: Record<
     Scrolled: ["on_scroll", (p) => [p.scroll_offset]],
     PaneFocused: ["on_pane_focus", (p) => [p.pane]],
   },
+  // `Body` isn't here -- its payload is itself a full `UiEvent`, not a
+  // fixed-arity argument tuple, so `_dispatch` special-cases it (right
+  // before this map's own loop) by recursing into `_dispatch` with that
+  // inner event instead.
+  MultiSectionView: {
+    HeaderActivated: ["on_header_activate", (p) => [p.section, p.hit]],
+    CollapseChanged: ["on_collapse", (p) => [p.section, p.collapsed]],
+    SectionResized: ["on_resize", (p) => [p.above, p.above_size, p.below, p.below_size]],
+    ScrollChanged: ["on_scroll", (p) => [p.section ?? null, p.offset]],
+    AuxActivated: ["on_aux_activate", (p) => [p.section, p.hit]],
+    AuxInputChanged: ["on_aux_change", (p) => [p.section, p.text, p.caret]],
+    AuxInputSubmitted: ["on_aux_submit", (p) => [p.section, p.text]],
+  },
 };
 
 /**
@@ -2154,6 +2167,33 @@ export class App {
         return true;
       }
       return false;
+    }
+
+    // A `MultiSectionView` section body's own event, wrapped under
+    // `MultiSectionViewEvent::Body(section, Box<UiEvent>)`: recurse into
+    // `_dispatch` with that inner `UiEvent` first, so a body built by
+    // `TableBody`/... (registered under its own id through
+    // `MultiSectionView`'s `extraCallbacks`) dispatches exactly like a
+    // standalone node of that same kind would. Falls back to the view's
+    // own `onBodyEvent(section, event)` for a body with no callback of
+    // its own registered for this event -- a raw `SectionBody` object,
+    // or a shape this layer hasn't special-cased. Doesn't `return` for
+    // any other `MultiSectionViewEvent` variant, so those still reach
+    // `CONTAINER_EVENT_MAP`'s own entry below.
+    if ("MultiSectionView" in obj) {
+      const [widgetId, activation] = obj.MultiSectionView as [string, unknown];
+      if (typeof activation === "object" && activation !== null && "Body" in activation) {
+        const [sectionIdx, inner] = (activation as { Body: [number, unknown] }).Body;
+        if (this._dispatch(inner)) {
+          return true;
+        }
+        const callback = this._registry[widgetId]?.on_body_event;
+        if (callback !== undefined) {
+          this._invokeCallback(callback, sectionIdx, inner);
+          return true;
+        }
+        return false;
+      }
     }
 
     for (const [container, variants] of Object.entries(CONTAINER_EVENT_MAP)) {
