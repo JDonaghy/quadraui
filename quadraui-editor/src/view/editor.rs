@@ -351,15 +351,32 @@ impl Editor {
     /// around themselves instead: Vim's own `u`/`Ctrl-R` during a replay
     /// syncs the changes made so far, undoes/redoes them, and lets the
     /// replay keep accumulating a fresh block afterward.
+    ///
+    /// [`Self::finish_edit_for_view`]'s own clamp normally runs *before*
+    /// [`Self::apply_effects`], same order [`Self::edit_document`] uses —
+    /// but an `Effect::Undo`/`Effect::Redo` in `effects` hasn't restored
+    /// the document yet at that point (unlike `edit_document`'s `f`,
+    /// which already has, by the time its own `finish_edit` call runs):
+    /// the keymap already computed where its *own* cursor belongs once
+    /// the restored snapshot lands (`quadraui_vim::VimEngine`'s own
+    /// undo/redo cursor stacks), but a clamp against the still-unrestored
+    /// buffer right now would cut that back down to size regardless, and
+    /// `apply_effects`'s own clamp afterward could only ever shrink it
+    /// further, never recover it. Deferring the call until after
+    /// `apply_effects` has actually restored the snapshot avoids that —
+    /// `edits` is empty either way (`Document::undo`/`Document::redo`
+    /// make none), so nothing here skips the shifting this call also
+    /// does for every *other* view on the same document.
     fn drive_view_keymap(
         &mut self,
         host: &mut dyn EditorHost,
         view: ViewId,
         f: impl FnOnce(&mut dyn Keymap, &mut Document, &mut Selections, &mut Registers) -> Vec<Effect>,
     ) -> Vec<Effect> {
+        let mid_replay = self.views.get(&view).is_some_and(|v| v.replay_undo_open);
         self.record_cursor_state(view);
         self.open_replay_group(view);
-        let effects = self.run_keymap_effects(view, |v, doc, registers| {
+        let effects = self.run_keymap_effects(view, !mid_replay, |v, doc, registers| {
             let (rows, _) = v.viewport_size();
             v.keymap.sync_viewport(v.scroll_top, rows);
             let effects = f(v.keymap.as_mut(), doc, &mut v.selections, registers);
@@ -369,8 +386,16 @@ impl Editor {
             doc.set_cursor_state(Some((view.0, v.selections.clone())));
             effects
         });
-        self.finish_edit_for_view(view);
+        let restores_a_snapshot = effects
+            .iter()
+            .any(|e| matches!(e, Effect::Undo { .. } | Effect::Redo { .. }));
+        if !restores_a_snapshot {
+            self.finish_edit_for_view(view);
+        }
         let unhandled = self.apply_effects(host, view, effects);
+        if restores_a_snapshot {
+            self.finish_edit_for_view(view);
+        }
         if !self.has_pending_replay(view) {
             self.close_replay_group(view);
         }
@@ -441,7 +466,7 @@ impl Editor {
     ) -> Vec<Effect> {
         self.record_cursor_state(view_id);
         self.with_document(view_id, |doc| doc.begin_undo_group());
-        let remaining = self.run_keymap_effects(view_id, |v, doc, registers| {
+        let remaining = self.run_keymap_effects(view_id, true, |v, doc, registers| {
             let effects = f(v, doc, registers);
             doc.set_cursor_state(Some((view_id.0, v.selections.clone())));
             effects
@@ -490,9 +515,20 @@ impl Editor {
     /// [`Self::drive_keymap`] (which wraps one call in its own group) and
     /// [`Self::drive_view_keymap`] (which holds a group open across many
     /// calls instead — see [`View::replay_undo_open`]).
+    ///
+    /// With `commit_at_floor`, an `Effect::UndoGroupEnd` followed by a
+    /// group that stays open past this key (vim's arrow key mid-Insert:
+    /// `End`+`Begin`) also closes and reopens the caller's own wrapping
+    /// level, so the step before the split commits on its own. Every other
+    /// `End` — including several `Begin`/`End` pairs that all close within
+    /// this key (vim's blockwise `I` replaying onto the other rows on
+    /// `<Esc>`) — commits with the wrapper, as one step. A level nested
+    /// deeper than the wrapper is left uncommitted. A multi-key replay
+    /// passes `false`, so the whole replay stays one step.
     fn run_keymap_effects(
         &mut self,
         view_id: ViewId,
+        commit_at_floor: bool,
         f: impl FnOnce(&mut View, &mut Document, &mut Registers) -> Vec<Effect>,
     ) -> Vec<Effect> {
         let effects = {
@@ -513,14 +549,33 @@ impl Editor {
                 None => Vec::new(),
             }
         };
+        // How many more groups the effects after each index open than they
+        // close: positive means a group is still open when this key returns.
+        let mut opens_after = vec![0isize; effects.len()];
+        let mut net = 0isize;
+        for (i, effect) in effects.iter().enumerate().rev() {
+            opens_after[i] = net;
+            match effect {
+                Effect::UndoGroupBegin => net += 1,
+                Effect::UndoGroupEnd => net -= 1,
+                _ => {}
+            }
+        }
         let mut remaining = Vec::with_capacity(effects.len());
-        for effect in effects {
+        for (effect, opens_after) in effects.into_iter().zip(opens_after) {
             match effect {
                 Effect::UndoGroupBegin => {
                     self.with_document(view_id, |doc| doc.begin_undo_group());
                 }
                 Effect::UndoGroupEnd => {
-                    self.with_document(view_id, |doc| doc.end_undo_group());
+                    let split = commit_at_floor && opens_after > 0;
+                    self.with_document(view_id, |doc| {
+                        doc.end_undo_group();
+                        if split {
+                            doc.end_undo_group();
+                            doc.begin_undo_group();
+                        }
+                    });
                 }
                 other => remaining.push(other),
             }
@@ -1017,6 +1072,31 @@ mod tests {
         assert!(!editor.has_pending_replay(view));
     }
 
+    /// A macro that makes several changes is one host undo step, so each
+    /// `u` after it lands where its own step started: the macro's first
+    /// change, then each recorded change in turn.
+    #[test]
+    fn undo_after_a_multi_change_macro_keeps_every_later_undo_cursor_in_step() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("abc\ndef\nghi", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+        for c in "qaxjxq@a".chars() {
+            editor.handle_key(&mut host, view, Key::Char(c), Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "bc\nf\nhi");
+        let head = |editor: &Editor| editor.view(view).unwrap().selections().primary().head;
+        for (text, pos) in [
+            ("bc\nef\nghi", Pos::new(1, 0)),
+            ("bc\ndef\nghi", Pos::new(1, 0)),
+            ("abc\ndef\nghi", Pos::new(0, 0)),
+        ] {
+            editor.handle_key(&mut host, view, Key::Char('u'), Modifiers::default());
+            assert_eq!(editor.document(doc).unwrap().text(), text);
+            assert_eq!(head(&editor), pos, "after `u` back to {text:?}");
+        }
+    }
+
     #[test]
     fn handle_key_stepped_leaves_the_replay_for_step_replay() {
         let mut editor = Editor::new();
@@ -1056,6 +1136,76 @@ mod tests {
             editor.document(doc).unwrap().text(),
             "hi",
             "one undo must remove the whole o/type/Esc session, not just the typed text"
+        );
+    }
+
+    /// An arrow key mid-Insert starts a new undo step (`:h ins-special-special`):
+    /// the session's `End`+`Begin` commits the typing so far, even though
+    /// the session's group opened on an earlier key. Neovim:
+    /// `ifoo<Left>bar<Esc>u` on "ab" gives "fooab".
+    #[test]
+    fn vim_arrow_key_mid_insert_starts_a_new_undo_step() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("ab", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        for key in [
+            Key::Char('i'),
+            Key::Char('f'),
+            Key::Char('o'),
+            Key::Char('o'),
+            Key::Named(NamedKey::Left),
+            Key::Char('b'),
+            Key::Char('a'),
+            Key::Char('r'),
+            Key::Named(NamedKey::Escape),
+        ] {
+            editor.handle_key(&mut host, view, key, Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "fobaroab");
+
+        editor.handle_key(&mut host, view, Key::Char('u'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "fooab");
+        assert_eq!(
+            editor.view(view).unwrap().selections.primary().head,
+            Pos::new(0, 2)
+        );
+
+        editor.handle_key(&mut host, view, Key::Char('u'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "ab");
+    }
+
+    /// Blockwise `I` closes its Insert session and replays onto the other
+    /// rows within the one `<Esc>` key, as several `Begin`/`End` pairs that
+    /// all close before the key returns: they commit as one step, so one
+    /// `u` undoes every row.
+    #[test]
+    fn vim_block_insert_undoes_every_row_in_one_step() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("a\na\na", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.handle_key(&mut host, view, Key::Char('v'), ctrl());
+        for key in [
+            Key::Char('j'),
+            Key::Char('j'),
+            Key::Char('I'),
+            Key::Char('f'),
+            Key::Char('o'),
+            Key::Char('o'),
+            Key::Named(NamedKey::Escape),
+        ] {
+            editor.handle_key(&mut host, view, key, Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "fooa\nfooa\nfooa");
+
+        editor.handle_key(&mut host, view, Key::Char('u'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "a\na\na");
+        assert!(
+            !editor.document_mut(doc).unwrap().undo(),
+            "the whole block insert was one undo step"
         );
     }
 

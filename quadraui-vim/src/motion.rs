@@ -1440,7 +1440,14 @@ pub fn paragraph<B: TextBuffer + ?Sized>(
         }
     }
     let col = if curr == last && forward {
-        t.line_len(curr).saturating_sub(1)
+        // No trailing blank line closes the last paragraph: land one past
+        // its last character (`:h exclusive`), same as every other
+        // exclusive motion that runs off the end of the buffer — `d}`/`c}`
+        // then still take that last character. A plain (non-operator)
+        // landing clamps this back onto the buffer with
+        // `operator::clamp_cursor_col`, same as `crate::search`'s own
+        // landing positions.
+        t.line_len(curr)
     } else {
         0
     };
@@ -1701,7 +1708,9 @@ mod tests {
         assert_eq!(paragraph(&buf, p(0, 0), 1, true), Some(p(2, 0)));
         // A blanks-only line isn't a boundary.
         assert_eq!(paragraph(&buf, p(2, 0), 1, true), Some(p(6, 0)));
-        assert_eq!(paragraph(&buf, p(6, 0), 1, true), Some(p(8, 0)));
+        // The last paragraph has no closing blank line: lands one past
+        // its last character so an operator (`d}`/`c}`) still takes it.
+        assert_eq!(paragraph(&buf, p(6, 0), 1, true), Some(p(8, 1)));
         assert_eq!(paragraph(&buf, p(0, 0), 9, true), None);
         assert_eq!(paragraph(&buf, p(8, 0), 1, false), Some(p(7, 0)));
         assert_eq!(paragraph(&buf, p(1, 0), 1, false), Some(p(0, 0)));

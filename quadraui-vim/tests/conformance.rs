@@ -896,10 +896,8 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("undo", "undo:U"),
     ("undo", "undo:UU"),
     // `Ctrl-G u` (start a new undo-able change without leaving Insert
-    // mode) and a cursor key breaking the current Insert session's undo
-    // in two — neither is a key this crate's Insert-mode grammar binds.
+    // mode) isn't a key this crate's Insert-mode grammar binds.
     ("undo", "undo:C-g u splits"),
-    ("undo", "undo:arrow breaks undo"),
     // `:%s` actually substituting — this crate forwards `:`-command text
     // verbatim as `Effect::HostCommand` rather than running an ex layer
     // (`:h :s`), so nothing happens for `u` to undo.
@@ -1334,11 +1332,31 @@ fn drive_key_through_history(
 ) -> Vec<Effect> {
     history.begin_group(buf.text());
     let effects = engine.handle_key_mod(buf, ctx, key, mods);
+    // `Editor::run_keymap_effects`'s `commit_at_floor`: an `End` followed
+    // by a group still open when the key returns (an arrow key's split)
+    // closes and reopens the wrap's own level too, so the step before the
+    // split commits on its own; every other `End` commits with the wrap.
+    let mut opens_after = vec![0isize; effects.len()];
+    let mut net = 0isize;
+    for (i, effect) in effects.iter().enumerate().rev() {
+        opens_after[i] = net;
+        match effect {
+            Effect::UndoGroupBegin => net += 1,
+            Effect::UndoGroupEnd => net -= 1,
+            _ => {}
+        }
+    }
     let mut remaining = Vec::with_capacity(effects.len());
-    for effect in effects {
+    for (effect, opens_after) in effects.into_iter().zip(opens_after) {
         match effect {
             Effect::UndoGroupBegin => history.begin_group(buf.text()),
-            Effect::UndoGroupEnd => history.end_group(buf.text()),
+            Effect::UndoGroupEnd => {
+                history.end_group(buf.text());
+                if opens_after > 0 {
+                    history.end_group(buf.text());
+                    history.begin_group(buf.text());
+                }
+            }
             other => remaining.push(other),
         }
     }
@@ -2026,5 +2044,249 @@ mod regs_and_scroll_top_tests {
     #[test]
     fn no_scroll_top_expectation_asserts_nothing() {
         assert_eq!(run_fixture(&zt_fixture(None)), Ok(()));
+    }
+}
+
+// ---------------------------------------------------------------------
+// `VimEngine`'s own undo-cursor stack: `u`/`U` must land back on the
+// specific change being undone, kept in step with the host's own undo
+// history (`quadraui_vim::engine`'s `undo_cursor_stack` doc comment) —
+// neither fixture here comes from the vendored corpus, so they pin the
+// behaviour directly the way `gate_tests`/`regs_and_scroll_top_tests` do.
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod undo_cursor_stack_tests {
+    use super::*;
+
+    fn run_keys(
+        engine: &mut VimEngine,
+        buf: &mut VecBuffer,
+        ctx: &HostContext,
+        history: &mut UndoHistory,
+        keys: &str,
+    ) {
+        for (key, mods) in parse_keys(keys).expect("valid key notation") {
+            let remaining = drive_key_through_history(engine, buf, ctx, history, key, mods);
+            apply_undo_redo_effects(engine, buf, history, remaining);
+        }
+    }
+
+    #[test]
+    fn a_no_op_shift_between_two_real_edits_does_not_shift_undos_cursor() {
+        // `<<` on an unindented line still opens and closes its own
+        // `UndoGroupBegin`/`End` even though nothing changes
+        // (`operator_shift_join::shift_lines` always emits the pair), and
+        // `Document::commit_group` drops a group whose `before == after`
+        // — the engine's own undo-cursor stack must skip it too, or
+        // `dd`'s own `u` lands on the no-op's position instead of `dd`'s.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("zero\none\ntwotwotwo");
+        let start = Pos::new(2, 5);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "ddgg<<");
+        assert_eq!(buf.text(), "zero\none");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "zero\none\ntwotwotwo");
+        assert_eq!(
+            engine.selections().primary().head,
+            start,
+            "`u` restores `dd`'s own cursor, not the no-op `<<`'s"
+        );
+    }
+
+    #[test]
+    fn an_arrow_key_splits_an_insert_session_into_two_undo_steps() {
+        // `insert::break_session`'s `End`+`Begin` commits the typing so far
+        // as its own step; the undo-cursor stack records one entry per step
+        // so a later `dd`'s `u`/`u`/`u` each land on their own change.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("xyz\nsecond");
+        let session_start = Pos::new(0, 1);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(session_start, session_start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut history,
+            "ipq<Left>rs<Esc>",
+        );
+        assert_eq!(buf.text(), "xprsqyz\nsecond");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "dd");
+        assert_eq!(buf.text(), "second");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "xprsqyz\nsecond", "first `u` undoes `dd` alone");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(
+            buf.text(),
+            "xpqyz\nsecond",
+            "second `u` undoes only the typing after the arrow key"
+        );
+        assert_eq!(
+            engine.selections().primary().head,
+            Pos::new(0, 2),
+            "lands on the arrow key's split point"
+        );
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(
+            buf.text(),
+            "xyz\nsecond",
+            "third `u` undoes the typing before it"
+        );
+        assert_eq!(engine.selections().primary().head, session_start);
+    }
+
+    #[test]
+    fn a_block_insert_and_its_replay_undo_as_one_step() {
+        // `<Esc>` closes the first row's session and replays onto the other
+        // rows as its own `Begin`/`End` pair within the same key: one host
+        // step, one undo-cursor entry.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("a\na\na\nend");
+        let start = Pos::new(3, 2);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut history,
+            "xgg<C-v>jjIfoo<Esc>",
+        );
+        assert_eq!(buf.text(), "fooa\nfooa\nfooa\nen");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "a\na\na\nen", "one `u` undoes every row");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "a\na\na\nend", "the next `u` reaches `x`");
+        assert_eq!(engine.selections().primary().head, start);
+    }
+
+    #[test]
+    fn a_macro_replaying_several_changes_undoes_as_one_step() {
+        // The host commits a whole `@{reg}` replay as one undo step, so the
+        // replay gets one undo-cursor entry, not one per replayed change:
+        // otherwise every `u` after it lands one change off.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("abc\ndef\nghi");
+        let start = Pos::new(0, 0);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "qaxjxq");
+        assert_eq!(buf.text(), "bc\nef\nghi");
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "@a");
+        assert_eq!(buf.text(), "bc\nf\nhi");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "bc\nef\nghi", "one `u` undoes the whole macro");
+        assert_eq!(
+            engine.selections().primary().head,
+            Pos::new(1, 0),
+            "lands where the macro's first change started"
+        );
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "bc\ndef\nghi");
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "abc\ndef\nghi");
+        assert_eq!(engine.selections().primary().head, start);
+    }
+
+    #[test]
+    fn dot_repeating_an_arrow_split_insert_undoes_as_one_step() {
+        // The typed session is two host steps (the arrow key splits it), but
+        // `.` replays it inside one host step, so it gets one entry.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("xyz\nsecond");
+        let start = Pos::new(0, 0);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut history,
+            "ifoo<Left>bar<Esc>",
+        );
+        assert_eq!(buf.text(), "fobaroxyz\nsecond");
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "j0.");
+        assert_eq!(buf.text(), "fobaroxyz\nfobarosecond");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "fobaroxyz\nsecond", "one `u` undoes the `.`");
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "fooxyz\nsecond");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 2));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "xyz\nsecond");
+        assert_eq!(engine.selections().primary().head, start);
+    }
+
+    #[test]
+    fn an_unedited_insert_step_leaves_no_undo_cursor_entry() {
+        // `i<Left>` closes a step that typed nothing, and `i<Esc>` opens and
+        // closes one: the host commits neither, so neither may leave an
+        // entry for an older `u` to pop by mistake.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("xyz\nsecond");
+        let start = Pos::new(1, 3);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "xggll");
+        assert_eq!(buf.text(), "xyz\nsecnd");
+        run_keys(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut history,
+            "i<Esc>i<Left>b<Esc>",
+        );
+        assert_eq!(buf.text(), "bxyz\nsecnd");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "xyz\nsecnd");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "xyz\nsecond", "`u` reaches `x`'s own change");
+        assert_eq!(engine.selections().primary().head, start);
     }
 }
