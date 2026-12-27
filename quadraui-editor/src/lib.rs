@@ -73,7 +73,10 @@ pub use document::{
     DecodeError, Document, Encoding, LineEnding, LineEndingSummary, LineEndings, MarkId, MarkSet,
     RopeBuffer, UndoKind,
 };
-pub use ex::{execute_line, find_match, line_matches, ExState};
+pub use ex::{
+    compile_search, execute_line, find_match, line_matches, line_matches_compiled, CompiledSearch,
+    ExState,
+};
 pub use host::EditorHost;
 pub use keymap::mapping::{MapMode, Mapping, MappingTable, Resolution, Rhs};
 pub use keymap::{Keymap, VimKeymap, VsCodeKeymap};

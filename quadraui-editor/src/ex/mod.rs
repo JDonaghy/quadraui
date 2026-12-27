@@ -57,7 +57,7 @@ pub use domain::{
     execute_domain_line, AddressSpace, DomainAddress, DomainRange, DomainRef, ExDomain,
 };
 pub use range::{Address, LineRange, LineRef};
-pub use search::{find_match, line_matches};
+pub use search::{compile_search, find_match, line_matches, line_matches_compiled, CompiledSearch};
 
 use quadraui_vim::HostContext;
 

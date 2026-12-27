@@ -2360,7 +2360,13 @@ impl EditorWidget {
         // submitted search once it's closed — what every visible line's
         // `spans` highlights alongside `self.highlighter`'s/the attached
         // `Syntax`'s own, below.
-        let search_pattern = self.highlight_pattern();
+        // Compiled once for the whole visible range, not once per visible
+        // line: `quadraui_editor::line_matches` recompiles its regex on
+        // every call, which would make `'hlsearch'` highlighting cost
+        // `O(visible lines)` *compiles* per frame instead of one.
+        let compiled_search = self
+            .highlight_pattern()
+            .and_then(|pattern| quadraui_editor::compile_search(&pattern).ok());
         // Computed once for the whole visible range, not per line:
         // `Syntax::line_highlights` re-extracts captures over the whole
         // document's text every call, so calling it from inside the
@@ -2381,7 +2387,7 @@ impl EditorWidget {
                     row,
                     digits,
                     primary.head.line,
-                    &search_pattern,
+                    &compiled_search,
                     &syntax_lines,
                 )
             })
@@ -2391,12 +2397,11 @@ impl EditorWidget {
         // A wrapped line has nothing to scroll horizontally — every
         // visual row already fits the viewport's own width.
         editor.scroll_left = if view.wrap() { 0 } else { view.scroll_left() };
-        editor.max_col = if view.wrap() {
-            0
-        } else {
-            let total = doc.line_count().max(1);
-            (0..total).map(|l| self.line_len(l)).max().unwrap_or(0)
-        };
+        // `Document::max_line_chars` caches this across frames: an
+        // unedited frame (a pure cursor move, a scroll) reads the cached
+        // value instead of re-scanning every line, the same way
+        // `self.line_len` already does for one line at a time.
+        editor.max_col = if view.wrap() { 0 } else { doc.max_line_chars() };
         editor.gutter_char_width = self.gutter_cells();
         editor.is_active = true;
         editor.cursorline = true;
@@ -2458,7 +2463,7 @@ impl EditorWidget {
         row: &quadraui_editor::view::VisualRow,
         digits: usize,
         current_line: usize,
-        search_pattern: &Option<String>,
+        compiled_search: &Option<quadraui_editor::CompiledSearch>,
         syntax_lines: &Option<Vec<Vec<EditorStyledSpan>>>,
     ) -> EditorLine {
         let raw = doc.line(row.line).unwrap_or_default();
@@ -2476,10 +2481,10 @@ impl EditorWidget {
             if let Some(line_spans) = syntax_lines.as_ref().and_then(|lines| lines.get(row.line)) {
                 spans.extend(line_spans.iter().cloned());
             }
-            if let Some(pattern) = search_pattern {
-                spans.extend(cmdline::match_spans(quadraui_editor::line_matches(
-                    doc, row.line, pattern,
-                )));
+            if let Some(compiled) = compiled_search {
+                spans.extend(cmdline::match_spans(
+                    quadraui_editor::line_matches_compiled(doc, row.line, compiled),
+                ));
             }
             spans
         };
@@ -3343,6 +3348,18 @@ mod tests {
         assert_eq!(d.lines.len(), 1);
         assert_eq!(d.lines[0].raw_text, "aaaaaaaaaabbbbbbbbbb");
         assert!(!d.lines[0].is_wrap_continuation);
+    }
+
+    #[test]
+    fn max_col_tracks_the_longest_line_across_edits() {
+        // `Document::max_line_chars` caches this value and only
+        // invalidates it on an edit — this exercises both the initial
+        // scan and a cache-invalidating edit that changes which line is
+        // longest, so a stale cached value would be caught either way.
+        let mut ed = EditorWidget::vscode("e", "short\nlongerline").with_line_numbers(false);
+        assert_eq!(ed.descriptor(Rect::default()).max_col, 10);
+        ed.set_text("evenlongerline\nshort");
+        assert_eq!(ed.descriptor(Rect::default()).max_col, 14);
     }
 
     #[test]
