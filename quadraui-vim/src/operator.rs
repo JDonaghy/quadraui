@@ -646,7 +646,11 @@ pub(crate) fn resolve_key<B: TextBuffer>(
     let for_op = usage == MotionUse::Operator;
     let motion = |to, kind, landing| Resolved::Motion(Motion::new(to, kind, landing));
     match c {
-        'h' => motion(motion::left(buf, ctx, pos, n, "h"), Exclusive, Landing::Keep),
+        'h' => motion(
+            motion::left(buf, ctx, pos, n, "h"),
+            Exclusive,
+            Landing::Keep,
+        ),
         'l' => {
             let to = if for_op {
                 Pos::new(pos.line, (pos.col + n).min(buf.line_len(pos.line)))
@@ -690,7 +694,12 @@ pub(crate) fn resolve_key<B: TextBuffer>(
             Exclusive,
             Landing::Reset,
         ),
-        '$' => found(motion::line_end(buf, pos, n), engine, Inclusive, Landing::Eol),
+        '$' => found(
+            motion::line_end(buf, pos, n),
+            engine,
+            Inclusive,
+            Landing::Eol,
+        ),
         '|' => motion(
             motion::column(buf, ctx, pos, n),
             Exclusive,
@@ -754,7 +763,12 @@ pub(crate) fn resolve_key<B: TextBuffer>(
             if let Some(percent) = counts.explicit() {
                 let want = engine.curswant(buf, ctx);
                 let to = motion::percent_line(buf, ctx, percent, want);
-                return found(to, engine, Linewise, Landing::LineJump { want, record: true });
+                return found(
+                    to,
+                    engine,
+                    Linewise,
+                    Landing::LineJump { want, record: true },
+                );
             }
             match motion::match_pair(buf, pos) {
                 Some(to) => Resolved::Motion(Motion::new(to, Inclusive, Landing::Reset).numbered()),

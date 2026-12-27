@@ -2254,3 +2254,172 @@ mod undo_cursor_stack_tests {
         assert_eq!(engine.selections().primary().head, start);
     }
 }
+
+// ---------------------------------------------------------------------
+// `:h o_v` forcing over every motion the motion table resolves, `d<C-v>`
+// leaving `gv` alone, and Visual-mode `gn` — hand-written cases with no
+// vendored-corpus counterpart, each run through the same `run_fixture`
+// the corpus uses.
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod forced_motion_tests {
+    use super::*;
+
+    fn pos(line: usize, col: usize) -> PosSpec {
+        PosSpec { line, col }
+    }
+
+    fn check(
+        lines: &[&str],
+        start: (usize, usize),
+        keys: &str,
+        want_lines: &[&str],
+        mode: &str,
+        want_sel: ((usize, usize), (usize, usize)),
+    ) {
+        let fixture = Fixture {
+            label: format!("forced:{keys}"),
+            lines: lines.iter().map(|l| l.to_string()).collect(),
+            keys: keys.to_string(),
+            setup: String::new(),
+            selections: vec![SelectionSpec {
+                anchor: pos(start.0, start.1),
+                head: pos(start.0, start.1),
+            }],
+            expect: Expect {
+                lines: want_lines.iter().map(|l| l.to_string()).collect(),
+                selections: vec![SelectionSpec {
+                    anchor: pos(want_sel.0 .0, want_sel.0 .1),
+                    head: pos(want_sel.1 .0, want_sel.1 .1),
+                }],
+                mode: mode.to_string(),
+                regs: BTreeMap::new(),
+                scroll_top: None,
+                effects: None,
+            },
+        };
+        assert_eq!(run_fixture(&fixture), Ok(()), "keys {keys:?}");
+    }
+
+    fn normal(
+        lines: &[&str],
+        start: (usize, usize),
+        keys: &str,
+        want_lines: &[&str],
+        cursor: (usize, usize),
+    ) {
+        check(lines, start, keys, want_lines, "normal", (cursor, cursor));
+    }
+
+    #[test]
+    fn dv_capital_g_deletes_charwise_exclusive_to_the_landing() {
+        normal(&["abcd", "efgh", " ijk"], (0, 1), "dvG", &["aijk"], (0, 1));
+    }
+
+    #[test]
+    fn dv_close_brace_is_inclusive_of_the_blank_line() {
+        normal(
+            &["abc", "def", "", "ghi"],
+            (0, 1),
+            "dv}",
+            &["a", "ghi"],
+            (0, 0),
+        );
+    }
+
+    #[test]
+    fn dv_open_brace_includes_the_cursor_character() {
+        normal(
+            &["abc", "", "def", "ghi"],
+            (3, 1),
+            "dv{",
+            &["abc", "i"],
+            (1, 0),
+        );
+    }
+
+    #[test]
+    fn d_capital_v_find_deletes_the_whole_line() {
+        // A linewise delete keeps the display column (`'nostartofline'`).
+        normal(&["abc def", "ghi"], (0, 1), "dVfd", &["ghi"], (0, 1));
+    }
+
+    #[test]
+    fn dv_percent_is_exclusive_of_the_matching_bracket() {
+        normal(&["(ab) x"], (0, 0), "dv%", &[") x"], (0, 0));
+    }
+
+    #[test]
+    fn dvn_is_inclusive_of_the_match_start() {
+        normal(
+            &["a foo b foo"],
+            (0, 0),
+            "/foo<CR>0dvn",
+            &["oo b foo"],
+            (0, 0),
+        );
+    }
+
+    #[test]
+    fn dv_apostrophe_mark_is_charwise_to_the_marks_first_non_blank() {
+        normal(
+            &["abc", "  def", "ghi"],
+            (0, 1),
+            "jmakdv'a",
+            &["adef", "ghi"],
+            (0, 1),
+        );
+    }
+
+    #[test]
+    fn dv_search_is_inclusive_of_the_match_start() {
+        normal(&["a foo b"], (0, 0), "dv/foo<CR>", &["oo b"], (0, 0));
+    }
+
+    #[test]
+    fn d_ctrl_v_j_leaves_gv_on_the_last_real_selection() {
+        check(
+            &["abcd", "efgh", "ijkl"],
+            (2, 0),
+            "vl<Esc>gg0ld<C-v>jgv",
+            &["acd", "egh", "ijkl"],
+            "visual",
+            ((2, 0), (2, 1)),
+        );
+    }
+
+    #[test]
+    fn d_ctrl_v_j_with_no_earlier_selection_leaves_gv_with_nothing() {
+        normal(
+            &["abcd", "efgh", "ijkl"],
+            (0, 1),
+            "d<C-v>jgv",
+            &["acd", "egh", "ijkl"],
+            (0, 1),
+        );
+    }
+
+    #[test]
+    fn visual_gn_extends_the_selection_to_the_end_of_the_next_match() {
+        check(
+            &["xx foo bar foo"],
+            (0, 0),
+            "/foo<CR>0vgn",
+            &["xx foo bar foo"],
+            "visual",
+            ((0, 0), (0, 5)),
+        );
+    }
+
+    #[test]
+    fn visual_gn_then_d_deletes_through_the_match() {
+        normal(
+            &["xx foo bar foo"],
+            (0, 0),
+            "/foo<CR>0vgnd",
+            &[" bar foo"],
+            (0, 0),
+        );
+    }
+}

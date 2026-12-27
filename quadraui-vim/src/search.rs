@@ -193,9 +193,7 @@ pub(crate) fn submit<B: TextBuffer, R: RegisterStore>(
         engine.set_primary_cursor(start);
         if end != start {
             let m = search_motion(end, &engine.last_search_offset, Vec::new());
-            effects.extend(operator::apply_motion(
-                engine, buf, ctx, reg, op, start, m,
-            ));
+            effects.extend(operator::apply_motion(engine, buf, ctx, reg, op, start, m));
         }
     }
 
@@ -479,10 +477,7 @@ pub(crate) fn gn_extend<B: TextBuffer + ?Sized>(
                 .iter()
                 .map(|&(_, end)| last_char_of(buf, end))
                 .find(|&last| last > head)
-                .or_else(|| {
-                    ctx.wrapscan
-                        .then(|| last_char_of(buf, matches[0].1))
-                })
+                .or_else(|| ctx.wrapscan.then(|| last_char_of(buf, matches[0].1)))
         } else {
             matches
                 .iter()
