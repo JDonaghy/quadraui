@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use quadraui_text::{Effect, Key, Modifiers, Pos, Selection, Selections, TextBuffer};
+use quadraui_text::{Edit, Effect, Key, Modifiers, Pos, Selection, Selections, TextBuffer};
 
 use super::{DocumentId, View, ViewId};
 use crate::document::marks::shift_pos_for_edit;
@@ -29,7 +29,26 @@ pub struct Editor {
     local_clipboard: Option<(String, bool)>,
     next_document: u64,
     next_view: u64,
+    /// Every [`Edit`] [`Self::finish_edit`] has drained from some
+    /// document's own [`Document::take_pending_edits`] since
+    /// [`Self::take_last_edits`] was last called, across every document
+    /// and view this [`Editor`] owns, in the order they were made. A host
+    /// with no per-key view of its own to resync (`quadraui::app::EditorWidget`,
+    /// wrapping exactly one view) drains this after every
+    /// [`Self::handle_key`]/[`Self::edit_document`] call to report the
+    /// edits it just made without re-deriving them from a before/after
+    /// text diff. Capped at [`MAX_LAST_EDITS`] so a caller that never
+    /// drains this (most direct users of this type, which have no use
+    /// for it at all) doesn't grow it for the session's whole lifetime.
+    last_edits: Vec<Edit>,
 }
+
+/// [`Editor::last_edits`]'s cap: once it holds this many un-drained
+/// edits, [`Editor::finish_edit`] drops the oldest rather than growing it
+/// further — the same "nobody is relying on exact precision here, only a
+/// recent caller is" tradeoff [`Document::pending_edits`]'s own cap makes
+/// for a document nobody ever drains.
+const MAX_LAST_EDITS: usize = 4096;
 
 impl Editor {
     pub fn new() -> Self {
@@ -164,8 +183,18 @@ impl Editor {
                     }
                 }
             }
+            self.last_edits.extend(edits);
+            if self.last_edits.len() > MAX_LAST_EDITS {
+                let overflow = self.last_edits.len() - MAX_LAST_EDITS;
+                self.last_edits.drain(0..overflow);
+            }
         }
         self.clamp_views_to_document(document);
+    }
+
+    /// Drains [`Self::last_edits`] — see that field's own doc.
+    pub fn take_last_edits(&mut self) -> Vec<Edit> {
+        std::mem::take(&mut self.last_edits)
     }
 
     /// [`Self::finish_edit`] resolved from `view` rather than a
@@ -815,7 +844,7 @@ fn document_id_string(id: DocumentId) -> String {
 mod tests {
     use super::*;
     use crate::keymap::{VimHostContext, VimKeymap, VsCodeHostContext, VsCodeKeymap};
-    use quadraui_text::{Edit, NamedKey, Range, Selection};
+    use quadraui_text::{NamedKey, Range, Selection};
 
     struct NullHost;
     impl EditorHost for NullHost {}
@@ -2033,5 +2062,29 @@ mod tests {
         );
         assert!(editor.document_mut(doc).unwrap().undo());
         assert_eq!(editor.document(doc).unwrap().text(), "");
+    }
+
+    /// [`Editor::take_last_edits`] reports every edit a key actually made
+    /// even though [`Editor::finish_edit`] has already drained the
+    /// document's own [`Document::take_pending_edits`] to re-map every
+    /// other view — a host with no view of its own to resync (this is
+    /// what `quadraui::app::EditorWidget` needs) would otherwise see an
+    /// empty queue by the time a key's `handle_key` call returns.
+    #[test]
+    fn take_last_edits_reports_what_finish_edit_already_drained() {
+        let (mut editor, _doc, view) = vscode_editor("");
+        type_text(&mut editor, view, "ab");
+        let edits = editor.take_last_edits();
+        assert_eq!(edits.len(), 2, "one insert per typed character");
+        assert_eq!(edits[0], Edit::insert(Pos::new(0, 0), "a"));
+        assert_eq!(edits[1], Edit::insert(Pos::new(0, 1), "b"));
+
+        // Draining again reports nothing more until the next key.
+        assert!(editor.take_last_edits().is_empty());
+        type_text(&mut editor, view, "c");
+        assert_eq!(
+            editor.take_last_edits(),
+            vec![Edit::insert(Pos::new(0, 2), "c")]
+        );
     }
 }

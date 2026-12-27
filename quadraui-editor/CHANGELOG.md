@@ -21,6 +21,19 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- `Document::revision`: an O(1) counter bumped on every content change --
+  a successful `apply`, and an `undo`/`redo`/tree jump that actually
+  restores a different snapshot. Lets a caller detect "did this document
+  change" without diffing `text()` by content, which `undo`/`redo` need
+  since they restore a whole snapshot rather than replaying an edit
+  `Document::take_pending_edits` would otherwise report.
+- `Editor::take_last_edits`: drains every `Edit` `Editor::finish_edit` has
+  applied to any document since the last call, across every view this
+  `Editor` owns. `finish_edit` already drains a document's own
+  `Document::take_pending_edits` to re-map every other view open on it,
+  so a host with no view of its own to resync (`quadraui::app::EditorWidget`,
+  wrapping exactly one view) would otherwise see an empty queue by the
+  time its own top-level call returns; this is the copy kept for it.
 - `VsCodeKeymap` undoes/redoes on `Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z`,
   coalesces typing bursts into one step, and restores every cursor with
   the text: undo snapshots now record the editing view's selections, put

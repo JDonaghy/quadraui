@@ -17,8 +17,9 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 
 - A `confirm`/`alert` opened over a `show_dialog` dialog now stacks on top of it instead of silently closing it: answering the confirm returns to the dialog, with its content, its close callback and `close_dialog()` still working. The same holds for the raw `message_dialog`, `form_dialog` and `layout_dialog` overlays (#3693).
 - A context menu opened over a popover, completions list or rich-text popup paints on top of it and takes input first, instead of being hidden underneath (#3693).
+### Changed
 
-## [0.25.0] - 2026-12-26
+- `CodeEditorHandle.handle_event` takes `include_text` (default `True`): `False` carries the key's own edits (`{"op": "insert"|"delete", ...}`) and the document's new `version` instead of fetching the whole document into `text` on every call, so typing in a very large document no longer marshals it per keystroke. `Document.handle_key` now passes `include_text=False` when no `on_change` handler is registered. `CodeEditorHandle`'s implementation moved to `quadraui-binding-core`, shared with `quadraui-node`; its behaviour is unchanged for an existing `on_change`/`get_text()` caller.
 ### Added
 
 - `QuiApp.run_native(icon=...)` takes the app's icon as an `ImageSource` dict (`{"Bytes": png_bytes}` or `{"Path": "/path/to/icon.png"}`, the same shape `set_tray_icon` takes): the Dock/Cmd-Tab icon on macOS, the taskbar/Alt-Tab/title-bar icon on Windows and the window icon on GTK, so a pip-installed app no longer shows the Python interpreter's icon. `run_native`'s doc also explains how the GTK `app_id` maps to a `<app_id>.desktop` file, which is what GNOME/KDE docks show (#3850).
