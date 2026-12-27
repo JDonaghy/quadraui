@@ -163,19 +163,19 @@ impl CodeEditorHandle {
     /// synthesize — see `EditorWidget::undo`. Returns whether there was
     /// anything to undo.
     fn undo(&mut self) -> bool {
-        self.widget.undo()
+        self.inner.undo()
     }
 
     /// [`CodeEditorHandle::undo`]'s counterpart — see `EditorWidget::redo`.
     fn redo(&mut self) -> bool {
-        self.widget.redo()
+        self.inner.redo()
     }
 
     /// Replaces every selection with one spanning the whole document —
     /// the "Select All" a host's own Edit menu wants, independent of
     /// either keymap's own grammar — see `EditorWidget::select_all`.
     fn select_all(&mut self) {
-        self.widget.select_all();
+        self.inner.select_all();
     }
 
     /// The primary selection's plain text, or `None` for a bare cursor —
@@ -184,7 +184,7 @@ impl CodeEditorHandle {
     /// itself) alongside [`CodeEditorHandle::copy`]/[`CodeEditorHandle::cut`] —
     /// see `EditorWidget::selected_text`.
     fn selected_text(&self) -> Option<String> {
-        self.widget.selected_text().map(|(text, _)| text)
+        self.inner.selected_text()
     }
 
     /// Marks the primary selection's text copied on the session's own
@@ -194,14 +194,14 @@ impl CodeEditorHandle {
     /// `paste()` itself. `False` (a no-op) if the primary selection is a
     /// bare cursor — see `EditorWidget::copy`.
     fn copy(&mut self) -> bool {
-        self.widget.copy()
+        self.inner.copy()
     }
 
     /// [`CodeEditorHandle::copy`]'s text, then deletes it as one undo
     /// step. `False` (a no-op) under the same condition as `copy()` — see
     /// `EditorWidget::cut`.
     fn cut(&mut self) -> bool {
-        self.widget.cut()
+        self.inner.cut()
     }
 
     /// Inserts `text` at the primary cursor, replacing the primary
@@ -212,9 +212,7 @@ impl CodeEditorHandle {
     /// real system clipboard holds. Returns whether the document's text
     /// actually changed (`False` for empty `text`).
     fn paste(&mut self, text: String) -> bool {
-        let before = self.widget.text();
-        self.widget.update(EditorInput::paste(text));
-        self.widget.text() != before
+        self.inner.paste(text)
     }
 
     /// The `quadraui::primitives::editor::Editor` descriptor for the
