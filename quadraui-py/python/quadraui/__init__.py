@@ -193,6 +193,7 @@ from ._quadraui import (
     describe_key_binding,
     icon_for_path,
     install_crash_handler,
+    markdown_to_styled,
     set_app_identifier,
     thumbnail_for_path,
 )
@@ -264,6 +265,7 @@ __all__ = [
     "current_ctx",
     "app_path",
     "chat_apply",
+    "markdown_to_styled",
     "set_app_identifier",
     "install_crash_handler",
     "describe_key_binding",

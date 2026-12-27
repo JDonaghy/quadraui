@@ -1063,15 +1063,32 @@ def parse_pymethods(src: str, check_floor: bool = True) -> "Dict[str, List[RustM
 
 def parse_pyfunctions(src: str) -> List[RustMethod]:
     """Every module-level `#[pyfunction] fn ... { ... }` in `src`, in
-    source order."""
+    source order. A `#[pyo3(signature = (...))]` attribute between
+    `#[pyfunction]` and `fn` -- needed whenever a trailing `Option<T>`
+    parameter must default to `None` rather than being required, since
+    pyo3 does not infer that for a free function the way it does for a
+    `#[pymethods]` method -- is read for its defaults the same way
+    [`_parse_impl_block`] reads one; any other attribute in between is
+    skipped."""
     out = []
     for m in re.finditer(r"#\[pyfunction\]\s*\n", src):
-        fn_idx = m.end()
-        while src[fn_idx].isspace():
-            fn_idx += 1
-        name, params_text, return_type, _end = _parse_fn_at(src, fn_idx)
+        i = m.end()
+        defaults: Dict[str, str] = {}
+        while src[i].isspace():
+            i += 1
+        while src[i] == "#" and src[i + 1 : i + 2] == "[":
+            close = _find_matching(src, i + 1, "[", "]")
+            attr_text = src[i : close + 1]
+            if "signature" in attr_text:
+                defaults = _parse_signature_defaults(attr_text)
+            i = close + 1
+            while src[i].isspace():
+                i += 1
+        name, params_text, return_type, _end = _parse_fn_at(src, i)
         out.append(
-            RustMethod(name=name, params=_parse_params(params_text, {}), return_type=return_type)
+            RustMethod(
+                name=name, params=_parse_params(params_text, defaults), return_type=return_type
+            )
         )
     return out
 
