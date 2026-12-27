@@ -702,6 +702,12 @@ pub fn stack_rects(
                 natural(i).cross(horizontal)
             };
             let (cross_offset, cross_size) = align_cross(cross_extent, natural_cross, style.align);
+            // A child whose resolved size runs past the container's end
+            // (a `Content` child taller than its column, or `Fixed`
+            // children that together overflow it) is cut at that end, so
+            // nothing it paints lands on the widget after the container.
+            let start = start.min(container_main.max(0.0));
+            let size = size.min((container_main - start).max(0.0));
             if horizontal {
                 Rect::new(area.x + start, area.y + cross_offset, size, cross_size)
             } else {
@@ -1431,6 +1437,40 @@ mod tests {
                 Rect::new(0.0, 0.0, 10.0, 4.0),
                 Rect::new(10.0, 0.0, 10.0, 4.0),
                 Rect::new(20.0, 0.0, 10.0, 4.0),
+            ]
+        );
+    }
+
+    /// A `Content` child taller than its column is cut at the column's
+    /// bottom edge, and a child after it starts at that edge with no
+    /// height, so neither paints below the container.
+    #[test]
+    fn stack_rects_cuts_children_that_overflow_the_main_axis() {
+        let content = StackChild {
+            size: SectionSize::Content,
+            ..StackChild::default()
+        };
+        let fixed = StackChild {
+            size: SectionSize::Fixed(2),
+            ..StackChild::default()
+        };
+        let rects = stack_rects(
+            Rect::new(0.0, 3.0, 40.0, 5.0),
+            &[content, fixed],
+            StackStyle::default(),
+            false,
+            TUI_CHAR_WIDTH,
+            TUI_LINE_HEIGHT,
+            &mut |_| NaturalSize {
+                width: Some(40.0),
+                height: Some(7.0),
+            },
+        );
+        assert_eq!(
+            rects,
+            vec![
+                Rect::new(0.0, 3.0, 40.0, 5.0),
+                Rect::new(0.0, 8.0, 40.0, 0.0)
             ]
         );
     }
