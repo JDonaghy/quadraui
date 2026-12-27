@@ -666,32 +666,12 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("ins", "ins:C-Left in macro"),
     // ---------------------------------------------------------------
     // `op`/`reg`: everything beyond this issue's `d`/`y`/`c`/text-object
-    // (+ `x`/`X`/`D`/`Y`) and `p`/`P`/`gp`/`gP` — Ctrl-A/Ctrl-X, the
-    // ex/search/mark motions as operator targets, `v`/`V`/`Ctrl-V` forcing a
-    // pending operator's motion type, and the expression/command/search
-    // registers. Each is its own later issue (#3493 `Ctrl-A`/`Ctrl-X`);
-    // none is `d`/`y`/`c`/`p`/`P` or a text object itself.
+    // (+ `x`/`X`/`D`/`Y`) and `p`/`P`/`gp`/`gP` — Ctrl-A/Ctrl-X and the
+    // expression/command/search registers. Each is its own later issue
+    // (#3493 `Ctrl-A`/`Ctrl-X`); none is `d`/`y`/`c`/`p`/`P` or a text
+    // object itself.
     // ---------------------------------------------------------------
 
-    // Mark motions (`` ` ``, `'`) as an operator's target — a different
-    // motion family from the search motions (`/`, `?`, `n`, `N`) this
-    // crate's operator-pending grammar now also composes with.
-    ("op", "op:d'a"),
-    ("op", "op:d`a"),
-    // `;`/`,` repeating the last `f`/`F`/`t`/`T` as an operator's own motion
-    // (rather than as a plain cursor move) — not part of this issue's
-    // `f`/`F`/`t`/`T` operator support.
-    ("op", "op:d;"),
-    ("op", "op:d,"),
-    // Visual mode (`v`/`V`/`Ctrl-V`) — including forcing a pending
-    // operator's motion type onto a different kind (`:h o_v`) and a
-    // blockwise register's own put — not part of this issue.
-    ("op", "op:dvj charwise force"),
-    ("op", "op:dVw linewise force"),
-    ("op", "op:dVj linewise force"),
-    ("op", "op:dve exclusive force"),
-    ("op", "op:dv$"),
-    ("op", "op:d<C-v>j blockwise force"),
     // `]p`/`[p` (indent-adjusted put) — a different feature from plain
     // `p`/`P`.
     ("op", "op:]p"),
@@ -797,17 +777,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `marks::TrackedBuffer` to see; `` `[ ``/`` `] `` only update from an
     // edit-producing command (a put, an operator, …) here.
     ("mark", "mark:`] after yank"),
-    // `d'a`/`` c`a `` — marks aren't an operator's motion target yet, same
-    // gap as `op:d'a`/`` op:d`a `` already on the `op` list. `y'a`/
-    // `` y`a `` aren't listed: an operator-pending `` ` ``/`'` with no
-    // mark-motion support cancels the whole `{op}{mark-char}{name}` chord
-    // rather than leaving `{name}` to run as a fresh command, and for a
-    // yank — which never edits — that cancellation is indistinguishable
-    // from a real mark-motion yank whenever the cursor doesn't move,
-    // which both `mark:y'a cursor`'s and `` op:y`a cursor ``'s starting
-    // position satisfies.
-    ("mark", "mark:d'a linewise"),
-    ("mark", "mark:c`a"),
     // `:s` — this crate has no command line yet, same gap as every
     // `ins:C-o :s`-style fixture already on the `ins` list.
     ("mark", "mark:`[ `] after :s"),
@@ -832,19 +801,17 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `* then :s//` / `/ then :s//` — `:s` itself, same gap as above.
     ("search", "search:* then :s//"),
     ("search", "search:/ then :s//"),
-    // `gn`/`gN` (select the next/previous search match as a Visual
-    // selection or an operator's own text object, `:h gn`) and `gd` (jump
-    // to the identifier's local declaration, `:h gd`) — different
-    // primitives from the plain `/`/`?`/`n`/`N`/`*`/`#`/`g*`/`g#` motions
-    // and operator-composed search this issue covers; `gn`/`gN` also need
-    // Visual mode for their selecting half, same gap as the
-    // `op:p charwise multiline`/`op:dvj charwise force`/… group.
+    // `gd` (jump to the identifier's local declaration, `:h gd`) — a
+    // different primitive from `gn`/`gN` and the plain
+    // `/`/`?`/`n`/`N`/`*`/`#`/`g*`/`g#` motions this issue covers; needs a
+    // host-side notion of "declaration" this crate has none of.
     ("search", "search:gd"),
-    ("search", "search:gn selects"),
-    ("search", "search:cgn ."),
-    ("search", "search:dgn"),
-    ("search", "search:gN"),
-    ("search", "search:gn wraps when wrapscan on"),
+    // `:set nowrapscan<CR>` embedded in `keys` — same no-command-line gap
+    // as `search:ic` above; the option never actually changes, so `gn`
+    // runs against `ctx.wrapscan`'s own default (`true`) and wraps instead
+    // of stopping with "no match" the way real Neovim's actually-applied
+    // `nowrapscan` does.
+    ("search", "search:gn respects nowrapscan"),
     // ---------------------------------------------------------------
     // `scroll`: scroll and screen motions (this issue's own area). Every
     // failure here falls into a gap this crate already deviates on
@@ -853,9 +820,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `zt`/`zz`/`zb` list.
     // ---------------------------------------------------------------
 
-    // `dM` — `M` as an operator's own motion needs `operator.rs`'s `Op`/
-    // `apply_linewise` to know about it, unlike `dH`/`dL`, which do.
-    ("scroll", "scroll:dM"),
     // `'scrolloff'` — not a `HostContext` option this issue adds, and
     // `:set so=5` never runs anyway (no ex layer; see every `:`-embedded
     // `ins:C-o :s`-style fixture above).

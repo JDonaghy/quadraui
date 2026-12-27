@@ -15,11 +15,13 @@
 //! through; [`apply_charwise`] also makes the one adjustment
 //! `:h exclusive-linewise` describes on top of a plain exclusive range.
 //!
-//! `v`/`V`/`Ctrl-V` forcing a pending operator's motion mode (`:h o_v`)
-//! isn't implemented yet — see `KNOWN_DEVIATIONS` in
-//! `tests/conformance.rs`. A blockwise register (a `Ctrl-V` yank/delete,
-//! [`register::Shape::Block`]) puts back as a block through
-//! [`put_blockwise`].
+//! `v`/`V`/`Ctrl-V` forcing a pending operator's motion mode (`:h o_v`,
+//! [`handle_operator_force`]) resolves [`Force::Char`]/[`Force::Line`]'s
+//! own subset of motions through [`resolve_motion`] rather than
+//! [`handle_operator_motion`]'s own dispatch, and [`Force::Block`] reuses
+//! [`crate::visual::block_operator`] over a synthetic blockwise selection.
+//! A blockwise register (a `Ctrl-V` yank/delete, [`register::Shape::Block`])
+//! puts back as a block through [`put_blockwise`].
 //!
 //! `c` (change), `g~`/`gu`/`gU`/`g?` (case) and `<`/`>`/`=` (shift/indent)
 //! are later operators (`crate::operator_change`, `crate::operator_case`,
@@ -30,12 +32,15 @@
 //! motion's range themselves — each just adds an [`Op`] variant and a match
 //! arm in those two primitives.
 
-use quadraui_text::{Edit, EditError, Effect, Key, Pos, Range, RegisterStore, TextBuffer};
+use quadraui_text::{
+    Edit, EditError, Effect, Key, Pos, Range, RegisterStore, Selection, Selections, TextBuffer,
+};
 
-use crate::engine::{HostContext, VimEngine};
+use crate::engine::{HostContext, Mode, VimEngine, VisualKind};
 use crate::motion::{self, FindKind};
 use crate::register::{self, Shape};
 use crate::scroll;
+use crate::visual;
 
 /// Every charwise/linewise operator this crate implements, each combined
 /// with a motion through the same dispatch ([`handle_operator_motion`] and
@@ -687,10 +692,39 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
             let (start, end) = order_lines(pos.line, target);
             apply_linewise(engine, buf, ctx, reg, pending, start, end)
         }
+        'M' => {
+            let target = crate::scroll::middle_visible_line(buf, ctx, engine.scroll_top);
+            let (start, end) = order_lines(pos.line, target);
+            apply_linewise(engine, buf, ctx, reg, pending, start, end)
+        }
         'L' => {
             let target = crate::scroll::screen_bottom_target(buf, ctx, engine.scroll_top, count);
             let (start, end) = order_lines(pos.line, target);
             apply_linewise(engine, buf, ctx, reg, pending, start, end)
+        }
+        '_' => {
+            // `:h _`: `[count]_` is `count - 1` lines down, unlike `+`/`-`
+            // below, which take `count` itself (`:h +`/`:h -`).
+            let Some(target) = motion::line_offset(buf, pos.line, count.saturating_sub(1), true)
+            else {
+                engine.command_failed = true;
+                return Vec::new();
+            };
+            apply_linewise(engine, buf, ctx, reg, pending, pos.line, target)
+        }
+        '+' => {
+            let Some(target) = motion::line_offset(buf, pos.line, count, true) else {
+                engine.command_failed = true;
+                return Vec::new();
+            };
+            apply_linewise(engine, buf, ctx, reg, pending, pos.line, target)
+        }
+        '-' => {
+            let Some(target) = motion::line_offset(buf, pos.line, count, false) else {
+                engine.command_failed = true;
+                return Vec::new();
+            };
+            apply_linewise(engine, buf, ctx, reg, pending, target, pos.line)
         }
         '%' => {
             // `:h N%`: with a count, `%` is a linewise jump to that
@@ -777,6 +811,28 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
             crate::search::apply_operator_over_repeat(
                 engine, buf, ctx, reg, pending, forward, count,
             )
+        }
+        // `` ` ``/`'`: a mark as the operator's own motion target — waits
+        // for the mark's name the same way `f`/`g`/`i`/`a` above do.
+        '`' | '\'' => {
+            engine.pending_mark_operator = Some((pending, c == '`'));
+            Vec::new()
+        }
+        // `;`/`,`: repeats the last `f`/`F`/`t`/`T` as the operator's own
+        // motion — same shape as a fresh `df{char}` (`handle_operator_find_char`),
+        // but reads the target back from `last_find` instead of waiting on
+        // one more key, and never overwrites it (`:h ;` itself doesn't).
+        ';' | ',' => {
+            let Some((kind, target)) = engine.last_find else {
+                engine.command_failed = true;
+                return Vec::new();
+            };
+            let kind = if c == ',' { kind.reversed() } else { kind };
+            let Some(to) = motion::find_char(buf, pos, kind, target, count, true) else {
+                engine.command_failed = true;
+                return Vec::new();
+            };
+            apply_find_result(engine, buf, ctx, reg, pending, pos, to, kind)
         }
         // Unrecognised motion (`` d` ``, `dm`, `dq`, …) — if `c` itself
         // always wants one more key of its own in Normal mode, swallow
@@ -937,6 +993,14 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
                 false,
             )
         }
+        // `dgn`/`cgn`/`ygn`/`dgN`/… (`:h gn`): the operator's own text
+        // object is the next/previous search match, found and applied the
+        // same way a fresh `dn`/`dN` is — see `crate::search`'s own `n`/`N`
+        // arm in `handle_operator_motion`.
+        'n' | 'N' => {
+            let forward = (c == 'n') == engine.last_search_forward;
+            crate::search::apply_operator_over_gn(engine, buf, ctx, reg, pending, forward, n)
+        }
         // Unrecognised (`dgr`, `dgm`, …) — see `handle_operator_motion`'s
         // own matching arm.
         _ if crate::engine::is_argument_shaped_key(c) => {
@@ -970,6 +1034,24 @@ pub(crate) fn handle_operator_find_char<B: TextBuffer, R: RegisterStore>(
         return Vec::new();
     };
     engine.last_find = Some((kind, target));
+    apply_find_result(engine, buf, ctx, reg, pending, pos, to, kind)
+}
+
+/// `df{char}`/`d;`/`d,` and friends' shared tail: applies `pending`'s
+/// operator over the range `find_char` landed on — forward kinds
+/// (`f`/`t`) are inclusive of `to`, backward kinds (`F`/`T`) exclusive of
+/// `pos` (`:h f`/`:h t`).
+#[allow(clippy::too_many_arguments)]
+fn apply_find_result<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    pending: Pending,
+    pos: Pos,
+    to: Pos,
+    kind: FindKind,
+) -> Vec<Effect> {
     match kind {
         FindKind::Forward | FindKind::TillForward => apply_charwise(
             engine,
@@ -991,6 +1073,208 @@ pub(crate) fn handle_operator_find_char<B: TextBuffer, R: RegisterStore>(
             false,
             false,
         ),
+    }
+}
+
+/// The character after `d`/`y`/`c`/… + `` ` ``/`'` — `` d`a ``, `d'a` and
+/// their `y`/`c` equivalents. `exact` is `` ` ``'s own exclusive-charwise
+/// shape (`:h `a`); `'` is linewise (`:h 'a`). A mark that names nothing
+/// (`:h 'z`'s "mark not set") cancels the operator the same way a failing
+/// motion does, same as [`crate::engine::VimEngine::jump_to_mark`]'s own
+/// no-op.
+pub(crate) fn handle_operator_mark<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    pending: Pending,
+    exact: bool,
+    key: Key,
+) -> Vec<Effect> {
+    let Key::Char(name) = key else {
+        return Vec::new();
+    };
+    let pos = engine.primary_pos();
+    let Some(target) = engine.resolve_mark(name) else {
+        engine.command_failed = true;
+        return Vec::new();
+    };
+    if exact {
+        let (lo, hi) = order(pos, target);
+        apply_charwise(
+            engine,
+            buf,
+            ctx,
+            reg,
+            pending,
+            Range::new(lo, hi),
+            false,
+            false,
+        )
+    } else {
+        let (start, end) = order_lines(pos.line, target.line);
+        apply_linewise(engine, buf, ctx, reg, pending, start, end)
+    }
+}
+
+// ---------------------------------------------------------------------
+// `v`/`V`/`Ctrl-V` forcing a pending operator's motion type (`:h o_v`).
+// ---------------------------------------------------------------------
+
+/// `v`/`V`/`Ctrl-V` typed right after a pending operator, overriding
+/// whatever type the motion that follows would otherwise have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Force {
+    /// `v` — charwise: toggles inclusive/exclusive on an already-charwise
+    /// motion, or reinterprets a linewise motion's own raw landing
+    /// position as an exclusive charwise one, without expanding to whole
+    /// lines.
+    Char,
+    /// `V` — linewise, over every line the motion's own landing touches.
+    Line,
+    /// `Ctrl-V` — blockwise, the rectangle `pos` and the motion's own
+    /// landing corner.
+    Block,
+}
+
+/// A motion's own natural type, before `v`/`V`/`Ctrl-V` overrides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NaturalKind {
+    Exclusive,
+    Inclusive,
+    Linewise,
+}
+
+/// Resolves a plain motion key's own landing position and natural type —
+/// the subset [`handle_operator_force`] needs in order to apply `:h o_v`'s
+/// override on top of it. `None` when the motion fails the same way its
+/// own unforced arm in [`handle_operator_motion`] does, or isn't one this
+/// resolves.
+fn resolve_motion<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    pos: Pos,
+    c: char,
+    count: usize,
+) -> Option<(Pos, NaturalKind)> {
+    match c {
+        'h' => Some((
+            motion::left(buf, ctx, pos, count, "h"),
+            NaturalKind::Exclusive,
+        )),
+        'l' => Some((
+            Pos::new(pos.line, (pos.col + count).min(buf.line_len(pos.line))),
+            NaturalKind::Exclusive,
+        )),
+        '0' => Some((Pos::new(pos.line, 0), NaturalKind::Exclusive)),
+        '^' => Some((
+            motion::first_non_blank(buf, pos.line),
+            NaturalKind::Exclusive,
+        )),
+        '$' => motion::line_end(buf, pos, count).map(|to| (to, NaturalKind::Inclusive)),
+        'w' | 'W' => {
+            let to = word_forward_end(buf, ctx, pos, count, c == 'W');
+            (to != pos).then_some((to, NaturalKind::Exclusive))
+        }
+        'b' | 'B' => {
+            let to = motion::word_backward(buf, ctx, pos, count, c == 'B');
+            (to != pos).then_some((to, NaturalKind::Exclusive))
+        }
+        'e' | 'E' => Some((
+            motion::word_end(buf, ctx, pos, count, c == 'E'),
+            NaturalKind::Inclusive,
+        )),
+        'j' => {
+            let last = buf.line_count().saturating_sub(1);
+            (pos.line < last).then(|| {
+                (
+                    Pos::new((pos.line + count).min(last), pos.col),
+                    NaturalKind::Linewise,
+                )
+            })
+        }
+        'k' => (pos.line > 0).then(|| {
+            (
+                Pos::new(pos.line.saturating_sub(count), pos.col),
+                NaturalKind::Linewise,
+            )
+        }),
+        _ => None,
+    }
+}
+
+/// The key after `d`/`y`/`c`/… + `v`/`V`/`Ctrl-V` — the motion whose type
+/// the prefix overrides. Only [`resolve_motion`]'s own subset of motions;
+/// an unrecognised one cancels the operator the same way an unrecognised
+/// plain motion does in [`handle_operator_motion`].
+pub(crate) fn handle_operator_force<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    pending: Pending,
+    force: Force,
+    key: Key,
+) -> Vec<Effect> {
+    let motion_count = engine.pending_count.take();
+    let Key::Char(c) = key else {
+        return Vec::new();
+    };
+    let count = combine_counts(pending.count, motion_count);
+    let pos = engine.primary_pos();
+    let Some((to, natural)) = resolve_motion(buf, ctx, pos, c, count) else {
+        engine.command_failed = true;
+        return Vec::new();
+    };
+    match force {
+        Force::Line => {
+            let (start, end) = order_lines(pos.line, to.line);
+            apply_linewise(engine, buf, ctx, reg, pending, start, end)
+        }
+        Force::Char => {
+            let (lo, hi) = order(pos, to);
+            match natural {
+                // A linewise motion forced charwise keeps its own raw
+                // endpoints (not expanded to whole lines) and reads as
+                // exclusive, same as a motion that's exclusive by nature.
+                NaturalKind::Linewise | NaturalKind::Inclusive => apply_charwise(
+                    engine,
+                    buf,
+                    ctx,
+                    reg,
+                    pending,
+                    Range::new(lo, hi),
+                    false,
+                    false,
+                ),
+                // An already-exclusive motion toggles to inclusive of its
+                // own landing character — one past `hi`, the same step
+                // every other inclusive motion's own arm in
+                // `handle_operator_motion` takes before calling this.
+                NaturalKind::Exclusive => apply_charwise(
+                    engine,
+                    buf,
+                    ctx,
+                    reg,
+                    pending,
+                    Range::new(lo, step_right(buf, hi)),
+                    true,
+                    false,
+                ),
+            }
+        }
+        Force::Block => {
+            // Sets up the same state a real `Ctrl-V{motion}` Visual
+            // selection would have, then reuses `block_operator` wholesale
+            // rather than re-deriving its row/column math here —
+            // `exit_for_operator` inside it already lands back in
+            // `Mode::Normal` with its own cursor, the same as every other
+            // arm above returns through.
+            engine.curswant = None;
+            engine.selections = Selections::single(Selection::new(pos, to));
+            engine.mode = Mode::Visual(VisualKind::Block);
+            visual::block_operator(engine, buf, ctx, reg, pending.op, pending.register)
+        }
     }
 }
 
@@ -1346,7 +1630,164 @@ fn put_linewise<B: TextBuffer>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quadraui_text::VecBuffer;
+    use quadraui_text::{Modifiers, VecBuffer};
+
+    fn ctrl_mods() -> Modifiers {
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        }
+    }
+
+    #[test]
+    fn backtick_mark_motion_is_exclusive_charwise() {
+        let mut buf = VecBuffer::from_text("abc def");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 4));
+        engine.handle_key(&mut buf, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        engine.set_primary_cursor(Pos::new(0, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('`'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        assert_eq!(buf.text(), "def");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+    }
+
+    #[test]
+    fn apostrophe_mark_motion_is_linewise() {
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(2, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        engine.set_primary_cursor(Pos::new(0, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('\''));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        assert_eq!(buf.text(), "d");
+    }
+
+    #[test]
+    fn a_mark_that_names_nothing_cancels_the_operator() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('`'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('z'));
+        assert_eq!(buf.text(), "abc");
+        assert!(engine.command_failed);
+    }
+
+    #[test]
+    fn semicolon_repeats_the_last_find_as_an_operator_motion() {
+        let mut buf = VecBuffer::from_text("a,b,c,d");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('f'));
+        engine.handle_key(&mut buf, &ctx, Key::Char(','));
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char(';'));
+        assert_eq!(buf.text(), "a,c,d");
+    }
+
+    #[test]
+    fn comma_repeats_the_last_find_reversed_as_an_operator_motion() {
+        let mut buf = VecBuffer::from_text("a,b,c,d");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('2'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('f'));
+        engine.handle_key(&mut buf, &ctx, Key::Char(','));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char(','));
+        assert_eq!(buf.text(), "a,c,d");
+    }
+
+    #[test]
+    fn v_forces_a_linewise_j_motion_charwise() {
+        let mut buf = VecBuffer::from_text("abc\ndef");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 1));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('v'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('j'));
+        assert_eq!(buf.text(), "aef");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 1));
+    }
+
+    #[test]
+    fn capital_v_forces_a_charwise_w_motion_linewise() {
+        let mut buf = VecBuffer::from_text("abc def\nghi");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('V'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('w'));
+        assert_eq!(buf.text(), "ghi");
+    }
+
+    #[test]
+    fn ctrl_v_forces_a_j_motion_blockwise() {
+        let mut buf = VecBuffer::from_text("abcde\nfghij");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 1));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), ctrl_mods());
+        engine.handle_key(&mut buf, &ctx, Key::Char('j'));
+        assert_eq!(buf.text(), "acde\nfhij");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 1));
+        assert_eq!(engine.mode(), crate::engine::Mode::Normal);
+    }
+
+    #[test]
+    fn d_underscore_is_linewise_count_minus_one() {
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('2'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('_'));
+        assert_eq!(buf.text(), "c\nd");
+    }
+
+    #[test]
+    fn d_minus_is_linewise_upward() {
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(2, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('-'));
+        assert_eq!(buf.text(), "a\nd");
+    }
+
+    #[test]
+    fn d_plus_is_linewise_downward() {
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('+'));
+        assert_eq!(buf.text(), "c\nd");
+    }
+
+    #[test]
+    fn d_capital_m_is_linewise_to_the_middle_visible_line() {
+        let lines: Vec<String> = (1..=60).map(|n| format!("L{n}")).collect();
+        let mut buf = VecBuffer::from_text(&lines.join("\n"));
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('M'));
+        assert_eq!(buf.text().lines().next(), Some("L12"));
+    }
 
     #[derive(Default)]
     struct SpyStore {

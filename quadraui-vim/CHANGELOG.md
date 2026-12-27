@@ -21,6 +21,13 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- The operator-pending grammar (`d`/`y`/`c`/…) now composes with a mark
+  motion (`` d`a ``, `d'a`), `;`/`,` repeating the last `f`/`F`/`t`/`T`,
+  `v`/`V`/`Ctrl-V` forcing a pending operator's motion type (`:h o_v`), the
+  linewise motions `_`/`+`/`-`/`M`, and `gn`/`gN` (`:h gn`) as its own text
+  object; `gn`/`gN` also work standalone, selecting the match as a Visual
+  selection, and `cgn`/`dgn` dot-repeat onto the next match the same way
+  Neovim's own `*cgnX<Esc>.` does (#3770).
 - `VimEngine::last_key_outcome`: reports whether the most recent key (or
   key sequence) was consumed by a complete command, is still pending on
   more keys, or matched no binding in this crate's grammar at all
