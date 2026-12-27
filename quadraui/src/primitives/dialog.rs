@@ -2166,7 +2166,11 @@ pub struct DialogState {
 
 /// What a [`Dialog`]'s own [`crate::interactive::Interactive::handle`]
 /// resolves one gesture to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// No `Eq`: [`Self::BodyToolbar`]'s `event` carries a
+/// [`crate::primitives::toolbar::ToolbarEvent`], which drops it for the
+/// `f32` `rect` its own `MenuRequested`/`OverflowRequested` report.
+#[derive(Debug, Clone, PartialEq)]
 pub enum DialogAction {
     /// A button in the modal's button row was activated — by click, by
     /// Enter on the keyboard-focused button, or by an assistive-technology

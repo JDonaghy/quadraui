@@ -3536,10 +3536,12 @@ export interface _ToolbarEventGroupSelected {
 
 export interface _ToolbarEventMenuRequested {
   id: WidgetId;
+  rect: Rect;
 }
 
 export interface _ToolbarEventOverflowRequested {
   id: WidgetId;
+  rect: Rect;
 }
 
 export interface _ToolbarItemWidthFlex {

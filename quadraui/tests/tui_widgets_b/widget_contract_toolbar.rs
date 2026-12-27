@@ -63,6 +63,10 @@ struct ToolbarApp {
     /// for the taller strip its own shape needs.
     rect: Rect,
     applied: Vec<String>,
+    /// The `rect` the most recent `MenuRequested`/`OverflowRequested`
+    /// carried — surface-absolute, so a host can anchor a dropdown there
+    /// without re-deriving the pill's bounds itself.
+    last_anchor: Option<Rect>,
 }
 
 impl ToolbarApp {
@@ -81,6 +85,7 @@ impl ToolbarApp {
                 },
             ]),
             applied: Vec::new(),
+            last_anchor: None,
         }
     }
 }
@@ -131,11 +136,13 @@ impl AppLogic for ToolbarApp {
                     }
                 }
             }
-            ToolbarEvent::MenuRequested { id } => {
+            ToolbarEvent::MenuRequested { id, rect } => {
                 self.applied.push(format!("menu({id})"));
+                self.last_anchor = Some(rect);
             }
-            ToolbarEvent::OverflowRequested { id } => {
+            ToolbarEvent::OverflowRequested { id, rect } => {
                 self.applied.push(format!("overflow({id})"));
+                self.last_anchor = Some(rect);
             }
             _ => return Reaction::Continue,
         }
@@ -195,6 +202,28 @@ fn clicking_a_menu_button_requests_its_dropdown() {
         vec!["menu(tb:sort)".to_string()],
         "{}",
         driver.screen()
+    );
+
+    // `rect` is the pill's own painted bounds in surface-absolute space
+    // (this bar's strip sits at the screen origin, so that's the same
+    // space the click landed in): it covers the clicked point and spans
+    // more than the single cell `find` returned, since the pill paints
+    // the whole bracketed label plus the trailing `▾`.
+    let anchor = driver
+        .app()
+        .last_anchor
+        .expect("MenuRequested carries its own rect");
+    assert!(
+        anchor.x <= x && x < anchor.x + anchor.width,
+        "clicked x {x} outside anchor {anchor:?}"
+    );
+    assert!(
+        anchor.y <= y && y < anchor.y + anchor.height,
+        "clicked y {y} outside anchor {anchor:?}"
+    );
+    assert!(
+        anchor.width > 1.0,
+        "the anchor should span the whole pill, not one cell: {anchor:?}"
     );
 }
 
@@ -313,6 +342,18 @@ fn a_menu_overflow_descriptor_paints_the_chevron_and_routes_its_click() {
         "{:?} / {}",
         driver.app().applied,
         driver.screen()
+    );
+    let anchor = driver
+        .app()
+        .last_anchor
+        .expect("OverflowRequested carries its own rect");
+    assert!(
+        anchor.x <= x && x < anchor.x + anchor.width,
+        "clicked x {x} outside anchor {anchor:?}"
+    );
+    assert!(
+        anchor.y <= y && y < anchor.y + anchor.height,
+        "clicked y {y} outside anchor {anchor:?}"
     );
 }
 

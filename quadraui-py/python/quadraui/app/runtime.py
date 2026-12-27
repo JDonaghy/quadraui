@@ -279,6 +279,33 @@ def _accepts_positional_ctx(fn: Callable[..., Any]) -> bool:
         return False
 
 
+def _bindable_prefix_len(fn: Callable[..., Any], args: Tuple[Any, ...]) -> int:
+    """How many of `args`, taken as a positional prefix, `fn`'s own
+    signature can bind -- for a callback whose wire event grew a new
+    trailing argument (`ToolbarEvent::MenuRequested`'s own `rect`): an
+    `on_menu(id)` callback written before `rect` existed still binds
+    with just its first argument, while `on_menu(id, rect)` gets both.
+    Tries the full length first and shortens only if that overflows
+    `fn`'s own positional parameters, so a callback that *does* accept
+    every argument (`def on_menu(*args)`, or the new two-argument form)
+    always gets all of them.
+
+    Falls back to `len(args)` (pass everything) when the signature
+    can't be introspected -- the same default `_accepts_positional_ctx`
+    uses for a callable it can't inspect either."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return len(args)
+    for n in range(len(args), -1, -1):
+        try:
+            sig.bind_partial(*args[:n])
+            return n
+        except TypeError:
+            continue
+    return 0
+
+
 # Maps a container-event wrapper's own key (`event["Tree"]`, `event["DataTable"]`,
 # ...) to {variant_name: (callback_name, args_from_payload)} -- the shape
 # every typed leaf node constructor's own `on_*` keyword documents. A unit
@@ -345,11 +372,13 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "ContextMenuRequested": ("on_context_menu", lambda p: (p["index"], p["position"])),
         "TabMiddleClicked": ("on_middle_click", lambda p: (p["index"],)),
     },
+    # `MenuRequested`/`OverflowRequested` aren't here: `rect` is a new
+    # trailing argument on an existing callback shape, so `_dispatch`
+    # special-cases both below (`_bindable_prefix_len`) rather than
+    # going through this map's fixed-arity `extract_args`.
     "Toolbar": {
         "ButtonClicked": ("on_click", lambda p: (p["id"], p["is_active"])),
         "GroupSelected": ("on_group_select", lambda p: (p["group"], p["id"])),
-        "MenuRequested": ("on_menu", lambda p: (p["id"],)),
-        "OverflowRequested": ("on_overflow", lambda p: (p["id"],)),
     },
     "Chat": {
         "Submit": ("on_submit", lambda p: (p["text"],)),
@@ -1704,6 +1733,33 @@ class App:
                 self._invoke_callback(callback, payload["split_index"], payload["new_ratio"])
                 return True
             return False
+
+        # `ToolbarStrip`'s menu-button pull-down and overflow `»`
+        # affordance, keyed like every other `_CONTAINER_EVENT_MAP`
+        # "Toolbar" entry but handled here instead: `rect` -- the pill's
+        # own painted bounds, surface-absolute, the anchor a host hands
+        # to `show_overlay`'s own anchor argument -- is a trailing
+        # argument added to an already-shipped callback shape, so
+        # `_bindable_prefix_len` passes it only to an `on_menu`/
+        # `on_overflow` written to accept it; the original `on_menu(id)`
+        # keeps working unchanged.
+        if "Toolbar" in event:
+            widget_id, activation = event["Toolbar"]
+            if isinstance(activation, dict):
+                for variant_name, callback_name in (
+                    ("MenuRequested", "on_menu"),
+                    ("OverflowRequested", "on_overflow"),
+                ):
+                    payload = activation.get(variant_name)
+                    if payload is None:
+                        continue
+                    callback = self._registry.get(widget_id, {}).get(callback_name)
+                    if callback is None:
+                        return False
+                    full_args = (payload["id"], payload["rect"])
+                    n = _bindable_prefix_len(callback, full_args)
+                    self._invoke_callback(callback, *full_args[:n])
+                    return True
 
         for container, variants in _CONTAINER_EVENT_MAP.items():
             if container not in event:

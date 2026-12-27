@@ -2486,8 +2486,8 @@ def ToolbarStrip(
     button_height: Optional[float] = None,
     on_click: Optional[Callable[[str, bool], None]] = None,
     on_group_select: Optional[Callable[[str, str], None]] = None,
-    on_menu: Optional[Callable[[str], None]] = None,
-    on_overflow: Optional[Callable[[str], None]] = None,
+    on_menu: Optional[Callable[..., None]] = None,
+    on_overflow: Optional[Callable[..., None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -2501,12 +2501,17 @@ def ToolbarStrip(
     activated with Enter/Space while focused; `is_active` is the button's
     toggled state after the click. `on_group_select(group, id)` fires when
     a child of an `exclusive` `Group` is chosen, instead of `on_click`.
-    `on_menu(id)` fires when a `MenuButton`'s menu is requested, and
-    `on_overflow(id)` when the overflow chevron of a toolbar with
-    `overflow="Menu"` is clicked. `orientation` is `"Horizontal"` or
-    `"Vertical"`; `overflow` is `"Clip"`, `"Wrap"` or `"Menu"`; `item_gap`
-    is blank space between adjacent top-level buttons, and `bg` the strip's
-    background colour.
+    `on_menu(id, rect)` fires when a `MenuButton`'s menu is requested, and
+    `on_overflow(id, rect)` when the overflow chevron of a toolbar with
+    `overflow="Menu"` is clicked; `rect` is the clicked pill's/chevron's
+    own painted bounds (`{"x", "y", "width", "height"}`), surface-absolute
+    -- the same anchor space `show_overlay`'s own anchor argument takes,
+    so a host can open a `ContextMenu` there without re-deriving the
+    bounds itself. Both callbacks also accept the original one-argument
+    `on_menu(id)`/`on_overflow(id)` shape unchanged. `orientation` is
+    `"Horizontal"` or `"Vertical"`; `overflow` is `"Clip"`, `"Wrap"` or
+    `"Menu"`; `item_gap` is blank space between adjacent top-level
+    buttons, and `bg` the strip's background colour.
 
     `valign` (`"Top"` (default), `"Center"` or `"Bottom"`) positions each
     button's text within a slot taller than one text row -- give the

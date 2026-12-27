@@ -135,3 +135,54 @@ def test_a_strip_too_narrow_for_its_buttons_shows_an_overflow_chevron_that_repor
     ui.assert_not_text("Third button")
     ui.click_text("»")
     assert len(overflowed) == 1
+
+
+def _menu_button(button_id, label, **extra):
+    return {"MenuButton": {"id": button_id, "label": label, "menu": [], **extra}}
+
+
+def test_clicking_a_menu_button_calls_on_menu_with_its_id_and_anchor_rect():
+    seen = []
+    ui = harness(
+        App(
+            40,
+            6,
+            view=lambda: ToolbarStrip([_menu_button("tb:sort", "Sort")], id="tb", on_menu=lambda i, rect: seen.append((i, rect))),
+        )
+    )
+    ui.click_text("Sort")
+    assert len(seen) == 1
+    button_id, rect = seen[0]
+    assert button_id == "tb:sort"
+    # `rect` is the pill's own painted bounds, surface-absolute -- the
+    # same shape `show_overlay`'s own anchor argument takes.
+    assert set(rect) == {"x", "y", "width", "height"}
+    assert rect["width"] > 0
+    assert rect["height"] > 0
+
+
+def test_on_menu_written_before_rect_existed_still_works_with_just_the_id():
+    seen = []
+    ui = harness(
+        App(40, 6, view=lambda: ToolbarStrip([_menu_button("tb:sort", "Sort")], id="tb", on_menu=lambda i: seen.append(i)))
+    )
+    ui.click_text("Sort")
+    assert seen == ["tb:sort"]
+
+
+def test_the_overflow_chevrons_anchor_rect_also_reaches_an_on_overflow_that_asks_for_it():
+    seen = []
+    buttons = [_action("tb:one", "First button"), _action("tb:two", "Second button"), _action("tb:three", "Third button")]
+    ui = harness(
+        App(
+            24,
+            6,
+            view=lambda: ToolbarStrip(buttons, id="tb", overflow="Menu", on_overflow=lambda i, rect: seen.append((i, rect))),
+        )
+    )
+    ui.click_text("»")
+    assert len(seen) == 1
+    _id, rect = seen[0]
+    assert set(rect) == {"x", "y", "width", "height"}
+    assert rect["width"] > 0
+    assert rect["height"] > 0

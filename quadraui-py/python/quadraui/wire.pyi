@@ -3512,9 +3512,11 @@ class _ToolbarEventGroupSelected(TypedDict):
 
 class _ToolbarEventMenuRequested(TypedDict):
     id: WidgetId
+    rect: Rect
 
 class _ToolbarEventOverflowRequested(TypedDict):
     id: WidgetId
+    rect: Rect
 
 class _ToolbarItemWidthFlex(TypedDict):
     max: float

@@ -381,7 +381,10 @@ impl PaintState for SidebarPanelState {
 
 /// [`Interactive::Action`] for [`SidebarPanel`]: an event the header
 /// toolbar produced, tagged with that toolbar's own id.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// No `Eq`: `event` carries a [`ToolbarEvent`], which drops it for the
+/// `f32` `rect` its own `MenuRequested`/`OverflowRequested` report.
+#[derive(Debug, Clone, PartialEq)]
 pub struct SidebarPanelAction {
     /// The header [`Toolbar::id`].
     pub toolbar: WidgetId,
