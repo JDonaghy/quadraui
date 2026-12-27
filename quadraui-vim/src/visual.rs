@@ -837,7 +837,12 @@ fn motion_char(key: &Key) -> Option<char> {
 
 /// Moves the selection's `head` onto a resolved motion from `from`, with
 /// that motion's own `curswant`/jump-list side effect ([`Landing`]).
-fn move_head(engine: &mut VimEngine, ctx: &HostContext, from: Pos, m: operator::Motion) -> Vec<Effect> {
+fn move_head(
+    engine: &mut VimEngine,
+    ctx: &HostContext,
+    from: Pos,
+    m: operator::Motion,
+) -> Vec<Effect> {
     match m.landing {
         Landing::Reset => engine.move_to(m.to),
         Landing::Keep => engine.set_primary_cursor(m.to),
