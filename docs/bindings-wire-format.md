@@ -7126,6 +7126,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `id` | `WidgetId` | yes |  |
+| `rect` | `Rect` | yes |  |
 
 <a id="wire-_toolbareventoverflowrequested"></a>
 #### `_ToolbarEventOverflowRequested`
@@ -7133,6 +7134,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `id` | `WidgetId` | yes |  |
+| `rect` | `Rect` | yes |  |
 
 <a id="wire-_toolbaritemwidthflex"></a>
 #### `_ToolbarItemWidthFlex`

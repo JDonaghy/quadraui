@@ -727,8 +727,13 @@ const CONTAINER_EVENT_MAP: Record<
   Toolbar: {
     ButtonClicked: ["on_click", (p) => [p.id, p.is_active]],
     GroupSelected: ["on_group_select", (p) => [p.group, p.id]],
-    MenuRequested: ["on_menu", (p) => [p.id]],
-    OverflowRequested: ["on_overflow", (p) => [p.id]],
+    // `rect` is the clicked pill's/chevron's own painted bounds, surface-
+    // absolute -- the same anchor space `show_overlay`'s own anchor
+    // argument takes. A callback declared with just `(id)` keeps working
+    // unchanged -- JS ignores a positional argument a function didn't
+    // declare a parameter for.
+    MenuRequested: ["on_menu", (p) => [p.id, p.rect]],
+    OverflowRequested: ["on_overflow", (p) => [p.id, p.rect]],
   },
   Chat: {
     Submit: ["on_submit", (p) => [p.text]],

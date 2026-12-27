@@ -63,6 +63,7 @@ import type {
   Point,
   PointerKind,
   RadioOption as RadioOptionDescriptor,
+  Rect,
   RowAlign,
   ScrollAxis,
   SectionSize,
@@ -2666,10 +2667,20 @@ export interface ToolbarStripOptions extends LayoutOptions {
   onClick?: (id: string, isActive: boolean) => void;
   /** Fires when a child of an `exclusive` `Group` is chosen, instead of `onClick`. */
   onGroupSelect?: (group: string, id: string) => void;
-  /** Fires when a `MenuButton`'s menu is requested. */
-  onMenu?: (id: string) => void;
-  /** Fires when the overflow chevron is clicked, for a toolbar with `overflow: "Menu"`. */
-  onOverflow?: (id: string) => void;
+  /**
+   * Fires when a `MenuButton`'s menu is requested. `rect` is that pill's own
+   * painted bounds, surface-absolute -- the same anchor shape `showOverlay`'s
+   * own anchor argument takes, so a host can open a `ContextMenu` there
+   * without re-deriving the bounds itself.
+   */
+  onMenu?: (id: string, rect: Rect) => void;
+  /**
+   * Fires when the overflow chevron is clicked, for a toolbar with
+   * `overflow: "Menu"`. `rect` is that chevron's own painted bounds, in the
+   * same surface-absolute space {@link ToolbarStripOptions.onMenu}'s `rect`
+   * uses.
+   */
+  onOverflow?: (id: string, rect: Rect) => void;
   /** Where button/label text sits within a slot taller than one text row -- give the strip a taller `size`/`min` to have a slot to position within. */
   valign?: ToolbarVAlign;
   /**

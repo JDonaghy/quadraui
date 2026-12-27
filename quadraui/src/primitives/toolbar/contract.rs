@@ -103,6 +103,21 @@ impl ToolbarPrimitiveLayout {
     pub fn hit_test(&self, x: f32, y: f32) -> ToolbarHit {
         self.layout.hit_test(x, y)
     }
+
+    /// Translate a bar-relative `rect` — one of `self.layout`'s own
+    /// bounds — into surface-absolute space, by `self.area`'s own
+    /// origin. The anchor space [`ToolbarEvent::MenuRequested`]/
+    /// [`ToolbarEvent::OverflowRequested`] report their own `rect` in,
+    /// matching every other `*MenuRequested`/`ContextMenuRequested`
+    /// event's `position`.
+    fn absolute(&self, rect: Rect) -> Rect {
+        Rect::new(
+            self.area.x + rect.x,
+            self.area.y + rect.y,
+            rect.width,
+            rect.height,
+        )
+    }
 }
 
 // ── Primitive ───────────────────────────────────────────────────────
@@ -890,12 +905,17 @@ impl Interactive for Toolbar {
                         if let Some(idx) = item {
                             state.cursor = Some(idx);
                         }
-                        Handled::Event(ToolbarEvent::MenuRequested { id })
+                        let rect = layout
+                            .absolute(layout.layout.menu_button_bounds(&id).unwrap_or_default());
+                        Handled::Event(ToolbarEvent::MenuRequested { id, rect })
                     }
                     ToolbarHit::Overflow => {
                         cx.request_focus(None);
+                        let rect =
+                            layout.absolute(layout.layout.overflow_bounds().unwrap_or_default());
                         Handled::Event(ToolbarEvent::OverflowRequested {
                             id: super::toolbar_overflow_widget_id(),
+                            rect,
                         })
                     }
                     // A separator, an inline label, a spacer, a disabled
@@ -915,14 +935,14 @@ impl Interactive for Toolbar {
                 state.pressed_id = None;
                 Handled::Consumed
             }
-            RoutedEvent::Key(KeyEvent { key, .. }) => self.handle_key_routed(state, key),
+            RoutedEvent::Key(KeyEvent { key, .. }) => self.handle_key_routed(state, key, layout),
             // The assistive-technology default action activates whatever
             // the keyboard cursor already names, falling back to the
             // first enabled item — the same "describe what a real
             // keyboard gesture would do" contract
             // `a11y::action::route_action` states.
             RoutedEvent::Action(A11yAction::Click) => match self.activatable_cursor(state.cursor) {
-                Some(idx) => self.activate_index(idx),
+                Some(idx) => self.activate_index(idx, layout),
                 None => Handled::Ignored,
             },
             _ => Handled::Ignored,
@@ -1121,14 +1141,16 @@ impl Toolbar {
     /// own [`Self::click`] event, a `MenuButton`'s
     /// [`ToolbarEvent::MenuRequested`], a `Field`'s
     /// [`ToolbarEvent::FieldCommitted`].
-    fn activate_index(&self, idx: usize) -> Handled<ToolbarEvent> {
+    fn activate_index(&self, idx: usize, layout: &ToolbarPrimitiveLayout) -> Handled<ToolbarEvent> {
         match self.buttons.get(idx) {
             Some(ToolbarButton::Action { id, .. }) => match self.click(*id) {
                 Some(event) => Handled::Event(event),
                 None => Handled::Ignored,
             },
             Some(ToolbarButton::MenuButton { id, .. }) => {
-                Handled::Event(ToolbarEvent::MenuRequested { id: *id })
+                let rect =
+                    layout.absolute(layout.layout.menu_button_bounds(id).unwrap_or_default());
+                Handled::Event(ToolbarEvent::MenuRequested { id: *id, rect })
             }
             Some(ToolbarButton::Field { id, field, .. }) => {
                 Handled::Event(ToolbarEvent::FieldCommitted {
@@ -1151,7 +1173,12 @@ impl Toolbar {
     /// spacers and disabled actions are skipped rather than landed on.
     /// Any other key stays [`Handled::Ignored`] so an app's own hotkeys
     /// still see it.
-    fn handle_key_routed(&self, state: &mut ToolbarState, key: &Key) -> Handled<ToolbarEvent> {
+    fn handle_key_routed(
+        &self,
+        state: &mut ToolbarState,
+        key: &Key,
+        layout: &ToolbarPrimitiveLayout,
+    ) -> Handled<ToolbarEvent> {
         let stops = self.enabled_item_indices();
         if stops.is_empty() {
             return Handled::Ignored;
@@ -1165,7 +1192,7 @@ impl Toolbar {
                 return match self.activatable_cursor(state.cursor) {
                     Some(idx) => {
                         state.cursor = Some(idx);
-                        self.activate_index(idx)
+                        self.activate_index(idx, layout)
                     }
                     None => Handled::Ignored,
                 };
@@ -1918,6 +1945,12 @@ mod tests {
             out,
             Handled::Event(ToolbarEvent::MenuRequested {
                 id: WidgetId::new("tb:more"),
+                rect: Rect::new(
+                    layout.area.x + more.bounds.x,
+                    layout.area.y + more.bounds.y,
+                    more.bounds.width,
+                    more.bounds.height,
+                ),
             }),
         );
     }
@@ -1984,11 +2017,25 @@ mod tests {
             ..Default::default()
         };
 
+        let more = layout
+            .layout
+            .visible_items
+            .iter()
+            .find(|v| v.kind == ToolbarItemKind::MenuButton)
+            .expect("the menu button lays out");
+        let expected_rect = Rect::new(
+            layout.area.x + more.bounds.x,
+            layout.area.y + more.bounds.y,
+            more.bounds.width,
+            more.bounds.height,
+        );
+
         let mut cx = EventCx::new(bar.id, &mut host);
         assert_eq!(
             Interactive::handle(&bar, &mut state, &key(NamedKey::Enter), &layout, &mut cx),
             Handled::Event(ToolbarEvent::MenuRequested {
                 id: WidgetId::new("tb:more"),
+                rect: expected_rect,
             }),
         );
 
@@ -2286,6 +2333,12 @@ mod tests {
             ),
             Handled::Event(ToolbarEvent::OverflowRequested {
                 id: super::super::toolbar_overflow_widget_id(),
+                rect: Rect::new(
+                    primitive_layout.area.x + chevron.bounds.x,
+                    primitive_layout.area.y + chevron.bounds.y,
+                    chevron.bounds.width,
+                    chevron.bounds.height,
+                ),
             }),
         );
     }
