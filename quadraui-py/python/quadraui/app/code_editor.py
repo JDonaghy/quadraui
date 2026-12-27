@@ -140,6 +140,51 @@ class Document:
         build has no grammar compiled in for."""
         self._handle.set_language(language)
 
+    def undo(self) -> bool:
+        """Undoes one step of the document's history, independent of the
+        active keymap -- for an Edit menu/toolbar item with no key to
+        synthesize. Returns whether there was anything to undo."""
+        return self._handle.undo()
+
+    def redo(self) -> bool:
+        """`undo`'s counterpart."""
+        return self._handle.redo()
+
+    def select_all(self) -> None:
+        """Replaces every selection with one spanning the whole document
+        -- the "Select All" an Edit menu wants, independent of either
+        keymap's own grammar."""
+        self._handle.select_all()
+
+    def selected_text(self) -> Optional[str]:
+        """The primary selection's plain text, or `None` for a bare
+        cursor (nothing selected) -- for an Edit menu's Copy/Cut action to
+        hand to the host's own clipboard integration (e.g. `pyperclip`);
+        this binding has no system clipboard access of its own. Call
+        before `cut()`, which deletes the selection."""
+        return self._handle.selected_text()
+
+    def copy(self) -> bool:
+        """Marks the primary selection's text copied on the session's own
+        in-process clipboard, so a later keymap-driven paste (vim's `p`,
+        VS Code's `Ctrl-V`) sees it even when the host never calls
+        `paste()` itself. `False` (a no-op) if the primary selection is a
+        bare cursor."""
+        return self._handle.copy()
+
+    def cut(self) -> bool:
+        """`copy`'s text, then deletes it as one undo step. `False` (a
+        no-op) under the same condition as `copy()`."""
+        return self._handle.cut()
+
+    def paste(self, text: str) -> bool:
+        """Inserts `text` at the primary cursor, replacing the primary
+        selection first if there is one, as one undo step -- for an Edit
+        menu's Paste action to feed in whatever the host's own system
+        clipboard holds. Returns whether the document's text actually
+        changed (`False` for an empty `text`)."""
+        return self._handle.paste(text)
+
     def handle_key(self, event: Any) -> bool:
         """Feeds one raw app event into the session, firing whichever of
         `on_change`/`on_selection_change`/`on_mode_changed`/`on_command`/

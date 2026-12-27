@@ -2012,7 +2012,14 @@ impl EditorWidget {
     /// returns each row's own inclusive-column slice, newline-joined —
     /// its characters, not a register shape a flat clipboard can carry
     /// back as a column on paste.
-    fn selected_text(&self) -> Option<(String, bool)> {
+    ///
+    /// Public so a host with no reachable OS clipboard of its own through
+    /// this crate (every `quadraui-py`/`quadraui-node` build — see those
+    /// crates' own `code_editor.rs`) can still implement a Copy/Cut menu
+    /// item: read the text here, hand it to whatever real clipboard API
+    /// that host has (`pyperclip`, Electron's `clipboard`, …), then call
+    /// [`Self::copy`]/[`Self::cut`] for the matching in-session effect.
+    pub fn selected_text(&self) -> Option<(String, bool)> {
         let view = self.session_view()?;
         let kind = visual_kind(&view);
         let (lo, hi) = ordered(*view.selections().primary());

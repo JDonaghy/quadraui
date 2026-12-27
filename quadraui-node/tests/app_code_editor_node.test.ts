@@ -6,7 +6,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { App, CodeEditor, Column, Document } = require("@quadraui/node/app");
+const { App, CodeEditor, Column, Document, Menu, MenuBar, MenuItem, MenuSeparator } = require("@quadraui/node/app");
 const { harness } = require("@quadraui/node/testing");
 
 function editorApp(doc: InstanceType<typeof Document>, handlers: Record<string, unknown> = {}, language?: string) {
@@ -178,6 +178,96 @@ test("CodeEditor undo tree keeps an abandoned branch reachable via earlier/later
 test("CodeEditor default undo kind is linear", () => {
   const doc = new Document("hi", "vim");
   assert.equal(doc.getUndoKind(), "linear");
+});
+
+test("Document undo/redo/cut/copy/paste/selectAll work with no keys to synthesize", () => {
+  const doc = new Document("hello world", "vim");
+
+  doc.selectAll();
+  assert.deepEqual(doc.getSelection(), { anchor: { line: 0, col: 0 }, head: { line: 0, col: 11 } });
+  assert.equal(doc.selectedText(), "hello world");
+
+  // A host's Copy action: read the text for its own clipboard, then mark
+  // it copied on the session so a later keymap `p`/Ctrl-V still sees it.
+  assert.equal(doc.copy(), true);
+
+  // A host's Cut action: the same read, then delete as one undo step.
+  assert.equal(doc.cut(), true);
+  assert.equal(doc.getText(), "");
+  assert.equal(doc.selectedText(), null, "a bare cursor has nothing selected");
+
+  assert.equal(doc.undo(), true);
+  assert.equal(doc.getText(), "hello world");
+
+  assert.equal(doc.redo(), true);
+  assert.equal(doc.getText(), "");
+
+  assert.equal(doc.paste("goodbye"), true);
+  assert.equal(doc.getText(), "goodbye");
+
+  // An empty paste is a reported no-op, not a zero-width edit.
+  assert.equal(doc.paste(""), false);
+  assert.equal(doc.getText(), "goodbye");
+
+  // Undoing past the oldest change is also a reported no-op.
+  for (let i = 0; i < 10; i++) {
+    doc.undo();
+  }
+  assert.equal(doc.undo(), false);
+});
+
+// The literal gap `examples/db_client_app.ts`'s own `&Edit` menu names
+// (its disabled menu's own comment): an `onActivate` handler for a real
+// `MenuBar` click can now call straight through to
+// `Document.selectAll`/`cut`/`undo`, with no key synthesis in between. A
+// fresh `App`/harness per click, like every other `MenuBar` driver test
+// here -- reopening the same dropdown a second time in one harness is
+// `MenuBar`'s own click-routing quirk, unrelated to this binding.
+function editMenuApp(doc: InstanceType<typeof Document>, itemId: string, onActivate: () => void): any {
+  const app: any = new App(60, 20, {
+    view: () =>
+      Column([
+        MenuBar([Menu("&Edit", [MenuItem("Do It", { id: itemId })], { id: "menu:edit" })], {
+          id: "menubar:main",
+          onActivate: (activatedId: string) => activatedId === itemId && onActivate(),
+        }),
+        CodeEditor(doc, { id: "ed", keymap: "vim" }),
+      ]),
+    onEvent: (e: unknown) => app._focusedId === "ed" && doc.handleKey(e),
+  });
+  return app;
+}
+
+function clickTheOnlyEditItem(h: any): void {
+  h.focus("menubar:main");
+  h.press("F10");
+  h.press("Enter");
+  h.clickText("Do It");
+}
+
+test("Edit menu click Select All drives the document with no keys to synthesize", () => {
+  const doc = new Document("hello", "vim");
+  const h = harness(editMenuApp(doc, "menu:edit:select-all", () => doc.selectAll()));
+  clickTheOnlyEditItem(h);
+  assert.deepEqual(doc.getSelection(), { anchor: { line: 0, col: 0 }, head: { line: 0, col: 5 } });
+});
+
+test("Edit menu click Cut drives the document with no keys to synthesize", () => {
+  const doc = new Document("hello", "vim");
+  doc.selectAll();
+  const h = harness(editMenuApp(doc, "menu:edit:cut", () => doc.cut()));
+  clickTheOnlyEditItem(h);
+  assert.equal(doc.getText(), "");
+});
+
+test("Edit menu click Undo drives the document with no keys to synthesize", () => {
+  const doc = new Document("hello", "vim");
+  doc.selectAll();
+  doc.cut();
+  assert.equal(doc.getText(), "");
+  const h = harness(editMenuApp(doc, "menu:edit:undo", () => doc.undo()));
+  clickTheOnlyEditItem(h);
+  assert.equal(doc.getText(), "hello");
 });
 
 function locateText(app: any, needle: string): [number, number] {
