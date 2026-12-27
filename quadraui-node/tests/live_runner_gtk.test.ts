@@ -106,6 +106,7 @@ test(
       const { QuiApp } = require(${JSON.stringify(indexPath)});
       const app = new QuiApp(10, 5);
       const received = [];
+      const hasPosted = () => received.some((e) => e && e.User === "hello-from-live-gtk");
       app.setHandler((event) => received.push(event));
       app.startNative();
       app.step();
@@ -113,8 +114,11 @@ test(
       // \`MainContext::invoke\` schedules the wake onto the same default
       // GLib main context \`step()\`'s own \`iteration(false)\` drains, so a
       // bounded handful of steps is enough to observe delivery -- no real
-      // wall-clock wait needed (unlike the idle-tick scenario below).
-      for (let i = 0; i < 50 && received.length === 0; i++) {
+      // wall-clock wait needed (unlike the idle-tick scenario below). A
+      // real window can also deliver its own \`WindowResized\` on mapping,
+      // so this polls for the specific posted event rather than stopping
+      // on the first event of any kind.
+      for (let i = 0; i < 50 && !hasPosted(); i++) {
         app.step();
       }
       console.log("RECEIVED:" + JSON.stringify(received));
@@ -122,7 +126,11 @@ test(
     `;
     const { stdout, status } = runGtkScript(body);
     assert.equal(status, 0, `script did not exit cleanly: ${stdout}`);
-    assert.match(stdout, /RECEIVED:\[\{"User":"hello-from-live-gtk"\}\]/);
+    assert.match(
+      stdout,
+      /"User":"hello-from-live-gtk"/,
+      `expected the posted event among the received events: ${stdout}`,
+    );
     assert.match(stdout, /STOP_LIVE:true/);
   },
 );
@@ -141,13 +149,18 @@ test(
       const { QuiApp, pump } = require(${JSON.stringify(indexPath)});
       const app = new QuiApp(10, 5);
       const received = [];
+      const hasPosted = () => received.some((e) => e && e.User === "from-background-thread");
       app.setHandler((event) => received.push(event));
       app.startNative();
       const handle = pump(app, 5);
       app.waker().postAfter(10, "from-background-thread");
       const deadline = Date.now() + 5_000;
       function poll() {
-        if (received.length > 0 || Date.now() > deadline) {
+        // A real window can deliver its own \`WindowResized\` on mapping
+        // before the 10ms-delayed posted event lands, so this waits for
+        // the specific posted event rather than stopping on the first
+        // event of any kind.
+        if (hasPosted() || Date.now() > deadline) {
           handle.stop();
           console.log("RECEIVED:" + JSON.stringify(received));
           console.log("STOP_LIVE:" + app.stopLive());
@@ -159,7 +172,64 @@ test(
     `;
     const { stdout, status } = runGtkScript(body);
     assert.equal(status, 0, `script did not exit cleanly: ${stdout}`);
-    assert.match(stdout, /RECEIVED:\[\{"User":"from-background-thread"\}\]/);
+    assert.match(
+      stdout,
+      /"User":"from-background-thread"/,
+      `expected the posted event among the received events: ${stdout}`,
+    );
+    assert.match(stdout, /STOP_LIVE:true/);
+  },
+);
+
+test(
+  "a waker().postAfter() event is still found when an earlier unrelated event lands first",
+  { skip },
+  () => {
+    // Regression for the race that blocked the node 0.25.0 gtk release
+    // leg: a real window's own `WindowResized` can land in `received`
+    // before the `postAfter`-delivered event does, so a handler must not
+    // assume the first entry in `received` is the one it posted. There is
+    // no API to inject a synthetic `WindowResized` into a live session
+    // (`resize()` raises `LiveRunnerActiveError` while live, and the real
+    // one only comes from the OS mapping the window), so this stands in an
+    // ordinary `post()` decoy instead -- any event landing ahead of the
+    // posted one exercises the same hazard the polling logic must handle.
+    const body = `
+      const { QuiApp, pump } = require(${JSON.stringify(indexPath)});
+      const app = new QuiApp(10, 5);
+      const received = [];
+      const hasPosted = () => received.some((e) => e && e.User === "from-background-thread");
+      app.setHandler((event) => received.push(event));
+      app.startNative();
+      app.step();
+      app.waker().post("decoy-event");
+      app.step();
+      const handle = pump(app, 5);
+      app.waker().postAfter(10, "from-background-thread");
+      const deadline = Date.now() + 5_000;
+      function poll() {
+        if (hasPosted() || Date.now() > deadline) {
+          handle.stop();
+          console.log("RECEIVED:" + JSON.stringify(received));
+          console.log("STOP_LIVE:" + app.stopLive());
+          return;
+        }
+        setTimeout(poll, 5);
+      }
+      poll();
+    `;
+    const { stdout, status } = runGtkScript(body);
+    assert.equal(status, 0, `script did not exit cleanly: ${stdout}`);
+    assert.match(
+      stdout,
+      /"User":"decoy-event"/,
+      `expected the decoy event among the received events: ${stdout}`,
+    );
+    assert.match(
+      stdout,
+      /"User":"from-background-thread"/,
+      `expected the posted event among the received events even with an earlier event ahead of it: ${stdout}`,
+    );
     assert.match(stdout, /STOP_LIVE:true/);
   },
 );
