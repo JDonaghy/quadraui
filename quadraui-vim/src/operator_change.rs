@@ -273,6 +273,7 @@ pub(crate) fn handle_cw<B: TextBuffer, R: RegisterStore>(
                 Range::new(pos, end),
                 false,
                 false,
+                true,
             );
         }
         // The word motion didn't move at all: the whitespace run reaches
@@ -292,6 +293,7 @@ pub(crate) fn handle_cw<B: TextBuffer, R: RegisterStore>(
                 Range::new(pos, buf_end),
                 false,
                 false,
+                true,
             );
         }
         return Vec::new();
@@ -309,6 +311,7 @@ pub(crate) fn handle_cw<B: TextBuffer, R: RegisterStore>(
         Range::new(pos, end),
         false,
         false,
+        true,
     )
 }
 
