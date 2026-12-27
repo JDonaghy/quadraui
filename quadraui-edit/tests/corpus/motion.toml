@@ -52,12 +52,23 @@ selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 label = "motion:up and down clamp the column to the destination line's length"
 lines = ["abcdef", "hi"]
 selections = [{ anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } }]
+keys = "<Down>"
+
+[case.expect]
+lines = ["abcdef", "hi"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } }]
+
+[[case]]
+label = "motion:up after down returns to the goal column a short line clamped"
+lines = ["abcdef", "hi"]
+selections = [{ anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } }]
 keys = "<Down><Up>"
 
 [case.expect]
 lines = ["abcdef", "hi"]
 mode = "insert"
-selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+selections = [{ anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } }]
 
 [[case]]
 label = "motion:up is a no-op on the first line"
@@ -209,11 +220,6 @@ selections = [{ anchor = { line = 14, col = 0 }, head = { line = 14, col = 0 } }
 #   on the current line, with the same lone-separator skip; from column 0
 #   it steps to the end of the previous line first and then looks for a
 #   word there, so a blank line is a stop of its own.
-#
-# `EditEngine`'s `word_forward`/`word_backward` instead implement a
-# "start of the next word" convention that treats every separator run
-# (including a lone `.`, and a whole blank line) as a stop or a skip of its
-# own, so the cases it disagrees with are listed in KNOWN_DEVIATIONS.
 
 [[case]]
 label = "motion:ctrl+right twice from a word's start lands on the second word's end"
@@ -222,8 +228,7 @@ label = "motion:ctrl+right twice from a word's start lands on the second word's 
 # Ctrl+Right twice"); its `expected` prose ("lands at the start of 'baz'
 # (column 8)") contradicts the command its own `reference_detail` names
 # (`cursorWordRight`, which is `WordEnd` in VS Code's source: 0 -> 3 -> 7),
-# so `expect` follows VS Code's source — see the header above and
-# KNOWN_DEVIATIONS.
+# so `expect` follows VS Code's source — see the header above.
 lines = ["foo bar baz"]
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 keys = "<C-Right><C-Right>"
@@ -411,13 +416,12 @@ selections = [
 ]
 
 [[case]]
-# `Tab` has no grammar of its own yet — every plain character is now typed
-# in place (see multicursor.toml's "typing" cases), so this corpus needs a
-# key that's still genuinely unhandled to pin that "do nothing" case.
+# `Escape` with a single cursor has nothing to do (with several it drops
+# the extras), so it pins this "do nothing" case.
 label = "motion:an unhandled key leaves selections untouched"
 lines = ["abc"]
 selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
-keys = "<Tab>"
+keys = "<Esc>"
 
 [case.expect]
 lines = ["abc"]
@@ -475,9 +479,7 @@ label = "motion:shift+ctrl+right extends to the current word's own end"
 # "Buffer 'foo bar baz', cursor at column 0; press Ctrl+Shift+Right" ->
 # "Selection spans columns 0-3 ('foo')" — agrees with VS Code's
 # `cursorWordEndRightSelect` (`WordEnd`, same as the plain `Ctrl+Right`
-# move above). `EditEngine` currently reuses its "start of the next word"
-# `word_forward` for the extend case too, landing on column 4 instead of 3
-# — see KNOWN_DEVIATIONS.
+# move above).
 lines = ["foo bar baz"]
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 keys = "<CS-Right>"

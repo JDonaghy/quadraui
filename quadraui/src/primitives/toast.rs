@@ -783,14 +783,40 @@ fn cell_action_width(action: &ToastButton) -> f32 {
     action.label.chars().count() as f32 + CELL_ACTION_PADDING
 }
 
+/// Minimal width (in `CELL_TOAST_MIN_WIDTH..=CELL_TOAST_MAX_WIDTH`) that
+/// lets `body` wrap into [`MAX_BODY_LINES`] with no ellipsis cut, searched
+/// one cell at a time from the floor up. A body short enough to already
+/// fit at the floor returns the floor unchanged (no width growth for a
+/// "Saved"-style toast); a body long enough that even the ceiling still
+/// truncates it returns the ceiling — the box grows no further, so a very
+/// long body alone still can't blow it out sideways, it just keeps
+/// truncating exactly as it did before this search existed.
+fn cell_body_needed_width(body: &str) -> f32 {
+    if body.is_empty() {
+        return CELL_TOAST_MIN_WIDTH;
+    }
+    let mut width = CELL_TOAST_MIN_WIDTH as u32;
+    while width < CELL_TOAST_MAX_WIDTH as u32 {
+        let avail = (width as f32 - CELL_BORDER_COLS).max(0.0);
+        let lines = wrap_text_lines(body, avail, MAX_BODY_LINES, &|s| s.chars().count() as f32);
+        if lines.iter().all(|line| !line.ends_with('…')) {
+            return width as f32;
+        }
+        width += 1;
+    }
+    CELL_TOAST_MAX_WIDTH
+}
+
 /// Resolve a toast's box width in cells from its content: wide enough for
-/// the whole title plus its dismiss button, *and* wide enough for the
-/// action row (if any) to fit without its buttons overlapping — clamped
-/// to a sensible [`CELL_TOAST_MAX_WIDTH`] ceiling and
-/// [`CELL_TOAST_MIN_WIDTH`] floor, and never wider than the viewport
-/// allows. The body doesn't drive width — it wraps instead (see
-/// [`cell_body_lines`]) — so a very long body alone doesn't blow the box
-/// out sideways.
+/// the whole title plus its dismiss button, wide enough for the action
+/// row (if any) to fit without its buttons overlapping, *and* wide enough
+/// for the body to wrap into [`MAX_BODY_LINES`] without an ellipsis cut
+/// (see [`cell_body_needed_width`]) — clamped to a sensible
+/// [`CELL_TOAST_MAX_WIDTH`] ceiling and [`CELL_TOAST_MIN_WIDTH`] floor,
+/// and never wider than the viewport allows. The body drives width only
+/// up to that ceiling, never past it, so a body long enough to need more
+/// still wraps/ellipsizes inside the capped box instead of growing it
+/// further.
 fn cell_toast_width(toast: &Toast, viewport_width: f32) -> f32 {
     let title_needed = toast.title.chars().count() as f32 + CELL_BORDER_COLS + CELL_DISMISS_WIDTH;
     let action_widths: Vec<f32> = toast.actions.iter().map(cell_action_width).collect();
@@ -801,8 +827,10 @@ fn cell_toast_width(toast: &Toast, viewport_width: f32) -> f32 {
             + action_widths.iter().sum::<f32>()
             + CELL_ACTION_GAP * (action_widths.len() as f32 - 1.0)
     };
+    let body_needed = cell_body_needed_width(&toast.body);
     title_needed
         .max(actions_needed)
+        .max(body_needed)
         .clamp(CELL_TOAST_MIN_WIDTH, CELL_TOAST_MAX_WIDTH)
         .min((viewport_width - CELL_TOAST_MARGIN * 2.0).max(0.0))
 }
@@ -3103,6 +3131,49 @@ mod cell_paint_tests {
         // top border: bounds.y (border) + 1 (title) + 1 (body).
         let body_y = vt.bounds.y.round() as u16 + 2;
         assert_eq!(cell_char(&buf, bx, body_y), 'B');
+    }
+
+    /// Acceptance regression: a short title must not clamp the box to a
+    /// width so narrow the body reads as a stub ending in "…" — the box
+    /// widens past the title's own minimum so the body's last word stays
+    /// reachable, unellipsized.
+    #[test]
+    fn short_title_with_long_body_widens_past_the_title_so_the_body_is_not_truncated() {
+        let area = Rect::new(0, 0, 60, 20);
+        let mut buf = Buffer::empty(area);
+        let mut toast = info_toast("t1", "Hi");
+        toast.body = "a fairly long body that needs more than ten columns to read".into();
+        let stack = stack_br(vec![toast]);
+        let layout = draw_toast_stack(&mut buf, area, &stack, &Theme::default());
+
+        let vt = &layout.visible_toasts[0];
+        // The title alone would clamp to the 12-cell floor; the body
+        // needs more room than that to avoid an ellipsis cut.
+        assert!(
+            vt.bounds.width > CELL_TOAST_MIN_WIDTH,
+            "box stayed at the title-only floor: width={}",
+            vt.bounds.width
+        );
+
+        let bx = vt.bounds.x.round() as u16;
+        let by = vt.bounds.y.round() as u16;
+        let bw = vt.bounds.width.round() as u16;
+        let bh = vt.bounds.height.round() as u16;
+        let mut painted = String::new();
+        for y in by..by + bh {
+            for x in bx..bx + bw {
+                painted.push(cell_char(&buf, x, y));
+            }
+            painted.push('\n');
+        }
+        assert!(
+            painted.contains("to read"),
+            "the body's last word must be reachable, unellipsized: {painted:?}"
+        );
+        assert!(
+            !painted.contains('…'),
+            "the body must not be ellipsized once the box has widened for it: {painted:?}"
+        );
     }
 
     /// Acceptance regression: the box widens to fit the whole title

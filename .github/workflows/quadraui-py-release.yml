@@ -24,7 +24,24 @@ on:
   push:
     tags:
       - "py-v*"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      version:
+        description: >
+          quadraui version to pip-install-smoke-test from the real PyPI
+          index (e.g. "0.24.1"). Only read by the pypi-install-smoke job;
+          leave blank to fall back to PyPI's currently-published version.
+          Ignored on a tag push, which always smoke-tests the version that
+          push just published.
+        required: false
+        type: string
+  # Runs the pypi-install-smoke job (only) against whatever version is
+  # currently live on PyPI, independent of any release this repo's wheel
+  # matrix just built -- catches PyPI silently serving an sdist-only
+  # release (pip falls back to building a terminal-only extension on a
+  # platform with no prebuilt wheel) even on a day nothing here released.
+  schedule:
+    - cron: "17 6 * * *"
 
 concurrency:
   group: ${{ github.workflow }}
@@ -36,6 +53,10 @@ env:
 jobs:
   check-version:
     name: Verify tag matches pyproject.toml version
+    # A scheduled run exists only to drive pypi-install-smoke against
+    # PyPI's already-published version below -- it has no tag to check
+    # and must not rebuild/republish anything.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -73,6 +94,12 @@ jobs:
     name: Build wheels
     needs: check-version
     uses: ./.github/workflows/quadraui-py-wheels.yml
+    # Turns on that workflow's `gate` job, which fails this run when a
+    # scheduled wheel-build leg (e.g. the macOS leg `vars.RELEASE_SKIP_MACOS`
+    # drops) didn't succeed -- explicit here even though it is also the
+    # input's own default, since this is the one caller it matters for.
+    with:
+      is_release: true
 
   sdist:
     name: Build sdist
@@ -90,6 +117,9 @@ jobs:
           working-directory: quadraui-py
           command: sdist
           args: --out dist
+          # maturin 1.17.0's `sdist` hangs at "Updating crates.io index"
+          # until the job times out; 1.16.0 builds this sdist in seconds.
+          maturin-version: v1.16.0
       - uses: actions/upload-artifact@v4
         with:
           name: quadraui-py-sdist
@@ -188,7 +218,113 @@ jobs:
         with:
           name: quadraui-py-sdist
           path: dist
+      # PyPI wheel filenames are fixed by the wheel spec -- this can't
+      # rename them -- so a partial release is marked the way it's actually
+      # visible here: a workflow warning annotation and a job summary
+      # banner on this run, surfaced wherever the run is linked from (the
+      # tag, a release-tracking issue, ...).
+      - name: Report wheel-leg gate status
+        env:
+          PARTIAL: ${{ needs.wheels.outputs.partial }}
+          GATE_SUMMARY: ${{ needs.wheels.outputs.summary }}
+        run: |
+          if [ "${PARTIAL}" = "true" ]; then
+            echo "::warning::publishing a PARTIAL quadraui-py release: ${GATE_SUMMARY}"
+            {
+              echo "## :warning: Partial release"
+              echo
+              echo "${GATE_SUMMARY}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "wheel-leg gate: ${GATE_SUMMARY}"
+          fi
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
+
+  resolve-pypi-smoke-version:
+    name: Resolve the version to PyPI-install-smoke-test
+    needs: check-version
+    # `always()` so this still runs on a scheduled trigger, where
+    # check-version is deliberately skipped (it has no tag to check) rather
+    # than failed -- the default `needs` gate would otherwise skip this job
+    # too, since GitHub treats a skipped dependency the same as a failed one.
+    if: always() && (needs.check-version.result == 'success' || needs.check-version.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Resolve version
+        id: resolve
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          TAG_VERSION: ${{ needs.check-version.outputs.version }}
+          DISPATCH_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            # The tag this run just published; check-version already
+            # confirmed it matches pyproject.toml.
+            version="${TAG_VERSION}"
+          elif [ -n "${DISPATCH_VERSION:-}" ]; then
+            version="${DISPATCH_VERSION}"
+          else
+            # Scheduled run, or a manual dispatch with no version input:
+            # smoke-test whatever is actually live on PyPI right now.
+            version=$(curl -fsSL https://pypi.org/pypi/quadraui/json | python3 -c 'import json, sys; print(json.load(sys.stdin)["info"]["version"])')
+          fi
+          if [ -z "${version}" ]; then
+            echo "::error::could not resolve a quadraui version to PyPI-install-smoke-test" >&2
+            exit 1
+          fi
+          echo "resolved quadraui version: ${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+  pypi-install-smoke:
+    name: PyPI install smoke test (${{ matrix.platform }})
+    # Deliberately does not need `wheels`/`sdist`/`verify-wheel`: this job
+    # checks what pip actually resolves from the real PyPI index, which
+    # depends on what is live there, not on how many wheel legs this run's
+    # own matrix built. `publish` is only a sequencing hint (wait for *this*
+    # run's upload to land before checking it) and is skipped outright on a
+    # scheduled/dispatch run that isn't publishing anything -- `always()`
+    # plus the explicit result check below treats that skip as fine to
+    # proceed past, same as resolve-pypi-smoke-version does above.
+    needs: [resolve-pypi-smoke-version, publish]
+    if: always() && needs.resolve-pypi-smoke-version.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: macos-latest
+            platform: macos
+          - os: windows-latest
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Installs from the real PyPI index (not a workflow artifact) into
+      # the runner's own Python -- this is the install a downstream user
+      # actually runs, so it is the only check in this workflow that would
+      # have caught PyPI quietly serving an sdist-only release: `pip`
+      # silently falls back to building from source with maturin's default
+      # features (no native backend), on whichever platform has no
+      # prebuilt wheel.
+      - name: pip install quadraui from PyPI
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve-pypi-smoke-version.outputs.version }}
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --no-cache-dir --index-url https://pypi.org/simple "quadraui==${VERSION}"
+      - name: Run the install smoke test
+        shell: bash
+        run: python quadraui-py/ci/pypi_install_smoke.py "${{ matrix.platform }}"

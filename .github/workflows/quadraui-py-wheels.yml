@@ -8,9 +8,17 @@ name: quadraui-py wheels
 # Each OS gets the native-window feature it can actually ship as a clean
 # abi3 wheel:
 #   - macOS: `macos` (Core Graphics/AppKit via `objc2`) links against system
-#     frameworks every Mac already has -- no bundling problem.
+#     frameworks every Mac already has -- no bundling problem. Built once, as
+#     a `universal2` wheel on `macos-latest` (an arm64 host): Apple's Xcode
+#     toolchain can link for `x86_64-apple-darwin` on an arm64 host with no
+#     extra setup beyond the two rustup targets, so `maturin`'s
+#     `universal2-apple-darwin` target produces both architectures in one
+#     `lipo`-merged binary without a second runner. This also sidesteps
+#     GitHub's `macos-13` (x86_64) hosted image, a shrinking Intel pool
+#     GitHub has been winding down.
 #   - Windows: `win` (Direct2D/DirectWrite) links against system DLLs every
-#     Windows install already has -- same story.
+#     Windows install already has -- same story, also built twice
+#     (`windows-latest` for x86_64, `windows-11-arm` for arm64).
 #   - Linux: two wheels per architecture (x86_64 and aarch64). The `build`
 #     job's `manylinux: auto` wheel carries no native feature and covers
 #     every glibc >= 2.17 host for `run_tui` and the headless driver. The
@@ -46,10 +54,33 @@ on:
       - ".github/workflows/quadraui-py-wheels.yml"
   workflow_dispatch: {}
   # Lets `quadraui-py-release.yml` build this same matrix for a tagged
-  # release instead of duplicating the build-and-smoke-test steps. No
-  # inputs/secrets needed — the caller only cares about the uploaded
-  # `quadraui-py-wheel-*` artifacts this workflow already produces.
-  workflow_call: {}
+  # release instead of duplicating the build-and-smoke-test steps. The
+  # `gate` job below only runs its strict "every scheduled leg succeeded"
+  # check when `is_release` is set, so a plain `push`/`pull_request`/bare
+  # `workflow_dispatch` run of this file (where `inputs.is_release` is
+  # simply absent) never trips it.
+  workflow_call:
+    inputs:
+      is_release:
+        description: >-
+          Set by quadraui-py-release.yml to turn on the gate job's check
+          that every scheduled wheel-build leg (including the macOS leg
+          the RELEASE_SKIP_MACOS repository variable can drop) succeeded.
+        required: false
+        type: boolean
+        default: true
+    outputs:
+      all_legs_ok:
+        description: "'true' unless the gate job failed the run."
+        value: ${{ jobs.gate.outputs.ok }}
+      partial:
+        description: >-
+          'true' when the RELEASE_ALLOW_PARTIAL repository variable let a
+          missing wheel-build leg through instead of failing the run.
+        value: ${{ jobs.gate.outputs.partial }}
+      summary:
+        description: Human-readable list of what's missing, if anything.
+        value: ${{ jobs.gate.outputs.summary }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -81,7 +112,7 @@ jobs:
       # job for why a promotion PR must never skip real checks.
       is_bump: ${{ github.base_ref != 'main' && steps.detect.outputs.bump_shape }}
       # The OS legs `build` runs on this PR, as a JSON list. Empty on every
-      # non-PR event, where `build` falls back to all four.
+      # non-PR event, where `build` falls back to all six.
       wheel_os: ${{ steps.legs.outputs.wheel_os }}
     steps:
       - uses: actions/checkout@v4
@@ -95,16 +126,21 @@ jobs:
             "${{ github.event.pull_request.head.sha }}"
       # GitHub's hosted macOS arm64 pool regularly fails to assign a runner
       # at all ("not acquired by Runner of type hosted"), which leaves a PR
-      # unmergeable until someone reruns it. A PR into `develop` therefore
-      # never builds the macOS wheel: the Test stage compiles `quadraui-py`
-      # with `--features macos` on a Mac before review, and every
-      # `develop`/`main` push and every promotion PR into `main` still
-      # builds every wheel, so a macOS packaging break surfaces on the
-      # post-merge `develop` run and blocks the promotion.
+      # unmergeable until someone reruns it. `windows-11-arm` shares the same
+      # risk: a preview-tier arm64 pool with no capacity guarantee, and
+      # (per GitHub's docs) only available to public repositories. A PR into
+      # `develop` therefore never builds either: the Test stage compiles
+      # `quadraui-py` with `--features macos`/`--features win` on a Mac/
+      # x86_64 Windows host before review -- an arm64-only Windows break
+      # (an aarch64-msvc linker problem, or a `windows`-crate cfg) still only
+      # surfaces on the post-merge `develop` run, same as the macOS and
+      # Windows arm64 legs themselves. Every `develop`/`main` push and every
+      # promotion PR into `main` still builds every wheel, so a packaging
+      # break on either surfaces there and blocks the promotion.
       - name: Pick wheel OS legs
         id: legs
         run: |
-          all='["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest"]'
+          all='["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest","windows-11-arm"]'
           if [ "${{ github.base_ref }}" = main ]; then
             echo "wheel_os=$all" >> "$GITHUB_OUTPUT"
           else
@@ -127,10 +163,21 @@ jobs:
         # settings are derived from `matrix.os` in the job `env:` below rather
         # than attached with `include:`, because an `include:` entry for an
         # OS missing from this list would add that OS back as a new leg.
-        # `ubuntu-24.04-arm` builds the aarch64 Linux wheel natively.
-        # The repository variable `RELEASE_SKIP_MACOS=true` drops the macOS
-        # leg outside PRs, for when hosted macOS arm64 runners have no capacity.
-        os: ${{ fromJSON(needs.bump-shape.outputs.wheel_os || (vars.RELEASE_SKIP_MACOS == 'true' && '["ubuntu-latest","ubuntu-24.04-arm","windows-latest"]' || '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest"]')) }}
+        # `ubuntu-24.04-arm` builds the aarch64 Linux wheel natively; so does
+        # `windows-11-arm` (arm64 Windows), alongside `macos-latest`
+        # (universal2: arm64 + x86_64 in one wheel, see the file header) and
+        # `windows-latest` (x86_64).
+        # The repository variables `RELEASE_SKIP_MACOS`/`RELEASE_SKIP_WIN_ARM64`
+        # (each `== 'true'`) drop the macOS leg / the `windows-11-arm` leg
+        # outside PRs, for when that hosted pool has no capacity. The `gate`
+        # job below fails a release run that drops a leg this way unless
+        # `RELEASE_ALLOW_PARTIAL=true` is also set.
+        os: >-
+          ${{ fromJSON(needs.bump-shape.outputs.wheel_os ||
+          (vars.RELEASE_SKIP_MACOS == 'true' && vars.RELEASE_SKIP_WIN_ARM64 == 'true' && '["ubuntu-latest","ubuntu-24.04-arm","windows-latest"]') ||
+          (vars.RELEASE_SKIP_MACOS == 'true' && '["ubuntu-latest","ubuntu-24.04-arm","windows-latest","windows-11-arm"]') ||
+          (vars.RELEASE_SKIP_WIN_ARM64 == 'true' && '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest"]') ||
+          '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest","windows-11-arm"]') }}
     env:
       # `pyo3/extension-module` is listed explicitly in every leg's
       # features (duplicating `pyproject.toml`'s `[tool.maturin] features`)
@@ -139,8 +186,10 @@ jobs:
       # on maturin to merge that with `pyproject.toml`'s own `features` list
       # (rather than override it) is an assumption not worth making. This
       # job's Linux wheel has no native feature; the GTK-enabled Linux wheel
-      # comes from the `linux-gtk` job below.
-      CARGO_FEATURES: ${{ matrix.os == 'macos-latest' && 'pyo3/extension-module,macos' || (matrix.os == 'windows-latest' && 'pyo3/extension-module,win' || 'pyo3/extension-module') }}
+      # comes from the `linux-gtk` job below. `startsWith` rather than an
+      # exact match on `matrix.os` so both Windows legs (`windows-latest`,
+      # `windows-11-arm`) pick up the `win` feature without a third branch.
+      CARGO_FEATURES: ${{ startsWith(matrix.os, 'macos') && 'pyo3/extension-module,macos' || (startsWith(matrix.os, 'windows') && 'pyo3/extension-module,win' || 'pyo3/extension-module') }}
       HAS_RUN_NATIVE: ${{ !startsWith(matrix.os, 'ubuntu') }}
     runs-on: ${{ matrix.os }}
     # Sized generously for a cold Rust + maturin build; a healthy run is a
@@ -149,15 +198,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # `macos-latest` builds the `universal2-apple-darwin` maturin target,
+      # which needs both Darwin triples. Installed via `rustup` in the
+      # checkout so the `rust-toolchain.toml` pin receives the rust-std.
+      - name: Add Darwin targets
+        if: matrix.os == 'macos-latest'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          # `windows-11-arm` is an arm64 host; without this, setup-python can
+          # resolve an x64 CPython running under emulation, which would then
+          # reject (or mismatch) the native `win_arm64` wheel installed below.
+          architecture: ${{ matrix.os == 'windows-11-arm' && 'arm64' || '' }}
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         with:
           working-directory: quadraui-py
           args: --release --out dist --features ${{ env.CARGO_FEATURES }}
-          target: ${{ matrix.os == 'ubuntu-24.04-arm' && 'aarch64' || '' }}
+          target: ${{ matrix.os == 'ubuntu-24.04-arm' && 'aarch64' || (matrix.os == 'macos-latest' && 'universal2-apple-darwin' || (matrix.os == 'windows-11-arm' && 'aarch64-pc-windows-msvc' || '')) }}
           # `auto` picks the oldest manylinux maturin supports on Linux and
           # is a no-op on macOS/Windows; there is no GTK dependency here to
           # make manylinux's older glibc/toolchain a problem.
@@ -198,6 +257,22 @@ jobs:
                           print(f"{wheel}: {hits[0]} ok")
           sys.exit(1 if failed else 0)
           PY
+      # The arm64 `macos-latest` runner can only execute the arm64 slice of
+      # the universal2 wheel natively (the `Import the built wheel` step
+      # below), so this is the only check that the x86_64 slice maturin
+      # cross-built actually made it into the binary.
+      - name: Check the universal2 wheel carries both macOS architectures
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel=$(ls quadraui-py/dist/*.whl)
+          tmp=$(mktemp -d)
+          python -m zipfile -e "$wheel" "$tmp"
+          so=$(find "$tmp/quadraui" -maxdepth 1 -name '_quadraui*.abi3.so')
+          lipo -info "$so"
+          lipo -info "$so" | grep -q x86_64
+          lipo -info "$so" | grep -q arm64
       - name: Import the built wheel
         shell: bash
         run: |
@@ -353,6 +428,123 @@ jobs:
           name: quadraui-py-wheel-linux-gtk-${{ matrix.arch }}
           path: quadraui-py/dist/*.whl
           if-no-files-found: error
+
+  gate:
+    # Fails a release run (`is_release: true`, set only by the
+    # `workflow_call` from `quadraui-py-release.yml`) when a scheduled
+    # wheel-build leg didn't succeed -- including a leg a skip variable
+    # (`RELEASE_SKIP_MACOS`, `RELEASE_SKIP_WIN_ARM64`) dropped from the
+    # matrix entirely, which otherwise leaves `build` and `linux-gtk`
+    # reporting a clean `success` with one or more wheels missing.
+    # Reads the matrix shape from the same skip variables `build`'s own
+    # `matrix.os` expression uses, rather than a leg count fixed at however
+    # many platforms this file happens to target today, so a future leg is
+    # covered the moment it's added to `SKIP_GROUPS` below. Outside a
+    # release run -- `push`/`pull_request`/a bare `workflow_dispatch` of
+    # this file, where `inputs.is_release` is absent -- this check is
+    # skipped; those contexts already drop legs on purpose (hosted runner
+    # capacity on PRs) and a release never gates on them.
+    name: Verify every scheduled wheel leg succeeded
+    needs: [bump-shape, build, linux-gtk]
+    if: ${{ !cancelled() && needs.bump-shape.outputs.is_bump != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ok: ${{ steps.check.outputs.ok }}
+      partial: ${{ steps.check.outputs.partial }}
+      summary: ${{ steps.check.outputs.summary }}
+    steps:
+      - name: Check every scheduled wheel-build leg succeeded
+        id: check
+        env:
+          IS_RELEASE: ${{ inputs.is_release == true && 'true' || '' }}
+          RELEASE_SKIP_MACOS: ${{ vars.RELEASE_SKIP_MACOS }}
+          # Mirrors `RELEASE_SKIP_MACOS`, for the `windows-11-arm` leg: a
+          # preview-tier hosted runner pool with no capacity guarantee,
+          # same risk class as the macOS arm64 pool `RELEASE_SKIP_MACOS`
+          # already covers.
+          RELEASE_SKIP_WIN_ARM64: ${{ vars.RELEASE_SKIP_WIN_ARM64 }}
+          # Repository variable an operator sets deliberately (same shape as
+          # the skip variables above) to publish anyway when a leg is
+          # missing, e.g. while a hosted runner outage is ongoing.
+          ALLOW_PARTIAL: ${{ vars.RELEASE_ALLOW_PARTIAL }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          LINUX_GTK_RESULT: ${{ needs.linux-gtk.result }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+
+          github_output = os.environ["GITHUB_OUTPUT"]
+
+          def write(ok: str, partial: str, summary: str) -> None:
+              with open(github_output, "a") as f:
+                  f.write(f"ok={ok}\n")
+                  f.write(f"partial={partial}\n")
+                  f.write(f"summary={summary}\n")
+
+          if os.environ.get("IS_RELEASE") != "true":
+              write("true", "false", "not a release run; skipping the full-platform check")
+              print("not a release run (is_release input unset); skipping the gate")
+              sys.exit(0)
+
+          build_result = os.environ.get("BUILD_RESULT", "")
+          linux_gtk_result = os.environ.get("LINUX_GTK_RESULT", "")
+          failed = [
+              name for name, result in (("build", build_result), ("linux-gtk", linux_gtk_result))
+              if result != "success"
+          ]
+          if failed:
+              # A real job failure already fails this workflow run outright
+              # (GitHub marks the whole run `failure` the moment any job in
+              # it fails), so `RELEASE_ALLOW_PARTIAL` cannot rescue `publish`
+              # here regardless of what this step reports -- it only covers
+              # a leg dropped from the matrix on purpose, below.
+              summary = f"wheel job(s) did not succeed: {', '.join(failed)}"
+              write("false", "false", summary)
+              print(f"::error::{summary}")
+              sys.exit(1)
+
+          # `full_matrix` mirrors `build`'s own `matrix.os` expression
+          # exactly. Each `SKIP_GROUPS` entry maps a skip variable to the os
+          # legs it drops; a future leg guarded by a skip variable just
+          # needs adding here to stay covered.
+          full_matrix = [
+              "ubuntu-latest", "ubuntu-24.04-arm",
+              "macos-latest",
+              "windows-latest", "windows-11-arm",
+          ]
+          SKIP_GROUPS = {
+              "RELEASE_SKIP_MACOS": ["macos-latest"],
+              "RELEASE_SKIP_WIN_ARM64": ["windows-11-arm"],
+          }
+          dropped = {
+              os_name
+              for var_name, os_names in SKIP_GROUPS.items()
+              if os.environ.get(var_name) == "true"
+              for os_name in os_names
+          }
+          missing = [os_name for os_name in full_matrix if os_name in dropped]
+
+          if not missing:
+              write("true", "false", "every scheduled wheel leg succeeded")
+              print("every scheduled wheel leg succeeded")
+              sys.exit(0)
+
+          dropped_by = ", ".join(
+              var_name for var_name, os_names in SKIP_GROUPS.items()
+              if any(os_name in missing for os_name in os_names)
+          )
+          summary = f"wheel-build leg(s) dropped from the release matrix: {', '.join(missing)} ({dropped_by})"
+          allow_partial = os.environ.get("ALLOW_PARTIAL") == "true"
+          if allow_partial:
+              write("true", "true", summary)
+              print(f"::warning::publishing a PARTIAL release (RELEASE_ALLOW_PARTIAL set): {summary}")
+          else:
+              write("false", "false", summary)
+              print(f"::error::{summary} -- set the RELEASE_ALLOW_PARTIAL repository variable to publish a partial release anyway")
+              sys.exit(1)
+          PY
 
   linux-smoke:
     # Installs from a directory holding both Linux wheels into clean distro

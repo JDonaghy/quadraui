@@ -109,6 +109,7 @@ function makeStubNativeApp(): import("../js/app/runtime").NativeApp {
     stopLive: () => true,
     armWakeNotify: () => {},
     disarmWakeNotify: () => {},
+    resize: () => {},
   };
 }
 

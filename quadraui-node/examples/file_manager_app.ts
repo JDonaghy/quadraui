@@ -488,7 +488,9 @@ function pathsEqual(a: TreePath, b: TreePath): boolean {
 }
 
 /**
- * Wraps `fm`'s own `onEvent` so `q`/Escape ends a live session. Calls
+ * Adds a `q`/Escape handler that ends a live session, alongside `fm`'s own
+ * `onEvent` (`setOnEvent` registers an additional handler, it does not
+ * replace the existing one). Calls
  * `fm.app.stopLive()` directly rather than throwing to unwind a blocking
  * call the way `quadraui-py`'s own `_wrap_quit` does: `startTui`/`startNative`
  * are non-blocking here (`js/index.ts`'s own `run` drives them wake-driven,
@@ -497,14 +499,13 @@ function pathsEqual(a: TreePath, b: TreePath): boolean {
  * control-flow signal.
  */
 function installQuitKey(fm: FileManager): void {
-  const inner = fm.onEvent.bind(fm);
   fm.app.setOnEvent((event: unknown) => {
     const name = keyName(event);
     if (name === "q" || name === "Escape") {
       fm.app.stopLive();
-      return;
+      return true;
     }
-    inner(event);
+    return false;
   });
 }
 

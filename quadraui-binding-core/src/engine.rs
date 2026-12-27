@@ -8,7 +8,7 @@
 //! it with an [`EventSink`] that bridges back into its own user-code
 //! callback — the one binding-specific step this engine cannot do itself.
 
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -529,6 +529,49 @@ fn drag_row_detail(
         }
         _ => detail,
     }
+}
+
+/// Refines a [`HitDetail::WidgetBody`] hover on widget leaf `id` to the
+/// [`HitDetail::WidgetPart`] under `point` that the widget names
+/// ([`DynWidget::sub_region_id_at`]); any other detail, or a point over no
+/// named part, comes back unchanged.
+fn hover_part_detail(
+    hit_map: &[PaintedHit],
+    (id, detail): (WidgetId, HitDetail),
+    point: Point,
+    backend: &mut dyn Backend,
+) -> (WidgetId, HitDetail) {
+    let part = (detail == HitDetail::WidgetBody)
+        .then(|| dyn_widget_hit(hit_map, id))
+        .flatten()
+        .and_then(|(area, widget)| {
+            let (_, layout) = dyn_widget_layout(id, widget.as_ref(), area, backend);
+            let local = Point::new(point.x - area.x, point.y - area.y);
+            widget.sub_region_id_at(layout.as_ref(), local)
+        });
+    (
+        id,
+        part.map_or(detail, |part| HitDetail::WidgetPart { part }),
+    )
+}
+
+/// The tooltip for item `part` of the widget leaf hovered as `id`
+/// ([`DynWidget::sub_region_tooltip_for`]), with the part's absolute rect
+/// to anchor it against. `None` when the leaf did not paint this frame or
+/// that part has no tooltip.
+pub(crate) fn widget_part_tooltip(
+    hit_map: &[PaintedHit],
+    id: WidgetId,
+    part: WidgetId,
+    backend: &mut dyn Backend,
+) -> Option<(String, Rect)> {
+    let (area, widget) = dyn_widget_hit(hit_map, id)?;
+    let (_, layout) = dyn_widget_layout(id, widget.as_ref(), area, backend);
+    let (text, r) = widget.sub_region_tooltip_for(layout.as_ref(), &part)?;
+    Some((
+        text,
+        Rect::new(r.x + area.x, r.y + area.y, r.width, r.height),
+    ))
 }
 
 /// The key a generic leaf's persistent state is stored under: the
@@ -1200,6 +1243,9 @@ pub struct InteractionEngine {
     /// lives here; it answers [`EventHost::is_focused`] only while the
     /// backend's focus is still on that same leaf.
     dyn_widget_focus_sub: RefCell<Option<quadraui::FocusAddress>>,
+    /// The id `backend`'s focus named at the end of the previous
+    /// [`Self::handle`] call: the stop a `FocusChanged` moved away from.
+    last_focus_seen: Cell<Option<WidgetId>>,
 }
 
 /// What [`InteractionEngine::dispatch_dyn_widget_click`] resolved —
@@ -2135,24 +2181,33 @@ impl InteractionEngine {
     /// own state owns the edits. Returns whether one was open (`false`
     /// for a plain float or no float at all).
     pub fn set_popover_content(&mut self, content: LayoutNode) -> bool {
-        match self.overlays.iter_mut().find_map(|o| match o {
-            Overlay::Float(_, _, Some(FloatContent::Layout(c))) => Some(c),
-            _ => None,
-        }) {
-            Some(embedded) => {
-                *embedded.node.borrow_mut() = content;
-                true
-            }
-            None => false,
+        let open = self.layout_popover();
+        if let Some(embedded) = open {
+            *embedded.node.borrow_mut() = content;
         }
+        open.is_some()
+    }
+
+    /// The open `Layout`-content popover's content, if one is open.
+    fn layout_popover(&self) -> Option<&LayoutContent> {
+        self.overlays.iter().find_map(|o| match o {
+            Overlay::Float(_, _, Some(FloatContent::Layout(c))) => Some(&**c),
+            _ => None,
+        })
     }
 
     /// Whether a dialog opened via [`Self::open_layout_dialog`] is
     /// currently open.
     pub fn layout_dialog_open(&self) -> bool {
-        self.overlays
-            .iter()
-            .any(|o| matches!(o, Overlay::LayoutDialog(_)))
+        self.layout_dialog().is_some()
+    }
+
+    /// The dialog opened via [`Self::open_layout_dialog`], if one is open.
+    fn layout_dialog(&self) -> Option<&LayoutDialog> {
+        self.overlays.iter().find_map(|o| match o {
+            Overlay::LayoutDialog(embedded) => Some(&**embedded),
+            _ => None,
+        })
     }
 
     /// Opens `dialog` as a modal whose body hosts an arbitrary
@@ -2223,16 +2278,11 @@ impl InteractionEngine {
     /// [`Self::set_popover_content`]. Returns whether one was open.
     /// Takes `&self` so a binding's render pass can push re-walked content.
     pub fn set_layout_dialog_content(&self, content: LayoutNode) -> bool {
-        match self.overlays.iter().find_map(|o| match o {
-            Overlay::LayoutDialog(embedded) => Some(embedded),
-            _ => None,
-        }) {
-            Some(embedded) => {
-                *embedded.content.node.borrow_mut() = content;
-                true
-            }
-            None => false,
+        let open = self.layout_dialog();
+        if let Some(embedded) = open {
+            *embedded.content.node.borrow_mut() = content;
         }
+        open.is_some()
     }
 
     /// Closes the open float (if any), popping its
@@ -2361,7 +2411,7 @@ impl InteractionEngine {
                         if let Some(seeded) =
                             content.render(backend, layout.content_bounds, &[], surface_bg)
                         {
-                            self.enter_dyn_widget_first_child(seeded, backend);
+                            self.enter_dyn_widget_first_child(seeded, true, backend, &mut NoopSink);
                         }
                     }
                 }
@@ -2371,7 +2421,7 @@ impl InteractionEngine {
                 }
                 Overlay::LayoutDialog(embedded) => {
                     if let Some(seeded) = embedded.render(backend) {
-                        self.enter_dyn_widget_first_child(seeded, backend);
+                        self.enter_dyn_widget_first_child(seeded, true, backend, &mut NoopSink);
                     }
                 }
                 Overlay::Tooltip(tooltip, anchor) => {
@@ -2423,30 +2473,16 @@ impl InteractionEngine {
     ///
     /// [`CellGrid`]: quadraui::CellGrid
     pub fn tab_stops(&self) -> Vec<(WidgetId, Rect)> {
-        if self.overlays.iter().any(|o| {
-            matches!(
-                o,
-                Overlay::Widget(WidgetOverlay {
-                    kind: WidgetOverlayKind::FormDialog,
-                    ..
-                })
-            )
-        }) {
+        if self.form_dialog_open() {
             return Vec::new();
         }
         let focused = *self.painted_focus.borrow();
-        if let Some(embedded) = self.overlays.iter().find_map(|o| match o {
-            Overlay::LayoutDialog(embedded) => Some(embedded),
-            _ => None,
-        }) {
+        if let Some(embedded) = self.layout_dialog() {
             let mut stops = stops_around_focused_children(&embedded.content.hits.borrow(), focused);
             stops.extend(embedded.button_stops.borrow().iter().copied());
             return stops;
         }
-        if let Some(content) = self.overlays.iter().find_map(|o| match o {
-            Overlay::Float(_, _, Some(FloatContent::Layout(content))) => Some(content),
-            _ => None,
-        }) {
+        if let Some(content) = self.layout_popover() {
             return stops_around_focused_children(&content.hits.borrow(), focused);
         }
         stops_around_focused_children(&self.hit_map.borrow(), focused)
@@ -2651,20 +2687,18 @@ impl InteractionEngine {
 
         if self.overlays.iter().any(|o| matches!(o, Overlay::Toast(_))) {
             if let UiEvent::MouseDown { position, .. } = event {
-                match self.toast_layout(backend).hit_test(position.x, position.y) {
+                let toast_event = match self.toast_layout(backend).hit_test(position.x, position.y)
+                {
                     ToastHit::Dismiss(id) => {
                         self.dismiss_toast(id);
-                        return Some(Reaction::Redraw);
+                        Some(UiEvent::ToastDismissed(id))
                     }
-                    ToastHit::Action(action_id) => {
-                        return Some(
-                            Reaction::Redraw.merge(
-                                sink.dispatch(&UiEvent::ToastActionClicked(action_id), None),
-                            ),
-                        );
-                    }
+                    ToastHit::Action(action_id) => Some(UiEvent::ToastActionClicked(action_id)),
                     ToastHit::Body(_) => return Some(Reaction::Continue),
-                    ToastHit::Empty => {}
+                    ToastHit::Empty => None,
+                };
+                if let Some(e) = toast_event {
+                    return Some(Reaction::Redraw.merge(sink.dispatch(&e, None)));
                 }
             }
         }
@@ -2687,12 +2721,7 @@ impl InteractionEngine {
         // `Self::handle`'s own final `sink.dispatch`, so an app with a
         // modal up still sees its window get resized or closed.
         let layout_dialog_outcome = self
-            .overlays
-            .iter()
-            .find_map(|o| match o {
-                Overlay::LayoutDialog(embedded) => Some(embedded),
-                _ => None,
-            })
+            .layout_dialog()
             .map(|embedded| dispatch_layout_dialog(embedded, event, self, backend, sink));
         match layout_dialog_outcome {
             Some(LayoutDialogOutcome::Resolved(id)) => {
@@ -3210,36 +3239,45 @@ impl InteractionEngine {
     }
 
     /// Enters a just-whole-widget-focused [`quadraui::FocusSpec::Children`]
-    /// leaf's own first child (a `Form`'s first field) — what
-    /// [`Self::handle`]'s own `enters` arm does for a main-tree leaf, run
-    /// here for a [`LayoutContent`] overlay leaf [`LayoutContent::render`]
-    /// or [`LayoutDialog::render`] just seeded, through the same
-    /// [`Self::dyn_widget_dispatch_with_focus`] every other dispatch uses
-    /// — so [`Self::dyn_widget_focus_sub`] records the sub-target exactly
-    /// as a real first Tab into the leaf would, and Tab/Shift-Tab right
-    /// after the overlay opens cycle from it rather than past it. Runs with
-    /// a no-op [`EventSink`]: this happens during [`Self::render_overlays`],
-    /// outside any event's own dispatch, so there is no sink of the
-    /// binding's own to bridge the resulting `FormEvent::FocusChanged` into.
+    /// leaf's first (`forward`) or last child — [`Self::render_overlays`]'s
+    /// own seeding and [`Self::handle`]'s layout-dialog re-entry both call
+    /// through here rather than replaying via [`Self::route`].
     fn enter_dyn_widget_first_child(
         &self,
         (id, area, widget): (WidgetId, Rect, Rc<dyn DynWidget>),
+        forward: bool,
         backend: &mut dyn Backend,
-    ) {
-        let tab = RoutedEvent::Key(quadraui::interactive::KeyEvent {
-            key: Key::Named(NamedKey::Tab),
+        sink: &mut dyn EventSink,
+    ) -> quadraui::Reaction {
+        let key = if forward {
+            NamedKey::Tab
+        } else {
+            NamedKey::BackTab
+        };
+        let routed = RoutedEvent::Key(quadraui::interactive::KeyEvent {
+            key: Key::Named(key),
             modifiers: Modifiers::default(),
             repeat: false,
         });
-        self.dyn_widget_dispatch_with_focus(
-            id,
-            widget.as_ref(),
-            area,
-            DispatchInput::Routed(tab),
-            backend,
-            &mut NoopSink,
-            DispatchFocus::Tree,
-        );
+        let widget = Self::edge_focus_view(&widget);
+        let outcome = self.dyn_widget_dispatch(id, &widget, area, routed, backend, sink);
+        outcome
+            .reaction
+            .merge(outcome.event.map_or(quadraui::Reaction::Continue, |e| {
+                sink.dispatch(&e, Some(&HitDetail::WidgetBody))
+            }))
+    }
+
+    /// `widget`'s `Form.focused_field` cleared, if set, so the key above
+    /// lands on its edge field rather than a stale/host-pinned one.
+    fn edge_focus_view(widget: &Rc<dyn DynWidget>) -> Rc<dyn DynWidget> {
+        match widget.as_any().downcast_ref::<quadraui::Form>() {
+            Some(form) if form.focused_field.is_some() => Rc::new(quadraui::Form {
+                focused_field: None,
+                ..form.clone()
+            }),
+            _ => Rc::clone(widget),
+        }
     }
 
     /// [`tab_past_child_stops`] against the main tree's hits, scrolling
@@ -3358,26 +3396,58 @@ impl InteractionEngine {
         } else {
             quadraui::Reaction::Continue
         };
-        // Focus pushed onto a widget with per-child stops (a form) enters
-        // its first child, as Tab into it does.
-        let enters = match &event {
-            UiEvent::FocusChanged(Some(id)) if backend.focus_tree().focused_id() != Some(id) => {
-                dyn_widget_hit(&self.hit_map.borrow(), *id).is_some_and(
-                    |(_, w)| matches!(w.focus(), quadraui::FocusSpec::Children(s) if !s.is_empty()),
-                )
+        // A per-child-stops widget (a form) that a host pushes focus onto, or
+        // that a layout dialog's cycle re-enters, forgets its last child and
+        // enters its edge child as Tab (or Shift-Tab, stepping back) would.
+        let (previous, dialog) = (self.last_focus_seen.get(), self.layout_dialog());
+        let entering = match &event {
+            UiEvent::FocusChanged(Some(id))
+                if backend.focus_tree().focused_id() != Some(id)
+                    || (dialog.is_some() && previous.is_some_and(|from| from != *id)) =>
+            {
+                let hits =
+                    dialog.map_or_else(|| self.hit_map.borrow(), |d| d.content.hits.borrow());
+                dyn_widget_hit(&hits, *id)
+                    .filter(|(_, w)| matches!(w.focus(), quadraui::FocusSpec::Children(s) if !s.is_empty()))
+                    .map(|_| *id)
             }
-            _ => false,
+            _ => None,
         };
-        let reaction = pointer.merge(self.route(event, backend, sink));
-        if !enters {
-            return reaction;
+        let mut key = NamedKey::Tab;
+        if let (Some(id), true) = (entering, dialog.is_some()) {
+            self.widget_states.with(|states| states.remove(&id));
+            self.dyn_widget_focus_sub.take();
+            let stops = self.tab_stops();
+            let pos = |x: WidgetId| stops.iter().position(|(s, _)| *s == x);
+            if let (Some(f), Some(t), n) = (previous.and_then(pos), pos(id), stops.len()) {
+                if f == (t + 1) % n && t != (f + 1) % n {
+                    key = NamedKey::BackTab;
+                }
+            }
         }
-        let tab = UiEvent::KeyPressed {
-            key: Key::Named(NamedKey::Tab),
-            modifiers: Modifiers::default(),
-            repeat: false,
-        };
-        reaction.merge(self.route(tab, backend, sink))
+        let mut reaction = pointer.merge(self.route(event, backend, sink));
+        if let Some(id) = entering {
+            let hit = self
+                .layout_dialog()
+                .and_then(|d| dyn_widget_hit(&d.content.hits.borrow(), id));
+            let tab = UiEvent::KeyPressed {
+                key: Key::Named(key),
+                modifiers: Modifiers::default(),
+                repeat: false,
+            };
+            reaction = reaction.merge(match hit {
+                None => self.route(tab, backend, sink),
+                Some((area, widget)) => self.enter_dyn_widget_first_child(
+                    (id, area, widget),
+                    matches!(key, NamedKey::Tab),
+                    backend,
+                    sink,
+                ),
+            });
+        }
+        self.last_focus_seen
+            .set(backend.focus_tree().focused_id().copied());
+        reaction
     }
 
     /// The drag-out step of an armed [`Self::gesture_drag`] for a pointer
@@ -3427,6 +3497,13 @@ impl InteractionEngine {
     ) -> quadraui::Reaction {
         use quadraui::Reaction;
 
+        // Backdrop dismiss can't tell this popup from a palette; it reports
+        // `ContextMenuDismissed` itself, so its stray `Palette` close is dropped.
+        if matches!(&event, UiEvent::Palette(id, quadraui::PaletteEvent::Closed) if id.as_str() == "qui-context-menu")
+        {
+            return Reaction::Continue;
+        }
+
         // A tooltip auto-dismissed below: every return path redraws
         // (`continue_or_tooltip_redraw`) so it leaves the screen.
         let mut tooltip_dismissed = false;
@@ -3449,13 +3526,9 @@ impl InteractionEngine {
         // handling (e.g. `Self::dispatch_dyn_widget_key`'s).
         let mut captured_release_reaction = Reaction::Continue;
 
-        // A `MouseUp` always ends an armed divider/scrollbar drag, even
-        // when the menu-bar/context-menu routing just below reports the
-        // same event `Consumed` (e.g. a dropdown-item click, or the
-        // outside-click that dismisses an open dropdown/popup) and returns
-        // before reaching the `MouseUp` check that would otherwise sit
-        // after that routing — leaving a drag armed across the dismissal
-        // otherwise.
+        // A `MouseUp` always ends an armed divider/scrollbar drag here, ahead
+        // of the menu-bar/context-menu routing below, which can return
+        // `Consumed` (an item click, an outside-click dismissal) early.
         if matches!(event, UiEvent::MouseUp { .. }) {
             *self.active_drag.borrow_mut() = None;
             *self.scroll_drag.borrow_mut() = None;
@@ -3681,12 +3754,12 @@ impl InteractionEngine {
         // Synthesizes `UiEvent::MouseEntered`/`UiEvent::MouseLeft` through
         // `sink` so a binding's own handler gets a real hit-tested hover
         // signal instead of re-deriving hit-testing itself from the raw
-        // `MouseMoved` position, at `hit_test_painted`'s full granularity
-        // (toolbar button, tree row, list item, details-pane body, ...). Each
-        // synthesized event carries its own `HitDetail` the same way a
-        // click would, so a row-to-row move within the same `Tree` (same
-        // `WidgetId`, different detail) still reaches the binding as a
-        // hover change. Skipped while a divider/scrollbar/column drag is
+        // `MouseMoved` position, at `hit_test_painted`'s granularity refined
+        // by `hover_part_detail` to the item sub-part a widget names (a
+        // toolbar button's id). Each synthesized event carries that
+        // `HitDetail`, so a button-to-button move within the same toolbar
+        // (same `WidgetId`, different `WidgetPart`) still reaches the
+        // binding as a hover change. Skipped while a divider/scrollbar/column drag is
         // armed — the `MouseMoved` below is about to become that drag's
         // own semantic substitute (`SplitDividerDragged`/
         // `ScrollOffsetChanged`/`ColumnResized`), not a real pointer move
@@ -3699,7 +3772,10 @@ impl InteractionEngine {
             || self.gesture_drag.borrow().is_some();
         if let UiEvent::MouseMoved { position, .. } = &event {
             if !drag_armed {
-                let hit_now = hit_test_painted(&self.hit_map.borrow(), *position);
+                let hits = self.hit_map.borrow();
+                let hit_now = hit_test_painted(&hits, *position)
+                    .map(|hit| hover_part_detail(&hits, hit, *position, backend));
+                drop(hits);
                 let changed = *self.hover.borrow() != hit_now;
                 if changed {
                     if let Some((old_id, old_detail)) = self.hover.borrow_mut().take() {
@@ -3724,7 +3800,8 @@ impl InteractionEngine {
                     }
                 }
                 let widget_now = self.hover.borrow().as_ref().and_then(|(id, detail)| {
-                    matches!(detail, HitDetail::WidgetBody).then_some(*id)
+                    matches!(detail, HitDetail::WidgetBody | HitDetail::WidgetPart { .. })
+                        .then_some(*id)
                 });
                 hover_reaction = hover_reaction
                     .merge(self.route_dyn_widget_hover(widget_now, *position, backend, sink));
@@ -8837,6 +8914,392 @@ mod tests {
         );
     }
 
+    /// Every Tab-driven cycle through a `layout_dialog` Form's two fields
+    /// (`fa`, `fb`) visits both before reaching the dialog's buttons, not
+    /// just the first: re-entry forgets the child the form last held (and
+    /// `InteractionEngine::dyn_widget_focus_sub`'s record of it), so it
+    /// never lands on the last field and escapes again immediately.
+    #[test]
+    fn every_tab_cycle_through_a_layout_dialog_forms_fields_visits_both() {
+        use quadraui::{DialogButton, FormEvent, StyledText};
+
+        use super::DialogContentSize;
+
+        let mut form = uncontrolled_text_form("form", &["fa"]);
+        form.fields.push(toggle_field("fb"));
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "form".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "form",
+                widget: Rc::new(form),
+            },
+        });
+        let button = |id: &str, is_default: bool, is_cancel: bool| DialogButton {
+            id: WidgetId::new(id),
+            label: id.to_string(),
+            is_default,
+            is_cancel,
+            tint: None,
+            spec: None,
+        };
+        let dialog = quadraui::Dialog {
+            id: WidgetId::new("d"),
+            title: StyledText::plain("Dialog"),
+            body: Vec::new(),
+            buttons: vec![button("cancel", false, true), button("ok", true, false)],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        };
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 80, 24);
+        driver.render();
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine.open_layout_dialog(
+                dialog,
+                content,
+                DialogContentSize {
+                    width: Some(40.0),
+                    height: Some(6.0),
+                },
+                backend,
+            );
+        }
+        driver.render();
+        driver.app().sink.borrow_mut().dispatched.clear();
+
+        // Each complete cycle, starting right after the dialog's own
+        // "cancel"/"ok" buttons, must dispatch a `Form(FocusChanged)` for
+        // both "fa" and "fb" before the next Tab leaves the form again.
+        // 16 Tabs cover several full cycles of the 4-stop order (form,
+        // cancel, ok, plus the form's own internal fa->fb step) — enough
+        // to catch a bug that only shows up from the *second* cycle on.
+        let mut fields_per_cycle: Vec<Vec<WidgetId>> = vec![Vec::new()];
+        for _ in 0..16 {
+            driver.dispatch(UiEvent::KeyPressed {
+                key: Key::Named(NamedKey::Tab),
+                modifiers: Modifiers::default(),
+                repeat: false,
+            });
+            driver.render();
+            let app = driver.app();
+            for (ev, _) in &app.sink.borrow().dispatched {
+                if let UiEvent::Form(_, FormEvent::FocusChanged { id }) = ev {
+                    fields_per_cycle.last_mut().unwrap().push(*id);
+                }
+                if matches!(ev, UiEvent::FocusChanged(Some(id)) if *id == WidgetId::new("cancel")) {
+                    fields_per_cycle.push(Vec::new());
+                }
+            }
+            app.sink.borrow_mut().dispatched.clear();
+        }
+
+        // Drop the leading (partial, pre-first-"cancel") and trailing
+        // (partial, cut off by the loop's own end) cycles; only whole
+        // ones in between are checked.
+        let whole_cycles = &fields_per_cycle[1..fields_per_cycle.len() - 1];
+        assert!(
+            whole_cycles.len() >= 2,
+            "the loop above should have completed at least two full cycles: {fields_per_cycle:?}"
+        );
+        for (i, fields) in whole_cycles.iter().enumerate() {
+            assert_eq!(
+                fields,
+                &[WidgetId::new("fa"), WidgetId::new("fb")],
+                "cycle {i} must visit both fields in order, same as the \
+                 first cycle: {fields_per_cycle:?}"
+            );
+        }
+    }
+
+    /// The Shift-Tab mirror of the previous test: re-entering the form
+    /// backward (from its "cancel" button) must land on its *last* field,
+    /// "fb", the same way the very first Shift-Tab into an untouched form
+    /// already does, not continue from wherever a forward Tab left it
+    /// sitting the cycle before.
+    #[test]
+    fn shift_tab_re_entry_into_a_layout_dialog_forms_fields_lands_on_the_last_field() {
+        use quadraui::{DialogButton, FormEvent, StyledText};
+
+        use super::DialogContentSize;
+
+        let mut form = uncontrolled_text_form("form", &["fa"]);
+        form.fields.push(toggle_field("fb"));
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "form".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "form",
+                widget: Rc::new(form),
+            },
+        });
+        let button = |id: &str, is_default: bool, is_cancel: bool| DialogButton {
+            id: WidgetId::new(id),
+            label: id.to_string(),
+            is_default,
+            is_cancel,
+            tint: None,
+            spec: None,
+        };
+        let dialog = quadraui::Dialog {
+            id: WidgetId::new("d"),
+            title: StyledText::plain("Dialog"),
+            body: Vec::new(),
+            buttons: vec![button("cancel", false, true), button("ok", true, false)],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        };
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 80, 24);
+        driver.render();
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine.open_layout_dialog(
+                dialog,
+                content,
+                DialogContentSize {
+                    width: Some(40.0),
+                    height: Some(6.0),
+                },
+                backend,
+            );
+        }
+        driver.render();
+        driver.app().sink.borrow_mut().dispatched.clear();
+
+        let press = |driver: &mut TuiDriver<MinimalLogic>, shift: bool| {
+            driver.dispatch(UiEvent::KeyPressed {
+                key: Key::Named(NamedKey::Tab),
+                modifiers: Modifiers {
+                    shift,
+                    ..Modifiers::default()
+                },
+                repeat: false,
+            });
+            driver.render();
+        };
+
+        // One priming Tab past the open-time seed (the very first Tab
+        // after a layout dialog opens leaves its content for "cancel"
+        // outright — a separate, pre-existing quirk this test isn't
+        // about), then six more: cancel -> ok -> form (entering
+        // forward, "fa") -> fb -> cancel (escaping "fb") -> ok -> form
+        // (entering forward again, "fa"). The form's own last-held field
+        // is now "fa" again — the *opposite* end from the one a correct
+        // backward re-entry must land on below — so a stale continuity
+        // bug (landing on whatever the form last held, rather than
+        // resolving the new approach direction's own edge) would show up
+        // here as "fa" instead of "fb".
+        for _ in 0..7 {
+            press(&mut driver, false);
+        }
+        driver.app().sink.borrow_mut().dispatched.clear();
+
+        // Shift-Tab off "fa" (its own first-field boundary) and twice
+        // more back through the buttons, re-entering the form from
+        // "cancel" on the third: this must land on "fb", the *last*
+        // field, by the form's own backward-entry boundary rule, not
+        // "fa" (where the forward pass above left it).
+        for _ in 0..3 {
+            press(&mut driver, true);
+        }
+        let app = driver.app();
+        assert!(
+            app.sink.borrow().dispatched.iter().any(|(ev, _)| matches!(
+                ev,
+                UiEvent::Form(_, FormEvent::FocusChanged { id }) if *id == WidgetId::new("fb")
+            )),
+            "Shift-Tab back into the form from \"cancel\" must land on \
+             its last field, \"fb\", not wherever the earlier forward \
+             pass left it: {:?}",
+            app.sink.borrow().dispatched
+        );
+        assert!(
+            !app.sink.borrow().dispatched.iter().any(|(ev, _)| matches!(
+                ev,
+                UiEvent::Form(_, FormEvent::FocusChanged { id }) if *id == WidgetId::new("fa")
+            )),
+            "Shift-Tab back into the form must not report \"fa\" — the \
+             field a stale continuity bug would land on instead: {:?}",
+            app.sink.borrow().dispatched
+        );
+    }
+
+    /// A `layout_dialog` whose content is a two-field `Form` ("fa", a
+    /// text field, then "fb", a toggle) and two buttons ("cancel",
+    /// "ok") — the fixture the re-entry tests above and the controlled-
+    /// `focused_field` variants below all share, already open and with
+    /// the dialog's own open-time seed cleared from the sink.
+    fn layout_dialog_two_field_form_driver(
+        focused_field: Option<WidgetId>,
+    ) -> TuiDriver<MinimalLogic> {
+        use quadraui::{DialogButton, StyledText};
+
+        use super::DialogContentSize;
+
+        let mut form = uncontrolled_text_form("form", &["fa"]);
+        form.fields.push(toggle_field("fb"));
+        form.focused_field = focused_field;
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "form".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "form",
+                widget: Rc::new(form),
+            },
+        });
+        let button = |id: &str, is_default: bool, is_cancel: bool| DialogButton {
+            id: WidgetId::new(id),
+            label: id.to_string(),
+            is_default,
+            is_cancel,
+            tint: None,
+            spec: None,
+        };
+        let dialog = quadraui::Dialog {
+            id: WidgetId::new("d"),
+            title: StyledText::plain("Dialog"),
+            body: Vec::new(),
+            buttons: vec![button("cancel", false, true), button("ok", true, false)],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        };
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 80, 24);
+        driver.render();
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine.open_layout_dialog(
+                dialog,
+                content,
+                DialogContentSize {
+                    width: Some(40.0),
+                    height: Some(6.0),
+                },
+                backend,
+            );
+        }
+        driver.render();
+        driver.app().sink.borrow_mut().dispatched.clear();
+        driver
+    }
+
+    /// The controlled-`focused_field` variant of
+    /// `every_tab_cycle_through_a_layout_dialog_forms_fields_visits_both`:
+    /// a host that pins `Form.focused_field` to "fa" and never echoes a
+    /// new value back (the issue's "host pins `focusedField` and keeps
+    /// sending it" case) must still see every forward re-entry visit
+    /// "fa" before "fb" — `move_focus` stepping from the pinned field
+    /// every time would otherwise skip "fa" on every later cycle.
+    #[test]
+    fn every_tab_cycle_through_a_pinned_focused_field_layout_dialog_form_still_visits_both() {
+        use quadraui::FormEvent;
+
+        let mut driver = layout_dialog_two_field_form_driver(Some(WidgetId::new("fa")));
+
+        let mut fields_per_cycle: Vec<Vec<WidgetId>> = vec![Vec::new()];
+        for _ in 0..16 {
+            driver.dispatch(UiEvent::KeyPressed {
+                key: Key::Named(NamedKey::Tab),
+                modifiers: Modifiers::default(),
+                repeat: false,
+            });
+            driver.render();
+            let app = driver.app();
+            for (ev, _) in &app.sink.borrow().dispatched {
+                if let UiEvent::Form(_, FormEvent::FocusChanged { id }) = ev {
+                    fields_per_cycle.last_mut().unwrap().push(*id);
+                }
+                if matches!(ev, UiEvent::FocusChanged(Some(id)) if *id == WidgetId::new("cancel")) {
+                    fields_per_cycle.push(Vec::new());
+                }
+            }
+            app.sink.borrow_mut().dispatched.clear();
+        }
+
+        let whole_cycles = &fields_per_cycle[1..fields_per_cycle.len() - 1];
+        assert!(
+            whole_cycles.len() >= 2,
+            "the loop above should have completed at least two full cycles: {fields_per_cycle:?}"
+        );
+        for (i, fields) in whole_cycles.iter().enumerate() {
+            assert_eq!(
+                fields,
+                &[WidgetId::new("fa"), WidgetId::new("fb")],
+                "cycle {i} must visit both fields even with `focused_field` \
+                 pinned to \"fa\" the whole time: {fields_per_cycle:?}"
+            );
+        }
+    }
+
+    /// The controlled-`focused_field`, mixed-direction variant the issue
+    /// itself calls out: a host that echoes `Form::FocusChanged` into
+    /// `focused_field` (so it still reads "fa", the field the dialog
+    /// opened pinned to, since nothing inside the form has changed it
+    /// yet) sees Shift-Tab escape the form backward for the dialog's
+    /// "ok" button, then Tab forward back in. That re-entry must land on
+    /// "fa" again, not step past it to "fb" as `move_focus` would
+    /// against the still-pinned field.
+    #[test]
+    fn tab_re_entry_after_an_echoed_shift_tab_exit_still_lands_on_the_first_field() {
+        use quadraui::FormEvent;
+
+        let mut driver = layout_dialog_two_field_form_driver(Some(WidgetId::new("fa")));
+
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Tab),
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        });
+        driver.render();
+        driver.app().sink.borrow_mut().dispatched.clear();
+
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Tab),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+        driver.render();
+        let app = driver.app();
+        assert!(
+            app.sink.borrow().dispatched.iter().any(|(ev, _)| matches!(
+                ev,
+                UiEvent::Form(_, FormEvent::FocusChanged { id }) if *id == WidgetId::new("fa")
+            )),
+            "Tab back into the form from \"ok\" must land on \"fa\" again, \
+             not skip it because `focused_field` is still echoed back as \
+             \"fa\": {:?}",
+            app.sink.borrow().dispatched
+        );
+        assert!(
+            !app.sink.borrow().dispatched.iter().any(|(ev, _)| matches!(
+                ev,
+                UiEvent::Form(_, FormEvent::FocusChanged { id }) if *id == WidgetId::new("fb")
+            )),
+            "Tab back into the form must not report \"fb\" directly: {:?}",
+            app.sink.borrow().dispatched
+        );
+    }
+
     /// Opening a message dialog while a layout dialog is already open
     /// replaces it cleanly: the two share [`Overlay::rank`], so the
     /// layout dialog has to be closed (and its [`quadraui::ModalStack`]
@@ -11113,6 +11576,7 @@ mod tests {
             ratio: 0.5,
             first_min: 0.0,
             second_min: 0.0,
+            divider: Default::default(),
         };
         let logic = SplitLogic {
             split,
@@ -12010,6 +12474,40 @@ mod tests {
             dispatched,
             vec![UiEvent::ContextMenuItemActivated(WidgetId::new("copy"))]
         );
+    }
+
+    /// An outside click (through the full `TuiDriver` pipeline) dismisses a
+    /// context menu with only `ContextMenuDismissed`, as Escape does.
+    #[test]
+    fn context_menu_outside_click_dismisses_without_a_stray_palette_event() {
+        use quadraui::ContextMenuItem;
+
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 40, 20);
+        {
+            let (backend, app) = driver.parts_mut();
+            let item = |id: &str, label: &str| ContextMenuItem {
+                id: Some(WidgetId::new(id)),
+                label: quadraui::types::StyledText::plain(label),
+                ..Default::default()
+            };
+            app.engine.open_context_menu(
+                vec![item("copy", "Copy"), item("paste", "Paste")],
+                Point::new(1.0, 1.0),
+                backend,
+            );
+        }
+        driver.render();
+        // Well outside the popup's own small bounds.
+        driver.click(35.0, 18.0);
+
+        let sink = driver.app().sink.borrow();
+        let dispatched: Vec<&UiEvent> = sink.dispatched.iter().map(|(e, _)| e).collect();
+        assert_eq!(dispatched, vec![&UiEvent::ContextMenuDismissed]);
     }
 
     /// Tab must land focus on a standalone toolbar (a focus stop whenever

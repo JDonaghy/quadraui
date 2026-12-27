@@ -2142,7 +2142,7 @@ impl crate::interactive::Interactive for TextDisplay {
                     ),
                 ),
                 _ => Handled::Event(TextDisplayEvent::KeyPressed {
-                    key: format!("{:?}", key.key),
+                    key: crate::primitives::list::key_to_event_string(&key.key),
                     modifiers: key.modifiers,
                 }),
             },
@@ -2429,6 +2429,36 @@ mod interactive_tests {
             handled,
             Handled::Event(TextDisplayEvent::KeyPressed { .. })
         ));
+    }
+
+    /// `TextDisplayEvent::KeyPressed`'s `key` field is the same plain
+    /// spelling every other widget's `KeyPressed` reports (`"w"`, not Rust's
+    /// `Debug` spelling `"Char('w')"`) — see
+    /// `crate::primitives::list::key_to_event_string`.
+    #[test]
+    fn an_unhandled_char_key_is_reported_with_the_canonical_key_name() {
+        let td = display(3, false);
+        let layout = layout_of(&td);
+        let mut host = MockHost::default();
+        let mut state = TextDisplayState::default();
+        let handled = handle(
+            &td,
+            &mut state,
+            &RoutedEvent::Key(KeyEvent {
+                key: Key::Char('w'),
+                modifiers: Modifiers::default(),
+                repeat: false,
+            }),
+            &layout,
+            &mut host,
+        );
+        assert_eq!(
+            handled,
+            Handled::Event(TextDisplayEvent::KeyPressed {
+                key: "w".to_string(),
+                modifiers: Modifiers::default(),
+            })
+        );
     }
 
     #[test]

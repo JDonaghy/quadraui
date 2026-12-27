@@ -20,7 +20,7 @@ pub use editor::Editor;
 pub use folds::FoldRegion;
 pub use wrap::{row_index_for, VisualRow};
 
-use quadraui_text::Selections;
+use quadraui_text::{Pos, Selections};
 
 use crate::keymap::Keymap;
 
@@ -51,6 +51,12 @@ pub struct View {
     pub(crate) viewport_rows: usize,
     pub(crate) viewport_cols: usize,
     pub(crate) keymap: Box<dyn Keymap>,
+    /// The keymap [`Self::set_keymap`] most recently displaced, kept so a
+    /// later switch back to a keymap of the same [`Keymap::name`] resumes
+    /// its own cross-call state (a vim macro recording, local/global
+    /// marks, the dot-repeat register) instead of starting over fresh —
+    /// see [`Self::set_keymap`]. `None` until the first switch.
+    pub(crate) parked_keymap: Option<Box<dyn Keymap>>,
     /// The engine's own name for its current mode (vim's `"Normal"`,
     /// `"Insert"`, …), reflected here by [`quadraui_text::Effect::ModeChanged`]'s
     /// default handling — a host reads it without knowing which keymap
@@ -68,6 +74,13 @@ pub struct View {
     /// soft-wrapped line at a word boundary at or before the wrap column
     /// over splitting mid-word. No-op when `wrap` is off.
     pub(crate) linebreak: bool,
+    /// Whether this view has an undo group open that spans more than the
+    /// one `handle_key_stepped`/`step_replay` call that opened it — held
+    /// across a `has_pending_replay` stretch (a macro or dot-repeat
+    /// replay) in `crate::view::Editor` so every key it plays back commits
+    /// as one undo step instead of one per key. `false` once that
+    /// stretch's last step closes it, or once nothing is replaying.
+    pub(crate) replay_undo_open: bool,
 }
 
 impl View {
@@ -80,11 +93,13 @@ impl View {
             viewport_rows: 24,
             viewport_cols: 80,
             keymap,
+            parked_keymap: None,
             mode_label: String::new(),
             folds: Vec::new(),
             fold_defs: Vec::new(),
             wrap: false,
             linebreak: false,
+            replay_undo_open: false,
         }
     }
 
@@ -138,10 +153,18 @@ impl View {
     }
 
     /// Swaps which [`Keymap`] drives this view, keeping [`Self::selections`]
-    /// exactly as it was — the vim <-> VS Code runtime switch. The new
-    /// keymap starts with no chord/count/mode state of its own; it reads
-    /// this view's current selections on its very first [`Keymap::handle_key`]
-    /// call.
+    /// exactly as it was — the vim <-> VS Code runtime switch. `keymap` is
+    /// only actually installed when no [`Self::parked_keymap`] of the same
+    /// [`Keymap::name`] exists yet; otherwise the parked one (with its own
+    /// cross-call state — a vim macro recording, local/global marks, the
+    /// dot-repeat register — intact from before it was last displaced) is
+    /// resumed instead, and `keymap` itself is dropped unused. Either way,
+    /// the keymap this call displaces is parked for next time. A fresh
+    /// `keymap` built the same way on every switch (as
+    /// [`crate::keymap::KeymapCommand`]'s own host-side callers do) is
+    /// therefore only ever a placeholder for "switch to this named
+    /// keymap", not what actually ends up driving the view past the first
+    /// switch to it.
     ///
     /// This swap alone never calls the outgoing keymap's [`Keymap::detach`],
     /// since a bare `View` has no [`crate::Document`] to apply its closing
@@ -150,7 +173,15 @@ impl View {
     /// instead, which does call it — otherwise a vim Insert session's open
     /// undo group is left open for good.
     pub fn set_keymap(&mut self, keymap: Box<dyn Keymap>) {
-        self.keymap = keymap;
+        let incoming_name = keymap.name();
+        let outgoing = std::mem::replace(&mut self.keymap, keymap);
+        if let Some(resumed) = self
+            .parked_keymap
+            .take_if(|parked| parked.name() == incoming_name)
+        {
+            self.keymap = resumed;
+        }
+        self.parked_keymap = Some(outgoing);
     }
 
     /// The active keymap's own name for its current mode, as last
@@ -166,6 +197,13 @@ impl View {
     pub fn has_pending_normal_input(&self) -> bool {
         self.keymap.has_pending_normal_input()
     }
+
+    /// Tells the active keymap about a jump the host made itself from
+    /// `from` to `to` in this view's document — see
+    /// [`Keymap::record_jump`].
+    pub fn record_jump(&mut self, from: Pos, to: Pos) {
+        self.keymap.record_jump(from, to);
+    }
 }
 
 #[cfg(test)]
@@ -173,6 +211,7 @@ mod tests {
     use super::*;
     use crate::keymap::VsCodeKeymap;
     use quadraui_edit::HostContext;
+    use quadraui_text::RegisterStore;
 
     #[test]
     fn a_fresh_view_starts_at_a_single_cursor() {
@@ -183,5 +222,57 @@ mod tests {
         assert_eq!(view.selections().len(), 1);
         assert!(view.selections().primary().is_cursor());
         assert_eq!(view.keymap_name(), "vscode");
+    }
+
+    /// Switching away from a keymap and back to one of the same name
+    /// resumes the *same* instance rather than whatever fresh one the
+    /// caller happened to build for the switch back — see
+    /// [`View::set_keymap`]'s own doc for why this matters (a vim macro
+    /// recording, local/global marks, the dot-repeat register).
+    #[test]
+    fn switching_back_to_a_keymap_resumes_the_parked_instance_not_a_fresh_one() {
+        use crate::keymap::{VimHostContext, VimKeymap};
+        use quadraui_text::{Key, Modifiers};
+
+        let mut view = View::new(
+            DocumentId(0),
+            Box::new(VimKeymap::new(VimHostContext::default())),
+        );
+        // `qa` starts recording into macro register `a` — cross-call vim
+        // engine state that a fresh `VimEngine` would not have.
+        let mut doc = crate::document::Document::from_text("", crate::document::UndoKind::Linear);
+        let mut regs = crate::registers::Registers::new();
+        view.keymap.handle_key(
+            Key::Char('q'),
+            Modifiers::default(),
+            &mut doc,
+            &mut view.selections,
+            &mut regs,
+        );
+        view.keymap.handle_key(
+            Key::Char('a'),
+            Modifiers::default(),
+            &mut doc,
+            &mut view.selections,
+            &mut regs,
+        );
+        view.set_keymap(Box::new(VsCodeKeymap::new(HostContext::default())));
+        assert_eq!(view.keymap_name(), "vscode");
+
+        // Switching back with a *brand new* `VimKeymap` must resume the
+        // parked one (still mid-recording) instead of this placeholder.
+        view.set_keymap(Box::new(VimKeymap::new(VimHostContext::default())));
+        assert_eq!(view.keymap_name(), "vim");
+        view.keymap.handle_key(
+            Key::Char('q'),
+            Modifiers::default(),
+            &mut doc,
+            &mut view.selections,
+            &mut regs,
+        );
+        // Stopping the recording and reading the register back proves the
+        // resumed engine is the one that was recording, not a fresh one
+        // (which would have nothing in `a` at all).
+        assert_eq!(regs.get_register('a'), Some((String::new(), false)));
     }
 }

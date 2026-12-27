@@ -256,6 +256,59 @@ test("run(app) stops itself once step() reports the app has exited", async () =>
   );
 });
 
+test("run(app)'s handle.done resolves when stop() is called by hand", async () => {
+  const app = new QuiApp(5, 5);
+  const handle = run(app, 10_000);
+
+  let settled = false;
+  handle.done.then(() => {
+    settled = true;
+  });
+
+  // `done` must still be pending right after `run()` returns -- only
+  // `stop()`/a natural exit resolves it, never `run()` itself.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(settled, false, "done resolved before stop() was ever called");
+
+  handle.stop();
+  await withTimeout(handle.done, 2_000, "handle.done never resolved after stop()");
+  assert.equal(settled, true);
+});
+
+test("run(app)'s handle.done resolves once step() reports the app has exited, with no stop() call", async () => {
+  const app = new QuiApp(5, 5);
+  let stepCalls = 0;
+  app.setTickHandler(() => {
+    stepCalls += 1;
+    return stepCalls >= 3 ? false : undefined;
+  });
+
+  const handle = run(app, 1);
+  await withTimeout(
+    handle.done,
+    5_000,
+    "handle.done never resolved once step() reported the app exited",
+  );
+  assert.ok(stepCalls >= 3);
+});
+
+test("run(app)'s handle.done resolves exactly once even if stop() is called more than once", async () => {
+  const app = new QuiApp(5, 5);
+  const handle = run(app, 10_000);
+
+  let resolveCount = 0;
+  handle.done.then(() => {
+    resolveCount += 1;
+  });
+
+  handle.stop();
+  handle.stop();
+  await withTimeout(handle.done, 2_000, "handle.done never resolved");
+  // Let any further (incorrect) resolution's `.then` have a chance to run.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(resolveCount, 1);
+});
+
 test("run(app)'s returned handle disarms the wake notify so a post-stop wake() is a harmless no-op", () => {
   const app = new QuiApp(5, 5);
   let stepCalls = 0;

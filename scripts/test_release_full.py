@@ -857,5 +857,216 @@ class BumpShapeWorkflowGatingTests(unittest.TestCase):
         )
 
 
+def _extract_build_os_expression(workflow_text: str) -> str:
+    """The `os: >-` folded scalar driving `quadraui-py-wheels.yml`'s `build`
+    job matrix, joined back the way YAML's `>-` folds it, so
+    `BuildMatrixOsExpressionTests` can evaluate it for each
+    RELEASE_SKIP_MACOS/RELEASE_SKIP_WIN_ARM64 combination without a full
+    GitHub Actions expression parser.
+    """
+    match = re.search(r"\n        os: >-\n((?: {10}.*\n)+)", workflow_text)
+    assert match is not None, "build job's `os: >-` matrix expression not found"
+    lines = [line[10:] for line in match.group(1).splitlines()]
+    return " ".join(lines)
+
+
+def _eval_build_os_expression(
+    expr: str, *, wheel_os: str, skip_macos: str, skip_win_arm64: str
+) -> str:
+    """Evaluates the `${{ fromJSON(...) }}` text `_extract_build_os_expression`
+    returns for the small subset of GitHub Actions expression syntax it
+    actually uses -- `||`, `&&`, `==`, string literals, and the `vars.*`/
+    `needs.*` reads this file depends on -- by rewriting it to the
+    equivalent Python and evaluating that in a namespace exposing only the
+    three inputs. Actions' `||`/`&&` fall back on a falsy *value* (not just
+    booleans) the same way Python's `or`/`and` do, so the rewrite is a
+    straight token swap.
+    """
+    body = expr.strip()
+    assert body.startswith("${{") and body.endswith("}}"), body
+    body = body[len("${{"):-len("}}")].strip()
+    assert body.startswith("fromJSON(") and body.endswith(")"), body
+    inner = body[len("fromJSON("):-1]
+    inner = inner.replace("needs.bump-shape.outputs.wheel_os", "wheel_os")
+    inner = inner.replace("vars.RELEASE_SKIP_MACOS", "skip_macos")
+    inner = inner.replace("vars.RELEASE_SKIP_WIN_ARM64", "skip_win_arm64")
+    inner = inner.replace("&&", " and ").replace("||", " or ")
+    namespace = {"wheel_os": wheel_os, "skip_macos": skip_macos, "skip_win_arm64": skip_win_arm64}
+    return eval(inner, {"__builtins__": {}}, namespace)  # noqa: S307
+
+
+def _extract_gate_check_script(workflow_text: str) -> str:
+    """The `python3 - <<'PY' ... PY` body of `quadraui-py-wheels.yml`'s
+    `gate` job's "Check every scheduled wheel-build leg succeeded" step,
+    dedented back to real Python indentation.
+
+    Runs that body as a real subprocess (`PyWheelsGateScriptTests` below)
+    instead of only asserting the job is wired up (`BumpShapeWorkflowGatingTests`
+    above) -- wiring can be right while the script's own branching (skip vs.
+    fail vs. partial-and-warn) is wrong, which only running it catches.
+    """
+    match = re.search(r"python3 - <<'PY'\n(.*?)\n( *)PY\n", workflow_text, re.DOTALL)
+    assert match is not None, "gate job's embedded `python3 - <<'PY'` script not found"
+    body, indent = match.group(1), match.group(2)
+    lines = []
+    for line in body.split("\n"):
+        assert line.startswith(indent) or not line.strip(), (
+            f"gate script line not indented to {len(indent)} cols: {line!r}"
+        )
+        lines.append(line[len(indent):])
+    return "\n".join(lines)
+
+
+class PyWheelsGateScriptTests(unittest.TestCase):
+    """Runs `quadraui-py-wheels.yml`'s `gate` job's check script for real,
+    the way GitHub Actions would invoke it, against the env var combinations
+    its own branches depend on (#3868): skip outside a release, pass when
+    every scheduled leg succeeded, fail (no override) when
+    `RELEASE_SKIP_MACOS` dropped a leg, warn-and-pass when
+    `RELEASE_ALLOW_PARTIAL` is also set, and fail unconditionally -- no
+    override -- when a leg actually failed rather than being dropped.
+    """
+
+    _REAL_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        workflow_path = (
+            cls._REAL_REPO_ROOT / ".github" / "workflows" / "quadraui-py-wheels.yml"
+        )
+        cls.script = _extract_gate_check_script(workflow_path.read_text(encoding="utf-8"))
+
+    def _run(self, env_overrides: dict[str, str]) -> tuple[int, dict[str, str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            github_output = Path(tmp) / "github_output"
+            github_output.write_text("", encoding="utf-8")
+            env = dict(os.environ)
+            env["GITHUB_OUTPUT"] = str(github_output)
+            for key in ("IS_RELEASE", "RELEASE_SKIP_MACOS", "ALLOW_PARTIAL", "BUILD_RESULT", "LINUX_GTK_RESULT"):
+                env.pop(key, None)
+            env.update(env_overrides)
+            proc = subprocess.run(
+                [sys.executable, "-c", self.script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            outputs = dict(
+                line.split("=", 1)
+                for line in github_output.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            return proc.returncode, outputs
+
+    def test_skips_outside_a_release_run(self):
+        code, outputs = self._run({"RELEASE_SKIP_MACOS": "true"})
+        self.assertEqual(code, 0)
+        self.assertEqual(outputs["ok"], "true")
+        self.assertEqual(outputs["partial"], "false")
+
+    def test_passes_when_every_leg_ran_and_succeeded(self):
+        code, outputs = self._run({
+            "IS_RELEASE": "true",
+            "BUILD_RESULT": "success",
+            "LINUX_GTK_RESULT": "success",
+        })
+        self.assertEqual(code, 0)
+        self.assertEqual(outputs["ok"], "true")
+        self.assertEqual(outputs["partial"], "false")
+
+    def test_fails_when_release_skip_macos_drops_a_leg_without_override(self):
+        code, outputs = self._run({
+            "IS_RELEASE": "true",
+            "RELEASE_SKIP_MACOS": "true",
+            "BUILD_RESULT": "success",
+            "LINUX_GTK_RESULT": "success",
+        })
+        self.assertEqual(code, 1)
+        self.assertEqual(outputs["ok"], "false")
+        self.assertEqual(outputs["partial"], "false")
+        self.assertIn("macos-latest", outputs["summary"])
+
+    def test_publishes_partial_when_allow_partial_is_set(self):
+        code, outputs = self._run({
+            "IS_RELEASE": "true",
+            "RELEASE_SKIP_MACOS": "true",
+            "ALLOW_PARTIAL": "true",
+            "BUILD_RESULT": "success",
+            "LINUX_GTK_RESULT": "success",
+        })
+        self.assertEqual(code, 0)
+        self.assertEqual(outputs["ok"], "true")
+        self.assertEqual(outputs["partial"], "true")
+        self.assertIn("macos-latest", outputs["summary"])
+
+    def test_fails_on_a_real_build_failure_even_with_allow_partial(self):
+        code, outputs = self._run({
+            "IS_RELEASE": "true",
+            "ALLOW_PARTIAL": "true",
+            "BUILD_RESULT": "failure",
+            "LINUX_GTK_RESULT": "success",
+        })
+        self.assertEqual(code, 1)
+        self.assertEqual(outputs["ok"], "false")
+        self.assertEqual(outputs["partial"], "false")
+
+
+class BuildMatrixOsExpressionTests(unittest.TestCase):
+    """`quadraui-py-wheels.yml`'s `build` job matrix must drop the
+    `windows-11-arm` leg when `RELEASE_SKIP_WIN_ARM64` is set, and the
+    `macos-latest` leg when `RELEASE_SKIP_MACOS` is set, independently of
+    each other (#3869) -- otherwise `gate`'s `SKIP_GROUPS` check (above)
+    reports a leg "missing" that `build` still scheduled and failed on, or
+    vice versa.
+    """
+
+    _REAL_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        workflow_path = (
+            cls._REAL_REPO_ROOT / ".github" / "workflows" / "quadraui-py-wheels.yml"
+        )
+        cls.expr = _extract_build_os_expression(workflow_path.read_text(encoding="utf-8"))
+
+    def _os_list(self, *, skip_macos: str = "", skip_win_arm64: str = "") -> list[str]:
+        result = _eval_build_os_expression(
+            self.expr, wheel_os="", skip_macos=skip_macos, skip_win_arm64=skip_win_arm64
+        )
+        return json.loads(result)
+
+    def test_full_matrix_when_nothing_skipped(self):
+        self.assertEqual(
+            self._os_list(),
+            ["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest", "windows-11-arm"],
+        )
+
+    def test_release_skip_macos_drops_only_the_macos_leg(self):
+        legs = self._os_list(skip_macos="true")
+        self.assertNotIn("macos-latest", legs)
+        self.assertIn("windows-11-arm", legs)
+
+    def test_release_skip_win_arm64_drops_only_the_windows_arm64_leg(self):
+        legs = self._os_list(skip_win_arm64="true")
+        self.assertNotIn("windows-11-arm", legs)
+        self.assertIn("macos-latest", legs)
+
+    def test_both_skip_variables_drop_both_legs(self):
+        legs = self._os_list(skip_macos="true", skip_win_arm64="true")
+        self.assertNotIn("macos-latest", legs)
+        self.assertNotIn("windows-11-arm", legs)
+        self.assertEqual(legs, ["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"])
+
+    def test_bump_shape_wheel_os_overrides_the_skip_variables(self):
+        result = _eval_build_os_expression(
+            self.expr,
+            wheel_os='["ubuntu-latest"]',
+            skip_macos="true",
+            skip_win_arm64="true",
+        )
+        self.assertEqual(json.loads(result), ["ubuntu-latest"])
+
+
 if __name__ == "__main__":
     unittest.main()

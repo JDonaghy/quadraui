@@ -671,6 +671,7 @@ mod tests {
                 ratio: 0.5,
                 first_min: 0.0,
                 second_min: 0.0,
+                divider: Default::default(),
             },
             first: Box::new(leaf("dup")),
             second: Box::new(panel),

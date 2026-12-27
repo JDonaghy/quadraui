@@ -571,6 +571,37 @@ pub trait Interactive: Primitive {
         None
     }
 
+    /// The id of the item sub-part `sub` stands for in `layout` — a
+    /// toolbar button's own id, say — or `None` for a sub-part that names
+    /// no item of its own.
+    ///
+    /// A host that tracks pointer hover reports this id as the part the
+    /// pointer is over (a binding layer attaches it to the hover event's
+    /// hit detail), so an app learns which item of a composite is hovered
+    /// without re-deriving the widget's geometry. It also keys
+    /// [`Self::sub_region_tooltip`]: a host shows that tooltip only for a
+    /// sub-part this method names.
+    ///
+    /// Default: `None` for every sub-part.
+    fn sub_region_id(&self, layout: &Self::Layout, sub: SubTarget) -> Option<WidgetId> {
+        let _ = (layout, sub);
+        None
+    }
+
+    /// The hover tooltip text for sub-part `sub` in `layout`, or `None`
+    /// when that part has none. A host shows it, anchored to the part's
+    /// own [`Self::sub_regions`] rect, after
+    /// [`crate::Style::tooltip_delay_ms`] of continuous hover over the
+    /// part, the same way it shows a whole-widget
+    /// [`crate::Button::tooltip`]. Only asked for a sub-part that
+    /// [`Self::sub_region_id`] names.
+    ///
+    /// Default: `None` for every sub-part.
+    fn sub_region_tooltip(&self, layout: &Self::Layout, sub: SubTarget) -> Option<String> {
+        let _ = (layout, sub);
+        None
+    }
+
     /// Whether the pointer counts as on this widget only over the
     /// sub-parts it does not publish as zones (those with no
     /// [`Self::sub_region_name`]); everywhere else in its rect the pointer

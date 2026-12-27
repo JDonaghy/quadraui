@@ -294,6 +294,7 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "SelectionChanged": ("on_select", lambda p: (p["path"],)),
         "SelectionSet": ("on_selection", lambda p: (p["paths"],)),
         "ContextMenuRequested": ("on_context_menu", lambda p: (p["path"], p["position"])),
+        "ScrollChanged": ("on_scroll", lambda p: (p["scroll_offset"],)),
     },
     "DataTable": {
         "RowDoubleClicked": ("on_activate", lambda p: (p["idx"],)),
@@ -305,6 +306,7 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "ContextMenuRequested": ("on_context_menu", lambda p: (p["idx"], p["position"])),
         "RowClicked": ("on_click", lambda p: (p["idx"], p["button"])),
         "HeaderContextMenuRequested": ("on_header_context_menu", lambda p: (p["col"], p["position"])),
+        "ScrollChanged": ("on_scroll", lambda p: (p["scroll_offset"],)),
     },
     "List": {
         "SelectionChanged": ("on_select", lambda p: (p["idx"],)),
@@ -319,11 +321,16 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "RowActivated": ("on_activate", lambda p: (p["id"],)),
         "ToggleExpand": ("on_toggle_expand", lambda p: (p["id"], p["expand"])),
         "ChildrenRequested": ("on_children_requested", lambda p: (p["id"],)),
+        "ChildrenWindowRequested": (
+            "on_children_window_requested",
+            lambda p: (p["id"], p["start"], p["count"]),
+        ),
         "SortChanged": ("on_header_click", lambda p: (p["col"],)),
         "SelectionSet": ("on_selection", lambda p: (p["ids"],)),
         "ContextMenuRequested": ("on_context_menu", lambda p: (p["id"], p["position"])),
         "ColumnResized": ("on_column_resized", lambda p: (p["col"], p["overrides"])),
         "HeaderContextMenuRequested": ("on_header_context_menu", lambda p: (p["col"], p["position"])),
+        "ScrollChanged": ("on_scroll", lambda p: (p["scroll_offset"],)),
     },
     "IconGrid": {
         "SelectionChanged": ("on_select", lambda p: (p["idx"],)),
@@ -335,6 +342,8 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "TabActivated": ("on_activate", lambda p: (p["index"],)),
         "TabReordered": ("on_reorder", lambda p: (p["from_index"], p["to_index"])),
         "ButtonClicked": ("on_button_click", lambda p: (p["id"],)),
+        "ContextMenuRequested": ("on_context_menu", lambda p: (p["index"], p["position"])),
+        "TabMiddleClicked": ("on_middle_click", lambda p: (p["index"],)),
     },
     "Toolbar": {
         "ButtonClicked": ("on_click", lambda p: (p["id"], p["is_active"])),
@@ -553,7 +562,12 @@ class App:
         from quadraui import QuiApp  # local import: avoids a cycle with quadraui/__init__.py
 
         self._view = view
-        self._on_event = on_event
+        # The global fallback chain: one single-item list per registration,
+        # so the same function registered twice is two independently
+        # removable entries, and hot reload can rebind each entry in place.
+        self._on_event_handlers: List[List[Callable[[Any], Any]]] = []
+        if on_event is not None:
+            self._on_event_handlers.append([on_event])
         self._on_tick = on_tick
         self._tick_interval_ms = max(tick_interval, 0.0) * 1000.0
         # `None` until `_tick` first runs `on_tick` (or `set_test_clock_ms`
@@ -642,12 +656,29 @@ class App:
         if not self._dispatching:
             self._waker.post(QUIT_WAKE)
 
-    def set_on_event(self, on_event: Optional[Callable[[Any], Any]]) -> None:
-        """Replaces the global `on_event` fallback given at construction (or
-        clears it, with `None`) -- the public way to compose/swap the
-        escape-hatch handler after the fact, instead of assigning the
-        private `_on_event` attribute directly."""
-        self._on_event = on_event
+    def set_on_event(self, on_event: Optional[Callable[[Any], Any]]) -> Callable[[], None]:
+        """Adds a global `on_event` fallback handler alongside the one given
+        at construction and any earlier `set_on_event` registrations -- it
+        never replaces them. Handlers run in registration order (the
+        constructor's `on_event` first) for every event no node callback
+        claims; the first to return `True` claims the event, so later
+        handlers and the default quit keys don't see it. Independent regions
+        of an app (a dialog layer, a workspace, a pane) can each install
+        their own key map without a hand-written dispatcher.
+
+        Returns a function that removes exactly this registration (calling
+        it again is a no-op). Passing `None` removes every handler,
+        including the constructor's `on_event`, and returns a no-op."""
+        if on_event is None:
+            self._on_event_handlers = []
+            return lambda: None
+        entry = [on_event]
+        self._on_event_handlers.append(entry)
+
+        def unsubscribe() -> None:
+            self._on_event_handlers = [h for h in self._on_event_handlers if h is not entry]
+
+        return unsubscribe
 
     @property
     def tick_interval_ms(self) -> float:
@@ -1041,18 +1072,22 @@ class App:
             return False
         reloaded = {m.__name__: m for m in modules}
         rebound: Dict[int, Tuple[Any, type]] = {}
-        old_view, old_on_event = self._view, self._on_event
+        old_view = self._view
+        old_handlers = [entry[0] for entry in self._on_event_handlers]
 
         def rollback() -> None:
             _hr.restore_modules(saved)
             for instance, cls in rebound.values():
                 instance.__class__ = cls
-            self._view, self._on_event = old_view, old_on_event
+            self._view = old_view
+            for entry, fn in zip(self._on_event_handlers, old_handlers):
+                entry[0] = fn
             self._migrate_next_render = False
 
         try:
             self._view = _hr.rebind_callable(self._view, reloaded, rebound)
-            self._on_event = _hr.rebind_callable(self._on_event, reloaded, rebound)
+            for entry in self._on_event_handlers:
+                entry[0] = _hr.rebind_callable(entry[0], reloaded, rebound)
             if self._on_reload is not None:
                 self._on_reload(self)
         except Exception as exc:
@@ -1384,7 +1419,13 @@ class App:
             self._focused_id = event["FocusChanged"]
         if self._dispatch(event):
             return
-        claimed = self._on_event(event) if self._on_event is not None else None
+        claimed = None
+        # A snapshot, so a handler that registers or unsubscribes another
+        # one mid-event changes the chain from the next event on.
+        for entry in list(self._on_event_handlers):
+            claimed = entry[0](event)
+            if claimed is True:
+                break
         if claimed is not True and self._quit_keys and _is_quit_key(event):
             self._quit_requested = True
 
@@ -1635,6 +1676,32 @@ class App:
             callback = self._registry.get(payload.get("id"), {}).get("on_rows_requested")
             if callback is not None:
                 self._invoke_callback(callback, payload["start"], payload["count"])
+                return True
+            return False
+
+        # A widget whose own event enum has no dedicated scroll variant
+        # (`List`) reports a wheel notch, scrollbar gesture or a selection
+        # move into view through this flat, generic event, keyed by the
+        # payload's own `widget` id. `Table`'s, `Tree`'s and `TreeTable`'s
+        # own `ScrollChanged` reach `on_scroll` through
+        # `_CONTAINER_EVENT_MAP` instead.
+        if "ScrollOffsetChanged" in event:
+            payload = event["ScrollOffsetChanged"]
+            callback = self._registry.get(payload.get("widget"), {}).get("on_scroll")
+            if callback is not None:
+                self._invoke_callback(callback, payload["new_offset"])
+                return True
+            return False
+
+        # A `Split`/`SplitTree` divider drag, keyed by the split's own id.
+        # The framework has already applied the new ratio; `on_resize` only
+        # reports it. `Split` registers an adapter that drops `split_index`
+        # (it has one divider), so every `on_resize` here takes both.
+        if "SplitDividerDragged" in event:
+            payload = event["SplitDividerDragged"]
+            callback = self._registry.get(payload.get("tree"), {}).get("on_resize")
+            if callback is not None:
+                self._invoke_callback(callback, payload["split_index"], payload["new_ratio"])
                 return True
             return False
 

@@ -547,6 +547,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`DiffRowKind`](#wire-diffrowkind)
 - [`DiffView`](#wire-diffview)
 - [`DiffViewEvent`](#wire-diffviewevent)
+- [`DividerValue`](#wire-dividervalue)
 - [`DragGestureWireEvent`](#wire-draggesturewireevent)
 - [`DrawOp`](#wire-drawop)
 - [`DropEdge`](#wire-dropedge)
@@ -897,6 +898,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_HitDetailSplitSecondPane`](#wire-_hitdetailsplitsecondpane)
 - [`_HitDetailSplitTreeDivider`](#wire-_hitdetailsplittreedivider)
 - [`_HitDetailWidgetBody`](#wire-_hitdetailwidgetbody)
+- [`_HitDetailWidgetPart`](#wire-_hitdetailwidgetpart)
 - [`_Icon1`](#wire-_icon1)
 - [`_Icon2`](#wire-_icon2)
 - [`_IconGridEventContextMenuRequested`](#wire-_icongrideventcontextmenurequested)
@@ -966,10 +968,12 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_StatusBarEventKeyPressed`](#wire-_statusbareventkeypressed)
 - [`_StatusBarEventSegmentClicked`](#wire-_statusbareventsegmentclicked)
 - [`_TabBarEventButtonClicked`](#wire-_tabbareventbuttonclicked)
+- [`_TabBarEventContextMenuRequested`](#wire-_tabbareventcontextmenurequested)
 - [`_TabBarEventFocusMoved`](#wire-_tabbareventfocusmoved)
 - [`_TabBarEventKeyPressed`](#wire-_tabbareventkeypressed)
 - [`_TabBarEventTabActivated`](#wire-_tabbareventtabactivated)
 - [`_TabBarEventTabClosed`](#wire-_tabbareventtabclosed)
+- [`_TabBarEventTabMiddleClicked`](#wire-_tabbareventtabmiddleclicked)
 - [`_TabBarEventTabReordered`](#wire-_tabbareventtabreordered)
 - [`_TabDropInstructionDict`](#wire-_tabdropinstructiondict)
 - [`_TabDropInstructionMoveToPane`](#wire-_tabdropinstructionmovetopane)
@@ -1024,6 +1028,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TreeEventSelectionChanged`](#wire-_treeeventselectionchanged)
 - [`_TreeEventSelectionSet`](#wire-_treeeventselectionset)
 - [`_TreeTableControllerWireEventChildrenRequested`](#wire-_treetablecontrollerwireeventchildrenrequested)
+- [`_TreeTableControllerWireEventChildrenWindowRequested`](#wire-_treetablecontrollerwireeventchildrenwindowrequested)
 - [`_TreeTableControllerWireEventColumnResized`](#wire-_treetablecontrollerwireeventcolumnresized)
 - [`_TreeTableControllerWireEventContextMenuRequested`](#wire-_treetablecontrollerwireeventcontextmenurequested)
 - [`_TreeTableControllerWireEventHeaderContextMenuRequested`](#wire-_treetablecontrollerwireeventheadercontextmenurequested)
@@ -1845,6 +1850,7 @@ Declarative description of an editable combo box: free text plus a filtered drop
 | `id` | `WidgetId` | yes |  |
 | `open` | `boolean` | no | Whether the filtered dropdown is currently shown. |
 | `options` | `string[]` | yes | Fixed candidate list `ComboBox::filtered_indices` matches against. |
+| `padding_x` | `number \| null` | no | Horizontal inset between the field's edge and its text, in surface-native units — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell, added inside the frame's own border column). |
 | `text` | `string` | no | Live edit buffer — what the field currently displays. |
 
 <a id="wire-commandcenter"></a>
@@ -2216,6 +2222,13 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- |
 | `Scrolled` | `_DiffViewEventScrolled` | A wheel notch or PageUp/PageDown scrolled the view to `scroll_offset`, already clamped so the last line stays reachable. |
 | `PaneFocused` | `_DiffViewEventPaneFocused` | Tab or a click moved keyboard focus to `pane` (side-by-side mode). |
+
+<a id="wire-dividervalue"></a>
+#### `DividerValue`
+
+A split divider's cell-grid line family.
+
+Alias for `"square" | "rounded" | "double" | "heavy"`.
 
 <a id="wire-draggesturewireevent"></a>
 #### `DragGestureWireEvent`
@@ -2645,7 +2658,7 @@ Alias for `"Opened" | "Closed"`.
 
 The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself.
 
-Alias for `_HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter | _HitDetailRow | _HitDetailContainerBody`.
+Alias for `_HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSplitDivider | _HitDetailSplitTreeDivider | _HitDetailWidgetBody | _HitDetailWidgetPart | _HitDetailScrollBody | _HitDetailScrollScrollbarTrackBefore | _HitDetailScrollScrollbarThumb | _HitDetailScrollScrollbarTrackAfter | _HitDetailRow | _HitDetailContainerBody`.
 
 <a id="wire-icon"></a>
 #### `Icon`
@@ -3025,6 +3038,7 @@ The sibling keys every node dict may carry.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `divider` | `DividerValue \| null` | no |  |
 | `first` | `LayoutNode` | yes |  |
 | `first_min` | `number \| null` | no |  |
 | `id` | `string` | yes |  |
@@ -3063,6 +3077,7 @@ The sibling keys every node dict may carry.
 | --- | --- | --- | --- |
 | `closable` | `boolean \| null` | no |  |
 | `content` | `LayoutNode` | yes |  |
+| `icon` | `Icon \| null` | no |  |
 | `id` | `string` | yes |  |
 | `is_dirty` | `boolean \| null` | no |  |
 | `is_preview` | `boolean \| null` | no |  |
@@ -3091,6 +3106,7 @@ The sibling keys every node dict may carry.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `active_accent` | `Color \| null` | no |  |
+| `chrome` | `TabChrome \| null` | no |  |
 | `closable` | `boolean \| null` | no |  |
 | `compact` | `boolean \| null` | no |  |
 | `focused_index` | `number \| null` | no |  |
@@ -4016,6 +4032,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `divider` | `DividerValue \| null` | no |  |
 | `first` | `SplitTreeNode` | yes |  |
 | `orientation` | `OrientationValue` | yes |  |
 | `ratio` | `number` | yes |  |
@@ -4278,6 +4295,8 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `KeyPressed` | `_TabBarEventKeyPressed` | A key was pressed with the tab bar focused and the primitive didn't consume it. |
 | `FocusMoved` | `_TabBarEventFocusMoved` | Left/Right moved the keyboard-focused tab to this new index. |
 | `TabReordered` | `_TabBarEventTabReordered` | A press-drag-release gesture moved tab `from_index` to `to_index` within this same bar. |
+| `ContextMenuRequested` | `_TabBarEventContextMenuRequested` | A right press on a tab's body (not its close button) asks for its context menu — the same meaning `crate::ListViewEvent::ContextMenuRequested` carries for a list row. |
+| `TabMiddleClicked` | `_TabBarEventTabMiddleClicked` | A tab's body was pressed with a button other than the primary and secondary ones — middle, `X1`/`X2` or a backend-specific button. |
 
 <a id="wire-tabbarglyphs"></a>
 #### `TabBarGlyphs`
@@ -4731,9 +4750,11 @@ A hierarchical tree table as a contract widget — the wire kind `"tree_table_co
 | `columns` | `Column[]` | no |  |
 | `expanded` | `string[]` | no | Nodes expanded whenever the app changes this set; between changes the user's own expand/collapse (chevron, Left/Right/Space) stands — the same "app wins only when it moves" rule `Self::selected_id` follows. |
 | `folders_first` | `boolean` | no | Sort branches before leaves at every level when a header click sorts. |
+| `h_scroll` | `number` | no | Horizontal scroll offset in surface-native units (pixels for GTK, cells for TUI), forwarded to the flattened `DataTable::h_scroll`. |
 | `has_focus` | `boolean` | no |  |
 | `id` | `WidgetId` | yes |  |
 | `items_window` | `ItemsWindow \| null` | no | `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section. |
+| `min_total_width` | `number \| null` | no | Minimum total width for all columns, forwarded to the flattened `DataTable::min_total_width`. |
 | `nodes` | `TreeTableControllerNode[]` | no |  |
 | `scroll_offset` | `number \| null` | no | The first visible row, whenever the app changes it; between changes the user's own scroll (wheel, scrollbar, a selection move into view) stands — the same "app wins only when it moves" rule `Self::selected_id` follows. |
 | `selected_id` | `string \| null` | no |  |
@@ -4754,6 +4775,7 @@ One node in `TreeTableController`'s hierarchical model: an app-level row, not ye
 | --- | --- | --- | --- |
 | `cells` | `StyledText[]` | no |  |
 | `children` | `TreeTableControllerNode[] \| null` | no |  |
+| `children_window` | `ItemsWindow \| null` | no | `children` is only the loaded slice `[start, start + children.len())` of `total` real children — see the module doc's *Row windowing* section. |
 | `has_children` | `boolean` | no |  |
 | `icon` | `Icon \| null` | no |  |
 | `id` | `string` | yes |  |
@@ -4771,6 +4793,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `RowActivated` | `_TreeTableControllerWireEventRowActivated` | Enter pressed, or a row/chevron double-clicked. |
 | `ToggleExpand` | `_TreeTableControllerWireEventToggleExpand` | A branch node's expand state flipped; its children were already loaded (or this collapses). |
 | `ChildrenRequested` | `_TreeTableControllerWireEventChildrenRequested` | A lazy branch (`has_children` with no `children`) was expanded for the first time. |
+| `ChildrenWindowRequested` | `_TreeTableControllerWireEventChildrenWindowRequested` | A windowed branch's loaded children (`children_window` set on the node named `id`) don't cover the rows the scroll position around it needs. |
 | `SortChanged` | `_TreeTableControllerWireEventSortChanged` | A header click sorted every loaded level's children by `col`'s cell text. |
 | `ContextMenuRequested` | `_TreeTableControllerWireEventContextMenuRequested` | The user asked for `id`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in. |
 | `HeaderContextMenuRequested` | `_TreeTableControllerWireEventHeaderContextMenuRequested` | The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer. |
@@ -6145,6 +6168,16 @@ Landed on a `crate::layout::LeafDescriptor::Widget`'s whole painted area. Carrie
 | --- | --- | --- | --- |
 | `kind` | `"widget_body"` | yes |  |
 
+<a id="wire-_hitdetailwidgetpart"></a>
+#### `_HitDetailWidgetPart`
+
+The pointer is over the item sub-part `part` of a `crate::layout::LeafDescriptor::Widget` — a toolbar button's own id, say, as the widget's `quadraui::interactive::Interactive::sub_region_id` names it. Reported only on the synthesized `MouseEntered`/`MouseLeft` hover pair, so moving from one item to the next within the same widget is a hover change; clicks still carry `Self::WidgetBody`. A point on the widget that is over no named item stays `Self::WidgetBody`.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `kind` | `"widget_part"` | yes |  |
+| `part` | `WidgetId` | yes |  |
+
 <a id="wire-_icon1"></a>
 #### `_Icon1`
 
@@ -6709,6 +6742,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `id` | `WidgetId` | yes |  |
 
+<a id="wire-_tabbareventcontextmenurequested"></a>
+#### `_TabBarEventContextMenuRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `index` | `number` | yes |  |
+| `position` | `Point` | yes |  |
+
 <a id="wire-_tabbareventfocusmoved"></a>
 #### `_TabBarEventFocusMoved`
 
@@ -6733,6 +6774,13 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 <a id="wire-_tabbareventtabclosed"></a>
 #### `_TabBarEventTabClosed`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `index` | `number` | yes |  |
+
+<a id="wire-_tabbareventtabmiddleclicked"></a>
+#### `_TabBarEventTabMiddleClicked`
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -7193,6 +7241,15 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `id` | `string` | yes |  |
 
+<a id="wire-_treetablecontrollerwireeventchildrenwindowrequested"></a>
+#### `_TreeTableControllerWireEventChildrenWindowRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `count` | `number` | yes |  |
+| `id` | `string` | yes |  |
+| `start` | `number` | yes |  |
+
 <a id="wire-_treetablecontrollerwireeventcolumnresized"></a>
 #### `_TreeTableControllerWireEventColumnResized`
 
@@ -7453,6 +7510,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `ContextMenuItemActivated` | `WidgetId` | A right-click context menu — native (via `Backend::show_context_menu`) or in-window painted (via `crate::compose::ContextMenuController`) — had one of its items activated. |
 | `MessageDialogResolved` | `WidgetId` | An in-canvas message/alert/confirm `crate::Dialog` opened via `crate::compose::MessageDialog` was resolved — the user activated one of its buttons by click, Enter, or Escape resolving to the cancel/default button. |
 | `ToastActionClicked` | `WidgetId` | An action button on an in-canvas `crate::Toast` (painted via a binding's `show_toast`-style surface, on the same anchored-overlay slot `MessageDialogResolved` uses) was clicked. |
+| `ToastDismissed` | `WidgetId` | An in-canvas `crate::Toast`'s dismiss `×` affordance was clicked, closing it. |
 | `CompletionItemActivated` | `[WidgetId, number]` | An item in an in-canvas `crate::Completions` popup was activated by a click or Enter. |
 | `RichTextLinkClicked` | `[WidgetId, string]` | A clickable link inside an in-canvas `crate::RichTextPopup` was clicked. |
 | `TrayClicked` | `_UiEventTrayClicked` | The user clicked the app's tray/status-bar icon (`crate::backend::TrayService::set_icon`) with no menu currently intercepting the click. |

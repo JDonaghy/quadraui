@@ -1,0 +1,97 @@
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 100%;
+  padding: 0 var(--space-3);
+  background: #232323; /* slightly lighter than chrome bg so it reads as foreground chrome */
+  border-bottom: 1px solid var(--color-seam);
+}
+
+.toolbar__group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--color-widget-border);
+  border-radius: var(--radius-sm);
+  background: rgba(0, 0, 0, 0.15);
+}
+
+.toolbar__separator {
+  width: 1px;
+  height: 18px;
+  background: var(--color-seam);
+  margin: 0 2px;
+}
+
+.toolbar__btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-input);
+  background: transparent;
+  color: var(--color-fg);
+  font-size: var(--font-size-control);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
+}
+
+.toolbar__btn:active {
+  transform: scale(0.97);
+}
+
+.toolbar__btn--secondary {
+  border-color: var(--color-input-border);
+}
+
+.toolbar__btn--secondary:hover {
+  background: var(--color-hover-bg);
+  border-color: #5a5a5a;
+}
+
+.toolbar__btn--secondary.toolbar__btn--active {
+  background: var(--color-selection-bg-soft);
+  border-color: var(--color-accent);
+  color: #ffffff;
+}
+
+.toolbar__btn--primary {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.toolbar__btn--primary:hover {
+  background: var(--color-accent-hover);
+}
+
+.toolbar__btn--plain {
+  color: var(--color-fg);
+}
+
+.toolbar__btn--plain:hover {
+  background: var(--color-hover-bg);
+}
+
+.toolbar__keyhint {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--color-fg-muted);
+  background: rgba(255, 255, 255, 0.07);
+  border-radius: 3px;
+  padding: 1px 4px;
+  font-style: normal;
+}
+
+.toolbar__btn--primary .toolbar__keyhint {
+  color: rgba(255, 255, 255, 0.85);
+  background: rgba(0, 0, 0, 0.2);
+}

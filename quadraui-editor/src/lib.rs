@@ -69,7 +69,10 @@ pub use decorations::{
     DecorationId, DecorationStyle, Decorations, Diagnostic, DiagnosticSeverity, GitLineStatus,
     GutterSign, RangeLayer, SemanticToken,
 };
-pub use document::{Document, MarkId, MarkSet, RopeBuffer, UndoKind};
+pub use document::{
+    DecodeError, Document, Encoding, LineEnding, LineEndingSummary, LineEndings, MarkId, MarkSet,
+    RopeBuffer, UndoKind,
+};
 pub use ex::{execute_line, find_match, line_matches, ExState};
 pub use host::EditorHost;
 pub use keymap::mapping::{MapMode, Mapping, MappingTable, Resolution, Rhs};

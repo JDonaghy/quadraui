@@ -9,9 +9,10 @@ use quadraui::{
     Column, ColumnAlign, ColumnWidth, DataRow, DataTable, DataTableHit, Decoration, SortDirection,
     StyledText, Theme, WidgetId,
 };
-use quadraui::{LayoutCtx, PaintEnv, Primitive, Style};
+use quadraui::{FocusIndicator, Interactive, LayoutCtx, PaintEnv, Primitive, Style};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 
 fn row(cells: [&str; 3]) -> DataRow {
     DataRow {
@@ -149,6 +150,76 @@ fn bordered_one_cell_tall_area_with_h_scrollbar_and_footer_does_not_panic() {
     table.min_total_width = Some(500.0);
     table.footer = Some(row(["TOTAL", "", ""]));
     paint(&table, Rect::new(0, 0, 40, 1));
+}
+
+fn layout_for(
+    table: &DataTable,
+    area: Rect,
+) -> quadraui::primitives::data_table::DataTablePrimitiveLayout {
+    let rect = quadraui::Rect::new(
+        area.x as f32,
+        area.y as f32,
+        area.width as f32,
+        area.height as f32,
+    );
+    Primitive::layout(table, &LayoutCtx::new(1.0, 1.0, false), rect)
+}
+
+/// An unbordered table (the default) has no margin reserved for
+/// `FocusIndicator::Bounds`, so `Interactive::focus_ring` narrows to the
+/// selected row's own bounds instead. Drawing the ring there leaves the
+/// header — including its last, trailing-blank cell — untouched; this is
+/// the `PG-8` repro (quadraui-node issue): a focused, unbordered table's
+/// header must not gain a `╮`/`╯` corner or lose a cell to the ring.
+#[test]
+fn focus_ring_over_unbordered_table_targets_the_selected_row_not_the_header() {
+    let table = DataTable {
+        bordered: false,
+        selected_idx: Some(0),
+        ..make_table()
+    };
+    let area = Rect::new(0, 0, 40, 6);
+    let (mut buf, _) = paint(&table, area);
+    let layout = layout_for(&table, area);
+    let ring = table
+        .focus_ring(&layout)
+        .resolve(quadraui::Rect::new(0.0, 0.0, 40.0, 6.0))
+        .expect("a selected row resolves to a ring rect");
+    // The ring is exactly the selected row's one-cell-tall band (row 0
+    // paints one cell below the header, since the table is unbordered),
+    // not the table's full bounds.
+    assert_eq!((ring.x, ring.y, ring.height), (0.0, 1.0, 1.0));
+    draw_focus_ring(
+        &mut quadraui::tui::BufferCellSurface::new(&mut buf),
+        ring,
+        &Theme::default(),
+    );
+    // The header row (row 0 of the painted buffer) is untouched — no
+    // border glyph replaced its last cell.
+    assert_eq!(buf[(0, 0)].symbol(), "N", "ring overwrote the header");
+    for x in 0..area.width {
+        assert_ne!(buf[(x, 0)].symbol(), "╮");
+        assert_ne!(buf[(x, 0)].symbol(), "╯");
+    }
+    // The selected row (painted one cell below the header) is underlined
+    // instead, keeping its own glyphs.
+    assert_eq!(buf[(0, 1)].symbol(), "p");
+    assert!(buf[(0, 1)].modifier.contains(Modifier::UNDERLINED));
+}
+
+/// With nothing selected, `Interactive::focus_ring` reports
+/// [`FocusIndicator::Own`] — no host ring at all — rather than falling
+/// back to [`FocusIndicator::Bounds`] and overwriting the header anyway.
+#[test]
+fn focus_ring_over_unbordered_table_with_no_selection_resolves_to_own() {
+    let table = DataTable {
+        bordered: false,
+        selected_idx: None,
+        ..make_table()
+    };
+    let area = Rect::new(0, 0, 40, 6);
+    let layout = layout_for(&table, area);
+    assert_eq!(table.focus_ring(&layout), FocusIndicator::Own);
 }
 
 /// At the minimum bordered height that fits a footer (top border +

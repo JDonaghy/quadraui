@@ -210,18 +210,19 @@ class SettingsApp {
 }
 
 /**
- * Wraps `settings.app`'s own `onEvent` so `q`/Escape ends a live session --
- * same shape `examples/file_manager_app.ts`'s own `installQuitKey` uses.
+ * Adds a `q`/Escape handler that ends a live session, alongside
+ * `settings.app`'s own `onEvent` (`setOnEvent` registers an additional
+ * handler, it does not replace the existing one) -- same shape
+ * `examples/file_manager_app.ts`'s own `installQuitKey` uses.
  */
 function installQuitKey(settings: SettingsApp): void {
-  const inner = settings.onEvent.bind(settings);
   settings.app.setOnEvent((event: unknown) => {
     const name = keyName(event);
     if (name === "q" || name === "Escape") {
       settings.app.stopLive();
-      return;
+      return true;
     }
-    inner(event);
+    return false;
   });
 }
 

@@ -100,6 +100,42 @@ pub mod cell_layout;
 #[cfg(feature = "tui")]
 #[doc(hidden)]
 pub mod cell_paint;
+
+/// Whether `field` needs an extra cell row below its control for a
+/// validation message or a hint: a non-empty validation message always
+/// claims one; a non-empty [`FormField::hint`] claims one too, but only
+/// when there is no validation message to show instead
+/// (`FormField::validation`'s doc: "Overrides hint visually when
+/// present"). Consulted both by `cell_layout::tui_form_layout_with_label_width`
+/// (to reserve the row) and `cell_paint` (to know whether to
+/// paint it).
+pub(crate) fn has_message_row(field: &FormField) -> bool {
+    match &field.validation {
+        Some(ValidationState::Error(m)) | Some(ValidationState::Warning(m)) => !m.is_empty(),
+        None => field.hint.visible_width() > 0,
+    }
+}
+
+/// `field`'s row count on a cell grid: [`Form::field_rows`] (the
+/// backend-neutral count the pixel painter also sizes against) plus the
+/// extra row [`has_message_row`] claims below the control. TUI is the only
+/// backend that gives the message its own row rather than squeezing it
+/// into the control's existing row (`Form::paint`'s message-strip squeeze), so `Form::field_rows` itself stays message-row-agnostic —
+/// correct for the pixel backend — and a TUI-side sizer that needs to agree
+/// with `cell_layout::tui_form_layout_with_label_width`'s own reservation reads it
+/// from here instead.
+pub(crate) fn field_cell_rows(form: &Form, field: &FormField) -> f32 {
+    form.field_rows(field) + if has_message_row(field) { 1.0 } else { 0.0 }
+}
+
+/// Total rows every field in `form` occupies on a cell grid — the sum of
+/// [`field_cell_rows`]. A TUI dialog sizing its form input slot
+/// ([`crate::primitives::dialog::cell_measure`]) reads this rather than
+/// [`Form::total_field_rows`], which omits the message row TUI reserves.
+pub(crate) fn total_cell_rows(form: &Form) -> f32 {
+    form.fields.iter().map(|f| field_cell_rows(form, f)).sum()
+}
+
 // The widget contract: `Primitive`, `Interactive`, and the one
 // implementation of this widget's keyboard, focus and click behaviour.
 //

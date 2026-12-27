@@ -769,6 +769,9 @@ def _wrap_quit(fm: FileManager) -> None:
             raise _Quit
         inner(event)
 
+    # `set_on_event` adds to the handler chain; clear it first so `inner`
+    # runs once, through this wrapper, rather than also on its own.
+    fm.app.set_on_event(None)
     fm.app.set_on_event(on_event)
 
 UP_KEY: "Key" = {"Named": "Up"}

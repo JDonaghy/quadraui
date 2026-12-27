@@ -192,6 +192,7 @@ const INTERNAL_DOCS: &[&str] = &[
     "docs/WASM_BACKEND_PROPOSAL.md",
     "docs/WEB_BACKEND_PROPOSAL.md",
     "docs/WEB_GATEWAY_PROPOSAL.md",
+    "docs/audits/EDITOR_CRATES_AUDIT_2026-12-23.md",
     "docs/audits/FRAMEWORK_AUDIT_2026-09-26.md",
     "docs/decisions/BINDING_CORE_PUBLISH_POLICY.md",
     "docs/decisions/BINDING_STRATEGY.md",

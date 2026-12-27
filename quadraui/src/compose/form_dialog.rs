@@ -1145,6 +1145,7 @@ mod tests {
                 highlighted: Some(0),
                 disabled: false,
                 focused: true,
+                padding_x: None,
             }),
             hint: StyledText::default(),
             disabled: false,

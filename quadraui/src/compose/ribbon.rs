@@ -354,7 +354,9 @@ pub struct RibbonState {
 
 /// [`Interactive::Action`] for [`Ribbon`]: an event one of the two
 /// children produced, tagged with that child's own id.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// No `Eq`: `TabBarEvent` no longer derives it (its `ContextMenuRequested`
+// carries an `f32` position).
+#[derive(Debug, Clone, PartialEq)]
 pub enum RibbonAction {
     /// The tab strip reported `event`.
     TabBar { id: WidgetId, event: TabBarEvent },

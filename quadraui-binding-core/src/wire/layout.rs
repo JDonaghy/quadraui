@@ -9,8 +9,8 @@
 use serde_json::Value;
 
 use quadraui::{
-    Color, ScrollAxis, SectionSize, SidebarPanel, Split, SplitDirection, SplitTree, TabBar,
-    TabBarSegment, TabItem, WidgetId,
+    BorderSet, Color, Icon, ScrollAxis, SectionSize, SidebarPanel, Split, SplitDirection,
+    SplitTree, TabBar, TabBarSegment, TabChrome, TabIcon, TabItem, WidgetId,
 };
 
 use quadraui::layout::GridTrack;
@@ -49,6 +49,26 @@ fn split_direction(context: &str, orientation: &str) -> Result<SplitDirection, D
             &SPLIT_ORIENTATIONS,
         )),
     }
+}
+
+/// `"square"`/`"rounded"`/`"double"`/`"heavy"` → [`BorderSet`], the same
+/// snake-case spelling [`BorderSet`]'s own `serde` derive uses.
+const SPLIT_DIVIDERS: [&str; 4] = ["square", "rounded", "double", "heavy"];
+
+/// Optional `"divider"` → the [`BorderSet`] line family the split's
+/// divider paints with on a cell grid, decoded through `BorderSet`'s own
+/// snake-case serde names; absent is `BorderSet::Square` (`│`/`─`). A
+/// string outside [`SPLIT_DIVIDERS`] is an [`DecodeError::unknown_variant`];
+/// a non-string value is a [`DecodeError::type_mismatch`].
+fn split_divider(value: &Value, context: &str) -> Result<BorderSet, DecodeError> {
+    let Some(v) = obj_get(value, "divider") else {
+        return Ok(BorderSet::default());
+    };
+    let Some(name) = v.as_str() else {
+        return Err(DecodeError::type_mismatch(context, "divider", "a string"));
+    };
+    serde_json::from_value(Value::String(name.to_string()))
+        .map_err(|_| DecodeError::unknown_variant(context, "divider", name, &SPLIT_DIVIDERS))
 }
 
 /// Rejects `value` carrying either of [`DRAG_ROLE_KEYS`] when it is also
@@ -569,7 +589,8 @@ fn edge_insets_from_value(value: &Value, context: &str) -> Result<EdgeInsets, De
     ))
 }
 /// Decodes a `"split"` node: `{"id", "orientation", "ratio", "first",
-/// "second"}`, with `"first_min"`/`"second_min"` optional (defaulting to
+/// "second"}`, with `"divider"` optional (see [`split_divider`]) and
+/// `"first_min"`/`"second_min"` optional (defaulting to
 /// `0.0`, in the same portable surface-native-pixel unit [`Spacing`]'s own
 /// fields use — [`crate::render::paint_layout`]'s `LayoutNode::Split` arm
 /// quantises each into the backend's native unit on the axis it actually
@@ -606,6 +627,7 @@ fn layout_split_from_value(
             "ratio",
             "first_min",
             "second_min",
+            "divider",
             "first",
             "second",
         ],
@@ -616,6 +638,7 @@ fn layout_split_from_value(
     let ratio = required_f32(value, "ratio", &context)?;
     let first_min = opt_f32(value, "first_min", &context)?.unwrap_or(0.0);
     let second_min = opt_f32(value, "second_min", &context)?.unwrap_or(0.0);
+    let divider = split_divider(value, &context)?;
 
     let first_value = required_dict(value, "first", &context)?;
     let first = layout_node_from_value(
@@ -639,6 +662,7 @@ fn layout_split_from_value(
             ratio,
             first_min,
             second_min,
+            divider,
         },
         first: Box::new(first),
         second: Box::new(second),
@@ -873,8 +897,9 @@ fn layout_scroll_from_value(
 
 /// Decodes a `"split_tree"` node: `{"id", "root"}`, where `"root"` is
 /// recursively either `{"leaf": <child node dict>}` or `{"split":
-/// {"orientation", "ratio", "first", "second"}}` (the same `"orientation"`
-/// spelling and values as a top-level `"split"` node). Each `"leaf"`
+/// {"orientation", "ratio", "first", "second"}}` plus an optional
+/// `"divider"` (the same `"orientation"`/`"divider"` spellings and values
+/// as a top-level `"split"` node). Each `"leaf"`
 /// becomes one position in the `quadraui::SplitTree` geometry built
 /// alongside it, addressed by a synthetic, internal-only id; its decoded
 /// content node is pushed onto the matching [`LayoutSplitTree::leaves`] in
@@ -941,12 +966,13 @@ fn split_tree_node_from_value(
             &context,
             "split",
             split_value,
-            &["orientation", "ratio", "first", "second"],
+            &["orientation", "ratio", "divider", "first", "second"],
         )?;
 
         let orientation = required_str(split_value, "orientation", &context)?;
         let direction = split_direction(&context, &orientation)?;
         let ratio = required_f32(split_value, "ratio", &context)?;
+        let divider = split_divider(split_value, &context)?;
 
         let first_value = required_dict(split_value, "first", &context)?;
         let first = split_tree_node_from_value(
@@ -967,7 +993,7 @@ fn split_tree_node_from_value(
             diagnostics,
         )?;
 
-        return Ok(SplitTree::split(direction, ratio, first, second));
+        return Ok(SplitTree::split(direction, ratio, first, second).with_divider(divider));
     }
     Err(DecodeError::borrow(
         what,
@@ -975,20 +1001,26 @@ fn split_tree_node_from_value(
     ))
 }
 
+/// Per-tab icon colour when the `"icon"` dict omits its own `"color"` --
+/// [`Icon::color`] is optional (`None` means "inherit the surrounding
+/// row's foreground"), but [`TabIcon::color`] is mandatory, since a tab's
+/// icon paints in its own identity colour regardless of the tab's
+/// active/inactive state. White is as neutral a default as any fixed
+/// colour can be against both light and dark themes.
+const DEFAULT_TAB_ICON_COLOR: Color = Color::rgb(255, 255, 255);
+
 /// Decodes a `"tabs"` node: `{"id", "tabs", "selected", "closable",
-/// "scroll_offset", "right_segments", "active_accent", "compact"}`, where
-/// `"tabs"` is a non-empty `list` of `{"id", "title", "content", "closable",
-/// "is_dirty", "is_preview"}` entries and `"selected"` is the index of the
-/// entry whose `"content"` paints beneath the strip this frame. `"content"`
-/// is a full child node dict, recursively decoded by
-/// [`layout_node_from_value`]. An empty `"tabs"` list is a valid empty
-/// state rather than an error — a render callback that starts with zero
-/// tabs can still return a `tabs` node instead of special-casing the empty
-/// case itself, and `"selected"` is only validated against the tab count
-/// when there are tabs to select. `spacing` is the node's own
-/// `"padding"`/`"margin"` siblings, already decoded by
-/// [`spacing_from_value`] in the caller (`"gap"` is rejected there — a tab
-/// group has no second sibling to space it from).
+/// "scroll_offset", "right_segments", "active_accent", "compact",
+/// "focused_index", "chrome"}`. `"tabs"` lists `{"id", "title", "content",
+/// "closable", "is_dirty", "is_preview", "icon"}` entries (an empty list is
+/// valid); `"selected"` indexes the one whose `"content"` child node paints
+/// beneath the strip. `spacing` is the caller-decoded `"padding"`/`"margin"`.
+/// `"chrome"` decodes into [`TabChrome`] on `tab_bar.chrome`; the node's
+/// own `"focused_index"` overrides the one it carries. A tab's `"icon"`
+/// decodes as the same [`Icon`] dict shape every other leaf accepts, and
+/// lands on `tab_bar.icons` -- a list parallel to `tab_bar.tabs` -- as a
+/// [`TabIcon`]; see [`DEFAULT_TAB_ICON_COLOR`] for the colour an `"icon"`
+/// with no `"color"` of its own gets.
 fn layout_tabs_from_value(
     what: &str,
     value: &Value,
@@ -1019,12 +1051,14 @@ fn layout_tabs_from_value(
             "active_accent",
             "compact",
             "focused_index",
+            "chrome",
         ],
     )?;
 
     let tabs_list = required_list(value, "tabs", &context)?;
     let mut items = Vec::with_capacity(tabs_list.len());
     let mut entries = Vec::with_capacity(tabs_list.len());
+    let mut icons: Vec<Option<TabIcon>> = Vec::with_capacity(tabs_list.len());
     for (index, entry) in tabs_list.iter().enumerate() {
         let entry_context = format!("{context} › tabs[{index}]");
         if !entry.is_object() {
@@ -1046,6 +1080,7 @@ fn layout_tabs_from_value(
                 "closable",
                 "is_dirty",
                 "is_preview",
+                "icon",
             ],
         )?;
         let tab_id = required_str(entry, "id", &entry_context)?;
@@ -1061,6 +1096,17 @@ fn layout_tabs_from_value(
         let is_closable = opt_bool(entry, "closable", &tab_context)?.unwrap_or(true);
         let is_dirty = opt_bool(entry, "is_dirty", &tab_context)?.unwrap_or(false);
         let is_preview = opt_bool(entry, "is_preview", &tab_context)?.unwrap_or(false);
+        let icon: Option<TabIcon> = match obj_get(entry, "icon") {
+            Some(v) => {
+                let icon_value = must_be_dict(&tab_context, v, "icon")?;
+                let icon: Icon = decode_value(&tab_context, icon_value)?;
+                Some(TabIcon {
+                    glyph: icon.glyph,
+                    color: icon.color.unwrap_or(DEFAULT_TAB_ICON_COLOR),
+                })
+            }
+            None => None,
+        };
 
         items.push(TabItem {
             label: title,
@@ -1073,6 +1119,7 @@ fn layout_tabs_from_value(
             id: tab_id,
             content: Box::new(content),
         });
+        icons.push(icon);
     }
 
     let selected = opt_usize(value, "selected", &context)?.unwrap_or(0);
@@ -1126,16 +1173,22 @@ fn layout_tabs_from_value(
         None => None,
     };
     let compact = opt_bool(value, "compact", &context)?.unwrap_or(false);
+    let chrome: TabChrome = match obj_get(value, "chrome") {
+        Some(v) => decode_value(&context, must_be_dict(&context, v, "chrome")?)?,
+        None => TabChrome::default(),
+    };
 
     Ok(LayoutTabs {
         tab_bar: TabBar {
             id: WidgetId::new(id),
             tabs: items,
+            icons,
             scroll_offset,
             right_segments,
             active_accent,
             show_tab_close,
             compact,
+            chrome,
             ..Default::default()
         },
         entries,
@@ -1164,7 +1217,7 @@ pub mod schema {
 
     use schemars::{JsonSchema, Schema, SchemaGenerator};
 
-    use quadraui::{Color, SectionSize, TabBarSegment, Toolbar};
+    use quadraui::{Color, Icon, SectionSize, TabBarSegment, TabChrome, Toolbar};
 
     /// A `"padding"` value: one number for every side, an `{x, y}` pair,
     /// or per-side numbers.
@@ -1331,6 +1384,16 @@ pub mod schema {
         Vertical,
     }
 
+    /// A split divider's cell-grid line family.
+    #[derive(JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DividerValue {
+        Square,
+        Rounded,
+        Double,
+        Heavy,
+    }
+
     #[derive(JsonSchema)]
     #[serde(rename_all = "snake_case")]
     pub enum ScrollAxisValue {
@@ -1409,6 +1472,8 @@ pub mod schema {
         pub first_min: Option<f32>,
         #[serde(default)]
         pub second_min: Option<f32>,
+        #[serde(default)]
+        pub divider: Option<DividerValue>,
         pub first: Box<LayoutNode>,
         pub second: Box<LayoutNode>,
     }
@@ -1437,6 +1502,8 @@ pub mod schema {
         pub is_dirty: Option<bool>,
         #[serde(default)]
         pub is_preview: Option<bool>,
+        #[serde(default)]
+        pub icon: Option<Icon>,
     }
 
     #[derive(JsonSchema)]
@@ -1457,6 +1524,8 @@ pub mod schema {
         pub active_accent: Option<Color>,
         #[serde(default)]
         pub compact: Option<bool>,
+        #[serde(default)]
+        pub chrome: Option<TabChrome>,
     }
 
     #[derive(JsonSchema)]
@@ -1521,6 +1590,8 @@ pub mod schema {
     pub struct SplitTreeSplitPayload {
         pub orientation: OrientationValue,
         pub ratio: f32,
+        #[serde(default)]
+        pub divider: Option<DividerValue>,
         pub first: Box<SplitTreeNode>,
         pub second: Box<SplitTreeNode>,
     }

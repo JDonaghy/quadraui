@@ -396,8 +396,15 @@ fn paint_axis_labels(
     // than the gutter has its leading characters dropped instead of
     // spilling onto whatever the enclosing panel painted there.
     let bounds_x = layout.bounds.x.round() as u16;
+    // The bottom tick's `sy` sits exactly on the plot area's lower edge
+    // (one row past its last cell row on a continuous/pixel axis), so
+    // clamp every label row into the plot area's own rows — otherwise
+    // the bottom tick's label paints one row below the chart's rect.
+    let pa_top = pa.y.round() as u16;
+    let pa_bottom = (pa.y + pa.height).round() as u16; // exclusive
+    let pa_last_row = pa_bottom.saturating_sub(1).max(pa_top);
     for &(sy, val) in &layout.y_tick_positions {
-        let row = sy.round() as u16;
+        let row = (sy.round() as u16).clamp(pa_top, pa_last_row);
         let label = crate::primitives::chart::format_tick_value(val);
         let gutter_end = px.saturating_sub(1);
         let desired_start = gutter_end.saturating_sub(label.len() as u16);
@@ -927,6 +934,50 @@ mod tests {
                     "cell ({x},{y}) left of area.x={origin_x} was painted"
                 );
             }
+        }
+    }
+
+    /// The bottom y-tick's `val` equals `y_min`, and its screen `sy` lands
+    /// exactly on the plot area's lower edge — one row past the chart's
+    /// own last row on this cell grid. Its label must clamp into the
+    /// chart's rect rather than paint into the row below it, which would
+    /// overwrite whatever a sibling widget placed there (e.g. a status
+    /// bar directly beneath a bottom-edge chart).
+    #[test]
+    fn bottom_y_tick_label_stays_inside_the_chart_rect() {
+        let origin_x = 2u16;
+        let origin_y = 1u16;
+        let area = Rect::new(origin_x, origin_y, 20, 13);
+        let row_below = origin_y + area.height;
+        let mut buf = Buffer::empty(Rect::new(0, 0, origin_x + area.width, row_below + 1));
+        let chart = Chart {
+            id: WidgetId::new("c"),
+            kind: ChartKind::Line,
+            series: vec![Series {
+                label: "CPU".into(),
+                data: vec![10.0, 40.0, 20.0, 80.0, 60.0, 30.0, 90.0],
+                color: None,
+                fill: false,
+            }],
+            x_label: None,
+            y_label: None,
+            y_range: Some((0.0, 100.0)),
+            x_range: None,
+            show_legend: false,
+            y_ticks: Some(2),
+            x_ticks: None,
+            show_grid: true,
+            hovered_point: None,
+            crosshair_x: None,
+        };
+        let _layout = paint_chart(&mut buf, area, &chart, &Theme::default(), None, None);
+
+        for x in 0..buf.area.width {
+            assert_eq!(
+                cell_char(&buf, x, row_below),
+                ' ',
+                "row {row_below}, directly below the chart's rect, was painted at col {x}"
+            );
         }
     }
 

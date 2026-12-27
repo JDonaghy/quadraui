@@ -13,8 +13,8 @@ use super::{TreeTable, TreeTableEvent, TreeTableHit, TreeTableLayout};
 use crate::behaviour::nav::{HorizontalNav, NavOutcome, ScrollbarPress, TreeKey, TreeNavCore};
 use crate::event::Rect;
 use crate::interactive::{
-    EventCx, EventHost, FocusSpec, Interactive, KeyEvent, PointerKind, RoutedEvent, SubTarget,
-    WidgetAction,
+    EventCx, EventHost, FocusIndicator, FocusSpec, Interactive, KeyEvent, PointerKind, RoutedEvent,
+    SubTarget, WidgetAction,
 };
 use crate::primitive::{LayoutCtx, Primitive, Units};
 use crate::primitives::data_table::{
@@ -782,6 +782,33 @@ impl Interactive for TreeTable {
         out
     }
 
+    /// Mirrors [`DataTable`]'s own `focus_ring`: a bordered table keeps
+    /// the default [`FocusIndicator::Bounds`] (its reserved margin
+    /// already carries the ring safely), and an unbordered one narrows
+    /// to the selected row's own bounds — a single cell-grid row
+    /// underlines rather than boxes, so the ring never lands on the
+    /// chevron, the header or the first column.
+    /// [`Self::current_idx`] isn't used here: the ring tracks whatever
+    /// row is actually selected right now, the same plain
+    /// `self.table.selected_idx` [`TreeTableState::sync`] keeps `nav` in
+    /// step with, not the keyboard-cursor row a `Shift`-extend is
+    /// reaching toward.
+    fn focus_ring(&self, layout: &Self::Layout) -> FocusIndicator {
+        if self.table.bordered {
+            return FocusIndicator::Bounds;
+        }
+        self.table
+            .selected_idx
+            .and_then(|idx| {
+                self.table
+                    .sub_regions(&layout.table_layout())
+                    .into_iter()
+                    .find(|(_, sub)| *sub == DataTableSubPart::Row(idx).sub_target())
+            })
+            .map(|(rect, _)| FocusIndicator::At(rect))
+            .unwrap_or(FocusIndicator::Own)
+    }
+
     fn handle(
         &self,
         state: &mut TreeTableState,
@@ -1113,6 +1140,44 @@ mod tests {
             .position(|(_, s)| *s == TreeTableSubPart::Table(DataTableSubPart::Row(0)).sub_target())
             .expect("the branch's row is a sub-region");
         assert!(chevron < row);
+    }
+
+    /// An unbordered tree table (the default) narrows its focus ring to
+    /// the selected row's own bounds, matching [`DataTable`]'s own
+    /// `focus_ring` — the whole-bounds ring would otherwise land on the
+    /// header and the first row's chevron/label.
+    #[test]
+    fn focus_ring_targets_the_selected_row_when_unbordered() {
+        let mut tt = tree_table(4);
+        tt.table.selected_idx = Some(2);
+        let layout = layout_for(&tt, 10.0);
+        let row_rect = tt
+            .sub_regions(&layout)
+            .into_iter()
+            .find(|(_, s)| *s == TreeTableSubPart::Table(DataTableSubPart::Row(2)).sub_target())
+            .expect("row 2 is a sub-region")
+            .0;
+        assert_eq!(tt.focus_ring(&layout), FocusIndicator::At(row_rect));
+    }
+
+    /// Nothing selected: no host ring at all, rather than falling back
+    /// to the whole-bounds ring and overwriting the header.
+    #[test]
+    fn focus_ring_is_own_with_no_selection() {
+        let tt = tree_table(4);
+        let layout = layout_for(&tt, 10.0);
+        assert_eq!(tt.focus_ring(&layout), FocusIndicator::Own);
+    }
+
+    /// `bordered: true` already reserves a margin for the default
+    /// whole-bounds ring, so it is left unnarrowed.
+    #[test]
+    fn focus_ring_keeps_bounds_when_bordered() {
+        let mut tt = tree_table(4);
+        tt.table.bordered = true;
+        tt.table.selected_idx = Some(2);
+        let layout = layout_for(&tt, 10.0);
+        assert_eq!(tt.focus_ring(&layout), FocusIndicator::Bounds);
     }
 
     #[test]

@@ -48,6 +48,9 @@ pub(crate) fn handle_operator_textobj<B: TextBuffer, R: RegisterStore>(
     };
     let pos = engine.primary_pos();
     let Some(object) = textobj::select(buf, ctx, pos, count, around, obj) else {
+        // Vim's own bell-on-failure — read back by a macro replay to abort
+        // (`crate::macros`), the same as a failing motion or search.
+        engine.command_failed = true;
         // `aw`/`aW` always need a neighbouring word to pair with; when that
         // fails (the count asks for more words than exist, or the line is
         // pure whitespace), Vim aborts the operator with no edit, but the
@@ -87,12 +90,11 @@ fn is_multiline_inner_bracket(obj: char, around: bool, range: Range) -> bool {
         && range.end.col == 0
 }
 
-/// The indent [`HostContext::autoindent`] reports for `line` (empty when
-/// there is no autoindent hook), read before any delete so the line it
-/// describes is still intact.
+/// The indent [`HostContext::resolve_autoindent`] reports for `line`
+/// (empty when there is no autoindent hook), read before any delete so
+/// the line it describes is still intact.
 fn indent_of<B: TextBuffer + ?Sized>(buf: &B, ctx: &HostContext, line: usize) -> String {
-    ctx.autoindent
-        .map(|f| f(&buf.line(line).unwrap_or_default()))
+    ctx.resolve_autoindent(&buf.line(line).unwrap_or_default())
         .unwrap_or_default()
 }
 

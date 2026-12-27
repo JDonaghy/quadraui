@@ -1,0 +1,107 @@
+.bottom-panel {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-chrome-bg);
+  border-top: 1px solid var(--color-seam);
+}
+
+.bottom-panel__handle {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 26px;
+  padding: 0 4px 0 var(--space-2);
+}
+
+.bottom-panel__tabs {
+  display: flex;
+  align-items: center;
+  height: 100%;
+  gap: 2px;
+}
+
+.bottom-panel__tab {
+  height: 100%;
+  padding: 0 var(--space-2);
+  border: none;
+  background: transparent;
+  color: var(--color-fg-muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  border-radius: var(--radius-input);
+  transition: background var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.bottom-panel__tab:hover {
+  background: var(--color-hover-bg);
+  color: var(--color-fg);
+}
+
+.bottom-panel__tab--active {
+  color: var(--color-fg);
+  background: var(--color-active-bg);
+}
+
+.bottom-panel__chevron-btn {
+  width: 22px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--color-fg-muted);
+  border-radius: var(--radius-input);
+}
+
+.bottom-panel__chevron-btn:hover {
+  background: var(--color-hover-bg);
+  color: var(--color-fg);
+}
+
+.bottom-panel__chevron {
+  transition: transform var(--duration-fast) var(--ease-standard);
+  transform: rotate(-90deg);
+}
+
+.bottom-panel--open .bottom-panel__chevron {
+  transform: rotate(0deg);
+}
+
+.bottom-panel__body {
+  height: 0;
+  overflow: hidden;
+  transition: height var(--duration-base) var(--ease-standard);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-small);
+  color: var(--color-fg-muted);
+}
+
+.bottom-panel--open .bottom-panel__body {
+  height: 160px;
+}
+
+.bottom-panel__output {
+  height: 100%;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-3);
+}
+
+.bottom-panel__terminal-host {
+  height: 100%;
+  padding: var(--space-2) var(--space-3);
+}
+
+.bottom-panel__line {
+  padding: 2px 0;
+  white-space: nowrap;
+}
+
+.bottom-panel__line::before {
+  content: "› ";
+  color: var(--color-accent);
+}

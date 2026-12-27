@@ -552,6 +552,7 @@ fn purely_visual_parts_are_presentational_not_omitted() {
                 ratio: 0.5,
                 first_min: 4.0,
                 second_min: 4.0,
+                divider: Default::default(),
             }),
         })
         .with_surface(Surface::Widget {

@@ -660,7 +660,17 @@ impl PyAppLogic {
         // Dropped before `backend` is touched again below -- see
         // `RenderCtxScope`'s own doc for why this must happen before, not
         // after, `draw_bands`/`paint_layout` resume using it directly.
-        drop(ctx_scope);
+        // Explicitly reacquiring the GIL for the drop (rather than a bare
+        // `drop(ctx_scope)`) matters because this whole method runs inside
+        // `py.detach` from every real caller (`Self::run`/the pump loops):
+        // without it, `RenderCtxScope::drop`'s `Rc` decrement -- and the one
+        // `CURRENT_RENDER_CTX`'s `Py<RenderCtx>` does right after -- would
+        // run with the GIL released, racing a worker thread's cyclic GC pass
+        // dropping the *other* clone of the same `Rc` (held by a `RenderCtx`
+        // a script's render callback leaked into a reference cycle) under
+        // the GIL at the same instant. See `RenderCtx`'s own `unsafe impl
+        // Send`/`Sync` SAFETY comment for the invariant this upholds.
+        Python::attach(|_| drop(ctx_scope));
         // Replaces this frame's retained draggable/drop-target roles with
         // whatever this decode just recorded (cumulative across every
         // decode this session, per `DecodeDiagnostics::drag_roles`'s own
@@ -1025,7 +1035,35 @@ fn current_ctx(py: Python<'_>) -> Option<Py<RenderCtx>> {
 /// own `&mut dyn Backend` parameter. See the module section's own doc for
 /// the full contract and why `measure_text`/`line_height`/`char_width`
 /// alone need [`Self::backend`]'s liveness guard.
-#[pyclass(module = "quadraui", unsendable)]
+///
+/// Deliberately **not** `#[pyclass(unsendable)]`, unlike `QuiApp` and the
+/// other native-handle pyclasses in this file. A script `render`/`view`
+/// callback runs on whichever thread drives the app (always the one
+/// `QuiApp` is pinned to), the same thread [`RenderCtxScope::enter`]
+/// constructs this on every frame -- a short-lived object, by design, that
+/// a script is never meant to keep past the call that handed it out. But
+/// "never meant to" isn't "never does": a script that stashes it in a
+/// closure, or one that's merely part of a reference cycle another closure
+/// forms (`render.__globals__['render'] is render`, the same shape
+/// `QuiAppActions`' own cross-thread-drop test below works around), keeps
+/// it reachable only through Python's cyclic GC once the render call
+/// returns -- and that collection can run on *any* thread currently
+/// holding the GIL, not necessarily this one. `unsendable`'s own
+/// cross-thread-drop guard treats that as a hard violation and panics,
+/// even though nothing here was ever truly sent across threads: every
+/// access to the `Rc`'s refcount, and every call to
+/// [`Self::with_backend`], happens while CPython holds the GIL -- which
+/// serializes it globally, across every OS thread, the same way a single
+/// `Mutex` would (unlike the raw `Rc<dyn Fn()>` handles
+/// `crate::runtime::UserEventQueue`'s own doc warns against wrapping in a
+/// bare `unsafe impl Send`: those are touched by a native UI toolkit's main
+/// loop, with no GIL or anything else serializing access to them).
+/// [`Self::creation_thread`] closes the one real gap that leaves open --
+/// a script explicitly handing this object to another thread *while the
+/// render call that created it is still running* -- by refusing a live
+/// backend access from any thread but that one, the same
+/// [`StaleRenderCtxError`] a post-render access already raises.
+#[pyclass(module = "quadraui")]
 struct RenderCtx {
     /// `Some` for exactly the duration of the render call that constructed
     /// this -- cleared by [`RenderCtxScope`]'s `Drop` right after the
@@ -1041,19 +1079,53 @@ struct RenderCtx {
     /// [`RenderCtxScope::enter`] derives it from exactly that reference
     /// and nothing but that same scope's `Drop` ever clears it, so no
     /// access through [`Self::with_backend`] ever happens once the
-    /// reference it came from could have gone out of scope.
+    /// reference it came from could have gone out of scope. Dereferenced
+    /// only after [`Self::creation_thread`] confirms the calling thread is
+    /// the one that created it, so the pointer is never read from a thread
+    /// other than the one whose stack frame it still points into.
     backend: Rc<Cell<Option<*mut dyn Backend>>>,
     theme: quadraui::Theme,
     style: quadraui::Style,
     cell_grid: bool,
     scale: f32,
+    /// The thread [`RenderCtxScope::enter`] ran on, i.e. the only thread
+    /// [`Self::backend`]'s pointer is ever valid to dereference from. See
+    /// this struct's own doc for why this guard -- not `unsendable` -- is
+    /// what keeps a live-backend access thread-confined.
+    creation_thread: std::thread::ThreadId,
 }
+
+// SAFETY: the two `!Send` ingredients here are `Rc` (non-atomic refcount)
+// and the raw `*mut dyn Backend` inside it. Both are only ever touched while
+// the calling thread holds the GIL, which serializes every such touch
+// globally across OS threads the same way a single `Mutex` would: CPython
+// requires the GIL for every refcount change and every `tp_dealloc`, and
+// `Self::with_backend` dereferences the pointer only after confirming the
+// calling thread is `Self::creation_thread`. The one place that would
+// otherwise violate "only touched under the GIL" is `RenderCtxScope::drop`
+// -- it drops both this struct's own `Rc` clone and (via
+// `CURRENT_RENDER_CTX`) the other clone the scope installed -- so every
+// caller of `RenderCtxScope::enter` must drop the returned scope inside an
+// explicit `Python::attach`, not a bare `drop`, even when the method it's
+// in otherwise runs with the GIL released (`PyAppLogic::render_in` does
+// this; see its own call site). With that in place, two OS threads never
+// touch the `Rc` at once, and `Sync` holds for the same reason: a `&self`
+// call from two threads can't race because the GIL lets only one of them
+// run at a time.
+unsafe impl Send for RenderCtx {}
+unsafe impl Sync for RenderCtx {}
 
 impl RenderCtx {
     /// Runs `body` against the live backend if [`Self::backend`] is still
-    /// `Some`, else raises [`StaleRenderCtxError`] naming the calling
-    /// method (`what`).
+    /// `Some` *and* the calling thread is [`Self::creation_thread`], else
+    /// raises [`StaleRenderCtxError`] naming the calling method (`what`).
     fn with_backend<T>(&self, what: &str, body: impl FnOnce(&dyn Backend) -> T) -> PyResult<T> {
+        if std::thread::current().id() != self.creation_thread {
+            return Err(StaleRenderCtxError::new_err(format!(
+                "{what}: this RenderCtx can only be used on the thread that received it from \
+                 the render call that created it"
+            )));
+        }
         match self.backend.get() {
             // SAFETY: see `Self::backend`'s own doc.
             Some(ptr) => Ok(body(unsafe { &*ptr })),
@@ -1120,6 +1192,13 @@ impl RenderCtx {
     /// `{"r":.., "g":.., "b":.., "a":..}` dict, or `None` if `name` isn't a
     /// real field. A snapshot, like [`Self::cell_grid`] -- reads the same
     /// value all frame no matter how many times it's called.
+    ///
+    /// This is how a descriptor whose colour fields are literal `Color`
+    /// values -- e.g. [`quadraui::StatusBarSegment`]'s `fg`/`bg` -- follows
+    /// the active theme from Python: resolve the field it wants (say
+    /// `theme_token("foreground")`) into that dict and assign it straight
+    /// to `fg`/`bg` inside the `view`/`status_bar_view` callback that
+    /// builds the bar, which reruns every frame with a fresh `RenderCtx`.
     fn theme_token(&self, py: Python<'_>, name: &str) -> PyResult<Option<Py<PyAny>>> {
         match quadraui_binding_core::theme_token(&self.theme, name) {
             Some(value) => pythonize::pythonize(py, &value)
@@ -1183,6 +1262,7 @@ impl RenderCtxScope {
             style,
             cell_grid,
             scale,
+            creation_thread: std::thread::current().id(),
         };
         let ctx = Py::new(py, ctx)?;
         let previous = CURRENT_RENDER_CTX.with(|cell| cell.borrow_mut().replace(ctx));
@@ -2932,6 +3012,35 @@ impl QuiAppWaker {
         self.post_after(delay_ms, py.None());
     }
 
+    /// Deferred counterpart to the module-level [`icon_for_path`]
+    /// function: runs the same blocking by-type-icon lookup on a spawned
+    /// background thread and delivers the result as a `{"User": value}`
+    /// event once it completes, instead of returning it. `value` is the
+    /// dict `{"path": path, "bytes": <PNG bytes or None>}` -- `None`
+    /// covers both "no icon available" ([`icon_for_path`]'s own
+    /// `Option`-shaped result) and a lookup that raised, since there is
+    /// no synchronous call site left to propagate an exception to by the
+    /// time this fires; the same posture [`fire_wake_notify`]'s own doc
+    /// already takes for a background delivery with nowhere to send an
+    /// error. Exists because the sync lookup this wraps can still block
+    /// its caller for a couple of seconds on some paths (see
+    /// `quadraui::platform::file_icons`'s own doc for which, and why that
+    /// bound can't be made zero), which a caller on its own UI thread
+    /// must never pay even once -- the same "spawn, don't block" shape
+    /// [`Self::post_after`] already has for a timer. Returns immediately;
+    /// does not block the calling thread. Safe to call before the owning
+    /// `QuiApp` has run a single step, same as `post`/`post_after`.
+    fn request_icon(&self, path: String, size_px: u32) {
+        self.request_image(path, size_px, false);
+    }
+
+    /// Deferred counterpart to the module-level [`thumbnail_for_path`]
+    /// function -- same shape, same delivery and error posture, as
+    /// [`Self::request_icon`].
+    fn request_thumbnail(&self, path: String, size_px: u32) {
+        self.request_image(path, size_px, true);
+    }
+
     /// Fires whatever callback `QuiApp.arm_wake_notify` has registered (if
     /// any), same as `post`/`wake`/`post_after`/`wake_after` each do as a
     /// side effect — but, unlike every one of those, queues no `{"User":
@@ -2946,6 +3055,42 @@ impl QuiAppWaker {
     /// no-op if nothing is armed.
     fn notify(&self) {
         fire_wake_notify(&self.1);
+    }
+}
+
+impl QuiAppWaker {
+    /// Shared body of [`Self::request_icon`]/[`Self::request_thumbnail`]:
+    /// spawns the thread, runs the blocking lookup with no GIL held (the
+    /// lookup itself is a plain Rust/shell-out call, same as the
+    /// module-level `icon_for_path`/`thumbnail_for_path` functions it
+    /// wraps), then re-acquires the GIL only to build the result payload
+    /// and post it.
+    fn request_image(&self, path: String, size_px: u32, thumbnail: bool) {
+        let shared = Arc::clone(&self.0);
+        let notify = Arc::clone(&self.1);
+        thread::spawn(move || {
+            let result = if thumbnail {
+                quadraui_binding_core::thumbnail_for_path(&path, size_px)
+            } else {
+                quadraui_binding_core::icon_for_path(&path, size_px)
+            };
+            let bytes = result.unwrap_or(None);
+            Python::attach(|py| {
+                let payload = PyDict::new(py);
+                let set = payload
+                    .set_item("path", &path)
+                    .and_then(|()| payload.set_item("bytes", bytes));
+                if set.is_err() {
+                    // No synchronous call site left to raise into -- see
+                    // `Self::request_icon`'s own doc for why this
+                    // degrades to "nothing available" instead.
+                    return;
+                }
+                let waker = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                waker(UserPayload::new(payload.into_any().unbind()));
+            });
+            fire_wake_notify(&notify);
+        });
     }
 }
 
@@ -4428,9 +4573,8 @@ impl QuiApp {
     /// first instance with no window and no event, not GTK's usual "bring
     /// the existing window forward" behaviour. `MacRunner` has no
     /// `gio::Application`-style id or single-instance concept, and no
-    /// equivalent of GTK's `icon_name` — its `RunConfig::app_icon` takes a
-    /// `quadraui` `ImageSource`, not an icon-theme name a string could be
-    /// forwarded to — so on the `macos` feature (with `gtk` not also
+    /// equivalent of GTK's `icon_name` — its icon comes from `icon` (see
+    /// below) — so on the `macos` feature (with `gtk` not also
     /// enabled) `app_id`, `icon_name` and `single_instance` are accepted but
     /// silently ignored. `WinRunner` is in the same position as
     /// `MacRunner` here, for a different reason: `RunConfig::single_instance`
@@ -4480,6 +4624,33 @@ impl QuiApp {
     /// `windows::core::Error` message it carries, since there is no more
     /// specific exception this binding can distinguish it into up front the
     /// way the `gtk`/`macos` preflight checks above can.
+    ///
+    /// `icon` is the app's own icon as an [`ImageSource`] dict — the same
+    /// shape `set_tray_icon` takes: `{"Bytes": png_bytes}` or
+    /// `{"Path": "/path/to/icon.png"}` (PNG, JPEG or SVG). On `macos` it
+    /// becomes the application icon (`macos::RunConfig::with_app_icon`:
+    /// Dock, Cmd-Tab); on `win` the window icon
+    /// (`win::RunConfig::with_app_icon`: taskbar, Alt-Tab, title bar); on
+    /// `gtk` the window icon (`gtk::RunConfig::with_window_icon`), taking
+    /// precedence over `icon_name`. Without it a pip-installed app shows
+    /// the Python interpreter's icon on macOS and Windows. A dict that is
+    /// not an `ImageSource` raises `InvalidDescriptorError` before any
+    /// window opens; an image the backend can't decode leaves the default
+    /// icon in place.
+    ///
+    /// On GTK the window icon is not what a GNOME Shell or KDE dock and
+    /// taskbar show. They match the window's `app_id` (the Wayland app id,
+    /// X11 `WM_CLASS`) to an installed desktop entry named
+    /// `<app_id>.desktop` — e.g. `~/.local/share/applications/
+    /// org.example.MyApp.desktop` for `app_id="org.example.MyApp"` — and
+    /// show its `Icon=` key, which names an icon installed in a theme
+    /// (`~/.local/share/icons/hicolor/256x256/apps/org.example.MyApp.png`
+    /// for `Icon=org.example.MyApp`). That entry needs at least `[Desktop
+    /// Entry]`, `Type=Application`, `Name=`, `Exec=` and `Icon=`; adding
+    /// `StartupWMClass=<app_id>` helps X11 docks that match on
+    /// `WM_CLASS`. With no matching entry the dock shows a generic icon,
+    /// whatever `icon`/`icon_name` say. `icon_name` names such a themed
+    /// icon directly for the window.
     ///
     /// `width` and `height` set the window's starting size in DIPs on GTK
     /// (`gtk::RunConfig::with_initial_size`) and on Windows
@@ -4601,7 +4772,8 @@ impl QuiApp {
         single_instance=false,
         client_side_titlebar=false,
         width=None,
-        height=None
+        height=None,
+        icon=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn run_native(
@@ -4614,7 +4786,18 @@ impl QuiApp {
         client_side_titlebar: bool,
         width: Option<u32>,
         height: Option<u32>,
+        icon: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        // Decoded before anything else so a malformed `icon` raises the
+        // same way on every backend, display or not.
+        let icon: Option<ImageSource> = icon
+            .filter(|icon| !icon.is_none())
+            .map(|icon| {
+                pythonize::depythonize(icon).map_err(|err| {
+                    InvalidDescriptorError::new_err(format!("run_native: invalid icon: {err}"))
+                })
+            })
+            .transpose()?;
         // Only the macOS runner has an initial-size option so far.
         #[cfg(not(feature = "macos"))]
         let _ = (width, height);
@@ -4669,6 +4852,9 @@ impl QuiApp {
                 );
                 if let Some(icon_name) = icon_name {
                     config = config.with_icon_name(icon_name);
+                }
+                if let Some(icon) = icon {
+                    config = config.with_window_icon(icon);
                 }
                 config = config.with_single_instance(single_instance);
                 // Both dimensions or neither: a lone `width`/`height` has
@@ -4753,10 +4939,9 @@ impl QuiApp {
             {
                 // `app_id`/`icon_name`/`single_instance` have no macOS
                 // analog; accepted for signature parity with the `gtk`
-                // build and silently ignored here. `width`/`height` are
-                // accepted and ignored too: `macos::RunConfig` has no
-                // initial-size setting.
-                let _ = (&app_id, &icon_name, single_instance, width, height);
+                // build and silently ignored here. `icon` is the
+                // application icon (Dock, Cmd-Tab) instead.
+                let _ = (&app_id, &icon_name, single_instance);
 
                 // `MacBootstrap`/`MacRunner::new_with` call
                 // `MainThreadMarker::new().expect(...)`, which panics off
@@ -4784,11 +4969,14 @@ impl QuiApp {
                 // outside `MacRunner` can reach it again once this call
                 // returns.
                 let captured_waker = app_logic.logic().captured_waker.clone();
-                let config = quadraui::macos::RunConfig::new(
+                let mut config = quadraui::macos::RunConfig::new(
                     title.unwrap_or(quadraui::macos::RunConfig::default().title),
                 )
                 .with_client_side_titlebar(client_side_titlebar)
                 .with_initial_size(width.unwrap_or(0), height.unwrap_or(0));
+                if let Some(icon) = icon {
+                    config = config.with_app_icon(icon);
+                }
                 // Built before `py.detach` below (not inside its closure)
                 // specifically so this call can read `captured_waker` back
                 // and swap it onto `app.current_waker` for the pump loop's
@@ -4887,6 +5075,7 @@ impl QuiApp {
                     &title,
                     width,
                     height,
+                    &icon,
                 );
                 Err(InternalError::new_err(
                     "run_native with the `macos` feature requires building for a \
@@ -4901,11 +5090,11 @@ impl QuiApp {
                 not(feature = "macos")
             ))]
             {
-                // `app_id`/`icon_name` have no Windows analog
-                // (`RunConfig::with_app_icon` takes an `ImageSource`, not an
-                // icon-theme name, and Windows has no GTK-style
-                // application-id concept); accepted for signature parity
-                // with the `gtk` build and silently ignored here.
+                // `app_id`/`icon_name` have no Windows analog (Windows has
+                // no GTK-style application id or icon theme); accepted for
+                // signature parity with the `gtk` build and silently
+                // ignored here. `icon` is the window icon (taskbar,
+                // Alt-Tab, title bar) instead.
                 // `single_instance` is accepted and ignored too:
                 // `RunConfig::single_instance` is only ever consumed by
                 // `win::run::run` (the mutex guard and `WM_COPYDATA`
@@ -4937,6 +5126,9 @@ impl QuiApp {
                 // — mirrors the `gtk` arm's identical pairing above.
                 if let (Some(width), Some(height)) = (width, height) {
                     config = config.with_initial_size(width, height);
+                }
+                if let Some(icon) = icon {
+                    config = config.with_app_icon(icon);
                 }
                 // SAFETY: `new_with`/`pump` require constructing and
                 // stepping the runner on the same OS thread for its whole
@@ -5041,6 +5233,7 @@ impl QuiApp {
                     &title,
                     width,
                     height,
+                    &icon,
                 );
                 Err(InternalError::new_err(
                     "run_native with the `win` feature requires building for a \
@@ -8482,6 +8675,234 @@ def render():
             assert!(
                 err.is_instance_of::<StaleRenderCtxError>(py),
                 "wrong exception type: {err}"
+            );
+        });
+    }
+
+    /// A `RenderCtx` whose backend is still live (the render call that
+    /// handed it out hasn't returned yet) raises the same
+    /// `StaleRenderCtxError` -- not a dangling-pointer dereference -- if a
+    /// script hands it to another thread and calls `measure_text` on it
+    /// from there before that render call returns. `RenderCtx` not being
+    /// `unsendable` anymore (see its own doc) makes the attempt itself
+    /// legal; `with_backend`'s own `creation_thread` check is what keeps
+    /// the live pointer read thread-confined regardless.
+    #[test]
+    fn render_ctx_live_access_from_another_thread_raises_instead_of_reading_the_pointer() {
+        use pyo3::types::PyCFunction;
+
+        Python::attach(|py| {
+            let mut app =
+                QuiApp::new(40, 20, None, None, false, None, None).expect("valid dimensions");
+            let locals = PyDict::new(py);
+            bind_current_ctx(py, &locals);
+            locals
+                .set_item(
+                    "run_on_another_thread",
+                    PyCFunction::new_closure(
+                        py,
+                        None,
+                        None,
+                        |args, _kwargs| -> PyResult<Py<PyAny>> {
+                            let py = args.py();
+                            let callable: Py<PyAny> = args.get_item(0)?.unbind();
+                            Ok(run_py_callable_on_a_new_os_thread(py, callable))
+                        },
+                    )
+                    .expect("build run_on_another_thread closure"),
+                )
+                .expect("set run_on_another_thread");
+            py.run(
+                c"
+captured = {}
+def render():
+    ctx = current_ctx()
+    captured['result'] = run_on_another_thread(lambda: ctx.measure_text('abc'))
+    return {}
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("python source must execute");
+            let render_fn: Py<PyAny> = locals
+                .get_item("render")
+                .expect("dict lookup")
+                .expect("render must be defined")
+                .unbind();
+            app.set_render(render_fn);
+            app.screen().expect("render must not raise");
+
+            let result = locals
+                .get_item("captured")
+                .expect("dict lookup")
+                .expect("captured must be defined")
+                .get_item("result")
+                .expect("result must have been recorded");
+            let message: String = result
+                .extract()
+                .expect("run_on_another_thread records the exception's str() on failure");
+            assert!(
+                message.contains("can only be used on the thread that received it"),
+                "wrong message: {message}"
+            );
+        });
+    }
+
+    /// Calls the no-argument `callable` on a brand-new OS thread, under its
+    /// own freshly attached GIL, and joins it before returning -- the
+    /// `render_ctx_live_access_from_another_thread_raises_instead_of_
+    /// reading_the_pointer` test's way of handing a *live* `RenderCtx` to
+    /// another thread without the render call that owns it ever returning
+    /// in between. Returns the call's result on success, or the raised
+    /// exception's `str()` on failure -- there is no live `Python<'_>`
+    /// token in the calling thread's frame to re-raise through once the
+    /// callable has run on a different one.
+    ///
+    /// `py.detach` releases this thread's own GIL hold for the span of the
+    /// join: without it, the calling thread (still inside the render call
+    /// that is itself holding the GIL) would block forever waiting for the
+    /// spawned thread, which in turn blocks forever on `Python::attach`
+    /// waiting for a GIL the calling thread never releases.
+    ///
+    /// A plain Rust function, not `#[pyfunction]` -- the test above wraps
+    /// it in a `PyCFunction` closure itself, so this stays out of the wire
+    /// stub generator's module-level function scan instead of showing up
+    /// as public API for a helper that exists only for this test.
+    fn run_py_callable_on_a_new_os_thread(py: Python<'_>, callable: Py<PyAny>) -> Py<PyAny> {
+        let handle = thread::spawn(move || {
+            Python::attach(|py| match callable.call0(py) {
+                Ok(value) => value,
+                Err(err) => err.to_string().into_pyobject(py).unwrap().unbind().into(),
+            })
+        });
+        py.detach(|| handle.join())
+            .expect("spawned thread must not panic")
+    }
+
+    /// A `RenderCtx` trapped in a Python reference cycle (closing over it
+    /// via a nested function the way `handler_queues_show_overlay_via_
+    /// actions_handle_without_reentrant_borrow` above traps a
+    /// `QuiAppActions`) only becomes unreachable once Python's cyclic GC
+    /// breaks that cycle, which can run on any thread holding the GIL --
+    /// exactly the scenario `RenderCtx`'s own doc describes, and exactly
+    /// what a background thread calling into `quadraui` while a live app's
+    /// render loop runs on another thread can trigger incidentally.
+    /// Collecting it from a different OS thread than the one that created
+    /// it must raise no unraisable `RenderCtx` exception of its own (see
+    /// the final assertion for why the check is scoped to `RenderCtx`
+    /// rather than "nothing unraisable at all").
+    #[test]
+    fn render_ctx_trapped_in_a_cycle_survives_cross_thread_gc() {
+        use pyo3::types::PyCFunction;
+
+        // `sys.unraisablehook` is interpreter-global, not thread-local, and
+        // this test binary runs every `#[test]` in the same process --
+        // restoring the hook this installs once the test is done (even if
+        // an assertion below panics) keeps it from leaking into whichever
+        // other test's `gc.collect()` happens to run concurrently.
+        struct RestoreHook(Py<PyAny>);
+        impl Drop for RestoreHook {
+            fn drop(&mut self) {
+                Python::attach(|py| {
+                    let _ = py
+                        .import("sys")
+                        .and_then(|sys| sys.setattr("unraisablehook", self.0.clone_ref(py)));
+                });
+            }
+        }
+
+        let (unraisable, _restore_hook): (Py<PyList>, RestoreHook) = Python::attach(|py| {
+            let sys = py.import("sys").expect("import sys");
+            let previous_hook: Py<PyAny> = sys
+                .getattr("unraisablehook")
+                .expect("read sys.unraisablehook")
+                .unbind();
+
+            let unraisable = PyList::empty(py);
+            sys.setattr(
+                "unraisablehook",
+                PyCFunction::new_closure(py, None, None, {
+                    let unraisable = unraisable.clone().unbind();
+                    move |args, _kwargs| -> PyResult<()> {
+                        let py = args.py();
+                        unraisable.bind(py).append(args.get_item(0)?.str()?)?;
+                        Ok(())
+                    }
+                })
+                .expect("build unraisablehook closure"),
+            )
+            .expect("install sys.unraisablehook");
+
+            let mut app =
+                QuiApp::new(40, 20, None, None, false, None, None).expect("valid dimensions");
+            let locals = PyDict::new(py);
+            bind_current_ctx(py, &locals);
+            // `render`'s own `__globals__` is `locals`, and `locals["render"]`
+            // is `render` -- a reference cycle, same shape as the
+            // `QuiAppActions` test above. `render` also closes over `ctx`
+            // via the nested `grab` function, so the cycle keeps `ctx` alive
+            // past this call too.
+            py.run(
+                c"
+def render():
+    ctx = current_ctx()
+    def grab():
+        return ctx
+    render.grabber = grab
+    return {}
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("python source must execute");
+            let render_fn: Py<PyAny> = locals
+                .get_item("render")
+                .expect("dict lookup")
+                .expect("render must be defined")
+                .unbind();
+            app.set_render(render_fn);
+            app.screen().expect("render must not raise");
+            drop(app);
+            drop(locals);
+            (unraisable.unbind(), RestoreHook(previous_hook))
+        });
+
+        // Nothing outside the `Python::attach` call above holds `render`/
+        // `locals` anymore, so the cycle is unreachable, but only Python's
+        // cyclic GC (not refcounting) can actually break it. Collect
+        // explicitly on a different OS thread -- the exact shape of the
+        // reported bug -- and confirm it raises nothing unraisable.
+        thread::spawn(|| {
+            Python::attach(|py| {
+                py.import("gc")
+                    .and_then(|gc| gc.call_method0("collect"))
+                    .expect("gc.collect must not raise");
+            });
+        })
+        .join()
+        .expect("background thread must not panic");
+
+        Python::attach(|py| {
+            let unraisable = unraisable.bind(py);
+            // Filtered to this test's own `RenderCtx`, not asserted empty
+            // outright: `sys.unraisablehook` is interpreter-global, and
+            // cargo runs every `#[test]` in this module as parallel OS
+            // threads sharing one interpreter, so another test's own
+            // unrelated `gc.collect()` (e.g. `QuiAppActions`' own
+            // cross-thread-drop test above) can run while this hook is
+            // installed and land its own, unrelated entry here too --
+            // harmless to that other test (which never reads this hook's
+            // output either way), but not something this assertion should
+            // fail on.
+            let render_ctx_entries: Vec<String> = unraisable
+                .iter()
+                .filter_map(|entry| entry.str().ok().map(|s| s.to_string()))
+                .filter(|entry| entry.contains("RenderCtx"))
+                .collect();
+            assert!(
+                render_ctx_entries.is_empty(),
+                "gc.collect on another thread reported an unraisable RenderCtx exception: \
+                 {render_ctx_entries:?}"
             );
         });
     }

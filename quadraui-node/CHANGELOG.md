@@ -16,6 +16,27 @@ fragment step for this package (that mechanism, and
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-26
+### Added
+
+- `@quadraui/node/app`: `Text`/`TextDisplay` take `padding` (a number, `{ x, y }` or per-edge, in the same portable pixels as `Column`'s) and `valign` (`"Top"`/`"Center"`/`"Bottom"`, typed `TextVAlign`) to inset a label and centre it in a taller slot without space characters; `ComboBox` takes `paddingX` to inset its value from the field edge (#3838).
+- `Button` takes `height` (fixed pixel height, independent of a taller `Row`'s cross-axis slot), `valign` (`"Top"`/`"Center"`/`"Bottom"`) and `padding`, so an icon-only button stays a compact pill centred in a taller row instead of stretching to the row's own height (#3839).
+- `List` and `Tree` take a `window`/`onRowsRequested` option, the same virtualised-collection protocol `Table`/`TreeTable` already follow: `items`/`rows` is the loaded slice `start..` of `total` real items, and the widget asks for more through `onRowsRequested(start, count)` once the loaded slice no longer covers the scroll position (#3670).
+- `TreeTable`'s `nodes` can window a single branch's own `children` too: a node's `children_window` (`{ start, total }`) says `children` is the loaded slice `start..` of `total` real children, and the widget asks for more of that one branch through `onChildrenWindowRequested(id, start, count)` -- so a grouped layout's one expanded section with thousands of rows costs no more to send or flatten than the loaded slice itself, instead of every descendant crossing into the wire payload on every frame (#3822).
+- `@quadraui/node/testing`: `Harness.clickAt(x, y, { button, clicks, modifiers })` clicks a cell with any mouse button, as a single or double click, and `clickText` takes the same options. New wrappers: `rightClickAt`, `middleClickAt`, `doubleClickAt`, `rightClickText` and `doubleClickText`. A double-click is sent the way a backend reports one: a press and release, then a `DoubleClick` and its release (#3704).
+- `Harness.resize(width, height)` and `App.resize(width, height)` resize the headless cell grid and reflow, so a live-resize layout is testable black-box through the documented API instead of booting a fresh app per size (#3705).
+
+- `npm run build:native`/`npm run build:native:debug`: builds the addon with this platform's own native-window feature (`macos` on macOS, `win` on Windows) instead of the headless/TUI-only addon `npm run build`/`build:debug` produce by default. Anything after `--` is forwarded to `napi build`, e.g. `npm run build:native -- --features gtk-ext` on Linux once `libgtk-4-dev` is installed (#3747).
+- `RunHandle` (returned by `run()`, `App.runTui`, `App.runNative`) now carries `done: Promise<void>`, resolving once the run loop has stopped -- whether by `stop()` or by `step()` reporting the app already exited -- so a timer, poll loop or server an app owns can `await handle.done` to clean up instead of having to `unref()` every such handle up front (#3748).
+
+- `Tabs()` forwards `scrollOffset`, `focusedIndex`, `chrome` and `showTabClose` onto the `"tabs"` layout wire node, which now accepts a `"chrome"` key (decoded into `TabBar::chrome`, the same slot a standalone `tab_bar` leaf fills) -- an app no longer has to drop to a raw `tab_bar` leaf to request an active-tab frame, a keyboard-focus ring or a scroll position on a `Tabs` strip (#3680).
+
+### Fixed
+
+- A context menu dismissed by an outside click now reports only `ContextMenuDismissed`, matching Escape -- it no longer also emits a stray `{ Palette: ["qui-context-menu", "Closed"] }`, which reached apps that use a real palette with its own id (#3694).
+- `Column`/`Row` accept `null`/`undefined` items again, matching `Renderable`'s documented type: `Column([cond ? Text("x") : null])` no longer throws `TypeMismatchError: children[0] must be an object` -- the two constructors now drop a walked array's `null`/`undefined` slots before building the wire instead of forwarding them as-is (#3674).
+- `startNative`'s `NoNativeBackendError` on a from-source build with no native feature now names the exact feature and command to fix it on macOS/Windows (`npm run build:native`, or `--features macos`/`--features win` directly) instead of a generic "built with the gtk, macos, or win feature" message (#3747).
+
 ## [0.24.0] - 2026-12-23
 ### Added
 

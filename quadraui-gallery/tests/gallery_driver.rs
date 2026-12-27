@@ -368,16 +368,26 @@ fn clicking_a_demo_widget_appends_to_the_event_log() {
         "ToastDemo seeds a Welcome toast:\n{before}"
     );
 
-    // The seeded "Welcome" toast's title row paints as `"Welcome × "` —
+    // The seeded "Welcome" toast's title row ends in its dismiss `×`; the
+    // box may be wider than the title (it grows to fit the body), so the
+    // glyph is the first `×` to the right of the title on that same row.
     // `×` alone would also match the demo's own decorative hint text
-    // ("click ×=dismiss") higher up the screen, so anchor on the whole
-    // span and click its *last* cell (the real glyph), not `find("×")`'s
-    // first match.
-    let span = driver
-        .find_bounds("Welcome \u{d7}")
-        .unwrap_or_else(|| panic!("toast title + dismiss glyph should paint together:\n{before}"));
-    let dismiss_x = span.x + span.width - 0.5;
-    let dismiss_y = span.y + span.height / 2.0;
+    // ("click ×=dismiss") higher up the screen, so anchor on the title row
+    // rather than `find("×")`'s first match.
+    let title = driver
+        .find_bounds("Welcome")
+        .unwrap_or_else(|| panic!("toast title should paint:\n{before}"));
+    let title_end = (title.x + title.width) as usize;
+    let dismiss_col = driver
+        .styled_row(title.y as u16)
+        .iter()
+        .enumerate()
+        .skip(title_end)
+        .find(|(_, (ch, _))| *ch == '\u{d7}')
+        .map(|(x, _)| x)
+        .unwrap_or_else(|| panic!("toast title row should end in a dismiss glyph:\n{before}"));
+    let dismiss_x = dismiss_col as f32 + 0.5;
+    let dismiss_y = title.y + title.height / 2.0;
     driver.click(dismiss_x, dismiss_y);
 
     let after = driver.screen();

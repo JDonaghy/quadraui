@@ -562,7 +562,7 @@ def test_save_commits_every_changed_settings_field_and_cancel_discards_them(db, 
     # Only the draft has moved until Save.
     assert db.settings.row_limit == 100
 
-    h.find(id="db:settings:save").click()
+    h.click_text("Save", nth=1)  # the dialog's own button; the toolbar's Save paints first
     assert db.pane is None
     assert db.settings.row_limit == 500
     assert db.settings.conn_string_template == "mysql://edited"
@@ -571,14 +571,14 @@ def test_save_commits_every_changed_settings_field_and_cancel_discards_them(db, 
     click_settings_gear(h)
     h.dispatch({"Form": [form, {"DropdownChanged": {"id": "db:settings:row-limit", "selected_idx": 0}}]})
     assert db.settings_draft.row_limit == 50
-    h.find(id="db:settings:cancel").click()
+    h.click_text("Cancel")
     assert db.pane is None
     assert db.settings.row_limit == 500, "Cancel must not commit the draft"
 
 
 def test_saving_settings_shows_a_toast(h):
     click_settings_gear(h)
-    h.find(id="db:settings:save").click()
+    h.click_text("Save", nth=1)  # the dialog's own button; the toolbar's Save paints first
     h.assert_text("Settings saved")
 
 
@@ -647,18 +647,22 @@ def test_export_walks_format_destination_progress_and_ends_in_a_completion_toast
     assert db.export.format_idx == 1
     assert db.export.include_headers is False
 
-    h.find(id="db:export:next").click()
+    h.click_text("[ Next ]")
     assert db.export.step == "Destination"
     h.assert_text("users.json")
 
-    # "Export" also appears in the pane's title and summary line, so the
-    # button's own bracket glyphs pick it out.
-    h.click_text("[ Export ]")
+    # The toolbar's Export button paints first, so the dialog's is the second.
+    h.click_text("[ Export ]", nth=1)
     assert db.export.step == "Progress"
+    assert db.export.progress_pct == 0
+    h.assert_text("Exporting... 0%")
+    h.tick(3)
+    assert 0 < db.export.progress_pct < 100
+    h.tick(10)
     assert db.export.progress_pct == 100
     h.assert_text("Exporting... 100%")
 
-    h.find(id="db:export:finish").click()
+    h.click_text("[ Done ]")
     assert db.pane is None
     h.assert_text("Exported 3 rows to users.json")
 
@@ -667,8 +671,8 @@ def test_back_on_the_destination_step_keeps_the_format_choice(db, h):
     h.click_text("Query")
     h.click_text("Export Results...")
     h.dispatch({"Form": ["db:export:form", {"DropdownChanged": {"id": "db:export:format", "selected_idx": 2}}]})
-    h.find(id="db:export:next").click()
-    h.find(id="db:export:back").click()
+    h.click_text("[ Next ]")
+    h.click_text("[ Back ]")
     assert db.export.step == "Format"
     assert db.export.format_idx == 2
 
@@ -676,14 +680,14 @@ def test_back_on_the_destination_step_keeps_the_format_choice(db, h):
 def test_cancel_on_the_format_step_closes_the_wizard_without_exporting(db, h):
     h.click_text("Query")
     h.click_text("Export Results...")
-    h.find(id="db:export:cancel").click()
+    h.click_text("[ Cancel ]")
     assert db.pane is None
     assert db.message == "export cancelled"
 
 
 def test_the_destination_is_typed_into_a_text_field_and_shows_in_the_preview(db, h):
     toolbar_button(h, "Export").click()
-    h.find(id="db:export:next").click()
+    h.click_text("[ Next ]")
     h.focus("db:export:destination")
     h.type("/out")
     assert db.export.destination == "~/Downloads/out"
@@ -754,10 +758,15 @@ def test_run_benchmark_appends_a_run_and_caps_the_history_at_ten(db, h):
     db.open_pane("performance")
     h.refresh()
     h.find(id="db:perf-run").click()
+    assert len(db.perf_runs) == 8
+    assert db.benchmark_running
+    h.tick(12)
     assert len(db.perf_runs) == 9
+    assert not db.benchmark_running
     h.assert_text("9 runs")
-    h.find(id="db:perf-run").click()
-    h.find(id="db:perf-run").click()
+    for _ in range(2):
+        h.find(id="db:perf-run").click()
+        h.tick(12)
     assert len(db.perf_runs) == 10
     assert (db.perf_runs[0].id, db.perf_runs[-1].id) == (2, 11)
 
@@ -1008,6 +1017,10 @@ def test_a_chat_message_gets_a_canned_reply_and_its_chip_loads_a_query(db, h):
     h.focus("db:ai-chat")
     h.type("why is this slow")
     h.press("Enter")
+    assert db.ai_chat.fields["transcript"][-1]["text"]["spans"][0]["text"] == "why is this slow"
+    assert db.ai_chat.fields["busy"]
+    h.tick(12)
+    assert not db.ai_chat.fields["busy"]
     assert db.ai_chat.fields["transcript"][-2]["text"]["spans"][0]["text"] == "why is this slow"
     h.assert_text("Try one of these")
     assert [c.label for c in db.ai_chips] == ["CREATE INDEX idx_orders_user_id", "EXPLAIN ANALYZE SELECT ..."]
@@ -1026,3 +1039,44 @@ def test_the_palette_offers_toggle_ai_assistant_before_open_terminal(db):
     labels = [label for label, _ in db.palette_actions()]
     assert labels.index("Toggle AI Assistant") == labels.index("Export results...") + 1
     assert labels.index("Open Terminal") == labels.index("Toggle AI Assistant") + 1
+
+
+# --- time, line numbers and the folder picker ------------------------------------
+
+
+def test_a_toast_dismisses_itself_after_a_few_seconds(db, h):
+    db.push_toast("Settings saved", "Success")
+    h.tick(1)
+    h.assert_text("Settings saved")
+    h.tick(10)
+    h.assert_text("Settings saved")
+    h.tick(40)
+    h.assert_not_text("Settings saved")
+
+
+def test_a_newer_toast_is_not_dismissed_by_an_older_ones_timer(db, h):
+    db.push_toast("first", "Info")
+    h.tick(30)
+    db.push_toast("second", "Info")
+    h.tick(15)
+    h.assert_text("second")
+    h.tick(40)
+    h.assert_not_text("second")
+
+
+def test_the_line_numbers_setting_shows_and_hides_the_editor_gutter(db, h):
+    db.doc.set_text("SELECT 1;")
+    h.refresh()
+    assert db.doc.get_line_numbers()
+    db.settings.line_numbers = False
+    h.refresh()
+    assert not db.doc.get_line_numbers()
+
+
+def test_browse_puts_the_chosen_folder_in_the_export_destination(db, h):
+    h.click_text("Query")
+    h.click_text("Export Results...")
+    h.click_text("[ Next ]")
+    db.app.show_folder_dialog = lambda title=None, initial_dir=None, *, on_result=None: on_result("/tmp/out")
+    h.click_text("[ Browse... ]")
+    assert db.export.destination == "/tmp/out"

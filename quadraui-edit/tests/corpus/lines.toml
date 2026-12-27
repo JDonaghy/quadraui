@@ -203,9 +203,7 @@ label = "lines:ctrl+] indents every touched line with spaces by default"
 # with the newly inserted indent — this avoids a whole-line selection
 # "walking" further right on every repeated Tab/Ctrl+]. The end of the
 # selection, which starts past the first non-blank column on its own
-# line, shifts normally. `EditEngine::handle_key`'s `Ctrl+]` currently
-# shifts every selection endpoint on an affected line uniformly — see
-# KNOWN_DEVIATIONS.
+# line, shifts normally.
 lines = ["a", "b"]
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 1 } }]
 keys = "<C-]>"

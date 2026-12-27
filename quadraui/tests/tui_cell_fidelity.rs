@@ -117,9 +117,11 @@ fn tab_bar_keeps_a_scroll_offset_that_already_shows_the_active_tab() {
     let bar = tab_bar(&labels, 2, 1, TabChrome::default());
     let d = driver(16, 2, Rect::new(0.0, 0.0, 16.0, 1.0), bar);
 
+    // The strip overflows, so its first column is the scroll-left chevron
+    // and the tabs start right after it.
     let strip = row(&d, 0);
     assert!(
-        strip.starts_with(" b "),
+        strip.starts_with("‹ b "),
         "a stored offset that shows the active tab is honoured: {strip:?}"
     );
 }

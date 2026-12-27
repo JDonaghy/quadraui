@@ -6,9 +6,10 @@
 //! `screen_top_target`/`screen_bottom_target`/`middle_visible_line`
 //! (`src/core/engine/motions.rs`, `src/core/engine/accessors.rs`),
 //! re-expressed as pure functions over [`HostContext::viewport_rows`] and
-//! [`HostContext::fold_query`] instead of vimcode's own `View::scroll_top`
-//! field and `View::folds` list — [`crate::VimEngine`] keeps the
-//! persistent `scroll_top` state itself and calls these to move it.
+//! [`HostContext::resolve_fold_query`] instead of vimcode's own
+//! `View::scroll_top` field and `View::folds` list — [`crate::VimEngine`]
+//! keeps the persistent `scroll_top` state itself and calls these to move
+//! it.
 //!
 //! Every function here is stateless and fold-aware: a closed fold occupies
 //! exactly one screen row regardless of how many buffer lines it spans, so
@@ -21,11 +22,22 @@ use quadraui_text::{Pos, TextBuffer};
 use crate::engine::HostContext;
 
 /// The fold (if any, as its buffer line span) containing `line` — `None`
-/// when [`HostContext::fold_query`] is unset or `line` isn't inside one.
+/// when [`HostContext::resolve_fold_query`] reports no fold hook, or
+/// `line` isn't inside one.
 fn fold_span(ctx: &HostContext, line: usize) -> Option<(usize, usize)> {
-    let query = ctx.fold_query?;
-    let range = query(Pos::new(line, 0))?;
+    let range = ctx.resolve_fold_query(Pos::new(line, 0))?;
     Some((range.start.line, range.end.line))
+}
+
+/// Widens `start..=end` to cover any fold its boundary lines are inside —
+/// `:h fold-behavior`'s "most commands ... behave as if the fold is one
+/// line": a linewise operator doubled on a folded line (`dd`, `yy`) takes
+/// the fold's whole hidden span, not just the one line its header
+/// occupies on screen.
+pub(crate) fn fold_widen(ctx: &HostContext, start: usize, end: usize) -> (usize, usize) {
+    let start = fold_span(ctx, start).map_or(start, |(span_start, _)| span_start);
+    let end = fold_span(ctx, end).map_or(end, |(_, span_end)| span_end);
+    (start, end)
 }
 
 /// The viewport height, never `0` (a `0`-row viewport can't show anything,
@@ -48,10 +60,23 @@ pub(crate) fn next_visible_line<B: TextBuffer + ?Sized>(
         if line >= max_line {
             return max_line;
         }
-        line += 1;
+        let next = match fold_span(ctx, line) {
+            // Already sitting on this fold's one visible row (its
+            // header) — its whole body is hidden, so one more visible
+            // row leaves the fold entirely rather than landing inside it.
+            // When the fold runs all the way to the buffer's last line,
+            // there is no visible row below it at all, so this (and any
+            // remaining) step stays put, same as real Vim's `j`.
+            Some((_, end)) if end >= max_line => return line,
+            Some((_, end)) => end + 1,
+            None => line + 1,
+        };
+        line = next;
+        // Landing inside a (different) closed fold from outside it: snap
+        // back to its header, the one row that fold is visible on.
         if let Some((start, end)) = fold_span(ctx, line) {
             if line > start && line <= end {
-                line = end;
+                line = start;
             }
         }
         line = line.min(max_line);
@@ -67,7 +92,12 @@ pub(crate) fn prev_visible_line(ctx: &HostContext, from: usize, count: usize) ->
         if line == 0 {
             return 0;
         }
-        line -= 1;
+        line = match fold_span(ctx, line) {
+            // Already sitting on this fold's one visible row — one more
+            // visible row leaves it entirely, landing just above it.
+            Some((start, _)) => start.saturating_sub(1),
+            None => line - 1,
+        };
         if let Some((start, end)) = fold_span(ctx, line) {
             if line > start && line <= end {
                 line = start;
@@ -271,7 +301,20 @@ pub(crate) fn clamp_scroll_top<B: TextBuffer + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quadraui_text::VecBuffer;
+    use crate::engine::HostHooks;
+    use quadraui_text::{Range, VecBuffer};
+
+    /// A stateful [`HostHooks`] impl reporting a single, fixed fold — a
+    /// view's own fold list, the kind of per-host state a bare `fn` pointer
+    /// has no way to capture.
+    #[derive(Debug)]
+    struct FixedFold(Range);
+
+    impl HostHooks for FixedFold {
+        fn fold_query(&self, pos: Pos) -> Option<Range> {
+            (pos.line >= self.0.start.line && pos.line <= self.0.end.line).then_some(self.0)
+        }
+    }
 
     fn ctx_with_rows(rows: usize) -> HostContext {
         HostContext {
@@ -341,5 +384,25 @@ mod tests {
         let buf = buf_of(60);
         let ctx = ctx_with_rows(22);
         assert_eq!(clamp_scroll_top(&buf, &ctx, 0, 59), 38);
+    }
+
+    #[test]
+    fn next_visible_line_does_not_move_past_a_fold_reaching_the_last_line() {
+        // A 5-line buffer (lines 0-4) with a closed fold covering its
+        // whole tail (1..=4): sitting on the fold's header, there is no
+        // visible row below it to land on, so `j` doesn't move at all —
+        // same as real Vim.
+        let buf = buf_of(5);
+        let fold = Range::new(Pos::new(1, 0), Pos::new(4, 0));
+        let ctx = HostContext {
+            hooks: Some(std::rc::Rc::new(FixedFold(fold))),
+            ..ctx_with_rows(22)
+        };
+        assert_eq!(next_visible_line(&buf, &ctx, 1, 1), 1);
+        // A count of more than one visible row also stays put.
+        assert_eq!(next_visible_line(&buf, &ctx, 1, 3), 1);
+        // Scroll/cursor callers through the same function see the same
+        // "can't go past it" clamp rather than landing inside the fold.
+        assert_eq!(scroll_and_move_by(&buf, &ctx, 1, 1, 1), (1, 1));
     }
 }

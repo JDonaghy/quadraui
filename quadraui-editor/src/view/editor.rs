@@ -40,7 +40,9 @@ impl Editor {
     pub fn open_document(&mut self, text: &str, kind: UndoKind) -> DocumentId {
         let id = DocumentId(self.next_document);
         self.next_document += 1;
-        self.documents.insert(id, Document::from_text(text, kind));
+        let mut document = Document::from_text(text, kind);
+        document.set_has_editor();
+        self.documents.insert(id, document);
         id
     }
 
@@ -48,15 +50,138 @@ impl Editor {
         self.documents.get(&id)
     }
 
+    /// Closes `document` and every [`View`] still open on it — leaving
+    /// one behind would orphan it: nothing could ever reach it through
+    /// [`Self::view`]/[`Self::view_mut`] again, since a closed document's
+    /// id names nothing any view could be re-pointed at. `false` if
+    /// `document` wasn't open.
+    pub fn close_document(&mut self, document: DocumentId) -> bool {
+        if self.documents.remove(&document).is_none() {
+            return false;
+        }
+        self.views.retain(|_, v| v.document != document);
+        true
+    }
+
+    /// Deprecated direct document access: nothing drains, shifts or
+    /// clamps whatever this mutates, so an edit made through it sits
+    /// un-propagated in the document's own pending-edits queue until some
+    /// other view happens to press a key next, and every view's selections
+    /// (including this document's own, if its cursor ends up past the
+    /// edit) are left exactly where they were. [`Self::edit_document`] is
+    /// the entry point every edit — a keymap's, an ex command's, a
+    /// host's menu action, undo/redo — now goes through instead; reach
+    /// for this only to read document state that no edit follows (e.g.
+    /// attaching a `Syntax` tree).
     pub fn document_mut(&mut self, id: DocumentId) -> Option<&mut Document> {
         self.documents.get_mut(&id)
     }
 
+    /// The one entry point every edit to a document should run through:
+    /// a view's own keymap ([`Self::handle_key`], which calls this
+    /// itself), an ex command line, a host's menu/toolbar action (cut,
+    /// copy, paste, "replace the whole buffer"), undo/redo, or a host
+    /// editing the document directly with no view open on it at all
+    /// (`from_view: None`).
+    ///
+    /// Runs `f` against the document, then — for every edit it made
+    /// (drained from [`Document::take_pending_edits`]) — re-maps every
+    /// view open on `document`'s fold regions (including `from_view`'s
+    /// own: an edit above a fold it has open must still shift that
+    /// fold's line numbers), and re-maps every *other* view's selections
+    /// the same way (`from_view`'s own selections are the caller's to
+    /// place: its keymap or ex handling already knows where the edit
+    /// should leave the cursor, same as before this call). Whether or
+    /// not `f` made any edits — `Document::undo`/`Document::redo` make
+    /// none, restoring a whole snapshot instead — every view on the
+    /// document, `from_view`'s included, is finally clamped back inside
+    /// whatever `f` left behind, so a delete that runs past where a view's
+    /// cursor sat (an ex `:2,$d` past the current line, another view's
+    /// `set_text`, …) never leaves that cursor dangling past the
+    /// document's new end.
+    ///
+    /// Returns `f`'s own result, or `None` if `document` isn't open.
+    pub fn edit_document<R>(
+        &mut self,
+        document: DocumentId,
+        from_view: Option<ViewId>,
+        f: impl FnOnce(&mut Document) -> R,
+    ) -> Option<R> {
+        let cursors = from_view.and_then(|v| {
+            self.views
+                .get(&v)
+                .map(|view| (v.0, view.selections.clone()))
+        });
+        let doc = self.documents.get_mut(&document)?;
+        doc.set_cursor_state(cursors);
+        // Tags every undo-group/apply call `f` makes with `from_view`'s own
+        // id, so an edit it makes while a *different* view's group is open
+        // (an Insert session another pane left mid-flight, say) closes
+        // that group and starts its own step instead of silently joining
+        // it — see `Document::apply`/`Document::close_foreign_group`.
+        doc.set_edit_owner(from_view.map(|v| v.0));
+        let result = f(doc);
+        self.finish_edit(document, from_view);
+        Some(result)
+    }
+
+    /// The shared tail of every edit path: re-maps every view on
+    /// `document`'s fold regions and every *other* view's selections by
+    /// whatever edits [`Document::take_pending_edits`] drains, then
+    /// unconditionally clamps every view on `document` — `from_view`'s
+    /// included — back inside its current content (an [`Effect::Undo`]/
+    /// [`Effect::Redo`] jump restores a whole snapshot rather than
+    /// replaying edits, so there's nothing in the drained list to shift
+    /// by, but every view still needs clamping into whatever the restored
+    /// snapshot holds).
+    ///
+    /// [`Self::edit_document`] calls this directly. [`Self::handle_key`]
+    /// does too, rather than going through `edit_document` itself: its
+    /// own edit closure needs the view's `selections`/`scroll_top`
+    /// alongside the document, which `edit_document`'s `Document`-only
+    /// closure has no room for.
+    fn finish_edit(&mut self, document: DocumentId, from_view: Option<ViewId>) {
+        let Some(doc) = self.documents.get_mut(&document) else {
+            return;
+        };
+        let edits = doc.take_pending_edits();
+        if !edits.is_empty() {
+            for (id, view) in self.views.iter_mut() {
+                if view.document != document {
+                    continue;
+                }
+                for edit in &edits {
+                    view.shift_folds_for_edit(edit);
+                }
+                if Some(*id) != from_view {
+                    for edit in &edits {
+                        view.selections.map(|sel| {
+                            Selection::new(
+                                shift_pos_for_edit(sel.anchor, edit),
+                                shift_pos_for_edit(sel.head, edit),
+                            )
+                        });
+                    }
+                }
+            }
+        }
+        self.clamp_views_to_document(document);
+    }
+
+    /// [`Self::finish_edit`] resolved from `view` rather than a
+    /// [`DocumentId`] directly — [`Self::handle_key`]'s own shorthand.
+    fn finish_edit_for_view(&mut self, view: ViewId) {
+        if let Some(document) = self.views.get(&view).map(|v| v.document) {
+            self.finish_edit(document, Some(view));
+        }
+    }
+
     /// Opens a new view onto `document`, driven by `keymap`, returning its
     /// id. `document` must already be open (from [`Self::open_document`]).
-    pub fn new_view(&mut self, document: DocumentId, keymap: Box<dyn Keymap>) -> ViewId {
+    pub fn new_view(&mut self, document: DocumentId, mut keymap: Box<dyn Keymap>) -> ViewId {
         let id = ViewId(self.next_view);
         self.next_view += 1;
+        keymap.set_document_id(Some(document_id_string(document)));
         self.views.insert(id, View::new(document, keymap));
         id
     }
@@ -67,6 +192,20 @@ impl Editor {
 
     pub fn view_mut(&mut self, id: ViewId) -> Option<&mut View> {
         self.views.get_mut(&id)
+    }
+
+    /// Closes `view`. If its document has an undo group still open on
+    /// `view`'s behalf (an Insert session this view never got to close),
+    /// it is committed first — see [`Document::forget_owner`] — rather
+    /// than silently dropped. `false` if `view` wasn't open.
+    pub fn close_view(&mut self, view: ViewId) -> bool {
+        let Some(v) = self.views.remove(&view) else {
+            return false;
+        };
+        if let Some(doc) = self.documents.get_mut(&v.document) {
+            doc.forget_owner(view.0);
+        }
+        true
     }
 
     pub fn registers(&self) -> &Registers {
@@ -87,7 +226,10 @@ impl Editor {
 
     /// Persists `view`'s document through `host` — a host's own save
     /// shortcut calls this directly; no `Effect` triggers it (see
-    /// [`crate::EditorHost::save`]).
+    /// [`crate::EditorHost::save`]). The text handed over keeps every
+    /// line's own terminator ([`crate::Document::to_text_with_endings`]);
+    /// a host that also needs the BOM writes
+    /// [`crate::Document::to_bytes`] instead.
     pub fn save(&mut self, host: &mut dyn EditorHost, view: ViewId) {
         let Some(doc_id) = self.views.get(&view).map(|v| v.document) else {
             return;
@@ -95,7 +237,7 @@ impl Editor {
         let Some(doc) = self.documents.get(&doc_id) else {
             return;
         };
-        host.save(doc_id, &doc.text());
+        host.save(doc_id, &doc.to_text_with_endings());
     }
 
     /// Handles one key for `view`: syncs the keymap's own viewport state
@@ -110,6 +252,17 @@ impl Editor {
     /// `Effect` the keymap returned. Returns whichever effects default
     /// handling didn't recognise, for a host that wants to act on them
     /// itself.
+    ///
+    /// A replay the key starts (vim's `@{reg}`/`.`) runs to the end here,
+    /// one key at a time through [`Self::step_replay`], so an undo/redo,
+    /// clipboard, jump or [`EditorHost::unknown_command`] one replayed key
+    /// asks for is carried out before the next replayed key runs. The
+    /// effects default handling leaves unhandled (an
+    /// [`Effect::ExCommand`], say) come back only once the replay has
+    /// finished; a host that must run those between replayed keys too
+    /// drives [`Self::handle_key_stepped`] + [`Self::step_replay`] itself —
+    /// `quadraui`'s `EditorWidget` is the only in-tree host that does, to
+    /// interleave a macro's own `:` command lines.
     pub fn handle_key(
         &mut self,
         host: &mut dyn EditorHost,
@@ -117,17 +270,136 @@ impl Editor {
         key: Key,
         mods: Modifiers,
     ) -> Vec<Effect> {
-        let effects = self.drive_keymap(view, |v, doc| {
+        let mut unhandled = self.handle_key_stepped(host, view, key, mods);
+        while self.has_pending_replay(view) {
+            unhandled.extend(self.step_replay(host, view));
+        }
+        unhandled
+    }
+
+    /// Like [`Self::handle_key`], but runs only the key typed: a replay
+    /// it starts (see [`Keymap::handle_key_stepped`]) is left queued, with
+    /// [`Self::has_pending_replay`] true until the host has drained it
+    /// through [`Self::step_replay`], handling each step's unhandled
+    /// effects before taking the next.
+    pub fn handle_key_stepped(
+        &mut self,
+        host: &mut dyn EditorHost,
+        view: ViewId,
+        key: Key,
+        mods: Modifiers,
+    ) -> Vec<Effect> {
+        // Group effects the keymap needs before this key's edit (a typing
+        // burst it ends) apply first, so the edit lands in the right step.
+        self.record_cursor_state(view);
+        let before = self
+            .views
+            .get_mut(&view)
+            .map(|v| v.keymap.undo_effects_before_key(&key, mods, &v.selections))
+            .unwrap_or_default();
+        let mut unhandled = self.apply_effects(host, view, before);
+        unhandled.extend(self.drive_view_keymap(
+            host,
+            view,
+            |keymap, doc, selections, registers| {
+                keymap.handle_key_stepped(key, mods, doc, selections, registers)
+            },
+        ));
+        unhandled
+    }
+
+    /// Whether `view`'s keymap still has replayed keys queued for
+    /// [`Self::step_replay`].
+    pub fn has_pending_replay(&self, view: ViewId) -> bool {
+        self.views
+            .get(&view)
+            .is_some_and(|v| v.keymap.has_pending_replay())
+    }
+
+    /// Runs `view`'s next queued replay key ([`Keymap::step_replay`])
+    /// with the same viewport sync, edit propagation and default effect
+    /// handling [`Self::handle_key`] gives a typed key, returning the
+    /// effects default handling didn't recognise.
+    pub fn step_replay(&mut self, host: &mut dyn EditorHost, view: ViewId) -> Vec<Effect> {
+        self.drive_view_keymap(host, view, |keymap, doc, selections, registers| {
+            keymap.step_replay(doc, selections, registers)
+        })
+    }
+
+    /// Appends `keys` to a macro recording `view`'s keymap has in
+    /// progress ([`Keymap::record_keys`]) — for keys a host's own prompt
+    /// consumed before they could reach [`Self::handle_key`].
+    pub fn record_keys(&mut self, view: ViewId, keys: &[(Key, Modifiers)]) {
+        if let Some(v) = self.views.get_mut(&view) {
+            v.keymap.record_keys(keys);
+        }
+    }
+
+    /// [`Self::handle_key_stepped`]/[`Self::step_replay`]'s shared body:
+    /// syncs the viewport in, runs `f` against `view`'s keymap, copies the
+    /// scroll position back, propagates the edits and applies default
+    /// effect handling.
+    ///
+    /// Holds one undo group open across every call this makes for `view`
+    /// while [`Self::has_pending_replay`] stays true — opening it on the
+    /// call that starts a macro/dot-repeat replay ([`Self::open_replay_group`])
+    /// and closing it ([`Self::close_replay_group`]) only once the replay's
+    /// last step has run, so a whole `@{reg}`/`.` commits as one undo step
+    /// the way Vim's own unsynced macro/repeat execution does, not one step
+    /// per replayed key. `Effect::Undo`/`Effect::Redo` reaching
+    /// [`Self::apply_effects`] mid-replay close and reopen that group
+    /// around themselves instead: Vim's own `u`/`Ctrl-R` during a replay
+    /// syncs the changes made so far, undoes/redoes them, and lets the
+    /// replay keep accumulating a fresh block afterward.
+    ///
+    /// [`Self::finish_edit_for_view`]'s own clamp normally runs *before*
+    /// [`Self::apply_effects`], same order [`Self::edit_document`] uses —
+    /// but an `Effect::Undo`/`Effect::Redo` in `effects` hasn't restored
+    /// the document yet at that point (unlike `edit_document`'s `f`,
+    /// which already has, by the time its own `finish_edit` call runs):
+    /// the keymap already computed where its *own* cursor belongs once
+    /// the restored snapshot lands (`quadraui_vim::VimEngine`'s own
+    /// undo/redo cursor stacks), but a clamp against the still-unrestored
+    /// buffer right now would cut that back down to size regardless, and
+    /// `apply_effects`'s own clamp afterward could only ever shrink it
+    /// further, never recover it. Deferring the call until after
+    /// `apply_effects` has actually restored the snapshot avoids that —
+    /// `edits` is empty either way (`Document::undo`/`Document::redo`
+    /// make none), so nothing here skips the shifting this call also
+    /// does for every *other* view on the same document.
+    fn drive_view_keymap(
+        &mut self,
+        host: &mut dyn EditorHost,
+        view: ViewId,
+        f: impl FnOnce(&mut dyn Keymap, &mut Document, &mut Selections, &mut Registers) -> Vec<Effect>,
+    ) -> Vec<Effect> {
+        let mid_replay = self.views.get(&view).is_some_and(|v| v.replay_undo_open);
+        self.record_cursor_state(view);
+        self.open_replay_group(view);
+        let effects = self.run_keymap_effects(view, !mid_replay, |v, doc, registers| {
             let (rows, _) = v.viewport_size();
             v.keymap.sync_viewport(v.scroll_top, rows);
-            let effects = v.keymap.handle_key(key, mods, doc, &mut v.selections);
+            let effects = f(v.keymap.as_mut(), doc, &mut v.selections, registers);
             if let Some(top) = v.keymap.scroll_top() {
                 v.scroll_top = top;
             }
+            doc.set_cursor_state(Some((view.0, v.selections.clone())));
             effects
         });
-        self.propagate_edits(view);
-        self.apply_effects(host, view, effects)
+        let restores_a_snapshot = effects
+            .iter()
+            .any(|e| matches!(e, Effect::Undo { .. } | Effect::Redo { .. }));
+        if !restores_a_snapshot {
+            self.finish_edit_for_view(view);
+        }
+        let unhandled = self.apply_effects(host, view, effects);
+        if restores_a_snapshot {
+            self.finish_edit_for_view(view);
+        }
+        if !self.has_pending_replay(view) {
+            self.close_replay_group(view);
+        }
+        unhandled
     }
 
     /// Swaps which [`Keymap`] drives `view`, keeping its [`View::selections`]
@@ -144,17 +416,35 @@ impl Editor {
         &mut self,
         host: &mut dyn EditorHost,
         view: ViewId,
-        keymap: Box<dyn Keymap>,
+        mut keymap: Box<dyn Keymap>,
     ) -> Vec<Effect> {
         let Some(detach_effects) = self.views.get_mut(&view).map(|v| v.keymap.detach()) else {
             return Vec::new();
         };
         let unhandled = self.apply_effects(host, view, detach_effects);
         if let Some(v) = self.views.get_mut(&view) {
+            keymap.set_document_id(Some(document_id_string(v.document)));
             v.set_keymap(keymap);
             v.mode_label.clear();
         }
         unhandled
+    }
+
+    /// Closes the undo group `view`'s keymap holds open across keys
+    /// ([`Keymap::close_undo_burst`] — a VS Code typing burst), so a host
+    /// undoing or redoing without a key (a menu item, a toolbar button)
+    /// acts on the burst as a committed step. Returns whichever effects
+    /// default handling didn't recognise, same as [`Self::handle_key`].
+    pub fn close_undo_burst(&mut self, host: &mut dyn EditorHost, view: ViewId) -> Vec<Effect> {
+        let Some(effects) = self
+            .views
+            .get_mut(&view)
+            .map(|v| v.keymap.close_undo_burst())
+        else {
+            return Vec::new();
+        };
+        self.record_cursor_state(view);
+        self.apply_effects(host, view, effects)
     }
 
     /// Runs `f` — a call into `view`'s keymap ([`Keymap::handle_key`] or
@@ -172,70 +462,163 @@ impl Editor {
     fn drive_keymap(
         &mut self,
         view_id: ViewId,
-        f: impl FnOnce(&mut View, &mut Document) -> Vec<Effect>,
+        f: impl FnOnce(&mut View, &mut Document, &mut Registers) -> Vec<Effect>,
     ) -> Vec<Effect> {
+        self.record_cursor_state(view_id);
         self.with_document(view_id, |doc| doc.begin_undo_group());
+        let remaining = self.run_keymap_effects(view_id, true, |v, doc, registers| {
+            let effects = f(v, doc, registers);
+            doc.set_cursor_state(Some((view_id.0, v.selections.clone())));
+            effects
+        });
+        self.with_document(view_id, |doc| doc.end_undo_group());
+        remaining
+    }
+
+    /// Records `view_id`'s current selections as its document's
+    /// [`Document::cursor_state`], so the next undo snapshot taken (a
+    /// group about to open, or one about to commit) carries them.
+    fn record_cursor_state(&mut self, view_id: ViewId) {
+        let Some(view) = self.views.get(&view_id) else {
+            return;
+        };
+        let state = Some((view_id.0, view.selections.clone()));
+        if let Some(doc) = self.documents.get_mut(&view.document) {
+            doc.set_cursor_state(state);
+        }
+    }
+
+    /// After an undo/redo restored `document`'s snapshot, puts the
+    /// selections recorded with it back onto the view that made them,
+    /// when that view's keymap asks for it
+    /// ([`Keymap::undo_restores_selections`]).
+    fn restore_cursor_state(&mut self, document: DocumentId) {
+        let Some((owner, selections)) = self
+            .documents
+            .get(&document)
+            .and_then(|doc| doc.cursor_state().cloned())
+        else {
+            return;
+        };
+        if let Some(view) = self.views.get_mut(&ViewId(owner)) {
+            if view.document == document && view.keymap.undo_restores_selections() {
+                view.selections = selections;
+            }
+        }
+    }
+
+    /// [`Self::drive_keymap`]'s inner half, without either side's own
+    /// group open/close: runs `f` against `view`'s keymap and document,
+    /// then applies every `Effect::UndoGroupBegin`/`Effect::UndoGroupEnd`
+    /// it returned (nesting inside whatever group the caller already has
+    /// open), returning every other effect unchanged. Shared by
+    /// [`Self::drive_keymap`] (which wraps one call in its own group) and
+    /// [`Self::drive_view_keymap`] (which holds a group open across many
+    /// calls instead — see [`View::replay_undo_open`]).
+    ///
+    /// With `commit_at_floor`, an `Effect::UndoGroupEnd` followed by a
+    /// group that stays open past this key (vim's arrow key mid-Insert:
+    /// `End`+`Begin`) also closes and reopens the caller's own wrapping
+    /// level, so the step before the split commits on its own. Every other
+    /// `End` — including several `Begin`/`End` pairs that all close within
+    /// this key (vim's blockwise `I` replaying onto the other rows on
+    /// `<Esc>`) — commits with the wrapper, as one step. A level nested
+    /// deeper than the wrapper is left uncommitted. A multi-key replay
+    /// passes `false`, so the whole replay stays one step.
+    fn run_keymap_effects(
+        &mut self,
+        view_id: ViewId,
+        commit_at_floor: bool,
+        f: impl FnOnce(&mut View, &mut Document, &mut Registers) -> Vec<Effect>,
+    ) -> Vec<Effect> {
         let effects = {
             let Editor {
-                views, documents, ..
+                views,
+                documents,
+                registers,
+                ..
             } = self;
             match views.get_mut(&view_id) {
                 Some(v) => match documents.get_mut(&v.document) {
-                    Some(doc) => f(v, doc),
+                    Some(doc) => {
+                        doc.set_edit_owner(Some(view_id.0));
+                        f(v, doc, registers)
+                    }
                     None => Vec::new(),
                 },
                 None => Vec::new(),
             }
         };
+        // How many more groups the effects after each index open than they
+        // close: positive means a group is still open when this key returns.
+        let mut opens_after = vec![0isize; effects.len()];
+        let mut net = 0isize;
+        for (i, effect) in effects.iter().enumerate().rev() {
+            opens_after[i] = net;
+            match effect {
+                Effect::UndoGroupBegin => net += 1,
+                Effect::UndoGroupEnd => net -= 1,
+                _ => {}
+            }
+        }
         let mut remaining = Vec::with_capacity(effects.len());
-        for effect in effects {
+        for (effect, opens_after) in effects.into_iter().zip(opens_after) {
             match effect {
                 Effect::UndoGroupBegin => {
                     self.with_document(view_id, |doc| doc.begin_undo_group());
                 }
                 Effect::UndoGroupEnd => {
-                    self.with_document(view_id, |doc| doc.end_undo_group());
+                    let split = commit_at_floor && opens_after > 0;
+                    self.with_document(view_id, |doc| {
+                        doc.end_undo_group();
+                        if split {
+                            doc.end_undo_group();
+                            doc.begin_undo_group();
+                        }
+                    });
                 }
                 other => remaining.push(other),
             }
         }
-        self.with_document(view_id, |doc| doc.end_undo_group());
         remaining
     }
 
-    /// Re-maps every other view on `from_view`'s document by the edits
-    /// [`Document::take_pending_edits`] has accumulated since the last
-    /// call, draining it either way.
-    fn propagate_edits(&mut self, from_view: ViewId) {
-        let Some(document) = self.views.get(&from_view).map(|v| v.document) else {
-            return;
-        };
-        let Some(doc) = self.documents.get_mut(&document) else {
-            return;
-        };
-        let edits = doc.take_pending_edits();
-        if edits.is_empty() {
+    /// Opens an undo group that stays open across every further
+    /// [`Self::drive_view_keymap`] call for `view` until
+    /// [`Self::close_replay_group`] closes it — a no-op if one is already
+    /// open, so a replay's every step can call this without nesting an
+    /// extra level per key. See [`View::replay_undo_open`].
+    fn open_replay_group(&mut self, view_id: ViewId) {
+        let already_open = self.views.get(&view_id).is_some_and(|v| v.replay_undo_open);
+        if already_open {
             return;
         }
-        for (id, other) in self.views.iter_mut() {
-            if *id == from_view || other.document != document {
-                continue;
-            }
-            for edit in &edits {
-                other.selections.map(|sel| {
-                    Selection::new(
-                        shift_pos_for_edit(sel.anchor, edit),
-                        shift_pos_for_edit(sel.head, edit),
-                    )
-                });
-            }
+        self.with_document(view_id, |doc| doc.begin_undo_group());
+        if let Some(v) = self.views.get_mut(&view_id) {
+            v.replay_undo_open = true;
         }
     }
 
-    /// After an undo/redo jump (a whole-snapshot restore, not a replayed
-    /// edit — [`Document::take_pending_edits`] records none of it), clamps
-    /// every view on the same document back into the restored content
-    /// instead of leaving a selection pointing past its new end.
+    /// Closes the undo group [`Self::open_replay_group`] opened, committing
+    /// whatever it collected as one undo step — a no-op if none is open.
+    fn close_replay_group(&mut self, view_id: ViewId) {
+        let was_open = self.views.get(&view_id).is_some_and(|v| v.replay_undo_open);
+        if !was_open {
+            return;
+        }
+        if let Some(v) = self.views.get_mut(&view_id) {
+            v.replay_undo_open = false;
+        }
+        self.with_document(view_id, |doc| doc.end_undo_group());
+    }
+
+    /// Clamps every view on `document` back into its current content —
+    /// [`Self::finish_edit`]'s unconditional final step, also reused
+    /// directly by [`Self::apply_effects`]'s own `Effect::Undo`/
+    /// `Effect::Redo` handling (a whole-snapshot restore, not a replayed
+    /// edit, so [`Self::finish_edit`]'s edit-shifting loop has nothing to
+    /// shift by, but every view still needs clamping into whatever the
+    /// restored snapshot holds).
     fn clamp_views_to_document(&mut self, document: DocumentId) {
         let Some(doc) = self.documents.get(&document) else {
             return;
@@ -268,19 +651,41 @@ impl Editor {
                     self.with_document(view_id, |doc| doc.end_undo_group());
                 }
                 Effect::Undo { count } => {
+                    let replaying = self.views.get(&view_id).is_some_and(|v| v.replay_undo_open);
+                    if replaying {
+                        self.close_replay_group(view_id);
+                    }
+                    let mut restored = false;
                     for _ in 0..count {
-                        self.with_document(view_id, |doc| doc.undo());
+                        restored |= self.with_document(view_id, |doc| doc.undo()) == Some(true);
                     }
                     if let Some(document) = self.views.get(&view_id).map(|v| v.document) {
+                        if restored {
+                            self.restore_cursor_state(document);
+                        }
                         self.clamp_views_to_document(document);
+                    }
+                    if replaying {
+                        self.open_replay_group(view_id);
                     }
                 }
                 Effect::Redo { count } => {
+                    let replaying = self.views.get(&view_id).is_some_and(|v| v.replay_undo_open);
+                    if replaying {
+                        self.close_replay_group(view_id);
+                    }
+                    let mut restored = false;
                     for _ in 0..count {
-                        self.with_document(view_id, |doc| doc.redo());
+                        restored |= self.with_document(view_id, |doc| doc.redo()) == Some(true);
                     }
                     if let Some(document) = self.views.get(&view_id).map(|v| v.document) {
+                        if restored {
+                            self.restore_cursor_state(document);
+                        }
                         self.clamp_views_to_document(document);
+                    }
+                    if replaying {
+                        self.open_replay_group(view_id);
                     }
                 }
                 Effect::ClipboardSet { text, linewise } => {
@@ -292,10 +697,11 @@ impl Editor {
                         .clipboard_get()
                         .or_else(|| self.local_clipboard.clone());
                     if let Some((text, linewise)) = clip {
-                        let paste_effects = self.drive_keymap(view_id, |v, doc| {
-                            v.keymap.paste(&text, linewise, doc, &mut v.selections)
+                        let paste_effects = self.drive_keymap(view_id, |v, doc, registers| {
+                            v.keymap
+                                .paste(&text, linewise, doc, &mut v.selections, registers)
                         });
-                        self.propagate_edits(view_id);
+                        self.finish_edit_for_view(view_id);
                         unhandled.extend(self.apply_effects(host, view_id, paste_effects));
                     }
                 }
@@ -313,13 +719,18 @@ impl Editor {
         unhandled
     }
 
+    /// Runs `f` against `view_id`'s document, first tagging it as this
+    /// view's edit so `Document` can tell its own undo-group state apart
+    /// from any other view's — see [`Document::set_edit_owner`].
     fn with_document<R>(
         &mut self,
         view_id: ViewId,
         f: impl FnOnce(&mut Document) -> R,
     ) -> Option<R> {
         let doc_id = self.views.get(&view_id)?.document;
-        self.documents.get_mut(&doc_id).map(f)
+        let doc = self.documents.get_mut(&doc_id)?;
+        doc.set_edit_owner(Some(view_id.0));
+        Some(f(doc))
     }
 
     fn handle_jump(
@@ -329,28 +740,51 @@ impl Editor {
         file: Option<String>,
         pos: Pos,
     ) {
-        if file.is_none() {
+        let Some(file) = file else {
             if let Some(v) = self.views.get_mut(&view_id) {
                 v.selections = Selections::cursor(pos);
             }
             return;
-        }
-        if let Some(doc_id) = host.jump(file, pos) {
+        };
+        // A document id this `Editor` minted itself (`document_id_string`,
+        // fed to every keymap by `Self::new_view`/`Self::set_keymap`/this
+        // method) resolves directly against `self.documents` — a jump that
+        // never left this `Editor`'s own open documents (`quadraui-vim`'s
+        // own cross-file global marks/jumplist) needs no host round-trip.
+        // Anything else (a real file path, `gf`-style) still goes through
+        // `host.jump`.
+        let doc_id = file
+            .parse::<u64>()
+            .ok()
+            .map(DocumentId)
+            .filter(|id| self.documents.contains_key(id))
+            .or_else(|| host.jump(Some(file), pos));
+        if let Some(doc_id) = doc_id {
             if self.documents.contains_key(&doc_id) {
                 if let Some(v) = self.views.get_mut(&view_id) {
                     v.document = doc_id;
                     v.selections = Selections::cursor(pos);
+                    v.keymap.set_document_id(Some(document_id_string(doc_id)));
                 }
             }
         }
     }
 }
 
+/// This crate's own stable identity string for `id` — what
+/// [`Keymap::set_document_id`] is fed on every view/keymap that names
+/// `id`, and what [`Editor::handle_jump`] parses back to resolve a jump
+/// that never left this `Editor`'s own documents, without a host
+/// round-trip.
+fn document_id_string(id: DocumentId) -> String {
+    id.0.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::keymap::{VimHostContext, VimKeymap, VsCodeHostContext, VsCodeKeymap};
-    use quadraui_text::{NamedKey, Selection};
+    use quadraui_text::{Edit, NamedKey, Range, Selection};
 
     struct NullHost;
     impl EditorHost for NullHost {}
@@ -360,6 +794,54 @@ mod tests {
             ctrl: true,
             ..Modifiers::default()
         }
+    }
+
+    /// `mA` set while a view shows document 1, then `` `A `` typed once
+    /// that same view has moved on to document 2 (keeping its keymap —
+    /// `Editor::handle_jump`'s own cross-file policy for a real jump),
+    /// switches the view's document straight back to document 1: its vim
+    /// engine's own document id (fed by [`Editor::new_view`]/
+    /// [`document_id_string`]) told the global mark's document apart from
+    /// the one open when `` `A `` ran, so it reported
+    /// [`quadraui_text::Effect::Jump`] naming document 1 instead of moving
+    /// the cursor inside document 2 — and [`Editor::handle_jump`] resolved
+    /// that jump with no host configured at all, since it names a
+    /// document this `Editor` already has open itself.
+    #[test]
+    fn a_global_mark_set_in_one_document_jumps_the_same_view_back_to_it() {
+        let mut editor = Editor::new();
+        let doc1 = editor.open_document("doc one\nsecond line", UndoKind::Linear);
+        let doc2 = editor.open_document("doc two", UndoKind::Linear);
+        let view = editor.new_view(doc1, Box::new(VimKeymap::new(VimHostContext::default())));
+
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(1, 0)));
+        let mut host = NullHost;
+        editor.handle_key(&mut host, view, Key::Char('m'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('A'), Modifiers::default());
+
+        // The view moves on to document 2 under the same keymap/engine —
+        // exactly what a real `Effect::Jump` would do through
+        // `Editor::handle_jump`, reproduced directly here since nothing
+        // else in this crate yet emits one that names another open
+        // document.
+        {
+            let v = editor.views.get_mut(&view).unwrap();
+            v.document = doc2;
+            v.keymap.set_document_id(Some(document_id_string(doc2)));
+            v.selections = Selections::cursor(Pos::new(0, 3));
+        }
+
+        editor.handle_key(&mut host, view, Key::Char('`'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('A'), Modifiers::default());
+
+        assert_eq!(editor.view(view).unwrap().document(), doc1);
+        assert_eq!(
+            editor.view(view).unwrap().selections().primary().head,
+            Pos::new(1, 0)
+        );
     }
 
     #[test]
@@ -460,7 +942,7 @@ mod tests {
         editor.handle_key(&mut host, view, Key::Named(NamedKey::Right), ctrl());
         assert_eq!(
             editor.view(view).unwrap().selections().primary().head,
-            Pos::new(0, 6)
+            Pos::new(0, 5)
         );
 
         editor
@@ -472,14 +954,14 @@ mod tests {
         // has even handled a key.
         assert_eq!(
             editor.view(view).unwrap().selections().primary().head,
-            Pos::new(0, 6)
+            Pos::new(0, 5)
         );
 
-        // `x` under vim deletes the character the cursor landed on
-        // ('w' in "world"), proving the vim engine picked up that exact
+        // `x` under vim deletes the character the cursor landed on (the
+        // space after "hello"), proving the vim engine picked up that exact
         // position rather than resetting to (0, 0).
         editor.handle_key(&mut host, view, Key::Char('x'), Modifiers::default());
-        assert_eq!(editor.document(doc).unwrap().text(), "hello orld");
+        assert_eq!(editor.document(doc).unwrap().text(), "helloworld");
     }
 
     #[test]
@@ -553,6 +1035,85 @@ mod tests {
     /// `Document::undo()` must remove the new line and the typed text
     /// together, the way one vim `u` would.
     #[test]
+    fn a_macros_undo_runs_before_its_next_key() {
+        // Neovim (checked with headless `feedkeys(..., 'tx')`): recording
+        // `qqxxuq` types `x`, `x`, `u` as three separate synced commands —
+        // each its own undo step — leaving `register q` = "xxu" and the
+        // buffer at "bcdef" (the `u` undid the second `x`). `@q` then
+        // replays "xxu" unsynced: the two `x`s delete two more characters
+        // ("cdef", then "def"), and the macro's own `u` syncs that
+        // unsynced pair into one step and undoes it — landing back on
+        // "bcdef", the state the macro replay started from, not "cdef".
+        let mut editor = Editor::new();
+        let doc = editor.open_document("abcdef", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+        for c in "qqxxuq@q".chars() {
+            editor.handle_key(&mut host, view, Key::Char(c), Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "bcdef");
+        assert!(!editor.has_pending_replay(view));
+    }
+
+    /// A macro recorded with no `u` of its own (`register q` = "xx") is one
+    /// unsynced block end to end, so a `u` typed *after* `@q` undoes the
+    /// whole macro, not just its last key. Neovim (checked with headless
+    /// `feedkeys(..., 'tx')`): `qqxxq@qu` on "abcdef" gives "cdef".
+    #[test]
+    fn undo_after_a_macro_undoes_the_whole_macro_not_just_its_last_key() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("abcdef", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+        for c in "qqxxq@qu".chars() {
+            editor.handle_key(&mut host, view, Key::Char(c), Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "cdef");
+        assert!(!editor.has_pending_replay(view));
+    }
+
+    /// A macro that makes several changes is one host undo step, so each
+    /// `u` after it lands where its own step started: the macro's first
+    /// change, then each recorded change in turn.
+    #[test]
+    fn undo_after_a_multi_change_macro_keeps_every_later_undo_cursor_in_step() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("abc\ndef\nghi", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+        for c in "qaxjxq@a".chars() {
+            editor.handle_key(&mut host, view, Key::Char(c), Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "bc\nf\nhi");
+        let head = |editor: &Editor| editor.view(view).unwrap().selections().primary().head;
+        for (text, pos) in [
+            ("bc\nef\nghi", Pos::new(1, 0)),
+            ("bc\ndef\nghi", Pos::new(1, 0)),
+            ("abc\ndef\nghi", Pos::new(0, 0)),
+        ] {
+            editor.handle_key(&mut host, view, Key::Char('u'), Modifiers::default());
+            assert_eq!(editor.document(doc).unwrap().text(), text);
+            assert_eq!(head(&editor), pos, "after `u` back to {text:?}");
+        }
+    }
+
+    #[test]
+    fn handle_key_stepped_leaves_the_replay_for_step_replay() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("abc", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+        editor.handle_key(&mut host, view, Key::Char('x'), Modifiers::default());
+        editor.handle_key_stepped(&mut host, view, Key::Char('.'), Modifiers::default());
+        assert!(editor.has_pending_replay(view));
+        assert_eq!(editor.document(doc).unwrap().text(), "bc");
+        while editor.has_pending_replay(view) {
+            editor.step_replay(&mut host, view);
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "c");
+    }
+
+    #[test]
     fn vim_open_line_then_escape_undoes_as_one_step() {
         let mut editor = Editor::new();
         let doc = editor.open_document("hi", UndoKind::Linear);
@@ -575,6 +1136,115 @@ mod tests {
             editor.document(doc).unwrap().text(),
             "hi",
             "one undo must remove the whole o/type/Esc session, not just the typed text"
+        );
+    }
+
+    /// An arrow key mid-Insert starts a new undo step (`:h ins-special-special`):
+    /// the session's `End`+`Begin` commits the typing so far, even though
+    /// the session's group opened on an earlier key. Neovim:
+    /// `ifoo<Left>bar<Esc>u` on "ab" gives "fooab".
+    #[test]
+    fn vim_arrow_key_mid_insert_starts_a_new_undo_step() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("ab", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        for key in [
+            Key::Char('i'),
+            Key::Char('f'),
+            Key::Char('o'),
+            Key::Char('o'),
+            Key::Named(NamedKey::Left),
+            Key::Char('b'),
+            Key::Char('a'),
+            Key::Char('r'),
+            Key::Named(NamedKey::Escape),
+        ] {
+            editor.handle_key(&mut host, view, key, Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "fobaroab");
+
+        editor.handle_key(&mut host, view, Key::Char('u'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "fooab");
+        assert_eq!(
+            editor.view(view).unwrap().selections.primary().head,
+            Pos::new(0, 2)
+        );
+
+        editor.handle_key(&mut host, view, Key::Char('u'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "ab");
+    }
+
+    /// Blockwise `I` closes its Insert session and replays onto the other
+    /// rows within the one `<Esc>` key, as several `Begin`/`End` pairs that
+    /// all close before the key returns: they commit as one step, so one
+    /// `u` undoes every row.
+    #[test]
+    fn vim_block_insert_undoes_every_row_in_one_step() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("a\na\na", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.handle_key(&mut host, view, Key::Char('v'), ctrl());
+        for key in [
+            Key::Char('j'),
+            Key::Char('j'),
+            Key::Char('I'),
+            Key::Char('f'),
+            Key::Char('o'),
+            Key::Char('o'),
+            Key::Named(NamedKey::Escape),
+        ] {
+            editor.handle_key(&mut host, view, key, Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "fooa\nfooa\nfooa");
+
+        editor.handle_key(&mut host, view, Key::Char('u'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "a\na\na");
+        assert!(
+            !editor.document_mut(doc).unwrap().undo(),
+            "the whole block insert was one undo step"
+        );
+    }
+
+    /// `.` replaying a multi-key session (`ofoo<Esc>`) holds the same one
+    /// undo group open across every replayed key that a typed `@{reg}`
+    /// macro does — a dot-repeat is one undo step whatever key sequence it
+    /// replays, not one step per key.
+    #[test]
+    fn dot_repeat_of_an_insert_session_undoes_as_one_step() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hi", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        for key in [
+            Key::Char('o'),
+            Key::Char('f'),
+            Key::Char('o'),
+            Key::Char('o'),
+            Key::Named(NamedKey::Escape),
+        ] {
+            editor.handle_key(&mut host, view, key, Modifiers::default());
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "hi\nfoo");
+
+        editor.handle_key(&mut host, view, Key::Char('.'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "hi\nfoo\nfoo");
+
+        assert!(editor.document_mut(doc).unwrap().undo());
+        assert_eq!(
+            editor.document(doc).unwrap().text(),
+            "hi\nfoo",
+            "one undo must remove the whole `.` replay, not just its last replayed key"
+        );
+        assert!(editor.document_mut(doc).unwrap().undo());
+        assert_eq!(
+            editor.document(doc).unwrap().text(),
+            "hi",
+            "the original session is still its own, separate undo step"
         );
     }
 
@@ -644,5 +1314,610 @@ mod tests {
 
         assert!(editor.document_mut(doc).unwrap().undo());
         assert_eq!(editor.document(doc).unwrap().text(), "hi");
+    }
+
+    /// Two views on one document: `A` enters vim Insert and types two
+    /// characters, leaving its own undo group open (no `<Esc>` yet). `B`,
+    /// a completely different view, then makes its own edit. `B`'s edit
+    /// must close `A`'s open group as its own step rather than joining
+    /// it, and `undo()` from `B` must succeed right away rather than
+    /// being blocked by a group it has no part in.
+    #[test]
+    fn an_edit_from_another_view_closes_the_open_group_as_its_own_step() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hi", UndoKind::Linear);
+        let a = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let b = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.handle_key(&mut host, a, Key::Char('i'), Modifiers::default());
+        editor.handle_key(&mut host, a, Key::Char('a'), Modifiers::default());
+        editor.handle_key(&mut host, a, Key::Char('b'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "abhi");
+
+        // `B`'s cursor sits on the 'h' `A`'s insert pushed along; `x`
+        // deletes it — `B`'s own edit, from a view with no group of its
+        // own open.
+        editor
+            .view_mut(b)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(0, 2)));
+        editor.handle_key(&mut host, b, Key::Char('x'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "abi");
+
+        // The bug: `undo()` from `B` must succeed right now, even though
+        // `A`'s own Insert session is still open underneath — it must
+        // not be blocked by a group it has no part in.
+        assert!(editor.document(doc).unwrap().can_undo());
+        let unhandled = editor.apply_effects(&mut host, b, vec![Effect::Undo { count: 1 }]);
+        assert!(unhandled.is_empty());
+        assert_eq!(
+            editor.document(doc).unwrap().text(),
+            "abhi",
+            "the first undo must revert only B's delete, not A's typed text too"
+        );
+
+        // A second undo reverts A's whole typed session as one step —
+        // proving B's edit split it off rather than merging into it.
+        let unhandled = editor.apply_effects(&mut host, b, vec![Effect::Undo { count: 1 }]);
+        assert!(unhandled.is_empty());
+        assert_eq!(editor.document(doc).unwrap().text(), "hi");
+
+        // `A`'s own Insert session is still open underneath all this;
+        // ending it now records no further step, since nothing has
+        // changed since `B`'s interruption flushed it.
+        editor.handle_key(
+            &mut host,
+            a,
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        );
+        assert!(!editor.document(doc).unwrap().can_undo());
+    }
+
+    /// `close_view` drops the view immediately; a document with other
+    /// views still open on it survives. `close_document` takes every
+    /// remaining view on it down too, leaving no orphan that could ever
+    /// be reached again.
+    #[test]
+    fn closing_the_last_view_and_document_frees_them() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hi", UndoKind::Linear);
+        let a = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        let b = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+
+        assert!(editor.close_view(a));
+        assert!(editor.view(a).is_none());
+        assert!(!editor.close_view(a), "closing an already-closed view");
+        // `b` and the document itself are untouched.
+        assert!(editor.view(b).is_some());
+        assert!(editor.document(doc).is_some());
+
+        assert!(editor.close_document(doc));
+        assert!(editor.document(doc).is_none());
+        assert!(
+            editor.view(b).is_none(),
+            "closing a document must take every view still open on it down too"
+        );
+        assert!(
+            !editor.close_document(doc),
+            "closing an already-closed document"
+        );
+    }
+
+    /// Closing a view with its own undo group still open (an Insert
+    /// session that never saw its `<Esc>`) commits what it had
+    /// accumulated rather than silently dropping it — a later undo from
+    /// any other view on the document must still be able to reach it.
+    #[test]
+    fn closing_a_view_mid_insert_commits_its_open_group_first() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hi", UndoKind::Linear);
+        let a = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let b = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.handle_key(&mut host, a, Key::Char('i'), Modifiers::default());
+        editor.handle_key(&mut host, a, Key::Char('x'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "xhi");
+
+        assert!(editor.close_view(a));
+
+        let unhandled = editor.apply_effects(&mut host, b, vec![Effect::Undo { count: 1 }]);
+        assert!(unhandled.is_empty());
+        assert_eq!(editor.document(doc).unwrap().text(), "hi");
+    }
+
+    /// The exact shape of the "EditorWidget goes dead" bug: an ex `:d`
+    /// deletes down past the line the issuing view's own cursor already
+    /// sits on. `:d` reports no `Effect::Jump` (see
+    /// `quadraui_editor::ex::builtins::delete`), so nothing ever moves
+    /// that view's selection directly — [`Editor::edit_document`]'s own
+    /// unconditional final clamp is the only thing standing between this
+    /// and a cursor left pointing at a line the document no longer has.
+    #[test]
+    fn edit_document_clamps_the_originating_views_own_cursor_too() {
+        use crate::ex::{execute_line, ExState};
+
+        let mut editor = Editor::new();
+        let doc = editor.open_document("l1\nl2\nl3\nl4\nl5", UndoKind::Linear);
+        let view = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        // `G`'s own effect: the cursor sits on the document's last line
+        // before the ex command runs.
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(4, 0)));
+
+        let mut state = ExState::new();
+        editor.edit_document(doc, Some(view), |d| execute_line("2,$d", d, &mut state));
+
+        assert_eq!(editor.document(doc).unwrap().text(), "l1");
+        let head = editor.view(view).unwrap().selections().primary().head;
+        assert_eq!(
+            head.line, 0,
+            "the cursor must land inside the one line left"
+        );
+        assert!(head.col <= 2);
+    }
+
+    /// The other half of the same bug class: an edit made through
+    /// [`Editor::edit_document`] with no key pressed afterwards (a menu
+    /// cut/paste/`set_text`) must reach a sibling view immediately, not
+    /// sit in the document's pending-edits queue until whichever view
+    /// happens to press a key next — which would then also exclude
+    /// *that* view from the shift it should have gotten too.
+    #[test]
+    fn a_menu_style_edit_on_one_view_reaches_the_other_before_its_next_key() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hello world", UndoKind::Linear);
+        let a = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        let b = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        editor
+            .view_mut(b)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(0, 11)));
+
+        // A "menu" cut on `a`: edited through `edit_document`, not a
+        // keymap, and with no key for `b` in between.
+        editor.edit_document(doc, Some(a), |doc| {
+            doc.apply(Edit::delete(Range::new(Pos::new(0, 0), Pos::new(0, 6))))
+        });
+        assert_eq!(editor.document(doc).unwrap().text(), "world");
+        // `b`'s cursor must already have shifted left by 6, not wait for
+        // its own next keystroke to find out about `a`'s edit.
+        assert_eq!(
+            editor.view(b).unwrap().selections().primary().head,
+            Pos::new(0, 5)
+        );
+
+        // A key on `b` right afterwards must not move it a second time.
+        let mut host = NullHost;
+        editor.handle_key(
+            &mut host,
+            b,
+            Key::Named(NamedKey::Left),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            editor.view(b).unwrap().selections().primary().head,
+            Pos::new(0, 4)
+        );
+    }
+
+    /// Folds shift the same way selections do: an edit above a fold's
+    /// header must move the fold's own line numbers, and an edit that
+    /// deletes the header line outright must drop the fold rather than
+    /// resync it onto whatever text is left there.
+    #[test]
+    fn edit_document_shifts_every_views_folds_including_its_own() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("a\nb\nc\nd\ne\nf", UndoKind::Linear);
+        let a = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        let b = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        editor.view_mut(a).unwrap().close_fold(3, 5);
+        editor.view_mut(b).unwrap().close_fold(3, 5);
+
+        // Insert two new lines above the fold, from `a` — its own fold
+        // must shift down by two lines exactly like `b`'s.
+        editor.edit_document(doc, Some(a), |doc| {
+            doc.apply(Edit::insert(Pos::new(0, 0), "x\ny\n"))
+        });
+        assert_eq!(
+            editor.view(a).unwrap().fold_at(5),
+            Some(&crate::view::FoldRegion { start: 5, end: 7 })
+        );
+        assert_eq!(
+            editor.view(b).unwrap().fold_at(5),
+            Some(&crate::view::FoldRegion { start: 5, end: 7 })
+        );
+
+        // Deleting the whole (shifted) fold's span, header and body
+        // together, drops it rather than leaving a degenerate region
+        // behind.
+        editor.edit_document(doc, None, |doc| {
+            doc.apply(Edit::delete(Range::new(Pos::new(5, 0), Pos::new(7, 1))))
+        });
+        assert!(editor.view(a).unwrap().fold_at(5).is_none());
+        assert!(editor.view(b).unwrap().fold_at(5).is_none());
+    }
+
+    /// Property-style coverage of the whole bug class, run without a
+    /// property-testing dependency: a small, self-contained PRNG drives a
+    /// long run of edits from either view, an ex delete, and a host edit
+    /// with no view at all — the same mix [`Editor::edit_document`] and
+    /// [`Editor::handle_key`] are meant to keep consistent — asserting
+    /// after *every* step that every view's selections still point
+    /// inside the document.
+    #[test]
+    fn random_edits_from_two_views_and_ex_and_host_edits_keep_every_selection_in_range() {
+        use crate::ex::{execute_line, ExState};
+
+        struct Xorshift32(u32);
+        impl Xorshift32 {
+            fn next_u32(&mut self) -> u32 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                self.0 = x;
+                x
+            }
+            fn below(&mut self, bound: usize) -> usize {
+                (self.next_u32() as usize) % bound.max(1)
+            }
+        }
+
+        fn assert_every_selection_in_range(editor: &Editor, doc: DocumentId, views: &[ViewId]) {
+            let document = editor.document(doc).unwrap();
+            let line_count = document.line_count();
+            for &view in views {
+                for sel in editor.view(view).unwrap().selections().iter() {
+                    for pos in [sel.anchor, sel.head] {
+                        assert!(
+                            pos.line < line_count,
+                            "line {} out of a {}-line document",
+                            pos.line,
+                            line_count
+                        );
+                        let len = document.line(pos.line).unwrap().chars().count();
+                        assert!(
+                            pos.col <= len,
+                            "col {} past line {}'s own {} characters",
+                            pos.col,
+                            pos.line,
+                            len
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut rng = Xorshift32(0x2463_9b19);
+        let mut editor = Editor::new();
+        let doc = editor.open_document("one\ntwo\nthree\nfour\nfive", UndoKind::Linear);
+        let a = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        let b = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        let mut host = NullHost;
+        let mut ex_state = ExState::new();
+
+        for _ in 0..300 {
+            match rng.below(4) {
+                0 => {
+                    let key = [Key::Char('x'), Key::Char('o'), Key::Named(NamedKey::Left)]
+                        [rng.below(3)]
+                    .clone();
+                    editor.handle_key(&mut host, a, key, Modifiers::default());
+                }
+                1 => {
+                    let key = [Key::Char('x'), Key::Char('o'), Key::Named(NamedKey::Right)]
+                        [rng.below(3)]
+                    .clone();
+                    editor.handle_key(&mut host, b, key, Modifiers::default());
+                }
+                2 => {
+                    let line_count = editor.document(doc).unwrap().line_count();
+                    let start = rng.below(line_count);
+                    let end = (start + rng.below(2)).min(line_count.saturating_sub(1));
+                    let line = format!("{start},{end}d");
+                    editor.edit_document(doc, Some(a), |d| execute_line(&line, d, &mut ex_state));
+                }
+                _ => {
+                    let line_count = editor.document(doc).unwrap().line_count();
+                    let line = rng.below(line_count);
+                    editor.edit_document(doc, None, |d| {
+                        d.apply(Edit::insert(Pos::new(line, 0), "z\n"))
+                    });
+                }
+            }
+            assert_every_selection_in_range(&editor, doc, &[a, b]);
+        }
+    }
+
+    /// A single `:g//d` that makes more deletes than
+    /// `crate::document::MAX_PENDING_EDITS` must still shift a second
+    /// view's cursor by *every* one of them, not just the last 512: the
+    /// document only drains its pending-edits queue once this whole
+    /// `edit_document` call returns, so the queue must stay un-trimmed for
+    /// the entire command while a live `Editor` owns the document.
+    #[test]
+    fn global_delete_past_the_pending_edits_cap_shifts_a_second_view_exactly() {
+        use crate::ex::{execute_line, ExState};
+
+        const DELETED: usize = 600;
+        const KEPT: usize = 10;
+        const CURSOR_OFFSET_IN_KEPT: usize = 5;
+
+        let mut lines: Vec<String> = (0..DELETED).map(|i| format!("DEBUG{i}")).collect();
+        lines.extend((0..KEPT).map(|i| format!("keep{i}")));
+        let text = lines.join("\n");
+
+        let mut editor = Editor::new();
+        let doc = editor.open_document(&text, UndoKind::Linear);
+        let a = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        let b = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        // `b`'s cursor sits on a kept line, well below every line the
+        // `:g//d` below is about to delete.
+        let b_original_line = DELETED + CURSOR_OFFSET_IN_KEPT;
+        editor
+            .view_mut(b)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(b_original_line, 0)));
+
+        let mut state = ExState::new();
+        editor.edit_document(doc, Some(a), |d| execute_line("g/DEBUG/d", d, &mut state));
+
+        assert_eq!(editor.document(doc).unwrap().line_count(), KEPT);
+        let head = editor.view(b).unwrap().selections().primary().head;
+        assert_eq!(
+            head.line, CURSOR_OFFSET_IN_KEPT,
+            "b's cursor must shift by every one of the {DELETED} deletes, not just the ones \
+             left after an un-drained pending-edits queue got capped mid-command"
+        );
+        assert_eq!(
+            editor.document(doc).unwrap().line(head.line).unwrap(),
+            format!("keep{CURSOR_OFFSET_IN_KEPT}")
+        );
+    }
+
+    /// `Editor` owns one register store shared by every view — a `yy` in
+    /// one view's vim keymap must already be there for a `p` in a
+    /// *different* view, even on a different document, not just the view
+    /// that wrote it.
+    #[test]
+    fn a_yank_in_one_view_pastes_in_another_views_different_document() {
+        let mut editor = Editor::new();
+        let doc_a = editor.open_document("hello world", UndoKind::Linear);
+        let doc_b = editor.open_document("second doc", UndoKind::Linear);
+        let a = editor.new_view(doc_a, Box::new(VimKeymap::new(VimHostContext::default())));
+        let b = editor.new_view(doc_b, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        // `yy` on view `a`'s document yanks its whole line into the
+        // unnamed register.
+        editor.handle_key(&mut host, a, Key::Char('y'), Modifiers::default());
+        editor.handle_key(&mut host, a, Key::Char('y'), Modifiers::default());
+
+        // `p` on view `b`, a different view on a different document,
+        // pastes it right back.
+        editor.handle_key(&mut host, b, Key::Char('p'), Modifiers::default());
+        assert_eq!(
+            editor.document(doc_b).unwrap().text(),
+            "second doc\nhello world"
+        );
+    }
+
+    /// A register a vim keymap wrote survives a round trip through a
+    /// different keymap and back — `Editor::set_keymap` always builds (or
+    /// is handed) a fresh `VimKeymap`/`VimEngine`, so this only holds
+    /// because the register content itself lives in `Editor`'s own
+    /// shared store, not in whichever `VimEngine` happened to write it.
+    #[test]
+    fn a_yank_survives_switching_the_keymap_away_and_back() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hello world", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.handle_key(&mut host, view, Key::Char('y'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('y'), Modifiers::default());
+
+        editor.set_keymap(
+            &mut host,
+            view,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        editor.set_keymap(
+            &mut host,
+            view,
+            Box::new(VimKeymap::new(VimHostContext::default())),
+        );
+
+        editor.handle_key(&mut host, view, Key::Char('p'), Modifiers::default());
+        assert_eq!(
+            editor.document(doc).unwrap().text(),
+            "hello world\nhello world"
+        );
+    }
+
+    fn vscode_editor(text: &str) -> (Editor, DocumentId, ViewId) {
+        let mut editor = Editor::new();
+        let doc = editor.open_document(text, UndoKind::Linear);
+        let view = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        (editor, doc, view)
+    }
+
+    fn type_text(editor: &mut Editor, view: ViewId, text: &str) {
+        for c in text.chars() {
+            editor.handle_key(&mut NullHost, view, Key::Char(c), Modifiers::default());
+        }
+    }
+
+    fn cursors(editor: &Editor, view: ViewId) -> Vec<Pos> {
+        editor
+            .view(view)
+            .unwrap()
+            .selections
+            .iter()
+            .map(|s| s.head)
+            .collect()
+    }
+
+    /// VS Code's undo stops: typing `hello world` undoes as ` world`, then
+    /// `hello` — word-sized bursts, not one letter at a time — and each
+    /// undo/redo puts the cursor back with the text.
+    #[test]
+    fn vscode_typing_undoes_in_word_sized_bursts_and_restores_the_cursor() {
+        let (mut editor, doc, view) = vscode_editor("");
+        type_text(&mut editor, view, "hello world");
+        assert_eq!(editor.document(doc).unwrap().text(), "hello world");
+
+        editor.handle_key(&mut NullHost, view, Key::Char('z'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "hello");
+        assert_eq!(cursors(&editor, view), vec![Pos::new(0, 5)]);
+
+        editor.handle_key(&mut NullHost, view, Key::Char('z'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "");
+        assert_eq!(cursors(&editor, view), vec![Pos::new(0, 0)]);
+
+        editor.handle_key(&mut NullHost, view, Key::Char('y'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "hello");
+        assert_eq!(cursors(&editor, view), vec![Pos::new(0, 5)]);
+
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        editor.handle_key(&mut NullHost, view, Key::Char('Z'), ctrl_shift);
+        assert_eq!(editor.document(doc).unwrap().text(), "hello world");
+        assert_eq!(cursors(&editor, view), vec![Pos::new(0, 11)]);
+    }
+
+    /// Typing at three cursors is one undo step, and undoing it puts all
+    /// three cursors back where they were.
+    #[test]
+    fn vscode_multi_cursor_typing_undoes_in_one_step_and_restores_every_cursor() {
+        let (mut editor, doc, view) = vscode_editor("a\nb\nc");
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+        sel.push(Selection::cursor(Pos::new(1, 1)));
+        sel.push(Selection::cursor(Pos::new(2, 1)));
+        editor.view_mut(view).unwrap().set_selections(sel.clone());
+
+        type_text(&mut editor, view, "xyz");
+        assert_eq!(editor.document(doc).unwrap().text(), "axyz\nbxyz\ncxyz");
+        let typed = editor.view(view).unwrap().selections.clone();
+
+        editor.handle_key(&mut NullHost, view, Key::Char('z'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "a\nb\nc");
+        assert_eq!(editor.view(view).unwrap().selections, sel);
+        assert!(!editor.document(doc).unwrap().can_undo());
+
+        editor.handle_key(&mut NullHost, view, Key::Char('y'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "axyz\nbxyz\ncxyz");
+        assert_eq!(editor.view(view).unwrap().selections, typed);
+    }
+
+    /// A cursor the host moves itself between keys (a mouse click) ends the
+    /// burst: the next character starts a step of its own, and undoing it
+    /// leaves the first burst's text alone.
+    #[test]
+    fn vscode_a_host_cursor_move_ends_the_typing_burst() {
+        let (mut editor, doc, view) = vscode_editor("");
+        type_text(&mut editor, view, "abc");
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(0, 1)));
+        type_text(&mut editor, view, "X");
+        assert_eq!(editor.document(doc).unwrap().text(), "aXbc");
+
+        editor.handle_key(&mut NullHost, view, Key::Char('z'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "abc");
+        assert_eq!(cursors(&editor, view), vec![Pos::new(0, 1)]);
+        editor.handle_key(&mut NullHost, view, Key::Char('z'), ctrl());
+        assert_eq!(editor.document(doc).unwrap().text(), "");
+    }
+
+    /// `Enter` and a motion are undo stops of their own; consecutive
+    /// `Backspace`s coalesce into one step.
+    #[test]
+    fn vscode_enter_motions_and_deletes_each_end_a_burst() {
+        let (mut editor, doc, view) = vscode_editor("");
+        type_text(&mut editor, view, "ab");
+        editor.handle_key(
+            &mut NullHost,
+            view,
+            Key::Named(NamedKey::Enter),
+            Modifiers::default(),
+        );
+        type_text(&mut editor, view, "cd");
+        for _ in 0..2 {
+            editor.handle_key(
+                &mut NullHost,
+                view,
+                Key::Named(NamedKey::Backspace),
+                Modifiers::default(),
+            );
+        }
+        assert_eq!(editor.document(doc).unwrap().text(), "ab\n");
+
+        let mut seen = Vec::new();
+        while editor.document(doc).unwrap().can_undo() {
+            editor.handle_key(&mut NullHost, view, Key::Char('z'), ctrl());
+            seen.push(editor.document(doc).unwrap().text());
+        }
+        assert_eq!(seen, vec!["ab\ncd", "ab\n", "ab", ""]);
+    }
+
+    /// Switching away from the VS Code keymap mid-burst commits the burst,
+    /// rather than leaving its undo group open for good.
+    #[test]
+    fn switching_keymaps_mid_vscode_typing_burst_closes_its_group() {
+        let (mut editor, doc, view) = vscode_editor("");
+        type_text(&mut editor, view, "abc");
+        editor.set_keymap(
+            &mut NullHost,
+            view,
+            Box::new(VimKeymap::new(VimHostContext::default())),
+        );
+        assert!(editor.document_mut(doc).unwrap().undo());
+        assert_eq!(editor.document(doc).unwrap().text(), "");
     }
 }

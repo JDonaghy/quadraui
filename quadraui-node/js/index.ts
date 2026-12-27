@@ -818,6 +818,17 @@ export interface RunnableApp {
 /** A handle returned by {@link run}: stops the wake-driven loop it started. Calling `stop()` more than once, or after the loop already stopped itself (because `step()` reported the app exited), is a harmless no-op. */
 export interface RunHandle {
   stop(): void;
+  /**
+   * Resolves once this run loop has stopped -- whether `stop()` was called
+   * by hand or `step()` reported the app already exited -- so an owner of a
+   * timer, a poll loop or a server that must not outlive the session can
+   * `await handle.done` and clean up right there instead of `unref()`ing
+   * every such handle up front. Never rejects: a `step()` throw still
+   * stops the loop (see {@link run}'s own doc) and resolves this the same
+   * as any other stop, with the error itself still thrown from `step()`'s
+   * own caller, not surfaced here.
+   */
+  readonly done: Promise<void>;
 }
 
 /**
@@ -859,13 +870,20 @@ export const NATIVE_INPUT_POLL_MS = 16;
  * returns) so the first frame renders without waiting on either the wake
  * notify or the fallback timer. Stops automatically once `step()` reports
  * the app has exited, or earlier if the returned handle's `stop()` is
- * called -- either way disarms the wake-notify hook and clears the fallback
- * timer. On `step()` throwing, mirrors `pump`'s own cleanup-then-rethrow
- * contract (see that function's own doc) exactly.
+ * called -- either way disarms the wake-notify hook, clears the fallback
+ * timer, and resolves the returned handle's {@link RunHandle.done}. On
+ * `step()` throwing, mirrors `pump`'s own cleanup-then-rethrow contract
+ * (see that function's own doc) exactly -- `done` still resolves (it never
+ * rejects), with the error itself thrown from this `stepOnce` call, same as
+ * always.
  */
 export function run(app: RunnableApp, fallbackIntervalMs = 250): RunHandle {
   let stopped = false;
   let fallback: ReturnType<typeof setInterval> | undefined;
+  let resolveDone: () => void;
+  const done = new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
 
   const stop = (): void => {
     if (stopped) return;
@@ -875,6 +893,7 @@ export function run(app: RunnableApp, fallbackIntervalMs = 250): RunHandle {
       fallback = undefined;
     }
     app.disarmWakeNotify();
+    resolveDone();
   };
 
   const stepOnce = (): void => {
@@ -894,7 +913,7 @@ export function run(app: RunnableApp, fallbackIntervalMs = 250): RunHandle {
   fallback = setInterval(stepOnce, fallbackIntervalMs);
   stepOnce();
 
-  return { stop };
+  return { stop, done };
 }
 
 /** The type of {@link run} -- lets a TS consumer `import type { RunFn }` to name it, since `run` itself is exported only at runtime (see this file's own doc comment on why this module has no runtime `export`). */

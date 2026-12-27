@@ -8,7 +8,7 @@
 use crate::one_widget;
 
 use quadraui::tui::testing::TuiDriver;
-use quadraui::{Rect, Split, SplitDirection, UiEvent, WidgetId};
+use quadraui::{BorderSet, Rect, Split, SplitDirection, UiEvent, WidgetId};
 
 const COLS: u16 = 50;
 const ROWS: u16 = 12;
@@ -34,6 +34,10 @@ fn apply(split: &mut Split, event: &UiEvent) -> bool {
 }
 
 fn driver(direction: SplitDirection) -> TuiDriver<SplitApp> {
+    driver_with_divider(direction, BorderSet::Square)
+}
+
+fn driver_with_divider(direction: SplitDirection, divider: BorderSet) -> TuiDriver<SplitApp> {
     one_widget::driver(
         Split {
             id: split_id(),
@@ -41,6 +45,7 @@ fn driver(direction: SplitDirection) -> TuiDriver<SplitApp> {
             ratio: 0.5,
             first_min: 0.0,
             second_min: 0.0,
+            divider,
         },
         AREA,
         COLS,
@@ -79,6 +84,33 @@ fn surface_widget_split_paints_its_divider_column() {
     }
     assert_eq!(cell(&driver, x - 1, AREA.y as u16), ' ');
     assert_eq!(cell(&driver, x + 1, AREA.y as u16), ' ');
+}
+
+#[test]
+fn a_double_line_divider_paints_and_still_drags() {
+    let mut driver = driver_with_divider(SplitDirection::Horizontal, BorderSet::Double);
+    let x = AREA.x as u16 + 20;
+    for y in AREA.y as u16..(AREA.y + AREA.height) as u16 {
+        assert_eq!(cell(&driver, x, y), '║', "{}", driver.screen());
+    }
+    assert!(!driver.screen().contains('│'), "{}", driver.screen());
+
+    let y = AREA.y + 3.0;
+    driver.mouse_down(AREA.x + 20.0, y);
+    driver.mouse_move(AREA.x + 30.0, y);
+    driver.mouse_up(AREA.x + 30.0, y);
+    assert_eq!(drags(&driver).len(), 1, "{:?}", drags(&driver));
+    driver.render();
+    assert_eq!(cell(&driver, AREA.x as u16 + 30, y as u16), '║');
+}
+
+#[test]
+fn a_heavy_stacked_divider_paints_a_heavy_row() {
+    let driver = driver_with_divider(SplitDirection::Vertical, BorderSet::Heavy);
+    let row = AREA.y as u16 + 3;
+    for x in AREA.x as u16..(AREA.x + AREA.width) as u16 {
+        assert_eq!(cell(&driver, x, row), '━', "{}", driver.screen());
+    }
 }
 
 #[test]

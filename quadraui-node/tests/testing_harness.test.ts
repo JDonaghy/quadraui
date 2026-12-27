@@ -249,6 +249,38 @@ test("a widget's press delivers the focus-scoped shape", () => {
   assert.deepEqual(demo.keys, ["Down"]);
 });
 
+test("every widget's focus-scoped KeyPressed reports the same key spelling for a plain character", () => {
+  // `TabBar::handle` and `TextDisplay::handle` both hand an unclaimed key
+  // back to the app as their own `KeyPressed`; `keyName` must read the same
+  // name off either one, and `keyInfo` must report the same modifiers.
+  const { keyInfo } = require("@quadraui/node/app");
+  const seen: Record<string, { key: string | null; ctrl: boolean }> = {};
+  let target = "tabs";
+  const app = new App(40, 10, {
+    view: () =>
+      Column([
+        Tabs([Tab(TextDisplay([line("t")], { id: "t:content" }), { title: "a" })], { id: "tabs" }),
+        TextDisplay([line("doc")], { id: "doc", showScrollbar: true }),
+      ]),
+    onEvent: (event: unknown) => {
+      const info = keyInfo(event);
+      if (info !== null) {
+        seen[target] = { key: info.key, ctrl: info.modifiers.ctrl };
+      }
+    },
+  });
+  const h = harness(app);
+
+  h.focus("tabs");
+  h.press("w", { ctrl: true });
+  target = "doc";
+  h.focus("doc");
+  h.press("w", { ctrl: true });
+
+  assert.deepEqual(seen.tabs, { key: "w", ctrl: true });
+  assert.deepEqual(seen.doc, { key: "w", ctrl: true });
+});
+
 test("a button is clicked through the engine's own hit test", () => {
   const clicks: string[] = [];
   const app = new App(30, 6, {
@@ -263,6 +295,46 @@ test("a button is clicked through the engine's own hit test", () => {
   h.find({ role: "button" }).click();
 
   assert.deepEqual(clicks, ["save"]);
+});
+
+test("clickAt sends right, middle and double clicks at a cell", () => {
+  const log: unknown[] = [];
+  const app = new App(30, 6, {
+    view: () =>
+      Tree([treeRow([0], "alpha"), treeRow([1], "beta")], {
+        id: "c:tree",
+        onClick: (path: number[], button: unknown) => log.push(["click", path, button]),
+        onActivate: (path: number[]) => log.push(["activate", path]),
+        onContextMenu: (path: number[]) => log.push(["context", path]),
+      }),
+  });
+  const h = harness(app);
+  const [x, y] = h.locateAll("beta")[0];
+
+  h.rightClickAt(x, y);
+  assert.deepEqual(log, [["context", [1]]]);
+
+  log.length = 0;
+  h.middleClickAt(x, y);
+  assert.deepEqual(log, [["click", [1], "Middle"]]);
+
+  log.length = 0;
+  h.doubleClickAt(x, y);
+  assert.deepEqual(log.at(-1), ["activate", [1]]);
+
+  log.length = 0;
+  h.clickAt(x, y, { button: "Right" });
+  h.rightClickText("alpha");
+  assert.deepEqual(log, [
+    ["context", [1]],
+    ["context", [0]],
+  ]);
+
+  log.length = 0;
+  h.doubleClickText("alpha");
+  assert.deepEqual(log.at(-1), ["activate", [0]]);
+
+  assert.throws(() => h.clickAt(x, y, { clicks: 3 }), /clicks must be 1 or 2/);
 });
 
 test("clickText reports where a label is not on screen", () => {
@@ -330,6 +402,47 @@ test("a toolbar reports its buttons", () => {
   assert.deepEqual(toolbar.buttonLabels, ["Open"]);
   assert.equal(toolbar.button("Open").id, "t:open");
   assert.throws(() => toolbar.button("Close"), /no toolbar button/);
+});
+
+// --- resizing ------------------------------------------------------------------
+
+test("Harness.resize reflows the grid to the new size", () => {
+  const app = new App(40, 6, { view: () => TextDisplay([line("hello")], { id: "t:out" }) });
+  const h = harness(app);
+
+  assert.equal(h.screenLines()[0]?.length, 40);
+  assert.equal(h.screenLines().length, 7); // 6 rows, plus the trailing empty `screen()`'s own newline splits off
+  h.resize(20, 3);
+  assert.equal(h.screenLines()[0]?.length, 20);
+  assert.equal(h.screenLines().length, 4);
+  assert.equal(h.contains("hello"), true);
+});
+
+test("App.resize reflows the grid the same way Harness.resize does", () => {
+  const app = new App(40, 6, { view: () => TextDisplay([line("hello")], { id: "t:out" }) });
+  const h = harness(app);
+
+  app.resize(20, 3);
+  h.refresh();
+  assert.equal(h.screenLines()[0]?.length, 20);
+  assert.equal(h.screenLines().length, 4);
+});
+
+test("Harness.resize works on a plain QuiApp too", () => {
+  const render = () => ({ id: "q:out", text_display: { id: "q:out", lines: [line("hello")] } });
+  const app = new QuiApp(40, 6);
+  app.setRender(render);
+  const h = harness(app, { render });
+
+  h.resize(20, 3);
+  assert.equal(h.screenLines()[0]?.length, 20);
+  assert.equal(h.screenLines().length, 4);
+});
+
+test("Harness.resize raises for a zero dimension, like QuiApp.resize does", () => {
+  const app = new App(40, 6, { view: () => TextDisplay([line("hello")], { id: "t:out" }) });
+  const h = harness(app);
+  assert.throws(() => h.resize(0, 3));
 });
 
 // --- timing ------------------------------------------------------------------

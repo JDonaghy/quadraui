@@ -82,12 +82,18 @@ a value back into the app's event stream as a ``{"User": value}`` event
 and wake whichever loop currently owns it, without exiting. Its
 ``post_after(delay_ms, value)``/``wake_after(delay_ms)`` schedule the same
 delivery after a delay, from any thread, as a lightweight stand-in for a
-timer.
+timer. ``request_icon(path, size_px)``/``request_thumbnail(path, size_px)``
+run the module-level ``icon_for_path``/``thumbnail_for_path`` lookup on a
+spawned background thread and deliver the result the same way, as
+``{"path": path, "bytes": <PNG bytes or None>}`` -- the way to fetch a file
+icon/thumbnail without ever blocking the thread that calls them, which the
+synchronous functions can still do for a couple of seconds on some paths.
 
 ``QuiApp.arm_wake_notify(callback)``/``disarm_wake_notify()`` register (or
 clear) a no-argument callable fired every time any ``QuiAppWaker`` handle
 this app has ever handed out delivers a ``post``/``wake``/``post_after``/
-``wake_after`` -- the low-level hook ``quadraui.asyncio.run(app)`` (an
+``wake_after``/``request_icon``/``request_thumbnail`` -- the low-level hook
+``quadraui.asyncio.run(app)`` (an
 alias for the ``quadraui.aio`` module -- see its own module doc) arms to
 step promptly from a running asyncio loop instead of only on a fixed poll
 interval. Most callers reach for ``quadraui.asyncio.run``/

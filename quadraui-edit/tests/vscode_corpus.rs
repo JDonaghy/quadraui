@@ -131,6 +131,7 @@ const AREAS: &[(&str, &str)] = &[
     ("lines", include_str!("corpus/lines.toml")),
     ("comment", include_str!("corpus/comment.toml")),
     ("multicursor", include_str!("corpus/multicursor.toml")),
+    ("indent", include_str!("corpus/indent.toml")),
 ];
 
 /// Cases whose `expect` records VS Code's real behaviour (per
@@ -142,23 +143,6 @@ const AREAS: &[(&str, &str)] = &[
 /// suite too, so this list can only shrink honestly as the underlying
 /// `EditEngine` bug gets fixed.
 const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
-    // `Ctrl+Delete`/`Ctrl+Backspace` reuse `Ctrl+Right`/`Ctrl+Left`'s full
-    // `word_forward`/`word_backward` (which also skips the separator run,
-    // or an entire blank line, after/before the word) instead of stopping
-    // at the current run's own end the way VS Code's
-    // `deleteWordRight`/`deleteWordLeft` do.
-    (
-        "clipboard",
-        "clipboard:ctrl+delete stops at the current word's own end",
-    ),
-    (
-        "clipboard",
-        "clipboard:ctrl+delete from mid-line does not cross into a following blank line",
-    ),
-    (
-        "clipboard",
-        "clipboard:ctrl+delete at end of line only joins with the next line",
-    ),
     // VS Code's `getPlainTextToCopy` drops an empty range once at least
     // one other range is non-empty, rather than falling back to that
     // empty range's whole-line copy; `EditEngine` currently merges a
@@ -166,52 +150,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     (
         "clipboard",
         "clipboard:ctrl+x with a cursor beside a selection on its line only cuts the selection",
-    ),
-    // VS Code's `Ctrl+Right` (`cursorWordEndRight`) and its
-    // `Ctrl+Shift+Right` select variant both use `WordNavigationType::WordEnd`,
-    // landing on the current/next word's end and skipping a lone separator
-    // followed by a word; `EditEngine`'s `word_forward` lands on the start
-    // of the next word or separator run instead (and skips a whole blank
-    // line in one press).
-    (
-        "motion",
-        "motion:ctrl+right twice from a word's start lands on the second word's end",
-    ),
-    (
-        "motion",
-        "motion:ctrl+right from a word's start lands on that word's end",
-    ),
-    (
-        "motion",
-        "motion:ctrl+right skips a lone separator followed by a word",
-    ),
-    (
-        "motion",
-        "motion:ctrl+right stops at the end of the current line before a blank line",
-    ),
-    (
-        "motion",
-        "motion:shift+ctrl+right extends to the current word's own end",
-    ),
-    // VS Code's `Ctrl+Left` (`cursorWordLeft`, `WordStartFast`) skips a
-    // lone separator directly before a word and, from column 0, stops on a
-    // blank line above; `EditEngine`'s `word_backward` stops on the lone
-    // separator and skips the whole blank line.
-    (
-        "motion",
-        "motion:ctrl+left skips a lone separator before a word",
-    ),
-    (
-        "motion",
-        "motion:ctrl+left from a line's start stops on a blank line above it",
-    ),
-    // VS Code's `ShiftCommand` keeps a selection's start column unchanged
-    // when it begins at or before the line's first non-blank column,
-    // rather than shifting it right with the newly inserted indent;
-    // `EditEngine`'s `Ctrl+]` shifts every selection endpoint uniformly.
-    (
-        "lines",
-        "lines:ctrl+] indents every touched line with spaces by default",
     ),
 ];
 
@@ -417,6 +355,7 @@ fn host_context_from_setup(setup: &str) -> Result<HostContext, String> {
             "wordSeparators" => ctx.word_separators = value.to_string(),
             "viewportRows" => ctx.viewport_rows = parse_usize(name, value)?,
             "indentSize" => ctx.indent_size = parse_usize(name, value)?,
+            "tabSize" => ctx.tab_size = parse_usize(name, value)?,
             "insertSpaces" => ctx.insert_spaces = parse_bool(name, value)?,
             "languageId" => ctx.language_id = value.to_string(),
             // `editor.commentOverrides.<lang>.<field>=<value>`, `field` one

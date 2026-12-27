@@ -225,8 +225,10 @@ impl Primitive for Split {
         cells: &mut dyn crate::CellSurface,
         env: &PaintEnv,
     ) {
+        let tree = self.as_tree();
         paint_tree_cells(
-            &self.as_tree().cell_layout(layout.bounds),
+            &tree.cell_layout(layout.bounds),
+            &tree.divider_lines(),
             cells,
             env.theme(),
         );
@@ -330,7 +332,7 @@ impl Primitive for SplitTree {
         cells: &mut dyn crate::CellSurface,
         env: &PaintEnv,
     ) {
-        paint_tree_cells(layout, cells, env.theme());
+        paint_tree_cells(layout, &self.divider_lines(), cells, env.theme());
     }
 }
 
@@ -394,11 +396,19 @@ impl Interactive for SplitTree {
     }
 }
 
+/// One painted divider run for [`paint_tree_cells`]'s junction pass: its
+/// cells in run order, whether it runs along y, and its line family.
+#[cfg(feature = "tui")]
+type DividerRun = (Vec<(u16, u16)>, bool, crate::BorderSet);
+
 /// The one cell painter for split dividers: a `│` column per
 /// side-by-side divider and a `─` row per stacked one, each at the whole
 /// cell [`crate::SplitTreeDivider::cell_position`] names (the cell
 /// [`SplitTreeLayout::hit_test_divider_cell`] compares against), then
-/// every run's junctions upgraded (`┼ ├ ┤ ┬ ┴`).
+/// every run's junctions upgraded (`┼ ├ ┤ ┬ ┴`). `lines[split_index]` is
+/// each divider's line family ([`SplitTree::divider_lines`]); a divider
+/// past its end paints single-line. Every glyph above is drawn in that
+/// family (`║ ═ ╬ …` for `Double`, `┃ ━ ╋ …` for `Heavy`).
 ///
 /// Two phases, not one pass per divider: an outer divider, whose run
 /// spans the full cross axis and so holds the shared boundary cell, is
@@ -408,6 +418,7 @@ impl Interactive for SplitTree {
 #[cfg(feature = "tui")]
 pub(crate) fn paint_tree_cells(
     layout: &SplitTreeLayout,
+    lines: &[crate::BorderSet],
     cells: &mut dyn crate::CellSurface,
     theme: &crate::Theme,
 ) {
@@ -415,8 +426,9 @@ pub(crate) fn paint_tree_cells(
         return;
     }
     let style = crate::cell_surface::solid_style(theme.separator, theme.background);
-    let mut runs: Vec<(Vec<(u16, u16)>, bool)> = Vec::with_capacity(layout.dividers.len());
+    let mut runs: Vec<DividerRun> = Vec::with_capacity(layout.dividers.len());
     for div in &layout.dividers {
+        let line = lines.get(div.split_index).copied().unwrap_or_default();
         let axis_cell = div.cell_position();
         let cross_start = div.cross_start.round() as u16;
         let cross_len = div.cross_size.round() as u16;
@@ -436,13 +448,14 @@ pub(crate) fn paint_tree_cells(
                 '─',
             ),
         };
+        let glyph = super::junction::in_line(glyph, line);
         for &(x, y) in &run {
             cells.put_char(x, y, glyph, style);
         }
-        runs.push((run, vertical));
+        runs.push((run, vertical, line));
     }
-    for (run, vertical) in &runs {
-        super::junction::upgrade_junctions(cells, run, *vertical, style);
+    for (run, vertical, line) in &runs {
+        super::junction::upgrade_junctions(cells, run, *vertical, *line, style);
     }
 }
 
@@ -458,6 +471,7 @@ mod tests {
             ratio,
             first_min: 0.0,
             second_min: 0.0,
+            divider: Default::default(),
         };
         let bounds = Rect::new(10.0, 3.0, 81.0, 20.0);
         let layout = if thickness_cells {
@@ -653,6 +667,7 @@ mod split_cell_tests {
             ratio,
             first_min: 0.0,
             second_min: 0.0,
+            divider: Default::default(),
         }
     }
 
@@ -663,6 +678,7 @@ mod split_cell_tests {
             ratio,
             first_min: 0.0,
             second_min: 0.0,
+            divider: Default::default(),
         }
     }
 
@@ -862,6 +878,59 @@ mod split_cell_tests {
         assert_eq!(layout.first_bounds.width, 9.0);
         assert_eq!(layout.second_bounds.x, 10.0);
         assert_eq!(layout.second_bounds.width, 10.0);
+    }
+
+    #[test]
+    fn divider_paints_in_its_line_family() {
+        for (line, vertical, horizontal) in [
+            (crate::BorderSet::Square, '│', '─'),
+            (crate::BorderSet::Rounded, '│', '─'),
+            (crate::BorderSet::Double, '║', '═'),
+            (crate::BorderSet::Heavy, '┃', '━'),
+        ] {
+            let area = RRect::new(0, 0, 21, 5);
+            let mut buf = Buffer::empty(area);
+            let split = Split {
+                divider: line,
+                ..hsplit(0.5)
+            };
+            let layout = paint_split(&mut buf, area, &split, &Theme::default());
+            let x = layout.divider_bounds.x.round() as u16;
+            for y in 0..5 {
+                assert_eq!(cell_char(&buf, x, y), vertical, "{line:?} row {y}");
+            }
+
+            let area = RRect::new(0, 0, 10, 11);
+            let mut buf = Buffer::empty(area);
+            let split = Split {
+                divider: line,
+                ..vsplit(0.5)
+            };
+            let layout = paint_split(&mut buf, area, &split, &Theme::default());
+            let y = layout.divider_bounds.y.round() as u16;
+            for x in 0..10 {
+                assert_eq!(cell_char(&buf, x, y), horizontal, "{line:?} col {x}");
+            }
+        }
+    }
+
+    /// A double-line divider crossing a single-line one still forms a
+    /// junction, drawn in the family of the run that paints last.
+    #[test]
+    fn mixed_family_dividers_still_join() {
+        let area = RRect::new(0, 0, 21, 11);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let inner = paint_split(&mut buf, RRect::new(0, 0, 10, 11), &vsplit(0.5), &theme);
+        let row = inner.divider_bounds.y.round() as u16;
+        let outer = Split {
+            divider: crate::BorderSet::Double,
+            ..hsplit(0.25)
+        };
+        let outer_layout = paint_split(&mut buf, area, &outer, &theme);
+        let col = outer_layout.divider_bounds.x.round() as u16;
+        assert_eq!(cell_char(&buf, col, row), '╬');
+        assert_eq!(cell_char(&buf, col, row + 2), '║');
     }
 }
 
@@ -1138,6 +1207,38 @@ mod split_tree_cell_tests {
         let shared_col = top_inner.cell_position();
 
         assert_eq!(cell_char(&buf, shared_col, outer_row), '┼');
+    }
+
+    /// Each split node's own `with_divider` family paints its own run,
+    /// and a double-line outer divider's junction with a single-line
+    /// inner one is drawn in the double family.
+    #[test]
+    fn each_node_paints_its_own_divider_line() {
+        let area = RRect::new(0, 0, 61, 21);
+        let mut buf = Buffer::empty(area);
+        let tree = SplitTree::split(
+            SplitDirection::Horizontal,
+            0.5,
+            SplitTree::split(
+                SplitDirection::Vertical,
+                0.5,
+                SplitTree::leaf(wid("a")),
+                SplitTree::leaf(wid("c")),
+            )
+            .with_divider(crate::BorderSet::Heavy),
+            SplitTree::leaf(wid("b")),
+        )
+        .with_divider(crate::BorderSet::Double);
+        assert_eq!(
+            tree.divider_lines(),
+            vec![crate::BorderSet::Double, crate::BorderSet::Heavy]
+        );
+        let layout = paint_split_tree(&mut buf, area, &tree, &Theme::default());
+        let outer_col = layout.dividers[0].cell_position();
+        let inner_row = layout.dividers[1].cell_position();
+        assert_eq!(cell_char(&buf, outer_col, inner_row), '╣');
+        assert_eq!(cell_char(&buf, outer_col, inner_row - 3), '║');
+        assert_eq!(cell_char(&buf, 3, inner_row), '━');
     }
 
     // Parametrized over the area's origin — LESSONS.md "Layout helpers

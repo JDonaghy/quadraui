@@ -39,17 +39,37 @@ pub(crate) const INSERTED: char = '.';
 /// `"%`: the current file's name — read-only, and always empty since this
 /// crate has no notion of a file name.
 pub(crate) const FILENAME: char = '%';
+/// `"/`: the last search pattern — read-only. Reads back empty: this
+/// crate's own last-search state (`VimEngine::last_search_pattern`) isn't
+/// wired into [`RegisterStore`] yet, so naming this register is accepted
+/// (unlike an unknown name, it no longer cancels the `"` prefix) without
+/// yet returning real content.
+pub(crate) const LAST_SEARCH: char = '/';
+/// `":`: the last command-line — read-only, same caveat as
+/// [`LAST_SEARCH`]: accepted as a name, empty until this crate's `:`
+/// command-line history is wired into [`RegisterStore`].
+pub(crate) const LAST_COMMAND: char = ':';
 
 /// Whether `c` names a register this crate's grammar accepts after `"` —
-/// `a`-`z`, `A`-`Z`, `0`-`9`, and the specials above. Anything else (`/`,
-/// `:`, `=`, …) names a register this crate doesn't implement yet; typing
-/// `"` then one of those cancels the register prefix instead of naming a
-/// register no command can ever read back.
+/// `a`-`z`, `A`-`Z`, `0`-`9`, and the specials above. Anything else (the
+/// expression register `=`, handled on its own ahead of this check since it
+/// needs a message rather than a silent accept, …) names a register this
+/// crate doesn't implement at all; typing `"` then one of those cancels the
+/// register prefix instead of naming a register no command can ever read
+/// back.
 pub(crate) fn is_valid_name(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(
             c,
-            UNNAMED | BLACKHOLE | SMALL_DELETE | INSERTED | FILENAME | '+' | '*'
+            UNNAMED
+                | BLACKHOLE
+                | SMALL_DELETE
+                | INSERTED
+                | FILENAME
+                | LAST_SEARCH
+                | LAST_COMMAND
+                | '+'
+                | '*'
         )
 }
 
@@ -129,10 +149,13 @@ fn set_shaped(store: &mut impl RegisterStore, name: char, text: String, shape: S
 }
 
 /// `name`'s content for a read this crate's grammar can resolve entirely
-/// from [`RegisterStore`] plus the two special cases that aren't backed by
-/// it ([`INSERTED`], [`FILENAME`]), with its [`Shape`] — what
-/// `p`/`P`/`gp`/`gP` (Normal and Visual) read through. `None` for an
-/// empty/unknown register, which every caller treats as "nothing to
+/// from [`RegisterStore`] plus the special cases that aren't backed by it
+/// ([`INSERTED`], [`FILENAME`]), with its [`Shape`] — what `p`/`P`/`gp`/`gP`
+/// (Normal and Visual) and Insert/command-line `Ctrl-R` read through.
+/// [`LAST_SEARCH`]/[`LAST_COMMAND`] fall through to the generic
+/// [`RegisterStore`] path too — always empty today, since neither is wired
+/// into it yet, but a read no longer cancelled before it gets here. `None`
+/// for an empty/unknown register, which every caller treats as "nothing to
 /// paste".
 pub(crate) fn read_shaped(
     store: &impl RegisterStore,
@@ -492,6 +515,22 @@ mod tests {
             }]
         );
         assert_eq!(store.get_register('+'), Some(("clip".to_string(), false)));
+    }
+
+    #[test]
+    fn last_search_and_last_command_are_valid_read_only_names_but_expr_is_not() {
+        // `"/` and `":` must be accepted as register names (`engine::Pending::Register`
+        // only cancels the `"` prefix for a name this fails for) even though
+        // this crate has no real content for either yet.
+        assert!(is_valid_name(LAST_SEARCH));
+        assert!(is_valid_name(LAST_COMMAND));
+        let store = MapStore::default();
+        assert_eq!(read_shaped(&store, LAST_SEARCH, ""), None);
+        assert_eq!(read_shaped(&store, LAST_COMMAND, ""), None);
+        // `"=` (the expression register) is handled before this check runs
+        // (`engine::Pending::Register`'s own `'='` arm), not as a name this
+        // function accepts.
+        assert!(!is_valid_name('='));
     }
 
     #[test]

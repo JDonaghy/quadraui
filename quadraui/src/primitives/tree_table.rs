@@ -594,6 +594,17 @@ pub enum TreeTableModelEvent {
     /// in its next render; until it does, the branch shows a loading row
     /// and is not asked about again.
     ChildrenRequested { id: String },
+    /// A windowed branch's loaded children (`children_window` set on the
+    /// node named `id`) don't cover the rows the scroll position around
+    /// it needs. The app answers by re-sending that node with
+    /// `children` set to the loaded slice `[start, start + count)` and
+    /// `children_window.start` updated to match — see
+    /// `TreeTableController`'s module doc's *Row windowing* section.
+    ChildrenWindowRequested {
+        id: String,
+        start: usize,
+        count: usize,
+    },
     /// A header click sorted every loaded level's children by `col`'s
     /// cell text. An app that orders rows itself sends them in its own
     /// order with `sort_override` set.

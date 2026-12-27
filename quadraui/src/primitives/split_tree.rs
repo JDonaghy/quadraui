@@ -36,6 +36,7 @@
 //! TUI rasteriser's paint call and [`SplitTreeLayout::hit_test_divider_cell`]
 //! must use — see their doc comments.
 
+use crate::cell_surface::BorderSet;
 use crate::event::{Point, Rect};
 use crate::types::WidgetId;
 use serde::{Deserialize, Serialize};
@@ -112,6 +113,12 @@ pub enum SplitTree {
         /// Minimum size of `second`. See `first_min`.
         #[serde(default)]
         second_min: f32,
+        /// Line family the cell painter draws this node's divider with
+        /// (see [`BorderSet`]'s divider mapping). Pixel backends paint
+        /// their thin sash regardless. Set via
+        /// [`SplitTree::with_divider`].
+        #[serde(default)]
+        divider: BorderSet,
     },
 }
 
@@ -135,6 +142,7 @@ impl SplitTree {
             second: Box::new(second),
             first_min: 0.0,
             second_min: 0.0,
+            divider: BorderSet::Square,
         }
     }
 
@@ -165,6 +173,51 @@ impl SplitTree {
             *sm = second_min;
         }
         self
+    }
+
+    /// Set the line family this node's divider paints with on a cell
+    /// grid — `BorderSet::Double` for `║`/`═`, `BorderSet::Heavy` for
+    /// `┃`/`━`. No-op on a `Leaf`, which has no divider.
+    ///
+    /// ```
+    /// use quadraui::{BorderSet, SplitDirection, SplitTree, WidgetId};
+    ///
+    /// let tree = SplitTree::split(
+    ///     SplitDirection::Horizontal,
+    ///     0.5,
+    ///     SplitTree::leaf(WidgetId::new("a")),
+    ///     SplitTree::leaf(WidgetId::new("b")),
+    /// )
+    /// .with_divider(BorderSet::Double);
+    /// assert_eq!(tree.divider_lines(), vec![BorderSet::Double]);
+    /// ```
+    pub fn with_divider(mut self, divider: BorderSet) -> Self {
+        if let SplitTree::Split { divider: d, .. } = &mut self {
+            *d = divider;
+        }
+        self
+    }
+
+    /// Every split node's divider line family, in pre-order — index `i`
+    /// is the divider whose [`SplitTreeDivider::split_index`] is `i`.
+    pub fn divider_lines(&self) -> Vec<BorderSet> {
+        let mut out = Vec::new();
+        self.collect_divider_lines(&mut out);
+        out
+    }
+
+    fn collect_divider_lines(&self, out: &mut Vec<BorderSet>) {
+        if let SplitTree::Split {
+            first,
+            second,
+            divider,
+            ..
+        } = self
+        {
+            out.push(*divider);
+            first.collect_divider_lines(out);
+            second.collect_divider_lines(out);
+        }
     }
 
     /// True if this node is a leaf (no nesting).
@@ -271,6 +324,7 @@ impl SplitTree {
                 second,
                 first_min,
                 second_min,
+                ..
             } => {
                 let idx = *counter;
                 *counter += 1;

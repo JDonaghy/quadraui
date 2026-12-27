@@ -1,0 +1,177 @@
+name: Vim differential fuzz
+
+# Scheduled/manual only, like `fuzz.yml`: this drives a live `nvim --embed`
+# for every case, which is too slow and too dependent on a downloaded
+# binary to gate every PR. `tests/conformance.rs` (plain `cargo test`) is
+# the per-PR check against the vendored, Neovim-recorded corpus; this job
+# hunts for behaviour that corpus has no fixture for yet.
+#
+# Two jobs:
+# - `differential` runs `tools/vimfuzz/nvim_compare.py` over a fixed seed /
+#   case budget. Any mismatch fails the job, and the log carries each
+#   mismatched case as a ready-to-paste `[[case]]` TOML fixture whose
+#   `expect` is what Neovim did.
+# - `broken-motion` proves the comparison can fail: it runs a fixed set of
+#   `w`-motion cases on a clean build (must match), then breaks
+#   `word_forward` in `quadraui-vim/src/motion.rs` so `w` moves one word
+#   too far, rebuilds, and asserts the same cases now mismatch.
+on:
+  schedule:
+    # 04:00 UTC daily, an hour after `fuzz.yml` so the two don't contend.
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: "Space-separated generator seeds"
+        required: false
+        default: "1 2 3 4 5"
+      count:
+        description: "Cases per seed"
+        required: false
+        default: "300"
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned so a red run means quadraui-vim changed, not Neovim. Bump both
+  # lines together; the sha256 is of the release tarball below.
+  NVIM_VERSION: v0.12.5
+  NVIM_SHA256: bce0f56eda1f1b1db6eee8f4133d7a38813ea07933837dd1777411ca384c6875
+  PYNVIM_VERSION: "0.6.0"
+
+jobs:
+  differential:
+    name: EditorWidget vs nvim --embed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Neovim
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nvim.tar.gz" \
+            "https://github.com/neovim/neovim/releases/download/${NVIM_VERSION}/nvim-linux-x86_64.tar.gz"
+          echo "${NVIM_SHA256}  $RUNNER_TEMP/nvim.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/nvim.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/nvim-linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Install pynvim
+        run: python -m pip install "pynvim==${PYNVIM_VERSION}"
+
+      - name: Check Neovim
+        run: nvim --version | head -1
+
+      - name: Unit-test the fixture printer
+        run: python tools/vimfuzz/test_nvim_compare.py
+
+      - name: Build vimfuzz
+        run: cargo build -p quadraui-vimfuzz --bin vimfuzz
+
+      - name: Run differential fuzz
+        env:
+          SEEDS: ${{ github.event.inputs.seeds || '1 2 3 4 5' }}
+          COUNT: ${{ github.event.inputs.count || '300' }}
+        shell: bash {0}
+        run: |
+          status=0
+          for seed in $SEEDS; do
+            echo "::group::seed $seed ($COUNT cases)"
+            python tools/vimfuzz/nvim_compare.py \
+              --vimfuzz-bin target/debug/vimfuzz \
+              --seed "$seed" --count "$COUNT" --jobs 4 \
+              | tee "$RUNNER_TEMP/vimfuzz-seed-$seed.txt"
+            # The harness's exit status, not tee's.
+            rc=${PIPESTATUS[0]}
+            if [ "$rc" -ne 0 ]; then status=1; fi
+            echo "::endgroup::"
+            tail -n 1 "$RUNNER_TEMP/vimfuzz-seed-$seed.txt" \
+              | sed "s/^/seed $seed: /" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit $status
+
+      - name: Upload mismatch reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vimfuzz-mismatches
+          path: ${{ runner.temp }}/vimfuzz-seed-*.txt
+          if-no-files-found: ignore
+
+  broken-motion:
+    name: broken motion is detected
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Neovim
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nvim.tar.gz" \
+            "https://github.com/neovim/neovim/releases/download/${NVIM_VERSION}/nvim-linux-x86_64.tar.gz"
+          echo "${NVIM_SHA256}  $RUNNER_TEMP/nvim.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/nvim.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/nvim-linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Install pynvim
+        run: python -m pip install "pynvim==${PYNVIM_VERSION}"
+
+      - name: Write the motion cases
+        run: |
+          cat > "$RUNNER_TEMP/motion-cases.jsonl" <<'EOF'
+          {"label": "smoke:w", "lines": ["the quick brown fox jumps over the lazy dog"], "line": 0, "col": 0, "keys": "w"}
+          {"label": "smoke:3w", "lines": ["the quick brown fox jumps over the lazy dog"], "line": 0, "col": 4, "keys": "3w"}
+          {"label": "smoke:w-punct", "lines": ["    let foo = bar(1, \"two words\", [3, 4]);"], "line": 0, "col": 4, "keys": "ww"}
+          {"label": "smoke:w-lines", "lines": ["one", "two", "three"], "line": 0, "col": 0, "keys": "w"}
+          {"label": "smoke:dw", "lines": ["the quick brown fox"], "line": 0, "col": 0, "keys": "dw"}
+          EOF
+
+      - name: Clean build matches nvim
+        run: |
+          cargo build -p quadraui-vimfuzz --bin vimfuzz
+          python tools/vimfuzz/nvim_compare.py \
+            --vimfuzz-bin target/debug/vimfuzz \
+            --cases "$RUNNER_TEMP/motion-cases.jsonl" --jobs 2
+
+      - name: Break the w motion
+        run: |
+          sed -i 's/fwd_word(&t, &kw, start, count.max(1), big, false)/fwd_word(\&t, \&kw, start, count.max(1) + 1, big, false)/' \
+            quadraui-vim/src/motion.rs
+          # The sed must have matched; otherwise this job would prove nothing.
+          if git diff --quiet -- quadraui-vim/src/motion.rs; then
+            echo "::error::word_forward's fwd_word call not found in quadraui-vim/src/motion.rs; update this job's sed"
+            exit 1
+          fi
+          git diff -- quadraui-vim/src/motion.rs
+
+      - name: Broken build is caught
+        run: |
+          cargo build -p quadraui-vimfuzz --bin vimfuzz
+          set +e
+          python tools/vimfuzz/nvim_compare.py \
+            --vimfuzz-bin target/debug/vimfuzz \
+            --cases "$RUNNER_TEMP/motion-cases.jsonl" --jobs 2 \
+            | tee "$RUNNER_TEMP/broken.txt"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 1 ]; then
+            echo "::error::nvim_compare.py exited $rc on a broken w motion; expected 1 (mismatch)"
+            exit 1
+          fi
+          if ! grep -q '^\[\[case\]\]$' "$RUNNER_TEMP/broken.txt"; then
+            echo "::error::mismatch report carried no TOML fixture"
+            exit 1
+          fi
+          echo "Broken w motion detected, as required."

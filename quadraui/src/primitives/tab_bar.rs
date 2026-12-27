@@ -627,6 +627,15 @@ pub const TAB_SEPARATOR_CHAR: char = '│';
 /// on its last `×`/`●` glyph rather than blank space.
 pub const TAB_SEPARATOR_COLS: u16 = 1;
 
+/// Cell width reserved for each scroll arrow when a bar's tabs overflow
+/// the available width. [`cell_tab_bar_layout`] passes this as
+/// [`TabBar::layout`]'s `scroll_arrow_width` so TUI reserves one column
+/// per side (instead of disabling arrows, which only the caller-owned
+/// scroll path used — see that parameter's own doc) and `cell_paint::paint`
+/// fills each reserved column with a `‹`/`›` chevron.
+#[cfg(feature = "tui")]
+pub(crate) const TAB_SCROLL_ARROW_COLS: u16 = 1;
+
 /// Per-tab measurement supplied by the backend's layout caller.
 ///
 /// `total_width` is the tab's full visual width (label + padding + close
@@ -1284,6 +1293,7 @@ impl TabBar {
     {
         self.layout_at(
             self.scroll_offset,
+            false,
             bar_width,
             bar_height,
             scroll_arrow_width,
@@ -1295,9 +1305,17 @@ impl TabBar {
     /// [`Self::layout`] with `scroll_offset` standing in for
     /// [`Self::scroll_offset`], so a caller that resolves its own offset
     /// lays the bar out from it without cloning the descriptor.
+    ///
+    /// `keep_offset` applies only when scroll arrows are reserved: when
+    /// `true`, an overflowing strip starts at `scroll_offset` as long as
+    /// the active tab is visible from there, and falls back to
+    /// [`Self::fit_active_scroll_offset`] only when it is not. When
+    /// `false`, the arrow path always re-fits from the active tab.
+    #[allow(clippy::too_many_arguments)]
     fn layout_at<F1, F2>(
         &self,
         scroll_offset: usize,
+        keep_offset: bool,
         bar_width: f32,
         bar_height: f32,
         scroll_arrow_width: f32,
@@ -1339,47 +1357,55 @@ impl TabBar {
         let tab_area_no_scroll = (bar_width - right_area_width).max(0.0);
         let active_idx = self.tabs.iter().position(|t| t.is_active).unwrap_or(0);
 
-        let (resolved_scroll_offset, tab_start_x, tab_end_x, needs_left, needs_right) =
-            if self.tabs.is_empty() {
-                (0usize, 0.0, tab_area_no_scroll, false, false)
-            } else if total_tab_width <= tab_area_no_scroll + f32::EPSILON {
-                // Everything fits — no scroll, no arrows.
-                (0usize, 0.0, tab_area_no_scroll, false, false)
-            } else if scroll_arrow_width <= 0.0 {
-                // Scroll arrows disabled: the **caller** owns scroll
-                // (e.g. vimcode's TUI computes a scroll offset via
-                // `Engine::ensure_active_tab_visible` and stores it
-                // on `bar.scroll_offset`). Honour that value so the
-                // active tab actually appears, instead of clipping
-                // from index 0 and dropping it. Clamp to a valid
-                // index so callers can't push out-of-range values.
-                let offset = scroll_offset.min(self.tabs.len().saturating_sub(1));
-                (offset, 0.0, tab_area_no_scroll, false, false)
+        let (resolved_scroll_offset, tab_start_x, tab_end_x, needs_left, needs_right) = if self
+            .tabs
+            .is_empty()
+        {
+            (0usize, 0.0, tab_area_no_scroll, false, false)
+        } else if total_tab_width <= tab_area_no_scroll + f32::EPSILON {
+            // Everything fits — no scroll, no arrows.
+            (0usize, 0.0, tab_area_no_scroll, false, false)
+        } else if scroll_arrow_width <= 0.0 {
+            // Scroll arrows disabled: the **caller** owns scroll
+            // (e.g. vimcode's TUI computes a scroll offset via
+            // `Engine::ensure_active_tab_visible` and stores it
+            // on `bar.scroll_offset`). Honour that value so the
+            // active tab actually appears, instead of clipping
+            // from index 0 and dropping it. Clamp to a valid
+            // index so callers can't push out-of-range values.
+            let offset = scroll_offset.min(self.tabs.len().saturating_sub(1));
+            (offset, 0.0, tab_area_no_scroll, false, false)
+        } else {
+            // Need scroll arrows. Reserve space for two; even if only one
+            // ends up shown, the reserved width keeps `fit_active_scroll_offset`
+            // honest.
+            let tab_area_with_scroll = (tab_area_no_scroll - 2.0 * scroll_arrow_width).max(0.0);
+            let avail_usize = tab_area_with_scroll as usize;
+            let tab_cells = |i: usize| tab_measures[i].total_width.ceil() as usize;
+            let stored = scroll_offset.min(self.tabs.len() - 1);
+            let stored_shows_active = keep_offset
+                && stored <= active_idx
+                && (stored..=active_idx).map(tab_cells).sum::<usize>() <= avail_usize;
+            let scroll_offset = if stored_shows_active {
+                stored
             } else {
-                // Need scroll arrows. Reserve space for two; even if only one
-                // ends up shown, the reserved width keeps `fit_active_scroll_offset`
-                // honest.
-                let tab_area_with_scroll = (tab_area_no_scroll - 2.0 * scroll_arrow_width).max(0.0);
-                let avail_usize = tab_area_with_scroll as usize;
-                let scroll_offset =
-                    Self::fit_active_scroll_offset(active_idx, self.tabs.len(), avail_usize, |i| {
-                        tab_measures[i].total_width.ceil() as usize
-                    });
-                let sum_from_offset: f32 = tab_measures[scroll_offset..]
-                    .iter()
-                    .map(|m| m.total_width)
-                    .sum();
-                let needs_right = sum_from_offset > tab_area_with_scroll + f32::EPSILON;
-                let needs_left = scroll_offset > 0;
-                let tab_start = scroll_arrow_width;
-                (
-                    scroll_offset,
-                    tab_start,
-                    tab_start + tab_area_with_scroll,
-                    needs_left,
-                    needs_right,
-                )
+                Self::fit_active_scroll_offset(active_idx, self.tabs.len(), avail_usize, tab_cells)
             };
+            let sum_from_offset: f32 = tab_measures[scroll_offset..]
+                .iter()
+                .map(|m| m.total_width)
+                .sum();
+            let needs_right = sum_from_offset > tab_area_with_scroll + f32::EPSILON;
+            let needs_left = scroll_offset > 0;
+            let tab_start = scroll_arrow_width;
+            (
+                scroll_offset,
+                tab_start,
+                tab_start + tab_area_with_scroll,
+                needs_left,
+                needs_right,
+            )
+        };
 
         // ── Left scroll arrow ──────────────────────────────────────────
         let scroll_left = if needs_left {
@@ -1474,7 +1500,9 @@ impl TabBar {
 /// (click path goes through the engine's `TabBarClickTarget` enum), but
 /// defined for plugin invariants §10 — plugin-declared tab bars will
 /// consume events directly.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// No `Eq`: `ContextMenuRequested`'s `position` is an `f32` pair, the same
+// reason `ListViewEvent`/`TreeEvent`/`DataTableEvent` don't derive it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum TabBarEvent {
@@ -1508,6 +1536,23 @@ pub enum TabBarEvent {
     /// bar only ever hit-tests against its own layout, so it can't see a
     /// tab land outside itself.
     TabReordered { from_index: usize, to_index: usize },
+    /// A right press on a tab's body (not its close button) asks for its
+    /// context menu — the same meaning
+    /// [`crate::ListViewEvent::ContextMenuRequested`] carries for a list
+    /// row. `position` is absolute, in the coordinates this bar was laid
+    /// out in (matching every other row-oriented widget's own
+    /// `ContextMenuRequested`), not widget-local.
+    ContextMenuRequested {
+        index: usize,
+        position: crate::event::Point,
+    },
+    /// A tab's body was pressed with a button other than the primary and
+    /// secondary ones — middle, `X1`/`X2` or a backend-specific button.
+    /// Named for the common case (middle-click-to-close) rather than
+    /// carrying the button like [`crate::ListViewEvent::ItemClicked`]
+    /// does, since a tab strip's only non-primary, non-context-menu
+    /// gesture convention is a middle click.
+    TabMiddleClicked { index: usize },
 }
 
 // Shared paint implementation, written against
@@ -2872,6 +2917,14 @@ pub mod cell_paint {
     use crate::theme::Theme;
     use crate::types::{Color, Icon};
 
+    /// Scroll-left chevron painted into [`TabBarLayout::scroll_left`]'s
+    /// reserved column — the cell-grid counterpart of
+    /// [`super::native_surface_paint`]'s vector chevron.
+    const TAB_SCROLL_LEFT_CHAR: char = '‹';
+    /// Scroll-right chevron painted into
+    /// [`TabBarLayout::scroll_right`]'s reserved column.
+    const TAB_SCROLL_RIGHT_CHAR: char = '›';
+
     /// Resolve a [`TabBarGlyphs`] slot (the close or dirty override) to the
     /// single `char` this rasteriser paints, falling back to `default` when
     /// the slot is unset. Shared so the close-glyph and dirty-glyph
@@ -2946,6 +2999,9 @@ pub mod cell_paint {
     ///   its background tinted with [`Theme::list_hover_bg`] or the deeper
     ///   [`Theme::list_pressed_bg`] (pressed wins), the same tints the
     ///   pixel painter uses.
+    /// - **Scroll arrows:** `layout.scroll_left`/`layout.scroll_right`,
+    ///   when present, each paint a `‹`/`›` chevron in `tab_inactive_fg`
+    ///   on `tab_bar_bg`.
     ///
     /// Downstream: vimcode's `tab_hit_width` (`src/render.rs`) is
     /// deliberately pinned on a `.chars().count()` measure because it must
@@ -3259,6 +3315,24 @@ pub mod cell_paint {
             }
         }
 
+        // ── Scroll arrows (from layout) ─────────────────────────────────────
+        // Reserved only when the tabs overflow `area` — see
+        // `cell_tab_bar_layout`'s own doc for why TUI always passes a
+        // non-zero `scroll_arrow_width`.
+        if let Some(rect) = layout.scroll_left {
+            let x = area.x + rect.x.round() as u16;
+            surface.put_char(x, area.y, TAB_SCROLL_LEFT_CHAR, solid_style(btn_fg, bar_bg));
+        }
+        if let Some(rect) = layout.scroll_right {
+            let x = area.x + rect.x.round() as u16;
+            surface.put_char(
+                x,
+                area.y,
+                TAB_SCROLL_RIGHT_CHAR,
+                solid_style(btn_fg, bar_bg),
+            );
+        }
+
         hits.available_cols = tab_content_width;
         // The layout already resolved the offset that shows the active tab.
         hits.correct_scroll_offset = layout.resolved_scroll_offset;
@@ -3323,14 +3397,18 @@ pub mod cell_paint {
 ///   [`crate::tui::TAB_SEPARATOR_CHAR`]); nothing under
 ///   [`TabSeparator::None`].
 ///
-/// The strip starts at [`TabBar::scroll_offset`] while that offset shows
-/// the active tab. When it does not, the strip starts at
-/// [`TabBar::fit_active_scroll_offset`]'s answer instead, so the active tab
-/// is always painted and [`TabBarLayout::resolved_scroll_offset`] carries
-/// the offset to store for the next frame.
+/// When the full tab set overflows the available width, the strip
+/// reserves [`TAB_SCROLL_ARROW_COLS`] per side. It starts at
+/// [`TabBar::scroll_offset`] while that offset shows the active tab within
+/// the narrowed width; otherwise it starts at the offset
+/// [`TabBar::fit_active_scroll_offset`] resolves, so the active tab is
+/// always painted;
+/// [`TabBarLayout::resolved_scroll_offset`] carries the offset to store
+/// for the next frame. `cell_paint::paint` fills each reserved column
+/// with a `‹`/`›` chevron ([`TabBarLayout::scroll_left`]/
+/// [`TabBarLayout::scroll_right`]).
 ///
-/// The returned [`TabBarLayout`] is bar-relative, with no scroll arrows
-/// (TUI paints none).
+/// The returned [`TabBarLayout`] is bar-relative.
 #[cfg(feature = "tui")]
 pub(crate) fn cell_tab_bar_layout(
     bar: &TabBar,
@@ -3378,22 +3456,204 @@ pub(crate) fn cell_tab_bar_layout(
         _ => TabMeasure::new(tab_widths[i] as f32, 0.0),
     };
     let measure_segment = |i: usize| SegmentMeasure::new(bar.right_segments[i].width_cells as f32);
-    let layout = bar.layout(width, height, 0.0, measure_tab, measure_segment);
-    let Some(active) = bar.tabs.iter().position(|t| t.is_active) else {
-        return layout;
-    };
-    if layout.visible_tabs.iter().any(|vt| vt.tab_idx == active) {
-        return layout;
+    // `TAB_SCROLL_ARROW_COLS` (not `0.0`) so an overflowing strip reserves
+    // one column per side for a scroll chevron instead of silently
+    // clipping. `keep_offset` makes the strip start at the stored
+    // `scroll_offset` while that still shows the active tab, and re-fit
+    // from the active tab only when it does not.
+    let layout = bar.layout_at(
+        bar.scroll_offset,
+        true,
+        width,
+        height,
+        TAB_SCROLL_ARROW_COLS as f32,
+        measure_tab,
+        measure_segment,
+    );
+    if !bar.tabs.is_empty() && layout.visible_tabs.is_empty() {
+        // The reserved arrow columns left no room for even the single
+        // narrowest tab (a bar so narrow that the active tab's own width
+        // exceeds the space left once two arrow columns are reserved) —
+        // degrade to no reservation at all. `bar.layout(.., 0.0, ..)`'s
+        // arrows-disabled path only clamps the *stored* `scroll_offset`
+        // (see its own doc), so when that stored value doesn't show the
+        // active tab either, re-fit from the active tab over the full
+        // (segment-less) width first, exactly as the arrow-reserving path
+        // above does — otherwise the degraded layout can paint some other
+        // tab while leaving the active one off screen.
+        let active_idx = bar.tabs.iter().position(|t| t.is_active).unwrap_or(0);
+        let segments_width: f32 = layout
+            .visible_segments
+            .iter()
+            .map(|vs| vs.bounds.width)
+            .sum();
+        let tab_area = (width - segments_width).max(0.0) as usize;
+        let tab_cells = |i: usize| tab_widths[i];
+        let fitted =
+            TabBar::fit_active_scroll_offset(active_idx, bar.tabs.len(), tab_area, tab_cells);
+        return bar.layout_at(
+            fitted,
+            false,
+            width,
+            height,
+            0.0,
+            measure_tab,
+            measure_segment,
+        );
     }
-    let segments_width: f32 = layout
-        .visible_segments
-        .iter()
-        .map(|vs| vs.bounds.width)
-        .sum();
-    let tab_area = (width - segments_width).max(0.0) as usize;
-    let fitted =
-        TabBar::fit_active_scroll_offset(active, bar.tabs.len(), tab_area, |i| tab_widths[i]);
-    bar.layout_at(fitted, width, height, 0.0, measure_tab, measure_segment)
+    layout
+}
+
+#[cfg(all(test, feature = "tui"))]
+mod cell_scroll_arrow_tests {
+    use super::*;
+    use crate::primitive::{LayoutCtx, Primitive};
+
+    /// `n` plain, non-closable tabs (`t0`, `t1`, …), tab `active` marked
+    /// active — narrow enough per tab that a handful of them overflow any
+    /// bar width this module's tests use.
+    fn overflowing_bar(n: usize, active: usize) -> TabBar {
+        TabBar {
+            id: WidgetId::new("tabs:scroll-arrow-test"),
+            tabs: (0..n)
+                .map(|i| TabItem {
+                    label: format!("t{i}"),
+                    is_active: i == active,
+                    ..Default::default()
+                })
+                .collect(),
+            show_tab_close: false,
+            ..Default::default()
+        }
+    }
+
+    fn layout_cells(bar: &TabBar, width: u16) -> TabBarPrimitiveLayout {
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        Primitive::layout(bar, &ctx, Rect::new(0.0, 0.0, width as f32, 1.0))
+    }
+
+    /// 20 three-cell-wide tabs (label + separator) in a 20-column bar can
+    /// only show a handful, so the TUI layout must reserve
+    /// [`TAB_SCROLL_ARROW_COLS`] on each side that has hidden tabs
+    /// instead of silently clipping with no indicator.
+    #[test]
+    fn overflowing_cell_layout_reserves_both_scroll_arrows() {
+        let bar = overflowing_bar(20, 10);
+        let layout = layout_cells(&bar, 20);
+        assert!(
+            layout.layout.scroll_left.is_some(),
+            "tabs before the active one are hidden; expected a left arrow"
+        );
+        assert!(
+            layout.layout.scroll_right.is_some(),
+            "tabs after the active one are hidden; expected a right arrow"
+        );
+    }
+
+    /// A strip that fits in full reserves no arrow space at all — the
+    /// common case must paint identically to before this reservation
+    /// existed.
+    #[test]
+    fn non_overflowing_cell_layout_reserves_no_scroll_arrows() {
+        let bar = overflowing_bar(3, 0);
+        let layout = layout_cells(&bar, 40);
+        assert!(layout.layout.scroll_left.is_none());
+        assert!(layout.layout.scroll_right.is_none());
+    }
+
+    /// A bar narrow enough that the active tab alone fits the full
+    /// width (barely) but not alongside two reserved arrow columns
+    /// degrades to no reservation at all, so that tab still paints
+    /// instead of an empty strip — see `cell_tab_bar_layout`'s own
+    /// fallback.
+    #[test]
+    fn pathologically_narrow_bar_still_paints_the_active_tab() {
+        // Each tab is 8 label cells + 1 separator cell = 9 wide. Two of
+        // them overflow a 10-wide bar (18 > 10), but the reserved-arrow
+        // width (10 - 2 = 8) is narrower than even one tab (9), so the
+        // arrow-reserving layout can show neither and must fall back.
+        let bar = TabBar {
+            id: WidgetId::new("tabs:narrow"),
+            tabs: vec![
+                TabItem {
+                    label: "a".repeat(8),
+                    is_active: true,
+                    ..Default::default()
+                },
+                TabItem {
+                    label: "b".repeat(8),
+                    is_active: false,
+                    ..Default::default()
+                },
+            ],
+            show_tab_close: false,
+            ..Default::default()
+        };
+        let layout = layout_cells(&bar, 10);
+        assert!(
+            !layout.layout.visible_tabs.is_empty(),
+            "expected the active tab to paint even with no room for arrows"
+        );
+    }
+
+    /// Same pathologically narrow bar as above, but the *second* tab is
+    /// active — the fallback must re-fit from the active tab rather than
+    /// just clamping the stored `scroll_offset` (which is `0` here and
+    /// would otherwise paint tab 0, leaving the active tab off screen).
+    #[test]
+    fn pathologically_narrow_bar_fallback_paints_non_first_active_tab() {
+        let bar = TabBar {
+            id: WidgetId::new("tabs:narrow-active-1"),
+            tabs: vec![
+                TabItem {
+                    label: "a".repeat(8),
+                    is_active: false,
+                    ..Default::default()
+                },
+                TabItem {
+                    label: "b".repeat(8),
+                    is_active: true,
+                    ..Default::default()
+                },
+            ],
+            show_tab_close: false,
+            scroll_offset: 0,
+            ..Default::default()
+        };
+        let layout = layout_cells(&bar, 10);
+        assert!(
+            layout.layout.visible_tabs.iter().any(|vt| vt.tab_idx == 1),
+            "expected the active tab (index 1) to be among the visible tabs, got {:?}",
+            layout.layout.visible_tabs
+        );
+    }
+
+    /// Black-box: the reserved columns actually paint a `‹`/`›` chevron,
+    /// not just reserved blank space.
+    #[test]
+    fn overflowing_cell_paint_draws_both_chevrons() {
+        let bar = overflowing_bar(20, 10);
+        let width = 20u16;
+        let layout = layout_cells(&bar, width);
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, width, 1));
+        Primitive::paint_cells(
+            &bar,
+            &layout,
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            &crate::PaintEnv::new(&crate::theme::Theme::default(), &crate::Style::default()),
+        );
+        let row: String = (0..width)
+            .map(|x| buf[(x, 0)].symbol().to_string())
+            .collect();
+        assert!(
+            row.contains('‹'),
+            "expected a left chevron, row was {row:?}"
+        );
+        assert!(
+            row.contains('›'),
+            "expected a right chevron, row was {row:?}"
+        );
+    }
 }
 
 /// Translate every `Rect` inside a bar-relative [`TabBarLayout`] by
@@ -3478,9 +3738,13 @@ impl crate::primitive::Primitive for TabBar {
         Some(&self.id)
     }
 
-    /// Every tab label's width side by side, three rows tall (top border,
-    /// labels, bottom border) — what a container sizing this bar to its
-    /// content gives it.
+    /// Every tab label's width side by side; the height is the strip's own
+    /// natural height on the backend that is laying it out — one text row
+    /// on a cell grid ([`cell_paint::paint`] only ever fills `area.y`, with
+    /// no separate border row), three rows (top border, labels, bottom
+    /// border) on a pixel backend. Same TUI-vs-pixel-backend discriminator
+    /// [`Self::primitive_layout`] uses, so a container sizing this bar to
+    /// its content never disagrees with what the rasteriser then paints.
     fn measure(
         &self,
         ctx: &crate::primitive::LayoutCtx,
@@ -3492,7 +3756,12 @@ impl crate::primitive::Primitive for TabBar {
             .iter()
             .map(|tab| tab.label.chars().count() as f32 * ctx.char_width.max(1.0))
             .sum::<f32>();
-        crate::NaturalSize::new(Some(width), Some(3.0 * ctx.line_height.max(1.0)))
+        let rows = if matches!(ctx.units(), crate::primitive::Units::Cells) {
+            1.0
+        } else {
+            3.0
+        };
+        crate::NaturalSize::new(Some(width), Some(rows * ctx.line_height.max(1.0)))
     }
 
     /// Round-trips through [`crate::frame::OwnedContent::TabBar`], so a
@@ -3900,17 +4169,6 @@ impl TabBar {
     }
 }
 
-/// Canonical key string for [`TabBarEvent::KeyPressed`] — the same
-/// spelling [`NamedKey::name`] already promises, mirroring
-/// `crate::primitives::list`'s own identically-named private helper so
-/// every `KeyPressed` event in the crate agrees on one spelling.
-fn tab_bar_key_to_event_string(key: &Key) -> String {
-    match key {
-        Key::Char(c) => c.to_string(),
-        Key::Named(named) => named.name().into_owned(),
-    }
-}
-
 impl TabBar {
     /// Dispatch one keystroke against live [`TabBarState`]. Alt+char
     /// activates [`Self::find_alt_target`]'s tab wherever this bar's own
@@ -3970,7 +4228,7 @@ impl TabBar {
             _ => {
                 cx.emit(
                     TabBarEvent::KeyPressed {
-                        key: tab_bar_key_to_event_string(key),
+                        key: crate::primitives::list::key_to_event_string(key),
                         modifiers: *modifiers,
                     }
                     .into_ui_event(cx.id),
@@ -4133,6 +4391,24 @@ impl Interactive for TabBar {
                 TabBarHit::ScrollLeft | TabBarHit::ScrollRight | TabBarHit::Empty => {
                     Handled::Ignored
                 }
+            },
+            // A right or middle press only means something on a tab's own
+            // body — a close button, a right segment and empty/chevron
+            // space have no secondary gesture of their own, so they fall
+            // through to `Handled::Ignored` exactly as a left press on
+            // them that isn't `TabBarHit::Tab` would.
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(button @ (MouseButton::Right | MouseButton::Middle)),
+                local,
+                ..
+            } => match layout.layout.hit_test(local.x, local.y) {
+                TabBarHit::Tab(index) if *button == MouseButton::Right => {
+                    let position =
+                        crate::event::Point::new(layout.area.x + local.x, layout.area.y + local.y);
+                    Handled::Event(TabBarEvent::ContextMenuRequested { index, position })
+                }
+                TabBarHit::Tab(index) => Handled::Event(TabBarEvent::TabMiddleClicked { index }),
+                _ => Handled::Ignored,
             },
             RoutedEvent::Pointer {
                 kind: PointerKind::Move,
@@ -4620,6 +4896,88 @@ mod interactive_tests {
             };
             let outcome = b.handle(&mut state, &click, &layout, &mut cx);
             assert_eq!(outcome, Handled::Event(TabBarEvent::TabClosed { index: 0 }));
+        }
+    }
+
+    /// A right press on a tab's body (not its close glyph) reports
+    /// `ContextMenuRequested` for that tab, with its absolute position —
+    /// `layout.area`'s offset plus the local hit point, matching every
+    /// other row-oriented widget's own `ContextMenuRequested`. It neither
+    /// activates the tab nor arms a reorder drag.
+    #[test]
+    fn right_click_on_a_tab_body_requests_its_context_menu() {
+        let b = bar(&["main.rs", "lib.rs"], 0);
+        for mut layout in layout_regimes(&b) {
+            layout.area = Rect::new(3.0, 5.0, layout.area.width, layout.area.height);
+            let mut state = TabBarState::default();
+            let mut host = MockHost::default();
+            let mut cx = EventCx::new(b.id, &mut host);
+            let (x, y) = layout
+                .layout
+                .tab_center(1)
+                .expect("the second tab is visible on a bar this wide");
+            let click = RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Right),
+                sub: None,
+                local: Point::new(x, y),
+                mods: Modifiers::default(),
+            };
+            let outcome = b.handle(&mut state, &click, &layout, &mut cx);
+            assert_eq!(
+                outcome,
+                Handled::Event(TabBarEvent::ContextMenuRequested {
+                    index: 1,
+                    position: Point::new(layout.area.x + x, layout.area.y + y),
+                })
+            );
+            assert_eq!(state.focused_index, None, "a right click doesn't focus");
+            assert!(
+                host.captures == 0,
+                "a right click doesn't arm a reorder drag"
+            );
+        }
+    }
+
+    /// A middle press on a tab's body reports `TabMiddleClicked` for that
+    /// tab; the same press on empty space, a close glyph, or a right
+    /// segment is ignored outright.
+    #[test]
+    fn middle_click_on_a_tab_body_reports_it_and_elsewhere_is_ignored() {
+        let b = bar(&["main.rs", "lib.rs"], 0);
+        for layout in layout_regimes(&b) {
+            let mut state = TabBarState::default();
+            let mut host = MockHost::default();
+            let mut cx = EventCx::new(b.id, &mut host);
+            let (x, y) = layout
+                .layout
+                .tab_center(1)
+                .expect("the second tab is visible on a bar this wide");
+            let click = RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Middle),
+                sub: None,
+                local: Point::new(x, y),
+                mods: Modifiers::default(),
+            };
+            let outcome = b.handle(&mut state, &click, &layout, &mut cx);
+            assert_eq!(
+                outcome,
+                Handled::Event(TabBarEvent::TabMiddleClicked { index: 1 })
+            );
+
+            let (close_x, close_y) = layout
+                .layout
+                .tab_close_center(0)
+                .expect("main.rs has a close button");
+            let on_close = RoutedEvent::Pointer {
+                kind: PointerKind::Down(MouseButton::Middle),
+                sub: None,
+                local: Point::new(close_x, close_y),
+                mods: Modifiers::default(),
+            };
+            assert_eq!(
+                b.handle(&mut state, &on_close, &layout, &mut cx),
+                Handled::Ignored
+            );
         }
     }
 
@@ -5497,6 +5855,7 @@ mod hit_test_diff_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::primitive::Primitive;
 
     #[test]
     fn tab_bar_roundtrip_serde() {
@@ -6377,6 +6736,43 @@ mod tests {
         // `None`, not a hard error — the additive-knob contract.
         let legacy: TabChrome = serde_json::from_str(r#"{"active_frame":"None"}"#).unwrap();
         assert_eq!(legacy.focused_index, None);
+    }
+
+    // ── Measure matches what the backend actually paints ────────────────
+
+    #[test]
+    fn measure_on_a_cell_grid_is_one_text_row() {
+        let bar = TabBar {
+            id: WidgetId::new("tabbar:measure"),
+            tabs: vec![TabItem {
+                label: "a".to_string(),
+                is_active: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ctx = crate::primitive::LayoutCtx::new(1.0, 1.0, false);
+        let size = Primitive::measure(&bar, &ctx, crate::primitive::Size::new(40.0, 10.0));
+        // `cell_paint::paint` only ever fills `area.y` — one row — so a
+        // content-sized strip must measure one text row, not a bordered
+        // widget's three.
+        assert_eq!(size.height, Some(1.0));
+    }
+
+    #[test]
+    fn measure_on_a_pixel_backend_reserves_border_rows() {
+        let bar = TabBar {
+            id: WidgetId::new("tabbar:measure-pixel"),
+            tabs: vec![TabItem {
+                label: "a".to_string(),
+                is_active: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ctx = crate::primitive::LayoutCtx::new(22.0, 8.0, false);
+        let size = Primitive::measure(&bar, &ctx, crate::primitive::Size::new(400.0, 100.0));
+        assert_eq!(size.height, Some(3.0 * 22.0));
     }
 }
 

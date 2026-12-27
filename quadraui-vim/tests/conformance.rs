@@ -3,19 +3,16 @@
 //! from and its fixture shape.
 //!
 //! `VimEngine`'s grammar is a small, documented subset of Vim
-//! (`quadraui-vim/src/engine.rs`'s module doc), so most corpus **areas**
-//! can't pass yet; [`EXPECTED_UNSUPPORTED_AREAS`] skips them wholesale,
-//! by name, rather than silently. [`SMOKE_SUBSET`] carves a handful of
-//! individually-verified cases back out of an unsupported area to prove
-//! the fixture → engine → comparison pipeline end to end even while every
-//! area is still listed. [`KNOWN_DEVIATIONS`] is the gate for cases that
-//! *are* run (because their area isn't on the unsupported list, or they're
-//! in the smoke subset) but don't yet match Neovim: both lists are
-//! bidirectional — an entry that stops matching reality (a case that now
-//! passes despite being listed, or a listed label that no longer exists or
-//! was never run) fails the test, so the lists can only shrink honestly.
+//! (`quadraui-vim/src/engine.rs`'s module doc), so most of this corpus
+//! still fails against it. Every case in every area runs — there is no
+//! wholesale, by-area skip — and [`KNOWN_DEVIATIONS`] lists each one that
+//! doesn't yet match Neovim's recorded `expect`, by its own label, with a
+//! comment explaining why. The list is bidirectional: an entry that stops
+//! matching reality (a case that now passes despite being listed, or a
+//! listed label that no longer exists in the vendored corpus) fails the
+//! test, so it can only shrink honestly.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use quadraui_text::{
@@ -72,11 +69,20 @@ struct Expect {
     #[serde(default)]
     selections: Vec<SelectionSpec>,
     mode: String,
-    /// Asserted only when present — no vendored fixture actually names
-    /// `regs`, so this is never run against the register store this crate
-    /// does implement.
+    /// Register name (`"`, `a`-`z`, `0`-`9`, …) → its expected content,
+    /// asserted against [`VimEngine::register`] when present. Omitted
+    /// entirely by every vendored fixture today (`vimcode`'s own exporter
+    /// doesn't record registers — see `tests/corpus/README.md`), but the
+    /// shape mirrors vimcode's: a case naming one here only constrains the
+    /// registers it names, not every register this crate happens to hold.
     #[serde(default)]
-    regs: Option<toml::Value>,
+    regs: BTreeMap<String, RegSpec>,
+    /// The viewport's top row ([`VimEngine::scroll_top`]) after `keys`
+    /// runs, asserted when present. No vendored fixture names it today —
+    /// the SCROLL area only records the cursor's own landing line — but a
+    /// fixture that did would be checked the same as `lines`/`selections`.
+    #[serde(default)]
+    scroll_top: Option<usize>,
     /// Reserved; `tests/vim_corpus.rs` on the vimcode side parses this but
     /// asserts nothing concrete about it either. Deserialised (so a
     /// fixture that sets it still parses) but never read — not `dead_code`
@@ -84,6 +90,17 @@ struct Expect {
     #[serde(default)]
     #[allow(dead_code)]
     effects: Option<toml::Value>,
+}
+
+/// One `expect.regs` entry: a register's expected content and put-shape
+/// (`tests/corpus/README.md`'s `regs` field — a table of register name →
+/// `{ text, type }`, `type` one of `"charwise"`/`"linewise"`/`"blockwise"`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegSpec {
+    text: String,
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 // ---------------------------------------------------------------------
@@ -103,6 +120,7 @@ const AREAS: &[(&str, &str)] = &[
     ("mark", include_str!("corpus/mark.toml")),
     ("misc", include_str!("corpus/misc.toml")),
     ("num", include_str!("corpus/num.toml")),
+    ("nvim", include_str!("corpus/nvim.toml")),
     ("op", include_str!("corpus/op.toml")),
     ("opt", include_str!("corpus/opt.toml")),
     ("reg", include_str!("corpus/reg.toml")),
@@ -115,65 +133,473 @@ const AREAS: &[(&str, &str)] = &[
     ("word", include_str!("corpus/word.toml")),
 ];
 
-/// Areas not yet implemented at all by `VimEngine`'s current grammar
-/// (Normal-mode cursor motions, `i`, `<Esc>`, `x`, counts) — skipped
-/// wholesale rather than silently. An area leaves this list once enough of
-/// its grammar exists for the fixtures to run; [`KNOWN_DEVIATIONS`] then
-/// covers whatever still deviates.
-const EXPECTED_UNSUPPORTED_AREAS: &[&str] =
-    &["abbrev", "bool_opt", "ex", "fold", "map", "misc", "opt"];
-
-/// Individual cases run (and must pass) despite their area being on
-/// [`EXPECTED_UNSUPPORTED_AREAS`] — verified by hand against this crate's
-/// current grammar, proving the fixture → engine → comparison pipeline
-/// end to end before any whole area is implemented.
-const SMOKE_SUBSET: &[(&str, &str)] = &[
-    ("misc", "misc:deep count 100x"),
-    ("misc", "misc:Esc in normal no-op"),
-    ("misc", "misc:insert Esc with count 0"),
-    // Motion-only MISC cases.
-    ("misc", "misc:count 0 not a count"),
-    ("misc", "misc:10 then 0"),
-    ("misc", "misc:20|"),
-    ("misc", "misc:count on ) motion"),
-    (
-        "misc",
-        "misc:mb:dollar reports column after multi-byte-final line",
-    ),
-    ("misc", "misc:Q skip"),
-    ("misc", "misc:ZZ skip"),
-    ("misc", "misc:tilde op setting? tildeop skip"),
-    ("misc", "misc:~ count past eol cursor"),
-    ("misc", "misc:J with 2 count"),
-    ("misc", "misc:g~3~"),
-    ("misc", "misc:g~g~"),
-    ("misc", "misc:count 2 on ~"),
-    ("misc", "misc:cc on last line indent"),
-    ("misc", "misc:5>>"),
-    ("misc", "misc:3 then Esc then x"),
-    ("misc", "misc:g then Esc"),
-    ("misc", "misc:f then Esc"),
-    ("op", "op:x on tab"),
-    ("op", "op:mb:x on emoji"),
-    ("opt", "opt:whichwrap h wraps to end of previous line"),
-    ("opt", "opt:whichwrap l wraps to start of next line"),
-];
-
-/// Cases that run (area not on [`EXPECTED_UNSUPPORTED_AREAS`], or listed in
-/// [`SMOKE_SUBSET`]) but don't currently match Neovim's recorded `expect`.
-/// Bidirectional: a label here that starts passing must be deleted, same as
-/// vimcode's own per-driver gate (`tests/corpus/README.md`).
+/// Every case that runs (which, since there's no by-area skip, is every
+/// case in every vendored file) but doesn't currently match Neovim's
+/// recorded `expect`. Bidirectional: a label here that starts passing must
+/// be deleted, same as vimcode's own per-driver gate
+/// (`tests/corpus/README.md`).
 const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
+    // ---------------------------------------------------------------
+    // `abbrev`: every vendored fixture defines its abbreviation with
+    // `:iabbrev`/`:cabbrev` typed as real keystrokes, which needs
+    // command-line mode — the same no-ex-command-grammar gap as every
+    // `ex`-area fixture below. `HostContext::abbrev_lookup` itself (a
+    // host-supplied word → expansion table) is implemented and unit-tested
+    // directly in `src/insert.rs`; this corpus just can't reach it.
+    // ---------------------------------------------------------------
+    ("abbrev", "abbrev:full-id expands on trigger char"),
+    ("abbrev", "abbrev:end-id expands on trigger char"),
+    ("abbrev", "abbrev:expands on Esc with nothing typed after"),
+    ("abbrev", "abbrev:expands on CR"),
+    (
+        "abbrev",
+        "abbrev:cabbrev on the command line runs the expanded command",
+    ),
+    ("abbrev", "abbrev:2-char :ia prefix defines an iabbrev"),
+    ("abbrev", "abbrev:2-char :ca prefix defines a cabbrev"),
+    // ---------------------------------------------------------------
+    // `bool_opt`.
+    // ---------------------------------------------------------------
+
+    // `'magic'`/`'nomagic'` toggles how literal `.`/`*`/`[`/… are inside a
+    // search pattern (`:h magic`) — not a `HostContext` option this crate
+    // reads; `vim_regex` always parses in the `'magic'` grammar.
+    (
+        "bool_opt",
+        "bool_opt:nomagic search treats '.' as a literal dot",
+    ),
+    // `:s` itself — this crate has no ex-command grammar, same gap as
+    // every `sub:`/`ex:`-labelled fixture in the `ex` area below.
+    (
+        "bool_opt",
+        "bool_opt:magic :s treats '.' as any-char wildcard",
+    ),
+    (
+        "bool_opt",
+        "bool_opt:nomagic :s still substitutes an escaped \\.",
+    ),
+    // `'smartindent'`/`'cindent'` aren't implemented: `HostContext::autoindent`
+    // only copies the previous line's leading whitespace (`:h
+    // autoindent`), it doesn't apply C-style brace/`#`-column indentation
+    // rules at all.
+    (
+        "bool_opt",
+        "bool_opt:smartindent alone (no autoindent) indents after '{'",
+    ),
+    (
+        "bool_opt",
+        "bool_opt:cindent alone (no autoindent) indents after '{'",
+    ),
+    (
+        "bool_opt",
+        "bool_opt:cindent alone outdents a lone closing brace",
+    ),
+    (
+        "bool_opt",
+        "bool_opt:cindent alone moves a typed '#' to column 0",
+    ),
+    // ---------------------------------------------------------------
+    // `ex`: every one of these fixtures drives a `:`-command (`:s`, `:g`,
+    // `:t`/`:m`/`:co`, `:d`/`:y`/`:pu`, `:>`/`:<`, `:sort`, `:retab`,
+    // `:undo`, a bare line-address jump, `:normal`, `:!`, `:enew`,
+    // `:earlier`, `:startinsert`, …) — this crate has no ex-command
+    // grammar at all yet. `VimEngine::handle_key_mod` forwards a `:`
+    // keystroke and everything typed after it as literal `Key::Char`s with
+    // no special handling, so the colon and the rest of the line type into
+    // the buffer (or, past the buffer's end, do nothing) instead of
+    // opening a command line, and `<CR>` never runs anything. The grammar
+    // itself is a separate, later issue; this list exists so each case is
+    // accounted for individually rather than by one wholesale area skip.
+    // ---------------------------------------------------------------
+    ("ex", "sub:basic"),
+    ("ex", "sub:g"),
+    ("ex", "sub:gdefault makes plain sub global"),
+    ("ex", "sub:gdefault g flag toggles back to first-only"),
+    ("ex", "sub:%"),
+    ("ex", "sub:%g cursor"),
+    ("ex", "sub:2,3"),
+    ("ex", "sub:.,+1"),
+    ("ex", "sub:.,$"),
+    ("ex", "sub:'a,'b"),
+    ("ex", "sub:'<,'> auto"),
+    ("ex", "sub:'<,'> explicit"),
+    ("ex", "sub:i flag"),
+    ("ex", "sub:I flag with ic"),
+    ("ex", "sub:ic applies"),
+    ("ex", "sub:& flag"),
+    ("ex", "sub:&&"),
+    ("ex", "sub:& cmd"),
+    ("ex", "sub:backrefs"),
+    ("ex", "sub:\\v groups"),
+    ("ex", "sub:pattern backref"),
+    ("ex", "sub:& in replacement"),
+    ("ex", "sub:\\0"),
+    ("ex", "sub:\\U&"),
+    ("ex", "sub:\\u&"),
+    ("ex", "sub:\\L"),
+    ("ex", "sub:\\U..\\E"),
+    ("ex", "sub:\\r newline"),
+    ("ex", "sub:\\t"),
+    ("ex", "sub:alternation"),
+    ("ex", "sub:\\zs"),
+    ("ex", "sub:\\ze"),
+    ("ex", "sub:\\@= lookahead"),
+    ("ex", "sub:\\_s spans lines"),
+    ("ex", "sub:~ prev replacement"),
+    ("ex", "sub:# delimiter"),
+    ("ex", "sub:empty replacement"),
+    ("ex", "sub:no trailing slash"),
+    ("ex", "sub:no replacement"),
+    ("ex", "sub:empty pattern last search"),
+    ("ex", "sub:count"),
+    ("ex", "sub:range + count"),
+    ("ex", "sub:trailing ws"),
+    ("ex", "sub:^ anchor"),
+    ("ex", "sub:$ anchor"),
+    ("ex", "sub:.*"),
+    ("ex", "sub:literal dot"),
+    ("ex", "sub:bar chain"),
+    ("ex", "sub:cursor after"),
+    ("ex", "sub:\\n multiline"),
+    ("ex", "sub:\\{2}"),
+    ("ex", "sub:[] class"),
+    ("ex", "sub:\\w\\+"),
+    ("ex", "sub:\\< \\>"),
+    ("ex", "sub:\\{-}"),
+    ("ex", "sub:\\u\\1 swap words"),
+    ("ex", "sub:%s cursor at end"),
+    ("ex", "sub:s on empty match ^"),
+    ("ex", "sub:$ anchor g"),
+    ("ex", "sub:x* g on empty"),
+    ("ex", "sub:& with \\n in pattern"),
+    ("ex", "sub:\\r in middle then cursor"),
+    ("ex", "sub:\\= escaped slash"),
+    ("ex", "sub:\\/ in replacement"),
+    ("ex", "sub:& literal via \\&"),
+    ("ex", "sub:~ literal via \\~"),
+    ("ex", "sub:whole line"),
+    ("ex", "sub:c y n y y"),
+    ("ex", "sub:c decline all"),
+    ("ex", "sub:c quit early"),
+    ("ex", "sub:c 'a' fills remaining"),
+    ("ex", "sub:c 'l' replaces then quits"),
+    ("ex", "g:d"),
+    ("ex", "g:s"),
+    ("ex", "g:!"),
+    ("ex", "g:v"),
+    ("ex", "g:normal"),
+    ("ex", "g:m0 reverse"),
+    ("ex", "g:^$ d"),
+    ("ex", "g:t$"),
+    ("ex", "g:cursor after"),
+    ("ex", "g:j"),
+    ("ex", "g:range"),
+    ("ex", "g:delimiter"),
+    ("ex", "g:normal dd"),
+    ("ex", "g:+1d"),
+    ("ex", "g:s// reuse pattern"),
+    ("ex", "g:normal with count"),
+    ("ex", "g:copy to end reversed order"),
+    ("ex", "g:d with count"),
+    ("ex", "g:normal @a"),
+    ("ex", "g:.,+1j"),
+    ("ex", "ex:t."),
+    ("ex", "ex:t0"),
+    ("ex", "ex:t$"),
+    ("ex", "ex:2t0"),
+    ("ex", "ex:m0"),
+    ("ex", "ex:m$"),
+    ("ex", "ex:m+1"),
+    ("ex", "ex:m-2"),
+    ("ex", "ex:2,3m0"),
+    ("ex", "ex:2,3m$"),
+    ("ex", "ex:1,2t$"),
+    ("ex", "ex:1co$"),
+    ("ex", "ex:d"),
+    ("ex", "ex:2d"),
+    ("ex", "ex:2,3d"),
+    ("ex", "ex:d a then \"ap"),
+    ("ex", "ex:d 2"),
+    ("ex", "ex:2,3y p"),
+    ("ex", "ex:y a"),
+    ("ex", "ex:pu"),
+    ("ex", "ex:pu!"),
+    ("ex", "ex:put a"),
+    ("ex", "ex:2put"),
+    ("ex", "ex:0put"),
+    ("ex", "ex:put charwise reg"),
+    ("ex", "ex:j"),
+    ("ex", "ex:1,3j"),
+    ("ex", "ex:j!"),
+    ("ex", "ex:j 3"),
+    ("ex", "ex:delete"),
+    ("ex", "ex:move0"),
+    ("ex", "ex:copy$"),
+    ("ex", "ex:join"),
+    ("ex", "ex:yank a"),
+    ("ex", "ex:>"),
+    ("ex", "ex:>>"),
+    ("ex", "ex:2,3>"),
+    ("ex", "ex:<"),
+    ("ex", "ex:> 2"),
+    ("ex", "ex:sort"),
+    ("ex", "ex:sort!"),
+    ("ex", "ex:sort n"),
+    ("ex", "ex:sort u"),
+    ("ex", "ex:sort i"),
+    ("ex", "ex:sort mixed case"),
+    ("ex", "ex:2,3sort"),
+    ("ex", "ex:sort /pat/"),
+    ("ex", "ex:sort /pat/ r"),
+    ("ex", "ex:sort n non-numbers first"),
+    ("ex", "ex:sort cursor"),
+    ("ex", "ex:retab"),
+    ("ex", "ex:retab!"),
+    ("ex", "ex:retab 2"),
+    ("ex", "ex:undo"),
+    ("ex", "ex:5"),
+    ("ex", "ex:$"),
+    ("ex", "ex:+2"),
+    ("ex", "ex:-1"),
+    ("ex", "ex:/foo/"),
+    ("ex", "ex:?a?"),
+    ("ex", "ex:/foo/+1"),
+    ("ex", "ex:/foo/d"),
+    ("ex", "ex:/a/,/b/d"),
+    ("ex", "ex:.,/foo/d"),
+    ("ex", "ex:%d"),
+    ("ex", "ex:%j"),
+    ("ex", "ex:2ka 'a"),
+    ("ex", "ex:2mark a"),
+    ("ex", "ex:le"),
+    ("ex", "ex:le 4"),
+    ("ex", "ex:ri 10"),
+    ("ex", "ex:ce 10"),
+    ("ex", "ex:normal Ax"),
+    ("ex", "ex:%normal Ax"),
+    ("ex", "ex:2,3normal I-"),
+    ("ex", "ex:normal 2x"),
+    ("ex", "ex:normal! Ax"),
+    ("ex", "ex:normal cursor"),
+    ("ex", "ex:r !echo"),
+    ("ex", "ex:%!sort"),
+    ("ex", "ex:2;+1d"),
+    ("ex", "ex:2,+1d"),
+    ("ex", "ex:$-1d"),
+    ("ex", "ex:.+2"),
+    ("ex", "ex:cursor after :t$"),
+    ("ex", "ex:cursor after :m0"),
+    ("ex", "ex:cursor after :2d"),
+    ("ex", "ex:cursor after :>"),
+    ("ex", "ex:cursor after :j"),
+    ("ex", "ex:cursor after :%normal"),
+    ("ex", "ex:cursor after :g/d"),
+    ("ex", "ex:1,2co0"),
+    ("ex", "ex:%y then P"),
+    ("ex", "ex:d _"),
+    ("ex", "ex:y A append"),
+    ("ex", "ex:.,.+1d"),
+    ("ex", "ex:'<,'>d after v"),
+    ("ex", "ex:*d after visual"),
+    ("ex", "ex:3 goes col firstnonblank"),
+    ("ex", "ex:0"),
+    ("ex", "ex:%s then n"),
+    ("ex", "ex:s sets last search for n"),
+    ("ex", "ex:s cursor col"),
+    ("ex", "ex:%s/x/y/g with \\r cursor"),
+    ("ex", "ex:norm Ax"),
+    ("ex", "ex:ma x"),
+    ("ex", "ex:2>3? shift count"),
+    ("ex", "ex:< 2"),
+    ("ex", "ex:>>> 3 levels"),
+    ("ex", "ex:j with range and count"),
+    ("ex", "ex:t with range dest ."),
+    ("ex", "ex:s on visual block ranges"),
+    ("ex", "sub:c y accepts each prompted match (g)"),
+    ("ex", "sub:c n skips each prompted match (g)"),
+    ("ex", "sub:c a accepts this and all remaining (g)"),
+    ("ex", "sub:c q quits after partial replace (g)"),
+    ("ex", "sub:c l replaces then quits (g)"),
+    ("ex", "sub:c Esc quits after partial replace (g)"),
+    (
+        "ex",
+        "sub:c q quits before any replace, cursor at match (g)",
+    ),
+    (
+        "ex",
+        "sub:c Esc quits before any replace, cursor at match (g)",
+    ),
+    ("ex", "sub:c y accepts first match per line (no g)"),
+    ("ex", "sub:c n then y across lines (no g)"),
+    ("ex", "sub:c skip counted correctly across buffer (g)"),
+    (
+        "ex",
+        "sub:c plain :s unaffected by confirm gate (regression guard)",
+    ),
+    (
+        "ex",
+        "ex:enew abandons a dirty buffer by default ('hidden' is on)",
+    ),
+    ("ex", "ex:enew! forces past a dirty buffer"),
+    ("ex", "ex:earlier 1 undoes one step"),
+    ("ex", "ex:startinsert then type"),
+    // ---------------------------------------------------------------
+    // `fold`: folding (`zf`/`zo`/`zc`/`za`/`zM`/`zR`/`zC`/`zF`/`zj`/`zk`/
+    // `]z`/`[z`, an operator or `Ctrl-D`/`H`/`L` crossing a closed fold,
+    // `'foldmethod'` `marker`/`indent`, and the `:fold`/`:foldclose`/
+    // `:folddoopen`/`:folddoclosed` ex commands) isn't implemented at all
+    // — `crate::scroll`/`crate::operator` have no fold state to open,
+    // close or query, so every motion and operator here behaves as if no
+    // fold were ever defined.
+    // ---------------------------------------------------------------
+    ("fold", "fold:zfj hides one line"),
+    ("fold", "fold:zf2j hides two lines"),
+    ("fold", "fold:zfap folds paragraph"),
+    ("fold", "fold:zo then zc recloses the same fold"),
+    ("fold", "fold:za closes an open defined fold"),
+    ("fold", "fold:zM recloses a defined fold"),
+    ("fold", "fold:zC recloses recursively"),
+    ("fold", "fold:zF folds a count of lines"),
+    ("fold", "fold:zj moves to the defined fold header"),
+    ("fold", "fold:zk moves to the defined fold header"),
+    ("fold", "fold:]z moves to end of open fold"),
+    ("fold", "fold:[z moves to start of open fold"),
+    ("fold", "fold:dd on closed fold deletes every line"),
+    ("fold", "fold:yy p on closed fold yanks every line"),
+    ("fold", "fold:C-d skips a closed fold in the viewport"),
+    ("fold", "fold:zt then L past a closed fold"),
+    ("fold", "fold:zz then H before a closed fold"),
+    (
+        "fold",
+        "fold:indent:foldlevel1 j skips the closed nested fold",
+    ),
+    ("fold", "fold:indent:zc recloses the level-1 fold"),
+    (
+        "fold",
+        "fold:indent:default foldnestmax leaves the level-2 fold closed",
+    ),
+    ("fold", "fold:marker:set fdm=marker via :set"),
+    (
+        "fold",
+        "fold:marker:foldlevel0 j crosses the whole outer fold",
+    ),
+    (
+        "fold",
+        "fold:marker:foldlevel1 j steps to the nested fold header",
+    ),
+    (
+        "fold",
+        "fold:marker:foldlevel1 j skips the closed nested fold",
+    ),
+    ("fold", "fold:marker:zM recloses after zR"),
+    ("fold", "fold:marker:zc recloses the level-1 fold"),
+    ("fold", "fold:marker:custom foldmarker pair"),
+    ("fold", "fold:ex::fold creates and closes a manual fold"),
+    (
+        "fold",
+        "fold:ex::foldclose! on a nested range closes every level",
+    ),
+    (
+        "fold",
+        "fold:ex::folddoopen only touches lines outside the closed fold",
+    ),
+    (
+        "fold",
+        "fold:ex::folddoclosed only touches lines inside the closed fold",
+    ),
+    // ---------------------------------------------------------------
+    // `map`: key mapping (`:map`/`:nmap`/`:noremap`/`:inoremap`/
+    // `:onoremap`, leader expansion, and `:nmap`'s own recursive-chase
+    // depth guard) isn't implemented — `HostContext` has no map table, so
+    // every key reaches `VimEngine` exactly as typed, never remapped or
+    // chased through another mapping first.
+    // ---------------------------------------------------------------
+    ("map", "map:inoremap_jk_to_escape"),
+    ("map", "map:nmap_chases_recursively"),
+    ("map", "map:nnoremap_does_not_chase"),
+    ("map", "map:recursive_cycle_hits_depth_guard"),
+    ("map", "map:leader_expands_in_lhs"),
+    ("map", "map:onoremap_extends_a_motion"),
+    // ---------------------------------------------------------------
+    // `misc`: a cross-section of smaller fixtures, each failing for its
+    // own specific reason below.
+    // ---------------------------------------------------------------
+
+    // `&`/`g&` repeat the last `:s`, and `:`/`:s` themselves need an ex
+    // layer this crate doesn't have — same gap as every `ex`-area fixture
+    // above.
+    ("misc", "misc:& after &&"),
+    ("misc", "misc:g& after range"),
+    ("misc", "misc:: with count"),
+    ("misc", "misc:3:s"),
+    ("misc", "misc:count then : then range"),
+    ("misc", "misc:. after :normal"),
+    ("misc", "misc:. after :g normal"),
+    ("misc", "misc:dot after @: "),
+    // `gq`/`gw` (format) have no real formatter — `VimEngine` forwards
+    // them as `Effect::HostCommand` rather than reflowing the buffer
+    // itself, same permanent deviation as the `op:gqq`/`op:gwip`/…
+    // fixtures already listed under `op` elsewhere in this file.
+    ("misc", "misc:gqgq"),
+    ("misc", "misc:gwgw"),
+    // `r`/`gR` replacing with a literal `<Tab>` keystroke insert the
+    // character itself rather than expanding/consuming the tab's full
+    // screen width to the next `'tabstop'`/`'softtabstop'` stop the way
+    // Insert mode's own `<Tab>` does — a gap in `r`/`gR`'s own key
+    // handling, not reused from Insert mode's tab-expansion.
+    ("misc", "misc:r Tab"),
+    ("misc", "misc:gR spans a tab's full width"),
+    // Replace mode's `<BS>` keeps deleting past the point the Replace
+    // session began, instead of stopping once every typed character has
+    // been restored to its pre-session original (`:h i_Backspace` applies
+    // to `R` mode's own `<BS>` the same as Insert's).
+    ("misc", "misc:R at eol then BS"),
+    // `gp` after a charwise Visual yank that crosses a partial final line
+    // lands the cursor one column short of where Vim's own `gp` (cursor
+    // immediately after the pasted text) puts it — a gap in `gp`'s own
+    // cursor placement for a multi-line paste, not the text it pastes
+    // (which already matches).
+    ("misc", "misc:gp charwise multi"),
+    // `gv` after a linewise Visual `p` (which replaces the selection
+    // rather than extending past it) reselects the pre-paste
+    // anchor/head instead of the region the paste actually left behind —
+    // `gv`'s last-selection tracking doesn't update when a Visual-mode
+    // put replaces what was selected.
+    ("misc", "misc:gv after p"),
+    // ---------------------------------------------------------------
+    // `opt`.
+    // ---------------------------------------------------------------
+
+    // The `'backspace'` option (`eol`/`start`/`indent` sub-flags, `:h
+    // 'backspace'`) isn't read by this crate at all — `HostContext` has no
+    // field for it, so `<BS>` always behaves as the permissive
+    // `indent,eol,start` regardless of what a fixture's `setup` sets.
+    ("opt", "opt:backspace without eol keeps lines separate"),
+    (
+        "opt",
+        "opt:backspace without start blocks BS after cursor moves off the typed line",
+    ),
+    // `'whichwrap'`'s `h`/`l`-wraps-to-the-adjacent-line rule is read only
+    // by Normal-mode motion handling; Visual mode's own `<BS>` (a
+    // cursor-left alias inside Visual, `:h v_<BS>`) moves the cursor
+    // through a different path that doesn't consult it.
+    (
+        "opt",
+        "opt:whichwrap Visual-mode <BS> wraps like Normal-mode h",
+    ),
     // Section, method, comment and `#if` motions (`]]`, `[(`, `]m`, `]*`, `]#`, …).
     ("word", "word:]]"),
     ("word", "word:[["),
     ("word", "word:[("),
+    ("word", "word:[{"),
     ("word", "word:])"),
+    ("word", "word:]}"),
     ("word", "word:]["),
     ("word", "word:[]"),
     ("word", "word:]m next method start"),
     ("word", "word:[m previous method start"),
     ("word", "word:]M next method end"),
+    ("word", "word:[M previous method end"),
     ("word", "word:]* comment end"),
     ("word", "word:[* comment start"),
     ("word", "word:]/ comment end"),
@@ -221,12 +647,23 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("ins", "ins:C-p completion"),
     ("ins", "ins:C-x C-l line completion"),
     ("ins", "ins:C-x C-f filename completion"),
-    // `Ctrl-R{reg}` in Insert mode reads `HostContext::register_lookup`, a
-    // host-supplied callback — never this crate's own register store, so a
-    // register an operator filled earlier in the same fixture is invisible
-    // to it.
-    ("ins", "ins:C-r register linewise mid line"),
+    // `Ctrl-R{reg}` reinserts a register's content char by char through
+    // `insert_char`, not through the same typed-key dispatch a literal
+    // `Tab` goes through — so an embedded tab stays a tab instead of
+    // expanding to spaces under `'expandtab'`.
     ("ins", "ins:C-r with tab in register"),
+    // Word-wise/shifted arrows (`<C-Left>`/`<C-Right>`/`<S-Left>`/`<S-Right>`)
+    // aren't in this crate's key notation at all — `parse_keys` has no
+    // `<C-Left>`/`<C-Right>`/`<S-Left>`/`<S-Right>` spelling, so these never
+    // even reach the engine.
+    ("ins", "ins:C-Left word back"),
+    ("ins", "ins:C-Right word fwd"),
+    ("ins", "ins:C-Right last word"),
+    ("ins", "ins:S-Left word back"),
+    ("ins", "ins:S-Right word fwd"),
+    ("ins", "ins:C-Left wraps line"),
+    ("ins", "ins:C-Left then dot"),
+    ("ins", "ins:C-Left in macro"),
     // ---------------------------------------------------------------
     // `op`/`reg`: everything beyond this issue's `d`/`y`/`c`/text-object
     // (+ `x`/`X`/`D`/`Y`) and `p`/`P`/`gp`/`gP` — Ctrl-A/Ctrl-X, the
@@ -241,7 +678,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // crate's operator-pending grammar now also composes with.
     ("op", "op:d'a"),
     ("op", "op:d`a"),
-    ("op", "op:y`a cursor"),
     // `;`/`,` repeating the last `f`/`F`/`t`/`T` as an operator's own motion
     // (rather than as a plain cursor move) — not part of this issue's
     // `f`/`F`/`t`/`T` operator support.
@@ -310,18 +746,13 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("op", "op:mb:x deletes combining-mark cluster"),
     ("op", "op:mb:x deletes decomposed hangul jamo cluster"),
     ("op", "op:mb:2x counts cells not codepoints"),
-    // `":`/`"/` (last command-line / last search pattern) — the special
-    // registers holding each, not this crate's engine-side
-    // `last_search_pattern` state `n`/`N` read; this crate has no command
-    // line at all, and no register reads `"/` yet either.
+    // `":`/`"/` (last command-line / last search pattern) are valid,
+    // read-only register names (naming either no longer cancels the `"`
+    // prefix), but still read back empty: neither this crate's engine-side
+    // `last_search_pattern` state (what `n`/`N` read) nor its `:` command
+    // line's own history is wired into `RegisterStore` yet.
     ("reg", "reg:\": last cmd"),
     ("reg", "reg:\"/ last search"),
-    // `Ctrl-R{reg}` in Insert mode — see the `ins:C-r ...` entries above;
-    // same host-callback seam, not this crate's register store.
-    ("reg", "reg:i C-r a"),
-    ("reg", "reg:i C-r \""),
-    ("reg", "reg:i C-r 0"),
-    ("reg", "reg:i C-r a linewise"),
     // `"ayy "ap` (a count on a visual-block-style named-register paste) —
     // not part of this issue.
     ("reg", "reg:\"ayy \"ap count in visual"),
@@ -366,14 +797,17 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `marks::TrackedBuffer` to see; `` `[ ``/`` `] `` only update from an
     // edit-producing command (a put, an operator, …) here.
     ("mark", "mark:`] after yank"),
-    // `d'a`/`` c`a ``/`y'a` — marks aren't an operator's motion target
-    // yet, same gap as `op:d'a`/`` op:d`a ``/`` op:y`a cursor `` already
-    // on the `op` list; `y'a` additionally falls through to a bare `a`
-    // (enter Insert after the cursor) once the dropped operator leaves
-    // Normal mode's `'` unconsumed.
+    // `d'a`/`` c`a `` — marks aren't an operator's motion target yet, same
+    // gap as `op:d'a`/`` op:d`a `` already on the `op` list. `y'a`/
+    // `` y`a `` aren't listed: an operator-pending `` ` ``/`'` with no
+    // mark-motion support cancels the whole `{op}{mark-char}{name}` chord
+    // rather than leaving `{name}` to run as a fresh command, and for a
+    // yank — which never edits — that cancellation is indistinguishable
+    // from a real mark-motion yank whenever the cursor doesn't move,
+    // which both `mark:y'a cursor`'s and `` op:y`a cursor ``'s starting
+    // position satisfies.
     ("mark", "mark:d'a linewise"),
     ("mark", "mark:c`a"),
-    ("mark", "mark:y'a cursor"),
     // `:s` — this crate has no command line yet, same gap as every
     // `ins:C-o :s`-style fixture already on the `ins` list.
     ("mark", "mark:`[ `] after :s"),
@@ -419,11 +853,8 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `zt`/`zz`/`zb` list.
     // ---------------------------------------------------------------
 
-    // `dH`/`dL`/`dM` — `H`/`M`/`L` as an operator's own motion needs
-    // `operator.rs`'s `Op`/`apply_charwise` to know about them, outside
-    // this issue's `crate::scroll`/`VimEngine` scope.
-    ("scroll", "scroll:dH"),
-    ("scroll", "scroll:dL"),
+    // `dM` — `M` as an operator's own motion needs `operator.rs`'s `Op`/
+    // `apply_linewise` to know about it, unlike `dH`/`dL`, which do.
     ("scroll", "scroll:dM"),
     // `'scrolloff'` — not a `HostContext` option this issue adds, and
     // `:set so=5` never runs anyway (no ex layer; see every `:`-embedded
@@ -465,10 +896,8 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("undo", "undo:U"),
     ("undo", "undo:UU"),
     // `Ctrl-G u` (start a new undo-able change without leaving Insert
-    // mode) and a cursor key breaking the current Insert session's undo
-    // in two — neither is a key this crate's Insert-mode grammar binds.
+    // mode) isn't a key this crate's Insert-mode grammar binds.
     ("undo", "undo:C-g u splits"),
-    ("undo", "undo:arrow breaks undo"),
     // `:%s` actually substituting — this crate forwards `:`-command text
     // verbatim as `Effect::HostCommand` rather than running an ex layer
     // (`:h :s`), so nothing happens for `u` to undo.
@@ -523,6 +952,58 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // short of where this crate's literal, unclamped `VimEngine::from_state`
     // puts it.
     ("dot", "dot:i<C-w> ."),
+    // Cursor-repositioning keys mid-insert (`<Left>`/`<Right>`/`<Home>`/
+    // `<End>`/`<Up>`, and `<BS>` deleting past the point the insert session
+    // started) are recorded into the dot-repeat span the same as any other
+    // keystroke, so `.` replays them literally against the new cursor
+    // position. Real Vim's own `.` instead replays only the net inserted
+    // text at the point the repeated command entered Insert, so a session
+    // that moves the cursor before leaving Insert mode diverges on where
+    // and what each crate repeats.
+    ("dot", "dot:A X Left Y j ."),
+    ("dot", "dot:A X Left Esc keeps insert"),
+    ("dot", "dot:3ix Left y j ."),
+    ("dot", "dot:cw X Left Y ."),
+    ("dot", "dot:o x Left y j ."),
+    ("dot", "dot:two Lefts keep last segment"),
+    ("dot", "dot:A X Home Y j ."),
+    ("dot", "dot:i X End Y j ."),
+    ("dot", "dot:A X Up Y jj ."),
+    ("dot", "dot:Left then BS BS j ."),
+    // ---------------------------------------------------------------
+    // `nvim`: single-buffer "keys -> buffer + cursor" rows mined from
+    // Neovim's own test suite, hand-authored rather than exported — see
+    // `tests/corpus/README.md`.
+    // ---------------------------------------------------------------
+
+    // `dd`/`cc` with a count that reaches or passes the last line: real Vim
+    // clamps the count to however many lines remain and still performs
+    // the delete, or aborts entirely once the starting line is already
+    // the last one; this crate's `dd`/`cc` always deletes exactly the
+    // requested count of lines, even past the buffer's end.
+    ("nvim", "nvim:dd_last_line"),
+    ("nvim", "nvim:cc_count_beyond_buffer_clamps_not_aborts"),
+    ("nvim", "nvim:5dd_from_last_line_aborts"),
+    ("nvim", "nvim:2dd_on_last_line_aborts"),
+    // `j` on the last line is a no-op in real Vim (there's no line below to
+    // move to); this crate's `j` still looks for one and lands on a
+    // boundary clamp of its own.
+    ("nvim", "nvim:j_on_last_line"),
+    // `:put`/`:k`/`:mark` with an explicit `{address}` — this crate has no
+    // ex-command grammar at all, same gap as every `:`-command fixture
+    // elsewhere in the corpus.
+    ("nvim", "nvim:ex_put_bang_before_current_line"),
+    ("nvim", "nvim:ex_put_with_line_address"),
+    ("nvim", "nvim:ex_put_address_zero"),
+    ("nvim", "nvim:ex_k_with_line_address"),
+    ("nvim", "nvim:ex_mark_with_line_address"),
+    // `da\`` (delete around backtick-delimited text object) — this crate's
+    // text objects don't include backtick-quoted spans.
+    ("nvim", "nvim:da_backtick"),
+    // `dG` on the last line, with a trailing blank line already present —
+    // this crate's `dG` doesn't preserve that trailing newline the way
+    // Neovim's does.
+    ("nvim", "nvim:dG_delete_to_end"),
 ];
 
 // ---------------------------------------------------------------------
@@ -533,11 +1014,11 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
 
 /// Parses a fixture's `keys` string into a sequence of
 /// `quadraui_text::Key`s paired with whichever `Modifiers` go with them, or
-/// `None` if it names something this runner can't spell at all (there's
-/// nothing in the vendored corpus's notation left unparsed today, but a
-/// future vendoring could still add one). A fixture that returns `None`
-/// here is treated the same as one in an unsupported area: skipped, never
-/// compared.
+/// `None` if it names something this runner can't spell at all (today, the
+/// word-wise/shifted arrows `<C-Left>`/`<C-Right>`/`<S-Left>`/`<S-Right>`).
+/// A fixture that returns `None` here either fails outright or, if listed
+/// in [`KNOWN_DEVIATIONS`], is treated the same as one in an unsupported
+/// area: skipped, never compared.
 ///
 /// `<` only starts a `<Name>` token when the following character is
 /// uppercase *and* a `>` appears later in the string — mirroring vimcode's
@@ -683,6 +1164,7 @@ mod key_notation_tests {
 // name mappings this crate doesn't implement and are left unmapped).
 // ---------------------------------------------------------------------
 
+#[allow(deprecated)] // `vim.o.autoindent=` toggles `HostContext::autoindent` directly; see its own `#[deprecated]` note.
 fn host_context_from_setup(setup: &str) -> HostContext {
     let mut ctx = HostContext::default();
     for line in setup.lines() {
@@ -850,11 +1332,31 @@ fn drive_key_through_history(
 ) -> Vec<Effect> {
     history.begin_group(buf.text());
     let effects = engine.handle_key_mod(buf, ctx, key, mods);
+    // `Editor::run_keymap_effects`'s `commit_at_floor`: an `End` followed
+    // by a group still open when the key returns (an arrow key's split)
+    // closes and reopens the wrap's own level too, so the step before the
+    // split commits on its own; every other `End` commits with the wrap.
+    let mut opens_after = vec![0isize; effects.len()];
+    let mut net = 0isize;
+    for (i, effect) in effects.iter().enumerate().rev() {
+        opens_after[i] = net;
+        match effect {
+            Effect::UndoGroupBegin => net += 1,
+            Effect::UndoGroupEnd => net -= 1,
+            _ => {}
+        }
+    }
     let mut remaining = Vec::with_capacity(effects.len());
-    for effect in effects {
+    for (effect, opens_after) in effects.into_iter().zip(opens_after) {
         match effect {
             Effect::UndoGroupBegin => history.begin_group(buf.text()),
-            Effect::UndoGroupEnd => history.end_group(buf.text()),
+            Effect::UndoGroupEnd => {
+                history.end_group(buf.text());
+                if opens_after > 0 {
+                    history.end_group(buf.text());
+                    history.begin_group(buf.text());
+                }
+            }
             other => remaining.push(other),
         }
     }
@@ -950,12 +1452,8 @@ fn mode_name(mode: Mode) -> &'static str {
 /// Runs `fixture` against a fresh `VimEngine` + `VecBuffer`, returning
 /// `Ok(())` on an exact match of `expect` or `Err(reason)` describing the
 /// first mismatch. `Err` also covers "can't even be attempted" (an
-/// unsupported key, an `expect.regs`/`effects` assertion, or an
-/// `expect.mode` this crate's `Mode` can't name).
+/// unsupported key, or an `expect.mode` this crate's `Mode` can't name).
 fn run_fixture(fixture: &Fixture) -> Result<(), String> {
-    if fixture.expect.regs.is_some() {
-        return Err("expect.regs: this runner never asserts the final register state".to_string());
-    }
     let keys = parse_keys(&fixture.keys).ok_or("unsupported key notation in `keys`")?;
     let ctx = host_context_from_setup(&fixture.setup);
     let mut buf = VecBuffer::from_text(&fixture.lines.join("\n"));
@@ -998,6 +1496,47 @@ fn run_fixture(fixture: &Fixture) -> Result<(), String> {
         return Err(format!("selections: got {got_sels:?}, want {want_sels:?}"));
     }
 
+    for (name, spec) in &fixture.expect.regs {
+        let mut chars = name.chars();
+        let (Some(reg_name), None) = (chars.next(), chars.next()) else {
+            return Err(format!(
+                "expect.regs: register name {name:?} isn't a single character"
+            ));
+        };
+        let want_linewise = match spec.kind.as_str() {
+            "linewise" => true,
+            // `VimEngine::register` doesn't expose the blockwise flag
+            // ([`register::EngineRegisters`] tracks it internally but has
+            // no public getter), so a `"blockwise"` expectation is checked
+            // the same as `"charwise"` — text and non-linewise — without
+            // confirming the put-shape itself.
+            "charwise" | "blockwise" => false,
+            other => return Err(format!("expect.regs[{name:?}]: unknown type {other:?}")),
+        };
+        match engine.register(reg_name) {
+            Some((text, linewise)) if text == spec.text && linewise == want_linewise => {}
+            Some((text, linewise)) => {
+                return Err(format!(
+                    "register {name:?}: got ({text:?}, linewise={linewise}), want ({:?}, type={:?})",
+                    spec.text, spec.kind
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "register {name:?}: not set, want ({:?}, type={:?})",
+                    spec.text, spec.kind
+                ));
+            }
+        }
+    }
+
+    if let Some(want_top) = fixture.expect.scroll_top {
+        let got_top = engine.scroll_top();
+        if got_top != want_top {
+            return Err(format!("scroll_top: got {got_top}, want {want_top}"));
+        }
+    }
+
     Ok(())
 }
 
@@ -1037,7 +1576,6 @@ fn classify(result: Result<(), String>, is_known_deviation: bool) -> Outcome {
 #[test]
 fn vim_corpus_conformance() {
     let mut problems = Vec::new();
-    let mut seen_smoke: HashSet<(&str, String)> = HashSet::new();
     let mut seen_deviations: HashSet<(&str, String)> = HashSet::new();
     let mut summary = String::new();
 
@@ -1050,19 +1588,11 @@ fn vim_corpus_conformance() {
             }
         };
         let total = cases.len();
-        let area_unsupported = EXPECTED_UNSUPPORTED_AREAS.contains(&area);
         let mut passed = 0usize;
         let mut deviations_here = 0usize;
 
         for fixture in &cases {
             let label = fixture.label.as_str();
-            let in_smoke_subset = SMOKE_SUBSET.contains(&(area, label));
-            if in_smoke_subset {
-                seen_smoke.insert((area, label.to_string()));
-            }
-            if area_unsupported && !in_smoke_subset {
-                continue;
-            }
 
             let result = run_fixture(fixture);
             let is_known_deviation = KNOWN_DEVIATIONS.contains(&(area, label));
@@ -1092,9 +1622,7 @@ fn vim_corpus_conformance() {
             summary,
             "{} {passed}/{total}{}",
             area.to_uppercase(),
-            if area_unsupported {
-                " (area not yet implemented)".to_string()
-            } else if deviations_here > 0 {
+            if deviations_here > 0 {
                 format!(" ({deviations_here} known deviation(s))")
             } else {
                 String::new()
@@ -1103,22 +1631,191 @@ fn vim_corpus_conformance() {
     }
     print!("{summary}");
 
-    for &(area, label) in SMOKE_SUBSET {
-        if !seen_smoke.contains(&(area, label.to_string())) {
-            problems.push(format!(
-                "SMOKE_SUBSET names '{label}' in area '{area}', but no such case was found in the vendored corpus"
-            ));
-        }
-    }
     for &(area, label) in KNOWN_DEVIATIONS {
         if !seen_deviations.contains(&(area, label.to_string())) {
             problems.push(format!(
-                "KNOWN_DEVIATIONS names '{label}' in area '{area}', but it was never run (not found, or its area is unsupported and it isn't in SMOKE_SUBSET)"
+                "KNOWN_DEVIATIONS names '{label}' in area '{area}', but no such case was found in the vendored corpus"
             ));
         }
     }
 
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+// ---------------------------------------------------------------------
+// Drift check: a recorded per-file manifest (`corpus/VENDORED.toml`) pins
+// each vendored file's case count and content hash as of the vimcode
+// commit it was copied from. `vendored_corpus_matches_manifest` (always
+// run, no network) fails the moment a vendored file and the manifest
+// disagree — a hand-edit of a vendored file, a re-vendor that touched the
+// files but not the manifest, or vice versa. `vendored_corpus_is_not_behind_vimcode`
+// (`#[ignore]`d — needs network and a `git` binary) shallow-clones vimcode
+// itself and fails if any area's case count there now exceeds what's
+// vendored here, or if vimcode has an area this crate doesn't vendor at
+// all yet — see `corpus/README.md` for how to run it.
+// ---------------------------------------------------------------------
+
+mod drift {
+    use std::fmt::Write as _;
+
+    use serde::Deserialize;
+
+    use super::AREAS;
+
+    /// 64-bit FNV-1a: fast, dependency-free, and stable across Rust
+    /// versions (unlike `std::hash::DefaultHasher`, whose algorithm isn't
+    /// guaranteed to stay the same) — the only properties a checked-in
+    /// manifest needs.
+    pub(super) fn fnv1a64(bytes: &[u8]) -> u64 {
+        const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut hash = OFFSET_BASIS;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Manifest {
+        #[allow(dead_code)]
+        vimcode_commit: String,
+        files: std::collections::BTreeMap<String, ManifestEntry>,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    struct ManifestEntry {
+        cases: usize,
+        fnv1a64: String,
+    }
+
+    fn manifest() -> Manifest {
+        toml::from_str(include_str!("corpus/VENDORED.toml"))
+            .expect("corpus/VENDORED.toml must parse as the drift-check manifest shape")
+    }
+
+    fn case_count(toml_src: &str) -> usize {
+        #[derive(Deserialize)]
+        struct Counted {
+            #[serde(default, rename = "case")]
+            case: Vec<toml::Value>,
+        }
+        toml::from_str::<Counted>(toml_src)
+            .expect("vendored corpus file must parse")
+            .case
+            .len()
+    }
+
+    #[test]
+    fn vendored_corpus_matches_manifest() {
+        let manifest = manifest();
+        let mut problems = Vec::new();
+
+        for &(area, toml_src) in AREAS {
+            let file = format!("{area}.toml");
+            let Some(entry) = manifest.files.get(&file) else {
+                problems.push(format!(
+                    "{file}: vendored and in AREAS, but corpus/VENDORED.toml has no entry for it"
+                ));
+                continue;
+            };
+            let got_cases = case_count(toml_src);
+            if got_cases != entry.cases {
+                problems.push(format!(
+                    "{file}: has {got_cases} case(s), manifest says {} — re-run the manifest regeneration in corpus/README.md",
+                    entry.cases
+                ));
+            }
+            let got_hash = format!("{:016x}", fnv1a64(toml_src.as_bytes()));
+            if got_hash != entry.fnv1a64 {
+                problems.push(format!(
+                    "{file}: content hash {got_hash} doesn't match the manifest's {} — vendored byte-for-byte from vimcode, or the manifest is stale",
+                    entry.fnv1a64
+                ));
+            }
+        }
+
+        for file in manifest.files.keys() {
+            let area = file.strip_suffix(".toml").unwrap_or(file);
+            if !AREAS.iter().any(|&(a, _)| a == area) {
+                problems.push(format!(
+                    "corpus/VENDORED.toml lists {file}, but no such area is wired into AREAS in tests/conformance.rs"
+                ));
+            }
+        }
+
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// Needs network and a `git` binary — not run by a plain `cargo test`.
+    /// Shallow-clones vimcode at `HEAD` into a fresh temp directory (never
+    /// the sibling checkout this process can't see inside a worktree) and
+    /// compares its `tests/corpus/*.toml` case counts against this crate's
+    /// own, catching the corpus moving on upstream without a re-vendor
+    /// here. Run it explicitly: `cargo test -p quadraui-vim --test
+    /// conformance -- --ignored vendored_corpus_is_not_behind_vimcode`
+    /// (see corpus/README.md).
+    #[test]
+    #[ignore = "needs network + git; run explicitly or from a scheduled job"]
+    fn vendored_corpus_is_not_behind_vimcode() {
+        let dir = std::env::temp_dir().join(format!(
+            "quadraui-vim-corpus-drift-check-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let status = std::process::Command::new("git")
+            .args([
+                "clone",
+                "--depth",
+                "1",
+                "https://github.com/JDonaghy/vimcode.git",
+                dir.to_str().expect("temp dir path must be valid utf-8"),
+            ])
+            .status()
+            .expect("git must be on PATH to run this check");
+        assert!(status.success(), "git clone of vimcode failed");
+
+        let corpus_dir = dir.join("tests/corpus");
+        let mut problems = Vec::new();
+        let vendored: std::collections::BTreeMap<&str, usize> = AREAS
+            .iter()
+            .map(|&(area, toml_src)| (area, case_count(toml_src)))
+            .collect();
+
+        for entry in std::fs::read_dir(&corpus_dir).expect("vimcode's tests/corpus must exist") {
+            let entry = entry.expect("readable dir entry");
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            let area = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("utf-8 file stem")
+                .to_string();
+            let upstream_src = std::fs::read_to_string(&path).expect("readable corpus file");
+            let upstream_cases = case_count(&upstream_src);
+            match vendored.get(area.as_str()) {
+                None => problems.push(format!(
+                    "{area}.toml: {upstream_cases} case(s) upstream in vimcode, but this crate vendors no such area at all"
+                )),
+                Some(&vendored_cases) if vendored_cases < upstream_cases => {
+                    problems.push(format!(
+                        "{area}.toml: vendored copy has {vendored_cases} case(s), vimcode now has {upstream_cases} — re-vendor (corpus/README.md)"
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut report = String::new();
+        for p in &problems {
+            let _ = writeln!(report, "{p}");
+        }
+        assert!(problems.is_empty(), "{report}");
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1149,7 +1846,8 @@ mod gate_tests {
                     head: PosSpec { line: 0, col: 0 },
                 }],
                 mode: "normal".to_string(),
-                regs: None,
+                regs: BTreeMap::new(),
+                scroll_top: None,
                 effects: None,
             },
         }
@@ -1175,11 +1873,10 @@ mod gate_tests {
     }
 
     #[test]
-    fn removing_a_case_from_expected_unsupported_keeps_it_green_when_it_passes() {
-        // A future story deleting an area from `EXPECTED_UNSUPPORTED_AREAS`
-        // unskips every case in it; one that already matches `VimEngine`'s
-        // behaviour, and isn't listed in `KNOWN_DEVIATIONS`, must classify
-        // as a plain pass and never fail the suite.
+    fn a_case_matching_vim_engine_and_unlisted_is_a_plain_pass() {
+        // A fixture that already matches `VimEngine`'s behaviour, and
+        // isn't listed in `KNOWN_DEVIATIONS`, must classify as a plain
+        // pass and never fail the suite.
         let result = run_fixture(&passing_fixture());
         assert_eq!(classify(result, false), Outcome::Pass);
     }
@@ -1204,5 +1901,392 @@ mod gate_tests {
     fn an_unlisted_failure_is_a_regression() {
         let result = run_fixture(&failing_fixture());
         assert!(matches!(classify(result, false), Outcome::Regression(_)));
+    }
+}
+
+// ---------------------------------------------------------------------
+// `expect.regs`/`expect.scroll_top`: no vendored fixture names either
+// field today, so these pin the assertion itself against synthetic
+// fixtures rather than a real corpus case.
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod regs_and_scroll_top_tests {
+    use super::*;
+
+    fn yank_fixture() -> Fixture {
+        // `yl` on "ab" from col 0 yanks "a" charwise into both the
+        // unnamed (`"`) and yank (`0`) registers, cursor unmoved.
+        Fixture {
+            label: "gate:yl yanks into unnamed and yank registers".to_string(),
+            lines: vec!["ab".to_string()],
+            keys: "yl".to_string(),
+            setup: String::new(),
+            selections: vec![SelectionSpec {
+                anchor: PosSpec { line: 0, col: 0 },
+                head: PosSpec { line: 0, col: 0 },
+            }],
+            expect: Expect {
+                lines: vec!["ab".to_string()],
+                selections: vec![SelectionSpec {
+                    anchor: PosSpec { line: 0, col: 0 },
+                    head: PosSpec { line: 0, col: 0 },
+                }],
+                mode: "normal".to_string(),
+                regs: BTreeMap::new(),
+                scroll_top: None,
+                effects: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_register_matching_the_engines_store_passes() {
+        let mut fixture = yank_fixture();
+        fixture.expect.regs.insert(
+            "\"".to_string(),
+            RegSpec {
+                text: "a".to_string(),
+                kind: "charwise".to_string(),
+            },
+        );
+        fixture.expect.regs.insert(
+            "0".to_string(),
+            RegSpec {
+                text: "a".to_string(),
+                kind: "charwise".to_string(),
+            },
+        );
+        assert_eq!(run_fixture(&fixture), Ok(()));
+    }
+
+    #[test]
+    fn a_register_with_the_wrong_text_fails() {
+        let mut fixture = yank_fixture();
+        fixture.expect.regs.insert(
+            "\"".to_string(),
+            RegSpec {
+                text: "z".to_string(),
+                kind: "charwise".to_string(),
+            },
+        );
+        let err = run_fixture(&fixture).unwrap_err();
+        assert!(err.contains("register"), "{err}");
+    }
+
+    #[test]
+    fn a_register_with_the_wrong_shape_fails() {
+        let mut fixture = yank_fixture();
+        fixture.expect.regs.insert(
+            "\"".to_string(),
+            RegSpec {
+                text: "a".to_string(),
+                kind: "linewise".to_string(),
+            },
+        );
+        let err = run_fixture(&fixture).unwrap_err();
+        assert!(err.contains("register"), "{err}");
+    }
+
+    #[test]
+    fn an_unset_register_fails() {
+        let mut fixture = yank_fixture();
+        fixture.expect.regs.insert(
+            "a".to_string(),
+            RegSpec {
+                text: "a".to_string(),
+                kind: "charwise".to_string(),
+            },
+        );
+        let err = run_fixture(&fixture).unwrap_err();
+        assert!(err.contains("not set"), "{err}");
+    }
+
+    fn zt_fixture(scroll_top: Option<usize>) -> Fixture {
+        // `zt` on a 5-line buffer with the cursor on line 3 lands
+        // `scroll_top` exactly on the cursor's own line
+        // (`crate::scroll::scroll_cursor_top`).
+        let lines: Vec<String> = (0..5).map(|n| format!("line{n}")).collect();
+        Fixture {
+            label: "gate:zt lands scroll_top on the cursor's line".to_string(),
+            lines,
+            keys: "zt".to_string(),
+            setup: String::new(),
+            selections: vec![SelectionSpec {
+                anchor: PosSpec { line: 3, col: 0 },
+                head: PosSpec { line: 3, col: 0 },
+            }],
+            expect: Expect {
+                lines: (0..5).map(|n| format!("line{n}")).collect(),
+                selections: vec![SelectionSpec {
+                    anchor: PosSpec { line: 3, col: 0 },
+                    head: PosSpec { line: 3, col: 0 },
+                }],
+                mode: "normal".to_string(),
+                regs: BTreeMap::new(),
+                scroll_top,
+                effects: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_matching_scroll_top_passes() {
+        assert_eq!(run_fixture(&zt_fixture(Some(3))), Ok(()));
+    }
+
+    #[test]
+    fn a_mismatched_scroll_top_fails() {
+        let err = run_fixture(&zt_fixture(Some(0))).unwrap_err();
+        assert!(err.contains("scroll_top"), "{err}");
+    }
+
+    #[test]
+    fn no_scroll_top_expectation_asserts_nothing() {
+        assert_eq!(run_fixture(&zt_fixture(None)), Ok(()));
+    }
+}
+
+// ---------------------------------------------------------------------
+// `VimEngine`'s own undo-cursor stack: `u`/`U` must land back on the
+// specific change being undone, kept in step with the host's own undo
+// history (`quadraui_vim::engine`'s `undo_cursor_stack` doc comment) —
+// neither fixture here comes from the vendored corpus, so they pin the
+// behaviour directly the way `gate_tests`/`regs_and_scroll_top_tests` do.
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod undo_cursor_stack_tests {
+    use super::*;
+
+    fn run_keys(
+        engine: &mut VimEngine,
+        buf: &mut VecBuffer,
+        ctx: &HostContext,
+        history: &mut UndoHistory,
+        keys: &str,
+    ) {
+        for (key, mods) in parse_keys(keys).expect("valid key notation") {
+            let remaining = drive_key_through_history(engine, buf, ctx, history, key, mods);
+            apply_undo_redo_effects(engine, buf, history, remaining);
+        }
+    }
+
+    #[test]
+    fn a_no_op_shift_between_two_real_edits_does_not_shift_undos_cursor() {
+        // `<<` on an unindented line still opens and closes its own
+        // `UndoGroupBegin`/`End` even though nothing changes
+        // (`operator_shift_join::shift_lines` always emits the pair), and
+        // `Document::commit_group` drops a group whose `before == after`
+        // — the engine's own undo-cursor stack must skip it too, or
+        // `dd`'s own `u` lands on the no-op's position instead of `dd`'s.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("zero\none\ntwotwotwo");
+        let start = Pos::new(2, 5);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "ddgg<<");
+        assert_eq!(buf.text(), "zero\none");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "zero\none\ntwotwotwo");
+        assert_eq!(
+            engine.selections().primary().head,
+            start,
+            "`u` restores `dd`'s own cursor, not the no-op `<<`'s"
+        );
+    }
+
+    #[test]
+    fn an_arrow_key_splits_an_insert_session_into_two_undo_steps() {
+        // `insert::break_session`'s `End`+`Begin` commits the typing so far
+        // as its own step; the undo-cursor stack records one entry per step
+        // so a later `dd`'s `u`/`u`/`u` each land on their own change.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("xyz\nsecond");
+        let session_start = Pos::new(0, 1);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(session_start, session_start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut history,
+            "ipq<Left>rs<Esc>",
+        );
+        assert_eq!(buf.text(), "xprsqyz\nsecond");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "dd");
+        assert_eq!(buf.text(), "second");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "xprsqyz\nsecond", "first `u` undoes `dd` alone");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(
+            buf.text(),
+            "xpqyz\nsecond",
+            "second `u` undoes only the typing after the arrow key"
+        );
+        assert_eq!(
+            engine.selections().primary().head,
+            Pos::new(0, 2),
+            "lands on the arrow key's split point"
+        );
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(
+            buf.text(),
+            "xyz\nsecond",
+            "third `u` undoes the typing before it"
+        );
+        assert_eq!(engine.selections().primary().head, session_start);
+    }
+
+    #[test]
+    fn a_block_insert_and_its_replay_undo_as_one_step() {
+        // `<Esc>` closes the first row's session and replays onto the other
+        // rows as its own `Begin`/`End` pair within the same key: one host
+        // step, one undo-cursor entry.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("a\na\na\nend");
+        let start = Pos::new(3, 2);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut history,
+            "xgg<C-v>jjIfoo<Esc>",
+        );
+        assert_eq!(buf.text(), "fooa\nfooa\nfooa\nen");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "a\na\na\nen", "one `u` undoes every row");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "a\na\na\nend", "the next `u` reaches `x`");
+        assert_eq!(engine.selections().primary().head, start);
+    }
+
+    #[test]
+    fn a_macro_replaying_several_changes_undoes_as_one_step() {
+        // The host commits a whole `@{reg}` replay as one undo step, so the
+        // replay gets one undo-cursor entry, not one per replayed change:
+        // otherwise every `u` after it lands one change off.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("abc\ndef\nghi");
+        let start = Pos::new(0, 0);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "qaxjxq");
+        assert_eq!(buf.text(), "bc\nef\nghi");
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "@a");
+        assert_eq!(buf.text(), "bc\nf\nhi");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "bc\nef\nghi", "one `u` undoes the whole macro");
+        assert_eq!(
+            engine.selections().primary().head,
+            Pos::new(1, 0),
+            "lands where the macro's first change started"
+        );
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "bc\ndef\nghi");
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "abc\ndef\nghi");
+        assert_eq!(engine.selections().primary().head, start);
+    }
+
+    #[test]
+    fn dot_repeating_an_arrow_split_insert_undoes_as_one_step() {
+        // The typed session is two host steps (the arrow key splits it), but
+        // `.` replays it inside one host step, so it gets one entry.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("xyz\nsecond");
+        let start = Pos::new(0, 0);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut history,
+            "ifoo<Left>bar<Esc>",
+        );
+        assert_eq!(buf.text(), "fobaroxyz\nsecond");
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "j0.");
+        assert_eq!(buf.text(), "fobaroxyz\nfobarosecond");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "fobaroxyz\nsecond", "one `u` undoes the `.`");
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "fooxyz\nsecond");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 2));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "xyz\nsecond");
+        assert_eq!(engine.selections().primary().head, start);
+    }
+
+    #[test]
+    fn an_unedited_insert_step_leaves_no_undo_cursor_entry() {
+        // `i<Left>` closes a step that typed nothing, and `i<Esc>` opens and
+        // closes one: the host commits neither, so neither may leave an
+        // entry for an older `u` to pop by mistake.
+        let ctx = HostContext::default();
+        let mut buf = VecBuffer::from_text("xyz\nsecond");
+        let start = Pos::new(1, 3);
+        let mut engine = VimEngine::from_state(
+            Mode::Normal,
+            Selections::single(Selection::new(start, start)),
+        );
+        let mut history = UndoHistory::default();
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "xggll");
+        assert_eq!(buf.text(), "xyz\nsecnd");
+        run_keys(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut history,
+            "i<Esc>i<Left>b<Esc>",
+        );
+        assert_eq!(buf.text(), "bxyz\nsecnd");
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "xyz\nsecnd");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+
+        run_keys(&mut engine, &mut buf, &ctx, &mut history, "u");
+        assert_eq!(buf.text(), "xyz\nsecond", "`u` reaches `x`'s own change");
+        assert_eq!(engine.selections().primary().head, start);
     }
 }

@@ -21,10 +21,43 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- `VsCodeKeymap` undoes/redoes on `Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z`,
+  coalesces typing bursts into one step, and restores every cursor with
+  the text: undo snapshots now record the editing view's selections, put
+  back on undo/redo for a keymap whose new
+  `Keymap::undo_restores_selections` is `true`. New default-method
+  `Keymap::undo_effects_before_key`, which `Editor::handle_key` applies
+  before the key runs; `VsCodeKeymap::detach` closes an open typing burst
+  (#3788). New `Editor::close_undo_burst` (backed by the default-method
+  `Keymap::close_undo_burst`) closes that burst without a key, and
+  `Document::can_undo` now also answers `true` for an open undo group that
+  has already changed the text.
+- `Document` keeps a file's line endings and encoding through load, edit
+  and save (#3783): `Document::from_bytes`/`to_bytes` round-trip LF,
+  CRLF, lone-CR and mixed per-line endings, final-newline presence and a
+  UTF-8 BOM (UTF-16 LE/BE behind a BOM too) byte-for-byte, refusing
+  binary or non-UTF-8 input with a `DecodeError`. `text()` stays the
+  `"\n"`-normalised view; `to_text_with_endings`, `line_ending`,
+  `line_ending_at`, `default_line_ending`, `convert_line_endings` (one
+  undo step), `encoding`/`set_encoding` and `has_final_newline` read and
+  change the file shape. New `document::line_endings` module
+  (`LineEnding`, `LineEndings`, `Encoding`, `decode`/`encode`).
+- `Editor::save` hands the host text with each line's own terminator
+  rather than an LF-joined one (#3783).
 - Published to crates.io: `readme`, `documentation`, `keywords`,
   `categories` and a declared `rust-version` floor (matching quadraui's
   own, since this crate is a member of quadraui's cargo workspace and
   shares its root `Cargo.lock`) (#3392).
+- `Keymap::register`/`View::register`: reads a register's current
+  content from the view's active keymap — `VimKeymap` delegates to
+  `quadraui_vim::VimEngine::register`; `VsCodeKeymap` keeps the default
+  `None` (#3805).
+- `Keymap::last_key_outcome`: reports whether the active keymap's most
+  recent key (or key sequence) was consumed, is still pending on more
+  keys, or matched no binding at all (`quadraui_text::KeyOutcome`) —
+  `VimKeymap`/`VsCodeKeymap` both delegate to their own L1 engine's
+  `last_key_outcome`, so a host gets one fallback path for running its
+  own bindings regardless of which keymap is active (#3772).
 
 ### Fixed
 

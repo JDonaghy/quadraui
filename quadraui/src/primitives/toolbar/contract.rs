@@ -787,6 +787,20 @@ impl Interactive for Toolbar {
         toolbar_sub_regions(layout)
     }
 
+    /// The id of the button (or `Group` child, or `»` affordance) `sub`
+    /// addresses — the same id the painters highlight for it.
+    fn sub_region_id(&self, layout: &Self::Layout, sub: SubTarget) -> Option<WidgetId> {
+        let buttons = layout.effective_buttons.as_deref().unwrap_or(&self.buttons);
+        Self::part_id(buttons, ToolbarSubPart::from_sub_target(sub)?)
+    }
+
+    /// An [`ToolbarButton::Action`]'s tooltip — top-level or a `Group`
+    /// child — preferring its `spec`'s own tooltip when set.
+    fn sub_region_tooltip(&self, layout: &Self::Layout, sub: SubTarget) -> Option<String> {
+        let buttons = layout.effective_buttons.as_deref().unwrap_or(&self.buttons);
+        Self::part_tooltip(buttons, ToolbarSubPart::from_sub_target(sub)?)
+    }
+
     fn handle(
         &self,
         state: &mut ToolbarState,
@@ -963,37 +977,55 @@ impl Toolbar {
     /// `buttons` is whatever list `part`'s own index addresses — see
     /// [`ToolbarSubPart`]'s doc — not necessarily [`Self::buttons`]
     /// itself.
-    #[cfg_attr(
-        not(any(
-            feature = "tui",
-            feature = "gtk",
-            feature = "win",
-            all(feature = "macos", target_os = "macos")
-        )),
-        allow(dead_code)
-    )]
     fn part_id(buttons: &[ToolbarButton], part: ToolbarSubPart) -> Option<WidgetId> {
-        match (
-            part,
-            buttons.get(match part {
-                ToolbarSubPart::Button(i) | ToolbarSubPart::DropdownArrow(i) => i,
-                ToolbarSubPart::GroupChild { item, .. } => item,
-                ToolbarSubPart::OverflowChevron => return Some(super::toolbar_overflow_widget_id()),
-            })?,
-        ) {
-            (
-                ToolbarSubPart::Button(_),
-                ToolbarButton::Action { id, .. }
-                | ToolbarButton::Field { id, .. }
-                | ToolbarButton::MenuButton { id, .. },
-            )
-            | (ToolbarSubPart::DropdownArrow(_), ToolbarButton::MenuButton { id, .. }) => Some(*id),
-            (ToolbarSubPart::GroupChild { child, .. }, ToolbarButton::Group { items, .. }) => {
-                match items.get(child)? {
-                    ToolbarButton::Action { id, .. } => Some(*id),
-                    _ => None,
-                }
-            }
+        if part == ToolbarSubPart::OverflowChevron {
+            return Some(super::toolbar_overflow_widget_id());
+        }
+        match Self::part_button(buttons, part)? {
+            ToolbarButton::Action { id, .. }
+            | ToolbarButton::Field { id, .. }
+            | ToolbarButton::MenuButton { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The button `part` addresses in `buttons` (see [`Self::part_id`] for
+    /// which list that is): an `Action`, `Field` or `MenuButton` slot, a
+    /// `MenuButton` for its dropdown arrow, or a `Group`'s `Action` child.
+    /// `None` for the `»` affordance and for a part naming nothing.
+    fn part_button(buttons: &[ToolbarButton], part: ToolbarSubPart) -> Option<&ToolbarButton> {
+        match part {
+            ToolbarSubPart::Button(i) => buttons.get(i).filter(|b| {
+                matches!(
+                    b,
+                    ToolbarButton::Action { .. }
+                        | ToolbarButton::Field { .. }
+                        | ToolbarButton::MenuButton { .. }
+                )
+            }),
+            ToolbarSubPart::DropdownArrow(i) => buttons
+                .get(i)
+                .filter(|b| matches!(b, ToolbarButton::MenuButton { .. })),
+            ToolbarSubPart::GroupChild { item, child } => match buttons.get(item)? {
+                ToolbarButton::Group { items, .. } => items
+                    .get(child)
+                    .filter(|b| matches!(b, ToolbarButton::Action { .. })),
+                _ => None,
+            },
+            ToolbarSubPart::OverflowChevron => None,
+        }
+    }
+
+    /// The hover tooltip of the button `part` addresses in `buttons`: an
+    /// `Action`'s [`crate::ButtonSpec::tooltip`] when its `spec` sets one,
+    /// else its own non-empty `tooltip`. `None` for every other part.
+    fn part_tooltip(buttons: &[ToolbarButton], part: ToolbarSubPart) -> Option<String> {
+        match Self::part_button(buttons, part)? {
+            ToolbarButton::Action { tooltip, spec, .. } => spec
+                .as_ref()
+                .and_then(|spec| spec.tooltip.clone())
+                .filter(|text| !text.is_empty())
+                .or_else(|| (!tooltip.is_empty()).then(|| tooltip.clone())),
             _ => None,
         }
     }
@@ -1696,6 +1728,66 @@ mod tests {
             // A separator and a disabled action address nothing.
             assert!(!parts.contains(&ToolbarSubPart::Button(1)));
             assert!(!parts.contains(&ToolbarSubPart::Button(2)));
+        }
+    }
+
+    /// Every addressable part names its button, and an `Action` part —
+    /// top-level or a `Group` child — answers its tooltip, a `spec`
+    /// tooltip winning over the legacy field.
+    #[test]
+    fn sub_regions_name_their_button_and_its_tooltip() {
+        let with_tooltip = |id: &str, label: &str, tip: &str| {
+            let mut button = action(id, label, true);
+            if let ToolbarButton::Action { tooltip, .. } = &mut button {
+                *tooltip = tip.to_string();
+            }
+            button
+        };
+        let mut spec_action = with_tooltip("tb:spec", "S", "legacy");
+        if let ToolbarButton::Action { spec, .. } = &mut spec_action {
+            let mut button_spec = crate::primitives::button::ButtonSpec::new("S");
+            button_spec.tooltip = Some("from spec".to_string());
+            *spec = Some(button_spec);
+        }
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![
+            with_tooltip("tb:a", "A", "as List"),
+            ToolbarButton::Group {
+                id: WidgetId::new("tb:g"),
+                items: vec![
+                    with_tooltip("tb:g1", "G1", "first"),
+                    action("tb:g2", "G2", true),
+                ],
+                exclusive: true,
+                label: None,
+                caption: None,
+            },
+            spec_action,
+            menu_button("tb:more", "More"),
+        ]);
+        for layout in layouts(&bar) {
+            let answers: Vec<(Option<WidgetId>, Option<String>)> =
+                Interactive::sub_regions(&bar, &layout)
+                    .into_iter()
+                    .map(|(_, sub)| {
+                        (
+                            Interactive::sub_region_id(&bar, &layout, sub),
+                            Interactive::sub_region_tooltip(&bar, &layout, sub),
+                        )
+                    })
+                    .collect();
+            let tip = |id: &str| {
+                answers
+                    .iter()
+                    .find(|(part, _)| *part == Some(WidgetId::new(id)))
+                    .unwrap_or_else(|| panic!("{id} is addressable: {answers:?}"))
+                    .1
+                    .clone()
+            };
+            assert_eq!(tip("tb:a"), Some("as List".to_string()));
+            assert_eq!(tip("tb:g1"), Some("first".to_string()));
+            assert_eq!(tip("tb:g2"), None, "an empty tooltip is no tooltip");
+            assert_eq!(tip("tb:spec"), Some("from spec".to_string()));
+            assert_eq!(tip("tb:more"), None);
         }
     }
 

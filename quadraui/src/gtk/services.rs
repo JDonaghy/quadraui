@@ -1085,7 +1085,7 @@ pub struct GtkClipboard {
 }
 
 impl GtkClipboard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: RefCell::new(arboard::Clipboard::new().ok()),
             #[cfg(test)]

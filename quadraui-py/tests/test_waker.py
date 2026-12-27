@@ -1,8 +1,9 @@
 """Black-box coverage for `QuiApp.waker()` / `QuiAppWaker.post`/`.wake`/
-`.post_after`/`.wake_after`: event injection from a background thread (or,
-for the `_after` variants, a delayed spawned one) into the headless
-`step`/`run` loop, delivered as a `{"User": value}` event without crashing
-or exiting.
+`.post_after`/`.wake_after`/`.request_icon`/`.request_thumbnail`: event
+injection from a background thread (or, for the `_after`/`request_*`
+variants, a spawned one that delays or does real work first) into the
+headless `step`/`run` loop, delivered as a `{"User": value}` event without
+crashing or exiting.
 
 `UiEvent::User`'s `Serialize` always errors -- it carries an opaque,
 in-process-only payload with no wire shape -- so these tests also exercise
@@ -16,8 +17,11 @@ Run against a built wheel/extension, e.g.:
     pytest quadraui-py/tests/test_waker.py
 """
 
+import sys
 import threading
 import time
+
+import pytest
 
 from quadraui import QuiApp
 
@@ -126,3 +130,64 @@ def test_waker_wake_after_delivers_user_none_once_the_delay_elapses():
     app.step()
 
     assert received == [{"User": None}]
+
+
+def test_waker_request_icon_returns_immediately_and_delivers_in_background(
+    tmp_path,
+):
+    """`request_icon` must not block the calling thread on the underlying
+    lookup (the whole point of it existing alongside the synchronous
+    `quadraui.icon_for_path`) -- it returns essentially instantly, and the
+    result shows up as a `{"path": ..., "bytes": ...}` `User` event once
+    the spawned thread finishes.
+    """
+    app = QuiApp(10, 10)
+    received = []
+    app.set_handler(lambda event: received.append(event))
+
+    target = tmp_path / "report.txt"
+    target.write_text("hello, deferred icon lookups")
+
+    start = time.monotonic()
+    app.waker().request_icon(str(target), 32)
+    call_elapsed = time.monotonic() - start
+    assert call_elapsed < 1.0, "request_icon must return immediately"
+
+    deadline = time.monotonic() + 10
+    while not received and time.monotonic() < deadline:
+        app.step()
+        time.sleep(0.05)
+
+    assert len(received) == 1
+    payload = received[0]["User"]
+    assert payload["path"] == str(target)
+    assert payload["bytes"] is None or (
+        isinstance(payload["bytes"], bytes) and len(payload["bytes"]) > 0
+    )
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS qlmanage-specific")
+def test_waker_request_thumbnail_for_a_directory_delivers_none_promptly():
+    """A directory has no Quick Look content generator on macOS; the
+    deferred lookup must still deliver a `{"path": ..., "bytes": None}`
+    event instead of hanging the background thread indefinitely -- see
+    `quadraui::platform::file_icons`'s own doc for the `qlmanage` leg this
+    guards. Not a cross-platform claim: the Linux/BSD `gio` leg a
+    non-macOS CI run would exercise instead can have a real folder icon
+    to return.
+    """
+    import tempfile
+
+    app = QuiApp(10, 10)
+    received = []
+    app.set_handler(lambda event: received.append(event))
+
+    with tempfile.TemporaryDirectory() as directory:
+        app.waker().request_thumbnail(directory, 32)
+
+        deadline = time.monotonic() + 10
+        while not received and time.monotonic() < deadline:
+            app.step()
+            time.sleep(0.05)
+
+        assert received == [{"User": {"path": directory, "bytes": None}}]

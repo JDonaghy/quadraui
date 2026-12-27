@@ -186,6 +186,32 @@ mod tui {
         driver.press_named(NamedKey::Escape);
         assert_eq!(driver.app().resolved, vec![ok_id()]);
     }
+
+    #[test]
+    fn a_labelled_mnemonic_key_resolves_its_button_like_a_click() {
+        let alert = || {
+            AlertApp::with_buttons(
+                AREA,
+                vec![
+                    button(cancel_id(), "Defer (n)", false, true),
+                    button(save_id(), "Start (S)", true, false),
+                ],
+            )
+        };
+        let mut driver = TuiDriver::new(alert(), COLS, ROWS);
+        assert!(driver.screen_contains("Defer (n)"), "{}", driver.screen());
+        focus(&mut driver);
+        driver.press(Key::Char('n'));
+        assert_eq!(driver.app().resolved, vec![cancel_id()]);
+        // Case-insensitive: `s` answers the button labelled `(S)`.
+        driver.press(Key::Char('s'));
+        assert_eq!(driver.app().resolved, vec![cancel_id(), save_id()]);
+        // A key no label advertises resolves nothing.
+        let mut driver = TuiDriver::new(alert(), COLS, ROWS);
+        focus(&mut driver);
+        driver.press(Key::Char('q'));
+        assert!(driver.app().resolved.is_empty());
+    }
 }
 
 #[cfg(all(feature = "macos", target_os = "macos"))]

@@ -111,6 +111,186 @@ anchor = { line = 0, col = 0 }
 head = { line = 0, col = 0 }
 
 [[case]]
+label = "dot:A X Left Y j ."
+lines = ["abc", "abc"]
+keys = "AX<Left>Y<Esc>j."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["abcYX", "abYc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 2 }
+head = { line = 1, col = 2 }
+
+[[case]]
+label = "dot:A X Left Esc keeps insert"
+lines = ["abc", "abc"]
+keys = "AX<Left><Esc>j."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["abcX", "abcX"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 3 }
+head = { line = 1, col = 3 }
+
+[[case]]
+label = "dot:3ix Left y j ."
+lines = ["a", "b"]
+keys = "3ix<Left>y<Esc>j."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["yxa", "yb"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "dot:cw X Left Y ."
+lines = ["foo bar", "foo bar"]
+keys = "cwX<Left>Y<Esc>j0."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["YX bar", "Yfoo bar"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "dot:o x Left y j ."
+lines = ["a", "b"]
+keys = "ox<Left>y<Esc>j."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a", "yx", "yb"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[[case]]
+label = "dot:two Lefts keep last segment"
+lines = ["abc", "abc"]
+keys = "AX<Left><Left>Y<Left>Z<Esc>j."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["abZYcX", "abZc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 2 }
+head = { line = 1, col = 2 }
+
+[[case]]
+label = "dot:A X Home Y j ."
+lines = ["abc", "abc"]
+keys = "AX<Home>Y<Esc>j."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["YabcX", "Yabc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "dot:i X End Y j ."
+lines = ["abc", "abc"]
+keys = "iX<End>Y<Esc>j."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["XabcY", "abYc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 2 }
+head = { line = 1, col = 2 }
+
+[[case]]
+label = "dot:A X Up Y jj ."
+lines = ["abc", "abc", "abc"]
+keys = "AX<Up>Y<Esc>jj."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[case.expect]
+lines = ["abcY", "abcX", "abYc"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 2 }
+head = { line = 2, col = 2 }
+
+[[case]]
+label = "dot:Left then BS BS j ."
+lines = ["abc", "abc"]
+keys = "AXY<Left>Z<BS><BS><Esc>j."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["abcY", "ac"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
 label = "dot:A; j ."
 lines = ["a", "b"]
 keys = "A;<Esc>j."
@@ -955,3 +1135,39 @@ mode = "normal"
 [[case.expect.selections]]
 anchor = { line = 0, col = 2 }
 head = { line = 0, col = 2 }
+
+[[case]]
+label = "dot:A<Tab>x j ."
+lines = ["a", "b"]
+keys = "A<Tab>x<Esc>j."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["a   x", "b   x"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 4 }
+head = { line = 1, col = 4 }
+
+[[case]]
+label = "dot:cw<Tab> w ."
+lines = ["foo bar baz"]
+keys = "cw<Tab>X<Esc>w."
+setup = "vim.o.shiftwidth=4\nvim.o.expandtab=true\nvim.o.tabstop=4\nvim.o.wrap=true"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["    X   X baz"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 8 }
+head = { line = 0, col = 8 }

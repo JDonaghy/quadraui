@@ -2,19 +2,29 @@
 //! keys typed while in either (`<BS> <Del> Ctrl-W Ctrl-U Ctrl-H Ctrl-T
 //! Ctrl-D Ctrl-R{reg} Ctrl-A Ctrl-@ Ctrl-V{char} Ctrl-K{digraph}
 //! Ctrl-O{cmd}`, the arrows), and the host hooks their grammar reads
-//! ([`HostContext::autoindent`], [`HostContext::abbrev_lookup`],
-//! [`HostContext::register_lookup`]; completion keys are passed through
-//! verbatim as [`Effect::HostCommand`] since this crate owns no completion
-//! engine).
+//! ([`HostContext::resolve_autoindent`], [`HostContext::resolve_abbrev_lookup`],
+//! [`HostContext::resolve_before_insert_char`] (autopairs, run just before a
+//! literal character lands) and [`HostContext::resolve_completion_trigger`]
+//! (`Ctrl-N`/`Ctrl-P`/`Ctrl-X{sub}`); a completion-trigger key falls back to
+//! [`Effect::HostCommand`] when no host hook claims it, since this crate
+//! owns no completion engine of its own). `Ctrl-R{reg}` reads the same
+//! [`RegisterStore`] every other register read goes through (`reg`, passed
+//! down from [`crate::engine::VimEngine::handle_key_mod_with_registers`]),
+//! not a host callback — a register an operator filled earlier in the same
+//! session is visible to it.
 //!
 //! A session's typed keys are recorded (see [`InsertState`]) for the count
 //! given to its entry key (`3ix<Esc>` inserts `x` three times) —
 //! `.`'s own repeat is a generic keystroke replay owned by
 //! [`crate::repeat`], which treats the whole entry key plus this session's
 //! typed keys plus `<Esc>` as one recorded command, the same as any other.
-//! The count repeat is cancelled by an arrow key during the session — Vim
-//! can't safely re-expand a session whose cursor moved around inside it —
-//! which also closes the session's undo group early
+//! A buffer edit `before_insert_char`/`completion_trigger` makes lands
+//! inside the same keystroke's dispatch, so it folds into that same
+//! recording with no special-casing: `.` replaying the triggering key
+//! calls the hook again, live, at the new cursor, the same as it re-types
+//! a plain character. The count repeat is cancelled by an arrow key during
+//! the session — Vim can't safely re-expand a session whose cursor moved
+//! around inside it — which also closes the session's undo group early
 //! ([`Effect::UndoGroupEnd`]) and opens a fresh one, so edits typed after
 //! the arrow still end up inside a group `<Esc>` can close.
 
@@ -25,7 +35,7 @@ use quadraui_text::{
 };
 
 use crate::digraphs;
-use crate::engine::{HostContext, Mode, VimEngine};
+use crate::engine::{self, HostContext, Mode, VimEngine};
 use crate::motion;
 
 // ---------------------------------------------------------------------
@@ -196,6 +206,22 @@ pub(crate) fn enter_insert_at<B: TextBuffer>(
     begin_session(engine, target, SessionEntry::Insert(EntryKind::I), count)
 }
 
+/// Registers `indent` on `line` as the just-entered session's own
+/// [`InsertState::pending_autoindent`], for a caller (`cc`/`S`'s
+/// [`crate::operator_change::change_lines`]) that kept it itself rather
+/// than through [`insert_open_line`] — same cleanup `open_line`
+/// registers for `o`/`O`: `<Esc>` with nothing else typed removes it
+/// again (`:h 'autoindent'`). A no-op once `indent` is empty, or with no
+/// session open to register it against.
+pub(crate) fn remember_pending_autoindent(engine: &mut VimEngine, line: usize, indent: String) {
+    if indent.is_empty() {
+        return;
+    }
+    if let Some(state) = engine.insert.as_mut() {
+        state.pending_autoindent = Some((line, indent));
+    }
+}
+
 /// `R` with `count`.
 pub(crate) fn enter_replace<B: TextBuffer>(
     engine: &mut VimEngine,
@@ -229,10 +255,11 @@ fn begin_session(
 
 /// The shared edit behind `o`/`O`: inserts a new, empty line below/above
 /// `line`, auto-indented from its current text
-/// ([`HostContext::autoindent`]), and moves the cursor onto it. Returns
-/// the new line's number and its indent text, or `None` if the edit
-/// failed. Used both for a fresh `o`/`O` entry and for each later repeat
-/// of a counted or `.`-repeated one ([`repeat_open_line`], [`reenter`]).
+/// ([`HostContext::resolve_autoindent`]), and moves the cursor onto it.
+/// Returns the new line's number and its indent text, or `None` if the
+/// edit failed. Used both for a fresh `o`/`O` entry and for each later
+/// repeat of a counted or `.`-repeated one ([`repeat_open_line`],
+/// [`reenter`]).
 fn insert_open_line<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -241,8 +268,7 @@ fn insert_open_line<B: TextBuffer>(
     below: bool,
 ) -> Option<(usize, String)> {
     let indent = ctx
-        .autoindent
-        .map(|f| f(&buf.line(line).unwrap_or_default()))
+        .resolve_autoindent(&buf.line(line).unwrap_or_default())
         .unwrap_or_default();
     let (insert_at, text) = if below {
         let mut text = String::from('\n');
@@ -315,15 +341,37 @@ fn repeat_open_line<B: TextBuffer>(
     }
 }
 
+/// Upper bound, in bytes, on the text one counted Insert/Replace session's
+/// repeat (`times` in `3ix<Esc>`) may generate — a huge typed count
+/// (`99999999999999999999ix<Esc>`) otherwise replays the session's own
+/// recorded keys that many times, which either spins for an effectively
+/// unbounded time or grows the buffer without limit, the same hazard
+/// `operator::MAX_PUT_LEN` guards against for a huge paste. This is this
+/// module's own backstop against that, reported back as a message rather
+/// than silently clamping the count or letting the process hang.
+const MAX_REPLAY_LEN: usize = 100_000_000;
+
+/// Whether replaying a pass that types `typed_len` bytes, `times` total
+/// times, would stay within [`MAX_REPLAY_LEN`] — `saturating_mul` so an
+/// already-huge `times` (already saturated while it was typed a digit at a
+/// time) compares cleanly instead of overflowing. `typed_len` is floored to
+/// `1` so a session that typed no text at all (an entry immediately closed
+/// by `<Esc>`, or one that only moved the cursor) is still bounded by
+/// `times` alone, rather than treating it as free to replay indefinitely.
+fn replay_fits(typed_len: usize, times: usize) -> bool {
+    typed_len.max(1).saturating_mul(times) <= MAX_REPLAY_LEN
+}
+
 /// Replays `keys` for `times - 1` more repeats beyond the one already
 /// applied (live, by the time `<Esc>` runs), reopening a new autoindented
 /// line before each one when `entry` is `o`/`O` — a plain `i`/`a`/`A`
 /// repeat instead just continues typing wherever the previous one left the
 /// cursor.
-fn replay_repeats<B: TextBuffer>(
+fn replay_repeats<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
     entry: SessionEntry,
     times: usize,
     keys: &[(Key, Modifiers)],
@@ -339,7 +387,7 @@ fn replay_repeats<B: TextBuffer>(
             repeat_open_line(engine, buf, ctx, below);
         }
         for (key, mods) in keys {
-            apply_typed_key(engine, buf, ctx, key.clone(), *mods, is_replace);
+            apply_typed_key(engine, buf, ctx, reg, key.clone(), *mods, is_replace);
         }
     }
 }
@@ -348,18 +396,19 @@ fn replay_repeats<B: TextBuffer>(
 /// (`3ix<Esc>`'s second and third pass), returning only the undo-group
 /// effects it produced (an arrow key's `UndoGroupEnd` + `UndoGroupBegin`
 /// split) so each pass keeps the same undo grouping the first one had.
-fn apply_typed_key<B: TextBuffer>(
+fn apply_typed_key<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
     key: Key,
     mods: Modifiers,
     is_replace: bool,
 ) -> Vec<Effect> {
     let effects = if is_replace {
-        type_replace_key(engine, buf, ctx, key, mods)
+        type_replace_key(engine, buf, ctx, reg, key, mods)
     } else {
-        type_insert_key(engine, buf, ctx, key, mods)
+        type_insert_key(engine, buf, ctx, reg, key, mods)
     };
     effects
         .into_iter()
@@ -381,20 +430,20 @@ pub(crate) fn handle_insert_key<B: TextBuffer, R: RegisterStore>(
     key: Key,
     mods: Modifiers,
 ) -> Vec<Effect> {
-    if matches!(key, Key::Named(NamedKey::Escape)) {
-        return end_session(engine, buf, ctx);
+    if is_escape_chord(&key, mods) {
+        return end_session(engine, buf, ctx, reg);
     }
     if one_shot_active(engine) {
         return run_one_shot(engine, buf, ctx, reg, key);
     }
     if is_ctrl_at(engine, &key, mods) {
         reinsert(engine, buf, engine.last_inserted_text.clone());
-        return end_session(engine, buf, ctx);
+        return end_session(engine, buf, ctx, reg);
     }
     if let Some(state) = engine.insert.as_mut() {
         state.recorded.push((key.clone(), mods));
     }
-    type_insert_key(engine, buf, ctx, key, mods)
+    type_insert_key(engine, buf, ctx, reg, key, mods)
 }
 
 pub(crate) fn handle_replace_key<B: TextBuffer, R: RegisterStore>(
@@ -405,20 +454,28 @@ pub(crate) fn handle_replace_key<B: TextBuffer, R: RegisterStore>(
     key: Key,
     mods: Modifiers,
 ) -> Vec<Effect> {
-    if matches!(key, Key::Named(NamedKey::Escape)) {
-        return end_session(engine, buf, ctx);
+    if is_escape_chord(&key, mods) {
+        return end_session(engine, buf, ctx, reg);
     }
     if one_shot_active(engine) {
         return run_one_shot(engine, buf, ctx, reg, key);
     }
     if is_ctrl_at(engine, &key, mods) {
         reinsert(engine, buf, engine.last_inserted_text.clone());
-        return end_session(engine, buf, ctx);
+        return end_session(engine, buf, ctx, reg);
     }
     if let Some(state) = engine.insert.as_mut() {
         state.recorded.push((key.clone(), mods));
     }
-    type_replace_key(engine, buf, ctx, key, mods)
+    type_replace_key(engine, buf, ctx, reg, key, mods)
+}
+
+/// `<Esc>`, or its other spellings `Ctrl-C` (`:h i_CTRL-C`) and `Ctrl-[`
+/// (`:h i_CTRL-[`) — every one of them ends an Insert/Replace session the
+/// same way.
+fn is_escape_chord(key: &Key, mods: Modifiers) -> bool {
+    matches!(key, Key::Named(NamedKey::Escape))
+        || (mods.ctrl && matches!(key, Key::Char('c' | '[')))
 }
 
 fn one_shot_active(engine: &VimEngine) -> bool {
@@ -489,10 +546,11 @@ fn run_one_shot<B: TextBuffer, R: RegisterStore>(
 // Session end (`<Esc>`) and `.`.
 // ---------------------------------------------------------------------
 
-fn end_session<B: TextBuffer>(
+fn end_session<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
 ) -> Vec<Effect> {
     let Some(state) = engine.insert.clone() else {
         return Vec::new();
@@ -503,9 +561,15 @@ fn end_session<B: TextBuffer>(
         maybe_expand_abbrev(engine, buf, ctx, &kw);
     }
     let repeats = if state.broken { 1 } else { state.count };
-    replay_repeats(engine, buf, ctx, state.entry, repeats, &state.recorded);
-    strip_stale_autoindent(engine, buf);
     let mut effects = Vec::new();
+    if replay_fits(state.typed_text.len(), repeats) {
+        replay_repeats(engine, buf, ctx, reg, state.entry, repeats, &state.recorded);
+    } else {
+        effects.push(Effect::Message(format!(
+            "insert repeat of {repeats} would exceed the {MAX_REPLAY_LEN}-byte limit; repeat cancelled"
+        )));
+    }
+    strip_stale_autoindent(engine, buf);
     if let Some(state) = engine.insert.as_ref() {
         if state.undo_group_open {
             effects.push(Effect::UndoGroupEnd);
@@ -528,14 +592,15 @@ fn end_session<B: TextBuffer>(
 // Insert mode's own keys.
 // ---------------------------------------------------------------------
 
-fn type_insert_key<B: TextBuffer>(
+fn type_insert_key<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
     key: Key,
     mods: Modifiers,
 ) -> Vec<Effect> {
-    if let Some(effects) = continue_pending(engine, buf, ctx, &key, false) {
+    if let Some(effects) = continue_pending(engine, buf, ctx, reg, &key, false) {
         return effects;
     }
     let mut effects = Vec::new();
@@ -561,7 +626,19 @@ fn type_insert_key<B: TextBuffer>(
         Key::Named(NamedKey::Delete) => delete_forward_char(engine, buf),
         Key::Named(NamedKey::Enter) => newline(engine, buf, ctx),
         Key::Named(NamedKey::Tab) => insert_tab(engine, buf, ctx),
-        Key::Char(c) if mods.ctrl => return ctrl_char(engine, buf, ctx, c),
+        // Windows AltGr reaches here as `Ctrl`+`Alt` together
+        // (`engine::is_composed_text`'s own doc) — excluded so its composed
+        // character (an umlaut, `{`, `@`, …) falls through to the literal
+        // arm below instead of `ctrl_char`'s own Ctrl-bound verbs.
+        Key::Char(c) if mods.ctrl && !engine::is_composed_text(&key, mods) => {
+            return ctrl_char(engine, buf, ctx, c)
+        }
+        // `Alt`/`Cmd` have no Insert-mode bindings of their own — held
+        // alongside a character, that character must not be typed as a
+        // literal either (`Cmd-S`/`Cmd-V` must not insert `s`/`v`) — unless
+        // it's macOS Option composing a printable character of its own
+        // (`engine::is_composed_text`), which must still type normally.
+        Key::Char(_) if engine::is_unbound_chord(&key, mods) => {}
         Key::Char(c) => insert_literal(engine, buf, ctx, c),
         _ => {}
     }
@@ -603,28 +680,37 @@ fn insert_literal<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &Host
     if motion::utf_class(c, &kw) != 2 {
         maybe_expand_abbrev(engine, buf, ctx, &kw);
     }
-    engine.insert_char(buf, c);
+    // `HostHooks::before_insert_char`'s autopairs seam: an autopairs host
+    // edits `buf` itself (a matching closer alongside `c`, or nothing at
+    // all to skip over one already there) and reports back the cursor
+    // position that edit leaves, in place of this crate's own literal
+    // insert — landed inside this same keystroke's dispatch, so a later
+    // `.` replaying the key that triggered it calls the hook again, live,
+    // at the new cursor, rather than needing its own replay logic.
+    let pos = engine.primary_pos();
+    match ctx.resolve_before_insert_char(buf, pos, c) {
+        Some(new_pos) => engine.set_primary_cursor(new_pos),
+        None => engine.insert_char(buf, c),
+    }
     if let Some(state) = engine.insert.as_mut() {
         state.typed_text.push(c);
         state.pending_autoindent = None;
     }
 }
 
-/// `HostContext::abbrev_lookup`'s trigger: right before a non-keyword
-/// character (this fn's caller) or a session boundary (`<CR>`/`<Esc>`)
-/// would otherwise land next to the word just typed, looks it up and, if
-/// it names an abbreviation, replaces it with the expansion in place. A
-/// `Ctrl-V`-escaped character never reaches here (it inserts through its
-/// own path), which is what suppresses expansion right after one.
+/// [`HostContext::resolve_abbrev_lookup`]'s trigger: right before a
+/// non-keyword character (this fn's caller) or a session boundary
+/// (`<CR>`/`<Esc>`) would otherwise land next to the word just typed,
+/// looks it up and, if it names an abbreviation, replaces it with the
+/// expansion in place. A `Ctrl-V`-escaped character never reaches here
+/// (it inserts through its own path), which is what suppresses expansion
+/// right after one.
 fn maybe_expand_abbrev<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
     kw: &motion::Keyword,
 ) {
-    let Some(lookup) = ctx.abbrev_lookup else {
-        return;
-    };
     let pos = engine.primary_pos();
     let chars: Vec<char> = buf.line(pos.line).unwrap_or_default().chars().collect();
     if pos.col == 0 || pos.col > chars.len() {
@@ -639,7 +725,7 @@ fn maybe_expand_abbrev<B: TextBuffer>(
         start -= 1;
     }
     let word: String = chars[start..pos.col].iter().collect();
-    let Some(expansion) = lookup(&word) else {
+    let Some(expansion) = ctx.resolve_abbrev_lookup(&word) else {
         return;
     };
     let from = Pos::new(pos.line, start);
@@ -662,10 +748,7 @@ fn newline<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &HostContext
 
     let pos_before = engine.primary_pos();
     let indent_source = buf.line(pos_before.line).unwrap_or_default().into_owned();
-    let indent = ctx
-        .autoindent
-        .map(|f| f(&indent_source))
-        .unwrap_or_default();
+    let indent = ctx.resolve_autoindent(&indent_source).unwrap_or_default();
 
     strip_stale_autoindent(engine, buf);
     let pos = engine.primary_pos();
@@ -867,8 +950,8 @@ fn ctrl_char<B: TextBuffer>(
             }
             Vec::new()
         }
-        'n' => vec![Effect::HostCommand("completion.next".into(), Vec::new())],
-        'p' => vec![Effect::HostCommand("completion.prev".into(), Vec::new())],
+        'n' => trigger_completion(engine, buf, ctx, "completion.next"),
+        'p' => trigger_completion(engine, buf, ctx, "completion.prev"),
         'x' | 'X' => {
             if let Some(state) = engine.insert.as_mut() {
                 state.pending = Pending::CtrlX;
@@ -883,6 +966,30 @@ fn ctrl_char<B: TextBuffer>(
         // `Ctrl-E`/`Ctrl-Y` (scroll a character in from the line below/above)
         // aren't implemented.
         _ => Vec::new(),
+    }
+}
+
+/// [`HostHooks::completion_trigger`]'s call site, shared by `Ctrl-N`/
+/// `Ctrl-P` here and `Ctrl-X{sub}` in [`continue_pending`]: a host
+/// completion engine edits `buf` directly and reports back the cursor
+/// position to land on, landed inside this keystroke's own dispatch so
+/// dot-repeat folds it in the same way a typed character is; with no
+/// such host hook (or one that declines), falls back to forwarding
+/// `trigger` as [`Effect::HostCommand`], unchanged from before this hook
+/// existed.
+fn trigger_completion<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    trigger: &str,
+) -> Vec<Effect> {
+    let pos = engine.primary_pos();
+    match ctx.resolve_completion_trigger(buf, pos, trigger) {
+        Some(new_pos) => {
+            engine.set_primary_cursor(new_pos);
+            Vec::new()
+        }
+        None => vec![Effect::HostCommand(trigger.to_string(), Vec::new())],
     }
 }
 
@@ -1046,10 +1153,11 @@ fn build_indent(cols: usize, ctx: &HostContext) -> String {
 /// which mode's overwrite-vs-insert semantics apply to the final inserted
 /// text. `None` when `key` doesn't continue anything, so the caller falls
 /// through to its own per-key dispatch.
-fn continue_pending<B: TextBuffer>(
+fn continue_pending<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
     key: &Key,
     is_replace: bool,
 ) -> Option<Vec<Effect>> {
@@ -1060,12 +1168,12 @@ fn continue_pending<B: TextBuffer>(
             if let Some(state) = engine.insert.as_mut() {
                 state.pending = Pending::None;
             }
-            if let Key::Char(reg) = key {
-                let text = ctx
-                    .register_lookup
-                    .and_then(|f| f(*reg))
-                    .unwrap_or_default();
-                reinsert_mode_aware(engine, buf, text, is_replace);
+            if let Key::Char(name) = key {
+                if let Some((text, _shape)) =
+                    crate::register::read_shaped(reg, *name, &engine.last_inserted_text)
+                {
+                    reinsert_mode_aware(engine, buf, text, is_replace);
+                }
             }
         }
         Pending::CtrlV => {
@@ -1174,10 +1282,12 @@ fn continue_pending<B: TextBuffer>(
                 Key::Char(c) if is_ctrl_x_char(ctx, c) => c.to_string(),
                 _ => "custom".to_string(),
             };
-            return Some(vec![Effect::HostCommand(
-                format!("completion.{sub}"),
-                Vec::new(),
-            )]);
+            return Some(trigger_completion(
+                engine,
+                buf,
+                ctx,
+                &format!("completion.{sub}"),
+            ));
         }
     }
     Some(Vec::new())
@@ -1209,14 +1319,15 @@ fn reinsert_mode_aware<B: TextBuffer>(
 // Replace mode's own keys.
 // ---------------------------------------------------------------------
 
-fn type_replace_key<B: TextBuffer>(
+fn type_replace_key<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
     ctx: &HostContext,
+    reg: &mut R,
     key: Key,
     mods: Modifiers,
 ) -> Vec<Effect> {
-    if let Some(effects) = continue_pending(engine, buf, ctx, &key, true) {
+    if let Some(effects) = continue_pending(engine, buf, ctx, reg, &key, true) {
         return effects;
     }
     let mut effects = Vec::new();
@@ -1242,7 +1353,12 @@ fn type_replace_key<B: TextBuffer>(
         Key::Named(NamedKey::Delete) => delete_forward_char(engine, buf),
         Key::Named(NamedKey::Enter) => replace_newline(engine, buf),
         Key::Named(NamedKey::Tab) => replace_char(engine, buf, '\t'),
-        Key::Char(c) if mods.ctrl => return ctrl_char(engine, buf, ctx, c),
+        Key::Char(c) if mods.ctrl && !engine::is_composed_text(&key, mods) => {
+            return ctrl_char(engine, buf, ctx, c)
+        }
+        // `Alt`/`Cmd` have no Replace-mode bindings of their own — see
+        // `type_insert_key`'s own matching arm.
+        Key::Char(_) if engine::is_unbound_chord(&key, mods) => {}
         Key::Char(c) => replace_char(engine, buf, c),
         _ => {}
     }
@@ -1332,9 +1448,13 @@ fn replace_backspace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
 
 #[cfg(test)]
 mod tests {
-    use quadraui_text::{Key, Modifiers, NamedKey, Pos, Selection, TextBuffer, VecBuffer};
+    use std::collections::HashMap;
 
-    use crate::{HostContext, Mode, VimEngine};
+    use quadraui_text::{
+        Edit, Effect, Key, Modifiers, NamedKey, Pos, Selection, TextBuffer, VecBuffer,
+    };
+
+    use crate::{HostContext, HostHooks, Mode, VimEngine};
 
     fn keys(engine: &mut VimEngine, buf: &mut VecBuffer, ctx: &HostContext, s: &str) {
         for c in s.chars() {
@@ -1350,8 +1470,24 @@ mod tests {
         }
     }
 
-    fn esc(engine: &mut VimEngine, buf: &mut VecBuffer, ctx: &HostContext) {
-        engine.handle_key(buf, ctx, Key::Named(NamedKey::Escape));
+    /// `Alt-` held alongside whichever [`Key::Char`] the test sends next.
+    fn alt() -> Modifiers {
+        Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        }
+    }
+
+    /// `Cmd-` held alongside whichever [`Key::Char`] the test sends next.
+    fn cmd() -> Modifiers {
+        Modifiers {
+            cmd: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn esc(engine: &mut VimEngine, buf: &mut VecBuffer, ctx: &HostContext) -> Vec<Effect> {
+        engine.handle_key(buf, ctx, Key::Named(NamedKey::Escape))
     }
 
     fn head(engine: &VimEngine) -> Pos {
@@ -1740,19 +1876,21 @@ mod tests {
         assert_eq!(buf.text(), "@b");
     }
 
+    /// `Ctrl-R{reg}` reads this crate's own register store (`yw` filled
+    /// the unnamed register two keys earlier, in the same session) rather
+    /// than a host callback, which would have nothing to answer with
+    /// since no host ever set one up here.
     #[test]
-    fn ctrl_r_inserts_the_hosts_register_text() {
-        let mut buf = VecBuffer::from_text("ab");
-        let ctx = HostContext {
-            register_lookup: Some(|c| (c == '"').then(|| "XY".to_string())),
-            ..HostContext::default()
-        };
+    fn ctrl_r_inserts_the_registers_real_content() {
+        let mut buf = VecBuffer::from_text("hello world");
+        let ctx = HostContext::default();
         let mut engine = VimEngine::new();
-        keys(&mut engine, &mut buf, &ctx, "i");
+        keys(&mut engine, &mut buf, &ctx, "yw");
+        keys(&mut engine, &mut buf, &ctx, "A");
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('r'), ctrl());
         engine.handle_key(&mut buf, &ctx, Key::Char('"'));
         esc(&mut engine, &mut buf, &ctx);
-        assert_eq!(buf.text(), "XYab");
+        assert_eq!(buf.text(), "hello worldhello ");
     }
 
     #[test]
@@ -1880,13 +2018,31 @@ mod tests {
         assert_eq!(buf.text(), "    foo\n\n    x");
     }
 
+    /// A stateful [`HostHooks`] impl — an abbreviation table built at
+    /// construction time, the kind of per-host state a bare `fn` pointer
+    /// has no way to carry.
+    #[derive(Debug)]
+    struct AbbrevTable(HashMap<&'static str, &'static str>);
+
+    impl HostHooks for AbbrevTable {
+        fn abbrev_lookup(&self, word: &str) -> Option<String> {
+            self.0.get(word).map(|expansion| (*expansion).to_string())
+        }
+    }
+
+    fn abbrev_ctx() -> HostContext {
+        let mut table = HashMap::new();
+        table.insert("teh", "the");
+        HostContext {
+            hooks: Some(std::rc::Rc::new(AbbrevTable(table))),
+            ..HostContext::default()
+        }
+    }
+
     #[test]
     fn abbrev_lookup_expands_on_a_trigger_character() {
         let mut buf = VecBuffer::from_text("");
-        let ctx = HostContext {
-            abbrev_lookup: Some(|w| (w == "teh").then(|| "the".to_string())),
-            ..HostContext::default()
-        };
+        let ctx = abbrev_ctx();
         let mut engine = VimEngine::new();
         keys(&mut engine, &mut buf, &ctx, "iteh ");
         esc(&mut engine, &mut buf, &ctx);
@@ -1896,14 +2052,25 @@ mod tests {
     #[test]
     fn abbrev_lookup_expands_on_esc_with_nothing_typed_after() {
         let mut buf = VecBuffer::from_text("");
+        let ctx = abbrev_ctx();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "iteh");
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "the");
+    }
+
+    #[test]
+    #[allow(deprecated)] // proves `HostContext::abbrev_lookup` still works as `hooks`'s fallback.
+    fn abbrev_lookup_deprecated_field_still_expands_as_a_fallback() {
+        let mut buf = VecBuffer::from_text("");
         let ctx = HostContext {
             abbrev_lookup: Some(|w| (w == "teh").then(|| "the".to_string())),
             ..HostContext::default()
         };
         let mut engine = VimEngine::new();
-        keys(&mut engine, &mut buf, &ctx, "iteh");
+        keys(&mut engine, &mut buf, &ctx, "iteh ");
         esc(&mut engine, &mut buf, &ctx);
-        assert_eq!(buf.text(), "the");
+        assert_eq!(buf.text(), "the ");
     }
 
     #[test]
@@ -1921,6 +2088,117 @@ mod tests {
             )]
         );
         assert_eq!(buf.text(), "foo");
+        esc(&mut engine, &mut buf, &ctx);
+    }
+
+    /// A stateful [`HostHooks`] autopairs impl: `(` inserts the matching
+    /// `)` right after itself and leaves the cursor between them; typing
+    /// `)` where one is already sitting skips over it instead of
+    /// duplicating it.
+    #[derive(Debug, Default)]
+    struct AutoPairs;
+
+    impl HostHooks for AutoPairs {
+        fn before_insert_char(&self, buf: &mut dyn TextBuffer, pos: Pos, c: char) -> Option<Pos> {
+            match c {
+                '(' => {
+                    buf.apply(Edit::insert(pos, "()".to_string())).ok()?;
+                    Some(Pos::new(pos.line, pos.col + 1))
+                }
+                ')' if buf.char_at(pos) == Some(')') => Some(Pos::new(pos.line, pos.col + 1)),
+                _ => None,
+            }
+        }
+    }
+
+    fn autopairs_ctx() -> HostContext {
+        HostContext {
+            hooks: Some(std::rc::Rc::new(AutoPairs)),
+            ..HostContext::default()
+        }
+    }
+
+    #[test]
+    fn before_insert_char_hook_autopairs_a_closer_and_leaves_the_cursor_between() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = autopairs_ctx();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "i(");
+        assert_eq!(buf.text(), "()");
+        assert_eq!(head(&engine), Pos::new(0, 1));
+        esc(&mut engine, &mut buf, &ctx);
+    }
+
+    #[test]
+    fn before_insert_char_hook_skips_over_a_matching_closer_already_there() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = autopairs_ctx();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "i(");
+        assert_eq!(buf.text(), "()");
+        keys(&mut engine, &mut buf, &ctx, ")");
+        assert_eq!(buf.text(), "()", "skip-over must not duplicate the closer");
+        assert_eq!(head(&engine), Pos::new(0, 2));
+        esc(&mut engine, &mut buf, &ctx);
+    }
+
+    /// A stateful [`HostHooks`] completion impl: `Ctrl-N` inserts a fixed
+    /// completion, editing the buffer itself rather than leaving it to a
+    /// host-driven [`Effect::HostCommand`].
+    #[derive(Debug, Default)]
+    struct FixedCompletion;
+
+    impl HostHooks for FixedCompletion {
+        fn completion_trigger(
+            &self,
+            buf: &mut dyn TextBuffer,
+            pos: Pos,
+            trigger: &str,
+        ) -> Option<Pos> {
+            if trigger != "completion.next" {
+                return None;
+            }
+            buf.apply(Edit::insert(pos, "oo".to_string())).ok()?;
+            Some(Pos::new(pos.line, pos.col + 2))
+        }
+    }
+
+    #[test]
+    fn completion_trigger_hook_edits_the_buffer_and_emits_no_host_command() {
+        let mut buf = VecBuffer::from_text("f");
+        let ctx = HostContext {
+            hooks: Some(std::rc::Rc::new(FixedCompletion)),
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('A'));
+        let effects = engine.handle_key_mod(&mut buf, &ctx, Key::Char('n'), ctrl());
+        assert_eq!(effects, Vec::new());
+        assert_eq!(buf.text(), "foo");
+        assert_eq!(head(&engine), Pos::new(0, 3));
+        esc(&mut engine, &mut buf, &ctx);
+    }
+
+    /// A completion hook that declines (returns `None`) still falls back
+    /// to [`Effect::HostCommand`], the same as having no hook at all.
+    #[test]
+    fn completion_trigger_hook_declining_falls_back_to_host_command() {
+        let mut buf = VecBuffer::from_text("f");
+        let ctx = HostContext {
+            hooks: Some(std::rc::Rc::new(FixedCompletion)),
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('A'));
+        let effects = engine.handle_key_mod(&mut buf, &ctx, Key::Char('p'), ctrl());
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand(
+                "completion.prev".to_string(),
+                Vec::new()
+            )]
+        );
+        assert_eq!(buf.text(), "f");
         esc(&mut engine, &mut buf, &ctx);
     }
 
@@ -1957,5 +2235,140 @@ mod tests {
         ctx: &HostContext,
     ) -> Vec<quadraui_text::Effect> {
         engine.handle_key(buf, ctx, Key::Named(NamedKey::Escape))
+    }
+
+    /// `ix<C-c>dd` — this issue's own Insert-mode regression row: `Ctrl-C`
+    /// ends the session the same way `<Esc>` does, so `dd` runs as a fresh
+    /// Normal-mode delete-line rather than `d`/`d` being typed as literal
+    /// characters into the still-open session.
+    #[test]
+    fn ctrl_c_ends_insert_so_dd_deletes_the_line_instead_of_typing_it() {
+        let mut buf = VecBuffer::from_text("ab\ncd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "ix");
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('c'), ctrl());
+        assert_eq!(engine.mode(), Mode::Normal);
+        keys(&mut engine, &mut buf, &ctx, "dd");
+        assert_eq!(buf.text(), "cd");
+    }
+
+    /// `Ctrl-[` is Escape's other spelling — same effect as `Ctrl-C` above.
+    #[test]
+    fn ctrl_bracket_also_ends_an_insert_session() {
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "i");
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('['), ctrl());
+        assert_eq!(engine.mode(), Mode::Normal);
+        assert_eq!(buf.text(), "ab");
+    }
+
+    /// `Cmd-S`/`Cmd-V`-style chords must never type a literal character —
+    /// neither `Alt` nor `Cmd` has an Insert-mode binding of their own.
+    #[test]
+    fn alt_and_cmd_chords_in_insert_mode_never_type_a_literal() {
+        for mods in [alt(), cmd()] {
+            let mut buf = VecBuffer::from_text("");
+            let ctx = HostContext::default();
+            let mut engine = VimEngine::new();
+            keys(&mut engine, &mut buf, &ctx, "i");
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('s'), mods);
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), mods);
+            assert_eq!(buf.text(), "", "{mods:?} must not type a literal character");
+            esc(&mut engine, &mut buf, &ctx);
+        }
+    }
+
+    /// macOS Option composing a printable character (`alt` set, no `cmd`)
+    /// and Windows AltGr composing one (`ctrl`+`alt` together) must still
+    /// type as a literal in Insert *and* Replace mode — only `Cmd`, and
+    /// `Alt`/`Ctrl`-`Alt` held with an ASCII letter, have no binding and
+    /// are swallowed instead (`alt_and_cmd_chords_in_insert_mode_never_type_a_literal`
+    /// above covers that half).
+    #[test]
+    fn alt_composed_punctuation_still_types_in_insert_and_replace_mode() {
+        let composed = [
+            alt(),
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::default()
+            },
+        ];
+        for mods in composed {
+            let mut buf = VecBuffer::from_text("");
+            let ctx = HostContext::default();
+            let mut engine = VimEngine::new();
+            keys(&mut engine, &mut buf, &ctx, "i");
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('{'), mods);
+            assert_eq!(
+                buf.text(),
+                "{",
+                "{mods:?}+'{{' must type a literal character"
+            );
+            esc(&mut engine, &mut buf, &ctx);
+        }
+        for mods in composed {
+            let mut buf = VecBuffer::from_text("x");
+            let ctx = HostContext::default();
+            let mut engine = VimEngine::new();
+            engine.handle_key(&mut buf, &ctx, Key::Char('R'));
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('{'), mods);
+            assert_eq!(
+                buf.text(),
+                "{",
+                "{mods:?}+'{{' must overwrite as a literal character in Replace mode"
+            );
+            esc(&mut engine, &mut buf, &ctx);
+        }
+    }
+
+    // -------------------------------------------------------------
+    // A huge typed count must fail gracefully, not abort or hang.
+    // -------------------------------------------------------------
+
+    #[test]
+    fn a_twenty_digit_insert_count_completes_without_hanging_or_aborting() {
+        // `99999999999999999999ix<Esc>`-style: a huge typed count must not
+        // replay the session's recorded keys that many times — `end_session`
+        // reports back with a message instead of attempting it, and the
+        // buffer keeps only the one pass already applied live.
+        let mut buf = VecBuffer::from_text("a");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "99999999999999999999ix");
+        let effects = esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "xa", "only the live pass must have run");
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Message(m) if m.contains("repeat cancelled"))),
+            "expected a cancellation message, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_twenty_digit_open_line_count_completes_without_hanging_or_aborting() {
+        // `99999999999999999999ox<Esc>`-style: same hazard as `i`, but
+        // through the `o`/`O` path that reopens a new autoindented line on
+        // every repeat instead of just continuing to type.
+        let mut buf = VecBuffer::from_text("a");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "99999999999999999999ox");
+        let effects = esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(
+            buf.line_count(),
+            2,
+            "only the one line opened live must have run"
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Message(m) if m.contains("repeat cancelled"))),
+            "expected a cancellation message, got {effects:?}"
+        );
     }
 }

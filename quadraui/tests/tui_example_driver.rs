@@ -239,6 +239,8 @@ mod style_classes_demo;
 mod submenu_app;
 #[path = "../examples/common/switch_style_demo.rs"]
 mod switch_style_demo;
+#[path = "../examples/common/tab_bar_overflow_demo.rs"]
+mod tab_bar_overflow_demo;
 #[path = "../examples/common/tab_bar_reorder_demo.rs"]
 mod tab_bar_reorder_demo;
 #[path = "../examples/common/tab_chrome_demo.rs"]
@@ -351,6 +353,7 @@ use status_bar_priority_demo::StatusBarPriorityDemo;
 use style_classes_demo::StyleClassesDemo;
 use submenu_app::SubmenuApp;
 use switch_style_demo::SwitchStyleDemo;
+use tab_bar_overflow_demo::TabBarOverflowDemo;
 use tab_bar_reorder_demo::TabBarReorderDemo;
 use tab_chrome_demo::TabChromeDemo;
 use tab_group_demo::TabGroupDemo;
@@ -9465,6 +9468,76 @@ fn tab_bar_reorder_demo_drag_tab_0_past_tab_2_reorders_the_list() {
     );
 }
 
+// ─── TabBarOverflowDemo: scroll chevrons on an overflowing strip ──────────
+//
+// `cell_tab_bar_layout`: a TUI tab bar that overflows its width reserves
+// a column per side that has hidden tabs and paints a `‹`/`›` chevron
+// into it, driven through the real `event -> handle -> render` path
+// rather than calling the primitive's layout function directly.
+
+/// A width narrow enough that all twelve `fileNN.rs` tabs (each with its
+/// own close button) cannot possibly fit.
+const TAB_BAR_OVERFLOW_WIDTH: u16 = 60;
+
+#[test]
+fn tab_bar_overflow_demo_initial_screen_shows_only_a_right_arrow() {
+    let driver = TuiDriver::new(TabBarOverflowDemo::new(), TAB_BAR_OVERFLOW_WIDTH, 10);
+    let screen = driver.screen();
+    assert!(
+        screen.contains('›'),
+        "tabs after the active (first) one are hidden; expected a right arrow:\n{screen}"
+    );
+    assert!(
+        !screen.contains('‹'),
+        "the active tab is the first one; no left arrow is expected:\n{screen}"
+    );
+}
+
+#[test]
+fn tab_bar_overflow_demo_moving_active_tab_right_reveals_a_left_arrow_too() {
+    let mut driver = TuiDriver::new(TabBarOverflowDemo::new(), TAB_BAR_OVERFLOW_WIDTH, 10);
+    for _ in 0..5 {
+        driver.press_named(quadraui::NamedKey::Right);
+    }
+    let screen = driver.screen();
+    assert!(
+        screen.contains("active: tab 6 of 12"),
+        "five Right presses should land on tab index 5:\n{screen}"
+    );
+    assert!(
+        screen.contains('‹') && screen.contains('›'),
+        "tabs are hidden on both sides of the active tab; expected both arrows:\n{screen}"
+    );
+}
+
+#[test]
+fn tab_bar_overflow_demo_moving_to_the_last_tab_shows_only_a_left_arrow() {
+    let mut driver = TuiDriver::new(TabBarOverflowDemo::new(), TAB_BAR_OVERFLOW_WIDTH, 10);
+    for _ in 0..11 {
+        driver.press_named(quadraui::NamedKey::Right);
+    }
+    let screen = driver.screen();
+    assert!(
+        screen.contains("active: tab 12 of 12"),
+        "eleven Right presses should land on the last tab:\n{screen}"
+    );
+    assert!(
+        screen.contains('‹'),
+        "tabs before the active (last) one are hidden; expected a left arrow:\n{screen}"
+    );
+    assert!(
+        !screen.contains('›'),
+        "nothing is hidden past the last tab; no right arrow is expected:\n{screen}"
+    );
+}
+
+#[test]
+fn tab_bar_overflow_demo_q_exits() {
+    let mut driver = TuiDriver::new(TabBarOverflowDemo::new(), TAB_BAR_OVERFLOW_WIDTH, 10);
+    driver.type_char('q');
+    assert!(driver.exited(), "'q' should exit the tab bar overflow demo");
+}
+
 // ─── TabIconsDemo: per-tab icon glyphs through the sidecar ─────────────────
 //
 // The icon sidecar's whole contract is geometric: a decorated tab must
@@ -14665,6 +14738,123 @@ fn editor_widget_user_mapping_runs_a_command_and_unmap_clears_it() {
         before_unmap,
         "an unmapped Q should change nothing"
     );
+}
+
+/// `UiEvent::ClipboardPaste` — a terminal's bracketed paste, or the
+/// runtime's own Ctrl-V/Cmd-V interception ahead of this widget — inserts
+/// at the cursor in VS Code mode, vim's Normal mode and vim's Insert
+/// mode alike, since it bypasses either keymap's own paste grammar
+/// entirely. Dispatched directly here rather than through a real OS
+/// clipboard (see `quadraui/docs/CLIPBOARD.md`: that leg is operator-
+/// verified only, not something a headless driver test can assert on).
+#[test]
+fn editor_widget_clipboard_paste_inserts_in_vscode_mode() {
+    let mut driver = TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::with_startup_keymap("vscode")),
+        60,
+        12,
+    );
+    focus_editor(&mut driver);
+    driver.dispatch(UiEvent::ClipboardPaste("PASTED".to_string()));
+    assert!(driver.app().editor.text().starts_with("PASTED"));
+    assert!(driver.screen_contains("PASTED"), "{}", driver.screen());
+}
+
+#[test]
+fn editor_widget_clipboard_paste_inserts_in_vim_normal_mode() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    assert!(
+        driver.screen_contains("-- Normal --"),
+        "starts in vim's Normal mode:\n{}",
+        driver.screen()
+    );
+    driver.dispatch(UiEvent::ClipboardPaste("PASTED".to_string()));
+    assert!(driver.app().editor.text().starts_with("PASTED"));
+    assert!(driver.screen_contains("PASTED"), "{}", driver.screen());
+}
+
+#[test]
+fn editor_widget_clipboard_paste_inserts_in_vim_insert_mode() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('i');
+    assert!(
+        driver.screen_contains("-- Insert --"),
+        "{}",
+        driver.screen()
+    );
+    driver.dispatch(UiEvent::ClipboardPaste("PASTED".to_string()));
+    assert!(driver.app().editor.text().starts_with("PASTED"));
+    assert!(
+        driver.screen_contains("-- Insert --"),
+        "a paste mid-session doesn't close vim's own Insert undo group:\n{}",
+        driver.screen()
+    );
+    // The rest of the Insert session still types normally afterward.
+    for c in "!!".chars() {
+        driver.type_char(c);
+    }
+    assert!(driver.app().editor.text().starts_with("PASTED!!"));
+}
+
+/// An in-memory clipboard standing in for the system one, shared by the
+/// runtime's Ctrl-V interception and the editor's own OS clipboard leg.
+#[derive(Default)]
+struct FakeClipboard {
+    contents: std::cell::RefCell<Option<String>>,
+}
+
+impl quadraui::backend::Clipboard for FakeClipboard {
+    fn read_text(&self) -> Option<String> {
+        self.contents.borrow().clone()
+    }
+
+    fn write_text(&self, text: &str) {
+        *self.contents.borrow_mut() = Some(text.to_string());
+    }
+}
+
+/// VS Code's `Ctrl+C` with no selection copies the whole line; the
+/// runtime intercepts the following `Ctrl+V` and hands the editor the
+/// clipboard text as `UiEvent::ClipboardPaste`, which must still paste it
+/// as a whole line above the cursor's line, not spliced in mid-line.
+#[test]
+fn editor_widget_vscode_whole_line_copy_pastes_as_a_line_through_the_runtime() {
+    let fake = std::rc::Rc::new(FakeClipboard::default());
+    quadraui::app::install_os_clipboard(fake.clone());
+    let mut driver = TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::with_startup_keymap("vscode")),
+        60,
+        12,
+    );
+    assert!(driver.install_clipboard(fake.clone()));
+    focus_editor(&mut driver);
+    driver.press_named(NamedKey::Down);
+    for _ in 0..4 {
+        driver.press_named(NamedKey::Right);
+    }
+
+    driver.ctrl_char('c');
+    assert_eq!(
+        fake.contents.borrow().as_deref(),
+        Some("    let greeting = \"hello\";\n"),
+        "Ctrl+C with no selection copies the whole cursor line"
+    );
+
+    driver.ctrl_char('v');
+    assert_eq!(
+        driver.app().editor.text(),
+        "fn main() {\n    let greeting = \"hello\";\n    let greeting = \"hello\";\n    \
+         println!(\"{greeting}\");\n}\n",
+        "the copied line lands whole, above the cursor's line"
+    );
+    let rows = driver
+        .screen()
+        .lines()
+        .filter(|l| l.contains("let greeting"))
+        .count();
+    assert_eq!(rows, 2, "{}", driver.screen());
 }
 
 // ─── DbClientApp: Beekeeper-Studio-shaped SQL client showcase ──────────────

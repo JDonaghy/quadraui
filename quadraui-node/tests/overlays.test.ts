@@ -86,6 +86,24 @@ test("showOverlay context_menu escape dismisses without item activation", () => 
   assert.ok(!app.screenContains("Copy"));
 });
 
+test("showOverlay context_menu outside click dismisses with the same single event Escape does", () => {
+  const app = new QuiApp(40, 20);
+  const received: unknown[] = [];
+  app.setHandler((event: unknown) => received.push(event));
+
+  app.showOverlay("context_menu", { items: contextMenuItems() }, { x: 2.0, y: 2.0 });
+  received.length = 0;
+
+  // Well outside the popup's own small bounds. The backend's own
+  // backdrop-dismiss dispatch also manufactures a synthetic
+  // `{ Palette: ["qui-context-menu", "Closed"] }` for this click; the
+  // engine swallows it, so the app sees no palette event it never opened.
+  click(app, 18, 35);
+
+  assert.deepEqual(received, ["ContextMenuDismissed"]);
+  assert.ok(!app.screenContains("Copy"));
+});
+
 test("showOverlay context_menu with a nested submenu opens by Right arrow and activates the nested item", () => {
   // An item's `submenu` nests through the same `"context_menu"` descriptor;
   // opening the child popup by Right arrow and activating its leaf
@@ -227,6 +245,32 @@ test("showOverlay message_dialog enter resolves the default button", () => {
   assert.deepEqual(received, [{ MessageDialogResolved: "save" }]);
 });
 
+test("showOverlay message_dialog resolves a button by the (x) mnemonic in its label", () => {
+  const app = new QuiApp(40, 20);
+  const received: unknown[] = [];
+  app.setHandler((event: unknown) => received.push(event));
+
+  app.showOverlay(
+    "message_dialog",
+    {
+      title: "Offer",
+      body: "Start review?",
+      buttons: [
+        { id: "defer", label: "Defer (n)", is_cancel: true },
+        { id: "go", label: "Start", is_default: true },
+      ],
+    },
+    null,
+  );
+  app.pushEvent({
+    KeyPressed: { key: { Char: "N" }, modifiers: {}, repeat: false },
+  });
+  app.run(1);
+
+  assert.deepEqual(received, [{ MessageDialogResolved: "defer" }]);
+  assert.ok(!app.screenContains("Defer (n)"));
+});
+
 test("showOverlay message_dialog rejects an empty buttons array", () => {
   const app = new QuiApp(40, 20);
   assert.throws(
@@ -292,7 +336,11 @@ test("showOverlay toast paints over base content and action click routes", () =>
   assert.ok(app.screenContains("Saved"));
 });
 
-test("toast dismiss click closes with no event", () => {
+test("toast dismiss click closes and dispatches ToastDismissed", () => {
+  // The dismiss `x` affordance closes the toast and reports
+  // `ToastDismissed` carrying the toast's own id, so the app can drop
+  // whatever record it kept of it (e.g. an auto-expire timer) instead of
+  // having to poll whether it is still showing.
   const app = new QuiApp(40, 20);
   const received: unknown[] = [];
   app.setHandler((event: unknown) => received.push(event));
@@ -302,8 +350,26 @@ test("toast dismiss click closes with no event", () => {
 
   click(app, row, col);
 
-  assert.deepEqual(received, []);
+  assert.deepEqual(received, [{ ToastDismissed: "toast:saved" }]);
   assert.ok(!app.screenContains("Saved"));
+});
+
+test("showOverlay toast with a short title widens past the title so a long body is not truncated", () => {
+  // A toast's box must not clamp to its title's own width when the body
+  // needs more room to read than that -- the box widens (and the body
+  // wraps inside it) so the body's tail stays reachable instead of being
+  // cut short at the title's width with an ellipsis.
+  const app = new QuiApp(40, 20);
+  app.showOverlay(
+    "toast",
+    {
+      id: "toast:t",
+      title: "Hi",
+      body: "a fairly long body that needs more than ten columns to read",
+    },
+    null,
+  );
+  assert.ok(app.screenContains("to read"), "the end of the body should be reachable");
 });
 
 test("dismissOverlay toast by id closes without input", () => {

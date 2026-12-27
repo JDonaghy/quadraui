@@ -71,11 +71,12 @@ pub(crate) fn clear_lines_to_one<B: TextBuffer>(
 // ---------------------------------------------------------------------
 
 /// `cc`/`S` with `count`: change `count` lines starting at the cursor,
-/// keeping the first line's leading indent when [`HostContext::autoindent`]
-/// is set (`:h cc`'s "special case" — a plain `c` + a linewise motion does
-/// *not* keep it, see [`crate::operator::Op::Change`]'s `apply_linewise`
-/// arm). Clamps to however many lines exist rather than aborting when
-/// `count` overruns the buffer (unlike `[count]dd`).
+/// keeping the first line's leading indent when
+/// [`HostContext::resolve_autoindent`] reports one (`:h cc`'s "special
+/// case" — a plain `c` + a linewise motion does *not* keep it, see
+/// [`crate::operator::Op::Change`]'s `apply_linewise` arm). Clamps to
+/// however many lines exist rather than aborting when `count` overruns
+/// the buffer (unlike `[count]dd`).
 pub(crate) fn change_lines<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -88,8 +89,7 @@ pub(crate) fn change_lines<B: TextBuffer, R: RegisterStore>(
     let last = buf.line_count().saturating_sub(1);
     let end_line = (start_line + count.saturating_sub(1)).min(last);
     let indent = ctx
-        .autoindent
-        .map(|f| f(&buf.line(start_line).unwrap_or_default()))
+        .resolve_autoindent(&buf.line(start_line).unwrap_or_default())
         .unwrap_or_default();
     let text = operator::text_of_lines(buf, start_line, end_line);
     let mut effects = register::record_delete(reg, register, &text, true, true);
@@ -99,6 +99,11 @@ pub(crate) fn change_lines<B: TextBuffer, R: RegisterStore>(
         }
         let target = Pos::new(start_line, indent.chars().count());
         effects.extend(begin_change_insert(engine, buf, ctx, target));
+        // `:h 'autoindent'`: the indent this kept is removed again if
+        // `<Esc>` closes the session without anything else typed onto
+        // the line — the same cleanup `insert::open_line` registers for
+        // `o`/`O`'s own autoindent.
+        insert::remember_pending_autoindent(engine, start_line, indent);
     }
     effects
 }
@@ -400,6 +405,19 @@ mod tests {
         assert_eq!(engine.mode(), crate::engine::Mode::Insert);
         assert_eq!(engine.selections().primary().head, Pos::new(0, 2));
         assert_eq!(effects[0], Effect::UndoGroupBegin);
+    }
+
+    #[test]
+    fn cc_then_escape_with_nothing_typed_drops_the_kept_indent() {
+        let mut buf = VecBuffer::from_text("    foo();");
+        let ctx = HostContext::default();
+        let mut reg = EngineRegisters::default();
+        let mut engine = VimEngine::new();
+        change_lines(&mut engine, &mut buf, &ctx, &mut reg, 1, None);
+        assert_eq!(buf.text(), "    ");
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Escape));
+        assert_eq!(buf.text(), "");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
     }
 
     #[test]

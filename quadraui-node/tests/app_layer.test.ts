@@ -749,6 +749,50 @@ test("ComboBox opens its popup on a real click once the app applies its controll
   assert.ok(!app.screenContains("Apricot"), "picking an option closes the list again");
 });
 
+test("Tabs forwards scrollOffset/focusedIndex/chrome/showTabClose to the layout tabs wire payload", () => {
+  const node = Tabs([Tab(TextDisplay([], { id: "t:c0" }), { title: "one" })], {
+    id: "t:tabs",
+    scrollOffset: 1,
+    focusedIndex: 0,
+    chrome: { active_frame: "Brackets" },
+    showTabClose: false,
+  });
+  const built = node.build("t:tabs", { tabs: [{ text_display: { id: "t:c0", lines: [] } }] }) as {
+    tabs: Record<string, unknown>;
+  };
+  assert.equal(built.tabs.scroll_offset, 1);
+  assert.equal(built.tabs.focused_index, 0);
+  assert.deepEqual(built.tabs.chrome, { active_frame: "Brackets" });
+  assert.equal(built.tabs.closable, false, "showTabClose forwards onto the same wire key closable already does");
+});
+
+test("Tabs' closable wins over showTabClose when both are set", () => {
+  const node = Tabs([Tab(TextDisplay([], { id: "t:c0" }), { title: "one" })], {
+    id: "t:tabs",
+    closable: true,
+    showTabClose: false,
+  });
+  const built = node.build("t:tabs", { tabs: [{ text_display: { id: "t:c0", lines: [] } }] }) as {
+    tabs: Record<string, unknown>;
+  };
+  assert.equal(built.tabs.closable, true);
+});
+
+test("a Tabs node with scrollOffset/focusedIndex/chrome/showTabClose set renders through a real App with no decode error", () => {
+  const app = new App(20, 5, {
+    view: () =>
+      Tabs([Tab(TextDisplay([], { id: "t:c0" }), { title: "one" })], {
+        id: "t:tabs",
+        scrollOffset: 0,
+        focusedIndex: 0,
+        chrome: { active_frame: "Brackets" },
+        showTabClose: false,
+      }),
+  });
+  app.step();
+  assert.ok(app.screenContains("one"), "the tab's own title still paints with chrome/showTabClose set");
+});
+
 test("tabs closed dispatches onClose with the index", () => {
   const closed: unknown[] = [];
 
@@ -808,6 +852,55 @@ test("a rightSegments button click dispatches onButtonClick with its own id, and
   assert.deepEqual(clicked, ["t:tabs:add"]);
   assert.deepEqual(activated, [], "a right-segment click must not also activate a tab");
   assert.deepEqual(closed, [], "a right-segment click must not also close a tab");
+});
+
+test("a tab right-click dispatches onContextMenu with the index and position, not onActivate", () => {
+  const menu: unknown[][] = [];
+  const activated: unknown[] = [];
+
+  const app = new App(20, 5, {
+    view: () =>
+      Tabs(
+        [
+          Tab(TextDisplay([], { id: "t:c0" }), { title: "one" }),
+          Tab(TextDisplay([], { id: "t:c1" }), { title: "two" }),
+        ],
+        {
+          id: "t:tabs",
+          onContextMenu: (index: unknown, position: unknown) => menu.push([index, position]),
+          onActivate: (idx: unknown) => activated.push(idx),
+        },
+      ),
+  });
+
+  app.pushEvent({
+    TabBar: ["t:tabs", { ContextMenuRequested: { index: 1, position: { x: 7, y: 0 } } }],
+  });
+  app.step();
+  assert.deepEqual(menu, [[1, { x: 7, y: 0 }]]);
+  assert.deepEqual(activated, [], "a right-click must not also activate the tab");
+});
+
+test("a tab middle-click dispatches onMiddleClick with the index, not onActivate or onClose", () => {
+  const middle: unknown[] = [];
+  const activated: unknown[] = [];
+  const closed: unknown[] = [];
+
+  const app = new App(20, 5, {
+    view: () =>
+      Tabs([Tab(TextDisplay([], { id: "t:c0" }), { title: "one" })], {
+        id: "t:tabs",
+        onMiddleClick: (idx: unknown) => middle.push(idx),
+        onActivate: (idx: unknown) => activated.push(idx),
+        onClose: (idx: unknown) => closed.push(idx),
+      }),
+  });
+
+  app.pushEvent({ TabBar: ["t:tabs", { TabMiddleClicked: { index: 0 } }] });
+  app.step();
+  assert.deepEqual(middle, [0]);
+  assert.deepEqual(activated, []);
+  assert.deepEqual(closed, []);
 });
 
 function clickAt(app: any, x = 0, y = 0) {

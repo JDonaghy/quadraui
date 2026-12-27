@@ -1,0 +1,56 @@
+.activity-bar {
+  width: var(--width-activitybar);
+  flex: none;
+  background: var(--color-chrome-bg);
+  border-right: 1px solid var(--color-seam);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: var(--space-2) 0;
+}
+
+.activity-bar__group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.activity-bar__spacer {
+  flex: 1;
+}
+
+.activity-bar__btn {
+  width: 36px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--color-activitybar-fg-inactive);
+  border-radius: var(--radius-sm);
+  position: relative;
+  transition: color var(--duration-fast) var(--ease-standard),
+    background var(--duration-fast) var(--ease-standard);
+}
+
+.activity-bar__btn:hover {
+  color: var(--color-activitybar-fg);
+  background: var(--color-hover-bg);
+}
+
+.activity-bar__btn--active {
+  color: var(--color-activitybar-fg);
+}
+
+.activity-bar__btn--active::before {
+  content: "";
+  position: absolute;
+  left: -8px;
+  top: 7px;
+  bottom: 7px;
+  width: 2px;
+  background: var(--color-fg);
+  border-radius: 1px;
+}

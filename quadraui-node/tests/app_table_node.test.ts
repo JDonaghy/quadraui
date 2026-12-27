@@ -65,6 +65,9 @@ test("every field reaches the descriptor", () => {
     hasFocus: true,
     striped: true,
     bordered: true,
+    showScrollbar: true,
+    minTotalWidth: 90,
+    hScroll: 5,
     columnOverrides: [12.0, null],
     footer,
   });
@@ -74,8 +77,26 @@ test("every field reaches the descriptor", () => {
   assert.equal(t.get("has_focus"), true);
   assert.equal(t.get("striped"), true);
   assert.equal(t.get("bordered"), true);
+  assert.equal(t.get("show_scrollbar"), true);
+  assert.equal(t.get("min_total_width"), 90);
+  assert.equal(t.get("h_scroll"), 5);
   assert.deepEqual(t.get("column_overrides"), [12.0, null]);
   assert.deepEqual(t.get("footer"), footer);
+});
+
+test("minTotalWidth keeps a Flex column from being crushed on a narrow viewport", () => {
+  const cols = [
+    { title: "Issue", width: { FixedCells: 8 } },
+    { title: "Title", width: { Flex: 1 } },
+    { title: "Section", width: { FixedCells: 12 } },
+  ];
+  const wideRow = { cells: [cell("#1"), cell("a long title here"), cell("in-progress")] };
+  const h = harness(
+    new App(40, 6, {
+      view: () => Table(cols, [wideRow], { id: "t", minTotalWidth: 90 }),
+    }),
+  );
+  assert.ok(h.contains("a long"), h.screen());
 });
 
 test("rowHeight and cellPaddingX reach the descriptor", () => {

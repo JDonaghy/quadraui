@@ -159,6 +159,16 @@ pub struct ComboBox {
     /// [`ComboBox::handle_key`] to gate typed/arrow-key handling.
     #[serde(default)]
     pub focused: bool,
+    /// Horizontal inset between the field's edge and its text, in
+    /// surface-native units — pixels on GTK/macOS/Win, terminal cells on
+    /// TUI (rounded to the nearest whole cell, added inside the frame's
+    /// own border column). Applied on both sides: the text starts
+    /// `padding_x` in from the field's leading edge, its budget shrinks
+    /// by `2.0 * padding_x`, and [`Primitive::measure`] widens the field
+    /// by the same amount. `None`/`0.0` (the default) paints the text
+    /// against the field's edge (just inside the border on TUI).
+    #[serde(default)]
+    pub padding_x: Option<f32>,
 }
 
 impl ComboBox {
@@ -177,7 +187,14 @@ impl ComboBox {
             highlighted: None,
             disabled: false,
             focused: false,
+            padding_x: None,
         }
+    }
+
+    /// [`Self::padding_x`] resolved to a non-negative inset (`0.0` when
+    /// unset).
+    pub fn text_inset(&self) -> f32 {
+        self.padding_x.unwrap_or(0.0).max(0.0)
     }
 
     /// Indices into [`ComboBox::options`] that case-insensitively
@@ -441,8 +458,13 @@ impl Primitive for ComboBox {
         // Two side borders plus the one-column pad a dropdown row insets
         // its label by.
         let chrome = if cells { 3.0 } else { 3.0 * ctx.char_width };
+        let inset = if cells {
+            self.text_inset().round()
+        } else {
+            self.text_inset()
+        };
         crate::NaturalSize::new(
-            Some(self.widest_option(ctx) + chrome),
+            Some(self.widest_option(ctx) + chrome + 2.0 * inset),
             Some(ctx.line_height),
         )
     }
@@ -910,14 +932,14 @@ pub(crate) mod cell_paint {
             // `w - 2`, just above) — so the text never overwrites the
             // border it sits inside. On a one-row field (the common case
             // for a toolbar combo box) that border is the degenerate
-            // `┌───┐` frame `stroke_square_frame`'s own doc describes;
-            // writing text from the field's own left edge, as before,
-            // clobbered that frame's opening corner and, whenever the
-            // text was shorter than the field, left a dash trail and the
-            // closing corner dangling to its right.
-            let inset_width = (field.width - 2.0).max(0.0);
+            // `┌───┐` frame `stroke_square_frame`'s own doc describes, and
+            // text written from the field's own left edge would clobber
+            // its opening corner. `padding_x` adds whole cells inside that
+            // border on each side.
+            let pad = combo_box.text_inset().round();
+            let inset_width = (field.width - 2.0 - 2.0 * pad).max(0.0);
             if inset_width > 0.0 {
-                let text_area = Rect::new(field.x + 1.0, field.y, inset_width, field.height);
+                let text_area = Rect::new(field.x + 1.0 + pad, field.y, inset_width, field.height);
                 draw_text_row(surface, text_area, &combo_box.text, field_style);
             }
         }
@@ -993,7 +1015,12 @@ pub(crate) mod native_surface_paint {
         surface.surface_fill_rect(field, theme.input_bg);
         surface.surface_stroke_rect(field, border, 1.0);
         if !combo_box.text.is_empty() {
-            surface.surface_draw_text_run(field, &combo_box.text, fg);
+            let pad = combo_box.text_inset();
+            let text_width = (field.width - 2.0 * pad).max(0.0);
+            if text_width > 0.0 {
+                let text_rect = Rect::new(field.x + pad, field.y, text_width, field.height);
+                surface.surface_draw_text_run(text_rect, &combo_box.text, fg);
+            }
         }
     }
 
@@ -1135,6 +1162,22 @@ pub(crate) mod native_surface_paint {
             assert_eq!(surface.fills[0], (FIELD, theme.input_bg));
             assert!(surface.strokes.contains(&(FIELD, theme.border_fg)));
             assert_eq!(surface.text_runs[0].1, "Cher");
+        }
+
+        #[test]
+        fn padding_x_insets_the_field_text_on_both_sides() {
+            let mut c = combo();
+            c.text = "Cher".into();
+            c.padding_x = Some(6.0);
+            let mut surface = RecordingSurface::default();
+            field(&c, FIELD, &mut surface, &Theme::default());
+
+            let (rect, text, _) = &surface.text_runs[0];
+            assert_eq!(text, "Cher");
+            assert_eq!(rect.x, FIELD.x + 6.0);
+            assert_eq!(rect.width, FIELD.width - 12.0);
+            // The background and border still cover the whole field.
+            assert_eq!(surface.fills[0].0, FIELD);
         }
 
         #[test]
@@ -1583,6 +1626,24 @@ mod tests {
         #[test]
         fn field_and_dropdown_paint_at_a_nonzero_origin() {
             paint_at(7, 3);
+        }
+
+        #[test]
+        fn padding_x_insets_the_field_text_past_the_border() {
+            let mut c = mk_combo_box();
+            c.text = "alpha".into();
+            c.padding_x = Some(2.0);
+            let mut buf = Buffer::empty(RRect::new(0, 0, 80, 24));
+            draw_field(
+                &mut buf,
+                &c,
+                Rect::new(0.0, 0.0, 20.0, 1.0),
+                &Theme::default(),
+            );
+            // Border column 0, then two pad cells, then the text.
+            assert_ne!(cell_char(&buf, 1, 0), 'a');
+            assert_ne!(cell_char(&buf, 2, 0), 'a');
+            assert_eq!(cell_char(&buf, 3, 0), 'a');
         }
 
         #[test]

@@ -35,6 +35,7 @@ use quadraui_text::{Edit, EditError, Effect, Key, Pos, Range, RegisterStore, Tex
 use crate::engine::{HostContext, VimEngine};
 use crate::motion::{self, FindKind};
 use crate::register::{self, Shape};
+use crate::scroll;
 
 /// Every charwise/linewise operator this crate implements, each combined
 /// with a motion through the same dispatch ([`handle_operator_motion`] and
@@ -62,6 +63,15 @@ pub(crate) enum Op {
     /// `=` — host-owned reindent; emits `Effect::HostCommand` and makes no
     /// buffer edit of its own (`crate::operator_shift_join`).
     HostIndent,
+    /// `gq`/`gw`/`zf` — real Vim operators this crate doesn't implement.
+    /// Parses and discards a motion/text-object argument the same shape
+    /// every other operator here does, through the exact same dispatch and
+    /// range primitives, but neither edits the buffer nor touches a
+    /// register — so an unimplemented operator's full argument is consumed
+    /// cleanly (`gqap` must not leave `a`/`p` to run as unrelated fresh
+    /// commands) instead of swallowing a single key and leaving the rest
+    /// of the argument to run free.
+    Discard,
 }
 
 impl Op {
@@ -77,6 +87,10 @@ impl Op {
             Op::ShiftLeft => '<',
             Op::ShiftRight => '>',
             Op::HostIndent => '=',
+            // Never actually typed, so `{op}{op-key}`'s doubled-form check
+            // (`c == pending.op.key()`) never fires for an operator this
+            // crate doesn't otherwise know how to double.
+            Op::Discard => '\0',
         }
     }
 
@@ -100,9 +114,33 @@ pub(crate) struct Pending {
 
 /// `a * b`, Vim's rule for combining an operator's own count with its
 /// motion's (`2d3w` deletes 6 words) — absent counts default to `1`, not
-/// `0`.
-fn combine_counts(a: Option<usize>, b: Option<usize>) -> usize {
-    a.unwrap_or(1) * b.unwrap_or(1)
+/// `0`. Saturating: a 20-digit typed count (already saturated to
+/// `usize::MAX` while it was being read a digit at a time, see
+/// `VimEngine::handle_key`'s own `saturating_mul`/`saturating_add`) must
+/// still combine without panicking in a debug build or wrapping in a
+/// release one.
+///
+/// `pub(crate)`: also [`crate::engine::VimEngine::submit_search_with_registers`]'s
+/// own combination of an operator's count with whatever motion count was
+/// still accumulating when a host took over a `/`/`?` prompt
+/// (`VimEngine::host_may_open_prompt`) instead of letting this module see
+/// the keypress at all.
+pub(crate) fn combine_counts(a: Option<usize>, b: Option<usize>) -> usize {
+    a.unwrap_or(1).saturating_mul(b.unwrap_or(1))
+}
+
+/// Like [`combine_counts`], but `None` only when *both* counts are absent.
+/// `G`/`gg`/`%` each switch between an absolute target (when a count was
+/// typed) and a different, uncounted landing (last line, first line, the
+/// matching bracket) when it wasn't — collapsing an absent count to Vim's
+/// implicit `1` the way [`combine_counts`] does would lose that
+/// distinction.
+fn combined_count_opt(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    if a.is_none() && b.is_none() {
+        None
+    } else {
+        Some(combine_counts(a, b))
+    }
 }
 
 pub(crate) fn order(a: Pos, b: Pos) -> (Pos, Pos) {
@@ -313,6 +351,9 @@ pub(crate) fn apply_charwise<B: TextBuffer, R: RegisterStore>(
         Op::CaseToggle | Op::CaseLower | Op::CaseUpper | Op::Rot13 => {
             crate::operator_case::apply_case_charwise(engine, buf, pending.op, range, &text)
         }
+        // Parses the same range every other operator here does, but edits
+        // nothing — see [`Op::Discard`]'s own doc.
+        Op::Discard => Vec::new(),
         Op::ShiftLeft | Op::ShiftRight | Op::HostIndent => {
             unreachable!("Op::always_linewise redirects to apply_linewise before this match")
         }
@@ -336,13 +377,16 @@ pub(crate) fn apply_linewise<B: TextBuffer, R: RegisterStore>(
     }
     engine.curswant = None;
     let text = text_of_lines(buf, start_line, end_line);
-    let col = engine.primary_pos().col;
+    // Vim keeps the display column, not the character column, across a
+    // linewise operator (`:h 'startofline'`) — same target `shift_lines`
+    // uses for `<`/`>`, captured before the edit so a tab-heavy source
+    // line's column still lines up on whatever line the cursor lands on.
+    let target_vcol = motion::display_col(buf, ctx, engine.primary_pos());
     match pending.op {
         Op::Yank => {
             let effects = register::record_yank(reg, pending.register, &text, true);
             let line = start_line.min(buf.line_count().saturating_sub(1));
-            let max_col = buf.line_len(line).saturating_sub(1);
-            engine.set_primary_cursor(Pos::new(line, col.min(max_col)));
+            engine.set_primary_cursor(motion::line_jump(buf, ctx, line, target_vcol));
             effects
         }
         Op::Delete => {
@@ -356,8 +400,7 @@ pub(crate) fn apply_linewise<B: TextBuffer, R: RegisterStore>(
             ));
             if delete_lines(buf, start_line, end_line).is_ok() {
                 let line = start_line.min(buf.line_count().saturating_sub(1));
-                let max_col = buf.line_len(line).saturating_sub(1);
-                engine.set_primary_cursor(Pos::new(line, col.min(max_col)));
+                engine.set_primary_cursor(motion::line_jump(buf, ctx, line, target_vcol));
             }
             effects.push(Effect::UndoGroupEnd);
             effects
@@ -393,6 +436,8 @@ pub(crate) fn apply_linewise<B: TextBuffer, R: RegisterStore>(
             1,
         ),
         Op::HostIndent => crate::operator_shift_join::host_indent(start_line, end_line),
+        // See the charwise match's own `Op::Discard` arm above.
+        Op::Discard => Vec::new(),
     }
 }
 
@@ -400,6 +445,10 @@ pub(crate) fn apply_linewise<B: TextBuffer, R: RegisterStore>(
 /// from the cursor. Vim aborts the whole command (touching nothing) when
 /// the cursor is already on the last line and `count` asks for more lines
 /// below it than exist; otherwise it clamps to however many lines remain.
+/// [`scroll::fold_widen`] then grows that span to cover any closed fold
+/// its first/last line sits inside (`:h fold-behavior`): `dd` on a closed
+/// fold's header takes the fold's whole hidden body, not just the one
+/// line the fold shows.
 fn apply_doubled<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -414,6 +463,7 @@ fn apply_doubled<B: TextBuffer, R: RegisterStore>(
         return Vec::new();
     }
     let end = (line + count.saturating_sub(1)).min(last);
+    let (line, end) = scroll::fold_widen(ctx, line, end);
     apply_linewise(engine, buf, ctx, reg, pending, line, end)
 }
 
@@ -480,6 +530,12 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         'w' | 'W' => apply_word_forward(engine, buf, ctx, reg, pending, count, c == 'W'),
         'b' | 'B' => {
             let to = motion::word_backward(buf, ctx, pos, count, c == 'B');
+            if to == pos {
+                // Vim's own bell-on-failure, read back by
+                // `crate::macros::play` to abort a macro right here.
+                engine.command_failed = true;
+                return Vec::new();
+            }
             apply_charwise(
                 engine,
                 buf,
@@ -492,6 +548,14 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
             )
         }
         'e' | 'E' => {
+            // `:h WORD`: `end_word()` itself can FAIL (the cursor is
+            // already on the last word's last character) and still land
+            // on `pos` unmoved, but Vim only bells on that when no
+            // operator is pending (`nv_wordcmd`'s `clearopbeep` runs only
+            // for `OP_NOP`) — with one pending, `adjust_cursor` makes the
+            // motion inclusive and it applies to that one character, so
+            // `de`/`ye`/`ce` on a buffer's last character still acts
+            // instead of aborting.
             let to = motion::word_end(buf, ctx, pos, count, c == 'E');
             apply_charwise(
                 engine,
@@ -529,6 +593,7 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         }
         '$' => {
             let Some(end) = motion::line_end(buf, pos, count) else {
+                engine.command_failed = true;
                 return Vec::new();
             };
             apply_charwise(
@@ -589,6 +654,9 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         'j' => {
             let last = buf.line_count().saturating_sub(1);
             if pos.line >= last {
+                // Vim's own bell-on-failure, read back by
+                // `crate::macros::play` to abort a macro right here.
+                engine.command_failed = true;
                 return Vec::new();
             }
             let end = (pos.line + count).min(last);
@@ -596,20 +664,52 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         }
         'k' => {
             if pos.line == 0 {
+                engine.command_failed = true;
                 return Vec::new();
             }
             let start = pos.line.saturating_sub(count);
             apply_linewise(engine, buf, ctx, reg, pending, start, pos.line)
         }
         'G' => {
-            let target = motion_count
+            // `2dG`/`d2G`/`2d2G`: the operator's own count and `G`'s own
+            // count multiply into one absolute target line (`:h o_v`'s
+            // generic count-combination rule applies to `G`'s N just like
+            // every other motion's), not `G`'s count alone — with neither
+            // given, `G`'s usual default of the last line.
+            let target = combined_count_opt(pending.count, motion_count)
                 .map(|n| n.saturating_sub(1).min(buf.line_count().saturating_sub(1)))
                 .unwrap_or_else(|| buf.line_count().saturating_sub(1));
             let (start, end) = order_lines(pos.line, target);
             apply_linewise(engine, buf, ctx, reg, pending, start, end)
         }
+        'H' => {
+            let target = crate::scroll::screen_top_target(buf, ctx, engine.scroll_top, count);
+            let (start, end) = order_lines(pos.line, target);
+            apply_linewise(engine, buf, ctx, reg, pending, start, end)
+        }
+        'L' => {
+            let target = crate::scroll::screen_bottom_target(buf, ctx, engine.scroll_top, count);
+            let (start, end) = order_lines(pos.line, target);
+            apply_linewise(engine, buf, ctx, reg, pending, start, end)
+        }
         '%' => {
+            // `:h N%`: with a count, `%` is a linewise jump to that
+            // percentage of the buffer rather than the matching bracket —
+            // the operator's own count and the motion's multiply into that
+            // percentage the same as every other counted motion. With
+            // neither, it's the charwise bracket match, unaffected by any
+            // count.
+            if let Some(n) = combined_count_opt(pending.count, motion_count) {
+                let want = engine.curswant(buf, ctx);
+                let Some(target) = motion::percent_line(buf, ctx, n, want) else {
+                    engine.command_failed = true;
+                    return Vec::new();
+                };
+                let (start, end) = order_lines(pos.line, target.line);
+                return apply_linewise(engine, buf, ctx, reg, pending, start, end);
+            }
             let Some(end) = motion::match_pair(buf, pos) else {
+                engine.command_failed = true;
                 return Vec::new();
             };
             let (lo, hi) = order(pos, end);
@@ -628,6 +728,7 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
         }
         '(' | ')' => {
             let Some(to) = motion::sentence(buf, pos, count, c == ')') else {
+                engine.command_failed = true;
                 return Vec::new();
             };
             let (lo, hi) = order(pos, to);
@@ -648,6 +749,7 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
             // `:h exclusive-linewise` adjustment decide whether the paragraph
             // boundary's landing line is included.
             let Some(to) = motion::paragraph(buf, pos, count, c == '}') else {
+                engine.command_failed = true;
                 return Vec::new();
             };
             let (lo, hi) = order(pos, to);
@@ -675,6 +777,16 @@ pub(crate) fn handle_operator_motion<B: TextBuffer, R: RegisterStore>(
             crate::search::apply_operator_over_repeat(
                 engine, buf, ctx, reg, pending, forward, count,
             )
+        }
+        // Unrecognised motion (`` d` ``, `dm`, `dq`, …) — if `c` itself
+        // always wants one more key of its own in Normal mode, swallow
+        // that one too rather than cancel after just `c`, so the argument
+        // it would have read isn't left to be re-dispatched as an
+        // unrelated fresh command (`` d`a `` must not leave `a` to run as
+        // "insert after").
+        _ if crate::engine::is_argument_shaped_key(c) => {
+            engine.request_argument_swallow();
+            Vec::new()
         }
         _ => Vec::new(),
     }
@@ -733,6 +845,12 @@ fn apply_word_forward<B: TextBuffer, R: RegisterStore>(
 ) -> Vec<Effect> {
     let pos = engine.primary_pos();
     let end = word_forward_end(buf, ctx, pos, count, big);
+    if end == pos {
+        // Vim's own bell-on-failure, read back by `crate::macros::play` to
+        // abort a macro right here.
+        engine.command_failed = true;
+        return Vec::new();
+    }
     apply_charwise(
         engine,
         buf,
@@ -760,7 +878,10 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
         return Vec::new();
     };
     let pos = engine.primary_pos();
-    let n = count.unwrap_or(1);
+    // The operator's own count and whatever was typed between it and `g`
+    // multiply into one, same as every motion `handle_operator_motion`
+    // dispatches directly (`2dge` deletes back 4 words, not 2).
+    let n = combine_counts(pending.count, count);
     // `g~g~`/`gugu`/`gUgU`/`g?g?`: the alternate spelling of a case
     // operator's doubled form (`:h g~~`) — same effect as typing the
     // operator's own key twice in a row (`g~~`), which
@@ -772,7 +893,9 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
     }
     match c {
         'g' => {
-            let target = count
+            // `2dgg`/`dgg` with a count typed between `g` and `g`: same
+            // absolute-target combination as `G` above.
+            let target = combined_count_opt(pending.count, count)
                 .map(|n| n.saturating_sub(1).min(buf.line_count().saturating_sub(1)))
                 .unwrap_or(0);
             let (start, end) = order_lines(pos.line, target);
@@ -781,6 +904,9 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
         'e' | 'E' => {
             let to = motion::word_end_backward(buf, ctx, pos, n, c == 'E');
             if to >= pos {
+                // Vim's own bell-on-failure, read back by
+                // `crate::macros::play` to abort a macro right here.
+                engine.command_failed = true;
                 return Vec::new();
             }
             apply_charwise(
@@ -796,6 +922,7 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
         }
         '_' => {
             let Some(to) = motion::last_non_blank(buf, pos, n) else {
+                engine.command_failed = true;
                 return Vec::new();
             };
             let (lo, hi) = order(pos, to);
@@ -809,6 +936,12 @@ pub(crate) fn handle_operator_g_key<B: TextBuffer, R: RegisterStore>(
                 true,
                 false,
             )
+        }
+        // Unrecognised (`dgr`, `dgm`, …) — see `handle_operator_motion`'s
+        // own matching arm.
+        _ if crate::engine::is_argument_shaped_key(c) => {
+            engine.request_argument_swallow();
+            Vec::new()
         }
         _ => Vec::new(),
     }
@@ -994,6 +1127,23 @@ pub(crate) fn end_of_insert(at: Pos, text: &str) -> Pos {
     }
 }
 
+/// Upper bound, in bytes, on the text one `put` may generate (its
+/// register's own content repeated `count` times) — a huge typed count
+/// (`yl99999999999p`) otherwise multiplies into an allocation this process
+/// has no hope of completing: it either aborts on allocation failure or
+/// (`put_blockwise`'s per-row loop) spins appending to a string for an
+/// effectively unbounded time instead of ever finishing. This is this
+/// crate's own backstop against that, reported back as a message rather
+/// than silently clamping the count or letting the process die.
+const MAX_PUT_LEN: usize = 100_000_000;
+
+/// Whether pasting `text` `count` times would stay within [`MAX_PUT_LEN`] —
+/// `saturating_mul` so an already-huge `count` (already saturated while it
+/// was typed a digit at a time) compares cleanly instead of overflowing.
+fn put_fits(text: &str, count: usize) -> bool {
+    text.len().saturating_mul(count.max(1)) <= MAX_PUT_LEN
+}
+
 /// `p`/`P`/`gp`/`gP`: pastes `register`'s content (or the unnamed register)
 /// `count` times, before or after the cursor per `side`; `leave_after`
 /// lands the cursor just past the pasted text (`gp`/`gP`) instead of on it
@@ -1014,6 +1164,11 @@ pub(crate) fn put<B: TextBuffer, R: RegisterStore>(
     };
     if text.is_empty() {
         return Vec::new();
+    }
+    if !put_fits(&text, count) {
+        return vec![Effect::Message(format!(
+            "paste of {count} repeats would exceed the {MAX_PUT_LEN}-byte put limit; cancelled"
+        ))];
     }
     engine.curswant = None;
     let pos = engine.primary_pos();
@@ -1238,6 +1393,33 @@ mod tests {
         }
     }
 
+    /// `dd` lands the cursor on the display column the deleted line's
+    /// cursor was sitting on, not its raw character column — a tab on
+    /// the deleted line and none on the line it lands on makes the two
+    /// diverge (`:h 'startofline'`, off by Neovim's default).
+    #[test]
+    fn dd_keeps_the_display_column_not_the_character_column() {
+        let mut buf = RecordingBuffer {
+            inner: VecBuffer::from_text("\tabc\nabcdefghijkl"),
+            applied: Vec::new(),
+        };
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        // Char col 3 ('c'), display col 10 (one tab to col 8, plus "ab").
+        engine.set_primary_cursor(Pos::new(0, 3));
+        apply_doubled(
+            &mut engine,
+            &mut buf,
+            &HostContext::default(),
+            &mut reg,
+            pending(Op::Delete),
+            1,
+        );
+        assert_eq!(buf.inner.text(), "abcdefghijkl");
+        // Display col 10 on the remaining line, tab-free, is char col 10.
+        assert_eq!(engine.primary_pos(), Pos::new(0, 10));
+    }
+
     #[test]
     fn dw_deletes_one_word() {
         let mut buf = RecordingBuffer {
@@ -1275,6 +1457,55 @@ mod tests {
     }
 
     #[test]
+    fn c_brace_on_the_last_paragraph_takes_the_final_character() {
+        // The buffer's one paragraph has no trailing blank line to close
+        // it: `}` must still land past "c" so the whole line is taken,
+        // not just up to it.
+        let mut buf = RecordingBuffer {
+            inner: VecBuffer::from_text("abc"),
+            applied: Vec::new(),
+        };
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        engine.move_to(Pos::new(0, 0));
+        handle_operator_motion(
+            &mut engine,
+            &mut buf,
+            &HostContext::default(),
+            &mut reg,
+            pending(Op::Change),
+            Key::Char('}'),
+        );
+        assert_eq!(buf.inner.text(), "");
+    }
+
+    #[test]
+    fn de_on_the_buffers_last_character_still_deletes_it() {
+        // `:h WORD`: `end_word()` FAILs with the cursor already on the
+        // buffer's last character, but Vim's bell-on-failure only fires
+        // with no operator pending — `de` still deletes that one
+        // character instead of aborting, matching Neovim.
+        let mut buf = RecordingBuffer {
+            inner: VecBuffer::from_text("foo"),
+            applied: Vec::new(),
+        };
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        engine.move_to(Pos::new(0, 2));
+        let effects = handle_operator_motion(
+            &mut engine,
+            &mut buf,
+            &HostContext::default(),
+            &mut reg,
+            pending(Op::Delete),
+            Key::Char('e'),
+        );
+        assert_eq!(buf.inner.text(), "fo");
+        assert!(!engine.command_failed);
+        assert!(!effects.is_empty());
+    }
+
+    #[test]
     fn yy_then_p_round_trips_through_the_register_store() {
         let mut buf = VecBuffer::from_text("a\nb");
         let mut reg = SpyStore::default();
@@ -1298,6 +1529,46 @@ mod tests {
             false,
         );
         assert_eq!(buf.text(), "a\na\nb");
+    }
+
+    /// A stateful [`HostHooks`] impl reporting a single, fixed fold —
+    /// the kind of per-call-site state (a view's own fold list) a bare
+    /// `fn` pointer has no way to capture.
+    #[derive(Debug)]
+    struct FixedFold(Range);
+
+    impl crate::engine::HostHooks for FixedFold {
+        fn fold_query(&self, pos: Pos) -> Option<Range> {
+            (pos.line >= self.0.start.line && pos.line <= self.0.end.line).then_some(self.0)
+        }
+    }
+
+    #[test]
+    fn dd_on_a_closed_fold_from_a_stateful_host_deletes_every_line() {
+        let fold = Range::new(Pos::new(1, 0), Pos::new(3, 0));
+        let ctx = HostContext {
+            hooks: Some(std::rc::Rc::new(FixedFold(fold))),
+            ..HostContext::default()
+        };
+        let mut buf = VecBuffer::from_text("one\ntwo\nthree\nfour\nfive");
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        engine.move_to(Pos::new(1, 0));
+        apply_doubled(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut reg,
+            pending(Op::Delete),
+            1,
+        );
+        // The fold spans lines 1..=3 ("two"/"three"/"four"); `dd` on its
+        // header takes the whole hidden span, leaving only "one"/"five".
+        assert_eq!(buf.text(), "one\nfive");
+        assert_eq!(
+            reg.get_register('"'),
+            Some(("two\nthree\nfour\n".to_string(), true))
+        );
     }
 
     #[test]
@@ -1336,5 +1607,196 @@ mod tests {
             reg.get_register(register::SMALL_DELETE),
             Some(("a".to_string(), false))
         );
+    }
+
+    // -------------------------------------------------------------
+    // Operator/motion count combination for `G`/`gg`/`%`/`H`/`L`.
+    // -------------------------------------------------------------
+
+    #[test]
+    fn combine_counts_saturates_instead_of_overflowing() {
+        assert_eq!(combine_counts(Some(usize::MAX), Some(2)), usize::MAX);
+        assert_eq!(combine_counts(None, None), 1);
+    }
+
+    #[test]
+    fn two_d_capital_g_multiplies_the_operators_own_count_into_the_target() {
+        // `2dG` on a 5-line file deletes lines 1-2 (Neovim), not every
+        // line — the operator's own count and `G`'s combine into one
+        // absolute target line the same way every other counted motion's
+        // operator/motion counts multiply.
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd\ne");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        for c in "2dG".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "c\nd\ne");
+    }
+
+    #[test]
+    fn d2_capital_g_multiplies_the_motions_own_count_into_the_target() {
+        // `d2G` — the count typed on `G`'s own side combines the same way.
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd\ne");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        for c in "d2G".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "c\nd\ne");
+    }
+
+    #[test]
+    fn two_d_two_capital_g_multiplies_both_counts_together() {
+        // `2d2G` — both sides present multiplies to 4.
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd\ne");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        for c in "2d2G".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "e");
+    }
+
+    #[test]
+    fn two_dgg_multiplies_the_operators_own_count_into_the_target() {
+        // `2dgg` — the same combination rule through the `g`-prefixed
+        // `gg` motion.
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd\ne");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        for c in "2dgg".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "c\nd\ne");
+    }
+
+    #[test]
+    fn counted_capital_h_combines_operator_and_motion_counts() {
+        // `2dH` with a `3` typed between the operator and `H` multiplies
+        // to 6, the `count`th screen row from the top — `H`/`L` as an
+        // operator's own motion share `handle_operator_motion`'s already-
+        // combined `count`, the same as `j`/`k`. From line 0, that deletes
+        // rows 0 through 5 (row index `count - 1`), leaving `l6` first.
+        let lines: Vec<String> = (0..30).map(|i| format!("l{i}")).collect();
+        let mut buf = VecBuffer::from_text(&lines.join("\n"));
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        engine.pending_count = Some(3);
+        handle_operator_motion(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut reg,
+            Pending {
+                op: Op::Delete,
+                count: Some(2),
+                register: None,
+            },
+            Key::Char('H'),
+        );
+        assert_eq!(buf.line(0).unwrap(), "l6");
+    }
+
+    #[test]
+    fn counted_capital_l_combines_operator_and_motion_counts() {
+        // Viewport is 22 rows, so the bottom row starts at 21; count 4
+        // (2*2) pulls the target up to row 18. From line 0, that deletes
+        // rows 0 through 18, leaving `l19` first.
+        let lines: Vec<String> = (0..30).map(|i| format!("l{i}")).collect();
+        let mut buf = VecBuffer::from_text(&lines.join("\n"));
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        engine.pending_count = Some(2);
+        handle_operator_motion(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut reg,
+            Pending {
+                op: Op::Delete,
+                count: Some(2),
+                register: None,
+            },
+            Key::Char('L'),
+        );
+        assert_eq!(buf.line(0).unwrap(), "l19");
+    }
+
+    #[test]
+    fn counted_percent_jumps_to_that_percentage_instead_of_a_bracket_match() {
+        // `2d5%` — a count on `%` is Vim's own percentage jump, linewise,
+        // not the bracket match plain `%` does; the operator's own count
+        // and `%`'s multiply into the percentage (10%) the same as every
+        // other counted motion, landing on line index 2
+        // (`(10*30).div_ceil(100) - 1`).
+        let lines: Vec<String> = (0..30).map(|i| format!("l{i}")).collect();
+        let mut buf = VecBuffer::from_text(&lines.join("\n"));
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        engine.pending_count = Some(5);
+        handle_operator_motion(
+            &mut engine,
+            &mut buf,
+            &ctx,
+            &mut reg,
+            Pending {
+                op: Op::Delete,
+                count: Some(2),
+                register: None,
+            },
+            Key::Char('%'),
+        );
+        assert_eq!(buf.line(0).unwrap(), "l3");
+    }
+
+    // -------------------------------------------------------------
+    // A huge typed count must fail gracefully, not abort or hang.
+    // -------------------------------------------------------------
+
+    #[test]
+    fn put_refuses_a_count_that_would_blow_past_the_text_ceiling() {
+        // `yl99999999999p`-style: a huge typed count must not multiply the
+        // register's text into an allocation this process has no hope of
+        // satisfying — `put` reports back with a message instead of
+        // attempting it, and leaves the buffer untouched.
+        let mut buf = VecBuffer::from_text("a");
+        let mut reg = SpyStore::default();
+        let mut engine = VimEngine::new();
+        reg.set_register('"', "x".to_string(), false);
+        let huge = usize::MAX / 2;
+        let effects = put(
+            &mut engine,
+            &mut buf,
+            &mut reg,
+            huge,
+            None,
+            PutSide::After,
+            false,
+        );
+        assert_eq!(buf.text(), "a");
+        assert!(
+            matches!(effects.as_slice(), [Effect::Message(_)]),
+            "expected a single Message effect, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_twenty_digit_typed_count_completes_without_hanging_or_aborting() {
+        // The full key-driven pipeline: digit accumulation
+        // (`VimEngine::handle_key`'s own saturating accumulator), the
+        // operator/motion count combination above, and `put`'s own
+        // ceiling all have to cooperate for a 20-digit count to finish
+        // instead of panicking, aborting, or spinning forever.
+        let mut buf = VecBuffer::from_text("a");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        for c in "yl99999999999999999999p".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.line_count(), 1, "the huge paste must never have run");
     }
 }

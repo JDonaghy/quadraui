@@ -454,6 +454,7 @@ class ComboBox(TypedDict):
     id: WidgetId
     open: NotRequired[bool]  # Whether the filtered dropdown is currently shown.
     options: List[str]  # Fixed candidate list `ComboBox::filtered_indices` matches against.
+    padding_x: NotRequired[Optional[float]]  # Horizontal inset between the field's edge and its text, in surface-native units — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell, added inside the frame's own border column).
     text: NotRequired[str]  # Live edit buffer — what the field currently displays.
 
 class CommandCenter(TypedDict):
@@ -668,6 +669,9 @@ class DiffViewEvent(TypedDict):
     """What a `DiffView` reports. `scroll_offset` and `focused_pane` are the app's: it writes each back onto the descriptor."""
     Scrolled: NotRequired[_DiffViewEventScrolled]  # A wheel notch or PageUp/PageDown scrolled the view to `scroll_offset`, already clamped so the last line stays reachable.
     PaneFocused: NotRequired[_DiffViewEventPaneFocused]  # Tab or a click moved keyboard focus to `pane` (side-by-side mode).
+
+# A split divider's cell-grid line family.
+DividerValue = Literal['square', 'rounded', 'double', 'heavy']
 
 # Wire-shaped drag-gesture event `crate::engine::InteractionEngine::handle` dispatches through `crate::engine::EventSink::dispatch_drag_gesture`, a default method on that trait: it defaults to ignoring the event and reporting `quadraui::Reaction::Continue`, so every existing `crate::engine::EventSink` impl keeps compiling unchanged until a binding deliberately overrides it to thread this to its own callback. `modifiers` is always `GestureDrag::modifiers`'s own frozen snapshot — the arming `MouseDown` is the only point in a gesture's lifetime a backend reports modifier state, so a continuation or ending event carries whatever was held down at the start, never a later change; on TUI that is only ever what SGR mouse reporting carries (Shift/Alt/Ctrl, never `cmd`). Derives `Serialize` only, not `Deserialize`: this crate has no reverse (host -> engine) decode path for it.
 DragGestureWireEvent = Union[_DragGestureWireEventDragStarted, _DragGestureWireEventDragOver, _DragGestureWireEventDropped, _DragGestureWireEventDragCancelled]
@@ -930,7 +934,7 @@ HeaderHit = Union[Literal['Chevron', 'TitleArea'], _HeaderHitDict]
 HelpOverlayAction = Literal['Opened', 'Closed']
 
 # The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself.
-HitDetail = Union[_HitDetailSplitFirstPane, _HitDetailSplitSecondPane, _HitDetailSplitDivider, _HitDetailSplitTreeDivider, _HitDetailWidgetBody, _HitDetailScrollBody, _HitDetailScrollScrollbarTrackBefore, _HitDetailScrollScrollbarThumb, _HitDetailScrollScrollbarTrackAfter, _HitDetailRow, _HitDetailContainerBody]
+HitDetail = Union[_HitDetailSplitFirstPane, _HitDetailSplitSecondPane, _HitDetailSplitDivider, _HitDetailSplitTreeDivider, _HitDetailWidgetBody, _HitDetailWidgetPart, _HitDetailScrollBody, _HitDetailScrollScrollbarTrackBefore, _HitDetailScrollScrollbarThumb, _HitDetailScrollScrollbarTrackAfter, _HitDetailRow, _HitDetailContainerBody]
 
 # `Icon`'s two accepted wire shapes. `serde` tries an `#[serde(untagged)]` enum's variants in declaration order, so `Codicon` (the only shape with a `codicon` field) is listed first.
 Icon = Union[_Icon1, _Icon2]
@@ -1209,6 +1213,7 @@ LayoutSplitNode = TypedDict(
 """The sibling keys every node dict may carry."""
 
 class LayoutSplitPayload(TypedDict):
+    divider: NotRequired[Optional[DividerValue]]
     first: LayoutNode
     first_min: NotRequired[Optional[float]]
     id: str
@@ -1238,6 +1243,7 @@ class LayoutSplitTreePayload(TypedDict):
 class LayoutTabEntryNode(TypedDict):
     closable: NotRequired[Optional[bool]]
     content: LayoutNode
+    icon: NotRequired[Optional[Icon]]
     id: str
     is_dirty: NotRequired[Optional[bool]]
     is_preview: NotRequired[Optional[bool]]
@@ -1261,6 +1267,7 @@ LayoutTabsNode = TypedDict(
 
 class LayoutTabsPayload(TypedDict):
     active_accent: NotRequired[Optional[Color]]
+    chrome: NotRequired[Optional[TabChrome]]
     closable: NotRequired[Optional[bool]]
     compact: NotRequired[Optional[bool]]
     focused_index: NotRequired[Optional[int]]
@@ -1808,6 +1815,7 @@ class SplitTreeNode(TypedDict):
     split: NotRequired[SplitTreeSplitPayload]
 
 class SplitTreeSplitPayload(TypedDict):
+    divider: NotRequired[Optional[DividerValue]]
     first: SplitTreeNode
     orientation: OrientationValue
     ratio: float
@@ -2003,6 +2011,8 @@ class TabBarEvent(TypedDict):
     KeyPressed: NotRequired[_TabBarEventKeyPressed]  # A key was pressed with the tab bar focused and the primitive didn't consume it.
     FocusMoved: NotRequired[_TabBarEventFocusMoved]  # Left/Right moved the keyboard-focused tab to this new index.
     TabReordered: NotRequired[_TabBarEventTabReordered]  # A press-drag-release gesture moved tab `from_index` to `to_index` within this same bar.
+    ContextMenuRequested: NotRequired[_TabBarEventContextMenuRequested]  # A right press on a tab's body (not its close button) asks for its context menu — the same meaning `crate::ListViewEvent::ContextMenuRequested` carries for a list row.
+    TabMiddleClicked: NotRequired[_TabBarEventTabMiddleClicked]  # A tab's body was pressed with a button other than the primary and secondary ones — middle, `X1`/`X2` or a backend-specific button.
 
 class TabBarGlyphs(TypedDict):
     """Optional app-supplied override for the close and dirty (unsaved) marks a tab bar paints."""
@@ -2270,9 +2280,11 @@ class TreeTableControllerDescriptor(TypedDict):
     columns: NotRequired[List[Column]]
     expanded: NotRequired[List[str]]  # Nodes expanded whenever the app changes this set; between changes the user's own expand/collapse (chevron, Left/Right/Space) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
     folders_first: NotRequired[bool]  # Sort branches before leaves at every level when a header click sorts.
+    h_scroll: NotRequired[float]  # Horizontal scroll offset in surface-native units (pixels for GTK, cells for TUI), forwarded to the flattened `DataTable::h_scroll`.
     has_focus: NotRequired[bool]
     id: WidgetId
     items_window: NotRequired[Optional[ItemsWindow]]  # `nodes` is the loaded slice `[start, start + nodes.len())` of `total` real top-level nodes — see the module doc's *Row windowing* section.
+    min_total_width: NotRequired[Optional[float]]  # Minimum total width for all columns, forwarded to the flattened `DataTable::min_total_width`.
     nodes: NotRequired[List[TreeTableControllerNode]]
     scroll_offset: NotRequired[Optional[int]]  # The first visible row, whenever the app changes it; between changes the user's own scroll (wheel, scrollbar, a selection move into view) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
     selected_id: NotRequired[Optional[str]]
@@ -2288,6 +2300,7 @@ class TreeTableControllerNode(TypedDict):
     """One node in `TreeTableController`'s hierarchical model: an app-level row, not yet flattened into a `TreeTableNode`/`DataRow` pair."""
     cells: NotRequired[List[StyledText]]
     children: NotRequired[Optional[List[TreeTableControllerNode]]]
+    children_window: NotRequired[Optional[ItemsWindow]]  # `children` is only the loaded slice `[start, start + children.len())` of `total` real children — see the module doc's *Row windowing* section.
     has_children: NotRequired[bool]
     icon: NotRequired[Optional[Icon]]
     id: str
@@ -2298,6 +2311,7 @@ class TreeTableControllerWireEvent(TypedDict):
     RowActivated: NotRequired[_TreeTableControllerWireEventRowActivated]  # Enter pressed, or a row/chevron double-clicked.
     ToggleExpand: NotRequired[_TreeTableControllerWireEventToggleExpand]  # A branch node's expand state flipped; its children were already loaded (or this collapses).
     ChildrenRequested: NotRequired[_TreeTableControllerWireEventChildrenRequested]  # A lazy branch (`has_children` with no `children`) was expanded for the first time.
+    ChildrenWindowRequested: NotRequired[_TreeTableControllerWireEventChildrenWindowRequested]  # A windowed branch's loaded children (`children_window` set on the node named `id`) don't cover the rows the scroll position around it needs.
     SortChanged: NotRequired[_TreeTableControllerWireEventSortChanged]  # A header click sorted every loaded level's children by `col`'s cell text.
     ContextMenuRequested: NotRequired[_TreeTableControllerWireEventContextMenuRequested]  # The user asked for `id`'s context menu (right-click); `position` is where, in the coordinates the table was laid out in.
     HeaderContextMenuRequested: NotRequired[_TreeTableControllerWireEventHeaderContextMenuRequested]  # The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer.
@@ -3026,6 +3040,11 @@ class _HitDetailWidgetBody(TypedDict):
     """Landed on a `crate::layout::LeafDescriptor::Widget`'s whole painted area. Carries no sub-region detail: the widget resolves its own sub-regions in `DynWidget::handle`, which `crate::engine::InteractionEngine::handle` routes the event to."""
     kind: Literal['widget_body']
 
+class _HitDetailWidgetPart(TypedDict):
+    """The pointer is over the item sub-part `part` of a `crate::layout::LeafDescriptor::Widget` — a toolbar button's own id, say, as the widget's `quadraui::interactive::Interactive::sub_region_id` names it. Reported only on the synthesized `MouseEntered`/`MouseLeft` hover pair, so moving from one item to the next within the same widget is a hover change; clicks still carry `Self::WidgetBody`. A point on the widget that is over no named item stays `Self::WidgetBody`."""
+    kind: Literal['widget_part']
+    part: WidgetId
+
 class _Icon1(TypedDict):
     codicon: str
     color: NotRequired[Optional[Color]]
@@ -3295,6 +3314,10 @@ class _StatusBarEventSegmentClicked(TypedDict):
 class _TabBarEventButtonClicked(TypedDict):
     id: WidgetId
 
+class _TabBarEventContextMenuRequested(TypedDict):
+    index: int
+    position: Point
+
 class _TabBarEventFocusMoved(TypedDict):
     index: int
 
@@ -3306,6 +3329,9 @@ class _TabBarEventTabActivated(TypedDict):
     index: int
 
 class _TabBarEventTabClosed(TypedDict):
+    index: int
+
+class _TabBarEventTabMiddleClicked(TypedDict):
     index: int
 
 class _TabBarEventTabReordered(TypedDict):
@@ -3541,6 +3567,11 @@ class _TreeEventSelectionSet(TypedDict):
 class _TreeTableControllerWireEventChildrenRequested(TypedDict):
     id: str
 
+class _TreeTableControllerWireEventChildrenWindowRequested(TypedDict):
+    count: int
+    id: str
+    start: int
+
 class _TreeTableControllerWireEventColumnResized(TypedDict):
     col: int
     overrides: List[Optional[float]]
@@ -3687,6 +3718,7 @@ class _UiEventDict(TypedDict):
     ContextMenuItemActivated: NotRequired[WidgetId]  # A right-click context menu — native (via `Backend::show_context_menu`) or in-window painted (via `crate::compose::ContextMenuController`) — had one of its items activated.
     MessageDialogResolved: NotRequired[WidgetId]  # An in-canvas message/alert/confirm `crate::Dialog` opened via `crate::compose::MessageDialog` was resolved — the user activated one of its buttons by click, Enter, or Escape resolving to the cancel/default button.
     ToastActionClicked: NotRequired[WidgetId]  # An action button on an in-canvas `crate::Toast` (painted via a binding's `show_toast`-style surface, on the same anchored-overlay slot `MessageDialogResolved` uses) was clicked.
+    ToastDismissed: NotRequired[WidgetId]  # An in-canvas `crate::Toast`'s dismiss `×` affordance was clicked, closing it.
     CompletionItemActivated: NotRequired[Tuple[WidgetId, int]]  # An item in an in-canvas `crate::Completions` popup was activated by a click or Enter.
     RichTextLinkClicked: NotRequired[Tuple[WidgetId, str]]  # A clickable link inside an in-canvas `crate::RichTextPopup` was clicked.
     TrayClicked: NotRequired[_UiEventTrayClicked]  # The user clicked the app's tray/status-bar icon (`crate::backend::TrayService::set_icon`) with no menu currently intercepting the click.

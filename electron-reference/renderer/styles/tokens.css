@@ -1,0 +1,82 @@
+/*
+ * Design tokens, blended from two real sources:
+ *  - Color values: VS Code's actual `dark_modern.json` default theme
+ *    (the chrome palette most developers already recognize).
+ *  - Spacing / radius / type scale: the real Beekeeper Studio source
+ *    (`_variables.scss`) — a dense SQL-client layout, not VS Code's
+ *    own looser code-editing spacing.
+ */
+
+:root {
+  /* ---- Color: VS Code dark_modern.json ---- */
+  --color-editor-bg: #1f1f1f;
+  --color-chrome-bg: #181818; /* sideBar / activityBar / statusBar / panel / titleBar / tab.inactive */
+  --color-raised-bg: #1f1f1f; /* tab.active / menu / dropdown-list / editorWidget */
+  --color-accent: #0078d4; /* focusBorder / button.background / badge / progressBar / tab active border */
+  --color-accent-hover: #026ec1;
+  --color-input-bg: #313131;
+  --color-input-border: #3c3c3c;
+  --color-widget-border: #3c3c3c;
+  --color-fg: #cccccc;
+  --color-fg-muted: #9d9d9d;
+  --color-activitybar-fg: #d7d7d7;
+  --color-activitybar-fg-inactive: #868686;
+  --color-seam: #2b2b2b;
+  --color-badge-bg: #616161;
+  --color-success: #2ea043;
+  --color-danger: #f85149;
+  --color-warning: #9e6a03;
+  --color-link: #4daafc;
+
+  /* ---- Elevated surfaces (derived, not from a token list, for depth) ---- */
+  --color-overlay-bg: #242424;
+  --color-hover-bg: rgba(255, 255, 255, 0.06);
+  --color-active-bg: rgba(255, 255, 255, 0.09);
+  --color-selection-bg: rgba(0, 120, 212, 0.28);
+  --color-selection-bg-soft: rgba(0, 120, 212, 0.14);
+  --color-scrollbar: rgba(255, 255, 255, 0.16);
+  --color-scrollbar-hover: rgba(255, 255, 255, 0.28);
+  --color-backdrop: rgba(10, 10, 10, 0.55);
+
+  /* ---- Type: Beekeeper Studio font stacks + scale ---- */
+  --font-ui: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu,
+    Cantarell, "Fira Sans", "Droid Sans", "Helvetica Neue", Arial, sans-serif;
+  /* Bundled (not just referenced by name) so the SQL editor and table cells
+     render identically regardless of the host OS's own default monospace
+     font — the system stack stays as a fallback only. */
+  --font-mono: "JetBrains Mono", ui-monospace, Menlo, Monaco, "Cascadia Mono", "Segoe UI Mono",
+    "Roboto Mono", Oxygen Mono, "Ubuntu Mono", "Source Code Pro", "Fira Mono", "Droid Sans Mono",
+    Consolas, "Courier New", monospace;
+  --font-size-base: 0.875rem; /* ~14px */
+  --font-size-control: 0.831rem; /* ~13.3px */
+  --font-size-small: 0.75rem;
+
+  /* ---- Spacing / radius: Beekeeper Studio scale ---- */
+  --radius-lg: 8px;
+  --radius-sm: 6px;
+  --radius-input: 4px;
+  --gutter-w: 0.8rem;
+  --gutter-h: 0.4rem;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+
+  /* ---- Chrome metrics ---- */
+  --height-input: 26px;
+  --height-tab: 2.4rem;
+  --height-statusbar: 2.6rem;
+  --height-toolbar: 2.6rem;
+  --height-titlebar: 2.4rem;
+  --width-activitybar: 48px;
+  --width-sidebar: 260px;
+  --width-sidebar-min: 180px;
+  --width-sidebar-max: 90%;
+  --width-ai-panel: 320px;
+
+  /* ---- Motion ---- */
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --duration-fast: 100ms;
+  --duration-base: 150ms;
+}

@@ -1288,6 +1288,14 @@ impl RenderCtx {
     /// `{"r":.., "g":.., "b":.., "a":..}` object, or `null` if `name` isn't
     /// a real field. A snapshot, like [`Self::cell_grid`] -- reads the same
     /// value all frame no matter how many times it's called.
+    ///
+    /// This is how a descriptor whose colour fields are literal `Color`
+    /// values -- e.g. [`quadraui::StatusBarSegment`]'s `fg`/`bg` -- follows
+    /// the active theme from JS: resolve the field it wants (say
+    /// `themeToken("foreground")`) into that `{r,g,b,a}` object and assign
+    /// it straight to `fg`/`bg` inside the `view`/`statusBarView` callback
+    /// that builds the bar, which reruns every frame with a fresh
+    /// `RenderCtx`.
     #[napi(js_name = "themeToken")]
     pub fn theme_token(&self, name: String) -> Option<serde_json::Value> {
         quadraui_binding_core::theme_token(&self.theme, &name)
@@ -3931,7 +3939,12 @@ impl QuiApp {
     /// the generic feature list, since GTK is Linux's only native backend
     /// -- this is the error a `@quadraui/node-linux-x64-gnu` install
     /// raises once `js/index.ts`'s loader has fallen back to its GTK-free
-    /// addon. On the `gtk` feature,
+    /// addon. On `target_os = "macos"`/`"windows"` the message instead
+    /// names that platform's own `macos`/`win` feature and the
+    /// `build:native` npm script that passes it -- `npm run build`'s
+    /// default build carries none of the three, so this is the arm a
+    /// plain from-source build on either platform hits even though a
+    /// real window is one rebuild away. On the `gtk` feature,
     /// raises `NoDisplayError` if no display is reachable (no
     /// `DISPLAY`/`WAYLAND_DISPLAY`) or `InvalidAppIdError` if `appId` is
     /// given and is not a valid `GApplication` id -- both checked before
@@ -4188,9 +4201,44 @@ impl QuiApp {
                 ))
             }
 
+            // `npm run build`'s default `napi build --platform --release`
+            // carries no native feature on any platform (see `Cargo.toml`'s
+            // own comment on why none of `gtk`/`macos`/`win` is a Cargo
+            // `default` feature) -- a plain from-source build on macOS or
+            // Windows lands here even though this host could open a real
+            // window. The message names the exact feature and the
+            // `build:native` script (`package.json`) that passes it, so
+            // fixing this is one command rather than a guess at which of
+            // the three features applies.
             #[cfg(all(
                 not(any(feature = "gtk", feature = "macos", feature = "win")),
-                not(target_os = "linux")
+                target_os = "macos"
+            ))]
+            {
+                let _ = (&app, &title, &app_id, &icon_name, single_instance, &initial_size);
+                Err(no_native_backend_error(
+                    "startNative needs this binary built with the macos feature -- run `npm \
+                     run build:native` (or `napi build --platform --release --features \
+                     macos`), or use startTui() instead",
+                ))
+            }
+
+            #[cfg(all(
+                not(any(feature = "gtk", feature = "macos", feature = "win")),
+                target_os = "windows"
+            ))]
+            {
+                let _ = (&app, &title, &app_id, &icon_name, single_instance, &initial_size);
+                Err(no_native_backend_error(
+                    "startNative needs this binary built with the win feature -- run `npm run \
+                     build:native` (or `napi build --platform --release --features win`), or \
+                     use startTui() instead",
+                ))
+            }
+
+            #[cfg(all(
+                not(any(feature = "gtk", feature = "macos", feature = "win")),
+                not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
             ))]
             {
                 let _ = (&app, &title, &app_id, &icon_name, single_instance, &initial_size);

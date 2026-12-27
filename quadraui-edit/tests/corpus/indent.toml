@@ -1,0 +1,445 @@
+# Indentation and vertical-motion fixtures: `Tab` at a cursor (spaces up to
+# the next `editor.indentSize` stop, or a `\t`), `Tab` over lines (VS Code's
+# `ShiftCommand`, shared with `Ctrl+]`), `Shift+Tab`, `Enter`'s
+# auto-indent (the current line's indentation, plus a level after an
+# opening bracket and a three-line split between a bracket pair), and the
+# sticky goal column `Up`/`Down`/`PageUp`/`PageDown` keep per cursor. These
+# commands aren't in vimcode's catalogue; each expectation is worked
+# through VS Code's `TypeOperations.tab`/`_enter` and `ShiftCommand`, with
+# no language-specific `onEnterRules` (the bracket pairs every built-in
+# language configuration shares).
+
+
+[[case]]
+label = "indent:tab inserts spaces up to the next indentSize stop"
+lines = ["ab"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<Tab>"
+
+[case.expect]
+lines = ["a   b"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+
+[[case]]
+label = "indent:tab at a stop inserts a whole indent"
+lines = ["ab"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+keys = "<Tab>"
+
+[case.expect]
+lines = ["    ab"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+
+[[case]]
+label = "indent:tab inserts a tab character when editor.insertSpaces is false"
+setup = "editor.insertSpaces=false"
+lines = ["ab"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<Tab>"
+
+[case.expect]
+lines = ["a\tb"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+
+[[case]]
+# `\t` spans visual columns 0-3, so column 2 (after `a`) is visual
+# column 5: three spaces reach the stop at 8.
+label = "indent:tab measures the stop from the visual column after a tab"
+setup = "editor.tabSize=4"
+lines = ["\tab"]
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+keys = "<Tab>"
+
+[case.expect]
+lines = ["\ta   b"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } }]
+
+[[case]]
+label = "indent:tab honours a custom indentSize"
+setup = "editor.indentSize=2"
+lines = ["abc"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<Tab>"
+
+[case.expect]
+lines = ["a bc"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+
+[[case]]
+label = "indent:tab replaces a selection within one line"
+lines = ["abcd"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 3 } }]
+keys = "<Tab>"
+
+[case.expect]
+lines = ["a   d"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+
+[[case]]
+label = "indent:tab with a cursor on each of two lines inserts to each one's own stop"
+lines = ["ab", "abcde"]
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+  { anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } },
+]
+keys = "<Tab>"
+
+[case.expect]
+lines = ["a   b", "ab  cde"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
+  { anchor = { line = 1, col = 4 }, head = { line = 1, col = 4 } },
+]
+
+[[case]]
+label = "indent:tab with two cursors on one line pads each to its own stop"
+lines = ["abcdef"]
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+  { anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } },
+]
+keys = "<Tab>"
+
+[case.expect]
+lines = ["a   bc def"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
+  { anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } },
+]
+
+[[case]]
+# VS Code's `ShiftCommand`: an empty line inside a multi-line block stays
+# empty, and a selection starting at its line's indentation keeps that start.
+label = "indent:tab over a multi-line selection indents the block and skips its empty line"
+lines = ["fn f() {", "x", "", "y", "}"]
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 3, col = 1 } }]
+keys = "<Tab>"
+
+[case.expect]
+lines = ["fn f() {", "    x", "", "    y", "}"]
+mode = "select"
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 3, col = 5 } }]
+
+[[case]]
+label = "indent:tab twice indents the block twice without the selection creeping right"
+lines = ["x", "y"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 1 } }]
+keys = "<Tab><Tab>"
+
+[case.expect]
+lines = ["        x", "        y"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 9 } }]
+
+[[case]]
+label = "indent:tab over a whole single line indents it"
+lines = ["abc"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 3 } }]
+keys = "<Tab>"
+
+[case.expect]
+lines = ["    abc"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 7 } }]
+
+[[case]]
+label = "indent:tab brings an off-grid indent to the next stop"
+lines = ["  a", "b"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 1 } }]
+keys = "<Tab>"
+
+[case.expect]
+lines = ["    a", "    b"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 5 } }]
+
+[[case]]
+label = "indent:tab with two multi-line selections indents both blocks"
+lines = ["a", "b", "c", "d"]
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 1, col = 1 } },
+  { anchor = { line = 2, col = 0 }, head = { line = 3, col = 1 } },
+]
+keys = "<Tab>"
+
+[case.expect]
+lines = ["    a", "    b", "    c", "    d"]
+mode = "select"
+selections = [
+  { anchor = { line = 0, col = 0 }, head = { line = 1, col = 5 } },
+  { anchor = { line = 2, col = 0 }, head = { line = 3, col = 5 } },
+]
+
+[[case]]
+label = "indent:tab with insertSpaces false indents a block with tabs"
+setup = "editor.insertSpaces=false"
+lines = ["a", "b"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 1 } }]
+keys = "<Tab>"
+
+[case.expect]
+lines = ["\ta", "\tb"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 2 } }]
+
+[[case]]
+label = "indent:shift+tab outdents the cursor's line"
+lines = ["    abc"]
+selections = [{ anchor = { line = 0, col = 6 }, head = { line = 0, col = 6 } }]
+keys = "<S-Tab>"
+
+[case.expect]
+lines = ["abc"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+
+[[case]]
+label = "indent:shift+tab outdents every cursor's line"
+lines = ["    a", "\tb", "c"]
+selections = [
+  { anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } },
+  { anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } },
+  { anchor = { line = 2, col = 1 }, head = { line = 2, col = 1 } },
+]
+keys = "<S-Tab>"
+
+[case.expect]
+lines = ["a", "b", "c"]
+mode = "insert"
+selections = [
+  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
+  { anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } },
+  { anchor = { line = 2, col = 1 }, head = { line = 2, col = 1 } },
+]
+
+[[case]]
+label = "indent:shift+tab outdents a block selection one level"
+lines = ["    a", "        b"]
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 1, col = 9 } }]
+keys = "<S-Tab>"
+
+[case.expect]
+lines = ["a", "    b"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 5 } }]
+
+[[case]]
+label = "indent:tab then shift+tab round-trips a block"
+lines = ["a", "", "b"]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 2, col = 1 } }]
+keys = "<Tab><S-Tab>"
+
+[case.expect]
+lines = ["a", "", "b"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 2, col = 1 } }]
+
+[[case]]
+label = "indent:enter keeps the current line's indentation"
+lines = ["    foo"]
+selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
+keys = "<Enter>"
+
+[case.expect]
+lines = ["    foo", "    "]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 4 }, head = { line = 1, col = 4 } }]
+
+[[case]]
+label = "indent:enter inside the indentation copies only what is before the cursor"
+lines = ["    foo"]
+selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+keys = "<Enter>"
+
+[case.expect]
+lines = ["  ", "    foo"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } }]
+
+[[case]]
+label = "indent:enter after an opening brace adds a level"
+lines = ["if x {"]
+selections = [{ anchor = { line = 0, col = 6 }, head = { line = 0, col = 6 } }]
+keys = "<Enter>"
+
+[case.expect]
+lines = ["if x {", "    "]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 4 }, head = { line = 1, col = 4 } }]
+
+[[case]]
+label = "indent:enter after an opening paren with trailing space adds a level"
+lines = ["    call( "]
+selections = [{ anchor = { line = 0, col = 10 }, head = { line = 0, col = 10 } }]
+keys = "<Enter>"
+
+[case.expect]
+lines = ["    call( ", "        "]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 8 }, head = { line = 1, col = 8 } }]
+
+[[case]]
+label = "indent:enter between a bracket pair puts the closer on its own line"
+lines = ["{}"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<Enter>"
+
+[case.expect]
+lines = ["{", "    ", "}"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 4 }, head = { line = 1, col = 4 } }]
+
+[[case]]
+label = "indent:enter between an indented bracket pair keeps the closer at the outer indent"
+lines = ["  ()"]
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
+keys = "<Enter>"
+
+[case.expect]
+lines = ["  (", "    ", "  )"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 4 }, head = { line = 1, col = 4 } }]
+
+[[case]]
+label = "indent:enter after a brace indents with a tab when insertSpaces is false"
+setup = "editor.insertSpaces=false"
+lines = ["\tif {"]
+selections = [{ anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } }]
+keys = "<Enter>"
+
+[case.expect]
+lines = ["\tif {", "\t\t"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } }]
+
+[[case]]
+label = "indent:enter with two cursors indents each new line from its own line"
+lines = ["  a", "    {"]
+selections = [
+  { anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } },
+  { anchor = { line = 1, col = 5 }, head = { line = 1, col = 5 } },
+]
+keys = "<Enter>"
+
+[case.expect]
+lines = ["  a", "  ", "    {", "        "]
+mode = "insert"
+selections = [
+  { anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } },
+  { anchor = { line = 3, col = 8 }, head = { line = 3, col = 8 } },
+]
+
+[[case]]
+label = "indent:enter replaces a selection and keeps the indentation"
+lines = ["  abc"]
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 4 } }]
+keys = "<Enter>"
+
+[case.expect]
+lines = ["  a", "  c"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 2 }, head = { line = 1, col = 2 } }]
+
+[[case]]
+label = "indent:down twice through a blank line keeps the goal column"
+lines = ["abcdefghij", "", "abcdefghij"]
+selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
+keys = "<Down><Down>"
+
+[case.expect]
+lines = ["abcdefghij", "", "abcdefghij"]
+mode = "insert"
+selections = [{ anchor = { line = 2, col = 8 }, head = { line = 2, col = 8 } }]
+
+[[case]]
+label = "indent:up twice through a short line keeps the goal column"
+lines = ["abcdefghij", "ab", "abcdefghij"]
+selections = [{ anchor = { line = 2, col = 8 }, head = { line = 2, col = 8 } }]
+keys = "<Up><Up>"
+
+[case.expect]
+lines = ["abcdefghij", "ab", "abcdefghij"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
+
+[[case]]
+label = "indent:a horizontal move resets the goal column"
+lines = ["abcdefghij", "", "abcdefghij"]
+selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } }]
+keys = "<Down><Down><Left><Up><Up>"
+
+[case.expect]
+lines = ["abcdefghij", "", "abcdefghij"]
+mode = "insert"
+selections = [{ anchor = { line = 0, col = 7 }, head = { line = 0, col = 7 } }]
+
+[[case]]
+label = "indent:typing resets the goal column"
+lines = ["abcdefgh", "ab", "abcdefgh"]
+selections = [{ anchor = { line = 0, col = 6 }, head = { line = 0, col = 6 } }]
+keys = "<Down>x<Down>"
+
+[case.expect]
+lines = ["abcdefgh", "abx", "abcdefgh"]
+mode = "insert"
+selections = [{ anchor = { line = 2, col = 3 }, head = { line = 2, col = 3 } }]
+
+[[case]]
+label = "indent:each cursor keeps its own goal column"
+lines = ["abcdefghij", "x", "abcdefghij"]
+selections = [
+  { anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } },
+  { anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } },
+]
+keys = "<Down><Down>"
+
+[case.expect]
+lines = ["abcdefghij", "x", "abcdefghij"]
+mode = "insert"
+selections = [
+  { anchor = { line = 2, col = 3 }, head = { line = 2, col = 3 } },
+  { anchor = { line = 2, col = 8 }, head = { line = 2, col = 8 } },
+]
+
+[[case]]
+label = "indent:shift+down through a blank line keeps the goal column"
+lines = ["abcdef", "", "abcdef"]
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]
+keys = "<S-Down><S-Down>"
+
+[case.expect]
+lines = ["abcdef", "", "abcdef"]
+mode = "select"
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 2, col = 4 } }]
+
+[[case]]
+label = "indent:the goal column is visual across a tab"
+setup = "editor.tabSize=4"
+lines = ["\tab", "abcdefg"]
+selections = [{ anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } }]
+keys = "<Down>"
+
+[case.expect]
+lines = ["\tab", "abcdefg"]
+mode = "insert"
+selections = [{ anchor = { line = 1, col = 4 }, head = { line = 1, col = 4 } }]
+
+[[case]]
+label = "indent:pagedown through a blank line keeps the goal column"
+setup = "editor.viewportRows=2"
+lines = ["abcdef", "x", "", "abcdef", "abcdef"]
+selections = [{ anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } }]
+keys = "<PageDown><PageDown>"
+
+[case.expect]
+lines = ["abcdef", "x", "", "abcdef", "abcdef"]
+mode = "insert"
+selections = [{ anchor = { line = 4, col = 5 }, head = { line = 4, col = 5 } }]

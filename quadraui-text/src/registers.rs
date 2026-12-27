@@ -46,6 +46,32 @@ pub trait RegisterStore {
     }
 }
 
+/// Forwards to `T`, so a `&mut dyn RegisterStore` trait object (the shape
+/// an object-safe caller — a `Box<dyn Trait>` host's own adapter, say —
+/// is stuck holding) can still be handed to a generic `fn foo<R:
+/// RegisterStore>(reg: &mut R, ...)`: pass `&mut store` (a `&mut &mut dyn
+/// RegisterStore`, which is `Sized` since the outer reference is, even
+/// though the `dyn RegisterStore` it points to isn't) and `R` resolves to
+/// `&mut dyn RegisterStore` through this impl instead of to the unsized
+/// `dyn RegisterStore` itself.
+impl<T: RegisterStore + ?Sized> RegisterStore for &mut T {
+    fn get_register(&self, name: char) -> Option<(String, bool)> {
+        (**self).get_register(name)
+    }
+
+    fn set_register(&mut self, name: char, text: String, linewise: bool) {
+        (**self).set_register(name, text, linewise);
+    }
+
+    fn set_register_blockwise(&mut self, name: char, text: String) {
+        (**self).set_register_blockwise(name, text);
+    }
+
+    fn is_register_blockwise(&self, name: char) -> bool {
+        (**self).is_register_blockwise(name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

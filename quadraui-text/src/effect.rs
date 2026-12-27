@@ -6,6 +6,7 @@
 //! the engine testable with no host at all: a test just inspects the
 //! returned `Vec<Effect>`.
 
+use crate::key::{Key, Modifiers};
 use crate::pos::Pos;
 
 /// `#[non_exhaustive]`: an engine-specific effect is a new variant on this
@@ -54,6 +55,49 @@ pub enum Effect {
     /// jumplist (`Ctrl-O`/`Ctrl-I`), both of which can name a position in a
     /// file other than the one currently open.
     Jump { file: Option<String>, pos: Pos },
+    /// A `:`-command line an engine's own text-collecting prompt (vim's
+    /// `:`, say) gathered and submitted, verbatim and with no leading
+    /// colon, for a host with its own ex layer to parse and run. Distinct
+    /// from [`Effect::HostCommand`], which an engine emits for a *bare*
+    /// key chord it has no grammar of its own for (vim's `gd`/`gr`/
+    /// `Ctrl-W`/`g@`): a host that treats both the same can't tell
+    /// `:gd<CR>` (this crate's `:s`, `:g`, `:set`, … ex syntax, none of
+    /// which this crate parses) apart from a bare `gd` keypress (always a
+    /// single verb, never ex syntax) — `:gd` runs an ex command happening
+    /// to be named `gd`, while bare `gd` is one keychord.
+    ExCommand(String),
+}
+
+/// Whether one key (or, mid-chord, the key sequence ending in it) a host
+/// handed an engine was dispatched to a complete command, is still
+/// waiting for more keys to complete one, or matches no binding in that
+/// engine's own grammar at all — the fallback path a host needs to run
+/// its own bindings (a leader key, a Lua mapping, a command this engine
+/// doesn't implement) for exactly the keys this engine declined, instead
+/// of guessing from an empty `Vec<Effect>`, which a recognised no-op
+/// command (Vim's `j` at the buffer's last line) returns too.
+///
+/// `#[non_exhaustive]`: an engine-specific refinement is a new variant
+/// here, not a second outcome-like enum elsewhere.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum KeyOutcome {
+    /// A complete command ran — whether or not it changed the buffer
+    /// (Vim's `j` at the buffer's last line is still "consumed": it's a
+    /// real binding that simply had nothing further to do).
+    Consumed,
+    /// Still mid-chord: this key (plus whatever preceded it, Vim's `d`
+    /// waiting for its motion or `g` waiting for its own next key) didn't
+    /// yet resolve to a complete command, and the engine expects more
+    /// keys before it does.
+    Pending,
+    /// No binding in this engine's grammar matches the full key sequence
+    /// typed since the last [`Self::Consumed`]/[`Self::Unhandled`]
+    /// result, given in the order they were typed — a host runs its own
+    /// binding for exactly this sequence (`zo`, `gt`, `K`, `ZZ`, `gx`,
+    /// `]c`, a leader key, a Lua mapping, …) instead of guessing from an
+    /// empty effect list.
+    Unhandled(Vec<(Key, Modifiers)>),
 }
 
 #[cfg(test)]
@@ -122,6 +166,48 @@ mod tests {
         match effect {
             Effect::Jump { file, .. } => assert_eq!(file, Some("other.rs".to_string())),
             _ => panic!("expected Jump"),
+        }
+    }
+
+    #[test]
+    fn ex_command_differs_from_host_command_of_the_same_name() {
+        // `:gd<CR>` and a bare `gd` keychord name the same text but must
+        // not compare equal — a host matching on the effect's own variant
+        // (not just its payload) is how it tells them apart.
+        let ex = Effect::ExCommand("gd".to_string());
+        let host = Effect::HostCommand("gd".to_string(), Vec::new());
+        assert_ne!(ex, host);
+        match ex {
+            Effect::ExCommand(line) => assert_eq!(line, "gd"),
+            _ => panic!("expected ExCommand"),
+        }
+    }
+
+    #[test]
+    fn key_outcomes_compare_by_value() {
+        assert_eq!(KeyOutcome::Consumed, KeyOutcome::Consumed);
+        assert_eq!(KeyOutcome::Pending, KeyOutcome::Pending);
+        assert_ne!(KeyOutcome::Consumed, KeyOutcome::Pending);
+        let seq = vec![(Key::Char('g'), Modifiers::default())];
+        assert_eq!(
+            KeyOutcome::Unhandled(seq.clone()),
+            KeyOutcome::Unhandled(seq)
+        );
+        assert_ne!(
+            KeyOutcome::Unhandled(vec![(Key::Char('g'), Modifiers::default())]),
+            KeyOutcome::Unhandled(vec![(Key::Char('z'), Modifiers::default())])
+        );
+    }
+
+    #[test]
+    fn unhandled_carries_the_whole_key_sequence_in_order() {
+        let seq = vec![
+            (Key::Char('g'), Modifiers::default()),
+            (Key::Char('t'), Modifiers::default()),
+        ];
+        match KeyOutcome::Unhandled(seq.clone()) {
+            KeyOutcome::Unhandled(keys) => assert_eq!(keys, seq),
+            _ => panic!("expected Unhandled"),
         }
     }
 }

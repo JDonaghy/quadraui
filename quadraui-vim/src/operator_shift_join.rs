@@ -220,8 +220,8 @@ pub(crate) fn host_indent(start_line: usize, end_line: usize) -> Vec<Effect> {
 /// `J` with `count`: joins `count` lines (so plain `J`, `count == 1`,
 /// joins 2) starting at the cursor, collapsing each pair's newline (plus
 /// the next line's leading whitespace) into one space — none at all when
-/// the next line is blank or starts with `)`/`]`/`}`, or the current line
-/// already ends in whitespace; two when `'joinspaces'` is set and the
+/// the next line is blank or starts with `)`, or the current line is empty
+/// or already ends in whitespace; two when `'joinspaces'` is set and the
 /// current line ends in `.`/`!`/`?`. A `count` reaching past the buffer's
 /// last line just joins however many lines remain, it does not abort.
 pub(crate) fn join_lines<B: TextBuffer>(
@@ -251,8 +251,13 @@ pub(crate) fn join_lines<B: TextBuffer>(
         let next_non_ws = next_line.chars().nth(leading_ws);
         let last_char = buf.line(start_line).and_then(|l| l.chars().last());
         let ends_with_ws = last_char.is_some_and(motion::is_white);
-        let should_add_space = !matches!(next_non_ws, None | Some(')') | Some(']') | Some('}'));
-        let insert_space = should_add_space && !ends_with_ws;
+        // `:h J`: a space is skipped when the next line is blank, or
+        // starts with `)` — `]`/`}` are ordinary characters here and do
+        // get the usual space. The current line contributes nothing to
+        // join on (blank, or trimmed to nothing by `ends_with_ws` above)
+        // also takes no space, so it doesn't open with a stray one.
+        let should_add_space = !matches!(next_non_ws, None | Some(')'));
+        let insert_space = should_add_space && !ends_with_ws && cur_len > 0;
         let sentence_end = matches!(last_char, Some('.') | Some('!') | Some('?'));
         let space = if insert_space && ctx.joinspaces && sentence_end {
             "  "
@@ -385,6 +390,25 @@ mod tests {
         let mut engine = VimEngine::new();
         join_lines(&mut engine, &mut buf, &ctx, 1);
         assert_eq!(buf.text(), "foo)bar");
+    }
+
+    #[test]
+    fn join_onto_a_closing_brace_still_adds_a_space() {
+        // Only `)` suppresses the usual space (`:h J`); `}`/`]` don't.
+        let mut buf = VecBuffer::from_text("foo\n}");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        join_lines(&mut engine, &mut buf, &ctx, 1);
+        assert_eq!(buf.text(), "foo }");
+    }
+
+    #[test]
+    fn join_from_a_blank_line_adds_no_leading_space() {
+        let mut buf = VecBuffer::from_text("\nfoo");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        join_lines(&mut engine, &mut buf, &ctx, 1);
+        assert_eq!(buf.text(), "foo");
     }
 
     #[test]

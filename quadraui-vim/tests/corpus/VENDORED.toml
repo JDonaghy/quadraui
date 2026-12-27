@@ -1,0 +1,35 @@
+# Drift-check manifest for the vendored corpus, checked by
+# `tests/conformance.rs`'s `drift::vendored_corpus_matches_manifest`
+# (always run) and `drift::vendored_corpus_is_not_behind_vimcode`
+# (`#[ignore]`d — needs network) — see corpus/README.md "Regenerating".
+#
+# `cases` is the file's `[[case]]` count; `fnv1a64` is the 64-bit FNV-1a
+# hash (`drift::fnv1a64`) of the file's exact bytes, hex-encoded. Both are
+# recomputed by the manifest-regeneration step below every time the
+# vendored files change — never hand-edited independently of them.
+
+vimcode_commit = "d214f609f271aa6e250c88a214fca887333d9c3d"
+
+[files]
+"abbrev.toml" = { cases = 10, fnv1a64 = "fbe1fdf160620652" }
+"bool_opt.toml" = { cases = 10, fnv1a64 = "0ef19a592c56eb04" }
+"dot.toml" = { cases = 65, fnv1a64 = "6f33024a6f2180fb" }
+"ex.toml" = { cases = 269, fnv1a64 = "47c4351235ec6e20" }
+"fold.toml" = { cases = 56, fnv1a64 = "e77f09d63bdf1663" }
+"ins.toml" = { cases = 103, fnv1a64 = "7e7df90f8129fd85" }
+"mac.toml" = { cases = 23, fnv1a64 = "b59b3d73f170514e" }
+"map.toml" = { cases = 8, fnv1a64 = "3432e349dd98cb55" }
+"mark.toml" = { cases = 56, fnv1a64 = "eb6c83d43e3496a5" }
+"misc.toml" = { cases = 103, fnv1a64 = "bff29ac109e928ea" }
+"num.toml" = { cases = 54, fnv1a64 = "1d9c874aa39f8a3f" }
+"nvim.toml" = { cases = 183, fnv1a64 = "31a783015e1c9910" }
+"op.toml" = { cases = 267, fnv1a64 = "8c914b53ffa1c10e" }
+"opt.toml" = { cases = 7, fnv1a64 = "4b6528805298baf2" }
+"reg.toml" = { cases = 44, fnv1a64 = "10dc39f0e0c79f4e" }
+"scroll.toml" = { cases = 81, fnv1a64 = "544808d4a8eaec8a" }
+"search.toml" = { cases = 85, fnv1a64 = "75072667316db6af" }
+"to.toml" = { cases = 122, fnv1a64 = "1ff119c592ef94ff" }
+"undo.toml" = { cases = 44, fnv1a64 = "6e4a808484d6ea9a" }
+"vb.toml" = { cases = 54, fnv1a64 = "0333a7f5a4753afc" }
+"vis.toml" = { cases = 101, fnv1a64 = "ac9441747a10d2e9" }
+"word.toml" = { cases = 186, fnv1a64 = "9afad8448534fec8" }

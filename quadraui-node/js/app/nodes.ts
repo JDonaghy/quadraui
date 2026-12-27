@@ -18,6 +18,7 @@ import type {
   BreadcrumbsOverflow,
   ButtonIconPosition,
   ButtonVariant,
+  DividerValue,
   Cell as CellDescriptor,
   Chart as ChartDescriptor,
   ChartKind,
@@ -71,6 +72,7 @@ import type {
   StatusBarSegment,
   StyledText,
   TabBarSegment as TabBarSegmentDescriptor,
+  TabChrome as TabChromeDescriptor,
   TerminalCell as TerminalCellDescriptor,
   TerminalScrollbar as TerminalScrollbarDescriptor,
   TextDisplayLine as TextDisplayLineDescriptor,
@@ -316,6 +318,12 @@ export interface SplitOptions extends LayoutOptions {
   ratio?: number;
   firstMin?: number;
   secondMin?: number;
+  /**
+   * The divider's line family on a cell grid: `"square"` (the default)
+   * and `"rounded"` paint `│`/`─`, `"double"` paints `║`/`═`, `"heavy"`
+   * paints `┃`/`━`. Pixel backends paint their thin sash regardless.
+   */
+  divider?: DividerValue;
 }
 
 /**
@@ -325,7 +333,7 @@ export interface SplitOptions extends LayoutOptions {
  * no state this layer needs to track; see `QuiApp.widgetState`'s own doc.
  */
 export function Split(first: Renderable, second: Renderable, options: SplitOptions = {}): Node {
-  const { id = null, orientation = "horizontal", ratio = 0.5, firstMin, secondMin } = options;
+  const { id = null, orientation = "horizontal", ratio = 0.5, firstMin, secondMin, divider } = options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = {
@@ -337,6 +345,7 @@ export function Split(first: Renderable, second: Renderable, options: SplitOptio
     };
     if (firstMin !== undefined) payload.first_min = firstMin;
     if (secondMin !== undefined) payload.second_min = secondMin;
+    if (divider !== undefined) payload.divider = divider;
     return { split: payload };
   }
 
@@ -350,6 +359,17 @@ export interface ColumnOptions extends LayoutOptions {
 }
 
 /**
+ * Drops the `null`/`undefined` slots a walked items array carries for each
+ * `null`/`undefined` {@link Renderable} entry -- `Column`/`Row` take
+ * `Renderable[]`, which permits those, so `cond ? Text("x") : null` is a
+ * valid item and must not reach the wire as a hole the Rust decoder then
+ * rejects for not being an object.
+ */
+function compactChildren(items: unknown[]): unknown[] {
+  return items.filter((item) => item !== null && item !== undefined);
+}
+
+/**
  * A vertical stack. Unaddressable on the wire (`LayoutColumnNode` has no
  * `id` of its own), so it never takes callbacks. `items` is a plain array
  * rather than Python's variadic `*items` -- the idiomatic TS shape here,
@@ -360,7 +380,7 @@ export function Column(items: Renderable[], options: ColumnOptions = {}): Node {
   const { padding, margin, gap } = options;
 
   function build(_nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
-    const wire: Record<string, unknown> = { column: children.items };
+    const wire: Record<string, unknown> = { column: compactChildren(children.items as unknown[]) };
     if (padding !== undefined) wire.padding = padding;
     if (margin !== undefined) wire.margin = margin;
     if (gap !== undefined) wire.gap = gap;
@@ -381,7 +401,7 @@ export function Row(items: Renderable[], options: RowOptions = {}): Node {
   const { padding, margin, gap } = options;
 
   function build(_nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
-    const wire: Record<string, unknown> = { row: children.items };
+    const wire: Record<string, unknown> = { row: compactChildren(children.items as unknown[]) };
     if (padding !== undefined) wire.padding = padding;
     if (margin !== undefined) wire.margin = margin;
     if (gap !== undefined) wire.gap = gap;
@@ -457,6 +477,7 @@ interface TabSpec {
   closable?: boolean;
   isDirty?: boolean;
   isPreview?: boolean;
+  icon?: Icon;
 }
 
 export interface TabOptions {
@@ -465,6 +486,14 @@ export interface TabOptions {
   closable?: boolean;
   isDirty?: boolean;
   isPreview?: boolean;
+  /**
+   * Leading icon painted before the tab's title -- the wire's
+   * `LayoutTabEntryNode.icon`, which lands on `TabBar.icons` (a list
+   * parallel to `TabBar.tabs`, index-aligned with {@link Tabs}'s own
+   * `tabs` array). Omit it (the default) to leave this tab plain; a tab
+   * with no `icon` never shifts the icons of the tabs around it.
+   */
+  icon?: Icon;
 }
 
 /**
@@ -473,8 +502,8 @@ export interface TabOptions {
  * its siblings doesn't change, the same rule `Node`'s own auto-id follows.
  */
 export function Tab(content: Renderable, options: TabOptions): TabSpec {
-  const { title, id, closable, isDirty, isPreview } = options;
-  return { content, title, id, closable, isDirty, isPreview };
+  const { title, id, closable, isDirty, isPreview, icon } = options;
+  return { content, title, id, closable, isDirty, isPreview, icon };
 }
 
 export interface TabsOptions extends LayoutOptions {
@@ -494,9 +523,42 @@ export interface TabsOptions extends LayoutOptions {
    * the way `quadraui-py`'s `QuiAppActions.apply_tab_activated` does.
    */
   activeIndex?: number;
+  /**
+   * Index of the first visible tab when the strip overflows -- the wire's
+   * `LayoutTabsPayload.scroll_offset`. Omit it (the default, `0`) to let
+   * the strip's own layout correct a stale value toward whichever tab is
+   * active, the same `TabBar::fit_active_scroll_offset` behaviour the
+   * standalone `tab_bar` leaf gets.
+   */
+  scrollOffset?: number;
+  /**
+   * Index into `tabs` of the keyboard-focused tab, independent of
+   * {@link TabsOptions.activeIndex} -- the wire's
+   * `LayoutTabsPayload.focused_index`. Paints a focus-visible ring
+   * (reverse-video on TUI) on that tab via `TabChrome.focused_index`;
+   * never activates it. Omit it to paint no focus ring at all.
+   */
+  focusedIndex?: number;
+  /**
+   * Active-tab framing (e.g. a bracket frame) and the close-glyph
+   * separator -- the wire's `LayoutTabsPayload.chrome`, the same
+   * {@link TabChromeDescriptor} shape the standalone `tab_bar` leaf's own
+   * `chrome` field takes. Its own `focused_index` is accepted but ignored:
+   * {@link TabsOptions.focusedIndex} is this node's one way to request the
+   * focus ring.
+   */
+  chrome?: TabChromeDescriptor;
   rightSegments?: TabBarSegmentDescriptor[];
   activeAccent?: Color;
   compact?: boolean;
+  /**
+   * When `false`, suppresses every tab's close button (`×`/`●`) -- the
+   * wire's `LayoutTabsPayload.closable`, the same bar-wide switch
+   * {@link TabsOptions.closable} already writes (`show_tab_close` on the
+   * raw `TabBar` descriptor). A clearer name for that one switch; set
+   * either, not both -- `closable` wins if both are present.
+   */
+  showTabClose?: boolean;
   onClose?: (index: number) => void;
   onActivate?: (index: number) => void;
   /**
@@ -509,6 +571,21 @@ export interface TabsOptions extends LayoutOptions {
   onReorder?: (fromIndex: number, toIndex: number) => void;
   /** Fires on `TabBarEvent::ButtonClicked` -- a click on a `rightSegments` entry, with that segment's own `id`. Never activates or closes a tab. */
   onButtonClick?: (id: WidgetId) => void;
+  /**
+   * Fires on a right-click on a tab's body (`TabBarEvent::ContextMenuRequested`)
+   * with that tab's index and the click's position, in the coordinates the
+   * tab strip was laid out in. Never activates or closes the tab itself --
+   * the caller opens its own context menu and, if that menu closes other
+   * tabs or pins this one, applies that back onto `tabs`.
+   */
+  onContextMenu?: (index: number, position: Point) => void;
+  /**
+   * Fires on a middle-click on a tab's body (`TabBarEvent::TabMiddleClicked`)
+   * with that tab's index -- the conventional "close this tab" gesture.
+   * Like `onClose`, the widget's own strip doesn't remove the tab itself;
+   * the caller still owns `tabs`.
+   */
+  onMiddleClick?: (index: number) => void;
 }
 
 /**
@@ -524,7 +601,11 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
   const {
     id = null,
     closable,
+    showTabClose,
     activeIndex,
+    scrollOffset,
+    focusedIndex,
+    chrome,
     rightSegments,
     activeAccent,
     compact,
@@ -532,6 +613,8 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
     onActivate,
     onReorder,
     onButtonClick,
+    onContextMenu,
+    onMiddleClick,
   } = options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
@@ -545,11 +628,16 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
       if (spec.closable !== undefined) entry.closable = spec.closable;
       if (spec.isDirty !== undefined) entry.is_dirty = spec.isDirty;
       if (spec.isPreview !== undefined) entry.is_preview = spec.isPreview;
+      if (spec.icon !== undefined) entry.icon = spec.icon;
       return entry;
     });
     const payload: Record<string, unknown> = { id: nodeId, tabs: wiredTabs };
-    if (closable !== undefined) payload.closable = closable;
+    const showClose = closable ?? showTabClose;
+    if (showClose !== undefined) payload.closable = showClose;
     if (activeIndex !== undefined) payload.selected = activeIndex;
+    if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
+    if (focusedIndex !== undefined) payload.focused_index = focusedIndex;
+    if (chrome !== undefined) payload.chrome = chrome;
     if (rightSegments !== undefined) payload.right_segments = rightSegments;
     if (activeAccent !== undefined) payload.active_accent = activeAccent;
     if (compact !== undefined) payload.compact = compact;
@@ -561,6 +649,8 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
     on_activate: onActivate as AnyCallback | undefined,
     on_reorder: onReorder as AnyCallback | undefined,
     on_button_click: onButtonClick as AnyCallback | undefined,
+    on_context_menu: onContextMenu as AnyCallback | undefined,
+    on_middle_click: onMiddleClick as AnyCallback | undefined,
   });
   const children = { tabs: tabs.map((spec) => spec.content) };
   return sized({ kind: "tabs", id, callbacks, children, build }, options);
@@ -632,6 +722,15 @@ export interface TreeOptions extends LayoutOptions {
   onContextMenu?: (path: TreePath, position: Point) => void;
   /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
   onScroll?: (scrollOffset: number) => void;
+  /**
+   * `rows` is the loaded slice `start..` of `total` real rows -- `start`
+   * and `total` count flattened, currently visible rows (one per expanded
+   * node shown, not per tree path), the same sequence `scrollOffset`
+   * indexes into.
+   */
+  window?: ItemsWindow;
+  /** With `window` set, fires on `RowsRequested` once the loaded slice no longer covers the scroll position. */
+  onRowsRequested?: (start: number, count: number) => void;
 }
 
 /**
@@ -644,6 +743,10 @@ export interface TreeOptions extends LayoutOptions {
  * Ctrl/Cmd or Shift click); `onContextMenu(path, position)` on
  * `ContextMenuRequested` (a right-click); `onScroll(scrollOffset)` on
  * `ScrollChanged` -- see `scrollOffset`'s own doc.
+ *
+ * With `window` set, the tree asks for more rows through
+ * `onRowsRequested(start, count)` (`RowsRequested`), the same protocol
+ * `Table`'s own `window` follows.
  */
 export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node {
   const {
@@ -654,6 +757,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     style,
     scrollOffset,
     scrollPx,
+    window,
     onClick,
     onToggleExpand,
     onActivate,
@@ -661,6 +765,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     onSelection,
     onContextMenu,
     onScroll,
+    onRowsRequested,
   } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
@@ -674,6 +779,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     };
     if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
     if (scrollPx !== undefined) payload.scroll_px = scrollPx;
+    if (window !== undefined) payload.items_window = window;
     return { id: nodeId, tree: payload };
   }
 
@@ -685,6 +791,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     on_selection: onSelection as AnyCallback | undefined,
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_scroll: onScroll as AnyCallback | undefined,
+    on_rows_requested: onRowsRequested as AnyCallback | undefined,
   });
   return sized({ kind: "tree", id, callbacks, children: {}, build }, options);
 }
@@ -706,6 +813,23 @@ export interface TableOptions extends LayoutOptions, DragRoleOptions {
   striped?: boolean;
   /** Reserve a 1-cell/pixel frame margin around the table. */
   bordered?: boolean;
+  /** Show a vertical scrollbar when rows exceed the viewport. */
+  showScrollbar?: boolean;
+  /**
+   * Minimum total width for all columns. When the viewport is narrower,
+   * columns are laid out at this width and a horizontal scrollbar
+   * appears instead of crushing a `Flex` column. `undefined` (the
+   * default) lets columns squeeze to fit the viewport.
+   */
+  minTotalWidth?: number;
+  /**
+   * Horizontal scroll offset in surface-native units -- pixels on GTK,
+   * macOS and Windows, cells on TUI. Only meaningful when
+   * `minTotalWidth` makes the content wider than the viewport; there is
+   * no `onHScroll` event yet, so pass this back from a horizontal wheel
+   * or drag the app handles itself.
+   */
+  hScroll?: number;
   /**
    * Row (and header) pitch, in surface-native units: pixels on a pixel
    * backend. Has no effect on a terminal, where a row is one cell.
@@ -805,6 +929,11 @@ function nextSortAscending(sort: [number, SortDirection] | null, col: number): b
  * `"rows"` as a drop target -- see {@link DragRoleOptions} for
  * `onDragStart`/`onDragOver`/`onDrop`, the generic gesture surface mixed
  * into every node constructor that accepts it.
+ *
+ * `minTotalWidth` pins the columns to that total width even when the
+ * viewport is narrower -- a horizontal scrollbar appears instead of
+ * crushing a `Flex` column to its minimum; `hScroll` is the scroll
+ * position along it.
  */
 export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], options: TableOptions = {}): Node {
   const {
@@ -814,6 +943,9 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     hasFocus = false,
     striped,
     bordered,
+    showScrollbar,
+    minTotalWidth,
+    hScroll,
     rowHeight,
     cellPaddingX,
     columnOverrides,
@@ -849,6 +981,9 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     if (wireSort !== null) table.sort = wireSort;
     if (striped !== undefined) table.striped = striped;
     if (bordered !== undefined) table.bordered = bordered;
+    if (showScrollbar !== undefined) table.show_scrollbar = showScrollbar;
+    if (minTotalWidth !== undefined) table.min_total_width = minTotalWidth;
+    if (hScroll !== undefined) table.h_scroll = hScroll;
     if (rowHeight !== undefined) table.row_height = rowHeight;
     if (cellPaddingX !== undefined) table.cell_padding_x = cellPaddingX;
     if (columnOverrides !== undefined) table.column_overrides = columnOverrides;
@@ -914,6 +1049,21 @@ export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
   bordered?: boolean;
   showScrollbar?: boolean;
   /**
+   * Minimum total width for all columns. When the viewport is narrower,
+   * columns are laid out at this width and a horizontal scrollbar
+   * appears instead of crushing a `Flex` column. `undefined` (the
+   * default) lets columns squeeze to fit the viewport.
+   */
+  minTotalWidth?: number;
+  /**
+   * Horizontal scroll offset in surface-native units -- pixels on GTK,
+   * macOS and Windows, cells on TUI. Only meaningful when
+   * `minTotalWidth` makes the content wider than the viewport; there is
+   * no `onHScroll` event yet, so pass this back from a horizontal wheel
+   * or drag the app handles itself.
+   */
+  hScroll?: number;
+  /**
    * `nodes` already arrive in the app's own order for the current sort: a
    * header click still toggles the sort indicator and reports a
    * `SortChanged`, but the widget does not re-order the rows itself.
@@ -943,6 +1093,15 @@ export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
   onContextMenu?: (id: string, position: Point) => void;
   onColumnResized?: (col: number, overrides: (number | null)[]) => void;
   onRowsRequested?: (start: number, count: number) => void;
+  /**
+   * Fires once a windowed branch's own loaded children (a node whose
+   * `children_window` is set) no longer cover the rows the scroll
+   * position around it needs -- answer by re-sending that node with
+   * `children` set to the loaded slice `[start, start + count)` and
+   * `children_window.start` updated to match, the same protocol
+   * `onRowsRequested` follows for the top-level `window`.
+   */
+  onChildrenWindowRequested?: (id: string, start: number, count: number) => void;
   /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
   onScroll?: (scrollOffset: number) => void;
 }
@@ -984,14 +1143,28 @@ export interface TreeTableOptions extends LayoutOptions, DragRoleOptions {
  * loaded slice `start..` of `total` real top-level nodes; the widget asks
  * for more through `onRowsRequested(start, count)` (`RowsRequested`) and
  * the app re-renders with that slice and `window: { start, ... }`, the
- * same protocol `Table`'s own `window` follows. `onScroll(scrollOffset)`
- * fires on `ScrollChanged` -- see `TreeTableOptions.scrollOffset`'s own
- * doc; write it back onto `scrollOffset` to keep the position across a
- * re-render, including one that remounts this id after it left the tree.
+ * same protocol `Table`'s own `window` follows. A single node in `nodes`
+ * can carry the same kind of window over its own `children`, through
+ * that node's `children_window` (an `ItemsWindow`) -- so a branch with
+ * far more children than fit on screen (a grouped layout's one expanded
+ * section, say) costs no more to send or flatten than the loaded slice
+ * itself; `onChildrenWindowRequested(id, start, count)` asks for more of
+ * that one node's children the same way `onRowsRequested` asks for more
+ * `nodes`. The widget pads the loaded children with a bounded run of
+ * empty placeholder rows on each side, so the wheel, Page Up/Down and
+ * the scrollbar scroll on past the loaded edge, and keeps the same child
+ * at the top of the viewport when the answer moves the slice.
+ * `onScroll(scrollOffset)` fires on `ScrollChanged` -- see
+ * `TreeTableOptions.scrollOffset`'s own doc; write it back onto
+ * `scrollOffset` to keep the position across a re-render, including one
+ * that remounts this id after it left the tree.
  *
  * `draggable`/`dropTarget`/`onDragStart`/`onDragOver`/`onDrop` are the
  * same generic drag-gesture surface `Table`'s own documents -- see
  * {@link DragRoleOptions}.
+ *
+ * `minTotalWidth`/`hScroll` are the same `Table` fields, forwarded to
+ * the flattened table this widget paints.
  */
 export function TreeTable(
   columns: ColumnDescriptor[],
@@ -1010,6 +1183,8 @@ export function TreeTable(
     hasFocus = false,
     bordered,
     showScrollbar,
+    minTotalWidth,
+    hScroll,
     sortOverride,
     striped,
     window,
@@ -1023,6 +1198,7 @@ export function TreeTable(
     onContextMenu,
     onColumnResized,
     onRowsRequested,
+    onChildrenWindowRequested,
     onScroll,
   } = options;
   const wireSort = sortWire(sort);
@@ -1043,6 +1219,8 @@ export function TreeTable(
     if (wireSort !== null) payload.sort = wireSort;
     if (bordered !== undefined) payload.bordered = bordered;
     if (showScrollbar !== undefined) payload.show_scrollbar = showScrollbar;
+    if (minTotalWidth !== undefined) payload.min_total_width = minTotalWidth;
+    if (hScroll !== undefined) payload.h_scroll = hScroll;
     if (sortOverride !== undefined) payload.sort_override = sortOverride;
     if (striped !== undefined) payload.striped = striped;
     if (window !== undefined) payload.items_window = window;
@@ -1062,6 +1240,7 @@ export function TreeTable(
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_column_resized: onColumnResized as AnyCallback | undefined,
     on_rows_requested: onRowsRequested as AnyCallback | undefined,
+    on_children_window_requested: onChildrenWindowRequested as AnyCallback | undefined,
     on_scroll: onScroll as AnyCallback | undefined,
     ...dragRoleCallbacks(options),
   });
@@ -1106,6 +1285,10 @@ export interface ListOptions extends LayoutOptions, DragRoleOptions {
   onClick?: (idx: number, button: MouseButton) => void;
   /** `onScroll(scrollOffset)` fires on `ScrollOffsetChanged` -- see `scrollOffset`'s own doc. */
   onScroll?: (scrollOffset: number) => void;
+  /** `items` is the loaded slice `start..` of `total` real items. */
+  window?: ItemsWindow;
+  /** With `window` set, fires on `RowsRequested` once the loaded slice no longer covers the scroll position. */
+  onRowsRequested?: (start: number, count: number) => void;
 }
 
 /**
@@ -1121,6 +1304,10 @@ export interface ListOptions extends LayoutOptions, DragRoleOptions {
  * `ScrollOffsetChanged` -- see `scrollOffset`'s own doc. `KeyPressed`
  * falls through to `onEvent`.
  *
+ * With `window` set, the list asks for more items through
+ * `onRowsRequested(start, count)` (`RowsRequested`), the same protocol
+ * `Table`'s own `window` follows.
+ *
  * `draggable`/`dropTarget`/`onDragStart`/`onDragOver`/`onDrop` are the
  * same generic drag-gesture surface `Table`'s own documents -- see
  * {@link DragRoleOptions}.
@@ -1134,12 +1321,14 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     bordered,
     scrollOffset,
     scrollPx,
+    window,
     onSelect,
     onActivate,
     onSelection,
     onContextMenu,
     onClick,
     onScroll,
+    onRowsRequested,
   } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
@@ -1153,6 +1342,7 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     if (bordered !== undefined) payload.bordered = bordered;
     if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
     if (scrollPx !== undefined) payload.scroll_px = scrollPx;
+    if (window !== undefined) payload.items_window = window;
     const wire: Record<string, unknown> = { id: nodeId, list: payload };
     dragRoleWire(wire, options);
     return wire;
@@ -1165,6 +1355,7 @@ export function List(items: ListItemDescriptor[], options: ListOptions = {}): No
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_click: onClick as AnyCallback | undefined,
     on_scroll: onScroll as AnyCallback | undefined,
+    on_rows_requested: onRowsRequested as AnyCallback | undefined,
     ...dragRoleCallbacks(options),
   });
   return sized({ kind: "list", id, callbacks, children: {}, build }, options);
@@ -2133,6 +2324,9 @@ export interface ComboBoxOptions extends LayoutOptions {
   /** Keyboard focus. The widget only reads this; `handle_key` ignores every key, including
    * Enter/Escape/Up/Down, until the app sets it `true` (typically from `FocusChanged`). */
   focused?: boolean;
+  /** Inset of the field's text from its left and right edges (pixels on a native backend,
+   * whole cells inside the border on TUI); widens the field's natural width to match. */
+  paddingX?: number;
   /** Fires on `FormEvent::ComboBoxTextChanged` -- every keystroke in the live edit buffer,
    * and also the field's own click-to-open affordance (the event carries the unchanged
    * `text`). Apply contract: set `text` to the given value *and* `open = true`. */
@@ -2173,6 +2367,7 @@ export function ComboBox(choices: string[], text: string, options: ComboBoxOptio
     highlighted,
     disabled,
     focused,
+    paddingX,
     onTextChange,
     onHighlightChange,
     onCommit,
@@ -2186,6 +2381,7 @@ export function ComboBox(choices: string[], text: string, options: ComboBoxOptio
     if (highlighted !== undefined) payload.highlighted = highlighted;
     if (disabled !== undefined) payload.disabled = disabled;
     if (focused !== undefined) payload.focused = focused;
+    if (paddingX !== undefined) payload.padding_x = paddingX;
     return { id: nodeId, combo_box: payload };
   }
 
@@ -2279,19 +2475,61 @@ export function StatusBar(
   return sized({ kind: "status_bar", id, callbacks, children: {}, build }, options);
 }
 
+/** Where a {@link TextDisplay}/{@link Text} sits vertically in a slot taller than its lines. */
+export type TextVAlign = "Top" | "Center" | "Bottom";
+
+const VALIGN_JUSTIFY: Record<TextVAlign, string> = { Top: "start", Center: "center", Bottom: "end" };
+
 export interface TextDisplayOptions extends LayoutOptions {
   id?: string;
   /** Paint a scrollbar and make the pane a Tab stop the keyboard can scroll. */
   showScrollbar?: boolean;
+  /** Inset from the slot's edges: a number for every side, `{ x, y }` for an axis pair, or
+   * per-edge `{ left, top, right, bottom }`, in the same portable pixels a `Column`'s
+   * `padding` takes (quantised to whole cells on TUI). */
+  padding?: PaddingValue;
+  /** Vertical position of the lines in a slot taller than they are. With it set, the
+   * display takes its content height rather than filling the slot. */
+  valign?: TextVAlign;
+}
+
+interface InsetLeafOptions extends LayoutOptions {
+  padding?: PaddingValue;
+  valign?: TextVAlign;
+}
+
+/**
+ * Places any leaf in its slot: a `Column` around `leaf` carrying `padding`
+ * and justifying it per `valign`, so the slot's `size`/`min`/`max` belong
+ * to the column and the leaf keeps its own main-axis extent inside it --
+ * its natural content height for a `Text`/`TextDisplay` leaf, or an
+ * explicit fixed height a caller ({@link Button}) already set on `leaf`
+ * itself before calling this.
+ */
+function insetLeaf(leaf: Node, options: InsetLeafOptions): Node {
+  const { padding, valign } = options;
+  if (valign !== undefined && !(valign in VALIGN_JUSTIFY)) {
+    throw new TypeError(`valign must be one of Top, Center, Bottom, not ${String(valign)}`);
+  }
+
+  function build(_nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
+    const wire: Record<string, unknown> = { column: compactChildren(children.items as unknown[]) };
+    if (padding !== undefined) wire.padding = padding;
+    if (valign !== undefined) wire.justify = VALIGN_JUSTIFY[valign];
+    return wire;
+  }
+
+  return sized({ kind: "column", id: null, callbacks: {}, children: { items: [leaf] }, build }, options);
 }
 
 /**
  * A `TextDisplay` leaf -- plain read-only text. It is not a Tab stop;
  * `showScrollbar: true` paints a scrollbar and makes the pane a Tab stop
- * the keyboard can scroll, as in Rust.
+ * the keyboard can scroll, as in Rust. `padding` insets the text from its
+ * slot's edges and `valign` positions it vertically within the slot.
  */
 export function TextDisplay(lines: TextDisplayLineDescriptor[], options: TextDisplayOptions = {}): Node {
-  const { id = null, showScrollbar = false } = options;
+  const { id = null, showScrollbar = false, padding, valign } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = { id: nodeId, lines };
@@ -2299,18 +2537,26 @@ export function TextDisplay(lines: TextDisplayLineDescriptor[], options: TextDis
     return { id: nodeId, text_display: payload };
   }
 
-  return sized({ kind: "text_display", id, callbacks: {}, children: {}, build }, options);
+  const leaf: Node = { kind: "text_display", id, callbacks: {}, children: {}, build };
+  if (padding === undefined && valign === undefined) return sized(leaf, options);
+  return insetLeaf(valign === undefined ? leaf : sized(leaf, { size: "content" }), options);
 }
 
 /**
  * Plain text: a {@link TextDisplay} with one unstyled line per
  * `\n`-separated line of `text`. Sized to its content by default, so a
  * label in a `Column` takes one row rather than an equal share; pass
- * `size: "EqualShare"` for an equal share instead.
+ * `size: "EqualShare"` for an equal share instead. `padding`/`valign`
+ * place the label in its slot -- e.g. `Text("CONNECTIONS", { padding: { x: 8 },
+ * valign: "Center", size: 32 })` for a header inset from the edge and
+ * centred in a fixed-height strip.
  */
 export function Text(text: string, options: TextDisplayOptions = {}): Node {
   const lines = text.split("\n").map((line) => ({ spans: [{ text: line }] }));
-  return TextDisplay(lines, { size: "content", ...options });
+  const { padding, valign, ...rest } = { size: "content" as SizeSpec, ...options };
+  if (padding === undefined && valign === undefined) return TextDisplay(lines, rest);
+  const leaf = TextDisplay(lines, { id: rest.id, showScrollbar: rest.showScrollbar, size: "content" });
+  return insetLeaf(leaf, { padding, valign, size: rest.size, min: rest.min, max: rest.max });
 }
 
 export interface ButtonOptions extends LayoutOptions {
@@ -2322,6 +2568,11 @@ export interface ButtonOptions extends LayoutOptions {
   tooltip?: string;
   focused?: boolean;
   disabled?: boolean;
+  /** Fixed vertical extent in portable pixels, independent of a taller
+   * `Row`'s cross-axis slot -- see {@link Button}'s own doc. */
+  height?: number;
+  valign?: TextVAlign;
+  padding?: PaddingValue;
 }
 
 /**
@@ -2332,9 +2583,25 @@ export interface ButtonOptions extends LayoutOptions {
  * `App` itself, from that activation or -- for a button this layer marked
  * `focused` without the engine's own focus tree agreeing -- from a raw
  * `Enter`/`Space` `KeyPressed`.
+ *
+ * `height` fixes the button's own vertical extent in portable pixels --
+ * e.g. a 24px pill in a `Row` whose cross-axis slot (the row's own
+ * height) is taller -- instead of stretching to fill whatever slot its
+ * container hands it (a `Row`'s cross-axis default is to stretch every
+ * child to its own full height, which is what makes an icon-only button
+ * balloon to match a taller label alongside it). `valign` (`"Top"`,
+ * `"Center"` or `"Bottom"`) positions that pill within the slot, and
+ * `padding` insets it further. Giving any of `height`/`valign`/`padding`
+ * without `height` itself sizes the button to its own natural content
+ * height first, so it reads as a pill rather than staying stretched. All
+ * three place the leaf through the same `Column`-wrapping trick `Text`'s
+ * own `padding`/`valign` already use, and are a no-op unless the
+ * enclosing container hands this button a taller slot than its own
+ * resolved height.
  */
 export function Button(label: string, options: ButtonOptions = {}): Node {
-  const { id = null, onClick, variant, icon, iconPosition, tooltip, focused, disabled } = options;
+  const { id = null, onClick, variant, icon, iconPosition, tooltip, focused, disabled, height, valign, padding } =
+    options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = { id: nodeId, label };
@@ -2348,7 +2615,12 @@ export function Button(label: string, options: ButtonOptions = {}): Node {
   }
 
   const callbacks = callbacksFrom({ on_click: onClick as AnyCallback | undefined });
-  return sized({ kind: "button", id, callbacks, children: {}, build }, options);
+  const leaf: Node = { kind: "button", id, callbacks, children: {}, build };
+  if (height === undefined && valign === undefined && padding === undefined) {
+    return sized(leaf, options);
+  }
+  const sizedLeaf = sized(leaf, { size: height ?? "content" });
+  return insetLeaf(sizedLeaf, { padding, valign, size: options.size, min: options.min, max: options.max });
 }
 
 let toolbarAutoIds = 0;

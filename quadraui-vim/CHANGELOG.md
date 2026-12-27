@@ -19,6 +19,98 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ## [Unreleased]
 
+### Added
+
+- `VimEngine::last_key_outcome`: reports whether the most recent key (or
+  key sequence) was consumed by a complete command, is still pending on
+  more keys, or matched no binding in this crate's grammar at all
+  (`quadraui_text::KeyOutcome`) — a host's fallback path for running its
+  own bindings (`zo`, `gt`, `K`, `ZZ`, `gx`, `]c`, a leader key, a Lua
+  mapping, …) for exactly the keys this crate declined (#3772).
+- `VimEngine::register`: reads a register's current content (text plus
+  its linewise flag) from this engine's own default register store — for
+  a host reading back what a `y`/`d` just wrote (the unnamed register,
+  `'"'`) without driving a full operator through it itself.
+
+### Changed
+
+- `VimEngine::submit_command_line` (and `:`'s own `<CR>`) now surfaces the
+  typed line as `Effect::ExCommand` instead of `Effect::HostCommand`, so a
+  host can tell `:gd<CR>` (ex syntax that happens to name a command `gd`)
+  apart from the bare `gd` keychord, which still forwards as
+  `Effect::HostCommand` (#3772).
+- `gf`/`gF`/`gt`/`gT` (and any other unrecognised `g`/`z` continuation
+  that isn't a mark/register-name argument) no longer swallow the key
+  typed right after them — each is now a complete, unimplemented two-key
+  chord reported via `KeyOutcome::Unhandled` naming both keys, and the
+  next key runs as its own fresh command instead of being discarded
+  (#3772).
+- `Z`/`[`/`]` now also swallow their own next key as a two-key
+  `KeyOutcome::Unhandled` chord, the same as `g`/`z`. This is a visible
+  behaviour change for the few bindings this crate didn't already
+  implement under those prefixes (`[{`, `]}`, `[M`, …): the second key no
+  longer runs as an unrelated fresh command (#3772).
+
+### Fixed
+
+- `.` after a Visual-mode change applies the operator to the same amount of
+  text as the original selection, starting at the cursor, as `:h
+  visual-repeat` specifies (#3846): the same number of characters on one
+  line, the same number of lines (ending at the same column) across lines,
+  or the same rows and width blockwise, with a `$`-extended selection
+  reaching each line's end. It no longer re-runs the keys that built the
+  selection, so `viwdw.` on `a bb ccc` deletes one character of `bb`, the
+  size `iw` selected on `a`. A count typed before such a `.` is ignored, as
+  in Vim.
+
+- An unbound `Ctrl`/`Alt`/`Cmd` chord in Normal, Visual, operator-pending,
+  Insert or Replace mode is now consumed as "not handled" instead of
+  falling through to its unmodified letter's own binding, which could
+  delete text or enter Insert (`vj<C-d>` now scrolls instead of deleting
+  the selection; `v<C-c>` now leaves Visual instead of deleting and
+  entering Insert; `<C-s>` in Normal mode is now a no-op instead of
+  deleting a character and entering Insert) — a macOS Option- or Windows
+  AltGr-composed printable character (an umlaut, `{`, `@`, …) still types
+  or moves normally, since it is typed text rather than a chord. The same
+  guard now also covers every Normal-mode pending state waiting on its own
+  next key (`r`, `` ` ``/`'`, `m`, `q`, `"`), so `r<C-c>`/`vr<C-d>` cancel
+  instead of replacing. An unrecognised operator motion or `g`/`z` command
+  now cancels its whole chord, including the argument of an
+  `f`/`F`/`t`/`T`/`r`/`` ` ``/`'`/`"`/`m`/`q`/`@`-shaped key, instead of
+  leaving that argument to run as an unrelated fresh command (`` d`a ``);
+  an unimplemented operator-shaped `g`/`z` command (`gq`, `gw`, `zf`) now
+  parses and discards its full motion/text-object argument the same way
+  `d`/`y`/`c` do, instead of swallowing only one key (`gqap`, `gwap`,
+  `zfjdd`). `Ctrl-C` and `Ctrl-[` are now bound as `Escape` in Insert,
+  Replace and Visual mode. Visual mode now binds the scroll keys
+  `Ctrl-D`/`Ctrl-U`/`Ctrl-F`/`Ctrl-B`/`Ctrl-E`/`Ctrl-Y` and `H`/`M`/`L`
+  (#3768).
+- An operator's own typed count and its motion's now multiply into one
+  before `G`/`gg`/`%`/`H`/`L` resolve their target, the same way every
+  other counted motion already combined them: `2dG` on a 5-line file now
+  deletes lines 1-2 instead of the whole buffer, `d2G`/`2d2G` combine the
+  same way, and `2dgg`/`dH`/`dL`/counted `d%` now work as operator
+  motions. Visual mode's `3gg` now reaches line 3 instead of falling back
+  to line 1 (`V3G` already honoured its count). A typed count that would
+  make `p`/`P`/`gp`/`gP` generate more than 100,000,000 bytes of text now
+  reports back with a message instead of aborting the process on
+  allocation failure, a typed count on `i`/`a`/`A`/`o`/`O`/`R` that would
+  replay the session's own recorded keys past that same byte ceiling now
+  reports back with a message instead of hanging, `Ctrl-F` with a huge
+  count returns as soon as further paging has no effect instead of
+  spinning through the rest of it, and every operator/motion count
+  combination saturates instead of overflowing (#3769).
+- Every motion, search and text object that fails to find its target or
+  move now sets `VimEngine::command_failed`, matching Neovim's
+  bell-on-failure semantics — previously only `f`/`F`/`t`/`T` and `j`/`k`
+  did. `w`/`W`/`b`/`B`/`e`/`E`/`ge`/`gE`, `%`, `(`/`)`, `{`/`}`, `$`/`g_`
+  with a count past the buffer's end, `/`/`?`/`n`/`N`/`*`/`#` with no
+  match, and every `i`/`a` text object with no enclosing word, sentence,
+  paragraph, bracket, quote or tag now abort a macro replay or dot-repeat
+  right there instead of running its later keys as if the failed command
+  had succeeded — this is what makes a self-referential macro like
+  `qqxw@qq@q` terminate exactly where Neovim does (#3845).
+
 ## [0.1.2] - 2026-12-23
 
 ### Added

@@ -58,7 +58,10 @@
 //! [`Dialog::cancel_button_id`], falling back to
 //! [`Dialog::default_button_id`] when no button declares `is_cancel` —
 //! a single-button "OK" alert must still be dismissible with Escape, not
-//! just Enter.
+//! just Enter. A button whose label ends in a one-character `(x)` hint
+//! ([`DialogButton::mnemonic`], e.g. `"Defer (n)"`) is also activated by
+//! pressing that character, case-insensitively and without Ctrl/Alt/Cmd,
+//! exactly as a click on it would be.
 //!
 //! # No visual keyboard-focus ring (known limitation)
 //!
@@ -353,7 +356,7 @@ impl Interactive for MessageDialog {
         Interactive::a11y_actions(&self.dialog, &state.dialog)
     }
 
-    /// Enter, Escape and the arrow/Tab keys follow this module's keyboard
+    /// Enter, Escape, the arrow/Tab keys and button mnemonics follow this module's keyboard
     /// model; every other event — clicks, focus changes, assistive
     /// actions — is the composed dialog's, and its outcome is reported as
     /// the choice it names.
@@ -384,6 +387,11 @@ impl Interactive for MessageDialog {
                     return self.cycle(state, if modifiers.shift { -1 } else { 1 }, cx);
                 }
                 Key::Named(NamedKey::BackTab) => return self.cycle(state, -1, cx),
+                Key::Char(c) if !(modifiers.ctrl || modifiers.alt || modifiers.cmd) => {
+                    if let Some(id) = self.dialog.mnemonic_button_id(*c) {
+                        return Handled::Event(*id);
+                    }
+                }
                 _ => {}
             }
         }
@@ -630,6 +638,82 @@ mod tests {
             host.handle_event(&esc, &backend),
             Handled::Event(WidgetId::new("cancel"))
         );
+    }
+
+    fn char_key(c: char, modifiers: Modifiers) -> UiEvent {
+        UiEvent::KeyPressed {
+            key: Key::Char(c),
+            modifiers,
+            repeat: false,
+        }
+    }
+
+    fn opts_with_mnemonics() -> MessageDialogOptions {
+        let mut opts = opts_two_buttons();
+        opts.buttons[0].label = "Save (y)".into();
+        opts.buttons[1].label = "Defer (N)".into();
+        opts
+    }
+
+    #[test]
+    fn mnemonic_key_resolves_its_button_case_insensitively() {
+        let backend = crate::tui::backend::TuiBackend::new();
+        for (c, want) in [
+            ('n', "cancel"),
+            ('N', "cancel"),
+            ('y', "save"),
+            ('Y', "save"),
+        ] {
+            let mut host = Host::new(opts_with_mnemonics());
+            assert_eq!(
+                host.handle_event(&char_key(c, Modifiers::default()), &backend),
+                Handled::Event(WidgetId::new(want)),
+                "{c:?} must resolve {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn mnemonic_ignores_ctrl_and_unmapped_keys() {
+        let backend = crate::tui::backend::TuiBackend::new();
+        let mut host = Host::new(opts_with_mnemonics());
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert!(!matches!(
+            host.handle_event(&char_key('n', ctrl), &backend),
+            Handled::Event(_)
+        ));
+        assert!(!matches!(
+            host.handle_event(&char_key('q', Modifiers::default()), &backend),
+            Handled::Event(_)
+        ));
+        // Without a `(x)` hint in any label, letters resolve nothing.
+        let mut plain = Host::new(opts_two_buttons());
+        assert!(!matches!(
+            plain.handle_event(&char_key('s', Modifiers::default()), &backend),
+            Handled::Event(_)
+        ));
+    }
+
+    #[test]
+    fn mnemonic_parses_only_a_single_char_trailing_hint() {
+        let button = |label: &str| DialogButton {
+            id: WidgetId::new("b"),
+            label: label.into(),
+            is_default: false,
+            is_cancel: false,
+            tint: None,
+            spec: None,
+        };
+        assert_eq!(button("Defer (n)").mnemonic(), Some('n'));
+        assert_eq!(button("Yes (Y) ").mnemonic(), Some('y'));
+        assert_eq!(button("Retry (3)").mnemonic(), Some('3'));
+        assert_eq!(button("Save").mnemonic(), None);
+        assert_eq!(button("Save (all)").mnemonic(), None);
+        assert_eq!(button("Odd (?)").mnemonic(), None);
+        assert_eq!(button("Empty ()").mnemonic(), None);
     }
 
     #[test]

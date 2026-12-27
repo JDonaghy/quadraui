@@ -50,6 +50,7 @@ use crate::operator_case;
 use crate::operator_change;
 use crate::operator_shift_join;
 use crate::register;
+use crate::repeat::{self, VisualExtent};
 use crate::textobj;
 
 /// A multi-key Visual-mode command waiting for its next key —
@@ -62,8 +63,12 @@ pub(crate) enum Pending {
     /// `f`/`F`/`t`/`T`, waiting for the character, with its count.
     Find(FindKind, usize),
     /// `g`, waiting for the key that completes it, with the count typed
-    /// before it (`2g<C-a>`'s own per-row step multiplier, `:h v_g_CTRL-A`).
-    G(usize),
+    /// before it — `2g<C-a>`'s own per-row step multiplier (`:h
+    /// v_g_CTRL-A`), or `3gg`'s absolute target line. `None` (no count
+    /// typed) must stay distinguishable from an explicit `1`: `gg` defaults
+    /// to the first line, which `1gg` already matches, but `G` defaults to
+    /// the *last* line, so `1G` needs to reach line 1 instead.
+    G(Option<usize>),
     /// `"`, waiting for the register-name character.
     Register,
     /// `i`/`a`, waiting for the text-object key (`true` for `a`), with the
@@ -74,6 +79,11 @@ pub(crate) enum Pending {
     /// `` ` `` or `'`, waiting for the mark-name character — `true` for an
     /// exact (`` ` ``) jump.
     JumpMark(bool),
+    /// An unrecognised `g`-prefixed command whose own key is one of
+    /// [`crate::engine::is_argument_shaped_key`]'s shapes — waiting for
+    /// (and discarding) that argument before cancelling, same as
+    /// `crate::engine::Pending::Swallow`.
+    Swallow,
 }
 
 // ---------------------------------------------------------------------
@@ -168,6 +178,7 @@ pub(crate) fn enter<B: TextBuffer + ?Sized>(
             let pos = engine.primary_pos();
             engine.selections = Selections::single(Selection::cursor(pos));
             engine.mode = Mode::Visual(kind);
+            repeat::clear_replay_extent(engine);
             // A Normal-mode `$` leaves `curswant` sticky for `j`/`k`'s own
             // sake — it doesn't also mean *this* fresh selection is
             // ragged-to-EOL (`:h v_$`'s stickiness is a property of
@@ -229,6 +240,7 @@ pub(crate) fn reselect<B: TextBuffer + ?Sized>(engine: &mut VimEngine, buf: &B) 
     let head = clamp_to_buffer(buf, end);
     engine.selections = Selections::single(Selection::new(anchor, head));
     engine.mode = Mode::Visual(kind);
+    repeat::clear_replay_extent(engine);
     // Same reasoning as a fresh entry (`enter`): whatever `curswant` was
     // doing in Normal mode before `gv` has no bearing on this reselected
     // span.
@@ -236,18 +248,101 @@ pub(crate) fn reselect<B: TextBuffer + ?Sized>(engine: &mut VimEngine, buf: &B) 
     vec![Effect::ModeChanged(engine.mode.to_string())]
 }
 
+/// The active selection's size as `:h visual-repeat` reapplies it —
+/// `None` outside Visual mode.
+fn current_extent<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    engine: &VimEngine,
+) -> Option<VisualExtent> {
+    let Mode::Visual(kind) = engine.mode else {
+        return None;
+    };
+    let (lo, hi) = bounds(engine);
+    let lines = hi.line - lo.line + 1;
+    let cols = match kind {
+        VisualKind::Char if lines == 1 => hi.col - lo.col + 1,
+        VisualKind::Char => hi.col + 1,
+        VisualKind::Line => 0,
+        VisualKind::Block => {
+            let (_, _, left, right) = block_bounds(buf, ctx, engine);
+            right - left
+        }
+    };
+    Some(VisualExtent {
+        kind,
+        lines,
+        cols,
+        to_eol: engine.curswant == Some(CURSWANT_EOL),
+    })
+}
+
+/// Selects `extent` starting at the cursor and enters its Visual kind —
+/// the selection a `.` repeating a Visual operator applies that operator
+/// to (`:h visual-repeat`). The end is clamped to the buffer's last line
+/// and, charwise, to its line's last character; a block keeps its width
+/// past a short last row, which [`block_rows`] clamps per row.
+pub(crate) fn select_extent<B: TextBuffer + ?Sized>(
+    engine: &mut VimEngine,
+    buf: &B,
+    extent: VisualExtent,
+) -> Vec<Effect> {
+    let start = clamp_to_buffer(buf, engine.primary_pos());
+    let end_line = (start.line + extent.lines.max(1) - 1).min(buf.line_count().saturating_sub(1));
+    let last_col = buf.line_len(end_line).saturating_sub(1);
+    let end_col = match extent.kind {
+        _ if extent.to_eol => last_col,
+        VisualKind::Line => start.col.min(last_col),
+        VisualKind::Char if extent.lines <= 1 => (start.col + extent.cols.max(1) - 1).min(last_col),
+        VisualKind::Char => extent.cols.saturating_sub(1).min(last_col),
+        VisualKind::Block => start.col + extent.cols.max(1) - 1,
+    };
+    engine.selections = Selections::single(Selection::new(start, Pos::new(end_line, end_col)));
+    engine.mode = Mode::Visual(extent.kind);
+    engine.curswant = extent.to_eol.then_some(CURSWANT_EOL);
+    vec![Effect::ModeChanged(engine.mode.to_string())]
+}
+
 // ---------------------------------------------------------------------
 // Block-mode row spans.
 // ---------------------------------------------------------------------
 
-/// The current block selection's row range and column bounds (`right`
-/// exclusive), before clamping any one row to its own length.
-fn block_bounds(engine: &VimEngine) -> (usize, usize, usize, usize) {
+/// The current block selection's row range and left/right *display*
+/// columns (`right` exclusive) — `:h blockwise-visual`: a block selects
+/// by screen column, not character index, so a tab on one row shifts
+/// which characters of *another* row fall inside it. [`block_bounds`]
+/// and [`block_rows`] each translate these back into character columns,
+/// per row, with [`motion::col_for_display_col`].
+fn block_vcols<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    engine: &VimEngine,
+) -> (usize, usize, usize, usize) {
     let sel = *engine.selections.primary();
     let top = sel.anchor.line.min(sel.head.line);
     let bottom = sel.anchor.line.max(sel.head.line);
-    let left = sel.anchor.col.min(sel.head.col);
-    let right = sel.anchor.col.max(sel.head.col) + 1;
+    let anchor_vcol = motion::display_col(buf, ctx, sel.anchor);
+    let head_vcol = motion::display_col(buf, ctx, sel.head);
+    let left = anchor_vcol.min(head_vcol);
+    let right = anchor_vcol.max(head_vcol) + 1;
+    (top, bottom, left, right)
+}
+
+/// [`block_vcols`]'s bounds translated onto the selection's own top
+/// row, in character columns — what every caller that lands the cursor
+/// or measures the block's own width (for `.`'s [`VisualExtent`]) wants:
+/// the character the block's left/right display column falls on for
+/// that one row. [`block_rows`] does its own per-row translation
+/// instead, since a tab on a different row shifts where the same
+/// display column lands.
+fn block_bounds<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    engine: &VimEngine,
+) -> (usize, usize, usize, usize) {
+    let (top, bottom, left_vcol, right_vcol) = block_vcols(buf, ctx, engine);
+    let left = motion::col_for_display_col(buf, ctx, top, left_vcol);
+    let right = motion::col_for_display_col(buf, ctx, top, right_vcol.saturating_sub(1)) + 1;
     (top, bottom, left, right)
 }
 
@@ -258,61 +353,111 @@ fn block_ragged(engine: &VimEngine) -> bool {
     engine.curswant == Some(CURSWANT_EOL)
 }
 
+/// The character column on `line` that display column `want_vcol` maps to,
+/// padding with single-width spaces past the line's own end when
+/// `want_vcol` reaches there. Unlike [`motion::col_for_display_col`] (which
+/// clamps a too-far `want_vcol` to the last *existing* character, the right
+/// splice point for a Normal-mode cursor), this lands exactly `want_vcol`
+/// cells past the line — the splice point block `A`'s own padding needs to
+/// land on, and block `I`'s own callers use only once they've checked the
+/// row reaches that far at all ([`block_left_cols`]).
+fn vcol_target<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    line: usize,
+    want_vcol: usize,
+) -> usize {
+    let len = buf.line_len(line);
+    let total_vcol = motion::display_col(buf, ctx, Pos::new(line, len));
+    if want_vcol >= total_vcol {
+        len + (want_vcol - total_vcol)
+    } else {
+        motion::col_for_display_col(buf, ctx, line, want_vcol)
+    }
+}
+
+/// Each row of the current block selection mapped to its own character
+/// column for the block's left display-column edge — omitting a row too
+/// short to reach it at all (`:h v_b_>`'s "left alone", `:h v_b_I`'s "skipped
+/// entirely"). Shared by block `I`, `<` and `>`, whose column is always the
+/// left edge and which all skip a too-short row rather than padding it the
+/// way block `A`'s own right edge does.
+fn block_left_cols<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    engine: &VimEngine,
+) -> Vec<(usize, usize)> {
+    let (top, bottom, left_vcol, _) = block_vcols(buf, ctx, engine);
+    (top..=bottom)
+        .filter_map(|line| {
+            let len = buf.line_len(line);
+            let total_vcol = motion::display_col(buf, ctx, Pos::new(line, len));
+            (left_vcol <= total_vcol).then(|| (line, vcol_target(buf, ctx, line, left_vcol)))
+        })
+        .collect()
+}
+
 /// One `(line, left, right)` span per row of the current block selection,
 /// `right` exclusive and clamped to that row's own length — `left` beyond
 /// a short row's length leaves `left == right`, an empty span callers skip.
-fn block_rows<B: TextBuffer + ?Sized>(buf: &B, engine: &VimEngine) -> Vec<(usize, usize, usize)> {
-    let (top, bottom, left, right) = block_bounds(engine);
+/// Each row maps [`block_vcols`]'s shared display-column bounds back onto
+/// *its own* characters, so a tab elsewhere in the block doesn't shift a
+/// tab-free row's own columns (`:h blockwise-visual`).
+fn block_rows<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    engine: &VimEngine,
+) -> Vec<(usize, usize, usize)> {
+    let (top, bottom, left_vcol, right_vcol) = block_vcols(buf, ctx, engine);
     let ragged = block_ragged(engine);
     (top..=bottom)
         .map(|line| {
             let len = buf.line_len(line);
-            let l = left.min(len);
-            let r = if ragged { len } else { right.min(len) };
+            // The row's own total display width (one past its last used
+            // cell) — a bound at or past this means the row has nothing
+            // at that display column at all, not "clamp to its last
+            // character" ([`motion::col_for_display_col`]'s own
+            // Normal-mode-cursor clamp, wrong for a selection edge).
+            let total_vcol = motion::display_col(buf, ctx, Pos::new(line, len));
+            let l = if left_vcol >= total_vcol {
+                len
+            } else {
+                motion::col_for_display_col(buf, ctx, line, left_vcol)
+            };
+            let r = if ragged || right_vcol.saturating_sub(1) >= total_vcol {
+                len
+            } else {
+                motion::col_for_display_col(buf, ctx, line, right_vcol.saturating_sub(1)) + 1
+            };
             (line, l, r.max(l))
         })
         .collect()
 }
 
 /// Block `>` (`:h v_b_>`): inserts one `'shiftwidth'` of indent at the
-/// block's own `left` column on every row — unlike Char/Line Visual's `<`/
-/// `>`, this ignores each line's existing indent entirely. A row shorter
-/// than `left` is left alone (nothing to insert in front of).
-fn indent_block<B: TextBuffer>(
-    buf: &mut B,
-    ctx: &HostContext,
-    top: usize,
-    bottom: usize,
-    left: usize,
-) {
+/// block's own left display column on every row — unlike Char/Line
+/// Visual's `<`/`>`, this ignores each line's existing indent entirely.
+/// `rows` ([`block_left_cols`]) already omits a row too short to reach
+/// that column at all, leaving it alone.
+fn indent_block<B: TextBuffer>(buf: &mut B, ctx: &HostContext, rows: &[(usize, usize)]) {
     let sw = ctx.shiftwidth.max(1);
     let pad = crate::operator_shift_join::build_indent(sw, ctx.tabstop.max(1), ctx.expandtab);
-    for line in top..=bottom {
-        if buf.line_len(line) >= left {
-            let _ = buf.apply(Edit::insert(Pos::new(line, left), pad.clone()));
-        }
+    for &(line, left) in rows {
+        let _ = buf.apply(Edit::insert(Pos::new(line, left), pad.clone()));
     }
 }
 
 /// Block `<` (`:h v_b_<`): removes up to one `'shiftwidth'` of *literal*
-/// whitespace characters starting at the block's own `left` column,
-/// stopping at the first non-blank — not the whole line's leading indent,
-/// which may sit entirely to the left of the block and so is untouched.
-fn dedent_block<B: TextBuffer>(
-    buf: &mut B,
-    ctx: &HostContext,
-    top: usize,
-    bottom: usize,
-    left: usize,
-) {
+/// whitespace characters starting at the block's own left display column
+/// on each row of `rows` ([`block_left_cols`]), stopping at the first
+/// non-blank — not the whole line's leading indent, which may sit
+/// entirely to the left of the block and so is untouched.
+fn dedent_block<B: TextBuffer>(buf: &mut B, ctx: &HostContext, rows: &[(usize, usize)]) {
     let sw = ctx.shiftwidth.max(1);
-    for line in top..=bottom {
+    for &(line, left) in rows {
         let Some(text) = buf.line(line) else {
             continue;
         };
-        if left >= text.chars().count() {
-            continue;
-        }
         let remove = text
             .chars()
             .skip(left)
@@ -347,7 +492,17 @@ pub(crate) fn handle_visual_key<B: TextBuffer, R: RegisterStore>(
     mods: Modifiers,
 ) -> Vec<Effect> {
     let before = engine.mode;
+    let extent = current_extent(buf, ctx, engine);
+    if engine.visual_pending == Pending::None && engine.pending_search.is_none() {
+        repeat::note_visual_command_start(engine);
+    }
     let mut effects = dispatch_visual_key(engine, buf, ctx, reg, key, mods);
+    if !matches!(engine.mode, Mode::Visual(_)) {
+        if let Some(measured) = extent {
+            let extent = repeat::replay_extent(engine).unwrap_or(measured);
+            repeat::note_visual_exit(engine, extent);
+        }
+    }
     if engine.mode != before {
         let name = engine.mode.to_string();
         let reported = effects
@@ -380,11 +535,14 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         return crate::search::handle_pending_search_key(engine, buf, ctx, reg, pending, key);
     }
 
-    if key == Key::Named(NamedKey::Escape) {
+    // `Ctrl-C` (`:h i_CTRL-C`) and `Ctrl-[` (`:h i_CTRL-[`) are Escape's own
+    // other spellings, same as Insert mode's: leaving Visual this way must
+    // drop exactly the same in-progress state a plain `<Esc>` does, below.
+    if key == Key::Named(NamedKey::Escape) || (mods.ctrl && matches!(key, Key::Char('c' | '['))) {
         // A real exit (no pending search to cancel instead) drops every
         // bit of in-progress Visual state — a half-typed `f`/`r`/`i`/`a`
         // command, a typed count, a named register — so none of it leaks
-        // into the next Visual session (`:h Esc`, `:h i_CTRL-\_CTRL-N`).
+        // into the next Visual session (`:h Esc`).
         engine.visual_pending = Pending::None;
         engine.pending_count = None;
         engine.pending_register = None;
@@ -393,7 +551,15 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
 
     match std::mem::replace(&mut engine.visual_pending, Pending::None) {
         Pending::None => {}
+        Pending::Swallow => return Vec::new(),
         Pending::Find(kind, count) => {
+            // An unbound `Ctrl`/`Alt`/`Cmd` chord cancels `f`/`F`/`t`/`T`
+            // the same way it cancels every other pending below, rather
+            // than searching for the chord's bare letter (`f<C-c>` must
+            // not search for `c`).
+            if crate::engine::is_unbound_chord(&key, mods) {
+                return Vec::new();
+            }
             if let Key::Char(target) = key {
                 engine.last_find = Some((kind, target));
                 let pos = engine.primary_pos();
@@ -405,6 +571,9 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         }
         Pending::G(count) => return handle_g_key(engine, buf, ctx, reg, key, mods, count),
         Pending::Register => {
+            if crate::engine::is_unbound_chord(&key, mods) {
+                return Vec::new();
+            }
             if let Key::Char(c) = key {
                 if register::is_valid_name(c) {
                     engine.pending_register = Some(c);
@@ -413,10 +582,25 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
             return Vec::new();
         }
         Pending::TextObj(around, count) => {
+            // `vi<C-w>`/`va<C-w>` must not select the inner/around-word
+            // object `w` names — same cancellation as `Find` above.
+            if crate::engine::is_unbound_chord(&key, mods) {
+                return Vec::new();
+            }
             return handle_textobj(engine, buf, ctx, key, around, count);
         }
-        Pending::Replace => return apply_replace(engine, buf, key),
+        Pending::Replace => {
+            // `vr<C-d>` must leave the selection untouched, not replace it
+            // with the chord's own letter.
+            if crate::engine::is_unbound_chord(&key, mods) {
+                return Vec::new();
+            }
+            return apply_replace(engine, buf, ctx, key);
+        }
         Pending::JumpMark(exact) => {
+            if crate::engine::is_unbound_chord(&key, mods) {
+                return Vec::new();
+            }
             if let Key::Char(name) = key {
                 return engine.jump_to_mark(buf, name, exact);
             }
@@ -447,13 +631,77 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
     let named_register = engine.pending_register.take();
     let pos = engine.primary_pos();
 
-    if mods.ctrl {
+    // Windows AltGr reaches here as `Ctrl`+`Alt` together
+    // (`engine::is_composed_text`'s own doc) — excluded so its composed
+    // character (an umlaut, `{`, `@`, …) falls through to the plain-key
+    // motion grammar below as typed text instead of being swallowed.
+    if mods.ctrl && !crate::engine::is_composed_text(&key, mods) {
         match key {
             Key::Char('v') => return enter(engine, buf, VisualKind::Block),
-            Key::Char('a') => return addsub_selection(engine, buf, ctx, count as i64, false),
-            Key::Char('x') => return addsub_selection(engine, buf, ctx, -(count as i64), false),
+            Key::Char('a') => {
+                return addsub_selection(
+                    engine,
+                    buf,
+                    ctx,
+                    crate::engine::count_as_i64(count),
+                    false,
+                )
+            }
+            Key::Char('x') => {
+                return addsub_selection(
+                    engine,
+                    buf,
+                    ctx,
+                    -crate::engine::count_as_i64(count),
+                    false,
+                )
+            }
+            // Scroll keys — identical to Normal mode's own, moving the
+            // selection's `head` the same way any other motion here does
+            // (`VimEngine::set_primary_cursor`'s Visual-mode branch).
+            Key::Char('d') => {
+                engine.ctrl_d_u(buf, ctx, explicit_count, true);
+                return Vec::new();
+            }
+            Key::Char('u') => {
+                engine.ctrl_d_u(buf, ctx, explicit_count, false);
+                return Vec::new();
+            }
+            Key::Char('f') => {
+                engine.ctrl_f(buf, ctx, count);
+                return Vec::new();
+            }
+            Key::Char('b') => {
+                engine.ctrl_b(buf, ctx, count);
+                return Vec::new();
+            }
+            Key::Char('e') => {
+                engine.ctrl_e_y(buf, ctx, count, true);
+                return Vec::new();
+            }
+            Key::Char('y') => {
+                engine.ctrl_e_y(buf, ctx, count, false);
+                return Vec::new();
+            }
+            // No binding for this `Ctrl-{char}` — swallowed here so it
+            // never reaches the plain-key grammar below as its own
+            // unmodified letter (`Ctrl-D` must not fall through to `d`'s
+            // delete-selection binding).
+            Key::Char(_) => return Vec::new(),
+            // A `Ctrl` + named key (`Ctrl-Left`, `Ctrl-Home`, …) has no
+            // binding of its own here — left to fall through to its
+            // bare/unmodified binding below rather than swallowed, same
+            // as Normal mode's own `handle_normal_key`.
             _ => {}
         }
+    }
+    // `Alt`/`Cmd` have no Visual-mode bindings of their own — held
+    // alongside any key, they must not fall through to that key's
+    // unmodified binding either. macOS Option can still compose a
+    // printable character this way (`engine::is_composed_text`) — skipped
+    // so it falls through to the plain-key motion grammar below instead.
+    if (mods.alt || mods.cmd) && !crate::engine::is_composed_text(&key, mods) {
+        return Vec::new();
     }
 
     match key {
@@ -477,22 +725,28 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         Key::Char('j') | Key::Named(NamedKey::Down) => engine.move_v(buf, ctx, count, true),
         Key::Char('k') | Key::Named(NamedKey::Up) => engine.move_v(buf, ctx, count, false),
         Key::Char(c @ ('w' | 'W')) => {
-            engine.move_to(motion::word_forward(buf, ctx, pos, count, c == 'W'))
+            let to = motion::word_forward(buf, ctx, pos, count, c == 'W');
+            engine.move_to_or_fail(pos, to);
         }
         Key::Char(c @ ('b' | 'B')) => {
-            engine.move_to(motion::word_backward(buf, ctx, pos, count, c == 'B'))
+            let to = motion::word_backward(buf, ctx, pos, count, c == 'B');
+            engine.move_to_or_fail(pos, to);
         }
         Key::Char(c @ ('e' | 'E')) => {
-            engine.move_to(motion::word_end(buf, ctx, pos, count, c == 'E'))
+            let to = motion::word_end(buf, ctx, pos, count, c == 'E');
+            engine.move_to_or_fail(pos, to);
         }
         Key::Char('0') | Key::Named(NamedKey::Home) => engine.move_to(Pos::new(pos.line, 0)),
         Key::Char('^') => engine.move_to(motion::first_non_blank(buf, pos.line)),
-        Key::Char('$') | Key::Named(NamedKey::End) => {
-            if let Some(to) = motion::line_end(buf, pos, count) {
+        Key::Char('$') | Key::Named(NamedKey::End) => match motion::line_end(buf, pos, count) {
+            Some(to) => {
                 engine.set_primary_cursor(to);
+                engine.curswant = Some(CURSWANT_EOL);
             }
-            engine.curswant = Some(CURSWANT_EOL);
-        }
+            // Vim's own bell-on-failure, read back by `crate::macros::play`
+            // to abort a macro right here.
+            None => engine.command_failed = true,
+        },
         Key::Char('|') => {
             engine.set_primary_cursor(motion::column(buf, ctx, pos, count));
             engine.curswant = Some(count - 1);
@@ -505,31 +759,32 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         Key::Char(c @ (';' | ',')) => {
             if let Some((kind, target)) = engine.last_find {
                 let kind = if c == ',' { kind.reversed() } else { kind };
-                if let Some(to) = motion::find_char(buf, pos, kind, target, count, true) {
-                    engine.move_to(to);
+                match motion::find_char(buf, pos, kind, target, count, true) {
+                    Some(to) => engine.move_to(to),
+                    None => engine.command_failed = true,
                 }
             }
         }
-        Key::Char('%') => {
-            if let Some(to) = motion::match_pair(buf, pos) {
-                engine.move_to(to);
-            }
-        }
-        Key::Char(c @ ('(' | ')')) => {
-            if let Some(to) = motion::sentence(buf, pos, count, c == ')') {
-                engine.move_to(to);
-            }
-        }
-        Key::Char(c @ ('{' | '}')) => {
-            if let Some(to) = motion::paragraph(buf, pos, count, c == '}') {
-                engine.move_to(to);
-            }
-        }
+        Key::Char('%') => match motion::match_pair(buf, pos) {
+            Some(to) => engine.move_to(to),
+            None => engine.command_failed = true,
+        },
+        Key::Char(c @ ('(' | ')')) => match motion::sentence(buf, pos, count, c == ')') {
+            Some(to) => engine.move_to(to),
+            None => engine.command_failed = true,
+        },
+        Key::Char(c @ ('{' | '}')) => match motion::paragraph(buf, pos, count, c == '}') {
+            Some(to) => engine.move_to(operator::clamp_cursor_col(buf, to)),
+            None => engine.command_failed = true,
+        },
         Key::Char('G') => {
             let want = engine.curswant(buf, ctx);
             let to = motion::goto_line(buf, ctx, explicit_count, true, want);
             engine.line_jump_to(ctx, to, want);
         }
+        Key::Char('H') => engine.motion_h(buf, ctx, count),
+        Key::Char('M') => engine.motion_m(buf, ctx),
+        Key::Char('L') => engine.motion_l(buf, ctx, count),
         Key::Char('_') => engine.move_to_line_start(buf, pos, count - 1, true),
         Key::Char('+') | Key::Named(NamedKey::Enter) => {
             engine.move_to_line_start(buf, pos, count, true)
@@ -547,7 +802,7 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         Key::Char(c @ ('*' | '#')) => {
             return crate::search::search_word_under_cursor(engine, buf, ctx, c == '*', true, count)
         }
-        Key::Char('g') => engine.visual_pending = Pending::G(count),
+        Key::Char('g') => engine.visual_pending = Pending::G(explicit_count),
 
         // Text objects.
         Key::Char('i') => engine.visual_pending = Pending::TextObj(false, count),
@@ -607,7 +862,7 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         Key::Char('I') => return block_insert(engine, buf, ctx, false, count),
         Key::Char('A') => return block_insert(engine, buf, ctx, true, count),
         Key::Char('p') | Key::Char('P') => {
-            return paste_over_selection(engine, buf, reg, named_register)
+            return paste_over_selection(engine, buf, ctx, reg, named_register)
         }
         _ => {}
     }
@@ -622,30 +877,37 @@ fn handle_g_key<B: TextBuffer, R: RegisterStore>(
     reg: &mut R,
     key: Key,
     mods: Modifiers,
-    count: usize,
+    count: Option<usize>,
 ) -> Vec<Effect> {
     let pos = engine.primary_pos();
-    if mods.ctrl {
+    let step = crate::engine::count_as_i64(count.unwrap_or(1));
+    if mods.ctrl && !crate::engine::is_composed_text(&key, mods) {
         match key {
-            Key::Char('a') => return addsub_selection(engine, buf, ctx, count as i64, true),
-            Key::Char('x') => return addsub_selection(engine, buf, ctx, -(count as i64), true),
+            Key::Char('a') => return addsub_selection(engine, buf, ctx, step, true),
+            Key::Char('x') => return addsub_selection(engine, buf, ctx, -step, true),
+            // No binding for this `Ctrl-{char}` after `g` — cancel rather
+            // than fall through to its own bare letter below.
+            Key::Char(_) => return Vec::new(),
             _ => {}
         }
+    }
+    if (mods.alt || mods.cmd) && !crate::engine::is_composed_text(&key, mods) {
+        return Vec::new();
     }
     match key {
         Key::Char('g') => {
             let want = engine.curswant(buf, ctx);
-            let to = motion::goto_line(buf, ctx, None, false, want);
+            let to = motion::goto_line(buf, ctx, count, false, want);
             engine.line_jump_to(ctx, to, want);
         }
         Key::Char(c @ ('e' | 'E')) => {
-            engine.move_to(motion::word_end_backward(buf, ctx, pos, 1, c == 'E'))
+            let to = motion::word_end_backward(buf, ctx, pos, 1, c == 'E');
+            engine.move_to_or_fail(pos, to);
         }
-        Key::Char('_') => {
-            if let Some(to) = motion::last_non_blank(buf, pos, 1) {
-                engine.move_to(to);
-            }
-        }
+        Key::Char('_') => match motion::last_non_blank(buf, pos, 1) {
+            Some(to) => engine.move_to(to),
+            None => engine.command_failed = true,
+        },
         Key::Char('~') => return apply_charwise_op(engine, buf, ctx, reg, Op::CaseToggle, None, 1),
         Key::Char('u') => return apply_charwise_op(engine, buf, ctx, reg, Op::CaseLower, None, 1),
         Key::Char('U') => return apply_charwise_op(engine, buf, ctx, reg, Op::CaseUpper, None, 1),
@@ -657,6 +919,11 @@ fn handle_g_key<B: TextBuffer, R: RegisterStore>(
         // `gv` pressed while *already* in Visual mode (`v$vgvd`-style) just
         // reselects the last-recorded span again, same as from Normal.
         Key::Char('v') => return reselect(engine, buf),
+        // Unrecognised (`gq`, `gf`, …) — see `crate::engine`'s own
+        // `handle_g_key`.
+        Key::Char(c) if crate::engine::is_argument_shaped_key(c) => {
+            engine.visual_pending = Pending::Swallow;
+        }
         _ => {}
     }
     Vec::new()
@@ -717,6 +984,9 @@ fn handle_textobj<B: TextBuffer>(
         use_count = try_count;
     }
     let Some(object) = textobj::select(buf, ctx, pos, use_count, around, obj) else {
+        // Vim's own bell-on-failure — read back by a macro replay to abort
+        // (`crate::macros`), the same as a failing motion or search.
+        engine.command_failed = true;
         return Vec::new();
     };
     if object.range.start >= object.range.end {
@@ -885,7 +1155,12 @@ fn join_selection<B: TextBuffer>(
 /// `r{char}`/`r<CR>`: replaces every selected character with `char`
 /// (`<CR>` — a literal carriage return for charwise/linewise, `:h r<CR>`'s
 /// "really special" case), never crossing an actual line break.
-fn apply_replace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, key: Key) -> Vec<Effect> {
+fn apply_replace<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    key: Key,
+) -> Vec<Effect> {
     let kind = match engine.mode {
         Mode::Visual(kind) => kind,
         _ => return Vec::new(),
@@ -901,8 +1176,8 @@ fn apply_replace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, key: Key) -
 
     let mut effects = vec![Effect::UndoGroupBegin];
     let landing = if kind == VisualKind::Block {
-        let rows = block_rows(buf, engine);
-        let (top, _, left, _) = block_bounds(engine);
+        let rows = block_rows(buf, ctx, engine);
+        let (top, _, left, _) = block_bounds(buf, ctx, engine);
         // Bottom-to-top: a `<CR>` split inserts a line below its own row,
         // shifting every *later* row's line number down by one — working
         // from the end keeps every not-yet-processed row's own index valid.
@@ -981,6 +1256,7 @@ fn apply_replace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, key: Key) -
 fn paste_over_selection<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
+    ctx: &HostContext,
     reg: &mut R,
     register: Option<char>,
 ) -> Vec<Effect> {
@@ -989,18 +1265,20 @@ fn paste_over_selection<B: TextBuffer, R: RegisterStore>(
         _ => return Vec::new(),
     };
     let name = register.unwrap_or(crate::register::UNNAMED);
-    let Some((paste_text, paste_shape)) =
+    // `:h v_p`: pasting an empty (or unreadable) register over a
+    // selection still deletes it — Vim's own put of zero characters,
+    // not a no-op the way a *Normal*-mode `p` from an empty register is
+    // (nothing to put, nothing to replace either).
+    let (paste_text, paste_shape) =
         crate::register::read_shaped(reg, name, &engine.last_inserted_text)
-    else {
-        return Vec::new();
-    };
+            .unwrap_or_else(|| (String::new(), register::Shape::Char));
     let paste_linewise = paste_shape == register::Shape::Line;
 
     exit_for_operator(engine);
     let mut effects = vec![Effect::UndoGroupBegin];
     let (deleted, start) = if kind == VisualKind::Block {
-        let rows = block_rows(buf, engine);
-        let (top, _, left, _) = block_bounds(engine);
+        let rows = block_rows(buf, ctx, engine);
+        let (top, _, left, _) = block_bounds(buf, ctx, engine);
         let mut text = String::new();
         for (i, (line, l, r)) in rows.iter().enumerate() {
             if i > 0 {
@@ -1047,7 +1325,15 @@ fn paste_over_selection<B: TextBuffer, R: RegisterStore>(
     ));
 
     engine.curswant = None;
-    if paste_shape == register::Shape::Block && kind != VisualKind::Line {
+    if paste_text.is_empty() {
+        // Nothing to put back — the delete above already did the whole
+        // job, land where a plain Visual `d` would.
+        engine.set_primary_cursor(if kind == VisualKind::Line {
+            motion::first_non_blank(buf, start.line)
+        } else {
+            operator::clamp_cursor_col(buf, start)
+        });
+    } else if paste_shape == register::Shape::Block && kind != VisualKind::Line {
         // `:h v_p`: a blockwise register over a charwise/blockwise
         // selection puts back as a block, its top-left corner where the
         // selection started. Over a linewise selection it falls through
@@ -1123,24 +1409,33 @@ fn block_insert<B: TextBuffer>(
         // linewise Visual have no binding for them.
         return Vec::new();
     }
-    let (top, bottom, left, right) = block_bounds(engine);
+    let (top, bottom, left_vcol, right_vcol) = block_vcols(buf, ctx, engine);
+    let (_, _, left, _) = block_bounds(buf, ctx, engine);
     let ragged = block_ragged(engine);
     let mut targets = Vec::new();
     for line in top..=bottom {
         let len = buf.line_len(line);
-        let col = if append {
-            if ragged {
+        if append {
+            // `A` always pads a short row out to the block's own right
+            // edge rather than skipping it (`:h v_b_A`) — [`vcol_target`]
+            // extends past the row's own end with single-width spaces for
+            // exactly that, rather than [`block_rows`]' own clamp to `len`
+            // (right for a *delete*/*yank* span, which has nothing past
+            // the row's own text to select).
+            let col = if ragged {
                 len
             } else {
-                right
-            }
+                vcol_target(buf, ctx, line, right_vcol)
+            };
+            targets.push((line, col));
         } else {
-            left
-        };
-        if !append && col > len {
-            continue;
+            // `I` skips a row too short to reach the block's left edge at
+            // all (`:h v_b_I`), rather than padding it the way `A` does.
+            let total_vcol = motion::display_col(buf, ctx, Pos::new(line, len));
+            if left_vcol <= total_vcol {
+                targets.push((line, vcol_target(buf, ctx, line, left_vcol)));
+            }
         }
-        targets.push((line, col));
     }
     exit_for_operator(engine);
     if targets.is_empty() {
@@ -1228,7 +1523,7 @@ pub(crate) fn replay_block_insert<B: TextBuffer>(
             let _ = tracked.apply(Edit::insert(target, text.clone()));
         }
         effects.push(Effect::UndoGroupEnd);
-        crate::marks::extend_edit_batch(&mut engine.marks, &applied);
+        crate::marks::extend_edit_batch(&mut engine.marks, &applied, engine.document_id.as_deref());
     }
     // `:h v_b_I`/`:h v_b_A`: the cursor always lands on the block's own
     // top-left corner, never wherever the typed text ended up.
@@ -1254,7 +1549,7 @@ fn block_operator<B: TextBuffer, R: RegisterStore>(
         Op::HostIndent => {
             // `=` is host-owned reindentation, always linewise — a column
             // doesn't mean anything to a syntax-aware indenter.
-            let (top, bottom, _, _) = block_bounds(engine);
+            let (top, bottom, _, _) = block_bounds(buf, ctx, engine);
             exit_for_operator(engine);
             let pending = operator::Pending {
                 op,
@@ -1269,13 +1564,14 @@ fn block_operator<B: TextBuffer, R: RegisterStore>(
             // own left column* — `>` inserts one `'shiftwidth'` there, `<`
             // removes up to one `'shiftwidth'` of literal whitespace
             // starting there, stopping at the first non-blank.
-            let (top, bottom, left, _) = block_bounds(engine);
+            let (top, _, left, _) = block_bounds(buf, ctx, engine);
+            let rows = block_left_cols(buf, ctx, engine);
             exit_for_operator(engine);
             let mut effects = vec![Effect::UndoGroupBegin];
             if op == Op::ShiftRight {
-                indent_block(buf, ctx, top, bottom, left);
+                indent_block(buf, ctx, &rows);
             } else {
-                dedent_block(buf, ctx, top, bottom, left);
+                dedent_block(buf, ctx, &rows);
             }
             let landing = operator::clamp_cursor_col(buf, Pos::new(top, left));
             engine.set_primary_cursor(landing);
@@ -1285,8 +1581,8 @@ fn block_operator<B: TextBuffer, R: RegisterStore>(
         _ => {}
     }
 
-    let rows = block_rows(buf, engine);
-    let (top, _, left, _) = block_bounds(engine);
+    let rows = block_rows(buf, ctx, engine);
+    let (top, _, left, _) = block_bounds(buf, ctx, engine);
     exit_for_operator(engine);
     let mut text = String::new();
     for (i, (line, l, r)) in rows.iter().enumerate() {
@@ -1403,7 +1699,11 @@ fn block_operator<B: TextBuffer, R: RegisterStore>(
             engine.curswant = None;
             engine.set_primary_cursor(operator::clamp_cursor_col(buf, Pos::new(top, left)));
         }
-        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent => unreachable!(),
+        // Visual mode's own `g`-command dispatch (`handle_g_key` above)
+        // never produces `Op::Discard` — an unrecognised Visual `g` command
+        // swallows one key through `Pending::Swallow` directly, not through
+        // this crate's operator grammar.
+        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Discard => unreachable!(),
     }
     effects.push(Effect::UndoGroupEnd);
     effects
@@ -1429,13 +1729,13 @@ fn addsub_selection<B: TextBuffer>(
     // (`:h v_CTRL-A`), not wherever the last row's own edit left it —
     // Block's start is its top-left corner, Char/Line's is `lo`.
     let start_pos = if kind == VisualKind::Block {
-        let (top, _, left, _) = block_bounds(engine);
+        let (top, _, left, _) = block_bounds(buf, ctx, engine);
         Pos::new(top, left)
     } else {
         bounds(engine).0
     };
     let rows: Vec<(usize, usize, usize)> = if kind == VisualKind::Block {
-        block_rows(buf, engine)
+        block_rows(buf, ctx, engine)
     } else {
         let (lo, hi) = bounds(engine);
         (lo.line..=hi.line)
@@ -1553,10 +1853,29 @@ mod tests {
     ) {
         history.begin(buf.text());
         let effects = engine.handle_key_mod(buf, &HostContext::default(), k.0, k.1);
-        for effect in effects {
+        // `Editor::run_keymap_effects`'s split rule: an `End` followed by a
+        // group still open when the key returns also closes and reopens the
+        // wrap's own level; every other `End` commits with the wrap.
+        let mut opens_after = vec![0isize; effects.len()];
+        let mut net = 0isize;
+        for (i, effect) in effects.iter().enumerate().rev() {
+            opens_after[i] = net;
+            match effect {
+                Effect::UndoGroupBegin => net += 1,
+                Effect::UndoGroupEnd => net -= 1,
+                _ => {}
+            }
+        }
+        for (effect, opens_after) in effects.into_iter().zip(opens_after) {
             match effect {
                 Effect::UndoGroupBegin => history.begin(buf.text()),
-                Effect::UndoGroupEnd => history.end(buf.text()),
+                Effect::UndoGroupEnd => {
+                    history.end(buf.text());
+                    if opens_after > 0 {
+                        history.end(buf.text());
+                        history.begin(buf.text());
+                    }
+                }
                 _ => {}
             }
         }
@@ -1597,6 +1916,35 @@ mod tests {
     }
 
     #[test]
+    fn v3gg_goes_to_the_absolute_line_not_the_first() {
+        // `v3gg` must land on line 3 (`:h gg`'s `[count]`), not fall back
+        // to the first line the way an uncounted `gg` does — the count
+        // typed before `g` has to survive into `Pending::G` and reach
+        // `goto_line` instead of being dropped in favour of a hardcoded
+        // `None`.
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd\ne");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        for k in [key('v'), key('3'), key('g'), key('g')] {
+            engine.handle_key_mod(&mut buf, &ctx, k.0, k.1);
+        }
+        assert_eq!(engine.primary_pos(), Pos::new(2, 0));
+    }
+
+    #[test]
+    fn v3g_capital_already_honours_its_count() {
+        // `V3G` already passed its typed count through `goto_line`
+        // directly — a regression guard alongside the `v3gg` fix above.
+        let mut buf = VecBuffer::from_text("a\nb\nc\nd\ne");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        for k in [key('V'), key('3'), key('G')] {
+            engine.handle_key_mod(&mut buf, &ctx, k.0, k.1);
+        }
+        assert_eq!(engine.primary_pos(), Pos::new(2, 0));
+    }
+
+    #[test]
     fn block_yank_puts_back_as_a_block_in_one_undo_group() {
         let mut buf = VecBuffer::from_text("ab\ncd\nxy");
         let mut engine = VimEngine::new();
@@ -1609,6 +1957,48 @@ mod tests {
         assert_eq!(buf.text(), "ab\ncd\nxay\n c");
         assert_eq!(engine.primary_pos(), Pos::new(2, 1));
         assert_eq!(history.undo().as_deref(), Some("ab\ncd\nxy"));
+    }
+
+    #[test]
+    fn v_p_with_an_empty_register_still_deletes_the_selection() {
+        // `:h v_p` with nothing in the unnamed register: a no-op `p`
+        // would leave the selection untouched, but Vim still carries out
+        // the delete half of the put.
+        let mut buf = VecBuffer::from_text("foo bar baz");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.move_to(Pos::new(0, 4));
+        for c in "vp".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "foo ar baz");
+        assert_eq!(engine.primary_pos(), Pos::new(0, 4));
+
+        let mut buf = VecBuffer::from_text("foo bar baz");
+        let mut engine = VimEngine::new();
+        for c in "Vp".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "");
+    }
+
+    #[test]
+    fn blockwise_delete_uses_display_columns_not_character_columns() {
+        // `:h blockwise-visual`: a tab on one row shifts which characters
+        // of another, tab-free row the same display columns cover —
+        // started on `b` (display column 8) and widened one column right
+        // by `l`, the two display columns 8..9 land on `bc` where row 0's
+        // tab pushes everything right, but on `op` (columns 8..9 of its
+        // own, tab-free text) on row 1 — not the character columns 2..3
+        // `b`/`c` themselves sit at.
+        let mut buf = VecBuffer::from_text("a\tbcdef\nghijklmnop");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.move_to(Pos::new(0, 2));
+        for (k, mods) in [ctrl('v'), key('j'), key('l'), key('d')] {
+            engine.handle_key_mod(&mut buf, &ctx, k, mods);
+        }
+        assert_eq!(buf.text(), "a\tdef\nghijklmn");
     }
 
     #[test]
@@ -1729,6 +2119,47 @@ mod tests {
     }
 
     #[test]
+    fn block_append_pads_a_short_top_row_without_shifting_a_longer_row() {
+        // `:h v_b_A`: a block from a short top row still appends every
+        // row at the block's own right display column — padding the top
+        // row out to it, never clamping every *other* row down to the top
+        // row's own (short) length.
+        let mut buf = VecBuffer::from_text("ab\nabcdefgh");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        engine.move_to(Pos::new(0, 1));
+        for k in [
+            ctrl('v'),
+            key('j'),
+            key('l'),
+            key('l'),
+            key('l'),
+            key('l'),
+            key('A'),
+            key('X'),
+            esc(),
+        ] {
+            engine.handle_key_mod(&mut buf, &ctx, k.0, k.1);
+        }
+        assert_eq!(buf.text(), "ab    X\nabcdefXgh");
+    }
+
+    #[test]
+    fn block_insert_left_edge_maps_per_row_not_from_the_top_rows_tab() {
+        // `:h v_b_I`: a tab on the top row shifts where that row's own
+        // display column lands, but must not shift a different, tab-free
+        // row's own left edge along with it.
+        let mut buf = VecBuffer::from_text("a\tbcdef\nghijklmnop");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        engine.move_to(Pos::new(0, 2));
+        for k in [ctrl('v'), key('j'), key('I'), key('X'), esc()] {
+            engine.handle_key_mod(&mut buf, &ctx, k.0, k.1);
+        }
+        assert_eq!(buf.text(), "a\tXbcdef\nghijklmnXop");
+    }
+
+    #[test]
     fn escape_in_visual_mode_cancels_a_pending_search_but_stays_in_visual() {
         // `:h /<Esc>`: cancelling a search mid-type from Visual mode only
         // cancels the search — it does not also leave Visual, and it does
@@ -1820,5 +2251,167 @@ mod tests {
 
         assert_eq!(buf.text(), "2\n2\n2");
         assert_eq!(engine.primary_pos(), Pos::new(0, 0));
+    }
+
+    /// `vj<C-d>` — this issue's own Visual-mode regression row: `Ctrl-D`
+    /// scrolls (and moves the selection's `head` along with it, same as
+    /// any other motion here), it never deletes the selection the way a
+    /// bare `d` falling through to its unmodified binding would.
+    #[test]
+    fn vj_ctrl_d_scrolls_instead_of_deleting() {
+        let lines: Vec<String> = (0..80).map(|n| n.to_string()).collect();
+        let mut buf = VecBuffer::from_text(&lines.join("\n"));
+        let mut engine = VimEngine::new();
+        let ctx = HostContext {
+            viewport_rows: 20,
+            ..HostContext::default()
+        };
+        let before = buf.text();
+
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('j'), Modifiers::default());
+        engine.handle_key_mod(
+            &mut buf,
+            &ctx,
+            Key::Char('d'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+
+        assert_eq!(buf.text(), before, "Ctrl-D must never delete the selection");
+        assert!(
+            matches!(engine.mode(), Mode::Visual(_)),
+            "Ctrl-D stays in Visual mode"
+        );
+        assert!(engine.scroll_top() > 0, "Ctrl-D still scrolls the viewport");
+    }
+
+    /// `v<C-c>` — this issue's own Visual-mode regression row: `Ctrl-C`
+    /// leaves Visual mode the same way `<Esc>` does, rather than falling
+    /// through to `c`'s unmodified change-selection binding.
+    #[test]
+    fn v_ctrl_c_leaves_visual_instead_of_changing() {
+        let mut buf = VecBuffer::from_text("abc");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+        engine.handle_key_mod(
+            &mut buf,
+            &ctx,
+            Key::Char('c'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(engine.mode(), Mode::Normal);
+    }
+
+    /// `vr<C-d>` — `Ctrl-D` while `r` is waiting for its replacement
+    /// character cancels the replace the same way every other pending
+    /// Visual state does, rather than replacing the whole selection with
+    /// the chord's own letter.
+    #[test]
+    fn vr_ctrl_d_cancels_replace_without_editing() {
+        let mut buf = VecBuffer::from_text("abc");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('l'), Modifiers::default());
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('r'), Modifiers::default());
+        engine.handle_key_mod(
+            &mut buf,
+            &ctx,
+            Key::Char('d'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+
+        assert_eq!(buf.text(), "abc");
+        assert!(matches!(engine.mode(), Mode::Visual(_)));
+    }
+
+    /// macOS Option composing a printable character (`alt` set, no `cmd`)
+    /// and Windows AltGr composing one (`ctrl`+`alt` together) must still
+    /// run as that character's own unmodified Visual-mode binding — `{`
+    /// still moves by paragraph — rather than being swallowed.
+    #[test]
+    fn alt_composed_punctuation_still_moves_by_paragraph_in_visual_mode() {
+        for mods in [
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::default()
+            },
+        ] {
+            let mut buf = VecBuffer::from_text("a\n\nb\n\nc");
+            let ctx = HostContext::default();
+            let mut engine = VimEngine::new();
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+            engine.handle_key_mod(&mut buf, &ctx, Key::Char('}'), mods);
+            assert_eq!(
+                engine.selections().primary().head,
+                Pos::new(1, 0),
+                "{mods:?}+'}}' must still move by paragraph, not be swallowed"
+            );
+        }
+    }
+
+    /// Every `Ctrl`/`Alt`/`Cmd` + printable key in Visual mode either has a
+    /// binding already exercised elsewhere in this module, or leaves text
+    /// and the selection's mode untouched — mirrors
+    /// `crate::engine::tests::unbound_modifier_chords_in_normal_mode_never_edit_or_change_mode`.
+    #[test]
+    fn unbound_modifier_chords_in_visual_mode_never_edit() {
+        // `c`/`[` leave Visual (Escape's own spelling) — bound, excluded.
+        const CTRL_BOUND: &[char] = &['v', 'a', 'x', 'd', 'u', 'f', 'b', 'e', 'y', 'c', '['];
+        let printable: Vec<char> = ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
+
+        for &mods in &[
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                cmd: true,
+                ..Modifiers::default()
+            },
+        ] {
+            for &c in &printable {
+                if mods.ctrl && CTRL_BOUND.contains(&c) {
+                    continue;
+                }
+                let mut buf = VecBuffer::from_text("abc");
+                let ctx = HostContext::default();
+                let mut engine = VimEngine::new();
+                engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+                engine.handle_key_mod(&mut buf, &ctx, Key::Char(c), mods);
+                assert_eq!(
+                    buf.text(),
+                    "abc",
+                    "{mods:?}+{c:?} edited the buffer in Visual mode"
+                );
+                assert!(
+                    matches!(engine.mode(), Mode::Visual(_)),
+                    "{mods:?}+{c:?} left Visual mode"
+                );
+            }
+        }
     }
 }

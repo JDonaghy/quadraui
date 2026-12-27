@@ -331,9 +331,13 @@ jobs:
           mkdir -p npm/linux-x64-gnu
           cp artifacts/linux-x64-gnu-gtk/quadraui-node.linux-x64-gnu.node npm/linux-x64-gnu/quadraui-node-gtk.linux-x64-gnu.node
           rm -rf artifacts/linux-x64-gnu-gtk
+      # `napi artifacts` fails on any configured target with no binary, so
+      # the skipped target also comes out of `napi.targets`.
       - name: Leave out the darwin-arm64 package (RELEASE_SKIP_MACOS)
         if: vars.RELEASE_SKIP_MACOS == 'true'
-        run: rm -rf npm/darwin-arm64
+        run: |
+          rm -rf npm/darwin-arm64
+          node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync("package.json"));p.napi.targets=p.napi.targets.filter(t=>t!=="aarch64-apple-darwin");fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")'
       - name: Collect binaries into their per-platform packages
         run: npm run artifacts
       # The checked-in `npm/<platform>/package.json` files carry a stale

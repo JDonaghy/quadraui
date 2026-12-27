@@ -1,0 +1,106 @@
+.data-table {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  background: var(--color-editor-bg);
+  display: flex;
+}
+
+.data-table__scroll {
+  flex: 1;
+  overflow: auto;
+}
+
+.data-table__inner {
+  display: flex;
+  flex-direction: column;
+  min-width: 100%;
+}
+
+.data-table__header {
+  display: flex;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--color-chrome-bg);
+  border-bottom: 1px solid var(--color-seam);
+}
+
+.data-table__header-cell {
+  position: relative;
+  flex: none;
+  padding: 7px var(--space-2);
+  font-size: var(--font-size-small);
+  font-weight: 600;
+  color: var(--color-fg-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  border-right: 1px solid var(--color-seam);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+}
+
+.data-table__header-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.data-table__resize-handle {
+  /* Kept entirely inside this cell's own box (not bled into the next
+     cell via a negative offset): each header cell is its own
+     `position: relative` stacking context, so a handle straddling the
+     border would lose real pointer hit-testing to the next cell, which
+     is later in DOM order and wins at equal (auto) stacking level. */
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 3;
+}
+
+.data-table__resize-handle:hover {
+  background: var(--color-accent);
+  opacity: 0.6;
+}
+
+.data-table__body {
+  display: flex;
+  flex-direction: column;
+}
+
+.data-table__row {
+  display: flex;
+}
+
+.data-table__row--odd {
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.data-table__row:hover {
+  background: var(--color-hover-bg);
+}
+
+.data-table__row--selected {
+  background: var(--color-selection-bg) !important;
+}
+
+.data-table__cell {
+  flex: none;
+  padding: 5px var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-control);
+  border-right: 1px solid var(--color-seam);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+body.col-resize-cursor,
+body.col-resize-cursor * {
+  cursor: col-resize !important;
+}

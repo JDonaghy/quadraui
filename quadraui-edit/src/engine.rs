@@ -14,15 +14,34 @@
 //! comment toggling (`Ctrl+/`, plus the `Ctrl+K` chord's `Ctrl+C`/`Ctrl+U`),
 //! and `Ctrl+G` go-to-line, handed to the host as an [`Effect::HostCommand`]
 //! since this engine has no text input of its own to collect a line number.
-//! Undo effects are later work on top of this same loop.
+//! It also covers bracket jump (`Ctrl+Shift+\`), expand/shrink selection
+//! (`Shift+Alt+Right`/`Left`), block comments (`Shift+Alt+A`), cursor undo
+//! (`Ctrl+U`), column selection (`Ctrl+Shift+Alt+` arrows), cursors at line
+//! ends (`Shift+Alt+I`), `Shift+Delete`/`Shift+Insert`/`Ctrl+Insert`, and
+//! the auto-closing pairs in [`crate::pairs`]. Every key is first read
+//! through [`HostContext::platform`]'s table, so on macOS `Cmd+C` reaches
+//! the same command `Ctrl+C` does elsewhere.
+//!
+//! Undo: `Ctrl+Z` returns [`Effect::Undo`], `Ctrl+Y`/`Ctrl+Shift+Z`
+//! [`Effect::Redo`]. Typing coalesces into one undo step per burst, with
+//! VS Code's own undo stops: a burst is bracketed by
+//! [`Effect::UndoGroupBegin`]/[`Effect::UndoGroupEnd`] left open across
+//! calls, and ends at any non-typing key, a cursor the host moved itself,
+//! a switch between typing, typing a space and deleting, or (when
+//! [`HostContext::undo_stop_pause`] is set) a pause.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use quadraui_text::{
-    Edit, Effect, Key, Modifiers, NamedKey, Pos, Range, Selection, Selections, TextBuffer,
+    next_grapheme_col, prev_grapheme_col, Edit, Effect, Key, KeyOutcome, Modifiers, NamedKey, Pos,
+    Range, Selection, Selections, TextBuffer,
 };
 
 use crate::comment::{self, CommentStyleOwned};
+use crate::pairs::{self, PairState};
 
 /// Host options this keymap's grammar reads, named after the VS Code
 /// setting they mirror.
@@ -41,9 +60,15 @@ pub struct HostContext {
     pub word_separators: String,
     /// Visible rows in the host's viewport, for `PageUp`/`PageDown`.
     pub viewport_rows: usize,
-    /// `editor.indentSize` — columns one `Ctrl+]`/`Ctrl+[` step adds or
-    /// removes when a line's leading whitespace is spaces.
+    /// `editor.indentSize` — columns one `Ctrl+]`/`Ctrl+[`/`Tab`/
+    /// `Shift+Tab` step adds or removes when a line's leading whitespace is
+    /// spaces, and the spacing of the stops `Tab` inserts spaces up to.
     pub indent_size: usize,
+    /// `editor.tabSize` — how many columns a `\t` occupies on screen. Read
+    /// wherever a visual column matters: the tab stop `Tab` inserts up to,
+    /// and the goal column `Up`/`Down`/`PageUp`/`PageDown` hold across
+    /// lines indented with a mix of tabs and spaces.
+    pub tab_size: usize,
     /// `editor.insertSpaces` — `Ctrl+]` inserts `indent_size` spaces when
     /// `true`, or a single `\t` when `false`. `Ctrl+[` always removes a
     /// leading `\t` first regardless of this setting (a tab-indented line
@@ -60,6 +85,64 @@ pub struct HostContext {
     /// built-in table — a host's own language configuration (or one this
     /// crate's table doesn't yet name) takes precedence this way.
     pub comment_overrides: HashMap<String, CommentStyleOwned>,
+    /// The host's language rule for `Enter`'s auto-indent, consulted before
+    /// the built-in bracket rule (see [`EnterRule`]). `None` uses the
+    /// built-in rule alone.
+    pub enter_rule: Option<EnterRule>,
+    /// How long a pause in typing ends the current undo step, so the next
+    /// key starts a fresh one. `None` (the default, matching VS Code) means
+    /// no pause ever does: only the undo stops [`EditEngine::handle_key`]
+    /// documents end a burst.
+    pub undo_stop_pause: Option<Duration>,
+    /// Which of VS Code's two default keybinding tables the engine reads
+    /// keys through. [`Platform::WindowsLinux`] by default; a host on
+    /// macOS sets [`Platform::native`] (or [`Platform::Mac`]).
+    pub platform: Platform,
+    /// `editor.autoClosingBrackets` — typing `(`, `[` or `{` also inserts
+    /// its closer, when the cursor is before whitespace, the line's end or
+    /// one of `;:.,=}])>`.
+    pub auto_closing_brackets: bool,
+    /// `editor.autoClosingQuotes` — the same for `"`, `'` and `` ` ``,
+    /// except after a word character (so `don't` types normally).
+    pub auto_closing_quotes: bool,
+    /// `editor.autoClosingOvertype` — typing a closer right before one
+    /// that was auto-inserted steps over it instead of adding another.
+    pub auto_closing_overtype: bool,
+    /// `editor.autoClosingDelete` — `Backspace` between an opener and the
+    /// closer auto-inserted for it deletes both.
+    pub auto_closing_delete: bool,
+    /// `editor.autoSurround` — typing an opener (bracket or quote) over
+    /// non-empty selections wraps each one in the pair.
+    pub auto_surround: bool,
+}
+
+/// Which VS Code default keybinding table [`EditEngine`] follows.
+///
+/// The two tables bind the same commands to different keys: `Ctrl` on
+/// Windows/Linux is `Cmd` on macOS, word motions move from `Ctrl` to
+/// `Option`, `Cmd+Left`/`Right` are `Home`/`End`, and macOS adds the
+/// Emacs-style `Ctrl+A`/`E`/`F`/`B`/`N`/`P`/`D`/`H`/`K` text-field keys.
+/// On macOS a `Ctrl` chord outside that set is left to the host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Platform {
+    /// VS Code's Windows table, which Linux shares for every key this
+    /// engine binds.
+    #[default]
+    WindowsLinux,
+    /// VS Code's macOS table.
+    Mac,
+}
+
+impl Platform {
+    /// The table for the OS this crate was compiled for.
+    pub fn native() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Mac
+        } else {
+            Self::WindowsLinux
+        }
+    }
 }
 
 impl Default for HostContext {
@@ -72,12 +155,93 @@ impl Default for HostContext {
             word_separators: "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?".to_string(),
             viewport_rows: 24,
             indent_size: 4,
+            tab_size: 4,
             insert_spaces: true,
             language_id: String::new(),
             comment_overrides: HashMap::new(),
+            enter_rule: None,
+            undo_stop_pause: None,
+            platform: Platform::WindowsLinux,
+            auto_closing_brackets: true,
+            auto_closing_quotes: true,
+            auto_closing_overtype: true,
+            auto_closing_delete: true,
+            auto_surround: true,
         }
     }
 }
+
+/// How `Enter` adjusts the new line's indentation relative to the line it
+/// splits — VS Code's `IndentAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IndentAction {
+    /// The new line keeps the current line's indentation.
+    None,
+    /// The new line is indented one level deeper than the current line.
+    Indent,
+    /// The cursor lands on a new line indented one level deeper, and the
+    /// text after the cursor moves to a further line at the current
+    /// line's indentation — `Enter` between `{` and `}`.
+    IndentOutdent,
+    /// The new line is indented one level shallower than the current line.
+    Outdent,
+}
+
+/// What an [`EnterRule`] sees of the line `Enter` is about to split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EnterContext<'a> {
+    /// [`HostContext::language_id`].
+    pub language_id: &'a str,
+    /// The line's text before the cursor (before the selection's start,
+    /// when the selection is non-empty).
+    pub before: &'a str,
+    /// The line's text after the cursor (after the selection's end).
+    pub after: &'a str,
+}
+
+/// The closure an [`EnterRule`] wraps.
+type EnterRuleFn = dyn Fn(&EnterContext<'_>) -> Option<IndentAction> + Send + Sync;
+
+/// A host's language-specific `Enter` rule — VS Code's `onEnterRules`.
+/// Returns the [`IndentAction`] for the line described by its
+/// [`EnterContext`], or `None` to fall back to the built-in rule (indent
+/// after a line ending in `(`, `[` or `{`, and split an empty bracket pair
+/// across three lines).
+///
+/// Two `EnterRule`s compare equal only when they are clones of the same
+/// rule.
+#[derive(Clone)]
+pub struct EnterRule(Arc<EnterRuleFn>);
+
+impl EnterRule {
+    /// Wraps `rule` as a [`HostContext::enter_rule`].
+    pub fn new(
+        rule: impl Fn(&EnterContext<'_>) -> Option<IndentAction> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(rule))
+    }
+
+    /// Runs the rule on `cx`.
+    pub fn apply(&self, cx: &EnterContext<'_>) -> Option<IndentAction> {
+        (self.0)(cx)
+    }
+}
+
+impl fmt::Debug for EnterRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EnterRule(..)")
+    }
+}
+
+impl PartialEq for EnterRule {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for EnterRule {}
 
 /// A position's character class for word motions: whitespace, a "word"
 /// character (anything not whitespace and not a configured word
@@ -85,14 +249,14 @@ impl Default for HostContext {
 /// of punctuation stops at each character the way VS Code's own word
 /// motion does).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CharClass {
+pub(crate) enum CharClass {
     Blank,
     Word,
     Separator,
 }
 
 impl HostContext {
-    fn char_class(&self, c: char) -> CharClass {
+    pub(crate) fn char_class(&self, c: char) -> CharClass {
         if c.is_whitespace() {
             CharClass::Blank
         } else if self.word_separators.contains(c) {
@@ -105,24 +269,404 @@ impl HostContext {
 
 /// The edit engine. Holds no buffer or selections of its own — every call
 /// takes the host's [`TextBuffer`] and [`Selections`] by reference, so one
-/// engine can drive any buffer/selection pair — but does hold the one bit
-/// of state a multi-key chord needs: whether the previous key was `Ctrl+K`,
-/// awaiting the chord's second key. A later slice (a sticky goal column,
-/// …) grows this struct further; callers must not assume it stays this
-/// shape.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// engine can drive any buffer/selection pair — but does hold the state
+/// that spans keystrokes: whether the previous key was `Ctrl+K`, awaiting
+/// the chord's second key, and each cursor's goal column for vertical
+/// motion. Callers must not assume it stays this shape.
+#[derive(Debug, Clone, PartialEq)]
 pub struct EditEngine {
     /// Set by a plain `Ctrl+K`; the next [`EditEngine::handle_key`] call
     /// consumes it (whether or not that key completes a known chord) and
     /// clears it, so a chord is never left pending across more than one
     /// further keystroke.
     pending_ctrl_k: bool,
+    /// Every key (with its modifiers) dispatched since the current attempt
+    /// began — cleared at the start of a fresh key whenever
+    /// [`Self::pending_ctrl_k`] was `false` beforehand, so it always holds
+    /// exactly the keys that led to whatever [`Self::last_outcome`] this
+    /// call ends up reporting.
+    chord_log: Vec<(Key, Modifiers)>,
+    /// [`Self::last_key_outcome`]'s backing field.
+    last_outcome: KeyOutcome,
+    /// The sticky goal column of every selection, by index, after the most
+    /// recent vertical motion: the `head` that motion left and the visual
+    /// column it is aiming for. A further vertical motion reuses an entry
+    /// only while the selection count is unchanged and that selection's
+    /// `head` is still where the motion left it, so a host that moves the
+    /// selections itself between calls simply starts a fresh goal. Every
+    /// key that is not a vertical motion clears it.
+    goals: Vec<(Pos, usize)>,
+    /// The typing burst whose [`Effect::UndoGroupBegin`] this engine has
+    /// returned without a matching [`Effect::UndoGroupEnd`] yet — `None`
+    /// when no burst's group is open.
+    burst: Option<TypingBurst>,
+    /// Set by [`Self::undo_effects_before_key`]: the [`TypingKind`] it
+    /// resolved for the key the next [`Self::handle_key`] call runs (`None`
+    /// inside for a key that is not typing), so that call doesn't resolve
+    /// the undo stop a second time. `None` when no such call is pending.
+    prepared: Option<Option<TypingKind>>,
+    /// The closers auto-closing inserted, for type-over and delete-both.
+    pairs: PairState,
+    /// `Ctrl+U`'s history: the selections before each key that moved the
+    /// cursor without editing, most recent last, capped at
+    /// [`CURSOR_UNDO_LIMIT`]. Any edit, or selections the host moved
+    /// itself, clears it.
+    cursor_undo: Vec<Selections>,
+    /// The selections the most recent [`EditEngine::handle_key`] call left,
+    /// so the next one can tell whether the host moved them in between.
+    cursor_left: Option<Selections>,
+    /// Set by `Ctrl+U` for the call it runs in, so restoring a cursor isn't
+    /// itself recorded as a cursor move.
+    cursor_restored: bool,
+    /// `Shift+Alt+Right`'s history: the selections before each expansion,
+    /// for `Shift+Alt+Left` to step back through, valid while the
+    /// selections are still what the last expansion left
+    /// (`expand_left`).
+    expand_history: Vec<Selections>,
+    expand_left: Option<Selections>,
+    /// The box a run of `Ctrl+Shift+Alt+` arrow keys is selecting, valid
+    /// while the selections are still what the last such key left.
+    column_select: Option<ColumnSelect>,
+}
+
+/// How many cursor states `Ctrl+U` remembers — VS Code's own limit.
+const CURSOR_UNDO_LIMIT: usize = 50;
+
+/// A column (box) selection in progress: the anchor and head as (line,
+/// visual column) pairs, and the selections it last produced.
+#[derive(Debug, Clone, PartialEq)]
+struct ColumnSelect {
+    anchor: (usize, usize),
+    head: (usize, usize),
+    left: Selections,
+}
+
+/// A key after [`canonical_key`] has read it through the active
+/// [`Platform`]'s table: either the Windows/Linux key that runs the same
+/// command, a macOS command with no Windows/Linux key, or no binding.
+#[derive(Debug, Clone, PartialEq)]
+enum Canonical {
+    Key(Key, Modifiers),
+    /// macOS `Ctrl+A`: column 0, not smart-Home's first non-blank.
+    LineStart {
+        shift: bool,
+    },
+    /// macOS `Cmd+Backspace`: delete to the start of the line.
+    DeleteAllLeft,
+    /// macOS `Cmd+Delete` and `Ctrl+K`: delete to the end of the line.
+    DeleteAllRight,
+    Unbound,
+}
+
+/// Reads `key`/`mods` through `platform`'s default keybinding table. On
+/// [`Platform::WindowsLinux`] every key is already canonical. On
+/// [`Platform::Mac`], `Cmd` stands in for `Ctrl`, `Option` for `Ctrl` on the
+/// word motions and word deletes, `Cmd+Left`/`Right`/`Up`/`Down` for
+/// `Home`/`End`/`Ctrl+Home`/`Ctrl+End`, `Ctrl+Shift+Cmd+Right`/`Left` for
+/// expand/shrink selection, and the Emacs-style `Ctrl` keys for their
+/// arrow/delete equivalents; an `Option`-composed character types itself,
+/// and every other `Ctrl` or `Option` chord is [`Canonical::Unbound`].
+fn canonical_key(key: Key, mods: Modifiers, platform: Platform) -> Canonical {
+    use NamedKey as N;
+    if platform != Platform::Mac {
+        return Canonical::Key(key, mods);
+    }
+    let shift = mods.shift;
+    let with = |ctrl: bool, alt: bool| Modifiers {
+        shift,
+        ctrl,
+        alt,
+        cmd: false,
+    };
+    let to = |named: NamedKey, ctrl: bool| Canonical::Key(Key::Named(named), with(ctrl, false));
+    match (mods.ctrl, mods.alt, mods.cmd) {
+        (false, false, false) => match key {
+            Key::Named(N::Insert) => Canonical::Unbound,
+            // `Shift+Delete` is Windows' cut; on macOS it deletes right.
+            Key::Named(N::Delete) => Canonical::Key(key, Modifiers::default()),
+            _ => Canonical::Key(key, mods),
+        },
+        (false, true, false) => match key {
+            Key::Named(N::Left | N::Right) => Canonical::Key(key, with(true, false)),
+            Key::Named(N::Backspace | N::Delete) if !shift => {
+                Canonical::Key(key, with(true, false))
+            }
+            Key::Named(N::Up | N::Down) => Canonical::Key(key, mods),
+            Key::Char('a' | 'A' | 'i' | 'I') if shift => Canonical::Key(key, mods),
+            // A host that composes `Option` characters delivers the result
+            // (`ƒ`, or `@` on a German layout), which types itself; a bare
+            // ASCII letter or digit means it didn't, so it's a shortcut.
+            Key::Char(c) if c.is_ascii_alphanumeric() => Canonical::Unbound,
+            Key::Char(c) => Canonical::Key(Key::Char(c), with(false, false)),
+            _ => Canonical::Unbound,
+        },
+        (false, false, true) => match key {
+            Key::Named(N::Left) => to(N::Home, false),
+            Key::Named(N::Right) => to(N::End, false),
+            Key::Named(N::Up) => to(N::Home, true),
+            Key::Named(N::Down) => to(N::End, true),
+            Key::Named(N::Backspace) if !shift => Canonical::DeleteAllLeft,
+            Key::Named(N::Delete) if !shift => Canonical::DeleteAllRight,
+            // `Cmd+G` is find-next on macOS; go-to-line is `Ctrl+G`. Redo
+            // is `Cmd+Shift+Z` only.
+            Key::Char('g' | 'G' | 'y' | 'Y') => Canonical::Unbound,
+            Key::Named(
+                N::Home | N::End | N::PageUp | N::PageDown | N::Insert | N::Backspace | N::Delete,
+            ) => Canonical::Unbound,
+            _ => Canonical::Key(key, with(true, false)),
+        },
+        (false, true, true) => match key {
+            Key::Named(N::Up | N::Down) => Canonical::Key(key, with(true, true)),
+            Key::Named(N::Left | N::Right | N::PageUp | N::PageDown) if shift => {
+                Canonical::Key(key, with(true, true))
+            }
+            _ => Canonical::Unbound,
+        },
+        (true, false, false) => match key {
+            Key::Char('a' | 'A') => Canonical::LineStart { shift },
+            Key::Char('e' | 'E') => to(N::End, false),
+            Key::Char('f' | 'F') => to(N::Right, false),
+            Key::Char('b' | 'B') => to(N::Left, false),
+            Key::Char('n' | 'N') => to(N::Down, false),
+            Key::Char('p' | 'P') => to(N::Up, false),
+            Key::Char('d' | 'D') if !shift => to(N::Delete, false),
+            Key::Char('h' | 'H') if !shift => to(N::Backspace, false),
+            Key::Char('k' | 'K') if !shift => Canonical::DeleteAllRight,
+            Key::Char('g' | 'G') if !shift => Canonical::Key(key, with(true, false)),
+            _ => Canonical::Unbound,
+        },
+        (true, false, true) => match key {
+            Key::Named(N::Left | N::Right) if shift => Canonical::Key(key, with(false, true)),
+            _ => Canonical::Unbound,
+        },
+        _ => Canonical::Unbound,
+    }
+}
+
+/// A [`TextBuffer`] wrapper that records whether any edit was applied
+/// through it, so [`EditEngine::handle_key`] can tell a cursor move from
+/// an edit for `Ctrl+U`'s history.
+struct EditTracker<'a, B> {
+    inner: &'a mut B,
+    edited: bool,
+}
+
+impl<B: TextBuffer> TextBuffer for EditTracker<'_, B> {
+    fn line_count(&self) -> usize {
+        self.inner.line_count()
+    }
+
+    fn line(&self, index: usize) -> Option<std::borrow::Cow<'_, str>> {
+        self.inner.line(index)
+    }
+
+    fn line_len(&self, index: usize) -> usize {
+        self.inner.line_len(index)
+    }
+
+    fn char_at(&self, pos: Pos) -> Option<char> {
+        self.inner.char_at(pos)
+    }
+
+    fn apply(&mut self, edit: Edit) -> Result<(), quadraui_text::EditError> {
+        let applied = self.inner.apply(edit);
+        self.edited |= applied.is_ok();
+        applied
+    }
+
+    fn text(&self) -> String {
+        self.inner.text()
+    }
+}
+
+/// What kind of typing edit a key makes, for VS Code's undo stops — its
+/// `EditOperationType` for typing and deleting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypingKind {
+    /// Any typed character other than a space.
+    Other,
+    /// A space typed after something that was not a space.
+    FirstSpace,
+    /// A space typed right after another space.
+    ConsecutiveSpace,
+    /// Plain `Backspace`.
+    DeletingLeft,
+    /// Plain `Delete`.
+    DeletingRight,
+}
+
+impl TypingKind {
+    /// VS Code's `normalizeOperationType`: both space kinds compare equal.
+    fn normalized(self) -> Self {
+        match self {
+            Self::FirstSpace | Self::ConsecutiveSpace => Self::FirstSpace,
+            other => other,
+        }
+    }
+
+    /// VS Code's `shouldPushStackElementBetween` for two typing edits in a
+    /// row: no stop right after a first space (`abc |d` stays one step),
+    /// otherwise a stop wherever the normalized kind changes.
+    fn stops_before(self, next: Self) -> bool {
+        self != Self::FirstSpace && self.normalized() != next.normalized()
+    }
+}
+
+/// The burst [`EditEngine::burst`] has open: the kind of its last edit,
+/// the selections that edit left (a host moving them itself ends the
+/// burst), and when it was made, kept only while
+/// [`HostContext::undo_stop_pause`] is set.
+#[derive(Debug, Clone, PartialEq)]
+struct TypingBurst {
+    kind: TypingKind,
+    selections: Selections,
+    at: Option<Instant>,
+}
+
+impl Default for EditEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EditEngine {
     /// A fresh engine, with no `Ctrl+K` chord pending.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            pending_ctrl_k: false,
+            chord_log: Vec::new(),
+            last_outcome: KeyOutcome::Consumed,
+            goals: Vec::new(),
+            burst: None,
+            prepared: None,
+            pairs: PairState::default(),
+            cursor_undo: Vec::new(),
+            cursor_left: None,
+            cursor_restored: false,
+            expand_history: Vec::new(),
+            expand_left: None,
+            column_select: None,
+        }
+    }
+
+    /// The undo-group effects `key` needs *before* its edit lands, for a
+    /// host whose effects are applied after [`Self::handle_key`] returns
+    /// and whose undo groups would otherwise take the edit into the wrong
+    /// step: an [`Effect::UndoGroupEnd`] closing the typing burst this key
+    /// ends, then an [`Effect::UndoGroupBegin`] if `key` starts a new one.
+    /// Call it with the same `key`, `mods`, `sel` and `ctx` right before
+    /// [`Self::handle_key`], and apply what it returns first; that
+    /// `handle_key` call then returns no undo-group effects of its own. A
+    /// host that never calls this gets the same effects at the front of
+    /// `handle_key`'s own result instead.
+    pub fn undo_effects_before_key(
+        &mut self,
+        key: &Key,
+        mods: Modifiers,
+        sel: &Selections,
+        ctx: &HostContext,
+    ) -> Vec<Effect> {
+        let (effects, kind) = self.resolve_undo_stop(key, mods, sel, ctx);
+        self.prepared = Some(kind);
+
+        effects
+    }
+
+    /// Closes the typing burst's undo group, if one is open — returning the
+    /// [`Effect::UndoGroupEnd`] that does it — for a host about to stop
+    /// driving this engine (a keymap switch), which would otherwise leave
+    /// the group open for good.
+    pub fn close_undo_group(&mut self) -> Vec<Effect> {
+        self.prepared = None;
+        match self.burst.take() {
+            Some(_) => vec![Effect::UndoGroupEnd],
+            None => Vec::new(),
+        }
+    }
+
+    /// The [`TypingKind`] `key` makes, or `None` when it is not a typing
+    /// edit (a command, a motion, `Enter`, `Tab`, the second key of a
+    /// `Ctrl+K` chord). A space's kind depends on the burst before it.
+    fn typing_kind(&self, key: &Key, mods: Modifiers, ctx: &HostContext) -> Option<TypingKind> {
+        if self.pending_ctrl_k {
+            return None;
+        }
+        let Canonical::Key(key, mods) = canonical_key(key.clone(), mods, ctx.platform) else {
+            return None;
+        };
+        if mods.ctrl || mods.alt || mods.cmd {
+            return None;
+        }
+        match key {
+            Key::Char(' ') => Some(match self.burst.as_ref().map(|b| b.kind) {
+                Some(TypingKind::FirstSpace | TypingKind::ConsecutiveSpace) => {
+                    TypingKind::ConsecutiveSpace
+                }
+                _ => TypingKind::FirstSpace,
+            }),
+            Key::Char(_) => Some(TypingKind::Other),
+            Key::Named(NamedKey::Backspace) => Some(TypingKind::DeletingLeft),
+            // `Shift+Delete` is cut, not a typing delete.
+            Key::Named(NamedKey::Delete) if !mods.shift => Some(TypingKind::DeletingRight),
+            _ => None,
+        }
+    }
+
+    /// Decides whether `key` continues the open typing burst, returning
+    /// the undo-group effects that must apply before its edit and the
+    /// [`TypingKind`] it makes. A burst continues only while the next key
+    /// is typing too, `sel` is exactly where the burst's last edit left
+    /// it, the kinds don't call for a stop between them
+    /// ([`TypingKind::stops_before`]), and no
+    /// [`HostContext::undo_stop_pause`] has passed since.
+    fn resolve_undo_stop(
+        &mut self,
+        key: &Key,
+        mods: Modifiers,
+        sel: &Selections,
+        ctx: &HostContext,
+    ) -> (Vec<Effect>, Option<TypingKind>) {
+        let kind = self.typing_kind(key, mods, ctx);
+        let continues = match (&self.burst, kind) {
+            (Some(burst), Some(next)) => {
+                burst.selections == *sel
+                    && !burst.kind.stops_before(next)
+                    && match (ctx.undo_stop_pause, burst.at) {
+                        (Some(pause), Some(at)) => at.elapsed() < pause,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    }
+            }
+            _ => false,
+        };
+        let mut effects = Vec::new();
+        if !continues {
+            if self.burst.take().is_some() {
+                effects.push(Effect::UndoGroupEnd);
+            }
+            if kind.is_some() {
+                effects.push(Effect::UndoGroupBegin);
+            }
+        }
+        (effects, kind)
+    }
+
+    /// Whether the key (or key sequence) the most recent
+    /// [`Self::handle_key`] call dispatched was consumed by a complete
+    /// command, is still pending on `Ctrl+K`'s second key, or matched no
+    /// binding in this crate's grammar at all — a host's fallback path for
+    /// running its own bindings for exactly the keys this crate declined,
+    /// rather than guessing from an empty effect list (which a recognised
+    /// no-op also returns). [`KeyOutcome::Consumed`] before the first
+    /// call.
+    pub fn last_key_outcome(&self) -> KeyOutcome {
+        self.last_outcome.clone()
+    }
+
+    /// Reports [`Self::chord_log`] as this call's [`KeyOutcome::Unhandled`]
+    /// result.
+    fn mark_unhandled(&mut self) {
+        self.last_outcome = KeyOutcome::Unhandled(self.chord_log.clone());
     }
 
     /// Handles one key (plus the modifiers held alongside it), moving
@@ -146,7 +690,7 @@ impl EditEngine {
     /// through [`EditEngine::paste`] once it has it, per that effect's own
     /// contract. `Ctrl+Backspace`/`Ctrl+Delete` delete the word behind/
     /// ahead of each cursor (or, on a non-empty selection, the selection
-    /// itself), reusing the same word-boundary classification as
+    /// itself), with the same word-boundary classification as
     /// `Ctrl+Left`/`Ctrl+Right`.
     ///
     /// `Alt+Up`/`Alt+Down` move every selection's touched lines up/down by
@@ -184,6 +728,52 @@ impl EditEngine {
     /// modifiers) delete one character behind/ahead of each cursor, or
     /// that selection's own span if it's non-empty.
     ///
+    /// `Ctrl+Right`/`Ctrl+Left` are VS Code's `cursorWordEndRight` and
+    /// `cursorWordStartLeft`: the end of the current or next word and the
+    /// start of the current or previous one, skipping a lone separator next
+    /// to a word, with each line edge a stop of its own. `Ctrl+Delete`/
+    /// `Ctrl+Backspace` delete to the same word edge (or only a run of two
+    /// or more blanks); at a line edge they delete just the line break.
+    /// `Left`/`Right`/`Backspace`/`Delete` step by grapheme cluster, so a
+    /// combining accent or a joined emoji moves and deletes as one.
+    ///
+    /// Typing an opener auto-closes it, a closer steps over one that was
+    /// auto-inserted, `Backspace` between such a pair deletes both, and an
+    /// opener over non-empty selections surrounds them — each switched by
+    /// its own [`HostContext`] flag. `Ctrl+Shift+\` jumps to the matching
+    /// bracket; `Shift+Alt+Right`/`Left` expand and shrink the selection;
+    /// `Shift+Alt+A` toggles a block comment; `Ctrl+U` undoes the last
+    /// cursor move (any edit clears that history); `Ctrl+Shift+Alt+` an
+    /// arrow, `PageUp` or `PageDown` grows a column selection;
+    /// `Shift+Alt+I` puts a cursor at the end of every selected line;
+    /// `Ctrl+F2` selects every occurrence like `Ctrl+Shift+L`; `Ctrl+K
+    /// Ctrl+D` moves the primary selection to the next match and `Ctrl+K
+    /// Ctrl+X` trims trailing whitespace. `Shift+Delete` cuts,
+    /// `Ctrl+Insert` copies and `Shift+Insert` pastes. `Escape` collapses a
+    /// lone non-empty selection to its head.
+    ///
+    /// With [`HostContext::platform`] set to [`Platform::Mac`], keys are read
+    /// through VS Code's macOS table first (see [`Platform`]). Keys VS Code
+    /// leaves to a find widget, a language service, the viewport (`Ctrl+Up`/
+    /// `Down`, `Alt+PageUp`/`PageDown`) or the workbench report
+    /// [`KeyOutcome::Unhandled`].
+    ///
+    /// `Up`/`Down`/`PageUp`/`PageDown` keep a goal column per cursor: each
+    /// cursor aims for the visual column (per [`HostContext::tab_size`]) it
+    /// had when the run of vertical motions began, so passing through a
+    /// short or blank line doesn't lose it. Any other key ends the run.
+    ///
+    /// `Tab` inserts spaces up to the next [`HostContext::indent_size`]
+    /// stop (or a `\t` when [`HostContext::insert_spaces`] is `false`) at
+    /// every cursor, replacing a selection within one line; when any
+    /// selection spans more than one line, or covers a whole line, it
+    /// indents every touched line instead, the same as `Ctrl+]`.
+    /// `Shift+Tab` (or a backend's `BackTab`) outdents every touched line,
+    /// the same as `Ctrl+[`. Plain `Enter` copies the current line's
+    /// indentation onto the new line and applies an [`IndentAction`] from
+    /// [`HostContext::enter_rule`] or, failing that, the built-in bracket
+    /// rule.
+    ///
     /// `Ctrl+D` adds the next occurrence of the primary selection's text as
     /// a new, primary selection (selecting the word under the cursor
     /// first, if the primary is still a plain cursor); `Ctrl+Shift+L`
@@ -192,6 +782,23 @@ impl EditEngine {
     /// same column. `Escape` with more than one selection drops every
     /// extra one, keeping only the primary — VS Code's own
     /// "Remove Secondary Cursors".
+    ///
+    /// `Ctrl+Z` returns [`Effect::Undo`] and `Ctrl+Y`/`Ctrl+Shift+Z`
+    /// [`Effect::Redo`], one step each; the host keeps the history. Typing
+    /// (plain characters, plain `Backspace`/`Delete`) groups into one undo
+    /// step per burst, at every cursor at once: the burst's first key
+    /// returns [`Effect::UndoGroupBegin`] and the group stays open across
+    /// calls until a key ends it, which returns [`Effect::UndoGroupEnd`]
+    /// first. VS Code's undo stops end a burst: any key that is not typing
+    /// (a motion, a command, `Enter`, `Tab`, `Ctrl+Z` itself), `sel` no
+    /// longer being where the burst's last edit left it (the host moved the
+    /// cursor), a switch between typing and deleting or between `Backspace`
+    /// and `Delete`, a space typed after a non-space (so `hello world`
+    /// undoes as ` world`, then `hello`), a non-space typed after two or
+    /// more spaces, and a pause of [`HostContext::undo_stop_pause`]. The
+    /// undo-group effects come first in the result; a host that applies
+    /// effects only after the edit has landed calls
+    /// [`Self::undo_effects_before_key`] first instead.
     pub fn handle_key<B: TextBuffer>(
         &mut self,
         key: Key,
@@ -200,88 +807,265 @@ impl EditEngine {
         sel: &mut Selections,
         ctx: &HostContext,
     ) -> Vec<Effect> {
+        let (mut effects, kind) = match self.prepared.take() {
+            Some(kind) => (Vec::new(), kind),
+            None => self.resolve_undo_stop(&key, mods, sel, ctx),
+        };
+        if self.cursor_left.as_ref() != Some(sel) {
+            self.cursor_undo.clear();
+        }
+        let before = sel.clone();
+        let mut tracked = EditTracker {
+            inner: buf,
+            edited: false,
+        };
+        self.cursor_restored = false;
+        let dispatched = self.dispatch_key(key, mods, &mut tracked, sel, ctx);
+        let edited = tracked.edited
+            || dispatched.iter().any(|e| {
+                matches!(
+                    e,
+                    Effect::Undo { .. } | Effect::Redo { .. } | Effect::ClipboardGet
+                )
+            });
+        if edited {
+            self.cursor_undo.clear();
+        } else if *sel != before && !self.cursor_restored {
+            if self.cursor_undo.len() == CURSOR_UNDO_LIMIT {
+                self.cursor_undo.remove(0);
+            }
+            self.cursor_undo.push(before);
+        }
+        self.cursor_left = Some(sel.clone());
+        effects.extend(dispatched);
+        if let Some(kind) = kind {
+            self.burst = Some(TypingBurst {
+                kind,
+                selections: sel.clone(),
+                at: ctx.undo_stop_pause.map(|_| Instant::now()),
+            });
+        }
+        effects
+    }
+
+    /// [`Self::handle_key`]'s dispatch, after the undo stop for `key` has
+    /// been resolved.
+    fn dispatch_key<B: TextBuffer>(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        buf: &mut B,
+        sel: &mut Selections,
+        ctx: &HostContext,
+    ) -> Vec<Effect> {
+        // [`Self::last_key_outcome`]'s bookkeeping: `Consumed` is this
+        // call's default, corrected below once dispatch has actually run.
+        // `Self::chord_log` tracks the running sequence, reset whenever the
+        // previous call left nothing pending (a fresh attempt starting).
+        if !self.pending_ctrl_k {
+            self.chord_log.clear();
+        }
+        self.chord_log.push((key.clone(), mods));
+        self.last_outcome = KeyOutcome::Consumed;
+        let (key, mods) = match canonical_key(key, mods, ctx.platform) {
+            Canonical::Key(key, mods) => (key, mods),
+            other => {
+                self.pending_ctrl_k = false;
+                self.goals.clear();
+                self.pairs.clear();
+                match other {
+                    Canonical::LineStart { shift } => {
+                        move_or_extend(sel, shift, |pos| Pos::new(pos.line, 0));
+                    }
+                    Canonical::DeleteAllLeft => delete_all_left(buf, sel),
+                    Canonical::DeleteAllRight => delete_all_right(buf, sel),
+                    _ => self.mark_unhandled(),
+                }
+                return Vec::new();
+            }
+        };
         if self.pending_ctrl_k {
             self.pending_ctrl_k = false;
+            self.pairs.clear();
+            let plain_ctrl = mods.ctrl && !mods.shift && !mods.alt && !mods.cmd;
+            if !(plain_ctrl
+                && matches!(
+                    key,
+                    Key::Char('c' | 'C' | 'u' | 'U' | 'd' | 'D' | 'x' | 'X')
+                ))
+            {
+                // `Ctrl+K` followed by anything else: this crate
+                // implements no completion for it, so the whole chord is
+                // unhandled — a host runs its own `Ctrl+K`-prefixed
+                // binding for exactly these keys.
+                self.mark_unhandled();
+            }
             return vscode_ctrl_k_dispatch(key, mods, buf, sel, ctx);
         }
         let shift = mods.shift;
         let plain_ctrl = mods.ctrl && !mods.shift && !mods.alt && !mods.cmd;
+        // Undo/redo accept `Cmd` alongside `Ctrl` (without `Alt`) so a host
+        // on macOS that leaves [`HostContext::platform`] at its default still
+        // gets `Cmd+Z`/`Cmd+Shift+Z`/`Cmd+Y`.
+        let ctrl_or_cmd = (mods.ctrl || mods.cmd) && !mods.alt;
+        let plain_ctrl_or_cmd = ctrl_or_cmd && !mods.shift;
+        let shift_ctrl_or_cmd = ctrl_or_cmd && mods.shift;
+        let ctrl_only = mods.ctrl && !mods.alt && !mods.cmd;
+        let shift_ctrl = ctrl_only && mods.shift;
         let plain_alt = mods.alt && !mods.ctrl && !mods.shift && !mods.cmd;
         let shift_alt = mods.alt && mods.shift && !mods.ctrl && !mods.cmd;
-        let ctrl_alt = mods.ctrl && mods.alt && !mods.cmd;
+        let ctrl_alt = mods.ctrl && mods.alt && !mods.shift && !mods.cmd;
+        let ctrl_shift_alt = mods.ctrl && mods.alt && mods.shift && !mods.cmd;
         let no_text_mods = !mods.ctrl && !mods.alt && !mods.cmd;
+        let only_shift = no_text_mods && mods.shift;
+        let vertical = no_text_mods
+            && matches!(
+                key,
+                Key::Named(NamedKey::Up | NamedKey::Down | NamedKey::PageUp | NamedKey::PageDown)
+            );
+        if !vertical {
+            self.goals.clear();
+        }
+        let keeps_pairs =
+            no_text_mods && matches!(key, Key::Char(_) | Key::Named(NamedKey::Backspace));
+        if !keeps_pairs {
+            self.pairs.clear();
+        }
+        let column_key = ctrl_shift_alt
+            && matches!(
+                key,
+                Key::Named(
+                    NamedKey::Up
+                        | NamedKey::Down
+                        | NamedKey::Left
+                        | NamedKey::Right
+                        | NamedKey::PageUp
+                        | NamedKey::PageDown
+                )
+            );
+        if !column_key {
+            self.column_select = None;
+        }
         match key {
             Key::Named(NamedKey::Escape) if sel.len() > 1 => {
                 sel.retain_primary_only();
             }
+            Key::Named(NamedKey::Escape) if !sel.primary().is_cursor() => {
+                sel.map(|s| s.collapse_to_head());
+            }
             Key::Char('d') | Key::Char('D') if plain_ctrl => {
                 vscode_ctrl_d(buf, ctx, sel);
             }
-            Key::Char('l') | Key::Char('L')
-                if mods.ctrl && mods.shift && !mods.alt && !mods.cmd =>
-            {
+            Key::Char('l') | Key::Char('L') if shift_ctrl => {
                 vscode_select_all_occurrences(buf, ctx, sel);
             }
+            Key::Named(NamedKey::F(2)) if plain_ctrl => {
+                vscode_select_all_occurrences(buf, ctx, sel);
+            }
+            Key::Named(named) if column_key => self.column_select_step(buf, sel, ctx, named),
             Key::Named(NamedKey::Up) if ctrl_alt => vscode_add_cursor_above(buf, sel),
             Key::Named(NamedKey::Down) if ctrl_alt => vscode_add_cursor_below(buf, sel),
+            Key::Char('z') | Key::Char('Z') if plain_ctrl_or_cmd => {
+                return vec![Effect::Undo { count: 1 }];
+            }
+            Key::Char('y') | Key::Char('Y') if plain_ctrl_or_cmd => {
+                return vec![Effect::Redo { count: 1 }];
+            }
+            Key::Char('z') | Key::Char('Z') if shift_ctrl_or_cmd => {
+                return vec![Effect::Redo { count: 1 }];
+            }
             Key::Char('c') | Key::Char('C') if plain_ctrl => {
+                return vscode_copy(buf, sel);
+            }
+            Key::Named(NamedKey::Insert) if plain_ctrl => {
                 return vscode_copy(buf, sel);
             }
             Key::Char('x') | Key::Char('X') if plain_ctrl => {
                 return vscode_cut(buf, sel);
             }
+            Key::Named(NamedKey::Delete) if only_shift => {
+                return vscode_cut(buf, sel);
+            }
             Key::Char('v') | Key::Char('V') if plain_ctrl => {
                 return vec![Effect::ClipboardGet];
             }
+            Key::Named(NamedKey::Insert) if only_shift => {
+                return vec![Effect::ClipboardGet];
+            }
+            Key::Char('u') | Key::Char('U') if plain_ctrl => {
+                if let Some(previous) = self.cursor_undo.pop() {
+                    *sel = previous;
+                    self.cursor_restored = true;
+                }
+            }
+            Key::Char('\\' | '|') if shift_ctrl => jump_to_bracket(buf, sel),
+            Key::Named(NamedKey::Right) if shift_alt => self.expand_selection(buf, sel, ctx),
+            Key::Named(NamedKey::Left) if shift_alt => self.shrink_selection(sel),
+            Key::Char('a') | Key::Char('A') if shift_alt => vscode_block_comment(buf, sel, ctx),
+            Key::Char('i') | Key::Char('I') if shift_alt => cursors_at_line_ends(buf, sel),
             Key::Named(NamedKey::Delete) if plain_ctrl => {
-                delete_word_forward(buf, ctx, sel);
+                delete_word_right(buf, ctx, sel);
             }
             Key::Named(NamedKey::Backspace) if plain_ctrl => {
-                delete_word_backward(buf, ctx, sel);
+                delete_word_left(buf, ctx, sel);
             }
-            Key::Named(NamedKey::Left) if mods.ctrl => {
-                move_or_extend(sel, shift, |pos| word_backward(buf, ctx, pos))
+            Key::Named(NamedKey::Left) if ctrl_only => {
+                move_or_extend(sel, shift, |pos| word_start_left(buf, ctx, pos))
             }
-            Key::Named(NamedKey::Right) if mods.ctrl => {
-                move_or_extend(sel, shift, |pos| word_forward(buf, ctx, pos))
+            Key::Named(NamedKey::Right) if ctrl_only => {
+                move_or_extend(sel, shift, |pos| word_end_right(buf, ctx, pos))
             }
-            Key::Named(NamedKey::Home) if mods.ctrl => move_or_extend(sel, shift, |_| doc_start()),
-            Key::Named(NamedKey::End) if mods.ctrl => move_or_extend(sel, shift, |_| doc_end(buf)),
+            Key::Named(NamedKey::Home) if ctrl_only => move_or_extend(sel, shift, |_| doc_start()),
+            Key::Named(NamedKey::End) if ctrl_only => move_or_extend(sel, shift, |_| doc_end(buf)),
             Key::Named(NamedKey::Up) if plain_alt => vscode_move_lines_up(buf, sel),
             Key::Named(NamedKey::Down) if plain_alt => vscode_move_lines_down(buf, sel),
             Key::Named(NamedKey::Up) if shift_alt => vscode_copy_lines_up(buf, sel),
             Key::Named(NamedKey::Down) if shift_alt => vscode_copy_lines_down(buf, sel),
-            Key::Named(NamedKey::Left) => {
+            Key::Named(NamedKey::Left) if no_text_mods => {
                 move_or_collapse(sel, shift, Edge::Start, |pos| move_char_left(buf, pos))
             }
-            Key::Named(NamedKey::Right) => {
+            Key::Named(NamedKey::Right) if no_text_mods => {
                 move_or_collapse(sel, shift, Edge::End, |pos| move_char_right(buf, pos))
             }
-            Key::Named(NamedKey::Up) => move_or_extend(sel, shift, |pos| move_line_up(buf, pos)),
-            Key::Named(NamedKey::Down) => {
-                move_or_extend(sel, shift, |pos| move_line_down(buf, pos))
+            Key::Named(NamedKey::Up) if vertical => {
+                self.move_vertically(buf, sel, ctx, shift, |line| line.checked_sub(1));
             }
-            Key::Named(NamedKey::Home) => move_or_extend(sel, shift, |pos| smart_home(buf, pos)),
-            Key::Named(NamedKey::End) => move_or_extend(sel, shift, |pos| line_end(buf, pos)),
-            Key::Named(NamedKey::PageUp) => {
-                move_or_extend(sel, shift, |pos| page_up(buf, ctx, pos))
+            Key::Named(NamedKey::Down) if vertical => {
+                let count = buf.line_count();
+                self.move_vertically(buf, sel, ctx, shift, |line| {
+                    (line + 1 < count).then_some(line + 1)
+                });
             }
-            Key::Named(NamedKey::PageDown) => {
-                move_or_extend(sel, shift, |pos| page_down(buf, ctx, pos))
+            Key::Named(NamedKey::Home) if no_text_mods => {
+                move_or_extend(sel, shift, |pos| smart_home(buf, pos))
             }
-            Key::Char('l') | Key::Char('L') if mods.ctrl && !mods.shift && !mods.alt => {
+            Key::Named(NamedKey::End) if no_text_mods => {
+                move_or_extend(sel, shift, |pos| line_end(buf, pos))
+            }
+            Key::Named(NamedKey::PageUp) if vertical => {
+                let rows = ctx.viewport_rows;
+                self.move_vertically(buf, sel, ctx, shift, |line| Some(line.saturating_sub(rows)));
+            }
+            Key::Named(NamedKey::PageDown) if vertical => {
+                let rows = ctx.viewport_rows;
+                let max_line = buf.line_count().saturating_sub(1);
+                self.move_vertically(buf, sel, ctx, shift, |line| {
+                    Some((line + rows).min(max_line))
+                });
+            }
+            Key::Char('l') | Key::Char('L') if plain_ctrl => {
                 sel.map(|s| select_line(buf, s));
             }
-            Key::Char('a') | Key::Char('A') if mods.ctrl && !mods.shift && !mods.alt => {
+            Key::Char('a') | Key::Char('A') if plain_ctrl => {
                 *sel = Selections::single(Selection::new(doc_start(), doc_end(buf)));
             }
-            Key::Char('k') | Key::Char('K') if mods.ctrl && mods.shift && !mods.alt => {
+            Key::Char('k') | Key::Char('K') if shift_ctrl => {
                 vscode_delete_lines(buf, sel);
             }
-            Key::Named(NamedKey::Enter) if mods.ctrl && !mods.shift && !mods.alt => {
+            Key::Named(NamedKey::Enter) if plain_ctrl => {
                 vscode_insert_line_below(buf, sel);
             }
-            Key::Named(NamedKey::Enter) if mods.ctrl && mods.shift && !mods.alt => {
+            Key::Named(NamedKey::Enter) if shift_ctrl => {
                 vscode_insert_line_above(buf, sel);
             }
             Key::Char(']') if plain_ctrl => vscode_indent(buf, sel, ctx),
@@ -293,22 +1077,179 @@ impl EditEngine {
             Key::Char('k') | Key::Char('K') if plain_ctrl => {
                 self.pending_ctrl_k = true;
             }
-            Key::Named(NamedKey::Enter) if no_text_mods => {
-                insert_at_each_selection(buf, sel, "\n");
-            }
+            Key::Named(NamedKey::Enter) if no_text_mods => vscode_enter(buf, sel, ctx),
+            Key::Named(NamedKey::Tab) if no_text_mods && !shift => vscode_tab(buf, sel, ctx),
+            Key::Named(NamedKey::Tab) if no_text_mods => vscode_outdent(buf, sel, ctx),
+            Key::Named(NamedKey::BackTab) if no_text_mods => vscode_outdent(buf, sel, ctx),
             Key::Named(NamedKey::Backspace) if no_text_mods => {
-                vscode_backspace(buf, sel);
+                if !pairs::delete_pair(buf, sel, ctx, &mut self.pairs) {
+                    let ranges: Vec<Range> = sel.iter().map(|s| backspace_range(buf, *s)).collect();
+                    vscode_backspace(buf, sel);
+                    pairs::after_backspace(&mut self.pairs, &ranges, sel);
+                }
             }
             Key::Named(NamedKey::Delete) if no_text_mods => {
                 vscode_delete_forward(buf, sel);
             }
             Key::Char(c) if no_text_mods => {
-                let mut encoded = [0u8; 4];
-                insert_at_each_selection(buf, sel, c.encode_utf8(&mut encoded));
+                pairs::type_char(buf, sel, ctx, c, &mut self.pairs);
             }
-            _ => {}
+            // Everything else — `Ctrl+Up`/`Down` and `Alt+PageUp`/`PageDown`
+            // (scroll the viewport), `Ctrl+PageUp`/`PageDown` (switch
+            // editors), find, suggest, go-to-definition and the rest of
+            // VS Code's language and workbench keys — is the host's.
+            _ => self.mark_unhandled(),
+        }
+        if self.pending_ctrl_k {
+            // Takes precedence over whatever the match above set: still
+            // waiting on `Ctrl+K`'s second key always means `Pending`.
+            self.last_outcome = KeyOutcome::Pending;
         }
         Vec::new()
+    }
+
+    /// `Shift+Alt+Right` — VS Code's "Expand Selection": grows every
+    /// selection to the smallest [`expansion_candidates`] range strictly
+    /// containing it (the word, then each enclosing bracket's contents and
+    /// the brackets with them, then the line, the lines, the document),
+    /// remembering what it was for `Shift+Alt+Left`.
+    fn expand_selection<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        sel: &mut Selections,
+        ctx: &HostContext,
+    ) {
+        if self.expand_left.as_ref() != Some(sel) {
+            self.expand_history.clear();
+        }
+        let before = sel.clone();
+        let pairs = bracket_pairs(buf);
+        sel.map(|s| {
+            let range = s.range();
+            expansion_candidates(buf, ctx, &pairs, range)
+                .into_iter()
+                .filter(|c| c.start <= range.start && range.end <= c.end && *c != range)
+                .max_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)))
+                .map_or(s, |c| Selection::new(c.start, c.end))
+        });
+        if *sel != before {
+            self.expand_history.push(before);
+        }
+        self.expand_left = Some(sel.clone());
+    }
+
+    /// `Shift+Alt+Left` — VS Code's "Shrink Selection": steps back to the
+    /// selections before the most recent `Shift+Alt+Right`, as long as
+    /// nothing has moved them since. A no-op otherwise.
+    fn shrink_selection(&mut self, sel: &mut Selections) {
+        if self.expand_left.as_ref() != Some(sel) {
+            self.expand_history.clear();
+            return;
+        }
+        if let Some(previous) = self.expand_history.pop() {
+            *sel = previous;
+            self.expand_left = Some(sel.clone());
+        }
+    }
+
+    /// `Ctrl+Shift+Alt+` an arrow, `PageUp` or `PageDown` — VS Code's column
+    /// (box) selection: moves the box's head one line, one visual column or
+    /// one page, and selects the same visual-column span on every line from
+    /// the anchor's to the head's, the head's line primary. A run starts
+    /// from the primary selection's anchor and head.
+    fn column_select_step<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        sel: &mut Selections,
+        ctx: &HostContext,
+        key: NamedKey,
+    ) {
+        let tab = ctx.tab_size;
+        let mut box_sel = match self.column_select.take() {
+            Some(cs) if cs.left == *sel => cs,
+            _ => {
+                let p = *sel.primary();
+                ColumnSelect {
+                    anchor: (p.anchor.line, visual_col(buf, p.anchor, tab)),
+                    head: (p.head.line, visual_col(buf, p.head, tab)),
+                    left: sel.clone(),
+                }
+            }
+        };
+        let last = buf.line_count().saturating_sub(1);
+        let (line, vcol) = box_sel.head;
+        box_sel.head = match key {
+            NamedKey::Up => (line.saturating_sub(1), vcol),
+            NamedKey::Down => ((line + 1).min(last), vcol),
+            NamedKey::Left => (line, vcol.saturating_sub(1)),
+            NamedKey::Right => (line, vcol + 1),
+            NamedKey::PageUp => (line.saturating_sub(ctx.viewport_rows), vcol),
+            NamedKey::PageDown => ((line + ctx.viewport_rows).min(last), vcol),
+            _ => (line, vcol),
+        };
+        let (anchor_line, anchor_vcol) = box_sel.anchor;
+        let (head_line, head_vcol) = box_sel.head;
+        let lines: Vec<usize> = if anchor_line <= head_line {
+            (anchor_line..=head_line).collect()
+        } else {
+            (head_line..=anchor_line).rev().collect()
+        };
+        let span = |line: usize| {
+            Selection::new(
+                Pos::new(line, col_for_visual(buf, line, anchor_vcol, tab)),
+                Pos::new(line, col_for_visual(buf, line, head_vcol, tab)),
+            )
+        };
+        let mut out = Selections::single(span(lines[0]));
+        for &line in &lines[1..] {
+            out.push(span(line));
+        }
+        let last_index = out.len() - 1;
+        out.set_primary(last_index);
+        *sel = out;
+        box_sel.left = sel.clone();
+        self.column_select = Some(box_sel);
+    }
+
+    /// `Up`/`Down`/`PageUp`/`PageDown`: moves every selection's `head` to
+    /// the line `target` names for its current line (`None` leaves the
+    /// head where it is — `Up` on the first line), at the column closest to
+    /// that selection's goal column, extending with `shift` like
+    /// [`move_or_extend`]. The goal is the one [`Self::goals`] recorded for
+    /// this head, or the head's own visual column when the run starts
+    /// here; either way it is recorded again for the next vertical motion.
+    fn move_vertically<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        sel: &mut Selections,
+        ctx: &HostContext,
+        shift: bool,
+        target: impl Fn(usize) -> Option<usize>,
+    ) {
+        let reuse = self.goals.len() == sel.len();
+        let previous = std::mem::take(&mut self.goals);
+        let mut goals = Vec::with_capacity(sel.len());
+        let mut index = 0;
+        sel.map(|s| {
+            let goal = previous
+                .get(index)
+                .filter(|(head, _)| reuse && *head == s.head)
+                .map_or_else(|| visual_col(buf, s.head, ctx.tab_size), |(_, g)| *g);
+            index += 1;
+            let head = match target(s.head.line) {
+                Some(line) if line != s.head.line => {
+                    Pos::new(line, col_for_visual(buf, line, goal, ctx.tab_size))
+                }
+                _ => s.head,
+            };
+            goals.push((head, goal));
+            if shift {
+                Selection::new(s.anchor, head)
+            } else {
+                Selection::cursor(head)
+            }
+        });
+        self.goals = goals;
     }
 
     /// Delivers clipboard text back to the engine after `Ctrl+V` requested
@@ -331,6 +1272,11 @@ impl EditEngine {
     /// `Ctrl+C`/`Ctrl+X` with the same cursor count (see [`vscode_copy`]),
     /// so each selection gets its own piece, in `sel`'s own order, rather
     /// than the whole joined text repeated at every one of them.
+    ///
+    /// A paste is never part of a typing burst: when one is still open
+    /// (the `Ctrl+V` that requested the clipboard normally closes it
+    /// already), the result starts with the [`Effect::UndoGroupEnd`] that
+    /// closes it.
     pub fn paste<B: TextBuffer>(
         &mut self,
         text: &str,
@@ -338,6 +1284,9 @@ impl EditEngine {
         buf: &mut B,
         sel: &mut Selections,
     ) -> Vec<Effect> {
+        let effects = self.close_undo_group();
+        self.cursor_undo.clear();
+        self.pairs.clear();
         if linewise {
             transform_each_selection_descending(buf, sel, |_buf, s| {
                 let mut edits = Vec::new();
@@ -352,7 +1301,7 @@ impl EditEngine {
                 edits.push(Edit::insert(insert_at, text));
                 (edits, Selection::cursor(insert_at))
             });
-            return Vec::new();
+            return effects;
         }
         let pieces: Vec<&str> = text.split('\n').collect();
         let distribute = sel.len() > 1 && pieces.len() == sel.len();
@@ -371,7 +1320,7 @@ impl EditEngine {
             edits.push(Edit::insert(at, piece));
             (edits, Selection::cursor(end_of_inserted(at, piece)))
         });
-        Vec::new()
+        effects
     }
 }
 
@@ -444,35 +1393,37 @@ fn select_line<B: TextBuffer>(buf: &B, sel: Selection) -> Selection {
     Selection::new(Pos::new(first_line, 0), head)
 }
 
-/// `Left` — one character left, wrapping to the end of the previous line
-/// at column 0 (no-op at the very start of the buffer).
+/// `Left` — one grapheme cluster left, wrapping to the end of the previous
+/// line at column 0 (no-op at the very start of the buffer).
 fn move_char_left<B: TextBuffer>(buf: &B, pos: Pos) -> Pos {
-    step_backward(buf, pos).unwrap_or(pos)
+    grapheme_backward(buf, pos).unwrap_or(pos)
 }
 
-/// `Right` — one character right, wrapping to the start of the next line
-/// at the end of a line (no-op at the very end of the buffer).
+/// `Right` — one grapheme cluster right, wrapping to the start of the next
+/// line at the end of a line (no-op at the very end of the buffer).
 fn move_char_right<B: TextBuffer>(buf: &B, pos: Pos) -> Pos {
-    step_forward(buf, pos).unwrap_or(pos)
+    grapheme_forward(buf, pos).unwrap_or(pos)
 }
 
-/// `Up` — one line up, clamping the column to the destination line's
-/// length (no sticky goal column yet). No-op on the first line.
-fn move_line_up<B: TextBuffer>(buf: &B, pos: Pos) -> Pos {
-    match pos.line.checked_sub(1) {
-        Some(line) => Pos::new(line, pos.col.min(buf.line_len(line))),
-        None => pos,
+/// [`step_forward`] by a whole grapheme cluster rather than one `char`, so
+/// a combining accent or a joined emoji is never split.
+fn grapheme_forward<B: TextBuffer>(buf: &B, pos: Pos) -> Option<Pos> {
+    let line_len = buf.line_len(pos.line);
+    if pos.col < line_len {
+        let line = buf.line(pos.line).unwrap_or_default();
+        Some(Pos::new(pos.line, next_grapheme_col(&line, pos.col)))
+    } else {
+        step_forward(buf, pos)
     }
 }
 
-/// `Down` — one line down, clamping the column to the destination line's
-/// length. No-op on the last line.
-fn move_line_down<B: TextBuffer>(buf: &B, pos: Pos) -> Pos {
-    let next = pos.line + 1;
-    if next < buf.line_count() {
-        Pos::new(next, pos.col.min(buf.line_len(next)))
+/// [`step_backward`] by a whole grapheme cluster rather than one `char`.
+fn grapheme_backward<B: TextBuffer>(buf: &B, pos: Pos) -> Option<Pos> {
+    if pos.col > 0 {
+        let line = buf.line(pos.line).unwrap_or_default();
+        Some(Pos::new(pos.line, prev_grapheme_col(&line, pos.col)))
     } else {
-        pos
+        step_backward(buf, pos)
     }
 }
 
@@ -505,21 +1456,6 @@ fn doc_start() -> Pos {
 fn doc_end<B: TextBuffer>(buf: &B) -> Pos {
     let last = buf.line_count().saturating_sub(1);
     Pos::new(last, buf.line_len(last))
-}
-
-/// `PageUp` — `ctx.viewport_rows` lines up, clamping the column to the
-/// destination line's length.
-fn page_up<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Pos {
-    let line = pos.line.saturating_sub(ctx.viewport_rows);
-    Pos::new(line, pos.col.min(buf.line_len(line)))
-}
-
-/// `PageDown` — `ctx.viewport_rows` lines down, clamped to the last line
-/// and with the column clamped to its length.
-fn page_down<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Pos {
-    let max_line = buf.line_count().saturating_sub(1);
-    let line = (pos.line + ctx.viewport_rows).min(max_line);
-    Pos::new(line, pos.col.min(buf.line_len(line)))
 }
 
 /// Steps `pos` one character forward, crossing into the next line at the
@@ -560,64 +1496,6 @@ fn class_at<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Option<CharC
     } else {
         None
     }
-}
-
-/// `Ctrl+Right` — the start of the next word: skips the rest of the
-/// current word/separator run (if the cursor sits inside one), then skips
-/// any blanks, landing on the first non-blank character after them (or at
-/// the end of the buffer, if the current run reaches it first).
-fn word_forward<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Pos {
-    let mut cur = pos;
-    let Some(class) = class_at(buf, ctx, cur) else {
-        return cur;
-    };
-    if class != CharClass::Blank {
-        loop {
-            let Some(next) = step_forward(buf, cur) else {
-                return cur;
-            };
-            if class_at(buf, ctx, next) == Some(class) {
-                cur = next;
-            } else {
-                cur = next;
-                break;
-            }
-        }
-    }
-    while class_at(buf, ctx, cur) == Some(CharClass::Blank) {
-        match step_forward(buf, cur) {
-            Some(next) => cur = next,
-            None => break,
-        }
-    }
-    cur
-}
-
-/// `Ctrl+Left` — the start of the previous (or current, if the cursor
-/// isn't already at its start) word: skips any blanks backward, then skips
-/// the rest of the word/separator run backward, landing on its first
-/// character.
-fn word_backward<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Pos {
-    let Some(mut cur) = step_backward(buf, pos) else {
-        return pos;
-    };
-    while matches!(class_at(buf, ctx, cur), Some(CharClass::Blank) | None) {
-        match step_backward(buf, cur) {
-            Some(prev) => cur = prev,
-            None => return cur,
-        }
-    }
-    let Some(class) = class_at(buf, ctx, cur) else {
-        return cur;
-    };
-    while let Some(prev) = step_backward(buf, cur) {
-        if class_at(buf, ctx, prev) == Some(class) {
-            cur = prev;
-        } else {
-            break;
-        }
-    }
-    cur
 }
 
 /// The `[start, end)` range of whole line `line`, including the newline
@@ -668,7 +1546,7 @@ fn line_span_text<B: TextBuffer>(buf: &B, start: usize, end: usize) -> String {
 
 /// Folds [`shift_after_edit`] over `edits` in order, landing `pos` where it
 /// ends up once every one of them has been applied.
-fn shift_through(pos: Pos, edits: &[Edit]) -> Pos {
+pub(crate) fn shift_through(pos: Pos, edits: &[Edit]) -> Pos {
     edits.iter().fold(pos, shift_after_edit)
 }
 
@@ -821,7 +1699,7 @@ fn ranges_touch_or_overlap(a: Range, b: Range) -> bool {
 /// had its turn, every result reflects every edit made after it was
 /// settled. Writes every result back by its original index, so `sel`'s own
 /// order and primary index are unchanged.
-fn transform_each_selection_descending<B: TextBuffer>(
+pub(crate) fn transform_each_selection_descending<B: TextBuffer>(
     buf: &mut B,
     sel: &mut Selections,
     mut op: impl FnMut(&B, Selection) -> (Vec<Edit>, Selection),
@@ -1106,14 +1984,230 @@ fn shift_after_edit(pos: Pos, edit: &Edit) -> Pos {
     }
 }
 
-/// `Ctrl+Delete` — deletes the selection if non-empty, or from the cursor
-/// to [`word_forward`]'s landing position otherwise, reusing the same
-/// word-boundary classification `Ctrl+Right` uses rather than a separate
-/// word-delete grammar.
-fn delete_word_forward<B: TextBuffer>(buf: &mut B, ctx: &HostContext, sel: &mut Selections) {
+/// What kind of run a VS Code "word" is: word characters, or
+/// separators (a run of consecutive separators is one word).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WordKind {
+    Regular,
+    Separator,
+}
+
+/// One word on a line, as VS Code's `cursorWordOperations` finds it: its
+/// `[start, end)` char columns, its kind, and the class of the character
+/// just outside it in the direction of the search (the one after it for a
+/// forward search, before it for a backward one; [`CharClass::Blank`] at
+/// the line's edge).
+#[derive(Debug, Clone, Copy)]
+struct LineWord {
+    start: usize,
+    end: usize,
+    kind: WordKind,
+    beyond: CharClass,
+}
+
+impl LineWord {
+    /// A single separator with a word character beyond it — the word
+    /// VS Code's `WordEnd`/`WordStartFast` motions skip over.
+    fn is_lone_separator_before_word(&self) -> bool {
+        self.kind == WordKind::Separator
+            && self.end - self.start == 1
+            && self.beyond == CharClass::Word
+    }
+}
+
+fn word_kind(class: CharClass) -> Option<WordKind> {
+    match class {
+        CharClass::Word => Some(WordKind::Regular),
+        CharClass::Separator => Some(WordKind::Separator),
+        CharClass::Blank => None,
+    }
+}
+
+/// The first word on `line` that ends after column `from` — the word the
+/// cursor at `from` sits inside (from its real start, which may lie before
+/// `from`), or else the next one. VS Code's `_findNextWordOnLine`.
+fn next_word_on_line(classes: &[CharClass], from: usize) -> Option<LineWord> {
+    let run_start = |end: usize, kind: WordKind| {
+        let mut start = end;
+        while start > 0 && word_kind(classes[start - 1]) == Some(kind) {
+            start -= 1;
+        }
+        start
+    };
+    let mut current: Option<WordKind> = None;
+    for (i, &class) in classes.iter().enumerate().skip(from) {
+        let kind = word_kind(class);
+        if let Some(cur) = current {
+            if kind != Some(cur) {
+                return Some(LineWord {
+                    start: run_start(i, cur),
+                    end: i,
+                    kind: cur,
+                    beyond: class,
+                });
+            }
+        }
+        current = kind;
+    }
+    current.map(|cur| LineWord {
+        start: run_start(classes.len(), cur),
+        end: classes.len(),
+        kind: cur,
+        beyond: CharClass::Blank,
+    })
+}
+
+/// The last word on `line` that starts before column `from` — the mirror
+/// of [`next_word_on_line`]. VS Code's `_findPreviousWordOnLine`.
+fn prev_word_on_line(classes: &[CharClass], from: usize) -> Option<LineWord> {
+    let run_end = |start: usize, kind: WordKind| {
+        let mut end = start;
+        while end < classes.len() && word_kind(classes[end]) == Some(kind) {
+            end += 1;
+        }
+        end
+    };
+    let mut current: Option<WordKind> = None;
+    for i in (0..from.min(classes.len())).rev() {
+        let class = classes[i];
+        let kind = word_kind(class);
+        if let Some(cur) = current {
+            if kind != Some(cur) {
+                return Some(LineWord {
+                    start: i + 1,
+                    end: run_end(i + 1, cur),
+                    kind: cur,
+                    beyond: class,
+                });
+            }
+        }
+        current = kind;
+    }
+    current.map(|cur| LineWord {
+        start: 0,
+        end: run_end(0, cur),
+        kind: cur,
+        beyond: CharClass::Blank,
+    })
+}
+
+/// Every character of line `line`, classified for word motions.
+fn line_classes<B: TextBuffer>(buf: &B, ctx: &HostContext, line: usize) -> Vec<CharClass> {
+    buf.line(line)
+        .unwrap_or_default()
+        .chars()
+        .map(|c| ctx.char_class(c))
+        .collect()
+}
+
+/// `Ctrl+Right` — VS Code's `cursorWordEndRight` (`WordEnd`): the end of the
+/// word the cursor is in, or of the next one on the line, skipping a lone
+/// separator that is followed by a word (`foo|.bar` lands after `bar`).
+/// At a line's end it first steps onto the next line; a line with no
+/// further word lands on its end, so a blank line is a stop of its own.
+fn word_end_right<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Pos {
+    let (mut line, mut col) = (pos.line, pos.col);
+    if col >= buf.line_len(line) && line + 1 < buf.line_count() {
+        line += 1;
+        col = 0;
+    }
+    let classes = line_classes(buf, ctx, line);
+    let mut word = next_word_on_line(&classes, col);
+    if let Some(w) = word {
+        if w.is_lone_separator_before_word() {
+            word = next_word_on_line(&classes, w.end);
+        }
+    }
+    Pos::new(line, word.map_or(classes.len(), |w| w.end))
+}
+
+/// `Ctrl+Left` — VS Code's `cursorWordStartLeft` (`WordStartFast`): the
+/// start of the word the cursor is in, or of the previous one on the line,
+/// skipping a lone separator that follows a word (`foo.|bar` lands before
+/// `foo`). At column 0 it first steps onto the previous line's end; a line
+/// with no earlier word lands on column 0, so a blank line is a stop of its
+/// own.
+fn word_start_left<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Pos {
+    let (mut line, mut col) = (pos.line, pos.col);
+    if col == 0 && line > 0 {
+        line -= 1;
+        col = buf.line_len(line);
+    }
+    let classes = line_classes(buf, ctx, line);
+    let mut word = prev_word_on_line(&classes, col);
+    if let Some(w) = word {
+        if w.is_lone_separator_before_word() {
+            word = prev_word_on_line(&classes, w.start);
+        }
+    }
+    Pos::new(line, word.map_or(0, |w| w.start))
+}
+
+/// The range `Ctrl+Delete` deletes from cursor `pos` — VS Code's
+/// `deleteWordRight` (`WordEnd`, with its whitespace heuristic): two or
+/// more blanks ahead delete just the blanks; otherwise up to the end of
+/// the word the cursor is in or the next one on the line; with no word
+/// left, to the line's end; at the line's end, the line break and any
+/// indentation before the next line's first word.
+fn delete_word_right_range<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Range {
+    let len = buf.line_len(pos.line);
+    let last_line = pos.line + 1 >= buf.line_count();
+    if last_line && pos.col >= len {
+        return Range::new(pos, pos);
+    }
+    let line = buf.line(pos.line).unwrap_or_default();
+    let first_non_blank = line
+        .chars()
+        .enumerate()
+        .skip(pos.col)
+        .find(|(_, c)| *c != ' ' && *c != '\t')
+        .map_or(len, |(i, _)| i);
+    if pos.col + 1 < first_non_blank {
+        return Range::new(pos, Pos::new(pos.line, first_non_blank));
+    }
+    let classes = line_classes(buf, ctx, pos.line);
+    if let Some(w) = next_word_on_line(&classes, pos.col) {
+        return Range::new(pos, Pos::new(pos.line, w.end));
+    }
+    if pos.col < len || last_line {
+        return Range::new(pos, Pos::new(pos.line, len));
+    }
+    let next = pos.line + 1;
+    let next_classes = line_classes(buf, ctx, next);
+    let col = next_word_on_line(&next_classes, 0).map_or(next_classes.len(), |w| w.start);
+    Range::new(pos, Pos::new(next, col))
+}
+
+/// The range `Ctrl+Backspace` deletes up to cursor `pos` — VS Code's
+/// `deleteWordLeft` (`WordStart`, with its whitespace heuristic): two or
+/// more blanks behind delete just the blanks; otherwise back to the start
+/// of the word the cursor is in or the previous one on the line; with no
+/// word before it, to column 0; at column 0, just the line break.
+fn delete_word_left_range<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Range {
+    if pos.col == 0 {
+        return Range::new(step_backward(buf, pos).unwrap_or(pos), pos);
+    }
+    let chars: Vec<char> = buf.line(pos.line).unwrap_or_default().chars().collect();
+    let before = pos.col.min(chars.len());
+    let blanks = chars[..before]
+        .iter()
+        .rev()
+        .take_while(|c| **c == ' ' || **c == '\t')
+        .count();
+    if blanks >= 2 {
+        return Range::new(Pos::new(pos.line, before - blanks), pos);
+    }
+    let classes = line_classes(buf, ctx, pos.line);
+    let start = prev_word_on_line(&classes, pos.col).map_or(0, |w| w.start);
+    Range::new(Pos::new(pos.line, start), pos)
+}
+
+/// `Ctrl+Delete` — deletes every non-empty selection, or each cursor's
+/// [`delete_word_right_range`].
+fn delete_word_right<B: TextBuffer>(buf: &mut B, ctx: &HostContext, sel: &mut Selections) {
     transform_each_selection_descending(buf, sel, |buf, s| {
         let range = if s.is_cursor() {
-            Range::new(s.head, word_forward(buf, ctx, s.head))
+            delete_word_right_range(buf, ctx, s.head)
         } else {
             s.range()
         };
@@ -1121,13 +2215,12 @@ fn delete_word_forward<B: TextBuffer>(buf: &mut B, ctx: &HostContext, sel: &mut 
     });
 }
 
-/// `Ctrl+Backspace` — deletes the selection if non-empty, or from
-/// [`word_backward`]'s landing position to the cursor otherwise, reusing
-/// the same word-boundary classification `Ctrl+Left` uses.
-fn delete_word_backward<B: TextBuffer>(buf: &mut B, ctx: &HostContext, sel: &mut Selections) {
+/// `Ctrl+Backspace` — deletes every non-empty selection, or each cursor's
+/// [`delete_word_left_range`].
+fn delete_word_left<B: TextBuffer>(buf: &mut B, ctx: &HostContext, sel: &mut Selections) {
     transform_each_selection_descending(buf, sel, |buf, s| {
         let range = if s.is_cursor() {
-            Range::new(word_backward(buf, ctx, s.head), s.head)
+            delete_word_left_range(buf, ctx, s.head)
         } else {
             s.range()
         };
@@ -1152,7 +2245,11 @@ fn end_of_inserted(pos: Pos, text: &str) -> Pos {
 /// active is exactly this, run once per selection via
 /// [`transform_each_selection_descending`], which is what keeps two
 /// cursors sharing no text from ever seeing each other's edit.
-fn insert_at_each_selection<B: TextBuffer>(buf: &mut B, sel: &mut Selections, text: &str) {
+pub(crate) fn insert_at_each_selection<B: TextBuffer>(
+    buf: &mut B,
+    sel: &mut Selections,
+    text: &str,
+) {
     transform_each_selection_descending(buf, sel, |_buf, s| {
         let mut edits = Vec::new();
         let at = if s.is_cursor() {
@@ -1167,13 +2264,34 @@ fn insert_at_each_selection<B: TextBuffer>(buf: &mut B, sel: &mut Selections, te
     });
 }
 
-/// `Backspace` — deletes the selection if non-empty, or the one character
-/// behind the cursor otherwise (a no-op at the very start of the buffer).
+/// The range `Backspace` deletes for `s`: the selection if non-empty, or
+/// the one grapheme cluster behind the cursor otherwise (empty at the very
+/// start of the buffer).
+fn backspace_range<B: TextBuffer>(buf: &B, s: Selection) -> Range {
+    if s.is_cursor() {
+        let start = grapheme_backward(buf, s.head).unwrap_or(s.head);
+        Range::new(start, s.head)
+    } else {
+        s.range()
+    }
+}
+
+/// `Backspace` — deletes every selection's [`backspace_range`].
 fn vscode_backspace<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
     transform_each_selection_descending(buf, sel, |buf, s| {
+        let range = backspace_range(buf, s);
+        (vec![Edit::delete(range)], Selection::cursor(range.start))
+    });
+}
+
+/// `Delete` — deletes the selection if non-empty, or the one grapheme
+/// cluster ahead of the cursor otherwise (a no-op at the very end of the
+/// buffer).
+fn vscode_delete_forward<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
         let range = if s.is_cursor() {
-            let start = step_backward(buf, s.head).unwrap_or(s.head);
-            Range::new(start, s.head)
+            let end = grapheme_forward(buf, s.head).unwrap_or(s.head);
+            Range::new(s.head, end)
         } else {
             s.range()
         };
@@ -1181,15 +2299,34 @@ fn vscode_backspace<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
     });
 }
 
-/// `Delete` — deletes the selection if non-empty, or the one character
-/// ahead of the cursor otherwise (a no-op at the very end of the buffer).
-fn vscode_delete_forward<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
+/// macOS `Cmd+Backspace` — VS Code's `deleteAllLeft`: deletes the selection
+/// if non-empty, else from the line's start to the cursor, or at column 0
+/// the line break before it.
+fn delete_all_left<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
     transform_each_selection_descending(buf, sel, |buf, s| {
-        let range = if s.is_cursor() {
-            let end = step_forward(buf, s.head).unwrap_or(s.head);
-            Range::new(s.head, end)
-        } else {
+        let range = if !s.is_cursor() {
             s.range()
+        } else if s.head.col > 0 {
+            Range::new(Pos::new(s.head.line, 0), s.head)
+        } else {
+            Range::new(step_backward(buf, s.head).unwrap_or(s.head), s.head)
+        };
+        (vec![Edit::delete(range)], Selection::cursor(range.start))
+    });
+}
+
+/// macOS `Cmd+Delete`/`Ctrl+K` — VS Code's `deleteAllRight`: deletes the
+/// selection if non-empty, else from the cursor to the line's end, or at
+/// the line's end the line break after it.
+fn delete_all_right<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let len = buf.line_len(s.head.line);
+        let range = if !s.is_cursor() {
+            s.range()
+        } else if s.head.col < len {
+            Range::new(s.head, Pos::new(s.head.line, len))
+        } else {
+            Range::new(s.head, step_forward(buf, s.head).unwrap_or(s.head))
         };
         (vec![Edit::delete(range)], Selection::cursor(range.start))
     });
@@ -1215,7 +2352,7 @@ fn replace_selection_at(sel: &mut Selections, index: usize, replacement: Selecti
 }
 
 /// The `[start, end)` span of the word-class run at `pos` — the same
-/// character class [`word_forward`]/[`word_backward`] walk, read via
+/// character class the word motions walk, read via
 /// [`class_at`] so `pos` one past the buffer's last character (which
 /// names no character) correctly yields `None` rather than a bogus
 /// zero-width word. `None` when `pos` doesn't sit on a word character at
@@ -1580,17 +2717,6 @@ fn vscode_insert_line_above<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
     });
 }
 
-/// The text one `Ctrl+]` step inserts at a line's start —
-/// [`HostContext::indent_size`] spaces when [`HostContext::insert_spaces`]
-/// is `true`, or a single `\t` otherwise.
-fn indent_unit(ctx: &HostContext) -> String {
-    if ctx.insert_spaces {
-        " ".repeat(ctx.indent_size)
-    } else {
-        "\t".to_string()
-    }
-}
-
 /// How many leading characters `Ctrl+[` removes from `line`: one `\t` if
 /// the line starts with one (regardless of [`HostContext::insert_spaces`]
 /// — a tab-indented line dedents the same way either way), else up to
@@ -1608,22 +2734,226 @@ fn dedent_width<B: TextBuffer>(buf: &B, line: usize, ctx: &HostContext) -> usize
     }
 }
 
-/// `Ctrl+]` — indents every line every merged block of selections touches
-/// by [`indent_unit`], shifting every selection's own columns on an
-/// affected line right by its width. Two selections sharing a line merge
-/// into one block via [`transform_line_blocks`], so that line is indented
-/// once no matter how many cursors sit on it.
+/// The number of leading whitespace characters on `line`.
+fn first_non_blank_col<B: TextBuffer>(buf: &B, line: usize) -> usize {
+    buf.line(line)
+        .unwrap_or_default()
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .count()
+}
+
+/// The visual column `pos` sits at: its char column, with every `\t`
+/// before it advancing to the next multiple of `tab_size`.
+fn visual_col<B: TextBuffer>(buf: &B, pos: Pos, tab_size: usize) -> usize {
+    let tab_size = tab_size.max(1);
+    buf.line(pos.line)
+        .unwrap_or_default()
+        .chars()
+        .take(pos.col)
+        .fold(0, |vcol, c| {
+            if c == '\t' {
+                (vcol / tab_size + 1) * tab_size
+            } else {
+                vcol + 1
+            }
+        })
+}
+
+/// The char column on `line` whose [`visual_col`] is closest to `goal`
+/// (the earlier one on a tie, which only a `\t` spanning `goal` produces),
+/// or the line's end when `goal` lies past it.
+fn col_for_visual<B: TextBuffer>(buf: &B, line: usize, goal: usize, tab_size: usize) -> usize {
+    let tab_size = tab_size.max(1);
+    let mut vcol = 0;
+    let text = buf.line(line).unwrap_or_default();
+    for (col, c) in text.chars().enumerate() {
+        let next = if c == '\t' {
+            (vcol / tab_size + 1) * tab_size
+        } else {
+            vcol + 1
+        };
+        if next > goal {
+            return if next - goal < goal - vcol {
+                col + 1
+            } else {
+                col
+            };
+        }
+        vcol = next;
+    }
+    text.chars().count()
+}
+
+/// The text `Ctrl+]`/`Tab` adds to the start of a line indented
+/// `indent_width` visual columns: with [`HostContext::insert_spaces`], the
+/// spaces that bring it to the next [`HostContext::indent_size`] stop (a
+/// line indented off the grid lands back on it), otherwise one `\t`.
+fn indent_step(ctx: &HostContext, indent_width: usize) -> String {
+    if ctx.insert_spaces {
+        let size = ctx.indent_size.max(1);
+        " ".repeat(size - indent_width % size)
+    } else {
+        "\t".to_string()
+    }
+}
+
+/// `Ctrl+]` (and `Tab` over a multi-line selection) — indents every line
+/// every merged block of selections touches by [`indent_step`], shifting
+/// every selection's own columns on an affected line right by its width.
+/// Two selections sharing a line merge into one block via
+/// [`transform_line_blocks`], so that line is indented once no matter how
+/// many cursors sit on it.
+///
+/// Two rules of VS Code's `ShiftCommand` apply: an empty line inside a
+/// block spanning several lines is left empty rather than given trailing
+/// whitespace, and a non-empty selection that starts at or before its first
+/// line's first non-blank column keeps that start where it is, so a
+/// whole-line selection doesn't creep right on every press.
 fn vscode_indent<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: &HostContext) {
-    let unit = indent_unit(ctx);
-    transform_line_blocks(buf, sel, false, |_buf, start, end| {
+    let staying_starts: Vec<Pos> = sel
+        .iter()
+        .filter(|s| !s.is_cursor())
+        .map(|s| s.range().start)
+        .filter(|start| start.col <= first_non_blank_col(buf, start.line))
+        .collect();
+    transform_line_blocks(buf, sel, false, |buf, start, end| {
         let edits: Vec<Edit> = (start..=end)
-            .map(|line| Edit::insert(Pos::new(line, 0), unit.clone()))
+            .filter(|&line| start == end || buf.line_len(line) > 0)
+            .map(|line| {
+                let indent = Pos::new(line, first_non_blank_col(buf, line));
+                let width = visual_col(buf, indent, ctx.tab_size);
+                Edit::insert(Pos::new(line, 0), indent_step(ctx, width))
+            })
             .collect();
         let remap_edits = edits.clone();
+        let staying = staying_starts.clone();
         (
             edits,
-            Box::new(move |pos: Pos| shift_through(pos, &remap_edits)) as Box<dyn Fn(Pos) -> Pos>,
+            Box::new(move |pos: Pos| {
+                if staying.contains(&pos) {
+                    pos
+                } else {
+                    shift_through(pos, &remap_edits)
+                }
+            }) as Box<dyn Fn(Pos) -> Pos>,
         )
+    });
+}
+
+/// `Tab` — when any selection spans more than one line or covers one
+/// whole line, indents every touched line via [`vscode_indent`]. Otherwise
+/// replaces every selection (a cursor has nothing to replace) with the
+/// spaces that reach the next [`HostContext::indent_size`] stop from the
+/// selection's start visual column, or a `\t` when
+/// [`HostContext::insert_spaces`] is `false`, and lands each cursor after
+/// it.
+fn vscode_tab<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: &HostContext) {
+    let indents_lines = sel.iter().any(|s| {
+        let range = s.range();
+        range.start.line != range.end.line
+            || (!s.is_cursor()
+                && range.start.col == 0
+                && range.end.col == buf.line_len(range.end.line))
+    });
+    if indents_lines {
+        vscode_indent(buf, sel, ctx);
+        return;
+    }
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let range = s.range();
+        let text = indent_step(ctx, visual_col(buf, range.start, ctx.tab_size));
+        let mut edits = Vec::new();
+        if !s.is_cursor() {
+            edits.push(Edit::delete(range));
+        }
+        let cursor = end_of_inserted(range.start, &text);
+        edits.push(Edit::insert(range.start, text));
+        (edits, Selection::cursor(cursor))
+    });
+}
+
+/// `indent` with one level removed from its end: a trailing `\t`, or up to
+/// [`HostContext::indent_size`] trailing spaces.
+fn outdented(indent: &str, ctx: &HostContext) -> String {
+    if let Some(rest) = indent.strip_suffix('\t') {
+        return rest.to_string();
+    }
+    let spaces = indent
+        .chars()
+        .rev()
+        .take(ctx.indent_size)
+        .take_while(|c| *c == ' ')
+        .count();
+    indent[..indent.len() - spaces].to_string()
+}
+
+/// The built-in `Enter` rule: [`IndentAction::IndentOutdent`] between an
+/// opening bracket and its own closer (`{|}`), [`IndentAction::Indent`]
+/// after a line ending in `(`, `[` or `{`, else [`IndentAction::None`].
+fn bracket_enter_action(before: &str, after: &str) -> IndentAction {
+    let closer = match before.trim_end().chars().last() {
+        Some('(') => ')',
+        Some('[') => ']',
+        Some('{') => '}',
+        _ => return IndentAction::None,
+    };
+    if after.trim_start().starts_with(closer) {
+        IndentAction::IndentOutdent
+    } else {
+        IndentAction::Indent
+    }
+}
+
+/// `Enter` — replaces every selection with a line break, starting the new
+/// line with the current line's indentation (only as much of it as lies
+/// before the cursor), adjusted by the [`IndentAction`] that
+/// [`HostContext::enter_rule`] returns or, when it returns `None` or is
+/// unset, by [`bracket_enter_action`]. Each cursor lands at the end of the
+/// new indentation.
+fn vscode_enter<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: &HostContext) {
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let range = s.range();
+        let start_line = buf.line(range.start.line).unwrap_or_default();
+        let before: String = start_line.chars().take(range.start.col).collect();
+        let after: String = buf
+            .line(range.end.line)
+            .unwrap_or_default()
+            .chars()
+            .skip(range.end.col)
+            .collect();
+        let indent: String = before
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let cx = EnterContext {
+            language_id: &ctx.language_id,
+            before: &before,
+            after: &after,
+        };
+        let action = ctx
+            .enter_rule
+            .as_ref()
+            .and_then(|rule| rule.apply(&cx))
+            .unwrap_or_else(|| bracket_enter_action(&before, &after));
+        let deeper = || {
+            let indent_end = Pos::new(range.start.line, indent.chars().count());
+            let width = visual_col(buf, indent_end, ctx.tab_size);
+            format!("{indent}{}", indent_step(ctx, width))
+        };
+        let (new_indent, tail) = match action {
+            IndentAction::Indent => (deeper(), String::new()),
+            IndentAction::IndentOutdent => (deeper(), format!("\n{indent}")),
+            IndentAction::Outdent => (outdented(&indent, ctx), String::new()),
+            _ => (indent.clone(), String::new()),
+        };
+        let cursor = Pos::new(range.start.line + 1, new_indent.chars().count());
+        let mut edits = Vec::new();
+        if !s.is_cursor() {
+            edits.push(Edit::delete(range));
+        }
+        edits.push(Edit::insert(range.start, format!("\n{new_indent}{tail}")));
+        (edits, Selection::cursor(cursor))
     });
 }
 
@@ -1738,7 +3068,314 @@ fn vscode_toggle_comment<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: 
     });
 }
 
-/// The `Ctrl+K` chord's second key: `Ctrl+C` ("Add Line Comment") and
+// ── Brackets, smart select, block comments ──────────────────────────────
+
+/// Every matched bracket pair in `buf` (`()`, `[]`, `{}`), as the
+/// positions of its opener and closer. Each kind nests on its own, so an
+/// unmatched bracket of one kind never breaks another kind's matching.
+/// Brackets inside strings and comments count too — this engine has no
+/// tokenizer to tell them apart.
+fn bracket_pairs<B: TextBuffer>(buf: &B) -> Vec<(Pos, Pos)> {
+    let mut stacks: [Vec<Pos>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut out = Vec::new();
+    for line in 0..buf.line_count() {
+        for (col, c) in buf.line(line).unwrap_or_default().chars().enumerate() {
+            let here = Pos::new(line, col);
+            if let Some(kind) = pairs::BRACKETS.iter().position(|(o, _)| *o == c) {
+                stacks[kind].push(here);
+            } else if let Some(kind) = pairs::BRACKETS.iter().position(|(_, cl)| *cl == c) {
+                if let Some(open) = stacks[kind].pop() {
+                    out.push((open, here));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `pos` touches the one-character bracket at `at` — sits right
+/// before or right after it.
+fn touches(pos: Pos, at: Pos) -> bool {
+    pos.line == at.line && (pos.col == at.col || pos.col == at.col + 1)
+}
+
+/// `Ctrl+Shift+\` — VS Code's "Go to Bracket", at every selection's start:
+/// next to a bracket, to its match (an opener's closer, a closer's
+/// opener); inside a pair, to the innermost enclosing closer; otherwise to
+/// the next bracket. Each selection collapses to the cursor it lands on;
+/// one with nowhere to go is left as it is.
+fn jump_to_bracket<B: TextBuffer>(buf: &B, sel: &mut Selections) {
+    let pairs = bracket_pairs(buf);
+    sel.map(|s| {
+        let pos = s.range().start;
+        let touching = [
+            Some(pos),
+            pos.col.checked_sub(1).map(|c| Pos::new(pos.line, c)),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|at| pairs.iter().find(|(o, c)| *o == at || *c == at));
+        let target = if let Some(&(open, close)) = touching {
+            if touches(pos, close) {
+                Some(open)
+            } else {
+                Some(close)
+            }
+        } else if let Some(&(_, close)) = pairs
+            .iter()
+            .filter(|(o, c)| *o < pos && pos <= *c)
+            .max_by_key(|(o, _)| *o)
+        {
+            Some(close)
+        } else {
+            pairs
+                .iter()
+                .flat_map(|(o, c)| [*o, *c])
+                .filter(|p| *p >= pos)
+                .min()
+        };
+        target.map_or(s, Selection::cursor)
+    });
+}
+
+/// The ranges `Shift+Alt+Right` can grow `range` to: the word at (or
+/// right before) a cursor, every bracket pair's contents and the pair
+/// itself, the touched lines without and with their indentation, and the
+/// whole document. Unordered; the caller picks the smallest that contains
+/// `range`.
+fn expansion_candidates<B: TextBuffer>(
+    buf: &B,
+    ctx: &HostContext,
+    pairs: &[(Pos, Pos)],
+    range: Range,
+) -> Vec<Range> {
+    let mut out = Vec::new();
+    if range.start == range.end {
+        let before = range
+            .start
+            .col
+            .checked_sub(1)
+            .map(|c| Pos::new(range.start.line, c));
+        if let Some(word) = word_range_at(buf, ctx, range.start)
+            .or_else(|| before.and_then(|p| word_range_at(buf, ctx, p)))
+        {
+            out.push(word);
+        }
+    }
+    for &(open, close) in pairs {
+        out.push(Range::new(Pos::new(open.line, open.col + 1), close));
+        out.push(Range::new(open, Pos::new(close.line, close.col + 1)));
+    }
+    let (first, last) = (range.start.line, range.end.line);
+    let end = Pos::new(last, buf.line_len(last));
+    out.push(Range::new(
+        Pos::new(first, first_non_blank_col(buf, first)),
+        end,
+    ));
+    out.push(Range::new(Pos::new(first, 0), end));
+    out.push(Range::new(doc_start(), doc_end(buf)));
+    out
+}
+
+/// `Shift+Alt+A` — VS Code's "Toggle Block Comment", per selection, with
+/// [`HostContext::language_id`]'s block markers (a no-op for a language
+/// with none): a selection already wrapped in the markers (inside it, or
+/// right around it) loses them; any other selection is wrapped in
+/// `open text close`, still selecting the same text; a cursor gets an
+/// empty `open  close` with the cursor between the two spaces.
+fn vscode_block_comment<B: TextBuffer>(buf: &mut B, sel: &mut Selections, ctx: &HostContext) {
+    let style = comment::resolve_comment_style(&ctx.language_id, &ctx.comment_overrides);
+    let (open, close) = (style.block_open.clone(), style.block_close.clone());
+    if open.is_empty() || close.is_empty() {
+        return;
+    }
+    let open_len = open.chars().count();
+    let close_len = close.chars().count();
+    transform_each_selection_descending(buf, sel, |buf, s| {
+        let Range { start, end } = s.range();
+        let keep_direction = |a: Pos, b: Pos| {
+            if s.is_reversed() {
+                Selection::new(b, a)
+            } else {
+                Selection::new(a, b)
+            }
+        };
+        if s.is_cursor() {
+            let cursor = Pos::new(start.line, start.col + open_len + 1);
+            return (
+                vec![Edit::insert(start, format!("{open}  {close}"))],
+                Selection::cursor(cursor),
+            );
+        }
+        let text = text_in_range(buf, s.range());
+        let before: Vec<char> = buf
+            .line(start.line)
+            .unwrap_or_default()
+            .chars()
+            .take(start.col)
+            .collect();
+        let after: Vec<char> = buf
+            .line(end.line)
+            .unwrap_or_default()
+            .chars()
+            .skip(end.col)
+            .collect();
+        let before_str: String = before.iter().collect();
+        let after_str: String = after.iter().collect();
+        // The span to strip of its markers: the selection itself, or the
+        // text around it.
+        let strip = if text.starts_with(&open)
+            && text.ends_with(&close)
+            && text.chars().count() >= open_len + close_len
+        {
+            Some((start, end, true))
+        } else if before_str.trim_end().ends_with(&open)
+            && after_str.trim_start().starts_with(&close)
+        {
+            let open_at = before_str.trim_end().chars().count() - open_len;
+            let close_at = end.col + (after.len() - after_str.trim_start().chars().count());
+            Some((
+                Pos::new(start.line, open_at),
+                Pos::new(end.line, close_at + close_len),
+                false,
+            ))
+        } else {
+            None
+        };
+        if let Some((from, to, inside)) = strip {
+            let full = text_in_range(buf, Range::new(from, to));
+            let chars: Vec<char> = full.chars().collect();
+            let mut open_rm = open_len;
+            if chars.get(open_len) == Some(&' ') {
+                open_rm += 1;
+            }
+            let mut close_rm = close_len;
+            if chars.len() > close_len + open_rm && chars[chars.len() - close_len - 1] == ' ' {
+                close_rm += 1;
+            }
+            let close_start = Pos::new(to.line, to.col - close_rm);
+            let edits = vec![
+                Edit::delete(Range::new(close_start, to)),
+                Edit::delete(Range::new(from, Pos::new(from.line, from.col + open_rm))),
+            ];
+            let shift_line = |p: Pos, by: usize| {
+                if p.line == from.line {
+                    Pos::new(p.line, p.col.saturating_sub(by))
+                } else {
+                    p
+                }
+            };
+            let (new_start, new_end) = if inside {
+                let e = if end.line == from.line {
+                    Pos::new(end.line, end.col - close_rm - open_rm)
+                } else {
+                    Pos::new(end.line, end.col - close_rm)
+                };
+                (start, e)
+            } else {
+                (
+                    shift_line(start, open_rm.min(start.col - from.col)),
+                    shift_line(end, open_rm),
+                )
+            };
+            return (edits, keep_direction(new_start, new_end));
+        }
+        let edits = vec![
+            Edit::insert(end, format!(" {close}")),
+            Edit::insert(start, format!("{open} ")),
+        ];
+        let new_start = Pos::new(start.line, start.col + open_len + 1);
+        let new_end = if end.line == start.line {
+            Pos::new(end.line, end.col + open_len + 1)
+        } else {
+            end
+        };
+        (edits, keep_direction(new_start, new_end))
+    });
+}
+
+/// `Shift+Alt+I` — VS Code's "Add Cursors to Line Ends": every selection
+/// spanning lines becomes a cursor at the end of each line it covers but
+/// its last, plus one where it ends on that last line (unless it ends at
+/// column 0). A cursor, or a selection within one line, becomes a cursor
+/// at its end. The last cursor added is primary.
+fn cursors_at_line_ends<B: TextBuffer>(buf: &B, sel: &mut Selections) {
+    let mut cursors: Vec<Pos> = Vec::new();
+    for s in sel.iter() {
+        let range = s.range();
+        for line in range.start.line..range.end.line {
+            cursors.push(Pos::new(line, buf.line_len(line)));
+        }
+        if range.end.col > 0 || range.start.line == range.end.line {
+            cursors.push(range.end);
+        }
+    }
+    cursors.dedup();
+    let mut out = Selections::single(Selection::cursor(cursors[0]));
+    for &pos in &cursors[1..] {
+        if !out.iter().any(|s| s.head == pos) {
+            out.push(Selection::cursor(pos));
+        }
+    }
+    let last = out.len() - 1;
+    out.set_primary(last);
+    *sel = out;
+}
+
+/// `Ctrl+K Ctrl+X` — VS Code's "Trim Trailing Whitespace": removes the
+/// spaces and tabs ending every line of the buffer, moving every selection
+/// with its text.
+fn vscode_trim_trailing_whitespace<B: TextBuffer>(buf: &mut B, sel: &mut Selections) {
+    let mut edits = Vec::new();
+    for line in (0..buf.line_count()).rev() {
+        let text = buf.line(line).unwrap_or_default();
+        let len = text.chars().count();
+        let kept = text.trim_end_matches([' ', '\t']).chars().count();
+        if kept < len {
+            edits.push(Edit::delete(Range::new(
+                Pos::new(line, kept),
+                Pos::new(line, len),
+            )));
+        }
+    }
+    for edit in &edits {
+        let applied = buf.apply(edit.clone());
+        debug_assert!(applied.is_ok(), "trailing-whitespace range must apply");
+    }
+    sel.map(|s| {
+        Selection::new(
+            shift_through(s.anchor, &edits),
+            shift_through(s.head, &edits),
+        )
+    });
+}
+
+/// `Ctrl+K Ctrl+D` — VS Code's "Move Last Selection to Next Find Match":
+/// like `Ctrl+D`, but the match replaces the primary selection rather
+/// than joining it. On a cursor it selects the word under it first.
+fn vscode_move_to_next_match<B: TextBuffer>(buf: &B, ctx: &HostContext, sel: &mut Selections) {
+    let primary = *sel.primary();
+    if primary.is_cursor() {
+        vscode_ctrl_d(buf, ctx, sel);
+        return;
+    }
+    let text = text_in_range(buf, primary.range());
+    let Some(found) = find_next_occurrence(buf, &text, primary.range().end, true) else {
+        return;
+    };
+    if sel.iter().any(|s| s.range() == found) {
+        return;
+    }
+    replace_selection_at(
+        sel,
+        sel.primary_index(),
+        Selection::new(found.start, found.end),
+    );
+}
+
+/// The `Ctrl+K` chord's second key: `Ctrl+D` moves the primary selection
+/// to the next match ([`vscode_move_to_next_match`]), `Ctrl+X` trims
+/// trailing whitespace, and `Ctrl+C` ("Add Line Comment") and
 /// `Ctrl+U` ("Remove Line Comment") both run [`vscode_toggle_comment`] —
 /// this engine has one comment-toggle grammar, same as `Ctrl+/`, rather
 /// than separate force-add/force-remove passes. Any other second key, or
@@ -1756,6 +3393,8 @@ fn vscode_ctrl_k_dispatch<B: TextBuffer>(
             Key::Char('c') | Key::Char('C') | Key::Char('u') | Key::Char('U') => {
                 vscode_toggle_comment(buf, sel, ctx);
             }
+            Key::Char('d') | Key::Char('D') => vscode_move_to_next_match(buf, ctx, sel),
+            Key::Char('x') | Key::Char('X') => vscode_trim_trailing_whitespace(buf, sel),
             _ => {}
         }
     }
@@ -1799,6 +3438,21 @@ mod tests {
     fn ctrl_shift() -> Modifiers {
         Modifiers {
             ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn cmd() -> Modifiers {
+        Modifiers {
+            cmd: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn cmd_shift() -> Modifiers {
+        Modifiers {
+            cmd: true,
             shift: true,
             ..Modifiers::default()
         }
@@ -1911,7 +3565,7 @@ mod tests {
     }
 
     #[test]
-    fn up_and_down_clamp_the_column_to_the_destination_line() {
+    fn up_and_down_clamp_the_column_and_keep_the_goal_column() {
         let mut buf = VecBuffer::from_text("abcdef\nhi");
         let ctx = HostContext::default();
         let mut engine = EditEngine::new();
@@ -1935,7 +3589,7 @@ mod tests {
             &mut sel,
             &ctx,
         );
-        assert_eq!(sel.primary().head, Pos::new(0, 2));
+        assert_eq!(sel.primary().head, Pos::new(0, 5));
     }
 
     #[test]
@@ -2145,7 +3799,17 @@ mod tests {
             &mut sel,
             &ctx,
         );
-        assert_eq!(sel.primary().head, Pos::new(0, 4), "lands at 'bar'");
+        assert_eq!(sel.primary().head, Pos::new(0, 3), "end of 'foo'");
+
+        head_after(
+            &mut engine,
+            Key::Named(NamedKey::Right),
+            ctrl(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(sel.primary().head, Pos::new(0, 7), "end of 'bar'");
 
         head_after(
             &mut engine,
@@ -2157,19 +3821,9 @@ mod tests {
         );
         assert_eq!(
             sel.primary().head,
-            Pos::new(0, 7),
-            "stops at the '.' separator"
+            Pos::new(0, 11),
+            "skips the lone '.' to the end of 'baz'"
         );
-
-        head_after(
-            &mut engine,
-            Key::Named(NamedKey::Right),
-            ctrl(),
-            &mut buf,
-            &mut sel,
-            &ctx,
-        );
-        assert_eq!(sel.primary().head, Pos::new(0, 8), "lands at 'baz'");
 
         head_after(
             &mut engine,
@@ -2209,19 +3863,9 @@ mod tests {
         );
         assert_eq!(
             sel.primary().head,
-            Pos::new(0, 7),
-            "stops at the '.' separator"
+            Pos::new(0, 4),
+            "skips the lone '.' to 'bar'"
         );
-
-        head_after(
-            &mut engine,
-            Key::Named(NamedKey::Left),
-            ctrl(),
-            &mut buf,
-            &mut sel,
-            &ctx,
-        );
-        assert_eq!(sel.primary().head, Pos::new(0, 4), "lands at 'bar'");
 
         head_after(
             &mut engine,
@@ -2249,35 +3893,39 @@ mod tests {
     }
 
     #[test]
-    fn word_motions_cross_blank_lines() {
-        // A blank line (or a run of several) is treated as part of the
-        // separator run between words, not a word of its own — one
-        // `Ctrl+Right` from the start of "foo" lands straight on "bar",
-        // skipping the blank line entirely.
+    fn word_motions_stop_on_a_blank_line() {
+        // VS Code's word motions step onto a blank line rather than over
+        // it: each line edge is a stop of its own.
         let mut buf = VecBuffer::from_text("foo\n\nbar");
         let ctx = HostContext::default();
         let mut engine = EditEngine::new();
         let mut sel = Selections::default();
-
-        head_after(
-            &mut engine,
-            Key::Named(NamedKey::Right),
-            ctrl(),
-            &mut buf,
-            &mut sel,
-            &ctx,
+        let mut heads = Vec::new();
+        for _ in 0..3 {
+            engine.handle_key(
+                Key::Named(NamedKey::Right),
+                ctrl(),
+                &mut buf,
+                &mut sel,
+                &ctx,
+            );
+            heads.push(sel.primary().head);
+        }
+        for _ in 0..3 {
+            engine.handle_key(Key::Named(NamedKey::Left), ctrl(), &mut buf, &mut sel, &ctx);
+            heads.push(sel.primary().head);
+        }
+        assert_eq!(
+            heads,
+            vec![
+                Pos::new(0, 3),
+                Pos::new(1, 0),
+                Pos::new(2, 3),
+                Pos::new(2, 0),
+                Pos::new(1, 0),
+                Pos::new(0, 0),
+            ]
         );
-        assert_eq!(sel.primary().head, Pos::new(2, 0));
-
-        head_after(
-            &mut engine,
-            Key::Named(NamedKey::Left),
-            ctrl(),
-            &mut buf,
-            &mut sel,
-            &ctx,
-        );
-        assert_eq!(sel.primary().head, Pos::new(0, 0));
     }
 
     #[test]
@@ -2301,15 +3949,14 @@ mod tests {
 
     #[test]
     fn an_unhandled_key_leaves_selections_untouched() {
-        // `Tab` has no grammar of its own yet (unlike every plain character,
-        // which `handle_key` now inserts).
+        // `F5` has no binding in this keymap.
         let mut buf = VecBuffer::from_text("abc");
         let ctx = HostContext::default();
         let mut engine = EditEngine::new();
         let mut sel = Selections::cursor(Pos::new(0, 1));
 
         let effects = engine.handle_key(
-            Key::Named(NamedKey::Tab),
+            Key::Named(NamedKey::F(5)),
             Modifiers::default(),
             &mut buf,
             &mut sel,
@@ -2461,7 +4108,7 @@ mod tests {
         engine.handle_key(Key::Named(NamedKey::Right), mods, &mut buf, &mut sel, &ctx);
         assert_eq!(
             sel.primary(),
-            &Selection::new(Pos::new(0, 0), Pos::new(0, 4))
+            &Selection::new(Pos::new(0, 0), Pos::new(0, 3))
         );
     }
 
@@ -2746,7 +4393,7 @@ mod tests {
             &mut sel,
             &ctx,
         );
-        assert_eq!(buf.text(), "bar.baz");
+        assert_eq!(buf.text(), " bar.baz");
         assert_eq!(sel.primary(), &Selection::cursor(Pos::new(0, 0)));
     }
 
@@ -2787,7 +4434,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_delete_word_crosses_a_blank_line_like_ctrl_right_does() {
+    fn ctrl_delete_stops_at_the_word_end_before_a_blank_line() {
         let mut buf = VecBuffer::from_text("foo\n\nbar");
         let ctx = HostContext::default();
         let mut engine = EditEngine::new();
@@ -2800,18 +4447,47 @@ mod tests {
             &mut sel,
             &ctx,
         );
-        assert_eq!(buf.text(), "bar");
+        assert_eq!(buf.text(), "\n\nbar");
+    }
+
+    #[test]
+    fn ctrl_delete_and_backspace_delete_only_a_run_of_two_or_more_blanks() {
+        let mut buf = VecBuffer::from_text("a   b");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+        engine.handle_key(
+            Key::Named(NamedKey::Delete),
+            ctrl(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "ab");
+
+        let mut buf = VecBuffer::from_text("a   b");
+        let mut sel = Selections::cursor(Pos::new(0, 4));
+        engine.handle_key(
+            Key::Named(NamedKey::Backspace),
+            ctrl(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "ab");
+        assert_eq!(sel.primary().head, Pos::new(0, 1));
     }
 
     #[test]
     fn ctrl_backspace_deletes_the_word_behind_every_cursor() {
-        // Both cursors delete across a line boundary. The second cursor's
-        // own deletion (on line 2) doesn't move the first's position
-        // (unaffected, it's entirely after it), but the first cursor's own
-        // deletion (merging lines 0 and 1) does shift the already-settled
-        // result from the second — exercising `shift_after_edit` rather
-        // than just the "every edit lands after whatever's left" half of
-        // `transform_each_selection_descending`'s invariant.
+        // The first cursor, at column 0, deletes just the line break
+        // before it; the second deletes "baz". The second cursor's own
+        // deletion (on line 2) doesn't move the first's position, but the
+        // first cursor's (merging lines 0 and 1) does shift the
+        // already-settled result from the second — exercising
+        // `shift_after_edit` rather than just the "every edit lands after
+        // whatever's left" half of `transform_each_selection_descending`'s
+        // invariant.
         let mut buf = VecBuffer::from_text("foo\nbar\nbaz");
         let ctx = HostContext::default();
         let mut engine = EditEngine::new();
@@ -2825,9 +4501,9 @@ mod tests {
             &mut sel,
             &ctx,
         );
-        assert_eq!(buf.text(), "bar\n");
+        assert_eq!(buf.text(), "foobar\n");
         let heads: Vec<Pos> = sel.iter().map(|s| s.head).collect();
-        assert_eq!(heads, vec![Pos::new(0, 0), Pos::new(1, 0)]);
+        assert_eq!(heads, vec![Pos::new(0, 3), Pos::new(1, 0)]);
     }
 
     #[test]
@@ -3149,7 +4825,9 @@ mod tests {
 
         engine.handle_key(Key::Char(']'), ctrl(), &mut buf, &mut sel, &ctx);
         assert_eq!(buf.text(), "    a\n    b");
-        assert_eq!(sel.primary().anchor, Pos::new(0, 4));
+        // The selection starts at the first line's indentation, so its
+        // start stays put (VS Code's `ShiftCommand`).
+        assert_eq!(sel.primary().anchor, Pos::new(0, 0));
         assert_eq!(sel.primary().head, Pos::new(1, 5));
     }
 
@@ -3837,6 +5515,213 @@ mod tests {
         assert_eq!(buf.text(), "aX\nY\nZ\nbX\nY\nZ");
     }
 
+    // ── Undo ─────────────────────────────────────────────────────────────
+
+    /// The undo-group effects (only) each key of `keys` returns.
+    fn group_effects(
+        engine: &mut EditEngine,
+        buf: &mut VecBuffer,
+        sel: &mut Selections,
+        ctx: &HostContext,
+        keys: &[Key],
+    ) -> Vec<Vec<Effect>> {
+        keys.iter()
+            .map(|key| {
+                engine
+                    .handle_key(key.clone(), Modifiers::default(), buf, sel, ctx)
+                    .into_iter()
+                    .filter(|e| matches!(e, Effect::UndoGroupBegin | Effect::UndoGroupEnd))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn chars(text: &str) -> Vec<Key> {
+        text.chars().map(Key::Char).collect()
+    }
+
+    #[test]
+    fn ctrl_z_undoes_and_ctrl_y_or_ctrl_shift_z_redoes() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            engine.handle_key(Key::Char('z'), ctrl(), &mut buf, &mut sel, &ctx),
+            vec![Effect::Undo { count: 1 }]
+        );
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Consumed);
+        assert_eq!(
+            engine.handle_key(Key::Char('y'), ctrl(), &mut buf, &mut sel, &ctx),
+            vec![Effect::Redo { count: 1 }]
+        );
+        assert_eq!(
+            engine.handle_key(Key::Char('Z'), ctrl_shift, &mut buf, &mut sel, &ctx),
+            vec![Effect::Redo { count: 1 }]
+        );
+        assert_eq!(buf.text(), "abc");
+    }
+
+    /// macOS sends `Cmd` rather than `Ctrl` for undo/redo
+    /// (`crate::macos::backend`'s `Modifiers { cmd: true }`); the engine
+    /// accepts it exactly like `Ctrl`.
+    #[test]
+    fn cmd_z_undoes_and_cmd_y_or_cmd_shift_z_redoes() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        assert_eq!(
+            engine.handle_key(Key::Char('z'), cmd(), &mut buf, &mut sel, &ctx),
+            vec![Effect::Undo { count: 1 }]
+        );
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Consumed);
+        assert_eq!(
+            engine.handle_key(Key::Char('y'), cmd(), &mut buf, &mut sel, &ctx),
+            vec![Effect::Redo { count: 1 }]
+        );
+        assert_eq!(
+            engine.handle_key(Key::Char('Z'), cmd_shift(), &mut buf, &mut sel, &ctx),
+            vec![Effect::Redo { count: 1 }]
+        );
+        assert_eq!(buf.text(), "abc");
+    }
+
+    /// `hello world`: one group for `hello`, a stop before the space, and
+    /// ` world` continuing the space's group.
+    #[test]
+    fn typing_stops_before_a_first_space_but_not_after_it() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        let fx = group_effects(&mut engine, &mut buf, &mut sel, &ctx, &chars("hello world"));
+        let mut expected = vec![Vec::new(); 11];
+        expected[0] = vec![Effect::UndoGroupBegin];
+        expected[5] = vec![Effect::UndoGroupEnd, Effect::UndoGroupBegin];
+        assert_eq!(fx, expected);
+        assert_eq!(buf.text(), "hello world");
+    }
+
+    /// `a  b`: two spaces in a row stay one group with the space, and the
+    /// word after them starts its own.
+    #[test]
+    fn a_word_after_consecutive_spaces_starts_a_new_group() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        let fx = group_effects(&mut engine, &mut buf, &mut sel, &ctx, &chars("a  b"));
+        let stop = vec![Effect::UndoGroupEnd, Effect::UndoGroupBegin];
+        assert_eq!(
+            fx,
+            vec![vec![Effect::UndoGroupBegin], stop.clone(), vec![], stop]
+        );
+    }
+
+    #[test]
+    fn deleting_after_typing_and_a_non_typing_key_each_end_the_burst() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        let keys = vec![
+            Key::Char('a'),
+            Key::Named(NamedKey::Backspace),
+            Key::Named(NamedKey::Backspace),
+            Key::Named(NamedKey::Left),
+            Key::Char('b'),
+        ];
+        let stop = vec![Effect::UndoGroupEnd, Effect::UndoGroupBegin];
+        assert_eq!(
+            group_effects(&mut engine, &mut buf, &mut sel, &ctx, &keys),
+            vec![
+                vec![Effect::UndoGroupBegin],
+                stop,
+                vec![],
+                vec![Effect::UndoGroupEnd],
+                vec![Effect::UndoGroupBegin],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_host_cursor_move_ends_the_burst() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        group_effects(&mut engine, &mut buf, &mut sel, &ctx, &chars("ab"));
+        sel = Selections::cursor(Pos::new(0, 0));
+        assert_eq!(
+            group_effects(&mut engine, &mut buf, &mut sel, &ctx, &chars("c")),
+            vec![vec![Effect::UndoGroupEnd, Effect::UndoGroupBegin]]
+        );
+    }
+
+    #[test]
+    fn a_pause_past_undo_stop_pause_ends_the_burst() {
+        let mut buf = VecBuffer::from_text("");
+        let mut ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        let stop = vec![Effect::UndoGroupEnd, Effect::UndoGroupBegin];
+
+        ctx.undo_stop_pause = Some(Duration::ZERO);
+        assert_eq!(
+            group_effects(&mut engine, &mut buf, &mut sel, &ctx, &chars("ab")),
+            vec![vec![Effect::UndoGroupBegin], stop]
+        );
+
+        ctx.undo_stop_pause = Some(Duration::from_secs(3600));
+        assert_eq!(
+            group_effects(&mut engine, &mut buf, &mut sel, &ctx, &chars("cd")),
+            vec![vec![], vec![]]
+        );
+    }
+
+    /// A host that calls `undo_effects_before_key` first gets the group
+    /// effects from it, and none again from the `handle_key` that follows.
+    #[test]
+    fn undo_effects_before_key_moves_the_group_effects_ahead_of_the_edit() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        let none = Modifiers::default();
+
+        let before = engine.undo_effects_before_key(&Key::Char('a'), none, &sel, &ctx);
+        assert_eq!(before, vec![Effect::UndoGroupBegin]);
+        assert!(engine
+            .handle_key(Key::Char('a'), none, &mut buf, &mut sel, &ctx)
+            .is_empty());
+
+        let z = Key::Char('z');
+        let before = engine.undo_effects_before_key(&z, ctrl(), &sel, &ctx);
+        assert_eq!(before, vec![Effect::UndoGroupEnd]);
+        assert_eq!(
+            engine.handle_key(z, ctrl(), &mut buf, &mut sel, &ctx),
+            vec![Effect::Undo { count: 1 }]
+        );
+        assert!(engine.close_undo_group().is_empty());
+    }
+
+    #[test]
+    fn close_undo_group_ends_an_open_burst_once() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        group_effects(&mut engine, &mut buf, &mut sel, &ctx, &chars("a"));
+        assert_eq!(engine.close_undo_group(), vec![Effect::UndoGroupEnd]);
+        assert!(engine.close_undo_group().is_empty());
+    }
+
     #[test]
     fn select_all_after_a_multi_cursor_edit_then_typing_does_not_panic() {
         // Regression guard: a multi-cursor edit followed by Ctrl+A then
@@ -3872,6 +5757,181 @@ mod tests {
         );
         assert_eq!(buf.text(), "!");
         assert_eq!(sel.len(), 1);
+    }
+
+    #[test]
+    fn a_bound_key_reports_consumed() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+        engine.handle_key(
+            Key::Char('x'),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Consumed);
+    }
+
+    #[test]
+    fn ctrl_k_alone_is_pending_then_ctrl_k_ctrl_c_is_consumed() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+
+        engine.handle_key(Key::Char('k'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Pending);
+
+        engine.handle_key(Key::Char('c'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(engine.last_key_outcome(), KeyOutcome::Consumed);
+    }
+
+    /// `Ctrl+K` followed by a key this crate has no `Ctrl+K`-chord binding
+    /// for reports the whole two-key chord unhandled, for a host that
+    /// implements its own `Ctrl+K`-prefixed bindings.
+    #[test]
+    fn ctrl_k_then_an_unbound_key_reports_unhandled_with_both_keys() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+
+        engine.handle_key(Key::Char('k'), ctrl(), &mut buf, &mut sel, &ctx);
+        engine.handle_key(Key::Char('z'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            engine.last_key_outcome(),
+            KeyOutcome::Unhandled(vec![(Key::Char('k'), ctrl()), (Key::Char('z'), ctrl())])
+        );
+        assert_eq!(buf.text(), "abc");
+    }
+
+    /// A key with no binding at all in this crate's grammar reports
+    /// unhandled with just itself.
+    #[test]
+    fn an_unbound_named_key_reports_unhandled() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::default();
+
+        engine.handle_key(
+            Key::Named(NamedKey::F(5)),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(
+            engine.last_key_outcome(),
+            KeyOutcome::Unhandled(vec![(Key::Named(NamedKey::F(5)), Modifiers::default())])
+        );
+    }
+
+    fn plain(engine: &mut EditEngine, key: NamedKey, buf: &mut VecBuffer, sel: &mut Selections) {
+        engine.handle_key(
+            Key::Named(key),
+            Modifiers::default(),
+            buf,
+            sel,
+            &HostContext::default(),
+        );
+    }
+
+    #[test]
+    fn tab_inserts_spaces_to_the_next_stop() {
+        let mut buf = VecBuffer::from_text("ab");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 1));
+        plain(&mut engine, NamedKey::Tab, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "a   b");
+        assert_eq!(sel.primary().head, Pos::new(0, 4));
+    }
+
+    #[test]
+    fn tab_measures_the_stop_from_the_visual_column_after_a_tab() {
+        let mut buf = VecBuffer::from_text("\tab");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 2));
+        plain(&mut engine, NamedKey::Tab, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "\ta   b");
+    }
+
+    #[test]
+    fn tab_over_several_lines_indents_them_and_back_tab_outdents() {
+        let mut buf = VecBuffer::from_text("a\n\nb");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::single(Selection::new(Pos::new(0, 0), Pos::new(2, 1)));
+        plain(&mut engine, NamedKey::Tab, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "    a\n\n    b");
+        plain(&mut engine, NamedKey::BackTab, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "a\n\nb");
+    }
+
+    #[test]
+    fn enter_keeps_the_indent_and_indents_after_an_open_bracket() {
+        let mut buf = VecBuffer::from_text("    if x {");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 10));
+        plain(&mut engine, NamedKey::Enter, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "    if x {\n        ");
+        assert_eq!(sel.primary().head, Pos::new(1, 8));
+    }
+
+    #[test]
+    fn enter_between_brackets_splits_them_over_three_lines() {
+        let mut buf = VecBuffer::from_text("f(){}");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 4));
+        plain(&mut engine, NamedKey::Enter, &mut buf, &mut sel);
+        assert_eq!(buf.text(), "f(){\n    \n}");
+        assert_eq!(sel.primary().head, Pos::new(1, 4));
+    }
+
+    #[test]
+    fn a_host_enter_rule_overrides_the_bracket_rule() {
+        let mut buf = VecBuffer::from_text("    return x");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 12));
+        let mut ctx = HostContext {
+            language_id: "python".to_string(),
+            ..HostContext::default()
+        };
+        ctx.enter_rule = Some(EnterRule::new(|cx| {
+            (cx.language_id == "python" && cx.before.trim_start().starts_with("return"))
+                .then_some(IndentAction::Outdent)
+        }));
+        engine.handle_key(
+            Key::Named(NamedKey::Enter),
+            Modifiers::default(),
+            &mut buf,
+            &mut sel,
+            &ctx,
+        );
+        assert_eq!(buf.text(), "    return x\n");
+        assert_eq!(sel.primary().head, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn the_goal_column_survives_a_blank_line_and_clears_on_a_horizontal_move() {
+        let mut buf = VecBuffer::from_text("abcdefghij\n\nabcdefghij\nabcdefghij");
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 8));
+        plain(&mut engine, NamedKey::Down, &mut buf, &mut sel);
+        assert_eq!(sel.primary().head, Pos::new(1, 0));
+        plain(&mut engine, NamedKey::Down, &mut buf, &mut sel);
+        assert_eq!(sel.primary().head, Pos::new(2, 8));
+        plain(&mut engine, NamedKey::Left, &mut buf, &mut sel);
+        plain(&mut engine, NamedKey::Up, &mut buf, &mut sel);
+        plain(&mut engine, NamedKey::Up, &mut buf, &mut sel);
+        // `Left` restarted the run from column 7.
+        assert_eq!(sel.primary().head, Pos::new(0, 7));
+        plain(&mut engine, NamedKey::Down, &mut buf, &mut sel);
+        plain(&mut engine, NamedKey::Down, &mut buf, &mut sel);
+        plain(&mut engine, NamedKey::Down, &mut buf, &mut sel);
+        assert_eq!(sel.primary().head, Pos::new(3, 7));
     }
 }
 
