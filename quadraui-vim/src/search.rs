@@ -813,12 +813,9 @@ fn byte_to_pos(text: &str, byte: usize) -> Pos {
 /// with `vim_regex`'s own byte-offset matches converted back through
 /// [`ByteToPosConverter`].
 ///
-/// Test-only: [`find_next`]/`gn_match` — the production callers this used
-/// to have — now use [`scan_matches`] and its callers instead, which never
-/// materialize a match list at all. Kept for the two tests below that pin
-/// [`ByteToPosConverter`]'s linear-conversion behaviour and its multibyte
-/// column counting; both would otherwise need their own ad hoc rebuild of
-/// the same whole-buffer-match-list walk.
+/// Used by [`gn_extend`], which needs the neighbouring matches of the
+/// selection head; [`find_next`]/`gn_match` scan outward through
+/// [`scan_matches`] instead and never build a match list.
 ///
 /// [`vim_regex::Compiled::match_spans`] reports matches in ascending,
 /// non-overlapping byte order, so every start/end pair this walks is
@@ -826,7 +823,6 @@ fn byte_to_pos(text: &str, byte: usize) -> Pos {
 /// the whole list in one forward pass over `text` rather than rescanning from
 /// byte 0 for every offset — the naive approach was O(buffer_len ×
 /// match_count).
-#[cfg(test)]
 fn find_matches<B: TextBuffer + ?Sized>(
     buf: &B,
     ctx: &HostContext,
