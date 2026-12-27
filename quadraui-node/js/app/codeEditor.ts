@@ -104,15 +104,17 @@ export class Document {
    * line. `language` (e.g. `"rust"`, `"sql"`), if given, attaches
    * tree-sitter highlighting for it up front -- see
    * {@link Document.setLanguage}. Throws for a language this build has
-   * no grammar compiled in for.
+   * no grammar compiled in for. `lineNumbers` (default `true`) shows or
+   * hides the line-number gutter -- see {@link Document.setLineNumbers}.
    */
   constructor(
     text: string,
     keymap: "vim" | "vscode" = "vim",
     language?: string,
     undo: "linear" | "tree" = "linear",
+    lineNumbers = true,
   ) {
-    this._handle = new CodeEditorHandle(text, keymap, language ?? null, undo);
+    this._handle = new CodeEditorHandle(text, keymap, language ?? null, undo, lineNumbers);
   }
 
   /** The document's whole text. */
@@ -168,6 +170,27 @@ export class Document {
    */
   setLanguage(language: string | null | undefined): void {
     this._handle.setLanguage(language ?? null);
+  }
+
+  /** Whether the line-number gutter is shown. */
+  getLineNumbers(): boolean {
+    return this._handle.lineNumbers();
+  }
+
+  /** Shows or hides the line-number gutter; the next render reflects it. */
+  setLineNumbers(lineNumbers: boolean): void {
+    this._handle.setLineNumbers(lineNumbers);
+  }
+
+  /**
+   * Informs the session of the real rendered viewport size, in cells --
+   * see `CodeEditorHandle.setViewportSize`. Optional: scroll-to-cursor
+   * behaves reasonably without it (a 200-line floor keeps
+   * `descriptorJson` painting a full first frame), this just sharpens it
+   * once the host knows its own layout.
+   */
+  setViewportSize(rows: number, cols: number): void {
+    this._handle.setViewportSize(rows, cols);
   }
 
   /**
@@ -305,6 +328,23 @@ export interface CodeEditorOptions {
    * `doc.setLanguage(null)` imperatively instead.
    */
   language?: string;
+  /**
+   * Shows (`true`) or hides (`false`) the line-number gutter
+   * (`doc.setLineNumbers`) when given and different from
+   * `doc.getLineNumbers()` -- declarative, like `keymap`, so a host can
+   * drive it straight from a setting. Leave unset (the default) to keep
+   * whatever `doc` already has (shown, unless `new Document(..., false)`
+   * or `doc.setLineNumbers(false)` hid it).
+   */
+  lineNumbers?: boolean;
+  /**
+   * The real rendered viewport size, in rows/cols -- forwarded to
+   * `doc.setViewportSize` on every render so wrap and scroll-into-view
+   * use the host's actual layout instead of the view's pre-layout
+   * default. Leave unset to keep relying on that default (and whatever
+   * size a previous direct `doc.setViewportSize` call last reported).
+   */
+  size?: [rows: number, cols: number];
   /** Fires with the session's new text whenever a key this editor consumed changed it (typing, undo/redo, `:s`, …). */
   onChange?: (text: string) => void;
   /** Fires with the session's new selection whenever a consumed key moved the cursor or changed the selection. */
@@ -324,14 +364,30 @@ export interface CodeEditorOptions {
  * wiring keyboard input still needs, and the pointer/scroll scope cut.
  */
 export function CodeEditor(doc: Document, options: CodeEditorOptions = {}): Node {
-  const { id = null, keymap, language, onChange, onSelectionChange, onModeChanged, onCommand, onHostCommand } =
-    options;
+  const {
+    id = null,
+    keymap,
+    language,
+    lineNumbers,
+    size,
+    onChange,
+    onSelectionChange,
+    onModeChanged,
+    onCommand,
+    onHostCommand,
+  } = options;
 
   if (keymap !== undefined && doc.getKeymapName() !== keymap) {
     doc._handle.setKeymap(keymap);
   }
   if (language !== undefined && doc.getLanguage() !== language) {
     doc.setLanguage(language);
+  }
+  if (lineNumbers !== undefined && doc.getLineNumbers() !== lineNumbers) {
+    doc.setLineNumbers(lineNumbers);
+  }
+  if (size !== undefined) {
+    doc.setViewportSize(size[0], size[1]);
   }
   doc._onChange = onChange;
   doc._onSelectionChange = onSelectionChange;

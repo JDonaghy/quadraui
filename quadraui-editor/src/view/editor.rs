@@ -41,6 +41,11 @@ pub struct Editor {
     /// drains this (most direct users of this type, which have no use
     /// for it at all) doesn't grow it for the session's whole lifetime.
     last_edits: Vec<Edit>,
+    /// Whether [`Self::finish_edit`] has dropped an un-drained edit off
+    /// [`Self::last_edits`]'s front since [`Self::take_last_edits_overflowed`]
+    /// was last called — see [`Self::take_last_edits_overflowed`]'s own
+    /// doc for why a caller replaying [`Self::last_edits`] needs this.
+    last_edits_overflowed: bool,
 }
 
 /// [`Editor::last_edits`]'s cap: once it holds this many un-drained
@@ -187,6 +192,7 @@ impl Editor {
             if self.last_edits.len() > MAX_LAST_EDITS {
                 let overflow = self.last_edits.len() - MAX_LAST_EDITS;
                 self.last_edits.drain(0..overflow);
+                self.last_edits_overflowed = true;
             }
         }
         self.clamp_views_to_document(document);
@@ -195,6 +201,19 @@ impl Editor {
     /// Drains [`Self::last_edits`] — see that field's own doc.
     pub fn take_last_edits(&mut self) -> Vec<Edit> {
         std::mem::take(&mut self.last_edits)
+    }
+
+    /// Drains whether [`Self::last_edits`] has silently dropped an edit
+    /// off its front since this was last called — `true` means the
+    /// [`Vec<Edit>`](Edit) [`Self::take_last_edits`] returns (or already
+    /// returned, if a caller drains both every call) is missing at least
+    /// one of this key's own edits, made before the ones it does carry.
+    /// A caller applying [`Self::last_edits`] incrementally to its own
+    /// mirror of the document must treat `true` as "the mirror is now
+    /// wrong — re-fetch the whole document instead", the same recovery
+    /// an undo/redo's always-empty `edits` already requires of it.
+    pub fn take_last_edits_overflowed(&mut self) -> bool {
+        std::mem::take(&mut self.last_edits_overflowed)
     }
 
     /// [`Self::finish_edit`] resolved from `view` rather than a
@@ -2086,5 +2105,33 @@ mod tests {
             editor.take_last_edits(),
             vec![Edit::insert(Pos::new(0, 2), "c")]
         );
+    }
+
+    /// Once [`Editor::last_edits`] has dropped an un-drained edit off its
+    /// front (more than [`MAX_LAST_EDITS`] piled up between two
+    /// [`Editor::take_last_edits`] calls), [`Editor::take_last_edits_overflowed`]
+    /// must report `true` so a caller replaying edits incrementally knows
+    /// its mirror of the document is now wrong rather than silently
+    /// missing the oldest of them.
+    #[test]
+    fn take_last_edits_overflowed_reports_a_dropped_edit() {
+        let (mut editor, _doc, view) = vscode_editor("");
+        assert!(
+            !editor.take_last_edits_overflowed(),
+            "nothing has happened yet"
+        );
+
+        // One char per edit: typing `MAX_LAST_EDITS + 1` characters with no
+        // drain in between overflows the buffer by exactly one.
+        let text: String = "x".repeat(MAX_LAST_EDITS + 1);
+        type_text(&mut editor, view, &text);
+
+        assert!(
+            editor.take_last_edits_overflowed(),
+            "more edits piled up than MAX_LAST_EDITS without a drain"
+        );
+        // Draining the flag resets it until the next overflow.
+        assert!(!editor.take_last_edits_overflowed());
+        assert_eq!(editor.take_last_edits().len(), MAX_LAST_EDITS);
     }
 }
