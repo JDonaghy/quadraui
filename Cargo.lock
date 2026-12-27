@@ -3775,7 +3775,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-text"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "unicode-segmentation",
 ]
