@@ -411,11 +411,7 @@ fn gn_match<B: TextBuffer + ?Sized>(
     let smartcase_applies = engine.last_search_smartcase_applies;
     let matches = match find_matches(buf, ctx, &pattern, smartcase_applies) {
         Ok(matches) if !matches.is_empty() => matches,
-        Ok(_) => {
-            engine.command_failed = true;
-            return None;
-        }
-        Err(_) => {
+        Ok(_) | Err(_) => {
             engine.command_failed = true;
             return None;
         }

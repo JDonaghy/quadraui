@@ -1081,7 +1081,15 @@ fn apply_find_result<B: TextBuffer, R: RegisterStore>(
 /// shape (`:h `a`); `'` is linewise (`:h 'a`). A mark that names nothing
 /// (`:h 'z`'s "mark not set") cancels the operator the same way a failing
 /// motion does, same as [`crate::engine::VimEngine::jump_to_mark`]'s own
-/// no-op.
+/// no-op. An uppercase mark recorded in a document other than this
+/// engine's own [`crate::engine::VimEngine::document_id`] also cancels the
+/// operator — Vim has no cross-file operator target (`:h 'z`), the same
+/// guard [`crate::engine::VimEngine::jump_to_mark`] applies before moving
+/// the cursor at all — rather than building a range against this buffer
+/// out of a position that names a different one. The resolved target is
+/// clamped into `buf`'s own bounds the same way `jump_to_mark` clamps its
+/// destination, so a stale mark past the end of a shrunk buffer can't build
+/// an out-of-bounds range.
 pub(crate) fn handle_operator_mark<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -1092,13 +1100,19 @@ pub(crate) fn handle_operator_mark<B: TextBuffer, R: RegisterStore>(
     key: Key,
 ) -> Vec<Effect> {
     let Key::Char(name) = key else {
-        return Vec::new();
-    };
-    let pos = engine.primary_pos();
-    let Some(target) = engine.resolve_mark(name) else {
         engine.command_failed = true;
         return Vec::new();
     };
+    let pos = engine.primary_pos();
+    let Some((raw_target, mark_doc)) = engine.resolve_mark_with_doc(name) else {
+        engine.command_failed = true;
+        return Vec::new();
+    };
+    if name.is_ascii_uppercase() && mark_doc != engine.document_id {
+        engine.command_failed = true;
+        return Vec::new();
+    }
+    let target = engine.clamp_to_buffer(buf, raw_target);
     if exact {
         let (lo, hi) = order(pos, target);
         apply_charwise(
@@ -1150,7 +1164,8 @@ enum NaturalKind {
 /// override on top of it. `None` when the motion fails the same way its
 /// own unforced arm in [`handle_operator_motion`] does, or isn't one this
 /// resolves.
-fn resolve_motion<B: TextBuffer + ?Sized>(
+fn resolve_motion<B: TextBuffer>(
+    engine: &VimEngine,
     buf: &B,
     ctx: &HostContext,
     pos: Pos,
@@ -1184,21 +1199,18 @@ fn resolve_motion<B: TextBuffer + ?Sized>(
             motion::word_end(buf, ctx, pos, count, c == 'E'),
             NaturalKind::Inclusive,
         )),
-        'j' => {
-            let last = buf.line_count().saturating_sub(1);
-            (pos.line < last).then(|| {
-                (
-                    Pos::new((pos.line + count).min(last), pos.col),
-                    NaturalKind::Linewise,
-                )
-            })
+        'j' | 'k' => {
+            // The same display-column-preserving landing plain `j`/`k`
+            // use ([`crate::engine::VimEngine::move_v`]), so the result is
+            // always a valid column on the target line — never past it,
+            // the way a bare `Pos::new(line, pos.col)` would be for a
+            // shorter target line (`:h o_v` forcing a linewise motion
+            // charwise keeps its raw landing column, so that column must
+            // already be in bounds).
+            let want = engine.curswant(buf, ctx);
+            motion::vertical(buf, ctx, pos, want, count, c == 'j')
+                .map(|to| (to, NaturalKind::Linewise))
         }
-        'k' => (pos.line > 0).then(|| {
-            (
-                Pos::new(pos.line.saturating_sub(count), pos.col),
-                NaturalKind::Linewise,
-            )
-        }),
         _ => None,
     }
 }
@@ -1218,11 +1230,12 @@ pub(crate) fn handle_operator_force<B: TextBuffer, R: RegisterStore>(
 ) -> Vec<Effect> {
     let motion_count = engine.pending_count.take();
     let Key::Char(c) = key else {
+        engine.command_failed = true;
         return Vec::new();
     };
     let count = combine_counts(pending.count, motion_count);
     let pos = engine.primary_pos();
-    let Some((to, natural)) = resolve_motion(buf, ctx, pos, c, count) else {
+    let Some((to, natural)) = resolve_motion(engine, buf, ctx, pos, c, count) else {
         engine.command_failed = true;
         return Vec::new();
     };
@@ -1683,6 +1696,62 @@ mod tests {
     }
 
     #[test]
+    fn a_global_mark_set_in_another_document_cancels_the_operator() {
+        // `mA` in doc-1, then switch to doc-2 and try `d'A`/`` d`A ``:
+        // Vim has no cross-file operator target, so this must cancel
+        // rather than delete doc-2's own unrelated text or clobber the
+        // register with it (`:h 'z`, same guard as `jump_to_mark`).
+        let mut buf1 = VecBuffer::from_text("abc\ndef");
+        let mut buf2 = VecBuffer::from_text("xyz\n0123456789");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_document_id(Some("doc-1".to_string()));
+        engine.handle_key(&mut buf1, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf1, &ctx, Key::Char('A'));
+
+        engine.set_document_id(Some("doc-2".to_string()));
+        engine.set_primary_cursor(Pos::new(1, 3));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('\''));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('A'));
+        assert_eq!(buf2.text(), "xyz\n0123456789");
+        assert!(engine.command_failed);
+        assert_eq!(engine.register('"'), None);
+
+        engine.command_failed = false;
+        engine.handle_key(&mut buf2, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('`'));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('A'));
+        assert_eq!(buf2.text(), "xyz\n0123456789");
+        assert!(engine.command_failed);
+        assert_eq!(engine.register('"'), None);
+    }
+
+    #[test]
+    fn a_global_mark_past_the_buffers_end_clamps_instead_of_failing() {
+        // A lowercase mark set further down the buffer than it currently
+        // extends (the lines below it were since deleted): the operator
+        // clamps the target into the buffer's own bounds rather than
+        // building a range `apply` rejects as out of bounds.
+        let mut buf = VecBuffer::from_text("a\nb\nc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(2, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        // Shrink the buffer out from under the mark.
+        buf.apply(Edit::delete(Range::new(Pos::new(1, 0), Pos::new(2, 1))))
+            .unwrap();
+        assert_eq!(buf.text(), "a\n");
+        engine.set_primary_cursor(Pos::new(0, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('\''));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        assert_eq!(buf.text(), "");
+        assert!(!engine.command_failed);
+    }
+
+    #[test]
     fn semicolon_repeats_the_last_find_as_an_operator_motion() {
         let mut buf = VecBuffer::from_text("a,b,c,d");
         let ctx = HostContext::default();
@@ -1719,6 +1788,22 @@ mod tests {
         engine.handle_key(&mut buf, &ctx, Key::Char('j'));
         assert_eq!(buf.text(), "aef");
         assert_eq!(engine.selections().primary().head, Pos::new(0, 1));
+    }
+
+    #[test]
+    fn v_forces_a_j_motion_onto_a_shorter_target_line_clamped() {
+        // `dvj` from column 5 of `"abcdef"` onto `"ab"` (only 2 columns):
+        // the landing column clamps to the target line's last character
+        // instead of building an out-of-bounds range.
+        let mut buf = VecBuffer::from_text("abcdef\nab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 5));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('v'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('j'));
+        assert_eq!(buf.text(), "abcdeb");
+        assert!(!engine.command_failed);
     }
 
     #[test]
