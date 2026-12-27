@@ -553,6 +553,34 @@ pub fn right<B: TextBuffer + ?Sized>(
     pos
 }
 
+/// Visual mode's own `l`: like [`right`], except the cursor may rest one
+/// past a line's last char instead of stopping on it (`:h v_l`'s own
+/// Vim-source behaviour, the same "one past the end" Visual mode already
+/// gets for `j`/`k`/`gg`/`G` — see [`crate::engine::VimEngine::line_jump_to`]'s
+/// doc comment). Normal mode's own `l` ([`VimEngine::handle_normal_key`])
+/// calls [`right`] directly and never reaches this.
+pub(crate) fn right_visual<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    pos: Pos,
+    count: usize,
+) -> Pos {
+    let t = Text::new(buf);
+    let mut pos = t.adjust_off_nul(t.clamp(pos));
+    for _ in 0..count {
+        let max_col = t.line_len(pos.line);
+        if pos.col < max_col {
+            pos.col += 1;
+        } else if ctx.wraps("l") && pos.line < t.last_line() {
+            pos.line += 1;
+            pos.col = 0;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
 /// The line `count` lines below (`delta > 0`) or above `line`, clamped to
 /// the buffer — Vim's `cursor_down`/`cursor_up`, which move as far as
 /// possible but fail (`None`) when already on the last/first line and asked

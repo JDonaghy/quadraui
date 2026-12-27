@@ -111,6 +111,20 @@ fn apply_charwise_object<B: TextBuffer, R: RegisterStore>(
 ) -> Vec<Effect> {
     let range = object.range;
     if range.start >= range.end {
+        // `:h <`: `<`/`>`/`=` still act on the whole line the empty object
+        // sits on (`>i(` on `f()`'s empty parens shifts that line) — unlike
+        // every other operator here, which truly has nothing to act on.
+        if pending.op.always_linewise() {
+            return operator::apply_linewise(
+                engine,
+                buf,
+                ctx,
+                reg,
+                pending,
+                range.start.line,
+                range.start.line,
+            );
+        }
         // Nothing to delete/yank, but the cursor still moves between the
         // delimiters (or wherever the empty object sits), and `c` still
         // opens Insert right there rather than leaving the cursor in

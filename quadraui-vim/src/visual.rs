@@ -112,14 +112,20 @@ fn bounds(engine: &VimEngine) -> (Pos, Pos) {
 /// `$`'s own sticky flag (`:h v_$`, the same [`CURSWANT_EOL`] sentinel
 /// Normal mode's `$` leaves on [`VimEngine::curswant`], surviving a later
 /// same-line `h`/`l` the way `curswant` itself does for `j`/`k`) makes the
-/// range ragged to each line's own end regardless of `hi`'s actual column
-/// — and, unless `hi`'s line is the buffer's last, swallows its trailing
-/// newline too, joining the next line onto it (`:h v_$`'s own worked
+/// range ragged to each line's own end regardless of `hi`'s actual column.
+/// A selection whose head already rests one past a line's last char —
+/// Visual's own "onemore" landing `l` and a vertical/line-jump motion can
+/// leave it at (`VimEngine::visual_one_more_col`'s own doc comment) —
+/// gets the same treatment even without `$`'s sticky flag: that resting
+/// column *is* the newline itself, Vim's own `:h v_l` behaviour. Either
+/// way, unless `hi`'s line is the buffer's last, the newline past it is
+/// swallowed too, joining the next line onto it (`:h v_$`'s own worked
 /// example: `v$d` across a line boundary joins).
 fn charwise_range<B: TextBuffer + ?Sized>(buf: &B, engine: &VimEngine) -> Range {
     let (lo, hi) = bounds(engine);
-    if engine.curswant == Some(CURSWANT_EOL) {
-        let last = buf.line_count().saturating_sub(1);
+    let last = buf.line_count().saturating_sub(1);
+    let onemore = engine.curswant == Some(CURSWANT_EOL) || hi.col >= buf.line_len(hi.line);
+    if onemore {
         let end = if hi.line < last {
             Pos::new(hi.line + 1, 0)
         } else {
@@ -576,7 +582,7 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
                 engine.last_find = Some((kind, target));
                 let pos = engine.primary_pos();
                 if let Some(to) = motion::find_char(buf, pos, kind, target, count, false) {
-                    return move_head(engine, ctx, pos, operator::find_motion(to, kind));
+                    return move_head(engine, buf, ctx, pos, operator::find_motion(to, kind));
                 }
             }
             return Vec::new();
@@ -724,7 +730,7 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
             motion: explicit_count,
         };
         match operator::resolve_key(engine, buf, ctx, c, counts, MotionUse::Cursor) {
-            Resolved::Motion(m) => return move_head(engine, ctx, pos, m),
+            Resolved::Motion(m) => return move_head(engine, buf, ctx, pos, m),
             Resolved::Failed(effects) => return effects,
             Resolved::Wait(Continuation::Find(kind)) => {
                 engine.visual_pending = Pending::Find(kind, count);
@@ -837,8 +843,9 @@ fn motion_char(key: &Key) -> Option<char> {
 
 /// Moves the selection's `head` onto a resolved motion from `from`, with
 /// that motion's own `curswant`/jump-list side effect ([`Landing`]).
-fn move_head(
+fn move_head<B: TextBuffer + ?Sized>(
     engine: &mut VimEngine,
+    buf: &B,
     ctx: &HostContext,
     from: Pos,
     m: operator::Motion,
@@ -858,7 +865,7 @@ fn move_head(
             if record {
                 engine.record_jump(from, m.to.line);
             }
-            engine.line_jump_to(ctx, m.to, want);
+            engine.line_jump_to(buf, ctx, m.to, want);
         }
         Landing::Jump => {
             engine.record_jump(from, m.to.line);
@@ -899,7 +906,7 @@ fn handle_g_key<B: TextBuffer, R: RegisterStore>(
             motion: count,
         };
         match operator::resolve_g_key(engine, buf, ctx, c, counts) {
-            Resolved::Motion(m) => return move_head(engine, ctx, pos, m),
+            Resolved::Motion(m) => return move_head(engine, buf, ctx, pos, m),
             Resolved::Failed(effects) => return effects,
             Resolved::Wait(_) | Resolved::Unknown => {}
         }
@@ -1087,13 +1094,23 @@ fn apply_charwise_op<B: TextBuffer, R: RegisterStore>(
             engine.set_primary_cursor(Pos::new(start, 0));
             return operator_change::change_lines(engine, buf, ctx, reg, end - start + 1, register);
         }
+        let sel = *engine.selections.primary();
+        // `:h v_y`: unlike `d`/`c` (which always land on `start`'s own
+        // display column — the text they acted on is gone, so the cursor
+        // has to be placed there regardless), a Visual yank changes
+        // nothing, so Vim only moves the cursor when the selection was
+        // built by extending strictly *upward* past the anchor (`Vky`):
+        // the head is already resting on `start` from that motion, so it
+        // stays exactly there (whatever column `curswant` left it on).
+        // Every other case — a single line, or extending downward — gets
+        // an explicit jump back to `start`, column `0` flat, not wherever
+        // `curswant` or the selection's own column would put it.
+        let preserve_col = sel.head.line < sel.anchor.line;
         exit_for_operator(engine);
         let (start, end) = linewise_bounds(engine);
         let effects = operator::apply_linewise(engine, buf, ctx, reg, pending, start, end);
-        if op == Op::Yank {
-            // `:h v_y`: a Visual yank always lands at the start of the
-            // highlighted text — unlike Normal-mode `yy`, which never
-            // moves the cursor at all.
+        if op == Op::Yank && !preserve_col {
+            engine.curswant = None;
             engine.set_primary_cursor(Pos::new(start, 0));
         }
         return effects;

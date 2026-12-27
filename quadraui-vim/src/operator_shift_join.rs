@@ -46,25 +46,25 @@ pub(crate) fn shift_lines<B: TextBuffer>(
     let target_vcol = motion::display_col(buf, ctx, pos);
 
     let mut effects = vec![Effect::UndoGroupBegin];
-    let mut changed = false;
     for _ in 0..times.max(1) {
-        let this_pass = if right {
-            indent_lines(buf, ctx, start_line, end_line, sw, ts)
+        if right {
+            indent_lines(buf, ctx, start_line, end_line, sw, ts);
         } else {
-            dedent_lines(buf, ctx, start_line, end_line, sw, ts)
-        };
-        changed = changed || this_pass;
+            dedent_lines(buf, ctx, start_line, end_line, sw, ts);
+        }
     }
-    if changed {
-        engine.curswant = None;
-        let line = start_line.min(buf.line_count().saturating_sub(1));
-        let col = if ctx.startofline {
-            motion::first_non_blank(buf, line).col
-        } else {
-            motion::col_for_display_col(buf, ctx, line, target_vcol)
-        };
-        engine.set_primary_cursor(Pos::new(line, col));
-    }
+    // The cursor always lands on the range's first line (`:h <`), even when
+    // every line in it was already at column 0 and nothing actually
+    // changed — a shift with a valid line range never fails the way a
+    // motion with nothing to act on does.
+    engine.curswant = None;
+    let line = start_line.min(buf.line_count().saturating_sub(1));
+    let col = if ctx.startofline {
+        motion::first_non_blank(buf, line).col
+    } else {
+        motion::col_for_display_col(buf, ctx, line, target_vcol)
+    };
+    engine.set_primary_cursor(Pos::new(line, col));
     effects.push(Effect::UndoGroupEnd);
     effects
 }
@@ -145,11 +145,13 @@ fn indent_lines<B: TextBuffer>(
     changed
 }
 
-/// `<`: one `'shiftwidth'` further left, capped at the least-indented
-/// non-blank line in the range (so relative nesting survives) —
-/// `'shiftround'` rounds each line down to the previous multiple of
-/// `'shiftwidth'` from its *own* current indent instead of subtracting the
-/// group-wide capped amount.
+/// `<`: one `'shiftwidth'` further left on every line in `start_line..=end_line`
+/// that has leading indent to remove — each line's own current indent decides
+/// how much comes off (`:h <`); a line with less indent than `'shiftwidth'`
+/// just goes to column 0, and a sibling line's smaller indent never caps how
+/// far another line in the same range can dedent. `'shiftround'` rounds each
+/// line down to the previous multiple of `'shiftwidth'` from its own current
+/// indent instead of subtracting a fixed amount.
 fn dedent_lines<B: TextBuffer>(
     buf: &mut B,
     ctx: &HostContext,
@@ -159,21 +161,6 @@ fn dedent_lines<B: TextBuffer>(
     ts: usize,
 ) -> bool {
     let end_line = end_line.min(buf.line_count().saturating_sub(1));
-    let mut min_indent = usize::MAX;
-    for line in start_line..=end_line {
-        let all_blank = buf
-            .line(line)
-            .is_some_and(|l| l.chars().all(motion::is_white));
-        if all_blank {
-            continue;
-        }
-        let (cols, _) = leading_indent(buf, line, ts);
-        min_indent = min_indent.min(cols);
-    }
-    if min_indent == usize::MAX || min_indent == 0 {
-        return false;
-    }
-    let remove_cols = sw.min(min_indent);
     let mut changed = false;
     for line in start_line..=end_line {
         let (cols, chars) = leading_indent(buf, line, ts);
@@ -187,8 +174,11 @@ fn dedent_lines<B: TextBuffer>(
                 ((cols - 1) / sw) * sw
             }
         } else {
-            cols.saturating_sub(remove_cols)
+            cols.saturating_sub(sw)
         };
+        if new_cols == cols {
+            continue;
+        }
         if replace_indent(buf, line, chars, &build_indent(new_cols, ts, ctx.expandtab)) {
             changed = true;
         }
