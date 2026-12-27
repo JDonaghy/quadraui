@@ -521,6 +521,7 @@ pub(crate) fn apply_operator_over_gn<B: TextBuffer, R: RegisterStore>(
         Range::new(start, end),
         true,
         false,
+        false,
     )
 }
 

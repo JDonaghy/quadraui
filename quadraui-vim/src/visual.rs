@@ -1117,7 +1117,11 @@ fn apply_charwise_op<B: TextBuffer, R: RegisterStore>(
     }
     exit_for_operator(engine);
     let range = charwise_range(buf, engine);
-    operator::apply_charwise(engine, buf, ctx, reg, pending, range, true, false)
+    // `false`: `:h d`'s `op_delete()` linewise exception never fires for a
+    // Visual-mode delete, even though `exit_for_operator` already left
+    // `pending.force` at `None` the same as an unforced Normal-mode
+    // operator-pending delete.
+    operator::apply_charwise(engine, buf, ctx, reg, pending, range, true, false, false)
 }
 
 /// `D`/`X`/`Y`: always linewise, whatever [`VisualKind`] is active (`:h
@@ -1937,6 +1941,29 @@ mod tests {
             1,
             "vjd is one undo group, not one per internal edit"
         );
+    }
+
+    #[test]
+    fn charwise_delete_swallows_an_empty_line_the_anchor_rests_on_when_selecting_upward() {
+        // `charwise_range`'s "onemore" check only ever compares the
+        // selection's own ordered upper bound against its line's length —
+        // it never asks whether that endpoint happens to be `head` or
+        // `anchor`. Starting Visual on an empty line and extending *up*
+        // past it (`v` then `k`) leaves the anchor, not the head, resting
+        // on that empty line, so this exercises the same "onemore" path a
+        // downward extension (`vjd`, above) does, from the other endpoint.
+        let mut buf = VecBuffer::from_text("ab\n\ncd");
+        let mut engine = VimEngine::new();
+        let ctx = HostContext::default();
+        engine.set_primary_cursor(Pos::new(1, 0));
+
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
+        assert_eq!(engine.mode(), Mode::Visual(VisualKind::Char));
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('k'), Modifiers::default());
+
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('d'), Modifiers::default());
+        assert_eq!(buf.text(), "cd");
+        assert_eq!(engine.mode(), Mode::Normal);
     }
 
     #[test]

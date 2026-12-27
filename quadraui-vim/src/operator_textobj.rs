@@ -152,7 +152,7 @@ fn apply_charwise_object<B: TextBuffer, R: RegisterStore>(
         }
         return effects;
     }
-    operator::apply_charwise(engine, buf, ctx, reg, pending, range, true, false)
+    operator::apply_charwise(engine, buf, ctx, reg, pending, range, true, false, true)
 }
 
 fn apply_linewise_object<B: TextBuffer, R: RegisterStore>(

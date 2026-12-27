@@ -184,29 +184,6 @@ pub(crate) fn clamp_cursor_col<B: TextBuffer + ?Sized>(buf: &B, pos: Pos) -> Pos
     Pos::new(pos.line, pos.col.min(max))
 }
 
-/// `}`/`)` (and their backward kin, unaffected) land past the buffer's own
-/// last character when no further paragraph/sentence boundary exists —
-/// [`motion::paragraph`]'s own doc comment. For a plain cursor that's
-/// already the right landing once [`clamp_cursor_col`] pulls it back onto
-/// the last real character, but an operator needs Vim's own internal
-/// sentinel instead: a *virtual* line one past the buffer's last, column
-/// `0`, so [`apply_charwise`]'s `:h exclusive-linewise` adjustment (which
-/// only ever triggers on a motion landing at column `0` of a real line)
-/// also fires here and the operator takes the buffer's last line whole
-/// instead of leaving it a half-deleted leftover. Only when the motion
-/// actually crossed onto that last line from an earlier one — a motion
-/// landing one past the last character of the *line it started on* (never
-/// having crossed anything) stays exactly as it is, the ordinary
-/// end-of-line case every other exclusive motion already handles.
-fn eof_sentinel<B: TextBuffer + ?Sized>(buf: &B, from_line: usize, to: Pos) -> Pos {
-    let last = buf.line_count().saturating_sub(1);
-    if to.line == last && to.line > from_line && to.col != 0 && to.col == buf.line_len(to.line) {
-        Pos::new(to.line + 1, 0)
-    } else {
-        to
-    }
-}
-
 /// The text a [`Range`] spans, lines joined with `\n` (never the buffer's
 /// own trailing line separator — [`TextBuffer::line`] never includes one).
 pub(crate) fn text_in_range<B: TextBuffer + ?Sized>(buf: &B, range: Range) -> String {
@@ -296,6 +273,15 @@ pub(crate) fn delete_lines<B: TextBuffer>(
 /// even when the deleted text sits on one line — unlike every other
 /// charwise motion, where that only happens once the text itself spans a
 /// newline.
+///
+/// `op_delete_exception` opts into `:h d`'s own `op_delete()` rule (below):
+/// `true` for every motion-driven operator-pending call (a bare motion, a
+/// text object, `cw`'s own special case), `false` where Vim's own source
+/// says this never fires — a Visual-mode delete ([`crate::visual`]'s own
+/// `exit_for_operator` already dropped out of Visual by the time this runs,
+/// so `pending.force` alone can't tell the two apart) and a search-operator
+/// match (`dgn`, [`crate::search::apply_operator_over_gn`]'s own doc
+/// comment: a match is never promoted to linewise).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_charwise<B: TextBuffer, R: RegisterStore>(
     engine: &mut VimEngine,
@@ -306,6 +292,7 @@ pub(crate) fn apply_charwise<B: TextBuffer, R: RegisterStore>(
     range: Range,
     inclusive: bool,
     force_numbered: bool,
+    op_delete_exception: bool,
 ) -> Vec<Effect> {
     let Range { start: lo, end: hi } = range;
     if pending.op.always_linewise() {
@@ -366,7 +353,32 @@ pub(crate) fn apply_charwise<B: TextBuffer, R: RegisterStore>(
             Range::new(lo, Pos::new(prev, prev_len)),
             true,
             force_numbered,
+            op_delete_exception,
         );
+    }
+
+    // `:h d`'s own exception (`op_delete()`), on top of the generic
+    // `:h exclusive-linewise` adjustment above: a delete whose motion is
+    // charwise (already past that adjustment, inclusive or not), spans more
+    // than one line, isn't forced (`:h o_v`), and has only blank characters
+    // before its start and after its end is promoted to linewise — so
+    // `d}` from a paragraph's first non-blank removes the whole paragraph,
+    // including a ragged last line at the buffer's true end, instead of
+    // leaving a half-deleted fragment. `y`/`c`/the case operators keep the
+    // motion's own charwise shape.
+    if op_delete_exception
+        && pending.op == Op::Delete
+        && pending.force.is_none()
+        && hi.line > lo.line
+    {
+        let fnb = motion::first_non_blank(buf, lo.line);
+        let end_blank = buf
+            .line(hi.line)
+            .is_none_or(|l| l.chars().skip(hi.col).all(motion::is_white));
+        if lo.col <= fnb.col && end_blank {
+            let end_line = if hi.col == 0 { hi.line - 1 } else { hi.line };
+            return apply_linewise(engine, buf, ctx, reg, pending, lo.line, end_line);
+        }
     }
 
     let text = text_in_range(buf, range);
@@ -827,21 +839,21 @@ pub(crate) fn resolve_key<B: TextBuffer>(
         }
         '(' | ')' => {
             let to = motion::sentence(buf, pos, n, c == ')');
-            let to = if for_op {
-                to.map(|to| eof_sentinel(buf, pos.line, to))
-            } else {
-                to
-            };
             found(to, engine, Exclusive, Landing::Reset)
         }
         '{' | '}' => {
             // Exclusive, not linewise (`:h exclusive`): `apply_charwise`'s
             // `:h exclusive-linewise` adjustment decides whether the
-            // boundary line is included. A cursor can't rest past its
-            // line's last character.
+            // boundary line is included. Running off the buffer's true end
+            // with no further paragraph to land on lands one past the last
+            // line's own last character ([`motion::paragraph`]'s own doc
+            // comment) — exactly the ordinary exclusive end-of-line case
+            // every other exclusive motion already produces, so an operator
+            // takes that last character whole with no special-casing. A
+            // plain cursor can't rest past its line's last character.
             let to = motion::paragraph(buf, pos, n, c == '}');
             let to = if for_op {
-                to.map(|to| eof_sentinel(buf, pos.line, to))
+                to
             } else {
                 to.map(|to| clamp_cursor_col(buf, to))
             };
@@ -975,20 +987,22 @@ pub(crate) fn apply_motion<B: TextBuffer, R: RegisterStore>(
         (None, MotionKind::Linewise) | (Some(Force::Line), _) => {
             apply_linewise(engine, buf, ctx, reg, pending, lo.line, hi.line)
         }
-        (None, MotionKind::Exclusive) => {
-            apply_charwise(engine, buf, ctx, reg, pending, exclusive, false, numbered)
-        }
+        (None, MotionKind::Exclusive) => apply_charwise(
+            engine, buf, ctx, reg, pending, exclusive, false, numbered, true,
+        ),
         // `v` toggles an exclusive motion inclusive of its landing
         // character.
         (None, MotionKind::Inclusive) | (Some(Force::Char), MotionKind::Exclusive) => {
-            apply_charwise(engine, buf, ctx, reg, pending, inclusive, true, numbered)
+            apply_charwise(
+                engine, buf, ctx, reg, pending, inclusive, true, numbered, true,
+            )
         }
         // `v` toggles an inclusive motion exclusive, and turns a linewise
         // one into an exclusive charwise one between its own raw
         // endpoints, not expanded to whole lines.
-        (Some(Force::Char), MotionKind::Inclusive | MotionKind::Linewise) => {
-            apply_charwise(engine, buf, ctx, reg, pending, exclusive, false, numbered)
-        }
+        (Some(Force::Char), MotionKind::Inclusive | MotionKind::Linewise) => apply_charwise(
+            engine, buf, ctx, reg, pending, exclusive, false, numbered, true,
+        ),
         (Some(Force::Block), _) => {
             // The same state a real `Ctrl-V{motion}` selection would have,
             // handed to `block_operator` without recording it as the last
@@ -2295,5 +2309,107 @@ mod tests {
             engine.handle_key(&mut buf, &ctx, Key::Char(c));
         }
         assert_eq!(buf.line_count(), 1, "the huge paste must never have run");
+    }
+
+    /// A paragraph with no trailing blank line to close it, so `}` from
+    /// inside it must run off the buffer's own true end.
+    fn buffer_a() -> VecBuffer {
+        VecBuffer::from_text(
+            "fn main() {\n    let foo = bar(1, \"two words\", [3, 4]);\n    if (foo && (bar || baz)) { return x; }\n\n  // comment line here\n}",
+        )
+    }
+
+    #[test]
+    fn d_close_brace_at_buffer_end_is_linewise_and_takes_the_last_line_whole() {
+        // seed2:288: `d}` from (3,0) removes lines 3-5 whole (the blank
+        // line, the comment, and the unterminated `}`) rather than leaving
+        // a half-deleted last line, and records a linewise register — the
+        // `OP_DELETE`-only exception in `:h d`, not `:h exclusive-linewise`
+        // (which only ever fires on an *exclusive* motion; `}` at the
+        // buffer's true end is inclusive of its own last character).
+        let mut buf = buffer_a();
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(3, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('}'));
+        assert_eq!(
+            buf.text(),
+            "fn main() {\n    let foo = bar(1, \"two words\", [3, 4]);\n    if (foo && (bar || baz)) { return x; }"
+        );
+        assert_eq!(engine.selections().primary().head, Pos::new(2, 0));
+        assert_eq!(
+            engine.register('"'),
+            Some(("\n  // comment line here\n}\n".to_string(), true)),
+        );
+    }
+
+    #[test]
+    fn yank_close_brace_at_buffer_end_stays_charwise() {
+        // The same motion, same position, a different operator: `y}` is
+        // not `d`, so it keeps the plain exclusive-inclusive-at-eof range
+        // `}` itself resolves to, charwise, rather than the `OP_DELETE`-only
+        // linewise exception above (gated on `Op::Delete` alone).
+        let mut buf = buffer_a();
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(3, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('y'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('}'));
+        assert_eq!(
+            buf.text(),
+            "fn main() {\n    let foo = bar(1, \"two words\", [3, 4]);\n    if (foo && (bar || baz)) { return x; }\n\n  // comment line here\n}",
+            "y}} must never edit the buffer",
+        );
+        assert_eq!(
+            engine.register('"'),
+            Some(("\n  // comment line here\n}".to_string(), false)),
+            "y}} at the buffer's end must yank charwise, not linewise",
+        );
+    }
+
+    #[test]
+    fn change_close_brace_at_buffer_end_stays_charwise_and_opens_insert() {
+        let mut buf = buffer_a();
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(3, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('c'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('}'));
+        assert_eq!(buf.text(), "fn main() {\n    let foo = bar(1, \"two words\", [3, 4]);\n    if (foo && (bar || baz)) { return x; }\n");
+        assert_eq!(engine.mode, Mode::Insert);
+        assert_eq!(
+            engine.register('"'),
+            Some(("\n  // comment line here\n}".to_string(), false)),
+        );
+    }
+
+    #[test]
+    fn forced_charwise_close_brace_at_buffer_end_stays_in_bounds() {
+        // `dv}`/`cv}` force the motion's own type and must never see the
+        // `OP_DELETE`-only linewise exception (gated on `pending.force` —
+        // `:h o_v` never changes a delete's own linewise/charwise rule for
+        // any other motion either) nor a landing position past the
+        // buffer's last line.
+        let mut buf = buffer_a();
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(3, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('d'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('v'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('}'));
+        // Forcing stays charwise (`:h o_v` never reaches the `OP_DELETE`
+        // linewise exception), so — unlike the unforced `d}` above — this
+        // leaves the merge of what was left of line 3 and line 5 behind as
+        // one empty line, exactly as plain charwise deletion across any
+        // other line boundary would.
+        assert_eq!(
+            buf.text(),
+            "fn main() {\n    let foo = bar(1, \"two words\", [3, 4]);\n    if (foo && (bar || baz)) { return x; }\n"
+        );
+        assert_eq!(
+            engine.register('"'),
+            Some(("\n  // comment line here\n}".to_string(), false)),
+        );
     }
 }
