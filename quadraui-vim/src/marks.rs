@@ -17,16 +17,19 @@
 //!
 //! A named mark (`a`-`z`/`A`-`Z`) and every jump-list entry carry the
 //! document identity ([`VimEngine::document_id`](crate::VimEngine::document_id))
-//! that was current when they were set, alongside their [`Pos`] — a global
-//! mark (`A`-`Z`) or a jump-list entry recorded while a *different*
-//! document was open than the one open now names a document other than
-//! the current one, which [`VimEngine::jump_to_mark`](crate::VimEngine::jump_to_mark)/
+//! that was current when they were set, alongside their [`Pos`]. An
+//! uppercase mark (`A`-`Z`) is global — one entry per letter, regardless of
+//! which document is open — and a jump-list entry or an uppercase mark
+//! recorded while a *different* document was open than the one open now
+//! names a document other than the current one, which
+//! [`VimEngine::jump_to_mark`](crate::VimEngine::jump_to_mark)/
 //! [`VimEngine::jump_list_navigate`] read back to decide between moving the
 //! cursor locally and asking the host to switch documents first
-//! ([`quadraui_text::Effect::Jump`]'s own `file` field). A lowercase mark's
-//! document is tracked the same way for symmetry, even though Vim's own
-//! lowercase marks never name another file in practice: the host's engine
-//! never switches documents mid-lowercase-mark-name on its own.
+//! ([`quadraui_text::Effect::Jump`]'s own `file` field). A lowercase mark
+//! (`a`-`z`) is buffer-local the way Vim's own is: each document keeps its
+//! own `a`-`z`, so [`MarkTable::set`]/[`MarkTable::get_with_doc`] key it by
+//! name *and* document — setting `a` in one document never overwrites, or
+//! is visible from, `a` in another.
 //!
 //! Every stored position shifts as edits happen through [`ShiftPos`], the
 //! one position-shifting algorithm in this crate (mirroring
@@ -127,6 +130,22 @@ fn shift_pos_for_delete(pos: Pos, range: Range) -> Pos {
     }
 }
 
+/// Whether `range` (a `Delete`'s own range, with the pre-edit line lengths
+/// `lens` when the caller knows them — see [`MarkTable::notify_edit`])
+/// removes the whole line `pos` sits on, same rule for every named mark
+/// regardless of which of [`MarkTable`]'s two maps holds it.
+fn whole_line_deleted(pos: Pos, range: Range, lens: Option<DeleteLineLens>) -> bool {
+    let line = pos.line;
+    let runs_past_line = range.end.line > line;
+    let takes_rest_of_last_line = range.start.line < line
+        && range.end.line == line
+        && lens.is_some_and(|lens| {
+            range.end.col >= lens.end
+                && (range.start.line + 1 < line || range.start.col >= lens.start)
+        });
+    range.start <= Pos::new(line, 0) && (runs_past_line || takes_rest_of_last_line)
+}
+
 /// Vim's local marks (`m{a-z}`), global marks (`m{A-Z}`, tracked here too so
 /// a single-document host sees them resolve without any wiring of its own —
 /// see [`MarkTable::get`]), the automatic marks, the pcmark (`` ` ``/`'`)
@@ -136,10 +155,14 @@ fn shift_pos_for_delete(pos: Pos, range: Range) -> Pos {
 /// [`VimEngine`]: crate::VimEngine
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct MarkTable {
-    /// `m{a-z}`/`m{A-Z}`, each with the document identity
+    /// `m{A-Z}`: one entry per letter, with the document identity
     /// ([`VimEngine::document_id`](crate::VimEngine::document_id)) that was
     /// current when it was set — see this module's own doc comment.
-    named: HashMap<char, (Pos, Option<String>)>,
+    global_marks: HashMap<char, (Pos, Option<String>)>,
+    /// `m{a-z}`: keyed by name *and* the document the mark was set in, so
+    /// each document has its own independent `a`-`z` — see this module's
+    /// own doc comment.
+    local_marks: HashMap<(char, Option<String>), Pos>,
     /// `` `. ``/`'.`: the position of the last change.
     change_mark: Option<Pos>,
     /// `` `[ ``/`'[`: the start of the last changed or yanked text.
@@ -201,33 +224,59 @@ impl MarkTable {
     /// `m{name}`: records the current cursor position under `name`, tagged
     /// with `doc` (the document it was recorded in — see this module's own
     /// doc comment). Only `a`-`z`/`A`-`Z` are valid mark names
-    /// (`:h mark-motions`); any other character is ignored.
+    /// (`:h mark-motions`); any other character is ignored. A lowercase
+    /// name is stored under `doc` as part of its own key, so it never
+    /// overwrites the same letter set in a different document.
     pub(crate) fn set(&mut self, name: char, pos: Pos, doc: Option<String>) {
-        if name.is_ascii_alphabetic() {
-            self.named.insert(name, (pos, doc));
+        if name.is_ascii_lowercase() {
+            self.local_marks.insert((name, doc), pos);
+        } else if name.is_ascii_uppercase() {
+            self.global_marks.insert(name, (pos, doc));
         }
     }
 
-    /// Resolves any mark name this table owns: `a`-`z`/`A`-`Z`, the
-    /// automatic `.`/`[`/`]`/`<`/`>`, and the pcmark under either of its
-    /// two spellings (`` ` ``/`'`). `^` (the last Insert-mode left
-    /// position) isn't resolved here — [`crate::VimEngine`] already tracks
-    /// it as `last_insert_left_pos`, so a caller reads that directly
-    /// instead of this table growing a second copy of the same state.
+    /// Resolves any mark name this table owns as if no document were open
+    /// (`current_doc: None` — see [`Self::get_with_doc`]): every uppercase
+    /// mark (global, so this always resolves the same as
+    /// [`Self::get_with_doc`]), the automatic `.`/`[`/`]`/`<`/`>`, and the
+    /// pcmark under either of its two spellings (`` ` ``/`'`), but only a
+    /// lowercase mark set while no document was open — a caller tracking
+    /// more than one document reads [`Self::get_with_doc`] with its own
+    /// current document instead, the same as [`crate::VimEngine`] itself
+    /// does. `^` (the last Insert-mode left position) isn't resolved here
+    /// — [`crate::VimEngine`] already tracks it as `last_insert_left_pos`,
+    /// so a caller reads that directly instead of this table growing a
+    /// second copy of the same state.
     ///
     /// Drops a named mark's own document — a caller that needs to tell a
     /// same-document mark apart from a cross-file one (`` `A ``/`'A`) reads
     /// [`Self::get_with_doc`] instead.
     pub(crate) fn get(&self, name: char) -> Option<Pos> {
-        self.get_with_doc(name).map(|(pos, _)| pos)
+        self.get_with_doc(name, None).map(|(pos, _)| pos)
     }
 
     /// Like [`Self::get`], but also returns the document identity recorded
     /// alongside a named mark (`a`-`z`/`A`-`Z`) — `None` for every other
     /// mark name, which this table never tags with a document.
-    pub(crate) fn get_with_doc(&self, name: char) -> Option<(Pos, Option<String>)> {
+    ///
+    /// `current_doc` is which document is open now. An uppercase mark
+    /// resolves the same regardless (it's global — see this module's own
+    /// doc comment), but a lowercase one only resolves to the entry set
+    /// while `current_doc` itself was open; one set in a different
+    /// document resolves to `None`, the same as if it had never been set.
+    pub(crate) fn get_with_doc(
+        &self,
+        name: char,
+        current_doc: Option<&str>,
+    ) -> Option<(Pos, Option<String>)> {
         match name {
-            'a'..='z' | 'A'..='Z' => self.named.get(&name).cloned(),
+            'a'..='z' => {
+                let key = (name, current_doc.map(str::to_string));
+                self.local_marks
+                    .get(&key)
+                    .map(|&pos| (pos, current_doc.map(str::to_string)))
+            }
+            'A'..='Z' => self.global_marks.get(&name).cloned(),
             '.' => self.change_mark.map(|p| (p, None)),
             '[' => self.bracket_open.map(|p| (p, None)),
             ']' => self.bracket_close.map(|p| (p, None)),
@@ -242,9 +291,15 @@ impl MarkTable {
     /// its position and the document it was set in — for a host's own
     /// `:marks` display (`VimEngine::marks`).
     pub(crate) fn named_entries(&self) -> impl Iterator<Item = (char, Pos, Option<&str>)> + '_ {
-        self.named
+        let global = self
+            .global_marks
             .iter()
-            .map(|(&name, (pos, doc))| (name, *pos, doc.as_deref()))
+            .map(|(&name, (pos, doc))| (name, *pos, doc.as_deref()));
+        let local = self
+            .local_marks
+            .iter()
+            .map(|(&(name, ref doc), &pos)| (name, pos, doc.as_deref()));
+        global.chain(local)
     }
 
     /// Records that a jump is about to move the cursor from `from` (in
@@ -271,9 +326,13 @@ impl MarkTable {
         self.append_jump_entry((from, doc));
     }
 
+    /// Compares `entry` against the live end's own (position, document)
+    /// pair, not just its position — two documents can easily share a
+    /// position (`(0, 0)` is the common case), and collapsing those into
+    /// one entry would make a later `Ctrl-I` land in the wrong document.
     fn append_jump_entry(&mut self, entry: (Pos, Option<String>)) {
         self.jump_list.truncate(self.jump_list_pos);
-        if self.jump_list.last().map(|(pos, _)| pos) == Some(&entry.0) {
+        if self.jump_list.last() == Some(&entry) {
             return;
         }
         push_capped(&mut self.jump_list, entry);
@@ -294,8 +353,9 @@ impl MarkTable {
             if self.jump_list.is_empty() {
                 return None;
             }
-            if self.jump_list.last().map(|(pos, _)| pos) != Some(&current) {
-                push_capped(&mut self.jump_list, (current, current_doc));
+            let live_entry = (current, current_doc);
+            if self.jump_list.last() != Some(&live_entry) {
+                push_capped(&mut self.jump_list, live_entry);
             }
             if self.jump_list.len() < 2 {
                 return None;
@@ -462,27 +522,33 @@ impl MarkTable {
         current_doc: Option<&str>,
     ) {
         if let Edit::Delete { range } = edit {
-            self.named.retain(|_, (pos, doc)| {
+            self.global_marks.retain(|_, (pos, doc)| {
                 if doc.as_deref() != current_doc {
                     return true;
                 }
-                let line = pos.line;
-                let runs_past_line = range.end.line > line;
-                let takes_rest_of_last_line = range.start.line < line
-                    && range.end.line == line
-                    && lens.is_some_and(|lens| {
-                        range.end.col >= lens.end
-                            && (range.start.line + 1 < line || range.start.col >= lens.start)
-                    });
-                let whole_line_deleted =
-                    range.start <= Pos::new(line, 0) && (runs_past_line || takes_rest_of_last_line);
-                if !whole_line_deleted {
+                let deleted = whole_line_deleted(*pos, *range, lens);
+                if !deleted {
                     *pos = edit.shift_pos(*pos);
                 }
-                !whole_line_deleted
+                !deleted
+            });
+            self.local_marks.retain(|(_, doc), pos| {
+                if doc.as_deref() != current_doc {
+                    return true;
+                }
+                let deleted = whole_line_deleted(*pos, *range, lens);
+                if !deleted {
+                    *pos = edit.shift_pos(*pos);
+                }
+                !deleted
             });
         } else {
-            for (pos, doc) in self.named.values_mut() {
+            for (pos, doc) in self.global_marks.values_mut() {
+                if doc.as_deref() == current_doc {
+                    *pos = edit.shift_pos(*pos);
+                }
+            }
+            for ((_, doc), pos) in self.local_marks.iter_mut() {
                 if doc.as_deref() == current_doc {
                     *pos = edit.shift_pos(*pos);
                 }
@@ -841,6 +907,32 @@ mod tests {
     }
 
     #[test]
+    fn jump_back_and_forward_keep_entries_from_different_documents_at_the_same_position() {
+        // Jumping away from `(0, 0)` in doc 1, then from `(0, 0)` in doc 2,
+        // must push two distinct jump-list entries — comparing position
+        // alone would see the second as a repeat of the first and drop it,
+        // which would leave `Ctrl-I` with nowhere to return to doc 2.
+        let mut marks = MarkTable::new(pos(0, 0));
+        marks.record_jump(pos(0, 0), 1, Some("doc-1".to_string()));
+        marks.record_cross_file_jump(pos(0, 0), Some("doc-2".to_string()));
+        assert_eq!(
+            marks.jump_list_entries(),
+            &[
+                (pos(0, 0), Some("doc-1".to_string())),
+                (pos(0, 0), Some("doc-2".to_string())),
+            ]
+        );
+        assert_eq!(
+            marks.jump_back(pos(0, 0), Some("doc-2".to_string())),
+            Some((pos(0, 0), Some("doc-1".to_string())))
+        );
+        assert_eq!(
+            marks.jump_forward(),
+            Some((pos(0, 0), Some("doc-2".to_string())))
+        );
+    }
+
+    #[test]
     fn jump_back_seeds_the_startup_position_once_the_line_has_moved() {
         let mut marks = MarkTable::new(pos(0, 0));
         // No real jump recorded yet, but 20 plain `j`s left the startup
@@ -859,7 +951,7 @@ mod tests {
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('A', pos(3, 1), Some("doc-1".to_string()));
         assert_eq!(
-            marks.get_with_doc('A'),
+            marks.get_with_doc('A', None),
             Some((pos(3, 1), Some("doc-1".to_string())))
         );
         assert_eq!(marks.get('A'), Some(pos(3, 1)));
@@ -889,7 +981,7 @@ mod tests {
             Some("doc-2"),
         );
         assert_eq!(
-            marks.get_with_doc('A'),
+            marks.get_with_doc('A', None),
             Some((pos(0, 3), Some("doc-1".to_string())))
         );
     }
@@ -910,7 +1002,39 @@ mod tests {
         let mut marks = MarkTable::new(pos(0, 0));
         marks.set('A', pos(1, 0), Some("doc-1".to_string()));
         marks.notify_edit(&Edit::delete(range((1, 0), (2, 0))), None, Some("doc-1"));
-        assert_eq!(marks.get_with_doc('A'), None);
+        assert_eq!(marks.get_with_doc('A', None), None);
+    }
+
+    #[test]
+    fn a_lowercase_mark_is_kept_separately_per_document() {
+        // `ma` in doc 1 and `ma` in doc 2 must not share one slot — each
+        // document keeps its own `a`, the way Vim's own buffer-local marks
+        // do.
+        let mut marks = MarkTable::new(pos(0, 0));
+        marks.set('a', pos(1, 2), Some("doc-1".to_string()));
+        marks.set('a', pos(3, 4), Some("doc-2".to_string()));
+        assert_eq!(
+            marks.get_with_doc('a', Some("doc-1")),
+            Some((pos(1, 2), Some("doc-1".to_string())))
+        );
+        assert_eq!(
+            marks.get_with_doc('a', Some("doc-2")),
+            Some((pos(3, 4), Some("doc-2".to_string())))
+        );
+    }
+
+    #[test]
+    fn a_lowercase_mark_set_in_another_document_does_not_resolve() {
+        let mut marks = MarkTable::new(pos(0, 0));
+        marks.set('a', pos(1, 2), Some("doc-1".to_string()));
+        assert_eq!(marks.get_with_doc('a', Some("doc-2")), None);
+    }
+
+    #[test]
+    fn an_unset_lowercase_mark_in_a_document_with_other_marks_does_not_resolve() {
+        let mut marks = MarkTable::new(pos(0, 0));
+        marks.set('a', pos(1, 2), Some("doc-1".to_string()));
+        assert_eq!(marks.get_with_doc('b', Some("doc-1")), None);
     }
 
     #[test]

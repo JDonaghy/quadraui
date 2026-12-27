@@ -3206,15 +3206,22 @@ impl VimEngine {
     /// `name` uppercase and recorded in a document other than
     /// [`Self::document_id`]'s current value doesn't move the cursor at
     /// all: it records a jump-list entry for leaving the current document
-    /// at `pos`, then returns [`Effect::Jump`] naming the mark's own
-    /// document for the host to switch to — `buf` has nothing to clamp
-    /// the target against, since it's a different document's buffer.
-    /// Every other case (a lowercase mark, or an uppercase one recorded in
-    /// the document still open) moves the cursor locally the same way a
-    /// motion does; an uppercase mark still returns [`Effect::Jump`] even
-    /// then (naming the current document), since a host may want to react
-    /// to an explicit global-mark jump regardless of whether it crossed a
-    /// file.
+    /// at `pos`, then returns [`Effect::Jump`] (`exact`) or
+    /// [`Effect::JumpLinewise`] (not `exact`) naming the mark's own
+    /// document for the host to switch to — `buf` has nothing to clamp the
+    /// target against, or resolve its first non-blank from, since it's a
+    /// different document's buffer; the host finishes that once it knows
+    /// the destination. A lowercase mark never reaches this branch at all:
+    /// [`Self::resolve_mark_with_doc`] only ever resolves one to a
+    /// position set in [`Self::document_id`]'s own current document (see
+    /// [`crate::marks`]'s own module doc), so a lowercase mark named in a
+    /// document other than this one is indistinguishable from one never
+    /// set. Every other case (a lowercase mark, or an uppercase one
+    /// recorded in the document still open) moves the cursor locally the
+    /// same way a motion does; an uppercase mark still returns
+    /// [`Effect::Jump`] even then (naming the current document), since a
+    /// host may want to react to an explicit global-mark jump regardless
+    /// of whether it crossed a file.
     pub(crate) fn jump_to_mark<B: TextBuffer>(
         &mut self,
         buf: &B,
@@ -3228,9 +3235,16 @@ impl VimEngine {
         if name.is_ascii_uppercase() && mark_doc != self.document_id {
             self.marks
                 .record_cross_file_jump(pos, self.document_id.clone());
-            return vec![Effect::Jump {
-                file: mark_doc,
-                pos: target,
+            return vec![if exact {
+                Effect::Jump {
+                    file: mark_doc,
+                    pos: target,
+                }
+            } else {
+                Effect::JumpLinewise {
+                    file: mark_doc,
+                    pos: target,
+                }
             }];
         }
         let dest = if exact {
@@ -3269,7 +3283,7 @@ impl VimEngine {
         if name == '^' {
             return self.last_insert_left_pos.map(|pos| (pos, None));
         }
-        self.marks.get_with_doc(name)
+        self.marks.get_with_doc(name, self.document_id.as_deref())
     }
 
     /// Clamps `pos` into `buf`'s current bounds — a mark/jump-list/
@@ -3522,6 +3536,54 @@ mod tests {
                 pos: Pos::new(0, 0),
             }]
         );
+    }
+
+    #[test]
+    fn a_linewise_global_mark_jump_across_documents_reports_jump_linewise() {
+        // `'A` (apostrophe, linewise) across documents can't resolve its
+        // own first non-blank here — there's no buffer for doc 1 to read
+        // yet — so it reports `Effect::JumpLinewise` rather than
+        // `Effect::Jump`, leaving that to whichever host finishes the
+        // jump once it knows the destination document.
+        let mut buf = VecBuffer::from_text("a\nb\nc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_document_id(Some("doc-1".to_string()));
+        engine.handle_key(&mut buf, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('A'));
+
+        engine.set_document_id(Some("doc-2".to_string()));
+        engine.handle_key(&mut buf, &ctx, Key::Char('\''));
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('A'));
+        assert_eq!(
+            effects,
+            vec![Effect::JumpLinewise {
+                file: Some("doc-1".to_string()),
+                pos: Pos::new(0, 0),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_lowercase_mark_resolved_against_another_document_does_not_move() {
+        // `ma` in doc 1, switch to doc 2, type `` `a `` — doc 1's `a` must
+        // not resolve against doc 2's buffer (Vim's lowercase marks belong
+        // to their own buffer, not the window).
+        let mut buf1 = VecBuffer::from_text("a\nb\nc");
+        let mut buf2 = VecBuffer::from_text("x\ny\nz");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_document_id(Some("doc-1".to_string()));
+        engine.handle_key(&mut buf1, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf1, &ctx, Key::Char('a'));
+
+        engine.set_document_id(Some("doc-2".to_string()));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('l'));
+        let before = engine.primary_pos();
+        engine.handle_key(&mut buf2, &ctx, Key::Char('`'));
+        let effects = engine.handle_key(&mut buf2, &ctx, Key::Char('a'));
+        assert_eq!(effects, Vec::new());
+        assert_eq!(engine.primary_pos(), before);
     }
 
     #[test]

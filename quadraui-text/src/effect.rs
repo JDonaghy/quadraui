@@ -55,6 +55,15 @@ pub enum Effect {
     /// jumplist (`Ctrl-O`/`Ctrl-I`), both of which can name a position in a
     /// file other than the one currently open.
     Jump { file: Option<String>, pos: Pos },
+    /// Like [`Self::Jump`], but `pos` is a linewise target (`:h linewise`)
+    /// rather than an exact one: once the host lands in `file` (or the
+    /// current document), it moves to the first non-blank on `pos.line`
+    /// rather than `pos` itself. Vim's `'{mark}` (unlike `` `{mark} ``)
+    /// crossing into a document other than the one open when it was
+    /// followed emits this instead of [`Self::Jump`] — the engine that
+    /// emitted it has no buffer for the destination document, so it can't
+    /// resolve that line's first non-blank itself.
+    JumpLinewise { file: Option<String>, pos: Pos },
     /// A `:`-command line an engine's own text-collecting prompt (vim's
     /// `:`, say) gathered and submitted, verbatim and with no leading
     /// colon, for a host with its own ex layer to parse and run. Distinct
@@ -167,6 +176,19 @@ mod tests {
             Effect::Jump { file, .. } => assert_eq!(file, Some("other.rs".to_string())),
             _ => panic!("expected Jump"),
         }
+    }
+
+    #[test]
+    fn jump_linewise_differs_from_an_exact_jump_to_the_same_spot() {
+        let exact = Effect::Jump {
+            file: Some("other.rs".into()),
+            pos: Pos::new(0, 0),
+        };
+        let linewise = Effect::JumpLinewise {
+            file: Some("other.rs".into()),
+            pos: Pos::new(0, 0),
+        };
+        assert_ne!(exact, linewise);
     }
 
     #[test]
