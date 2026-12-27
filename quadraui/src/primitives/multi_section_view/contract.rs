@@ -549,7 +549,7 @@ impl MultiSectionView {
                 l.scroll_offset,
                 l.items.len() + usize::from(l.title.is_some()),
             ),
-            SectionBody::Table(t) => (t.scroll_offset, t.rows.len()),
+            SectionBody::Table(t) => (t.scroll_offset, t.row_count()),
             _ => return None,
         };
         let body = layout.section(idx)?.body_bounds;
