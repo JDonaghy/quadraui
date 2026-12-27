@@ -68,10 +68,6 @@ const KNOWN_WIN_BUGS: Map<string, string> = new Map([
     "a second startNative in a fresh QuiApp works after an earlier session in the same process has ended",
     "quadraui#3153 B: the window class from the first session is still registered",
   ],
-  [
-    "a waker().postAfter() delivered from a spawned background thread reaches the handler while live",
-    "quadraui#3153 A: node's own argv arrives as an OpenRequested before the posted event",
-  ],
 ]);
 
 function knownBugGate(name: string, body: () => void): () => void {
@@ -171,9 +167,10 @@ test(
       app.waker().postAfter(10, "from-background-thread");
       const deadline = Date.now() + 5_000;
       function poll() {
-        // A real window can deliver its own \`WindowResized\` on mapping
-        // before the 10ms-delayed posted event lands, so this waits for
-        // the specific posted event rather than stopping on the first
+        // A real window can deliver its own event on mapping (a
+        // \`WindowResized\`, or an \`OpenRequested\` built from node's own
+        // argv) before the 10ms-delayed posted event lands, so this waits
+        // for the specific posted event rather than stopping on the first
         // event of any kind.
         if (hasPosted() || Date.now() > deadline) {
           handle.stop();
