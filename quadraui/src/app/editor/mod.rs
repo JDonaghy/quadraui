@@ -1587,22 +1587,33 @@ impl EditorWidget {
         self.search.as_ref().map(|(pattern, _)| pattern.clone())
     }
 
-    /// `doc`'s attached [`quadraui_syntax::Syntax`] highlights, one entry
-    /// per document line, each already mapped through [`Self::theme`] to
-    /// an [`EditorStyledSpan`] — or `None` when [`Self::with_highlighter`]
-    /// overrides it, no `Syntax` is attached, or the `syntax` feature is
-    /// off. See [`Self::descriptor`], the only caller — computed once per
-    /// descriptor build, not once per line (re-extracting a tree-sitter
-    /// capture set is whole-document work).
+    /// `doc`'s attached [`quadraui_syntax::Syntax`] highlights for just the
+    /// buffer lines `rows_plan` actually shows, as `(first_line, lines)` —
+    /// `lines[i]` is buffer line `first_line + i`'s spans, each already
+    /// mapped through [`Self::theme`] to an [`EditorStyledSpan`]. `None`
+    /// when [`Self::with_highlighter`] overrides it, no `Syntax` is
+    /// attached, the `syntax` feature is off, or `rows_plan` is empty (no
+    /// rows to highlight at all). See [`Self::descriptor`], the only
+    /// caller — computed once per descriptor build, not once per line, and
+    /// over just `rows_plan`'s own line range
+    /// ([`quadraui_syntax::Syntax::visible_line_highlights`]) rather than
+    /// the whole document.
     #[cfg(feature = "syntax")]
-    fn syntax_lines(&self, doc: &Document) -> Option<Vec<Vec<EditorStyledSpan>>> {
+    fn syntax_lines(
+        &self,
+        doc: &Document,
+        rows_plan: &[quadraui_editor::view::VisualRow],
+    ) -> Option<(usize, Vec<Vec<EditorStyledSpan>>)> {
         if self.highlighter.is_some() {
             return None;
         }
         let syntax = doc.syntax()?;
-        Some(
+        let first_line = rows_plan.iter().map(|row| row.line).min()?;
+        let last_line = rows_plan.iter().map(|row| row.line).max()?;
+        Some((
+            first_line,
             syntax
-                .line_highlights()
+                .visible_line_highlights(first_line, last_line + 1)
                 .into_iter()
                 .map(|line| {
                     line.into_iter()
@@ -1620,11 +1631,15 @@ impl EditorWidget {
                         .collect()
                 })
                 .collect(),
-        )
+        ))
     }
 
     #[cfg(not(feature = "syntax"))]
-    fn syntax_lines(&self, _doc: &Document) -> Option<Vec<Vec<EditorStyledSpan>>> {
+    fn syntax_lines(
+        &self,
+        _doc: &Document,
+        _rows_plan: &[quadraui_editor::view::VisualRow],
+    ) -> Option<(usize, Vec<Vec<EditorStyledSpan>>)> {
         None
     }
 
@@ -2393,14 +2408,16 @@ impl EditorWidget {
         let compiled_search = self
             .highlight_pattern()
             .and_then(|pattern| quadraui_editor::compile_search(&pattern).ok());
-        // Computed once for the whole visible range, not per line:
-        // `Syntax::line_highlights` re-extracts captures over the whole
-        // document's text every call, so calling it from inside the
-        // `map` below would make building this descriptor quadratic in
-        // line count. `None` when there's no attached `Syntax` (or the
-        // `syntax` feature is off), or an explicit `with_highlighter`
-        // overrides it.
-        let syntax_lines = self.syntax_lines(&doc);
+        // Computed once for the visible window, not per line (calling it
+        // from inside the `map` below would make building this descriptor
+        // quadratic in line count), and over just that window's own byte
+        // range rather than the whole document — `Syntax::line_highlights`
+        // re-extracts captures over the whole document's text on every
+        // call, which is exactly the whole-file cost
+        // `Syntax::visible_line_highlights` exists to avoid. `None` when
+        // there's no attached `Syntax` (or the `syntax` feature is off), or
+        // an explicit `with_highlighter` overrides it.
+        let syntax_lines = self.syntax_lines(&doc, &rows_plan);
         editor.lines = rows_plan
             .iter()
             .map(|row| {
@@ -2496,7 +2513,7 @@ impl EditorWidget {
         digits: usize,
         current_line: usize,
         compiled_search: &Option<quadraui_editor::CompiledSearch>,
-        syntax_lines: &Option<Vec<Vec<EditorStyledSpan>>>,
+        syntax_lines: &Option<(usize, Vec<Vec<EditorStyledSpan>>)>,
     ) -> EditorLine {
         let raw = doc.line(row.line).unwrap_or_default();
         let text = raw.trim_end_matches('\n');
@@ -2515,7 +2532,10 @@ impl EditorWidget {
                 .highlighter
                 .as_ref()
                 .map_or_else(Vec::new, |h| h(row.line, text));
-            if let Some(line_spans) = syntax_lines.as_ref().and_then(|lines| lines.get(row.line)) {
+            if let Some(line_spans) = syntax_lines
+                .as_ref()
+                .and_then(|(first_line, lines)| lines.get(row.line.checked_sub(*first_line)?))
+            {
                 spans.extend(line_spans.iter().cloned());
             }
             if let Some(compiled) = compiled_search {
@@ -4984,6 +5004,95 @@ mod tests {
             assert_eq!(
                 before, after,
                 "undo must restore the original highlight spans, not just the text"
+            );
+        }
+
+        /// Same shape as
+        /// `insert_then_frame_cost_through_the_widget_does_not_grow_with_document_size`,
+        /// but with a `Syntax` tree attached — the path `Syntax::line_highlights`
+        /// used to re-extract over the whole document on every single
+        /// frame, and `Syntax::apply_edit`/undo's own `reparse` used to
+        /// double-copy the whole document on every edit. A debug build on
+        /// a loaded CI runner can't promise the issue's own release-build
+        /// `8ms` number, so this keeps the same ratio-based bound its
+        /// sibling test uses: a 100k-line document must not cost
+        /// asymptotically more per insert+frame than a 1,000-line one.
+        #[test]
+        fn insert_then_frame_cost_with_syntax_does_not_grow_with_document_size() {
+            const SMALL: usize = 1_000;
+            const LARGE: usize = 100_000;
+            const ITERS: usize = 30;
+            // Tree-sitter's own grammar tables run through its C parsing
+            // engine with no optimisation in a `cargo test` debug build
+            // (this workspace has no `opt-level` override for it), so a
+            // debug run is a great deal slower in absolute terms than the
+            // issue's own release-build "8ms" target — the bound below is
+            // calibrated to the realistic fixture `make_widget` builds
+            // (~67ms observed on this machine, debug), not that target.
+            const ABSOLUTE_MS_BOUND: f64 = if cfg!(debug_assertions) { 150.0 } else { 15.0 };
+            const RATIO_BOUND: f64 = 20.0;
+            const MIN_FLOOR_MS: f64 = 0.25;
+
+            fn make_widget(lines: usize) -> EditorWidget {
+                // Nested functions with real bodies (~20 lines each), not
+                // one top-level item per line: a real 100k-line Rust file
+                // is a few thousand top-level items at most, never one
+                // per source line, and tree-sitter's own incremental
+                // reparse/diff cost scales with top-level sibling count,
+                // not file size — a one-line-per-function fixture would
+                // be measuring tree-sitter's documented worst case, not
+                // this crate's own behaviour.
+                let mut text = String::with_capacity(lines * 24);
+                let mut remaining = lines;
+                let mut fn_i = 0usize;
+                while remaining > 2 {
+                    let body = 20.min(remaining - 2);
+                    text.push_str(&format!("fn f{fn_i}() {{\n"));
+                    for j in 0..body {
+                        text.push_str(&format!("    let v{j} = {j};\n"));
+                    }
+                    text.push_str("}\n");
+                    remaining -= body + 2;
+                    fn_i += 1;
+                }
+                let mut ed = rust_editor(&text).with_line_numbers(false);
+                ed.jump_to(Pos::new(lines / 2, 0));
+                let _ = ed.descriptor(Rect::default()); // warm every cache before timing
+                ed
+            }
+
+            fn ms_per_insert_and_frame(ed: &mut EditorWidget, iters: usize) -> f64 {
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    ed.update(key('x'));
+                    std::hint::black_box(ed.descriptor(Rect::default()));
+                }
+                start.elapsed().as_secs_f64() * 1000.0 / iters as f64
+            }
+
+            let mut small = make_widget(SMALL);
+            let mut large = make_widget(LARGE);
+            let small_ms = ms_per_insert_and_frame(&mut small, ITERS);
+            let large_ms = ms_per_insert_and_frame(&mut large, ITERS);
+
+            assert!(
+                small_ms < ABSOLUTE_MS_BOUND,
+                "insert+frame with syntax at {SMALL} lines cost {small_ms:.4}ms, over the \
+                 {ABSOLUTE_MS_BOUND}ms ceiling"
+            );
+            assert!(
+                large_ms < ABSOLUTE_MS_BOUND,
+                "insert+frame with syntax at {LARGE} lines cost {large_ms:.4}ms, over the \
+                 {ABSOLUTE_MS_BOUND}ms ceiling -- its cost has started growing with the \
+                 document's line count again"
+            );
+            let bound = (small_ms * RATIO_BOUND).max(MIN_FLOOR_MS);
+            assert!(
+                large_ms <= bound,
+                "insert+frame with syntax cost {large_ms:.4}ms at {LARGE} lines but only \
+                 {small_ms:.4}ms at {SMALL} -- that's {:.1}x, over the {RATIO_BOUND}x bound: \
+                 its cost is growing with the document's line count again",
+                large_ms / small_ms.max(f64::MIN_POSITIVE)
             );
         }
     }
