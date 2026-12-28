@@ -62,17 +62,30 @@ pub(crate) enum EntryKind {
 
 /// How a session was entered — what a counted or `.`-repeated session
 /// re-runs instead of always behaving like `i` ([`EntryKind`] for
-/// Insert's own commands; Replace (`R`) has no `EntryKind` of its own, so
-/// this carries that case too).
+/// Insert's own commands; Replace (`R`/`gR`) has no `EntryKind` of its
+/// own, so this carries that case too, with whether it's the `gR` form:
+/// Virtual Replace mode (`:h gR`), which expands a `<Tab>` under the
+/// cursor to its full screen width before overwriting it, the same way
+/// Insert mode's own `<Tab>` does, instead of overwriting it as a single
+/// character the way plain `R` does).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionEntry {
     Insert(EntryKind),
-    Replace,
+    Replace { virtual_replace: bool },
 }
 
 impl SessionEntry {
     fn is_replace(self) -> bool {
-        matches!(self, SessionEntry::Replace)
+        matches!(self, SessionEntry::Replace { .. })
+    }
+
+    fn is_virtual_replace(self) -> bool {
+        matches!(
+            self,
+            SessionEntry::Replace {
+                virtual_replace: true
+            }
+        )
     }
 }
 
@@ -113,6 +126,10 @@ enum ReplaceUndo {
     Char(Option<char>),
     /// `<CR>` split the line — rejoin on undo.
     Newline,
+    /// `gR` expanded a `<Tab>` under the cursor into this many spaces and
+    /// overwrote the first — collapse them all back into the one `<Tab>`
+    /// they came from.
+    Tab(usize),
 }
 
 /// Multi-key input mid-session, waiting for its next key(s).
@@ -230,7 +247,32 @@ pub(crate) fn enter_replace<B: TextBuffer>(
     count: usize,
 ) -> Vec<Effect> {
     let pos = engine.primary_pos();
-    begin_session(engine, pos, SessionEntry::Replace, count)
+    begin_session(
+        engine,
+        pos,
+        SessionEntry::Replace {
+            virtual_replace: false,
+        },
+        count,
+    )
+}
+
+/// `gR` with `count` — Virtual Replace mode (`:h gR`).
+pub(crate) fn enter_virtual_replace<B: TextBuffer>(
+    engine: &mut VimEngine,
+    _buf: &mut B,
+    _ctx: &HostContext,
+    count: usize,
+) -> Vec<Effect> {
+    let pos = engine.primary_pos();
+    begin_session(
+        engine,
+        pos,
+        SessionEntry::Replace {
+            virtual_replace: true,
+        },
+        count,
+    )
 }
 
 fn begin_session(
@@ -833,8 +875,10 @@ fn insert_tab<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &HostCont
 
 /// The display column the cursor sits at, for a position that may not
 /// name an existing character (unlike [`motion::display_col`], which
-/// looks one up) — what a `<Tab>` inserted right there expands against.
-fn display_col_at_insert<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> usize {
+/// looks one up) — what a `<Tab>` inserted right there expands against,
+/// in Insert mode's own `<Tab>` or `gR`/`r<Tab>`'s tab-width overwrite
+/// (`crate::operator_change::replace_chars`).
+pub(crate) fn display_col_at_insert<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> usize {
     let mut vcol = 0;
     if let Some(line) = buf.line(pos.line) {
         for c in line.chars().take(pos.col) {
@@ -1172,7 +1216,7 @@ fn continue_pending<B: TextBuffer, R: RegisterStore>(
                 if let Some((text, _shape)) =
                     crate::register::read_shaped(reg, *name, &engine.last_inserted_text)
                 {
-                    reinsert_mode_aware(engine, buf, text, is_replace);
+                    reinsert_mode_aware(engine, buf, ctx, text, is_replace);
                 }
             }
         }
@@ -1182,7 +1226,7 @@ fn continue_pending<B: TextBuffer, R: RegisterStore>(
             }
             match key {
                 Key::Named(NamedKey::Tab) => {
-                    reinsert_mode_aware(engine, buf, "\t".into(), is_replace)
+                    reinsert_mode_aware(engine, buf, ctx, "\t".into(), is_replace)
                 }
                 Key::Char(c) if c.is_ascii_digit() => {
                     if let Some(state) = engine.insert.as_mut() {
@@ -1222,7 +1266,7 @@ fn continue_pending<B: TextBuffer, R: RegisterStore>(
                         };
                     }
                 }
-                Key::Char(c) => reinsert_mode_aware(engine, buf, c.to_string(), is_replace),
+                Key::Char(c) => reinsert_mode_aware(engine, buf, ctx, c.to_string(), is_replace),
                 _ => {}
             }
         }
@@ -1240,7 +1284,7 @@ fn continue_pending<B: TextBuffer, R: RegisterStore>(
                 }
                 if let Ok(n) = u32::from_str_radix(&collected, radix) {
                     if let Some(ch) = char::from_u32(n) {
-                        reinsert_mode_aware(engine, buf, ch.to_string(), is_replace);
+                        reinsert_mode_aware(engine, buf, ctx, ch.to_string(), is_replace);
                     }
                 }
             } else if let Some(state) = engine.insert.as_mut() {
@@ -1269,7 +1313,7 @@ fn continue_pending<B: TextBuffer, R: RegisterStore>(
                         state.pending = Pending::None;
                     }
                     if let Some(ch) = digraphs::lookup(c1, *c, &HashMap::new()) {
-                        reinsert_mode_aware(engine, buf, ch.to_string(), is_replace);
+                        reinsert_mode_aware(engine, buf, ctx, ch.to_string(), is_replace);
                     }
                 }
             }
@@ -1303,12 +1347,13 @@ fn is_ctrl_x_char(_ctx: &HostContext, c: &char) -> bool {
 fn reinsert_mode_aware<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
+    ctx: &HostContext,
     text: String,
     is_replace: bool,
 ) {
     if is_replace {
         for c in text.chars() {
-            replace_char(engine, buf, c);
+            replace_char(engine, buf, ctx, c);
         }
     } else {
         reinsert(engine, buf, text);
@@ -1352,23 +1397,32 @@ fn type_replace_key<B: TextBuffer, R: RegisterStore>(
         Key::Named(NamedKey::Backspace) => replace_backspace(engine, buf),
         Key::Named(NamedKey::Delete) => delete_forward_char(engine, buf),
         Key::Named(NamedKey::Enter) => replace_newline(engine, buf),
-        Key::Named(NamedKey::Tab) => replace_char(engine, buf, '\t'),
+        Key::Named(NamedKey::Tab) => replace_char(engine, buf, ctx, '\t'),
         Key::Char(c) if mods.ctrl && !engine::is_composed_text(&key, mods) => {
             return ctrl_char(engine, buf, ctx, c)
         }
         // `Alt`/`Cmd` have no Replace-mode bindings of their own — see
         // `type_insert_key`'s own matching arm.
         Key::Char(_) if engine::is_unbound_chord(&key, mods) => {}
-        Key::Char(c) => replace_char(engine, buf, c),
+        Key::Char(c) => replace_char(engine, buf, ctx, c),
         _ => {}
     }
     mark_zero_caret(engine, &key, mods);
     effects
 }
 
-fn replace_char<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, c: char) {
+fn replace_char<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &HostContext, c: char) {
     let pos = engine.primary_pos();
     let orig = buf.char_at(pos);
+    if orig == Some('\t')
+        && engine
+            .insert
+            .as_ref()
+            .is_some_and(|s| s.entry.is_virtual_replace())
+    {
+        replace_virtual_tab(engine, buf, ctx, pos, c);
+        return;
+    }
     if let Some(orig) = orig {
         if buf
             .apply(Edit::delete(Range::new(
@@ -1397,6 +1451,43 @@ fn replace_char<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, c: char) {
     if let Some(state) = engine.insert.as_mut() {
         state.typed_text.push(c);
     }
+}
+
+/// `gR` overwriting a `<Tab>`: expands it to the screen width a `<Tab>`
+/// typed right there would occupy ([`display_col_at_insert`], the same
+/// calculation Insert mode's own `<Tab>` uses), then overwrites just the
+/// first of those columns with `c` — the rest are left as plain spaces,
+/// each in turn overwritten normally by whatever is typed over it next
+/// (`:h gR`: "one character in the buffer is sometimes replaced with
+/// several characters, as what happens with <Tab>s").
+fn replace_virtual_tab<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    pos: Pos,
+    c: char,
+) {
+    let vcol = display_col_at_insert(buf, ctx, pos);
+    let tabstop = ctx.tabstop.max(1);
+    let width = tabstop - vcol % tabstop;
+    let end = Pos::new(pos.line, pos.col + 1);
+    if buf.apply(Edit::delete(Range::new(pos, end))).is_err() {
+        return;
+    }
+    if buf.apply(Edit::insert(pos, " ".repeat(width))).is_err() {
+        return;
+    }
+    if buf.apply(Edit::delete(Range::new(pos, end))).is_err() {
+        return;
+    }
+    if buf.apply(Edit::insert(pos, c.to_string())).is_err() {
+        return;
+    }
+    if let Some(state) = engine.insert.as_mut() {
+        state.replace_stack.push(ReplaceUndo::Tab(width));
+        state.typed_text.push(c);
+    }
+    engine.set_primary_cursor(end);
 }
 
 fn replace_newline<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
@@ -1440,6 +1531,20 @@ fn replace_backspace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
             }
             if let Some(c) = orig {
                 let _ = buf.apply(Edit::insert(from, c.to_string()));
+            }
+            engine.set_primary_cursor(from);
+        }
+        ReplaceUndo::Tab(width) => {
+            if pos.col == 0 {
+                return;
+            }
+            let from = Pos::new(pos.line, pos.col - 1);
+            let to = Pos::new(pos.line, pos.col - 1 + width);
+            if buf.apply(Edit::delete(Range::new(from, to))).is_err() {
+                return;
+            }
+            if buf.apply(Edit::insert(from, "\t".to_string())).is_err() {
+                return;
             }
             engine.set_primary_cursor(from);
         }
@@ -1976,6 +2081,50 @@ mod tests {
         assert_eq!(buf.text(), "XYZ");
         engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Backspace));
         assert_eq!(buf.text(), "XY");
+        esc(&mut engine, &mut buf, &ctx);
+    }
+
+    #[test]
+    fn g_upper_r_expands_a_tab_to_its_full_screen_width_before_overwriting() {
+        // `gR`: Virtual Replace mode (`:h gR`) — overwriting a `<Tab>`
+        // expands it to the screen width it occupies at this column first,
+        // so typing exactly that many characters consumes the whole tab
+        // with no leftover spaces, unlike plain `R` (which would overwrite
+        // the `<Tab>` as a single character).
+        let mut buf = VecBuffer::from_text("a\tbc");
+        let ctx = HostContext {
+            expandtab: true,
+            tabstop: 4,
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 1));
+        engine.handle_key(&mut buf, &ctx, Key::Char('g'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('R'));
+        assert_eq!(engine.mode(), Mode::Replace);
+        keys(&mut engine, &mut buf, &ctx, "XYZ");
+        assert_eq!(buf.text(), "aXYZbc");
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(engine.mode(), Mode::Normal);
+        assert_eq!(head(&engine), Pos::new(0, 3));
+    }
+
+    #[test]
+    fn g_upper_r_backspace_collapses_the_expanded_spaces_back_into_the_tab() {
+        let mut buf = VecBuffer::from_text("a\tbc");
+        let ctx = HostContext {
+            expandtab: true,
+            tabstop: 4,
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 1));
+        engine.handle_key(&mut buf, &ctx, Key::Char('g'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('R'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('X'));
+        assert_eq!(buf.text(), "aX  bc");
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Backspace));
+        assert_eq!(buf.text(), "a\tbc");
         esc(&mut engine, &mut buf, &ctx);
     }
 
