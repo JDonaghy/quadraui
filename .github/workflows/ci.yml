@@ -740,7 +740,7 @@ jobs:
     # `#[cfg(test)]`) and compares against the committed baseline in
     # `scripts/backend_loc_baseline.json`, the same ratchet shape as the
     # `comment-lint` job above. The gate fails in both directions: growth
-    # past the baseline's small allowance needs a manual baseline bump in
+    # past the small per-PR allowance needs a manual baseline bump in
     # the same PR (a visible line in the diff, not something this gate
     # papers over); a shrink below the baseline also fails until
     # `scripts/backend_loc_ratchet.py --write` lowers the committed baseline
@@ -756,10 +756,32 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The merge ref's first parent is the base tip the allowance is
+          # measured against.
+          fetch-depth: 2
       - name: backend_loc_ratchet.py unit tests
         run: python3 scripts/test_backend_loc_ratchet.py
       - name: Backend line-count ratchet
-        run: python3 scripts/backend_loc_ratchet.py
+        # The allowance is per PR: growth is measured against the PR's base
+        # (the merge ref's first parent) or, on a push, the commit the push
+        # moved the branch from. With neither readable the limit falls back
+        # to baseline + allowance.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base=""
+          if [ "$EVENT_NAME" = pull_request ]; then
+            base=$(git rev-parse --verify --quiet 'HEAD^1') || base=""
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            git fetch --quiet --depth=1 origin "$PUSH_BEFORE" && base="$PUSH_BEFORE"
+          fi
+          if [ -n "$base" ]; then
+            python3 scripts/backend_loc_ratchet.py --base-ref "$base"
+          else
+            python3 scripts/backend_loc_ratchet.py --no-base-ref
+          fi
 
   wire-types-staleness:
     # Fast staleness gate for the generated wire types, native-extension
