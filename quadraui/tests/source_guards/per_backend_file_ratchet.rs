@@ -185,7 +185,7 @@ const BACKEND_BASELINES: &[BackendBaseline] = &[
     },
     BackendBaseline {
         dir: "win",
-        non_test_lines: 16223,
+        non_test_lines: 16221,
     },
 ];
 
