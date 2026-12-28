@@ -120,11 +120,13 @@ export interface NativeApp {
   resize(width: number, height: number): void;
 }
 
-/** A `NativeApp.actions()` handle -- queued dialog/toast/overlay calls safe to make from inside a callback. */
+/** A `NativeApp.actions()` handle -- queued dialog/toast/overlay/focus calls safe to make from inside a callback. */
 export interface NativeAppActions {
   showOverlay(kind: string, descriptor: unknown, anchor?: unknown): string;
   dismissOverlay(id: string): void;
   setLayoutDialogContent(content: unknown): void;
+  /** Queues a focus move to widget `id`, applied once the current dispatch returns -- see `LayoutOptions.autoFocus` (`./nodes.ts`) for `_renderOnce`'s own call site. */
+  setFocus(id: string): void;
 }
 
 /** A `NativeApp.waker()` handle -- delivers a value into the owning app's event stream from any thread. */
@@ -390,12 +392,13 @@ function walk(
   oldStates: ComponentStates,
   newStates: ComponentStates,
   migrate = false,
+  autoFocusIds: string[] = [],
 ): unknown {
   if (value === null || value === undefined) {
     return null;
   }
   if (Array.isArray(value)) {
-    return value.map((item, i) => walk(item, [...path, i], registry, oldStates, newStates, migrate));
+    return value.map((item, i) => walk(item, [...path, i], registry, oldStates, newStates, migrate, autoFocusIds));
   }
   if (isComponentLike(value)) {
     const stateKey = value.key !== undefined ? value.key : JSON.stringify(path);
@@ -410,13 +413,13 @@ function walk(
       newStates.set(stateKey, state);
     }
     const child = value.view(state);
-    return walk(child, [...path, "component"], registry, oldStates, newStates, migrate);
+    return walk(child, [...path, "component"], registry, oldStates, newStates, migrate, autoFocusIds);
   }
   if (isNode(value)) {
     const nodeId = value.id ?? autoId(path);
     const childrenWire: Record<string, unknown> = {};
     for (const [slot, child] of Object.entries(value.children)) {
-      childrenWire[slot] = walk(child, [...path, slot], registry, oldStates, newStates, migrate);
+      childrenWire[slot] = walk(child, [...path, slot], registry, oldStates, newStates, migrate, autoFocusIds);
     }
     if (Object.keys(value.callbacks).length > 0) {
       registry[nodeId] = value.callbacks;
@@ -427,6 +430,9 @@ function walk(
           registry[extraId] = callbacks;
         }
       }
+    }
+    if (value.autoFocus === true) {
+      autoFocusIds.push(nodeId);
     }
     const wire = value.build(nodeId, childrenWire);
     return value.layout === undefined ? wire : { ...wire, ...value.layout };
@@ -1040,6 +1046,18 @@ export class App {
   _menuViews: Record<string, Record<string, unknown>> = {};
   _focusedId: string | null = null;
   /**
+   * Every id a {@link LayoutOptions.autoFocus} node has already applied
+   * `actions.setFocus` for, across this app's whole lifetime -- so a node
+   * that keeps re-rendering with `autoFocus: true` (a controlled field the
+   * view keeps passing the same options to) only ever claims focus once,
+   * the first render its id appears in, exactly like a real HTML
+   * `autofocus` attribute. An id that later stops rendering and comes back
+   * (a closed-then-reopened dialog reusing the same id) is still treated as
+   * already seen; a host that wants a fresh claim each time gives that
+   * node a fresh id instead.
+   */
+  private _autoFocusApplied: Set<string> = new Set();
+  /**
    * The resolver for a pending `confirm`/`alert` promise, waiting on
    * `UiEvent::MessageDialogResolved` -- `null` when none is outstanding. A
    * dialog opened some other way (a raw
@@ -1646,6 +1664,11 @@ export class App {
     const newStates: ComponentStates = new Map();
     const migrate = this._migrateNextRender;
     this._migrateNextRender = false;
+    // Every `autoFocus: true` node's resolved id this render pass walks
+    // over, across `view()` and every shell region/dialog sharing this
+    // same registry -- see `_autoFocusApplied`'s own doc for why only the
+    // ones not already in that set, below, actually claim focus.
+    const autoFocusIds: string[] = [];
     let wire;
     try {
       // `getCurrentCtx()` only answers non-`null` while this `setRender`
@@ -1657,27 +1680,27 @@ export class App {
       const ctx = this._native.getCurrentCtx() as RenderCtx;
       _setCurrentMenuViews(this._menuViews);
       try {
-        wire = walk(this._view(ctx), [], registry, this._componentStates, newStates, migrate);
+        wire = walk(this._view(ctx), [], registry, this._componentStates, newStates, migrate, autoFocusIds);
         // The shell's own regions share this render's registry, so a
         // callback in any of them resolves by its widget id.
         if (this._sidebarView !== undefined) {
           this._sidebarWire = stampVersion(
-            walk(this._sidebarView(ctx), ["sidebar"], registry, this._componentStates, newStates, migrate),
+            walk(this._sidebarView(ctx), ["sidebar"], registry, this._componentStates, newStates, migrate, autoFocusIds),
           );
         }
         if (this._bottomPanelView !== undefined) {
           this._bottomPanelWire = stampVersion(
-            walk(this._bottomPanelView(ctx), ["bottom"], registry, this._componentStates, newStates, migrate),
+            walk(this._bottomPanelView(ctx), ["bottom"], registry, this._componentStates, newStates, migrate, autoFocusIds),
           );
         }
         if (this._titleBarView !== undefined) {
           this._titleBarWire = stampVersion(
-            walk(this._titleBarView(ctx), ["title"], registry, this._componentStates, newStates, migrate),
+            walk(this._titleBarView(ctx), ["title"], registry, this._componentStates, newStates, migrate, autoFocusIds),
           );
         }
         if (this._statusBarView !== undefined) {
           this._statusBarWire = stampVersion(
-            walk(this._statusBarView(ctx), ["status"], registry, this._componentStates, newStates, migrate),
+            walk(this._statusBarView(ctx), ["status"], registry, this._componentStates, newStates, migrate, autoFocusIds),
           );
         }
         // A `showDialog`-opened dialog's own content: re-walked every
@@ -1692,7 +1715,15 @@ export class App {
         // error line, or a Save button this render call just disabled
         // actually shows up.
         if (this._dialogContent !== null && this._dialogContent !== undefined) {
-          const dialogWire = walk(this._dialogContent, DIALOG_PATH, registry, this._componentStates, newStates, migrate);
+          const dialogWire = walk(
+            this._dialogContent,
+            DIALOG_PATH,
+            registry,
+            this._componentStates,
+            newStates,
+            migrate,
+            autoFocusIds,
+          );
           this.actions.setLayoutDialogContent(dialogWire);
         }
       } finally {
@@ -1704,6 +1735,12 @@ export class App {
     }
     this._registry = registry;
     this._componentStates = newStates;
+    for (const id of autoFocusIds) {
+      if (!this._autoFocusApplied.has(id)) {
+        this._autoFocusApplied.add(id);
+        this.actions.setFocus(id);
+      }
+    }
     return stampVersion(wire);
   }
 

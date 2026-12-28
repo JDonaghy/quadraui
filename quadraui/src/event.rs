@@ -746,6 +746,27 @@ pub enum UiEvent {
     CompositionCancelled,
 
     // ── Mouse ──────────────────────────────────────────────────────────
+    /// `widget` is the painted leaf the press landed on (`None` over empty
+    /// space), filled in by hit-testing before dispatch.
+    ///
+    /// **A press on a [`crate::primitive::DynWidget`] leaf that has its own
+    /// semantic answer for it never reaches an app's event handler in this
+    /// shape.** [`crate::primitive::DynWidget::handle`]/
+    /// [`crate::interactive::Interactive::handle`] runs first; a
+    /// [`crate::compose::Handled::Event`] outcome (e.g. `ListView` turning a
+    /// row press into `ListViewEvent::SelectionChanged`, `IconGrid` into
+    /// `IconGridEvent::SelectionChanged`, a `Button` into
+    /// `ButtonEvent::Activated`) **replaces** this `MouseDown` outright — the
+    /// app's handler sees only the semantic event, carrying the widget's id
+    /// itself (via [`crate::interactive::WidgetAction::into_ui_event`]), not
+    /// a `MouseDown` followed by it. A handler that needs "this press landed
+    /// on widget X" reads `widget` off that semantic event (or off the
+    /// [`Self::FocusChanged`]/[`Self::MouseUp`] the same press may also
+    /// produce, neither of which this replacement touches), not off a raw
+    /// `MouseDown` it assumes always arrives. A widget that answers
+    /// [`crate::compose::Handled::Ignored`] (or isn't a `DynWidget` leaf at
+    /// all, e.g. a plain `Text`) leaves this event to reach the handler
+    /// unchanged, `widget` populated.
     MouseDown {
         widget: Option<WidgetId>,
         button: MouseButton,

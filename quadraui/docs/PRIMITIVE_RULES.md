@@ -68,6 +68,11 @@ needs one of them added. A leaf widget lives in
    runtime only through `EventCx` (`request_focus`, `capture_pointer`,
    `set_cursor`, `request_redraw`, `emit`). Report assistive-technology
    actions with `a11y_actions()` and accept them as `RoutedEvent::Action`.
+   `Handled::Event(action)` for a pointer press or key **replaces** the raw
+   `MouseDown`/`DoubleClick`/`KeyPressed` — the host never delivers both;
+   an app that needs the originating widget reads it off `action`'s own
+   `UiEvent` (via `WidgetAction::into_ui_event`'s `id`), not off an assumed
+   raw press. See `UiEvent::MouseDown`'s own doc.
 6. **Test state-derived paint geometry.** Whenever a painter computes a
    position from state — a scrollbar thumb from `(scroll_offset, content_rows,
    viewport_rows)`, a focus ring from focus, a badge offset from text length,

@@ -1447,6 +1447,12 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
     /// [`RoutedEvent::double_click_as_press`]), so a widget with no
     /// double-click meaning of its own — a `Button`, a `Checkbox` — sees
     /// both presses of a quick pair.
+    ///
+    /// A [`Handled::Event`] outcome **replaces** the raw `MouseDown`/
+    /// `DoubleClick`/`KeyPressed` the caller was routing: the raw event's
+    /// own `"hit"` detail and, for a `MouseDown`/`DoubleClick`, the event
+    /// itself never reach the host's `EventSink` — only this turned-into-
+    /// `UiEvent` does. See [`crate::event::UiEvent::MouseDown`]'s own doc.
     fn handle(
         &self,
         state: &mut dyn std::any::Any,
