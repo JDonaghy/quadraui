@@ -698,8 +698,13 @@ impl EventSink for NoopSink {
 /// new entry at the same relative position regardless of call order —
 /// the exact z-order `host::render_overlays`'s old hard-coded call
 /// sequence used to encode by writing its seven `render_*` calls in a
-/// fixed order: context menu lowest, then float, rich-text popup,
-/// completions, dialog, tooltip, toast topmost of all.
+/// fixed order: float lowest, then rich-text popup, completions, context
+/// menu, dialog, tooltip, toast topmost of all. A context menu outranks
+/// float/rich-text-popup/completions so it always paints and claims input
+/// above any of those three regardless of which opened first — the one
+/// place this stack's z-order still cares about open order is among the
+/// dialog kinds below, which stack rather than share one fixed slot (see
+/// [`Overlay::LayoutDialog`]'s own doc).
 enum Overlay {
     ContextMenu(ContextMenuController),
     /// The third slot is `Some` for a content-bearing float — a
@@ -719,8 +724,16 @@ enum Overlay {
     Widget(WidgetOverlay),
     /// A modal [`Dialog`] hosting an arbitrary [`LayoutNode`] subtree in
     /// its body — opened via [`InteractionEngine::open_layout_dialog`].
-    /// Shares [`Overlay::rank`] with the modal [`WidgetOverlay`] kinds, so
-    /// only one modal dialog of any kind is ever open at once.
+    /// Shares [`Overlay::rank`] with the modal [`WidgetOverlay`] kinds
+    /// ([`WidgetOverlayKind::MessageDialog`]/[`WidgetOverlayKind::FormDialog`]),
+    /// but unlike every other rank these three stack instead of sharing
+    /// one slot: opening one no longer closes another of a different
+    /// kind, so a confirm opened over an already-open form dialog sits on
+    /// top of it and resolving the confirm leaves the form dialog open
+    /// underneath. [`InteractionEngine::top_modal_dialog`] is the one
+    /// query that decides which of a stacked pair is active — it alone
+    /// paints, traps Tab and claims input; the other(s) stay inert (no
+    /// paint, no focus) until they resurface.
     LayoutDialog(Box<LayoutDialog>),
     Tooltip(Tooltip, Rect),
     /// Unlike every other variant, more than one of these can be in the
@@ -742,14 +755,43 @@ impl Overlay {
     /// stack.
     fn rank(&self) -> u8 {
         match self {
-            Overlay::ContextMenu(_) => 0,
-            Overlay::Float(..) => 1,
+            Overlay::Float(..) => 0,
             Overlay::Widget(entry) => entry.kind.rank(),
+            Overlay::ContextMenu(_) => 3,
             Overlay::LayoutDialog(_) => 4,
             Overlay::Tooltip(..) => 5,
             Overlay::Toast(_) => 6,
         }
     }
+
+    /// Whether `self` and `other` are the same *kind* of overlay — not
+    /// merely the same [`Self::rank`], which the three modal-dialog kinds
+    /// above deliberately share without being the same kind.
+    /// [`InteractionEngine::push_overlay`] uses this (not rank equality)
+    /// to decide what a new entry replaces: a second entry of the exact
+    /// same kind (re-opening a context menu, a second form dialog, a
+    /// toast with the same id, …), never a different kind that merely
+    /// happens to share a rank.
+    fn same_kind(&self, other: &Overlay) -> bool {
+        match (self, other) {
+            (Overlay::ContextMenu(_), Overlay::ContextMenu(_)) => true,
+            (Overlay::Float(..), Overlay::Float(..)) => true,
+            (Overlay::Widget(a), Overlay::Widget(b)) => a.kind == b.kind,
+            (Overlay::LayoutDialog(_), Overlay::LayoutDialog(_)) => true,
+            (Overlay::Tooltip(..), Overlay::Tooltip(..)) => true,
+            (Overlay::Toast(a), Overlay::Toast(b)) => a.id == b.id,
+            _ => false,
+        }
+    }
+}
+
+/// Which modal-dialog kind [`InteractionEngine::top_modal_dialog`] found
+/// on top of the stack — the one that paints, routes input and traps Tab
+/// while the others (if any are stacked beneath it) stay inert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopModalDialog {
+    Widget(WidgetOverlayKind),
+    Layout,
 }
 
 /// Which imperative surface an [`Overlay::Widget`] entry is: fixes its
@@ -770,8 +812,8 @@ enum WidgetOverlayKind {
 impl WidgetOverlayKind {
     fn rank(self) -> u8 {
         match self {
-            WidgetOverlayKind::RichTextPopup => 2,
-            WidgetOverlayKind::Completions => 3,
+            WidgetOverlayKind::RichTextPopup => 1,
+            WidgetOverlayKind::Completions => 2,
             WidgetOverlayKind::MessageDialog | WidgetOverlayKind::FormDialog => 4,
         }
     }
@@ -1651,27 +1693,20 @@ impl InteractionEngine {
     }
 
     /// Inserts `overlay` into [`Self::overlays`] at the position
-    /// [`Overlay::rank`] fixes for its kind. Every kind but
-    /// [`Overlay::Toast`] is a singleton: inserting one first removes any
-    /// existing entry of the SAME kind, so a binding's own `show_*` call
-    /// keeps the "replaces whatever was already open" contract each of
-    /// those methods' own doc promises. A [`Overlay::Toast`] instead
-    /// removes only a prior entry with the same [`quadraui::types::WidgetId`]
-    /// (same "replace by id, else stack" rule [`Self::show_toast`]'s own
-    /// doc already promised) and is otherwise appended after any already
-    /// showing, preserving their relative (oldest-first) order.
+    /// [`Overlay::rank`] fixes for its kind, after removing any existing
+    /// entry [`Overlay::same_kind`] with it — a toast's own kind is
+    /// narrowed to its [`quadraui::types::WidgetId`], so [`Self::show_toast`]'s
+    /// "replace by id, else stack" rule falls out of the same one
+    /// `same_kind` check instead of a special case here. This keeps the
+    /// "a binding's own `show_*` call replaces whatever of the SAME kind
+    /// was already open" contract each of those methods' own doc
+    /// promises — and, for the three modal-dialog kinds
+    /// ([`Overlay::LayoutDialog`]'s own doc), nothing more than that:
+    /// they share [`Overlay::rank`] but are different kinds, so opening
+    /// one stacks it above whatever OTHER dialog kind is already open
+    /// rather than replacing it.
     fn push_overlay(&mut self, overlay: Overlay) {
-        match &overlay {
-            Overlay::Toast(toast) => {
-                let id = toast.id;
-                self.overlays
-                    .retain(|o| !matches!(o, Overlay::Toast(t) if t.id == id));
-            }
-            _ => {
-                let rank = overlay.rank();
-                self.overlays.retain(|o| o.rank() != rank);
-            }
-        }
+        self.overlays.retain(|o| !overlay.same_kind(o));
         let rank = overlay.rank();
         let at = self
             .overlays
@@ -1690,6 +1725,23 @@ impl InteractionEngine {
     fn remove_overlay(&mut self, pred: impl Fn(&Overlay) -> bool) -> Option<Overlay> {
         let idx = self.overlays.iter().position(pred)?;
         Some(self.overlays.remove(idx))
+    }
+
+    /// The one of the three mutually-stacking modal-dialog kinds
+    /// (message dialog, form dialog, layout dialog) currently on top of
+    /// [`Self::overlays`], if any — [`Self::render_overlays`],
+    /// [`Self::dispatch_overlays`] and [`Self::tab_stops`] all defer to
+    /// this instead of each re-deriving "which one is active" its own
+    /// way, so a dialog stacked beneath another is treated identically
+    /// (no paint, no input, no Tab stops) by every one of them.
+    fn top_modal_dialog(&self) -> Option<TopModalDialog> {
+        self.overlays.iter().rev().find_map(|o| match o {
+            Overlay::Widget(entry) if entry.kind.is_modal() => {
+                Some(TopModalDialog::Widget(entry.kind))
+            }
+            Overlay::LayoutDialog(_) => Some(TopModalDialog::Layout),
+            _ => None,
+        })
     }
 
     /// Whether a `Custom`-style context-menu popup opened via
@@ -1792,7 +1844,11 @@ impl InteractionEngine {
     /// pushing its bounds onto the backend's [`quadraui::ModalStack`] (via
     /// [`quadraui::Backend::modal_stack_handle`]) so other modal-aware code
     /// gets the same hit-test precedence an open context menu already has.
-    /// Replaces (and pops) any dialog already open. Also closes an open
+    /// Replaces (and pops) any message dialog already open, but STACKS
+    /// above a form dialog or layout dialog already open: that one stays
+    /// in [`Self::overlays`], inert until this one resolves or is closed,
+    /// then reclaims the top of the stack automatically — see
+    /// [`Overlay::LayoutDialog`]'s own doc. Also closes an open
     /// `"menu_bar"` dropdown or context-menu popup, if either is open: the
     /// dialog paints on top of both (its [`Overlay::Widget`] entry's
     /// [`Overlay::rank`] is higher than [`Overlay::ContextMenu`]'s), and
@@ -1802,8 +1858,6 @@ impl InteractionEngine {
     /// surface.
     pub fn open_message_dialog(&mut self, opts: MessageDialogOptions, backend: &mut dyn Backend) {
         self.close_message_dialog(backend);
-        self.close_form_dialog(backend);
-        self.close_layout_dialog(backend);
         if self.context_menu_open() {
             self.close_context_menu(backend);
         }
@@ -1890,18 +1944,16 @@ impl InteractionEngine {
     /// title/button chrome — pushing its bounds onto the backend's
     /// [`quadraui::ModalStack`], the same contract
     /// [`Self::open_message_dialog`] already follows. Replaces (and pops)
-    /// any modal dialog already open, of any of the three kinds: they all
-    /// share [`Overlay::rank`], so [`Self::push_overlay`]'s "same rank,
-    /// same slot" rule keeps "only one modal dialog at a time" true
-    /// across all of them. A binding's own `show_form_dialog` surface calls this, then
+    /// any form dialog already open, but STACKS above a message dialog or
+    /// layout dialog already open instead of closing it — see
+    /// [`Overlay::LayoutDialog`]'s own doc. A binding's own
+    /// `show_form_dialog` surface calls this, then
     /// pushes the app's current field values onto `dialog` every frame
     /// via [`Self::form_dialog_mut`] before
     /// [`Self::render_overlays`] paints it — the app owns the data, the
     /// widget's state owns the edits.
     pub fn open_form_dialog(&mut self, dialog: FormDialog, backend: &mut dyn Backend) {
         self.close_form_dialog(backend);
-        self.close_message_dialog(backend);
-        self.close_layout_dialog(backend);
         if self.context_menu_open() {
             self.close_context_menu(backend);
         }
@@ -2231,7 +2283,9 @@ impl InteractionEngine {
     /// to the default and then the last button). Every other input event
     /// is swallowed by the modal; window-lifecycle and `User(..)` events
     /// keep reaching the app's own handler. Replaces (and pops) any
-    /// dialog already open, of any kind.
+    /// layout dialog already open, but STACKS above a message dialog or
+    /// form dialog already open instead of closing it — see
+    /// [`Overlay::LayoutDialog`]'s own doc.
     pub fn open_layout_dialog(
         &mut self,
         dialog: Dialog,
@@ -2240,8 +2294,6 @@ impl InteractionEngine {
         backend: &mut dyn Backend,
     ) {
         self.close_layout_dialog(backend);
-        self.close_form_dialog(backend);
-        self.close_message_dialog(backend);
         if self.context_menu_open() {
             self.close_context_menu(backend);
         }
@@ -2390,9 +2442,16 @@ impl InteractionEngine {
     /// painted at its own fixed spot in `host::render_overlays`'s old call
     /// sequence. Call once per render, after the binding's own paint pass.
     /// Also records the focused widget for [`Self::tab_stops`].
+    ///
+    /// A modal-dialog entry (message dialog, form dialog, layout dialog)
+    /// that isn't [`Self::top_modal_dialog`] stays unpainted this frame —
+    /// it is stacked beneath the active one and inert until it resurfaces,
+    /// so there is nothing of it to draw, seed focus onto, or register a
+    /// stray Tab stop for (see [`Overlay::LayoutDialog`]'s own doc).
     pub fn render_overlays(&self, backend: &mut dyn Backend) {
         *self.painted_focus.borrow_mut() = backend.focus_tree().focused_id().copied();
         self.widget_states.activate();
+        let top_modal = self.top_modal_dialog();
         for overlay in &self.overlays {
             match overlay {
                 Overlay::ContextMenu(controller) => controller.render(backend),
@@ -2415,11 +2474,21 @@ impl InteractionEngine {
                         }
                     }
                 }
+                Overlay::Widget(entry) if entry.kind.is_modal() => {
+                    if top_modal != Some(TopModalDialog::Widget(entry.kind)) {
+                        continue;
+                    }
+                    let rect = self.widget_overlay_bounds(backend, entry);
+                    self.paint_widget_overlay(backend, rect, entry);
+                }
                 Overlay::Widget(entry) => {
                     let rect = self.widget_overlay_bounds(backend, entry);
                     self.paint_widget_overlay(backend, rect, entry);
                 }
                 Overlay::LayoutDialog(embedded) => {
+                    if top_modal != Some(TopModalDialog::Layout) {
+                        continue;
+                    }
                     if let Some(seeded) = embedded.render(backend) {
                         self.enter_dyn_widget_first_child(seeded, true, backend, &mut NoopSink);
                     }
@@ -2447,17 +2516,23 @@ impl InteractionEngine {
     /// when it shows a scrollbar for the keyboard to drive; every other
     /// variant yields its id and bounding `Rect`.
     ///
-    /// Returns empty while a form dialog is open, regardless of what the
-    /// main tree itself painted this frame — it traps Tab inside its own
-    /// embedded form internally (see [`FormDialog`]'s "Focus model" doc
-    /// section), so the main tree must report no stops at all while it is
-    /// open, or the global cycle below would reach straight through the
-    /// modal to whatever the host painted underneath it. A `Layout`-content overlay — a popover
-    /// opened via [`Self::show_popover_layout`], or a dialog opened via
-    /// [`Self::open_layout_dialog`] — instead reports *its own* content's
-    /// stops here (plus, for the dialog, its own buttons, so Tab reaches
-    /// "OK"/"Cancel" without leaving the modal): nothing else traps Tab
-    /// for it, so this is the only place that can.
+    /// Returns empty while a form dialog is [`Self::top_modal_dialog`],
+    /// regardless of what the main tree itself painted this frame — it
+    /// traps Tab inside its own embedded form internally (see
+    /// [`FormDialog`]'s "Focus model" doc section), so the main tree must
+    /// report no stops at all while it is active, or the global cycle
+    /// below would reach straight through the modal to whatever the host
+    /// painted underneath it. A form dialog stacked beneath another
+    /// modal (see [`Overlay::LayoutDialog`]'s own doc) is not the topmost
+    /// one, so this falls through for it exactly as it would if no form
+    /// dialog were open at all — the modal actually on top claims Tab its
+    /// own way. A `Layout`-content overlay — a popover opened via
+    /// [`Self::show_popover_layout`], or a dialog opened via
+    /// [`Self::open_layout_dialog`] that IS the topmost modal — instead
+    /// reports *its own* content's stops here (plus, for the dialog, its
+    /// own buttons, so Tab reaches "OK"/"Cancel" without leaving the
+    /// modal): nothing else traps Tab for it, so this is the only place
+    /// that can.
     /// `quadraui::runtime::preprocess_event` claims Tab/Shift+Tab
     /// unconditionally — cycling focus among whichever stops this
     /// returns, via `backend`'s own focus manager — whenever this is
@@ -2473,15 +2548,20 @@ impl InteractionEngine {
     ///
     /// [`CellGrid`]: quadraui::CellGrid
     pub fn tab_stops(&self) -> Vec<(WidgetId, Rect)> {
-        if self.form_dialog_open() {
-            return Vec::new();
+        match self.top_modal_dialog() {
+            Some(TopModalDialog::Widget(WidgetOverlayKind::FormDialog)) => return Vec::new(),
+            Some(TopModalDialog::Layout) => {
+                let focused = *self.painted_focus.borrow();
+                if let Some(embedded) = self.layout_dialog() {
+                    let mut stops =
+                        stops_around_focused_children(&embedded.content.hits.borrow(), focused);
+                    stops.extend(embedded.button_stops.borrow().iter().copied());
+                    return stops;
+                }
+            }
+            _ => {}
         }
         let focused = *self.painted_focus.borrow();
-        if let Some(embedded) = self.layout_dialog() {
-            let mut stops = stops_around_focused_children(&embedded.content.hits.borrow(), focused);
-            stops.extend(embedded.button_stops.borrow().iter().copied());
-            return stops;
-        }
         if let Some(content) = self.layout_popover() {
             return stops_around_focused_children(&content.hits.borrow(), focused);
         }
@@ -2663,20 +2743,24 @@ impl InteractionEngine {
     }
 
     /// The single hit-test/dispatch pass over [`Self::overlays`],
-    /// collapsing what used to be five hand-written per-kind blocks in
-    /// [`Self::handle`] (menu-bar/context-menu routing stays separate —
-    /// see that method's own doc for why): walks the stack top-to-bottom
-    /// (descending [`Overlay::rank`], matching [`Self::render_overlays`]'s
-    /// ascending paint order in reverse) and gives each kind a chance to
-    /// claim `event` with its own nuance — toast claims a `MouseDown`
-    /// landing on its own dismiss/action region only, dialog claims any
-    /// event, completions/rich-text-popup each claim Escape and a
-    /// `MouseDown`, float claims Escape only when focusable. The FIRST
-    /// kind that claims it wins; `None` means nothing in the stack
-    /// claimed `event`, so [`Self::handle`]'s own routing (menu-bar,
-    /// click-to-focus, ...) continues exactly as if none of this existed.
-    /// Toast is always topmost by [`Overlay::rank`], so it is checked
-    /// first regardless of what else is open.
+    /// collapsing what used to be six hand-written per-kind blocks in
+    /// [`Self::handle`] (a `"menu_bar"` dropdown routes separately, through
+    /// [`Self::route_widget_popups`], since it's a generic
+    /// [`crate::widget_kinds::WIDGET_KINDS`] leaf popup rather than an
+    /// [`Self::overlays`] entry): walks the stack top-to-bottom (descending
+    /// [`Overlay::rank`], matching [`Self::render_overlays`]'s ascending
+    /// paint order in reverse) and gives each kind a chance to claim
+    /// `event` with its own nuance — toast claims a `MouseDown` landing on
+    /// its own dismiss/action region only, the active modal dialog (see
+    /// [`Self::top_modal_dialog`]) claims any event, a context menu claims
+    /// what its own `ContextMenuController::handle` does,
+    /// completions/rich-text-popup each claim Escape and a `MouseDown`,
+    /// float claims Escape only when focusable. The FIRST kind that
+    /// claims it wins; `None` means nothing in the stack claimed `event`,
+    /// so [`Self::handle`]'s own routing (menu-bar, click-to-focus, ...)
+    /// continues exactly as if none of this existed. Toast is always
+    /// topmost by [`Overlay::rank`], so it is checked first regardless of
+    /// what else is open.
     fn dispatch_overlays(
         &mut self,
         event: &UiEvent,
@@ -2703,39 +2787,63 @@ impl InteractionEngine {
             }
         }
 
-        for kind in [
-            WidgetOverlayKind::MessageDialog,
-            WidgetOverlayKind::FormDialog,
-        ] {
-            if let Some(reaction) = self.dispatch_widget_overlay(kind, event, backend, sink) {
-                return Some(reaction);
+        // Only `Self::top_modal_dialog` (if any) is live: a dialog kind
+        // stacked beneath another doesn't even get a chance to claim
+        // `event` here, matching the inert, unpainted state
+        // `Self::render_overlays` already leaves it in — see
+        // `Overlay::LayoutDialog`'s own doc.
+        match self.top_modal_dialog() {
+            Some(TopModalDialog::Widget(kind)) => {
+                if let Some(reaction) = self.dispatch_widget_overlay(kind, event, backend, sink) {
+                    return Some(reaction);
+                }
             }
+            // A layout dialog is modal the same way the two widget
+            // dialogs above are: it claims every input event, routing it
+            // into its own content subtree (see `dispatch_layout_dialog`'s
+            // own doc for the precedence). `LayoutDialogOutcome::Ignored`
+            // — every *non*-input event, from `WindowResized` to an async
+            // `User(..)` payload — falls through here (`{}`, not an
+            // early `return`) all the way to `Self::handle`'s own final
+            // `sink.dispatch`, so an app with a modal up still sees its
+            // window get resized or closed.
+            Some(TopModalDialog::Layout) => {
+                let layout_dialog_outcome = self
+                    .layout_dialog()
+                    .map(|embedded| dispatch_layout_dialog(embedded, event, self, backend, sink));
+                match layout_dialog_outcome {
+                    Some(LayoutDialogOutcome::Resolved(id)) => {
+                        // Closing regardless of what `sink` itself
+                        // returns — same "force the repaint" reasoning as
+                        // the message dialog's own `Handled::Event` arm
+                        // above.
+                        self.close_layout_dialog(backend);
+                        return Some(
+                            Reaction::Redraw
+                                .merge(sink.dispatch(&UiEvent::MessageDialogResolved(id), None)),
+                        );
+                    }
+                    Some(LayoutDialogOutcome::Claimed(reaction)) => return Some(reaction),
+                    Some(LayoutDialogOutcome::Ignored) | None => {}
+                }
+            }
+            None => {}
         }
 
-        // A layout dialog is modal the same way the two dialogs above
-        // are: it claims every input event, routing it into its own
-        // content subtree (see `dispatch_layout_dialog`'s own doc for the
-        // precedence). `LayoutDialogOutcome::Ignored` — every *non*-input
-        // event, from `WindowResized` to an async `User(..)` payload —
-        // falls through here (`{}`, not an early `return`) all the way to
-        // `Self::handle`'s own final `sink.dispatch`, so an app with a
-        // modal up still sees its window get resized or closed.
-        let layout_dialog_outcome = self
-            .layout_dialog()
-            .map(|embedded| dispatch_layout_dialog(embedded, event, self, backend, sink));
-        match layout_dialog_outcome {
-            Some(LayoutDialogOutcome::Resolved(id)) => {
-                // Closing regardless of what `sink` itself returns —
-                // same "force the repaint" reasoning as the message
-                // dialog's own `Handled::Event` arm above.
-                self.close_layout_dialog(backend);
-                return Some(
-                    Reaction::Redraw
-                        .merge(sink.dispatch(&UiEvent::MessageDialogResolved(id), None)),
-                );
+        // An open context menu sees every event before completions, a
+        // rich-text popup or a popover float — it outranks all three
+        // (see `Overlay::rank`'s own doc) — but after any modal dialog
+        // above, which outranks it in turn; with none open it ignores
+        // the event.
+        match self.dispatch_context_menu(event, backend) {
+            ContextMenuOutcome::Event(ev) => {
+                // Activation/dismissal already closed the popup in
+                // `ctx_menu`'s own state, so force the repaint regardless
+                // of what `sink` returns.
+                return Some(Reaction::Redraw.merge(sink.dispatch(&ev, None)));
             }
-            Some(LayoutDialogOutcome::Claimed(reaction)) => return Some(reaction),
-            Some(LayoutDialogOutcome::Ignored) | None => {}
+            ContextMenuOutcome::Consumed => return Some(Reaction::Redraw),
+            ContextMenuOutcome::Ignored => {}
         }
 
         for kind in [
@@ -3637,23 +3745,12 @@ impl InteractionEngine {
         let popup_reaction = popup_routing.reaction();
 
         // `Self::overlays`, topmost first: a toast claims presses on its own
-        // regions, a dialog everything, completions/rich-text popups Escape
-        // and presses, a focusable float Escape. `None`: none claimed it.
+        // regions, the active modal dialog everything, a context menu
+        // whatever `ContextMenuController::handle` does, completions/
+        // rich-text popups Escape and presses, a focusable float Escape.
+        // `None`: none claimed it.
         if let Some(reaction) = self.dispatch_overlays(&event, backend, sink) {
             return reaction.merge(continue_or_tooltip_redraw(tooltip_dismissed));
-        }
-
-        // An open context menu sees every event before other routing
-        // (`ContextMenuController::handle`); with none open it ignores it.
-        match self.dispatch_context_menu(&event, backend) {
-            ContextMenuOutcome::Event(ev) => {
-                // Activation/dismissal already closed the popup in
-                // `ctx_menu`'s own state, so force the repaint regardless
-                // of what `sink` returns.
-                return Reaction::Redraw.merge(sink.dispatch(&ev, None));
-            }
-            ContextMenuOutcome::Consumed => return Reaction::Redraw,
-            ContextMenuOutcome::Ignored => {}
         }
 
         // A `KeyPressed`/`CharTyped`/`ClipboardPaste` landing on a
@@ -9301,14 +9398,15 @@ mod tests {
     }
 
     /// Opening a message dialog while a layout dialog is already open
-    /// replaces it cleanly: the two share [`Overlay::rank`], so the
-    /// layout dialog has to be closed (and its [`quadraui::ModalStack`]
-    /// entry popped, and the keyboard focus it seeded onto its own
-    /// content released) rather than silently dropped out of the overlay
-    /// stack by [`InteractionEngine::push_overlay`]'s "same rank, same
-    /// slot" rule.
+    /// stacks it on top instead of replacing it: the two share
+    /// [`Overlay::rank`] but [`InteractionEngine::push_overlay`]'s
+    /// [`Overlay::same_kind`] check only ever replaces an entry of the
+    /// exact same kind, so the layout dialog stays in the overlay stack
+    /// (and its [`quadraui::ModalStack`] entry stays registered) —
+    /// [`InteractionEngine::top_modal_dialog`] alone decides which of the
+    /// two is active, and it's now the message dialog.
     #[test]
-    fn opening_a_message_dialog_over_a_layout_dialog_pops_its_modal_entry_and_focus() {
+    fn opening_a_message_dialog_over_a_layout_dialog_stacks_above_it() {
         use quadraui::backend::{MessageDialogButton, MessageDialogOptions};
         use quadraui::{DialogButton, StyledText};
 
@@ -9380,18 +9478,124 @@ mod tests {
 
         let (backend, app) = driver.parts_mut();
         assert!(
-            !app.engine.layout_dialog_open(),
-            "the layout dialog must be closed, not left in the overlay stack"
+            app.engine.layout_dialog_open(),
+            "the layout dialog must stay open, stacked beneath the message dialog"
         );
+        assert!(app.engine.dialog_open(), "the message dialog is now open");
         assert_eq!(
             backend.modal_stack_handle().borrow().top().map(|e| e.id),
             Some(WidgetId::new("message_dialog")),
-            "only the message dialog's own ModalStack entry should remain"
+            "the message dialog's own ModalStack entry is now topmost"
         );
         assert_eq!(
+            backend.modal_stack_handle().borrow().len(),
+            2,
+            "the layout dialog's own ModalStack entry stays registered \
+             beneath the message dialog's"
+        );
+    }
+
+    /// The other half of the round trip
+    /// [`opening_a_message_dialog_over_a_layout_dialog_stacks_above_it`]
+    /// sets up: resolving the stacked message dialog pops only its own
+    /// entry, leaving the layout dialog as [`InteractionEngine::top_modal_dialog`]
+    /// again — it resumes painting, trapping Tab and re-seeding focus
+    /// onto its own content exactly as it did before the message dialog
+    /// opened over it.
+    #[test]
+    fn resolving_a_stacked_message_dialog_restores_the_layout_dialog_beneath_it() {
+        use quadraui::backend::{MessageDialogButton, MessageDialogOptions};
+        use quadraui::{DialogButton, Key, NamedKey, StyledText};
+
+        use super::DialogContentSize;
+
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "apply".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "button",
+                widget: Rc::new(Button::new(WidgetId::new("apply"), "Apply")),
+            },
+        });
+        let dialog = quadraui::Dialog {
+            id: WidgetId::new("dialog:prefs"),
+            title: StyledText::plain("Preferences"),
+            body: Vec::new(),
+            buttons: vec![DialogButton {
+                id: WidgetId::new("close"),
+                label: "Close".to_string(),
+                is_default: true,
+                is_cancel: true,
+                tint: None,
+                spec: None,
+            }],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        };
+
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 60, 24);
+        driver.render();
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine
+                .open_layout_dialog(dialog, content, DialogContentSize::default(), backend);
+        }
+        driver.render();
+
+        let opts = MessageDialogOptions {
+            title: "Heads up".to_string(),
+            body: "Something happened.".to_string(),
+            buttons: vec![MessageDialogButton {
+                id: WidgetId::new("ok"),
+                label: "OK".to_string(),
+                is_default: true,
+                is_cancel: false,
+                spec: None,
+            }],
+            severity: None,
+        };
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine.open_message_dialog(opts, backend);
+        }
+        driver.render();
+
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Enter),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+
+        {
+            let (backend, app) = driver.parts_mut();
+            assert!(
+                !app.engine.dialog_open(),
+                "resolving the message dialog must close it"
+            );
+            assert!(
+                app.engine.layout_dialog_open(),
+                "the layout dialog underneath must still be open"
+            );
+            assert_eq!(
+                backend.modal_stack_handle().borrow().top().map(|e| e.id),
+                Some(WidgetId::new("dialog:prefs")),
+                "the layout dialog's own ModalStack entry is topmost again"
+            );
+        }
+
+        driver.render();
+        let (backend, _) = driver.parts_mut();
+        assert_eq!(
             backend.focus_tree().focused_id().copied(),
-            None,
-            "the closed dialog's content must not keep keyboard focus"
+            Some(WidgetId::new("apply")),
+            "the layout dialog must re-seed focus onto its own content now \
+             that it's active again"
         );
     }
 
@@ -9605,6 +9809,80 @@ mod tests {
             app.engine.dismiss_rich_text_popup(),
             "the lower-ranked rich-text popup must still be open — Escape \
              only ever closes the topmost overlay"
+        );
+    }
+
+    /// A context menu outranks a content-bearing popover ([`Overlay::rank`]
+    /// puts [`Overlay::ContextMenu`] above [`Overlay::Float`]): opening one
+    /// over an already-open popover must still let the next Escape close
+    /// the menu first, leaving the popover open underneath — paint order
+    /// and hit-test precedence agree, and neither depends on which of the
+    /// two opened first.
+    #[test]
+    fn context_menu_outranks_an_open_popover_regardless_of_open_order() {
+        use quadraui::{Anchor, ContextMenuItem, Float, FloatMeasure, Side};
+
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 40, 20);
+        driver.render();
+
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "row".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "button",
+                widget: Rc::new(Button::new(WidgetId::new("row"), "Row")),
+            },
+        });
+        let float = Float::new(
+            WidgetId::new("popover:list"),
+            Anchor::new(
+                Rect {
+                    x: 2.0,
+                    y: 2.0,
+                    width: 10.0,
+                    height: 1.0,
+                },
+                Side::Bottom,
+            ),
+        );
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine
+                .show_popover_layout(float, FloatMeasure::new(20.0, 5.0), content, backend);
+        }
+        driver.render();
+
+        {
+            let (backend, app) = driver.parts_mut();
+            let items = vec![ContextMenuItem {
+                id: Some(WidgetId::new("copy")),
+                label: quadraui::types::StyledText::plain("Copy"),
+                ..Default::default()
+            }];
+            app.engine
+                .open_context_menu(items, Point::new(1.0, 1.0), backend);
+            assert!(
+                app.engine.context_menu_open(),
+                "the menu must be open before the next Escape"
+            );
+        }
+        driver.render();
+
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Escape),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+
+        let (_backend, app) = driver.parts_mut();
+        assert!(
+            !app.engine.context_menu_open(),
+            "Escape must close the higher-ranked context menu, opened \
+             after the popover, before the popover ever sees it"
         );
     }
 
