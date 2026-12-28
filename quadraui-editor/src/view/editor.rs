@@ -425,8 +425,9 @@ impl Editor {
         self.record_cursor_state(view);
         self.open_replay_group(view);
         let effects = self.run_keymap_effects(view, !mid_replay, |v, doc, registers| {
-            let (rows, _) = v.viewport_size();
+            let (rows, cols) = v.viewport_size();
             v.keymap.sync_viewport(v.scroll_top, rows);
+            v.keymap.sync_wrap(v.wrap, v.linebreak, cols);
             let effects = f(v.keymap.as_mut(), doc, &mut v.selections, registers);
             if let Some(top) = v.keymap.scroll_top() {
                 v.scroll_top = top;

@@ -24,7 +24,7 @@ use crate::engine::HostContext;
 /// The fold (if any, as its buffer line span) containing `line` — `None`
 /// when [`HostContext::resolve_fold_query`] reports no fold hook, or
 /// `line` isn't inside one.
-fn fold_span(ctx: &HostContext, line: usize) -> Option<(usize, usize)> {
+pub(crate) fn fold_span(ctx: &HostContext, line: usize) -> Option<(usize, usize)> {
     let range = ctx.resolve_fold_query(Pos::new(line, 0))?;
     Some((range.start.line, range.end.line))
 }

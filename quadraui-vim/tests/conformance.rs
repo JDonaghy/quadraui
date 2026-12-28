@@ -606,16 +606,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("word", "word:[/ comment start"),
     ("word", "word:]# forward to matching #else/#endif"),
     ("word", "word:[# backward to matching #if/#else"),
-    // Screen-line motions (`g0`, `g^`, `g$`, `gm`), which need the host's
-    // window width; `gM` and `go`.
-    ("word", "word:g0"),
-    ("word", "word:g<Home> start of screen line"),
-    ("word", "word:g^ first non-blank of screen line"),
-    ("word", "word:g$ end of screen line"),
-    ("word", "word:g<End> end of screen line"),
-    ("word", "word:gm"),
-    ("word", "word:gM"),
-    ("word", "word:go"),
     // `>>`, `:`-commands and `'virtualedit'` — not this issue's `d`/`y`.
     ("word", "word:virtualedit=all lets l pass $"),
     // `<BS>`/`<Tab>` rounding to a `'shiftwidth'`/`'softtabstop'` stop

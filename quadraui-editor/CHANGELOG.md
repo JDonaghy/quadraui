@@ -21,6 +21,11 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- `Keymap::sync_wrap`: pushes a view's `wrap`/`linebreak`/viewport width
+  into its keymap before each key (default: no-op). `VimKeymap` copies it
+  into its `HostContext`, so vim's `gj`/`gk`/`g0`/`g$`/… move by exactly
+  the rows `visible_rows` paints; `view::wrap::wrap_segments` now
+  delegates to `quadraui_vim::motion::wrap_segments` (#3934).
 - `Document::revision`: an O(1) counter bumped on every content change --
   a successful `apply`, and an `undo`/`redo`/tree jump that actually
   restores a different snapshot. Lets a caller detect "did this document

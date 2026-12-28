@@ -14587,6 +14587,95 @@ fn editor_widget_click_on_a_wrapped_continuation_row_lands_on_the_right_buffer_l
     );
 }
 
+/// Vim's `gj`/`gk` move by screen line: on a word-wrapped line they step
+/// onto its continuation row and back, staying on the same buffer line,
+/// where `j`/`k` would leave it — and `g0`/`g$` land on the ends of the
+/// screen line the cursor is on, not the buffer line's.
+#[test]
+fn editor_widget_vim_gj_gk_move_by_screen_line_on_a_wrapped_line() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('o');
+    let long = "x".repeat(80);
+    for c in long.chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Escape);
+    driver.press_named(NamedKey::F(3));
+    let screen = driver.screen();
+    let first_row = screen
+        .lines()
+        .find(|l| l.contains('x'))
+        .unwrap_or_else(|| panic!("the wrapped line paints:\n{screen}"));
+    let first_seg_len = first_row.chars().filter(|&c| c == 'x').count();
+    assert!(first_seg_len < 80, "the long line must wrap:\n{screen}");
+
+    let head = |driver: &TuiDriver<quadraui::app::Run<editor_widget_ex::EditorDemo>>| {
+        driver
+            .app()
+            .editor
+            .selections()
+            .expect("view")
+            .primary()
+            .head
+    };
+    let keys = |driver: &mut TuiDriver<quadraui::app::Run<editor_widget_ex::EditorDemo>>,
+                keys: &str| {
+        for c in keys.chars() {
+            driver.type_char(c);
+        }
+    };
+
+    keys(&mut driver, "03l");
+    assert_eq!((head(&driver).line, head(&driver).col), (1, 3));
+
+    keys(&mut driver, "gj");
+    assert_eq!(
+        (head(&driver).line, head(&driver).col),
+        (1, first_seg_len + 3),
+        "gj lands on the continuation row, same screen column:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains(&format!("Ln 2, Col {}", first_seg_len + 4)),
+        "{}",
+        driver.screen()
+    );
+
+    keys(&mut driver, "g0");
+    assert_eq!(
+        head(&driver).col,
+        first_seg_len,
+        "g0: start of the screen line"
+    );
+    keys(&mut driver, "gk");
+    assert_eq!((head(&driver).line, head(&driver).col), (1, 0));
+    keys(&mut driver, "g$");
+    assert_eq!(
+        head(&driver).col,
+        first_seg_len - 1,
+        "g$: end of the screen line"
+    );
+
+    keys(&mut driver, "gk");
+    assert_eq!(
+        head(&driver).line,
+        0,
+        "gk off the first row leaves the line"
+    );
+    keys(&mut driver, "gjgj");
+    assert_eq!(
+        head(&driver).line,
+        1,
+        "still on the wrapped line's second row"
+    );
+
+    // Wrap off, the long line is one screen line: `gj` leaves it.
+    driver.press_named(NamedKey::F(3));
+    keys(&mut driver, "0gj");
+    assert_eq!(head(&driver).line, 2, "{}", driver.screen());
+}
+
 #[test]
 fn editor_widget_paints_vim_visual_selections() {
     let mut driver = editor_driver();
