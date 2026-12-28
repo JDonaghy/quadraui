@@ -441,6 +441,9 @@ pub struct TreeTableController {
     /// Tint every other body row ("zebra striping") — forwarded to the
     /// flattened [`DataTable::striped`].
     striped: bool,
+    /// Horizontal padding inside every cell — forwarded to the flattened
+    /// [`DataTable::cell_padding_x`].
+    cell_padding_x: Option<f32>,
     /// `roots` is only the loaded window `[start, start + roots.len())` of
     /// `total` real top-level nodes when set — see the module doc's *Row
     /// windowing* section. `None` means `roots` is the whole collection, as
@@ -478,6 +481,7 @@ impl TreeTableController {
             h_scroll: 0.0,
             bordered: false,
             striped: false,
+            cell_padding_x: None,
             items_window: None,
             rows_requested: RowsRequestLatch::default(),
             window_requests: std::collections::HashMap::new(),
@@ -719,6 +723,15 @@ impl TreeTableController {
         self.striped = striped;
     }
 
+    /// Horizontal padding inside every header and body cell, with
+    /// [`DataTable::cell_padding_x`]'s semantics: pixels on GTK/macOS/Win,
+    /// whole terminal cells on TUI, applied on both sides of a cell's
+    /// content so a right-aligned column keeps a gap before the next one.
+    /// `None` (the default) keeps text flush with the column edge.
+    pub fn set_cell_padding_x(&mut self, cell_padding_x: Option<f32>) {
+        self.cell_padding_x = cell_padding_x;
+    }
+
     pub fn is_expanded(&self, id: &NodeId) -> bool {
         self.expanded.contains(id)
     }
@@ -833,7 +846,7 @@ impl TreeTableController {
                 striped: self.striped,
                 glyphs: None,
                 row_height: None,
-                cell_padding_x: None,
+                cell_padding_x: self.cell_padding_x,
             },
             tree,
         }
@@ -1697,6 +1710,14 @@ pub struct TreeTableModel {
     /// flattened [`DataTable::striped`].
     #[serde(default)]
     pub striped: bool,
+    /// Horizontal padding inside every header and body cell, forwarded to
+    /// the flattened [`DataTable::cell_padding_x`] — pixels on
+    /// GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole
+    /// cell), applied on both sides of the content so a right-aligned
+    /// column keeps a gap before the next column's text. `None` (the
+    /// default) keeps text flush with the column edge.
+    #[serde(default)]
+    pub cell_padding_x: Option<f32>,
     /// Sort branches before leaves at every level when a header click
     /// sorts.
     #[serde(default)]
@@ -1827,6 +1848,7 @@ impl TreeTableModelState {
         ctl.h_scroll = model.h_scroll;
         ctl.bordered = model.bordered;
         ctl.striped = model.striped;
+        ctl.cell_padding_x = model.cell_padding_x;
         ctl.items_window = model.items_window;
         let roots = &ctl.roots;
         ctl.requested.retain(|id| {
@@ -1894,6 +1916,7 @@ impl TreeTableModel {
                 c.selected_ids = self.selected_ids.clone();
                 c.selection_mode = self.selection_mode;
                 c.striped = self.striped;
+                c.cell_padding_x = self.cell_padding_x;
                 c.min_total_width = self.min_total_width;
                 c.h_scroll = self.h_scroll;
                 if let Some(offset) = self.scroll_offset {
@@ -3391,6 +3414,7 @@ mod tests {
                 h_scroll: 0.0,
                 bordered: false,
                 striped: false,
+                cell_padding_x: None,
                 folders_first: false,
                 vim_keys: true,
                 sort: None,
@@ -3601,6 +3625,96 @@ mod tests {
             assert!(!m.flatten(None).table.striped);
             m.striped = true;
             assert!(m.flatten(None).table.striped);
+        }
+
+        #[test]
+        fn cell_padding_x_reaches_the_flattened_table_before_and_after_an_event() {
+            let mut m = model(vec![leaf("a", "a")]);
+            assert_eq!(m.flatten(None).table.cell_padding_x, None);
+            m.cell_padding_x = Some(2.0);
+            assert_eq!(m.flatten(None).table.cell_padding_x, Some(2.0));
+            let mut state = TreeTableModelState::default();
+            let _ = run(&m, &mut state, key(Key::Named(NamedKey::Down)));
+            assert_eq!(m.flatten(Some(&state)).table.cell_padding_x, Some(2.0));
+        }
+
+        /// A right-aligned `Size` cell followed by `Kind` paints the two
+        /// texts with only the column separator between them;
+        /// `cell_padding_x = 1.0` pads both sides of every cell, adding a
+        /// blank cell before and after that separator.
+        #[cfg(feature = "tui")]
+        #[test]
+        fn cell_padding_x_separates_a_right_aligned_column_from_the_next_on_tui() {
+            use crate::primitive::PaintEnv;
+            use crate::style::Style;
+            use crate::theme::Theme;
+
+            fn painted_row(cell_padding_x: Option<f32>) -> String {
+                let mut m = model(vec![TreeTableNodeData::leaf(
+                    "f",
+                    vec![
+                        StyledText::plain("file"),
+                        StyledText::plain("5"),
+                        StyledText::plain("BCSV"),
+                    ],
+                )]);
+                m.columns = vec![
+                    Column {
+                        title: "Name".into(),
+                        width: ColumnWidth::Flex(1.0),
+                        align: ColumnAlign::Left,
+                    },
+                    Column {
+                        title: "Size".into(),
+                        width: ColumnWidth::Native(6.0),
+                        align: ColumnAlign::Right,
+                    },
+                    Column {
+                        title: "Kind".into(),
+                        width: ColumnWidth::Native(10.0),
+                        align: ColumnAlign::Left,
+                    },
+                ];
+                m.cell_padding_x = cell_padding_x;
+                let state = TreeTableModelState::default();
+                let layout = Primitive::layout(
+                    &m,
+                    &LayoutCtx::new(1.0, 1.0, false),
+                    Rect::new(0.0, 0.0, 40.0, 6.0),
+                );
+                let area = ratatui::layout::Rect::new(0, 0, 40, 6);
+                let mut buf = ratatui::buffer::Buffer::empty(area);
+                let (theme, style) = (Theme::default(), Style::default());
+                let env = PaintEnv::new(&theme, &style).with_widget_state(Some(&state));
+                Primitive::paint_cells(
+                    &m,
+                    &layout,
+                    &mut crate::tui::BufferCellSurface::new(&mut buf),
+                    &env,
+                );
+                (0..area.height)
+                    .map(|y| {
+                        (0..area.width)
+                            .map(|x| buf[(x, y)].symbol().chars().next().unwrap_or(' '))
+                            .collect::<String>()
+                    })
+                    .find(|row| row.contains("BCSV"))
+                    .expect("the body row paints its Kind cell")
+            }
+
+            fn gap(row: &str) -> usize {
+                let chars: Vec<char> = row.chars().collect();
+                let size = chars.iter().position(|&c| c == '5').expect("Size cell");
+                let kind = chars.iter().position(|&c| c == 'B').expect("Kind cell");
+                kind - size
+            }
+            let flush = painted_row(None);
+            let padded = painted_row(Some(1.0));
+            assert_eq!(
+                gap(&padded),
+                gap(&flush) + 2,
+                "one cell of padding on each side widens the gap by two cells:\n{flush}\n{padded}"
+            );
         }
 
         #[test]

@@ -384,6 +384,25 @@ fn app_path(kind: &str) -> PyResult<String> {
         self.assertEqual([p.rust_type for p in fn.params], ["&str"])
         self.assertEqual(fn.return_type, "PyResult<String>")
 
+    def test_parse_pyfunctions_reads_a_signature_attribute_for_its_defaults(self) -> None:
+        # A module-level `#[pyfunction]` needs `#[pyo3(signature = (...))]`
+        # to default a trailing `Option<T>` parameter to `None` -- pyo3
+        # does not infer that the way it does for a `#[pymethods]` method
+        # -- so the attribute between `#[pyfunction]` and `fn` must be read
+        # for its defaults the same way one on a method already is, not
+        # just skipped.
+        src = """
+#[pyfunction]
+#[pyo3(signature = (markdown, theme=None))]
+fn markdown_to_styled(markdown: &str, theme: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+    unimplemented!()
+}
+"""
+        [fn] = gwt.parse_pyfunctions(src)
+        self.assertEqual(fn.name, "markdown_to_styled")
+        theme = next(p for p in fn.params if p.name == "theme")
+        self.assertEqual(theme.default, "None")
+
     def test_parses_create_exception_hierarchy_and_aliases_pyexception(self) -> None:
         src = """
 create_exception!(_quadraui, QuadrauiError, PyException, "doc");

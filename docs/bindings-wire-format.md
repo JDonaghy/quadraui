@@ -4748,6 +4748,7 @@ A hierarchical tree table as a contract widget — the wire kind `"tree_table_co
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `bordered` | `boolean` | no |  |
+| `cell_padding_x` | `number \| null` | no | Horizontal padding inside every header and body cell, forwarded to the flattened `DataTable::cell_padding_x` — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell), applied on both sides of the content so a right-aligned column keeps a gap before the next column's text. |
 | `columns` | `Column[]` | no |  |
 | `expanded` | `string[]` | no | Nodes expanded whenever the app changes this set; between changes the user's own expand/collapse (chevron, Left/Right/Space) stands — the same "app wins only when it moves" rule `Self::selected_id` follows. |
 | `folders_first` | `boolean` | no | Sort branches before leaves at every level when a header click sorts. |
