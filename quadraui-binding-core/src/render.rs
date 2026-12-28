@@ -207,37 +207,22 @@ fn push_container_hit(container: &LayoutContainer, area: Rect, hits: &mut Vec<Pa
     }
 }
 
-/// Paints a layout tree into `area`. A `Row`/`Column` first shrinks `area`
-/// by its own `padding`/`margin` and reserves `gap` between children (see
-/// [`inset_for_spacing`]/[`quadraui::layout::stack::split_rects_with_gap`] — a no-spacing container
-/// behaves exactly as before these existed), records its own
-/// [`PaintedHit::Container`] when it carries an id
-/// ([`push_container_hit`]), then divides what's left into
-/// equal shares — one per child, side by side or stacked — and recurses;
-/// equal shares (rather than `draw_bands`'s fixed line-count bands) fill
-/// the whole area regardless of viewport size. A `Leaf` paints its one
-/// descriptor into the whole area its container gave it. A `Split` divides
-/// its area into two unequal panes at `ratio` via `draw_primitive`
-/// (the same divider paint/hit-test every backend already shares for the
-/// Rust-side `Split` primitive) and recurses into each with its resolved
-/// bounds. A `Tabs` reserves a top band for its tab strip (painted via
-/// [`paint_tab_bar`], the `TabBar` widget contract every backend already
-/// shares for the Rust-side `TabBar` primitive) and recurses into the
-/// remaining area with the selected tab's content, so a tab group is just a
-/// `Split` whose panes are each a `Tabs`. A `SidebarPanel` paints its
-/// chrome (toolbar) through the `SidebarPanel` widget contract
-/// ([`paint_sidebar_panel`]) and recurses into `content_bounds` with its
-/// one content subtree; a
-/// `SplitTree` paints its dividers via `draw_primitive` and
-/// recurses into each resolved leaf rect. All three record a [`PaintedHit`]
-/// for their own chrome (divider / toolbar button), same as `Split`,
-/// so a later pointer event can resolve against it. A `Grid` resolves its
-/// `columns`/`rows` tracks into cell rects via
-/// [`LayoutGrid::cell_rects`](crate::layout::LayoutGrid::cell_rects) and recurses into each with the
-/// matching row-major child; it paints no chrome of its own, so it records
-/// no hit. Per-child flex weights on `Row`/`Column` are a follow-up; every
-/// `Row`/`Column` child gets the same share for now. A `TitleBarContent`
-/// paints its subtree clear of [`Backend::titlebar_control_inset`].
+/// Paints a layout tree into `area`, recording a [`PaintedHit`] for every
+/// piece of chrome a later pointer event resolves against.
+///
+/// A `Row`/`Column` shrinks `area` by its `padding`/`margin` (see
+/// [`inset_for_spacing`]), records its [`PaintedHit::Container`] when it has
+/// an id ([`push_container_hit`]), and recurses into the child rects
+/// [`layout_container_rects`] resolves. A `Leaf` paints its descriptor into
+/// the whole area. `Split` and `SplitTree` paint their dividers via
+/// `draw_primitive`; `Tabs` paints its strip via [`paint_tab_bar`];
+/// `SidebarPanel` paints its toolbar via [`paint_sidebar_panel`]; each then
+/// recurses into its content rects. A `Grid` recurses into
+/// [`LayoutGrid::cell_rects`](crate::layout::LayoutGrid::cell_rects) and
+/// records no hit. A `TitleBarContent` registers its band as the window's
+/// [`quadraui::backend::TITLE_BAR_DRAG_ZONE_ID`] zone (pushed before its
+/// content, so a narrower descendant hit wins) and paints its subtree clear
+/// of [`Backend::titlebar_control_inset`].
 pub fn paint_layout(
     backend: &mut dyn Backend,
     area: Rect,
@@ -368,20 +353,6 @@ pub fn paint_layout(
             paint_styled(backend, area, styled, hits);
         }
         LayoutNode::TitleBarContent(inner) => {
-            // Registers the whole band as the reserved drag zone before
-            // carving/recursing into its wrapped content, so Win32's
-            // `WM_NCHITTEST` reclassifies empty space in it to
-            // `HTCAPTION` (see `quadraui::backend::TITLE_BAR_DRAG_ZONE_ID`'s
-            // doc) and a click there resolves to the same
-            // `PaintedHit::Container` convention `push_container_hit`
-            // uses elsewhere -- pushed first so a narrower descendant
-            // hit painted after it wins. `InteractionEngine::handle`'s
-            // own `HitDetail::ContainerBody` arm special-cases this
-            // reserved id to call `Backend::begin_window_drag`/
-            // `toggle_window_maximize` directly, so GTK/macOS get a
-            // working drag/maximize band through the exact same
-            // mechanism a `ShellApp`'s own title bar already uses, with
-            // no extra wiring on the binding's side.
             let drag_zone = WidgetId::new(quadraui::backend::TITLE_BAR_DRAG_ZONE_ID);
             backend.register_zone(drag_zone, area);
             hits.push(PaintedHit::Container {
