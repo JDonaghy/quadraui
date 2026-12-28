@@ -1651,6 +1651,84 @@ fn role_font_description(b: &GtkBackend, role: FontRole) -> pango::FontDescripti
     }
 }
 
+/// `base` (a role font) with `font`'s requested family, size and weight
+/// applied on top — the same derivation [`FontRole::ChromeBold`] makes
+/// from the chrome font, extended to all three [`TextFont`] tokens. A
+/// token left `None` keeps `base`'s own value; a non-finite or
+/// non-positive size is ignored. `font.size` is in surface pixels, so it
+/// is applied as Pango's absolute (device-unit) size.
+fn text_font_description(
+    base: &pango::FontDescription,
+    font: &crate::paint_surface::TextFont,
+) -> pango::FontDescription {
+    let mut desc = base.clone();
+    if let Some(family) = font.family.as_deref().filter(|f| !f.trim().is_empty()) {
+        desc.set_family(family);
+    }
+    if let Some(size) = font.size.filter(|s| s.is_finite() && *s > 0.0) {
+        desc.set_absolute_size(f64::from(size) * f64::from(pango::SCALE));
+    }
+    match font.weight {
+        Some(crate::style_override::FontWeight::Bold) => desc.set_weight(pango::Weight::Bold),
+        Some(crate::style_override::FontWeight::Normal) => desc.set_weight(pango::Weight::Normal),
+        None => {}
+    }
+    desc
+}
+
+/// `(width, height)` of `text` laid out in `desc` on the frame's Pango
+/// layout, restoring the layout's own font afterwards — the measurement
+/// half of [`draw_text_in_description`], so a text-font run lays out at
+/// exactly the size it paints at.
+fn measure_text_in_description(
+    b: &GtkBackend,
+    desc: &pango::FontDescription,
+    text: &str,
+) -> (f32, f32) {
+    let (_cr, layout) = b
+        .current_frame_refs()
+        .expect("GtkBackend text-font measure called outside enter_frame_scope");
+    let saved = layout.font_description();
+    layout.set_font_description(Some(desc));
+    layout.set_text(text);
+    layout.set_attributes(None);
+    let (w, h) = layout.pixel_size();
+    layout.set_font_description(saved.as_ref());
+    (w as f32, h as f32)
+}
+
+/// Paint `text` at `rect`'s top-left in `desc` (plus optional italic and
+/// underline attributes), restoring the layout's own font afterwards.
+fn draw_text_in_description(
+    b: &GtkBackend,
+    desc: &pango::FontDescription,
+    rect: QRect,
+    text: &str,
+    color: Color,
+    italic: bool,
+    underline: bool,
+) {
+    let (cr, layout) = b
+        .current_frame_refs()
+        .expect("GtkBackend text-font draw called outside enter_frame_scope");
+    let saved = layout.font_description();
+    layout.set_font_description(Some(desc));
+    layout.set_text(text);
+    let attrs = pango::AttrList::new();
+    if italic {
+        attrs.insert(pango::AttrInt::new_style(pango::Style::Italic));
+    }
+    if underline {
+        attrs.insert(pango::AttrInt::new_underline(pango::Underline::Single));
+    }
+    layout.set_attributes(Some(&attrs));
+    crate::gtk::set_source(cr, color);
+    cr.move_to(rect.x as f64, rect.y as f64);
+    super::painted_text::show_layout(cr, layout);
+    layout.set_attributes(None);
+    layout.set_font_description(saved.as_ref());
+}
+
 /// Run `f` on the frame's Cairo context and Pango layout with the layout
 /// set to `role`'s font, restoring the layout's own font afterwards.
 fn with_role_layout<R>(
@@ -2689,6 +2767,34 @@ impl PaintSurface for EditorSurface<'_> {
         layout.set_font_description(saved.as_ref());
     }
 
+    /// The editor-font twin of `GtkBackend`'s own override: `font`'s
+    /// family/size/weight applied over the editor font.
+    fn surface_measure_text_font(
+        &self,
+        text: &str,
+        font: &crate::paint_surface::TextFont,
+    ) -> (f32, f32) {
+        let desc =
+            text_font_description(&role_font_description(self.backend, FontRole::Editor), font);
+        measure_text_in_description(self.backend, &desc, text)
+    }
+
+    /// The editor-font twin of `GtkBackend`'s own override, matching
+    /// [`Self::surface_measure_text_font`].
+    fn surface_draw_text_run_font(
+        &mut self,
+        rect: QRect,
+        text: &str,
+        color: Color,
+        font: &crate::paint_surface::TextFont,
+        italic: bool,
+        underline: bool,
+    ) {
+        let desc =
+            text_font_description(&role_font_description(self.backend, FontRole::Editor), font);
+        draw_text_in_description(self.backend, &desc, rect, text, color, italic, underline);
+    }
+
     fn surface_draw_text_line(
         &mut self,
         origin: Point,
@@ -2896,6 +3002,19 @@ impl PaintSurface for GtkBackend {
         (w as f32, h as f32)
     }
 
+    /// Overrides the default (which honours only bold) — measures in the
+    /// chrome font with `font`'s family/size/weight applied
+    /// ([`text_font_description`]), the same description
+    /// [`Self::surface_draw_text_run_font`] paints with.
+    fn surface_measure_text_font(
+        &self,
+        text: &str,
+        font: &crate::paint_surface::TextFont,
+    ) -> (f32, f32) {
+        let desc = text_font_description(&role_font_description(self, FontRole::Chrome), font);
+        measure_text_in_description(self, &desc, text)
+    }
+
     fn surface_fill_rect(&mut self, rect: QRect, color: Color) {
         let (cr, _layout) = self
             .current_frame_refs()
@@ -3053,6 +3172,23 @@ impl PaintSurface for GtkBackend {
         }
         layout.set_attributes(None);
         layout.set_font_description(saved.as_ref());
+    }
+
+    /// Overrides the default (which honours only bold) — paints in the
+    /// chrome font with `font`'s family/size/weight applied
+    /// ([`text_font_description`]), matching
+    /// [`Self::surface_measure_text_font`].
+    fn surface_draw_text_run_font(
+        &mut self,
+        rect: QRect,
+        text: &str,
+        color: Color,
+        font: &crate::paint_surface::TextFont,
+        italic: bool,
+        underline: bool,
+    ) {
+        let desc = text_font_description(&role_font_description(self, FontRole::Chrome), font);
+        draw_text_in_description(self, &desc, rect, text, color, italic, underline);
     }
 
     /// Overrides the default (which ignores `role`) — this is the
@@ -8595,6 +8731,170 @@ mod tests {
         assert!(
             below.iter().any(|&px| px != (255, 255, 255)),
             "the dialog's shadow must paint below its box, got {below:?}"
+        );
+    }
+
+    /// Driver-tier proof that `GtkBackend`'s text-font verbs honour a
+    /// [`crate::paint_surface::TextFont`]'s size and weight against a real
+    /// `pango::Layout`, in the style of
+    /// `gtk_backend_draw_status_bar_bold_segment_measures_wider`: the same
+    /// text measures and paints taller and wider at `size: 20` than at the
+    /// role font's default size, and wider bold than regular. The bold
+    /// comparison runs at a large explicit size so it tests the weight
+    /// rather than glyph hinting rounding both to one pixel width.
+    #[test]
+    fn gtk_backend_text_font_size_and_weight_reach_pango() {
+        use crate::paint_surface::TextFont;
+        use crate::style_override::FontWeight;
+        use pangocairo::cairo::{Context, Format, ImageSurface};
+
+        let surface = ImageSurface::create(Format::ARgb32, 800, 200).expect("create ImageSurface");
+        let cr = Context::new(&surface).expect("Context::new");
+        let layout = pangocairo::functions::create_layout(&cr);
+        let mut backend = GtkBackend::new();
+        backend.set_current_theme(crate::Theme::default());
+        backend.set_painted_text_recording(true);
+        Backend::begin_frame(&mut backend, Viewport::new(800.0, 200.0, 1.0));
+
+        let font = |size: Option<f32>, weight: Option<FontWeight>| TextFont {
+            family: None,
+            size,
+            weight,
+        };
+        let cases = [
+            font(None, None),
+            font(Some(20.0), None),
+            font(Some(28.0), Some(FontWeight::Normal)),
+            font(Some(28.0), Some(FontWeight::Bold)),
+        ];
+        let text = "Heading";
+        let measured: Vec<(f32, f32)> = backend.enter_frame_scope(&cr, &layout, |b| {
+            cases
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let (w, h) = b.surface_measure_text_font(text, f);
+                    b.surface_draw_text_run_font(
+                        QRect::new(0.0, i as f32 * 45.0, w, h),
+                        text,
+                        Color::rgb(255, 255, 255),
+                        f,
+                        false,
+                        false,
+                    );
+                    (w, h)
+                })
+                .collect()
+        });
+        // The frame scope drains its painted runs into `painted_text`, in
+        // paint order, once it closes.
+        let painted: Vec<(f32, f32)> = backend
+            .painted_text
+            .iter()
+            .filter(|p| p.text.contains(text))
+            .map(|p| (p.bounds.width, p.bounds.height))
+            .collect();
+        assert_eq!(
+            painted.len(),
+            cases.len(),
+            "every text-font run must paint through show_layout"
+        );
+
+        for (label, sizes) in [("measured", &measured), ("painted", &painted)] {
+            let (default, size20, regular, bold) = (sizes[0], sizes[1], sizes[2], sizes[3]);
+            assert!(
+                size20.0 > default.0 && size20.1 > default.1,
+                "{label}: font_size 20 must be wider and taller than the default size: \
+                 default={default:?}, size20={size20:?}"
+            );
+            assert!(
+                bold.0 > regular.0,
+                "{label}: font_weight bold must be wider than regular at the same size: \
+                 regular={regular:?}, bold={bold:?}"
+            );
+        }
+        assert_eq!(
+            measured, painted,
+            "measure and paint must use the same font description"
+        );
+    }
+
+    /// A `TextDisplay` painted through a `GtkDriver` app inside a
+    /// `style: { font_size: 20, font_weight: bold }` scope
+    /// ([`crate::style_override::with_scoped_style`]) shows its text as a
+    /// larger, bold heading: the captured run is taller and wider than the
+    /// same display painted with no override, and wider than the same
+    /// override at regular weight.
+    #[test]
+    fn gtk_driver_text_display_style_font_paints_larger_bold_heading() {
+        use crate::runner::{AppLogic, Reaction};
+        use crate::style_override::{FontWeight, StyleOverride};
+
+        struct HeadingApp {
+            over: Option<StyleOverride>,
+        }
+
+        impl AppLogic for HeadingApp {
+            type AreaId = ();
+
+            fn render(&self, backend: &mut dyn Backend, _area: ()) {
+                let td = crate::primitives::text_display::TextDisplay {
+                    id: WidgetId::new("heading"),
+                    lines: vec![crate::primitives::text_display::TextDisplayLine {
+                        spans: vec![crate::types::StyledSpan::plain("Heading")],
+                        decoration: crate::types::Decoration::Normal,
+                        timestamp: None,
+                    }],
+                    scroll_offset: 0,
+                    items_window: None,
+                    auto_scroll: false,
+                    max_lines: 0,
+                    has_focus: false,
+                    title: None,
+                    show_scrollbar: false,
+                };
+                let rect = QRect::new(0.0, 0.0, 600.0, 200.0);
+                match &self.over {
+                    Some(over) => crate::style_override::with_scoped_style(backend, over, |b| {
+                        DrawsPrimitives::draw_dyn(b, rect, &td, &());
+                    }),
+                    None => {
+                        DrawsPrimitives::draw_dyn(backend, rect, &td, &());
+                    }
+                }
+            }
+
+            fn handle(&mut self, _event: crate::UiEvent, _backend: &mut dyn Backend) -> Reaction {
+                Reaction::Continue
+            }
+        }
+
+        let heading_bounds = |over: Option<StyleOverride>| {
+            let driver = crate::gtk::testing::GtkDriver::new(HeadingApp { over }, 600, 200);
+            driver
+                .find_bounds("Heading")
+                .expect("the display's text must be painted")
+        };
+        let plain = heading_bounds(None);
+        let regular = heading_bounds(Some(
+            StyleOverride::new()
+                .font_size(20.0)
+                .font_weight(FontWeight::Normal),
+        ));
+        let heading = heading_bounds(Some(
+            StyleOverride::new()
+                .font_size(20.0)
+                .font_weight(FontWeight::Bold),
+        ));
+        assert!(
+            heading.height > plain.height && heading.width > plain.width,
+            "a font_size 20 bold heading must paint larger than the default: \
+             plain={plain:?}, heading={heading:?}"
+        );
+        assert!(
+            heading.width > regular.width,
+            "font_weight bold must paint wider than regular at font_size 20: \
+             regular={regular:?}, bold={heading:?}"
         );
     }
 }

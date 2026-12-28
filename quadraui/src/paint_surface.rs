@@ -568,11 +568,11 @@ pub trait PaintSurface {
     /// ignoring `font.family`/`font.size` entirely — additive and
     /// behaviour-preserving for every existing implementor, the same way
     /// [`Self::surface_draw_text_run_styled`] itself defaults onto
-    /// [`Self::surface_draw_text_run`]. No in-tree pixel backend
-    /// overrides this yet (GTK/macOS/Win each gain a real point-size/
-    /// family-aware override in their own follow-up issue); every one of
-    /// them keeps painting through this default, at its role font's
-    /// regular size, until then.
+    /// [`Self::surface_draw_text_run`]. [`crate::gtk::backend::GtkBackend`]
+    /// overrides this (and [`Self::surface_measure_text_font`]) with a
+    /// Pango `FontDescription` carrying the requested family/size/weight;
+    /// macOS and Win-GUI paint through this default, at their role font's
+    /// regular size.
     ///
     /// **TUI never reaches this at all.** [`crate::tui::backend::TuiBackend`]
     /// implements neither this trait nor `CellSurface`'s equivalent — a
