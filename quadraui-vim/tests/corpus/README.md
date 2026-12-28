@@ -1,4 +1,4 @@
-# Vim-behaviour corpus (vendored)
+# Vim-behaviour corpus
 
 The `*.toml` files in this directory (except `VENDORED.toml` and `fuzz.toml`,
 both below) are **vendored verbatim from
@@ -33,14 +33,18 @@ scheme above: each `[[case]]` is a fixture the Neovim differential fuzz
 harness (`tools/vimfuzz/nvim_compare.py`) found mismatching, recorded
 straight from the "ready-to-paste corpus fixture" block that harness prints
 for a mismatch — `expect` is Neovim's own result for that exact buffer,
-cursor and keystroke sequence. It isn't read by `tests/conformance.rs` or
-counted in `VENDORED.toml`: it's a standing record of real-Neovim-derived
-cases this crate's own fuzzer found, kept alongside the vendored corpus for
-anyone extending that engine code to read, not a file the drift check
-tracks. A case that `nvim_compare.py` now treats as a known, documented
-deviation (e.g. its own `is_known_deviation`) gets a comment above it
-explaining why its `expect` doesn't match this crate's own behaviour instead
-of being omitted. Add to it the same way: find a case as a `MISMATCH` in a
+cursor and keystroke sequence. `tests/conformance.rs`'s own
+`fuzz_corpus_conformance` test runs every case here against this crate's
+`VimEngine` (reusing `vim_corpus_conformance`'s `Fixture`/`run_fixture`), but
+it isn't counted in `VENDORED.toml` or part of `AREAS`: it's a standing
+record of real-Neovim-derived cases this crate's own fuzzer found, kept
+alongside the vendored corpus for anyone extending that engine code to read,
+not a file the drift check tracks. A case that `nvim_compare.py` now treats
+as a known, documented deviation (e.g. its own `is_known_deviation`) gets a
+comment above it explaining why its `expect` doesn't match this crate's own
+behaviour, and a matching entry in `conformance.rs`'s own
+`FUZZ_KNOWN_DEVIATIONS`, instead of being omitted. Add to it the same way:
+find a case as a `MISMATCH` in a
 `nvim_compare.py` run and paste its printed `[[case]]` block in.
 
 ## `VENDORED.toml`: the drift-check manifest

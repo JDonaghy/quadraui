@@ -1,16 +1,18 @@
 # Vim-behaviour corpus: differential-fuzz regressions
 #
 # Unlike every other file in this directory, this one is NOT vendored from
-# vimcode: each `[[case]]` is one of the 11 cases the Neovim differential
-# fuzz harness (`tools/vimfuzz/nvim_compare.py`) once found mismatching,
-# recorded straight from the "ready-to-paste corpus fixture" block that
-# harness prints for a mismatch (its `expect` is Neovim's own recorded
-# result, via `nvim --embed --headless`). The label keeps the originating
-# seed/case index (`seedN:I`) so a regression can be traced back to
-# `vimfuzz generate --seed N --count 300`'s output.
+# vimcode: each `[[case]]` is a case the Neovim differential fuzz harness
+# (`tools/vimfuzz/nvim_compare.py`) found mismatching, recorded straight
+# from the "ready-to-paste corpus fixture" block that harness prints for a
+# mismatch (its `expect` is Neovim's own recorded result, via `nvim --embed
+# --headless`). The label keeps the originating seed/case index
+# (`seedN:I`) so a regression can be traced back to `vimfuzz generate --seed
+# N --count 300`'s output. Every case here runs under
+# `tests/conformance.rs`'s `fuzz_corpus_conformance`.
 #
 # To add a new case here: find it as a MISMATCH in a `nvim_compare.py` run,
-# paste its printed `[[case]]` block in below.
+# paste its printed `[[case]]` block in below, and run it or list it in
+# `FUZZ_KNOWN_DEVIATIONS`.
 
 [[case]]
 label = "vimfuzz:seed1:111 >i("
