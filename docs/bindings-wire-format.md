@@ -7137,6 +7137,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `hidden` | `WidgetId[]` | yes |  |
 | `id` | `WidgetId` | yes |  |
 | `rect` | `Rect` | yes |  |
 

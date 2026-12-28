@@ -916,6 +916,7 @@ impl Interactive for Toolbar {
                         Handled::Event(ToolbarEvent::OverflowRequested {
                             id: super::toolbar_overflow_widget_id(),
                             rect,
+                            hidden: layout.layout.overflowed_ids(),
                         })
                     }
                     // A separator, an inline label, a spacer, a disabled
@@ -2339,7 +2340,14 @@ mod tests {
                     chevron.bounds.width,
                     chevron.bounds.height,
                 ),
+                hidden: primitive_layout.layout.overflowed_ids(),
             }),
+        );
+        assert_eq!(
+            primitive_layout.layout.overflowed_ids(),
+            vec![WidgetId::new("tb:c")],
+            "the trailing-most button (closest to the affordance) must be the one \
+             the default tie-break drops, and `OverflowRequested::hidden` must name it"
         );
     }
 

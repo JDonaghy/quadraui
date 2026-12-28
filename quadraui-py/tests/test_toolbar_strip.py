@@ -186,3 +186,55 @@ def test_the_overflow_chevrons_anchor_rect_also_reaches_an_on_overflow_that_asks
     assert set(rect) == {"x", "y", "width", "height"}
     assert rect["width"] > 0
     assert rect["height"] > 0
+
+
+def test_on_overflow_hidden_names_the_dropped_buttons_in_bar_order():
+    seen = []
+    buttons = [_action("tb:one", "First button"), _action("tb:two", "Second button"), _action("tb:three", "Third button")]
+    ui = harness(
+        App(
+            24,
+            6,
+            view=lambda: ToolbarStrip(
+                buttons, id="tb", overflow="Menu", on_overflow=lambda i, rect, hidden: seen.append(hidden)
+            ),
+        )
+    )
+    ui.click_text("»")
+    assert len(seen) == 1
+    assert seen[0] == ["tb:two", "tb:three"]
+
+
+def test_on_overflow_written_before_hidden_existed_still_works_with_id_and_rect():
+    seen = []
+    buttons = [_action("tb:one", "First button"), _action("tb:two", "Second button"), _action("tb:three", "Third button")]
+    ui = harness(
+        App(24, 6, view=lambda: ToolbarStrip(buttons, id="tb", overflow="Menu", on_overflow=lambda i, rect: seen.append(i)))
+    )
+    ui.click_text("»")
+    assert seen == ["quadraui:toolbar-overflow"]
+
+
+def test_overflow_priorities_decides_which_button_the_menu_ladder_drops():
+    seen = []
+    buttons = [_action("tb:one", "First button"), _action("tb:two", "Second button"), _action("tb:three", "Third button")]
+    ui = harness(
+        App(
+            24,
+            6,
+            view=lambda: ToolbarStrip(
+                buttons,
+                id="tb",
+                overflow="Menu",
+                overflow_priorities=[{"id": "tb:one", "priority": -1}],
+                on_overflow=lambda i, rect, hidden: seen.append(hidden),
+            ),
+        )
+    )
+    # With no override the default trailing-drops-first tie-break drops
+    # "Second button"/"Third button" (see the previous test); pinning
+    # "tb:one" below them must make it the one dropped instead.
+    ui.assert_not_text("First button")
+    ui.click_text("»")
+    assert len(seen) == 1
+    assert "tb:one" in seen[0]

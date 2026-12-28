@@ -3543,6 +3543,7 @@ export interface _ToolbarEventMenuRequested {
 }
 
 export interface _ToolbarEventOverflowRequested {
+  hidden: WidgetId[];
   id: WidgetId;
   rect: Rect;
 }

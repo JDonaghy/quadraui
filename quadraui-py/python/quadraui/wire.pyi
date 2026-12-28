@@ -3519,6 +3519,7 @@ class _ToolbarEventMenuRequested(TypedDict):
     rect: Rect
 
 class _ToolbarEventOverflowRequested(TypedDict):
+    hidden: List[WidgetId]
     id: WidgetId
     rect: Rect
 

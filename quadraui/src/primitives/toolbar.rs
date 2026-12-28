@@ -879,7 +879,16 @@ pub enum ToolbarEvent {
     /// [`TOOLBAR_OVERFLOW_ITEM_IDX`]). It carries one anyway so every
     /// variant of this enum names what was activated, the same way
     /// [`Self::ButtonClicked`] does.
-    OverflowRequested { id: WidgetId, rect: Rect },
+    ///
+    /// `hidden` is [`ToolbarLayout::overflowed_ids`] — every dropped
+    /// `Action`/`Group` id, in original bar order — so a host building
+    /// the `»` menu from this event alone doesn't have to re-run the
+    /// width budget itself to find out what's missing.
+    OverflowRequested {
+        id: WidgetId,
+        rect: Rect,
+        hidden: Vec<WidgetId>,
+    },
 }
 
 /// Which button a [`ToolbarHit`] hovers or presses — the one
@@ -1486,6 +1495,21 @@ impl ToolbarLayout {
         self.overflow_dropped
             .iter()
             .filter_map(|(_, btn)| toolbar_button_to_menu_item(btn))
+            .collect()
+    }
+
+    /// The `id` of every top-level `Action`/`Group` [`Self::overflowed_items`]
+    /// carries, in the same original-bar order — [`ToolbarEvent::OverflowRequested`]'s
+    /// own `hidden`, so a host building the overflow menu from the click
+    /// event doesn't have to re-derive it from [`Self::overflowed_items`]
+    /// itself.
+    pub fn overflowed_ids(&self) -> Vec<WidgetId> {
+        self.overflow_dropped
+            .iter()
+            .filter_map(|(_, btn)| match btn {
+                ToolbarButton::Action { id, .. } | ToolbarButton::Group { id, .. } => Some(*id),
+                _ => None,
+            })
             .collect()
     }
 }
