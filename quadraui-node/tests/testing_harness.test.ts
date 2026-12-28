@@ -21,8 +21,10 @@ const {
   Tab,
   Table,
   Tabs,
+  Text,
   TextDisplay,
   Toolbar,
+  ToolbarStrip,
   Tree,
   keyName,
 } = require("@quadraui/node/app");
@@ -298,6 +300,64 @@ test("a button is clicked through the engine's own hit test", () => {
   assert.deepEqual(clicks, ["save"]);
 });
 
+test("Widget.click() lands on the button even when its own label is a substring of text painted above it", () => {
+  const clicks: string[] = [];
+  const app = new App(40, 6, {
+    view: () =>
+      Column([
+        Text("Connection Type"),
+        Button("Connect", { id: "conn:connect", onClick: () => clicks.push("connect") }),
+      ]),
+  });
+  const h = harness(app);
+
+  // `clickText("Connect")` would land inside "Connection Type" (painted
+  // first, above the button) rather than the button itself -- this must
+  // go through the button's own painted rect instead.
+  h.find({ id: "conn:connect" }).click();
+
+  assert.deepEqual(clicks, ["connect"]);
+});
+
+test("Widget.click() is not fooled by a heading that repeats the button's own label", () => {
+  const clicks: string[] = [];
+  const app = new App(40, 6, {
+    view: () =>
+      Column([
+        Text("Save Connection"),
+        Button("Save", { id: "conn:save", onClick: () => clicks.push("save") }),
+      ]),
+  });
+  const h = harness(app);
+
+  h.find({ id: "conn:save" }).click();
+
+  assert.deepEqual(clicks, ["save"]);
+});
+
+test("Widget.click() on a button with no id-addressable rect raises WidgetNotFoundError", () => {
+  const clicks: string[] = [];
+  const app = new App(40, 6, {
+    view: () =>
+      Tabs(
+        [
+          Tab(Text("one"), { title: "One" }),
+          Tab(Button("Go", { id: "hidden:go", onClick: () => clicks.push("go") }), { title: "Two" }),
+        ],
+        { id: "t:tabs" },
+      ),
+  });
+  const h = harness(app);
+
+  // The second tab's button is in the decoded wire tree, so `find` (with
+  // `includeHidden`) locates it -- but its tab isn't active, so it never
+  // painted and has no rect to click by.
+  const button = h.find({ id: "hidden:go", includeHidden: true });
+  assert.equal(button.id, "hidden:go");
+  assert.throws(() => button.click(), WidgetNotFoundError);
+  assert.deepEqual(clicks, []);
+});
+
 test("a button with valign is still found and clicked, for every valign value", () => {
   for (const valign of [undefined, "Top", "Center", "Bottom"] as const) {
     const clicks: string[] = [];
@@ -439,6 +499,52 @@ test("a toolbar reports its buttons", () => {
   assert.deepEqual(toolbar.buttonLabels, ["Open"]);
   assert.equal(toolbar.button("Open").id, "t:open");
   assert.throws(() => toolbar.button("Close"), /no toolbar button/);
+});
+
+test("ToolbarButton.click() clicks a top-level action by its own painted slot", () => {
+  const clicks: Array<[string, boolean]> = [];
+  const app = new App(40, 4, {
+    view: () =>
+      ToolbarStrip([{ Action: { id: "t:open", label: "Open" } }, { Action: { id: "t:save", label: "Save" } }], {
+        id: "t:bar",
+        onClick: (id: string, isActive: boolean) => clicks.push([id, isActive]),
+      }),
+  });
+  const h = harness(app);
+  const toolbar = h.find({ role: "toolbar" });
+
+  toolbar.button("Save").click();
+
+  assert.deepEqual(clicks, [["t:save", true]]);
+});
+
+test("ToolbarButton.click() clicks the right child of a Group, not a sibling sharing its own top-level slot", () => {
+  const selected: string[] = [];
+  const app = new App(40, 4, {
+    view: () =>
+      ToolbarStrip(
+        [
+          {
+            Group: {
+              id: "view_switch",
+              exclusive: true,
+              items: [
+                { Action: { id: "icons", label: "Icons" } },
+                { Action: { id: "list", label: "List" } },
+                { Action: { id: "columns", label: "Columns" } },
+              ],
+            },
+          },
+        ],
+        { id: "t:bar", onGroupSelect: (_group: string, id: string) => selected.push(id) },
+      ),
+  });
+  const h = harness(app);
+  const toolbar = h.find({ role: "toolbar" });
+
+  toolbar.button("Columns").click();
+
+  assert.deepEqual(selected, ["columns"]);
 });
 
 // --- resizing ------------------------------------------------------------------

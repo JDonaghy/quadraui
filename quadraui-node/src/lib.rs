@@ -2671,6 +2671,19 @@ fn encode_via_json<T: Serialize>(env: Env, what: &str, value: &T) -> Result<Unkn
         .map_err(|err| invalid_descriptor_error(format!("{what}: failed to convert to JS: {err}")))
 }
 
+/// `rect`, as the flat `{x, y, width, height}` object every
+/// widget-geometry accessor in this module (`QuiApp::widget_rect`,
+/// `QuiApp::toolbar_button_rect`, and their `QuiShellApp` mirrors) hands
+/// back to JS.
+fn rect_to_json(rect: Rect) -> serde_json::Value {
+    serde_json::json!({
+        "x": rect.x as f64,
+        "y": rect.y as f64,
+        "width": rect.width as f64,
+        "height": rect.height as f64,
+    })
+}
+
 /// The camelCase JS shape `QuiApp::widget_state` encodes
 /// [`quadraui_binding_core::WidgetStateSnapshot`] into -- every other
 /// field this crate hands to JS already reaches it camelCase (`scrollPx`,
@@ -3892,6 +3905,56 @@ impl QuiApp {
         let snapshot = widget_state_snapshot(&self.driver.app().logic().engine, WidgetId::new(id))
             .map(WidgetStateJs::from);
         encode_via_json(env, "widgetState", &snapshot)
+    }
+
+    /// The absolute rect `id` painted this frame, as `{x, y, width,
+    /// height}` in cell units -- the real target a click must land inside
+    /// to reach it, read from the engine's own painted-layout record
+    /// ([`quadraui::primitive::PaintedWidgets::painted_layout`]) rather
+    /// than re-derived from the text it renders (which can repeat
+    /// elsewhere on screen, e.g. a heading above a same-named button).
+    /// `null` when no widget painted `id` this frame -- hidden, never
+    /// rendered, or carrying no `id` at all (an anonymous widget is never
+    /// recorded, so it has no rect to report here regardless).
+    #[napi(js_name = "widgetRect")]
+    pub fn widget_rect(&self, id: String) -> Option<serde_json::Value> {
+        let target = WidgetId::new(id);
+        let rect = quadraui::primitive::with_painted_widgets(|painted| {
+            painted.painted_layout(&target).map(|(rect, _)| rect)
+        })?;
+        Some(rect_to_json(rect))
+    }
+
+    /// The absolute rect of one [`quadraui::Toolbar`] button this frame, as
+    /// `{x, y, width, height}` in cell units: top-level item `item` of
+    /// `bar`'s own `buttons`, or (`child` given) that item's `Group` child
+    /// `child`. Resolves through the same painted-layout record
+    /// [`Self::widget_rect`] does, via
+    /// [`quadraui::primitives::toolbar::ToolbarSubPart::sub_target`] --
+    /// a toolbar button has no `id` of its own in the paint record (only
+    /// the bar itself does), so this is the one case `widgetRect` can't
+    /// cover. `null` when `bar` didn't paint this frame, or the named item/
+    /// child is not currently on screen (clipped by overflow, a group with
+    /// fewer children than `child` names).
+    #[napi(js_name = "toolbarButtonRect")]
+    pub fn toolbar_button_rect(
+        &self,
+        bar: String,
+        item: u32,
+        child: Option<u32>,
+    ) -> Option<serde_json::Value> {
+        let bar_id = WidgetId::new(bar);
+        let part = match child {
+            Some(child) => quadraui::primitives::toolbar::ToolbarSubPart::GroupChild {
+                item: item as usize,
+                child: child as usize,
+            },
+            None => quadraui::primitives::toolbar::ToolbarSubPart::Button(item as usize),
+        };
+        let rect = quadraui::primitive::with_painted_widgets(|painted| {
+            painted.painted_sub_rect(&bar_id, part.sub_target())
+        })?;
+        Some(rect_to_json(rect))
     }
 
     /// Queues a [`UiEvent`] decoded from a JS object, drained one per
@@ -5119,6 +5182,38 @@ impl QuiShellApp {
                 tab_idx as usize,
             )
             .map(|(x, y)| (x as f64, y as f64))
+    }
+
+    /// Mirrors [`QuiApp::widget_rect`] -- see that method's own doc.
+    #[napi(js_name = "widgetRect")]
+    pub fn widget_rect(&self, id: String) -> Option<serde_json::Value> {
+        let target = WidgetId::new(id);
+        let rect = quadraui::primitive::with_painted_widgets(|painted| {
+            painted.painted_layout(&target).map(|(rect, _)| rect)
+        })?;
+        Some(rect_to_json(rect))
+    }
+
+    /// Mirrors [`QuiApp::toolbar_button_rect`] -- see that method's own doc.
+    #[napi(js_name = "toolbarButtonRect")]
+    pub fn toolbar_button_rect(
+        &self,
+        bar: String,
+        item: u32,
+        child: Option<u32>,
+    ) -> Option<serde_json::Value> {
+        let bar_id = WidgetId::new(bar);
+        let part = match child {
+            Some(child) => quadraui::primitives::toolbar::ToolbarSubPart::GroupChild {
+                item: item as usize,
+                child: child as usize,
+            },
+            None => quadraui::primitives::toolbar::ToolbarSubPart::Button(item as usize),
+        };
+        let rect = quadraui::primitive::with_painted_widgets(|painted| {
+            painted.painted_sub_rect(&bar_id, part.sub_target())
+        })?;
+        Some(rect_to_json(rect))
     }
 }
 

@@ -35,6 +35,7 @@ fragment step for this package (that mechanism, and
 
 - `Document.setText` no longer leaves its whole-document delete-then-insert in the session's last-edits buffer for the next `handleEvent` call to report ahead of that key's own edit.
 - `harness.widgets()`/`find()`/`findAll()` no longer drop a node (and its whole subtree) just because its wire record carries a `justify`/`align`/`style`/`class`/`wrap` sibling key alongside its role key -- a `Button`/`TextDisplay` given `valign` or `padding`, or any node with a `style`/`class` override, is listed and findable like any other (#3918).
+- `Widget.click()`/`ToolbarButton.click()` now click a button/toolbar item through its own painted rect (`qui.widgetRect`/`qui.toolbarButtonRect`, reading the engine's painted-layout record), instead of `harness.clickText(label)` finding the first place that text appears on screen -- a label that is also a substring of other text above the button (a heading repeating it, say) no longer mislands the click. `harness.clickText` is unchanged for a caller that means "this text" (#3920).
 
 ## [0.25.0] - 2026-12-26
 ### Added
