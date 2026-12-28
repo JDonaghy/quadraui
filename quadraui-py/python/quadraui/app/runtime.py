@@ -1768,7 +1768,7 @@ class App:
                     callback = self._registry.get(widget_id, {}).get(callback_name)
                     if callback is None:
                         return False
-                    full_args = (payload["id"], payload["rect"])
+                    full_args: Tuple[Any, ...] = (payload["id"], payload["rect"])
                     if variant_name == "OverflowRequested":
                         full_args = full_args + (payload["hidden"],)
                     n = _bindable_prefix_len(callback, full_args)
