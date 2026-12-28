@@ -568,7 +568,7 @@ pub trait PaintSurface {
     /// ignoring `font.family`/`font.size` entirely — additive and
     /// behaviour-preserving for every existing implementor, the same way
     /// [`Self::surface_draw_text_run_styled`] itself defaults onto
-    /// [`Self::surface_draw_text_run`]. [`crate::gtk::backend::GtkBackend`]
+    /// [`Self::surface_draw_text_run`]. The GTK backend's `GtkBackend`
     /// overrides this (and [`Self::surface_measure_text_font`]) with a
     /// Pango `FontDescription` carrying the requested family/size/weight;
     /// macOS and Win-GUI paint through this default, at their role font's
