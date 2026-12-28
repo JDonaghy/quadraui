@@ -1678,7 +1678,7 @@ fn text_font_description(
 
 /// `(width, height)` of `text` laid out in `desc` on the frame's Pango
 /// layout, restoring the layout's own font afterwards — the measurement
-/// half of [`draw_text_in_description`], so a text-font run lays out at
+/// half of [`draw_text_in_description`], so every text run lays out at
 /// exactly the size it paints at.
 fn measure_text_in_description(
     b: &GtkBackend,
@@ -1687,7 +1687,7 @@ fn measure_text_in_description(
 ) -> (f32, f32) {
     let (_cr, layout) = b
         .current_frame_refs()
-        .expect("GtkBackend text-font measure called outside enter_frame_scope");
+        .expect("GtkBackend text measure called outside enter_frame_scope");
     let saved = layout.font_description();
     layout.set_font_description(Some(desc));
     layout.set_text(text);
@@ -1697,24 +1697,32 @@ fn measure_text_in_description(
     (w as f32, h as f32)
 }
 
-/// Paint `text` at `rect`'s top-left in `desc` (plus optional italic and
-/// underline attributes), restoring the layout's own font afterwards.
+/// Paint `text` at `rect`'s top-left in `desc` (plus optional bold,
+/// italic and underline attributes, and a horizontal `scale_x` squeeze),
+/// restoring the layout's own font afterwards — the one Pango text-paint
+/// path every `surface_draw_text_run*` verb of both surfaces shares.
+#[allow(clippy::too_many_arguments)]
 fn draw_text_in_description(
     b: &GtkBackend,
     desc: &pango::FontDescription,
     rect: QRect,
     text: &str,
     color: Color,
+    bold: bool,
     italic: bool,
     underline: bool,
+    scale_x: f32,
 ) {
     let (cr, layout) = b
         .current_frame_refs()
-        .expect("GtkBackend text-font draw called outside enter_frame_scope");
+        .expect("GtkBackend text draw called outside enter_frame_scope");
     let saved = layout.font_description();
     layout.set_font_description(Some(desc));
     layout.set_text(text);
     let attrs = pango::AttrList::new();
+    if bold {
+        attrs.insert(pango::AttrInt::new_weight(pango::Weight::Bold));
+    }
     if italic {
         attrs.insert(pango::AttrInt::new_style(pango::Style::Italic));
     }
@@ -1723,8 +1731,17 @@ fn draw_text_in_description(
     }
     layout.set_attributes(Some(&attrs));
     crate::gtk::set_source(cr, color);
-    cr.move_to(rect.x as f64, rect.y as f64);
-    super::painted_text::show_layout(cr, layout);
+    if (scale_x - 1.0).abs() > f32::EPSILON {
+        cr.save().ok();
+        cr.translate(rect.x as f64, rect.y as f64);
+        cr.scale(scale_x as f64, 1.0);
+        cr.move_to(0.0, 0.0);
+        super::painted_text::show_layout(cr, layout);
+        cr.restore().ok();
+    } else {
+        cr.move_to(rect.x as f64, rect.y as f64);
+        super::painted_text::show_layout(cr, layout);
+    }
     layout.set_attributes(None);
     layout.set_font_description(saved.as_ref());
 }
@@ -2658,19 +2675,11 @@ impl PaintSurface for EditorSurface<'_> {
     /// issue closes), so a caller mid-frame never finds this adapter's
     /// result depends on draw order.
     fn surface_measure_text(&self, text: &str) -> (f32, f32) {
-        let (_cr, layout) = self
-            .backend
-            .current_frame_refs()
-            .expect("EditorSurface::surface_measure_text called outside enter_frame_scope");
-        let saved = layout.font_description();
-        let editor_desc =
-            pango::FontDescription::from_string(&self.backend.editor_font_pango_string());
-        layout.set_font_description(Some(&editor_desc));
-        layout.set_text(text);
-        layout.set_attributes(None);
-        let (w, h) = layout.pixel_size();
-        layout.set_font_description(saved.as_ref());
-        (w as f32, h as f32)
+        measure_text_in_description(
+            self.backend,
+            &role_font_description(self.backend, FontRole::Editor),
+            text,
+        )
     }
 
     fn surface_fill_rect(&mut self, rect: QRect, color: Color) {
@@ -2699,20 +2708,18 @@ impl PaintSurface for EditorSurface<'_> {
     /// See [`Self::surface_measure_text`]'s doc for why this forces
     /// `editor_font_pango_string()` explicitly.
     fn surface_draw_text_run(&mut self, rect: QRect, text: &str, color: Color) {
-        let (cr, layout) = self
-            .backend
-            .current_frame_refs()
-            .expect("EditorSurface::surface_draw_text_run called outside enter_frame_scope");
-        let saved = layout.font_description();
-        let editor_desc =
-            pango::FontDescription::from_string(&self.backend.editor_font_pango_string());
-        layout.set_font_description(Some(&editor_desc));
-        layout.set_text(text);
-        layout.set_attributes(None);
-        crate::gtk::set_source(cr, color);
-        cr.move_to(rect.x as f64, rect.y as f64);
-        super::painted_text::show_layout(cr, layout);
-        layout.set_font_description(saved.as_ref());
+        let desc = role_font_description(self.backend, FontRole::Editor);
+        draw_text_in_description(
+            self.backend,
+            &desc,
+            rect,
+            text,
+            color,
+            false,
+            false,
+            false,
+            1.0,
+        );
     }
 
     /// The editor-font twin of `GtkBackend`'s own (now chrome-forcing)
@@ -2731,40 +2738,18 @@ impl PaintSurface for EditorSurface<'_> {
         underline: bool,
         scale_x: f32,
     ) {
-        let (cr, layout) = self
-            .backend
-            .current_frame_refs()
-            .expect("EditorSurface::surface_draw_text_run_styled called outside enter_frame_scope");
-        let saved = layout.font_description();
-        let editor_desc =
-            pango::FontDescription::from_string(&self.backend.editor_font_pango_string());
-        layout.set_font_description(Some(&editor_desc));
-        layout.set_text(text);
-        let attrs = pango::AttrList::new();
-        if bold {
-            attrs.insert(pango::AttrInt::new_weight(pango::Weight::Bold));
-        }
-        if italic {
-            attrs.insert(pango::AttrInt::new_style(pango::Style::Italic));
-        }
-        if underline {
-            attrs.insert(pango::AttrInt::new_underline(pango::Underline::Single));
-        }
-        layout.set_attributes(Some(&attrs));
-        crate::gtk::set_source(cr, color);
-        if (scale_x - 1.0).abs() > f32::EPSILON {
-            cr.save().ok();
-            cr.translate(rect.x as f64, rect.y as f64);
-            cr.scale(scale_x as f64, 1.0);
-            cr.move_to(0.0, 0.0);
-            super::painted_text::show_layout(cr, layout);
-            cr.restore().ok();
-        } else {
-            cr.move_to(rect.x as f64, rect.y as f64);
-            super::painted_text::show_layout(cr, layout);
-        }
-        layout.set_attributes(None);
-        layout.set_font_description(saved.as_ref());
+        let desc = role_font_description(self.backend, FontRole::Editor);
+        draw_text_in_description(
+            self.backend,
+            &desc,
+            rect,
+            text,
+            color,
+            bold,
+            italic,
+            underline,
+            scale_x,
+        );
     }
 
     /// The editor-font twin of `GtkBackend`'s own override: `font`'s
@@ -2792,7 +2777,17 @@ impl PaintSurface for EditorSurface<'_> {
     ) {
         let desc =
             text_font_description(&role_font_description(self.backend, FontRole::Editor), font);
-        draw_text_in_description(self.backend, &desc, rect, text, color, italic, underline);
+        draw_text_in_description(
+            self.backend,
+            &desc,
+            rect,
+            text,
+            color,
+            false,
+            italic,
+            underline,
+            1.0,
+        );
     }
 
     fn surface_draw_text_line(
@@ -2962,17 +2957,7 @@ impl PaintSurface for GtkBackend {
     /// for why a non-editor-class primitive must never resolve the
     /// editor font.
     fn surface_measure_text(&self, text: &str) -> (f32, f32) {
-        let (_cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::surface_measure_text called outside enter_frame_scope");
-        let saved = layout.font_description();
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        layout.set_font_description(Some(&ui_font_desc));
-        layout.set_text(text);
-        layout.set_attributes(None);
-        let (w, h) = layout.pixel_size();
-        layout.set_font_description(saved.as_ref());
-        (w as f32, h as f32)
+        measure_text_in_description(self, &role_font_description(self, FontRole::Chrome), text)
     }
 
     /// Overrides the default (which drops `bold`) — a bold Pango
@@ -3110,18 +3095,8 @@ impl PaintSurface for GtkBackend {
     /// a diff view) paint through instead so their glyphs keep
     /// painting in the editor font.
     fn surface_draw_text_run(&mut self, rect: QRect, text: &str, color: Color) {
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::surface_draw_text_run called outside enter_frame_scope");
-        let saved = layout.font_description();
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        layout.set_font_description(Some(&ui_font_desc));
-        layout.set_text(text);
-        layout.set_attributes(None);
-        crate::gtk::set_source(cr, color);
-        cr.move_to(rect.x as f64, rect.y as f64);
-        super::painted_text::show_layout(cr, layout);
-        layout.set_font_description(saved.as_ref());
+        let desc = role_font_description(self, FontRole::Chrome);
+        draw_text_in_description(self, &desc, rect, text, color, false, false, false, 1.0);
     }
 
     /// Overrides the default (which drops styling) — Pango's
@@ -3140,38 +3115,10 @@ impl PaintSurface for GtkBackend {
         underline: bool,
         scale_x: f32,
     ) {
-        let (cr, layout) = self
-            .current_frame_refs()
-            .expect("GtkBackend::surface_draw_text_run_styled called outside enter_frame_scope");
-        let saved = layout.font_description();
-        let ui_font_desc = crate::gtk::chrome_font_description(&self.ui_font);
-        layout.set_font_description(Some(&ui_font_desc));
-        layout.set_text(text);
-        let attrs = pango::AttrList::new();
-        if bold {
-            attrs.insert(pango::AttrInt::new_weight(pango::Weight::Bold));
-        }
-        if italic {
-            attrs.insert(pango::AttrInt::new_style(pango::Style::Italic));
-        }
-        if underline {
-            attrs.insert(pango::AttrInt::new_underline(pango::Underline::Single));
-        }
-        layout.set_attributes(Some(&attrs));
-        crate::gtk::set_source(cr, color);
-        if (scale_x - 1.0).abs() > f32::EPSILON {
-            cr.save().ok();
-            cr.translate(rect.x as f64, rect.y as f64);
-            cr.scale(scale_x as f64, 1.0);
-            cr.move_to(0.0, 0.0);
-            super::painted_text::show_layout(cr, layout);
-            cr.restore().ok();
-        } else {
-            cr.move_to(rect.x as f64, rect.y as f64);
-            super::painted_text::show_layout(cr, layout);
-        }
-        layout.set_attributes(None);
-        layout.set_font_description(saved.as_ref());
+        let desc = role_font_description(self, FontRole::Chrome);
+        draw_text_in_description(
+            self, &desc, rect, text, color, bold, italic, underline, scale_x,
+        );
     }
 
     /// Overrides the default (which honours only bold) — paints in the
@@ -3188,7 +3135,9 @@ impl PaintSurface for GtkBackend {
         underline: bool,
     ) {
         let desc = text_font_description(&role_font_description(self, FontRole::Chrome), font);
-        draw_text_in_description(self, &desc, rect, text, color, italic, underline);
+        draw_text_in_description(
+            self, &desc, rect, text, color, false, italic, underline, 1.0,
+        );
     }
 
     /// Overrides the default (which ignores `role`) — this is the
