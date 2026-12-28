@@ -7,6 +7,9 @@
 // fixed-cell-grid truth: a terminal cell is `1.0` wide and `1.0` tall by
 // construction, no overlay scrollbar chrome, no per-row font scaling.
 //
+// Also covers `QuiAppActions.viewport`, the `actions()`-handle mirror of
+// `viewport` a registered handler calls instead.
+//
 // Run against a built addon, e.g.:
 //
 //     npm run build:debug
@@ -26,6 +29,36 @@ test("viewport follows a resize once rendered", () => {
   app.resize(30, 8);
   app.screen();
   assert.deepEqual(app.viewport(), [30, 8, 1]);
+});
+
+test("actions().viewport() reads the viewport from inside a handler", () => {
+  // `app.viewport()` itself needs this app's own `&mut self`, already held
+  // for the whole dispatch that invoked the handler -- calling it here
+  // would throw. `actions().viewport()` is the sanctioned way to read the
+  // same value from inside one.
+  const app = new QuiApp(40, 5);
+  const actions = app.actions();
+  let seen: unknown = null;
+  let error: unknown = null;
+  app.setHandler(() => {
+    try {
+      seen = actions.viewport();
+    } catch (err) {
+      error = err;
+    }
+  });
+  app.pushKeyEvent("a".codePointAt(0));
+  app.step();
+
+  assert.equal(error, null);
+  assert.deepEqual(seen, [40, 5, 1]);
+});
+
+test("actions().viewport() stays current after a resize made from top-level script code", () => {
+  const app = new QuiApp(10, 10);
+  const actions = app.actions();
+  app.resize(30, 8);
+  assert.deepEqual(actions.viewport(), [30, 8, 1]);
 });
 
 test("lineHeight and charWidth are one terminal cell", () => {

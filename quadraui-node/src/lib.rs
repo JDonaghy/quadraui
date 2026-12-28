@@ -389,6 +389,22 @@ type WakeNotify = Arc<Mutex<Option<Arc<WakeNotifyFn>>>>;
 /// `Result<T, ErrorStatus>`.
 type WakeNotifyFn = ThreadsafeFunction<(), (), (), Status, false>;
 
+/// `(width, height, scale)` -- the last value [`QuiApp::driver`]'s own
+/// `Backend::viewport` returned, shared with every [`QuiAppActions`]
+/// handle [`QuiApp::actions`] has ever returned, and read back by
+/// [`QuiAppActions::viewport`]. Exists because `QuiApp::viewport`
+/// (`metrics.rs`) needs this app's own `&mut self`, which a registered
+/// handler/tick callback can't obtain mid-dispatch (the same
+/// `ReentrantCallError` story [`QuiAppActions`]'s own doc tells for
+/// `showOverlay`/`sendNotification`/...) -- `QuiAppActions::viewport`
+/// instead reads this cache, touching no borrow of `QuiApp` at all. Kept
+/// current at construction and every [`QuiApp::resize`] call; not updated
+/// by a live `startTui`/`startNative` session's own terminal/window
+/// resize (an app that needs the live size tracks the `WindowResized`
+/// event itself, same as it already must for every other live-session
+/// metric).
+type ViewportCache = Rc<Cell<(f32, f32, f32)>>;
+
 /// A single [`Backend::waker`] closure, captured once by
 /// [`NodeAppLogic::setup`] and read back exactly once by
 /// [`QuiApp::start_native`]'s `macos` arm -- see
@@ -2845,16 +2861,18 @@ impl QuiShellControl {
 /// of `quadraui-py`'s own `QuiAppActions`, exposing the subset of its
 /// methods [`DeferredAction`]'s own doc names, plus
 /// `showFileOpenDialog`/`showFileSaveDialog`/`showFolderDialog`, which have
-/// no `quadraui-py` counterpart yet. A registered event handler already
+/// no `quadraui-py` counterpart yet, and `viewport` (`metrics.rs`), a read
+/// rather than a queued action. A registered event handler already
 /// holds this `QuiApp`'s one `&mut self` for the whole dispatch that
 /// invoked it, so calling, say, `app.showOverlay("toast", ...)` straight
 /// from inside it raises `ReentrantCallError` -- see
 /// `QuiApp::check_not_dispatching`. Calling the matching method here
-/// instead touches no borrow of `QuiApp` itself: each method below decodes
-/// and validates its arguments immediately (so a malformed descriptor still
-/// raises synchronously, from the handler's own call) and records the
-/// already-decoded action on a queue shared with the owning `QuiApp`,
-/// rather than applying it right away.
+/// instead touches no borrow of `QuiApp` itself: each queueing method below
+/// decodes and validates its arguments immediately (so a malformed
+/// descriptor still raises synchronously, from the handler's own call) and
+/// records the already-decoded action on a queue shared with the owning
+/// `QuiApp`, rather than applying it right away; `viewport` instead reads
+/// a cached value shared the same way, with no queue involved at all.
 ///
 /// Call `QuiApp::actions()` once up front, from top-level script code, and
 /// share the result with whatever closure is registered as the event/tick
@@ -2867,6 +2885,9 @@ pub struct QuiAppActions {
     /// `showFileOpenDialog`/`showFileSaveDialog`/`showFolderDialog`
     /// (`platform.rs`).
     dialogs: Rc<RefCell<VecDeque<DeferredDialog>>>,
+    /// Shares [`QuiApp::viewport_cache`] -- see [`ViewportCache`]'s own
+    /// doc and [`QuiAppActions::viewport`] (`metrics.rs`).
+    viewport_cache: ViewportCache,
 }
 
 #[napi]
@@ -3346,6 +3367,10 @@ pub struct QuiApp {
     /// with every [`QuiAppWaker`] handle [`Self::waker`] has ever returned
     /// -- see [`WakeNotify`]'s own doc.
     wake_notify: WakeNotify,
+    /// This app's own last-known viewport size, shared with every
+    /// [`QuiAppActions`] handle [`Self::actions`] has ever returned --
+    /// see [`ViewportCache`]'s own doc.
+    viewport_cache: ViewportCache,
 }
 
 #[napi]
@@ -3475,6 +3500,7 @@ impl QuiApp {
         let (width, height) = checked_dimensions(width, height)?;
         let driver = TuiDriver::new(host, width, height);
         let current_waker = Arc::new(Mutex::new(driver.backend().waker()));
+        let vp = driver.backend().viewport();
         Ok(QuiApp {
             driver,
             pending_events: VecDeque::new(),
@@ -3484,6 +3510,7 @@ impl QuiApp {
             live_exited: Cell::new(false),
             current_waker,
             wake_notify: Arc::new(Mutex::new(None)),
+            viewport_cache: Rc::new(Cell::new((vp.width, vp.height, vp.scale))),
         })
     }
 
@@ -3524,6 +3551,13 @@ impl QuiApp {
         self.check_not_live()?;
         self.guarded(env, |app| {
             app.driver.resize(width, height);
+            // `TuiDriver::resize` deliberately leaves `Backend::viewport`
+            // itself stale until the next render (see that method's own
+            // doc) -- read back `width`/`height` directly rather than
+            // `app.driver.backend().viewport()`, which would still report
+            // the pre-resize size here.
+            let (_, _, scale) = app.viewport_cache.get();
+            app.viewport_cache.set((width as f32, height as f32, scale));
             Ok(())
         })
     }
@@ -3743,6 +3777,7 @@ impl QuiApp {
         Ok(QuiAppActions {
             queue: Rc::clone(&self.driver.app().logic().deferred_actions),
             dialogs: Rc::clone(&self.driver.app().logic().deferred_dialogs),
+            viewport_cache: Rc::clone(&self.viewport_cache),
         })
     }
 

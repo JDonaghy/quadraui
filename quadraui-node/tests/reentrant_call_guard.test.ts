@@ -60,6 +60,7 @@ const RESTRICTED_METHOD_CALLS: Array<[string, unknown[]]> = [
   ["beginDragOut", [["/tmp/does-not-exist-quadraui-test"], null]],
   ["endPowerSaveBlock", [1]],
   ["applyOnQuit", [1]],
+  ["viewport", []],
 ];
 
 for (const [method, args] of RESTRICTED_METHOD_CALLS) {

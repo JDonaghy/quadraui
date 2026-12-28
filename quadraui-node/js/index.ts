@@ -357,6 +357,7 @@ const REENTRANT_RESTRICTED_METHODS: ReadonlySet<string> = new Set([
   "beginDragOut",
   "endPowerSaveBlock",
   "applyOnQuit",
+  "viewport",
 ]);
 
 /**
