@@ -606,12 +606,8 @@ pub struct WinBackend {
     /// itself has no WinAPI dependency, same rationale as `current_pointer_shape`
     /// — only the `EndDraw` call that would populate it needs a real host.
     last_error: Option<BackendError>,
-    /// Single owner of keyboard focus — see [`crate::focus`]'s module
-    /// doc. Mutated by [`Self::set_focus`] (whole-widget focus changes)
-    /// and by the shared Tab/Shift+Tab intercept in
-    /// [`crate::runtime::preprocess_event`] via
-    /// [`crate::runtime::PreprocessBackend::focus_tree_mut`]; read
-    /// elsewhere via [`Backend::focus_tree`].
+    /// Single owner of keyboard focus ([`crate::focus`]'s module doc) —
+    /// mutated by [`Self::set_focus`]/[`Self::set_focus_visible`] and the Tab/Shift+Tab intercept in [`crate::runtime::preprocess_event`]; read via [`Backend::focus_tree`].
     focus_tree: crate::focus::FocusTree,
     /// Thread-safe inbox for [`crate::UiEvent::User`] payloads — see
     /// [`crate::runtime::UserEventQueue`]'s doc. Not `target_os`-gated: the

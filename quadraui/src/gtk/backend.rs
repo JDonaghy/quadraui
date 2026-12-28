@@ -414,12 +414,8 @@ pub struct GtkBackend {
     /// two `MouseDown`s, not a coin-flip on `DoubleClickDetector`'s
     /// 400ms window. Mirrors `TuiBackend::double_click_folding` exactly.
     double_click_folding: bool,
-    /// Single owner of keyboard focus — see [`crate::focus`]'s module
-    /// doc. Mutated by [`Self::set_focus`] (whole-widget focus changes)
-    /// and by the shared Tab/Shift+Tab intercept in
-    /// [`crate::runtime::preprocess_event`] via
-    /// [`crate::runtime::PreprocessBackend::focus_tree_mut`]; read
-    /// elsewhere via [`Backend::focus_tree`].
+    /// Single owner of keyboard focus ([`crate::focus`]'s module doc) —
+    /// mutated by [`Self::set_focus`]/[`Self::set_focus_visible`] and the Tab/Shift+Tab intercept in [`crate::runtime::preprocess_event`]; read via [`Backend::focus_tree`].
     focus_tree: crate::focus::FocusTree,
     /// Backend-neutral caret-blink phase for `MultiSectionView` aux-row
     /// text inputs (`SectionAux::Input`/`Search`) — see
