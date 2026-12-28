@@ -15,6 +15,9 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+### Added
+
+- `QuiApp.actions()`'s handle gains `viewport()`, mirroring `QuiApp.viewport()` for use from inside a registered handler/tick callback, which can't call `QuiApp.viewport()` directly (it needs this app's own `&mut self`, already held for the whole dispatch) -- `app.viewport()` called from a handler now also raises the same friendly `ReentrantCallError` naming `actions()` every other restricted method already does, instead of napi-rs's own generic native-borrow rejection (#3697).
 
 ## [0.25.0] - 2026-12-26
 ### Added
