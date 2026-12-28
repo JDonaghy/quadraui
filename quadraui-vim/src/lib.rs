@@ -99,6 +99,7 @@ pub mod motion;
 mod operator;
 mod operator_case;
 mod operator_change;
+mod operator_format;
 mod operator_shift_join;
 mod operator_textobj;
 mod register;

@@ -71,7 +71,12 @@ pub(crate) enum Op {
     /// `=` — host-owned reindent; emits `Effect::HostCommand` and makes no
     /// buffer edit of its own (`crate::operator_shift_join`).
     HostIndent,
-    /// `gq`/`gw`/`zf` — real Vim operators this crate doesn't implement.
+    /// `gq` (`keep_cursor: false`) / `gw` (`keep_cursor: true`) — reflow
+    /// to `'textwidth'` (`crate::operator_format`).
+    Format {
+        keep_cursor: bool,
+    },
+    /// `zf` — a real Vim operator this crate doesn't implement.
     /// Parses and discards a motion/text-object argument the same shape
     /// every other operator here does, through the exact same dispatch and
     /// range primitives, but neither edits the buffer nor touches a
@@ -95,6 +100,8 @@ impl Op {
             Op::ShiftLeft => '<',
             Op::ShiftRight => '>',
             Op::HostIndent => '=',
+            Op::Format { keep_cursor: false } => 'q',
+            Op::Format { keep_cursor: true } => 'w',
             // Never actually typed, so `{op}{op-key}`'s doubled-form check
             // (`c == pending.op.key()`) never fires for an operator this
             // crate doesn't otherwise know how to double.
@@ -103,10 +110,14 @@ impl Op {
     }
 
     /// Whether this operator is always linewise regardless of its motion's
-    /// own type (`:h <`) — `<`/`>`/`=`, unlike every other [`Op`], which
+    /// own type (`:h <`, `:h gq`) — `<`/`>`/`=`/`gq`/`gw`, unlike every
+    /// other [`Op`], which
     /// keep their motion's natural charwise/linewise shape.
     pub(crate) fn always_linewise(self) -> bool {
-        matches!(self, Op::ShiftLeft | Op::ShiftRight | Op::HostIndent)
+        matches!(
+            self,
+            Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Format { .. }
+        )
     }
 }
 
@@ -424,7 +435,7 @@ pub(crate) fn apply_charwise<B: TextBuffer, R: RegisterStore>(
         // Parses the same range every other operator here does, but edits
         // nothing — see [`Op::Discard`]'s own doc.
         Op::Discard => Vec::new(),
-        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent => {
+        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Format { .. } => {
             unreachable!("Op::always_linewise redirects to apply_linewise before this match")
         }
     }
@@ -506,6 +517,14 @@ pub(crate) fn apply_linewise<B: TextBuffer, R: RegisterStore>(
             1,
         ),
         Op::HostIndent => crate::operator_shift_join::host_indent(start_line, end_line),
+        Op::Format { keep_cursor } => crate::operator_format::format_lines(
+            engine,
+            buf,
+            ctx,
+            start_line,
+            end_line,
+            keep_cursor,
+        ),
         // See the charwise match's own `Op::Discard` arm above.
         Op::Discard => Vec::new(),
     }

@@ -929,6 +929,14 @@ fn handle_g_key<B: TextBuffer, R: RegisterStore>(
         // `gv` pressed while *already* in Visual mode (`v$vgvd`-style) just
         // reselects the last-recorded span again, same as from Normal.
         Key::Char('v') => return reselect(engine, buf),
+        // `:h v_gq`/`:h v_gw`: reflow every line the selection touches,
+        // whatever its kind.
+        Key::Char(c @ ('q' | 'w')) => {
+            let op = Op::Format {
+                keep_cursor: c == 'w',
+            };
+            return apply_forced_linewise(engine, buf, ctx, reg, op, None);
+        }
         // Unrecognised (`gq`, `gf`, …) — see `crate::engine`'s own
         // `handle_g_key`.
         Key::Char(c) if crate::engine::is_argument_shaped_key(c) => {
@@ -1731,7 +1739,9 @@ pub(crate) fn block_operator<B: TextBuffer, R: RegisterStore>(
         // never produces `Op::Discard` — an unrecognised Visual `g` command
         // swallows one key through `Pending::Swallow` directly, not through
         // this crate's operator grammar.
-        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Discard => unreachable!(),
+        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Format { .. } | Op::Discard => {
+            unreachable!()
+        }
     }
     effects.push(Effect::UndoGroupEnd);
     effects
