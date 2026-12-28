@@ -288,8 +288,7 @@ use quadraui_binding_core::callback_reaction;
 use quadraui_binding_core::hit::drag_roles_by_widget_id;
 use quadraui_binding_core::register_scripted_widget as core_register_scripted_widget;
 use quadraui_binding_core::{
-    apply_deferred_action, apply_pending_layout_dialog_content, apply_pending_popover_content,
-    DeferredAction, DeferredError,
+    apply_deferred_action, apply_pending_layout_dialog_content, DeferredAction, DeferredError,
 };
 // Exactly the three conditions under which `LiveRunner::Gtk`/`Mac`/`Win`
 // below actually constructs a real runner (`not(feature = "gtk")`/
@@ -1034,8 +1033,9 @@ impl NodeAppLogic {
             &self.host.wire_diagnostics,
         );
         drop(ctx_scope);
-        // `App.showDialog`'s own re-walk of its content, queued by the
-        // callback just above (via `QuiAppActions::setLayoutDialogContent`)
+        // `App.showDialog`/`App.showPopover`'s own re-walk of its content,
+        // queued by the callback just above (via
+        // `QuiAppActions::setLayoutDialogContent`/`setPopoverContent`)
         // every render while the dialog stays open, applied here -- not
         // left for `flush_deferred_actions`'s own post-dispatch drain --
         // so the overlay this same frame's `render_overlays` call paints
@@ -1046,20 +1046,7 @@ impl NodeAppLogic {
             &self.engine,
             &self.host,
             &theme,
-            "showDialog",
-        ) {
-            record_error(&self.pending_error, deferred_error_to_napi(err));
-        }
-        // `App.showPopover`'s own re-walk of its content, same reasoning
-        // as `apply_pending_layout_dialog_content` just above, for a
-        // `QuiAppActions::setPopoverContent` call queued by the callback
-        // instead.
-        if let Err(err) = apply_pending_popover_content(
-            &self.deferred_actions,
-            &self.engine,
-            &self.host,
-            &theme,
-            "showPopover",
+            "showDialog/showPopover",
         ) {
             record_error(&self.pending_error, deferred_error_to_napi(err));
         }

@@ -242,7 +242,7 @@ impl QuiAppActions {
     /// counterpart of [`Self::set_layout_dialog_content`], same
     /// `"content"`-key shape, same "applied every render, not just
     /// queued for the next dispatch" contract (via
-    /// `apply_pending_popover_content`); see `App.showPopover`'s own doc.
+    /// `apply_pending_layout_dialog_content`); see `App.showPopover`'s own doc.
     #[napi(js_name = "setPopoverContent")]
     pub fn set_popover_content(&self, content: Unknown) -> Result<()> {
         let value = to_descriptor_value(content)
