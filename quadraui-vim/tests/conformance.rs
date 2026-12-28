@@ -587,17 +587,9 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
         "opt",
         "opt:whichwrap Visual-mode <BS> wraps like Normal-mode h",
     ),
-    // Section, method, comment and `#if` motions (`]]`, `[(`, `]m`, `]*`, `]#`, …).
-    ("word", "word:]]"),
-    ("word", "word:[["),
-    ("word", "word:[("),
-    ("word", "word:[{"),
-    ("word", "word:])"),
-    ("word", "word:]}"),
+    // Section-end and comment/`#if` motions (`][`, `[]`, `]M`, `]*`, `]#`, …).
     ("word", "word:]["),
     ("word", "word:[]"),
-    ("word", "word:]m next method start"),
-    ("word", "word:[m previous method start"),
     ("word", "word:]M next method end"),
     ("word", "word:[M previous method end"),
     ("word", "word:]* comment end"),

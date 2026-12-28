@@ -1497,6 +1497,87 @@ pub(crate) fn find_match<B: TextBuffer + ?Sized>(
     }
 }
 
+/// `])`/`]}` (`backward = false`) or `[(`/`[{` (`backward = true`): the
+/// `count`-th unmatched `open` bracket searching backward, or unmatched
+/// `close` bracket searching forward, from `pos` — unlike [`match_pair`],
+/// the cursor need not be on a bracket itself. Shares [`find_match`]'s
+/// escaped-bracket and smart-quote handling.
+pub fn unmatched_bracket<B: TextBuffer + ?Sized>(
+    buf: &B,
+    pos: Pos,
+    open: char,
+    close: char,
+    count: usize,
+    backward: bool,
+) -> Option<Pos> {
+    let t = Text::new(buf);
+    let mut pos = t.clamp(pos);
+    let (initc, findc) = if backward {
+        (close, open)
+    } else {
+        (open, close)
+    };
+    for _ in 0..count.max(1) {
+        pos = find_match(&t, pos, initc, findc, backward, true, false)?;
+    }
+    Some(pos)
+}
+
+/// `]m` (`forward`) / `[m`: the `count`-th next/previous method start — a
+/// `{` that isn't already open at `pos` (`:h ]m`). A `{` already open when
+/// the scan starts (one whose matching `}` lies ahead of/behind `pos`)
+/// counts as entered rather than as a match, so starting inside a method
+/// body lands on the *next* method's own `{`, not the current one's.
+/// `None` when fewer than `count` remain before the buffer's end.
+pub fn method_start<B: TextBuffer + ?Sized>(
+    buf: &B,
+    pos: Pos,
+    count: usize,
+    forward: bool,
+) -> Option<Pos> {
+    let t = Text::new(buf);
+    let mut cur = t.clamp(pos);
+    let mut remaining = count.max(1);
+    let mut depth: i32 = 0;
+    loop {
+        let step = if forward {
+            t.inc(&mut cur)
+        } else {
+            t.dec(&mut cur)
+        };
+        if step == -1 {
+            return None;
+        }
+        let Some(c) = t.char_at(cur) else { continue };
+        if forward {
+            match c {
+                '{' if depth == 0 => {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return Some(cur);
+                    }
+                    depth += 1;
+                }
+                '{' => depth += 1,
+                '}' if depth > 0 => depth -= 1,
+                _ => {}
+            }
+        } else {
+            match c {
+                '}' => depth += 1,
+                '{' if depth == 0 => {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return Some(cur);
+                    }
+                }
+                '{' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Whether the character at `col` is preceded by an odd number of
 /// backslashes.
 fn escaped_at(line: &[char], col: usize) -> bool {
@@ -1743,6 +1824,64 @@ pub fn paragraph<B: TextBuffer + ?Sized>(
         // landing clamps this back onto the buffer with
         // `operator::clamp_cursor_col`, same as `crate::search`'s own
         // landing positions.
+        t.line_len(curr)
+    } else {
+        0
+    };
+    Some(Pos::new(curr, col))
+}
+
+/// Whether `line` starts a section (`:h [[`): a `{` in the first column, or
+/// the same nroff section macro [`starts_para`] recognises — but not a
+/// blank line, which only bounds a paragraph.
+fn starts_section<B: TextBuffer + ?Sized>(t: &Text<'_, B>, line: usize) -> bool {
+    t.with_line(line, |l| match l.first() {
+        Some('{') => true,
+        Some('.') => in_macro(SECT_MACROS, &l[1..]),
+        _ => false,
+    })
+}
+
+/// `]]` (`forward`) / `[[`: `count` sections forward or backward — the
+/// next/previous line starting with `{` in the first column, or an nroff
+/// section macro (`:h 'sections'`). Runs to the end/start of the buffer
+/// when fewer than `count` sections remain, landing one past the last
+/// line's last character going forward (same end-of-buffer convention as
+/// [`paragraph`]) or on the first line going backward.
+pub fn section<B: TextBuffer + ?Sized>(
+    buf: &B,
+    pos: Pos,
+    count: usize,
+    forward: bool,
+) -> Option<Pos> {
+    let t = Text::new(buf);
+    let last = t.last_line();
+    let mut curr = pos.line.min(last);
+    let mut ran_off_the_end = false;
+    for remaining in (0..count.max(1)).rev() {
+        ran_off_the_end = false;
+        loop {
+            let next = if forward {
+                (curr < last).then_some(curr + 1)
+            } else {
+                curr.checked_sub(1)
+            };
+            match next {
+                Some(n) => curr = n,
+                None => {
+                    if remaining > 0 {
+                        return None;
+                    }
+                    ran_off_the_end = true;
+                    break;
+                }
+            }
+            if starts_section(&t, curr) {
+                break;
+            }
+        }
+    }
+    let col = if forward && ran_off_the_end {
         t.line_len(curr)
     } else {
         0
