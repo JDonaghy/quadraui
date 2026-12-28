@@ -114,3 +114,16 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   view and every selection on the document -- the same `TextBuffer::line_len`
   switch as `View::visible_rows`, and the dominant cost left on a
   multi-megabyte single line once that one was fixed.
+- `View`'s row-plan cache is keyed on which `Document` it was built for,
+  not just that document's revision number and the view's own geometry.
+  Two documents easily share a revision (both freshly opened, or both
+  edited the same number of times), so a cross-document jump that
+  reassigns `View::document` without touching the cache could otherwise
+  read as a hit and hand the new document the previous one's plan.
+- `Document::max_line_chars` is kept current in O(1) through a
+  single-line edit (an ordinary keystroke) instead of being invalidated
+  on every `apply`: a line that grows past the cached max raises it in
+  place; only a line that was at the max and may have shrunk below it
+  forces the next read to rescan. A render path (`EditorWidget::descriptor`)
+  reading this once per frame no longer pays an O(line count) rescan on
+  the very next frame after every edit.

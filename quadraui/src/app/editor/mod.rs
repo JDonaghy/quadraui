@@ -3399,6 +3399,70 @@ mod tests {
         assert_eq!(ed.descriptor(Rect::default()).max_col, 14);
     }
 
+    /// The acceptance case the guard in `quadraui-editor/tests/
+    /// wrap_scaling_guard.rs` can't see on its own: that crate never
+    /// depends on `EditorWidget`, so a regression anywhere between
+    /// `update`/`descriptor` and `Document` -- `descriptor_with_cell_metrics`
+    /// re-deriving `max_col` from `Document::max_line_chars`, in
+    /// particular -- would slip past it. Drives a real keystroke
+    /// (`update`) followed by a real frame (`descriptor`) through the
+    /// widget itself, at 1,000 and 100,000 lines, and fails if the larger
+    /// document costs asymptotically more -- the same bound
+    /// `wrap_scaling_guard.rs` uses, for the same reason (a debug build on
+    /// a loaded CI runner, not a tight release number).
+    #[test]
+    fn insert_then_frame_cost_through_the_widget_does_not_grow_with_document_size() {
+        const SMALL: usize = 1_000;
+        const LARGE: usize = 100_000;
+        const ITERS: usize = 50;
+        const ABSOLUTE_MS_BOUND: f64 = 20.0;
+        const RATIO_BOUND: f64 = 10.0;
+        const MIN_FLOOR_MS: f64 = 0.25;
+
+        fn make_widget(lines: usize) -> EditorWidget {
+            let mut text = String::with_capacity(lines * 24);
+            for i in 0..lines {
+                text.push_str(&format!("line number {i} of some sample text\n"));
+            }
+            let mut ed = EditorWidget::vscode("e", &text).with_line_numbers(false);
+            ed.jump_to(Pos::new(lines / 2, 0));
+            let _ = ed.descriptor(Rect::default()); // warm every cache before timing
+            ed
+        }
+
+        fn ms_per_insert_and_frame(ed: &mut EditorWidget, iters: usize) -> f64 {
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                ed.update(key('x'));
+                std::hint::black_box(ed.descriptor(Rect::default()));
+            }
+            start.elapsed().as_secs_f64() * 1000.0 / iters as f64
+        }
+
+        let mut small = make_widget(SMALL);
+        let mut large = make_widget(LARGE);
+        let small_ms = ms_per_insert_and_frame(&mut small, ITERS);
+        let large_ms = ms_per_insert_and_frame(&mut large, ITERS);
+
+        assert!(
+            small_ms < ABSOLUTE_MS_BOUND,
+            "insert+frame at {SMALL} lines cost {small_ms:.4}ms, over the {ABSOLUTE_MS_BOUND}ms ceiling"
+        );
+        assert!(
+            large_ms < ABSOLUTE_MS_BOUND,
+            "insert+frame at {LARGE} lines cost {large_ms:.4}ms, over the {ABSOLUTE_MS_BOUND}ms \
+             ceiling -- its cost has started growing with the document's line count again"
+        );
+        let bound = (small_ms * RATIO_BOUND).max(MIN_FLOOR_MS);
+        assert!(
+            large_ms <= bound,
+            "insert+frame cost {large_ms:.4}ms at {LARGE} lines but only {small_ms:.4}ms at \
+             {SMALL} -- that's {:.1}x, over the {RATIO_BOUND}x bound: its cost is growing with \
+             the document's line count again",
+            large_ms / small_ms.max(f64::MIN_POSITIVE)
+        );
+    }
+
     #[test]
     fn scroll_to_cursor_follows_a_wrapped_cursor_past_the_viewport_in_visual_rows() {
         // Ten lines that each wrap into two rows: the cursor on buffer

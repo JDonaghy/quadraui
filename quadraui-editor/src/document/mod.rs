@@ -408,12 +408,14 @@ impl Document {
     }
 
     /// The longest line's `char` count — e.g. a host's "how far right can
-    /// this view scroll with wrap off" bound. Cached: recomputed by
-    /// walking every line only the first time it's asked for after an
-    /// edit ([`Self::apply`]/[`Self::undo`]/[`Self::redo`]/
-    /// [`Self::undo_tree_jump_to`] all invalidate it), not on every call
-    /// — a render path reading this once per frame no longer pays
-    /// O(line count) on every unedited frame between keys.
+    /// this view scroll with wrap off" bound. Cached: a single-line edit
+    /// ([`Self::apply`] with [`LineEdit::Single`]) keeps the cache
+    /// current in O(1) instead of invalidating it, so repeatedly typing
+    /// into a document never pays an O(line count) rescan; only a
+    /// shrinking edit on what was the longest line, or anything that
+    /// adds/removes a line or swaps the whole buffer ([`Self::undo`]/
+    /// [`Self::redo`]/[`Self::undo_tree_jump_to`]), forces the next call
+    /// here to walk every line once more.
     pub fn max_line_chars(&self) -> usize {
         if let Some(cached) = self.max_line_chars.get() {
             return cached;
@@ -605,6 +607,15 @@ impl Document {
             }
             other => (other, Vec::new()),
         };
+        // Classified, and — for a `Single` edit — this line's own
+        // pre-edit length read, before the buffer underneath it changes,
+        // so `Self::max_line_chars` can be kept up to date in O(1) below
+        // instead of forcing the next read to rescan every line.
+        let line_edit = LineEdit::for_edit(&edit);
+        let pre_edit_single_line_len = match line_edit {
+            LineEdit::Single { line } => Some(self.buffer.line_len(line)),
+            _ => None,
+        };
         let owner = self.current_owner;
         self.close_foreign_group(owner);
         // Only commit this snapshot into `group_start` once the edit it
@@ -629,12 +640,31 @@ impl Document {
         // of comparing the group's before/after `Snapshot`s, which would
         // otherwise walk the whole buffer on every single key.
         self.group_dirty = true;
-        // The edit may have changed which line is longest (or shortened
-        // the line that used to hold that title) — `Self::max_line_chars`
-        // recomputes lazily from here, not eagerly on every edit.
-        self.max_line_chars.set(None);
+        // The edit may have changed which line is longest. A `Single`
+        // edit only ever touches one line's length, so `max_line_chars`
+        // is kept current in O(1) rather than invalidated wholesale: a
+        // line that grew past the cached max raises it directly; one
+        // that was at the max and may have shrunk below it is the only
+        // case this can't resolve without rescanning, since another line
+        // could now be the true max — that one case invalidates, same as
+        // every `Bulk` edit (added/removed a line, or a whole-snapshot
+        // undo/redo/jump swap) still does unconditionally.
+        match line_edit {
+            LineEdit::Single { line } => {
+                if let Some(cached) = self.max_line_chars.get() {
+                    let new_len = self.buffer.line_len(line);
+                    let old_len = pre_edit_single_line_len.unwrap_or(new_len);
+                    if new_len > cached {
+                        self.max_line_chars.set(Some(new_len));
+                    } else if old_len >= cached {
+                        self.max_line_chars.set(None);
+                    }
+                }
+            }
+            _ => self.max_line_chars.set(None),
+        }
         self.revision += 1;
-        self.last_line_edit.set(LineEdit::for_edit(&edit));
+        self.last_line_edit.set(line_edit);
         self.endings.apply_edit(&edit, &inserted_endings);
         self.marks.notify_edit(&edit);
         #[cfg(feature = "syntax")]
@@ -1101,6 +1131,32 @@ mod tests {
             12,
             "undo must invalidate the cache too, not just a fresh apply"
         );
+    }
+
+    #[test]
+    fn max_line_chars_stays_correct_through_single_line_edits_that_grow_or_shrink_it() {
+        let mut doc = Document::from_text("short\nlongest line\nmid", UndoKind::Linear);
+        assert_eq!(doc.max_line_chars(), 12); // "longest line"
+
+        // Growing a line that isn't the longest leaves the max untouched.
+        doc.apply(Edit::insert(pos(0, 5), "er")).unwrap(); // "shorter"
+        assert_eq!(doc.max_line_chars(), 12);
+
+        // Growing the already-longest line raises the cached max in place.
+        doc.apply(Edit::insert(pos(1, 12), "!!")).unwrap(); // "longest line!!"
+        assert_eq!(doc.max_line_chars(), 14);
+
+        // Shrinking a line that was never the max leaves it unaffected.
+        doc.apply(Edit::delete(Range::new(pos(2, 0), pos(2, 3))))
+            .unwrap(); // "mid" -> ""
+        assert_eq!(doc.max_line_chars(), 14);
+
+        // Shrinking the line that *was* the max forces the next read to
+        // find the new true max, rather than serving the stale value or
+        // the shrunk line's own new (smaller) length.
+        doc.apply(Edit::delete(Range::new(pos(1, 0), pos(1, 14))))
+            .unwrap(); // "longest line!!" -> ""
+        assert_eq!(doc.max_line_chars(), 7); // "shorter"
     }
 
     /// A failed `apply` must leave `group_start` exactly as it found it: if
