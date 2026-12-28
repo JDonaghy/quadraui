@@ -165,6 +165,15 @@ pub struct Document {
     /// this every frame through a `&Document` (not `&mut`) still only
     /// pays the O(line count) scan once per edit, not once per frame.
     max_line_chars: Cell<Option<usize>>,
+    /// Bumped by one every time the buffer's content actually changes:
+    /// a successful [`Self::apply`], and a [`Self::restore`] that lands
+    /// [`Self::undo`]/[`Self::redo`]/`undo_tree_jump_to` on a different
+    /// state. A caller that needs to know "did this document's content
+    /// change" without walking the buffer — [`Self::pending_edits`] alone
+    /// can't answer that for undo/redo, which restore a whole snapshot
+    /// rather than replaying edits — compares this before and after
+    /// instead of diffing [`Self::text`] by content. See [`Self::revision`].
+    revision: u64,
 }
 
 /// [`Document::pending_edits`]'s cap, applied only to a document with no
@@ -230,6 +239,7 @@ impl Document {
             has_editor: false,
             cursor_state: None,
             max_line_chars: Cell::new(None),
+            revision: 0,
         }
     }
 
@@ -383,6 +393,15 @@ impl Document {
         self.buffer.text()
     }
 
+    /// Bumped by one every time this document's content actually
+    /// changes — see the field's own doc. A caller that just wants to
+    /// know whether anything changed across a call compares this before
+    /// and after, in O(1), instead of comparing [`Self::text`] by
+    /// content.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// The document's full text with every line's own terminator restored
     /// (no BOM — that is [`Self::to_bytes`]'s concern).
     pub fn to_text_with_endings(&self) -> String {
@@ -501,6 +520,7 @@ impl Document {
         self.marks = snapshot.marks;
         self.cursor_state = snapshot.cursors;
         self.max_line_chars.set(None);
+        self.revision += 1;
         #[cfg(feature = "syntax")]
         if let Some(syntax) = &mut self.syntax {
             syntax.reparse(&self.buffer.text());
@@ -565,6 +585,7 @@ impl Document {
         // the line that used to hold that title) — `Self::max_line_chars`
         // recomputes lazily from here, not eagerly on every edit.
         self.max_line_chars.set(None);
+        self.revision += 1;
         self.endings.apply_edit(&edit, &inserted_endings);
         self.marks.notify_edit(&edit);
         #[cfg(feature = "syntax")]
@@ -809,6 +830,30 @@ mod tests {
         assert!(!doc.undo());
         assert!(doc.redo());
         assert_eq!(doc.text(), "hello world");
+    }
+
+    #[test]
+    fn revision_bumps_on_every_content_change_including_undo_and_redo() {
+        let mut doc = Document::from_text("hello", UndoKind::Linear);
+        let after_load = doc.revision();
+        doc.apply(Edit::insert(pos(0, 5), " world")).unwrap();
+        let after_apply = doc.revision();
+        assert_ne!(
+            after_apply, after_load,
+            "a successful apply bumps the revision"
+        );
+        assert!(doc.undo());
+        let after_undo = doc.revision();
+        assert_ne!(
+            after_undo, after_apply,
+            "undo restores a different snapshot, not a replayed edit, but still bumps the revision"
+        );
+        assert!(doc.redo());
+        let after_redo = doc.revision();
+        assert_ne!(
+            after_redo, after_undo,
+            "redo restores a different snapshot too"
+        );
     }
 
     #[test]

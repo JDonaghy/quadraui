@@ -7681,6 +7681,36 @@ fn chat_apply(
         .map_err(|err| InvalidDescriptorError::new_err(format!("chat_apply: {err}")))
 }
 
+/// Renders `markdown` into a `StyledText` dict --
+/// [`quadraui_binding_core::markdown_to_styled`]. Headings, bold/italic,
+/// inline code, bullet/numbered lists and fenced code blocks all keep their
+/// formatting; the result is exactly the shape `Chat.push_turn`/
+/// `ChatModel.push_turn` accept as a turn's `text`, so an app can show a
+/// markdown-formatted AI reply in a chat transcript without losing its
+/// formatting. `theme` is an optional `Theme` dict (the same shape
+/// `app.theme()` returns); omitted, it renders against the library's
+/// default theme. A module-level function: it needs no live `QuiApp`.
+#[pyfunction]
+#[pyo3(signature = (markdown, theme=None))]
+fn markdown_to_styled(
+    py: Python<'_>,
+    markdown: &str,
+    theme: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let theme = theme
+        .map(|value| {
+            pythonize::depythonize(value).map_err(|err| {
+                InvalidDescriptorError::new_err(format!("markdown_to_styled: theme: {err}"))
+            })
+        })
+        .transpose()?;
+    let styled = quadraui_binding_core::markdown_to_styled(markdown, theme)
+        .map_err(|err| InvalidDescriptorError::new_err(format!("markdown_to_styled: {err}")))?;
+    pythonize::pythonize(py, &styled)
+        .map(Bound::unbind)
+        .map_err(|err| InvalidDescriptorError::new_err(format!("markdown_to_styled: {err}")))
+}
+
 /// Sets the app identifier scoping [`app_path`]'s app-scoped kinds --
 /// [`quadraui_binding_core::set_app_identifier`]. A module-level function:
 /// the identifier is process-global, not per-`QuiApp`.
@@ -7755,6 +7785,7 @@ fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(icon_for_path, m)?)?;
     m.add_function(wrap_pyfunction!(thumbnail_for_path, m)?)?;
     m.add_function(wrap_pyfunction!(chat_apply, m)?)?;
+    m.add_function(wrap_pyfunction!(markdown_to_styled, m)?)?;
     m.add_function(wrap_pyfunction!(set_app_identifier, m)?)?;
     m.add_function(wrap_pyfunction!(install_crash_handler, m)?)?;
     m.add_function(wrap_pyfunction!(describe_key_binding, m)?)?;

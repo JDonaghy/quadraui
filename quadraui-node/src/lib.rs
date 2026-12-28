@@ -1715,6 +1715,34 @@ pub fn chat_apply(env: Env, chat: Unknown<'_>, event: Unknown<'_>) -> Result<Unk
     encode_via_json(env, "chatApply", &applied)
 }
 
+/// Renders `markdown` into a `StyledText` object --
+/// [`quadraui_binding_core::markdown_to_styled`]. Headings, bold/italic,
+/// inline code, bullet/numbered lists and fenced code blocks all keep their
+/// formatting; the result is exactly the shape `Chat`'s own `text` field
+/// (`quadraui-node/js/app/nodes.ts`'s `ChatModel.pushTurn`) accepts for a
+/// turn, so an app can show a markdown-formatted AI reply in a chat
+/// transcript without losing its formatting. `theme` is an optional
+/// `Theme` object (the same shape `QuiApp::theme` returns); omitted, it
+/// renders against the library's default theme. A module-level function:
+/// it needs no live [`QuiApp`].
+#[cfg_attr(test, allow(dead_code))]
+#[napi(js_name = "markdownToStyled")]
+pub fn markdown_to_styled(
+    env: Env,
+    markdown: String,
+    theme: Option<Unknown<'_>>,
+) -> Result<Unknown<'static>> {
+    let theme = theme
+        .map(|value| {
+            to_descriptor_value(value)
+                .map_err(|err| invalid_descriptor_error(format!("markdownToStyled: theme: {err}")))
+        })
+        .transpose()?;
+    let styled = quadraui_binding_core::markdown_to_styled(&markdown, theme)
+        .map_err(|err| invalid_descriptor_error(format!("markdownToStyled: {err}")))?;
+    encode_via_json(env, "markdownToStyled", &styled)
+}
+
 /// Wraps `measure`/`paint`/`onEvent`/`a11y` (plain JS functions -- see
 /// `quadraui-node/js/app/widget.ts`'s `defineWidget`) in a fresh
 /// [`NodeScriptWidget`]/[`ScriptedPrimitive`] and registers it against

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use quadraui_text::{Effect, Key, Modifiers, Pos, Selection, Selections, TextBuffer};
+use quadraui_text::{Edit, Effect, Key, Modifiers, Pos, Selection, Selections, TextBuffer};
 
 use super::{DocumentId, View, ViewId};
 use crate::document::marks::shift_pos_for_edit;
@@ -29,7 +29,31 @@ pub struct Editor {
     local_clipboard: Option<(String, bool)>,
     next_document: u64,
     next_view: u64,
+    /// Every [`Edit`] [`Self::finish_edit`] has drained from some
+    /// document's own [`Document::take_pending_edits`] since
+    /// [`Self::take_last_edits`] was last called, across every document
+    /// and view this [`Editor`] owns, in the order they were made. A host
+    /// with no per-key view of its own to resync (`quadraui::app::EditorWidget`,
+    /// wrapping exactly one view) drains this after every
+    /// [`Self::handle_key`]/[`Self::edit_document`] call to report the
+    /// edits it just made without re-deriving them from a before/after
+    /// text diff. Capped at [`MAX_LAST_EDITS`] so a caller that never
+    /// drains this (most direct users of this type, which have no use
+    /// for it at all) doesn't grow it for the session's whole lifetime.
+    last_edits: Vec<Edit>,
+    /// Whether [`Self::finish_edit`] has dropped an un-drained edit off
+    /// [`Self::last_edits`]'s front since [`Self::take_last_edits_overflowed`]
+    /// was last called — see [`Self::take_last_edits_overflowed`]'s own
+    /// doc for why a caller replaying [`Self::last_edits`] needs this.
+    last_edits_overflowed: bool,
 }
+
+/// [`Editor::last_edits`]'s cap: once it holds this many un-drained
+/// edits, [`Editor::finish_edit`] drops the oldest rather than growing it
+/// further — the same "nobody is relying on exact precision here, only a
+/// recent caller is" tradeoff [`Document::pending_edits`]'s own cap makes
+/// for a document nobody ever drains.
+const MAX_LAST_EDITS: usize = 4096;
 
 impl Editor {
     pub fn new() -> Self {
@@ -164,8 +188,32 @@ impl Editor {
                     }
                 }
             }
+            self.last_edits.extend(edits);
+            if self.last_edits.len() > MAX_LAST_EDITS {
+                let overflow = self.last_edits.len() - MAX_LAST_EDITS;
+                self.last_edits.drain(0..overflow);
+                self.last_edits_overflowed = true;
+            }
         }
         self.clamp_views_to_document(document);
+    }
+
+    /// Drains [`Self::last_edits`] — see that field's own doc.
+    pub fn take_last_edits(&mut self) -> Vec<Edit> {
+        std::mem::take(&mut self.last_edits)
+    }
+
+    /// Drains whether [`Self::last_edits`] has silently dropped an edit
+    /// off its front since this was last called — `true` means the
+    /// [`Vec<Edit>`](Edit) [`Self::take_last_edits`] returns (or already
+    /// returned, if a caller drains both every call) is missing at least
+    /// one of this key's own edits, made before the ones it does carry.
+    /// A caller applying [`Self::last_edits`] incrementally to its own
+    /// mirror of the document must treat `true` as "the mirror is now
+    /// wrong — re-fetch the whole document instead", the same recovery
+    /// an undo/redo's always-empty `edits` already requires of it.
+    pub fn take_last_edits_overflowed(&mut self) -> bool {
+        std::mem::take(&mut self.last_edits_overflowed)
     }
 
     /// [`Self::finish_edit`] resolved from `view` rather than a
@@ -815,7 +863,7 @@ fn document_id_string(id: DocumentId) -> String {
 mod tests {
     use super::*;
     use crate::keymap::{VimHostContext, VimKeymap, VsCodeHostContext, VsCodeKeymap};
-    use quadraui_text::{Edit, NamedKey, Range, Selection};
+    use quadraui_text::{NamedKey, Range, Selection};
 
     struct NullHost;
     impl EditorHost for NullHost {}
@@ -2033,5 +2081,57 @@ mod tests {
         );
         assert!(editor.document_mut(doc).unwrap().undo());
         assert_eq!(editor.document(doc).unwrap().text(), "");
+    }
+
+    /// [`Editor::take_last_edits`] reports every edit a key actually made
+    /// even though [`Editor::finish_edit`] has already drained the
+    /// document's own [`Document::take_pending_edits`] to re-map every
+    /// other view — a host with no view of its own to resync (this is
+    /// what `quadraui::app::EditorWidget` needs) would otherwise see an
+    /// empty queue by the time a key's `handle_key` call returns.
+    #[test]
+    fn take_last_edits_reports_what_finish_edit_already_drained() {
+        let (mut editor, _doc, view) = vscode_editor("");
+        type_text(&mut editor, view, "ab");
+        let edits = editor.take_last_edits();
+        assert_eq!(edits.len(), 2, "one insert per typed character");
+        assert_eq!(edits[0], Edit::insert(Pos::new(0, 0), "a"));
+        assert_eq!(edits[1], Edit::insert(Pos::new(0, 1), "b"));
+
+        // Draining again reports nothing more until the next key.
+        assert!(editor.take_last_edits().is_empty());
+        type_text(&mut editor, view, "c");
+        assert_eq!(
+            editor.take_last_edits(),
+            vec![Edit::insert(Pos::new(0, 2), "c")]
+        );
+    }
+
+    /// Once [`Editor::last_edits`] has dropped an un-drained edit off its
+    /// front (more than [`MAX_LAST_EDITS`] piled up between two
+    /// [`Editor::take_last_edits`] calls), [`Editor::take_last_edits_overflowed`]
+    /// must report `true` so a caller replaying edits incrementally knows
+    /// its mirror of the document is now wrong rather than silently
+    /// missing the oldest of them.
+    #[test]
+    fn take_last_edits_overflowed_reports_a_dropped_edit() {
+        let (mut editor, _doc, view) = vscode_editor("");
+        assert!(
+            !editor.take_last_edits_overflowed(),
+            "nothing has happened yet"
+        );
+
+        // One char per edit: typing `MAX_LAST_EDITS + 1` characters with no
+        // drain in between overflows the buffer by exactly one.
+        let text: String = "x".repeat(MAX_LAST_EDITS + 1);
+        type_text(&mut editor, view, &text);
+
+        assert!(
+            editor.take_last_edits_overflowed(),
+            "more edits piled up than MAX_LAST_EDITS without a drain"
+        );
+        // Draining the flag resets it until the next overflow.
+        assert!(!editor.take_last_edits_overflowed());
+        assert_eq!(editor.take_last_edits().len(), MAX_LAST_EDITS);
     }
 }

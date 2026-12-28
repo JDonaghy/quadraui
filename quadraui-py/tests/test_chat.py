@@ -5,6 +5,7 @@ render path."""
 
 import pytest
 
+from quadraui import QuiApp, markdown_to_styled
 from quadraui.app import App, Chat, ChatModel, Column, Text
 from quadraui.testing import harness
 
@@ -133,3 +134,54 @@ def test_clear_input_empties_the_composer():
     model.clear_input()
     assert model.input_text == ""
     assert tuple(model.fields["input_cursor"]) == (0, 0)
+
+
+def test_markdown_to_styled_covers_headings_emphasis_code_lists_and_fences():
+    # `markdown_to_styled` reuses the library's own `render_markdown_to_styled`
+    # adapter (the same one `Chat::push_turn_markdown` uses on the Rust side),
+    # not a second parser -- so every construct its module doc table lists
+    # keeps its formatting as a `StyledText` span.
+    styled = markdown_to_styled(
+        "# Title\n**bold** and *italic* and `code`\n- item\n```\nfn f() {}\n```"
+    )
+    spans = styled["spans"]
+
+    assert any(s["bold"] and s["text"] == "Title" for s in spans), spans
+    assert any(s["bold"] and s["text"] == "bold" for s in spans), spans
+    assert any(s["italic"] and s["text"] == "italic" for s in spans), spans
+    assert any(s["text"] == "code" and s["fg"] is not None for s in spans), spans
+    assert any("\u2022" in s["text"] for s in spans), spans
+    assert any("fn f() {}" in s["text"] for s in spans), spans
+    # Lines are joined with a literal "\n" separator span, the same
+    # assembly `Chat::push_turn_markdown` performs.
+    assert any(s["text"] == "\n" for s in spans), spans
+    # No raw markdown syntax leaks through unconsumed.
+    joined = "".join(s["text"] for s in spans)
+    assert "# Title" not in joined
+    assert "**bold**" not in joined
+    assert "```" not in joined
+
+
+def test_markdown_to_styled_result_feeds_push_turn_and_renders():
+    model = ChatModel()
+    model.push_turn("Assistant", markdown_to_styled("# Title\n- one\n- two"))
+    app = App(70, 20, view=lambda: Chat(model, id="ai"))
+    ui = harness(app)
+    ui.assert_text("Title", "one", "two")
+
+
+def test_markdown_to_styled_honours_an_explicit_theme():
+    # `theme` takes a whole `Theme` object -- the same shape `QuiApp.theme()`
+    # returns -- not a partial override.
+    custom_theme = dict(QuiApp(10, 5).theme())
+    custom_theme["accent_fg"] = {"r": 1, "g": 2, "b": 3, "a": 255}
+
+    default_code = markdown_to_styled("`code`")["spans"][0]
+    custom_code = markdown_to_styled("`code`", theme=custom_theme)["spans"][0]
+    assert default_code["fg"] != custom_code["fg"]
+    assert custom_code["fg"] == {"r": 1, "g": 2, "b": 3, "a": 255}
+
+
+def test_markdown_to_styled_rejects_a_malformed_theme():
+    with pytest.raises(Exception, match="theme"):
+        markdown_to_styled("text", theme={"accent_fg": "not-a-color"})

@@ -1224,17 +1224,11 @@ test("showDialog content repaints live as app state changes", () => {
   assert.ok(!app.screenContains("Name is required"));
 });
 
-test("confirm opened over showDialog resolves and closeDialog is a no-op", async () => {
-  // `confirm` opened while a `showDialog` dialog is still open closes
-  // that layout dialog on the engine side already (see
-  // `InteractionEngine::open_message_dialog`'s own doc); `App` must
-  // track that so a later `closeDialog()` call no-ops instead of
-  // silently stealing the confirm's own pending resolve -- and so the
-  // confirm's promise still settles.
-  const closed: string[] = [];
+function confirmOverForm(closed: string[]): { app: any; pending: Promise<string> } {
   const app = new App(40, 20, { view: () => TextDisplay([], { id: "t:text" }) });
   app.showDialog(Form([TextInputField("Name", "", { id: "f:name" })]), {
     title: "New Connection",
+    buttons: [{ id: "close", label: "Close", is_cancel: true }],
     onClose: (id: string) => closed.push(id),
   });
   app.step();
@@ -1246,18 +1240,42 @@ test("confirm opened over showDialog resolves and closeDialog is a no-op", async
     { id: "cancel", label: "Cancel", is_cancel: true },
   ]);
   app.step();
-  assert.ok(app.screenContains("Save"));
+  assert.ok(app.screenContains("Discard"));
+  return { app, pending };
+}
 
-  // The open dialog is now the confirm, not the showDialog content --
-  // closeDialog() must no-op rather than clear the confirm's own pending
-  // resolve.
-  app.closeDialog();
-  assert.deepEqual(closed, []);
-  assert.ok(app.screenContains("Save"));
+test("confirm stacks over showDialog and answering it returns to the dialog", async () => {
+  const closed: string[] = [];
+  const { app, pending } = confirmOverForm(closed);
+  assert.ok(!app.screenContains("New Connection"));
 
   clickText(app, "Discard");
   assert.equal(await pending, "discard");
   assert.deepEqual(closed, []);
+  app.step();
+  assert.ok(app.screenContains("New Connection"));
+  assert.ok(!app.screenContains("Discard"));
+
+  // The dialog beneath is live again: its own button still reports.
+  clickText(app, "Close");
+  app.step();
+  assert.deepEqual(closed, ["close"]);
+  assert.ok(!app.screenContains("New Connection"));
+});
+
+test("closeDialog under a stacked confirm closes only the dialog", async () => {
+  const closed: string[] = [];
+  const { app, pending } = confirmOverForm(closed);
+
+  app.closeDialog();
+  app.step();
+  assert.ok(app.screenContains("Discard"));
+
+  clickText(app, "Discard");
+  assert.equal(await pending, "discard");
+  app.step();
+  assert.deepEqual(closed, []);
+  assert.ok(!app.screenContains("New Connection"));
 });
 
 test("an unmatched event falls through to onEvent", () => {

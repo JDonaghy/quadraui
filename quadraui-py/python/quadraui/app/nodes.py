@@ -2037,6 +2037,7 @@ def TreeTable(
     scroll_offset: Optional[int] = None,
     min_total_width: Optional[float] = None,
     h_scroll: Optional[float] = None,
+    cell_padding_x: Optional[float] = None,
     on_toggle_expand: Optional[Callable[[str, bool], None]] = None,
     on_children_requested: Optional[Callable[[str], None]] = None,
     on_select: Optional[Callable[[str], None]] = None,
@@ -2130,8 +2131,11 @@ def TreeTable(
     from app state; once sent it latches as controlled for this widget id,
     so a remount keeps its place by passing the last value `on_scroll`
     reported.
-    `min_total_width`/`h_scroll` are the same fields `Table` takes,
-    forwarded to the flattened table.
+    `min_total_width`/`h_scroll`/`cell_padding_x` are the same fields
+    `Table` takes, forwarded to the flattened table: `cell_padding_x` is
+    the horizontal padding inside every header and body cell (pixels, or
+    whole cells on a terminal), on both sides of the content, so a
+    right-aligned column keeps a gap before the next column's text.
 
     `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
     `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
@@ -2175,6 +2179,8 @@ def TreeTable(
             payload["min_total_width"] = min_total_width
         if h_scroll is not None:
             payload["h_scroll"] = h_scroll
+        if cell_padding_x is not None:
+            payload["cell_padding_x"] = cell_padding_x
         wire: Dict[str, Any] = {"id": node_id, "tree_table_controller": payload}
         _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
         return wire

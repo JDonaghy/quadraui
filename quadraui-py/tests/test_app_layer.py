@@ -1197,16 +1197,7 @@ def test_show_dialog_content_repaints_live_as_app_state_changes():
     assert not app.screen_contains("Name is required")
 
 
-def test_confirm_opened_over_show_dialog_resolves_and_close_dialog_is_a_noop():
-    """`confirm` opened while a `show_dialog` dialog is still open closes
-    that layout dialog on the engine side already (see
-    `InteractionEngine::open_message_dialog`'s own doc); `App` must track
-    that so a later `close_dialog()` call no-ops instead of silently
-    stealing the confirm's own pending resolve -- and so the confirm's
-    `on_resolve` still fires."""
-    resolved = []
-    closed = []
-
+def _confirm_over_form(resolved, closed):
     def view():
         return TextDisplay([], id="t:text")
 
@@ -1214,6 +1205,7 @@ def test_confirm_opened_over_show_dialog_resolves_and_close_dialog_is_a_noop():
     app.show_dialog(
         Form([TextInputField("", id="f:name", label="Name")]),
         title="New Connection",
+        buttons=[{"id": "close", "label": "Close", "is_cancel": True}],
         on_close=closed.append,
     )
     app.step()
@@ -1221,19 +1213,45 @@ def test_confirm_opened_over_show_dialog_resolves_and_close_dialog_is_a_noop():
 
     app.confirm("Unsaved changes", "Do you want to save?", _confirm_buttons(), on_resolve=resolved.append)
     app.step()
-    assert app.screen_contains("Save")
+    assert app.screen_contains("Discard")
+    return app
 
-    # The open dialog is now the confirm, not the show_dialog content --
-    # close_dialog() must no-op rather than clear the confirm's own
-    # pending resolve.
-    app.close_dialog()
-    assert closed == []
-    assert resolved == []
-    assert app.screen_contains("Save")
+
+def test_confirm_stacks_over_show_dialog_and_answering_it_returns_to_the_dialog():
+    resolved = []
+    closed = []
+    app = _confirm_over_form(resolved, closed)
+    assert not app.screen_contains("New Connection")
 
     _click_text(app, "Discard")
+    app.step()
     assert resolved == ["discard"]
     assert closed == []
+    assert app.screen_contains("New Connection")
+    assert not app.screen_contains("Discard")
+
+    # The dialog beneath is live again: its own button still reports.
+    _click_text(app, "Close")
+    app.step()
+    assert closed == ["close"]
+    assert resolved == ["discard"]
+    assert not app.screen_contains("New Connection")
+
+
+def test_close_dialog_under_a_stacked_confirm_closes_only_the_dialog():
+    resolved = []
+    closed = []
+    app = _confirm_over_form(resolved, closed)
+
+    app.close_dialog()
+    app.step()
+    assert app.screen_contains("Discard")
+
+    _click_text(app, "Discard")
+    app.step()
+    assert resolved == ["discard"]
+    assert closed == []
+    assert not app.screen_contains("New Connection")
 
 
 # --- components -----------------------------------------------------------
