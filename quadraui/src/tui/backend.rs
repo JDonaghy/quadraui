@@ -2622,6 +2622,10 @@ impl Backend for TuiBackend {
         self.focus_tree.set_focus(id.map(|id| (id, None)))
     }
 
+    fn set_focus_visible(&mut self, visible: bool) {
+        self.focus_tree.set_focus_visible(visible);
+    }
+
     fn draw_focus_ring(&mut self, rect: QRect) {
         let theme = self.current_theme;
         let Some(frame) = self.current_frame_mut() else {
@@ -3018,6 +3022,9 @@ mod tests {
         }
         fn set_focus(&mut self, id: Option<WidgetId>) -> bool {
             self.focus_tree.set_focus(id.map(|id| (id, None)))
+        }
+        fn set_focus_visible(&mut self, visible: bool) {
+            self.focus_tree.set_focus_visible(visible);
         }
         fn draw_focus_ring(&mut self, _r: QRect) {}
         fn services(&self) -> &dyn PlatformServices {

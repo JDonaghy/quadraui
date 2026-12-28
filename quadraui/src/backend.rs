@@ -1981,6 +1981,19 @@ pub trait Backend: sealed::Sealed {
     /// silently leave focus unchanged.
     fn set_focus(&mut self, id: Option<WidgetId>) -> bool;
 
+    /// Force the focus-ring-visible flag directly
+    /// ([`FocusTree::set_focus_visible`]), independent of how focus last
+    /// moved — a host outside this crate holds only `&mut dyn Backend`, so
+    /// [`Self::set_focus`] (always ring-hiding, the click convention) is
+    /// its only way to move focus; a host that moves focus by keyboard
+    /// instead (Tab/Shift-Tab stepping out of a widget's own per-child
+    /// stops, say) calls this right after to show the ring again, the same
+    /// way [`FocusTree::set_focus`]'s own doc tells an in-crate caller to.
+    ///
+    /// No default, matching [`Self::set_focus`]: every backend owns the
+    /// one `FocusTree` this delegates to.
+    fn set_focus_visible(&mut self, visible: bool);
+
     /// Paint the focus-ring convention around `rect` — a themed,
     /// border-only stroke (`Theme::accent_fg`) with no fill, so the
     /// focused widget's own content keeps showing through underneath.
