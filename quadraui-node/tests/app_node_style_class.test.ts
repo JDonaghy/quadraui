@@ -12,7 +12,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { App, Button, Column, Row, Text } = require("@quadraui/node/app");
+const { App, Button, Column, Row, Text, Tree } = require("@quadraui/node/app");
 const { harness } = require("@quadraui/node/testing");
 
 test("Button's built wire record carries the style key", () => {
@@ -52,6 +52,24 @@ test("Button given height (the insetLeaf path) still carries style/class on the 
   assert.ok("column" in wire, "height wraps the button leaf in an outer column");
   assert.deepEqual(wire.style, { accent_bg: "#e8e8e8" });
   assert.equal(wire.class, "subtle");
+});
+
+test("Tree keeps style as its own chrome and takes the override as styleOverride", () => {
+  const chrome = { indent: 4, show_chevrons: true, chevron_expanded: "-", chevron_collapsed: "+" };
+  const rows = [{ path: [0], indent: 0, text: { spans: [{ text: "root" }] }, is_expanded: false }];
+  const build = (options: Record<string, unknown>) => {
+    const app = new App(20, 3, { view: () => Tree(rows, { id: "t", style: chrome, ...options }) });
+    return app._render() as Record<string, any>;
+  };
+
+  const plain = build({});
+  assert.deepEqual(plain.tree.style, chrome);
+  assert.ok(!("style" in plain), "a TreeStyle must not reach the node's style override key");
+
+  const styled = build({ styleOverride: { fg: "#e8e8e8" }, class: "subtle" });
+  assert.deepEqual(styled.tree.style, chrome);
+  assert.deepEqual(styled.style, { fg: "#e8e8e8" });
+  assert.equal(styled.class, "subtle");
 });
 
 test("render: a Button's inline style wins over the theme's own fill", () => {

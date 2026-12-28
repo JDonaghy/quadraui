@@ -238,7 +238,9 @@ export interface LayoutOptions {
    * apply as the cell's fg/bg/border; a font key only takes effect on a
    * backend whose painter reads fonts at all (GTK/macOS/Win) -- a TUI
    * cell has no font slot, so `font_family`/`font_size`/`font_weight`
-   * are accepted but silently have no visible effect there.
+   * are accepted but silently have no visible effect there. `Tree` is the
+   * one node that takes this as `styleOverride` -- its `style` is the
+   * tree's own chrome (`TreeStyle`).
    */
   style?: StyleValue;
   /**
@@ -748,12 +750,19 @@ export function _setCurrentMenuViews(views: Record<string, Record<string, unknow
   currentMenuViews = views;
 }
 
-export interface TreeOptions extends LayoutOptions {
+export interface TreeOptions extends Omit<LayoutOptions, "style"> {
   id?: string;
   selectionMode?: SelectionMode;
   selectedPath?: TreePath;
   hasFocus?: boolean;
+  /**
+   * The tree's own chrome (`TreeView.style`: indent, chevrons, border) --
+   * not the theme-token override every other node's `style` is. That one
+   * is `styleOverride` here.
+   */
   style?: TreeStyle;
+  /** {@link LayoutOptions.style} for a tree: the wire's `"style"` sibling key, under a name of its own because `style` is the tree's chrome. */
+  styleOverride?: StyleValue;
   /**
    * The first visible row -- the same uncontrolled-unless-pinned shape as
    * `selectedPath`, but for scroll position: a mouse wheel notch, a
@@ -813,6 +822,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     selectedPath,
     hasFocus = false,
     style,
+    styleOverride,
     scrollOffset,
     scrollPx,
     window,
@@ -851,7 +861,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     on_scroll: onScroll as AnyCallback | undefined,
     on_rows_requested: onRowsRequested as AnyCallback | undefined,
   });
-  return sized({ kind: "tree", id, callbacks, children: {}, build }, options);
+  return sized({ kind: "tree", id, callbacks, children: {}, build }, { ...options, style: styleOverride });
 }
 
 /**
