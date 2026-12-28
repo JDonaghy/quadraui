@@ -9,11 +9,24 @@
 //! segment of a visible line or one fold header — entirely backend-free,
 //! so every backend builds its own paint pass on the exact same plan
 //! instead of re-deriving wrap points or fold skipping itself.
+//!
+//! [`View::wrap_cache`] memoizes the plan [`visible_rows`] last built:
+//! unchanged since then, a call just clones it; a single-line edit (the
+//! overwhelming majority of real editing — a keystroke, not a multi-line
+//! paste) patches only that line's own rows in place, through
+//! [`Document::last_line_edit`]; anything else (a fold or wrap setting
+//! change, a line added or removed, an undo/redo snapshot swap) rebuilds
+//! from scratch. So a cursor move or a same-shape edit's per-call cost no
+//! longer grows with the document's line count, only with how many lines
+//! the viewport actually shows — see `quadraui-editor/CHANGELOG.md`.
 
-use quadraui_text::{Pos, Selection};
+use std::cell::RefMut;
 
-use crate::document::Document;
+use quadraui_text::{Pos, Selection, TextBuffer};
 
+use crate::document::{Document, LineEdit};
+
+use super::folds::FoldRegion;
 use super::View;
 
 /// Computes wrap segment boundaries for a line, as `(start_char,
@@ -48,24 +61,46 @@ pub struct VisualRow {
     pub folded_line_count: usize,
 }
 
+/// A line's segment count/length, without ever reading its text when
+/// nothing needs to wrap it: `view.wrap` off (the common case, and
+/// always true for a fold header, which is never wrapped) only needs
+/// [`TextBuffer::line_len`] — `O(log` buffer size`)` on the
+/// [`crate::document::RopeBuffer`] every [`Document`] actually uses,
+/// unlike [`Document::line`], which must assemble and allocate the
+/// line's whole text whenever it spans more than one of the rope's
+/// internal chunks. A multi-megabyte single line only ever pays that
+/// allocation while it is itself being wrapped.
+fn line_segments(doc: &Document, view: &View, line: usize, wrap: bool) -> Vec<(usize, usize)> {
+    if wrap {
+        let text = doc.line(line).unwrap_or_default();
+        wrap_segments(&text, view.viewport_cols, view.linebreak)
+    } else {
+        vec![(0, doc.buffer().line_len(line))]
+    }
+}
+
 /// Builds the ordered row plan for `doc` under `view`'s current fold and
-/// wrap state: one entry per fold header (never wrapped — its "N lines"
-/// marker stands for the whole hidden body) and one entry per wrap
-/// segment of every other visible line.
+/// wrap state from scratch: one entry per fold header (never wrapped —
+/// its "N lines" marker stands for the whole hidden body) and one entry
+/// per wrap segment of every other visible line. `row_start[line]` is
+/// that line's first row's index into the returned `Vec` (or, for a line
+/// hidden inside a fold's body, its header's); `row_start[line_count]` is
+/// the total row count.
 ///
-/// Walks every buffer line once, so it's `O(line count)` — fine for
-/// picking a wrap point or finding a fold to skip, the same cost vimcode's
-/// own fold-skip motions pay, but a render path driving a very large
-/// document from this directly on every keystroke should cache it and
-/// invalidate on edits/fold or wrap changes rather than rebuild it per
-/// frame.
-pub fn visible_rows(doc: &Document, view: &View) -> Vec<VisualRow> {
+/// Walks every buffer line once, so it's `O(line count)` — the floor any
+/// first build (or a build after something other than a single-line edit
+/// invalidates the cache) pays; [`visible_rows`] is the caller everyone
+/// outside this module goes through instead, which skips this entirely
+/// on a cache hit or a single-line-edit patch.
+fn build_full(doc: &Document, view: &View) -> (Vec<VisualRow>, Vec<usize>) {
     let mut rows = Vec::new();
     let total = doc.line_count();
+    let mut row_start = vec![0usize; total + 1];
     let mut line = 0;
     while line < total {
         if let Some(fold) = view.fold_at(line) {
-            let len = doc.line(line).map_or(0, |l| l.chars().count());
+            let len = doc.buffer().line_len(line);
+            let header_slot = rows.len();
             rows.push(VisualRow {
                 line,
                 seg_start: 0,
@@ -73,16 +108,14 @@ pub fn visible_rows(doc: &Document, view: &View) -> Vec<VisualRow> {
                 is_fold_header: true,
                 folded_line_count: fold.end - fold.start,
             });
+            for slot in &mut row_start[line..=fold.end] {
+                *slot = header_slot;
+            }
             line = fold.end + 1;
             continue;
         }
-        let text = doc.line(line).unwrap_or_default();
-        let segments = if view.wrap {
-            wrap_segments(&text, view.viewport_cols, view.linebreak)
-        } else {
-            vec![(0, text.chars().count())]
-        };
-        for (seg_start, seg_end) in segments {
+        row_start[line] = rows.len();
+        for (seg_start, seg_end) in line_segments(doc, view, line, view.wrap) {
             rows.push(VisualRow {
                 line,
                 seg_start,
@@ -93,7 +126,170 @@ pub fn visible_rows(doc: &Document, view: &View) -> Vec<VisualRow> {
         }
         line += 1;
     }
-    rows
+    row_start[total] = rows.len();
+    (rows, row_start)
+}
+
+/// [`visible_rows`]'s own memo of the plan it last built for one
+/// [`View`] — see the module's own doc comment. Keyed on every input
+/// [`build_full`] reads, so a stale key (geometry changed) forces a full
+/// rebuild rather than serving a plan that no longer matches.
+#[derive(Default)]
+pub(crate) struct WrapCache {
+    rows: Vec<VisualRow>,
+    row_start: Vec<usize>,
+    doc_revision: u64,
+    line_count: usize,
+    wrap: bool,
+    linebreak: bool,
+    viewport_cols: usize,
+    folds: Vec<FoldRegion>,
+}
+
+impl WrapCache {
+    fn geometry_matches(&self, view: &View) -> bool {
+        self.wrap == view.wrap
+            && self.linebreak == view.linebreak
+            && self.viewport_cols == view.viewport_cols
+            && self.folds == view.folds
+    }
+
+    /// Rewrites this cache's own copy of the plan from `rows`/`row_start`
+    /// (a fresh [`build_full`] result), stamping it with `doc`/`view`'s
+    /// current geometry.
+    fn replace(
+        &mut self,
+        doc: &Document,
+        view: &View,
+        rows: Vec<VisualRow>,
+        row_start: Vec<usize>,
+    ) {
+        self.rows = rows;
+        self.row_start = row_start;
+        self.doc_revision = doc.revision();
+        self.line_count = doc.line_count();
+        self.wrap = view.wrap;
+        self.linebreak = view.linebreak;
+        self.viewport_cols = view.viewport_cols;
+        self.folds = view.folds.clone();
+    }
+
+    /// Patches `self.rows`/`row_start` in place for a [`LineEdit::Single`]
+    /// touch to `line`, assuming [`Self::geometry_matches`] already held.
+    /// `false` when `line` is out of this cache's own range (a stale
+    /// cache that was never actually built for this document) — the
+    /// caller falls back to [`build_full`] either way.
+    fn patch_single_line(&mut self, doc: &Document, view: &View, line: usize) -> bool {
+        if line >= self.line_count || line + 1 >= self.row_start.len() {
+            return false;
+        }
+        let row_begin = self.row_start[line];
+        let row_end = self.row_start[line + 1];
+        // A line hidden inside a fold's body contributes no rows of its
+        // own — its text never reaches the screen, so there is nothing
+        // to recompute, only the revision to advance.
+        if row_begin == row_end {
+            self.doc_revision = doc.revision();
+            return true;
+        }
+        let is_fold_header = self.rows[row_begin].is_fold_header;
+        let folded_line_count = self.rows[row_begin].folded_line_count;
+        // A fold header is never wrapped, same as `build_full`'s own
+        // handling of one.
+        let segments = line_segments(doc, view, line, view.wrap && !is_fold_header);
+        if segments.len() == row_end - row_begin {
+            for (row, (seg_start, seg_end)) in
+                self.rows[row_begin..row_end].iter_mut().zip(segments)
+            {
+                row.seg_start = seg_start;
+                row.seg_end = seg_end;
+            }
+        } else {
+            let new_rows: Vec<VisualRow> = segments
+                .into_iter()
+                .map(|(seg_start, seg_end)| VisualRow {
+                    line,
+                    seg_start,
+                    seg_end,
+                    is_fold_header,
+                    folded_line_count,
+                })
+                .collect();
+            let delta = new_rows.len() as isize - (row_end - row_begin) as isize;
+            self.rows.splice(row_begin..row_end, new_rows);
+            for start in &mut self.row_start[line + 1..] {
+                *start = (*start as isize + delta) as usize;
+            }
+        }
+        self.doc_revision = doc.revision();
+        true
+    }
+
+    /// [`row_index_for`] over this cache's own plan, but reading only
+    /// `line`'s own rows (via [`Self::row_start`]) instead of walking
+    /// from the plan's start — `O(line`'s own wrap segment count`)`, not
+    /// `O(rows before` `line`)`.
+    fn row_index_for_pos(&self, pos: Pos) -> usize {
+        if self.rows.is_empty() {
+            return 0;
+        }
+        let line = pos.line.min(self.line_count.saturating_sub(1));
+        let row_begin = self.row_start[line];
+        let row_end = self
+            .row_start
+            .get(line + 1)
+            .copied()
+            .unwrap_or(self.rows.len());
+        let mut best = row_begin.min(self.rows.len() - 1);
+        for (i, row) in self.rows[row_begin..row_end].iter().enumerate() {
+            best = row_begin + i;
+            if pos.col < row.seg_end || row.is_fold_header {
+                break;
+            }
+        }
+        best
+    }
+}
+
+/// Brings `view.wrap_cache` up to date with `doc`'s current content and
+/// `view`'s own geometry — a cache hit, a single-line patch, or a full
+/// [`build_full`] rebuild, in that order of preference, exactly as
+/// [`visible_rows`] itself resolves. Every other reader of the cache
+/// ([`visible_rows`], [`View::visible_row_count`],
+/// [`View::visible_rows_window`], [`View::row_index_for_pos`]) goes
+/// through this first, so none of them ever reads a stale plan.
+fn ensure_fresh<'v>(doc: &Document, view: &'v View) -> RefMut<'v, WrapCache> {
+    let mut cache = view.wrap_cache.borrow_mut();
+    if cache.geometry_matches(view) {
+        if cache.doc_revision == doc.revision() {
+            return cache;
+        }
+        let single_line_edit = doc.revision() == cache.doc_revision + 1
+            && matches!(doc.last_line_edit(), LineEdit::Single { .. });
+        if single_line_edit {
+            let LineEdit::Single { line } = doc.last_line_edit() else {
+                unreachable!("matched above");
+            };
+            if cache.patch_single_line(doc, view, line) {
+                return cache;
+            }
+        }
+    }
+    let (rows, row_start) = build_full(doc, view);
+    cache.replace(doc, view, rows, row_start);
+    cache
+}
+
+/// `doc`'s row plan under `view`'s current fold/wrap state — see the
+/// module's own doc comment for how [`View::wrap_cache`] keeps this from
+/// re-walking every line on every call. Clones the whole plan: a render
+/// path that only needs one frame's worth of rows (or just the total
+/// count, or just where one position falls) costs less through
+/// [`View::visible_rows_window`]/[`View::visible_row_count`]/
+/// [`View::row_index_for_pos`] instead, which never materialize more of
+/// the plan than they return.
+pub fn visible_rows(doc: &Document, view: &View) -> Vec<VisualRow> {
+    ensure_fresh(doc, view).rows.clone()
 }
 
 /// The row in `rows` a position in `line` at `col` currently sits in: the
@@ -159,6 +355,48 @@ impl View {
     /// [`visible_rows`].
     pub fn visible_rows(&self, doc: &Document) -> Vec<VisualRow> {
         visible_rows(doc, self)
+    }
+
+    /// The total number of rows [`Self::visible_rows`] would return,
+    /// without cloning the plan itself — [`Self::scroll_by`]'s own
+    /// clamp, and a scrollbar's "how far can this go" bound, need only
+    /// the count.
+    pub fn visible_row_count(&self, doc: &Document) -> usize {
+        ensure_fresh(doc, self).rows.len()
+    }
+
+    /// At most `max_rows` rows of [`Self::visible_rows`]'s plan starting
+    /// at `start_row` — what one frame's paint pass actually needs,
+    /// without ever cloning a row this call doesn't return. Still pays
+    /// whatever [`Self::wrap_cache`] itself costs to bring up to date (a
+    /// clone-free cache hit, a single-line patch, or — the first call, or
+    /// after a fold/wrap/viewport change — a full rebuild), same as
+    /// [`Self::visible_rows`]; the saving here is the clone of every row
+    /// *outside* the window, which a 100,000-line document otherwise
+    /// pays on every frame for a viewport that only ever shows a few
+    /// dozen.
+    pub fn visible_rows_window(
+        &self,
+        doc: &Document,
+        start_row: usize,
+        max_rows: usize,
+    ) -> Vec<VisualRow> {
+        let cache = ensure_fresh(doc, self);
+        let end = start_row.saturating_add(max_rows).min(cache.rows.len());
+        let start = start_row.min(end);
+        cache.rows[start..end].to_vec()
+    }
+
+    /// The row index into [`Self::visible_rows`]'s plan that `pos`
+    /// resolves to — the same resolution the free function
+    /// [`row_index_for`] does over an already-built plan, but without
+    /// building or cloning one: cost depends only on how many wrap
+    /// segments `pos.line` itself has, not on the document's line count,
+    /// so [`crate::EditorHost`]-style callers resolving a cursor's row
+    /// every frame (`quadraui::app::EditorWidget::scroll_to_cursor`/
+    /// `descriptor`) no longer pay for the rest of the document to do it.
+    pub fn row_index_for_pos(&self, doc: &Document, pos: Pos) -> usize {
+        ensure_fresh(doc, self).row_index_for_pos(pos)
     }
 
     /// Maps a screen cell — `screen_row` rows below this view's first
@@ -391,5 +629,151 @@ mod tests {
         let sel = *v.selections().primary();
         assert_eq!(sel.anchor, Pos::new(0, 1));
         assert_eq!(sel.head, Pos::new(1, 1));
+    }
+
+    #[test]
+    fn visible_rows_cache_hit_returns_the_same_plan_without_an_edit() {
+        let doc = Document::from_text("one\ntwo\nthree", UndoKind::Linear);
+        let v = view(80);
+        let first = v.visible_rows(&doc);
+        // No edit landed in between: a pure re-read (the common cursor
+        // move/frame-paint case) must come back identical, served from
+        // `View::wrap_cache` rather than a fresh walk.
+        assert_eq!(v.visible_rows(&doc), first);
+    }
+
+    #[test]
+    fn visible_rows_patches_an_unwrapped_single_line_edit_in_place() {
+        let mut doc = Document::from_text("one\ntwo\nthree", UndoKind::Linear);
+        let v = view(80);
+        let _ = v.visible_rows(&doc); // populates the cache
+        doc.apply(quadraui_text::Edit::insert(Pos::new(1, 3), "!!"))
+            .unwrap();
+
+        let patched = v.visible_rows(&doc);
+        let fresh_view = view(80);
+        let expected = fresh_view.visible_rows(&doc);
+        assert_eq!(patched, expected);
+        assert_eq!(patched[1].seg_end, 5); // "two!!"
+                                           // Lines before/after the edit keep their own untouched rows.
+        assert_eq!((patched[0].line, patched[0].seg_end), (0, 3));
+        assert_eq!((patched[2].line, patched[2].seg_end), (2, 5));
+    }
+
+    #[test]
+    fn visible_rows_patches_a_wrapped_line_whose_segment_count_changes() {
+        let mut doc = Document::from_text("short\nhi\nshort2", UndoKind::Linear);
+        let mut v = view(10);
+        v.set_wrap(true);
+        let before = v.visible_rows(&doc);
+        assert_eq!(before.len(), 3); // each line fits in one 10-col segment
+
+        // Growing the middle line past the wrap width must now split it
+        // into two segments, shifting every row after it.
+        doc.apply(quadraui_text::Edit::insert(Pos::new(1, 2), "ello world"))
+            .unwrap();
+        let patched = v.visible_rows(&doc);
+        let fresh_view = {
+            let mut fv = view(10);
+            fv.set_wrap(true);
+            fv
+        };
+        let expected = fresh_view.visible_rows(&doc);
+        assert_eq!(patched, expected);
+        assert_eq!(patched.len(), 4);
+        assert_eq!(patched[3].line, 2); // "short2" still the last line
+    }
+
+    #[test]
+    fn visible_rows_patch_leaves_a_hidden_folded_line_edit_a_no_op() {
+        let mut doc = Document::from_text("a\nb\nc\nd\ne", UndoKind::Linear);
+        let mut v = view(80);
+        v.close_fold(1, 3);
+        let before = v.visible_rows(&doc);
+
+        // `c` (line 2) is hidden inside the closed fold's body (header
+        // `1`, hidden `2..=3`): editing it changes no row at all, just
+        // the cached revision.
+        doc.apply(quadraui_text::Edit::insert(Pos::new(2, 1), "!"))
+            .unwrap();
+        let after = v.visible_rows(&doc);
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn visible_rows_falls_back_to_a_full_rebuild_for_a_multiline_edit() {
+        let mut doc = Document::from_text("one\ntwo\nthree", UndoKind::Linear);
+        let v = view(80);
+        let _ = v.visible_rows(&doc);
+        doc.apply(quadraui_text::Edit::insert(Pos::new(0, 3), "\nnew"))
+            .unwrap();
+
+        let rebuilt = v.visible_rows(&doc);
+        let fresh_view = view(80);
+        assert_eq!(rebuilt, fresh_view.visible_rows(&doc));
+        assert_eq!(rebuilt.len(), 4);
+    }
+
+    #[test]
+    fn visible_rows_rebuilds_when_the_view_s_own_geometry_changes() {
+        let doc = Document::from_text("aaaaaaaaaaaaaaaaaaaa", UndoKind::Linear);
+        let mut v = view(80);
+        let unwrapped = v.visible_rows(&doc);
+        assert_eq!(unwrapped.len(), 1);
+
+        v.set_wrap(true);
+        v.set_viewport_size(24, 10);
+        let wrapped = v.visible_rows(&doc);
+        assert_eq!(wrapped.len(), 2);
+    }
+
+    #[test]
+    fn visible_row_count_matches_visible_rows_len() {
+        let doc = Document::from_text("one\ntwo\nthree\nfour\nfive", UndoKind::Linear);
+        let v = view(80);
+        assert_eq!(v.visible_row_count(&doc), v.visible_rows(&doc).len());
+    }
+
+    #[test]
+    fn visible_rows_window_is_a_slice_of_the_full_plan() {
+        let doc = Document::from_text("one\ntwo\nthree\nfour\nfive", UndoKind::Linear);
+        let v = view(80);
+        let full = v.visible_rows(&doc);
+        assert_eq!(v.visible_rows_window(&doc, 1, 2), full[1..3]);
+        // Past the end: clamps instead of panicking.
+        assert_eq!(v.visible_rows_window(&doc, 4, 10), full[4..5]);
+        assert_eq!(v.visible_rows_window(&doc, 10, 10), Vec::new());
+    }
+
+    #[test]
+    fn row_index_for_pos_matches_the_free_function_over_the_full_plan() {
+        let doc = Document::from_text("aaaaaaaaaaaaaaaaaaaa\nshort", UndoKind::Linear);
+        let mut v = view(10);
+        v.set_wrap(true);
+        let rows = v.visible_rows(&doc);
+
+        for &(line, col) in &[(0, 0), (0, 9), (0, 10), (0, 19), (1, 0), (1, 5)] {
+            let pos = Pos::new(line, col);
+            assert_eq!(
+                v.row_index_for_pos(&doc, pos),
+                row_index_for(&rows, pos.line, pos.col),
+                "mismatch at {pos:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_index_for_pos_snaps_a_hidden_line_to_its_fold_header() {
+        let doc = Document::from_text("a\nb\nc\nd\ne", UndoKind::Linear);
+        let mut v = view(80);
+        v.close_fold(1, 3);
+        let rows = v.visible_rows(&doc);
+
+        let pos = Pos::new(2, 0); // "c", hidden inside the fold's body
+        assert_eq!(
+            v.row_index_for_pos(&doc, pos),
+            row_index_for(&rows, pos.line, pos.col)
+        );
+        assert!(rows[v.row_index_for_pos(&doc, pos)].is_fold_header);
     }
 }

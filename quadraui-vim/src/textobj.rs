@@ -521,131 +521,140 @@ pub fn quote<B: TextBuffer + ?Sized>(
     ))
 }
 
-/// The buffer as one `char` sequence (lines joined by `\n`) plus each
-/// line's starting offset, for the tag scanner, which matches tags across
-/// lines.
-struct Flat {
-    chars: Vec<char>,
-    line_starts: Vec<usize>,
+/// The character at `pos`, treating a line's NUL position (one past its
+/// last character, where [`Text::char_at`] reads `None`) as the `\n` that
+/// joins it to the next line — except on the last line, where there is no
+/// next line to join to and it reads as `\0` instead, the same sentinel
+/// [`Text::char_at`]'s own callers already treat as "nothing here".
+/// Lets the tag scanner below walk the buffer as a single `char` stream,
+/// matching tags across line breaks, without ever flattening the whole
+/// buffer into one `Vec<char>` the way building that stream eagerly would.
+fn flat_char<B: TextBuffer + ?Sized>(t: &Text<'_, B>, pos: Pos) -> char {
+    t.char_at(pos)
+        .unwrap_or(if pos.line < t.last_line() { '\n' } else { '\0' })
 }
 
-impl Flat {
-    fn new<B: TextBuffer + ?Sized>(buf: &B) -> Self {
-        let mut chars = Vec::new();
-        let mut line_starts = Vec::new();
-        for i in 0..buf.line_count().max(1) {
-            if i > 0 {
-                chars.push('\n');
-            }
-            line_starts.push(chars.len());
-            if let Some(line) = buf.line(i) {
-                chars.extend(line.chars());
-            }
-        }
-        Self { chars, line_starts }
-    }
+/// One step forward in the flattened stream [`flat_char`] reads, or `None`
+/// at the very end of the buffer.
+fn flat_next<B: TextBuffer + ?Sized>(t: &Text<'_, B>, pos: Pos) -> Option<Pos> {
+    let mut p = pos;
+    (t.inc(&mut p) != -1).then_some(p)
+}
 
-    fn index(&self, pos: Pos) -> usize {
-        let line = pos.line.min(self.line_starts.len() - 1);
-        (self.line_starts[line] + pos.col).min(self.chars.len())
-    }
+/// One step backward in the flattened stream [`flat_char`] reads, or
+/// `None` at the very start of the buffer.
+fn flat_prev<B: TextBuffer + ?Sized>(t: &Text<'_, B>, pos: Pos) -> Option<Pos> {
+    let mut p = pos;
+    (t.dec(&mut p) != -1).then_some(p)
+}
 
-    fn pos(&self, idx: usize) -> Pos {
-        let line = self
-            .line_starts
-            .partition_point(|&s| s <= idx)
-            .saturating_sub(1);
-        Pos::new(line, idx - self.line_starts[line])
+/// Parses an HTML/XML tag starting at `start` (a `<`), returning its
+/// lower-cased name, whether it is a closing tag, whether it is
+/// self-closing, and the position just past its `>`. `None` for a
+/// comment, doctype, processing instruction or malformed tag. Reads only
+/// as far into the buffer as the tag itself runs, through [`flat_char`]/
+/// [`flat_next`], never the whole document.
+fn parse_tag<B: TextBuffer + ?Sized>(
+    t: &Text<'_, B>,
+    start: Pos,
+) -> Option<(String, bool, bool, Pos)> {
+    if flat_char(t, start) != '<' {
+        return None;
     }
-
-    fn at(&self, idx: usize) -> char {
-        self.chars.get(idx).copied().unwrap_or('\0')
+    let mut pos = flat_next(t, start)?;
+    let closing = flat_char(t, pos) == '/';
+    if closing {
+        pos = flat_next(t, pos)?;
     }
-
-    /// Parses an HTML/XML tag starting at `start` (a `<`), returning its
-    /// lower-cased name, whether it is a closing tag, whether it is
-    /// self-closing, and the offset just past its `>`. `None` for a
-    /// comment, doctype, processing instruction or malformed tag.
-    fn parse_tag(&self, start: usize) -> Option<(String, bool, bool, usize)> {
-        if self.at(start) != '<' {
-            return None;
-        }
-        let mut pos = start + 1;
-        let closing = self.at(pos) == '/';
-        if closing {
-            pos += 1;
-        }
-        let first = self.at(pos);
-        if !first.is_ascii_alphabetic() && first != '_' {
-            return None;
-        }
-        let name_start = pos;
-        while self.at(pos).is_alphanumeric() || matches!(self.at(pos), '-' | '_' | ':' | '.') {
-            pos += 1;
-        }
-        let name: String = self.chars[name_start..pos].iter().collect();
-        let name = name.to_ascii_lowercase();
-        let mut in_quote = None;
-        while pos < self.chars.len() {
-            let c = self.at(pos);
-            match in_quote {
-                Some(q) if c == q => in_quote = None,
-                Some(_) => {}
-                None => match c {
-                    '"' | '\'' => in_quote = Some(c),
-                    '>' => {
-                        let self_closing = pos > 0 && self.at(pos - 1) == '/';
-                        return Some((name, closing, self_closing, pos + 1));
-                    }
-                    _ => {}
-                },
-            }
-            pos += 1;
-        }
-        None
+    let first = flat_char(t, pos);
+    if !first.is_ascii_alphabetic() && first != '_' {
+        return None;
     }
+    let mut name = String::new();
+    loop {
+        let c = flat_char(t, pos);
+        if !(c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')) {
+            break;
+        }
+        name.push(c);
+        pos = flat_next(t, pos)?;
+    }
+    let name = name.to_ascii_lowercase();
+    let mut in_quote = None;
+    let mut prev_was_slash = false;
+    loop {
+        let c = flat_char(t, pos);
+        match in_quote {
+            Some(q) if c == q => in_quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' => in_quote = Some(c),
+                '>' => {
+                    let after = flat_next(t, pos)?;
+                    return Some((name, closing, prev_was_slash, after));
+                }
+                _ => {}
+            },
+        }
+        prev_was_slash = c == '/';
+        pos = flat_next(t, pos)?;
+    }
+}
 
-    /// The innermost element whose extent `[open_start, close_end)`
-    /// contains `contains`, scanning backward for its `<` from `scan`:
-    /// `(open_start, inner_start, close_start, close_end)`.
-    fn enclosing_tag(&self, scan: usize, contains: usize) -> Option<(usize, usize, usize, usize)> {
-        let mut scan = scan.min(self.chars.len().checked_sub(1)?);
-        loop {
-            while self.at(scan) != '<' {
-                scan = scan.checked_sub(1)?;
-            }
-            let open_start = scan;
-            if let Some((name, false, false, inner_start)) = self.parse_tag(open_start) {
-                let mut depth = 1usize;
-                let mut fwd = inner_start;
-                while fwd < self.chars.len() {
-                    if self.at(fwd) != '<' {
-                        fwd += 1;
-                        continue;
-                    }
-                    match self.parse_tag(fwd) {
-                        Some((tname, tclosing, tself, tend)) => {
-                            if tname == name {
-                                if tclosing {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        if contains < tend {
-                                            return Some((open_start, inner_start, fwd, tend));
-                                        }
-                                        break;
-                                    }
-                                } else if !tself {
-                                    depth += 1;
-                                }
-                            }
-                            fwd = tend;
+/// The innermost element whose extent `[open_start, close_end)` contains
+/// `contains`, scanning backward for its `<` from `scan`:
+/// `(open_start, inner_start, close_start, close_end)`. Only ever walks
+/// from `scan` outward to the enclosing tags themselves — never the whole
+/// buffer — so it costs the same near the start of a huge document as
+/// near the end.
+fn enclosing_tag<B: TextBuffer + ?Sized>(
+    t: &Text<'_, B>,
+    mut scan: Pos,
+    contains: Pos,
+) -> Option<(Pos, Pos, Pos, Pos)> {
+    loop {
+        while flat_char(t, scan) != '<' {
+            scan = flat_prev(t, scan)?;
+        }
+        let open_start = scan;
+        if let Some((name, false, false, inner_start)) = parse_tag(t, open_start) {
+            let mut depth = 1usize;
+            let mut fwd = inner_start;
+            loop {
+                if flat_char(t, fwd) != '<' {
+                    match flat_next(t, fwd) {
+                        Some(p) => {
+                            fwd = p;
+                            continue;
                         }
-                        None => fwd += 1,
+                        None => break,
                     }
                 }
+                match parse_tag(t, fwd) {
+                    Some((tname, tclosing, tself, tend)) => {
+                        if tname == name {
+                            if tclosing {
+                                depth -= 1;
+                                if depth == 0 {
+                                    if contains < tend {
+                                        return Some((open_start, inner_start, fwd, tend));
+                                    }
+                                    break;
+                                }
+                            } else if !tself {
+                                depth += 1;
+                            }
+                        }
+                        fwd = tend;
+                    }
+                    None => match flat_next(t, fwd) {
+                        Some(p) => fwd = p,
+                        None => break,
+                    },
+                }
             }
-            scan = open_start.checked_sub(1)?;
         }
+        scan = flat_prev(t, open_start)?;
     }
 }
 
@@ -659,12 +668,12 @@ pub fn tag<B: TextBuffer + ?Sized>(
     count: usize,
     around: bool,
 ) -> Option<TextObject> {
-    let flat = Flat::new(buf);
-    let cursor = flat.index(pos);
-    let mut level = flat.enclosing_tag(cursor, cursor)?;
+    let t = Text::new(buf);
+    let cursor = t.clamp(pos);
+    let mut level = enclosing_tag(&t, cursor, cursor)?;
     for _ in 1..count.max(1) {
-        let outer_scan = level.0.checked_sub(1)?;
-        level = flat.enclosing_tag(outer_scan, level.0)?;
+        let outer_scan = flat_prev(&t, level.0)?;
+        level = enclosing_tag(&t, outer_scan, level.0)?;
     }
     let (open_start, inner_start, close_start, close_end) = level;
     let (start, end) = if around {
@@ -672,7 +681,7 @@ pub fn tag<B: TextBuffer + ?Sized>(
     } else {
         (inner_start, close_start)
     };
-    Some(TextObject::charwise(flat.pos(start), flat.pos(end)))
+    Some(TextObject::charwise(start, end))
 }
 
 #[cfg(test)]

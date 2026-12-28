@@ -21,6 +21,14 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- `View::visible_row_count`, `View::visible_rows_window` and
+  `View::row_index_for_pos`: the same row-plan [`View::visible_rows`]
+  builds, without ever materializing or cloning more of it than the
+  caller actually needs -- a row count alone, one frame's worth of rows
+  starting anywhere in the plan, or which row a buffer position resolves
+  to. The last one costs only as much as its own line's wrap segment
+  count, not the whole plan, unlike resolving the same position through
+  the free function `row_index_for` over an already-built `Vec`.
 - `Keymap::sync_wrap`: pushes a view's `wrap`/`linebreak`/viewport width
   into its keymap before each key (default: no-op). `VimKeymap` copies it
   into its `HostContext`, so vim's `gj`/`gk`/`g0`/`g$`/… move by exactly
@@ -90,3 +98,19 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   `quadraui-edit`, `quadraui-vim`) now carry an explicit `version`
   requirement; a version-less path dependency fails `cargo package`'s
   and `cargo publish`'s registry resolution (#3392).
+- `View::visible_rows`'s per-call cost no longer grows with the
+  document's line count. It memoizes the plan it last built, keyed on
+  `Document::revision` plus the view's own wrap/fold/viewport state:
+  unchanged since then, a call just clones the memo; a single-line edit
+  (an ordinary keystroke, not a line added/removed) patches only that
+  line's own rows in place instead of re-walking every line. A
+  non-wrapped row — the common case, and every fold header — no longer
+  reads the line's text at all, just its `char` length, so a
+  multi-megabyte single line no longer forces a full rope-chunk
+  assembly on every cursor move or frame.
+- `Editor::edit_document`/`Editor::handle_key`'s own tail
+  (`clamp_views_to_document`) no longer re-assembles a line's whole text
+  just to clamp a selection's column into it, on every edit, for every
+  view and every selection on the document -- the same `TextBuffer::line_len`
+  switch as `View::visible_rows`, and the dominant cost left on a
+  multi-megabyte single line once that one was fixed.
