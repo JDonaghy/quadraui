@@ -9,6 +9,9 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+### Added
+
+- `QuiApp.set_decorated(decorated)` (`quadraui::WindowControl::set_decorated` -- shows or hides the window's native chrome), `minimize()`/`toggle_maximize()` (`WindowControl::minimize`/`Backend::toggle_window_maximize`), `close()` (requests this app's own run loop exit, the generic "close" signal behind an inline window-control button), and `begin_window_drag()`/`begin_window_resize(edge)` (`Backend::begin_window_drag`/`begin_window_resize`, for an app drawing its own client-side title bar), plus their `QuiAppActions` deferred counterparts for use from inside a registered handler (#3910).
 
 ## [0.25.0] - 2026-12-26
 ### Added
