@@ -138,7 +138,10 @@ pub enum ColumnWidth {
     /// `Flex(1.0)` and `Flex(2.0)` in the same table give a 1:2 split.
     Flex(f32),
     /// Size to content with optional min/max clamps. The measurer
-    /// determines the natural width; the layout clamps to `[min, max]`.
+    /// determines the header's natural width, and the column's own cells
+    /// (the rows the table currently holds) are measured the same way —
+    /// the column sizes to whichever is widest, then the layout clamps to
+    /// `[min, max]`.
     Content { min: f32, max: f32 },
 }
 
@@ -1004,10 +1007,12 @@ impl DataTable {
     /// `row_height * 1.2`.
     ///
     /// The measurer receives each `Column` and returns a `ColumnMeasure`
-    /// with the content width. Used for `ColumnWidth::Content` columns,
-    /// and for `ColumnWidth::FixedCells` on a pixel backend (to measure an
-    /// average glyph width) — `Fixed`, `FixedPx` and `Flex` columns ignore
-    /// the measure, and `FixedCells` ignores it too on a cell-grid backend.
+    /// with the content width. Used for `ColumnWidth::Content` columns —
+    /// which also measure their own cells this way, each cell's text
+    /// stood in as a `Column::title` — and for `ColumnWidth::FixedCells`
+    /// on a pixel backend (to measure an average glyph width) — `Fixed`,
+    /// `FixedPx` and `Flex` columns ignore the measure, and `FixedCells`
+    /// ignores it too on a cell-grid backend.
     pub fn layout<F>(
         &self,
         viewport_width: f32,
@@ -1047,6 +1052,7 @@ impl DataTable {
         };
         let resolved = resolve_columns(
             &self.columns,
+            &self.rows,
             layout_width,
             row_height,
             &measure,
@@ -1190,6 +1196,11 @@ impl DataTable {
 /// remainder.
 pub type DataTablePaintState = crate::primitives::row_stack::RowPaintState;
 
+/// Cap on how many of a table's rows [`resolve_columns`] measures per
+/// [`ColumnWidth::Content`] column — see that function's `rows` doc for the
+/// cost rationale.
+const CONTENT_MEASURE_SAMPLE_ROWS: usize = 200;
+
 /// Resolve column widths from definitions + viewport width.
 /// Shared logic that TreeTable will also use.
 ///
@@ -1206,8 +1217,18 @@ pub type DataTablePaintState = crate::primitives::row_stack::RowPaintState;
 /// auto-sized column straight into ellipsis; every other strategy is a
 /// caller-declared width padding simply insets into at paint time, with no
 /// compensation here.
+///
+/// `rows` is the table's own [`DataTable::rows`] — for a
+/// [`ColumnWidth::Content`] column, its cells are measured through `measure`
+/// alongside the header, so the column sizes to whichever is widest (see
+/// the `Content` arm below). For a windowed table, [`DataTable::layout`]
+/// already passes the materialised viewport band, not the whole unbounded
+/// collection, so this naturally re-measures "the rows currently held" on
+/// every layout and the resolved width can grow or shrink as the window's
+/// rows change.
 fn resolve_columns<F>(
     columns: &[Column],
+    rows: &[DataRow],
     viewport_width: f32,
     row_height: f32,
     measure: &F,
@@ -1301,8 +1322,37 @@ where
                 remaining -= w;
             }
             ColumnWidth::Content { min, max } => {
-                let m = measure(col);
-                let w = (m.content_width + 2.0 * padding_x)
+                let mut content_width = measure(col).content_width;
+                // Measure this column's own cells too, through the same
+                // `measure` closure the header used above — each cell's
+                // concatenated span text stands in for a `Column::title`
+                // (the same stand-in `FixedCells`' average-glyph probe
+                // uses below), so a pixel backend measures real glyph
+                // widths and a cell-grid one counts display cells exactly
+                // as it would for a header title. Capped to the first
+                // `CONTENT_MEASURE_SAMPLE_ROWS` rows: an unwindowed table
+                // can hold thousands of rows, and measuring every cell of
+                // every column on every layout would make layout cost
+                // scale with row count instead of column count. A
+                // windowed table's `rows` is already just the
+                // materialised viewport band (see
+                // `DataTable::windowed_layout`), so the cap is rarely the
+                // limiting factor there — the whole visible band is
+                // measured, and it is re-measured, so the resolved width
+                // tracks whatever band is currently loaded.
+                for row in rows.iter().take(CONTENT_MEASURE_SAMPLE_ROWS) {
+                    let Some(cell) = row.cells.get(i).filter(|c| !c.spans.is_empty()) else {
+                        continue;
+                    };
+                    let text: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
+                    let sample = Column {
+                        title: text,
+                        width: ColumnWidth::default(),
+                        align: ColumnAlign::default(),
+                    };
+                    content_width = content_width.max(measure(&sample).content_width);
+                }
+                let w = (content_width + 2.0 * padding_x)
                     .clamp(min, max)
                     .min(remaining)
                     .max(0.0);
@@ -4282,6 +4332,91 @@ mod tests {
         // Measure returns 20.0, which is above max → clamped to 15.0
         let layout = table.layout(80.0, 20.0, 1.0, 1.0, 0.0, |_| ColumnMeasure::new(20.0));
         assert!((layout.columns[0].width - 15.0).abs() < 0.01);
+    }
+
+    /// A `Content` column whose cells are wider than its header title
+    /// resolves to the widest cell's measured width, not the title's.
+    // These three tests use a two-column table and assert on column 0, not
+    // column 1 — resolve_columns's own "pass 4" always grows the *last*
+    // column to fill any leftover viewport width (see its doc comment), so
+    // asserting on a sole/last `Content` column would be measuring that
+    // fill behaviour instead of `Content`'s own sizing.
+
+    #[test]
+    fn content_column_measures_its_widest_cell_not_just_the_header() {
+        let mut table = make_table(2, 0);
+        table.columns[0].title = "ID".to_string();
+        table.rows = vec![
+            DataRow {
+                cells: vec![StyledText::plain("x")],
+                decoration: Decoration::Normal,
+            },
+            DataRow {
+                cells: vec![StyledText::plain("a-much-longer-value")],
+                decoration: Decoration::Normal,
+            },
+        ];
+        table.columns[0].width = ColumnWidth::Content {
+            min: 0.0,
+            max: 100.0,
+        };
+        // A char-counting measurer, applied identically to the header
+        // title and to each sampled cell's text.
+        let layout = table.layout(200.0, 20.0, 1.0, 1.0, 0.0, |col| {
+            ColumnMeasure::new(col.title.chars().count() as f32)
+        });
+        assert!(
+            (layout.columns[0].width - "a-much-longer-value".len() as f32).abs() < 0.01,
+            "{:?}",
+            layout.columns[0]
+        );
+    }
+
+    /// A `Content` column whose title is the widest thing it has — every
+    /// cell shorter than it — still sizes to the title, exactly like
+    /// before cells were measured at all.
+    #[test]
+    fn content_column_sizes_to_its_header_when_the_header_is_widest() {
+        let mut table = make_table(2, 0);
+        table.columns[0].title = "A Fairly Long Header".to_string();
+        table.rows = vec![DataRow {
+            cells: vec![StyledText::plain("x")],
+            decoration: Decoration::Normal,
+        }];
+        table.columns[0].width = ColumnWidth::Content {
+            min: 0.0,
+            max: 100.0,
+        };
+        let layout = table.layout(200.0, 20.0, 1.0, 1.0, 0.0, |col| {
+            ColumnMeasure::new(col.title.chars().count() as f32)
+        });
+        assert!(
+            (layout.columns[0].width - "A Fairly Long Header".len() as f32).abs() < 0.01,
+            "{:?}",
+            layout.columns[0]
+        );
+    }
+
+    /// `min`/`max` still clamp a `Content` column once its cells are
+    /// measured too — a cell far wider than `max` is clamped down, same
+    /// as an over-wide header already was.
+    #[test]
+    fn content_column_with_cells_still_clamps_to_min_max() {
+        let mut table = make_table(2, 0);
+        table.columns[0].title = "ID".to_string();
+        table.rows = vec![DataRow {
+            cells: vec![StyledText::plain("a-value-much-wider-than-max")],
+            decoration: Decoration::Normal,
+        }];
+        table.columns[0].width = ColumnWidth::Content { min: 0.0, max: 6.0 };
+        let layout = table.layout(200.0, 20.0, 1.0, 1.0, 0.0, |col| {
+            ColumnMeasure::new(col.title.chars().count() as f32)
+        });
+        assert!(
+            (layout.columns[0].width - 6.0).abs() < 0.01,
+            "{:?}",
+            layout.columns[0]
+        );
     }
 
     /// `cell_padding_x` grows a `Content` column's resolved width by
