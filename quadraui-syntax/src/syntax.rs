@@ -20,8 +20,22 @@ use quadraui_text::{Edit, EditError, Pos};
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{InputEdit, Language, Parser, Point, Query, QueryCursor, Tree};
 
-use crate::highlight::{split_into_lines, HighlightSpan};
+use std::cell::RefCell;
+
+use crate::highlight::{split_into_lines, split_into_lines_range, HighlightSpan};
 use crate::language::SyntaxLanguage;
+
+/// [`Syntax::visible_line_highlights`]'s memo of its last call: unchanged
+/// since then (same edit version, same requested line window), a repeat
+/// call — the common case for an unedited, unscrolled frame — is a clone
+/// of already-computed spans instead of another tree-sitter query.
+#[derive(Debug, Clone)]
+struct VisibleHighlightCache {
+    version: u64,
+    start_line: usize,
+    end_line: usize,
+    lines: Vec<Vec<HighlightSpan>>,
+}
 
 pub struct Syntax {
     parser: Parser,
@@ -37,6 +51,12 @@ pub struct Syntax {
     /// [`Edit`] is applied to, or the next text is diffed against. `None`
     /// before the first parse.
     last_text: Option<String>,
+    /// Bumped on every reparse that actually changed `last_tree` (full or
+    /// incremental — never on [`SyntaxReparseOutcome::Unchanged`]). The key
+    /// [`VisibleHighlightCache`] is checked against, so a cached window
+    /// survives exactly as long as the tree it was extracted from.
+    version: u64,
+    visible_cache: RefCell<Option<VisibleHighlightCache>>,
     /// Running counters of how reparses were satisfied.
     stats: SyntaxStats,
 }
@@ -118,6 +138,8 @@ impl Syntax {
             language,
             last_tree: None,
             last_text: None,
+            version: 0,
+            visible_cache: RefCell::new(None),
             stats: SyntaxStats::default(),
         }
     }
@@ -213,15 +235,28 @@ impl Syntax {
     /// Falls back to a full `parser.parse(text, None)` when there's no
     /// previous tree/text to diff against (first parse for this `Syntax`).
     pub fn reparse_incremental(&mut self, text: &str) -> SyntaxReparseOutcome {
+        self.reparse_incremental_owned(text.to_string())
+    }
+
+    /// Same as [`Self::reparse_incremental`], but takes the new text by
+    /// value instead of borrowing it.
+    ///
+    /// A host that already owns the new text outright (e.g. undo/redo
+    /// restoring a snapshot's own `String`, rather than borrowing one it
+    /// doesn't own) hands it straight to [`Self::last_text`] on the
+    /// incremental path with no further copy — `reparse_incremental`'s
+    /// `&str` has to make one (`text.to_string()`, right above) precisely
+    /// because it doesn't own what it was given.
+    pub fn reparse_incremental_owned(&mut self, text: String) -> SyntaxReparseOutcome {
         let Some(old_text) = self.last_text.as_deref() else {
-            self.full_reparse(text);
+            self.full_reparse(&text);
             return SyntaxReparseOutcome::Full;
         };
-        let Some(edit) = compute_edit(old_text, text) else {
+        let Some(edit) = compute_edit(old_text, &text) else {
             self.stats.unchanged_parses += 1;
             return SyntaxReparseOutcome::Unchanged;
         };
-        self.reparse_with_edit(text.to_string(), edit)
+        self.reparse_with_edit(text, edit)
     }
 
     /// Applies `edit` — the same [`Edit`] the host just applied to its own
@@ -279,14 +314,60 @@ impl Syntax {
         split_into_lines(text, &self.extract_highlights(text))
     }
 
+    /// Highlights for just lines `[start_line, end_line)` — e.g. a render
+    /// path's own visible viewport, not the whole document. Element `i` is
+    /// line `start_line + i`'s spans, same shape as [`Self::line_highlights`]
+    /// otherwise; always has exactly `end_line - start_line` entries, padded
+    /// with empty lines if `end_line` runs past the document's own line
+    /// count.
+    ///
+    /// Queries [`Self::extract_highlights_range`] over just that window's
+    /// byte range instead of [`Self::extract_highlights`]'s whole-document
+    /// sweep, and memoizes the result against this `Syntax`'s edit version:
+    /// a repeat call for the same window on a tree that hasn't reparsed
+    /// since (an unedited, unscrolled frame — most of them) is a clone of
+    /// the last result, not another tree-sitter query.
+    pub fn visible_line_highlights(
+        &self,
+        start_line: usize,
+        end_line: usize,
+    ) -> Vec<Vec<HighlightSpan>> {
+        if let Some(cached) = self.visible_cache.borrow().as_ref() {
+            if cached.version == self.version
+                && cached.start_line == start_line
+                && cached.end_line == end_line
+            {
+                return cached.lines.clone();
+            }
+        }
+        let text = self.last_text.as_deref().unwrap_or("");
+        let start_byte = byte_for_pos(text, Pos::new(start_line, 0)).unwrap_or(text.len());
+        let end_byte = byte_for_pos(text, Pos::new(end_line, 0)).unwrap_or(text.len());
+        let captures = self.extract_highlights_range(text, start_byte, end_byte);
+        let lines = split_into_lines_range(
+            text,
+            &captures,
+            start_byte,
+            end_byte,
+            end_line.saturating_sub(start_line),
+        );
+        *self.visible_cache.borrow_mut() = Some(VisibleHighlightCache {
+            version: self.version,
+            start_line,
+            end_line,
+            lines: lines.clone(),
+        });
+        lines
+    }
+
     /// Incremental reparse of `text` against the previous tree, given the
     /// [`InputEdit`] that turns the previous text into `text`.
-    fn reparse_with_edit(&mut self, text: String, edit: InputEdit) -> SyntaxReparseOutcome {
+    fn reparse_with_edit(&mut self, owned_text: String, edit: InputEdit) -> SyntaxReparseOutcome {
         let Some(mut old_tree) = self.last_tree.take() else {
-            self.full_reparse(&text);
+            self.full_reparse(&owned_text);
             return SyntaxReparseOutcome::Full;
         };
-        let text = text.as_str();
+        let text = owned_text.as_str();
         old_tree.edit(&edit);
         let new_tree = self
             .parser
@@ -377,7 +458,12 @@ impl Syntax {
         }
 
         self.last_tree = Some(new_tree);
-        self.last_text = Some(text.to_string());
+        // Moves the already-owned `owned_text` in directly — it's exactly
+        // the text just parsed, so there is nothing left to copy here (the
+        // `let text = owned_text.as_str();` reborrow above never took
+        // ownership away from it).
+        self.last_text = Some(owned_text);
+        self.version += 1;
         self.stats.incremental_parses += 1;
         SyntaxReparseOutcome::Incremental {
             edit,
@@ -393,6 +479,7 @@ impl Syntax {
             .expect("tree-sitter parse failed");
         self.last_tree = Some(tree);
         self.last_text = Some(text.to_string());
+        self.version += 1;
         self.stats.full_parses += 1;
     }
 
@@ -2058,5 +2145,71 @@ mod tests {
             stats.incremental_parses > 0,
             "expected at least one incremental parse to have run"
         );
+    }
+
+    #[test]
+    fn visible_line_highlights_matches_whole_file_for_the_lines_it_covers() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax.reparse("fn a() {\n    let x = 1;\n}\nstruct S { f: u32 }\n");
+        let whole = syntax.line_highlights();
+        // Lines 1..3: `let x = 1;` and the closing brace.
+        let window = syntax.visible_line_highlights(1, 3);
+        assert_eq!(window, whole[1..3]);
+    }
+
+    #[test]
+    fn visible_line_highlights_pads_past_the_last_line() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax.reparse("fn a() {}\n");
+        // The buffer only has 2 lines (the code, then the trailing empty
+        // line); asking for a window that runs past it pads with empties
+        // instead of panicking or truncating short.
+        let window = syntax.visible_line_highlights(1, 5);
+        assert_eq!(window.len(), 4);
+    }
+
+    #[test]
+    fn visible_line_highlights_is_cached_until_the_next_edit() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax.reparse("fn a() {\n    let x = 1;\n}\n");
+        let first = syntax.visible_line_highlights(0, 2);
+        assert_eq!(
+            syntax.visible_cache.borrow().as_ref().map(|c| c.version),
+            Some(syntax.version)
+        );
+        // Same window, same tree: served from the cache, same result.
+        let second = syntax.visible_line_highlights(0, 2);
+        assert_eq!(first, second);
+
+        // An edit bumps the version, which must invalidate the cached
+        // window's old spans even if a caller asks for that exact same
+        // window again afterwards. `fn a` -> `fn ax` shifts every later
+        // capture on line 0 by one byte, so the cached window's old spans
+        // would be visibly wrong if they survived the edit.
+        syntax
+            .apply_edit(&Edit::insert(Pos::new(0, 4), "x"))
+            .unwrap();
+        let cached_version_before = syntax.visible_cache.borrow().as_ref().unwrap().version;
+        let after_edit = syntax.visible_line_highlights(0, 2);
+        assert_ne!(syntax.version, cached_version_before);
+        assert_eq!(
+            syntax.visible_cache.borrow().as_ref().map(|c| c.version),
+            Some(syntax.version)
+        );
+        assert_ne!(after_edit, first);
+    }
+
+    #[test]
+    fn reparse_incremental_owned_avoids_the_extra_string_copy_and_matches_the_borrowing_form() {
+        let mut by_ref = Syntax::new_for_language(SyntaxLanguage::Rust);
+        by_ref.reparse_incremental("fn a() {}\n");
+        by_ref.reparse_incremental("fn ab() {}\n");
+
+        let mut owned = Syntax::new_for_language(SyntaxLanguage::Rust);
+        owned.reparse_incremental_owned("fn a() {}\n".to_string());
+        owned.reparse_incremental_owned("fn ab() {}\n".to_string());
+
+        assert_eq!(by_ref.text(), owned.text());
+        assert_eq!(by_ref.line_highlights(), owned.line_highlights());
     }
 }

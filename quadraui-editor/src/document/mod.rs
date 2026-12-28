@@ -537,12 +537,33 @@ impl Document {
     }
 
     /// Attaches `syntax`, parsing the document's current text into it
-    /// immediately so it reflects this document from the start.
+    /// immediately so it reflects this document from the start — unless
+    /// the document is already past [`Self::SYNTAX_MAX_BYTES`], in which
+    /// case `syntax` is dropped unattached and the document stays plain
+    /// text: a first `tree-sitter` parse of a multi-hundred-megabyte file
+    /// would itself cost seconds, before a single highlight has painted.
+    /// [`Self::syntax`] reports `None` either way, so a caller can't tell
+    /// the two apart — which is exactly the "no highlighter" case every
+    /// caller already has to handle (an unrecognised language, the
+    /// `syntax` feature compiled out).
     #[cfg(feature = "syntax")]
     pub fn attach_syntax(&mut self, mut syntax: Syntax) {
+        if self.buffer.text().len() > Self::SYNTAX_MAX_BYTES {
+            return;
+        }
         syntax.reparse(&self.buffer.text());
         self.syntax = Some(syntax);
     }
+
+    /// Byte size above which [`Self::attach_syntax`] leaves a document as
+    /// plain text rather than running a first full `tree-sitter` parse —
+    /// comfortably above a 100k-line source file (a few megabytes for most
+    /// languages), so the common "huge but still a real source file" case
+    /// still highlights; well below a log dump or data export, where a
+    /// first parse's latency would otherwise show up as the editor
+    /// appearing to hang on open.
+    #[cfg(feature = "syntax")]
+    const SYNTAX_MAX_BYTES: usize = 32 * 1024 * 1024;
 
     #[cfg(feature = "syntax")]
     pub fn syntax(&self) -> Option<&Syntax> {
@@ -573,7 +594,11 @@ impl Document {
         self.last_line_edit.set(LineEdit::Bulk);
         #[cfg(feature = "syntax")]
         if let Some(syntax) = &mut self.syntax {
-            syntax.reparse(&self.buffer.text());
+            // `reparse_incremental_owned` takes `buffer.text()`'s own
+            // `String` by value instead of a borrow, so the restored text
+            // is moved straight into `Syntax`'s own copy with no second
+            // copy on top of the one `TextBuffer::text()` already makes.
+            syntax.reparse_incremental_owned(self.buffer.text());
         }
     }
 
@@ -1678,6 +1703,48 @@ mod tests {
             assert!(doc.undo());
             assert_eq!(doc.syntax().unwrap().text(), Some(doc.text().as_str()));
             assert_eq!(doc.text(), "fn main() {}");
+        }
+
+        #[test]
+        fn undo_redo_round_trip_keeps_the_syntax_tree_in_sync() {
+            let mut doc = Document::from_text("fn main() {}", UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+            doc.apply(Edit::insert(pos(0, 0), "struct Foo;\n")).unwrap();
+            let after_insert = doc.syntax().unwrap().extract_highlights(&doc.text());
+
+            assert!(doc.undo());
+            assert_eq!(doc.syntax().unwrap().text(), Some(doc.text().as_str()));
+            assert_eq!(doc.text(), "fn main() {}");
+
+            assert!(doc.redo());
+            assert_eq!(doc.syntax().unwrap().text(), Some(doc.text().as_str()));
+            assert_eq!(doc.text(), "struct Foo;\nfn main() {}");
+            assert_eq!(
+                doc.syntax().unwrap().extract_highlights(&doc.text()),
+                after_insert,
+                "redo must restore the same highlight set the original edit produced"
+            );
+        }
+
+        #[test]
+        fn attach_syntax_skips_a_document_past_the_size_limit() {
+            // One line long enough on its own to push the document's text
+            // past `Document::SYNTAX_MAX_BYTES`, so `attach_syntax` leaves
+            // it as plain text rather than running a first full parse.
+            let huge = "x".repeat(Document::SYNTAX_MAX_BYTES + 1);
+            let mut doc = Document::from_text(&huge, UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+            assert!(
+                doc.syntax().is_none(),
+                "a document past the size limit must not get an attached Syntax"
+            );
+        }
+
+        #[test]
+        fn attach_syntax_parses_a_document_under_the_size_limit() {
+            let mut doc = Document::from_text("fn main() {}", UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+            assert!(doc.syntax().is_some());
         }
     }
 }
