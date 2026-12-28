@@ -9724,6 +9724,76 @@ mod tests {
         );
     }
 
+    /// A confirm opened over a form dialog takes every key while the form
+    /// stays open beneath it, and answering the confirm hands input back.
+    #[test]
+    fn a_confirm_over_a_form_dialog_blocks_it_until_answered() {
+        use quadraui::backend::{MessageDialogButton, MessageDialogOptions};
+        use quadraui::{DialogButton, FormDialog};
+
+        let form = FormDialog::new(WidgetId::new("prefs"), "Preferences").with_buttons(vec![
+            DialogButton {
+                id: WidgetId::new("form-close"),
+                label: "Close".into(),
+                is_default: true,
+                is_cancel: true,
+                tint: None,
+                spec: None,
+            },
+        ]);
+        let mut driver = overlay_driver();
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine.open_form_dialog(form, backend);
+            app.engine.open_message_dialog(
+                MessageDialogOptions {
+                    title: "Discard?".to_string(),
+                    body: "Unsaved edits.".to_string(),
+                    buttons: vec![MessageDialogButton {
+                        id: WidgetId::new("yes"),
+                        label: "Yes".to_string(),
+                        is_default: true,
+                        is_cancel: true,
+                        spec: None,
+                    }],
+                    severity: None,
+                },
+                backend,
+            );
+        }
+        driver.render();
+        assert!(driver.screen_contains("Discard?"));
+        assert!(!driver.screen_contains("Preferences"));
+
+        let resolved = |driver: &TuiDriver<MinimalLogic>| -> Vec<WidgetId> {
+            let sink = driver.app().sink.borrow();
+            sink.dispatched
+                .iter()
+                .filter_map(|(ev, _)| match ev {
+                    UiEvent::MessageDialogResolved(id) => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let escape = UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Escape),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        };
+        driver.dispatch(escape.clone());
+        driver.render();
+        assert_eq!(resolved(&driver), vec![WidgetId::new("yes")]);
+        assert!(driver.app().engine.form_dialog_open());
+        assert!(driver.screen_contains("Preferences"));
+
+        driver.dispatch(escape);
+        assert_eq!(
+            resolved(&driver),
+            vec![WidgetId::new("yes"), WidgetId::new("form-close")]
+        );
+        assert!(!driver.app().engine.form_dialog_open());
+    }
+
     /// A context menu outranks a content-bearing popover ([`Overlay::rank`]
     /// puts [`Overlay::ContextMenu`] above [`Overlay::Float`]): opening one
     /// over an already-open popover must still let the next Escape close
@@ -9795,6 +9865,10 @@ mod tests {
             !app.engine.context_menu_open(),
             "Escape must close the higher-ranked context menu, opened \
              after the popover, before the popover ever sees it"
+        );
+        assert!(
+            app.engine.layout_popover().is_some(),
+            "the popover beneath must survive the menu's Escape"
         );
     }
 

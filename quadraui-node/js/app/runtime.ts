@@ -1058,15 +1058,19 @@ export class App {
    */
   private _autoFocusApplied: Set<string> = new Set();
   /**
-   * The resolver for a pending `confirm`/`alert` promise, waiting on
-   * `UiEvent::MessageDialogResolved` -- `null` when none is outstanding. A
-   * dialog opened some other way (a raw
-   * `actions.showOverlay("message_dialog", ...)`/
-   * `qui.showOverlay("message_dialog", ...)` call `confirm`/`alert` never
-   * wrapped a promise around) resolves nothing here; its event falls
-   * through `_dispatch` to `onEvent` like any other unclaimed one.
+   * The resolvers waiting on `UiEvent::MessageDialogResolved`, bottom to
+   * top: at most one for `confirm`/`alert` and one for `showDialog`, in the
+   * order the engine stacks their dialogs. Only the topmost dialog takes
+   * input, so an answer always belongs to the last entry. A dialog opened
+   * some other way (a raw `actions.showOverlay("message_dialog", ...)`/
+   * `qui.showOverlay("message_dialog", ...)` call) has no entry here; with
+   * none waiting, its event falls through `_dispatch` to `onEvent` like any
+   * other unclaimed one.
    */
-  private _pendingDialogResolve: ((id: string) => void) | null = null;
+  private _pendingDialogs: Array<{
+    kind: "message" | "layout";
+    resolve: (id: string) => void;
+  }> = [];
   /**
    * The content tree {@link showDialog} last opened, or `null` when no
    * `showDialog`-opened dialog is currently open -- see that method's own
@@ -1288,12 +1292,12 @@ export class App {
    * `Button`'s `onClick`, say) as well as from top-level script code --
    * see {@link actions}'s own doc for why.
    *
-   * Calling `confirm`/`alert` again while an earlier call's dialog is
-   * still open replaces it silently, the same "replaces any dialog
-   * already open" behaviour `showOverlay("message_dialog", ...)` itself
-   * documents: the earlier call's promise is then abandoned, never
-   * resolved or rejected. Only one `confirm`/`alert` call should be
-   * outstanding at a time.
+   * Opened over a `showDialog` dialog, it stacks on top: that dialog stays
+   * open but inert, and takes input again once this one is answered.
+   * Calling `confirm`/`alert` again while an earlier `confirm`/`alert` is
+   * still open replaces that one silently: the earlier call's promise is
+   * abandoned, never resolved or rejected. Only one `confirm`/`alert` call
+   * should be outstanding at a time.
    */
   confirm(
     title: string,
@@ -1302,20 +1306,7 @@ export class App {
     severity?: DialogSeverity,
   ): Promise<string> {
     return new Promise<string>((resolve) => {
-      // `open_message_dialog` (what `showOverlay("message_dialog", ...)`
-      // queues) closes an open `showDialog` layout dialog on the engine
-      // side already -- see `InteractionEngine::open_message_dialog`'s own
-      // doc -- but has no way to tell this layer that happened. Clearing
-      // it here, rather than only when a layout dialog resolves on its
-      // own, keeps `_dialogContent`/`closeDialog`'s own guard in sync with
-      // what is actually open: without this, `_renderOnce` would keep
-      // re-walking the now-closed layout dialog's content forever (so its
-      // callbacks and component state never get released), and a later
-      // `closeDialog()` call would pass that stale not-null check and
-      // clear *this* `confirm`/`alert` call's own `_pendingDialogResolve`
-      // instead of no-op'ing -- silently dropping its promise.
-      this._dialogContent = null;
-      this._pendingDialogResolve = resolve;
+      this._pushPendingDialog("message", resolve);
       const descriptor: Record<string, unknown> = { title, body, buttons };
       if (severity !== undefined) {
         descriptor.severity = severity;
@@ -1373,12 +1364,10 @@ export class App {
    * footer `Button`s (e.g. a `Form`'s own Save/Cancel row) can omit
    * `buttons` and call `closeDialog()` from one of those instead.
    *
-   * Shares `confirm`/`alert`'s single-dialog-at-a-time slot: opening
-   * this while `confirm`/`alert`'s dialog (or an earlier `showDialog`
-   * call's) is still open replaces it silently, abandoning whatever
-   * promise/`onClose` the earlier call was waiting on -- the same
-   * "replaces any dialog already open" behaviour
-   * `showOverlay("layout_dialog", ...)` itself documents.
+   * Opened over a `confirm`/`alert` dialog, it stacks on top and leaves
+   * that one waiting beneath. Opening it while an earlier `showDialog`
+   * dialog is still open replaces that one silently, abandoning its
+   * `onClose`.
    *
    * `options.width` is the dialog box's full width and `options.height`
    * is the content slot's own height (the title/button chrome comes on
@@ -1407,12 +1396,12 @@ export class App {
       content: this._buildDialogWire(content),
     };
     const onClose = options.onClose;
-    this._pendingDialogResolve = (buttonId: string): void => {
+    this._pushPendingDialog("layout", (buttonId: string): void => {
       this._dialogContent = null;
       if (onClose !== undefined) {
         this._invokeCallback(onClose as AnyCallback, buttonId);
       }
-    };
+    });
     const size = width === undefined || width === null ? null : { width, height };
     this.actions.showOverlay("layout_dialog", descriptor, size);
   }
@@ -1421,7 +1410,8 @@ export class App {
    * Closes a dialog opened by `showDialog`, without calling `onClose` --
    * the imperative counterpart to a click on one of its own `buttons`
    * (which does call it). A no-op if no `showDialog`-opened dialog is
-   * currently open (including one `confirm`/`alert` opened instead).
+   * currently open. A `confirm`/`alert` stacked over it stays open and
+   * still resolves.
    * Queues through `actions`, so it is safe to call from inside a node
    * callback (`content`'s own footer `Button`, say) as well as from
    * top-level script code.
@@ -1431,8 +1421,14 @@ export class App {
       return;
     }
     this._dialogContent = null;
-    this._pendingDialogResolve = null;
+    this._pendingDialogs = this._pendingDialogs.filter((d) => d.kind !== "layout");
     this.actions.dismissOverlay(DIALOG_KIND);
+  }
+
+  /** Puts `resolve` on top of {@link _pendingDialogs}, replacing its own kind. */
+  private _pushPendingDialog(kind: "message" | "layout", resolve: (id: string) => void): void {
+    this._pendingDialogs = this._pendingDialogs.filter((d) => d.kind !== kind);
+    this._pendingDialogs.push({ kind, resolve });
   }
 
   /**
@@ -1987,18 +1983,17 @@ export class App {
   }
 
   /**
-   * Resolves a pending `confirm`/`alert` promise with the clicked button's
-   * id. `false` (so the event falls through to `onEvent` like any other
-   * unclaimed one, per {@link _pendingDialogResolve}'s own doc) when no
-   * `confirm`/`alert` call is waiting on this dialog.
+   * Answers the topmost `confirm`/`alert`/`showDialog` dialog with the
+   * clicked button's id. `false` (so the event falls through to `onEvent`
+   * like any other unclaimed one) when none is waiting -- see
+   * {@link _pendingDialogs}.
    */
   private _dispatchMessageDialogResolved(obj: Record<string, unknown>): boolean {
-    const resolve = this._pendingDialogResolve;
-    if (resolve === null) {
+    const pending = this._pendingDialogs.pop();
+    if (pending === undefined) {
       return false;
     }
-    this._pendingDialogResolve = null;
-    resolve(obj.MessageDialogResolved as string);
+    pending.resolve(obj.MessageDialogResolved as string);
     return true;
   }
 
