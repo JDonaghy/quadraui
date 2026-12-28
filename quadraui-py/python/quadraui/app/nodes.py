@@ -2816,6 +2816,7 @@ def ToolbarStrip(
     id: Optional[str] = None,
     orientation: Optional[str] = None,
     overflow: Optional[str] = None,
+    overflow_priorities: Optional[Sequence[Dict[str, Any]]] = None,
     item_gap: Optional[float] = None,
     focused_index: Optional[int] = None,
     bg: Optional[Dict[str, int]] = None,
@@ -2840,16 +2841,24 @@ def ToolbarStrip(
     toggled state after the click. `on_group_select(group, id)` fires when
     a child of an `exclusive` `Group` is chosen, instead of `on_click`.
     `on_menu(id, rect)` fires when a `MenuButton`'s menu is requested, and
-    `on_overflow(id, rect)` when the overflow chevron of a toolbar with
-    `overflow="Menu"` is clicked; `rect` is the clicked pill's/chevron's
+    `on_overflow(id, rect, hidden)` when the overflow chevron of a toolbar
+    with `overflow="Menu"` is clicked; `rect` is the clicked pill's/chevron's
     own painted bounds (`{"x", "y", "width", "height"}`), surface-absolute
     -- the same anchor space `show_overlay`'s own anchor argument takes,
     so a host can open a `ContextMenu` there without re-deriving the
-    bounds itself. Both callbacks also accept the original one-argument
-    `on_menu(id)`/`on_overflow(id)` shape unchanged. `orientation` is
+    bounds itself. `hidden` is the id of every top-level button
+    `overflow="Menu"` dropped to make room for the chevron, in original
+    bar order, so an app can build the `»` menu straight from it instead
+    of redoing the width budget itself. Both callbacks also accept the
+    original shorter shapes unchanged: `on_menu(id)`, and
+    `on_overflow(id)`/`on_overflow(id, rect)`. `orientation` is
     `"Horizontal"` or `"Vertical"`; `overflow` is `"Clip"`, `"Wrap"` or
-    `"Menu"`; `item_gap` is blank space between adjacent top-level
-    buttons, and `bg` the strip's background colour.
+    `"Menu"`; `overflow_priorities` says which buttons `overflow="Menu"`
+    drops first -- a list of `{"id": button_id, "priority": n}`, keyed by
+    the owning `Action`/`Group`'s own id (an id with no entry defaults to
+    priority `0`); the *lower* the priority the *earlier* it is dropped,
+    read only while `overflow="Menu"`. `item_gap` is blank space between
+    adjacent top-level buttons, and `bg` the strip's background colour.
 
     `valign` (`"Top"` (default), `"Center"` or `"Bottom"`) positions each
     button's text within a slot taller than one text row -- give the
@@ -2868,6 +2877,8 @@ def ToolbarStrip(
             payload["orientation"] = orientation
         if overflow is not None:
             payload["overflow"] = overflow
+        if overflow_priorities is not None:
+            payload["overflow_priorities"] = list(overflow_priorities)
         if item_gap is not None:
             payload["item_gap"] = item_gap
         if focused_index is not None:

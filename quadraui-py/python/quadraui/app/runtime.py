@@ -1751,7 +1751,10 @@ class App:
         # argument added to an already-shipped callback shape, so
         # `_bindable_prefix_len` passes it only to an `on_menu`/
         # `on_overflow` written to accept it; the original `on_menu(id)`
-        # keeps working unchanged.
+        # keeps working unchanged. `OverflowRequested` grows a further
+        # trailing `hidden` -- the dropped button ids, in bar order, so
+        # `on_overflow(id, rect, hidden)` can build the `»` menu without
+        # redoing the width budget itself -- gated the same way.
         if "Toolbar" in event:
             widget_id, activation = event["Toolbar"]
             if isinstance(activation, dict):
@@ -1766,6 +1769,8 @@ class App:
                     if callback is None:
                         return False
                     full_args = (payload["id"], payload["rect"])
+                    if variant_name == "OverflowRequested":
+                        full_args = full_args + (payload["hidden"],)
                     n = _bindable_prefix_len(callback, full_args)
                     self._invoke_callback(callback, *full_args[:n])
                     return True
