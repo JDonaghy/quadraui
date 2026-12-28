@@ -49,6 +49,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple, cast
 
+from quadraui import markdown_to_styled
 from quadraui.app import (
     Button,
     Chart,
@@ -68,6 +69,8 @@ from quadraui.app import (
     MenuBar,
     MenuItem,
     MenuSeparator,
+    MsvSection,
+    MultiSectionView,
     Node,
     NumberField,
     Palette,
@@ -81,6 +84,7 @@ from quadraui.app import (
     StatusBar,
     TabBar,
     Table,
+    TableBody,
     Terminal,
     Text,
     TextAreaField,
@@ -947,6 +951,7 @@ class DbClientApp:
         self.scheduled: List[Tuple[int, Callable[[], None]]] = []
         self.benchmark_running = False
         self.ai_thinking = False
+        self.multi_collapsed = [False] * len(MULTI_QUERY_RESULT_SETS)
         self.diff_scroll_offset = 0
         self.diff_focused_pane = "Left"
         self.last_run_ms = 13
@@ -1213,10 +1218,9 @@ class DbClientApp:
             button_height=TOOLBAR_PX_BUTTON_HEIGHT if self.pixel_host else None,
             button_padding=TOOLBAR_PX_BUTTON_PADDING if self.pixel_host else None,
             on_click=lambda id, _active: self.toolbar_action(id),
-            # GAP: the overflow event names no position, so the menu opens at
-            # the top of the main content instead of under the chevron.
-            on_overflow=lambda _id: self.show_context_menu(
-                [(f"db:ctx:toolbar:{id}", label) for id, label in TOOLBAR_ACTIONS], {"x": 0, "y": 3}
+            on_overflow=lambda _id, rect: self.show_context_menu(
+                [(f"db:ctx:toolbar:{id}", label) for id, label in TOOLBAR_ACTIONS],
+                {"x": rect["x"], "y": rect["y"] + rect["height"]},
             ),
         )
         return strip
@@ -1523,13 +1527,13 @@ class DbClientApp:
                     MenuSeparator(),
                     MenuItem("Cut", id="menu:edit:cut"),
                     MenuItem("Copy", id="menu:edit:copy"),
-                    MenuItem("Paste", id="menu:edit:paste"),
+                    # GAP: a handler can write the clipboard (`actions.clipboard_write_text`)
+                    # but not read it, so Paste has no text to hand `Document.paste`.
+                    MenuItem("Paste", id="menu:edit:paste", enabled=False),
+                    MenuSeparator(),
+                    MenuItem("Select All", id="menu:edit:select-all"),
                 ],
                 id="menu:edit",
-                # GAP: the Edit menu stays disabled -- there is no Python
-                # equivalent of the Rust `take_injected_events` that would
-                # feed Undo/Cut/Copy/Paste back to the editor.
-                enabled=False,
             ),
             Menu(
                 "&Query",
@@ -1578,12 +1582,17 @@ class DbClientApp:
         else:
             handler()
 
-    def menu_actions(self) -> Dict[str, Callable[[], None]]:
+    def menu_actions(self) -> Dict[str, Callable[[], object]]:
         shell = self.app.shell
         return {
             "menu:file:save": lambda: setattr(self, "message", "query saved"),
             "menu:file:quit": self.app.quit,
             "menu:file:close-tab": lambda: self.close_tab(self.active_tab_idx),
+            "menu:edit:undo": self.doc.undo,
+            "menu:edit:redo": self.doc.redo,
+            "menu:edit:cut": self.edit_cut,
+            "menu:edit:copy": self.edit_copy,
+            "menu:edit:select-all": self.doc.select_all,
             "menu:query:run": self.run_query,
             "menu:query:palette": self.open_palette,
             "menu:query:schema-diff": self.open_schema_diff,
@@ -1598,6 +1607,17 @@ class DbClientApp:
             "menu:view:show-output": lambda: self.show_bottom_tab(BOTTOM_OUTPUT_TAB),
             "menu:view:show-terminal": lambda: self.show_bottom_tab(BOTTOM_TERMINAL_TAB),
         }
+
+    def edit_copy(self) -> None:
+        """Copies the editor's selection to the system clipboard."""
+        text = self.doc.selected_text()
+        if text:
+            self.doc.copy()
+            self.app.actions.clipboard_write_text(text)
+
+    def edit_cut(self) -> None:
+        self.edit_copy()
+        self.doc.cut()
 
     def show_bottom_tab(self, tab_id: str) -> None:
         self.bottom_tab = tab_id
@@ -2024,41 +2044,35 @@ class DbClientApp:
     # --- multi-statement results ---------------------------------------------------------------------
 
     def multi_query_view(self) -> Node:
-        """Three result sets in a `SplitTree` of resizable panes, under the
-        statements that produced them. Each pane is a one-row header over a
-        `Table`.
-
-        GAP: `MultiSectionView` has no table body, so a pane is a plain
-        `Column` rather than a collapsible section."""
-        panes = []
-        for i, (label, columns, rows) in enumerate(MULTI_QUERY_RESULT_SETS):
-            header = StatusBar(
-                [status_segment(f" {label} · {len(rows)} {'row' if len(rows) == 1 else 'rows'} ", muted=True)],
-                [], id=f"db:multiquery:header:{i}", size="content",
+        """Three result sets as collapsible, resizable `MultiSectionView`
+        sections, under the statements that produced them. Each section is
+        a `TableBody`."""
+        sections = [
+            MsvSection(
+                f"db:multiquery:section:{i}",
+                f"{label} \u00b7 {len(rows)} {'row' if len(rows) == 1 else 'rows'}",
+                TableBody(
+                    [{"title": c.upper(), "width": {"Flex": 1.0}} for c in columns],
+                    [{"cells": [plain(cell) for cell in row]} for row in rows],
+                    id=f"db:multiquery:table:{i}", striped=True, bordered=True,
+                ),
+                collapsed=self.multi_collapsed[i],
             )
-            table = Table(
-                [{"title": c.upper(), "width": {"Flex": 1.0}} for c in columns],
-                [{"cells": [plain(cell) for cell in row]} for row in rows],
-                id=f"db:multiquery:table:{i}", striped=True, bordered=True,
-            )
-            panes.append(Column(header, table))
-
-        def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
-            def node(i: int) -> Dict[str, Any]:
-                if i == len(panes) - 1:
-                    return {"leaf": children[f"leaf{i}"]}
-                return {"split": {"orientation": "vertical", "ratio": 1 / (len(panes) - i),
-                                  "first": {"leaf": children[f"leaf{i}"]}, "second": node(i + 1)}}
-
-            return {"id": node_id, "split_tree": {"id": node_id, "root": node(0)}}
-
-        split_tree = Node("split_tree", "db:multiquery:tree", {}, {f"leaf{i}": p for i, p in enumerate(panes)}, build)
+            for i, (label, columns, rows) in enumerate(MULTI_QUERY_RESULT_SETS)
+        ]
+        sections_view = MultiSectionView(
+            sections, id="db:multiquery:sections", allow_resize=True,
+            on_collapse=self.on_multi_collapse,
+        )
         sql_lines = [
             StatusBar([{"text": f" {line}", "fg": FG_MUTED, "bg": {"r": 25, "g": 25, "b": 25, "a": 255},
                         "bold": False, "action_id": None}], [], id=f"db:multiquery:sql:{i}", size="content")
             for i, line in enumerate(MULTI_QUERY_SQL.split("\n"))
         ]
-        return Column(self.back_band("multi-statement results"), *sql_lines, split_tree)
+        return Column(self.back_band("multi-statement results"), *sql_lines, sections_view)
+
+    def on_multi_collapse(self, section: int, collapsed: bool) -> None:
+        self.multi_collapsed[section] = collapsed
 
     # --- AI assistant ------------------------------------------------------------------------------------
 
@@ -2070,8 +2084,7 @@ class DbClientApp:
 
     def on_ai_submit(self, text: str) -> None:
         """Shows the question and a spinner, then the reply after
-        `AI_THINKING_SECONDS`. The reply is plain text: there is no
-        markdown-to-styled-text helper yet."""
+        `AI_THINKING_SECONDS`. The reply is rendered from markdown."""
         if self.ai_thinking:
             return
         self.ai_thinking = True
@@ -2082,7 +2095,7 @@ class DbClientApp:
 
     def finish_ai_reply(self, text: str) -> None:
         reply, self.ai_chips = craft_ai_reply(text)
-        self.ai_chat.push_turn("Assistant", reply)
+        self.ai_chat.push_turn("Assistant", markdown_to_styled(reply))
         self.ai_chat.fields["busy"] = False
         self.ai_thinking = False
 
