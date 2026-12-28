@@ -53,6 +53,11 @@ pub enum DeferredAction {
     /// `LayoutDialog`'s `"content"`. A render pass applies it at once via
     /// [`apply_pending_layout_dialog_content`].
     SetLayoutDialogContent(serde_json::Value),
+    /// A fresh content subtree for the open popover, decoded like
+    /// `Popover`'s own `"content"`. A render pass applies it at once via
+    /// [`apply_pending_layout_dialog_content`], the same as
+    /// [`Self::SetLayoutDialogContent`].
+    SetPopoverContent(serde_json::Value),
     /// One of the overlay sentinels (`"context_menu"`, `"message_dialog"`,
     /// `"tooltip"`, `"completions"`, `"float"`/`"popover"`,
     /// `"layout_dialog"`, `"rich_text_popup"`) or a toast id.
@@ -376,6 +381,7 @@ pub fn apply_deferred_action(
     host: &mut BindingHost,
     what: &str,
 ) -> Result<(), DeferredError> {
+    let is_popover = matches!(action, DeferredAction::SetPopoverContent(_));
     match action {
         DeferredAction::MessageDialog(opts) => {
             engine.open_message_dialog(opts, backend);
@@ -416,14 +422,19 @@ pub fn apply_deferred_action(
             .map_err(DeferredError::Decode)?;
             engine.open_layout_dialog(decoded.chrome, decoded.content, size, backend);
         }
-        DeferredAction::SetLayoutDialogContent(value) => {
+        DeferredAction::SetLayoutDialogContent(value)
+        | DeferredAction::SetPopoverContent(value) => {
             let content = {
                 let theme = backend.theme();
                 let styles = StyleContext::new(&host.style_sets, &theme);
                 decode_layout_node_with_styles(what, &value, styles, &host.wire_diagnostics)
             }
             .map_err(DeferredError::Decode)?;
-            engine.set_layout_dialog_content(content);
+            if is_popover {
+                engine.set_popover_content(content);
+            } else {
+                engine.set_layout_dialog_content(content);
+            }
         }
         DeferredAction::DismissOverlay(id) => match id.as_str() {
             "context_menu" => {
@@ -595,10 +606,11 @@ pub fn apply_deferred_action(
     Ok(())
 }
 
-/// Removes every queued [`DeferredAction::SetLayoutDialogContent`] from
-/// `queue` (other actions stay queued) and applies each now, so a render
-/// pass paints the dialog content it just produced in the same frame.
-/// Matched actions are removed even when one fails to decode.
+/// Removes every queued [`DeferredAction::SetLayoutDialogContent`] and
+/// [`DeferredAction::SetPopoverContent`] from `queue` (other actions stay
+/// queued) and applies each now, so a render pass paints the dialog or
+/// popover content it just produced in the same frame. Matched actions
+/// are removed even when one fails to decode.
 pub fn apply_pending_layout_dialog_content(
     queue: &RefCell<std::collections::VecDeque<DeferredAction>>,
     engine: &InteractionEngine,
@@ -607,18 +619,27 @@ pub fn apply_pending_layout_dialog_content(
     what: &str,
 ) -> Result<(), DeferredError> {
     let queued = std::mem::take(&mut *queue.borrow_mut());
-    let (pending, rest): (std::collections::VecDeque<_>, _) = queued
-        .into_iter()
-        .partition(|a| matches!(a, DeferredAction::SetLayoutDialogContent(_)));
+    let (pending, rest): (std::collections::VecDeque<_>, _) = queued.into_iter().partition(|a| {
+        matches!(
+            a,
+            DeferredAction::SetLayoutDialogContent(_) | DeferredAction::SetPopoverContent(_)
+        )
+    });
     *queue.borrow_mut() = rest;
     for action in pending {
-        let DeferredAction::SetLayoutDialogContent(value) = action else {
+        let (DeferredAction::SetLayoutDialogContent(value)
+        | DeferredAction::SetPopoverContent(value)) = &action
+        else {
             continue;
         };
         let styles = StyleContext::new(&host.style_sets, theme);
-        let content = decode_layout_node_with_styles(what, &value, styles, &host.wire_diagnostics)
+        let content = decode_layout_node_with_styles(what, value, styles, &host.wire_diagnostics)
             .map_err(DeferredError::Decode)?;
-        engine.set_layout_dialog_content(content);
+        if matches!(action, DeferredAction::SetPopoverContent(_)) {
+            engine.set_popover_content(content);
+        } else {
+            engine.set_layout_dialog_content(content);
+        }
     }
     Ok(())
 }

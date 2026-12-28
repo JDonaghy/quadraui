@@ -1033,8 +1033,9 @@ impl NodeAppLogic {
             &self.host.wire_diagnostics,
         );
         drop(ctx_scope);
-        // `App.showDialog`'s own re-walk of its content, queued by the
-        // callback just above (via `QuiAppActions::setLayoutDialogContent`)
+        // `App.showDialog`/`App.showPopover`'s own re-walk of its content,
+        // queued by the callback just above (via
+        // `QuiAppActions::setLayoutDialogContent`/`setPopoverContent`)
         // every render while the dialog stays open, applied here -- not
         // left for `flush_deferred_actions`'s own post-dispatch drain --
         // so the overlay this same frame's `render_overlays` call paints
@@ -1045,7 +1046,7 @@ impl NodeAppLogic {
             &self.engine,
             &self.host,
             &theme,
-            "showDialog",
+            "showDialog/showPopover",
         ) {
             record_error(&self.pending_error, deferred_error_to_napi(err));
         }

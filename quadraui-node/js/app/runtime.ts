@@ -48,6 +48,7 @@ import type {
   QuiShellControl,
 } from "../index";
 import type { Poller, ReboundPrototypes, Watcher } from "./hotReload";
+import type { Anchor, Color } from "../wire";
 
 import { _setCurrentMenuViews } from "./nodes";
 import * as hr from "./hotReload";
@@ -645,6 +646,23 @@ const DIALOG_KIND = "layout_dialog";
 const DIALOG_PATH: ReadonlyArray<string | number> = ["dialog"];
 
 /**
+ * {@link App.showPopover}'s own fixed `"popover"`-kind float id and `walk`
+ * path prefix -- the popover counterpart of {@link DIALOG_ID}/
+ * {@link DIALOG_PATH}, same single-slot reasoning: only one
+ * `showPopover`-opened popover is ever open at a time.
+ */
+const POPOVER_ID = "popover:app";
+
+/**
+ * {@link App.closePopover}'s own dismiss id, and the `kind` every
+ * `showPopover`/`PopoverDismissed` wire shape carries -- the popover
+ * counterpart of {@link DIALOG_KIND}.
+ */
+const POPOVER_KIND = "popover";
+
+const POPOVER_PATH: ReadonlyArray<string | number> = ["popover"];
+
+/**
  * The `User` payload `App._invokeCallback` posts once an `async` node
  * callback's returned promise settles, so a live `runTui()`/`runNative()`
  * session (driven by `../index.ts`'s own wake-driven `run`) re-steps and
@@ -887,6 +905,34 @@ export interface DialogButton {
 /** `App.confirm`/`App.alert`'s own `severity` option -- an optional tint on the dialog chrome; has no effect on which button resolves the returned promise. */
 export type DialogSeverity = "info" | "question" | "warning" | "error";
 
+/**
+ * {@link App.showPopover}'s own options: the size and anchor
+ * {@link Float} already supports (`anchor`/`border`/`bg`/`transparent`,
+ * re-exported from `../wire` rather than redeclared here), plus `width`/
+ * `height` (`FloatMeasure`'s own fields -- the box the popover reserves,
+ * border included, same "whole box" contract `Float::layout` documents)
+ * and `onClose`. Unlike {@link App.showDialog}'s `width`/`height`, both
+ * are required: a popover has no viewport-relative default size to fall
+ * back to. `focusable` is omitted on purpose -- the engine forces a
+ * content-bearing float's own `focusable` to `true` regardless of what a
+ * caller sets, so exposing it here would only be misleading.
+ */
+export interface PopoverOptions {
+  anchor: Anchor;
+  width: number;
+  height: number;
+  border?: boolean;
+  bg?: Color | null;
+  transparent?: boolean;
+  /**
+   * Called when the popover closes on its own -- Escape (when nothing in
+   * `content` claims it first) or a click outside its bounds -- never for
+   * an explicit {@link App.closePopover} call, which already told its own
+   * caller.
+   */
+  onClose?(): unknown;
+}
+
 export interface AppOptions {
   /**
    * Builds this frame's tree. `Renderable` permits `null`/`undefined` for
@@ -1077,6 +1123,15 @@ export class App {
    * doc for why `_renderOnce` re-walks it every render.
    */
   private _dialogContent: Renderable = null;
+  /**
+   * The content tree {@link showPopover} last opened, or `null` when no
+   * `showPopover`-opened popover is currently open -- the popover
+   * counterpart of {@link _dialogContent}, same "`_renderOnce` re-walks it
+   * every render" reasoning.
+   */
+  private _popoverContent: Renderable = null;
+  /** {@link showPopover}'s own `onClose`, remembered until it fires or {@link closePopover} clears it. */
+  private _popoverOnClose: (() => unknown) | undefined;
   /**
    * The promise an `async` node callback (`onClick`, `onActivate`, ...)
    * returned, for every one still outstanding -- see
@@ -1452,6 +1507,81 @@ export class App {
     return wire;
   }
 
+  /**
+   * Opens `content` -- any `Node`/`ComponentLike` tree -- as a popover: a
+   * `Float` anchored and sized per `options`, with `content` laid out and
+   * painted into it and nothing else -- no title bar, no button row, no
+   * frame beyond the `Float`'s own optional border (`showOverlay("popover",
+   * ...)` under the hood).
+   *
+   * `content` goes through the same `walk` pass as the main tree, both
+   * right now (to build the wire this opens the popover with) and on
+   * every later render (see `_renderOnce`'s own popover-content branch,
+   * which pushes the freshly-walked wire onto what is actually painted via
+   * `setPopoverContent`), exactly like {@link showDialog}'s own `content`
+   * -- so a typed node's own callbacks (a `TextField`'s `onChange`, a
+   * `List`'s `onSelect`) dispatch for as long as the popover stays open,
+   * and a closure over mutable app/component state (a filtered list that
+   * narrows as the user types) repaints on its own, not just as a static
+   * snapshot taken at this call.
+   *
+   * Escape -- when nothing in `content` claims it first -- and a click
+   * outside the popover's own bounds both close it and call
+   * `options.onClose`; see {@link PopoverOptions.onClose}'s own doc.
+   * Opening a second popover while one is already open replaces it
+   * silently, abandoning its `onClose`, the same single-slot behaviour
+   * {@link showDialog} documents for a second `showDialog` call.
+   */
+  showPopover(content: Renderable, options: PopoverOptions): void {
+    this._popoverContent = content;
+    const descriptor: Record<string, unknown> = {
+      float: {
+        id: POPOVER_ID,
+        anchor: options.anchor,
+        border: options.border,
+        bg: options.bg,
+        transparent: options.transparent,
+      },
+      content: this._buildPopoverWire(content),
+    };
+    this._popoverOnClose = options.onClose;
+    this.actions.showOverlay("popover", descriptor, { width: options.width, height: options.height });
+  }
+
+  /**
+   * Closes a popover opened by `showPopover`, without calling `onClose` --
+   * the imperative counterpart to Escape/an outside click (which do call
+   * it). A no-op if no `showPopover`-opened popover is currently open.
+   * Queues through `actions`, so it is safe to call from inside a node
+   * callback (`content`'s own close button, say) as well as from
+   * top-level script code.
+   */
+  closePopover(): void {
+    if (this._popoverContent === null || this._popoverContent === undefined) {
+      return;
+    }
+    this._popoverContent = null;
+    this._popoverOnClose = undefined;
+    this.actions.dismissOverlay(POPOVER_KIND);
+  }
+
+  /**
+   * `showPopover`'s own one-shot `walk` of `content` -- the popover
+   * counterpart of {@link _buildDialogWire}, same reasoning: registers
+   * `content`'s callbacks into `_registry` immediately so an event
+   * dispatched before the next render still finds them, and throws away
+   * the `ComponentLike` state this walk creates since the next
+   * `_renderOnce` walks the same `content` value again and creates the
+   * real, persisted slot then.
+   */
+  private _buildPopoverWire(content: Renderable): unknown {
+    const registry: Registry = {};
+    const throwawayStates: ComponentStates = new Map();
+    const wire = walk(content, POPOVER_PATH, registry, this._componentStates, throwawayStates, false);
+    Object.assign(this._registry, registry);
+    return wire;
+  }
+
   // --- hot reload -----------------------------------------------------------
 
   /**
@@ -1721,6 +1851,22 @@ export class App {
             autoFocusIds,
           );
           this.actions.setLayoutDialogContent(dialogWire);
+        }
+        // A `showPopover`-opened popover's own content: the same re-walk
+        // and live-repaint contract as the `showDialog` branch just
+        // above, via `setPopoverContent` instead of
+        // `setLayoutDialogContent`.
+        if (this._popoverContent !== null && this._popoverContent !== undefined) {
+          const popoverWire = walk(
+            this._popoverContent,
+            POPOVER_PATH,
+            registry,
+            this._componentStates,
+            newStates,
+            migrate,
+            autoFocusIds,
+          );
+          this.actions.setPopoverContent(popoverWire);
         }
       } finally {
         _setCurrentMenuViews(null);
@@ -1998,6 +2144,28 @@ export class App {
   }
 
   /**
+   * Fires `showPopover`'s own `onClose` when `PopoverDismissed` names its
+   * popover closing on its own (Escape/an outside click -- see that
+   * event's own doc). `false` (so the event falls through to `onEvent`
+   * like any other unclaimed one) when no `showPopover`-opened popover is
+   * currently open -- it was already closed (by `closePopover`, or by a
+   * previous `PopoverDismissed`), or the open one came from a raw
+   * `actions.showOverlay("popover", ...)` call this layer never tracked.
+   */
+  private _dispatchPopoverDismissed(): boolean {
+    if (this._popoverContent === null || this._popoverContent === undefined) {
+      return false;
+    }
+    const onClose = this._popoverOnClose;
+    this._popoverContent = null;
+    this._popoverOnClose = undefined;
+    if (onClose !== undefined) {
+      this._invokeCallback(onClose);
+    }
+    return true;
+  }
+
+  /**
    * `DragGestureWireEvent`'s own wire shape -- flat and tagged by its own
    * `kind` (`"drag_started"` / `"drag_over"` / `"dropped"` /
    * `"drag_cancelled"`), unlike every {@link CONTAINER_EVENT_MAP} entry's
@@ -2120,6 +2288,10 @@ export class App {
 
     if ("MessageDialogResolved" in obj) {
       return this._dispatchMessageDialogResolved(obj);
+    }
+
+    if ("PopoverDismissed" in obj) {
+      return this._dispatchPopoverDismissed();
     }
 
     // `MenuBar`'s own echo of `AppMenuEvent::Changed` -- which menu is
