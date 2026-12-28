@@ -174,6 +174,14 @@ export interface Node {
   extraCallbacks?(resolvedId: string): Readonly<Record<string, Readonly<Record<string, AnyCallback>>>>;
   /** The `size`/`min`/`max` sibling keys this node carries as a `Column`/`Row` child (see {@link LayoutOptions}), merged into the built object. */
   layout?: Readonly<Record<string, unknown>>;
+  /**
+   * Set from {@link LayoutOptions.autoFocus}. `./runtime.ts`'s `walk`
+   * collects every resolved id carrying this flag; `App._renderOnce` moves
+   * keyboard focus there (via `actions.setFocus`) the first render pass
+   * this id appears in, and never again for that same id -- see
+   * {@link LayoutOptions.autoFocus}'s own doc for the full contract.
+   */
+  autoFocus?: boolean;
 }
 
 type AnyCallback = (...args: unknown[]) => void;
@@ -198,6 +206,27 @@ export interface LayoutOptions {
   size?: SizeSpec;
   min?: number;
   max?: number;
+  /**
+   * Declarative initial focus: moves keyboard focus to this node the first
+   * render pass its resolved id appears in, then never again for that same
+   * id -- a one-shot `actions.setFocus(id)`, queued from inside
+   * `./runtime.ts`'s render pass the same way any other `QuiAppActions`
+   * call is, so it is safe even on a node's very first render (the
+   * priming `qui.screen()` call `App`'s constructor makes).
+   *
+   * This is declarative, unlike a leaf's own `hasFocus` option (`TextField`,
+   * `Password`, `Tree`, ...): `hasFocus` only paints the cursor/highlight a
+   * backend draws for "this widget is focused" -- it carries no keyboard
+   * routing of its own, so typing still goes nowhere until something moves
+   * real focus there (a click, Tab, `FocusChanged`, or this). `autoFocus`
+   * is that "something" for the common "open this view with the cursor
+   * already in the first field" case, without a host needing its own
+   * `onEvent`/first-render bookkeeping to call `App.actions.setFocus` by
+   * hand. An id with no tab stop this frame is corrected back to "nothing
+   * focused" by the next render, the same outcome a stale `setFocus` id
+   * has.
+   */
+  autoFocus?: boolean;
 }
 
 /** {@link SizeSpec} -> the wire `SectionSize` the stack solver reads. */
@@ -223,12 +252,15 @@ function sizeWire(size: SizeSpec): SectionSize {
   throw new TypeError(`size must be a number, "N%", "Nfr", "content" or a wire SectionSize, not ${JSON.stringify(size)}`);
 }
 
-/** Records `options`' own `size`/`min`/`max` on `node` as a `Column`/`Row` child. */
+/** Records `options`' own `size`/`min`/`max`/`autoFocus` on `node`. */
 function sized(node: Node, options: LayoutOptions): Node {
   const layout: Record<string, unknown> = {};
   if (options.size !== undefined) layout.size = sizeWire(options.size);
   if (options.min !== undefined) layout.min = options.min;
   if (options.max !== undefined) layout.max = options.max;
+  if (options.autoFocus) {
+    node = { ...node, autoFocus: true };
+  }
   return Object.keys(layout).length === 0 ? node : { ...node, layout };
 }
 
