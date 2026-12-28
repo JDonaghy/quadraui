@@ -15,6 +15,7 @@ const {
   App,
   Button,
   Column,
+  Row,
   SidebarPanel,
   Split,
   Tab,
@@ -295,6 +296,42 @@ test("a button is clicked through the engine's own hit test", () => {
   h.find({ role: "button" }).click();
 
   assert.deepEqual(clicks, ["save"]);
+});
+
+test("a button with valign is still found and clicked, for every valign value", () => {
+  for (const valign of [undefined, "Top", "Center", "Bottom"] as const) {
+    const clicks: string[] = [];
+    const app = new App(30, 6, {
+      view: () => Column([Row([Button("Go", { id: "b", height: 16, valign, onClick: () => clicks.push("go") })])]),
+    });
+    const h = harness(app);
+
+    // `Button(..., { valign })` wraps the leaf in a `column` carrying a
+    // `justify` sibling key alongside it; that extra key must not hide the
+    // button node (or its subtree) from `widgets()`/`find()`.
+    assert.ok(
+      h.widgets(true).some((w: any) => w.role === "button" && w.id === "b"),
+      `button:b missing from widgets() for valign=${String(valign)}`,
+    );
+    assert.equal(h.find({ id: "b" }).role, "button");
+
+    h.find({ id: "b" }).click();
+    assert.deepEqual(clicks, ["go"]);
+  }
+});
+
+test("a style/class sibling key does not hide the node it decorates", () => {
+  const app = new QuiApp(20, 4);
+  const h = harness(app, {
+    render: () => ({
+      column: [{ id: "styled-button", button: { id: "styled-button", label: "Go" }, style: { bg: "#00ff00" } }],
+    }),
+  });
+
+  const found = h.widgets(true).find((w: any) => w.id === "styled-button");
+  assert.ok(found, "a node with a style sibling key must still be listed");
+  assert.equal(found.role, "button");
+  assert.equal(h.find({ id: "styled-button" }).role, "button");
 });
 
 test("clickAt sends right, middle and double clicks at a cell", () => {

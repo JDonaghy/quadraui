@@ -83,13 +83,43 @@ export class WidgetNotFoundError extends Error {
 // other non-meta key on a node names the primitive kind it paints.
 const CONTAINER_ROLES = new Set(["row", "column", "split", "tabs", "sidebar_panel", "split_tree"]);
 
-// Keys a layout node may carry alongside its one role key: its spacing, the
-// `size`/`min`/`max` its parent `Column`/`Row` reads, and `wire_version`. `wire_version`
-// is the top-level-only sibling key `js/app/runtime.ts`'s `App` now stamps
-// onto every tree it renders (see that module's own doc) -- harmless to
-// treat as meta on every node, since no primitive/container role is ever
-// itself named "wire_version".
-const META_KEYS = new Set(["id", "padding", "margin", "gap", "size", "min", "max", "wire_version"]);
+// Every wire key a node dict may carry alongside its one role key, taken
+// from `quadraui-binding-core`'s own decoder rather than guessed: the six
+// `UNIVERSAL_NODE_SIBLING_KEYS` every node dict accepts regardless of kind
+// (`quadraui-binding-core/src/wire/value.rs`), `"id"` (read separately by
+// every kind), the per-container spacing/justification keys
+// `row`/`column`/`split`/`grid`/`tabs`/`scroll` fold in on top of those six
+// (`quadraui-binding-core/src/wire/layout.rs`'s `*_SHAPE_KEYS` constants),
+// and the leaf-only drag-role/accessibility/title-bar keys
+// (`quadraui-binding-core/src/wire/leaf.rs`). `wire_version` is also the
+// top-level-only sibling key `js/app/runtime.ts`'s `App` stamps onto every
+// tree it renders (see that module's own doc) -- harmless to treat as meta
+// on every node, since no primitive/container role is ever itself named
+// "wire_version". Harmless, too, to treat a leaf-only key as meta on a
+// container: no role is ever named "draggable"/"a11y"/etc. either.
+const META_KEYS = new Set([
+  "id",
+  // UNIVERSAL_NODE_SIBLING_KEYS
+  "style",
+  "class",
+  "size",
+  "min",
+  "max",
+  "wire_version",
+  // row/column/split/grid/tabs/scroll's own extra shape keys
+  "padding",
+  "margin",
+  "gap",
+  "justify",
+  "align",
+  "wrap",
+  // leaf-only drag-role/accessibility/title-bar keys
+  "draggable",
+  "drop_target",
+  "drag_payload_kind",
+  "a11y",
+  "title_bar",
+]);
 
 // Descriptor fields whose string values are text a user can read. `glyph` and
 // `fallback` (an icon and its ASCII stand-in) are deliberately absent: they are

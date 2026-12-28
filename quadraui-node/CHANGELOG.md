@@ -34,6 +34,7 @@ fragment step for this package (that mechanism, and
 ### Fixed
 
 - `Document.setText` no longer leaves its whole-document delete-then-insert in the session's last-edits buffer for the next `handleEvent` call to report ahead of that key's own edit.
+- `harness.widgets()`/`find()`/`findAll()` no longer drop a node (and its whole subtree) just because its wire record carries a `justify`/`align`/`style`/`class`/`wrap` sibling key alongside its role key -- a `Button`/`TextDisplay` given `valign` or `padding`, or any node with a `style`/`class` override, is listed and findable like any other (#3918).
 
 ## [0.25.0] - 2026-12-26
 ### Added
