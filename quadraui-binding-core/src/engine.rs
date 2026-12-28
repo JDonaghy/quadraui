@@ -4255,27 +4255,7 @@ impl InteractionEngine {
                 } else if matches!(detail, HitDetail::ContainerBody) {
                     // A press on a clickable container's own area; fires
                     // on both presses of a double click, like `WidgetBody`.
-                    //
-                    // The reserved title-bar drag zone
-                    // (`crate::render::paint_layout`'s `TitleBarContent`
-                    // arm pushes it under
-                    // `quadraui::backend::TITLE_BAR_DRAG_ZONE_ID`) is a
-                    // container like any other for hit-testing, but its
-                    // empty space also drives the window itself on a
-                    // backend with a real window: a left `MouseDown`
-                    // starts the native move loop through
-                    // `Backend::begin_window_drag`, and a `DoubleClick`
-                    // toggles maximize through
-                    // `Backend::toggle_window_maximize` — the same pair
-                    // `examples/common/full_chrome_demo.rs`'s own
-                    // `ctx.in_title_bar` handler calls, just driven
-                    // generically here instead of by each binding's own
-                    // `MouseDown` handler. Both are documented no-ops on
-                    // a backend with no window to drag (TUI), and on
-                    // Win32 this arm is never reached for that zone at
-                    // all once the app opts into a custom caption:
-                    // `WM_NCHITTEST` reclassifies it to `HTCAPTION`
-                    // before the client area ever sees the press.
+                    // The title-bar drag zone also moves/maximizes the window.
                     if *id == WidgetId::new(quadraui::backend::TITLE_BAR_DRAG_ZONE_ID) {
                         if double_click {
                             backend.toggle_window_maximize();
