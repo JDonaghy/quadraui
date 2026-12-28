@@ -35,6 +35,7 @@ const {
   TextArea,
   TextAreaField,
   TextDisplay,
+  TextField,
   TextInputField,
   ToggleField,
   Toolbar,
@@ -1276,6 +1277,89 @@ test("closeDialog under a stacked confirm closes only the dialog", async () => {
   app.step();
   assert.deepEqual(closed, []);
   assert.ok(!app.screenContains("New Connection"));
+});
+
+// --- showPopover ---------------------------------------------------------------
+
+const POPOVER_ANCHOR = { rect: { x: 0, y: 0, width: 1, height: 1 }, preferred: "Bottom", margin: 0 };
+
+test("showPopover paints a TextField and a List with no dialog chrome; typing fires onChange; a later render repaints changed content", () => {
+  const changes: string[] = [];
+  const app = new App(40, 20, { view: () => TextDisplay([], { id: "t:text" }) });
+  const content = Column([
+    TextField("", { id: "f:query", hasFocus: true, onChange: (v: string) => changes.push(v) }),
+    List([{ text: { spans: [{ text: "apple", fg: null, bg: null }] } }], { id: "l:results" }),
+  ]);
+  app.showPopover(content, { anchor: POPOVER_ANCHOR, width: 30, height: 8 });
+  app.step();
+  assert.ok(app.screenContains("apple"));
+  // No dialog chrome at all: `showDialog`'s own `title`/`buttons` keys
+  // don't exist on `PopoverOptions`, so there is nothing resembling a
+  // title bar or a button row to assert the absence of beyond this.
+  assert.ok(!app.screenContains("OK"));
+  assert.ok(!app.screenContains("Cancel"));
+
+  app.pushKeyEvent("x".charCodeAt(0));
+  app.step();
+  assert.deepEqual(changes, ["x"]);
+
+  // A later render repaints changed content -- not just a static snapshot
+  // taken at `showPopover`'s own call.
+  app.pushKeyEvent("y".charCodeAt(0));
+  app.step();
+  assert.deepEqual(changes, ["x", "y"]);
+});
+
+test("showPopover's Escape closes it and fires onClose, once nothing in its content claims it first", () => {
+  const closed: number[] = [];
+  const app = new App(40, 20, { view: () => TextDisplay([], { id: "t:text" }) });
+  const content = Column([
+    TextField("", { id: "f:query", hasFocus: true }),
+    List([{ text: { spans: [{ text: "apple", fg: null, bg: null }] } }], { id: "l:results" }),
+  ]);
+  app.showPopover(content, {
+    anchor: POPOVER_ANCHOR,
+    width: 30,
+    height: 8,
+    onClose: () => closed.push(1),
+  });
+  app.step();
+  assert.ok(app.screenContains("apple"));
+
+  app.pushEvent(keyEvent({ Named: "Escape" }));
+  app.step();
+  assert.deepEqual(closed, [1]);
+  assert.ok(!app.screenContains("apple"));
+});
+
+test("closePopover closes without calling onClose", () => {
+  const closed: number[] = [];
+  const app = new App(40, 20, { view: () => TextDisplay([], { id: "t:text" }) });
+  const content = List([{ text: { spans: [{ text: "apple", fg: null, bg: null }] } }], { id: "l:results" });
+  app.showPopover(content, {
+    anchor: POPOVER_ANCHOR,
+    width: 30,
+    height: 8,
+    onClose: () => closed.push(1),
+  });
+  app.step();
+  assert.ok(app.screenContains("apple"));
+
+  app.closePopover();
+  app.step();
+  assert.deepEqual(closed, []);
+  assert.ok(!app.screenContains("apple"));
+});
+
+test("a PopoverDismissed with no open showPopover falls through to onEvent", () => {
+  const fallback: unknown[] = [];
+  const app = new App(40, 20, {
+    view: () => TextDisplay([], { id: "t:text" }),
+    onEvent: (event: unknown) => fallback.push(event),
+  });
+  app.pushEvent({ PopoverDismissed: "popover:raw" });
+  app.step();
+  assert.deepEqual(fallback, [{ PopoverDismissed: "popover:raw" }]);
 });
 
 test("an unmatched event falls through to onEvent", () => {

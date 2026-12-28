@@ -273,7 +273,8 @@ pub use code_editor::{
     CODE_EDITOR_HANDLE_ID,
 };
 pub use deferred::{
-    apply_deferred_action, apply_pending_layout_dialog_content, DeferredAction, DeferredError,
+    apply_deferred_action, apply_pending_layout_dialog_content, apply_pending_popover_content,
+    DeferredAction, DeferredError,
 };
 pub use deferred::{
     decode_overlay, overlay_anchor_from_value, ContextMenuOverlayDescriptor,

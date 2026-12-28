@@ -53,6 +53,11 @@ pub enum DeferredAction {
     /// `LayoutDialog`'s `"content"`. A render pass applies it at once via
     /// [`apply_pending_layout_dialog_content`].
     SetLayoutDialogContent(serde_json::Value),
+    /// A fresh content subtree for the open popover, decoded like
+    /// `Popover`'s own `"content"`. A render pass applies it at once via
+    /// [`apply_pending_popover_content`], the popover counterpart of
+    /// [`Self::SetLayoutDialogContent`].
+    SetPopoverContent(serde_json::Value),
     /// One of the overlay sentinels (`"context_menu"`, `"message_dialog"`,
     /// `"tooltip"`, `"completions"`, `"float"`/`"popover"`,
     /// `"layout_dialog"`, `"rich_text_popup"`) or a toast id.
@@ -425,6 +430,15 @@ pub fn apply_deferred_action(
             .map_err(DeferredError::Decode)?;
             engine.set_layout_dialog_content(content);
         }
+        DeferredAction::SetPopoverContent(value) => {
+            let content = {
+                let theme = backend.theme();
+                let styles = StyleContext::new(&host.style_sets, &theme);
+                decode_layout_node_with_styles(what, &value, styles, &host.wire_diagnostics)
+            }
+            .map_err(DeferredError::Decode)?;
+            engine.set_popover_content(content);
+        }
         DeferredAction::DismissOverlay(id) => match id.as_str() {
             "context_menu" => {
                 engine.dismiss_context_menu(backend);
@@ -619,6 +633,34 @@ pub fn apply_pending_layout_dialog_content(
         let content = decode_layout_node_with_styles(what, &value, styles, &host.wire_diagnostics)
             .map_err(DeferredError::Decode)?;
         engine.set_layout_dialog_content(content);
+    }
+    Ok(())
+}
+
+/// Removes every queued [`DeferredAction::SetPopoverContent`] from `queue`
+/// (other actions stay queued) and applies each now, so a render pass
+/// paints the popover content it just produced in the same frame — the
+/// popover counterpart of [`apply_pending_layout_dialog_content`].
+pub fn apply_pending_popover_content(
+    queue: &RefCell<std::collections::VecDeque<DeferredAction>>,
+    engine: &InteractionEngine,
+    host: &BindingHost,
+    theme: &Theme,
+    what: &str,
+) -> Result<(), DeferredError> {
+    let queued = std::mem::take(&mut *queue.borrow_mut());
+    let (pending, rest): (std::collections::VecDeque<_>, _) = queued
+        .into_iter()
+        .partition(|a| matches!(a, DeferredAction::SetPopoverContent(_)));
+    *queue.borrow_mut() = rest;
+    for action in pending {
+        let DeferredAction::SetPopoverContent(value) = action else {
+            continue;
+        };
+        let styles = StyleContext::new(&host.style_sets, theme);
+        let content = decode_layout_node_with_styles(what, &value, styles, &host.wire_diagnostics)
+            .map_err(DeferredError::Decode)?;
+        engine.set_popover_content(content);
     }
     Ok(())
 }

@@ -2198,7 +2198,7 @@ impl InteractionEngine {
     /// selection and scroll) alive — the app owns the data, the widget's
     /// own state owns the edits. Returns whether one was open (`false`
     /// for a plain float or no float at all).
-    pub fn set_popover_content(&mut self, content: LayoutNode) -> bool {
+    pub fn set_popover_content(&self, content: LayoutNode) -> bool {
         let open = self.layout_popover();
         if let Some(embedded) = open {
             *embedded.node.borrow_mut() = content;
@@ -2798,7 +2798,10 @@ impl InteractionEngine {
             let inside = position.map(|p| layout.bounds.contains(p));
             if matches!(event, UiEvent::MouseDown { .. }) && inside == Some(false) {
                 self.dismiss_float(backend);
-                return Some(Reaction::Redraw);
+                return Some(
+                    Reaction::Redraw
+                        .merge(sink.dispatch(&UiEvent::PopoverDismissed(float.id), None)),
+                );
             }
             let traps_without_position = position.is_none()
                 && matches!(
@@ -2831,21 +2834,33 @@ impl InteractionEngine {
 
         // A host-painted float claims no clicks (they reach its content
         // through the hit map below), and only a focusable one claims
-        // Escape ([`quadraui::ModalStack::top_focusable`]).
-        let float_claims_escape = self
-            .overlays
-            .iter()
-            .any(|o| matches!(o, Overlay::Float(f, _, _) if f.focusable))
-            && matches!(
-                event,
-                UiEvent::KeyPressed {
-                    key: Key::Named(NamedKey::Escape),
-                    ..
-                }
-            );
-        if float_claims_escape {
+        // Escape ([`quadraui::ModalStack::top_focusable`]). `has_content`
+        // tells whether that float is a "popover" (content routed above
+        // already had first claim on this same Escape and passed) rather
+        // than a plain chrome-only float, so [`UiEvent::PopoverDismissed`]
+        // fires only for the former.
+        let escape_claiming_float = matches!(
+            event,
+            UiEvent::KeyPressed {
+                key: Key::Named(NamedKey::Escape),
+                ..
+            }
+        )
+        .then(|| {
+            self.overlays.iter().find_map(|o| match o {
+                Overlay::Float(f, _, content) if f.focusable => Some((f.id, content.is_some())),
+                _ => None,
+            })
+        })
+        .flatten();
+        if let Some((id, has_content)) = escape_claiming_float {
             self.dismiss_float(backend);
-            return Some(Reaction::Redraw);
+            let reaction = Reaction::Redraw;
+            return Some(if has_content {
+                reaction.merge(sink.dispatch(&UiEvent::PopoverDismissed(id), None))
+            } else {
+                reaction
+            });
         }
 
         None
@@ -8259,6 +8274,19 @@ mod tests {
             modifiers: Modifiers::default(),
         });
 
+        {
+            let dispatched = &driver.app().sink.borrow().dispatched;
+            assert!(
+                dispatched.iter().any(|(ev, _)| matches!(
+                    ev,
+                    UiEvent::PopoverDismissed(id) if *id == WidgetId::new("popover:layout")
+                )),
+                "an outside click dismissing a popover should report \
+                 PopoverDismissed: {:?}",
+                dispatched
+            );
+        }
+
         let (backend, app) = driver.parts_mut();
         assert!(
             backend.modal_stack_handle().borrow().top().is_none(),
@@ -8269,6 +8297,118 @@ mod tests {
             !app.engine.tab_stops().is_empty(),
             "once the popover is gone, `tab_stops` should report the main \
              tree's own stops again"
+        );
+    }
+
+    /// An Escape that nothing in a popover's own content subtree claims
+    /// falls through to [`InteractionEngine::dispatch_overlays`]'s
+    /// focusable-float trap, which dismisses it and reports
+    /// [`UiEvent::PopoverDismissed`] — the one path a binding's app layer
+    /// can hear a popover close on its own, since dismissal itself never
+    /// routes through the content subtree's own events.
+    #[test]
+    fn escape_unclaimed_by_a_popovers_content_dismisses_it_and_reports_popover_dismissed() {
+        use quadraui::{Anchor, Float, FloatMeasure, Key, NamedKey, Side};
+
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "label".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "button",
+                widget: Rc::new(Button::new(WidgetId::new("label"), "Hi")),
+            },
+        });
+
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 60, 24);
+        driver.render();
+
+        let float = Float::new(
+            WidgetId::new("popover:escape"),
+            Anchor::new(Rect::new(2.0, 2.0, 1.0, 1.0), Side::Bottom),
+        );
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine
+                .show_popover_layout(float, FloatMeasure::new(20.0, 4.0), content, backend);
+        }
+        driver.render();
+
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Escape),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+
+        {
+            let dispatched = &driver.app().sink.borrow().dispatched;
+            assert!(
+                dispatched.iter().any(|(ev, _)| matches!(
+                    ev,
+                    UiEvent::PopoverDismissed(id) if *id == WidgetId::new("popover:escape")
+                )),
+                "Escape dismissing a popover should report PopoverDismissed: {:?}",
+                dispatched
+            );
+        }
+        let (backend, _) = driver.parts_mut();
+        assert!(
+            backend.modal_stack_handle().borrow().top().is_none(),
+            "Escape must have popped the popover's own ModalStack entry"
+        );
+    }
+
+    /// The same Escape trap, but for a plain chrome-only float (no
+    /// content subtree — [`InteractionEngine::show_float`]): it still
+    /// dismisses, but must not report [`UiEvent::PopoverDismissed`], since
+    /// its content is host-painted, not this engine's, and the host
+    /// already learns of the dismissal through its own normal event flow.
+    #[test]
+    fn escape_on_a_plain_chrome_only_float_dismisses_without_reporting_popover_dismissed() {
+        use quadraui::{Anchor, Float, FloatMeasure, Key, NamedKey, Side};
+
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 60, 24);
+        driver.render();
+
+        let float = Float::new(
+            WidgetId::new("float:chrome-only"),
+            Anchor::new(Rect::new(2.0, 2.0, 1.0, 1.0), Side::Bottom),
+        );
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine
+                .show_float(float, FloatMeasure::new(20.0, 4.0), backend);
+        }
+        driver.render();
+
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Escape),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+
+        let (backend, app) = driver.parts_mut();
+        assert!(
+            backend.modal_stack_handle().borrow().top().is_none(),
+            "Escape must still dismiss a plain float, popping its ModalStack entry"
+        );
+        assert!(
+            !app.sink
+                .borrow()
+                .dispatched
+                .iter()
+                .any(|(ev, _)| matches!(ev, UiEvent::PopoverDismissed(_))),
+            "a plain chrome-only float's Escape dismissal must not report \
+             PopoverDismissed: {:?}",
+            app.sink.borrow().dispatched
         );
     }
 

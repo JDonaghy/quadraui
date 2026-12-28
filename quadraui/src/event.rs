@@ -1268,6 +1268,20 @@ pub enum UiEvent {
     /// it already knows.
     ToastDismissed(WidgetId),
 
+    /// A content-bearing float ("popover" — a [`crate::Float`] opened with
+    /// a layout-tree subtree inside it rather than host-painted content)
+    /// was dismissed on its own, by Escape (when nothing in its content
+    /// subtree claimed the key first) or by a click outside its bounds.
+    /// Carries that float's own [`crate::Float::id`]. Not
+    /// dispatched for a popover closed programmatically (a binding's own
+    /// `dismissOverlay`/`dismiss_float`-style call) — the caller that
+    /// closed it already knows — nor for a plain, chrome-only float with
+    /// no content: a host painting that content itself already learns
+    /// its own Escape/outside-click through the normal event flow, the
+    /// same "no event on plain cancel" shape [`Self::ContextMenuDismissed`]
+    /// documents.
+    PopoverDismissed(WidgetId),
+
     /// An item in an in-canvas [`crate::Completions`] popup was activated
     /// by a click or Enter. `.0` is the popup's own `WidgetId`
     /// ([`crate::Completions::id`]); `.1` is the index into

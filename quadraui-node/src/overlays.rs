@@ -237,6 +237,21 @@ impl QuiAppActions {
             .push_back(DeferredAction::SetLayoutDialogContent(value));
         Ok(())
     }
+
+    /// Queues a [`DeferredAction::SetPopoverContent`] -- the popover
+    /// counterpart of [`Self::set_layout_dialog_content`], same
+    /// `"content"`-key shape, same "applied every render, not just
+    /// queued for the next dispatch" contract (via
+    /// `apply_pending_popover_content`); see `App.showPopover`'s own doc.
+    #[napi(js_name = "setPopoverContent")]
+    pub fn set_popover_content(&self, content: Unknown) -> Result<()> {
+        let value = to_descriptor_value(content)
+            .map_err(|detail| invalid_descriptor_error(format!("setPopoverContent: {detail}")))?;
+        self.queue
+            .borrow_mut()
+            .push_back(DeferredAction::SetPopoverContent(value));
+        Ok(())
+    }
 }
 
 impl QuiApp {
