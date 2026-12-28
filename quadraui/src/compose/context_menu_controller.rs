@@ -415,12 +415,32 @@ impl ContextMenuController {
         }
     }
 
+    /// Resolve `menu`'s placement for `anchor`, snapped to the nearest
+    /// whole native unit (cell for TUI, pixel for GTK/macOS/Win) first.
+    ///
+    /// [`Self::open`] pushes this same call's `bounds` onto
+    /// [`crate::modal_stack::ModalStack`], which every backend's shared
+    /// event-routing checks
+    /// *before* letting shell chrome (`ShellView::handle_event`,
+    /// `ShellAdapter::handle`) hit-test the same position — see that
+    /// module's doc. A `TUI` `CellSurface` paint can only land a box on
+    /// an integer row/column, so an unsnapped fractional `anchor` (e.g.
+    /// one derived from another widget's painted sub-center, which is
+    /// itself a rect's midpoint) would register a hit rect the paint
+    /// never actually lands on: the registered band drifts up to half a
+    /// cell away from what is on screen, and a click on the visibly
+    /// painted edge — intended for the menu — falls through to whatever
+    /// chrome region the mismatch exposes underneath. Rounding here
+    /// keeps the registered and painted rects identical on every
+    /// backend; GTK/macOS/Win already render only whole-pixel positions,
+    /// so this is a no-op there in every practical case.
     fn layout_for(
         &self,
         menu: &ContextMenu,
         anchor: Point,
         backend: &dyn Backend,
     ) -> ContextMenuLayout {
+        let anchor = Point::new(anchor.x.round(), anchor.y.round());
         let lh = menu_line_height(backend);
         let (item_h, sep_h) = menu_item_heights(lh);
         let menu_width = menu_width(backend, &menu.items);

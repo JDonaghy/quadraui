@@ -15,17 +15,28 @@
 //! inside the activity bar's bounds must still activate it, not be consumed
 //! as an activity-bar click.
 //!
+//! The "View" menu's dropdown ("Toggle Sidebar") opens further right,
+//! under the "View" bar label — wide enough to reach past the
+//! sidebar/main-content divider. A right-click anywhere in the main
+//! content area opens a small painted context menu instead, anchored so it
+//! also spans the divider. Both exercise the same "an open overlay wins
+//! any hit test inside its own rect" rule the shell's divider drag
+//! otherwise claims first.
+//!
 //! Controls:
 //! - click "File" (or Alt+F)    opens the dropdown over the activity bar
-//! - click a dropdown item      activates it, even items drawn over the
-//!   activity bar strip
-//! - click an activity bar icon  switches panels (when no dropdown is open)
-//! - q / Esc                     quit (when no dropdown is open)
+//! - click "View"                opens a dropdown spanning the divider
+//! - right-click main content    opens a context menu spanning the divider
+//! - click a dropdown/context item  activates it, even one drawn over
+//!   shell chrome
+//! - click an activity bar icon  switches panels (when no overlay is open)
+//! - q / Esc                     quit (when no overlay is open)
 
 use quadraui::compose::app_shell::{PanelDefinition, ShellEvent, ShellLayout};
 use quadraui::DrawsPrimitives;
 use quadraui::{
-    AppMenu, AppMenuEvent, AppMenuState, Backend, Color, ContextMenuItem, Handled, Key, MenuDef,
+    AppMenu, AppMenuEvent, AppMenuState, Backend, Color, ContextMenu, ContextMenuController,
+    ContextMenuItem, ContextMenuOutcome, ContextMenuPlacement, Handled, Key, MenuDef, MouseButton,
     NamedKey, Reaction, Rect, ShellApp as ShellAppTrait, ShellConfig, ShellContext, StatusBar,
     StatusBarSegment, StyledText, UiEvent, WidgetId,
 };
@@ -33,6 +44,7 @@ use quadraui::{
 pub struct ShellMenuDemo {
     menu: AppMenu,
     menu_state: AppMenuState,
+    ctx_menu: ContextMenuController,
     last_action: String,
 }
 
@@ -59,10 +71,28 @@ impl ShellMenuDemo {
                         disabled: false,
                         items: vec![action("undo", "Undo"), action("redo", "Redo")],
                     },
+                    MenuDef {
+                        id: WidgetId::new("view"),
+                        label: "&View".into(),
+                        disabled: false,
+                        items: vec![action("toggle-sidebar", "Toggle Sidebar")],
+                    },
                 ],
             ),
             menu_state: AppMenuState::default(),
+            ctx_menu: ContextMenuController::new(),
             last_action: "click File, then click an item over the activity bar".into(),
+        }
+    }
+
+    fn build_context_menu() -> ContextMenu {
+        ContextMenu {
+            id: WidgetId::new("shell-menu-ctx"),
+            items: vec![action("ctx-item", "Context Item Over Divider")],
+            selected_idx: 0,
+            bg: None,
+            placement: ContextMenuPlacement::AnchorPoint,
+            glyphs: Default::default(),
         }
     }
 
@@ -124,6 +154,10 @@ impl ShellAppTrait for ShellMenuDemo {
             lh.min(layout.main_content_bounds.height),
         );
         let _ = backend.draw_dyn(status_rect, &status, &());
+
+        // Painted above everything else, per `ContextMenuController`'s
+        // contract — a no-op when nothing is open.
+        self.ctx_menu.render(backend);
     }
 
     fn handle(
@@ -132,6 +166,30 @@ impl ShellAppTrait for ShellMenuDemo {
         backend: &mut dyn Backend,
         ctx: &ShellContext,
     ) -> Reaction {
+        // Route through the context-menu controller first — an open
+        // menu's own press/dismiss handling takes priority over both the
+        // app menu below and the shell chrome's own position-based hit
+        // test.
+        match self.ctx_menu.handle(&event, backend) {
+            ContextMenuOutcome::Event(UiEvent::ContextMenuItemActivated(id)) => {
+                self.last_action = format!("activated: {}", id.as_str());
+                return Reaction::Redraw;
+            }
+            ContextMenuOutcome::Event(_) => return Reaction::Redraw,
+            ContextMenuOutcome::Consumed => return Reaction::Redraw,
+            ContextMenuOutcome::Ignored => {}
+        }
+        if let UiEvent::MouseDown {
+            button: MouseButton::Right,
+            position,
+            ..
+        } = &event
+        {
+            self.ctx_menu
+                .open(Self::build_context_menu(), *position, backend);
+            return Reaction::Redraw;
+        }
+
         let Some(bar_rect) = ctx.title_bar_bounds() else {
             return Reaction::Continue;
         };
@@ -170,6 +228,9 @@ impl ShellAppTrait for ShellMenuDemo {
             }
             ShellEvent::SidebarHidden => {
                 self.last_action = "Sidebar hidden".into();
+            }
+            ShellEvent::SidebarResized { .. } => {
+                self.last_action = "Sidebar resized".into();
             }
             _ => {}
         }
