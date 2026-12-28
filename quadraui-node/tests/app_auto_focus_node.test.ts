@@ -10,7 +10,13 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { App, Column, TextField } = require("@quadraui/node/app");
+const { App, Button, Column, TextDisplay, TextField } = require("@quadraui/node/app");
+
+const NO_MODS = { shift: false, ctrl: false, alt: false, cmd: false };
+
+function keyEvent(key: unknown) {
+  return { KeyPressed: { key, modifiers: NO_MODS, repeat: false } };
+}
 
 function focus(app: InstanceType<typeof App>, widgetId: string) {
   app.pushEvent({ FocusChanged: widgetId });
@@ -65,4 +71,43 @@ test("autoFocus never leaks into the wire payload", () => {
   const app = new App(20, 5, { view: () => TextField("hi", { id: "tf:1", autoFocus: true }) });
   const payload = (app._render() as Record<string, Record<string, unknown>>).text_field;
   assert.deepEqual(payload, { id: "tf:1", value: "hi", placeholder: "", has_focus: false });
+});
+
+test("autoFocus still reaches a Button given height (the inset path)", () => {
+  // `Button`'s `height`/`valign`/`padding` wrap the leaf in a `Column` for
+  // the slot; `autoFocus` must land on the leaf itself so real focus (and
+  // so the Enter that activates it) targets the button, not that wrapper.
+  const clicks: number[] = [];
+  const app = new App(20, 5, {
+    view: () => Button("OK", { id: "btn", height: 16, autoFocus: true, onClick: () => clicks.push(1) }),
+  });
+  app.step(); // flush the initial autoFocus claim
+
+  app.pushEvent(keyEvent({ Named: "Enter" }));
+  app.step();
+  assert.deepEqual(clicks, [1], "Enter must activate the real-focused button with no explicit focus push");
+});
+
+test("autoFocus still reaches a TextDisplay given padding (the inset path)", () => {
+  // `TextDisplay`'s `padding`/`valign` wrap the leaf in a `Column` for the
+  // slot; `autoFocus` must land on the scrollable leaf itself, not that
+  // wrapper (which has no tab stop). A key the leaf doesn't claim for
+  // scrolling bubbles back scoped to the leaf's own id (`{TextDisplay:
+  // [id, {KeyPressed}]}`) only when the engine's real focus is on it --
+  // landed on the wrapper instead, nothing is focused and this never fires.
+  const seen: unknown[] = [];
+  const lines = [{ spans: [{ text: "one" }] }];
+  const app = new App(20, 5, {
+    view: () =>
+      TextDisplay(lines, { id: "doc", showScrollbar: true, padding: { x: 2 }, autoFocus: true }),
+    onEvent: (event: unknown) => seen.push(event),
+  });
+  app.step(); // flush the initial autoFocus claim
+
+  app.pushEvent(keyEvent({ Char: "w" }));
+  app.step();
+  assert.equal(seen.length, 1);
+  const event = seen[0] as Record<string, unknown>;
+  assert.ok("TextDisplay" in event, `expected a TextDisplay-scoped event, got ${JSON.stringify(event)}`);
+  assert.deepEqual((event.TextDisplay as unknown[])[0], "doc");
 });
