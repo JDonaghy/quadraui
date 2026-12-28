@@ -53,6 +53,7 @@ function makeStubNativeApp(): import("../js/app/runtime").NativeApp {
     showOverlay: () => "",
     dismissOverlay: () => {},
     setLayoutDialogContent: () => {},
+    setFocus: () => {},
   };
   const waker: import("../js/app/runtime").NativeAppWaker = {
     post: () => {},
