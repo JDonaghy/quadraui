@@ -16,16 +16,11 @@
 //!
 //! ## Scroll-sign convention
 //!
-//! `NSEvent.scrollingDeltaY` is positive when the content itself moves
-//! **down** under the user's fingers/wheel — i.e. when the user is
-//! scrolling *up* toward the top of the document — and it already has
-//! the user's AppKit-level "natural scrolling" preference baked in.
-//! That is the *same* sign [`crate::UiEvent::Scroll::delta`] uses
-//! (positive y = up toward the top of content), unlike GTK's
-//! `EventControllerScroll::dy` and crossterm's wheel notches, which
-//! are both native "positive = down" and get negated by their
-//! translators (see [`crate::gtk::events::gdk_scroll_to_uievent`]).
-//! [`ns_scroll`] therefore passes Cocoa's delta through unchanged.
+//! `NSEvent.scrollingDeltaY` is positive when the user scrolls *up*
+//! toward the top of content (natural-scrolling preference already
+//! applied) — the same sign as [`crate::UiEvent::Scroll::delta`], unlike
+//! GTK's / crossterm's "positive = down" deltas (see
+//! [`crate::gtk::events::gdk_scroll_to_uievent`]), so it is not negated.
 //!
 //! ## Precise (trackpad) vs. discrete (wheel) deltas
 //!
@@ -135,15 +130,8 @@ pub fn ns_mouse_moved(x: f64, y: f64, buttons: ButtonMask) -> UiEvent {
     crate::event::mouse_moved(x as f32, y as f32, buttons)
 }
 
-/// Build a [`UiEvent::Scroll`] from `scrollWheel:` deltas.
-///
-/// Cocoa's `scrollingDeltaY` already follows quadraui's "positive y =
-/// up" convention natively (see the module-level "Scroll-sign
-/// convention" doc above). [`crate::event::scroll`] always negates
-/// its `dy_native_down_positive` argument to reach that convention
-/// from a native "positive = down" delta, so this feeds it `-dy` —
-/// the shared constructor's negation then cancels back out to `+dy`,
-/// passing Cocoa's delta straight through unchanged.
+/// Build a [`UiEvent::Scroll`] from `scrollWheel:` deltas, keeping Cocoa's
+/// native sign: `-dy` cancels [`crate::event::scroll`]'s own negation.
 pub fn ns_scroll(dx: f64, dy: f64, x: f64, y: f64) -> UiEvent {
     crate::event::scroll(dx as f32, (-dy) as f32, x as f32, y as f32)
 }
