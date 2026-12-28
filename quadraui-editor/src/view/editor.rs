@@ -675,7 +675,13 @@ impl Editor {
         let line_count = doc.line_count();
         let clamp = |pos: Pos| -> Pos {
             let line = pos.line.min(line_count.saturating_sub(1));
-            let col = pos.col.min(doc.line(line).map_or(0, |l| l.chars().count()));
+            // `TextBuffer::line_len` reads the rope's own per-line char
+            // count directly, rather than `doc.line(line)` assembling
+            // and allocating the line's whole text just to count it —
+            // this runs for every selection on every edit, so a
+            // multi-megabyte single line no longer pays that on every
+            // keystroke.
+            let col = pos.col.min(doc.buffer().line_len(line));
             Pos::new(line, col)
         };
         for view in self.views.values_mut().filter(|v| v.document == document) {
@@ -1631,6 +1637,32 @@ mod tests {
             "the cursor must land inside the one line left"
         );
         assert!(head.col <= 2);
+    }
+
+    #[test]
+    fn clamp_views_to_document_clamps_by_char_count_not_byte_count() {
+        // A multi-byte line: `doc.buffer().line_len` (the `TextBuffer`
+        // method the clamp now reads instead of re-decoding the line's
+        // text to count it) must still clamp in `char`s, the unit every
+        // other position in this crate is counted in -- not bytes, which
+        // would clamp a selection well short of this line's real end.
+        let mut editor = Editor::new();
+        let doc = editor.open_document("héllo\nworld", UndoKind::Linear);
+        let view = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(0, 99)));
+
+        editor.edit_document(doc, Some(view), |d| {
+            d.apply(Edit::insert(Pos::new(1, 0), "")).unwrap();
+        });
+
+        let head = editor.view(view).unwrap().selections().primary().head;
+        assert_eq!(head, Pos::new(0, 5), "clamped to \"héllo\"'s 5 chars");
     }
 
     /// The other half of the same bug class: an edit made through

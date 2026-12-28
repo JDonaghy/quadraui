@@ -80,7 +80,7 @@ use quadraui_editor::{MapMode, Resolution, Rhs};
 use quadraui_syntax::{Syntax, SyntaxLanguage};
 use quadraui_text::{
     Edit, Effect, Key as TextKey, Modifiers as TextModifiers, Pos, Range, RegisterStore, Selection,
-    Selections,
+    Selections, TextBuffer,
 };
 
 use super::node::{widget, Node};
@@ -2206,7 +2206,7 @@ impl EditorWidget {
                 return;
             };
             match self.doc(view.document()) {
-                Some(doc) => view.visible_rows(&doc).len().saturating_sub(1),
+                Some(doc) => view.visible_row_count(&doc).saturating_sub(1),
                 None => self.line_count().saturating_sub(1),
             }
         };
@@ -2236,8 +2236,7 @@ impl EditorWidget {
             };
             let head = view.selections().primary().head;
             let (rows, cols) = view.viewport_size();
-            let rows_plan = view.visible_rows(&doc);
-            let head_row = quadraui_editor::view::row_index_for(&rows_plan, head.line, head.col);
+            let head_row = view.row_index_for_pos(&doc, head);
             let wrap = view.wrap();
             let scroll_top = view.scroll_top();
             let scroll_left = view.scroll_left();
@@ -2341,16 +2340,38 @@ impl EditorWidget {
                 view.set_viewport_size(view_rows, cols);
             }
         }
-        let plan = self.session_view().and_then(|view| {
+        // Built, and every selection head resolved to its row, while
+        // `cols` (not necessarily the view's own last-reported width —
+        // see this method's own doc comment) is applied: a wrap segment
+        // boundary [`View::row_index_for_pos`] reads below depends on
+        // that width, so it has to agree with the window
+        // [`View::visible_rows_window`] builds here, not the view's
+        // normal, possibly-stale one restored right after. Only the
+        // window a frame actually paints is built and cloned — never
+        // every row `scroll_top` could index into, the way a full
+        // `View::visible_rows` would for a 100,000-line document.
+        let frame = self.session_view().and_then(|view| {
             let doc = self.doc(view.document())?;
-            Some(view.visible_rows(&doc))
+            let total_rows = view.visible_row_count(&doc).max(1);
+            let top = view.scroll_top().min(total_rows - 1);
+            // `rows` floors at `MIN_ROWS`: a tall first frame with no
+            // reported size yet (and no `rect` to fall back to either)
+            // still gets a full page instead of clipping to nothing.
+            let end = total_rows.min(top + rows.max(MIN_ROWS));
+            let rows_plan = view.visible_rows_window(&doc, top, end - top);
+            let head_rows: Vec<usize> = view
+                .selections()
+                .iter()
+                .map(|sel| view.row_index_for_pos(&doc, sel.head))
+                .collect();
+            Some((total_rows, top, end, rows_plan, head_rows))
         });
         if resized {
             if let Some(mut view) = self.session_view_mut() {
                 view.set_viewport_size(view_rows, view_cols);
             }
         }
-        let Some(rows_plan) = plan else {
+        let Some((total_rows, top, end, rows_plan, head_rows)) = frame else {
             return editor;
         };
         let Some(view) = self.session_view() else {
@@ -2359,8 +2380,6 @@ impl EditorWidget {
         let Some(doc) = self.doc(view.document()) else {
             return editor;
         };
-        let total_rows = rows_plan.len().max(1);
-        let top = view.scroll_top().min(total_rows - 1);
         let primary = *view.selections().primary();
         let digits = self.gutter_cells().saturating_sub(1);
         // The open search prompt's own in-progress text, or the last
@@ -2382,11 +2401,7 @@ impl EditorWidget {
         // `syntax` feature is off), or an explicit `with_highlighter`
         // overrides it.
         let syntax_lines = self.syntax_lines(&doc);
-        // `rows` floors at `MIN_ROWS`: a tall first frame with no
-        // reported size yet (and no `rect` to fall back to either) still
-        // gets a full page instead of clipping to nothing.
-        let end = total_rows.min(top + rows.max(MIN_ROWS));
-        editor.lines = rows_plan[top..end]
+        editor.lines = rows_plan
             .iter()
             .map(|row| {
                 self.editor_line_for_row(
@@ -2428,20 +2443,28 @@ impl EditorWidget {
         } else {
             CursorShape::Bar
         };
-        // Resolves a buffer position to the visual row showing it and
-        // its column within that row's own segment — the same lookup
-        // `SessionView::hit_test`/`move_visual_line` use, over the same
-        // plan, so a wrapped line's cursor/selection lands on the right
-        // visual row instead of the buffer line's first segment.
-        let on_screen = |pos: Pos| {
-            let idx = quadraui_editor::view::row_index_for(&rows_plan, pos.line, pos.col);
-            let row = rows_plan.get(idx)?;
-            (idx >= top && idx < end).then(|| CursorPos {
+        // Places a selection head already resolved to its row (`idx`,
+        // one of `head_rows`, computed above at this frame's own wrap
+        // width) and its own buffer column on screen, in the window
+        // `rows_plan` actually holds — `None` once `idx` falls outside
+        // `[top, end)`, the same "not on screen" case
+        // `quadraui_editor::view::row_index_for` over a full plan would
+        // have left for the caller to filter by range.
+        let on_screen = |idx: usize, col: usize| {
+            if idx < top || idx >= end {
+                return None;
+            }
+            let row = rows_plan.get(idx - top)?;
+            Some(CursorPos {
                 view_line: idx - top,
-                col: pos.col.saturating_sub(row.seg_start),
+                col: col.saturating_sub(row.seg_start),
             })
         };
-        editor.cursor = on_screen(primary.head).map(|pos| EditorCursor {
+        editor.cursor = on_screen(
+            head_rows[view.selections().primary_index()],
+            primary.head.col,
+        )
+        .map(|pos| EditorCursor {
             pos,
             shape: cursor_shape,
         });
@@ -2451,7 +2474,9 @@ impl EditorWidget {
             if i == primary_index {
                 continue;
             }
-            editor.extra_cursors.extend(on_screen(sel.head));
+            editor
+                .extra_cursors
+                .extend(on_screen(head_rows[i], sel.head.col));
             editor
                 .extra_selections
                 .extend(selection_of(sel, visual, |l| self.line_len(l)));
@@ -2475,7 +2500,12 @@ impl EditorWidget {
     ) -> EditorLine {
         let raw = doc.line(row.line).unwrap_or_default();
         let text = raw.trim_end_matches('\n');
-        let char_count = text.chars().count();
+        // `TextBuffer::line_len` reads the rope's own per-line char count
+        // in O(log line count) rather than decoding `text` to count it —
+        // the one pass over a multi-megabyte line this method can't
+        // avoid (`doc.line` above, to actually have its bytes) doesn't
+        // need a second, redundant one just to size it.
+        let char_count = doc.buffer().line_len(row.line);
         let seg_start = row.seg_start.min(char_count);
         let seg_end = row.seg_end.clamp(seg_start, char_count);
         let is_wrap_continuation = !row.is_fold_header && seg_start > 0;

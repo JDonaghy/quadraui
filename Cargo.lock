@@ -3627,8 +3627,9 @@ dependencies = [
 
 [[package]]
 name = "quadraui-editor"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
+ "criterion",
  "proptest",
  "quadraui-edit",
  "quadraui-syntax",

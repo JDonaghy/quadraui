@@ -1039,6 +1039,17 @@ jobs:
       - name: Benches build + run, verify-only (tui feature)
         if: matrix.os == 'ubuntu-latest'
         run: cargo bench -p quadraui --bench data_table_bench --bench tree_bench --bench editor_bench --features tui -- --test
+      # Same "verify, don't measure" rationale as the step above, for
+      # `quadraui-editor`'s own `wrap_scaling_bench` (#3897) -- a
+      # different package, so it needs its own `-p`/`--bench` pair rather
+      # than joining the `quadraui` invocation above. The hard pass/fail
+      # on 1k-vs-100k scaling lives in `quadraui-editor/tests/
+      # wrap_scaling_guard.rs`, run by the ordinary `cargo test` step
+      # already in this job -- this step only proves the bench itself
+      # still compiles and runs.
+      - name: Editor wrap-scaling bench build + run, verify-only
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo bench -p quadraui-editor --bench wrap_scaling_bench -- --test
       # win compile gate (#538). `win`'s Cargo dependency on `windows` is
       # gated to `target.'cfg(target_os = "windows")'`, and every real
       # WinAPI call `src/win/{backend,run}.rs` makes is itself wrapped in

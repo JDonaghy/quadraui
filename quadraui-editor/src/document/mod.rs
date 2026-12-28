@@ -174,6 +174,45 @@ pub struct Document {
     /// rather than replaying edits — compares this before and after
     /// instead of diffing [`Self::text`] by content. See [`Self::revision`].
     revision: u64,
+    /// What the edit that produced the current [`Self::revision`] touched
+    /// — see [`LineEdit`]. Always set alongside `revision`, so a reader
+    /// that compares `revision` before and after a call and finds it
+    /// bumped by exactly one can trust this describes that one change.
+    last_line_edit: Cell<LineEdit>,
+}
+
+/// What the most recent edit changed about the buffer's line layout —
+/// read by `crate::view::wrap`'s row-plan cache to decide whether it can
+/// patch just the touched line in place instead of rebuilding its whole
+/// plan from scratch. Irrelevant, and never consulted, when more than one
+/// [`Document::revision`] has passed since a cache last read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LineEdit {
+    /// No edit has landed on this document yet.
+    #[default]
+    None,
+    /// Touched only `line`'s own content; no line was added or removed
+    /// anywhere in the buffer.
+    Single { line: usize },
+    /// Anything else: an edit that added or removed a line (an inserted
+    /// `\n`, a delete spanning more than one line), or a whole-snapshot
+    /// swap ([`Document::undo`]/[`Document::redo`]/
+    /// [`Document::undo_tree_jump_to`]) that replays no [`Edit`] at all.
+    Bulk,
+}
+
+impl LineEdit {
+    /// Classifies `edit`, already normalised by [`Document::apply`] (so
+    /// its inserted text's line breaks are all plain `\n`).
+    fn for_edit(edit: &Edit) -> Self {
+        match edit {
+            Edit::Insert { pos, text } if !text.contains('\n') => Self::Single { line: pos.line },
+            Edit::Delete { range } if range.start.line == range.end.line => Self::Single {
+                line: range.start.line,
+            },
+            _ => Self::Bulk,
+        }
+    }
 }
 
 /// [`Document::pending_edits`]'s cap, applied only to a document with no
@@ -240,6 +279,7 @@ impl Document {
             cursor_state: None,
             max_line_chars: Cell::new(None),
             revision: 0,
+            last_line_edit: Cell::new(LineEdit::None),
         }
     }
 
@@ -402,6 +442,13 @@ impl Document {
         self.revision
     }
 
+    /// What the edit that produced the current [`Self::revision`]
+    /// touched — crate-internal, for `crate::view::wrap`'s row-plan
+    /// cache; see [`LineEdit`].
+    pub(crate) fn last_line_edit(&self) -> LineEdit {
+        self.last_line_edit.get()
+    }
+
     /// The document's full text with every line's own terminator restored
     /// (no BOM — that is [`Self::to_bytes`]'s concern).
     pub fn to_text_with_endings(&self) -> String {
@@ -521,6 +568,7 @@ impl Document {
         self.cursor_state = snapshot.cursors;
         self.max_line_chars.set(None);
         self.revision += 1;
+        self.last_line_edit.set(LineEdit::Bulk);
         #[cfg(feature = "syntax")]
         if let Some(syntax) = &mut self.syntax {
             syntax.reparse(&self.buffer.text());
@@ -586,6 +634,7 @@ impl Document {
         // recomputes lazily from here, not eagerly on every edit.
         self.max_line_chars.set(None);
         self.revision += 1;
+        self.last_line_edit.set(LineEdit::for_edit(&edit));
         self.endings.apply_edit(&edit, &inserted_endings);
         self.marks.notify_edit(&edit);
         #[cfg(feature = "syntax")]
@@ -854,6 +903,32 @@ mod tests {
             after_redo, after_undo,
             "redo restores a different snapshot too"
         );
+    }
+
+    #[test]
+    fn last_line_edit_classifies_what_each_kind_of_edit_touched() {
+        let mut doc = Document::from_text("one\ntwo\nthree", UndoKind::Linear);
+        assert_eq!(doc.last_line_edit(), LineEdit::None);
+
+        doc.apply(Edit::insert(pos(1, 3), "!")).unwrap();
+        assert_eq!(doc.last_line_edit(), LineEdit::Single { line: 1 });
+
+        doc.apply(Edit::delete(range((1, 0), (1, 1)))).unwrap();
+        assert_eq!(doc.last_line_edit(), LineEdit::Single { line: 1 });
+
+        // An inserted newline adds a line -- not a single-line touch.
+        doc.apply(Edit::insert(pos(0, 3), "\nnew")).unwrap();
+        assert_eq!(doc.last_line_edit(), LineEdit::Bulk);
+
+        // A delete spanning more than one line removes one -- also not
+        // single-line, even though it's one `Edit`.
+        doc.apply(Edit::insert(pos(0, 0), "x\ny\n")).unwrap();
+        doc.apply(Edit::delete(range((0, 0), (1, 1)))).unwrap();
+        assert_eq!(doc.last_line_edit(), LineEdit::Bulk);
+
+        // Undo/redo restore a whole snapshot, not a replayed `Edit`.
+        assert!(doc.undo());
+        assert_eq!(doc.last_line_edit(), LineEdit::Bulk);
     }
 
     #[test]
