@@ -2793,7 +2793,7 @@ function insetLeaf(leaf: Node, options: InsetLeafOptions): Node {
  * slot's edges and `valign` positions it vertically within the slot.
  */
 export function TextDisplay(lines: TextDisplayLineDescriptor[], options: TextDisplayOptions = {}): Node {
-  const { id = null, showScrollbar = false, padding, valign } = options;
+  const { id = null, showScrollbar = false, padding, valign, autoFocus, ...rest } = options;
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = { id: nodeId, lines };
@@ -2803,7 +2803,9 @@ export function TextDisplay(lines: TextDisplayLineDescriptor[], options: TextDis
 
   const leaf: Node = { kind: "text_display", id, callbacks: {}, children: {}, build };
   if (padding === undefined && valign === undefined) return sized(leaf, options);
-  return insetLeaf(valign === undefined ? leaf : sized(leaf, { size: "content" }), options);
+  let innerLeaf = valign === undefined ? leaf : sized(leaf, { size: "content" });
+  if (autoFocus) innerLeaf = sized(innerLeaf, { autoFocus: true });
+  return insetLeaf(innerLeaf, { ...rest, padding, valign });
 }
 
 /**
@@ -2819,7 +2821,12 @@ export function Text(text: string, options: TextDisplayOptions = {}): Node {
   const lines = text.split("\n").map((line) => ({ spans: [{ text: line }] }));
   const { padding, valign, ...rest } = { size: "content" as SizeSpec, ...options };
   if (padding === undefined && valign === undefined) return TextDisplay(lines, rest);
-  const leaf = TextDisplay(lines, { id: rest.id, showScrollbar: rest.showScrollbar, size: "content" });
+  const leaf = TextDisplay(lines, {
+    id: rest.id,
+    showScrollbar: rest.showScrollbar,
+    size: "content",
+    autoFocus: rest.autoFocus,
+  });
   return insetLeaf(leaf, { padding, valign, size: rest.size, min: rest.min, max: rest.max });
 }
 
@@ -2883,7 +2890,7 @@ export function Button(label: string, options: ButtonOptions = {}): Node {
   if (height === undefined && valign === undefined && padding === undefined) {
     return sized(leaf, options);
   }
-  const sizedLeaf = sized(leaf, { size: height ?? "content" });
+  const sizedLeaf = sized(leaf, { size: height ?? "content", autoFocus: options.autoFocus });
   return insetLeaf(sizedLeaf, { padding, valign, size: options.size, min: options.min, max: options.max });
 }
 
