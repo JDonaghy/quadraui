@@ -417,15 +417,9 @@ struct StyledPush {
 /// (e.g. a nested `Styled` re-stating a colour an ancestor already set)
 /// touches neither. Returns what (if anything) was actually pushed,
 /// for [`pop_styled_override`] to restore.
-///
-/// Also pushes `style` onto `quadraui`'s ambient style-override stack
-/// (`quadraui::style_override::push_ambient_style_override`),
-/// unconditionally -- the mechanism
-/// `quadraui::backend::DrawsPrimitives::draw_primitive`/`draw_dyn`/
-/// `layout_primitive` read from to attach `style`'s own
-/// `font_family`/`font_size`/`font_weight` to the `PaintEnv`/`LayoutCtx`
-/// they build for every leaf [`paint_layout`] reaches under this
-/// `Styled` node, with no change needed at any of those leaf call sites.
+/// Always pushes `style` onto the ambient style-override stack, which
+/// `draw_dyn`/`layout_primitive` read to give every leaf below this node
+/// its `font_family`/`font_size`/`font_weight`.
 fn push_styled_override(
     backend: &mut dyn Backend,
     style: &crate::layout::StyleOverride,
@@ -455,8 +449,7 @@ fn push_styled_override(
 
 /// Restores whatever [`push_styled_override`] actually changed -- a no-op
 /// `Backend::set_theme`/`set_style` call for whichever domain (or both)
-/// that push skipped -- and pops the ambient style-override stack
-/// [`push_styled_override`] unconditionally pushed onto.
+/// that push skipped -- and pops the ambient style-override stack.
 fn pop_styled_override(backend: &mut dyn Backend, push: StyledPush) {
     if let Some(theme) = push.parent_theme {
         backend.set_theme(theme);
