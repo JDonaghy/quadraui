@@ -1364,15 +1364,17 @@ impl WinBackend {
     ///   why no `begin_window_drag`/`begin_window_resize` call is needed
     ///   here).
     /// - `Some(false)` — the point is in the band but also inside another
-    ///   registered zone strictly smaller than the band (a button, or any
-    ///   other interactive widget a host paints into the row), or inside
-    ///   an addressable sub-part of a widget-contract widget painted this
-    ///   frame (a command center's arrows and search box, recorded by
+    ///   registered zone strictly smaller than the band, inside an
+    ///   addressable sub-part of a widget-contract widget painted this frame
+    ///   (a command center's arrows and search box), or — only for a widget
+    ///   with *no* sub-parts of its own, a plain `Button` say — inside its
+    ///   own painted bounds, strictly smaller than the band (a widget that
+    ///   does name sub-parts, like a command center, leaves the rest of its
+    ///   own container, e.g. its padding, draggable). Both are recorded by
     ///   [`crate::DrawsPrimitives::draw_dyn`] into
-    ///   [`crate::primitive::PaintedWidgets`]) — report `HTCLIENT`
-    ///   instead, so the click reaches that widget as an ordinary
-    ///   `UiEvent::MouseDown` rather than being swallowed by the OS
-    ///   move/maximize gesture.
+    ///   [`crate::primitive::PaintedWidgets`] — report `HTCLIENT` instead,
+    ///   so the click reaches it as an ordinary `UiEvent::MouseDown` rather
+    ///   than being swallowed by the OS move/maximize gesture.
     ///
     /// Zones whose bounds are *not* strictly smaller than the band (e.g.
     /// `ShellView`'s own `"app-shell:window"` whole-window zone, which
@@ -1396,21 +1398,15 @@ impl WinBackend {
                 && z.bounds.contains(point)
                 && z.bounds.width * z.bounds.height < band_area
         }) || crate::primitive::with_painted_widgets(|painted| {
-            painted
-                .iter()
-                .any(|w| w.sub_regions.iter().any(|(r, _)| r.contains(point)))
+            painted.iter().any(|w| {
+                w.sub_regions.iter().any(|(r, _)| r.contains(point))
+                    || (w.sub_regions.is_empty()
+                        && w.rect.contains(point)
+                        && w.rect.width * w.rect.height < band_area)
+            })
         });
         Some(!excluded)
     }
-
-    // ── Band-content zone registration ──────────────────────────────────
-    //
-    // These helpers register zones at the one place each widget's real
-    // screen bounds are known: right after its `draw_*` call. Called
-    // unconditionally — a zone outside the band is simply never found by
-    // `nc_hit_test`'s `band.bounds.contains(point)` check, so this is harmless
-    // for the common case and mirrors how `ShellView::render` already registers
-    // every activity-bar item's zone regardless of position.
 
     // ── Paint-time text-run recording ───────────────────────────────────
 
@@ -5113,6 +5109,28 @@ mod tests {
             WidgetId::new("titlebar:minimize-button"),
             Rect::new(700.0, 4.0, 24.0, 24.0),
         );
+        // Inside the button.
+        assert_eq!(b.nc_hit_test(712.0, 16.0), Some(false));
+        // Outside the button but still in the band.
+        assert_eq!(b.nc_hit_test(100.0, 16.0), Some(true));
+    }
+
+    /// A `Button` painted inside the band through the widget contract (the
+    /// `{"id": "go", "button": {...}, "title_bar": true}` shape a binding
+    /// registers) excludes its own footprint even though it registers no
+    /// zone of its own and implements no `sub_regions` — `nc_hit_test` must
+    /// read its painted `rect` directly, not only zones/`sub_regions`, or
+    /// the button answers `HTCAPTION` and never receives the click.
+    #[test]
+    fn nc_hit_test_client_on_a_button_painted_inside_the_band() {
+        let mut b = WinBackend::new();
+        let band = Rect::new(0.0, 0.0, 800.0, 32.0);
+        Backend::register_zone(&mut b, WidgetId::new(WinBackend::TITLE_BAR_DRAG_ZONE), band);
+
+        let button = crate::Button::new(WidgetId::new("go"), "Go");
+        let button_rect = Rect::new(700.0, 4.0, 24.0, 24.0);
+        let _ = crate::DrawsPrimitives::draw_dyn(&mut b, button_rect, &button, &());
+
         // Inside the button.
         assert_eq!(b.nc_hit_test(712.0, 16.0), Some(false));
         // Outside the button but still in the band.
