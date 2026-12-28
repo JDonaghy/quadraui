@@ -25,6 +25,13 @@ trip it. Growing past the allowance needs an explicit baseline bump in the
 same PR (edit `scripts/backend_loc_baseline.json`), so the increase is a
 visible line in the diff instead of something this script papers over.
 
+The allowance is per PR: when the PR's base is known (`--base-ref`, or
+auto-detected as the merge base with `origin/develop`), a directory's limit
+is `max(baseline, count at the base) + allowance`. Small PRs that each stay
+inside the allowance therefore don't add up to a limit that the next PR
+trips over with a one-line change. With no base available the limit falls
+back to `baseline + allowance`.
+
 A directory that *shrinks* below its committed baseline also fails -- the
 ratchet only ever tightens, so a shrink is never silently left for the
 baseline to coast above reality. `--write` is the fix: it lowers every
@@ -38,6 +45,8 @@ Usage:
     scripts/backend_loc_ratchet.py --write                # lower shrunk entries in the baseline file, then report
     scripts/backend_loc_ratchet.py --baseline FILE        # override the default baseline file
     scripts/backend_loc_ratchet.py --allowance N          # override the default per-dir allowance
+    scripts/backend_loc_ratchet.py --base-ref REF         # measure per-PR growth against REF (default: merge base with origin/develop)
+    scripts/backend_loc_ratchet.py --no-base-ref          # ignore the PR's base; limit is baseline + allowance
     scripts/backend_loc_ratchet.py --src-root DIR         # override `quadraui/src` (tests only)
     scripts/backend_loc_ratchet.py --binding-core-src DIR # override `quadraui-binding-core/src` (tests only)
 
@@ -48,7 +57,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
+import tarfile
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -70,6 +82,9 @@ BACKEND_DIRS = ("tui", "macos", "win", "gtk")
 # cross this within a file or two -- at that point the escape hatch (bump
 # the baseline JSON) is the intended path, not raising this constant.
 DEFAULT_ALLOWANCE = 40
+
+# The branch PRs target. Its merge base with HEAD is the default `--base-ref`.
+DEFAULT_BASE_BRANCH = "origin/develop"
 
 
 def _is_comment_line(stripped: str) -> bool:
@@ -169,12 +184,19 @@ def load_baseline(path: Path) -> dict[str, int]:
 
 
 def build_report(
-    counts: dict[str, int], baseline: dict[str, int], allowance: int
+    counts: dict[str, int],
+    baseline: dict[str, int],
+    allowance: int,
+    base_counts: dict[str, int] | None = None,
 ) -> tuple[bool, str]:
     """Returns (any_fail, report_text). A directory fails the gate either by
-    growing past `baseline + allowance` (needs a manual baseline bump) or by
-    shrinking below `baseline` (needs `--write` to lower the baseline) --
-    the ratchet only ever tightens, never coasts above reality."""
+    growing past its limit (needs a manual baseline bump) or by shrinking
+    below `baseline` (needs `--write` to lower the baseline) -- the ratchet
+    only ever tightens, never coasts above reality.
+
+    The limit is `baseline + allowance`, or `max(baseline, base count) +
+    allowance` when `base_counts` gives the directory's count at the PR's
+    base, so the allowance applies to each PR's own growth."""
     all_dirs = sorted(set(counts) | set(baseline))
     name_width = max((len(d) for d in all_dirs), default=len("dir"))
     name_width = max(name_width, len("dir"))
@@ -190,7 +212,10 @@ def build_report(
             base_cell = "—"
             limit_cell = "—"
         else:
-            limit = base + allowance
+            floor = base
+            if base_counts is not None and d in base_counts:
+                floor = max(base, base_counts[d])
+            limit = floor + allowance
             base_cell = str(base)
             limit_cell = str(limit)
             if count > limit:
@@ -220,6 +245,70 @@ def reconcile_baseline(counts: dict[str, int], baseline: dict[str, int]) -> dict
         if count is not None and count < base:
             updated[d] = count
     return updated
+
+
+def _git(repo: Path, *args: str) -> str | None:
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return out.stdout.strip()
+
+
+def resolve_base_ref(repo: Path, base_ref: str | None) -> str | None:
+    """The commit to measure per-PR growth against: `base_ref` itself when
+    given, otherwise the merge base of HEAD with `DEFAULT_BASE_BRANCH`.
+    `None` when git or the ref is unavailable (a source snapshot, a shallow
+    clone without the base fetched)."""
+    if base_ref:
+        return _git(repo, "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}")
+    return _git(repo, "merge-base", "HEAD", DEFAULT_BASE_BRANCH)
+
+
+def counts_at_ref(
+    repo: Path,
+    ref: str,
+    src_root: Path,
+    binding_core_src: Path | None,
+    dirs: tuple[str, ...] = BACKEND_DIRS,
+) -> dict[str, int] | None:
+    """`current_counts` for the tree at `ref`, read with `git archive` into a
+    scratch directory. `None` if the archive can't be produced."""
+    try:
+        rel_src = src_root.resolve().relative_to(repo.resolve())
+        rel_bc = (
+            binding_core_src.resolve().relative_to(repo.resolve())
+            if binding_core_src is not None
+            else None
+        )
+    except ValueError:
+        return None
+    paths = [str(rel_src / d) for d in dirs]
+    if rel_bc is not None:
+        paths.append(str(rel_bc))
+    with tempfile.TemporaryDirectory() as tmp:
+        tar_path = Path(tmp) / "base.tar"
+        listed = _git(repo, "ls-tree", "-d", "--name-only", ref, "--", *paths)
+        if listed is None:
+            return None
+        present = [p for p in paths if p in listed.splitlines()]
+        out_dir = Path(tmp) / "tree"
+        out_dir.mkdir()
+        if present:
+            if _git(repo, "archive", "--format=tar", "-o", str(tar_path), ref, "--", *present) is None:
+                return None
+            with tarfile.open(tar_path) as tar:
+                tar.extractall(out_dir, filter="data")
+        return current_counts(
+            out_dir / rel_src,
+            dirs,
+            binding_core_src=(out_dir / rel_bc) if rel_bc is not None else None,
+        )
 
 
 def write_baseline(path: Path, baseline: dict[str, int]) -> None:
@@ -259,6 +348,21 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Lines a directory may exceed its baseline by before failing (default: %(default)s).",
     )
     parser.add_argument(
+        "--base-ref",
+        metavar="REF",
+        default=None,
+        help=(
+            "Commit the PR is based on; each directory may grow by the "
+            "allowance relative to its count there. Default: the merge base "
+            f"of HEAD with {DEFAULT_BASE_BRANCH}, when it resolves."
+        ),
+    )
+    parser.add_argument(
+        "--no-base-ref",
+        action="store_true",
+        help="Ignore the PR's base: every directory's limit is baseline + allowance.",
+    )
+    parser.add_argument(
         "--report-only",
         action="store_true",
         help="Print the report but always exit 0 (ignore the ratchet).",
@@ -293,9 +397,24 @@ def main(argv: list[str] | None = None) -> int:
         baseline = new_baseline
         print()
 
-    any_fail, report = build_report(counts, baseline, args.allowance)
+    base_counts = None
+    base_note = "no PR base: limit is baseline + allowance"
+    if not args.no_base_ref:
+        base_sha = resolve_base_ref(REPO_ROOT, args.base_ref)
+        if base_sha is not None:
+            base_counts = counts_at_ref(
+                REPO_ROOT, base_sha, args.src_root, args.binding_core_src
+            )
+        if base_counts is not None:
+            base_note = f"PR base {base_sha[:12]}: limit is max(baseline, count at base) + allowance"
+        elif args.base_ref:
+            print(f"error: --base-ref {args.base_ref!r} could not be read", file=sys.stderr)
+            return 2
+
+    any_fail, report = build_report(counts, baseline, args.allowance, base_counts)
     print(report)
-    print(f"\nallowance: {args.allowance} line(s) past baseline before a directory fails")
+    print(f"\nallowance: {args.allowance} line(s) of growth per PR before a directory fails")
+    print(base_note)
     if args.report_only:
         return 0
     return 1 if any_fail else 0
