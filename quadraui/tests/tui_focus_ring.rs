@@ -1,9 +1,10 @@
 #![cfg(feature = "tui")]
 //! Black-box `TuiDriver` tests for the focus ring on TUI: a focused button
 //! keeps its `[ Label ]` glyphs, the ring fits the button rather than the
-//! layout cell it sits in, plain text is not a Tab stop, and a Rust app
-//! that routes its widgets through `AppLogic::frame_tree` alone shows the
-//! same ring the bindings do.
+//! layout cell it sits in, plain text is not a Tab stop, and a mouse
+//! click focuses a widget without drawing the ring (keyboard focus earns
+//! it), whether the app declares Tab stops or routes through
+//! `AppLogic::frame_tree` alone.
 //!
 //! The app mirrors the hero counter's shape: a text readout above two
 //! buttons, each button laid out in a cell three rows tall and much wider
@@ -105,13 +106,13 @@ fn underlined<A: AppLogic>(driver: &TuiDriver<A>, x: u16, y: u16) -> bool {
         .is_some_and(|s| s.modifiers.contains(Modifier::UNDERLINED))
 }
 
-/// Clicking a button focuses it; the ring underlines `[ - ]` and leaves
+/// Tab focuses the first button; the ring underlines `[ - ]` and leaves
 /// both brackets and the cell's empty rows alone.
 #[test]
 fn a_focused_button_keeps_both_brackets() {
     let mut driver = TuiDriver::new(Counter::new(true), COLS, ROWS);
-    let (x, y) = driver.find("[ - ]").expect("the button paints");
-    driver.click(x + 2.0, y);
+    let (_, y) = driver.find("[ - ]").expect("the button paints");
+    driver.press_named(NamedKey::Tab);
     driver.render();
 
     let label_row = y as u16;
@@ -139,8 +140,8 @@ fn a_focused_button_keeps_both_brackets() {
 #[test]
 fn the_ring_fits_the_button_not_its_layout_cell() {
     let mut driver = TuiDriver::new(Counter::new(true), COLS, ROWS);
-    let (x, y) = driver.find("[ - ]").expect("the button paints");
-    driver.click(x + 2.0, y);
+    let (_, y) = driver.find("[ - ]").expect("the button paints");
+    driver.press_named(NamedKey::Tab);
     driver.render();
 
     let label_row = y as u16;
@@ -191,18 +192,47 @@ fn a_focused_buttons_brackets_take_the_accent_colour() {
     assert_eq!(after, driver.style_at(bx + 4, by).expect("cell").fg);
 }
 
-/// An app that routes its widgets through `frame_tree` and declares no
-/// `extra_tab_stops` still shows the ring on the widget a click focused,
-/// as the Python and Node hosts do.
+/// A click focuses and activates a button without drawing the ring; the
+/// ring is reserved for keyboard focus.
 #[test]
-fn a_frame_tree_app_shows_the_ring_on_the_clicked_button() {
+fn a_clicked_button_shows_no_ring() {
+    let mut driver = TuiDriver::new(Counter::new(true), COLS, ROWS);
+    let (x, y) = driver.find("[ + ]").expect("the button paints");
+    driver.click(x + 2.0, y);
+    driver.render();
+
+    assert_eq!(driver.app().count, 1);
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        Some(&WidgetId::new("inc"))
+    );
+    assert!(
+        (0..COLS).all(|cx| !underlined(&driver, cx, y as u16)),
+        "a click must not draw the ring:\n{}",
+        driver.screen()
+    );
+}
+
+/// An app that routes its widgets through `frame_tree` and declares no
+/// `extra_tab_stops` focuses and activates the clicked button, and — as
+/// with tab stops — the click draws no ring.
+#[test]
+fn a_frame_tree_app_click_focuses_without_a_ring() {
     let mut driver = TuiDriver::new(Counter::new(false), COLS, ROWS);
     let (x, y) = driver.find("[ + ]").expect("the button paints");
     driver.click(x + 2.0, y);
     driver.render();
 
     assert_eq!(driver.app().count, 1);
-    assert!(underlined(&driver, x as u16, y as u16));
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        Some(&WidgetId::new("inc"))
+    );
+    assert!(
+        (0..COLS).all(|cx| !underlined(&driver, cx, y as u16)),
+        "a click must not draw the ring:\n{}",
+        driver.screen()
+    );
 }
 
 // ── A focused `Tree` immediately below a filter row (a `SidebarPanel`
@@ -288,7 +318,8 @@ impl AppLogic for SidebarTree {
 }
 
 /// Clicking the tree's first row (right under the filter row, no
-/// reserved gap) focuses and selects it. The row's own glyphs and the
+/// reserved gap) focuses and selects it; Tab away and Shift-Tab back
+/// brings keyboard focus, and so the ring, to it. The row's own glyphs and the
 /// row below's column must survive — the host-drawn ring narrows to the
 /// selected row and becomes an underline there rather than a box with no
 /// padding to land in.
@@ -301,7 +332,13 @@ fn a_focused_tree_row_under_a_filter_row_keeps_its_row_and_column() {
     let (x, y) = driver.find("echo").expect("the tree paints its first row");
 
     driver.click(x, y);
+    driver.press_named(NamedKey::Tab);
+    driver.press_named(NamedKey::BackTab);
     driver.render();
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        Some(&WidgetId::new("tree"))
+    );
 
     assert!(
         row(&driver, 1).contains("echo"),
