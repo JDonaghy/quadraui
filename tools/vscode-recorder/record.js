@@ -17,6 +17,7 @@ const { chromium } = require('playwright');
 const { parseKeys, toPlaywrightCombo } = require('./src/keys');
 const { parseSetup } = require('./src/setup');
 const { rewriteExpect } = require('./src/toml-surgery');
+const { versionDiffers, withUpdatedVersion } = require('./src/version-manifest');
 
 const ROOT = __dirname;
 const CORPUS_DIR = path.join(ROOT, '..', '..', 'quadraui-edit', 'tests', 'corpus');
@@ -321,7 +322,7 @@ async function main() {
     }
   }
 
-  if (write && !areaFilter && !labelFilter) {
+  if (write && !areaFilter && !labelFilter && (totalDiffs > 0 || pinnedVersionDiffers())) {
     updateVersionManifest();
   }
 
@@ -331,22 +332,38 @@ async function main() {
   }
 }
 
+function pinnedMonacoVersion() {
+  const { dependencies } = require('./package.json');
+  return dependencies['monaco-editor'];
+}
+
+/**
+ * Whether `tests/corpus/VSCODE_RECORDER.toml`'s recorded
+ * `monaco_editor_version` differs from this tool's own pinned
+ * `package.json` version. Used to decide whether a `--write` run that found
+ * zero diffs still needs to bump the manifest's version field.
+ */
+function pinnedVersionDiffers() {
+  const manifestPath = path.join(CORPUS_DIR, 'VSCODE_RECORDER.toml');
+  const manifest = fs.readFileSync(manifestPath, 'utf8');
+  return versionDiffers(manifest, pinnedMonacoVersion());
+}
+
 /**
  * Bumps `tests/corpus/VSCODE_RECORDER.toml`'s `date` to today and
  * `monaco_editor_version` to this tool's own pinned `package.json`
- * version, so a full `--write` run always leaves behind a record of what
- * it recorded against — see that file's own header comment. Skipped for
- * an `--area`/`--label`-filtered run, which doesn't touch the whole corpus.
+ * version, so a run that recorded a real change or a new monaco version
+ * leaves behind a record of what it recorded against — see that file's own
+ * header comment. Skipped for an `--area`/`--label`-filtered run, which
+ * doesn't touch the whole corpus, and for an unfiltered run that found no
+ * diffs against an unchanged pinned version, so re-running the recorder on
+ * an unchanged version gives no diff.
  */
 function updateVersionManifest() {
   const manifestPath = path.join(CORPUS_DIR, 'VSCODE_RECORDER.toml');
-  const { dependencies } = require('./package.json');
   const manifest = fs.readFileSync(manifestPath, 'utf8');
   const today = new Date().toISOString().slice(0, 10);
-  const updated = manifest
-    .replace(/^monaco_editor_version = ".*"$/m, `monaco_editor_version = "${dependencies['monaco-editor']}"`)
-    .replace(/^date = ".*"$/m, `date = "${today}"`);
-  fs.writeFileSync(manifestPath, updated);
+  fs.writeFileSync(manifestPath, withUpdatedVersion(manifest, pinnedMonacoVersion(), today));
 }
 
 main().catch((err) => {
