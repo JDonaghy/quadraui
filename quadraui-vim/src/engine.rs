@@ -251,6 +251,18 @@ pub struct HostContext {
     /// Visible rows in the host's viewport, for `Ctrl-F`/`Ctrl-B`/`H`/`L`-
     /// style scroll motions.
     pub viewport_rows: usize,
+    /// Text columns of the host's window — where a wrapped line breaks
+    /// onto its next screen line, and the width `gm` takes half of.
+    pub window_width: usize,
+    /// `'wrap'` — whether a line longer than [`Self::window_width`]
+    /// continues on the screen lines below it, which the screen-line
+    /// motions (`gj`/`gk`/`g0`/`g^`/`g$`/`gm`) step through. Off, every
+    /// buffer line is one screen line.
+    pub wrap: bool,
+    /// `'linebreak'` — whether a wrapped line breaks at a word boundary
+    /// rather than exactly at [`Self::window_width`]
+    /// ([`crate::motion::wrap_segments`]).
+    pub linebreak: bool,
     /// Query for the fold (if any) containing a position, for fold-aware
     /// motions (`zj`/`zk`, line-wise motions skipping a closed fold).
     /// `None` when the host has no folding.
@@ -365,6 +377,9 @@ impl Default for HostContext {
             startofline: false,
             joinspaces: false,
             viewport_rows: 22,
+            window_width: 80,
+            wrap: true,
+            linebreak: false,
             fold_query: None,
             display_width: default_display_width,
             autoindent: Some(default_autoindent),
@@ -2832,6 +2847,40 @@ impl VimEngine {
             // (`gf`, `gt`, `gx`, …) is a complete two-key chord this crate
             // doesn't implement, reported [`KeyOutcome::Unhandled`]
             // straight away.
+            // Screen-line motions (`:h gj`, `:h g0`): each works on the
+            // wrap segment the cursor sits in ([`motion::screen_segments`]),
+            // which is the whole line when `'wrap'` is off.
+            Key::Char('j' | 'k') | Key::Named(NamedKey::Down | NamedKey::Up) => {
+                let down = matches!(key, Key::Char('j') | Key::Named(NamedKey::Down));
+                let want = self.curswant(buf, ctx);
+                match motion::screen_vertical(buf, ctx, pos, want, n, down) {
+                    Some((to, want)) => {
+                        self.set_primary_cursor(to);
+                        self.curswant = Some(want);
+                    }
+                    None => self.command_failed = true,
+                }
+            }
+            Key::Char('0') | Key::Named(NamedKey::Home) => {
+                self.move_to(motion::screen_line_start(buf, ctx, pos));
+            }
+            Key::Char('^') => self.move_to(motion::screen_line_first_non_blank(buf, ctx, pos)),
+            Key::Char('$') | Key::Named(NamedKey::End) => {
+                match motion::screen_line_end(buf, ctx, pos, n) {
+                    Some(to) => self.move_to(to),
+                    None => self.command_failed = true,
+                }
+            }
+            Key::Char('m') => self.move_to(motion::screen_line_middle(buf, ctx, pos)),
+            Key::Char('M') => {
+                let percent = count.unwrap_or(50);
+                self.move_to(motion::line_text_percent(buf, ctx, pos, percent));
+            }
+            Key::Char('o') => {
+                let to = motion::byte_offset(buf, n);
+                self.record_jump(pos, to.line);
+                self.move_to(to);
+            }
             Key::Char(c) if is_mark_or_register_shaped(c) => self.pending = Pending::Swallow,
             _ => self.mark_unhandled(),
         }

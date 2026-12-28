@@ -260,6 +260,19 @@ pub trait Keymap {
         let _ = (scroll_top, viewport_rows);
     }
 
+    /// Pushes the view's soft-wrap state in before the next
+    /// [`Self::handle_key`] call — [`crate::View::wrap`],
+    /// [`crate::View::linebreak`] and [`crate::View::viewport_size`]'s
+    /// column count, the width [`crate::view::wrap::visible_rows`] wraps a long
+    /// line at. Called by [`crate::Editor::handle_key`] on every key, so a
+    /// keymap with screen-line motions of its own (vim's `gj`/`gk`/`g0`/
+    /// `g^`/`g$`/`gm`) moves by exactly the rows the view paints. The
+    /// default does nothing: `VsCodeKeymap`'s grammar has no screen-line
+    /// motions to feed.
+    fn sync_wrap(&mut self, wrap: bool, linebreak: bool, viewport_cols: usize) {
+        let _ = (wrap, linebreak, viewport_cols);
+    }
+
     /// This keymap's own idea of [`crate::View::scroll_top`] after the
     /// last [`Self::handle_key`]/[`Self::sync_viewport`] call, for
     /// [`crate::Editor::handle_key`] to copy back into the view — `None`
@@ -610,6 +623,12 @@ impl Keymap for VimKeymap {
     fn sync_viewport(&mut self, scroll_top: usize, viewport_rows: usize) {
         self.engine.set_scroll_top(scroll_top);
         self.ctx.viewport_rows = viewport_rows;
+    }
+
+    fn sync_wrap(&mut self, wrap: bool, linebreak: bool, viewport_cols: usize) {
+        self.ctx.wrap = wrap;
+        self.ctx.linebreak = linebreak;
+        self.ctx.window_width = viewport_cols;
     }
 
     fn scroll_top(&self) -> Option<usize> {

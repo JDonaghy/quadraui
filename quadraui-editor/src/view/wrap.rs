@@ -26,36 +26,13 @@ use super::View;
 /// - `true`: break at a word boundary (space, hyphen, or `/`) at or
 ///   before the column, falling back to a hard break only when no
 ///   boundary exists in the segment.
+///
+/// The same segmentation vim's screen-line motions (`gj`/`gk`/`g0`/`g$`/
+/// …) step through ([`quadraui_vim::motion::wrap_segments`]), so a
+/// wrapped row painted from [`visible_rows`] is exactly the screen line
+/// those motions move by.
 pub fn wrap_segments(line: &str, viewport_cols: usize, linebreak: bool) -> Vec<(usize, usize)> {
-    let chars: Vec<char> = line.chars().collect();
-    let total = chars.len();
-    if viewport_cols == 0 || total <= viewport_cols {
-        return vec![(0, total)];
-    }
-    let mut segments = Vec::new();
-    let mut pos = 0;
-    while pos < total {
-        let remaining = total - pos;
-        if remaining <= viewport_cols {
-            segments.push((pos, total));
-            break;
-        }
-        let end = pos + viewport_cols;
-        let mut break_at = end;
-        if linebreak {
-            for i in (pos + 1..=end).rev() {
-                if chars[i - 1] == ' ' || chars[i - 1] == '-' || chars[i - 1] == '/' {
-                    break_at = i;
-                    break;
-                }
-            }
-        }
-        segments.push((pos, break_at));
-        // Guarantees forward progress even when `linebreak` backs the
-        // break point all the way up to `pos`.
-        pos = break_at.max(pos + 1);
-    }
-    segments
+    quadraui_vim::motion::wrap_segments(line, viewport_cols, linebreak)
 }
 
 /// One row a render path paints: either one wrap segment `[seg_start,
