@@ -2278,6 +2278,7 @@ class TreeTable(TypedDict):
 class TreeTableControllerDescriptor(TypedDict):
     """A hierarchical tree table as a contract widget — the wire kind `"tree_table_controller"`."""
     bordered: NotRequired[bool]
+    cell_padding_x: NotRequired[Optional[float]]  # Horizontal padding inside every header and body cell, forwarded to the flattened `DataTable::cell_padding_x` — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell), applied on both sides of the content so a right-aligned column keeps a gap before the next column's text.
     columns: NotRequired[List[Column]]
     expanded: NotRequired[List[str]]  # Nodes expanded whenever the app changes this set; between changes the user's own expand/collapse (chevron, Left/Right/Space) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
     folders_first: NotRequired[bool]  # Sort branches before leaves at every level when a header click sorts.

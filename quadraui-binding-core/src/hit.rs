@@ -701,6 +701,7 @@ mod tests {
             h_scroll: 0.0,
             bordered: false,
             striped: false,
+            cell_padding_x: None,
             folders_first: false,
             vim_keys: true,
             sort: None,
