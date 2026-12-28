@@ -5813,8 +5813,19 @@ mod primitive_parity_tests {
         let measure = |text: &str, _role: crate::FontRole| text.chars().count() as f32 * 3.0;
         let ctx = LayoutCtx::new(16.0, 8.0, true).with_measurer(&measure);
         let layout = Primitive::layout(&table, &ctx, rect);
-        let title_len = table.columns[0].title.chars().count() as f32;
-        assert_eq!(layout.layout.columns[0].width, title_len * 3.0);
+        // The column sizes to its widest measured text — header or cell.
+        let widest = std::iter::once(table.columns[0].title.chars().count())
+            .chain(table.rows.iter().map(|r| {
+                r.cells[0]
+                    .spans
+                    .iter()
+                    .map(|s| s.text.chars().count())
+                    .sum()
+            }))
+            .max()
+            .unwrap() as f32;
+        assert!(widest > table.columns[0].title.chars().count() as f32);
+        assert_eq!(layout.layout.columns[0].width, widest * 3.0);
     }
 
     /// The pixel paint reads its row state from the env: a caller's
