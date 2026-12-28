@@ -12045,12 +12045,12 @@ mod three_widget_focus_demo {
                 ),
             ]
         }
-    }
 
-    impl AppLogic for TwoWidgetClickFocusDemo {
-        type AreaId = ();
-
-        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+        /// [`Self::stops`]'s widgets as a [`ScreenLayout`] — shared by
+        /// [`AppLogic::render`] and [`AppLogic::frame_tree`] so the two
+        /// stay the same layout by construction, not by two hand-kept
+        /// copies.
+        fn layout() -> ScreenLayout {
             let mut frame = ScreenLayout::new();
             for (id, rect, label) in Self::stops() {
                 frame.push(Surface::Widget {
@@ -12058,7 +12058,15 @@ mod three_widget_focus_demo {
                     widget: Box::new(LabelWidget { id, label }),
                 });
             }
-            frame.draw(backend);
+            frame
+        }
+    }
+
+    impl AppLogic for TwoWidgetClickFocusDemo {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            Self::layout().draw(backend);
         }
 
         fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
@@ -12069,14 +12077,7 @@ mod three_widget_focus_demo {
         }
 
         fn frame_tree(&self, _area: ()) -> quadraui::FrameTree {
-            let mut frame = ScreenLayout::new();
-            for (id, rect, label) in Self::stops() {
-                frame.push(Surface::Widget {
-                    rect,
-                    widget: Box::new(LabelWidget { id, label }),
-                });
-            }
-            frame.into_frame_tree()
+            Self::layout().into_frame_tree()
         }
 
         fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {

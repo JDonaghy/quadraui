@@ -397,6 +397,11 @@ fn tab_past_child_stops(
     let next = next_stop_after(hits, extra_stops, focused, forward)?;
     let mut reaction = quadraui::Reaction::Redraw;
     if backend.set_focus(Some(next)) {
+        // A keyboard move, not a click: `Backend::set_focus` always hides
+        // the ring (the click convention), so show it again the same way
+        // `runtime::step_widget_child_focus` does for the in-crate
+        // equivalent of this move.
+        backend.set_focus_visible(true);
         reaction = reaction.merge(sink.dispatch(&UiEvent::FocusChanged(Some(next)), None));
     }
     Some((next, reaction))
@@ -5773,6 +5778,54 @@ mod tests {
                 .any(|(ev, _)| matches!(ev, UiEvent::FocusChanged(Some(id)) if *id == WidgetId::new("go"))),
             "leaving the form must dispatch FocusChanged(\"go\"): {:?}",
             app.sink.borrow().dispatched
+        );
+    }
+
+    /// `tab_past_child_stops`'s `backend.set_focus_visible(true)` call:
+    /// Tab out of a `FocusSpec::Children` leaf's last field moves focus
+    /// with [`quadraui::Backend::set_focus`], which always hides the ring
+    /// (the click convention) — unless the caller shows it again right
+    /// after, the way this test's sibling
+    /// (`tab_at_the_last_field_leaves_the_main_tree_form_for_the_next_app_level_stop`)
+    /// doesn't check. `runtime::focused_stop_rect` resolves a rect only
+    /// while `FocusTree::is_focus_visible` is `true`, so this is the ring
+    /// the Node/Python hosts actually paint.
+    #[test]
+    fn tab_out_of_the_last_field_leaves_the_ring_visible_on_the_next_stop() {
+        let logic = FormAndButtonLogic {
+            form: uncontrolled_text_form("settings", &["a", "b"]),
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 40, 20);
+        driver.render();
+        {
+            let (backend, _app) = driver.parts_mut();
+            backend.set_focus(Some(WidgetId::new("settings")));
+        }
+        driver.render();
+
+        // Two Tabs walk into the last field, "b"; the third leaves onto
+        // the "go" button.
+        for _ in 0..3 {
+            driver.dispatch(UiEvent::KeyPressed {
+                key: Key::Named(NamedKey::Tab),
+                modifiers: Modifiers::default(),
+                repeat: false,
+            });
+            driver.render();
+        }
+
+        let (backend, _app) = driver.parts_mut();
+        assert_eq!(
+            backend.focus_tree().focused_id().copied(),
+            Some(WidgetId::new("go")),
+        );
+        assert!(
+            backend.focus_tree().is_focus_visible(),
+            "Tab out of the form's last field is a keyboard move, so the \
+             ring must still show on \"go\", the stop it landed on"
         );
     }
 

@@ -2012,6 +2012,10 @@ impl Backend for GtkBackend {
         self.focus_tree.set_focus(id.map(|id| (id, None)))
     }
 
+    fn set_focus_visible(&mut self, visible: bool) {
+        self.focus_tree.set_focus_visible(visible);
+    }
+
     fn frame_capture(&mut self) -> Option<&mut crate::frame::FrameCapture> {
         Some(&mut self.frame_capture)
     }

@@ -1086,6 +1086,9 @@ impl crate::Backend for RecordingBackend {
     fn set_focus(&mut self, id: Option<WidgetId>) -> bool {
         self.focus_tree.set_focus(id.map(|id| (id, None)))
     }
+    fn set_focus_visible(&mut self, visible: bool) {
+        self.focus_tree.set_focus_visible(visible);
+    }
     fn draw_focus_ring(&mut self, _r: Rect) {
         self.record("draw_focus_ring");
     }

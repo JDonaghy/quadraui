@@ -104,6 +104,7 @@ const BACKEND_PLATFORM_METHODS: &[&str] = &[
     "drag_state_handle",
     "focus_tree",
     "set_focus",
+    "set_focus_visible",
     "draw_focus_ring",
     "frame_capture",
     "last_frame",
@@ -133,7 +134,7 @@ const BACKEND_PLATFORM_METHODS: &[&str] = &[
 /// every backend through `DrawsPrimitives::draw_dyn` — see
 /// `tests/primitive_public_api.rs` for a worked third-party example — so
 /// this number does not move for a widget.
-const BACKEND_METHOD_COUNT_BASELINE: usize = 66;
+const BACKEND_METHOD_COUNT_BASELINE: usize = 67;
 
 #[test]
 fn backend_trait_holds_exactly_the_platform_methods() {
