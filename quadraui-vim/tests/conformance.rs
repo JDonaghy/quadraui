@@ -1607,6 +1607,87 @@ fn vim_corpus_conformance() {
 }
 
 // ---------------------------------------------------------------------
+// `fuzz.toml`: this crate's own differential-fuzz regression corpus, not
+// part of `AREAS` (see `corpus/README.md` — adding it there would make
+// `drift::vendored_corpus_matches_manifest` treat it as vendored, which it
+// isn't). Same bidirectional pass/known-deviation gate as
+// `vim_corpus_conformance`, with its own small deviation list instead of
+// sharing `KNOWN_DEVIATIONS`.
+// ---------------------------------------------------------------------
+
+/// Every `fuzz.toml` case that doesn't match its recorded Neovim `expect`,
+/// by label, with the reason. Bidirectional like `KNOWN_DEVIATIONS`: a
+/// listed label that starts passing, or that no longer exists in
+/// `fuzz.toml`, fails the test.
+const FUZZ_KNOWN_DEVIATIONS: &[&str] = &[
+    // `ciw` on a line that is both empty and the buffer's physical last
+    // line: real Neovim falls back across that line's own leading newline
+    // (no distinction there between "ends with a newline" and "last line
+    // is empty"), which this crate's `ciw` doesn't reproduce — matches
+    // `tools/vimfuzz/nvim_compare.py`'s `is_known_deviation`
+    // (`_IW_IN_EMPTY_LAST_LINE`: keys is `[dcy]iw`, cursor at col 0 on the
+    // buffer's last line, and that line is empty).
+    "vimfuzz:seed4:237 ciw",
+];
+
+#[test]
+fn fuzz_corpus_conformance() {
+    let toml_src = include_str!("corpus/fuzz.toml");
+    let cases: Vec<Fixture> = toml::from_str::<CorpusFile>(toml_src)
+        .expect("corpus/fuzz.toml must parse as a CorpusFile")
+        .cases;
+
+    let mut problems = Vec::new();
+    let mut seen_deviations: HashSet<&str> = HashSet::new();
+    let mut passed = 0usize;
+    let mut deviations = 0usize;
+    let total = cases.len();
+
+    for fixture in &cases {
+        let label = fixture.label.as_str();
+        let result = run_fixture(fixture);
+        let is_known_deviation = FUZZ_KNOWN_DEVIATIONS.contains(&label);
+        if is_known_deviation {
+            seen_deviations.insert(label);
+        }
+
+        match classify(result, is_known_deviation) {
+            Outcome::Pass => passed += 1,
+            Outcome::StaleDeviation => {
+                problems.push(format!(
+                    "fuzz: '{label}' is listed in FUZZ_KNOWN_DEVIATIONS but now passes — remove it"
+                ));
+            }
+            Outcome::ExpectedDeviation => deviations += 1,
+            Outcome::Regression(reason) => {
+                problems.push(format!(
+                    "fuzz: '{label}' failed and is not a known deviation: {reason}"
+                ));
+            }
+        }
+    }
+
+    println!(
+        "FUZZ {passed}/{total}{}",
+        if deviations > 0 {
+            format!(" ({deviations} known deviation(s))")
+        } else {
+            String::new()
+        }
+    );
+
+    for &label in FUZZ_KNOWN_DEVIATIONS {
+        if !seen_deviations.contains(label) {
+            problems.push(format!(
+                "FUZZ_KNOWN_DEVIATIONS names '{label}', but no such case was found in corpus/fuzz.toml"
+            ));
+        }
+    }
+
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+// ---------------------------------------------------------------------
 // Drift check: a recorded per-file manifest (`corpus/VENDORED.toml`) pins
 // each vendored file's case count and content hash as of the vimcode
 // commit it was copied from. `vendored_corpus_matches_manifest` (always
