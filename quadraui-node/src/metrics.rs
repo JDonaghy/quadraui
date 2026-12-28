@@ -21,9 +21,14 @@ impl QuiApp {
     /// This app's current viewport as `[width, height, scale]`, in cells --
     /// [`Backend::viewport`]. `scale` is always `1.0` on the headless
     /// `TuiBackend`. Matches the `width`/`height` this app was constructed
-    /// (or last `resize`d) with. Needs this app's own `&mut self`, so
-    /// calling it from inside a registered handler/tick callback raises
-    /// `ReentrantCallError` -- call [`QuiAppActions::viewport`] (via
+    /// (or last `resize`d) with, except right after a `resize` and before
+    /// the next render/dispatch: `resize` leaves this lazily-updated
+    /// `Backend::viewport` itself unchanged until then (see
+    /// `TuiDriver::resize`'s own doc), while [`QuiAppActions::viewport`]'s
+    /// cache already reflects the new size immediately -- deliberate, not a
+    /// bug; see [`ViewportCache`]'s own doc. Needs this app's own `&mut
+    /// self`, so calling it from inside a registered handler/tick callback
+    /// raises `ReentrantCallError` -- call [`QuiAppActions::viewport`] (via
     /// `QuiApp::actions()`) from a handler instead.
     #[napi]
     pub fn viewport(&mut self, env: Env) -> Result<(f64, f64, f64)> {
@@ -156,14 +161,14 @@ impl QuiApp {
 impl QuiAppActions {
     /// This app's current viewport as `[width, height, scale]`, in cells --
     /// the cached copy [`QuiApp::actions`] shared when this handle was
-    /// created, kept current by every [`QuiApp::resize`] call since. Unlike
+    /// created, kept current by every [`QuiApp::resize`] call and by
+    /// [`NodeAppLogic`]'s own `handle`/`tick`/`render` against the live
+    /// backend -- see [`ViewportCache`]'s own doc for exactly when, including
+    /// through a live `startTui`/`startNative` session. Unlike
     /// [`QuiApp::viewport`], safe to call from inside a registered handler/
     /// tick callback -- that is the whole reason this handle exists (see
     /// [`QuiAppActions`]'s own doc); reading this touches no borrow of the
     /// owning `QuiApp` at all, so it never raises `ReentrantCallError`.
-    /// Stale during a live `startTui`/`startNative` session if the real
-    /// terminal/window has resized since -- track the `WindowResized`
-    /// event for the live size instead.
     #[napi]
     pub fn viewport(&self) -> (f64, f64, f64) {
         let (width, height, scale) = self.viewport_cache.get();

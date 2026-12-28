@@ -61,6 +61,46 @@ test("actions().viewport() stays current after a resize made from top-level scri
   assert.deepEqual(actions.viewport(), [30, 8, 1]);
 });
 
+test("actions().viewport() reads a WindowResized event's own reported size from inside the handler", () => {
+  // A live `startTui`/`startNative` session never calls `QuiApp.resize` --
+  // it reports a real terminal/window resize as a `WindowResized` event
+  // instead, dispatched before the backend's own cached viewport has
+  // caught up via the next render. `NodeAppLogic::handle` must read the
+  // size this event itself carries for a `WindowResized`, not the (still
+  // stale) `Backend::viewport`, so a handler centring an overlay off
+  // `actions().viewport()` sees the new size immediately.
+  const app = new QuiApp(10, 10);
+  const actions = app.actions();
+  let seen: unknown = null;
+  app.setHandler(() => {
+    seen = actions.viewport();
+  });
+  app.pushEvent({ WindowResized: { viewport: { width: 50, height: 15, scale: 1 } } });
+  app.step();
+
+  assert.deepEqual(seen, [50, 15, 1]);
+});
+
+test("actions().viewport() reads the backend's real size from inside a handler after a resize renders", () => {
+  // Unlike the `WindowResized` case above, an ordinary event dispatched
+  // after a `resize` + render must still see the correct size through the
+  // generic `backend.viewport()` read `NodeAppLogic::handle` does for
+  // every other event -- not just through `QuiApp.resize`'s own explicit
+  // cache write.
+  const app = new QuiApp(10, 10);
+  const actions = app.actions();
+  app.resize(30, 8);
+  app.screen();
+  let seen: unknown = null;
+  app.setHandler(() => {
+    seen = actions.viewport();
+  });
+  app.pushKeyEvent("a".codePointAt(0));
+  app.step();
+
+  assert.deepEqual(seen, [30, 8, 1]);
+});
+
 test("lineHeight and charWidth are one terminal cell", () => {
   const app = new QuiApp(10, 10);
   assert.equal(app.lineHeight(), 1.0);

@@ -397,12 +397,22 @@ type WakeNotifyFn = ThreadsafeFunction<(), (), (), Status, false>;
 /// handler/tick callback can't obtain mid-dispatch (the same
 /// `ReentrantCallError` story [`QuiAppActions`]'s own doc tells for
 /// `showOverlay`/`sendNotification`/...) -- `QuiAppActions::viewport`
-/// instead reads this cache, touching no borrow of `QuiApp` at all. Kept
-/// current at construction and every [`QuiApp::resize`] call; not updated
-/// by a live `startTui`/`startNative` session's own terminal/window
-/// resize (an app that needs the live size tracks the `WindowResized`
-/// event itself, same as it already must for every other live-session
-/// metric).
+/// instead reads this cache, touching no borrow of `QuiApp` at all.
+///
+/// [`NodeAppLogic`] holds its own clone and keeps it current from the
+/// live `backend: &mut dyn Backend` it is handed -- at
+/// [`NodeAppLogic::setup`] (seeded with the live terminal/window size
+/// before this app ever sees an event), at the top of
+/// [`AppLogic::handle`]/[`AppLogic::tick`]/[`AppLogic::render`] (reading
+/// [`Backend::viewport`] straight), and, for a [`UiEvent::WindowResized`]
+/// specifically, from that event's own reported size rather than
+/// `Backend::viewport` -- which stays whatever the last completed render
+/// painted until the *next* one, so it would otherwise still report the
+/// pre-resize size for the very dispatch that is handling the resize.
+/// This is what keeps the cache correct through a live `startTui`/
+/// `startNative` session, where nothing ever calls [`QuiApp::resize`].
+/// [`QuiApp::resize`] itself still sets this cache explicitly too, for
+/// the headless "resize, then read before any render" case.
 type ViewportCache = Rc<Cell<(f32, f32, f32)>>;
 
 /// A single [`Backend::waker`] closure, captured once by
@@ -734,6 +744,10 @@ struct NodeAppLogic {
     bottom_panel_callback: Option<NodeCallback>,
     /// Invoked with each `BottomPanelEvent` the shell's bottom panel reports.
     on_bottom_panel_event: Option<NodeCallback>,
+    /// This app's own last-known viewport size, shared with every
+    /// [`QuiAppActions`] handle [`QuiApp::actions`] has ever returned --
+    /// see [`ViewportCache`]'s own doc for who keeps it current and when.
+    viewport_cache: ViewportCache,
 }
 
 /// What a [`QuiApp`]'s driver runs: the plain app, or the same app inside
@@ -1119,6 +1133,14 @@ impl NodeAppLogic {
             style.tooltip_delay_ms,
             style.tooltip_auto_dismiss_ms,
         )
+    }
+
+    /// Refreshes [`Self::viewport_cache`] from `backend`'s own
+    /// [`Backend::viewport`] -- see [`ViewportCache`]'s own doc for the
+    /// full set of call sites this feeds.
+    fn cache_viewport_from(&self, backend: &dyn Backend) {
+        let vp = backend.viewport();
+        self.viewport_cache.set((vp.width, vp.height, vp.scale));
     }
 }
 
@@ -1742,9 +1764,15 @@ impl AppLogic for NodeAppLogic {
     /// onto `backend` -- [`BindingHost::setup`] -- mirrors `quadraui-py`'s
     /// `PyAppLogic::setup`. Also stashes `backend`'s own [`Backend::waker`]
     /// into [`Self::captured_waker`] -- see that field's own doc for why.
+    /// Seeds [`Self::viewport_cache`] from `backend`'s own
+    /// [`Backend::viewport`] -- already the real terminal/window size for
+    /// a live `startTui`/`startNative` session by the time this runs (see
+    /// [`ViewportCache`]'s own doc) -- so a handler/tick callback
+    /// registered before the very first event sees the right size.
     fn setup(&mut self, backend: &mut dyn Backend) {
         self.host.setup(backend);
         self.captured_waker.set(Some(backend.waker()));
+        self.cache_viewport_from(backend);
     }
 
     /// With no render callback registered, [`Self::host`]'s
@@ -1755,7 +1783,10 @@ impl AppLogic for NodeAppLogic {
     /// invokes it via [`render_output_from_callback`] and resolves+paints
     /// whatever flat/tree frame it returned, skipping [`Self::host`]
     /// entirely for this frame -- mirrors `quadraui-py`'s own `render`.
+    /// Also refreshes [`Self::viewport_cache`] from `backend.viewport()`
+    /// -- see [`ViewportCache`]'s own doc.
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
+        self.cache_viewport_from(backend);
         let viewport = backend.viewport();
         self.render_in(
             backend,
@@ -1779,8 +1810,19 @@ impl AppLogic for NodeAppLogic {
     /// [`flush_deferred_actions`] right after dispatch, against this same
     /// `backend`, folding the result into the returned [`Reaction`] so a
     /// queued action that actually applied something still gets its
-    /// repaint even when the handler itself returned `Continue`.
+    /// repaint even when the handler itself returned `Continue`. Refreshes
+    /// [`Self::viewport_cache`] first -- from `event` itself for a
+    /// [`UiEvent::WindowResized`] (whose own reported size is more current
+    /// than `backend.viewport()` for this exact dispatch -- see
+    /// [`ViewportCache`]'s own doc), otherwise from `backend.viewport()`
+    /// directly -- so a handler this call invokes reads the right size.
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+        if let UiEvent::WindowResized { viewport } = &event {
+            self.viewport_cache
+                .set((viewport.width, viewport.height, viewport.scale));
+        } else {
+            self.cache_viewport_from(backend);
+        }
         let reaction = match (self.handler.as_ref(), self.env.get()) {
             (Some(handler), Some(env)) => {
                 // `InteractionEngine::handle` routes a region click or a
@@ -1814,8 +1856,10 @@ impl AppLogic for NodeAppLogic {
     /// [`Self::handle`] -- a deferred action or dialog can be queued from a
     /// tick callback too, since `QuiApp::actions()` is obtained once and
     /// shared with whatever callback the app registers, not just the event
-    /// handler.
+    /// handler. Refreshes [`Self::viewport_cache`] from `backend.viewport()`
+    /// first, same as [`Self::handle`] -- see [`ViewportCache`]'s own doc.
     fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
+        self.cache_viewport_from(backend);
         let reaction = match (self.on_tick.as_ref(), self.env.get()) {
             (Some(on_tick), Some(env)) => {
                 let render_callback_present = self.render_callback.is_some();
@@ -3367,10 +3411,6 @@ pub struct QuiApp {
     /// with every [`QuiAppWaker`] handle [`Self::waker`] has ever returned
     /// -- see [`WakeNotify`]'s own doc.
     wake_notify: WakeNotify,
-    /// This app's own last-known viewport size, shared with every
-    /// [`QuiAppActions`] handle [`Self::actions`] has ever returned --
-    /// see [`ViewportCache`]'s own doc.
-    viewport_cache: ViewportCache,
 }
 
 #[napi]
@@ -3498,9 +3538,12 @@ impl QuiApp {
 
     fn with_host(width: u16, height: u16, host: AppHost) -> Result<Self> {
         let (width, height) = checked_dimensions(width, height)?;
+        // `TuiDriver::new` calls `app.setup()` (then an initial `render()`)
+        // against this `width`x`height` backend before returning, so
+        // `NodeAppLogic::viewport_cache` is already seeded correctly --
+        // see `NodeAppLogic::setup`'s own doc.
         let driver = TuiDriver::new(host, width, height);
         let current_waker = Arc::new(Mutex::new(driver.backend().waker()));
-        let vp = driver.backend().viewport();
         Ok(QuiApp {
             driver,
             pending_events: VecDeque::new(),
@@ -3510,7 +3553,6 @@ impl QuiApp {
             live_exited: Cell::new(false),
             current_waker,
             wake_notify: Arc::new(Mutex::new(None)),
-            viewport_cache: Rc::new(Cell::new((vp.width, vp.height, vp.scale))),
         })
     }
 
@@ -3555,9 +3597,15 @@ impl QuiApp {
             // itself stale until the next render (see that method's own
             // doc) -- read back `width`/`height` directly rather than
             // `app.driver.backend().viewport()`, which would still report
-            // the pre-resize size here.
-            let (_, _, scale) = app.viewport_cache.get();
-            app.viewport_cache.set((width as f32, height as f32, scale));
+            // the pre-resize size here. Sets `NodeAppLogic::viewport_cache`
+            // directly (not through `AppLogic::handle`/`tick`/`render`, none
+            // of which run here) -- the "resize, then read before any
+            // render" case [`ViewportCache`]'s own doc names.
+            let logic = app.driver.app_mut().logic_mut();
+            let (_, _, scale) = logic.viewport_cache.get();
+            logic
+                .viewport_cache
+                .set((width as f32, height as f32, scale));
             Ok(())
         })
     }
@@ -3777,7 +3825,7 @@ impl QuiApp {
         Ok(QuiAppActions {
             queue: Rc::clone(&self.driver.app().logic().deferred_actions),
             dialogs: Rc::clone(&self.driver.app().logic().deferred_dialogs),
-            viewport_cache: Rc::clone(&self.viewport_cache),
+            viewport_cache: Rc::clone(&self.driver.app().logic().viewport_cache),
         })
     }
 
