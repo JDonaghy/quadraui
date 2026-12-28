@@ -396,7 +396,6 @@ pub trait PaintSurface {
     /// for the TUI story (size/family ignored there too, by construction
     /// — `CellSurface` has no font API for this default to even reach).
     fn surface_measure_text_font(&self, text: &str, font: &TextFont) -> (f32, f32) {
-        let _ = (font.family.as_deref(), font.size);
         self.surface_measure_text_styled(text, font.is_bold())
     }
 
@@ -594,7 +593,6 @@ pub trait PaintSurface {
         italic: bool,
         underline: bool,
     ) {
-        let _ = (font.family.as_deref(), font.size);
         self.surface_draw_text_run_styled(
             rect,
             text,
