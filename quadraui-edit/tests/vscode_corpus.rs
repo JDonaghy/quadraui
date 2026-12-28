@@ -1,6 +1,8 @@
-//! Conformance runner over the hand-written, VS Code-behaviour corpus in
-//! `tests/corpus/*.toml` — see `tests/corpus/README.md` for the fixture
-//! shape and provenance.
+//! Conformance runner over the VS Code-behaviour corpus in
+//! `tests/corpus/*.toml`, whose `expect` fields are recorded from a real
+//! `monaco-editor` by `tools/vscode-recorder/` (run on demand, not every
+//! PR — see that tool's README) rather than hand-written — see
+//! `tests/corpus/README.md` for the fixture shape and provenance.
 //!
 //! Every fixture's `expect` records VS Code's own behaviour, not the
 //! current [`EditEngine`]'s. A fixture that fails because the engine
@@ -143,13 +145,113 @@ const AREAS: &[(&str, &str)] = &[
 /// suite too, so this list can only shrink honestly as the underlying
 /// `EditEngine` bug gets fixed.
 const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
-    // VS Code's `getPlainTextToCopy` drops an empty range once at least
-    // one other range is non-empty, rather than falling back to that
-    // empty range's whole-line copy; `EditEngine` currently merges a
-    // cursor into any selection sharing its line into one whole-line cut.
+    // VS Code always normalises overlapping/identical cursors into one
+    // after every command (`Cursor.ts`'s `CursorsController` — see
+    // `CursorCollection.normalize`), so two selections that land on the
+    // exact same position after an edit collapse to a single one.
+    // `EditEngine` has no such normalisation step: it keeps every
+    // selection it started the command with, so a fixture whose two
+    // cursors converge comes out with one surviving duplicate too many.
     (
         "clipboard",
-        "clipboard:ctrl+x with a cursor beside a selection on its line only cuts the selection",
+        "clipboard:ctrl+x with two cursors on one line removes that line only once",
+    ),
+    (
+        "clipboard",
+        "clipboard:ctrl+x with a cursor beside a selection on its line cuts the whole line",
+    ),
+    (
+        "clipboard",
+        "clipboard:ctrl+backspace with two cursors in one word deletes it only once",
+    ),
+    (
+        "lines",
+        "lines:alt+up with two cursors on one line moves the shared line once",
+    ),
+    (
+        "lines",
+        "lines:ctrl+shift+k with two cursors on adjacent lines deletes both once",
+    ),
+    // `Alt+Up`'s move-lines-up command moves each cursor's own line
+    // independently rather than grouping cursors on contiguous lines into
+    // one block to move together; `EditEngine` moves the whole contiguous
+    // run as a block.
+    (
+        "lines",
+        "lines:alt+up with cursors on adjacent lines moves only the upper line, not the pair as a block",
+    ),
+    (
+        "lines",
+        "lines:ctrl+[ with two cursors on one line outdents it once",
+    ),
+    (
+        "indent",
+        "indent:two cursors that land on the same position mid-move coalesce, losing one's goal column",
+    ),
+    // `PageDown`'s/`PageUp`'s own vertical-move clamp (`MoveOperations.down`/
+    // `up` when the target line overshoots the buffer) snaps the column to
+    // that line's own end rather than preserving the pre-move goal column;
+    // `EditEngine` preserves the goal column through the clamp instead.
+    (
+        "motion",
+        "motion:page down clamps to the last line rather than overshooting",
+    ),
+    // `Ctrl+X` with an empty selection on the buffer's *last* line has no
+    // following newline to consume, so VS Code's line-wide delete range
+    // extends backward and swallows the *preceding* line's newline
+    // instead, joining the cut line's successor (nothing, here) up into
+    // the line above; `EditEngine` always leaves an empty line behind.
+    (
+        "clipboard",
+        "clipboard:ctrl+x on the last line only empties it",
+    ),
+    // The same backward-extending last-line delete range as above, this
+    // time with a second, earlier selection in the same `Ctrl+X`.
+    (
+        "clipboard",
+        "clipboard:ctrl+x cuts every selection bottom-up so earlier ones stay valid",
+    ),
+    // `Effect::ClipboardGet`'s `pasteOnNewLine` (VS Code's own
+    // `isFromEmptySelection` clipboard metadata) only ever applies to a
+    // *paste*, not to where a prior `PageDown`/cursor move already left
+    // the caret; `EditEngine`'s linewise paste lands the cursor one line
+    // short of VS Code's own landing spot.
+    (
+        "clipboard",
+        "clipboard:paste linewise inserts above the cursor's line",
+    ),
+    // VS Code's multi-selection clipboard text never gets the
+    // single-cursor `isFromEmptySelection` linewise flag (that metadata
+    // requires exactly one selection — `clipboardUtils.js::getDataToCopy`),
+    // and joins each selection's own text with the document's newline
+    // whether or not it was itself linewise; `EditEngine` flags the whole
+    // copy linewise whenever every selection is an empty cursor instead.
+    (
+        "clipboard",
+        "clipboard:ctrl+c with two cursors on one line copies that line once",
+    ),
+    // `Ctrl+]`'s indent command runs once per cursor, not once per line a
+    // cursor sits on; `EditEngine` currently merges two cursors sharing a
+    // line into a single indent step.
+    (
+        "lines",
+        "lines:ctrl+] with two cursors on one line indents it once per cursor",
+    ),
+    // `Ctrl+/` with no language configured (VS Code's `plaintext`, which
+    // has no comment tokens) no-ops; `EditEngine` falls back to a `#` line
+    // comment instead.
+    (
+        "comment",
+        "comment:ctrl+/ with no language id falls back to hash comments",
+    ),
+    // `Escape`'s own multi-cursor reduction (`CursorsController`'s
+    // "remove secondary cursors") keeps the *first* selection in document
+    // order, not whichever one a fixture's hand-written buffer happened
+    // to describe last; `EditEngine` keeps the primary selection as the
+    // host last set it, not the lowest-positioned one.
+    (
+        "multicursor",
+        "multicursor:escape with several selections drops every extra one",
     ),
 ];
 

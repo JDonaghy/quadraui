@@ -1,0 +1,11 @@
+# Which `monaco-editor` version `tools/vscode-recorder/` last recorded
+# every `*.toml` fixture's `expect` against, and when. Not read by any
+# test — `tests/vscode_corpus.rs` only reads the corpus files themselves —
+# this is provenance for a human deciding whether a re-record is overdue.
+# Update both fields together after a `tools/vscode-recorder` run that
+# changes any `expect` field (`npm run write` there bumps `date` itself;
+# bump `monaco_editor_version` by hand when `tools/vscode-recorder/
+# package.json`'s own pinned version changes).
+
+monaco_editor_version = "0.58.0"
+date = "2026-12-28"

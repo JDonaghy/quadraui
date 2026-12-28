@@ -1,0 +1,17 @@
+{
+  "name": "vscode-recorder",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Runs quadraui-edit's VS Code-behaviour corpus (tests/corpus/*.toml) through monaco-editor in a headless browser and reports or corrects every fixture's `expect` against that real result. See README.md.",
+  "type": "commonjs",
+  "scripts": {
+    "check": "node record.js --check",
+    "write": "node record.js --write",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "@iarna/toml": "2.2.5",
+    "monaco-editor": "0.58.0",
+    "playwright": "1.66.1"
+  }
+}

@@ -393,7 +393,7 @@ mode = "insert"
 selections = [{ anchor = { line = 2, col = 3 }, head = { line = 2, col = 3 } }]
 
 [[case]]
-label = "indent:each cursor keeps its own goal column"
+label = "indent:two cursors that land on the same position mid-move coalesce, losing one's goal column"
 lines = ["abcdefghij", "x", "abcdefghij"]
 selections = [
   { anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } },
@@ -404,10 +404,7 @@ keys = "<Down><Down>"
 [case.expect]
 lines = ["abcdefghij", "x", "abcdefghij"]
 mode = "insert"
-selections = [
-  { anchor = { line = 2, col = 3 }, head = { line = 2, col = 3 } },
-  { anchor = { line = 2, col = 8 }, head = { line = 2, col = 8 } },
-]
+selections = [{ anchor = { line = 2, col = 3 }, head = { line = 2, col = 3 } }]
 
 [[case]]
 label = "indent:shift+down through a blank line keeps the goal column"

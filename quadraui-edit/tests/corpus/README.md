@@ -81,11 +81,14 @@ rejecting the whole fixture file on sight.
 
 ## Provenance and the `KNOWN_DEVIATIONS` gate
 
-Unlike `quadraui-vim`'s corpus (vendored byte-for-byte from `JDonaghy/vimcode`'s
-own exporter, run against a real Neovim), there is no equivalent exporter for
-VS Code mode, so this corpus is hand-extracted from four sources, listed in
-the order they're consulted (VS Code's own source, item 3, overrides the
-others wherever they disagree):
+Every fixture's `expect` is recorded from a real `monaco-editor` (the same
+editor core VS Code itself ships) by `tools/vscode-recorder/`, run on demand
+and on a schedule rather than every PR — see that tool's own README for the
+invocation, and `tests/corpus/VSCODE_RECORDER.toml` for the `monaco-editor`
+version and date its `expect` fields were last recorded against. A fixture's
+`label`/`lines`/`keys`/`setup` — which command and situation it probes — is
+still written by hand, drawn from four sources, listed in the order they're
+consulted:
 
 1. **`~/src/vimcode`'s `tests/smoke-spec/catalogue.yaml`** (vimcode#1729),
    whose `area: vscode-mode` journeys describe concrete VS Code journeys
@@ -122,15 +125,16 @@ others wherever they disagree):
    `Ctrl+K` chord's second-key dispatch) — these fixtures carry no `# source:`
    comment.
 
-A fixture's `expect` always records what VS Code itself does, per the above,
-**not** what `EditEngine` currently does. Most fixtures happen to match the
-engine (that's the point: a passing suite is a real conformance check), but
-where they don't, the case stays in the corpus with VS Code's real behaviour
-as `expect` and its label is added to `tests/vscode_corpus.rs`'s
-`KNOWN_DEVIATIONS` constant, with a comment there explaining the divergence —
-e.g. `Ctrl+X` with a cursor beside a selection on the same line cuts the
-whole line, where VS Code's `getPlainTextToCopy` drops the empty range and
-cuts only the selection. `KNOWN_DEVIATIONS` is bidirectional with the suite (see
+A fixture's `expect` always records what VS Code itself does — what the
+recorder measured — **not** what `EditEngine` currently does. Most fixtures
+happen to match the engine (that's the point: a passing suite is a real
+conformance check), but where they don't, the case stays in the corpus with
+VS Code's real behaviour as `expect` and its label is added to
+`tests/vscode_corpus.rs`'s `KNOWN_DEVIATIONS` constant, with a comment there
+explaining the divergence — e.g. VS Code coalesces two cursors into one the
+moment an edit lands them on the same position (`CursorsController`'s own
+normalisation step), where `EditEngine` keeps every cursor it started with.
+`KNOWN_DEVIATIONS` is bidirectional with the suite (see
 `tests/vscode_corpus.rs`'s module doc): a listed label that starts passing,
 or one that's never run at all, fails the suite too, so the list can only
 shrink honestly as `EditEngine` bugs get fixed elsewhere.
@@ -138,13 +142,17 @@ shrink honestly as `EditEngine` bugs get fixed elsewhere.
 ## Adding a case
 
 1. Find the journey in `~/src/vimcode`'s `tests/smoke-spec/catalogue.yaml`
-   (`area: vscode-mode`) or `tests/vscode_mode.rs`, and check its
-   expectation against VS Code's own source for the command the key binds
-   to (source 3 above) — VS Code's source wins if they disagree.
+   (`area: vscode-mode`) or `tests/vscode_mode.rs`, for which command and
+   situation to probe and which key binds to it.
 2. Add a `[[case]]` to the area file it belongs to (or a new file, listed
-   in `tests/vscode_corpus.rs`'s `AREAS` constant), with `expect` set to
-   that real behaviour and a `# source:` comment if it came from vimcode.
-3. Run `cargo test -p quadraui-edit --test vscode_corpus`. A case that fails
+   in `tests/vscode_corpus.rs`'s `AREAS` constant), with `label`/`lines`/
+   `keys`/`setup`/`paste` filled in, a `# source:` comment if it came from
+   vimcode, and `expect` set to a provisional best guess — the recorder
+   below overwrites it.
+3. Run `cd tools/vscode-recorder && npm run write -- --label '<your label
+   text>'` to record `expect` from a real `monaco-editor`
+   (`tools/vscode-recorder/README.md` has the full invocation), then
+   `cargo test -p quadraui-edit --test vscode_corpus`. A case that fails
    and is a genuine `EditEngine` bug belongs in that crate's own issue
    tracker, not this corpus — but `expect` still records VS Code's real
    behaviour, and the label gets added to `KNOWN_DEVIATIONS` alongside it,

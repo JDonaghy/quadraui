@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html>
+<!--
+  Headless host for one monaco-editor instance, driven by record.js over
+  the Chrome DevTools Protocol (via Playwright). `window.__setup`/
+  `window.__getState` below are the only surface record.js calls directly;
+  everything else (cursor motion, typing, undo, select-all, ...) goes
+  through real synthetic keyboard events so the real keybinding-resolution
+  and command code in `monaco-editor` runs, the same as a real VS Code
+  keypress would. Copy/cut/paste are the one exception — see
+  record.js's `runFixture` doc for why those three go through
+  `window.__copyOrCut`/`window.__paste` (`document.execCommand`/
+  `editor.trigger('keyboard', 'paste', ...)`) instead of a synthetic key
+  press.
+-->
+<head>
+<meta charset="utf-8">
+<style>html,body,#container{height:100%;margin:0;}</style>
+</head>
+<body>
+<div id="container"></div>
+<script src="node_modules/monaco-editor/min/vs/loader.js"></script>
+<script>
+  require.config({ paths: { vs: 'node_modules/monaco-editor/min/vs' } });
+
+  window.__ready = new Promise((resolve) => {
+    require(['vs/editor/editor.main'], function () {
+      const editor = monaco.editor.create(document.getElementById('container'), {
+        value: '',
+        language: 'plaintext',
+        // The EditContext input path (monaco's default since it tracks a
+        // real VS Code web build) keeps no DOM text selection a synthetic
+        // Ctrl+C/X/paste can hook via `document.execCommand`, and some
+        // CDP-dispatched key combinations never reach it at all. The
+        // legacy hidden-textarea input path behaves like a real browser
+        // tab for both.
+        editContext: false,
+        // Defaults to `true` (`IGlobalEditorOptions::detectIndentation`'s
+        // doc): monaco otherwise re-derives `tabSize`/`insertSpaces` from
+        // the buffer's own content on every `setValue`/`createModel`,
+        // asynchronously overriding a fixture's `editor.insertSpaces=false`,
+        // or a buffer that merely starts with a literal tab (many of
+        // `tests/corpus/indent.toml`'s own fixtures), often enough under
+        // this tool's full ~150-fixture run to be a real flake.
+        detectIndentation: false,
+      });
+      window.__editor = editor;
+      window.__monaco = monaco;
+      resolve(true);
+    });
+  });
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+
+  /**
+   * (Re)builds the model with `lines`/`languageId`, applies `editorOptions`
+   * (an `IEditorOptions` partial, e.g. `wordSeparators`) and `modelOptions`
+   * (`tabSize`/`indentSize`/`insertSpaces` — `ITextModelUpdateOptions`,
+   * HostContext's matching fields are per-buffer, not per-editor-instance,
+   * in monaco too) and `selections`
+   * (`[{anchor:{line,col}, head:{line,col}}, ...]`, 0-based), then focuses
+   * the editor so a following keyboard event reaches it.
+   */
+  window.__setup = async function (lines, selections, editorOptions, modelOptions, languageId) {
+    const editor = window.__editor;
+    // `editor.wordSeparators`'s layout-independent sibling here is
+    // `editor.viewportRows`, consumed below rather than as an
+    // `IEditorOptions` field: it drives `PageUp`/`PageDown`'s step by
+    // sizing the editor's own layout height so monaco's
+    // `pageSize = floor(layoutInfo.height / lineHeight) - 2` comes out to
+    // exactly `viewportRows`, the same page step `HostContext::viewport_rows`
+    // documents.
+    const viewportRows = (editorOptions && editorOptions.__viewportRows) || 24;
+    editorOptions = Object.assign({}, editorOptions);
+    delete editorOptions.__viewportRows;
+    const wantModelOptions = Object.assign({ tabSize: 4, indentSize: 4, insertSpaces: true }, modelOptions || {});
+
+    let model = editor.getModel();
+    const wantLang = languageId || 'plaintext';
+    if (model.getLanguageId() !== wantLang) {
+      const old = model;
+      model = monaco.editor.createModel(lines.join('\n'), wantLang);
+      editor.setModel(model);
+      old.dispose();
+    } else {
+      model.setValue(lines.join('\n'));
+    }
+    editor.updateOptions(Object.assign({
+      wordSeparators: '`~!@#$%^&*()-=+[{]}\\|;:\'",.<>/?',
+    }, editorOptions || {}));
+    // All three together, in one call: a command that reads `config`
+    // (the editor's own cursor-configuration snapshot, not
+    // `model.getOptions()` — `Tab`'s own "jump to the next indent stop"
+    // is one, `cursorTypeEditOperations.js::TabOperation
+    // ._replaceJumpToNextIndent`) only resyncs that snapshot's
+    // `indentSize` from a model options-change event that also touches
+    // `tabSize`/`insertSpaces`; an `indentSize`-only `updateOptions` call
+    // left it reading a stale `indentSize` even though
+    // `model.getOptions()` itself already reported the new one.
+    model.updateOptions(wantModelOptions);
+    const sels = selections.map(
+      (s) => new monaco.Selection(s.anchor.line + 1, s.anchor.col + 1, s.head.line + 1, s.head.col + 1)
+    );
+    editor.setSelections(sels);
+    const lineHeight = editor.getOption(monaco.editor.EditorOption.lineHeight);
+    editor.layout({ width: 800, height: (viewportRows + 2) * lineHeight });
+    editor.focus();
+
+    // Something downstream of `model.updateOptions`/`editor.focus` (a
+    // debounced configuration-service recompute, a language-service load,
+    // a layout pass) settles on a *later* frame than the one this
+    // function returns on, under this tool's full ~150-fixture run — a
+    // key dispatched before that settling landed on the wrong model
+    // options, or missed the newly-focused element, often enough to be a
+    // real flake (see record.js's `runFixture` doc). Re-assert every
+    // setting each frame, for up to 20 frames, until every one holds for
+    // real rather than guessing a fixed delay is long enough.
+    // A command that reads `model.getOptions()` indirectly, through its
+    // own cursor-configuration snapshot (`Tab`'s "jump to the next
+    // indent stop", a `ShiftCommand` block indent/outdent), has
+    // sometimes still read a one-frame-stale snapshot even once
+    // `model.getOptions()` itself already reported the new values — see
+    // the `model.updateOptions` call above's doc. Two consecutive frames
+    // where everything already checks out, not just one, is what has
+    // reliably ruled that out in practice.
+    let settledFrames = 0;
+    for (let attempt = 0; attempt < 20 && settledFrames < 2; attempt += 1) {
+      await nextFrame();
+      const opts = model.getOptions();
+      const optionsOk =
+        opts.tabSize === wantModelOptions.tabSize &&
+        opts.indentSize === wantModelOptions.indentSize &&
+        opts.insertSpaces === wantModelOptions.insertSpaces;
+      const focusOk = editor.hasTextFocus();
+      if (optionsOk && focusOk) {
+        settledFrames += 1;
+        continue;
+      }
+      settledFrames = 0;
+      model.updateOptions(wantModelOptions);
+      editor.setSelections(sels);
+      editor.focus();
+    }
+    if (settledFrames < 2) {
+      throw new Error('editor did not settle on the requested model options/focus after 20 frames');
+    }
+  };
+
+  /**
+   * Overrides `languageId`'s comment tokens for the fixture the caller is
+   * about to run (`tests/corpus/README.md`'s
+   * `editor.commentOverrides.<lang>.<field>`), returning an id
+   * `__clearCommentOverride` uses to restore that language's built-in
+   * configuration for the next fixture.
+   */
+  window.__commentOverrides = {};
+  window.__nextCommentOverrideId = 0;
+  window.__setCommentOverride = function (languageId, { line, blockOpen, blockClose }) {
+    const comments = {};
+    if (line) comments.lineComment = line;
+    if (blockOpen && blockClose) comments.blockComment = [blockOpen, blockClose];
+    const id = window.__nextCommentOverrideId++;
+    window.__commentOverrides[id] = monaco.languages.setLanguageConfiguration(languageId, { comments });
+    return id;
+  };
+
+  window.__clearCommentOverride = function (id) {
+    window.__commentOverrides[id].dispose();
+    delete window.__commentOverrides[id];
+  };
+
+  /** The buffer and 0-based selections, in the same shape `__setup` takes. */
+  window.__getState = function () {
+    const model = window.__editor.getModel();
+    const lines = model.getLinesContent();
+    const selections = window.__editor.getSelections().map((s) => ({
+      anchor: { line: s.selectionStartLineNumber - 1, col: s.selectionStartColumn - 1 },
+      head: { line: s.positionLineNumber - 1, col: s.positionColumn - 1 },
+    }));
+    return { lines, selections };
+  };
+
+  /**
+   * Runs `editor.action.clipboardCopyAction`/`...CutAction`'s own native
+   * path (`document.execCommand('copy'|'cut')`) and returns the plain
+   * text it would place on the clipboard, normalising CRLF line endings
+   * (monaco's own `model.getEOL()` default) to `\n` for comparison against
+   * the corpus's `expect.effects` text. `kind` is `"copy"` or `"cut"`.
+   */
+  window.__copyOrCut = function (kind) {
+    let captured = null;
+    const listener = (e) => {
+      captured = e.clipboardData.getData('text/plain');
+    };
+    document.addEventListener(kind, listener);
+    const ok = document.execCommand(kind);
+    document.removeEventListener(kind, listener);
+    if (!ok || captured === null) return null;
+    return captured.replace(/\r\n/g, '\n');
+  };
+
+  /**
+   * Monaco's own paste handler, bypassing the real OS clipboard (headless
+   * Chromium's synthetic input never reaches it — see record.js) exactly
+   * the way `textAreaEditContextInput.js`'s own native `paste` DOM-event
+   * listener calls `viewController.paste` once it has decoded the
+   * pasted event's clipboard metadata.
+   */
+  window.__paste = function (text, linewise) {
+    window.__editor.trigger('keyboard', 'paste', { text, pasteOnNewLine: linewise });
+  };
+</script>
+</body>
+</html>

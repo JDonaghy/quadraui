@@ -1,0 +1,45 @@
+name: VS Code corpus recorder
+
+# Scheduled/manual only, like `vimfuzz.yml`: this drives a real headless
+# Chromium + `monaco-editor` for every corpus fixture, which is too slow
+# and too dependent on a downloaded browser build to gate every PR.
+# `cargo test -p quadraui-edit --test vscode_corpus` (no browser) is the
+# per-PR check against the `monaco-editor`-recorded corpus; this job
+# re-records against that pinned `monaco-editor` version and fails if the
+# corpus has drifted — a sign either the corpus needs a `--write` or
+# `tools/vscode-recorder/package.json`'s `monaco-editor` pin is stale.
+on:
+  schedule:
+    # 05:00 UTC daily, after `vimfuzz.yml`'s 04:00 so the two don't contend.
+    - cron: "0 5 * * *"
+  workflow_dispatch: {}
+
+jobs:
+  check:
+    name: corpus expect matches a real monaco-editor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install recorder dependencies
+        working-directory: tools/vscode-recorder
+        run: npm ci
+
+      - name: Install pinned Chromium
+        working-directory: tools/vscode-recorder
+        run: npx playwright install --with-deps chromium
+
+      - name: Record and compare
+        working-directory: tools/vscode-recorder
+        run: npm run check
+
+      - name: Report drift
+        if: failure()
+        run: |
+          echo "::error::quadraui-edit/tests/corpus/*.toml's expect no longer matches a real monaco-editor"
+          echo "Run 'cd tools/vscode-recorder && npm run write' locally, update tests/vscode_corpus.rs's KNOWN_DEVIATIONS for anything EditEngine still doesn't match, and open a PR." \
+            >> "$GITHUB_STEP_SUMMARY"

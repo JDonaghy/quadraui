@@ -40,13 +40,10 @@ keys = "<A-Up>"
 [case.expect]
 lines = ["bb", "x", "y"]
 mode = "insert"
-selections = [
-  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
-  { anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } },
-]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 
 [[case]]
-label = "lines:alt+up with cursors on adjacent lines moves them as one block"
+label = "lines:alt+up with cursors on adjacent lines moves only the upper line, not the pair as a block"
 lines = ["l0", "l1", "l2", "l3"]
 selections = [
   { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
@@ -55,12 +52,9 @@ selections = [
 keys = "<A-Up>"
 
 [case.expect]
-lines = ["l1", "l2", "l0", "l3"]
+lines = ["l1", "l0", "l2", "l3"]
 mode = "insert"
-selections = [
-  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
-  { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
-]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 
 [[case]]
 label = "lines:alt+up on the last line at eol lands the cursor on the moved text"
@@ -168,10 +162,7 @@ keys = "<CS-k>"
 [case.expect]
 lines = ["a", "d"]
 mode = "insert"
-selections = [
-  { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
-  { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
-]
+selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
 
 [[case]]
 label = "lines:ctrl+enter inserts a blank line below and moves the cursor onto it"
@@ -214,7 +205,7 @@ mode = "select"
 selections = [{ anchor = { line = 0, col = 0 }, head = { line = 1, col = 5 } }]
 
 [[case]]
-label = "lines:ctrl+] with two cursors on one line indents it once"
+label = "lines:ctrl+] with two cursors on one line indents it once per cursor"
 lines = ["x"]
 selections = [
   { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
@@ -223,11 +214,11 @@ selections = [
 keys = "<C-]>"
 
 [case.expect]
-lines = ["    x"]
+lines = ["        x"]
 mode = "insert"
 selections = [
-  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
-  { anchor = { line = 0, col = 5 }, head = { line = 0, col = 5 } },
+  { anchor = { line = 0, col = 8 }, head = { line = 0, col = 8 } },
+  { anchor = { line = 0, col = 9 }, head = { line = 0, col = 9 } },
 ]
 
 [[case]]
@@ -265,10 +256,7 @@ keys = "<C-[>"
 [case.expect]
 lines = ["    x"]
 mode = "insert"
-selections = [
-  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
-  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
-]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 
 [[case]]
 label = "lines:alt+up moves 'bbb' up past 'aaa'"
