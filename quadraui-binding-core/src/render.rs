@@ -417,10 +417,20 @@ struct StyledPush {
 /// (e.g. a nested `Styled` re-stating a colour an ancestor already set)
 /// touches neither. Returns what (if anything) was actually pushed,
 /// for [`pop_styled_override`] to restore.
+///
+/// Also pushes `style` onto `quadraui`'s ambient style-override stack
+/// (`quadraui::style_override::push_ambient_style_override`),
+/// unconditionally -- the mechanism
+/// `quadraui::backend::DrawsPrimitives::draw_primitive`/`draw_dyn`/
+/// `layout_primitive` read from to attach `style`'s own
+/// `font_family`/`font_size`/`font_weight` to the `PaintEnv`/`LayoutCtx`
+/// they build for every leaf [`paint_layout`] reaches under this
+/// `Styled` node, with no change needed at any of those leaf call sites.
 fn push_styled_override(
     backend: &mut dyn Backend,
     style: &crate::layout::StyleOverride,
 ) -> StyledPush {
+    quadraui::style_override::push_ambient_style_override(style);
     let current_theme = backend.theme();
     let derived_theme = style.apply_theme(current_theme);
     let parent_theme = if derived_theme != current_theme {
@@ -445,7 +455,8 @@ fn push_styled_override(
 
 /// Restores whatever [`push_styled_override`] actually changed -- a no-op
 /// `Backend::set_theme`/`set_style` call for whichever domain (or both)
-/// that push skipped.
+/// that push skipped -- and pops the ambient style-override stack
+/// [`push_styled_override`] unconditionally pushed onto.
 fn pop_styled_override(backend: &mut dyn Backend, push: StyledPush) {
     if let Some(theme) = push.parent_theme {
         backend.set_theme(theme);
@@ -453,6 +464,7 @@ fn pop_styled_override(backend: &mut dyn Backend, push: StyledPush) {
     if let Some(style) = push.parent_style {
         backend.set_style(style);
     }
+    quadraui::style_override::pop_ambient_style_override();
 }
 
 /// [`push_styled_override`]'s multi-layer counterpart: walks through every
@@ -1788,6 +1800,109 @@ mod tests {
             charlie_bg, red,
             "Charlie (Bravo's sibling) is unaffected by Bravo's own override, \
              and still inherits the outer row's"
+        );
+    }
+
+    /// A node style's font tokens reaching a real leaf, end to end: a
+    /// `LayoutNode::Styled` wrapping a `text_display` leaf with a
+    /// `font_weight: bold` override, painted through the real
+    /// [`paint_layout`] dispatch (not a hand-built [`quadraui::PaintEnv`])
+    /// -- `paint_styled` pushes the override onto `quadraui`'s ambient
+    /// style-override stack (`push_ambient_style_override`), and the
+    /// leaf's own `backend.draw_dyn` call picks it up from there with no
+    /// override passed explicitly at this call site, exactly as a
+    /// wire-decoded `"style"` key on a `Text` node would reach it.
+    struct StyledTextLogic {
+        engine: crate::engine::InteractionEngine,
+    }
+
+    impl quadraui::AppLogic for StyledTextLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let viewport = backend.viewport();
+            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+            let mut plain = TextDisplay::new(WidgetId::new("plain"));
+            plain.append_line(TextDisplayLine {
+                spans: vec![StyledSpan::plain("plain text")],
+                decoration: Decoration::default(),
+                timestamp: None,
+            });
+            let mut bold = TextDisplay::new(WidgetId::new("bold"));
+            bold.append_line(TextDisplayLine {
+                spans: vec![StyledSpan::plain("bold text")],
+                decoration: Decoration::default(),
+                timestamp: None,
+            });
+            let leaf = |id: &str, widget: TextDisplay| {
+                LayoutNode::Leaf(LayoutLeaf {
+                    id: id.to_string(),
+                    descriptor: LeafDescriptor::Widget {
+                        kind: "text_display",
+                        widget: Rc::new(widget),
+                    },
+                })
+            };
+            let column = LayoutNode::Column(LayoutContainer::new(
+                vec![
+                    leaf("plain", plain),
+                    LayoutNode::Styled(crate::layout::LayoutStyled {
+                        style: Box::new(StyleOverride {
+                            font_weight: Some(quadraui::style_override::FontWeight::Bold),
+                            ..StyleOverride::default()
+                        }),
+                        node: Box::new(leaf("bold", bold)),
+                    }),
+                ],
+                Spacing::default(),
+            ));
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &column, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn handle(
+            &mut self,
+            _event: quadraui::UiEvent,
+            _backend: &mut dyn Backend,
+        ) -> quadraui::Reaction {
+            quadraui::Reaction::Continue
+        }
+    }
+
+    #[test]
+    fn node_style_font_weight_bold_reaches_tui_cells_through_the_real_paint_path() {
+        use quadraui::tui::testing::{Modifier, TuiDriver};
+
+        let logic = StyledTextLogic {
+            engine: crate::engine::InteractionEngine::new(),
+        };
+        let mut driver = TuiDriver::new(logic, 20, 4);
+        driver.render();
+
+        let (px, py) = driver.find("plain text").expect("plain text should paint");
+        let (bx, by) = driver.find("bold text").expect("bold text should paint");
+
+        let plain_bold = driver
+            .style_at(px as u16, py as u16)
+            .expect("style at plain text")
+            .modifiers
+            .contains(Modifier::BOLD);
+        let bold_bold = driver
+            .style_at(bx as u16, by as u16)
+            .expect("style at bold text")
+            .modifiers
+            .contains(Modifier::BOLD);
+
+        assert!(
+            !plain_bold,
+            "a leaf with no style override paints exactly as before -- not bold"
+        );
+        assert!(
+            bold_bold,
+            "a `font_weight: bold` node style override, pushed by `paint_styled` \
+             onto the ambient style-override stack, must reach the leaf's own \
+             `draw_dyn` call and paint bold cells"
         );
     }
 

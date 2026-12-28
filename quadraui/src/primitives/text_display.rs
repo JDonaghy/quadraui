@@ -1138,6 +1138,11 @@ mod native_surface_paint {
         #[derive(Default)]
         struct FontRecordingSurface {
             font_runs: Vec<(String, crate::paint_surface::TextFont)>,
+            /// `RefCell`, not a plain field: [`PaintSurface::surface_measure_text_font`]
+            /// takes `&self`, so recording a call there needs interior
+            /// mutability — unlike `font_runs`, pushed from the `&mut
+            /// self` draw verb.
+            measure_calls: std::cell::RefCell<Vec<(String, crate::paint_surface::TextFont)>>,
         }
 
         impl PaintSurface for FontRecordingSurface {
@@ -1160,7 +1165,14 @@ mod native_surface_paint {
                 text: &str,
                 font: &crate::paint_surface::TextFont,
             ) -> (f32, f32) {
-                let _ = (text, font);
+                // `&self`, not `&mut self`: the default verb's own
+                // signature takes a shared reference, so recording a call
+                // needs `RefCell` rather than a plain `Vec` push -- the
+                // same reason `measure_calls` is read back through
+                // `.borrow()` below instead of a direct field access.
+                self.measure_calls
+                    .borrow_mut()
+                    .push((text.to_string(), font.clone()));
                 self.surface_measure_text(text)
             }
             fn surface_fill_rect(&mut self, _rect: Rect, _color: Color) {}
@@ -1482,6 +1494,16 @@ mod native_surface_paint {
                 "expected \"Heading\" painted through surface_draw_text_run_font \
                  with size 20.0 and bold weight, got {:?}",
                 surface.font_runs,
+            );
+            assert!(
+                surface
+                    .measure_calls
+                    .borrow()
+                    .iter()
+                    .any(|(t, f)| t == "Heading" && f.size == Some(20.0) && f.is_bold()),
+                "expected \"Heading\" measured through surface_measure_text_font \
+                 with size 20.0 and bold weight too, got {:?}",
+                surface.measure_calls.borrow(),
             );
         }
     }

@@ -80,14 +80,22 @@
 //! A widget reaches the resolved override itself through
 //! [`crate::primitive::PaintEnv::style_override`] (paint time) and
 //! [`crate::primitive::LayoutCtx::style_override`] (layout time, so a
-//! `font_size` override widens the row the same way in both) — the
-//! caller that owns the node (`quadraui-binding-core`'s wire-decoded
-//! `"style"`/`"class"` keys, for an app built on this crate directly) is
-//! responsible for attaching it with
-//! [`crate::primitive::PaintEnv::with_style_override`]/
-//! [`crate::primitive::LayoutCtx::with_style_override`] before painting
-//! or laying out that node; a widget that never reads either accessor
-//! paints and sizes exactly as if no override existed.
+//! `font_size` override widens the row the same way in both). Both are
+//! attached automatically: [`push_ambient_style_override`] pushes a node's
+//! override onto a per-thread stack (merged over whatever scope is
+//! already active, narrowest wins), and
+//! [`crate::backend::DrawsPrimitives::draw_primitive`]/`draw_dyn`/
+//! `layout_primitive` read [`ambient_style_override`] and attach its
+//! result to the `PaintEnv`/`LayoutCtx` they build for every node painted
+//! or laid out inside that scope — the caller that owns the node
+//! (`quadraui-binding-core`'s wire-decoded `"style"`/`"class"` keys, for
+//! an app built on this crate directly via [`with_scoped_style`]) only
+//! has to bracket the subtree's paint with
+//! [`push_ambient_style_override`]/[`pop_ambient_style_override`] (or
+//! [`with_scoped_style`], which does both plus the `Theme`/`Style`
+//! bracket); it never attaches the override to a `PaintEnv`/`LayoutCtx`
+//! by hand. A widget that never reads either accessor paints and sizes
+//! exactly as if no override existed.
 //!
 //! **TUI's story for these three is narrower than every other token.**
 //! A terminal cell grid has exactly one font at one size: `font_weight:
@@ -112,6 +120,7 @@
 //! [`StyleSets::define`] replaces a built-in under the same name, so a
 //! consumer that wants its own `primary` simply defines one.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::{Backend, CellOverflow, Color, Style, TextTransform, Theme};
@@ -744,6 +753,60 @@ fn builtin_subtle(theme: &Theme) -> StyleOverride {
     }
 }
 
+thread_local! {
+    /// The ambient style-override stack: one already-merged
+    /// [`StyleOverride`] per nested scope currently in effect, narrowest
+    /// (most recently pushed) last. A `thread_local!` for the same reason
+    /// [`crate::widget_state`]'s own per-thread store is one — implicit
+    /// state a paint/layout call reads back without it being threaded
+    /// through every call by hand.
+    static AMBIENT_STYLE_OVERRIDE: RefCell<Vec<StyleOverride>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Pushes `style` onto the ambient style-override stack, merged over
+/// whatever scope is already active via [`StyleOverride::merged_over`] —
+/// a nested override narrows the outer one (a token it doesn't name
+/// falls through to the outer scope's value), it never replaces it
+/// wholesale. [`crate::backend::DrawsPrimitives::draw_primitive`]/
+/// `draw_dyn`/`layout_primitive` read the top of this stack
+/// ([`ambient_style_override`]) and attach it to the `PaintEnv`/
+/// `LayoutCtx` they build, so every node painted or laid out anywhere
+/// inside the pushed scope sees the override with no further plumbing.
+///
+/// Pop with [`pop_ambient_style_override`] once that scope's paint/layout
+/// is done, in LIFO order — [`with_scoped_style`] does both around its
+/// own `Theme`/`Style` bracket, and is the usual way to call this.
+pub fn push_ambient_style_override(style: &StyleOverride) {
+    AMBIENT_STYLE_OVERRIDE.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        let merged = match stack.last() {
+            Some(outer) => style.clone().merged_over(outer.clone()),
+            None => style.clone(),
+        };
+        stack.push(merged);
+    });
+}
+
+/// Pops the ambient style-override stack — see
+/// [`push_ambient_style_override`]. A no-op if the stack is already
+/// empty, matching [`pop_scoped_style`]'s own "restore only what was
+/// pushed" contract.
+pub fn pop_ambient_style_override() {
+    AMBIENT_STYLE_OVERRIDE.with(|stack| {
+        stack.borrow_mut().pop();
+    });
+}
+
+/// The currently active, already-merged ambient style override, or
+/// `None` when no scope has pushed one — what
+/// [`crate::backend::DrawsPrimitives::draw_primitive`]/`draw_dyn`/
+/// `layout_primitive` attach to the `PaintEnv`/`LayoutCtx` they build for
+/// the node about to paint or lay out.
+pub fn ambient_style_override() -> Option<StyleOverride> {
+    AMBIENT_STYLE_OVERRIDE.with(|stack| stack.borrow().last().cloned())
+}
+
 /// What [`push_scoped_style`] actually changed on `backend`, so
 /// [`pop_scoped_style`] restores only that — never a blind
 /// `set_theme`/`set_style` back to the caller's own values, which would
@@ -771,7 +834,16 @@ struct ScopedStylePush {
 /// already apply a wire-decoded override onto a backend — this is that
 /// same mechanism's Rust-native counterpart, over a [`StyleOverride`]
 /// a caller resolved directly rather than decoded from JSON.
+///
+/// Also pushes `style` onto the ambient style-override stack via
+/// [`push_ambient_style_override`], unconditionally — unlike the
+/// `Theme`/`Style` push below, the font tokens this carries have no
+/// "already equal, skip it" shortcut, and every nested scope has to
+/// stay on the stack for [`StyleOverride::merged_over`]'s narrowing to
+/// stay correct regardless of whether this call's own `Theme`/`Style`
+/// changed anything.
 fn push_scoped_style(backend: &mut dyn Backend, style: &StyleOverride) -> ScopedStylePush {
+    push_ambient_style_override(style);
     let current_theme = backend.theme();
     let derived_theme = style.apply_theme(current_theme);
     let parent_theme = if derived_theme != current_theme {
@@ -795,7 +867,9 @@ fn push_scoped_style(backend: &mut dyn Backend, style: &StyleOverride) -> Scoped
 }
 
 /// Restores whatever [`push_scoped_style`] actually changed — a no-op
-/// for whichever domain (or both) that push skipped.
+/// for whichever domain (or both) that push skipped — and pops the
+/// ambient style-override stack [`push_scoped_style`] unconditionally
+/// pushed onto.
 fn pop_scoped_style(backend: &mut dyn Backend, push: ScopedStylePush) {
     if let Some(theme) = push.parent_theme {
         backend.set_theme(theme);
@@ -803,6 +877,7 @@ fn pop_scoped_style(backend: &mut dyn Backend, push: ScopedStylePush) {
     if let Some(style) = push.parent_style {
         backend.set_style(style);
     }
+    pop_ambient_style_override();
 }
 
 /// Paints through `paint` with `style` applied over whichever
@@ -1241,6 +1316,70 @@ mod tests {
         });
 
         assert_eq!(backend.theme(), Theme::default());
+    }
+
+    /// [`push_ambient_style_override`]/[`pop_ambient_style_override`] are
+    /// what [`push_scoped_style`]/[`pop_scoped_style`] (and so
+    /// [`with_scoped_style`]) drive underneath — [`ambient_style_override`]
+    /// is `None` with nothing pushed, carries the pushed override for the
+    /// scope's duration, and goes back to `None` once popped.
+    #[test]
+    fn ambient_style_override_is_set_for_the_pushed_scope_and_cleared_after() {
+        assert!(ambient_style_override().is_none());
+
+        let over = StyleOverride {
+            font_size: Some(20.0),
+            ..StyleOverride::default()
+        };
+        push_ambient_style_override(&over);
+        assert_eq!(
+            ambient_style_override().and_then(|o| o.font_size),
+            Some(20.0)
+        );
+        pop_ambient_style_override();
+
+        assert!(ambient_style_override().is_none());
+    }
+
+    /// A nested push narrows the outer one via [`StyleOverride::merged_over`]:
+    /// the inner scope's own token wins, a token only the outer scope
+    /// named still falls through, and popping the inner scope restores
+    /// the outer scope's value exactly — the same nesting contract
+    /// [`with_scoped_style_restore_round_trips_even_if_paint_mutates_further`]
+    /// proves for the `Theme`/`Style` side of this same push.
+    #[test]
+    fn ambient_style_override_nests_narrowest_wins_and_restores_on_pop() {
+        let outer = StyleOverride {
+            font_size: Some(20.0),
+            font_family: Some("Fira Code".to_string()),
+            ..StyleOverride::default()
+        };
+        push_ambient_style_override(&outer);
+
+        let inner = StyleOverride {
+            font_size: Some(14.0),
+            ..StyleOverride::default()
+        };
+        push_ambient_style_override(&inner);
+        let nested = ambient_style_override().expect("inner scope pushed an override");
+        assert_eq!(nested.font_size, Some(14.0), "inner scope's own token wins");
+        assert_eq!(
+            nested.font_family,
+            Some("Fira Code".to_string()),
+            "a token only the outer scope named still falls through"
+        );
+        pop_ambient_style_override();
+
+        let restored = ambient_style_override().expect("outer scope is still active");
+        assert_eq!(
+            restored.font_size,
+            Some(20.0),
+            "popping the inner scope restores the outer scope's own value, \
+             not the merged one"
+        );
+        pop_ambient_style_override();
+
+        assert!(ambient_style_override().is_none());
     }
 
     /// The builder's per-token setters round-trip onto the same fields a

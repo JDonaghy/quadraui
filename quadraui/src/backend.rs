@@ -2442,10 +2442,13 @@ pub trait DrawsPrimitives: Backend {
     /// to [`Primitive::paint_cells`].
     ///
     /// The primitive paints with the ambient pointer state
-    /// ([`crate::interaction::ambient_interaction`]) in its
-    /// [`crate::primitive::PaintEnv`]. Nothing is recorded for hit-testing,
-    /// so that state only ever names widgets painted through
-    /// [`Self::draw_dyn`].
+    /// ([`crate::interaction::ambient_interaction`]) and the ambient
+    /// style override ([`crate::style_override::ambient_style_override`],
+    /// whatever a caller most recently pushed with
+    /// [`crate::style_override::push_ambient_style_override`] and not yet
+    /// popped) in its [`crate::primitive::PaintEnv`]. Nothing is recorded
+    /// for hit-testing, so that pointer state only ever names widgets
+    /// painted through [`Self::draw_dyn`].
     ///
     /// Once painted, an identified primitive whose
     /// [`Primitive::paint_zone`] answers `Some` for the surface kind it
@@ -2467,9 +2470,11 @@ pub trait DrawsPrimitives: Backend {
         let theme = self.theme();
         let row_height = primitive_layout_ctx(self).line_height;
         let interaction = crate::interaction::ambient_interaction();
+        let style_override = crate::style_override::ambient_style_override();
         let env = PaintEnv::new(&theme, &style)
             .with_row_height(row_height)
-            .with_interaction(&interaction);
+            .with_interaction(&interaction)
+            .with_style_override(style_override.as_ref());
         let clip = grow_rect(rect, primitive.paint_bleed(&style));
         let mut painted_units = None;
         if let Some(surface) = self.paint_surface() {
@@ -2511,9 +2516,14 @@ pub trait DrawsPrimitives: Backend {
         // to another trait object here.
         let measurer = |text: &str, role: crate::FontRole| self.measure_text(text, role).0;
         let style = self.style();
+        let style_override = crate::style_override::ambient_style_override();
         let ctx = primitive_layout_ctx(self)
             .with_measurer(&measurer)
             .with_style(&style);
+        let ctx = match style_override.as_ref() {
+            Some(over) => ctx.with_style_override(over),
+            None => ctx,
+        };
         primitive.layout(&ctx, rect)
     }
 
@@ -2534,6 +2544,15 @@ pub trait DrawsPrimitives: Backend {
     ///
     /// Registers [`DynWidget::paint_zone`]'s rect as the widget's zone
     /// after painting it, exactly as [`Self::draw_primitive`] does.
+    ///
+    /// Attaches the ambient style override
+    /// ([`crate::style_override::ambient_style_override`]) to both the
+    /// layout `ctx` and the paint `env`, exactly as [`Self::draw_primitive`]
+    /// and [`Self::layout_primitive`] do — so a node wrapped by
+    /// `quadraui-binding-core`'s `LayoutNode::Styled` (or any caller
+    /// bracketing this call with
+    /// [`crate::style_override::push_ambient_style_override`]) sizes and
+    /// paints with its own `font_size`/`font_weight` in both.
     ///
     /// # Hover and press
     ///
@@ -2585,17 +2604,21 @@ pub trait DrawsPrimitives: Backend {
     ) -> Box<dyn PrimitiveLayout> {
         let ctx = primitive_layout_ctx(self);
         let style = self.style();
+        let style_override = crate::style_override::ambient_style_override();
         let lay_out = |backend: &Self| {
             // See `layout_primitive`'s own measurer comment: a closure over
             // the backend, scoped so its shared borrow ends before the
             // `&mut self` paint calls below.
             let measurer = |text: &str, role: crate::FontRole| backend.measure_text(text, role).0;
-            w.layout(
-                &ctx.with_measurer(&measurer)
-                    .with_style(&style)
-                    .with_paint_state(state),
-                rect,
-            )
+            let ctx = ctx
+                .with_measurer(&measurer)
+                .with_style(&style)
+                .with_paint_state(state);
+            let ctx = match style_override.as_ref() {
+                Some(over) => ctx.with_style_override(over),
+                None => ctx,
+            };
+            w.layout(&ctx, rect)
         };
         let mut layout = lay_out(self);
         // The widget records what this layout resolved (a selection the app
@@ -2647,7 +2670,8 @@ pub trait DrawsPrimitives: Backend {
                     .with_row_height(ctx.line_height)
                     .with_state(state)
                     .with_interaction(interaction)
-                    .with_widget_state(widget_state);
+                    .with_widget_state(widget_state)
+                    .with_style_override(style_override.as_ref());
                 let mut painted_units = None;
                 if let Some(surface) = self.paint_surface() {
                     surface.surface_push_clip(clip);
