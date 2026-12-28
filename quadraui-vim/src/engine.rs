@@ -772,15 +772,20 @@ enum Pending {
     /// (`` d`a `` must cancel across both `` ` `` and `a`, not land on `a`
     /// as a bare "insert after cursor"). See [`is_argument_shaped_key`].
     Swallow,
-    /// `Z`, `[` or `]`, typed bare — every one of real Vim's own bindings
-    /// starting with one of these three is at least two keys (`ZZ`/`ZQ`,
-    /// `[c`/`]c`, `[[`/`][`, …; none completes on the prefix character
-    /// alone), but this crate implements none of them. Waiting for the
-    /// key that would complete it rather than reporting the prefix alone
-    /// as unhandled, so a host sees the whole chord (`ZZ`, `]c`, …) in
-    /// one [`KeyOutcome::Unhandled`] report instead of two single-key
-    /// ones.
+    /// `Z`, typed bare — every one of real Vim's own `ZZ`/`ZQ` bindings is
+    /// two keys, none completing on `Z` alone, but this crate implements
+    /// neither. Waiting for the key that would complete it rather than
+    /// reporting the prefix alone as unhandled, so a host sees the whole
+    /// chord (`ZZ`, `ZQ`) in one [`KeyOutcome::Unhandled`] report instead
+    /// of two single-key ones.
     BarePrefix(char),
+    /// `[` or `]` (recorded itself), waiting for the key that completes a
+    /// section (`[[`/`]]`), unmatched-bracket (`[(`/`])`/`[{`/`]}`) or
+    /// method-start (`[m`/`]m`) motion — [`VimEngine::handle_bracket_key`]
+    /// — with the count typed before the prefix. Every other continuation
+    /// (`[c`/`]c`, `[p`/`]p`, …) is still unimplemented, reported as one
+    /// unhandled chord the same way [`Pending::BarePrefix`] reports `Z`'s.
+    Bracket(char, usize),
 }
 
 /// Whether `c`, typed bare in Normal mode, always waits for one more key of
@@ -2158,9 +2163,20 @@ impl VimEngine {
                 return Vec::new();
             }
             Pending::BarePrefix(_) => {
-                // `Z`/`[`/`]` followed by anything: this crate implements
-                // no completion for any of the three, so the whole 2-key
-                // chord is unhandled regardless of what follows.
+                // `Z` followed by anything: this crate implements no
+                // completion for it, so the whole 2-key chord is unhandled
+                // regardless of what follows.
+                self.mark_unhandled();
+                return Vec::new();
+            }
+            Pending::Bracket(first, count) => {
+                if is_unbound_chord(&key, mods) {
+                    self.mark_unhandled();
+                    return Vec::new();
+                }
+                if let Key::Char(second) = key {
+                    return self.handle_bracket_key(buf, first, second, count);
+                }
                 self.mark_unhandled();
                 return Vec::new();
             }
@@ -2714,12 +2730,16 @@ impl VimEngine {
             Key::Char('R') => return insert::enter_replace(self, buf, ctx, count),
             Key::Char('v') => return crate::visual::enter(self, buf, VisualKind::Char),
             Key::Char('V') => return crate::visual::enter(self, buf, VisualKind::Line),
-            // `Z`/`[`/`]`: every real-Vim binding starting with one of
-            // these three needs at least one more key (`is_argument_shaped_key`'s
-            // own rationale, generalised to keys this crate's grammar
-            // never treats as a complete command on their own) — wait for
-            // it so the whole chord is reported unhandled together.
-            Key::Char(c @ ('Z' | '[' | ']')) => self.pending = Pending::BarePrefix(c),
+            // `Z`: every real-Vim `ZZ`/`ZQ` binding needs one more key
+            // (`is_argument_shaped_key`'s own rationale, generalised to a
+            // key this crate's grammar never treats as a complete command
+            // on its own) — wait for it so the whole chord is reported
+            // unhandled together.
+            Key::Char(c @ 'Z') => self.pending = Pending::BarePrefix(c),
+            // `[`/`]`: waits for the key completing a section,
+            // unmatched-bracket or method-start motion, with the count
+            // typed before the prefix (`handle_bracket_key`).
+            Key::Char(c @ ('[' | ']')) => self.pending = Pending::Bracket(c, count),
             _ => self.mark_unhandled(),
         }
         Vec::new()
@@ -2920,6 +2940,50 @@ impl VimEngine {
             Key::Char(c) if is_mark_or_register_shaped(c) => self.pending = Pending::Swallow,
             _ => self.mark_unhandled(),
         }
+    }
+
+    /// The key after a `[`/`]` prefix (`first`) in Normal mode, with the
+    /// count typed before it: `[[`/`]]` (section), `[(`/`])`/`[{`/`]}`
+    /// (unmatched bracket) and `[m`/`]m` (method start). Every other
+    /// continuation (`[c`/`]c`, `[p`/`]p`, `[%`/`]%`, …) isn't implemented,
+    /// reported unhandled the same way [`Self::handle_z_key`]'s own
+    /// unrecognised continuations are.
+    fn handle_bracket_key<B: TextBuffer + ?Sized>(
+        &mut self,
+        buf: &B,
+        first: char,
+        second: char,
+        count: usize,
+    ) -> Vec<Effect> {
+        let forward = first == ']';
+        let pos = self.primary_pos();
+        let to = match second {
+            _ if second == first => {
+                let to = motion::section(buf, pos, count, forward);
+                if let Some(to) = to {
+                    // `[[`/`]]` are jump motions (`:h jump-motions`), same
+                    // as `%`/`(`/`)`/`{`/`}` above.
+                    self.record_jump(pos, to.line);
+                }
+                to
+            }
+            '(' if first == '[' => motion::unmatched_bracket(buf, pos, '(', ')', count, true),
+            ')' if first == ']' => motion::unmatched_bracket(buf, pos, '(', ')', count, false),
+            '{' if first == '[' => motion::unmatched_bracket(buf, pos, '{', '}', count, true),
+            '}' if first == ']' => motion::unmatched_bracket(buf, pos, '{', '}', count, false),
+            'm' => motion::method_start(buf, pos, count, forward),
+            _ => {
+                self.mark_unhandled();
+                return Vec::new();
+            }
+        };
+        match to {
+            Some(to) => self.move_to(crate::operator::clamp_cursor_col(buf, to)),
+            // Vim's own bell-on-failure, read back by
+            // `crate::macros::play` to abort a macro right here.
+            None => self.command_failed = true,
+        }
+        Vec::new()
     }
 
     /// The remembered display column `j`/`k` aim for: the one a vertical

@@ -21,6 +21,13 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- Section, unmatched-bracket and method-start motions: `[[`/`]]` (the
+  previous/next line starting with `{` in column one, or an nroff
+  section macro), `[(`/`])` and `[{`/`]}` (the previous/next unmatched
+  `(`/`)` or `{`/`}`, reusing the same escaped-bracket and smart-quote
+  handling as `%`), and `[m`/`]m` (the previous/next method-start `{`,
+  skipping any block already open at the cursor). New
+  `motion::section`/`unmatched_bracket`/`method_start` (#3935).
 - Screen-line motions on wrapped lines: `gj`/`gk` (and `g<Down>`/`g<Up>`)
   move by screen line, `g0`/`g<Home>`, `g^`, `g$`/`g<End>` and `gm` work
   on the wrap segment the cursor sits in, plus `gM` (`[N]gM`: N% of the
