@@ -13,6 +13,11 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 
 - `markdown_to_styled(markdown, theme=None)`: renders markdown into a `StyledText` dict through the library's own `render_markdown_to_styled` adapter (headings, bold/italic, inline code, bullet/numbered lists and fenced code blocks), the same shape `ChatModel.push_turn` accepts as a turn's `text` -- so an AI chat reply can keep its markdown formatting in the transcript instead of falling back to plain text (#3738).
 
+### Fixed
+
+- A `confirm`/`alert` opened over a `show_dialog` dialog now stacks on top of it instead of silently closing it: answering the confirm returns to the dialog, with its content, its close callback and `close_dialog()` still working. The same holds for the raw `message_dialog`, `form_dialog` and `layout_dialog` overlays (#3693).
+- A context menu opened over a popover, completions list or rich-text popup paints on top of it and takes input first, instead of being hidden underneath (#3693).
+
 ## [0.25.0] - 2026-12-26
 ### Added
 

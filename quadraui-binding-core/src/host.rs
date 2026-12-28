@@ -7,8 +7,8 @@
 //! fields (a Python callable, a JS function value, ...) and an
 //! [`crate::engine::InteractionEngine`]; [`render_overlays`] is the one
 //! render-time call every binding's `AppLogic::render` makes after painting
-//! its own widgets, so the anchored-overlay z-order — context menu, float,
-//! rich-text popup, completions, dialog, tooltip, toast topmost of all, in
+//! its own widgets, so the anchored-overlay z-order — float, rich-text
+//! popup, completions, context menu, dialog, tooltip, toast topmost of all, in
 //! the exact order [`render_overlays`]'s own body paints them — is written
 //! down once instead of copy-pasted per binding.
 //!
@@ -945,7 +945,7 @@ pub fn widget_state_snapshot(
 /// once, after painting its own widgets (via [`crate::render::draw_bands`]
 /// or [`crate::render::paint_layout`]) and collecting `hits`: makes the one [`InteractionEngine::render_overlays`] call that
 /// paints every open overlay in z-order (dialog on top of everything but
-/// tooltip/toast, then float/rich-text-popup/completions below it, toast
+/// tooltip/toast, then context menu/completions/rich-text-popup/float below it, toast
 /// topmost of all) — a correctness contract worth writing down in exactly
 /// one place rather than copy-pasted at each of a binding's render paths
 /// (the static-slots path and the render-callback path both reach this).
