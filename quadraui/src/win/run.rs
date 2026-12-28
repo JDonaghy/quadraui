@@ -3060,6 +3060,10 @@ mod win32 {
                 if default.0 as u32 != HTCLIENT {
                     return default;
                 }
+                // `custom_caption` off: every band point stays `HTCLIENT`.
+                if !ws.state.borrow().backend.custom_caption {
+                    return default;
+                }
                 // `lparam` carries **screen** coordinates for this
                 // message (same as `WM_MOUSEWHEEL` above) —
                 // `ScreenToClient` converts before handing off to
@@ -3611,7 +3615,7 @@ mod win32 {
                 std::process::id(),
                 std::thread::current().id()
             );
-            let config = crate::win::run::RunConfig::new(title.clone());
+            let config = crate::win::run::RunConfig::new(title.clone()).with_custom_caption(true);
 
             let runner = std::thread::spawn(move || run(app, config));
 
