@@ -73,6 +73,23 @@ pub enum DeferredAction {
     Title(String),
     DocumentEdited(bool),
     RepresentedFilename(Option<PathBuf>),
+    /// Shows or hides the window's native chrome —
+    /// [`quadraui::WindowControl::set_decorated`]. `true` shows it (the
+    /// default), `false` hides it so a host painting its own title bar
+    /// doesn't get two stacked on top of each other.
+    SetDecorated(bool),
+    /// Minimizes (iconifies) the window — [`quadraui::WindowControl::minimize`].
+    Minimize,
+    /// Toggles the window between maximized and restored. Not a
+    /// [`quadraui::WindowControl`] method — [`quadraui::Backend::toggle_window_maximize`]
+    /// lives on `Backend` directly, so this applies it the same way.
+    ToggleMaximize,
+    /// Begins an OS-native window drag-to-move gesture —
+    /// [`quadraui::Backend::begin_window_drag`].
+    BeginWindowDrag,
+    /// Begins an OS-native window resize gesture from the given edge —
+    /// [`quadraui::Backend::begin_window_resize`].
+    BeginWindowResize(quadraui::ResizeEdge),
     TrayIcon(ImageSource),
     TrayTooltip(String),
     TrayMenu(Vec<ContextMenuItem>),
@@ -472,6 +489,22 @@ pub fn apply_deferred_action(
             "set_represented_filename",
             with_window(backend, |w| w.set_represented_filename(path.as_deref())),
         )?,
+        DeferredAction::SetDecorated(decorated) => backend_call(
+            "set_decorated",
+            with_window(backend, |w| w.set_decorated(decorated)),
+        )?,
+        DeferredAction::Minimize => {
+            backend_call("minimize", with_window(backend, |w| w.minimize()))?
+        }
+        DeferredAction::ToggleMaximize => {
+            backend.toggle_window_maximize();
+        }
+        DeferredAction::BeginWindowDrag => {
+            backend.begin_window_drag();
+        }
+        DeferredAction::BeginWindowResize(edge) => {
+            backend.begin_window_resize(edge);
+        }
         DeferredAction::TrayIcon(icon) => {
             backend_call("set_tray_icon", with_tray(backend, |t| t.set_icon(icon)))?
         }

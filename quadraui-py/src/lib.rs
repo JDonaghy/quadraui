@@ -563,6 +563,17 @@ struct PyAppLogic {
     /// for the same reason as [`Self::choose_handler_queue`]: each request
     /// carries a Python `on_result` callback to hand the picked path to.
     dialog_queue: Rc<RefCell<VecDeque<DialogRequest>>>,
+    /// Set by `QuiApp::close` / `QuiAppActions::close` — read by
+    /// [`AppLogic::handle`]/[`AppLogic::tick`] after each dispatch and
+    /// merged into a [`Reaction::Exit`] the same way a handler explicitly
+    /// returning an exit value already works (see `run_native`'s own doc
+    /// for "a `Reaction::Exit` returned for any event other than
+    /// `WindowClose`"). Shared, not drained like [`Self::deferred_actions`]:
+    /// once requested, every subsequent dispatch keeps seeing it set,
+    /// which is harmless since [`Reaction::merge`] with `Exit` is
+    /// idempotent and the runner tears the app down on the very next
+    /// `Reaction::Exit` it sees.
+    pending_exit: Rc<Cell<bool>>,
     /// Captured by [`AppLogic::setup`] off the live `backend` every runner
     /// hands it exactly once, synchronously, before returning
     /// (`TuiRunner::new`/`GtkRunner::new_with`/`MacRunner::new_with`/
@@ -606,6 +617,21 @@ impl PyAppLogic {
             style.tooltip_delay_ms,
             style.tooltip_auto_dismiss_ms,
         )
+    }
+
+    /// [`Reaction::Exit`] once `QuiApp::close`/`QuiAppActions::close` has
+    /// set [`Self::pending_exit`], else [`Reaction::Continue`] — merged
+    /// onto every [`AppLogic::handle`]/[`AppLogic::tick`] return so a
+    /// close requested from deep inside application code (not the literal
+    /// value the top-level handler/tick callback returns) still ends the
+    /// run loop on this same dispatch, the same way a handler explicitly
+    /// returning an exit value already does.
+    fn pending_exit_reaction(&self) -> Reaction {
+        if self.pending_exit.get() {
+            Reaction::Exit
+        } else {
+            Reaction::Continue
+        }
     }
 }
 
@@ -1537,11 +1563,13 @@ impl AppLogic for PyAppLogic {
         };
         let reaction = reaction.merge(self.drive_hover_tooltip(backend));
         let applied = flush_queued_requests(backend, self);
-        reaction.merge(if applied {
-            Reaction::Redraw
-        } else {
-            Reaction::Continue
-        })
+        reaction
+            .merge(if applied {
+                Reaction::Redraw
+            } else {
+                Reaction::Continue
+            })
+            .merge(self.pending_exit_reaction())
     }
 
     /// Same [`flush_deferred_actions`]/[`flush_choose_handler_requests`]
@@ -1565,11 +1593,13 @@ impl AppLogic for PyAppLogic {
         };
         let reaction = reaction.merge(self.drive_hover_tooltip(backend));
         let applied = flush_queued_requests(backend, self);
-        reaction.merge(if applied {
-            Reaction::Redraw
-        } else {
-            Reaction::Continue
-        })
+        reaction
+            .merge(if applied {
+                Reaction::Redraw
+            } else {
+                Reaction::Continue
+            })
+            .merge(self.pending_exit_reaction())
     }
 }
 
@@ -3164,6 +3194,8 @@ struct QuiAppActions {
     /// Shares [`PyAppLogic::dialog_queue`] — see
     /// [`Self::show_folder_dialog`]'s own doc.
     dialog_queue: Rc<RefCell<VecDeque<DialogRequest>>>,
+    /// Shares [`PyAppLogic::pending_exit`] — see [`Self::close`]'s own doc.
+    pending_exit: Rc<Cell<bool>>,
 }
 
 impl QuiAppActions {
@@ -3510,6 +3542,67 @@ impl QuiAppActions {
         self.queue
             .borrow_mut()
             .push_back(DeferredAction::RepresentedFilename(path.map(PathBuf::from)));
+        Ok(())
+    }
+
+    /// Queues a [`DeferredAction::SetDecorated`] — same argument as
+    /// `QuiApp::set_decorated`.
+    fn set_decorated(&self, decorated: bool) -> PyResult<()> {
+        self.queue
+            .borrow_mut()
+            .push_back(DeferredAction::SetDecorated(decorated));
+        Ok(())
+    }
+
+    /// Queues a [`DeferredAction::Minimize`] — same as `QuiApp::minimize`.
+    fn minimize(&self) -> PyResult<()> {
+        self.queue.borrow_mut().push_back(DeferredAction::Minimize);
+        Ok(())
+    }
+
+    /// Queues a [`DeferredAction::ToggleMaximize`] — same as
+    /// `QuiApp::toggle_maximize`. Unlike `QuiApp::toggle_maximize`, this
+    /// has no return value: whether the toggle actually applied is only
+    /// observable synchronously.
+    fn toggle_maximize(&self) -> PyResult<()> {
+        self.queue
+            .borrow_mut()
+            .push_back(DeferredAction::ToggleMaximize);
+        Ok(())
+    }
+
+    /// Requests this app's run loop exit, the same way `QuiApp::close`
+    /// does — see that method's own doc. Sets
+    /// [`PyAppLogic::pending_exit`] directly rather than queuing a
+    /// [`DeferredAction`]: there is no backend call to defer, only a flag
+    /// [`AppLogic::handle`]/[`AppLogic::tick`] reads once the dispatch
+    /// that called this returns.
+    fn close(&self) -> PyResult<()> {
+        self.pending_exit.set(true);
+        Ok(())
+    }
+
+    /// Queues a [`DeferredAction::BeginWindowDrag`] — same as
+    /// `QuiApp::begin_window_drag`. Unlike the direct method, this has no
+    /// return value: whether the drag was actually armed is only
+    /// observable synchronously.
+    fn begin_window_drag(&self) -> PyResult<()> {
+        self.queue
+            .borrow_mut()
+            .push_back(DeferredAction::BeginWindowDrag);
+        Ok(())
+    }
+
+    /// Queues a [`DeferredAction::BeginWindowResize`] — same argument,
+    /// same decoding, as `QuiApp::begin_window_resize`. Unlike the direct
+    /// method, this has no return value.
+    fn begin_window_resize(&self, edge: &str) -> PyResult<()> {
+        let edge = quadraui_binding_core::resize_edge(edge).map_err(|err| {
+            InvalidDescriptorError::new_err(format!("begin_window_resize: {err}"))
+        })?;
+        self.queue
+            .borrow_mut()
+            .push_back(DeferredAction::BeginWindowResize(edge));
         Ok(())
     }
 
@@ -4494,6 +4587,7 @@ impl QuiApp {
             clipboard: self.clipboard.clone(),
             choose_handler_queue: self.driver.app().logic().choose_handler_queue.clone(),
             dialog_queue: self.driver.app().logic().dialog_queue.clone(),
+            pending_exit: self.driver.app().logic().pending_exit.clone(),
         })
     }
 
@@ -6021,6 +6115,121 @@ impl QuiApp {
                 }),
             )
         })
+    }
+
+    /// Shows (`True`) or hides (`False`) the window's native chrome
+    /// (titlebar + border) without changing its content area --
+    /// [`quadraui::WindowControl::set_decorated`]. For an app that paints
+    /// its own title bar: hide the native one first, so the two don't
+    /// stack. Raises `InternalError` on the headless `TuiBackend` this
+    /// `QuiApp` wraps -- same "real window needed" story
+    /// [`Self::set_document_edited`]'s own doc gives; a `gtk`/`macos`/
+    /// `win` `run_native` window backs this for real (`gtk4::Window::
+    /// set_decorated` / toggling Win32's `WS_CAPTION` style bit / AppKit's
+    /// `NSWindow.styleMask`).
+    fn set_decorated(slf: Py<Self>, py: Python<'_>, decorated: bool) -> PyResult<()> {
+        let mut this = guard_against_reentrant_call(&slf, py, "set_decorated")?;
+        this.guarded(|app| {
+            service_result(
+                "set_decorated",
+                with_window(app.driver.parts_mut().0, |w| w.set_decorated(decorated)),
+            )
+        })
+    }
+
+    /// Minimizes (iconifies) the window -- [`quadraui::WindowControl::minimize`].
+    /// Raises `InternalError` on the headless `TuiBackend` this `QuiApp`
+    /// wraps -- a terminal has no window to iconify -- the same "real
+    /// window needed" story [`Self::set_document_edited`]'s own doc gives;
+    /// a `gtk`/`macos`/`win` `run_native` window backs this for real.
+    fn minimize(slf: Py<Self>, py: Python<'_>) -> PyResult<()> {
+        let mut this = guard_against_reentrant_call(&slf, py, "minimize")?;
+        this.guarded(|app| {
+            service_result(
+                "minimize",
+                with_window(app.driver.parts_mut().0, |w| w.minimize()),
+            )
+        })
+    }
+
+    /// Toggles the window between maximized and restored --
+    /// [`Backend::toggle_window_maximize`]. Not a `WindowControl` method --
+    /// it lives on `Backend` directly, so unlike every other method on
+    /// this page there is no `with_window`/`Unsupported` fold: a backend
+    /// with no window (the headless `TuiBackend` this `QuiApp` wraps,
+    /// always) just answers `False`, the same no-op-not-error contract
+    /// [`Backend::toggle_window_maximize`]'s own doc promises; `True`
+    /// once the toggle actually applied on a real window.
+    fn toggle_maximize(slf: Py<Self>, py: Python<'_>) -> PyResult<bool> {
+        let mut this = guard_against_reentrant_call(&slf, py, "toggle_maximize")?;
+        this.guarded(|app| Ok(app.driver.parts_mut().0.toggle_window_maximize()))
+    }
+
+    /// Requests this app's own run loop exit -- the generic "please
+    /// close" signal behind an inline window-control close button,
+    /// matching Electron's `window.close()`. Sets a flag
+    /// [`AppLogic::handle`]/[`AppLogic::tick`] merge into a
+    /// [`Reaction::Exit`] once the dispatch that called this returns --
+    /// the same path an explicit top-level handler/tick return value
+    /// already drives (see `run_native`'s own "a `Reaction::Exit`
+    /// returned for any event other than `WindowClose`" doc), so this
+    /// behaves identically whether the running app is this `QuiApp`'s own
+    /// `step`/`run` loop or a real `run_tui`/`run_native` window.
+    ///
+    /// Unlike [`Self::minimize`]/[`Self::toggle_maximize`], there is no
+    /// live backend call behind this: [`quadraui::WindowControl`] has no
+    /// `close` method at all -- driving a GTK window's `close()` directly
+    /// from inside dispatch re-enters the backend's own `close-request`
+    /// handler on the same call stack and panics (see
+    /// `vimcode::app::dialogs::window_close`'s doc for the exact trap),
+    /// so quadraui's own apps close by asking the run loop to exit
+    /// instead, and this does the same: a real window closes because the
+    /// runner tears it down once its loop exits, not because something
+    /// told the OS window to close directly.
+    ///
+    /// Calling this from inside the registered event handler raises
+    /// [`ReentrantCallError`] -- call [`QuiAppActions::close`] (via
+    /// [`QuiApp::actions`]) from a handler instead.
+    fn close(slf: Py<Self>, py: Python<'_>) -> PyResult<()> {
+        let mut this = guard_against_reentrant_call(&slf, py, "close")?;
+        this.guarded(|app| {
+            app.driver.app().logic().pending_exit.set(true);
+            Ok(())
+        })
+    }
+
+    /// Begins an OS-native window drag-to-move gesture --
+    /// [`Backend::begin_window_drag`] -- using the raw device/button/
+    /// timestamp captured from the most recent primary-button press. For
+    /// an app drawing its own client-side title bar: call from the
+    /// registered handler (via [`QuiAppActions::begin_window_drag`]) when
+    /// a `MouseDown` lands in the empty part of that band, outside any
+    /// interactive segment (menu item, inline minimize/maximize/close
+    /// button) -- same pattern `Backend::begin_window_drag`'s own doc
+    /// describes. Returns `False` on a backend with no window (the
+    /// headless `TuiBackend` this `QuiApp` wraps, always) or no primed
+    /// press context; `True` once the drag request is armed.
+    fn begin_window_drag(slf: Py<Self>, py: Python<'_>) -> PyResult<bool> {
+        let mut this = guard_against_reentrant_call(&slf, py, "begin_window_drag")?;
+        this.guarded(|app| Ok(app.driver.parts_mut().0.begin_window_drag()))
+    }
+
+    /// Begins an OS-native window resize gesture from `edge` --
+    /// [`Backend::begin_window_resize`] -- same raw-press mechanism as
+    /// [`Self::begin_window_drag`]. `edge` is one of `"north"`,
+    /// `"south"`, `"east"`, `"west"`, `"north_east"`, `"north_west"`,
+    /// `"south_east"`, `"south_west"` -- the same vocabulary
+    /// [`Self::set_cursor`]'s own `edge` argument accepts. For an app
+    /// drawing its own border: call when a `MouseDown` lands within
+    /// resize-margin distance of an edge the app hit-tests itself.
+    /// Returns `False` on a backend with no window or no primed press
+    /// context; `True` once the resize request is armed.
+    fn begin_window_resize(slf: Py<Self>, py: Python<'_>, edge: &str) -> PyResult<bool> {
+        let mut this = guard_against_reentrant_call(&slf, py, "begin_window_resize")?;
+        let edge = quadraui_binding_core::resize_edge(edge).map_err(|err| {
+            InvalidDescriptorError::new_err(format!("begin_window_resize: {err}"))
+        })?;
+        this.guarded(|app| Ok(app.driver.parts_mut().0.begin_window_resize(edge)))
     }
 
     /// Sets (or replaces) the tray icon's image -- [`quadraui::backend::TrayService::set_icon`].
@@ -8236,6 +8445,7 @@ def render():
                 clipboard: Rc::new(RefCell::new(None)),
                 choose_handler_queue: app_logic.choose_handler_queue.clone(),
                 dialog_queue: app_logic.dialog_queue.clone(),
+                pending_exit: app_logic.pending_exit.clone(),
             };
             let locals = PyDict::new(py);
             locals

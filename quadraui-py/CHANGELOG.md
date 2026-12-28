@@ -11,6 +11,7 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 ## [Unreleased]
 ### Added
 
+- `QuiApp.set_decorated(decorated)` (`quadraui::WindowControl::set_decorated` -- shows or hides the window's native chrome), `minimize()`/`toggle_maximize()` (`WindowControl::minimize`/`Backend::toggle_window_maximize`), `close()` (requests this app's own run loop exit, the generic "close" signal behind an inline window-control button), and `begin_window_drag()`/`begin_window_resize(edge)` (`Backend::begin_window_drag`/`begin_window_resize`, for an app drawing its own client-side title bar), plus their `QuiAppActions` deferred counterparts for use from inside a registered handler (#3910).
 - `markdown_to_styled(markdown, theme=None)`: renders markdown into a `StyledText` dict through the library's own `render_markdown_to_styled` adapter (headings, bold/italic, inline code, bullet/numbered lists and fenced code blocks), the same shape `ChatModel.push_turn` accepts as a turn's `text` -- so an AI chat reply can keep its markdown formatting in the transcript instead of falling back to plain text (#3738).
 
 ### Fixed
