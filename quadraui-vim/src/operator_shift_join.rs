@@ -72,22 +72,33 @@ pub(crate) fn shift_lines<B: TextBuffer>(
 /// Display columns a leading run of spaces/tabs covers, and how many
 /// characters that run is — shared by [`indent_lines`]/[`dedent_lines`]'s
 /// two passes over the same measurement.
-fn leading_indent<B: TextBuffer + ?Sized>(buf: &B, line: usize, ts: usize) -> (usize, usize) {
+pub(crate) fn leading_indent<B: TextBuffer + ?Sized>(
+    buf: &B,
+    line: usize,
+    ts: usize,
+) -> (usize, usize) {
+    match buf.line(line) {
+        Some(l) => leading_indent_of(&l, ts),
+        None => (0, 0),
+    }
+}
+
+/// [`leading_indent`], for a line that isn't in a buffer yet — the text a
+/// put is about to insert (`crate::operator::put_indent_adjusted`).
+pub(crate) fn leading_indent_of(line: &str, ts: usize) -> (usize, usize) {
     let mut cols = 0usize;
     let mut chars = 0usize;
-    if let Some(l) = buf.line(line) {
-        for c in l.chars() {
-            match c {
-                ' ' => {
-                    cols += 1;
-                    chars += 1;
-                }
-                '\t' => {
-                    cols += ts - cols % ts;
-                    chars += 1;
-                }
-                _ => break,
+    for c in line.chars() {
+        match c {
+            ' ' => {
+                cols += 1;
+                chars += 1;
             }
+            '\t' => {
+                cols += ts - cols % ts;
+                chars += 1;
+            }
+            _ => break,
         }
     }
     (cols, chars)

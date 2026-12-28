@@ -72,9 +72,10 @@ use crate::scroll;
 pub enum Mode {
     Normal,
     Insert,
-    /// `R` (and optionally `gR`, not yet implemented): typing overwrites
-    /// the character under the cursor instead of pushing it right, and
-    /// `<BS>` restores whatever character it overwrote.
+    /// `R`/`gR`: typing overwrites the character under the cursor instead
+    /// of pushing it right, and `<BS>` restores whatever character it
+    /// overwrote. `gR` additionally expands a `<Tab>` under the cursor to
+    /// its full screen width before overwriting it (`:h gR`).
     Replace,
     Visual(VisualKind),
 }
@@ -785,12 +786,13 @@ enum Pending {
     /// of two single-key ones.
     BarePrefix(char),
     /// `[` or `]` (recorded itself), waiting for the key that completes a
-    /// section (`[[`/`]]`), unmatched-bracket (`[(`/`])`/`[{`/`]}`) or
+    /// section (`[[`/`]]`), unmatched-bracket (`[(`/`])`/`[{`/`]}`),
     /// method-start (`[m`/`]m`) motion — [`VimEngine::handle_bracket_key`]
-    /// — with the count typed before the prefix. Every other continuation
-    /// (`[c`/`]c`, `[p`/`]p`, …) is still unimplemented, reported as one
-    /// unhandled chord the same way [`Pending::BarePrefix`] reports `Z`'s.
-    Bracket(char, usize),
+    /// — or an indent-adjusted put (`[p`/`[P`/`]p`/`]P`), with the count
+    /// and register named before the prefix. Every other continuation
+    /// (`[c`/`]c`, …) is still unimplemented, reported as one unhandled
+    /// chord the same way [`Pending::BarePrefix`] reports `Z`'s.
+    Bracket(char, usize, Option<char>),
 }
 
 /// Whether `c`, typed bare in Normal mode, always waits for one more key of
@@ -2174,10 +2176,25 @@ impl VimEngine {
                 self.mark_unhandled();
                 return Vec::new();
             }
-            Pending::Bracket(first, count) => {
+            Pending::Bracket(first, count, register) => {
                 if is_unbound_chord(&key, mods) {
                     self.mark_unhandled();
                     return Vec::new();
+                }
+                if let Key::Char('p' | 'P') = key {
+                    // `[p`/`[P`/`]p`/`]P`: indent-adjusted put — `:h ]p`.
+                    // `[`/`]` both land their text before/after the
+                    // cursor the same as plain `P`/`p` regardless of
+                    // which of `p`/`P` completes the chord (`:h [p`'s own
+                    // "Like ["P"], but adjust...").
+                    let side = if first == ']' {
+                        operator::PutSide::After
+                    } else {
+                        operator::PutSide::Before
+                    };
+                    return operator::put_indent_adjusted(
+                        self, buf, ctx, reg, count, register, side,
+                    );
                 }
                 if let Key::Char(second) = key {
                     return self.handle_bracket_key(buf, first, second, count);
@@ -2273,7 +2290,7 @@ impl VimEngine {
                     self.mark_unhandled();
                     return Vec::new();
                 }
-                return operator_change::replace_chars(self, buf, count, key);
+                return operator_change::replace_chars(self, buf, ctx, count, key);
             }
             Pending::Mark => {
                 if is_unbound_chord(&key, mods) {
@@ -2742,9 +2759,10 @@ impl VimEngine {
             // unhandled together.
             Key::Char(c @ 'Z') => self.pending = Pending::BarePrefix(c),
             // `[`/`]`: waits for the key completing a section,
-            // unmatched-bracket or method-start motion, with the count
-            // typed before the prefix (`handle_bracket_key`).
-            Key::Char(c @ ('[' | ']')) => self.pending = Pending::Bracket(c, count),
+            // unmatched-bracket, method-start or indent-adjusted-put
+            // motion, with the count and register typed before the prefix
+            // (`handle_bracket_key`).
+            Key::Char(c @ ('[' | ']')) => self.pending = Pending::Bracket(c, count, named_register),
             _ => self.mark_unhandled(),
         }
         Vec::new()
@@ -2787,6 +2805,7 @@ impl VimEngine {
             Key::Char('I') => {
                 return insert::enter_insert_at(self, buf, ctx, Pos::new(pos.line, 0), n);
             }
+            Key::Char('R') => return insert::enter_virtual_replace(self, buf, ctx, n),
             Key::Char('p') => {
                 return operator::put(self, buf, reg, n, register, operator::PutSide::After, true)
             }
