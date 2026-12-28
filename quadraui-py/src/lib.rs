@@ -4689,9 +4689,17 @@ impl QuiApp {
     /// feature: the window's content extends under a transparent title
     /// bar, with AppKit's native traffic lights still floating over its
     /// leading edge — query [`Self::titlebar_control_inset`] for the
-    /// region they occupy. GTK's and Win-GUI's runners have no
-    /// client-side-titlebar mode, so on the `gtk` and `win` features the
-    /// flag is accepted and silently ignored, the same way `app_id`,
+    /// region they occupy. On the `win` feature it opts into
+    /// `quadraui::win::RunConfig::custom_caption` instead: `WM_NCCALCSIZE`
+    /// stops reserving the native caption band, so a leaf wrapped in a
+    /// render callback's `"title_bar"` key paints all the way to the
+    /// window's top edge, and empty space in that leaf drags/maximizes
+    /// the window the same way a real titlebar does (via `WinBackend`'s
+    /// `WM_NCHITTEST` reclassification). With it left `False` (the
+    /// default), Windows keeps its native caption exactly as before, the
+    /// same as never having set it at all. GTK's runner has no
+    /// client-side-titlebar mode at all, so on the `gtk` feature the flag
+    /// is accepted and silently ignored, the same way `app_id`,
     /// `icon_name` and `single_instance` are on `macos`.
     ///
     /// Raises `NativeAlreadyRunError` if this `QuiApp` already ran
@@ -5193,10 +5201,8 @@ impl QuiApp {
                 // `RunConfig::single_instance` is only ever consumed by
                 // `win::run::run` (the mutex guard and `WM_COPYDATA`
                 // forwarding live there), not by `WinRunner::new_with`,
-                // which this binding uses instead. `client_side_titlebar`
-                // is ignored as well: `WinRunner` keeps its window controls
-                // in native chrome and has no client-side-titlebar mode.
-                let _ = (&app_id, &icon_name, single_instance, client_side_titlebar);
+                // which this binding uses instead.
+                let _ = (&app_id, &icon_name, single_instance);
 
                 app.native_consumed = true;
 
@@ -5213,7 +5219,8 @@ impl QuiApp {
                 // returns.
                 let captured_waker = app_logic.logic().captured_waker.clone();
                 let defaults = quadraui::win::RunConfig::default();
-                let mut config = quadraui::win::RunConfig::new(title.unwrap_or(defaults.title));
+                let mut config = quadraui::win::RunConfig::new(title.unwrap_or(defaults.title))
+                    .with_custom_caption(client_side_titlebar);
                 // Both dimensions or neither: a lone `width`/`height` has
                 // no size to pair with, so the window keeps its default.
                 // A zero dimension is ignored by `with_initial_size` itself
