@@ -420,10 +420,10 @@ impl ContextMenuController {
     ///
     /// [`Self::open`] pushes this same call's `bounds` onto
     /// [`crate::modal_stack::ModalStack`], which every backend's shared
-    /// event-routing checks
-    /// *before* letting shell chrome (`ShellView::handle_event`,
-    /// `ShellAdapter::handle`) hit-test the same position — see that
-    /// module's doc. A `TUI` `CellSurface` paint can only land a box on
+    /// event-routing checks *before* letting shell chrome
+    /// (`ShellView::handle_event`, `ShellAdapter::handle`) hit-test the
+    /// same position — see that module's doc. A `TUI` `CellSurface`
+    /// paint can only land a box on
     /// an integer row/column, so an unsnapped fractional `anchor` (e.g.
     /// one derived from another widget's painted sub-center, which is
     /// itself a rect's midpoint) would register a hit rect the paint
