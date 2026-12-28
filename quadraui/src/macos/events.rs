@@ -16,12 +16,11 @@
 //!
 //! ## Scroll-sign convention
 //!
-//! NSEvent's `scrollingDeltaY` is positive when the user requests
-//! content to move **down** (scroll forward through the document).
-//! [`crate::UiEvent::Scroll::delta`] follows the opposite convention
-//! (positive y = up toward the top of content), so we negate. This
-//! matches the GTK translator's behaviour — see
-//! [`crate::gtk::events::gdk_scroll_to_uievent`].
+//! `NSEvent.scrollingDeltaY` is positive when the user scrolls *up*
+//! toward the top of content (natural-scrolling preference already
+//! applied) — the same sign as [`crate::UiEvent::Scroll::delta`], unlike
+//! GTK's / crossterm's "positive = down" deltas (see
+//! [`crate::gtk::events::gdk_scroll_to_uievent`]), so it is not negated.
 //!
 //! ## Precise (trackpad) vs. discrete (wheel) deltas
 //!
@@ -131,10 +130,10 @@ pub fn ns_mouse_moved(x: f64, y: f64, buttons: ButtonMask) -> UiEvent {
     crate::event::mouse_moved(x as f32, y as f32, buttons)
 }
 
-/// Build a [`UiEvent::Scroll`] from `scrollWheel:` deltas. Negates
-/// `dy` so the result follows quadraui's "positive y = up" convention.
+/// Build a [`UiEvent::Scroll`] from `scrollWheel:` deltas, keeping Cocoa's
+/// native sign: `-dy` cancels [`crate::event::scroll`]'s own negation.
 pub fn ns_scroll(dx: f64, dy: f64, x: f64, y: f64) -> UiEvent {
-    crate::event::scroll(dx as f32, dy as f32, x as f32, y as f32)
+    crate::event::scroll(dx as f32, (-dy) as f32, x as f32, y as f32)
 }
 
 /// Total duration of one synthetic discrete-wheel momentum glide.
@@ -553,16 +552,17 @@ mod tests {
     // ── Scroll sign convention ────────────────────────────────────
 
     #[test]
-    fn scroll_negates_dy_for_quadraui_convention() {
-        // NSEvent's positive dy = user wants to scroll forward (down)
-        // through content. quadraui's `delta.y > 0` = up. So a Cocoa
-        // dy of +1 should produce a quadraui delta.y of -1.
+    fn scroll_passes_dy_through_unchanged_for_quadraui_convention() {
+        // Cocoa's scrollingDeltaY already uses quadraui's "positive y
+        // = up" convention natively, so a Cocoa dy of +1 (scroll up,
+        // toward the top of content) should produce a quadraui
+        // delta.y of +1 too — no sign flip.
         let ev = ns_scroll(0.0, 1.0, 10.0, 20.0);
         match ev {
             UiEvent::Scroll {
                 delta, position, ..
             } => {
-                assert_eq!(delta.y, -1.0);
+                assert_eq!(delta.y, 1.0);
                 assert_eq!(delta.x, 0.0);
                 assert_eq!(position.x, 10.0);
                 assert_eq!(position.y, 20.0);
@@ -686,7 +686,7 @@ mod tests {
                 delta, position, ..
             }) => {
                 assert_eq!(delta.x, 1.5);
-                assert_eq!(delta.y, 2.25);
+                assert_eq!(delta.y, -2.25);
                 assert_eq!(position.x, 10.0);
                 assert_eq!(position.y, 20.0);
             }
@@ -701,7 +701,7 @@ mod tests {
     fn precise_delta_ignores_line_height() {
         match route_wheel_event(true, 0.0, 10.0, 0.0, 0.0, 16.0) {
             WheelRouting::Immediate(UiEvent::Scroll { delta, .. }) => {
-                assert_eq!(delta.y, -10.0);
+                assert_eq!(delta.y, 10.0);
             }
             other => panic!("expected Immediate(Scroll), got {other:?}"),
         }
@@ -712,7 +712,7 @@ mod tests {
         match route_wheel_event(false, 0.0, 1.0, 3.0, 4.0, 1.0) {
             WheelRouting::Glide { dx, dy, x, y } => {
                 assert_eq!(dx, 0.0);
-                assert_eq!(dy, -1.0); // negated per quadraui convention
+                assert_eq!(dy, 1.0); // Cocoa's native sign, unchanged
                 assert_eq!(x, 3.0);
                 assert_eq!(y, 4.0);
             }
@@ -730,7 +730,7 @@ mod tests {
     fn discrete_delta_is_scaled_by_line_height() {
         match route_wheel_event(false, 0.0, 1.0, 0.0, 0.0, 16.0) {
             WheelRouting::Glide { dy, .. } => {
-                assert_eq!(dy, -16.0); // 1 line * 16pt line height, negated
+                assert_eq!(dy, 16.0); // 1 line * 16pt line height, Cocoa's native sign
             }
             other => panic!("expected Glide, got {other:?}"),
         }
@@ -743,7 +743,7 @@ mod tests {
     fn discrete_delta_falls_back_to_unscaled_on_degenerate_line_height() {
         for lh in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             match route_wheel_event(false, 0.0, 1.0, 0.0, 0.0, lh) {
-                WheelRouting::Glide { dy, .. } => assert_eq!(dy, -1.0),
+                WheelRouting::Glide { dy, .. } => assert_eq!(dy, 1.0),
                 other => panic!("expected Glide, got {other:?}"),
             }
         }
