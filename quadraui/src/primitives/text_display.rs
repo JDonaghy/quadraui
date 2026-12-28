@@ -764,9 +764,15 @@ impl TextDisplay {
 // Cairo/CoreGraphics/Direct2D dependency, so it remains backend-agnostic
 // but is left as three near-identical copies to keep their scope bounded.
 //
-// **Behavioural difference:** Bold span text is not painted specially on
-// any pixel backend. The `PaintSurface` trait carries no bold parameter,
-// so `StyledSpan::bold` cannot be preserved through this trait.
+// Every text run `paint` emits — the title row, a line's timestamp
+// prefix, a wrapped continuation row's marker, and each span's own text —
+// goes through `PaintSurface::surface_draw_text_run_styled`, so a
+// `StyledSpan::bold`/`italic`/`underline` span paints with that styling on
+// every pixel backend that honours it (GTK via Pango, macOS and Win-GUI
+// via their own overrides). Width measurement goes through
+// `surface_measure_text_styled` for the same reason: paint and width math
+// must agree, or a bold span (wider than its regular-weight measurement)
+// would overlap whatever paints after it.
 // TUI's own `tui::text_display` is untouched.
 //
 // `#[allow(dead_code)]`: see `primitives::form`'s identical note
@@ -795,8 +801,10 @@ mod native_surface_paint {
     /// Fills `rect` with [`Theme::background`], paints an optional title
     /// row (shrinking the body by one `line_height`), then each visible
     /// line's optional timestamp + spans (span `bg` filled before its
-    /// text, per-line `Decoration` resolving a fallback `fg`), then an
-    /// optional scrollbar gutter + thumb at the trailing edge.
+    /// text, per-line `Decoration` resolving a fallback `fg`, each span's
+    /// own `bold`/`italic`/`underline` carried through
+    /// [`PaintSurface::surface_draw_text_run_styled`]), then an optional
+    /// scrollbar gutter + thumb at the trailing edge.
     ///
     /// `line_height` and the resulting layout math are identical to
     /// what the per-backend `*_text_display_layout` functions compute.
@@ -845,11 +853,15 @@ mod native_surface_paint {
             let mut cursor_x = rect.x;
             for span in &title.spans {
                 let span_fg = span.fg.unwrap_or(theme.foreground);
-                let (sw, _) = surface.surface_measure_text(&span.text);
-                surface.surface_draw_text_run(
+                let (sw, _) = surface.surface_measure_text_styled(&span.text, span.bold);
+                surface.surface_draw_text_run_styled(
                     Rect::new(cursor_x, rect.y, sw.max(1.0), line_height),
                     &span.text,
                     span_fg,
+                    span.bold,
+                    span.italic,
+                    span.underline,
+                    1.0,
                 );
                 cursor_x += sw;
             }
@@ -919,36 +931,48 @@ mod native_surface_paint {
                 if row_i == 0 {
                     if let Some(ref ts) = line.timestamp {
                         let (tw, _) = surface.surface_measure_text(ts);
-                        surface.surface_draw_text_run(
+                        surface.surface_draw_text_run_styled(
                             Rect::new(cursor_x, row_y, tw.max(1.0), line_height),
                             ts,
                             theme.muted_fg,
+                            false,
+                            false,
+                            false,
+                            1.0,
                         );
                         cursor_x += tw + 6.0;
                     }
                 } else {
                     let (mw, _) = surface.surface_measure_text(WRAP_CONTINUATION_MARKER);
-                    surface.surface_draw_text_run(
+                    surface.surface_draw_text_run_styled(
                         Rect::new(cursor_x, row_y, mw.max(1.0), line_height),
                         WRAP_CONTINUATION_MARKER,
                         theme.muted_fg,
+                        false,
+                        false,
+                        false,
+                        1.0,
                     );
                     cursor_x += mw;
                 }
 
                 for span in row_spans {
                     let span_fg = span.fg.unwrap_or(line_fg);
-                    let (sw, _) = surface.surface_measure_text(&span.text);
+                    let (sw, _) = surface.surface_measure_text_styled(&span.text, span.bold);
                     if let Some(span_bg) = span.bg {
                         surface.surface_fill_rect(
                             Rect::new(cursor_x, row_y, sw, line_height),
                             span_bg,
                         );
                     }
-                    surface.surface_draw_text_run(
+                    surface.surface_draw_text_run_styled(
                         Rect::new(cursor_x, row_y, sw.max(1.0), line_height),
                         &span.text,
                         span_fg,
+                        span.bold,
+                        span.italic,
+                        span.underline,
+                        1.0,
                     );
                     cursor_x += sw;
                 }
@@ -994,11 +1018,13 @@ mod native_surface_paint {
 
         /// Records every drawing verb `paint` issues — mirrors
         /// `primitives::chart`/`primitives::find_replace`'s own
-        /// `RecordingSurface`.
+        /// `RecordingSurface`. Each recorded run's fourth field is the
+        /// `bold` flag [`PaintSurface::surface_draw_text_run_styled`] was
+        /// called with.
         #[derive(Default)]
         struct RecordingSurface {
             fills: Vec<(Rect, Color)>,
-            text_runs: Vec<(Rect, String, Color)>,
+            text_runs: Vec<(Rect, String, Color, bool)>,
         }
 
         impl PaintSurface for RecordingSurface {
@@ -1015,6 +1041,9 @@ mod native_surface_paint {
             }
             fn surface_measure_text(&self, text: &str) -> (f32, f32) {
                 (text.chars().count() as f32 * 8.0, 14.0)
+            }
+            fn surface_measure_text_styled(&self, text: &str, _bold: bool) -> (f32, f32) {
+                self.surface_measure_text(text)
             }
             fn surface_fill_rect(&mut self, rect: Rect, color: Color) {
                 self.fills.push((rect, color));
@@ -1038,7 +1067,19 @@ mod native_surface_paint {
             ) {
             }
             fn surface_draw_text_run(&mut self, rect: Rect, text: &str, color: Color) {
-                self.text_runs.push((rect, text.to_string(), color));
+                self.text_runs.push((rect, text.to_string(), color, false));
+            }
+            fn surface_draw_text_run_styled(
+                &mut self,
+                rect: Rect,
+                text: &str,
+                color: Color,
+                bold: bool,
+                _italic: bool,
+                _underline: bool,
+                _scale_x: f32,
+            ) {
+                self.text_runs.push((rect, text.to_string(), color, bold));
             }
             fn surface_draw_line(
                 &mut self,
@@ -1129,7 +1170,7 @@ mod native_surface_paint {
                 surface
                     .text_runs
                     .iter()
-                    .any(|(r, t, _)| t == "Logs" && r.y == 0.0),
+                    .any(|(r, t, _, _)| t == "Logs" && r.y == 0.0),
                 "expected the title span painted at the top row, got {:?}",
                 surface.text_runs,
             );
@@ -1137,7 +1178,7 @@ mod native_surface_paint {
                 surface
                     .text_runs
                     .iter()
-                    .any(|(r, t, _)| t == "ln0" && r.y == 16.0),
+                    .any(|(r, t, _, _)| t == "ln0" && r.y == 16.0),
                 "expected the body's first line shifted down by one line_height, got {:?}",
                 surface.text_runs,
             );
@@ -1163,7 +1204,7 @@ mod native_surface_paint {
                 surface
                     .text_runs
                     .iter()
-                    .any(|(_, t, c)| t == "ln0" && *c == theme.error_fg),
+                    .any(|(_, t, c, _)| t == "ln0" && *c == theme.error_fg),
                 "expected the error-decorated line painted in theme.error_fg, got {:?}",
                 surface.text_runs,
             );
@@ -1228,7 +1269,7 @@ mod native_surface_paint {
             let row_ys: std::collections::BTreeSet<i64> = surface
                 .text_runs
                 .iter()
-                .map(|(r, _, _)| (r.y * 1000.0).round() as i64)
+                .map(|(r, _, _, _)| (r.y * 1000.0).round() as i64)
                 .collect();
             assert!(
                 row_ys.len() > 1,
@@ -1239,8 +1280,59 @@ mod native_surface_paint {
                 surface
                     .text_runs
                     .iter()
-                    .any(|(_, t, _)| t == WRAP_CONTINUATION_MARKER),
+                    .any(|(_, t, _, _)| t == WRAP_CONTINUATION_MARKER),
                 "expected the continuation marker painted on a wrapped row, got {:?}",
+                surface.text_runs,
+            );
+        }
+
+        /// A bold span reaches `surface_draw_text_run_styled` with
+        /// `bold: true`; a plain span in the same line reaches it with
+        /// `bold: false` — the styling must not leak across spans.
+        #[test]
+        fn a_bold_span_paints_through_the_styled_run_with_bold_true() {
+            let mut td = make_td(0, false);
+            td.lines.push(TextDisplayLine {
+                spans: vec![
+                    StyledSpan {
+                        text: "Save".to_string(),
+                        fg: None,
+                        bg: None,
+                        bold: true,
+                        italic: false,
+                        underline: false,
+                    },
+                    StyledSpan::plain(" Connection"),
+                ],
+                decoration: Decoration::Normal,
+                timestamp: None,
+            });
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &td,
+                Rect::new(0.0, 0.0, 240.0, 32.0),
+                &mut surface,
+                &theme,
+                16.0,
+                8.0,
+            );
+
+            assert!(
+                surface
+                    .text_runs
+                    .iter()
+                    .any(|(_, t, _, bold)| t == "Save" && *bold),
+                "expected the bold span painted with bold: true, got {:?}",
+                surface.text_runs,
+            );
+            assert!(
+                surface
+                    .text_runs
+                    .iter()
+                    .any(|(_, t, _, bold)| t == " Connection" && !*bold),
+                "expected the plain span painted with bold: false, got {:?}",
                 surface.text_runs,
             );
         }
