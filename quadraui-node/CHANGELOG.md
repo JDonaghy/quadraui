@@ -20,6 +20,7 @@ fragment step for this package (that mechanism, and
 - `QuiApp.actions()`'s handle gains `viewport()`, mirroring `QuiApp.viewport()` for use from inside a registered handler/tick callback, which can't call `QuiApp.viewport()` directly (it needs this app's own `&mut self`, already held for the whole dispatch). It stays correct through a live `startTui`/`startNative` session, not just a headless `step()`-driven app (#3697).
 - `app.viewport()` called from a handler now raises the same friendly `ReentrantCallError` naming `actions()` every other restricted method already does, instead of napi-rs's own generic native-borrow rejection (#3697).
 - `markdownToStyled(markdown, theme?)`: renders markdown into a `StyledText` object through the library's own `render_markdown_to_styled` adapter (headings, bold/italic, inline code, bullet/numbered lists and fenced code blocks), the same shape `ChatModel.pushTurn` accepts as a turn's `text` -- so an AI chat reply can keep its markdown formatting in the transcript instead of falling back to plain text (#3738).
+- `LayoutOptions` gains `style`/`class`: every `app/nodes.ts` node constructor (`Button`, `Column`, `Row`, ...) now accepts the wire's own `"style"` override (a `StyleValue`, keyed by the same snake_case `Theme`/`Style` tokens the wire uses) and `"class"` list (one or more names registered with `App.defineStyle`), carried through as the built wire record's own `style`/`class` sibling keys next to its `size`/`min`/`max` (#3919).
 
 ### Fixed
 
