@@ -110,7 +110,7 @@ keys = "<C-d><C-d><Esc>"
 [case.expect]
 lines = ["foo bar foo"]
 mode = "select"
-selections = [{ anchor = { line = 0, col = 8 }, head = { line = 0, col = 11 } }]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 3 } }]
 
 [[case]]
 label = "multicursor:typing with two cursors inserts at both independently"

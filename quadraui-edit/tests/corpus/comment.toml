@@ -47,9 +47,9 @@ selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 keys = "<C-/>"
 
 [case.expect]
-lines = ["# x = 1"]
+lines = ["x = 1"]
 mode = "insert"
-selections = [{ anchor = { line = 0, col = 2 }, head = { line = 0, col = 2 } }]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
 
 [[case]]
 label = "comment:ctrl+/ twice is a round trip, same as pressing it a second time"

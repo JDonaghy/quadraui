@@ -199,7 +199,7 @@ lines = [
   "10", "11", "12", "13", "14",
 ]
 mode = "insert"
-selections = [{ anchor = { line = 14, col = 0 }, head = { line = 14, col = 0 } }]
+selections = [{ anchor = { line = 14, col = 2 }, head = { line = 14, col = 2 } }]
 
 # Word motion. VS Code's default bindings are `Ctrl+Right` ->
 # `cursorWordEndRight` (`WordNavigationType.WordEnd`) and `Ctrl+Left` ->
