@@ -67,12 +67,14 @@ import type {
   Rect,
   RowAlign,
   ScrollAxis,
+  ClassValue,
   SectionSize,
   SelectionMode,
   Series as SeriesDescriptor,
   SortDirection,
   StatusBarSegment,
   StyledText,
+  StyleValue,
   TabBarSegment as TabBarSegmentDescriptor,
   TabChrome as TabChromeDescriptor,
   TerminalCell as TerminalCellDescriptor,
@@ -227,6 +229,26 @@ export interface LayoutOptions {
    * has.
    */
   autoFocus?: boolean;
+  /**
+   * An inline style override, scoped to this node's own subtree -- the
+   * wire's `"style"` sibling key (`quadraui-binding-core`'s
+   * `StyleValue`), keyed by the same snake_case `Theme`/`Style` tokens the
+   * wire itself uses (`accent_bg`, `fg`, `font_family`, ...). Wins over
+   * any resolved `class` set on the same node. On TUI, colour tokens
+   * apply as the cell's fg/bg/border; a font key only takes effect on a
+   * backend whose painter reads fonts at all (GTK/macOS/Win) -- a TUI
+   * cell has no font slot, so `font_family`/`font_size`/`font_weight`
+   * are accepted but silently have no visible effect there.
+   */
+  style?: StyleValue;
+  /**
+   * One or more names from a style set this app registered with
+   * `App.defineStyle`, resolved against the current theme and merged
+   * under any inline `style` on the same node -- the wire's `"class"`
+   * sibling key. A single name and a list of names are both accepted,
+   * the same shape as the wire's own `ClassValue`.
+   */
+  class?: ClassValue;
 }
 
 /** {@link SizeSpec} -> the wire `SectionSize` the stack solver reads. */
@@ -252,12 +274,14 @@ function sizeWire(size: SizeSpec): SectionSize {
   throw new TypeError(`size must be a number, "N%", "Nfr", "content" or a wire SectionSize, not ${JSON.stringify(size)}`);
 }
 
-/** Records `options`' own `size`/`min`/`max`/`autoFocus` on `node`. */
+/** Records `options`' own `size`/`min`/`max`/`autoFocus`/`style`/`class` on `node`. */
 function sized(node: Node, options: LayoutOptions): Node {
   const layout: Record<string, unknown> = {};
   if (options.size !== undefined) layout.size = sizeWire(options.size);
   if (options.min !== undefined) layout.min = options.min;
   if (options.max !== undefined) layout.max = options.max;
+  if (options.style !== undefined) layout.style = options.style;
+  if (options.class !== undefined) layout.class = options.class;
   if (options.autoFocus) {
     node = { ...node, autoFocus: true };
   }
@@ -2827,7 +2851,15 @@ export function Text(text: string, options: TextDisplayOptions = {}): Node {
     size: "content",
     autoFocus: rest.autoFocus,
   });
-  return insetLeaf(leaf, { padding, valign, size: rest.size, min: rest.min, max: rest.max });
+  return insetLeaf(leaf, {
+    padding,
+    valign,
+    size: rest.size,
+    min: rest.min,
+    max: rest.max,
+    style: rest.style,
+    class: rest.class,
+  });
 }
 
 export interface ButtonOptions extends LayoutOptions {
@@ -2891,7 +2923,15 @@ export function Button(label: string, options: ButtonOptions = {}): Node {
     return sized(leaf, options);
   }
   const sizedLeaf = sized(leaf, { size: height ?? "content", autoFocus: options.autoFocus });
-  return insetLeaf(sizedLeaf, { padding, valign, size: options.size, min: options.min, max: options.max });
+  return insetLeaf(sizedLeaf, {
+    padding,
+    valign,
+    size: options.size,
+    min: options.min,
+    max: options.max,
+    style: options.style,
+    class: options.class,
+  });
 }
 
 let toolbarAutoIds = 0;
