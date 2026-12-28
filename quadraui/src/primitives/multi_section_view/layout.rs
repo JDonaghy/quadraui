@@ -585,6 +585,7 @@ fn body_scroll_state(body: &SectionBody) -> Option<(usize, usize)> {
             let title_row = if l.title.is_some() { 1 } else { 0 };
             Some((l.scroll_offset, l.items.len() + title_row))
         }
+        SectionBody::Table(t) => Some((t.scroll_offset, t.row_count())),
         _ => None,
     }
 }
@@ -872,16 +873,27 @@ pub(crate) struct BodyLineHeights {
     pub(crate) chrome: f32,
     pub(crate) rows: f32,
     pub(crate) editor: f32,
+    /// Whether these line heights lay a cell grid out (one cell per row,
+    /// a `1 ×` table header) rather than a pixel surface (a `1.2 ×` table
+    /// header) — [`DataTable::measured_height`]'s `cells` flag.
+    ///
+    /// [`DataTable::measured_height`]: crate::primitives::data_table::DataTable::measured_height
+    pub(crate) cells: bool,
 }
 
 impl BodyLineHeights {
     /// One line height for every part — a cell grid, or a host that lays
-    /// a view out at a single metric.
+    /// a view out at a single metric. `line_height <= 1.0` is treated as
+    /// the cell-grid convention, the same guard
+    /// [`crate::primitives::data_table::DataTable`]'s own
+    /// `effective_row_height` and [`crate::primitive::LayoutCtx::resolve_row_height`]
+    /// use.
     pub(crate) fn uniform(line_height: f32) -> Self {
         Self {
             chrome: line_height,
             rows: line_height,
             editor: line_height,
+            cells: line_height <= 1.0,
         }
     }
 
@@ -897,6 +909,7 @@ impl BodyLineHeights {
             chrome: ctx.chrome_line_height(),
             rows: ctx.line_height,
             editor: ctx.editor_line_height(),
+            cells: ctx.units() == crate::primitive::Units::Cells,
         }
     }
 
@@ -922,6 +935,12 @@ impl BodyLineHeights {
                 let title_h = if l.title.is_some() { self.rows } else { 0.0 };
                 title_h + l.items.len() as f32 * self.rows
             }
+            // Mirrors `DataTable`'s own `Primitive::measure`: the header,
+            // every row of the real collection (`row_count`, not
+            // `rows.len()`, so a windowed table counts its full collection),
+            // the footer and the border frame, all at the resolved row
+            // height.
+            SectionBody::Table(t) => t.measured_height(self.rows, self.cells),
             SectionBody::Form(f) => f.fields.len() as f32 * row_item_h,
             SectionBody::Chart(c) => {
                 if matches!(c.kind, crate::primitives::chart::ChartKind::Sparkline) {
@@ -1004,6 +1023,7 @@ mod contract_layout {
     use crate::event::Rect;
     use crate::primitive::{LayoutCtx, Primitive, Units};
     use crate::primitives::chart::ChartPrimitiveLayout;
+    use crate::primitives::data_table::DataTablePrimitiveLayout;
     use crate::primitives::form::FormPrimitiveLayout;
     use crate::primitives::list::ListViewPrimitiveLayout;
     use crate::primitives::message_list::MessageListLayout;
@@ -1095,6 +1115,7 @@ mod contract_layout {
     pub enum SectionBodyLayout {
         Tree(TreeViewPrimitiveLayout),
         List(ListViewPrimitiveLayout),
+        Table(DataTablePrimitiveLayout),
         Form(FormPrimitiveLayout),
         Terminal(TerminalLayout),
         MessageList(MessageListLayout),
@@ -1235,6 +1256,16 @@ mod contract_layout {
                     l.scroll_offset = l.scroll_offset.saturating_add(skipped);
                     Some(SectionBody::List(l))
                 }
+                // Unlike `List`'s title, a table's header stays pinned
+                // (sticky) rather than scrolling away with `skipped` — the
+                // header names the columns the scrolled rows still belong
+                // to, so it stays on screen deliberately.
+                SectionBody::Table(t) if (gutter && t.show_scrollbar) || skipped > 0 => {
+                    let mut t = t.clone();
+                    t.show_scrollbar &= !gutter;
+                    t.scroll_offset = t.scroll_offset.saturating_add(skipped);
+                    Some(SectionBody::Table(t))
+                }
                 _ => None,
             };
             let body = adjusted.as_ref().unwrap_or(&section.body);
@@ -1248,6 +1279,7 @@ mod contract_layout {
                 }
                 SectionBody::Tree(t) => SectionBodyLayout::Tree(Primitive::layout(t, ctx, rect)),
                 SectionBody::List(l) => SectionBodyLayout::List(Primitive::layout(l, ctx, rect)),
+                SectionBody::Table(t) => SectionBodyLayout::Table(Primitive::layout(t, ctx, rect)),
                 SectionBody::Form(f) => SectionBodyLayout::Form(Primitive::layout(f, ctx, rect)),
                 SectionBody::Terminal(t) => {
                     SectionBodyLayout::Terminal(Primitive::layout(t, ctx, rect))
@@ -1462,5 +1494,130 @@ mod tests {
         );
         // Tree rows are laid out relative to the body's own top edge.
         assert!((section.body_bounds.height - (last.y + last.height)).abs() < 1e-3);
+    }
+
+    fn bordered_footer_table() -> crate::primitives::data_table::DataTable {
+        use crate::primitives::data_table::{Column, ColumnAlign, ColumnWidth, DataRow, DataTable};
+        DataTable {
+            id: WidgetId::new("table"),
+            columns: vec![Column {
+                title: "Name".to_string(),
+                width: ColumnWidth::default(),
+                align: ColumnAlign::default(),
+            }],
+            rows: (0..3)
+                .map(|i| DataRow {
+                    cells: vec![StyledText::plain(format!("row{i}"))],
+                    decoration: Decoration::Normal,
+                })
+                .collect(),
+            selected_idx: None,
+            selection_mode: SelectionMode::Single,
+            selected_indices: Vec::new(),
+            scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            sort: None,
+            has_focus: false,
+            show_scrollbar: true,
+            min_total_width: None,
+            h_scroll: 0.0,
+            column_overrides: Vec::new(),
+            footer: Some(DataRow {
+                cells: vec![StyledText::plain("3 rows")],
+                decoration: Decoration::Normal,
+            }),
+            bordered: true,
+            striped: false,
+            glyphs: None,
+            row_height: None,
+            cell_padding_x: None,
+        }
+    }
+
+    /// `msv_body_measure`'s `Table` arm mirrors `DataTable`'s own
+    /// `Primitive::measure` exactly: header, every data row, the pinned
+    /// footer (`row_height * 2.0`) and the bordered frame (`+2`), not just
+    /// `rows.len()` rows at one row height each.
+    #[test]
+    fn a_bordered_footer_table_measures_header_rows_footer_and_border() {
+        let body = SectionBody::Table(bordered_footer_table());
+        // Pixel: header `1.2 ×` rounded, 3 rows, footer `2 ×`, border `+2`.
+        assert_eq!(
+            msv_body_measure(&body, &None, 20.0).content_size,
+            (20.0f32 * 1.2).round() + 3.0 * 20.0 + 20.0 * 2.0 + 2.0
+        );
+        // Cells: header `1 ×`, 3 rows, footer `2 ×`, border `+2`.
+        assert_eq!(
+            msv_body_measure(&body, &None, 1.0).content_size,
+            1.0 + 3.0 + 2.0 + 2.0
+        );
+    }
+
+    /// A content-sized table section, laid out through the whole-panel
+    /// scroll mode a SQL client's result sections use, gets a body exactly
+    /// as tall as the table itself needs for its header, every row, the
+    /// footer and the border — so the table's own layout has room for
+    /// every row and the footer is not clipped behind a body sized by
+    /// `rows.len()` alone.
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    #[test]
+    fn a_content_table_section_with_footer_and_border_reserves_every_row() {
+        use crate::primitive::{LayoutCtx, Primitive};
+        use crate::primitives::multi_section_view::{
+            Axis, ScrollMode, SectionBodyLayout, SectionHeader, SectionSize,
+        };
+
+        let table = bordered_footer_table();
+        let view = MultiSectionView {
+            id: WidgetId::new("view"),
+            sections: vec![Section {
+                id: "results".into(),
+                header: SectionHeader {
+                    title: StyledText::plain("RESULTS"),
+                    show_chevron: true,
+                    ..Default::default()
+                },
+                body: SectionBody::Table(table),
+                aux: None,
+                size: SectionSize::Content,
+                collapsed: false,
+                min_size: None,
+                max_size: None,
+            }],
+            active_section: None,
+            axis: Axis::Vertical,
+            allow_resize: false,
+            allow_collapse: true,
+            scroll_mode: ScrollMode::WholePanel,
+            has_focus: false,
+            panel_scroll: 0.0,
+        };
+        let ctx = LayoutCtx::new(20.0, 8.0, false).with_chrome_line_height(20.0);
+        let layout = Primitive::layout(&view, &ctx, Rect::new(0.0, 0.0, 300.0, 600.0));
+        let section = layout.section(0).expect("section laid out");
+        let expected_height = (20.0f32 * 1.2).round() + 3.0 * 20.0 + 20.0 * 2.0 + 2.0;
+        assert!(
+            (section.body_bounds.height - expected_height).abs() < 1e-3,
+            "body_bounds.height {} should hold header + rows + footer + border ({expected_height})",
+            section.body_bounds.height
+        );
+        let body = layout.body(0).expect("body laid out");
+        let SectionBodyLayout::Table(table_layout) = &body.layout else {
+            panic!("table body");
+        };
+        assert_eq!(
+            table_layout.layout.visible_rows, 3,
+            "every row fits — none is clipped behind the footer"
+        );
+        assert!(
+            table_layout.layout.footer_height > 0.0,
+            "the footer is reserved, not squeezed out of a too-short body"
+        );
     }
 }

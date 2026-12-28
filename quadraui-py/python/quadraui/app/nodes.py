@@ -57,6 +57,7 @@ if TYPE_CHECKING:
         DiffPane,
         DropTargetKindValue,
         FormSpacing,
+        HeaderAction as HeaderActionDescriptor,
         Icon,
         IconGridItem as IconGridItemDescriptor,
         ImageFit,
@@ -101,6 +102,9 @@ __all__ = [
     "Breadcrumbs",
     "Tree",
     "Table",
+    "TableBody",
+    "MsvSection",
+    "MultiSectionView",
     "TreeTable",
     "CellGrid",
     "CellGridCheckbox",
@@ -1497,6 +1501,71 @@ def _header_click_with_sort(
     return header_click
 
 
+def _data_table_payload(
+    widget_id: str,
+    columns: list["ColumnDescriptor"],
+    rows: list["DataRowDescriptor"],
+    *,
+    selected: Optional[int],
+    selection_mode: str,
+    has_focus: bool,
+    selected_indices: Optional[list[int]],
+    sort_wire: Optional[list[Any]],
+    striped: Optional[bool],
+    bordered: Optional[bool],
+    row_height: Optional[float],
+    cell_padding_x: Optional[float],
+    column_overrides: Optional[list[Optional[float]]],
+    footer: Optional["DataRowDescriptor"],
+    window: Optional["ItemsWindow"],
+    scroll_offset: Optional[int],
+    scroll_px: Optional[float],
+    min_total_width: Optional[float],
+    h_scroll: Optional[float],
+) -> Dict[str, Any]:
+    """The `DataTable` wire dict `Table()`'s own `build` embeds under
+    `"data_table"`, and `TableBody()` embeds under `SectionBody::Table`'s
+    `"Table"` tag for a `MultiSectionView` section -- the two places a
+    `DataTable` descriptor is built from this module's typed keywords,
+    sharing one field list rather than two copies of it."""
+    table: Dict[str, Any] = {
+        "id": widget_id,
+        "columns": columns,
+        "rows": rows,
+        "selection_mode": selection_mode,
+        "has_focus": has_focus,
+    }
+    if selected is not None:
+        table["selected_idx"] = selected
+    if selected_indices is not None:
+        table["selected_indices"] = selected_indices
+    if sort_wire is not None:
+        table["sort"] = sort_wire
+    if striped is not None:
+        table["striped"] = striped
+    if bordered is not None:
+        table["bordered"] = bordered
+    if row_height is not None:
+        table["row_height"] = row_height
+    if cell_padding_x is not None:
+        table["cell_padding_x"] = cell_padding_x
+    if column_overrides is not None:
+        table["column_overrides"] = column_overrides
+    if footer is not None:
+        table["footer"] = footer
+    if window is not None:
+        table["items_window"] = window
+    if scroll_offset is not None:
+        table["scroll_offset"] = scroll_offset
+    if scroll_px is not None:
+        table["scroll_px"] = scroll_px
+    if min_total_width is not None:
+        table["min_total_width"] = min_total_width
+    if h_scroll is not None:
+        table["h_scroll"] = h_scroll
+    return table
+
+
 def Table(
     columns: list["ColumnDescriptor"],
     rows: list["DataRowDescriptor"],
@@ -1627,41 +1696,27 @@ def Table(
     sort_wire = _sort_wire(sort)
 
     def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
-        table: Dict[str, Any] = {
-            "id": node_id,
-            "columns": columns,
-            "rows": rows,
-            "selection_mode": selection_mode,
-            "has_focus": has_focus,
-        }
-        if selected is not None:
-            table["selected_idx"] = selected
-        if selected_indices is not None:
-            table["selected_indices"] = selected_indices
-        if sort_wire is not None:
-            table["sort"] = sort_wire
-        if striped is not None:
-            table["striped"] = striped
-        if bordered is not None:
-            table["bordered"] = bordered
-        if row_height is not None:
-            table["row_height"] = row_height
-        if cell_padding_x is not None:
-            table["cell_padding_x"] = cell_padding_x
-        if column_overrides is not None:
-            table["column_overrides"] = column_overrides
-        if footer is not None:
-            table["footer"] = footer
-        if window is not None:
-            table["items_window"] = window
-        if scroll_offset is not None:
-            table["scroll_offset"] = scroll_offset
-        if scroll_px is not None:
-            table["scroll_px"] = scroll_px
-        if min_total_width is not None:
-            table["min_total_width"] = min_total_width
-        if h_scroll is not None:
-            table["h_scroll"] = h_scroll
+        table = _data_table_payload(
+            node_id,
+            columns,
+            rows,
+            selected=selected,
+            selection_mode=selection_mode,
+            has_focus=has_focus,
+            selected_indices=selected_indices,
+            sort_wire=sort_wire,
+            striped=striped,
+            bordered=bordered,
+            row_height=row_height,
+            cell_padding_x=cell_padding_x,
+            column_overrides=column_overrides,
+            footer=footer,
+            window=window,
+            scroll_offset=scroll_offset,
+            scroll_px=scroll_px,
+            min_total_width=min_total_width,
+            h_scroll=h_scroll,
+        )
         wire: Dict[str, Any] = {"id": node_id, "data_table": table}
         _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
         return wire
@@ -1682,6 +1737,283 @@ def Table(
         ),
     )
     return _sized(Node("data_table", id, callbacks, {}, build), size, min, max)
+
+
+class _MsvBody:
+    """A `MultiSectionView` section body built by one of this module's
+    body helpers (`TableBody`, ...): the already-tagged `SectionBody`
+    wire value (e.g. `{"Table": {...}}`), plus the body widget's own id
+    and `on_*` callbacks, if it has any of its own. `MultiSectionView`
+    collects `id`/`callbacks` into its own `extra_callbacks` (keyed by
+    this body's id, not the view's), so a click or selection inside the
+    body dispatches to this helper's own keyword exactly like it would
+    for a standalone `Table()`/`Tree()`/... node -- `App._dispatch`
+    recurses into the body's own `UiEvent` through
+    `MultiSectionViewEvent::Body` before falling back to the view's own
+    `on_body_event`. A plain dict (already in `SectionBody` wire shape,
+    e.g. `{"Text": [...]}`) works too, for a body kind with no helper of
+    its own yet; it just carries no callbacks."""
+
+    def __init__(self, wire: Dict[str, Any], *, id: Optional[str] = None, callbacks: Optional[Dict[str, Any]] = None) -> None:
+        self.wire = wire
+        self.id = id
+        self.callbacks = callbacks or {}
+
+
+def TableBody(
+    columns: list["ColumnDescriptor"],
+    rows: list["DataRowDescriptor"],
+    *,
+    id: str,
+    selected: Optional[int] = None,
+    sort: SortSpec = None,
+    has_focus: bool = False,
+    striped: Optional[bool] = None,
+    bordered: Optional[bool] = None,
+    row_height: Optional[float] = None,
+    cell_padding_x: Optional[float] = None,
+    column_overrides: Optional[list[Optional[float]]] = None,
+    footer: Optional["DataRowDescriptor"] = None,
+    window: Optional["ItemsWindow"] = None,
+    scroll_offset: Optional[int] = None,
+    scroll_px: Optional[float] = None,
+    min_total_width: Optional[float] = None,
+    h_scroll: Optional[float] = None,
+    selection_mode: str = "Single",
+    selected_indices: Optional[list[int]] = None,
+    on_activate: Optional[Callable[[int], None]] = None,
+    on_select: Optional[Callable[[int], None]] = None,
+    on_header_click: Optional[Callable[[int], None]] = None,
+    on_sort: Optional[Callable[[int, bool], None]] = None,
+    on_scroll: Optional[Callable[[int], None]] = None,
+    on_column_resized: Optional[Callable[[int, list[Optional[float]]], None]] = None,
+    on_rows_requested: Optional[Callable[[int, int], None]] = None,
+    on_selection: Optional[Callable[[list[int]], None]] = None,
+    on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
+    on_header_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
+    on_click: Optional[Callable[[int, str], None]] = None,
+) -> _MsvBody:
+    """A `DataTable` section body for a `MultiSectionView`'s
+    `MsvSection(body=...)` -- the wire-level `SectionBody::Table` a
+    section's `body` key carries, sized and scrolled by the view itself
+    (collapse, the shared per-section scrollbar gutter) rather than this
+    table's own chrome. Every keyword here is the same one `Table()`
+    documents; `id` is required (there is no tree position to derive an
+    auto-id from, since a section's body is not its own `Node` in the
+    tree) and every `on_*` callback here fires exactly as it would for a
+    standalone `Table()`, routed by `MultiSectionView`'s own
+    `extra_callbacks`."""
+    table = _data_table_payload(
+        id,
+        columns,
+        rows,
+        selected=selected,
+        selection_mode=selection_mode,
+        has_focus=has_focus,
+        selected_indices=selected_indices,
+        sort_wire=_sort_wire(sort),
+        striped=striped,
+        bordered=bordered,
+        row_height=row_height,
+        cell_padding_x=cell_padding_x,
+        column_overrides=column_overrides,
+        footer=footer,
+        window=window,
+        scroll_offset=scroll_offset,
+        scroll_px=scroll_px,
+        min_total_width=min_total_width,
+        h_scroll=h_scroll,
+    )
+    callbacks = _callbacks(
+        on_activate=on_activate,
+        on_select=on_select,
+        on_header_click=_header_click_with_sort(on_header_click, on_sort, _sort_wire(sort)),
+        on_column_resized=on_column_resized,
+        on_rows_requested=on_rows_requested,
+        on_selection=on_selection,
+        on_context_menu=on_context_menu,
+        on_header_context_menu=on_header_context_menu,
+        on_click=on_click,
+        on_scroll=on_scroll,
+    )
+    return _MsvBody({"Table": table}, id=id, callbacks=callbacks)
+
+
+class MsvSection:
+    """One `MultiSectionView` section: a header (`title`, optionally
+    `icon`/`badge`/right-aligned `actions`) over a `body` -- a `_MsvBody`
+    from a body helper (`TableBody`, ...) or an already-tagged
+    `SectionBody` dict for a kind with no helper of its own yet
+    (`{"Tree": {...}}`, `{"Text": [...]}`, `{"Empty": {...}}`, ...).
+
+    `aux` is a raw, already-tagged `SectionAux` dict (`{"Input": {...}}`/
+    `{"Toolbar": [...]}`/`{"Search": {...}}`/`{"Custom": "widget:id"}`)
+    rendered between the header and the body. `size` takes the same
+    `SizeSpec` a `Column`/`Row` child does (an `int` of portable pixels,
+    `"30%"`, `"2fr"`, `"content"`, or a raw wire `SectionSize`); unlike a
+    stack child, a section's `size` has no `None`-means-equal-share
+    default distinct from its own `EqualShare` -- both spell the same
+    thing. `min_size`/`max_size` clamp the resolved size, in the same
+    units as an `int` `size`. `collapsed` is read back from
+    `MultiSectionView`'s own `on_collapse`; pass the latest value on
+    every render to keep it controlled."""
+
+    def __init__(
+        self,
+        id: str,
+        title: Union[str, "StyledText"],
+        body: Union[_MsvBody, Dict[str, Any]],
+        *,
+        icon: Optional["Icon"] = None,
+        badge: Optional[Union[str, "StyledText"]] = None,
+        actions: Optional[list["HeaderActionDescriptor"]] = None,
+        show_chevron: bool = True,
+        aux: Optional[Dict[str, Any]] = None,
+        size: "SizeSpec" = None,
+        collapsed: bool = False,
+        min_size: Optional[int] = None,
+        max_size: Optional[int] = None,
+    ) -> None:
+        self.id = id
+        self.title = title
+        self.body = body
+        self.icon = icon
+        self.badge = badge
+        self.actions = actions
+        self.show_chevron = show_chevron
+        self.aux = aux
+        self.size = size
+        self.collapsed = collapsed
+        self.min_size = min_size
+        self.max_size = max_size
+
+
+def MultiSectionView(
+    sections: Sequence[MsvSection],
+    *,
+    id: Optional[str] = None,
+    active_section: Optional[int] = None,
+    axis: str = "Vertical",
+    allow_resize: bool = False,
+    allow_collapse: bool = True,
+    scroll_mode: str = "PerSection",
+    has_focus: bool = False,
+    panel_scroll: Optional[float] = None,
+    on_header_activate: Optional[Callable[[int, Any], None]] = None,
+    on_collapse: Optional[Callable[[int, bool], None]] = None,
+    on_resize: Optional[Callable[[int, int, int, int], None]] = None,
+    on_scroll: Optional[Callable[[Optional[int], float], None]] = None,
+    on_aux_activate: Optional[Callable[[int, Any], None]] = None,
+    on_aux_change: Optional[Callable[[int, str, int], None]] = None,
+    on_aux_submit: Optional[Callable[[int, str], None]] = None,
+    on_body_event: Optional[Callable[[int, Any], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """A `MultiSectionView`: stacked, individually collapsible sections,
+    each its own scrollable body -- VSCode-style Explorer/Source-Control
+    sidebars, or a SQL client's stacked query results, one `TableBody`
+    per result set. Collapse, each section's own scroll and the panel
+    scroll (`scroll_mode="WholePanel"`) are descriptor fields this node
+    keeps controlled the same way `Tabs`' `active_index` is: pass the
+    latest value from the matching `on_*` callback on every render.
+
+    `axis` is `"Vertical"` or `"Horizontal"`; `scroll_mode` is
+    `"PerSection"` (each section owns a scrollbar, sized by its own
+    `MsvSection.size`) or `"WholePanel"` (one scrollbar for the whole
+    stack, every section at its natural content height). `allow_resize`
+    makes the dividers between sections user-draggable;
+    `allow_collapse` (default `True`) lets a header click or Space toggle
+    `collapsed`.
+
+    `on_header_activate(section, hit)`/`on_aux_activate(section, hit)`
+    fire with the raw `HeaderHit`/`AuxHit` wire value (`"Chevron"`,
+    `"TitleArea"`, or `{"Action": "action:id"}`) for a click or
+    keyboard activation this layer leaves for the app to interpret;
+    `on_collapse(section, collapsed)` fires right alongside a title/
+    chevron activation that one already toggled, with the state to write
+    back as that section's own `MsvSection.collapsed`. `on_resize(above,
+    above_size, below, below_size)` fires on a divider drag
+    (`allow_resize=True`), with both sides' new `Fixed` sizes.
+    `on_scroll(section, offset)` fires for a scrollbar gesture --
+    `section` is `None` for a `WholePanel` scroll, else that section's
+    index; write `offset` back as `panel_scroll` or that section's own
+    scroll field. `on_aux_change(section, text, caret)`/`on_aux_submit(
+    section, text)` fire for an `Input`/`Search` aux's own edits and
+    Enter.
+
+    A body widget's own event (a `TableBody`'s `on_select`, say) reaches
+    that same keyword with no change -- `MultiSectionViewEvent::Body`
+    routes to it before this node's own dispatch ever sees it.
+    `on_body_event(section, event)` is the fallback for a body with no
+    helper-registered callbacks of its own (a raw `SectionBody` dict, or
+    a body event shape this layer hasn't special-cased): the body's full
+    `UiEvent` wire value, unclaimed by its own id's callbacks."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        wired_sections = []
+        for section in sections:
+            header: Dict[str, Any] = {"title": _as_styled_text(section.title)}
+            if section.icon is not None:
+                header["icon"] = section.icon
+            if section.badge is not None:
+                header["badge"] = _as_styled_text(section.badge)
+            if section.actions is not None:
+                header["actions"] = section.actions
+            if not section.show_chevron:
+                header["show_chevron"] = False
+            entry: Dict[str, Any] = {
+                "id": section.id,
+                "header": header,
+                "body": section.body.wire if isinstance(section.body, _MsvBody) else section.body,
+                "size": _size_wire(section.size) if section.size is not None else "EqualShare",
+            }
+            if section.aux is not None:
+                entry["aux"] = section.aux
+            if section.collapsed:
+                entry["collapsed"] = True
+            if section.min_size is not None:
+                entry["min_size"] = section.min_size
+            if section.max_size is not None:
+                entry["max_size"] = section.max_size
+            wired_sections.append(entry)
+        payload: Dict[str, Any] = {
+            "id": node_id,
+            "sections": wired_sections,
+            "axis": axis,
+            "scroll_mode": scroll_mode,
+            "has_focus": has_focus,
+        }
+        if active_section is not None:
+            payload["active_section"] = active_section
+        if allow_resize:
+            payload["allow_resize"] = True
+        if not allow_collapse:
+            payload["allow_collapse"] = False
+        if panel_scroll is not None:
+            payload["panel_scroll"] = panel_scroll
+        return {"id": node_id, "multi_section_view": payload}
+
+    def extra_callbacks(_node_id: str) -> Dict[str, Dict[str, Callable[..., None]]]:
+        return {
+            section.body.id: section.body.callbacks
+            for section in sections
+            if isinstance(section.body, _MsvBody) and section.body.id is not None and section.body.callbacks
+        }
+
+    callbacks = _callbacks(
+        on_header_activate=on_header_activate,
+        on_collapse=on_collapse,
+        on_resize=on_resize,
+        on_scroll=on_scroll,
+        on_aux_activate=on_aux_activate,
+        on_aux_change=on_aux_change,
+        on_aux_submit=on_aux_submit,
+        on_body_event=on_body_event,
+    )
+    node = Node("multi_section_view", id, callbacks, {}, build, extra_callbacks=extra_callbacks)
+    return _sized(node, size, min, max)
 
 
 def TreeTable(
@@ -1705,6 +2037,7 @@ def TreeTable(
     scroll_offset: Optional[int] = None,
     min_total_width: Optional[float] = None,
     h_scroll: Optional[float] = None,
+    cell_padding_x: Optional[float] = None,
     on_toggle_expand: Optional[Callable[[str, bool], None]] = None,
     on_children_requested: Optional[Callable[[str], None]] = None,
     on_select: Optional[Callable[[str], None]] = None,
@@ -1798,8 +2131,11 @@ def TreeTable(
     from app state; once sent it latches as controlled for this widget id,
     so a remount keeps its place by passing the last value `on_scroll`
     reported.
-    `min_total_width`/`h_scroll` are the same fields `Table` takes,
-    forwarded to the flattened table.
+    `min_total_width`/`h_scroll`/`cell_padding_x` are the same fields
+    `Table` takes, forwarded to the flattened table: `cell_padding_x` is
+    the horizontal padding inside every header and body cell (pixels, or
+    whole cells on a terminal), on both sides of the content, so a
+    right-aligned column keeps a gap before the next column's text.
 
     `draggable=True`/`drop_target=True` (or `"rows"`/`"widget"`) and
     `on_drag_start`/`on_drag_over`/`on_drop` (`on_drag_started`/`on_dropped`
@@ -1843,6 +2179,8 @@ def TreeTable(
             payload["min_total_width"] = min_total_width
         if h_scroll is not None:
             payload["h_scroll"] = h_scroll
+        if cell_padding_x is not None:
+            payload["cell_padding_x"] = cell_padding_x
         wire: Dict[str, Any] = {"id": node_id, "tree_table_controller": payload}
         _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
         return wire
@@ -2478,6 +2816,7 @@ def ToolbarStrip(
     id: Optional[str] = None,
     orientation: Optional[str] = None,
     overflow: Optional[str] = None,
+    overflow_priorities: Optional[Sequence[Dict[str, Any]]] = None,
     item_gap: Optional[float] = None,
     focused_index: Optional[int] = None,
     bg: Optional[Dict[str, int]] = None,
@@ -2486,8 +2825,8 @@ def ToolbarStrip(
     button_height: Optional[float] = None,
     on_click: Optional[Callable[[str, bool], None]] = None,
     on_group_select: Optional[Callable[[str, str], None]] = None,
-    on_menu: Optional[Callable[[str], None]] = None,
-    on_overflow: Optional[Callable[[str], None]] = None,
+    on_menu: Optional[Callable[..., None]] = None,
+    on_overflow: Optional[Callable[..., None]] = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -2501,12 +2840,25 @@ def ToolbarStrip(
     activated with Enter/Space while focused; `is_active` is the button's
     toggled state after the click. `on_group_select(group, id)` fires when
     a child of an `exclusive` `Group` is chosen, instead of `on_click`.
-    `on_menu(id)` fires when a `MenuButton`'s menu is requested, and
-    `on_overflow(id)` when the overflow chevron of a toolbar with
-    `overflow="Menu"` is clicked. `orientation` is `"Horizontal"` or
-    `"Vertical"`; `overflow` is `"Clip"`, `"Wrap"` or `"Menu"`; `item_gap`
-    is blank space between adjacent top-level buttons, and `bg` the strip's
-    background colour.
+    `on_menu(id, rect)` fires when a `MenuButton`'s menu is requested, and
+    `on_overflow(id, rect, hidden)` when the overflow chevron of a toolbar
+    with `overflow="Menu"` is clicked; `rect` is the clicked pill's/chevron's
+    own painted bounds (`{"x", "y", "width", "height"}`), surface-absolute
+    -- the same anchor space `show_overlay`'s own anchor argument takes,
+    so a host can open a `ContextMenu` there without re-deriving the
+    bounds itself. `hidden` is the id of every top-level button
+    `overflow="Menu"` dropped to make room for the chevron, in original
+    bar order, so an app can build the `»` menu straight from it instead
+    of redoing the width budget itself. Both callbacks also accept the
+    original shorter shapes unchanged: `on_menu(id)`, and
+    `on_overflow(id)`/`on_overflow(id, rect)`. `orientation` is
+    `"Horizontal"` or `"Vertical"`; `overflow` is `"Clip"`, `"Wrap"` or
+    `"Menu"`; `overflow_priorities` says which buttons `overflow="Menu"`
+    drops first -- a list of `{"id": button_id, "priority": n}`, keyed by
+    the owning `Action`/`Group`'s own id (an id with no entry defaults to
+    priority `0`); the *lower* the priority the *earlier* it is dropped,
+    read only while `overflow="Menu"`. `item_gap` is blank space between
+    adjacent top-level buttons, and `bg` the strip's background colour.
 
     `valign` (`"Top"` (default), `"Center"` or `"Bottom"`) positions each
     button's text within a slot taller than one text row -- give the
@@ -2525,6 +2877,8 @@ def ToolbarStrip(
             payload["orientation"] = orientation
         if overflow is not None:
             payload["overflow"] = overflow
+        if overflow_priorities is not None:
+            payload["overflow_priorities"] = list(overflow_priorities)
         if item_gap is not None:
             payload["item_gap"] = item_gap
         if focused_index is not None:

@@ -10,6 +10,8 @@ pytest dependency just to cover one script. Run with:
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -401,6 +403,96 @@ class BindingCoreRatchetTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             written = json.loads((Path(tmp) / "baseline.json").read_text())
             self.assertEqual(written, {ratchet.BINDING_CORE_KEY: 50})
+
+
+class PerPrAllowanceTest(unittest.TestCase):
+    """The allowance is measured against the PR's base when it is known."""
+
+    def test_growth_within_allowance_of_base_passes_even_past_baseline_limit(self):
+        counts = {"tui": 1078}
+        baseline = {"tui": 1000}
+        any_fail, report = ratchet.build_report(
+            counts, baseline, allowance=40, base_counts={"tui": 1038}
+        )
+        self.assertFalse(any_fail, report)
+        self.assertIn("1078", report)
+
+    def test_growth_past_allowance_of_base_fails(self):
+        counts = {"tui": 1079}
+        baseline = {"tui": 1000}
+        any_fail, report = ratchet.build_report(
+            counts, baseline, allowance=40, base_counts={"tui": 1038}
+        )
+        self.assertTrue(any_fail)
+        self.assertIn("OVER", report)
+
+    def test_base_below_baseline_keeps_baseline_as_floor(self):
+        counts = {"tui": 1041}
+        baseline = {"tui": 1000}
+        any_fail, _ = ratchet.build_report(
+            counts, baseline, allowance=40, base_counts={"tui": 900}
+        )
+        self.assertTrue(any_fail)
+
+    def test_shrink_below_baseline_still_fails_with_a_base(self):
+        any_fail, report = ratchet.build_report(
+            {"tui": 990}, {"tui": 1000}, allowance=40, base_counts={"tui": 1030}
+        )
+        self.assertTrue(any_fail)
+        self.assertIn("STALE", report)
+
+    def test_without_base_counts_limit_is_baseline_plus_allowance(self):
+        any_fail, _ = ratchet.build_report({"tui": 1041}, {"tui": 1000}, allowance=40)
+        self.assertTrue(any_fail)
+
+
+def _git(repo, *args):
+    subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"},
+    )
+
+
+class CountsAtRefTest(unittest.TestCase):
+    def _repo(self, tmp):
+        repo = Path(tmp) / "repo"
+        (repo / "quadraui" / "src" / "tui").mkdir(parents=True)
+        (repo / "quadraui-binding-core" / "src").mkdir(parents=True)
+        (repo / "quadraui" / "src" / "tui" / "a.rs").write_text("a\nb\nc\n")
+        (repo / "quadraui-binding-core" / "src" / "lib.rs").write_text("x\n")
+        _git(repo.parent, "init", "-q", str(repo))
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "base")
+        return repo
+
+    def test_counts_the_tree_at_the_ref_not_the_working_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            base = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            (repo / "quadraui" / "src" / "tui" / "a.rs").write_text("a\nb\nc\nd\ne\n")
+            got = ratchet.counts_at_ref(
+                repo, base, repo / "quadraui" / "src",
+                repo / "quadraui-binding-core" / "src",
+            )
+            self.assertEqual(got["tui"], 3)
+            self.assertEqual(got["gtk"], 0)
+            self.assertEqual(got[ratchet.BINDING_CORE_KEY], 1)
+
+    def test_unknown_ref_resolves_to_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            self.assertIsNone(ratchet.resolve_base_ref(repo, "no-such-ref"))
+
+    def test_src_root_outside_repo_gives_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            self.assertIsNone(ratchet.counts_at_ref(repo, "HEAD", Path(tmp) / "elsewhere", None))
 
 
 if __name__ == "__main__":

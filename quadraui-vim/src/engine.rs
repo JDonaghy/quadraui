@@ -251,6 +251,18 @@ pub struct HostContext {
     /// Visible rows in the host's viewport, for `Ctrl-F`/`Ctrl-B`/`H`/`L`-
     /// style scroll motions.
     pub viewport_rows: usize,
+    /// Text columns of the host's window — where a wrapped line breaks
+    /// onto its next screen line, and the width `gm` takes half of.
+    pub window_width: usize,
+    /// `'wrap'` — whether a line longer than [`Self::window_width`]
+    /// continues on the screen lines below it, which the screen-line
+    /// motions (`gj`/`gk`/`g0`/`g^`/`g$`/`gm`) step through. Off, every
+    /// buffer line is one screen line.
+    pub wrap: bool,
+    /// `'linebreak'` — whether a wrapped line breaks at a word boundary
+    /// rather than exactly at [`Self::window_width`]
+    /// ([`crate::motion::wrap_segments`]).
+    pub linebreak: bool,
     /// Query for the fold (if any) containing a position, for fold-aware
     /// motions (`zj`/`zk`, line-wise motions skipping a closed fold).
     /// `None` when the host has no folding.
@@ -365,6 +377,9 @@ impl Default for HostContext {
             startofline: false,
             joinspaces: false,
             viewport_rows: 22,
+            window_width: 80,
+            wrap: true,
+            linebreak: false,
             fold_query: None,
             display_width: default_display_width,
             autoindent: Some(default_autoindent),
@@ -757,15 +772,20 @@ enum Pending {
     /// (`` d`a `` must cancel across both `` ` `` and `a`, not land on `a`
     /// as a bare "insert after cursor"). See [`is_argument_shaped_key`].
     Swallow,
-    /// `Z`, `[` or `]`, typed bare — every one of real Vim's own bindings
-    /// starting with one of these three is at least two keys (`ZZ`/`ZQ`,
-    /// `[c`/`]c`, `[[`/`][`, …; none completes on the prefix character
-    /// alone), but this crate implements none of them. Waiting for the
-    /// key that would complete it rather than reporting the prefix alone
-    /// as unhandled, so a host sees the whole chord (`ZZ`, `]c`, …) in
-    /// one [`KeyOutcome::Unhandled`] report instead of two single-key
-    /// ones.
+    /// `Z`, typed bare — every one of real Vim's own `ZZ`/`ZQ` bindings is
+    /// two keys, none completing on `Z` alone, but this crate implements
+    /// neither. Waiting for the key that would complete it rather than
+    /// reporting the prefix alone as unhandled, so a host sees the whole
+    /// chord (`ZZ`, `ZQ`) in one [`KeyOutcome::Unhandled`] report instead
+    /// of two single-key ones.
     BarePrefix(char),
+    /// `[` or `]` (recorded itself), waiting for the key that completes a
+    /// section (`[[`/`]]`), unmatched-bracket (`[(`/`])`/`[{`/`]}`) or
+    /// method-start (`[m`/`]m`) motion — [`VimEngine::handle_bracket_key`]
+    /// — with the count typed before the prefix. Every other continuation
+    /// (`[c`/`]c`, `[p`/`]p`, …) is still unimplemented, reported as one
+    /// unhandled chord the same way [`Pending::BarePrefix`] reports `Z`'s.
+    Bracket(char, usize),
 }
 
 /// Whether `c`, typed bare in Normal mode, always waits for one more key of
@@ -2143,9 +2163,20 @@ impl VimEngine {
                 return Vec::new();
             }
             Pending::BarePrefix(_) => {
-                // `Z`/`[`/`]` followed by anything: this crate implements
-                // no completion for any of the three, so the whole 2-key
-                // chord is unhandled regardless of what follows.
+                // `Z` followed by anything: this crate implements no
+                // completion for it, so the whole 2-key chord is unhandled
+                // regardless of what follows.
+                self.mark_unhandled();
+                return Vec::new();
+            }
+            Pending::Bracket(first, count) => {
+                if is_unbound_chord(&key, mods) {
+                    self.mark_unhandled();
+                    return Vec::new();
+                }
+                if let Key::Char(second) = key {
+                    return self.handle_bracket_key(buf, first, second, count);
+                }
                 self.mark_unhandled();
                 return Vec::new();
             }
@@ -2472,7 +2503,7 @@ impl VimEngine {
                         self.record_jump(pos, to.line);
                         if explicit_count.is_some() {
                             let want = self.curswant(buf, ctx);
-                            self.line_jump_to(ctx, to, want);
+                            self.line_jump_to(buf, ctx, to, want);
                         } else {
                             self.move_to(to);
                         }
@@ -2500,7 +2531,7 @@ impl VimEngine {
                 let want = self.curswant(buf, ctx);
                 let to = motion::goto_line(buf, ctx, explicit_count, true, want);
                 self.record_jump(pos, to.line);
-                self.line_jump_to(ctx, to, want);
+                self.line_jump_to(buf, ctx, to, want);
             }
             Key::Char('g') => self.pending = Pending::G(explicit_count, named_register),
             Key::Char('z') => self.pending = Pending::Z,
@@ -2699,12 +2730,16 @@ impl VimEngine {
             Key::Char('R') => return insert::enter_replace(self, buf, ctx, count),
             Key::Char('v') => return crate::visual::enter(self, buf, VisualKind::Char),
             Key::Char('V') => return crate::visual::enter(self, buf, VisualKind::Line),
-            // `Z`/`[`/`]`: every real-Vim binding starting with one of
-            // these three needs at least one more key (`is_argument_shaped_key`'s
-            // own rationale, generalised to keys this crate's grammar
-            // never treats as a complete command on their own) — wait for
-            // it so the whole chord is reported unhandled together.
-            Key::Char(c @ ('Z' | '[' | ']')) => self.pending = Pending::BarePrefix(c),
+            // `Z`: every real-Vim `ZZ`/`ZQ` binding needs one more key
+            // (`is_argument_shaped_key`'s own rationale, generalised to a
+            // key this crate's grammar never treats as a complete command
+            // on its own) — wait for it so the whole chord is reported
+            // unhandled together.
+            Key::Char(c @ 'Z') => self.pending = Pending::BarePrefix(c),
+            // `[`/`]`: waits for the key completing a section,
+            // unmatched-bracket or method-start motion, with the count
+            // typed before the prefix (`handle_bracket_key`).
+            Key::Char(c @ ('[' | ']')) => self.pending = Pending::Bracket(c, count),
             _ => self.mark_unhandled(),
         }
         Vec::new()
@@ -2728,7 +2763,7 @@ impl VimEngine {
                 let want = self.curswant(buf, ctx);
                 let to = motion::goto_line(buf, ctx, count, false, want);
                 self.record_jump(pos, to.line);
-                self.line_jump_to(ctx, to, want);
+                self.line_jump_to(buf, ctx, to, want);
             }
             Key::Char(c @ ('e' | 'E')) => {
                 let to = motion::word_end_backward(buf, ctx, pos, n, c == 'E');
@@ -2832,6 +2867,40 @@ impl VimEngine {
             // (`gf`, `gt`, `gx`, …) is a complete two-key chord this crate
             // doesn't implement, reported [`KeyOutcome::Unhandled`]
             // straight away.
+            // Screen-line motions (`:h gj`, `:h g0`): each works on the
+            // wrap segment the cursor sits in ([`motion::screen_segments`]),
+            // which is the whole line when `'wrap'` is off.
+            Key::Char('j' | 'k') | Key::Named(NamedKey::Down | NamedKey::Up) => {
+                let down = matches!(key, Key::Char('j') | Key::Named(NamedKey::Down));
+                let want = self.curswant(buf, ctx);
+                match motion::screen_vertical(buf, ctx, pos, want, n, down) {
+                    Some((to, want)) => {
+                        self.set_primary_cursor(to);
+                        self.curswant = Some(want);
+                    }
+                    None => self.command_failed = true,
+                }
+            }
+            Key::Char('0') | Key::Named(NamedKey::Home) => {
+                self.move_to(motion::screen_line_start(buf, ctx, pos));
+            }
+            Key::Char('^') => self.move_to(motion::screen_line_first_non_blank(buf, ctx, pos)),
+            Key::Char('$') | Key::Named(NamedKey::End) => {
+                match motion::screen_line_end(buf, ctx, pos, n) {
+                    Some(to) => self.move_to(to),
+                    None => self.command_failed = true,
+                }
+            }
+            Key::Char('m') => self.move_to(motion::screen_line_middle(buf, ctx, pos)),
+            Key::Char('M') => {
+                let percent = count.unwrap_or(50);
+                self.move_to(motion::line_text_percent(buf, ctx, pos, percent));
+            }
+            Key::Char('o') => {
+                let to = motion::byte_offset(buf, n);
+                self.record_jump(pos, to.line);
+                self.move_to(to);
+            }
             Key::Char(c) if is_mark_or_register_shaped(c) => self.pending = Pending::Swallow,
             _ => self.mark_unhandled(),
         }
@@ -2873,6 +2942,50 @@ impl VimEngine {
         }
     }
 
+    /// The key after a `[`/`]` prefix (`first`) in Normal mode, with the
+    /// count typed before it: `[[`/`]]` (section), `[(`/`])`/`[{`/`]}`
+    /// (unmatched bracket) and `[m`/`]m` (method start). Every other
+    /// continuation (`[c`/`]c`, `[p`/`]p`, `[%`/`]%`, …) isn't implemented,
+    /// reported unhandled the same way [`Self::handle_z_key`]'s own
+    /// unrecognised continuations are.
+    fn handle_bracket_key<B: TextBuffer + ?Sized>(
+        &mut self,
+        buf: &B,
+        first: char,
+        second: char,
+        count: usize,
+    ) -> Vec<Effect> {
+        let forward = first == ']';
+        let pos = self.primary_pos();
+        let to = match second {
+            _ if second == first => {
+                let to = motion::section(buf, pos, count, forward);
+                if let Some(to) = to {
+                    // `[[`/`]]` are jump motions (`:h jump-motions`), same
+                    // as `%`/`(`/`)`/`{`/`}` above.
+                    self.record_jump(pos, to.line);
+                }
+                to
+            }
+            '(' if first == '[' => motion::unmatched_bracket(buf, pos, '(', ')', count, true),
+            ')' if first == ']' => motion::unmatched_bracket(buf, pos, '(', ')', count, false),
+            '{' if first == '[' => motion::unmatched_bracket(buf, pos, '{', '}', count, true),
+            '}' if first == ']' => motion::unmatched_bracket(buf, pos, '{', '}', count, false),
+            'm' => motion::method_start(buf, pos, count, forward),
+            _ => {
+                self.mark_unhandled();
+                return Vec::new();
+            }
+        };
+        match to {
+            Some(to) => self.move_to(crate::operator::clamp_cursor_col(buf, to)),
+            // Vim's own bell-on-failure, read back by
+            // `crate::macros::play` to abort a macro right here.
+            None => self.command_failed = true,
+        }
+        Vec::new()
+    }
+
     /// The remembered display column `j`/`k` aim for: the one a vertical
     /// motion left behind, otherwise the cursor's own.
     pub(crate) fn curswant<B: TextBuffer>(&self, buf: &B, ctx: &HostContext) -> usize {
@@ -2902,13 +3015,22 @@ impl VimEngine {
 
     /// Moves the cursor for a line-wise jump (`gg`, `G`, `N%`): without
     /// `'startofline'` it lands on the remembered display column `want`,
-    /// which it keeps even when the line is too short to reach it; with
-    /// it, on the first non-blank, which resets it.
-    pub(crate) fn line_jump_to(&mut self, ctx: &HostContext, pos: Pos, want: usize) {
+    /// which it keeps even when the line is too short to reach it (in
+    /// Visual mode, one past the line's last char — see
+    /// [`Self::visual_one_more_col`]); with `'startofline'`, on the first
+    /// non-blank, which resets it.
+    pub(crate) fn line_jump_to<B: TextBuffer + ?Sized>(
+        &mut self,
+        buf: &B,
+        ctx: &HostContext,
+        pos: Pos,
+        want: usize,
+    ) {
         if ctx.startofline {
             self.move_to(pos);
         } else {
-            self.set_primary_cursor(pos);
+            let col = self.visual_one_more_col(buf, ctx, pos.line, want);
+            self.set_primary_cursor(Pos::new(pos.line, col));
             self.curswant = Some(want);
         }
     }
@@ -2980,18 +3102,32 @@ impl VimEngine {
         } else {
             scroll::prev_visible_line(ctx, pos.line, count)
         };
+        let col = self.visual_one_more_col(buf, ctx, line, want);
+        Some(Pos::new(line, col))
+    }
+
+    /// The column display column `want` lands on `line` for a cursor
+    /// motion whose landing column comes from `want` — [`motion::col_for_display_col`],
+    /// except that in Visual mode the cursor may rest one past a line's
+    /// last char (Vim's `coladvance` with `'selection'` inclusive), so a
+    /// selection keeps its column across a shorter row instead of
+    /// collapsing onto that row's last char. Shared by [`Self::vertical_target`]'s
+    /// `j`/`k` and [`Self::line_jump_to`]'s `gg`/`G`/`N%`.
+    fn visual_one_more_col<B: TextBuffer + ?Sized>(
+        &self,
+        buf: &B,
+        ctx: &HostContext,
+        line: usize,
+        want: usize,
+    ) -> usize {
         let mut col = motion::col_for_display_col(buf, ctx, line, want);
-        // Visual mode lets the cursor rest one past a line's last char
-        // (Vim's `coladvance` with `'selection'` inclusive), so a block
-        // keeps its column across a shorter row instead of collapsing
-        // onto that row's last char.
         if matches!(self.mode, Mode::Visual(_)) {
             let len = buf.line_len(line);
             if col + 1 == len && motion::display_col(buf, ctx, Pos::new(line, len)) <= want {
                 col = len;
             }
         }
-        Some(Pos::new(line, col))
+        col
     }
 
     /// `Ctrl-D`/`Ctrl-U`: Vim's `'scroll'` option — an explicit count sets
@@ -3022,7 +3158,7 @@ impl VimEngine {
         self.scroll_top = top;
         let want = self.curswant(buf, ctx);
         let to = motion::line_jump(buf, ctx, line, want);
-        self.line_jump_to(ctx, to, want);
+        self.line_jump_to(buf, ctx, to, want);
     }
 
     /// `Ctrl-F`: `count` full pages forward, each landing on the next
@@ -3045,7 +3181,7 @@ impl VimEngine {
         }
         let want = self.curswant(buf, ctx);
         let to = motion::line_jump(buf, ctx, line, want);
-        self.line_jump_to(ctx, to, want);
+        self.line_jump_to(buf, ctx, to, want);
     }
 
     /// `Ctrl-B`: `count` full pages backward — a count past the top just
@@ -3066,7 +3202,7 @@ impl VimEngine {
         if moved {
             let want = self.curswant(buf, ctx);
             let to = motion::line_jump(buf, ctx, line, want);
-            self.line_jump_to(ctx, to, want);
+            self.line_jump_to(buf, ctx, to, want);
         }
     }
 
@@ -3093,7 +3229,7 @@ impl VimEngine {
         if line != self.primary_pos().line {
             let want = self.curswant(buf, ctx);
             let to = motion::line_jump(buf, ctx, line, want);
-            self.line_jump_to(ctx, to, want);
+            self.line_jump_to(buf, ctx, to, want);
         }
     }
 
@@ -3103,7 +3239,7 @@ impl VimEngine {
         let want = self.curswant(buf, ctx);
         self.record_jump(self.primary_pos(), target);
         let to = motion::line_jump(buf, ctx, target, want);
-        self.line_jump_to(ctx, to, want);
+        self.line_jump_to(buf, ctx, to, want);
     }
 
     /// `M`: the middle of the lines actually visible. Unlike `H`/`L`, a
@@ -3114,7 +3250,7 @@ impl VimEngine {
         let want = self.curswant(buf, ctx);
         self.record_jump(self.primary_pos(), target);
         let to = motion::line_jump(buf, ctx, target, want);
-        self.line_jump_to(ctx, to, want);
+        self.line_jump_to(buf, ctx, to, want);
     }
 
     /// `L`: the `count`th line from the bottom of the window.
@@ -3123,7 +3259,7 @@ impl VimEngine {
         let want = self.curswant(buf, ctx);
         self.record_jump(self.primary_pos(), target);
         let to = motion::line_jump(buf, ctx, target, want);
-        self.line_jump_to(ctx, to, want);
+        self.line_jump_to(buf, ctx, to, want);
     }
 
     /// `zt`/`zz`/`zb` and their first-non-blank `z<CR>`/`z.`/`z-` forms:
@@ -3206,15 +3342,22 @@ impl VimEngine {
     /// `name` uppercase and recorded in a document other than
     /// [`Self::document_id`]'s current value doesn't move the cursor at
     /// all: it records a jump-list entry for leaving the current document
-    /// at `pos`, then returns [`Effect::Jump`] naming the mark's own
-    /// document for the host to switch to — `buf` has nothing to clamp
-    /// the target against, since it's a different document's buffer.
-    /// Every other case (a lowercase mark, or an uppercase one recorded in
-    /// the document still open) moves the cursor locally the same way a
-    /// motion does; an uppercase mark still returns [`Effect::Jump`] even
-    /// then (naming the current document), since a host may want to react
-    /// to an explicit global-mark jump regardless of whether it crossed a
-    /// file.
+    /// at `pos`, then returns [`Effect::Jump`] (`exact`) or
+    /// [`Effect::JumpLinewise`] (not `exact`) naming the mark's own
+    /// document for the host to switch to — `buf` has nothing to clamp the
+    /// target against, or resolve its first non-blank from, since it's a
+    /// different document's buffer; the host finishes that once it knows
+    /// the destination. A lowercase mark never reaches this branch at all:
+    /// [`Self::resolve_mark_with_doc`] only ever resolves one to a
+    /// position set in [`Self::document_id`]'s own current document (see
+    /// [`crate::marks`]'s own module doc), so a lowercase mark named in a
+    /// document other than this one is indistinguishable from one never
+    /// set. Every other case (a lowercase mark, or an uppercase one
+    /// recorded in the document still open) moves the cursor locally the
+    /// same way a motion does; an uppercase mark still returns
+    /// [`Effect::Jump`] even then (naming the current document), since a
+    /// host may want to react to an explicit global-mark jump regardless
+    /// of whether it crossed a file.
     pub(crate) fn jump_to_mark<B: TextBuffer>(
         &mut self,
         buf: &B,
@@ -3228,9 +3371,16 @@ impl VimEngine {
         if name.is_ascii_uppercase() && mark_doc != self.document_id {
             self.marks
                 .record_cross_file_jump(pos, self.document_id.clone());
-            return vec![Effect::Jump {
-                file: mark_doc,
-                pos: target,
+            return vec![if exact {
+                Effect::Jump {
+                    file: mark_doc,
+                    pos: target,
+                }
+            } else {
+                Effect::JumpLinewise {
+                    file: mark_doc,
+                    pos: target,
+                }
             }];
         }
         let dest = if exact {
@@ -3269,7 +3419,7 @@ impl VimEngine {
         if name == '^' {
             return self.last_insert_left_pos.map(|pos| (pos, None));
         }
-        self.marks.get_with_doc(name)
+        self.marks.get_with_doc(name, self.document_id.as_deref())
     }
 
     /// Clamps `pos` into `buf`'s current bounds — a mark/jump-list/
@@ -3522,6 +3672,54 @@ mod tests {
                 pos: Pos::new(0, 0),
             }]
         );
+    }
+
+    #[test]
+    fn a_linewise_global_mark_jump_across_documents_reports_jump_linewise() {
+        // `'A` (apostrophe, linewise) across documents can't resolve its
+        // own first non-blank here — there's no buffer for doc 1 to read
+        // yet — so it reports `Effect::JumpLinewise` rather than
+        // `Effect::Jump`, leaving that to whichever host finishes the
+        // jump once it knows the destination document.
+        let mut buf = VecBuffer::from_text("a\nb\nc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_document_id(Some("doc-1".to_string()));
+        engine.handle_key(&mut buf, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('A'));
+
+        engine.set_document_id(Some("doc-2".to_string()));
+        engine.handle_key(&mut buf, &ctx, Key::Char('\''));
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('A'));
+        assert_eq!(
+            effects,
+            vec![Effect::JumpLinewise {
+                file: Some("doc-1".to_string()),
+                pos: Pos::new(0, 0),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_lowercase_mark_resolved_against_another_document_does_not_move() {
+        // `ma` in doc 1, switch to doc 2, type `` `a `` — doc 1's `a` must
+        // not resolve against doc 2's buffer (Vim's lowercase marks belong
+        // to their own buffer, not the window).
+        let mut buf1 = VecBuffer::from_text("a\nb\nc");
+        let mut buf2 = VecBuffer::from_text("x\ny\nz");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_document_id(Some("doc-1".to_string()));
+        engine.handle_key(&mut buf1, &ctx, Key::Char('m'));
+        engine.handle_key(&mut buf1, &ctx, Key::Char('a'));
+
+        engine.set_document_id(Some("doc-2".to_string()));
+        engine.handle_key(&mut buf2, &ctx, Key::Char('l'));
+        let before = engine.primary_pos();
+        engine.handle_key(&mut buf2, &ctx, Key::Char('`'));
+        let effects = engine.handle_key(&mut buf2, &ctx, Key::Char('a'));
+        assert_eq!(effects, Vec::new());
+        assert_eq!(engine.primary_pos(), before);
     }
 
     #[test]

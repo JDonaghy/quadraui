@@ -10,6 +10,26 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-28
+### Added
+
+- `QuiApp.set_decorated(decorated)` (`quadraui::WindowControl::set_decorated` -- shows or hides the window's native chrome), `minimize()`/`toggle_maximize()` (`WindowControl::minimize`/`Backend::toggle_window_maximize`), `close()` (requests this app's own run loop exit, the generic "close" signal behind an inline window-control button), and `begin_window_drag()`/`begin_window_resize(edge)` (`Backend::begin_window_drag`/`begin_window_resize`, for an app drawing its own client-side title bar), plus their `QuiAppActions` deferred counterparts for use from inside a registered handler (#3910).
+- `markdown_to_styled(markdown, theme=None)`: renders markdown into a `StyledText` dict through the library's own `render_markdown_to_styled` adapter (headings, bold/italic, inline code, bullet/numbered lists and fenced code blocks), the same shape `ChatModel.push_turn` accepts as a turn's `text` -- so an AI chat reply can keep its markdown formatting in the transcript instead of falling back to plain text (#3738).
+
+### Fixed
+
+- A `confirm`/`alert` opened over a `show_dialog` dialog now stacks on top of it instead of silently closing it: answering the confirm returns to the dialog, with its content, its close callback and `close_dialog()` still working. The same holds for the raw `message_dialog`, `form_dialog` and `layout_dialog` overlays (#3693).
+- A context menu opened over a popover, completions list or rich-text popup paints on top of it and takes input first, instead of being hidden underneath (#3693).
+- `Document.set_viewport_size(rows, cols)` and `CodeEditor`'s `size=` kwarg: tell the session its real rendered viewport so scroll-to-cursor and wrap use the host's actual layout instead of the view's pre-layout default. `handle_event`'s result also carries `edits_complete`: `False` means a key produced more edits than the session's buffer keeps, so `edits` is missing its oldest entries and a caller applying them incrementally should re-fetch `text()` instead.
+
+### Changed
+
+- `CodeEditorHandle.handle_event` takes `include_text` (default `True`): `False` carries the key's own edits (`{"op": "insert"|"delete", ...}`) and the document's new `version` instead of fetching the whole document into `text` on every call, so typing in a very large document no longer marshals it per keystroke. `Document.handle_key` now passes `include_text=False` when no `on_change` handler is registered. `CodeEditorHandle`'s implementation moved to `quadraui-binding-core`, shared with `quadraui-node`; its behaviour is unchanged for an existing `on_change`/`get_text()` caller.
+
+### Fixed
+
+- `Document.set_text` no longer leaves its whole-document delete-then-insert in the session's last-edits buffer for the next `handle_event` call to report ahead of that key's own edit.
+
 ## [0.25.0] - 2026-12-26
 ### Added
 

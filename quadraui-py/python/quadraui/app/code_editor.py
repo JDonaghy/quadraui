@@ -38,7 +38,7 @@ needs a follow-up issue.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Literal, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 from .nodes import Node
 
@@ -140,6 +140,60 @@ class Document:
         build has no grammar compiled in for."""
         self._handle.set_language(language)
 
+    def set_viewport_size(self, rows: int, cols: int) -> None:
+        """Informs the session of the real rendered viewport size, in
+        cells. Optional: scroll-to-cursor behaves reasonably without it
+        (a 200-line floor keeps the next render painting a full first
+        frame), this just sharpens it once the host knows its own
+        layout -- see `CodeEditor`'s own `size=` kwarg for the
+        declarative, re-render-to-update form of this."""
+        self._handle.set_viewport_size(rows, cols)
+
+    def undo(self) -> bool:
+        """Undoes one step of the document's history, independent of the
+        active keymap -- for an Edit menu/toolbar item with no key to
+        synthesize. Returns whether there was anything to undo."""
+        return self._handle.undo()
+
+    def redo(self) -> bool:
+        """`undo`'s counterpart."""
+        return self._handle.redo()
+
+    def select_all(self) -> None:
+        """Replaces every selection with one spanning the whole document
+        -- the "Select All" an Edit menu wants, independent of either
+        keymap's own grammar."""
+        self._handle.select_all()
+
+    def selected_text(self) -> Optional[str]:
+        """The primary selection's plain text, or `None` for a bare
+        cursor (nothing selected) -- for an Edit menu's Copy/Cut action to
+        hand to the host's own clipboard integration (e.g. `pyperclip`);
+        this binding has no system clipboard access of its own. Call
+        before `cut()`, which deletes the selection."""
+        return self._handle.selected_text()
+
+    def copy(self) -> bool:
+        """Marks the primary selection's text copied on the session's own
+        in-process clipboard, so a later keymap-driven paste (vim's `p`,
+        VS Code's `Ctrl-V`) sees it even when the host never calls
+        `paste()` itself. `False` (a no-op) if the primary selection is a
+        bare cursor."""
+        return self._handle.copy()
+
+    def cut(self) -> bool:
+        """`copy`'s text, then deletes it as one undo step. `False` (a
+        no-op) under the same condition as `copy()`."""
+        return self._handle.cut()
+
+    def paste(self, text: str) -> bool:
+        """Inserts `text` at the primary cursor, replacing the primary
+        selection first if there is one, as one undo step -- for an Edit
+        menu's Paste action to feed in whatever the host's own system
+        clipboard holds. Returns whether the document's text actually
+        changed (`False` for an empty `text`)."""
+        return self._handle.paste(text)
+
     def handle_key(self, event: Any) -> bool:
         """Feeds one raw app event into the session, firing whichever of
         `on_change`/`on_selection_change`/`on_mode_changed`/`on_command`/
@@ -152,8 +206,14 @@ class Document:
                 view=lambda: CodeEditor(doc, id="ed", keymap="vim", on_command=on_command),
                 on_event=lambda e: app._focused_id == "ed" and doc.handle_key(e),
             )
+
+        Only fetches the native handle's full document text (an
+        O(document size) copy) when `on_change` is actually registered --
+        a host with no `on_change` (or one that reads `doc.get_text()`
+        itself instead) never pays that cost per key, even typing in a
+        very large document.
         """
-        result = self._handle.handle_event(event)
+        result = self._handle.handle_event(event, include_text=self._on_change is not None)
         if not result.get("consumed", False):
             return False
         if result.get("text_changed") and self._on_change is not None:
@@ -178,6 +238,7 @@ def CodeEditor(
     keymap: Optional[Keymap] = None,
     language: Optional[str] = None,
     line_numbers: Optional[bool] = None,
+    size: Optional[Tuple[int, int]] = None,
     on_change: Optional[Callable[[str], None]] = None,
     on_selection_change: Optional[Callable[[Dict[str, Any]], None]] = None,
     on_mode_changed: Optional[Callable[[str], None]] = None,
@@ -204,7 +265,12 @@ def CodeEditor(
     (`doc.set_line_numbers`) -- declarative like `keymap`, so a host can
     drive it straight from a setting; `None` (the default) leaves
     whatever `doc` already has (shown, unless `Document(line_numbers=False)`
-    or `doc.set_line_numbers(False)` hid it).
+    or `doc.set_line_numbers(False)` hid it). `size`, if given, is the
+    `(rows, cols)` real rendered viewport (`doc.set_viewport_size`) --
+    forwarded on every render so wrap and scroll-into-view use the
+    host's actual layout instead of the view's pre-layout default; `None`
+    (the default) leaves relying on that default (and whatever size a
+    previous direct `doc.set_viewport_size` call last reported).
 
     See this module's own doc for the beside-`Editor()` design decision,
     the one line of `on_event` wiring keyboard input still needs, and the
@@ -216,6 +282,8 @@ def CodeEditor(
         doc.set_language(language)
     if line_numbers is not None and doc.get_line_numbers() != line_numbers:
         doc.set_line_numbers(line_numbers)
+    if size is not None:
+        doc.set_viewport_size(size[0], size[1])
     doc._on_change = on_change
     doc._on_selection_change = on_selection_change
     doc._on_mode_changed = on_mode_changed

@@ -155,6 +155,40 @@ pub fn chat_apply(
     serde_json::to_value(&chat).map_err(|err| format!("chat descriptor: {err}"))
 }
 
+/// Renders `markdown` through
+/// [`quadraui::compose::markdown::render_markdown_to_styled`] and joins the
+/// result into one [`quadraui::StyledText`] wire value, `'\n'` separating
+/// each rendered line — the same assembly
+/// [`quadraui::compose::Chat::push_turn_markdown`] performs on a live
+/// `Chat`, exposed standalone so a binding can build an already-styled turn
+/// (headings, bold/italic, inline code, bullet/numbered lists and fenced
+/// code blocks all keep their formatting) without a `Chat` descriptor to
+/// hand it to — anything that accepts a `StyledText`, `Chat.push_turn`
+/// included, takes the result as-is.
+///
+/// `theme` is an optional `Theme` wire value (the same shape
+/// `QuiApp::theme`/`app.theme()` return); `None` renders against
+/// [`quadraui::Theme::default()`].
+pub fn markdown_to_styled(
+    markdown: &str,
+    theme: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let theme: quadraui::Theme = match theme {
+        Some(value) => serde_json::from_value(value).map_err(|err| format!("theme: {err}"))?,
+        None => quadraui::Theme::default(),
+    };
+    let rendered = quadraui::compose::markdown::render_markdown_to_styled(markdown, &theme);
+    let mut spans: Vec<quadraui::StyledSpan> = Vec::new();
+    for (i, line) in rendered.lines.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(quadraui::StyledSpan::plain("\n"));
+        }
+        spans.extend(line.spans);
+    }
+    serde_json::to_value(quadraui::StyledText { spans })
+        .map_err(|err| format!("styled text: {err}"))
+}
+
 #[cfg(feature = "tui")]
 #[cfg(test)]
 mod tests {
@@ -213,6 +247,89 @@ mod tests {
         assert!(bad_chat.starts_with("chat descriptor:"), "{bad_chat}");
         let bad_event = chat_apply(json!({ "id": "ai" }), json!({ "Nope": {} })).unwrap_err();
         assert!(bad_event.starts_with("chat event:"), "{bad_event}");
+    }
+
+    /// Each construct the module doc table lists -- heading, bold, italic,
+    /// inline code, a bullet list and a fenced code block -- survives into
+    /// the joined `StyledText`'s spans, proving `markdown_to_styled` reuses
+    /// `render_markdown_to_styled` rather than passing `markdown` through
+    /// unparsed.
+    #[test]
+    fn markdown_to_styled_renders_headings_emphasis_code_lists_and_fences() {
+        let markdown = "# Title\n**bold** and *italic* and `code`\n- item\n```\nfn f() {}\n```";
+        let value = markdown_to_styled(markdown, None).unwrap();
+        let text: quadraui::StyledText = serde_json::from_value(value).unwrap();
+
+        assert!(
+            text.spans.iter().any(|s| s.bold && s.text == "Title"),
+            "expected a bold heading span; spans: {:?}",
+            text.spans
+        );
+        assert!(
+            text.spans.iter().any(|s| s.bold && s.text == "bold"),
+            "expected a bold span; spans: {:?}",
+            text.spans
+        );
+        assert!(
+            text.spans.iter().any(|s| s.italic && s.text == "italic"),
+            "expected an italic span; spans: {:?}",
+            text.spans
+        );
+        assert!(
+            text.spans.iter().any(|s| s.text == "code"),
+            "expected the inline-code span's text; spans: {:?}",
+            text.spans
+        );
+        assert!(
+            text.spans.iter().any(|s| s.text.contains('\u{2022}')),
+            "expected the bullet marker span; spans: {:?}",
+            text.spans
+        );
+        assert!(
+            text.spans.iter().any(|s| s.text.contains("fn f() {}")),
+            "expected the fenced code block's content; spans: {:?}",
+            text.spans
+        );
+        // Lines are joined with a literal '\n' span, the same assembly
+        // `Chat::push_turn_markdown` performs.
+        assert!(
+            text.spans.iter().any(|s| s.text == "\n"),
+            "expected '\\n' separators between rendered lines; spans: {:?}",
+            text.spans
+        );
+        // No raw markdown syntax leaks through unconsumed.
+        let joined: String = text.spans.iter().map(|s| s.text.as_str()).collect();
+        assert!(!joined.contains("# Title"));
+        assert!(!joined.contains("**bold**"));
+        assert!(!joined.contains("```"));
+    }
+
+    /// An explicit `theme` argument overrides the default — the inline-code
+    /// span's colour comes from whichever theme was passed in.
+    #[test]
+    fn markdown_to_styled_honours_an_explicit_theme() {
+        let custom = quadraui::Theme {
+            accent_fg: quadraui::Color::rgb(1, 2, 3),
+            ..quadraui::Theme::default()
+        };
+        let value =
+            markdown_to_styled("`code`", Some(serde_json::to_value(custom).unwrap())).unwrap();
+        let text: quadraui::StyledText = serde_json::from_value(value).unwrap();
+        let code_span = text
+            .spans
+            .iter()
+            .find(|s| s.text == "code")
+            .expect("expected the inline-code span");
+        assert_eq!(code_span.fg, Some(quadraui::Color::rgb(1, 2, 3)));
+    }
+
+    /// A malformed `theme` argument is a named decode error, not a panic.
+    #[test]
+    fn markdown_to_styled_names_a_bad_theme() {
+        use serde_json::json;
+        let err =
+            markdown_to_styled("text", Some(json!({ "accent_fg": "not-a-color" }))).unwrap_err();
+        assert!(err.starts_with("theme:"), "{err}");
     }
 
     use super::*;

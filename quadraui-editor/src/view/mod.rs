@@ -20,13 +20,16 @@ pub use editor::Editor;
 pub use folds::FoldRegion;
 pub use wrap::{row_index_for, VisualRow};
 
+use std::cell::RefCell;
+
 use quadraui_text::{Pos, Selections};
 
 use crate::keymap::Keymap;
+use wrap::WrapCache;
 
 /// Opaque id for one open [`crate::Document`], unique within the
 /// [`Editor`] that minted it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DocumentId(pub(crate) u64);
 
 /// Opaque id for one [`View`], unique within the [`Editor`] that minted
@@ -81,6 +84,13 @@ pub struct View {
     /// as one undo step instead of one per key. `false` once that
     /// stretch's last step closes it, or once nothing is replaying.
     pub(crate) replay_undo_open: bool,
+    /// [`wrap::visible_rows`]'s own memo of the plan it last built for
+    /// this view — see the [`wrap`] module's own doc comment. Interior
+    /// mutability: every caller only ever holds `&View`, never `&mut
+    /// View`, to build this (it sits alongside reading the cursor
+    /// position/scroll for a paint or a motion, not a state change of
+    /// its own).
+    pub(crate) wrap_cache: RefCell<WrapCache>,
 }
 
 impl View {
@@ -100,6 +110,7 @@ impl View {
             wrap: false,
             linebreak: false,
             replay_undo_open: false,
+            wrap_cache: RefCell::new(WrapCache::default()),
         }
     }
 

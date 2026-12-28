@@ -364,10 +364,23 @@ def test_the_active_tab_carries_the_reference_accent(h):
 # --- menu bar ----------------------------------------------------------------------------------
 
 
-def test_the_menu_bar_shows_its_menus_and_edit_is_disabled(h):
+def test_the_menu_bar_shows_its_menus_and_edit_lists_its_items(h):
     h.assert_text("File", "Edit", "Query", "View", "Help")
     h.click_text("Edit")
-    h.assert_not_text("Undo")
+    h.assert_text("Undo", "Redo", "Cut", "Copy", "Paste", "Select All")
+
+
+def test_edit_select_all_then_cut_empties_the_editor_and_undo_restores_it(db, h):
+    db.doc.set_text("SELECT 1;")
+    h.refresh()
+    h.click_text("Edit")
+    h.click_text("Select All")
+    h.click_text("Edit")
+    h.click_text("Cut")
+    assert db.doc.get_text() == ""
+    h.click_text("Edit")
+    h.click_text("Undo")
+    assert db.doc.get_text() == "SELECT 1;"
 
 
 def test_file_save_query_activates_the_same_action_as_the_toolbars_save(db, h):
@@ -965,6 +978,17 @@ def test_the_multi_statement_pane_shows_all_three_result_sets(dbmod):
     )
 
 
+def test_a_multi_statement_section_collapses_from_its_header(dbmod):
+    db = dbmod.DbClientApp(100, 44)
+    h = harness(db.app)
+    db.open_pane("multi_query")
+    h.refresh()
+    h.click_text("Result Set 1")
+    assert db.multi_collapsed == [True, False, False]
+    h.assert_not_text("Ada Lovelace")
+    h.assert_text("Result Set 2")
+
+
 def test_the_back_button_leaves_the_multi_statement_pane_for_the_query_tab(db, h):
     db.open_pane("multi_query")
     h.refresh()
@@ -1026,6 +1050,20 @@ def test_a_chat_message_gets_a_canned_reply_and_its_chip_loads_a_query(db, h):
     assert [c.label for c in db.ai_chips] == ["CREATE INDEX idx_orders_user_id", "EXPLAIN ANALYZE SELECT ..."]
     h.click_text("CREATE INDEX")
     assert db.doc.get_text() == "CREATE INDEX CONCURRENTLY idx_orders_user_id ON orders (user_id);"
+
+
+def test_the_assistants_reply_is_rendered_from_markdown_not_shown_raw(db, h):
+    db.toggle_ai_panel()
+    db.app.qui.step()
+    h.refresh()
+    h.focus("db:ai-chat")
+    h.type("why is this slow")
+    h.press("Enter")
+    h.tick(12)
+    reply = db.ai_chat.fields["transcript"][-1]
+    assert reply["role"] == "Assistant"
+    text = "".join(span["text"] for span in reply["text"]["spans"])
+    assert "Is there an index" in text and "- Is there an index" not in text
 
 
 def test_the_canned_replies_follow_the_scripted_rules(dbmod):

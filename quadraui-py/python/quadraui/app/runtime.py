@@ -279,6 +279,33 @@ def _accepts_positional_ctx(fn: Callable[..., Any]) -> bool:
         return False
 
 
+def _bindable_prefix_len(fn: Callable[..., Any], args: Tuple[Any, ...]) -> int:
+    """How many of `args`, taken as a positional prefix, `fn`'s own
+    signature can bind -- for a callback whose wire event grew a new
+    trailing argument (`ToolbarEvent::MenuRequested`'s own `rect`): an
+    `on_menu(id)` callback written before `rect` existed still binds
+    with just its first argument, while `on_menu(id, rect)` gets both.
+    Tries the full length first and shortens only if that overflows
+    `fn`'s own positional parameters, so a callback that *does* accept
+    every argument (`def on_menu(*args)`, or the new two-argument form)
+    always gets all of them.
+
+    Falls back to `len(args)` (pass everything) when the signature
+    can't be introspected -- the same default `_accepts_positional_ctx`
+    uses for a callable it can't inspect either."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return len(args)
+    for n in range(len(args), -1, -1):
+        try:
+            sig.bind_partial(*args[:n])
+            return n
+        except TypeError:
+            continue
+    return 0
+
+
 # Maps a container-event wrapper's own key (`event["Tree"]`, `event["DataTable"]`,
 # ...) to {variant_name: (callback_name, args_from_payload)} -- the shape
 # every typed leaf node constructor's own `on_*` keyword documents. A unit
@@ -345,11 +372,13 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "ContextMenuRequested": ("on_context_menu", lambda p: (p["index"], p["position"])),
         "TabMiddleClicked": ("on_middle_click", lambda p: (p["index"],)),
     },
+    # `MenuRequested`/`OverflowRequested` aren't here: `rect` is a new
+    # trailing argument on an existing callback shape, so `_dispatch`
+    # special-cases both below (`_bindable_prefix_len`) rather than
+    # going through this map's fixed-arity `extract_args`.
     "Toolbar": {
         "ButtonClicked": ("on_click", lambda p: (p["id"], p["is_active"])),
         "GroupSelected": ("on_group_select", lambda p: (p["group"], p["id"])),
-        "MenuRequested": ("on_menu", lambda p: (p["id"],)),
-        "OverflowRequested": ("on_overflow", lambda p: (p["id"],)),
     },
     "Chat": {
         "Submit": ("on_submit", lambda p: (p["text"],)),
@@ -411,6 +440,22 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
     "DiffView": {
         "Scrolled": ("on_scroll", lambda p: (p["scroll_offset"],)),
         "PaneFocused": ("on_pane_focus", lambda p: (p["pane"],)),
+    },
+    # `Body` isn't here -- its payload is itself a full `UiEvent`, not a
+    # fixed-arity argument tuple, so `_dispatch` special-cases it (right
+    # before this map's own loop) by recursing into `_dispatch` with that
+    # inner event instead.
+    "MultiSectionView": {
+        "HeaderActivated": ("on_header_activate", lambda p: (p["section"], p["hit"])),
+        "CollapseChanged": ("on_collapse", lambda p: (p["section"], p["collapsed"])),
+        "SectionResized": (
+            "on_resize",
+            lambda p: (p["above"], p["above_size"], p["below"], p["below_size"]),
+        ),
+        "ScrollChanged": ("on_scroll", lambda p: (p.get("section"), p["offset"])),
+        "AuxActivated": ("on_aux_activate", lambda p: (p["section"], p["hit"])),
+        "AuxInputChanged": ("on_aux_change", lambda p: (p["section"], p["text"], p["caret"])),
+        "AuxInputSubmitted": ("on_aux_submit", lambda p: (p["section"], p["text"])),
     },
 }
 
@@ -589,7 +634,12 @@ class App:
         self._component_states: Dict[Any, Dict[str, Any]] = {}
         self._menu_views: Dict[str, Dict[str, Any]] = {}
         self._focused_id: Optional[str] = None
-        self._pending_dialog_resolve: Optional[Callable[[str], None]] = None
+        # The `(kind, resolver)` pairs waiting on `MessageDialogResolved`,
+        # bottom to top: at most one `"message"` (`confirm`/`alert`) and one
+        # `"layout"` (`show_dialog`), in the order the engine stacks their
+        # dialogs. Only the topmost dialog takes input, so an answer always
+        # belongs to the last entry.
+        self._pending_dialogs: List[Tuple[str, Callable[[str], None]]] = []
         self._dialog_content: Optional[Node] = None
         self._watcher: Optional[_hr.ModuleWatcher] = None
         self._poller: Optional[_hr._PollThread] = None
@@ -732,27 +782,14 @@ class App:
         from top-level script code -- see `QuiAppActions`'s own doc for
         why.
 
-        Calling `confirm`/`alert` again while an earlier call's dialog is
-        still open replaces it silently, the same "replaces any dialog
-        already open" behaviour `show_overlay("message_dialog", ...)`
-        itself documents: the earlier call's `on_resolve`/future is then
-        abandoned, never called or resolved. Only one `confirm`/`alert`
-        call should be outstanding at a time.
+        Opened over a `show_dialog` dialog, it stacks on top: that dialog
+        stays open but inert, and takes input again once this one is
+        answered. Calling `confirm`/`alert` again while an earlier
+        `confirm`/`alert` is still open replaces that one silently: the
+        earlier call's `on_resolve`/future is abandoned, never called or
+        resolved. Only one `confirm`/`alert` call should be outstanding at
+        a time.
         """
-        # `open_message_dialog` (what `show_overlay("message_dialog", ...)`
-        # queues) closes an open `show_dialog` layout dialog on the engine
-        # side already -- see `InteractionEngine::open_message_dialog`'s own
-        # doc -- but has no way to tell this layer that happened. Clearing
-        # it here, rather than only when a layout dialog resolves on its own,
-        # keeps `self._dialog_content`/`close_dialog`'s own guard in sync
-        # with what is actually open: without this, `_render_once` would
-        # keep re-walking the now-closed layout dialog's content forever
-        # (so its callbacks and component state never get released), and a
-        # later `close_dialog()` call would pass that stale `is not None`
-        # check and clear *this* `confirm`/`alert` call's own
-        # `_pending_dialog_resolve` instead of no-op'ing -- silently
-        # dropping its `on_resolve`/future.
-        self._dialog_content = None
         descriptor: Dict[str, Any] = {"title": title, "body": body, "buttons": list(buttons)}
         if severity is not None:
             descriptor["severity"] = severity
@@ -766,7 +803,7 @@ class App:
                 if task is not None:
                     self._track_pending(task)
 
-            self._pending_dialog_resolve = _resolve
+            self._push_pending_dialog("message", _resolve)
             self.actions.show_overlay("message_dialog", descriptor, None)
             return None
 
@@ -779,7 +816,7 @@ class App:
             if not future.done():
                 future.set_result(button_id)
 
-        self._pending_dialog_resolve = _resolve_future
+        self._push_pending_dialog("message", _resolve_future)
         self.actions.show_overlay("message_dialog", descriptor, None)
         return future
 
@@ -845,12 +882,10 @@ class App:
         (e.g. a `Form`'s own Save/Cancel row) can pass `buttons=()` and
         call `close_dialog()` from one of those instead.
 
-        Shares `confirm`/`alert`'s single-dialog-at-a-time slot: opening
-        this while `confirm`/`alert`'s dialog (or an earlier
-        `show_dialog` call's) is still open replaces it silently,
-        abandoning whatever `on_resolve`/`on_close` the earlier call was
-        waiting on -- the same "replaces any dialog already open"
-        behaviour `show_overlay("layout_dialog", ...)` itself documents.
+        Opened over a `confirm`/`alert` dialog, it stacks on top and leaves
+        that one waiting beneath. Opening it while an earlier `show_dialog`
+        dialog is still open replaces that one silently, abandoning its
+        `on_close`.
 
         `width` is the dialog box's full width and `height` is the content
         slot's own height (the title/button chrome comes on top), in the
@@ -872,7 +907,7 @@ class App:
             if on_close is not None:
                 self._invoke_callback(on_close, button_id)
 
-        self._pending_dialog_resolve = _resolve
+        self._push_pending_dialog("layout", _resolve)
         size = None if width is None or height is None else (width, height, 0.0, 0.0)
         self.actions.show_overlay("layout_dialog", descriptor, size)
 
@@ -880,15 +915,20 @@ class App:
         """Closes a dialog opened by `show_dialog`, without calling
         `on_close` -- the imperative counterpart to a click on one of its
         own `buttons` (which does call it). A no-op if no
-        `show_dialog`-opened dialog is currently open (including one
-        `confirm`/`alert` opened instead). Queues through `self.actions`,
+        `show_dialog`-opened dialog is currently open. A `confirm`/`alert`
+        stacked over it stays open and still resolves. Queues through `self.actions`,
         so it is safe to call from inside a node callback (`content`'s own
         footer `Button`, say) as well as from top-level script code."""
         if self._dialog_content is None:
             return
         self._dialog_content = None
-        self._pending_dialog_resolve = None
+        self._pending_dialogs = [d for d in self._pending_dialogs if d[0] != "layout"]
         self.actions.dismiss_overlay(_DIALOG_KIND)
+
+    def _push_pending_dialog(self, kind: str, resolve: Callable[[str], None]) -> None:
+        """Puts `resolve` on top of `_pending_dialogs`, replacing its own kind."""
+        self._pending_dialogs = [d for d in self._pending_dialogs if d[0] != kind]
+        self._pending_dialogs.append((kind, resolve))
 
     def _build_dialog_wire(self, content: Node) -> Any:
         """`show_dialog`'s own one-shot `_walk` of `content`: builds the
@@ -1488,18 +1528,16 @@ class App:
         return False
 
     def _dispatch_message_dialog_resolved(self, event: Dict[str, Any]) -> bool:
-        """Resolves a pending `confirm`/`alert` call with the clicked
-        button's id. `False` (so the event falls through to `on_event`
-        like any other unclaimed one, per `_pending_dialog_resolve`'s own
-        assignment sites) when no `confirm`/`alert` call is waiting on
-        this dialog -- a dialog opened some other way (a raw
+        """Answers the topmost `confirm`/`alert`/`show_dialog` dialog with
+        the clicked button's id. `False` (so the event falls through to
+        `on_event` like any other unclaimed one) when none is waiting -- a
+        dialog opened some other way (a raw
         `actions.show_overlay("message_dialog", ...)`/
-        `qui.show_overlay("message_dialog", ...)` call `confirm`/`alert`
-        never wrapped) resolves nothing here."""
-        resolve = self._pending_dialog_resolve
-        if resolve is None:
+        `qui.show_overlay("message_dialog", ...)` call) has no resolver
+        here."""
+        if not self._pending_dialogs:
             return False
-        self._pending_dialog_resolve = None
+        _, resolve = self._pending_dialogs.pop()
         resolve(event["MessageDialogResolved"])
         return True
 
@@ -1704,6 +1742,61 @@ class App:
                 self._invoke_callback(callback, payload["split_index"], payload["new_ratio"])
                 return True
             return False
+
+        # `ToolbarStrip`'s menu-button pull-down and overflow `»`
+        # affordance, keyed like every other `_CONTAINER_EVENT_MAP`
+        # "Toolbar" entry but handled here instead: `rect` -- the pill's
+        # own painted bounds, surface-absolute, the anchor a host hands
+        # to `show_overlay`'s own anchor argument -- is a trailing
+        # argument added to an already-shipped callback shape, so
+        # `_bindable_prefix_len` passes it only to an `on_menu`/
+        # `on_overflow` written to accept it; the original `on_menu(id)`
+        # keeps working unchanged. `OverflowRequested` grows a further
+        # trailing `hidden` -- the dropped button ids, in bar order, so
+        # `on_overflow(id, rect, hidden)` can build the `»` menu without
+        # redoing the width budget itself -- gated the same way.
+        if "Toolbar" in event:
+            widget_id, activation = event["Toolbar"]
+            if isinstance(activation, dict):
+                for variant_name, callback_name in (
+                    ("MenuRequested", "on_menu"),
+                    ("OverflowRequested", "on_overflow"),
+                ):
+                    payload = activation.get(variant_name)
+                    if payload is None:
+                        continue
+                    callback = self._registry.get(widget_id, {}).get(callback_name)
+                    if callback is None:
+                        return False
+                    full_args: Tuple[Any, ...] = (payload["id"], payload["rect"])
+                    if variant_name == "OverflowRequested":
+                        full_args = full_args + (payload["hidden"],)
+                    n = _bindable_prefix_len(callback, full_args)
+                    self._invoke_callback(callback, *full_args[:n])
+                    return True
+
+        # A `MultiSectionView` section body's own event, wrapped under
+        # `MultiSectionViewEvent::Body(section, Box<UiEvent>)`: recurse
+        # into `_dispatch` with that inner `UiEvent` first, so a body
+        # built by `TableBody`/... (registered under its own id through
+        # `MultiSectionView`'s `extra_callbacks`) dispatches exactly like
+        # a standalone node of that same kind would. Falls back to the
+        # view's own `on_body_event(section, event)` for a body with no
+        # callback of its own registered for this event -- a raw
+        # `SectionBody` dict, or a shape this layer hasn't special-cased.
+        # Doesn't `return` for any other `MultiSectionViewEvent` variant,
+        # so those still reach `_CONTAINER_EVENT_MAP`'s own entry below.
+        if "MultiSectionView" in event:
+            widget_id, activation = event["MultiSectionView"]
+            if isinstance(activation, dict) and "Body" in activation:
+                section_idx, inner = activation["Body"]
+                if self._dispatch(inner):
+                    return True
+                callback = self._registry.get(widget_id, {}).get("on_body_event")
+                if callback is not None:
+                    self._invoke_callback(callback, section_idx, inner)
+                    return True
+                return False
 
         for container, variants in _CONTAINER_EVENT_MAP.items():
             if container not in event:

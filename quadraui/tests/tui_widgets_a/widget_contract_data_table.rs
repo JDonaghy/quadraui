@@ -398,7 +398,30 @@ fn right_click_requests_the_rows_context_menu() {
     driver.right_click(TABLE.x + 2.0, y);
     assert!(matches!(
         applied(&driver).last(),
-        Some(DataTableEvent::ContextMenuRequested { idx: 2, .. })
+        Some(DataTableEvent::ContextMenuRequested {
+            idx: 2,
+            col: Some(0),
+            ..
+        })
+    ));
+}
+
+/// `col` names the column under the pointer, not just the row — a right
+/// click past the first column's width resolves to its own `col`.
+#[test]
+fn right_click_on_a_later_column_reports_its_own_col() {
+    let mut driver = driver();
+    let y = row_y(&driver, 2);
+    // Three `Flex(1.0)` columns split the table's 40-wide body evenly, so
+    // an `x` past two thirds of it lands in the third column.
+    driver.right_click(TABLE.x + 35.0, y);
+    assert!(matches!(
+        applied(&driver).last(),
+        Some(DataTableEvent::ContextMenuRequested {
+            idx: 2,
+            col: Some(2),
+            ..
+        })
     ));
 }
 
@@ -427,5 +450,77 @@ fn striped_descriptor_tints_every_other_row() {
     assert_eq!(
         odd.bg,
         quadraui::tui::ratatui_color(theme.row_alt_bg(theme.background))
+    );
+}
+
+/// A `ColumnWidth::Content` column whose title is short but whose cells are
+/// long sizes to its widest cell, not just its title: with plenty of room
+/// in the viewport, every cell value paints in full and never falls back
+/// to an ellipsis truncation.
+#[test]
+fn content_column_sizes_to_its_widest_cell_not_just_its_header() {
+    let rows = vec![
+        DataRow {
+            cells: vec![StyledText::plain("1"), StyledText::plain("ada@example.com")],
+            decoration: Default::default(),
+        },
+        DataRow {
+            cells: vec![
+                StyledText::plain("2"),
+                StyledText::plain("alexandria.southerland@example.com"),
+            ],
+            decoration: Default::default(),
+        },
+    ];
+    let table = DataTable {
+        selection_mode: quadraui::SelectionMode::Multi,
+        selected_indices: Vec::new(),
+        id: WidgetId::new("table:content"),
+        columns: vec![
+            Column {
+                title: "ID".to_string(),
+                width: ColumnWidth::Content {
+                    min: 0.0,
+                    max: 10.0,
+                },
+                align: ColumnAlign::Left,
+            },
+            Column {
+                title: "Email".to_string(),
+                width: ColumnWidth::Content {
+                    min: 0.0,
+                    max: 60.0,
+                },
+                align: ColumnAlign::Left,
+            },
+        ],
+        rows,
+        selected_idx: None,
+        scroll_offset: 0,
+        items_window: None,
+        scroll_px: None,
+        sort: None,
+        has_focus: true,
+        show_scrollbar: false,
+        min_total_width: None,
+        h_scroll: 0.0,
+        column_overrides: vec![],
+        footer: None,
+        bordered: false,
+        striped: false,
+        glyphs: None,
+        row_height: None,
+        cell_padding_x: None,
+    };
+    let wide_table: Rect = Rect::new(1.0, 1.0, 70.0, 6.0);
+    let driver = one_widget::driver(table, wide_table, 72, 8, apply);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("alexandria.southerland@example.com"),
+        "longest cell must paint in full when the column has room: {screen}"
+    );
+    assert!(
+        !screen.contains('…'),
+        "a `Content` column with room to fit its widest cell must never ellipsis: {screen}"
     );
 }

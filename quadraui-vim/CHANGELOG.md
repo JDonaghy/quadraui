@@ -21,6 +21,22 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- Section, unmatched-bracket and method-start motions: `[[`/`]]` (the
+  previous/next line starting with `{` in column one, or an nroff
+  section macro), `[(`/`])` and `[{`/`]}` (the previous/next unmatched
+  `(`/`)` or `{`/`}`, reusing the same escaped-bracket and smart-quote
+  handling as `%`), and `[m`/`]m` (the previous/next method-start `{`,
+  skipping any block already open at the cursor). New
+  `motion::section`/`unmatched_bracket`/`method_start` (#3935).
+- Screen-line motions on wrapped lines: `gj`/`gk` (and `g<Down>`/`g<Up>`)
+  move by screen line, `g0`/`g<Home>`, `g^`, `g$`/`g<End>` and `gm` work
+  on the wrap segment the cursor sits in, plus `gM` (`[N]gM`: N% of the
+  line text) and `[N]go` (byte N of the buffer). New `HostContext`
+  fields `window_width` (default 80), `wrap` (default on) and `linebreak`
+  (default off) say how the host wraps; `motion::wrap_segments` is the
+  segmentation both these motions and `quadraui-editor`'s wrapped paint
+  plan use, and `motion::screen_vertical`/`screen_line_*`/
+  `line_text_percent`/`byte_offset` expose each motion standalone (#3934).
 - The operator-pending grammar (`d`/`y`/`c`/…) now composes with a mark
   motion (`` d`a ``, `d'a`), `;`/`,` repeating the last `f`/`F`/`t`/`T`,
   `v`/`V`/`Ctrl-V` forcing a pending operator's motion type (`:h o_v`), the

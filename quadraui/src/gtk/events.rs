@@ -92,10 +92,9 @@ pub fn gdk_motion_to_uievent(x: f64, y: f64, buttons: crate::ButtonMask) -> UiEv
 /// on a non-natural-scroll touchpad reports positive `dy`). We negate
 /// `dy` for `UiEvent::Scroll`'s convention (positive y = up toward
 /// the top of content) — same as the TUI translator does for
-/// crossterm scroll events, and the same negation `macos::events::ns_scroll`
-/// applies to `NSEvent` deltas. Win32 is the one native backend that
-/// *doesn't* negate — see `win::events::win_wheel_to_uievent`'s doc
-/// for why.
+/// crossterm scroll events. Win32 and Cocoa are the native backends
+/// that *don't* need this negation — see `win::events::win_wheel_to_uievent`'s
+/// doc and `macos::events::ns_scroll`'s doc for why.
 ///
 /// This is the `natural_scroll = false` case of
 /// [`gdk_scroll_to_uievent_with_direction`]; kept as its own function

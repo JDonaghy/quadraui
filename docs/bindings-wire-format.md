@@ -2032,7 +2032,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `SelectionSet` | `_DataTableEventSelectionSet` | The full multi-selection changed (`SelectionMode::Multi`): Ctrl/Cmd click toggled a row, Shift click/extend selected a range, or a keyboard extension grew the set. |
 | `ScrollChanged` | `_DataTableEventScrollChanged` | The widget scrolled — a wheel, a scrollbar gesture, or a cursor move brought its row into view. |
 | `ColumnFocused` | `_DataTableEventColumnFocused` | Left/Right moved the keyboard's column cursor to `col`. |
-| `ContextMenuRequested` | `_DataTableEventContextMenuRequested` | The user asked for row `idx`'s context menu (right-click); `position` is where, in the same coordinates the table was laid out in. |
+| `ContextMenuRequested` | `_DataTableEventContextMenuRequested` | The user asked for row `idx`'s context menu (right-click); `col` is the column under the pointer (`DataTableLayout::column_hit`), `None` when the press landed outside every column (a bordered table's reserved margin, or past the last column on a table with no `min_total_width`); `position` is where, in the same coordinates the table was laid out in. |
 | `HeaderContextMenuRequested` | `_DataTableEventHeaderContextMenuRequested` | The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer, `position` is where, in the same coordinates the table was laid out in. |
 | `RowClicked` | `_DataTableEventRowClicked` | Row `idx` was pressed with a button other than the primary and secondary ones — middle (open in a new tab), `X1`/`X2` (back / forward) or a backend-specific button. |
 | `KeyPressed` | `_DataTableEventKeyPressed` | A key was pressed while the table had focus. |
@@ -3831,6 +3831,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- |
 | `Tree` | `TreeView` |  |
 | `List` | `ListView` |  |
+| `Table` | `DataTable` | Sortable, selectable table — a result set, a resource list with columns, anything with rows and a header. |
 | `Form` | `Form` |  |
 | `Terminal` | `Terminal` |  |
 | `MessageList` | `MessageList` |  |
@@ -4747,6 +4748,7 @@ A hierarchical tree table as a contract widget — the wire kind `"tree_table_co
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `bordered` | `boolean` | no |  |
+| `cell_padding_x` | `number \| null` | no | Horizontal padding inside every header and body cell, forwarded to the flattened `DataTable::cell_padding_x` — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell), applied on both sides of the content so a right-aligned column keeps a gap before the next column's text. |
 | `columns` | `Column[]` | no |  |
 | `expanded` | `string[]` | no | Nodes expanded whenever the app changes this set; between changes the user's own expand/collapse (chevron, Left/Right/Space) stands — the same "app wins only when it moves" rule `Self::selected_id` follows. |
 | `folders_first` | `boolean` | no | Sort branches before leaves at every level when a header click sorts. |
@@ -5331,6 +5333,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `col` | `number \| null` | no |  |
 | `idx` | `number` | yes |  |
 | `position` | `Point` | yes |  |
 
@@ -5370,6 +5373,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `button` | `MouseButton` | yes |  |
+| `col` | `number \| null` | no |  |
 | `idx` | `number` | yes |  |
 | `modifiers` | `Modifiers` | yes |  |
 
@@ -7126,13 +7130,16 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `id` | `WidgetId` | yes |  |
+| `rect` | `Rect` | yes |  |
 
 <a id="wire-_toolbareventoverflowrequested"></a>
 #### `_ToolbarEventOverflowRequested`
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `hidden` | `WidgetId[]` | yes |  |
 | `id` | `WidgetId` | yes |  |
+| `rect` | `Rect` | yes |  |
 
 <a id="wire-_toolbaritemwidthflex"></a>
 #### `_ToolbarItemWidthFlex`
@@ -7263,6 +7270,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `col` | `number \| null` | no |  |
 | `id` | `string` | yes |  |
 | `position` | `Point` | yes |  |
 
@@ -7339,6 +7347,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `col` | `number \| null` | no |  |
 | `idx` | `number` | yes |  |
 | `path` | `number[]` | yes |  |
 | `position` | `Point` | yes |  |
@@ -7373,6 +7382,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `button` | `MouseButton` | yes |  |
+| `col` | `number \| null` | no |  |
 | `idx` | `number` | yes |  |
 | `modifiers` | `Modifiers` | yes |  |
 | `path` | `number[]` | yes |  |
@@ -7478,7 +7488,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `CharTyped` | `string` | An IME **committed** the composed text for one character. |
 | `CompositionUpdated` | `_UiEventCompositionUpdated` | The in-progress composition's preedit text changed. |
 | `CompositionCommitted` | `string` | The composition finished and produced text. |
-| `MouseDown` | `_UiEventMouseDown` |  |
+| `MouseDown` | `_UiEventMouseDown` | `widget` is the painted leaf the press landed on (`None` over empty space), filled in by hit-testing before dispatch. |
 | `MouseUp` | `_UiEventMouseUp` |  |
 | `MouseMoved` | `_UiEventMouseMoved` |  |
 | `MouseEntered` | `_UiEventMouseEntered` | Optional capability — hover state is a real, likely-future desktop need (tooltip auto-show, hover highlighting) that has no substitute mechanism. |

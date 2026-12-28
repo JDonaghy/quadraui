@@ -185,6 +185,7 @@ def test_beep_does_not_raise():
     app.beep()
 
 
+@pytest.mark.usefixtures("working_trash")
 def test_move_to_trash_moves_a_real_file(tmp_path):
     victim = tmp_path / "doomed.txt"
     victim.write_text("bye")
@@ -195,6 +196,7 @@ def test_move_to_trash_moves_a_real_file(tmp_path):
     assert not victim.exists()
 
 
+@pytest.mark.usefixtures("working_trash")
 def test_restore_from_trash_puts_the_file_back(tmp_path):
     victim = tmp_path / "doomed.txt"
     victim.write_text("bye")
@@ -271,6 +273,7 @@ def _write_stub_handler_tools(tmp_path):
     return bin_dir, tmp_path
 
 
+@pytest.mark.usefixtures("freedesktop_handlers")
 def test_list_handlers_reports_a_real_handler_through_a_path_stub(tmp_path, monkeypatch):
     bin_dir, data_dir = _write_stub_handler_tools(tmp_path)
     monkeypatch.setenv("PATH", str(bin_dir))
@@ -285,6 +288,7 @@ def test_list_handlers_reports_a_real_handler_through_a_path_stub(tmp_path, monk
     ]
 
 
+@pytest.mark.usefixtures("freedesktop_handlers")
 def test_choose_handler_confirms_the_default_app_through_a_path_stub(tmp_path, monkeypatch):
     bin_dir, data_dir = _write_stub_handler_tools(tmp_path)
     monkeypatch.setenv("PATH", str(bin_dir))
@@ -302,6 +306,7 @@ def test_choose_handler_confirms_the_default_app_through_a_path_stub(tmp_path, m
     }
 
 
+@pytest.mark.usefixtures("freedesktop_handlers")
 def test_choose_handler_escape_resolves_to_none(tmp_path, monkeypatch):
     bin_dir, data_dir = _write_stub_handler_tools(tmp_path)
     monkeypatch.setenv("PATH", str(bin_dir))
@@ -315,6 +320,7 @@ def test_choose_handler_escape_resolves_to_none(tmp_path, monkeypatch):
     assert app.choose_handler(str(scratch)) is None
 
 
+@pytest.mark.usefixtures("freedesktop_handlers")
 def test_open_with_delegates_to_the_stubbed_launcher(tmp_path, monkeypatch):
     # Fire-and-forget, like `open_path`/`beep` above -- this only proves
     # it's callable and doesn't raise against the stub.

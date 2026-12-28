@@ -288,6 +288,7 @@ fn a_middle_click_on_a_table_row_reports_its_button() {
         driver.app().table_events(),
         vec![DataTableEvent::RowClicked {
             idx: 3,
+            col: Some(0),
             button: MouseButton::Middle,
             modifiers: Modifiers::default(),
         }]

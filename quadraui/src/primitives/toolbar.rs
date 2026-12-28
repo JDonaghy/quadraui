@@ -822,8 +822,12 @@ impl ToolbarButton {
 /// `#[non_exhaustive]`: [`Self::GroupSelected`] is additive, and marking
 /// the enum non-exhaustive means the next variant doesn't force a second
 /// downstream migration — same rationale as [`ToolbarButton`]'s own doc.
+///
+/// No `Eq`: [`Self::MenuRequested`]/[`Self::OverflowRequested`]'s `rect`
+/// is an `f32` quad, the same reason [`crate::TabBarEvent`]'s own
+/// `ContextMenuRequested` drops it.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ToolbarEvent {
     /// An [`ToolbarButton::Action`] button was activated. `is_active`
@@ -856,12 +860,17 @@ pub enum ToolbarEvent {
     /// click anywhere on its pill (body or `▾` affordance), or
     /// Enter/Space while the keyboard cursor sits on it. The host opens a
     /// [`crate::ContextMenu`] built from that button's own `menu`,
-    /// anchored at its [`VisibleToolbarItem::bounds`]; a `Toolbar` owns
-    /// no menu state of its own.
-    MenuRequested { id: WidgetId },
+    /// anchored at `rect` — the clicked item's own
+    /// [`VisibleToolbarItem::bounds`], translated into the surface-
+    /// absolute space every other `*MenuRequested`/`ContextMenuRequested`
+    /// event's own `position` uses; a `Toolbar` owns no menu state of its
+    /// own.
+    MenuRequested { id: WidgetId, rect: Rect },
     /// The trailing `»` affordance a [`ToolbarOverflow::Menu`] layout
     /// paints was activated. The host opens a [`crate::ContextMenu`]
-    /// built from [`ToolbarLayout::overflowed_items`].
+    /// built from [`ToolbarLayout::overflowed_items`], anchored at
+    /// `rect` — the affordance's own painted bounds, in the same
+    /// surface-absolute space [`Self::MenuRequested`]'s `rect` uses.
     ///
     /// `id` is the affordance's own sentinel id —
     /// [`overflow_indicator_button`]'s, the one every `»` entry shares —
@@ -870,7 +879,16 @@ pub enum ToolbarEvent {
     /// [`TOOLBAR_OVERFLOW_ITEM_IDX`]). It carries one anyway so every
     /// variant of this enum names what was activated, the same way
     /// [`Self::ButtonClicked`] does.
-    OverflowRequested { id: WidgetId },
+    ///
+    /// `hidden` is [`ToolbarLayout::overflowed_ids`] — every dropped
+    /// `Action`/`Group` id, in original bar order — so a host building
+    /// the `»` menu from this event alone doesn't have to re-run the
+    /// width budget itself to find out what's missing.
+    OverflowRequested {
+        id: WidgetId,
+        rect: Rect,
+        hidden: Vec<WidgetId>,
+    },
 }
 
 /// Which button a [`ToolbarHit`] hovers or presses — the one
@@ -1358,6 +1376,31 @@ impl ToolbarLayout {
         ToolbarHit::Empty
     }
 
+    /// Bar-relative bounds of the [`ToolbarButton::MenuButton`] `id`
+    /// names, if it currently has a layout entry — looked up by
+    /// [`VisibleToolbarItem::action_id`], the same field [`Self::hit_test`]
+    /// matches a [`ToolbarHit::MenuButton`] against. Feeds
+    /// [`ToolbarEvent::MenuRequested`]'s own `rect`, once translated into
+    /// surface-absolute space.
+    pub fn menu_button_bounds(&self, id: &WidgetId) -> Option<Rect> {
+        self.visible_items
+            .iter()
+            .find(|vis| {
+                vis.kind == ToolbarItemKind::MenuButton && vis.action_id.as_ref() == Some(id)
+            })
+            .map(|vis| vis.bounds)
+    }
+
+    /// Bar-relative bounds of the trailing `»` affordance, if this
+    /// layout grew one. Feeds [`ToolbarEvent::OverflowRequested`]'s own
+    /// `rect`, once translated into surface-absolute space.
+    pub fn overflow_bounds(&self) -> Option<Rect> {
+        self.visible_items
+            .iter()
+            .find(|vis| vis.kind == ToolbarItemKind::Overflow)
+            .map(|vis| vis.bounds)
+    }
+
     /// The cross-axis extent (height for [`ToolbarOrientation::Horizontal`],
     /// width for [`ToolbarOrientation::Vertical`]) this layout's items
     /// actually occupy — the room a [`ToolbarOverflow::Wrap`] layout's
@@ -1452,6 +1495,21 @@ impl ToolbarLayout {
         self.overflow_dropped
             .iter()
             .filter_map(|(_, btn)| toolbar_button_to_menu_item(btn))
+            .collect()
+    }
+
+    /// The `id` of every top-level `Action`/`Group` [`Self::overflowed_items`]
+    /// carries, in the same original-bar order — [`ToolbarEvent::OverflowRequested`]'s
+    /// own `hidden`, so a host building the overflow menu from the click
+    /// event doesn't have to re-derive it from [`Self::overflowed_items`]
+    /// itself.
+    pub fn overflowed_ids(&self) -> Vec<WidgetId> {
+        self.overflow_dropped
+            .iter()
+            .filter_map(|(_, btn)| match btn {
+                ToolbarButton::Action { id, .. } | ToolbarButton::Group { id, .. } => Some(*id),
+                _ => None,
+            })
             .collect()
     }
 }

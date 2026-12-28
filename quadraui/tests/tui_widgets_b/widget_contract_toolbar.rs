@@ -63,6 +63,14 @@ struct ToolbarApp {
     /// for the taller strip its own shape needs.
     rect: Rect,
     applied: Vec<String>,
+    /// The `rect` the most recent `MenuRequested`/`OverflowRequested`
+    /// carried — surface-absolute, so a host can anchor a dropdown there
+    /// without re-deriving the pill's bounds itself.
+    last_anchor: Option<Rect>,
+    /// The most recent `OverflowRequested::hidden` — the dropped button
+    /// ids a host builds the `»` menu from without re-running the width
+    /// budget.
+    last_hidden: Vec<WidgetId>,
 }
 
 impl ToolbarApp {
@@ -81,6 +89,8 @@ impl ToolbarApp {
                 },
             ]),
             applied: Vec::new(),
+            last_anchor: None,
+            last_hidden: Vec::new(),
         }
     }
 }
@@ -131,11 +141,14 @@ impl AppLogic for ToolbarApp {
                     }
                 }
             }
-            ToolbarEvent::MenuRequested { id } => {
+            ToolbarEvent::MenuRequested { id, rect } => {
                 self.applied.push(format!("menu({id})"));
+                self.last_anchor = Some(rect);
             }
-            ToolbarEvent::OverflowRequested { id } => {
+            ToolbarEvent::OverflowRequested { id, rect, hidden } => {
                 self.applied.push(format!("overflow({id})"));
+                self.last_anchor = Some(rect);
+                self.last_hidden = hidden;
             }
             _ => return Reaction::Continue,
         }
@@ -195,6 +208,28 @@ fn clicking_a_menu_button_requests_its_dropdown() {
         vec!["menu(tb:sort)".to_string()],
         "{}",
         driver.screen()
+    );
+
+    // `rect` is the pill's own painted bounds in surface-absolute space
+    // (this bar's strip sits at the screen origin, so that's the same
+    // space the click landed in): it covers the clicked point and spans
+    // more than the single cell `find` returned, since the pill paints
+    // the whole bracketed label plus the trailing `▾`.
+    let anchor = driver
+        .app()
+        .last_anchor
+        .expect("MenuRequested carries its own rect");
+    assert!(
+        anchor.x <= x && x < anchor.x + anchor.width,
+        "clicked x {x} outside anchor {anchor:?}"
+    );
+    assert!(
+        anchor.y <= y && y < anchor.y + anchor.height,
+        "clicked y {y} outside anchor {anchor:?}"
+    );
+    assert!(
+        anchor.width > 1.0,
+        "the anchor should span the whole pill, not one cell: {anchor:?}"
     );
 }
 
@@ -314,6 +349,23 @@ fn a_menu_overflow_descriptor_paints_the_chevron_and_routes_its_click() {
         driver.app().applied,
         driver.screen()
     );
+    let anchor = driver
+        .app()
+        .last_anchor
+        .expect("OverflowRequested carries its own rect");
+    assert!(
+        anchor.x <= x && x < anchor.x + anchor.width,
+        "clicked x {x} outside anchor {anchor:?}"
+    );
+    assert!(
+        anchor.y <= y && y < anchor.y + anchor.height,
+        "clicked y {y} outside anchor {anchor:?}"
+    );
+    assert_eq!(
+        driver.app().last_hidden,
+        vec![WidgetId::new("tb:gamma"), WidgetId::new("tb:delta")],
+        "OverflowRequested::hidden must name every dropped button, in original bar order"
+    );
 }
 
 /// `Toolbar::with_overflow_priorities` decides *which* item the `Menu`
@@ -334,7 +386,16 @@ fn overflow_priorities_on_the_descriptor_pick_which_button_survives() {
         "the pinned trailing button survives: {}",
         driver.screen()
     );
-    assert!(driver.find("»").is_some(), "{}", driver.screen());
+    let (x, y) = driver
+        .find("»")
+        .unwrap_or_else(|| panic!("the overflow affordance paints: {}", driver.screen()));
+    driver.click(x, y);
+    assert_eq!(
+        driver.app().last_hidden,
+        vec![WidgetId::new("tb:beta"), WidgetId::new("tb:gamma")],
+        "the next-lowest-priority buttons, not the pinned trailing one, must be \
+         the ids OverflowRequested::hidden names"
+    );
 }
 
 /// `Toolbar::with_overflow(Wrap)` flows the buttons that don't fit onto

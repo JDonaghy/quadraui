@@ -76,6 +76,35 @@ def test_every_field_reaches_the_descriptor():
     assert payload["nodes"] == nodes
 
 
+
+def test_cell_padding_x_reaches_the_descriptor():
+    payload = _payload(_ui([_node("a", "a")], cell_padding_x=8))
+    assert payload["cell_padding_x"] == 8
+    assert _payload(_ui([_node("a", "a")])).get("cell_padding_x") is None
+
+
+def test_cell_padding_x_keeps_a_gap_after_a_right_aligned_column_on_a_terminal():
+    """A right-aligned `Size` cell followed by `Kind`: with no padding only
+    the column separator sits between the two texts; `cell_padding_x=1`
+    puts one cell of padding on each side of every cell, widening that
+    gap by two cells."""
+    columns = [
+        {"title": "Name", "width": {"Flex": 1.0}},
+        {"title": "Size", "width": {"Native": 6.0}, "align": "Right"},
+        {"title": "Kind", "width": {"Native": 10.0}},
+    ]
+    nodes = [{"id": "f", "cells": [_cell("file"), _cell("5"), _cell("BCSV")]}]
+
+    def gap(**kwargs):
+        app = App(40, 12, view=lambda: TreeTable(columns, nodes, id="tt", **kwargs))
+        ui = harness(app)
+        size_x = ui.locate_all("5")[0][0]
+        kind_x = ui.locate_all("BCSV")[0][0]
+        return kind_x - size_x
+
+    assert gap(cell_padding_x=1) == gap() + 2
+
+
 def test_expanding_a_lazy_node_fires_on_children_requested_and_children_render_indented():
     """Space on a selected `has_children` node with no `children` of its
     own fires `on_children_requested` exactly once; answering it by

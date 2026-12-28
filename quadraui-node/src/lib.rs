@@ -389,6 +389,32 @@ type WakeNotify = Arc<Mutex<Option<Arc<WakeNotifyFn>>>>;
 /// `Result<T, ErrorStatus>`.
 type WakeNotifyFn = ThreadsafeFunction<(), (), (), Status, false>;
 
+/// `(width, height, scale)` -- the last value [`QuiApp::driver`]'s own
+/// `Backend::viewport` returned, shared with every [`QuiAppActions`]
+/// handle [`QuiApp::actions`] has ever returned, and read back by
+/// [`QuiAppActions::viewport`]. Exists because `QuiApp::viewport`
+/// (`metrics.rs`) needs this app's own `&mut self`, which a registered
+/// handler/tick callback can't obtain mid-dispatch (the same
+/// `ReentrantCallError` story [`QuiAppActions`]'s own doc tells for
+/// `showOverlay`/`sendNotification`/...) -- `QuiAppActions::viewport`
+/// instead reads this cache, touching no borrow of `QuiApp` at all.
+///
+/// [`NodeAppLogic`] holds its own clone and keeps it current from the
+/// live `backend: &mut dyn Backend` it is handed -- at
+/// [`NodeAppLogic::setup`] (seeded with the live terminal/window size
+/// before this app ever sees an event), at the top of
+/// [`AppLogic::handle`]/[`AppLogic::tick`]/[`AppLogic::render`] (reading
+/// [`Backend::viewport`] straight), and, for a [`UiEvent::WindowResized`]
+/// specifically, from that event's own reported size rather than
+/// `Backend::viewport` -- which stays whatever the last completed render
+/// painted until the *next* one, so it would otherwise still report the
+/// pre-resize size for the very dispatch that is handling the resize.
+/// This is what keeps the cache correct through a live `startTui`/
+/// `startNative` session, where nothing ever calls [`QuiApp::resize`].
+/// [`QuiApp::resize`] itself still sets this cache explicitly too, for
+/// the headless "resize, then read before any render" case.
+type ViewportCache = Rc<Cell<(f32, f32, f32)>>;
+
 /// A single [`Backend::waker`] closure, captured once by
 /// [`NodeAppLogic::setup`] and read back exactly once by
 /// [`QuiApp::start_native`]'s `macos` arm -- see
@@ -718,6 +744,10 @@ struct NodeAppLogic {
     bottom_panel_callback: Option<NodeCallback>,
     /// Invoked with each `BottomPanelEvent` the shell's bottom panel reports.
     on_bottom_panel_event: Option<NodeCallback>,
+    /// This app's own last-known viewport size, shared with every
+    /// [`QuiAppActions`] handle [`QuiApp::actions`] has ever returned --
+    /// see [`ViewportCache`]'s own doc for who keeps it current and when.
+    viewport_cache: ViewportCache,
 }
 
 /// What a [`QuiApp`]'s driver runs: the plain app, or the same app inside
@@ -1103,6 +1133,14 @@ impl NodeAppLogic {
             style.tooltip_delay_ms,
             style.tooltip_auto_dismiss_ms,
         )
+    }
+
+    /// Refreshes [`Self::viewport_cache`] from `backend`'s own
+    /// [`Backend::viewport`] -- see [`ViewportCache`]'s own doc for the
+    /// full set of call sites this feeds.
+    fn cache_viewport_from(&self, backend: &dyn Backend) {
+        let vp = backend.viewport();
+        self.viewport_cache.set((vp.width, vp.height, vp.scale));
     }
 }
 
@@ -1677,6 +1715,34 @@ pub fn chat_apply(env: Env, chat: Unknown<'_>, event: Unknown<'_>) -> Result<Unk
     encode_via_json(env, "chatApply", &applied)
 }
 
+/// Renders `markdown` into a `StyledText` object --
+/// [`quadraui_binding_core::markdown_to_styled`]. Headings, bold/italic,
+/// inline code, bullet/numbered lists and fenced code blocks all keep their
+/// formatting; the result is exactly the shape `Chat`'s own `text` field
+/// (`quadraui-node/js/app/nodes.ts`'s `ChatModel.pushTurn`) accepts for a
+/// turn, so an app can show a markdown-formatted AI reply in a chat
+/// transcript without losing its formatting. `theme` is an optional
+/// `Theme` object (the same shape `QuiApp::theme` returns); omitted, it
+/// renders against the library's default theme. A module-level function:
+/// it needs no live [`QuiApp`].
+#[cfg_attr(test, allow(dead_code))]
+#[napi(js_name = "markdownToStyled")]
+pub fn markdown_to_styled(
+    env: Env,
+    markdown: String,
+    theme: Option<Unknown<'_>>,
+) -> Result<Unknown<'static>> {
+    let theme = theme
+        .map(|value| {
+            to_descriptor_value(value)
+                .map_err(|err| invalid_descriptor_error(format!("markdownToStyled: theme: {err}")))
+        })
+        .transpose()?;
+    let styled = quadraui_binding_core::markdown_to_styled(&markdown, theme)
+        .map_err(|err| invalid_descriptor_error(format!("markdownToStyled: {err}")))?;
+    encode_via_json(env, "markdownToStyled", &styled)
+}
+
 /// Wraps `measure`/`paint`/`onEvent`/`a11y` (plain JS functions -- see
 /// `quadraui-node/js/app/widget.ts`'s `defineWidget`) in a fresh
 /// [`NodeScriptWidget`]/[`ScriptedPrimitive`] and registers it against
@@ -1726,9 +1792,15 @@ impl AppLogic for NodeAppLogic {
     /// onto `backend` -- [`BindingHost::setup`] -- mirrors `quadraui-py`'s
     /// `PyAppLogic::setup`. Also stashes `backend`'s own [`Backend::waker`]
     /// into [`Self::captured_waker`] -- see that field's own doc for why.
+    /// Seeds [`Self::viewport_cache`] from `backend`'s own
+    /// [`Backend::viewport`] -- already the real terminal/window size for
+    /// a live `startTui`/`startNative` session by the time this runs (see
+    /// [`ViewportCache`]'s own doc) -- so a handler/tick callback
+    /// registered before the very first event sees the right size.
     fn setup(&mut self, backend: &mut dyn Backend) {
         self.host.setup(backend);
         self.captured_waker.set(Some(backend.waker()));
+        self.cache_viewport_from(backend);
     }
 
     /// With no render callback registered, [`Self::host`]'s
@@ -1739,7 +1811,10 @@ impl AppLogic for NodeAppLogic {
     /// invokes it via [`render_output_from_callback`] and resolves+paints
     /// whatever flat/tree frame it returned, skipping [`Self::host`]
     /// entirely for this frame -- mirrors `quadraui-py`'s own `render`.
+    /// Also refreshes [`Self::viewport_cache`] from `backend.viewport()`
+    /// -- see [`ViewportCache`]'s own doc.
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
+        self.cache_viewport_from(backend);
         let viewport = backend.viewport();
         self.render_in(
             backend,
@@ -1763,8 +1838,19 @@ impl AppLogic for NodeAppLogic {
     /// [`flush_deferred_actions`] right after dispatch, against this same
     /// `backend`, folding the result into the returned [`Reaction`] so a
     /// queued action that actually applied something still gets its
-    /// repaint even when the handler itself returned `Continue`.
+    /// repaint even when the handler itself returned `Continue`. Refreshes
+    /// [`Self::viewport_cache`] first -- from `event` itself for a
+    /// [`UiEvent::WindowResized`] (whose own reported size is more current
+    /// than `backend.viewport()` for this exact dispatch -- see
+    /// [`ViewportCache`]'s own doc), otherwise from `backend.viewport()`
+    /// directly -- so a handler this call invokes reads the right size.
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+        if let UiEvent::WindowResized { viewport } = &event {
+            self.viewport_cache
+                .set((viewport.width, viewport.height, viewport.scale));
+        } else {
+            self.cache_viewport_from(backend);
+        }
         let reaction = match (self.handler.as_ref(), self.env.get()) {
             (Some(handler), Some(env)) => {
                 // `InteractionEngine::handle` routes a region click or a
@@ -1798,8 +1884,10 @@ impl AppLogic for NodeAppLogic {
     /// [`Self::handle`] -- a deferred action or dialog can be queued from a
     /// tick callback too, since `QuiApp::actions()` is obtained once and
     /// shared with whatever callback the app registers, not just the event
-    /// handler.
+    /// handler. Refreshes [`Self::viewport_cache`] from `backend.viewport()`
+    /// first, same as [`Self::handle`] -- see [`ViewportCache`]'s own doc.
     fn tick(&mut self, backend: &mut dyn Backend) -> Reaction {
+        self.cache_viewport_from(backend);
         let reaction = match (self.on_tick.as_ref(), self.env.get()) {
             (Some(on_tick), Some(env)) => {
                 let render_callback_present = self.render_callback.is_some();
@@ -2583,6 +2671,19 @@ fn encode_via_json<T: Serialize>(env: Env, what: &str, value: &T) -> Result<Unkn
         .map_err(|err| invalid_descriptor_error(format!("{what}: failed to convert to JS: {err}")))
 }
 
+/// `rect`, as the flat `{x, y, width, height}` object every
+/// widget-geometry accessor in this module (`QuiApp::widget_rect`,
+/// `QuiApp::toolbar_button_rect`, and their `QuiShellApp` mirrors) hands
+/// back to JS.
+fn rect_to_json(rect: Rect) -> serde_json::Value {
+    serde_json::json!({
+        "x": rect.x as f64,
+        "y": rect.y as f64,
+        "width": rect.width as f64,
+        "height": rect.height as f64,
+    })
+}
+
 /// The camelCase JS shape `QuiApp::widget_state` encodes
 /// [`quadraui_binding_core::WidgetStateSnapshot`] into -- every other
 /// field this crate hands to JS already reaches it camelCase (`scrollPx`,
@@ -2845,16 +2946,18 @@ impl QuiShellControl {
 /// of `quadraui-py`'s own `QuiAppActions`, exposing the subset of its
 /// methods [`DeferredAction`]'s own doc names, plus
 /// `showFileOpenDialog`/`showFileSaveDialog`/`showFolderDialog`, which have
-/// no `quadraui-py` counterpart yet. A registered event handler already
+/// no `quadraui-py` counterpart yet, and `viewport` (`metrics.rs`), a read
+/// rather than a queued action. A registered event handler already
 /// holds this `QuiApp`'s one `&mut self` for the whole dispatch that
 /// invoked it, so calling, say, `app.showOverlay("toast", ...)` straight
 /// from inside it raises `ReentrantCallError` -- see
 /// `QuiApp::check_not_dispatching`. Calling the matching method here
-/// instead touches no borrow of `QuiApp` itself: each method below decodes
-/// and validates its arguments immediately (so a malformed descriptor still
-/// raises synchronously, from the handler's own call) and records the
-/// already-decoded action on a queue shared with the owning `QuiApp`,
-/// rather than applying it right away.
+/// instead touches no borrow of `QuiApp` itself: each queueing method below
+/// decodes and validates its arguments immediately (so a malformed
+/// descriptor still raises synchronously, from the handler's own call) and
+/// records the already-decoded action on a queue shared with the owning
+/// `QuiApp`, rather than applying it right away; `viewport` instead reads
+/// a cached value shared the same way, with no queue involved at all.
 ///
 /// Call `QuiApp::actions()` once up front, from top-level script code, and
 /// share the result with whatever closure is registered as the event/tick
@@ -2867,6 +2970,9 @@ pub struct QuiAppActions {
     /// `showFileOpenDialog`/`showFileSaveDialog`/`showFolderDialog`
     /// (`platform.rs`).
     dialogs: Rc<RefCell<VecDeque<DeferredDialog>>>,
+    /// Shares [`QuiApp::viewport_cache`] -- see [`ViewportCache`]'s own
+    /// doc and [`QuiAppActions::viewport`] (`metrics.rs`).
+    viewport_cache: ViewportCache,
 }
 
 #[napi]
@@ -3473,6 +3579,10 @@ impl QuiApp {
 
     fn with_host(width: u16, height: u16, host: AppHost) -> Result<Self> {
         let (width, height) = checked_dimensions(width, height)?;
+        // `TuiDriver::new` calls `app.setup()` (then an initial `render()`)
+        // against this `width`x`height` backend before returning, so
+        // `NodeAppLogic::viewport_cache` is already seeded correctly --
+        // see `NodeAppLogic::setup`'s own doc.
         let driver = TuiDriver::new(host, width, height);
         let current_waker = Arc::new(Mutex::new(driver.backend().waker()));
         Ok(QuiApp {
@@ -3524,6 +3634,19 @@ impl QuiApp {
         self.check_not_live()?;
         self.guarded(env, |app| {
             app.driver.resize(width, height);
+            // `TuiDriver::resize` deliberately leaves `Backend::viewport`
+            // itself stale until the next render (see that method's own
+            // doc) -- read back `width`/`height` directly rather than
+            // `app.driver.backend().viewport()`, which would still report
+            // the pre-resize size here. Sets `NodeAppLogic::viewport_cache`
+            // directly (not through `AppLogic::handle`/`tick`/`render`, none
+            // of which run here) -- the "resize, then read before any
+            // render" case [`ViewportCache`]'s own doc names.
+            let logic = app.driver.app_mut().logic_mut();
+            let (_, _, scale) = logic.viewport_cache.get();
+            logic
+                .viewport_cache
+                .set((width as f32, height as f32, scale));
             Ok(())
         })
     }
@@ -3743,6 +3866,7 @@ impl QuiApp {
         Ok(QuiAppActions {
             queue: Rc::clone(&self.driver.app().logic().deferred_actions),
             dialogs: Rc::clone(&self.driver.app().logic().deferred_dialogs),
+            viewport_cache: Rc::clone(&self.driver.app().logic().viewport_cache),
         })
     }
 
@@ -3781,6 +3905,56 @@ impl QuiApp {
         let snapshot = widget_state_snapshot(&self.driver.app().logic().engine, WidgetId::new(id))
             .map(WidgetStateJs::from);
         encode_via_json(env, "widgetState", &snapshot)
+    }
+
+    /// The absolute rect `id` painted this frame, as `{x, y, width,
+    /// height}` in cell units -- the real target a click must land inside
+    /// to reach it, read from the engine's own painted-layout record
+    /// ([`quadraui::primitive::PaintedWidgets::painted_layout`]) rather
+    /// than re-derived from the text it renders (which can repeat
+    /// elsewhere on screen, e.g. a heading above a same-named button).
+    /// `null` when no widget painted `id` this frame -- hidden, never
+    /// rendered, or carrying no `id` at all (an anonymous widget is never
+    /// recorded, so it has no rect to report here regardless).
+    #[napi(js_name = "widgetRect")]
+    pub fn widget_rect(&self, id: String) -> Option<serde_json::Value> {
+        let target = WidgetId::new(id);
+        let rect = quadraui::primitive::with_painted_widgets(|painted| {
+            painted.painted_layout(&target).map(|(rect, _)| rect)
+        })?;
+        Some(rect_to_json(rect))
+    }
+
+    /// The absolute rect of one [`quadraui::Toolbar`] button this frame, as
+    /// `{x, y, width, height}` in cell units: top-level item `item` of
+    /// `bar`'s own `buttons`, or (`child` given) that item's `Group` child
+    /// `child`. Resolves through the same painted-layout record
+    /// [`Self::widget_rect`] does, via
+    /// [`quadraui::primitives::toolbar::ToolbarSubPart::sub_target`] --
+    /// a toolbar button has no `id` of its own in the paint record (only
+    /// the bar itself does), so this is the one case `widgetRect` can't
+    /// cover. `null` when `bar` didn't paint this frame, or the named item/
+    /// child is not currently on screen (clipped by overflow, a group with
+    /// fewer children than `child` names).
+    #[napi(js_name = "toolbarButtonRect")]
+    pub fn toolbar_button_rect(
+        &self,
+        bar: String,
+        item: u32,
+        child: Option<u32>,
+    ) -> Option<serde_json::Value> {
+        let bar_id = WidgetId::new(bar);
+        let part = match child {
+            Some(child) => quadraui::primitives::toolbar::ToolbarSubPart::GroupChild {
+                item: item as usize,
+                child: child as usize,
+            },
+            None => quadraui::primitives::toolbar::ToolbarSubPart::Button(item as usize),
+        };
+        let rect = quadraui::primitive::with_painted_widgets(|painted| {
+            painted.painted_sub_rect(&bar_id, part.sub_target())
+        })?;
+        Some(rect_to_json(rect))
     }
 
     /// Queues a [`UiEvent`] decoded from a JS object, drained one per
@@ -5008,6 +5182,38 @@ impl QuiShellApp {
                 tab_idx as usize,
             )
             .map(|(x, y)| (x as f64, y as f64))
+    }
+
+    /// Mirrors [`QuiApp::widget_rect`] -- see that method's own doc.
+    #[napi(js_name = "widgetRect")]
+    pub fn widget_rect(&self, id: String) -> Option<serde_json::Value> {
+        let target = WidgetId::new(id);
+        let rect = quadraui::primitive::with_painted_widgets(|painted| {
+            painted.painted_layout(&target).map(|(rect, _)| rect)
+        })?;
+        Some(rect_to_json(rect))
+    }
+
+    /// Mirrors [`QuiApp::toolbar_button_rect`] -- see that method's own doc.
+    #[napi(js_name = "toolbarButtonRect")]
+    pub fn toolbar_button_rect(
+        &self,
+        bar: String,
+        item: u32,
+        child: Option<u32>,
+    ) -> Option<serde_json::Value> {
+        let bar_id = WidgetId::new(bar);
+        let part = match child {
+            Some(child) => quadraui::primitives::toolbar::ToolbarSubPart::GroupChild {
+                item: item as usize,
+                child: child as usize,
+            },
+            None => quadraui::primitives::toolbar::ToolbarSubPart::Button(item as usize),
+        };
+        let rect = quadraui::primitive::with_painted_widgets(|painted| {
+            painted.painted_sub_rect(&bar_id, part.sub_target())
+        })?;
+        Some(rect_to_json(rect))
     }
 }
 

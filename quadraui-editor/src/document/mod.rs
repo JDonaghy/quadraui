@@ -12,6 +12,7 @@ pub mod marks;
 mod undo;
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 
 pub use buffer::RopeBuffer;
@@ -39,20 +40,21 @@ use quadraui_syntax::Syntax;
 ///
 /// Also carries [`Document::cursor_state`] as it stood when the snapshot
 /// was taken, so undo/redo hands back the selections that went with the
-/// restored text. It plays no part in equality: a group that only moved
-/// the cursor changed nothing worth an undo step.
+/// restored text.
+///
+/// Whether a group built around a `Snapshot` is worth an undo step is
+/// tracked separately, by [`Document::group_dirty`] — not by comparing a
+/// `Snapshot` against another one. Content equality on a whole document
+/// (`RopeBuffer`'s `ropey::Rope` included) is O(document size); doing that
+/// on every key, even a pure cursor motion that opens and closes an empty
+/// group, is the cost [`Document::commit_group`] used to pay per key
+/// regardless of document size.
 #[derive(Debug, Clone)]
 struct Snapshot {
     buffer: RopeBuffer,
     endings: LineEndings,
     marks: MarkSet,
     cursors: Option<CursorState>,
-}
-
-impl PartialEq for Snapshot {
-    fn eq(&self, other: &Self) -> bool {
-        self.buffer == other.buffer && self.endings == other.endings && self.marks == other.marks
-    }
 }
 
 /// One view's selections, tagged with that view's owner id (the same id
@@ -103,6 +105,20 @@ pub struct Document {
     /// other owner's own edit starts accumulating — see
     /// [`Self::close_foreign_group`].
     group_start: Option<(Option<u64>, Snapshot)>,
+    /// Whether anything worth an undo step has happened since
+    /// [`Self::group_start`] was taken — set by [`Self::apply`] on every
+    /// edit it successfully applies, and by [`Self::convert_line_endings`]/
+    /// [`Self::insert_mark`]/[`Self::remove_mark`] when they actually
+    /// change something while a group is open. [`Self::commit_group`]
+    /// reads this instead of comparing the before/after [`Snapshot`]s by
+    /// content, which is what let a key that makes no edit at all (a pure
+    /// motion, wrapped in its own group by `crate::view::Editor::
+    /// drive_keymap` just like any other key) walk the whole buffer twice
+    /// to learn what this flag already knows for free. Reset to `false`
+    /// whenever a fresh group opens ([`Self::group_start`] goes from
+    /// `None` to `Some`), so it never carries a stale `true` from the
+    /// group before into the one now starting.
+    group_dirty: bool,
     /// Whoever `crate::view::Editor` is driving right now, named through
     /// [`Self::set_edit_owner`] right before it calls into a view's
     /// keymap or runs an edit on that view's behalf. Read (never written
@@ -144,6 +160,59 @@ pub struct Document {
     /// here on and replaced by the restored snapshot's own on undo/redo.
     /// `None` for an edit no view made.
     cursor_state: Option<CursorState>,
+    /// [`Self::max_line_chars`]'s cache — `None` whenever it needs
+    /// recomputing. Cell'd rather than plain, so a render path reading
+    /// this every frame through a `&Document` (not `&mut`) still only
+    /// pays the O(line count) scan once per edit, not once per frame.
+    max_line_chars: Cell<Option<usize>>,
+    /// Bumped by one every time the buffer's content actually changes:
+    /// a successful [`Self::apply`], and a [`Self::restore`] that lands
+    /// [`Self::undo`]/[`Self::redo`]/`undo_tree_jump_to` on a different
+    /// state. A caller that needs to know "did this document's content
+    /// change" without walking the buffer — [`Self::pending_edits`] alone
+    /// can't answer that for undo/redo, which restore a whole snapshot
+    /// rather than replaying edits — compares this before and after
+    /// instead of diffing [`Self::text`] by content. See [`Self::revision`].
+    revision: u64,
+    /// What the edit that produced the current [`Self::revision`] touched
+    /// — see [`LineEdit`]. Always set alongside `revision`, so a reader
+    /// that compares `revision` before and after a call and finds it
+    /// bumped by exactly one can trust this describes that one change.
+    last_line_edit: Cell<LineEdit>,
+}
+
+/// What the most recent edit changed about the buffer's line layout —
+/// read by `crate::view::wrap`'s row-plan cache to decide whether it can
+/// patch just the touched line in place instead of rebuilding its whole
+/// plan from scratch. Irrelevant, and never consulted, when more than one
+/// [`Document::revision`] has passed since a cache last read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LineEdit {
+    /// No edit has landed on this document yet.
+    #[default]
+    None,
+    /// Touched only `line`'s own content; no line was added or removed
+    /// anywhere in the buffer.
+    Single { line: usize },
+    /// Anything else: an edit that added or removed a line (an inserted
+    /// `\n`, a delete spanning more than one line), or a whole-snapshot
+    /// swap ([`Document::undo`]/[`Document::redo`]/
+    /// [`Document::undo_tree_jump_to`]) that replays no [`Edit`] at all.
+    Bulk,
+}
+
+impl LineEdit {
+    /// Classifies `edit`, already normalised by [`Document::apply`] (so
+    /// its inserted text's line breaks are all plain `\n`).
+    fn for_edit(edit: &Edit) -> Self {
+        match edit {
+            Edit::Insert { pos, text } if !text.contains('\n') => Self::Single { line: pos.line },
+            Edit::Delete { range } if range.start.line == range.end.line => Self::Single {
+                line: range.start.line,
+            },
+            _ => Self::Bulk,
+        }
+    }
 }
 
 /// [`Document::pending_edits`]'s cap, applied only to a document with no
@@ -203,10 +272,14 @@ impl Document {
             syntax: None,
             group_depth: HashMap::new(),
             group_start: None,
+            group_dirty: false,
             current_owner: None,
             pending_edits: Vec::new(),
             has_editor: false,
             cursor_state: None,
+            max_line_chars: Cell::new(None),
+            revision: 0,
+            last_line_edit: Cell::new(LineEdit::None),
         }
     }
 
@@ -290,9 +363,16 @@ impl Document {
         &self.marks
     }
 
-    /// Adds a mark over `range`, optionally painted with `hl_group`.
+    /// Adds a mark over `range`, optionally painted with `hl_group`. Always
+    /// a real change, so flags [`Self::group_dirty`] while a group is open
+    /// — see [`Self::remove_mark`] for why only "while a group is open"
+    /// matters.
     pub fn insert_mark(&mut self, range: Range, hl_group: Option<String>) -> MarkId {
-        self.marks.insert(range, hl_group)
+        let id = self.marks.insert(range, hl_group);
+        if self.group_start.is_some() {
+            self.group_dirty = true;
+        }
+        id
     }
 
     pub fn mark(&self, id: MarkId) -> Option<&Mark> {
@@ -302,9 +382,18 @@ impl Document {
     /// Removes a mark directly. Like any other change made outside
     /// [`Self::apply`]/[`Self::begin_undo_group`], this is not itself an
     /// undo step: it simply becomes part of whatever snapshot the next
-    /// commit (or undo/redo jump) captures or restores.
+    /// commit (or undo/redo jump) captures or restores. If a group
+    /// happens to be open right now, the removal flags
+    /// [`Self::group_dirty`] so that group's eventual commit records it;
+    /// with none open, there is nothing to flag — the removal just
+    /// becomes part of the baseline the next group's own snapshot starts
+    /// from, exactly as it did before this flag existed.
     pub fn remove_mark(&mut self, id: MarkId) -> Option<Mark> {
-        self.marks.remove(id)
+        let removed = self.marks.remove(id);
+        if removed.is_some() && self.group_start.is_some() {
+            self.group_dirty = true;
+        }
+        removed
     }
 
     /// Number of lines in the buffer. Always `>= 1`.
@@ -318,11 +407,48 @@ impl Document {
         self.buffer.line(index)
     }
 
+    /// The longest line's `char` count — e.g. a host's "how far right can
+    /// this view scroll with wrap off" bound. Cached: a single-line edit
+    /// ([`Self::apply`] with [`LineEdit::Single`]) keeps the cache
+    /// current in O(1) instead of invalidating it, so repeatedly typing
+    /// into a document never pays an O(line count) rescan; only a
+    /// shrinking edit on what was the longest line, or anything that
+    /// adds/removes a line or swaps the whole buffer ([`Self::undo`]/
+    /// [`Self::redo`]/[`Self::undo_tree_jump_to`]), forces the next call
+    /// here to walk every line once more.
+    pub fn max_line_chars(&self) -> usize {
+        if let Some(cached) = self.max_line_chars.get() {
+            return cached;
+        }
+        let max = (0..self.buffer.line_count())
+            .map(|line| self.buffer.line_len(line))
+            .max()
+            .unwrap_or(0);
+        self.max_line_chars.set(Some(max));
+        max
+    }
+
     /// The document's full text, every line break normalised to `"\n"`.
     /// See [`Self::to_text_with_endings`]/[`Self::to_bytes`] for the text
     /// as the file holds it.
     pub fn text(&self) -> String {
         self.buffer.text()
+    }
+
+    /// Bumped by one every time this document's content actually
+    /// changes — see the field's own doc. A caller that just wants to
+    /// know whether anything changed across a call compares this before
+    /// and after, in O(1), instead of comparing [`Self::text`] by
+    /// content.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// What the edit that produced the current [`Self::revision`]
+    /// touched — crate-internal, for `crate::view::wrap`'s row-plan
+    /// cache; see [`LineEdit`].
+    pub(crate) fn last_line_edit(&self) -> LineEdit {
+        self.last_line_edit.get()
     }
 
     /// The document's full text with every line's own terminator restored
@@ -381,14 +507,23 @@ impl Document {
     /// Converts every line's terminator (and the default for new ones) to
     /// `ending`. One undo step of its own outside a
     /// [`Self::begin_undo_group`], part of the open group inside one; a
-    /// no-op conversion records nothing.
+    /// no-op conversion records nothing. [`LineEndings`] is run-length
+    /// encoded, so comparing it before/after here to tell whether anything
+    /// actually changed costs O(runs), not O(lines) — cheap enough to keep
+    /// doing directly, unlike the whole-buffer compare [`Self::group_dirty`]
+    /// replaces for [`Self::apply`]'s own, much hotter, path.
     pub fn convert_line_endings(&mut self, ending: LineEnding) {
         let owner = self.current_owner;
         self.close_foreign_group(owner);
         if self.group_start.is_none() {
             self.group_start = Some((owner, self.snapshot()));
+            self.group_dirty = false;
         }
+        let before = self.endings.clone();
         self.endings.convert_to(ending);
+        if self.endings != before {
+            self.group_dirty = true;
+        }
         if self.depth_for(owner) == 0 {
             self.commit_group();
         }
@@ -402,12 +537,33 @@ impl Document {
     }
 
     /// Attaches `syntax`, parsing the document's current text into it
-    /// immediately so it reflects this document from the start.
+    /// immediately so it reflects this document from the start — unless
+    /// the document is already past [`Self::SYNTAX_MAX_BYTES`], in which
+    /// case `syntax` is dropped unattached and the document stays plain
+    /// text: a first `tree-sitter` parse of a multi-hundred-megabyte file
+    /// would itself cost seconds, before a single highlight has painted.
+    /// [`Self::syntax`] reports `None` either way, so a caller can't tell
+    /// the two apart — which is exactly the "no highlighter" case every
+    /// caller already has to handle (an unrecognised language, the
+    /// `syntax` feature compiled out).
     #[cfg(feature = "syntax")]
     pub fn attach_syntax(&mut self, mut syntax: Syntax) {
+        if self.buffer.text().len() > Self::SYNTAX_MAX_BYTES {
+            return;
+        }
         syntax.reparse(&self.buffer.text());
         self.syntax = Some(syntax);
     }
+
+    /// Byte size above which [`Self::attach_syntax`] leaves a document as
+    /// plain text rather than running a first full `tree-sitter` parse —
+    /// comfortably above a 100k-line source file (a few megabytes for most
+    /// languages), so the common "huge but still a real source file" case
+    /// still highlights; well below a log dump or data export, where a
+    /// first parse's latency would otherwise show up as the editor
+    /// appearing to hang on open.
+    #[cfg(feature = "syntax")]
+    const SYNTAX_MAX_BYTES: usize = 32 * 1024 * 1024;
 
     #[cfg(feature = "syntax")]
     pub fn syntax(&self) -> Option<&Syntax> {
@@ -433,9 +589,16 @@ impl Document {
         self.endings = snapshot.endings;
         self.marks = snapshot.marks;
         self.cursor_state = snapshot.cursors;
+        self.max_line_chars.set(None);
+        self.revision += 1;
+        self.last_line_edit.set(LineEdit::Bulk);
         #[cfg(feature = "syntax")]
         if let Some(syntax) = &mut self.syntax {
-            syntax.reparse(&self.buffer.text());
+            // `reparse_incremental_owned` takes `buffer.text()`'s own
+            // `String` by value instead of a borrow, so the restored text
+            // is moved straight into `Syntax`'s own copy with no second
+            // copy on top of the one `TextBuffer::text()` already makes.
+            syntax.reparse_incremental_owned(self.buffer.text());
         }
     }
 
@@ -469,6 +632,15 @@ impl Document {
             }
             other => (other, Vec::new()),
         };
+        // Classified, and — for a `Single` edit — this line's own
+        // pre-edit length read, before the buffer underneath it changes,
+        // so `Self::max_line_chars` can be kept up to date in O(1) below
+        // instead of forcing the next read to rescan every line.
+        let line_edit = LineEdit::for_edit(&edit);
+        let pre_edit_single_line_len = match line_edit {
+            LineEdit::Single { line } => Some(self.buffer.line_len(line)),
+            _ => None,
+        };
         let owner = self.current_owner;
         self.close_foreign_group(owner);
         // Only commit this snapshot into `group_start` once the edit it
@@ -480,6 +652,7 @@ impl Document {
         let opened_implicit_group = self.group_start.is_none();
         if opened_implicit_group {
             self.group_start = Some((owner, self.snapshot()));
+            self.group_dirty = false;
         }
         if let Err(err) = self.buffer.apply(edit.clone()) {
             if opened_implicit_group {
@@ -487,6 +660,36 @@ impl Document {
             }
             return Err(err);
         }
+        // An edit just landed on the buffer: whatever group is open around
+        // it is worth an undo step. `commit_group` reads this flag instead
+        // of comparing the group's before/after `Snapshot`s, which would
+        // otherwise walk the whole buffer on every single key.
+        self.group_dirty = true;
+        // The edit may have changed which line is longest. A `Single`
+        // edit only ever touches one line's length, so `max_line_chars`
+        // is kept current in O(1) rather than invalidated wholesale: a
+        // line that grew past the cached max raises it directly; one
+        // that was at the max and may have shrunk below it is the only
+        // case this can't resolve without rescanning, since another line
+        // could now be the true max — that one case invalidates, same as
+        // every `Bulk` edit (added/removed a line, or a whole-snapshot
+        // undo/redo/jump swap) still does unconditionally.
+        match line_edit {
+            LineEdit::Single { line } => {
+                if let Some(cached) = self.max_line_chars.get() {
+                    let new_len = self.buffer.line_len(line);
+                    let old_len = pre_edit_single_line_len.unwrap_or(new_len);
+                    if new_len > cached {
+                        self.max_line_chars.set(Some(new_len));
+                    } else if old_len >= cached {
+                        self.max_line_chars.set(None);
+                    }
+                }
+            }
+            _ => self.max_line_chars.set(None),
+        }
+        self.revision += 1;
+        self.last_line_edit.set(line_edit);
         self.endings.apply_edit(&edit, &inserted_endings);
         self.marks.notify_edit(&edit);
         #[cfg(feature = "syntax")]
@@ -550,6 +753,7 @@ impl Document {
         self.close_foreign_group(owner);
         if self.depth_for(owner) == 0 && self.group_start.is_none() {
             self.group_start = Some((owner, self.snapshot()));
+            self.group_dirty = false;
         }
         *self.group_depth.entry(owner).or_insert(0) += 1;
     }
@@ -569,12 +773,18 @@ impl Document {
         }
     }
 
+    /// Commits the currently open group, if [`Self::group_dirty`] says it
+    /// actually changed anything — an O(1) check, replacing a before/after
+    /// [`Snapshot`] content comparison that used to cost O(document size)
+    /// on every single call, including the common case of a key that opens
+    /// and closes an empty group around a pure cursor motion.
     fn commit_group(&mut self) {
         let Some((_, before)) = self.group_start.take() else {
             return;
         };
-        let after = self.snapshot();
-        if before != after {
+        let dirty = std::mem::take(&mut self.group_dirty);
+        if dirty {
+            let after = self.snapshot();
             self.undo.commit(before, after);
         }
     }
@@ -625,11 +835,7 @@ impl Document {
     /// `undo` still refuses until the group closes; for a *different*
     /// owner, it force-commits the group and succeeds right away.
     pub fn can_undo(&self) -> bool {
-        self.undo.can_undo()
-            || self
-                .group_start
-                .as_ref()
-                .is_some_and(|(_, before)| *before != self.snapshot())
+        self.undo.can_undo() || (self.group_start.is_some() && self.group_dirty)
     }
 
     /// [`Self::can_undo`]'s counterpart. Unlike it, this can go stale
@@ -731,6 +937,56 @@ mod tests {
     }
 
     #[test]
+    fn revision_bumps_on_every_content_change_including_undo_and_redo() {
+        let mut doc = Document::from_text("hello", UndoKind::Linear);
+        let after_load = doc.revision();
+        doc.apply(Edit::insert(pos(0, 5), " world")).unwrap();
+        let after_apply = doc.revision();
+        assert_ne!(
+            after_apply, after_load,
+            "a successful apply bumps the revision"
+        );
+        assert!(doc.undo());
+        let after_undo = doc.revision();
+        assert_ne!(
+            after_undo, after_apply,
+            "undo restores a different snapshot, not a replayed edit, but still bumps the revision"
+        );
+        assert!(doc.redo());
+        let after_redo = doc.revision();
+        assert_ne!(
+            after_redo, after_undo,
+            "redo restores a different snapshot too"
+        );
+    }
+
+    #[test]
+    fn last_line_edit_classifies_what_each_kind_of_edit_touched() {
+        let mut doc = Document::from_text("one\ntwo\nthree", UndoKind::Linear);
+        assert_eq!(doc.last_line_edit(), LineEdit::None);
+
+        doc.apply(Edit::insert(pos(1, 3), "!")).unwrap();
+        assert_eq!(doc.last_line_edit(), LineEdit::Single { line: 1 });
+
+        doc.apply(Edit::delete(range((1, 0), (1, 1)))).unwrap();
+        assert_eq!(doc.last_line_edit(), LineEdit::Single { line: 1 });
+
+        // An inserted newline adds a line -- not a single-line touch.
+        doc.apply(Edit::insert(pos(0, 3), "\nnew")).unwrap();
+        assert_eq!(doc.last_line_edit(), LineEdit::Bulk);
+
+        // A delete spanning more than one line removes one -- also not
+        // single-line, even though it's one `Edit`.
+        doc.apply(Edit::insert(pos(0, 0), "x\ny\n")).unwrap();
+        doc.apply(Edit::delete(range((0, 0), (1, 1)))).unwrap();
+        assert_eq!(doc.last_line_edit(), LineEdit::Bulk);
+
+        // Undo/redo restore a whole snapshot, not a replayed `Edit`.
+        assert!(doc.undo());
+        assert_eq!(doc.last_line_edit(), LineEdit::Bulk);
+    }
+
+    #[test]
     fn apply_and_undo_round_trips_on_tree_backend() {
         let mut doc = Document::from_text("hello", UndoKind::Tree);
         doc.apply(Edit::insert(pos(0, 5), " world")).unwrap();
@@ -794,13 +1050,31 @@ mod tests {
     }
 
     #[test]
-    fn a_no_op_group_records_no_undo_step() {
+    fn a_group_whose_edits_cancel_out_still_commits_a_step() {
+        // `commit_group` now commits on whether an edit was *applied*, not
+        // on comparing the group's before/after content: catching this
+        // exact cancellation would mean comparing the whole buffer on
+        // every group, including the empty ones a pure motion opens and
+        // closes on every key. A group that calls `apply` at all is
+        // committed, even when, as here, its net effect on the text is
+        // nothing.
         let mut doc = Document::from_text("abc", UndoKind::Linear);
         doc.begin_undo_group();
         doc.apply(Edit::insert(pos(0, 0), "x")).unwrap();
         doc.apply(Edit::delete(range((0, 0), (0, 1)))).unwrap();
         doc.end_undo_group();
         assert_eq!(doc.text(), "abc");
+        assert!(doc.can_undo());
+    }
+
+    #[test]
+    fn a_group_with_no_apply_call_records_no_undo_step() {
+        // The common case `a_group_whose_edits_cancel_out_still_commits_a_step`
+        // is the exception to: a group opened and closed around a pure
+        // motion, with no `apply` call at all, still commits nothing.
+        let mut doc = Document::from_text("abc", UndoKind::Linear);
+        doc.begin_undo_group();
+        doc.end_undo_group();
         assert!(!doc.can_undo());
     }
 
@@ -867,6 +1141,47 @@ mod tests {
         );
         assert!(doc.redo());
         assert_eq!(doc.to_text_with_endings(), "a\r\nX\r\nb\r\nc");
+    }
+
+    #[test]
+    fn max_line_chars_invalidates_on_edit_and_on_undo() {
+        let mut doc = Document::from_text("short\nlongest line", UndoKind::Linear);
+        assert_eq!(doc.max_line_chars(), 12);
+        doc.apply(Edit::insert(pos(0, 5), " now even longer"))
+            .unwrap();
+        assert_eq!(doc.max_line_chars(), 21, "the cache must not go stale");
+        assert!(doc.undo());
+        assert_eq!(
+            doc.max_line_chars(),
+            12,
+            "undo must invalidate the cache too, not just a fresh apply"
+        );
+    }
+
+    #[test]
+    fn max_line_chars_stays_correct_through_single_line_edits_that_grow_or_shrink_it() {
+        let mut doc = Document::from_text("short\nlongest line\nmid", UndoKind::Linear);
+        assert_eq!(doc.max_line_chars(), 12); // "longest line"
+
+        // Growing a line that isn't the longest leaves the max untouched.
+        doc.apply(Edit::insert(pos(0, 5), "er")).unwrap(); // "shorter"
+        assert_eq!(doc.max_line_chars(), 12);
+
+        // Growing the already-longest line raises the cached max in place.
+        doc.apply(Edit::insert(pos(1, 12), "!!")).unwrap(); // "longest line!!"
+        assert_eq!(doc.max_line_chars(), 14);
+
+        // Shrinking a line that was never the max leaves it unaffected.
+        doc.apply(Edit::delete(Range::new(pos(2, 0), pos(2, 3))))
+            .unwrap(); // "mid" -> ""
+        assert_eq!(doc.max_line_chars(), 14);
+
+        // Shrinking the line that *was* the max forces the next read to
+        // find the new true max, rather than serving the stale value or
+        // the shrunk line's own new (smaller) length.
+        doc.apply(Edit::delete(Range::new(pos(1, 0), pos(1, 14))))
+            .unwrap(); // "longest line!!" -> ""
+        assert_eq!(doc.max_line_chars(), 7); // "shorter"
     }
 
     /// A failed `apply` must leave `group_start` exactly as it found it: if
@@ -1388,6 +1703,48 @@ mod tests {
             assert!(doc.undo());
             assert_eq!(doc.syntax().unwrap().text(), Some(doc.text().as_str()));
             assert_eq!(doc.text(), "fn main() {}");
+        }
+
+        #[test]
+        fn undo_redo_round_trip_keeps_the_syntax_tree_in_sync() {
+            let mut doc = Document::from_text("fn main() {}", UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+            doc.apply(Edit::insert(pos(0, 0), "struct Foo;\n")).unwrap();
+            let after_insert = doc.syntax().unwrap().extract_highlights(&doc.text());
+
+            assert!(doc.undo());
+            assert_eq!(doc.syntax().unwrap().text(), Some(doc.text().as_str()));
+            assert_eq!(doc.text(), "fn main() {}");
+
+            assert!(doc.redo());
+            assert_eq!(doc.syntax().unwrap().text(), Some(doc.text().as_str()));
+            assert_eq!(doc.text(), "struct Foo;\nfn main() {}");
+            assert_eq!(
+                doc.syntax().unwrap().extract_highlights(&doc.text()),
+                after_insert,
+                "redo must restore the same highlight set the original edit produced"
+            );
+        }
+
+        #[test]
+        fn attach_syntax_skips_a_document_past_the_size_limit() {
+            // One line long enough on its own to push the document's text
+            // past `Document::SYNTAX_MAX_BYTES`, so `attach_syntax` leaves
+            // it as plain text rather than running a first full parse.
+            let huge = "x".repeat(Document::SYNTAX_MAX_BYTES + 1);
+            let mut doc = Document::from_text(&huge, UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+            assert!(
+                doc.syntax().is_none(),
+                "a document past the size limit must not get an attached Syntax"
+            );
+        }
+
+        #[test]
+        fn attach_syntax_parses_a_document_under_the_size_limit() {
+            let mut doc = Document::from_text("fn main() {}", UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+            assert!(doc.syntax().is_some());
         }
     }
 }

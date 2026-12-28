@@ -4592,6 +4592,141 @@ fn shell_menu_activity_bar_click_still_switches_panel_when_no_modal_open() {
     );
 }
 
+/// The divider's own absolute center this frame, found from the shell's
+/// painted record rather than any guessed/hardcoded screen coordinate —
+/// mirrors `widget_contract_shell_view.rs`'s `region_center` helper.
+fn shell_divider_center() -> (f32, f32) {
+    quadraui::primitive::painted_sub_center(
+        &quadraui::WidgetId::new("app-shell"),
+        quadraui::ShellRegion::Divider.sub_target(),
+    )
+    .expect("the sidebar/main-content divider should be painted")
+}
+
+/// Clicking a "View" dropdown item exactly on the sidebar/main-content
+/// divider's own column must still activate it — the regression this
+/// issue is about. Before the fix (or for a region the fix missed) this
+/// click is silently swallowed by `ShellView`'s divider drag-start and
+/// the app never sees it; the item stays open and nothing is reported.
+#[test]
+fn shell_menu_dropdown_item_over_divider_activates() {
+    let mut driver = driver_with_shell(ShellMenuDemo::new(), ShellMenuDemo::config(), 100, 30);
+
+    let (view_x, view_y) = driver
+        .find("View")
+        .unwrap_or_else(|| panic!("View menu label should be painted:\n{}", driver.screen()));
+    driver.click(view_x, view_y);
+    assert!(
+        driver.screen_contains("Toggle Sidebar"),
+        "clicking View should open its dropdown:\n{}",
+        driver.screen()
+    );
+
+    let item = driver.find_bounds("Toggle Sidebar").unwrap_or_else(|| {
+        panic!("Toggle Sidebar item should be painted after opening the dropdown")
+    });
+    let (divider_x, _) = shell_divider_center();
+    assert!(
+        divider_x >= item.x && divider_x < item.x + item.width,
+        "test setup bug: the dropdown item must span the divider's own \
+         column (x={divider_x}) to reproduce the regression, but the item \
+         painted at x={}..{}:\n{}",
+        item.x,
+        item.x + item.width,
+        driver.screen()
+    );
+
+    // Click at the divider's own column, on the item's painted row —
+    // already confirmed above to land inside the open dropdown.
+    driver.click(divider_x, item.y + item.height / 2.0);
+    assert!(
+        driver.screen_contains("activated: toggle-sidebar"),
+        "clicking the dropdown item over the divider should activate it \
+         (routed to the app, not claimed by the divider's drag-start):\n{}",
+        driver.screen()
+    );
+    assert!(
+        !driver.screen_contains("Toggle Sidebar"),
+        "the dropdown should have closed after activation:\n{}",
+        driver.screen()
+    );
+    assert!(
+        !driver.screen_contains("Sidebar resized"),
+        "the click must activate the item, not start a divider drag:\n{}",
+        driver.screen()
+    );
+}
+
+/// The same regression, with a painted context menu instead of an
+/// `AppMenu` dropdown: right-clicking opens a one-item context menu
+/// anchored left of the divider, wide enough to span it. Clicking the
+/// item at the divider's own column must activate it, not start a
+/// divider drag.
+#[test]
+fn shell_menu_context_menu_item_over_divider_activates() {
+    let mut driver = driver_with_shell(ShellMenuDemo::new(), ShellMenuDemo::config(), 100, 30);
+
+    let (divider_x, divider_y) = shell_divider_center();
+    // Anchor well left of the divider, inside the sidebar, so the
+    // context menu's own width (driven by its item label) carries its
+    // right edge past the divider's column.
+    driver.right_click(divider_x - 10.0, divider_y);
+    assert!(
+        driver.screen_contains("Context Item Over Divider"),
+        "right-clicking should open the context menu:\n{}",
+        driver.screen()
+    );
+
+    let item = driver
+        .find_bounds("Context Item Over Divider")
+        .unwrap_or_else(|| panic!("context menu item should be painted"));
+    assert!(
+        divider_x >= item.x && divider_x < item.x + item.width,
+        "test setup bug: the context menu item must span the divider's own \
+         column (x={divider_x}), but it painted at x={}..{}:\n{}",
+        item.x,
+        item.x + item.width,
+        driver.screen()
+    );
+
+    driver.click(divider_x, item.y + item.height / 2.0);
+    assert!(
+        driver.screen_contains("activated: ctx-item"),
+        "clicking the context menu item over the divider should activate \
+         it (routed to the app, not claimed by the divider's drag-start):\n{}",
+        driver.screen()
+    );
+    assert!(
+        !driver.screen_contains("Context Item Over Divider"),
+        "the context menu should have closed after activation:\n{}",
+        driver.screen()
+    );
+    assert!(
+        !driver.screen_contains("Sidebar resized"),
+        "the click must activate the item, not start a divider drag:\n{}",
+        driver.screen()
+    );
+}
+
+/// With no overlay open at all, a press-drag-release on the divider must
+/// still resize the sidebar — the fix must only skip the divider's own
+/// hit test while something is actually painted over it, not turn off
+/// dragging unconditionally.
+#[test]
+fn shell_menu_divider_still_drags_with_no_overlay_open() {
+    let mut driver = driver_with_shell(ShellMenuDemo::new(), ShellMenuDemo::config(), 100, 30);
+
+    let (divider_x, divider_y) = shell_divider_center();
+    driver.drag(divider_x, divider_y, divider_x + 10.0, divider_y);
+
+    assert!(
+        driver.screen_contains("Sidebar resized"),
+        "dragging the divider with nothing open over it must still resize \
+         the sidebar:\n{}",
+        driver.screen()
+    );
+}
+
 // ─── DataTableApp: pinned footer/summary row ────────────────────────────────
 //
 // `DataTableApp` sorts by Name ascending by default, so alphabetically
@@ -14450,6 +14585,95 @@ fn editor_widget_click_on_a_wrapped_continuation_row_lands_on_the_right_buffer_l
         first_seg_len + 5,
         "the column must be relative to the whole buffer line, including the first segment's length:\n{screen}"
     );
+}
+
+/// Vim's `gj`/`gk` move by screen line: on a word-wrapped line they step
+/// onto its continuation row and back, staying on the same buffer line,
+/// where `j`/`k` would leave it — and `g0`/`g$` land on the ends of the
+/// screen line the cursor is on, not the buffer line's.
+#[test]
+fn editor_widget_vim_gj_gk_move_by_screen_line_on_a_wrapped_line() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('o');
+    let long = "x".repeat(80);
+    for c in long.chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Escape);
+    driver.press_named(NamedKey::F(3));
+    let screen = driver.screen();
+    let first_row = screen
+        .lines()
+        .find(|l| l.contains('x'))
+        .unwrap_or_else(|| panic!("the wrapped line paints:\n{screen}"));
+    let first_seg_len = first_row.chars().filter(|&c| c == 'x').count();
+    assert!(first_seg_len < 80, "the long line must wrap:\n{screen}");
+
+    let head = |driver: &TuiDriver<quadraui::app::Run<editor_widget_ex::EditorDemo>>| {
+        driver
+            .app()
+            .editor
+            .selections()
+            .expect("view")
+            .primary()
+            .head
+    };
+    let keys = |driver: &mut TuiDriver<quadraui::app::Run<editor_widget_ex::EditorDemo>>,
+                keys: &str| {
+        for c in keys.chars() {
+            driver.type_char(c);
+        }
+    };
+
+    keys(&mut driver, "03l");
+    assert_eq!((head(&driver).line, head(&driver).col), (1, 3));
+
+    keys(&mut driver, "gj");
+    assert_eq!(
+        (head(&driver).line, head(&driver).col),
+        (1, first_seg_len + 3),
+        "gj lands on the continuation row, same screen column:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains(&format!("Ln 2, Col {}", first_seg_len + 4)),
+        "{}",
+        driver.screen()
+    );
+
+    keys(&mut driver, "g0");
+    assert_eq!(
+        head(&driver).col,
+        first_seg_len,
+        "g0: start of the screen line"
+    );
+    keys(&mut driver, "gk");
+    assert_eq!((head(&driver).line, head(&driver).col), (1, 0));
+    keys(&mut driver, "g$");
+    assert_eq!(
+        head(&driver).col,
+        first_seg_len - 1,
+        "g$: end of the screen line"
+    );
+
+    keys(&mut driver, "gk");
+    assert_eq!(
+        head(&driver).line,
+        0,
+        "gk off the first row leaves the line"
+    );
+    keys(&mut driver, "gjgj");
+    assert_eq!(
+        head(&driver).line,
+        1,
+        "still on the wrapped line's second row"
+    );
+
+    // Wrap off, the long line is one screen line: `gj` leaves it.
+    driver.press_named(NamedKey::F(3));
+    keys(&mut driver, "0gj");
+    assert_eq!(head(&driver).line, 2, "{}", driver.screen());
 }
 
 #[test]

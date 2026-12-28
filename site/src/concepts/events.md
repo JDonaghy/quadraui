@@ -36,6 +36,17 @@ The focused widget sees a key first, so `on_event` gets only the keys it
 did not use: Enter on a focused button presses the button, and Tab moves
 focus ([Focus](focus.md)).
 
+A click works the same way for the widget it landed on: a press a widget
+turns into one of the callbacks above (a `List` row into `on_select`/
+`on_click`, a `Button` into `on_click`) **replaces** the raw mouse-down for
+`on_event` — it never sees both. `on_event` only gets a raw mouse event for
+a press that landed on no widget's own click handling (empty space, a
+`Text` node, a container with no click callback of its own). Code that
+needs "which widget did this click land on" reads the id the matched
+callback already names (the node's own `id`, or the row/path/index it
+passes), rather than assuming every click reaches `on_event` as a plain
+mouse-down.
+
 ## Rust: messages and one `update`
 
 A Rust node maps its events to a message value you define, and one

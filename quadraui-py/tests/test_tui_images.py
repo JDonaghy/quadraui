@@ -190,6 +190,19 @@ def _run_tui_under_pty(tmp_path, env_overrides, until, timeout=15.0):
     finally:
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGKILL)
+        # A killed child's exit closes its pty slave, and on macOS that close
+        # blocks until the output still queued on the slave has been read off
+        # the master. Keep draining until the child is gone, so a large
+        # unread frame (a Kitty graphics payload) cannot hang the wait.
+        reap_deadline = time.monotonic() + 10
+        while proc.poll() is None and time.monotonic() < reap_deadline:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if ready:
+                try:
+                    if not os.read(master, 65536):
+                        break
+                except OSError:
+                    break
         proc.wait(timeout=10)
         os.close(master)
     return output

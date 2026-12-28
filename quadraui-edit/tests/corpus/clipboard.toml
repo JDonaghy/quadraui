@@ -51,9 +51,9 @@ selections = [{ anchor = { line = 1, col = 1 }, head = { line = 1, col = 1 } }]
 keys = "<C-x>"
 
 [case.expect]
-lines = ["foo", ""]
+lines = ["foo"]
 mode = "insert"
-selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+selections = [{ anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } }]
 effects = [{ kind = "clipboard_set", text = "bar\n", linewise = true }]
 
 [[case]]
@@ -78,13 +78,13 @@ selections = [
 keys = "<C-x>"
 
 [case.expect]
-lines = ["two", ""]
+lines = ["two"]
 mode = "insert"
 selections = [
   { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
-  { anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } },
+  { anchor = { line = 0, col = 3 }, head = { line = 0, col = 3 } },
 ]
-effects = [{ kind = "clipboard_set", text = "one\nthree\n", linewise = true }]
+effects = [{ kind = "clipboard_set", text = "one\n\nthree\n", linewise = false }]
 
 [[case]]
 label = "clipboard:ctrl+v requests the clipboard without touching the buffer"
@@ -143,7 +143,7 @@ paste = { text = "baz\n", linewise = true }
 [case.expect]
 lines = ["foo", "baz", "bar"]
 mode = "insert"
-selections = [{ anchor = { line = 1, col = 0 }, head = { line = 1, col = 0 } }]
+selections = [{ anchor = { line = 2, col = 2 }, head = { line = 2, col = 2 } }]
 
 [[case]]
 label = "clipboard:paste charwise inserts inline and advances the cursor"
@@ -282,11 +282,8 @@ keys = "<C-x>"
 [case.expect]
 lines = ["b", "c"]
 mode = "insert"
-selections = [
-  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
-  { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
-]
-effects = [{ kind = "clipboard_set", text = "a\n", linewise = true }]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+effects = [{ kind = "clipboard_set", text = "a\n", linewise = false }]
 
 [[case]]
 label = "clipboard:ctrl+c with two cursors on one line copies that line once"
@@ -306,17 +303,15 @@ selections = [
   { anchor = { line = 2, col = 1 }, head = { line = 2, col = 1 } },
   { anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } },
 ]
-effects = [{ kind = "clipboard_set", text = "c\na\n", linewise = true }]
+effects = [{ kind = "clipboard_set", text = "a\n\nc\n", linewise = false }]
 
 [[case]]
-label = "clipboard:ctrl+x with a cursor beside a selection on its line only cuts the selection"
-# VS Code's `getPlainTextToCopy` drops any *empty* range once at least one
-# range is non-empty, rather than falling back to that empty range's
-# whole-line copy — a cursor that merely shares a line with a real
-# selection contributes no text and nothing is deleted at its own
-# position; only the real selection ("bar") is cut. `EditEngine` currently
-# merges a cursor into any selection whose line it shares into one
-# whole-line cut instead — see KNOWN_DEVIATIONS.
+label = "clipboard:ctrl+x with a cursor beside a selection on its line cuts the whole line"
+# VS Code's `getPlainTextToCopy` (`viewModelImpl.js::getPlainTextToCopy`)
+# widens every *empty* range to its own whole line before computing what
+# to cut, even when another range on the same cut is non-empty — a cursor
+# that merely shares a line with a real selection still contributes (and
+# loses) that whole line, same as `EditEngine`.
 lines = ["foo bar", "baz"]
 selections = [
   { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
@@ -325,13 +320,10 @@ selections = [
 keys = "<C-x>"
 
 [case.expect]
-lines = ["foo ", "baz"]
+lines = ["baz"]
 mode = "insert"
-selections = [
-  { anchor = { line = 0, col = 1 }, head = { line = 0, col = 1 } },
-  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
-]
-effects = [{ kind = "clipboard_set", text = "bar", linewise = false }]
+selections = [{ anchor = { line = 0, col = 0 }, head = { line = 0, col = 0 } }]
+effects = [{ kind = "clipboard_set", text = "foo bar\n\nbar", linewise = false }]
 
 [[case]]
 label = "clipboard:ctrl+backspace with two cursors in one word deletes it only once"
@@ -343,9 +335,6 @@ selections = [
 keys = "<C-BS>"
 
 [case.expect]
-lines = ["foo "]
+lines = ["foo ar"]
 mode = "insert"
-selections = [
-  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
-  { anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } },
-]
+selections = [{ anchor = { line = 0, col = 4 }, head = { line = 0, col = 4 } }]

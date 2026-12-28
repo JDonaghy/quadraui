@@ -992,6 +992,13 @@ mod tests {
     #[allow(clippy::print_stderr)]
     #[test]
     fn icon_for_path_of_a_txt_file_returns_real_nonempty_png_bytes_when_available() {
+        // `handlers`' tests repoint `PATH`/`XDG_DATA_DIRS` process-wide
+        // under this lock; holding it keeps `gio` and the theme walk on
+        // the real environment.
+        #[cfg(feature = "tui")]
+        let _env_guard = crate::platform::open_with::PATH_OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("quadraui-3103-c.txt");
         std::fs::write(&file, b"hello, file icons").expect("write fixture");
@@ -1031,6 +1038,13 @@ mod tests {
     #[allow(clippy::print_stderr)]
     #[test]
     fn thumbnail_for_path_reads_an_existing_freedesktop_cache_entry() {
+        // `handlers`' tests repoint `PATH`/`XDG_DATA_DIRS` process-wide
+        // under this lock; holding it keeps `gio` and the theme walk on
+        // the real environment.
+        #[cfg(feature = "tui")]
+        let _env_guard = crate::platform::open_with::PATH_OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let Some(home) = std::env::var_os("HOME") else {
             eprintln!("skipping: no $HOME in this environment");
             return;

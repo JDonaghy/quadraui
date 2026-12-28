@@ -5,9 +5,32 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 
-const { App, CodeEditor, Column, Document } = require("@quadraui/node/app");
+const { App, CodeEditor, Column, Document, Menu, MenuBar, MenuItem, MenuSeparator } = require("@quadraui/node/app");
+const { CodeEditorHandle } = require("@quadraui/node");
 const { harness } = require("@quadraui/node/testing");
+
+// One case list, shared verbatim with `quadraui-py`'s
+// `test_app_code_editor.py` -- see that fixture's own `_comment` for the
+// shape. Keeping the wire-contract cases (lean `edits`/`version`,
+// `includeText`/`text: null`) in one file means a future change to
+// `CodeEditorHandle::handle_event`'s result shape can't drift between the
+// two bindings' tests without this file (and its Python twin) failing.
+const HANDLE_EVENT_CASES: Array<{
+  name: string;
+  initial_text: string;
+  keymap: string;
+  include_text: boolean;
+  events: unknown[];
+  expect: Record<string, unknown>;
+}> = JSON.parse(
+  fs.readFileSync(
+    path.join(__dirname, "..", "..", "quadraui-binding-core", "tests", "fixtures", "code_editor_handle_event_cases.json"),
+    "utf8",
+  ),
+).cases;
 
 function editorApp(doc: InstanceType<typeof Document>, handlers: Record<string, unknown> = {}, language?: string) {
   // `_renderCtx` captures the most recent frame's `RenderCtx` so a
@@ -180,6 +203,96 @@ test("CodeEditor default undo kind is linear", () => {
   assert.equal(doc.getUndoKind(), "linear");
 });
 
+test("Document undo/redo/cut/copy/paste/selectAll work with no keys to synthesize", () => {
+  const doc = new Document("hello world", "vim");
+
+  doc.selectAll();
+  assert.deepEqual(doc.getSelection(), { anchor: { line: 0, col: 0 }, head: { line: 0, col: 11 } });
+  assert.equal(doc.selectedText(), "hello world");
+
+  // A host's Copy action: read the text for its own clipboard, then mark
+  // it copied on the session so a later keymap `p`/Ctrl-V still sees it.
+  assert.equal(doc.copy(), true);
+
+  // A host's Cut action: the same read, then delete as one undo step.
+  assert.equal(doc.cut(), true);
+  assert.equal(doc.getText(), "");
+  assert.equal(doc.selectedText(), null, "a bare cursor has nothing selected");
+
+  assert.equal(doc.undo(), true);
+  assert.equal(doc.getText(), "hello world");
+
+  assert.equal(doc.redo(), true);
+  assert.equal(doc.getText(), "");
+
+  assert.equal(doc.paste("goodbye"), true);
+  assert.equal(doc.getText(), "goodbye");
+
+  // An empty paste is a reported no-op, not a zero-width edit.
+  assert.equal(doc.paste(""), false);
+  assert.equal(doc.getText(), "goodbye");
+
+  // Undoing past the oldest change is also a reported no-op.
+  for (let i = 0; i < 10; i++) {
+    doc.undo();
+  }
+  assert.equal(doc.undo(), false);
+});
+
+// The literal gap `examples/db_client_app.ts`'s own `&Edit` menu names
+// (its disabled menu's own comment): an `onActivate` handler for a real
+// `MenuBar` click can now call straight through to
+// `Document.selectAll`/`cut`/`undo`, with no key synthesis in between. A
+// fresh `App`/harness per click, like every other `MenuBar` driver test
+// here -- reopening the same dropdown a second time in one harness is
+// `MenuBar`'s own click-routing quirk, unrelated to this binding.
+function editMenuApp(doc: InstanceType<typeof Document>, itemId: string, onActivate: () => void): any {
+  const app: any = new App(60, 20, {
+    view: () =>
+      Column([
+        MenuBar([Menu("&Edit", [MenuItem("Do It", { id: itemId })], { id: "menu:edit" })], {
+          id: "menubar:main",
+          onActivate: (activatedId: string) => activatedId === itemId && onActivate(),
+        }),
+        CodeEditor(doc, { id: "ed", keymap: "vim" }),
+      ]),
+    onEvent: (e: unknown) => app._focusedId === "ed" && doc.handleKey(e),
+  });
+  return app;
+}
+
+function clickTheOnlyEditItem(h: any): void {
+  h.focus("menubar:main");
+  h.press("F10");
+  h.press("Enter");
+  h.clickText("Do It");
+}
+
+test("Edit menu click Select All drives the document with no keys to synthesize", () => {
+  const doc = new Document("hello", "vim");
+  const h = harness(editMenuApp(doc, "menu:edit:select-all", () => doc.selectAll()));
+  clickTheOnlyEditItem(h);
+  assert.deepEqual(doc.getSelection(), { anchor: { line: 0, col: 0 }, head: { line: 0, col: 5 } });
+});
+
+test("Edit menu click Cut drives the document with no keys to synthesize", () => {
+  const doc = new Document("hello", "vim");
+  doc.selectAll();
+  const h = harness(editMenuApp(doc, "menu:edit:cut", () => doc.cut()));
+  clickTheOnlyEditItem(h);
+  assert.equal(doc.getText(), "");
+});
+
+test("Edit menu click Undo drives the document with no keys to synthesize", () => {
+  const doc = new Document("hello", "vim");
+  doc.selectAll();
+  doc.cut();
+  assert.equal(doc.getText(), "");
+  const h = harness(editMenuApp(doc, "menu:edit:undo", () => doc.undo()));
+  clickTheOnlyEditItem(h);
+  assert.equal(doc.getText(), "hello");
+});
+
 function locateText(app: any, needle: string): [number, number] {
   const lines = app.screen().split("\n");
   for (let y = 0; y < lines.length; y++) {
@@ -312,4 +425,82 @@ test("CodeEditor language set after construction keeps spans correct through edi
   h = harness(app);
   const [gx, gy] = locateText(h.qui, '"hi"');
   assert.deepEqual(h.qui.cellColors(gx, gy)[0], stringFg);
+});
+
+for (const testCase of HANDLE_EVENT_CASES) {
+  test(`CodeEditor handleEvent shared case: ${testCase.name}`, () => {
+    const handle = new CodeEditorHandle(testCase.initial_text, testCase.keymap, null, null, true);
+    let result: any;
+    for (const event of testCase.events) {
+      result = handle.handleEvent(event, testCase.include_text);
+    }
+    const expect = testCase.expect;
+    if ("consumed" in expect) {
+      assert.equal(result.consumed, expect.consumed, JSON.stringify(result));
+    }
+    if ("text_changed" in expect) {
+      assert.equal(result.textChanged, expect.text_changed, JSON.stringify(result));
+    }
+    if ("text_is_none" in expect) {
+      assert.equal(result.text === null, expect.text_is_none, JSON.stringify(result));
+    }
+    if ("text" in expect) {
+      assert.equal(result.text, expect.text, JSON.stringify(result));
+    }
+    if ("version" in expect) {
+      assert.equal(result.version, expect.version, JSON.stringify(result));
+    }
+    if ("edits" in expect) {
+      assert.deepEqual(result.edits, expect.edits, JSON.stringify(result));
+    }
+    if ("edits_complete" in expect) {
+      assert.equal(result.editsComplete, expect.edits_complete, JSON.stringify(result));
+    }
+  });
+}
+
+test("Document setViewportSize feeds scroll-to-cursor the real rows", () => {
+  // `Document.setViewportSize` (and `CodeEditor`'s `size` option) is the
+  // host's way to tell the session its real rendered size -- without it
+  // the session scrolls to keep the cursor visible within its own
+  // pre-layout default, not the host's actual, possibly much smaller,
+  // viewport. `G` (vim: go to the last line) forces a scroll-into-view; a
+  // 5-row viewport must land much further down than the untouched
+  // default does for the same jump.
+  const lines = Array.from({ length: 50 }, (_, i) => `line${String(i).padStart(2, "0")}`);
+  const text = lines.join("\n");
+
+  const defaultDoc = new Document(text, "vim");
+  const defaultApp = editorApp(defaultDoc);
+  const defaultH = harness(defaultApp);
+  defaultH.focus("ed");
+  defaultH.press("G");
+  const defaultScrollTop = (defaultDoc._handle.descriptorJson() as Record<string, unknown>).scroll_top as number;
+
+  const narrowDoc = new Document(text, "vim");
+  narrowDoc.setViewportSize(5, 40);
+  const narrowApp = editorApp(narrowDoc);
+  const narrowH = harness(narrowApp);
+  narrowH.focus("ed");
+  narrowH.press("G");
+  const narrowScrollTop = (narrowDoc._handle.descriptorJson() as Record<string, unknown>).scroll_top as number;
+
+  assert.ok(narrowScrollTop > defaultScrollTop, `${narrowScrollTop} vs ${defaultScrollTop}`);
+  assert.ok(narrowScrollTop >= lines.length - 5);
+});
+
+test("CodeEditor size option drives the same viewport as setViewportSize", () => {
+  const doc = new Document(
+    Array.from({ length: 50 }, (_, i) => `line${String(i).padStart(2, "0")}`).join("\n"),
+    "vim",
+  );
+  const app: any = new App(40, 10, {
+    view: () => Column([CodeEditor(doc, { id: "ed", keymap: "vim", size: [5, 40] })]),
+    onEvent: (e: unknown) => app._focusedId === "ed" && doc.handleKey(e),
+  });
+  const h = harness(app);
+  h.focus("ed");
+  h.press("G");
+  const descriptor = doc._handle.descriptorJson() as Record<string, unknown>;
+  assert.ok((descriptor.scroll_top as number) >= 45);
 });

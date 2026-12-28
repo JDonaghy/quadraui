@@ -21,17 +21,48 @@ use crate::document::Document;
 /// host's incremental-highlight rendering of an in-progress `/`/`?`
 /// search. Empty — not an error — for an empty or not-yet-valid pattern
 /// (typing `/` with nothing after it yet), or a line with no match.
+///
+/// Compiles `pattern` fresh on every call — fine for the occasional
+/// single-line lookup this was written for, but a render path painting
+/// `'hlsearch'` matches across every visible line of a frame wants
+/// [`compile_search`]/[`line_matches_compiled`] instead, so the same
+/// compiled pattern is reused across the whole frame rather than
+/// recompiled once per line.
 pub fn line_matches(doc: &Document, line: usize, pattern: &str) -> Vec<(usize, usize)> {
     if pattern.is_empty() {
         return Vec::new();
     }
+    let Ok(compiled) = compile_search(pattern) else {
+        return Vec::new();
+    };
+    line_matches_compiled(doc, line, &compiled)
+}
+
+/// A pattern compiled once by [`compile_search`], for repeated
+/// [`line_matches_compiled`] calls against it.
+pub struct CompiledSearch(Compiled);
+
+/// Compiles `pattern` once, for reuse across many [`line_matches_compiled`]
+/// calls — what a render path highlighting the same active search pattern
+/// on every visible line of a frame should build once per frame, instead
+/// of paying [`line_matches`]'s per-call compile on every one of them.
+/// `Err` for an invalid pattern.
+pub fn compile_search(pattern: &str) -> Result<CompiledSearch, String> {
+    compile(pattern).map(CompiledSearch)
+}
+
+/// [`line_matches`] against an already-[`compile_search`]ed pattern —
+/// every match of `compiled`'s own pattern on `doc`'s line `line`, as
+/// half-open byte ranges into that line's own text (no trailing newline).
+pub fn line_matches_compiled(
+    doc: &Document,
+    line: usize,
+    compiled: &CompiledSearch,
+) -> Vec<(usize, usize)> {
     let Some(text) = doc.line(line) else {
         return Vec::new();
     };
-    let Ok(compiled) = compile(pattern) else {
-        return Vec::new();
-    };
-    compiled.match_spans(text.trim_end_matches(['\n', '\r']))
+    compiled.0.match_spans(text.trim_end_matches(['\n', '\r']))
 }
 
 /// The position of the next match of `pattern` in `doc`, searching
@@ -123,6 +154,23 @@ mod tests {
         let doc = Document::from_text("banana", UndoKind::Linear);
         let spans = line_matches(&doc, 0, "a");
         assert_eq!(spans, vec![(1, 2), (3, 4), (5, 6)]);
+    }
+
+    #[test]
+    fn line_matches_compiled_reuses_one_compile_across_several_lines() {
+        let doc = Document::from_text("banana\napple\ncherry", UndoKind::Linear);
+        let compiled = compile_search("an").expect("valid pattern");
+        assert_eq!(
+            line_matches_compiled(&doc, 0, &compiled),
+            vec![(1, 3), (3, 5)]
+        );
+        assert_eq!(line_matches_compiled(&doc, 1, &compiled), vec![]);
+        assert_eq!(line_matches_compiled(&doc, 2, &compiled), vec![]);
+    }
+
+    #[test]
+    fn compile_search_rejects_an_invalid_pattern() {
+        assert!(compile_search("\\@=").is_err());
     }
 
     #[test]

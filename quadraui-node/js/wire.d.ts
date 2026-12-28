@@ -1670,7 +1670,7 @@ export interface Section {
 export type SectionAux = { Input: InlineInput; } | { Toolbar: HeaderAction[]; } | { Search: InlineInput; } | { Custom: WidgetId; };
 
 /** Body content of a section. Composes existing quadraui primitives; `Custom` is the escape hatch for app-defined widgets the rasteriser can't paint (host paints in returned `SectionLayout::body_bounds`). */
-export type SectionBody = { Tree: TreeView; } | { List: ListView; } | { Form: Form; } | { Terminal: Terminal; } | { MessageList: MessageList; } | { Text: StyledText[]; } | { Chart: Chart; } | { Empty: EmptyBody; } | { Custom: WidgetId; };
+export type SectionBody = { Tree: TreeView; } | { List: ListView; } | { Table: DataTable; } | { Form: Form; } | { Terminal: Terminal; } | { MessageList: MessageList; } | { Text: StyledText[]; } | { Chart: Chart; } | { Empty: EmptyBody; } | { Custom: WidgetId; };
 
 /** Header row content for a section. */
 export interface SectionHeader {
@@ -2219,6 +2219,7 @@ export interface TreeTable {
 /** A hierarchical tree table as a contract widget — the wire kind `"tree_table_controller"`. */
 export interface TreeTableControllerDescriptor {
   bordered?: boolean;
+  cell_padding_x?: number | null; // Horizontal padding inside every header and body cell, forwarded to the flattened `DataTable::cell_padding_x` — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell), applied on both sides of the content so a right-aligned column keeps a gap before the next column's text.
   columns?: Column[];
   expanded?: string[]; // Nodes expanded whenever the app changes this set; between changes the user's own expand/collapse (chevron, Left/Right/Space) stands — the same "app wins only when it moves" rule `Self::selected_id` follows.
   folders_first?: boolean; // Sort branches before leaves at every level when a header click sorts.
@@ -2520,6 +2521,7 @@ export interface _DataTableEventColumnResized {
 }
 
 export interface _DataTableEventContextMenuRequested {
+  col?: number | null;
   idx: number;
   position: Point;
 }
@@ -2544,6 +2546,7 @@ export interface _DataTableEventRowActivated {
 
 export interface _DataTableEventRowClicked {
   button: MouseButton;
+  col?: number | null;
   idx: number;
   modifiers: Modifiers;
 }
@@ -3536,10 +3539,13 @@ export interface _ToolbarEventGroupSelected {
 
 export interface _ToolbarEventMenuRequested {
   id: WidgetId;
+  rect: Rect;
 }
 
 export interface _ToolbarEventOverflowRequested {
+  hidden: WidgetId[];
   id: WidgetId;
+  rect: Rect;
 }
 
 export interface _ToolbarItemWidthFlex {
@@ -3619,6 +3625,7 @@ export interface _TreeTableControllerWireEventColumnResized {
 }
 
 export interface _TreeTableControllerWireEventContextMenuRequested {
+  col?: number | null;
   id: string;
   position: Point;
 }
@@ -3665,6 +3672,7 @@ export interface _TreeTableEventColumnResized {
 }
 
 export interface _TreeTableEventContextMenuRequested {
+  col?: number | null;
   idx: number;
   path: number[];
   position: Point;
@@ -3687,6 +3695,7 @@ export interface _TreeTableEventRowActivated {
 
 export interface _TreeTableEventRowClicked {
   button: MouseButton;
+  col?: number | null;
   idx: number;
   modifiers: Modifiers;
   path: number[];

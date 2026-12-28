@@ -384,43 +384,42 @@ fn gn_match<B: TextBuffer + ?Sized>(
     }
     let pattern = engine.last_search_pattern.clone();
     let smartcase_applies = engine.last_search_smartcase_applies;
-    let matches = match find_matches(buf, ctx, &pattern, smartcase_applies) {
-        Ok(matches) if !matches.is_empty() => matches,
-        Ok(_) | Err(_) => {
+    let compiled = match compile_pattern(ctx, &pattern, smartcase_applies) {
+        Ok(compiled) => compiled,
+        Err(_) => {
             engine.command_failed = true;
             return None;
         }
     };
+    let text = buf.text();
     let mut pos = engine.primary_pos();
     let mut found = None;
     for i in 0..count.max(1) {
+        let pos_byte = pos_to_byte(buf, pos);
         let on_match = (i == 0)
-            .then(|| {
-                matches
-                    .iter()
-                    .find(|&&(start, end)| pos >= start && pos < end)
-            })
+            .then(|| match_containing(&compiled, &text, pos_byte))
             .flatten();
-        let next = on_match.copied().or_else(|| {
+        let next = on_match.or_else(|| {
             if forward {
-                matches
-                    .iter()
-                    .find(|(start, _)| *start > pos)
-                    .copied()
-                    .or_else(|| ctx.wrapscan.then(|| matches[0]))
+                next_match_after(&compiled, &text, pos_byte).or_else(|| {
+                    ctx.wrapscan
+                        .then(|| first_match_at_or_after(&compiled, &text, 0))
+                        .flatten()
+                })
             } else {
-                matches
-                    .iter()
-                    .rev()
-                    .find(|(start, _)| *start < pos)
-                    .copied()
-                    .or_else(|| ctx.wrapscan.then(|| *matches.last().expect("non-empty")))
+                let (last_before, any_match) = last_match_before(&compiled, &text, pos_byte);
+                last_before.or_else(|| {
+                    (any_match && ctx.wrapscan)
+                        .then(|| last_match_overall(&compiled, &text))
+                        .flatten()
+                })
             }
         });
-        let Some((start, end)) = next else {
+        let Some((start_byte, end_byte)) = next else {
             engine.command_failed = true;
             return None;
         };
+        let (start, end) = (byte_to_pos(&text, start_byte), byte_to_pos(&text, end_byte));
         found = Some((start, end));
         pos = start;
     }
@@ -522,6 +521,7 @@ pub(crate) fn apply_operator_over_gn<B: TextBuffer, R: RegisterStore>(
         Range::new(start, end),
         true,
         false,
+        false,
     )
 }
 
@@ -555,6 +555,14 @@ enum Hit {
 /// The next/previous match of `pattern` from `from`, honouring
 /// `'wrapscan'`. `Err` is a pattern compile error (an invalid regex), not a
 /// missing match.
+///
+/// Unlike [`find_matches`], this never materializes every match in the
+/// buffer: `n`/`N`/`*`/`#` only ever land on the one match nearest `from`,
+/// so a forward search runs [`vim_regex::Compiled::captures_at`]
+/// straight from `from` — cost proportional to the distance to that match,
+/// not the buffer's size or its total match count — and a backward search
+/// stops as soon as it passes `from`, falling through to a full scan only
+/// for the rarer case of wrapping around to the buffer's last match.
 fn find_next<B: TextBuffer + ?Sized>(
     buf: &B,
     ctx: &HostContext,
@@ -563,44 +571,242 @@ fn find_next<B: TextBuffer + ?Sized>(
     from: Pos,
     forward: bool,
 ) -> Result<Hit, String> {
-    let matches = find_matches(buf, ctx, pattern, smartcase_applies)?;
-    if matches.is_empty() {
+    let compiled = compile_pattern(ctx, pattern, smartcase_applies)?;
+    let text = buf.text();
+    let from_byte = pos_to_byte(buf, from);
+    if forward {
+        if let Some((start, end)) = next_match_after(&compiled, &text, from_byte) {
+            return Ok(found_at(&text, start, end, false));
+        }
+        return Ok(match first_match_at_or_after(&compiled, &text, 0) {
+            Some((start, end)) if ctx.wrapscan => found_at(&text, start, end, true),
+            Some(_) => Hit::NoMatchInDirection,
+            None => Hit::NoMatchAtAll,
+        });
+    }
+    let (last_before, any_match) = last_match_before(&compiled, &text, from_byte);
+    if let Some((start, end)) = last_before {
+        return Ok(found_at(&text, start, end, false));
+    }
+    if !any_match {
         return Ok(Hit::NoMatchAtAll);
     }
-    if forward {
-        if let Some(&(start, end)) = matches.iter().find(|(start, _)| *start > from) {
-            return Ok(Hit::Found {
-                start,
-                end,
-                wrapped: false,
-            });
+    if !ctx.wrapscan {
+        return Ok(Hit::NoMatchInDirection);
+    }
+    let (start, end) =
+        last_match_overall(&compiled, &text).expect("`any_match` confirmed a match exists");
+    Ok(found_at(&text, start, end, true))
+}
+
+/// [`Hit::Found`] for a match reported as byte offsets into `text`.
+fn found_at(text: &str, start: usize, end: usize, wrapped: bool) -> Hit {
+    Hit::Found {
+        start: byte_to_pos(text, start),
+        end: byte_to_pos(text, end),
+        wrapped,
+    }
+}
+
+/// Compiles `pattern` against `ctx`'s case-folding and `'iskeyword'`
+/// settings — the shared first step of every match-finding path in this
+/// module ([`find_matches`], [`find_next`], `gn_match`).
+fn compile_pattern(
+    ctx: &HostContext,
+    pattern: &str,
+    smartcase_applies: bool,
+) -> Result<vim_regex::Compiled, String> {
+    let keyword = motion::Keyword::parse(&ctx.iskeyword);
+    let (class, class_no_digits) = keyword.regex_class_bodies();
+    vim_regex::compile_with_keyword_class(
+        pattern,
+        ctx.ignorecase,
+        ctx.smartcase,
+        smartcase_applies,
+        "",
+        None,
+        (&class, &class_no_digits),
+        true,
+    )
+}
+
+/// Visits every non-overlapping match in `text`, in ascending byte order —
+/// the same stepping rule [`find_matches`] uses — until `visit` returns
+/// `false`. Never materializes the matches it visits into a `Vec`; a
+/// caller that only needs one of them (the first, the last before some
+/// byte offset, …) stops the scan the moment it has its answer instead of
+/// paying for every remaining match.
+///
+/// `visit` sees each match's *reported* span (honouring `\zs`/`\ze`, via
+/// [`vim_regex::Compiled::span`]), same as [`find_matches`] — but the scan
+/// itself still steps past the raw, untrimmed match, the same non-overlap
+/// rule [`vim_regex::Compiled::match_spans`] uses.
+fn scan_matches(
+    compiled: &vim_regex::Compiled,
+    text: &str,
+    mut visit: impl FnMut(usize, usize) -> bool,
+) {
+    let mut pos = 0;
+    while let Some(caps) = compiled.captures_at(text, pos) {
+        let m0 = caps.get(0).expect("group 0 always matches");
+        let raw_end = m0.end();
+        let (start, end) = compiled.span(&caps);
+        if !visit(start, end) {
+            return;
         }
-        if ctx.wrapscan {
-            let (start, end) = matches[0];
-            return Ok(Hit::Found {
-                start,
-                end,
-                wrapped: true,
-            });
+        pos = if raw_end > pos { raw_end } else { pos + 1 };
+        while pos < text.len() && !text.is_char_boundary(pos) {
+            pos += 1;
         }
-    } else {
-        if let Some(&(start, end)) = matches.iter().rev().find(|(start, _)| *start < from) {
-            return Ok(Hit::Found {
-                start,
-                end,
-                wrapped: false,
-            });
-        }
-        if ctx.wrapscan {
-            let &(start, end) = matches.last().expect("checked non-empty above");
-            return Ok(Hit::Found {
-                start,
-                end,
-                wrapped: true,
-            });
+        if pos > text.len() {
+            return;
         }
     }
-    Ok(Hit::NoMatchInDirection)
+}
+
+/// The first match starting at-or-after byte offset `at`, as its
+/// *reported* `(start, end)` byte-offset span (honouring `\zs`/`\ze`) — one
+/// targeted engine search, not a scan.
+fn first_match_at_or_after(
+    compiled: &vim_regex::Compiled,
+    text: &str,
+    at: usize,
+) -> Option<(usize, usize)> {
+    let caps = compiled.captures_at(text, at)?;
+    Some(compiled.span(&caps))
+}
+
+/// The first *canonical* match (in [`scan_matches`]'s own non-overlapping
+/// enumeration order) that starts strictly after byte offset `from` —
+/// `n`/`*`'s forward search, and `gn`'s repeat-count iterations after the
+/// first.
+///
+/// Not the same as [`first_match_at_or_after`]`(from + 1)`: a match
+/// containing `from` doesn't count, and scanning resumes from *its* end,
+/// not from `from + 1`. For a pattern that can also match starting one
+/// byte later — `\w\+` on `"foo"`, which the shorter `"oo"` alone also
+/// satisfies — searching raw from `from + 1` would find that shorter,
+/// overlapping match instead of the next *canonical* one `scan_matches`
+/// would ever actually enumerate; `:h search-offset`'s own corpus catches
+/// exactly this (`/\w\+` from the `f` in `"foo bar"` must land on `"bar"`,
+/// not on `"oo"`). Still stops scanning as soon as it has its answer,
+/// rather than continuing to the end of `text`.
+fn next_match_after(
+    compiled: &vim_regex::Compiled,
+    text: &str,
+    from: usize,
+) -> Option<(usize, usize)> {
+    let mut past_from = false;
+    let mut result = None;
+    scan_matches(compiled, text, |start, end| {
+        if past_from {
+            result = Some((start, end));
+            return false;
+        }
+        if end <= from {
+            return true;
+        }
+        if start > from {
+            result = Some((start, end));
+            false
+        } else {
+            // `from` sits inside this match (or right at its start); the
+            // canonical successor — found on the next visit — is the
+            // answer, not this one.
+            past_from = true;
+            true
+        }
+    });
+    result
+}
+
+/// The match [`match_containing`] would act on if `byte_pos` falls inside
+/// one, plus whether *any* match exists in `text` at all — the two things
+/// a backward search needs to decide between landing on a match, reporting
+/// no match in that direction, or (with `'wrapscan'`) falling through to
+/// [`last_match_overall`]. Stops scanning as soon as it passes `byte_pos`.
+fn last_match_before(
+    compiled: &vim_regex::Compiled,
+    text: &str,
+    byte_pos: usize,
+) -> (Option<(usize, usize)>, bool) {
+    let mut last_before = None;
+    let mut any_match = false;
+    scan_matches(compiled, text, |start, end| {
+        any_match = true;
+        if start < byte_pos {
+            last_before = Some((start, end));
+            true
+        } else {
+            false
+        }
+    });
+    (last_before, any_match)
+}
+
+/// The very last match in `text`, scanning every one of them — only used
+/// for the `'wrapscan'` fallback once [`last_match_before`] has already
+/// found none before the cursor, so this full scan is never on the common
+/// path of a backward search that lands on a nearby earlier match.
+fn last_match_overall(compiled: &vim_regex::Compiled, text: &str) -> Option<(usize, usize)> {
+    let mut last = None;
+    scan_matches(compiled, text, |start, end| {
+        last = Some((start, end));
+        true
+    });
+    last
+}
+
+/// The match containing `byte_pos` (`start <= byte_pos < end`), or `None`
+/// if `byte_pos` falls in a gap between matches — `gn`/`gN`'s own "already
+/// inside a match" check (`:h gn`). Matches are non-overlapping and
+/// enumerated in ascending order, so the first one ending after `byte_pos`
+/// is the only candidate; this stops there rather than scanning further.
+fn match_containing(
+    compiled: &vim_regex::Compiled,
+    text: &str,
+    byte_pos: usize,
+) -> Option<(usize, usize)> {
+    let mut found = None;
+    scan_matches(compiled, text, |start, end| {
+        if end > byte_pos {
+            if start <= byte_pos {
+                found = Some((start, end));
+            }
+            false
+        } else {
+            true
+        }
+    });
+    found
+}
+
+/// `pos`'s byte offset into `buf`'s joined text ([`TextBuffer::text`]'s own
+/// `"\n"`-joined shape) — the inverse of [`byte_to_pos`]. Costs
+/// O(`pos.line` + `pos.col`): proportional to how far into the document
+/// `pos` sits, not to the document's total size.
+fn pos_to_byte<B: TextBuffer + ?Sized>(buf: &B, pos: Pos) -> usize {
+    let mut byte = 0;
+    for line in 0..pos.line {
+        byte += buf.line(line).map_or(0, |l| l.len()) + 1;
+    }
+    if let Some(line) = buf.line(pos.line) {
+        byte += line
+            .char_indices()
+            .nth(pos.col)
+            .map_or(line.len(), |(b, _)| b);
+    }
+    byte
+}
+
+/// The inverse of [`pos_to_byte`]: the [`Pos`] byte offset `byte` names in
+/// `text`. A one-shot [`ByteToPosConverter`] scan from byte `0` — cheap
+/// enough for the handful of times [`find_next`]/`gn_match` call this per
+/// search (once or twice for the match they land on), unlike the O(match
+/// count) conversions [`find_matches`] used to need for every match in the
+/// buffer.
+fn byte_to_pos(text: &str, byte: usize) -> Pos {
+    ByteToPosConverter::new(text).convert(byte)
 }
 
 /// Every non-overlapping match of `pattern` over the whole buffer, as
@@ -608,13 +814,16 @@ fn find_next<B: TextBuffer + ?Sized>(
 /// with `vim_regex`'s own byte-offset matches converted back through
 /// [`ByteToPosConverter`].
 ///
-/// [`vim_regex::CompiledRegex::match_spans`] reports matches in ascending,
+/// Used by [`gn_extend`], which needs the neighbouring matches of the
+/// selection head; [`find_next`]/`gn_match` scan outward through
+/// [`scan_matches`] instead and never build a match list.
+///
+/// [`vim_regex::Compiled::match_spans`] reports matches in ascending,
 /// non-overlapping byte order, so every start/end pair this walks is
 /// non-decreasing end to end. [`ByteToPosConverter`] exploits that to convert
 /// the whole list in one forward pass over `text` rather than rescanning from
 /// byte 0 for every offset — the naive approach was O(buffer_len ×
-/// match_count), which made `/`, `n`, `N` and `*` hang on a large buffer with
-/// many matches.
+/// match_count).
 fn find_matches<B: TextBuffer + ?Sized>(
     buf: &B,
     ctx: &HostContext,
@@ -1112,5 +1321,38 @@ mod tests {
         let mut engine = VimEngine::new();
         engine.submit_search(&mut buf, &ctx, "foo", true, 1);
         assert_eq!(engine.selections().primary().head, Pos::new(0, 2));
+    }
+
+    #[test]
+    fn forward_search_skips_a_shorter_overlapping_match_under_the_cursor() {
+        // `next_match_after` must resume from the end of whatever match
+        // contains the cursor, not from one byte past it: `\w\+` also
+        // matches "oo" starting one byte into "foo", which a raw
+        // at-or-after search from the cursor's next byte would wrongly
+        // land on instead of skipping all the way to "bar".
+        let mut buf = VecBuffer::from_text("foo bar");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 0));
+        engine.submit_search(&mut buf, &ctx, "\\w\\+", true, 1);
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 4));
+    }
+
+    #[test]
+    fn gn_repeat_skips_a_shorter_overlapping_match_under_the_cursor() {
+        // Same bug, through `gn`'s own repeat-count path (`gn_match`'s
+        // `forward` branch for `i > 0`, which shares `next_match_after`):
+        // landing on "bar" (`i == 0`, the `match_containing` branch) and
+        // repeating once more must reach the second "foo", not "ar" — the
+        // overlapping match a raw at-or-after search one byte into "bar"
+        // would otherwise find.
+        let mut buf = VecBuffer::from_text("foo bar foo");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 0));
+        engine.submit_search(&mut buf, &ctx, "\\w\\+", true, 1);
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 4));
+        let found = gn_match(&mut engine, &buf, &ctx, true, 2);
+        assert_eq!(found, Some((Pos::new(0, 8), Pos::new(0, 11))));
     }
 }

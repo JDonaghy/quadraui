@@ -11,11 +11,11 @@
 //!
 //! # Composition
 //!
-//! `MultiSectionView` does not reimplement tree, list or form painting.
-//! Each section's `body` is a [`SectionBody`] carrying an existing
-//! quadraui widget ([`TreeView`], [`ListView`], [`Form`], [`Terminal`],
-//! [`MessageList`], [`Chart`]), plain `Text`, an `Empty` welcome state,
-//! or a host-painted `Custom` region.
+//! `MultiSectionView` does not reimplement tree, list, table or form
+//! painting. Each section's `body` is a [`SectionBody`] carrying an
+//! existing quadraui widget ([`TreeView`], [`ListView`], [`DataTable`],
+//! [`Form`], [`Terminal`], [`MessageList`], [`Chart`]), plain `Text`, an
+//! `Empty` welcome state, or a host-painted `Custom` region.
 //!
 //! # Widget contract
 //!
@@ -39,6 +39,7 @@
 
 use crate::event::Rect;
 use crate::primitives::chart::Chart;
+use crate::primitives::data_table::DataTable;
 use crate::primitives::form::Form;
 use crate::primitives::list::ListView;
 use crate::primitives::message_list::MessageList;
@@ -203,6 +204,9 @@ pub enum SectionAux {
 pub enum SectionBody {
     Tree(TreeView),
     List(ListView),
+    /// Sortable, selectable table — a result set, a resource list with
+    /// columns, anything with rows and a header.
+    Table(DataTable),
     Form(Form),
     Terminal(Terminal),
     MessageList(MessageList),

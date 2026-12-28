@@ -80,7 +80,7 @@ use quadraui_editor::{MapMode, Resolution, Rhs};
 use quadraui_syntax::{Syntax, SyntaxLanguage};
 use quadraui_text::{
     Edit, Effect, Key as TextKey, Modifiers as TextModifiers, Pos, Range, RegisterStore, Selection,
-    Selections,
+    Selections, TextBuffer,
 };
 
 use super::node::{widget, Node};
@@ -1587,22 +1587,33 @@ impl EditorWidget {
         self.search.as_ref().map(|(pattern, _)| pattern.clone())
     }
 
-    /// `doc`'s attached [`quadraui_syntax::Syntax`] highlights, one entry
-    /// per document line, each already mapped through [`Self::theme`] to
-    /// an [`EditorStyledSpan`] — or `None` when [`Self::with_highlighter`]
-    /// overrides it, no `Syntax` is attached, or the `syntax` feature is
-    /// off. See [`Self::descriptor`], the only caller — computed once per
-    /// descriptor build, not once per line (re-extracting a tree-sitter
-    /// capture set is whole-document work).
+    /// `doc`'s attached [`quadraui_syntax::Syntax`] highlights for just the
+    /// buffer lines `rows_plan` actually shows, as `(first_line, lines)` —
+    /// `lines[i]` is buffer line `first_line + i`'s spans, each already
+    /// mapped through [`Self::theme`] to an [`EditorStyledSpan`]. `None`
+    /// when [`Self::with_highlighter`] overrides it, no `Syntax` is
+    /// attached, the `syntax` feature is off, or `rows_plan` is empty (no
+    /// rows to highlight at all). See [`Self::descriptor`], the only
+    /// caller — computed once per descriptor build, not once per line, and
+    /// over just `rows_plan`'s own line range
+    /// ([`quadraui_syntax::Syntax::visible_line_highlights`]) rather than
+    /// the whole document.
     #[cfg(feature = "syntax")]
-    fn syntax_lines(&self, doc: &Document) -> Option<Vec<Vec<EditorStyledSpan>>> {
+    fn syntax_lines(
+        &self,
+        doc: &Document,
+        rows_plan: &[quadraui_editor::view::VisualRow],
+    ) -> Option<(usize, Vec<Vec<EditorStyledSpan>>)> {
         if self.highlighter.is_some() {
             return None;
         }
         let syntax = doc.syntax()?;
-        Some(
+        let first_line = rows_plan.iter().map(|row| row.line).min()?;
+        let last_line = rows_plan.iter().map(|row| row.line).max()?;
+        Some((
+            first_line,
             syntax
-                .line_highlights()
+                .visible_line_highlights(first_line, last_line + 1)
                 .into_iter()
                 .map(|line| {
                     line.into_iter()
@@ -1620,11 +1631,15 @@ impl EditorWidget {
                         .collect()
                 })
                 .collect(),
-        )
+        ))
     }
 
     #[cfg(not(feature = "syntax"))]
-    fn syntax_lines(&self, _doc: &Document) -> Option<Vec<Vec<EditorStyledSpan>>> {
+    fn syntax_lines(
+        &self,
+        _doc: &Document,
+        _rows_plan: &[quadraui_editor::view::VisualRow],
+    ) -> Option<(usize, Vec<Vec<EditorStyledSpan>>)> {
         None
     }
 
@@ -2012,7 +2027,14 @@ impl EditorWidget {
     /// returns each row's own inclusive-column slice, newline-joined —
     /// its characters, not a register shape a flat clipboard can carry
     /// back as a column on paste.
-    fn selected_text(&self) -> Option<(String, bool)> {
+    ///
+    /// Public so a host with no reachable OS clipboard of its own through
+    /// this crate (every `quadraui-py`/`quadraui-node` build — see those
+    /// crates' own `code_editor.rs`) can still implement a Copy/Cut menu
+    /// item: read the text here, hand it to whatever real clipboard API
+    /// that host has (`pyperclip`, Electron's `clipboard`, …), then call
+    /// [`Self::copy`]/[`Self::cut`] for the matching in-session effect.
+    pub fn selected_text(&self) -> Option<(String, bool)> {
         let view = self.session_view()?;
         let kind = visual_kind(&view);
         let (lo, hi) = ordered(*view.selections().primary());
@@ -2199,7 +2221,7 @@ impl EditorWidget {
                 return;
             };
             match self.doc(view.document()) {
-                Some(doc) => view.visible_rows(&doc).len().saturating_sub(1),
+                Some(doc) => view.visible_row_count(&doc).saturating_sub(1),
                 None => self.line_count().saturating_sub(1),
             }
         };
@@ -2229,8 +2251,7 @@ impl EditorWidget {
             };
             let head = view.selections().primary().head;
             let (rows, cols) = view.viewport_size();
-            let rows_plan = view.visible_rows(&doc);
-            let head_row = quadraui_editor::view::row_index_for(&rows_plan, head.line, head.col);
+            let head_row = view.row_index_for_pos(&doc, head);
             let wrap = view.wrap();
             let scroll_top = view.scroll_top();
             let scroll_left = view.scroll_left();
@@ -2334,16 +2355,38 @@ impl EditorWidget {
                 view.set_viewport_size(view_rows, cols);
             }
         }
-        let plan = self.session_view().and_then(|view| {
+        // Built, and every selection head resolved to its row, while
+        // `cols` (not necessarily the view's own last-reported width —
+        // see this method's own doc comment) is applied: a wrap segment
+        // boundary [`View::row_index_for_pos`] reads below depends on
+        // that width, so it has to agree with the window
+        // [`View::visible_rows_window`] builds here, not the view's
+        // normal, possibly-stale one restored right after. Only the
+        // window a frame actually paints is built and cloned — never
+        // every row `scroll_top` could index into, the way a full
+        // `View::visible_rows` would for a 100,000-line document.
+        let frame = self.session_view().and_then(|view| {
             let doc = self.doc(view.document())?;
-            Some(view.visible_rows(&doc))
+            let total_rows = view.visible_row_count(&doc).max(1);
+            let top = view.scroll_top().min(total_rows - 1);
+            // `rows` floors at `MIN_ROWS`: a tall first frame with no
+            // reported size yet (and no `rect` to fall back to either)
+            // still gets a full page instead of clipping to nothing.
+            let end = total_rows.min(top + rows.max(MIN_ROWS));
+            let rows_plan = view.visible_rows_window(&doc, top, end - top);
+            let head_rows: Vec<usize> = view
+                .selections()
+                .iter()
+                .map(|sel| view.row_index_for_pos(&doc, sel.head))
+                .collect();
+            Some((total_rows, top, end, rows_plan, head_rows))
         });
         if resized {
             if let Some(mut view) = self.session_view_mut() {
                 view.set_viewport_size(view_rows, view_cols);
             }
         }
-        let Some(rows_plan) = plan else {
+        let Some((total_rows, top, end, rows_plan, head_rows)) = frame else {
             return editor;
         };
         let Some(view) = self.session_view() else {
@@ -2352,28 +2395,30 @@ impl EditorWidget {
         let Some(doc) = self.doc(view.document()) else {
             return editor;
         };
-        let total_rows = rows_plan.len().max(1);
-        let top = view.scroll_top().min(total_rows - 1);
         let primary = *view.selections().primary();
         let digits = self.gutter_cells().saturating_sub(1);
         // The open search prompt's own in-progress text, or the last
         // submitted search once it's closed — what every visible line's
         // `spans` highlights alongside `self.highlighter`'s/the attached
         // `Syntax`'s own, below.
-        let search_pattern = self.highlight_pattern();
-        // Computed once for the whole visible range, not per line:
-        // `Syntax::line_highlights` re-extracts captures over the whole
-        // document's text every call, so calling it from inside the
-        // `map` below would make building this descriptor quadratic in
-        // line count. `None` when there's no attached `Syntax` (or the
-        // `syntax` feature is off), or an explicit `with_highlighter`
-        // overrides it.
-        let syntax_lines = self.syntax_lines(&doc);
-        // `rows` floors at `MIN_ROWS`: a tall first frame with no
-        // reported size yet (and no `rect` to fall back to either) still
-        // gets a full page instead of clipping to nothing.
-        let end = total_rows.min(top + rows.max(MIN_ROWS));
-        editor.lines = rows_plan[top..end]
+        // Compiled once for the whole visible range, not once per visible
+        // line: `quadraui_editor::line_matches` recompiles its regex on
+        // every call, which would make `'hlsearch'` highlighting cost
+        // `O(visible lines)` *compiles* per frame instead of one.
+        let compiled_search = self
+            .highlight_pattern()
+            .and_then(|pattern| quadraui_editor::compile_search(&pattern).ok());
+        // Computed once for the visible window, not per line (calling it
+        // from inside the `map` below would make building this descriptor
+        // quadratic in line count), and over just that window's own byte
+        // range rather than the whole document — `Syntax::line_highlights`
+        // re-extracts captures over the whole document's text on every
+        // call, which is exactly the whole-file cost
+        // `Syntax::visible_line_highlights` exists to avoid. `None` when
+        // there's no attached `Syntax` (or the `syntax` feature is off), or
+        // an explicit `with_highlighter` overrides it.
+        let syntax_lines = self.syntax_lines(&doc, &rows_plan);
+        editor.lines = rows_plan
             .iter()
             .map(|row| {
                 self.editor_line_for_row(
@@ -2381,7 +2426,7 @@ impl EditorWidget {
                     row,
                     digits,
                     primary.head.line,
-                    &search_pattern,
+                    &compiled_search,
                     &syntax_lines,
                 )
             })
@@ -2391,12 +2436,11 @@ impl EditorWidget {
         // A wrapped line has nothing to scroll horizontally — every
         // visual row already fits the viewport's own width.
         editor.scroll_left = if view.wrap() { 0 } else { view.scroll_left() };
-        editor.max_col = if view.wrap() {
-            0
-        } else {
-            let total = doc.line_count().max(1);
-            (0..total).map(|l| self.line_len(l)).max().unwrap_or(0)
-        };
+        // `Document::max_line_chars` caches this across frames: an
+        // unedited frame (a pure cursor move, a scroll) reads the cached
+        // value instead of re-scanning every line, the same way
+        // `self.line_len` already does for one line at a time.
+        editor.max_col = if view.wrap() { 0 } else { doc.max_line_chars() };
         editor.gutter_char_width = self.gutter_cells();
         editor.is_active = true;
         editor.cursorline = true;
@@ -2416,20 +2460,28 @@ impl EditorWidget {
         } else {
             CursorShape::Bar
         };
-        // Resolves a buffer position to the visual row showing it and
-        // its column within that row's own segment — the same lookup
-        // `SessionView::hit_test`/`move_visual_line` use, over the same
-        // plan, so a wrapped line's cursor/selection lands on the right
-        // visual row instead of the buffer line's first segment.
-        let on_screen = |pos: Pos| {
-            let idx = quadraui_editor::view::row_index_for(&rows_plan, pos.line, pos.col);
-            let row = rows_plan.get(idx)?;
-            (idx >= top && idx < end).then(|| CursorPos {
+        // Places a selection head already resolved to its row (`idx`,
+        // one of `head_rows`, computed above at this frame's own wrap
+        // width) and its own buffer column on screen, in the window
+        // `rows_plan` actually holds — `None` once `idx` falls outside
+        // `[top, end)`, the same "not on screen" case
+        // `quadraui_editor::view::row_index_for` over a full plan would
+        // have left for the caller to filter by range.
+        let on_screen = |idx: usize, col: usize| {
+            if idx < top || idx >= end {
+                return None;
+            }
+            let row = rows_plan.get(idx - top)?;
+            Some(CursorPos {
                 view_line: idx - top,
-                col: pos.col.saturating_sub(row.seg_start),
+                col: col.saturating_sub(row.seg_start),
             })
         };
-        editor.cursor = on_screen(primary.head).map(|pos| EditorCursor {
+        editor.cursor = on_screen(
+            head_rows[view.selections().primary_index()],
+            primary.head.col,
+        )
+        .map(|pos| EditorCursor {
             pos,
             shape: cursor_shape,
         });
@@ -2439,7 +2491,9 @@ impl EditorWidget {
             if i == primary_index {
                 continue;
             }
-            editor.extra_cursors.extend(on_screen(sel.head));
+            editor
+                .extra_cursors
+                .extend(on_screen(head_rows[i], sel.head.col));
             editor
                 .extra_selections
                 .extend(selection_of(sel, visual, |l| self.line_len(l)));
@@ -2458,12 +2512,17 @@ impl EditorWidget {
         row: &quadraui_editor::view::VisualRow,
         digits: usize,
         current_line: usize,
-        search_pattern: &Option<String>,
-        syntax_lines: &Option<Vec<Vec<EditorStyledSpan>>>,
+        compiled_search: &Option<quadraui_editor::CompiledSearch>,
+        syntax_lines: &Option<(usize, Vec<Vec<EditorStyledSpan>>)>,
     ) -> EditorLine {
         let raw = doc.line(row.line).unwrap_or_default();
         let text = raw.trim_end_matches('\n');
-        let char_count = text.chars().count();
+        // `TextBuffer::line_len` reads the rope's own per-line char count
+        // in O(log line count) rather than decoding `text` to count it —
+        // the one pass over a multi-megabyte line this method can't
+        // avoid (`doc.line` above, to actually have its bytes) doesn't
+        // need a second, redundant one just to size it.
+        let char_count = doc.buffer().line_len(row.line);
         let seg_start = row.seg_start.min(char_count);
         let seg_end = row.seg_end.clamp(seg_start, char_count);
         let is_wrap_continuation = !row.is_fold_header && seg_start > 0;
@@ -2473,13 +2532,16 @@ impl EditorWidget {
                 .highlighter
                 .as_ref()
                 .map_or_else(Vec::new, |h| h(row.line, text));
-            if let Some(line_spans) = syntax_lines.as_ref().and_then(|lines| lines.get(row.line)) {
+            if let Some(line_spans) = syntax_lines
+                .as_ref()
+                .and_then(|(first_line, lines)| lines.get(row.line.checked_sub(*first_line)?))
+            {
                 spans.extend(line_spans.iter().cloned());
             }
-            if let Some(pattern) = search_pattern {
-                spans.extend(cmdline::match_spans(quadraui_editor::line_matches(
-                    doc, row.line, pattern,
-                )));
+            if let Some(compiled) = compiled_search {
+                spans.extend(cmdline::match_spans(
+                    quadraui_editor::line_matches_compiled(doc, row.line, compiled),
+                ));
             }
             spans
         };
@@ -3343,6 +3405,82 @@ mod tests {
         assert_eq!(d.lines.len(), 1);
         assert_eq!(d.lines[0].raw_text, "aaaaaaaaaabbbbbbbbbb");
         assert!(!d.lines[0].is_wrap_continuation);
+    }
+
+    #[test]
+    fn max_col_tracks_the_longest_line_across_edits() {
+        // `Document::max_line_chars` caches this value and only
+        // invalidates it on an edit — this exercises both the initial
+        // scan and a cache-invalidating edit that changes which line is
+        // longest, so a stale cached value would be caught either way.
+        let mut ed = EditorWidget::vscode("e", "short\nlongerline").with_line_numbers(false);
+        assert_eq!(ed.descriptor(Rect::default()).max_col, 10);
+        ed.set_text("evenlongerline\nshort");
+        assert_eq!(ed.descriptor(Rect::default()).max_col, 14);
+    }
+
+    /// The acceptance case the guard in `quadraui-editor/tests/
+    /// wrap_scaling_guard.rs` can't see on its own: that crate never
+    /// depends on `EditorWidget`, so a regression anywhere between
+    /// `update`/`descriptor` and `Document` -- `descriptor_with_cell_metrics`
+    /// re-deriving `max_col` from `Document::max_line_chars`, in
+    /// particular -- would slip past it. Drives a real keystroke
+    /// (`update`) followed by a real frame (`descriptor`) through the
+    /// widget itself, at 1,000 and 100,000 lines, and fails if the larger
+    /// document costs asymptotically more -- the same bound
+    /// `wrap_scaling_guard.rs` uses, for the same reason (a debug build on
+    /// a loaded CI runner, not a tight release number).
+    #[test]
+    fn insert_then_frame_cost_through_the_widget_does_not_grow_with_document_size() {
+        const SMALL: usize = 1_000;
+        const LARGE: usize = 100_000;
+        const ITERS: usize = 50;
+        const ABSOLUTE_MS_BOUND: f64 = 20.0;
+        const RATIO_BOUND: f64 = 10.0;
+        const MIN_FLOOR_MS: f64 = 0.25;
+
+        fn make_widget(lines: usize) -> EditorWidget {
+            let mut text = String::with_capacity(lines * 24);
+            for i in 0..lines {
+                text.push_str(&format!("line number {i} of some sample text\n"));
+            }
+            let mut ed = EditorWidget::vscode("e", &text).with_line_numbers(false);
+            ed.jump_to(Pos::new(lines / 2, 0));
+            let _ = ed.descriptor(Rect::default()); // warm every cache before timing
+            ed
+        }
+
+        fn ms_per_insert_and_frame(ed: &mut EditorWidget, iters: usize) -> f64 {
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                ed.update(key('x'));
+                std::hint::black_box(ed.descriptor(Rect::default()));
+            }
+            start.elapsed().as_secs_f64() * 1000.0 / iters as f64
+        }
+
+        let mut small = make_widget(SMALL);
+        let mut large = make_widget(LARGE);
+        let small_ms = ms_per_insert_and_frame(&mut small, ITERS);
+        let large_ms = ms_per_insert_and_frame(&mut large, ITERS);
+
+        assert!(
+            small_ms < ABSOLUTE_MS_BOUND,
+            "insert+frame at {SMALL} lines cost {small_ms:.4}ms, over the {ABSOLUTE_MS_BOUND}ms ceiling"
+        );
+        assert!(
+            large_ms < ABSOLUTE_MS_BOUND,
+            "insert+frame at {LARGE} lines cost {large_ms:.4}ms, over the {ABSOLUTE_MS_BOUND}ms \
+             ceiling -- its cost has started growing with the document's line count again"
+        );
+        let bound = (small_ms * RATIO_BOUND).max(MIN_FLOOR_MS);
+        assert!(
+            large_ms <= bound,
+            "insert+frame cost {large_ms:.4}ms at {LARGE} lines but only {small_ms:.4}ms at \
+             {SMALL} -- that's {:.1}x, over the {RATIO_BOUND}x bound: its cost is growing with \
+             the document's line count again",
+            large_ms / small_ms.max(f64::MIN_POSITIVE)
+        );
     }
 
     #[test]
@@ -4866,6 +5004,95 @@ mod tests {
             assert_eq!(
                 before, after,
                 "undo must restore the original highlight spans, not just the text"
+            );
+        }
+
+        /// Same shape as
+        /// `insert_then_frame_cost_through_the_widget_does_not_grow_with_document_size`,
+        /// but with a `Syntax` tree attached — the path `Syntax::line_highlights`
+        /// used to re-extract over the whole document on every single
+        /// frame, and `Syntax::apply_edit`/undo's own `reparse` used to
+        /// double-copy the whole document on every edit. A debug build on
+        /// a loaded CI runner can't promise the issue's own release-build
+        /// `8ms` number, so this keeps the same ratio-based bound its
+        /// sibling test uses: a 100k-line document must not cost
+        /// asymptotically more per insert+frame than a 1,000-line one.
+        #[test]
+        fn insert_then_frame_cost_with_syntax_does_not_grow_with_document_size() {
+            const SMALL: usize = 1_000;
+            const LARGE: usize = 100_000;
+            const ITERS: usize = 30;
+            // Tree-sitter's own grammar tables run through its C parsing
+            // engine with no optimisation in a `cargo test` debug build
+            // (this workspace has no `opt-level` override for it), so a
+            // debug run is a great deal slower in absolute terms than the
+            // issue's own release-build "8ms" target — the bound below is
+            // calibrated to the realistic fixture `make_widget` builds
+            // (~67ms observed on this machine, debug), not that target.
+            const ABSOLUTE_MS_BOUND: f64 = if cfg!(debug_assertions) { 150.0 } else { 15.0 };
+            const RATIO_BOUND: f64 = 20.0;
+            const MIN_FLOOR_MS: f64 = 0.25;
+
+            fn make_widget(lines: usize) -> EditorWidget {
+                // Nested functions with real bodies (~20 lines each), not
+                // one top-level item per line: a real 100k-line Rust file
+                // is a few thousand top-level items at most, never one
+                // per source line, and tree-sitter's own incremental
+                // reparse/diff cost scales with top-level sibling count,
+                // not file size — a one-line-per-function fixture would
+                // be measuring tree-sitter's documented worst case, not
+                // this crate's own behaviour.
+                let mut text = String::with_capacity(lines * 24);
+                let mut remaining = lines;
+                let mut fn_i = 0usize;
+                while remaining > 2 {
+                    let body = 20.min(remaining - 2);
+                    text.push_str(&format!("fn f{fn_i}() {{\n"));
+                    for j in 0..body {
+                        text.push_str(&format!("    let v{j} = {j};\n"));
+                    }
+                    text.push_str("}\n");
+                    remaining -= body + 2;
+                    fn_i += 1;
+                }
+                let mut ed = rust_editor(&text).with_line_numbers(false);
+                ed.jump_to(Pos::new(lines / 2, 0));
+                let _ = ed.descriptor(Rect::default()); // warm every cache before timing
+                ed
+            }
+
+            fn ms_per_insert_and_frame(ed: &mut EditorWidget, iters: usize) -> f64 {
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    ed.update(key('x'));
+                    std::hint::black_box(ed.descriptor(Rect::default()));
+                }
+                start.elapsed().as_secs_f64() * 1000.0 / iters as f64
+            }
+
+            let mut small = make_widget(SMALL);
+            let mut large = make_widget(LARGE);
+            let small_ms = ms_per_insert_and_frame(&mut small, ITERS);
+            let large_ms = ms_per_insert_and_frame(&mut large, ITERS);
+
+            assert!(
+                small_ms < ABSOLUTE_MS_BOUND,
+                "insert+frame with syntax at {SMALL} lines cost {small_ms:.4}ms, over the \
+                 {ABSOLUTE_MS_BOUND}ms ceiling"
+            );
+            assert!(
+                large_ms < ABSOLUTE_MS_BOUND,
+                "insert+frame with syntax at {LARGE} lines cost {large_ms:.4}ms, over the \
+                 {ABSOLUTE_MS_BOUND}ms ceiling -- its cost has started growing with the \
+                 document's line count again"
+            );
+            let bound = (small_ms * RATIO_BOUND).max(MIN_FLOOR_MS);
+            assert!(
+                large_ms <= bound,
+                "insert+frame with syntax cost {large_ms:.4}ms at {LARGE} lines but only \
+                 {small_ms:.4}ms at {SMALL} -- that's {:.1}x, over the {RATIO_BOUND}x bound: \
+                 its cost is growing with the document's line count again",
+                large_ms / small_ms.max(f64::MIN_POSITIVE)
             );
         }
     }

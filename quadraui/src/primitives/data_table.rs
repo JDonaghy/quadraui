@@ -138,7 +138,10 @@ pub enum ColumnWidth {
     /// `Flex(1.0)` and `Flex(2.0)` in the same table give a 1:2 split.
     Flex(f32),
     /// Size to content with optional min/max clamps. The measurer
-    /// determines the natural width; the layout clamps to `[min, max]`.
+    /// determines the header's natural width, and the column's own cells
+    /// (the rows the table currently holds) are measured the same way —
+    /// the column sizes to whichever is widest, then the layout clamps to
+    /// `[min, max]`.
     Content { min: f32, max: f32 },
 }
 
@@ -475,10 +478,14 @@ pub enum DataTableEvent {
     /// Left/Right moved the keyboard's column cursor to `col`.
     ColumnFocused { col: usize },
     /// The user asked for row `idx`'s context menu (right-click);
-    /// `position` is where, in the same coordinates the table was laid
-    /// out in.
+    /// `col` is the column under the pointer ([`DataTableLayout::column_hit`]),
+    /// `None` when the press landed outside every column (a bordered
+    /// table's reserved margin, or past the last column on a table with no
+    /// `min_total_width`); `position` is where, in the same coordinates
+    /// the table was laid out in.
     ContextMenuRequested {
         idx: usize,
+        col: Option<usize>,
         position: crate::event::Point,
     },
     /// The user right-clicked the header strip itself rather than a row —
@@ -494,9 +501,12 @@ pub enum DataTableEvent {
     /// secondary ones — middle (open in a new tab), `X1`/`X2` (back /
     /// forward) or a backend-specific button. A left press selects
     /// ([`Self::RowSelected`] / [`Self::SelectionSet`]); a right press asks
-    /// for the context menu ([`Self::ContextMenuRequested`]).
+    /// for the context menu ([`Self::ContextMenuRequested`]). `col` is the
+    /// column under the pointer, `None` under the same conditions as
+    /// [`Self::ContextMenuRequested`]'s own `col`.
     RowClicked {
         idx: usize,
+        col: Option<usize>,
         button: crate::event::MouseButton,
         modifiers: Modifiers,
     },
@@ -513,10 +523,14 @@ pub enum DataTableEvent {
 impl DataTableEvent {
     /// The event a press on row `idx`, resolved by
     /// [`crate::SelectionCore::press`], reports. `position` is the press
-    /// point in the coordinates the table was laid out in.
+    /// point in the coordinates the table was laid out in; `col` is the
+    /// column under that point ([`DataTableLayout::column_hit`]), carried
+    /// onto [`Self::ContextMenuRequested`]/[`Self::RowClicked`] only — a
+    /// plain select/multi-select move has no use for it.
     pub fn from_row_press(
         press: crate::RowPress,
         idx: usize,
+        col: Option<usize>,
         modifiers: Modifiers,
         position: crate::event::Point,
     ) -> Self {
@@ -524,9 +538,10 @@ impl DataTableEvent {
         match press {
             RowPress::Select => Self::RowSelected { idx },
             RowPress::Set(indices) => Self::SelectionSet { indices },
-            RowPress::ContextMenu => Self::ContextMenuRequested { idx, position },
+            RowPress::ContextMenu => Self::ContextMenuRequested { idx, col, position },
             RowPress::Click(button) => Self::RowClicked {
                 idx,
+                col,
                 button,
                 modifiers,
             },
@@ -992,10 +1007,12 @@ impl DataTable {
     /// `row_height * 1.2`.
     ///
     /// The measurer receives each `Column` and returns a `ColumnMeasure`
-    /// with the content width. Used for `ColumnWidth::Content` columns,
-    /// and for `ColumnWidth::FixedCells` on a pixel backend (to measure an
-    /// average glyph width) — `Fixed`, `FixedPx` and `Flex` columns ignore
-    /// the measure, and `FixedCells` ignores it too on a cell-grid backend.
+    /// with the content width. Used for `ColumnWidth::Content` columns —
+    /// which also measure their own cells this way, each cell's text
+    /// stood in as a `Column::title` — and for `ColumnWidth::FixedCells`
+    /// on a pixel backend (to measure an average glyph width) — `Fixed`,
+    /// `FixedPx` and `Flex` columns ignore the measure, and `FixedCells`
+    /// ignores it too on a cell-grid backend.
     pub fn layout<F>(
         &self,
         viewport_width: f32,
@@ -1035,6 +1052,7 @@ impl DataTable {
         };
         let resolved = resolve_columns(
             &self.columns,
+            &self.rows,
             layout_width,
             row_height,
             &measure,
@@ -1178,6 +1196,11 @@ impl DataTable {
 /// remainder.
 pub type DataTablePaintState = crate::primitives::row_stack::RowPaintState;
 
+/// Cap on how many of a table's rows [`resolve_columns`] measures per
+/// [`ColumnWidth::Content`] column — see that function's `rows` doc for the
+/// cost rationale.
+const CONTENT_MEASURE_SAMPLE_ROWS: usize = 200;
+
 /// Resolve column widths from definitions + viewport width.
 /// Shared logic that TreeTable will also use.
 ///
@@ -1194,8 +1217,18 @@ pub type DataTablePaintState = crate::primitives::row_stack::RowPaintState;
 /// auto-sized column straight into ellipsis; every other strategy is a
 /// caller-declared width padding simply insets into at paint time, with no
 /// compensation here.
+///
+/// `rows` is the table's own [`DataTable::rows`] — for a
+/// [`ColumnWidth::Content`] column, its cells are measured through `measure`
+/// alongside the header, so the column sizes to whichever is widest (see
+/// the `Content` arm below). For a windowed table, [`DataTable::layout`]
+/// already passes the materialised viewport band, not the whole unbounded
+/// collection, so this naturally re-measures "the rows currently held" on
+/// every layout and the resolved width can grow or shrink as the window's
+/// rows change.
 fn resolve_columns<F>(
     columns: &[Column],
+    rows: &[DataRow],
     viewport_width: f32,
     row_height: f32,
     measure: &F,
@@ -1289,8 +1322,37 @@ where
                 remaining -= w;
             }
             ColumnWidth::Content { min, max } => {
-                let m = measure(col);
-                let w = (m.content_width + 2.0 * padding_x)
+                let mut content_width = measure(col).content_width;
+                // Measure this column's own cells too, through the same
+                // `measure` closure the header used above — each cell's
+                // concatenated span text stands in for a `Column::title`
+                // (the same stand-in `FixedCells`' average-glyph probe
+                // uses below), so a pixel backend measures real glyph
+                // widths and a cell-grid one counts display cells exactly
+                // as it would for a header title. Capped to the first
+                // `CONTENT_MEASURE_SAMPLE_ROWS` rows: an unwindowed table
+                // can hold thousands of rows, and measuring every cell of
+                // every column on every layout would make layout cost
+                // scale with row count instead of column count. A
+                // windowed table's `rows` is already just the
+                // materialised viewport band (see
+                // `DataTable::windowed_layout`), so the cap is rarely the
+                // limiting factor there — the whole visible band is
+                // measured, and it is re-measured, so the resolved width
+                // tracks whatever band is currently loaded.
+                for row in rows.iter().take(CONTENT_MEASURE_SAMPLE_ROWS) {
+                    let Some(cell) = row.cells.get(i).filter(|c| !c.spans.is_empty()) else {
+                        continue;
+                    };
+                    let text: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
+                    let sample = Column {
+                        title: text,
+                        width: ColumnWidth::default(),
+                        align: ColumnAlign::default(),
+                    };
+                    content_width = content_width.max(measure(&sample).content_width);
+                }
+                let w = (content_width + 2.0 * padding_x)
                     .clamp(min, max)
                     .min(remaining)
                     .max(0.0);
@@ -2932,12 +2994,6 @@ impl DataTable {
     }
 }
 
-#[cfg(any(
-    feature = "gtk",
-    feature = "tui",
-    feature = "win",
-    all(feature = "macos", target_os = "macos")
-))]
 impl DataTable {
     /// [`Self::row_height`] resolved against the backend's own row height:
     /// the override when set and positive, else `backend` unchanged. Every
@@ -2957,6 +3013,45 @@ impl DataTable {
         self.row_height.filter(|h| *h > 0.0).unwrap_or(backend)
     }
 
+    /// The content height [`Primitive::measure`] and a container sizing
+    /// this table to its content both need: the header row, every row of
+    /// the real collection ([`Self::row_count`], not
+    /// [`Self::rows`]`.len()`, so a windowed table counts its full
+    /// collection rather than only its loaded band), the footer (when set)
+    /// and the border frame (when [`Self::bordered`]), all at `row_height`
+    /// resolved through [`Self::effective_row_height`].
+    ///
+    /// `cells` selects the header multiplier: one row height on a cell
+    /// grid, `1.2 ×` on a pixel surface — mirrors
+    /// `layout_metrics::pixel_data_table_layout_with_header`'s
+    /// `header_height` and the literal `1.0`
+    /// `paint_cells::cell_data_table_layout` passes on a cell-grid one.
+    ///
+    /// [`Primitive::measure`]: crate::primitive::Primitive::measure
+    pub(crate) fn measured_height(&self, row_height: f32, cells: bool) -> f32 {
+        let row_height = self.effective_row_height(row_height).max(1.0);
+        let header_height = if cells {
+            row_height
+        } else {
+            (row_height * 1.2).round()
+        };
+        let footer_height = if self.footer.is_some() {
+            row_height * 2.0
+        } else {
+            0.0
+        };
+        let border_height = if self.bordered { 2.0 } else { 0.0 };
+        header_height + self.row_count() as f32 * row_height + footer_height + border_height
+    }
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl DataTable {
     /// The unwindowed layout at an explicit sub-row `scroll_px`.
     fn layout_at(
         &self,
@@ -3158,23 +3253,8 @@ impl crate::primitive::Primitive for DataTable {
         avail: crate::primitive::Size,
     ) -> crate::NaturalSize {
         let _ = avail;
-        let row_height = self.effective_row_height(ctx.line_height).max(1.0);
-        // Mirrors `layout_metrics::pixel_data_table_layout_with_header`'s
-        // `header_height` on a pixel backend, and the literal `1.0`
-        // `paint_cells::cell_data_table_layout` passes on a cell-grid one.
-        let header_height = if ctx.units() == crate::primitive::Units::Cells {
-            row_height
-        } else {
-            (row_height * 1.2).round()
-        };
-        let footer_height = if self.footer.is_some() {
-            row_height * 2.0
-        } else {
-            0.0
-        };
-        let border_height = if self.bordered { 2.0 } else { 0.0 };
-        let height =
-            header_height + self.row_count() as f32 * row_height + footer_height + border_height;
+        let cells = ctx.units() == crate::primitive::Units::Cells;
+        let height = self.measured_height(ctx.line_height, cells);
         crate::NaturalSize::new(None, Some(height))
     }
 
@@ -3607,6 +3687,7 @@ impl DataTable {
         &self,
         state: &mut DataTableState,
         idx: usize,
+        col: Option<usize>,
         button: crate::event::MouseButton,
         mods: Modifiers,
         position: crate::event::Point,
@@ -3620,7 +3701,9 @@ impl DataTable {
             state.cursor = Some(idx);
             state.selected.set(&self.selected_idx, Some(idx));
         }
-        crate::Handled::Event(DataTableEvent::from_row_press(press, idx, mods, position))
+        crate::Handled::Event(DataTableEvent::from_row_press(
+            press, idx, col, mods, position,
+        ))
     }
 
     /// Left press on the scrollbar track: the thumb starts a captured
@@ -3814,9 +3897,14 @@ impl crate::interactive::Interactive for DataTable {
                     DataTableHit::Header { col } => {
                         Handled::Event(DataTableEvent::HeaderClicked { col })
                     }
-                    DataTableHit::Row { idx } => {
-                        self.handle_row_press(state, idx, MouseButton::Left, *mods, abs(local))
-                    }
+                    DataTableHit::Row { idx } => self.handle_row_press(
+                        state,
+                        idx,
+                        layout.layout.column_hit(local.x),
+                        MouseButton::Left,
+                        *mods,
+                        abs(local),
+                    ),
                     DataTableHit::Footer | DataTableHit::Empty => Handled::Consumed,
                 }
             }
@@ -3836,9 +3924,14 @@ impl crate::interactive::Interactive for DataTable {
                 mods,
                 ..
             } => match hit(local) {
-                DataTableHit::Row { idx } => {
-                    self.handle_row_press(state, idx, *button, *mods, abs(local))
-                }
+                DataTableHit::Row { idx } => self.handle_row_press(
+                    state,
+                    idx,
+                    layout.layout.column_hit(local.x),
+                    *button,
+                    *mods,
+                    abs(local),
+                ),
                 DataTableHit::Header { col } if *button == MouseButton::Right => {
                     Handled::Event(DataTableEvent::HeaderContextMenuRequested {
                         col,
@@ -4239,6 +4332,91 @@ mod tests {
         // Measure returns 20.0, which is above max → clamped to 15.0
         let layout = table.layout(80.0, 20.0, 1.0, 1.0, 0.0, |_| ColumnMeasure::new(20.0));
         assert!((layout.columns[0].width - 15.0).abs() < 0.01);
+    }
+
+    /// A `Content` column whose cells are wider than its header title
+    /// resolves to the widest cell's measured width, not the title's.
+    // These three tests use a two-column table and assert on column 0, not
+    // column 1 — resolve_columns's own "pass 4" always grows the *last*
+    // column to fill any leftover viewport width (see its doc comment), so
+    // asserting on a sole/last `Content` column would be measuring that
+    // fill behaviour instead of `Content`'s own sizing.
+
+    #[test]
+    fn content_column_measures_its_widest_cell_not_just_the_header() {
+        let mut table = make_table(2, 0);
+        table.columns[0].title = "ID".to_string();
+        table.rows = vec![
+            DataRow {
+                cells: vec![StyledText::plain("x")],
+                decoration: Decoration::Normal,
+            },
+            DataRow {
+                cells: vec![StyledText::plain("a-much-longer-value")],
+                decoration: Decoration::Normal,
+            },
+        ];
+        table.columns[0].width = ColumnWidth::Content {
+            min: 0.0,
+            max: 100.0,
+        };
+        // A char-counting measurer, applied identically to the header
+        // title and to each sampled cell's text.
+        let layout = table.layout(200.0, 20.0, 1.0, 1.0, 0.0, |col| {
+            ColumnMeasure::new(col.title.chars().count() as f32)
+        });
+        assert!(
+            (layout.columns[0].width - "a-much-longer-value".len() as f32).abs() < 0.01,
+            "{:?}",
+            layout.columns[0]
+        );
+    }
+
+    /// A `Content` column whose title is the widest thing it has — every
+    /// cell shorter than it — still sizes to the title, exactly like
+    /// before cells were measured at all.
+    #[test]
+    fn content_column_sizes_to_its_header_when_the_header_is_widest() {
+        let mut table = make_table(2, 0);
+        table.columns[0].title = "A Fairly Long Header".to_string();
+        table.rows = vec![DataRow {
+            cells: vec![StyledText::plain("x")],
+            decoration: Decoration::Normal,
+        }];
+        table.columns[0].width = ColumnWidth::Content {
+            min: 0.0,
+            max: 100.0,
+        };
+        let layout = table.layout(200.0, 20.0, 1.0, 1.0, 0.0, |col| {
+            ColumnMeasure::new(col.title.chars().count() as f32)
+        });
+        assert!(
+            (layout.columns[0].width - "A Fairly Long Header".len() as f32).abs() < 0.01,
+            "{:?}",
+            layout.columns[0]
+        );
+    }
+
+    /// `min`/`max` still clamp a `Content` column once its cells are
+    /// measured too — a cell far wider than `max` is clamped down, same
+    /// as an over-wide header already was.
+    #[test]
+    fn content_column_with_cells_still_clamps_to_min_max() {
+        let mut table = make_table(2, 0);
+        table.columns[0].title = "ID".to_string();
+        table.rows = vec![DataRow {
+            cells: vec![StyledText::plain("a-value-much-wider-than-max")],
+            decoration: Decoration::Normal,
+        }];
+        table.columns[0].width = ColumnWidth::Content { min: 0.0, max: 6.0 };
+        let layout = table.layout(200.0, 20.0, 1.0, 1.0, 0.0, |col| {
+            ColumnMeasure::new(col.title.chars().count() as f32)
+        });
+        assert!(
+            (layout.columns[0].width - 6.0).abs() < 0.01,
+            "{:?}",
+            layout.columns[0]
+        );
     }
 
     /// `cell_padding_x` grows a `Content` column's resolved width by
@@ -5635,8 +5813,19 @@ mod primitive_parity_tests {
         let measure = |text: &str, _role: crate::FontRole| text.chars().count() as f32 * 3.0;
         let ctx = LayoutCtx::new(16.0, 8.0, true).with_measurer(&measure);
         let layout = Primitive::layout(&table, &ctx, rect);
-        let title_len = table.columns[0].title.chars().count() as f32;
-        assert_eq!(layout.layout.columns[0].width, title_len * 3.0);
+        // The column sizes to its widest measured text — header or cell.
+        let widest = std::iter::once(table.columns[0].title.chars().count())
+            .chain(table.rows.iter().map(|r| {
+                r.cells[0]
+                    .spans
+                    .iter()
+                    .map(|s| s.text.chars().count())
+                    .sum()
+            }))
+            .max()
+            .unwrap() as f32;
+        assert!(widest > table.columns[0].title.chars().count() as f32);
+        assert_eq!(layout.layout.columns[0].width, widest * 3.0);
     }
 
     /// The pixel paint reads its row state from the env: a caller's

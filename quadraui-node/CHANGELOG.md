@@ -16,6 +16,30 @@ fragment step for this package (that mechanism, and
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-28
+### Added
+
+- `QuiApp.actions()`'s handle gains `viewport()`, mirroring `QuiApp.viewport()` for use from inside a registered handler/tick callback, which can't call `QuiApp.viewport()` directly (it needs this app's own `&mut self`, already held for the whole dispatch). It stays correct through a live `startTui`/`startNative` session, not just a headless `step()`-driven app (#3697).
+- `app.viewport()` called from a handler now raises the same friendly `ReentrantCallError` naming `actions()` every other restricted method already does, instead of napi-rs's own generic native-borrow rejection (#3697).
+- `markdownToStyled(markdown, theme?)`: renders markdown into a `StyledText` object through the library's own `render_markdown_to_styled` adapter (headings, bold/italic, inline code, bullet/numbered lists and fenced code blocks), the same shape `ChatModel.pushTurn` accepts as a turn's `text` -- so an AI chat reply can keep its markdown formatting in the transcript instead of falling back to plain text (#3738).
+- `LayoutOptions` gains `style`/`class`: every `app/nodes.ts` node constructor (`Button`, `Column`, `Row`, ...) now accepts the wire's own `"style"` override (a `StyleValue`, keyed by the same snake_case `Theme`/`Style` tokens the wire uses) and `"class"` list (one or more names registered with `App.defineStyle`), carried through as the built wire record's own `style`/`class` sibling keys next to its `size`/`min`/`max`. `Tree` takes the override as `styleOverride`, since its `style` is already the tree's own `TreeStyle` (#3919).
+
+### Fixed
+
+- A `confirm`/`alert` opened over a `showDialog` dialog now stacks on top of it instead of silently closing it: answering the confirm returns to the dialog, with its content, its close callback and `closeDialog()` still working. The same holds for the raw `message_dialog`, `form_dialog` and `layout_dialog` overlays (#3693).
+- A context menu opened over a popover, completions list or rich-text popup paints on top of it and takes input first, instead of being hidden underneath (#3693).
+- `CodeEditorHandle`/`Document` gain `lineNumbers()`/`setLineNumbers()` and a `lineNumbers` constructor/`CodeEditor` option (default `true`), matching `quadraui-py`'s `Document(line_numbers=)` -- the gutter is now toggleable from Node the same way. `Document.setViewportSize(rows, cols)` and `CodeEditor`'s `size` option tell the session its real rendered viewport so scroll-to-cursor and wrap use the host's actual layout instead of the view's pre-layout default. `handleEvent`'s result also carries `editsComplete`: `false` means a key produced more edits than the session's buffer keeps, so `edits` is missing its oldest entries and a caller applying them incrementally should re-fetch `text()` instead.
+
+### Changed
+
+- `CodeEditorHandle.handleEvent` takes an optional second `includeText` argument (default `true`): `false` carries the key's own `edits` (`{op: "insert"|"delete", ...}`) and the document's new `version` instead of fetching the whole document into `text` on every call, so typing in a very large document no longer marshals it per keystroke. `Document.handleKey` now passes `includeText: false` when no `onChange` handler is registered. `CodeEditorHandle`'s implementation moved to `quadraui-binding-core`, shared with `quadraui-py`; its behaviour is unchanged for an existing `onChange`/`getText()` caller.
+
+### Fixed
+
+- `Document.setText` no longer leaves its whole-document delete-then-insert in the session's last-edits buffer for the next `handleEvent` call to report ahead of that key's own edit.
+- `harness.widgets()`/`find()`/`findAll()` no longer drop a node (and its whole subtree) just because its wire record carries a `justify`/`align`/`style`/`class`/`wrap` sibling key alongside its role key -- a `Button`/`TextDisplay` given `valign` or `padding`, or any node with a `style`/`class` override, is listed and findable like any other (#3918).
+- `Widget.click()`/`ToolbarButton.click()` now click a button/toolbar item through its own painted rect (`qui.widgetRect`/`qui.toolbarButtonRect`, reading the engine's painted-layout record), instead of `harness.clickText(label)` finding the first place that text appears on screen -- a label that is also a substring of other text above the button (a heading repeating it, say) no longer mislands the click. `harness.clickText` is unchanged for a caller that means "this text" (#3920).
+
 ## [0.25.0] - 2026-12-26
 ### Added
 

@@ -120,11 +120,13 @@ export interface NativeApp {
   resize(width: number, height: number): void;
 }
 
-/** A `NativeApp.actions()` handle -- queued dialog/toast/overlay calls safe to make from inside a callback. */
+/** A `NativeApp.actions()` handle -- queued dialog/toast/overlay/focus calls safe to make from inside a callback. */
 export interface NativeAppActions {
   showOverlay(kind: string, descriptor: unknown, anchor?: unknown): string;
   dismissOverlay(id: string): void;
   setLayoutDialogContent(content: unknown): void;
+  /** Queues a focus move to widget `id`, applied once the current dispatch returns -- see `LayoutOptions.autoFocus` (`./nodes.ts`) for `_renderOnce`'s own call site. */
+  setFocus(id: string): void;
 }
 
 /** A `NativeApp.waker()` handle -- delivers a value into the owning app's event stream from any thread. */
@@ -390,12 +392,13 @@ function walk(
   oldStates: ComponentStates,
   newStates: ComponentStates,
   migrate = false,
+  autoFocusIds: string[] = [],
 ): unknown {
   if (value === null || value === undefined) {
     return null;
   }
   if (Array.isArray(value)) {
-    return value.map((item, i) => walk(item, [...path, i], registry, oldStates, newStates, migrate));
+    return value.map((item, i) => walk(item, [...path, i], registry, oldStates, newStates, migrate, autoFocusIds));
   }
   if (isComponentLike(value)) {
     const stateKey = value.key !== undefined ? value.key : JSON.stringify(path);
@@ -410,13 +413,13 @@ function walk(
       newStates.set(stateKey, state);
     }
     const child = value.view(state);
-    return walk(child, [...path, "component"], registry, oldStates, newStates, migrate);
+    return walk(child, [...path, "component"], registry, oldStates, newStates, migrate, autoFocusIds);
   }
   if (isNode(value)) {
     const nodeId = value.id ?? autoId(path);
     const childrenWire: Record<string, unknown> = {};
     for (const [slot, child] of Object.entries(value.children)) {
-      childrenWire[slot] = walk(child, [...path, slot], registry, oldStates, newStates, migrate);
+      childrenWire[slot] = walk(child, [...path, slot], registry, oldStates, newStates, migrate, autoFocusIds);
     }
     if (Object.keys(value.callbacks).length > 0) {
       registry[nodeId] = value.callbacks;
@@ -427,6 +430,9 @@ function walk(
           registry[extraId] = callbacks;
         }
       }
+    }
+    if (value.autoFocus === true) {
+      autoFocusIds.push(nodeId);
     }
     const wire = value.build(nodeId, childrenWire);
     return value.layout === undefined ? wire : { ...wire, ...value.layout };
@@ -727,8 +733,13 @@ const CONTAINER_EVENT_MAP: Record<
   Toolbar: {
     ButtonClicked: ["on_click", (p) => [p.id, p.is_active]],
     GroupSelected: ["on_group_select", (p) => [p.group, p.id]],
-    MenuRequested: ["on_menu", (p) => [p.id]],
-    OverflowRequested: ["on_overflow", (p) => [p.id]],
+    // `rect` is the clicked pill's/chevron's own painted bounds, surface-
+    // absolute -- the same anchor space `show_overlay`'s own anchor
+    // argument takes. A callback declared with just `(id)` keeps working
+    // unchanged -- JS ignores a positional argument a function didn't
+    // declare a parameter for.
+    MenuRequested: ["on_menu", (p) => [p.id, p.rect]],
+    OverflowRequested: ["on_overflow", (p) => [p.id, p.rect]],
   },
   Chat: {
     Submit: ["on_submit", (p) => [p.text]],
@@ -789,6 +800,19 @@ const CONTAINER_EVENT_MAP: Record<
   DiffView: {
     Scrolled: ["on_scroll", (p) => [p.scroll_offset]],
     PaneFocused: ["on_pane_focus", (p) => [p.pane]],
+  },
+  // `Body` isn't here -- its payload is itself a full `UiEvent`, not a
+  // fixed-arity argument tuple, so `_dispatch` special-cases it (right
+  // before this map's own loop) by recursing into `_dispatch` with that
+  // inner event instead.
+  MultiSectionView: {
+    HeaderActivated: ["on_header_activate", (p) => [p.section, p.hit]],
+    CollapseChanged: ["on_collapse", (p) => [p.section, p.collapsed]],
+    SectionResized: ["on_resize", (p) => [p.above, p.above_size, p.below, p.below_size]],
+    ScrollChanged: ["on_scroll", (p) => [p.section ?? null, p.offset]],
+    AuxActivated: ["on_aux_activate", (p) => [p.section, p.hit]],
+    AuxInputChanged: ["on_aux_change", (p) => [p.section, p.text, p.caret]],
+    AuxInputSubmitted: ["on_aux_submit", (p) => [p.section, p.text]],
   },
 };
 
@@ -1022,15 +1046,31 @@ export class App {
   _menuViews: Record<string, Record<string, unknown>> = {};
   _focusedId: string | null = null;
   /**
-   * The resolver for a pending `confirm`/`alert` promise, waiting on
-   * `UiEvent::MessageDialogResolved` -- `null` when none is outstanding. A
-   * dialog opened some other way (a raw
-   * `actions.showOverlay("message_dialog", ...)`/
-   * `qui.showOverlay("message_dialog", ...)` call `confirm`/`alert` never
-   * wrapped a promise around) resolves nothing here; its event falls
-   * through `_dispatch` to `onEvent` like any other unclaimed one.
+   * Every id a {@link LayoutOptions.autoFocus} node has already applied
+   * `actions.setFocus` for, across this app's whole lifetime -- so a node
+   * that keeps re-rendering with `autoFocus: true` (a controlled field the
+   * view keeps passing the same options to) only ever claims focus once,
+   * the first render its id appears in, exactly like a real HTML
+   * `autofocus` attribute. An id that later stops rendering and comes back
+   * (a closed-then-reopened dialog reusing the same id) is still treated as
+   * already seen; a host that wants a fresh claim each time gives that
+   * node a fresh id instead.
    */
-  private _pendingDialogResolve: ((id: string) => void) | null = null;
+  private _autoFocusApplied: Set<string> = new Set();
+  /**
+   * The resolvers waiting on `UiEvent::MessageDialogResolved`, bottom to
+   * top: at most one for `confirm`/`alert` and one for `showDialog`, in the
+   * order the engine stacks their dialogs. Only the topmost dialog takes
+   * input, so an answer always belongs to the last entry. A dialog opened
+   * some other way (a raw `actions.showOverlay("message_dialog", ...)`/
+   * `qui.showOverlay("message_dialog", ...)` call) has no entry here; with
+   * none waiting, its event falls through `_dispatch` to `onEvent` like any
+   * other unclaimed one.
+   */
+  private _pendingDialogs: Array<{
+    kind: "message" | "layout";
+    resolve: (id: string) => void;
+  }> = [];
   /**
    * The content tree {@link showDialog} last opened, or `null` when no
    * `showDialog`-opened dialog is currently open -- see that method's own
@@ -1252,12 +1292,12 @@ export class App {
    * `Button`'s `onClick`, say) as well as from top-level script code --
    * see {@link actions}'s own doc for why.
    *
-   * Calling `confirm`/`alert` again while an earlier call's dialog is
-   * still open replaces it silently, the same "replaces any dialog
-   * already open" behaviour `showOverlay("message_dialog", ...)` itself
-   * documents: the earlier call's promise is then abandoned, never
-   * resolved or rejected. Only one `confirm`/`alert` call should be
-   * outstanding at a time.
+   * Opened over a `showDialog` dialog, it stacks on top: that dialog stays
+   * open but inert, and takes input again once this one is answered.
+   * Calling `confirm`/`alert` again while an earlier `confirm`/`alert` is
+   * still open replaces that one silently: the earlier call's promise is
+   * abandoned, never resolved or rejected. Only one `confirm`/`alert` call
+   * should be outstanding at a time.
    */
   confirm(
     title: string,
@@ -1266,20 +1306,7 @@ export class App {
     severity?: DialogSeverity,
   ): Promise<string> {
     return new Promise<string>((resolve) => {
-      // `open_message_dialog` (what `showOverlay("message_dialog", ...)`
-      // queues) closes an open `showDialog` layout dialog on the engine
-      // side already -- see `InteractionEngine::open_message_dialog`'s own
-      // doc -- but has no way to tell this layer that happened. Clearing
-      // it here, rather than only when a layout dialog resolves on its
-      // own, keeps `_dialogContent`/`closeDialog`'s own guard in sync with
-      // what is actually open: without this, `_renderOnce` would keep
-      // re-walking the now-closed layout dialog's content forever (so its
-      // callbacks and component state never get released), and a later
-      // `closeDialog()` call would pass that stale not-null check and
-      // clear *this* `confirm`/`alert` call's own `_pendingDialogResolve`
-      // instead of no-op'ing -- silently dropping its promise.
-      this._dialogContent = null;
-      this._pendingDialogResolve = resolve;
+      this._pushPendingDialog("message", resolve);
       const descriptor: Record<string, unknown> = { title, body, buttons };
       if (severity !== undefined) {
         descriptor.severity = severity;
@@ -1337,12 +1364,10 @@ export class App {
    * footer `Button`s (e.g. a `Form`'s own Save/Cancel row) can omit
    * `buttons` and call `closeDialog()` from one of those instead.
    *
-   * Shares `confirm`/`alert`'s single-dialog-at-a-time slot: opening
-   * this while `confirm`/`alert`'s dialog (or an earlier `showDialog`
-   * call's) is still open replaces it silently, abandoning whatever
-   * promise/`onClose` the earlier call was waiting on -- the same
-   * "replaces any dialog already open" behaviour
-   * `showOverlay("layout_dialog", ...)` itself documents.
+   * Opened over a `confirm`/`alert` dialog, it stacks on top and leaves
+   * that one waiting beneath. Opening it while an earlier `showDialog`
+   * dialog is still open replaces that one silently, abandoning its
+   * `onClose`.
    *
    * `options.width` is the dialog box's full width and `options.height`
    * is the content slot's own height (the title/button chrome comes on
@@ -1371,12 +1396,12 @@ export class App {
       content: this._buildDialogWire(content),
     };
     const onClose = options.onClose;
-    this._pendingDialogResolve = (buttonId: string): void => {
+    this._pushPendingDialog("layout", (buttonId: string): void => {
       this._dialogContent = null;
       if (onClose !== undefined) {
         this._invokeCallback(onClose as AnyCallback, buttonId);
       }
-    };
+    });
     const size = width === undefined || width === null ? null : { width, height };
     this.actions.showOverlay("layout_dialog", descriptor, size);
   }
@@ -1385,7 +1410,8 @@ export class App {
    * Closes a dialog opened by `showDialog`, without calling `onClose` --
    * the imperative counterpart to a click on one of its own `buttons`
    * (which does call it). A no-op if no `showDialog`-opened dialog is
-   * currently open (including one `confirm`/`alert` opened instead).
+   * currently open. A `confirm`/`alert` stacked over it stays open and
+   * still resolves.
    * Queues through `actions`, so it is safe to call from inside a node
    * callback (`content`'s own footer `Button`, say) as well as from
    * top-level script code.
@@ -1395,8 +1421,14 @@ export class App {
       return;
     }
     this._dialogContent = null;
-    this._pendingDialogResolve = null;
+    this._pendingDialogs = this._pendingDialogs.filter((d) => d.kind !== "layout");
     this.actions.dismissOverlay(DIALOG_KIND);
+  }
+
+  /** Puts `resolve` on top of {@link _pendingDialogs}, replacing its own kind. */
+  private _pushPendingDialog(kind: "message" | "layout", resolve: (id: string) => void): void {
+    this._pendingDialogs = this._pendingDialogs.filter((d) => d.kind !== kind);
+    this._pendingDialogs.push({ kind, resolve });
   }
 
   /**
@@ -1628,6 +1660,11 @@ export class App {
     const newStates: ComponentStates = new Map();
     const migrate = this._migrateNextRender;
     this._migrateNextRender = false;
+    // Every `autoFocus: true` node's resolved id this render pass walks
+    // over, across `view()` and every shell region/dialog sharing this
+    // same registry -- see `_autoFocusApplied`'s own doc for why only the
+    // ones not already in that set, below, actually claim focus.
+    const autoFocusIds: string[] = [];
     let wire;
     try {
       // `getCurrentCtx()` only answers non-`null` while this `setRender`
@@ -1639,27 +1676,27 @@ export class App {
       const ctx = this._native.getCurrentCtx() as RenderCtx;
       _setCurrentMenuViews(this._menuViews);
       try {
-        wire = walk(this._view(ctx), [], registry, this._componentStates, newStates, migrate);
+        wire = walk(this._view(ctx), [], registry, this._componentStates, newStates, migrate, autoFocusIds);
         // The shell's own regions share this render's registry, so a
         // callback in any of them resolves by its widget id.
         if (this._sidebarView !== undefined) {
           this._sidebarWire = stampVersion(
-            walk(this._sidebarView(ctx), ["sidebar"], registry, this._componentStates, newStates, migrate),
+            walk(this._sidebarView(ctx), ["sidebar"], registry, this._componentStates, newStates, migrate, autoFocusIds),
           );
         }
         if (this._bottomPanelView !== undefined) {
           this._bottomPanelWire = stampVersion(
-            walk(this._bottomPanelView(ctx), ["bottom"], registry, this._componentStates, newStates, migrate),
+            walk(this._bottomPanelView(ctx), ["bottom"], registry, this._componentStates, newStates, migrate, autoFocusIds),
           );
         }
         if (this._titleBarView !== undefined) {
           this._titleBarWire = stampVersion(
-            walk(this._titleBarView(ctx), ["title"], registry, this._componentStates, newStates, migrate),
+            walk(this._titleBarView(ctx), ["title"], registry, this._componentStates, newStates, migrate, autoFocusIds),
           );
         }
         if (this._statusBarView !== undefined) {
           this._statusBarWire = stampVersion(
-            walk(this._statusBarView(ctx), ["status"], registry, this._componentStates, newStates, migrate),
+            walk(this._statusBarView(ctx), ["status"], registry, this._componentStates, newStates, migrate, autoFocusIds),
           );
         }
         // A `showDialog`-opened dialog's own content: re-walked every
@@ -1674,7 +1711,15 @@ export class App {
         // error line, or a Save button this render call just disabled
         // actually shows up.
         if (this._dialogContent !== null && this._dialogContent !== undefined) {
-          const dialogWire = walk(this._dialogContent, DIALOG_PATH, registry, this._componentStates, newStates, migrate);
+          const dialogWire = walk(
+            this._dialogContent,
+            DIALOG_PATH,
+            registry,
+            this._componentStates,
+            newStates,
+            migrate,
+            autoFocusIds,
+          );
           this.actions.setLayoutDialogContent(dialogWire);
         }
       } finally {
@@ -1686,6 +1731,12 @@ export class App {
     }
     this._registry = registry;
     this._componentStates = newStates;
+    for (const id of autoFocusIds) {
+      if (!this._autoFocusApplied.has(id)) {
+        this._autoFocusApplied.add(id);
+        this.actions.setFocus(id);
+      }
+    }
     return stampVersion(wire);
   }
 
@@ -1932,18 +1983,17 @@ export class App {
   }
 
   /**
-   * Resolves a pending `confirm`/`alert` promise with the clicked button's
-   * id. `false` (so the event falls through to `onEvent` like any other
-   * unclaimed one, per {@link _pendingDialogResolve}'s own doc) when no
-   * `confirm`/`alert` call is waiting on this dialog.
+   * Answers the topmost `confirm`/`alert`/`showDialog` dialog with the
+   * clicked button's id. `false` (so the event falls through to `onEvent`
+   * like any other unclaimed one) when none is waiting -- see
+   * {@link _pendingDialogs}.
    */
   private _dispatchMessageDialogResolved(obj: Record<string, unknown>): boolean {
-    const resolve = this._pendingDialogResolve;
-    if (resolve === null) {
+    const pending = this._pendingDialogs.pop();
+    if (pending === undefined) {
       return false;
     }
-    this._pendingDialogResolve = null;
-    resolve(obj.MessageDialogResolved as string);
+    pending.resolve(obj.MessageDialogResolved as string);
     return true;
   }
 
@@ -2149,6 +2199,33 @@ export class App {
         return true;
       }
       return false;
+    }
+
+    // A `MultiSectionView` section body's own event, wrapped under
+    // `MultiSectionViewEvent::Body(section, Box<UiEvent>)`: recurse into
+    // `_dispatch` with that inner `UiEvent` first, so a body built by
+    // `TableBody`/... (registered under its own id through
+    // `MultiSectionView`'s `extraCallbacks`) dispatches exactly like a
+    // standalone node of that same kind would. Falls back to the view's
+    // own `onBodyEvent(section, event)` for a body with no callback of
+    // its own registered for this event -- a raw `SectionBody` object,
+    // or a shape this layer hasn't special-cased. Doesn't `return` for
+    // any other `MultiSectionViewEvent` variant, so those still reach
+    // `CONTAINER_EVENT_MAP`'s own entry below.
+    if ("MultiSectionView" in obj) {
+      const [widgetId, activation] = obj.MultiSectionView as [string, unknown];
+      if (typeof activation === "object" && activation !== null && "Body" in activation) {
+        const [sectionIdx, inner] = (activation as { Body: [number, unknown] }).Body;
+        if (this._dispatch(inner)) {
+          return true;
+        }
+        const callback = this._registry[widgetId]?.on_body_event;
+        if (callback !== undefined) {
+          this._invokeCallback(callback, sectionIdx, inner);
+          return true;
+        }
+        return false;
+      }
     }
 
     for (const [container, variants] of Object.entries(CONTAINER_EVENT_MAP)) {

@@ -207,37 +207,22 @@ fn push_container_hit(container: &LayoutContainer, area: Rect, hits: &mut Vec<Pa
     }
 }
 
-/// Paints a layout tree into `area`. A `Row`/`Column` first shrinks `area`
-/// by its own `padding`/`margin` and reserves `gap` between children (see
-/// [`inset_for_spacing`]/[`quadraui::layout::stack::split_rects_with_gap`] — a no-spacing container
-/// behaves exactly as before these existed), records its own
-/// [`PaintedHit::Container`] when it carries an id
-/// ([`push_container_hit`]), then divides what's left into
-/// equal shares — one per child, side by side or stacked — and recurses;
-/// equal shares (rather than `draw_bands`'s fixed line-count bands) fill
-/// the whole area regardless of viewport size. A `Leaf` paints its one
-/// descriptor into the whole area its container gave it. A `Split` divides
-/// its area into two unequal panes at `ratio` via `draw_primitive`
-/// (the same divider paint/hit-test every backend already shares for the
-/// Rust-side `Split` primitive) and recurses into each with its resolved
-/// bounds. A `Tabs` reserves a top band for its tab strip (painted via
-/// [`paint_tab_bar`], the `TabBar` widget contract every backend already
-/// shares for the Rust-side `TabBar` primitive) and recurses into the
-/// remaining area with the selected tab's content, so a tab group is just a
-/// `Split` whose panes are each a `Tabs`. A `SidebarPanel` paints its
-/// chrome (toolbar) through the `SidebarPanel` widget contract
-/// ([`paint_sidebar_panel`]) and recurses into `content_bounds` with its
-/// one content subtree; a
-/// `SplitTree` paints its dividers via `draw_primitive` and
-/// recurses into each resolved leaf rect. All three record a [`PaintedHit`]
-/// for their own chrome (divider / toolbar button), same as `Split`,
-/// so a later pointer event can resolve against it. A `Grid` resolves its
-/// `columns`/`rows` tracks into cell rects via
-/// [`LayoutGrid::cell_rects`](crate::layout::LayoutGrid::cell_rects) and recurses into each with the
-/// matching row-major child; it paints no chrome of its own, so it records
-/// no hit. Per-child flex weights on `Row`/`Column` are a follow-up; every
-/// `Row`/`Column` child gets the same share for now. A `TitleBarContent`
-/// paints its subtree clear of [`Backend::titlebar_control_inset`].
+/// Paints a layout tree into `area`, recording a [`PaintedHit`] for every
+/// piece of chrome a later pointer event resolves against.
+///
+/// A `Row`/`Column` shrinks `area` by its `padding`/`margin` (see
+/// [`inset_for_spacing`]), records its [`PaintedHit::Container`] when it has
+/// an id ([`push_container_hit`]), and recurses into the child rects
+/// [`layout_container_rects`] resolves. A `Leaf` paints its descriptor into
+/// the whole area. `Split` and `SplitTree` paint their dividers via
+/// `draw_primitive`; `Tabs` paints its strip via [`paint_tab_bar`];
+/// `SidebarPanel` paints its toolbar via [`paint_sidebar_panel`]; each then
+/// recurses into its content rects. A `Grid` recurses into
+/// [`LayoutGrid::cell_rects`](crate::layout::LayoutGrid::cell_rects) and
+/// records no hit. A `TitleBarContent` registers its band as the window's
+/// [`quadraui::backend::TITLE_BAR_DRAG_ZONE_ID`] zone (pushed before its
+/// content, so a narrower descendant hit wins) and paints its subtree clear
+/// of [`Backend::titlebar_control_inset`].
 pub fn paint_layout(
     backend: &mut dyn Backend,
     area: Rect,
@@ -368,6 +353,12 @@ pub fn paint_layout(
             paint_styled(backend, area, styled, hits);
         }
         LayoutNode::TitleBarContent(inner) => {
+            let drag_zone = WidgetId::new(quadraui::backend::TITLE_BAR_DRAG_ZONE_ID);
+            backend.register_zone(drag_zone, area);
+            hits.push(PaintedHit::Container {
+                id: drag_zone,
+                area,
+            });
             let inset = backend.titlebar_control_inset();
             let carved = crate::layout::carve_titlebar_leading_edge(area, inset);
             paint_layout(backend, carved, inner, hits);
@@ -417,10 +408,14 @@ struct StyledPush {
 /// (e.g. a nested `Styled` re-stating a colour an ancestor already set)
 /// touches neither. Returns what (if anything) was actually pushed,
 /// for [`pop_styled_override`] to restore.
+/// Always pushes `style` onto the ambient style-override stack, which
+/// `draw_dyn`/`layout_primitive` read to give every leaf below this node
+/// its `font_family`/`font_size`/`font_weight`.
 fn push_styled_override(
     backend: &mut dyn Backend,
     style: &crate::layout::StyleOverride,
 ) -> StyledPush {
+    quadraui::style_override::push_ambient_style_override(style);
     let current_theme = backend.theme();
     let derived_theme = style.apply_theme(current_theme);
     let parent_theme = if derived_theme != current_theme {
@@ -445,7 +440,7 @@ fn push_styled_override(
 
 /// Restores whatever [`push_styled_override`] actually changed -- a no-op
 /// `Backend::set_theme`/`set_style` call for whichever domain (or both)
-/// that push skipped.
+/// that push skipped -- and pops the ambient style-override stack.
 fn pop_styled_override(backend: &mut dyn Backend, push: StyledPush) {
     if let Some(theme) = push.parent_theme {
         backend.set_theme(theme);
@@ -453,6 +448,7 @@ fn pop_styled_override(backend: &mut dyn Backend, push: StyledPush) {
     if let Some(style) = push.parent_style {
         backend.set_style(style);
     }
+    quadraui::style_override::pop_ambient_style_override();
 }
 
 /// [`push_styled_override`]'s multi-layer counterpart: walks through every
@@ -1791,6 +1787,109 @@ mod tests {
         );
     }
 
+    /// A node style's font tokens reaching a real leaf, end to end: a
+    /// `LayoutNode::Styled` wrapping a `text_display` leaf with a
+    /// `font_weight: bold` override, painted through the real
+    /// [`paint_layout`] dispatch (not a hand-built [`quadraui::PaintEnv`])
+    /// -- `paint_styled` pushes the override onto `quadraui`'s ambient
+    /// style-override stack (`push_ambient_style_override`), and the
+    /// leaf's own `backend.draw_dyn` call picks it up from there with no
+    /// override passed explicitly at this call site, exactly as a
+    /// wire-decoded `"style"` key on a `Text` node would reach it.
+    struct StyledTextLogic {
+        engine: crate::engine::InteractionEngine,
+    }
+
+    impl quadraui::AppLogic for StyledTextLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let viewport = backend.viewport();
+            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+            let mut plain = TextDisplay::new(WidgetId::new("plain"));
+            plain.append_line(TextDisplayLine {
+                spans: vec![StyledSpan::plain("plain text")],
+                decoration: Decoration::default(),
+                timestamp: None,
+            });
+            let mut bold = TextDisplay::new(WidgetId::new("bold"));
+            bold.append_line(TextDisplayLine {
+                spans: vec![StyledSpan::plain("bold text")],
+                decoration: Decoration::default(),
+                timestamp: None,
+            });
+            let leaf = |id: &str, widget: TextDisplay| {
+                LayoutNode::Leaf(LayoutLeaf {
+                    id: id.to_string(),
+                    descriptor: LeafDescriptor::Widget {
+                        kind: "text_display",
+                        widget: Rc::new(widget),
+                    },
+                })
+            };
+            let column = LayoutNode::Column(LayoutContainer::new(
+                vec![
+                    leaf("plain", plain),
+                    LayoutNode::Styled(crate::layout::LayoutStyled {
+                        style: Box::new(StyleOverride {
+                            font_weight: Some(quadraui::style_override::FontWeight::Bold),
+                            ..StyleOverride::default()
+                        }),
+                        node: Box::new(leaf("bold", bold)),
+                    }),
+                ],
+                Spacing::default(),
+            ));
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &column, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn handle(
+            &mut self,
+            _event: quadraui::UiEvent,
+            _backend: &mut dyn Backend,
+        ) -> quadraui::Reaction {
+            quadraui::Reaction::Continue
+        }
+    }
+
+    #[test]
+    fn node_style_font_weight_bold_reaches_tui_cells_through_the_real_paint_path() {
+        use quadraui::tui::testing::{Modifier, TuiDriver};
+
+        let logic = StyledTextLogic {
+            engine: crate::engine::InteractionEngine::new(),
+        };
+        let mut driver = TuiDriver::new(logic, 20, 4);
+        driver.render();
+
+        let (px, py) = driver.find("plain text").expect("plain text should paint");
+        let (bx, by) = driver.find("bold text").expect("bold text should paint");
+
+        let plain_bold = driver
+            .style_at(px as u16, py as u16)
+            .expect("style at plain text")
+            .modifiers
+            .contains(Modifier::BOLD);
+        let bold_bold = driver
+            .style_at(bx as u16, by as u16)
+            .expect("style at bold text")
+            .modifiers
+            .contains(Modifier::BOLD);
+
+        assert!(
+            !plain_bold,
+            "a leaf with no style override paints exactly as before -- not bold"
+        );
+        assert!(
+            bold_bold,
+            "a `font_weight: bold` node style override, pushed by `paint_styled` \
+             onto the ambient style-override stack, must reach the leaf's own \
+             `draw_dyn` call and paint bold cells"
+        );
+    }
+
     /// The headline case the `"style"` spec page calls out: a plain `bg`
     /// override does **not** reach a `Button`'s own fill on any variant
     /// but `Icon` (see the test above) -- `Secondary`/`Danger`/`Warning`/
@@ -2237,6 +2336,50 @@ mod tests {
             assert_eq!(rects[1].width, 32.0, "align {align:?}");
             assert!(rects[0].height > 0.0, "align {align:?}");
         }
+    }
+
+    /// A `"title_bar"` wire leaf's drag band round-trips to Win32's
+    /// `WM_NCHITTEST` contract end to end: a render callback marks the
+    /// *empty* part of its title row — a spacer leaf with nothing to
+    /// click — `"title_bar": true`, and keeps its actual controls (a
+    /// `"close"` button, here) as ordinary sibling leaves alongside it,
+    /// never inside the marker. `paint_layout`'s `TitleBarContent` arm
+    /// registers only the spacer's own bounds as
+    /// [`quadraui::backend::TITLE_BAR_DRAG_ZONE_ID`], so
+    /// [`quadraui::win::backend::WinBackend::nc_hit_test`] answers
+    /// `Some(true)` (drag/maximize the window) over the spacer and
+    /// `None` (no opinion — Win32's own `WM_NCCALCSIZE`-zeroed client
+    /// area already makes this an ordinary `HTCLIENT` click with no
+    /// exclusion needed) over the button next to it, which was never
+    /// inside the registered band at all.
+    #[cfg(feature = "win")]
+    #[test]
+    fn title_bar_leaf_registers_the_win32_drag_band_around_its_spacer_only() {
+        use quadraui::win::backend::WinBackend;
+
+        let area = Rect::new(0.0, 0.0, 200.0, 32.0);
+        let mut spacer = leaf_child("spacer", SectionSize::EqualShare, None, None);
+        spacer.node = LayoutNode::TitleBarContent(Box::new(spacer.node));
+        let node = LayoutNode::Row(row(
+            vec![
+                spacer,
+                leaf_child("close", SectionSize::Fixed(40), None, None),
+            ],
+            Justify::Start,
+            Align::Stretch,
+        ));
+        let mut backend = WinBackend::new();
+        let mut hits = Vec::new();
+        paint_layout(&mut backend, area, &node, &mut hits);
+
+        // Inside the spacer's own 160-unit-wide band: drags/maximizes.
+        assert_eq!(backend.nc_hit_test(50.0, 16.0), Some(true));
+        // Over the "close" button, painted as an ordinary sibling leaf
+        // outside the band entirely (x 160..200): no opinion from the
+        // band at all.
+        assert_eq!(backend.nc_hit_test(180.0, 16.0), None);
+        // Outside the row's bounds entirely: no opinion either way.
+        assert_eq!(backend.nc_hit_test(100.0, 100.0), None);
     }
 
     /// The `Column([Text(...)], { padding: 12 })` shape every binding

@@ -553,6 +553,34 @@ pub fn right<B: TextBuffer + ?Sized>(
     pos
 }
 
+/// Visual mode's own `l`: like [`right`], except the cursor may rest one
+/// past a line's last char instead of stopping on it (`:h v_l`'s own
+/// Vim-source behaviour, the same "one past the end" Visual mode already
+/// gets for `j`/`k`/`gg`/`G` — see [`crate::engine::VimEngine::line_jump_to`]'s
+/// doc comment). Normal mode's own `l` ([`VimEngine::handle_normal_key`])
+/// calls [`right`] directly and never reaches this.
+pub(crate) fn right_visual<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    pos: Pos,
+    count: usize,
+) -> Pos {
+    let t = Text::new(buf);
+    let mut pos = t.adjust_off_nul(t.clamp(pos));
+    for _ in 0..count {
+        let max_col = t.line_len(pos.line);
+        if pos.col < max_col {
+            pos.col += 1;
+        } else if ctx.wraps("l") && pos.line < t.last_line() {
+            pos.line += 1;
+            pos.col = 0;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
 /// The line `count` lines below (`delta > 0`) or above `line`, clamped to
 /// the buffer — Vim's `cursor_down`/`cursor_up`, which move as far as
 /// possible but fail (`None`) when already on the last/first line and asked
@@ -628,6 +656,274 @@ pub fn last_non_blank<B: TextBuffer + ?Sized>(buf: &B, pos: Pos, count: usize) -
         col
     });
     Some(Pos::new(line, col))
+}
+
+// ---------------------------------------------------------------------
+// Screen lines: the wrap segments a buffer line occupies on screen.
+// ---------------------------------------------------------------------
+
+/// Wrap segment boundaries for `line`, as `(start_char, end_char)` pairs
+/// — purely a display-time choice, never touching what's stored in the
+/// buffer. Columns are `char` counts: a segment holds at most
+/// `viewport_cols` characters.
+///
+/// `linebreak` selects which wrap behaviour to use:
+/// - `false`: hard-break exactly at `viewport_cols`, splitting a word
+///   mid-way if that's where the column falls.
+/// - `true`: break at a word boundary (space, hyphen, or `/`) at or
+///   before the column, falling back to a hard break only when no
+///   boundary exists in the segment.
+///
+/// Always returns at least one segment (`(0, 0)` for an empty line).
+pub fn wrap_segments(line: &str, viewport_cols: usize, linebreak: bool) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = line.chars().collect();
+    let total = chars.len();
+    if viewport_cols == 0 || total <= viewport_cols {
+        return vec![(0, total)];
+    }
+    let mut segments = Vec::new();
+    let mut pos = 0;
+    while pos < total {
+        let remaining = total - pos;
+        if remaining <= viewport_cols {
+            segments.push((pos, total));
+            break;
+        }
+        let end = pos + viewport_cols;
+        let mut break_at = end;
+        if linebreak {
+            for i in (pos + 1..=end).rev() {
+                if chars[i - 1] == ' ' || chars[i - 1] == '-' || chars[i - 1] == '/' {
+                    break_at = i;
+                    break;
+                }
+            }
+        }
+        segments.push((pos, break_at));
+        // Guarantees forward progress even when `linebreak` backs the
+        // break point all the way up to `pos`.
+        pos = break_at.max(pos + 1);
+    }
+    segments
+}
+
+/// The screen lines buffer line `line` occupies: its [`wrap_segments`] at
+/// [`HostContext::window_width`] when [`HostContext::wrap`] is on,
+/// otherwise the whole line as one. A line inside a closed fold is always
+/// one screen line — the fold's header row.
+pub fn screen_segments<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    line: usize,
+) -> Vec<(usize, usize)> {
+    let text = buf.line(line).unwrap_or_default();
+    if !ctx.wrap || crate::scroll::fold_span(ctx, line).is_some() {
+        return vec![(0, text.chars().count())];
+    }
+    wrap_segments(&text, ctx.window_width, ctx.linebreak)
+}
+
+/// Which of `segs` column `col` sits in: the first one that hasn't ended
+/// by `col`, or the last one for a column at or past the line's end.
+fn segment_index(segs: &[(usize, usize)], col: usize) -> usize {
+    segs.iter()
+        .position(|&(_, end)| col < end)
+        .unwrap_or(segs.len().saturating_sub(1))
+}
+
+/// The Normal-mode cursor's last column on `segs[idx]`: its last
+/// character (`0` on an empty line).
+fn segment_last_col(segs: &[(usize, usize)], idx: usize) -> usize {
+    let (start, end) = segs[idx];
+    end.saturating_sub(1).max(start)
+}
+
+/// Display column the character at `col` of `chars` starts at.
+fn vcol_before(chars: &[char], ctx: &HostContext, col: usize) -> usize {
+    chars
+        .iter()
+        .take(col)
+        .fold(0, |vcol, &c| vcol + cells(ctx, c, vcol))
+}
+
+/// The column on `segs[idx]` covering display column `offset`, counted
+/// from the segment's own first cell — its last character when `offset`
+/// runs past the segment's end.
+fn col_in_segment(
+    chars: &[char],
+    ctx: &HostContext,
+    segs: &[(usize, usize)],
+    idx: usize,
+    offset: usize,
+) -> usize {
+    let (start, end) = segs[idx];
+    let base = vcol_before(chars, ctx, start);
+    let mut vcol = base;
+    for (i, &c) in chars.iter().enumerate().take(end).skip(start) {
+        vcol += cells(ctx, c, vcol);
+        if vcol - base > offset {
+            return i;
+        }
+    }
+    segment_last_col(segs, idx)
+}
+
+/// `gj`/`gk`: `count` screen lines down (`down`) or up from `pos`,
+/// stepping through a wrapped line's segments before leaving it and
+/// skipping a closed fold's hidden body the way `j`/`k` do. `want` is the
+/// remembered display column (`curswant`, [`CURSWANT_EOL`] after `$`),
+/// read as an offset into `pos`'s own screen line, so the cursor keeps
+/// its screen column rather than its buffer column. Returns where the
+/// cursor lands and the `curswant` it leaves behind, or `None` when `pos`
+/// is already on the first/last screen line. Stops early, still moving,
+/// when fewer than `count` screen lines remain.
+pub fn screen_vertical<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    pos: Pos,
+    want: usize,
+    count: usize,
+    down: bool,
+) -> Option<(Pos, usize)> {
+    let t = Text::new(buf);
+    let mut line = pos.line.min(t.last_line());
+    let mut segs = screen_segments(buf, ctx, line);
+    let mut idx = segment_index(&segs, pos.col);
+    let offset = if want == CURSWANT_EOL {
+        CURSWANT_EOL
+    } else {
+        let base = t.with_line(line, |chars| vcol_before(chars, ctx, segs[idx].0));
+        want.saturating_sub(base)
+    };
+    let mut moved = false;
+    for _ in 0..count {
+        if down && idx + 1 < segs.len() {
+            idx += 1;
+        } else if !down && idx > 0 {
+            idx -= 1;
+        } else {
+            let next = if down {
+                crate::scroll::next_visible_line(buf, ctx, line, 1)
+            } else {
+                crate::scroll::prev_visible_line(ctx, line, 1)
+            };
+            if next == line {
+                break;
+            }
+            line = next;
+            segs = screen_segments(buf, ctx, line);
+            idx = if down { 0 } else { segs.len() - 1 };
+        }
+        moved = true;
+    }
+    if !moved {
+        return None;
+    }
+    t.with_line(line, |chars| {
+        if offset == CURSWANT_EOL {
+            Some((Pos::new(line, segment_last_col(&segs, idx)), CURSWANT_EOL))
+        } else {
+            let col = col_in_segment(chars, ctx, &segs, idx, offset);
+            let base = vcol_before(chars, ctx, segs[idx].0);
+            Some((Pos::new(line, col), base + offset))
+        }
+    })
+}
+
+/// `g0`/`g<Home>`: the first character of `pos`'s screen line.
+pub fn screen_line_start<B: TextBuffer + ?Sized>(buf: &B, ctx: &HostContext, pos: Pos) -> Pos {
+    let segs = screen_segments(buf, ctx, pos.line);
+    Pos::new(pos.line, segs[segment_index(&segs, pos.col)].0)
+}
+
+/// `g^`: the first non-blank character of `pos`'s screen line, or its
+/// last character when the screen line is only blanks.
+pub fn screen_line_first_non_blank<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    pos: Pos,
+) -> Pos {
+    let segs = screen_segments(buf, ctx, pos.line);
+    let idx = segment_index(&segs, pos.col);
+    let (start, end) = segs[idx];
+    let t = Text::new(buf);
+    let col = t.with_line(pos.line, |chars| {
+        (start..end)
+            .find(|&i| !is_white(chars[i]))
+            .unwrap_or_else(|| segment_last_col(&segs, idx))
+    });
+    Pos::new(pos.line, col)
+}
+
+/// `g$`/`g<End>` with a count: the last character of the screen line
+/// `count - 1` screen lines below `pos`'s, or `None` when there is no
+/// screen line below to move to at all.
+pub fn screen_line_end<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    pos: Pos,
+    count: usize,
+) -> Option<Pos> {
+    let pos = if count > 1 {
+        screen_vertical(buf, ctx, pos, 0, count - 1, true)?.0
+    } else {
+        pos
+    };
+    let segs = screen_segments(buf, ctx, pos.line);
+    Some(Pos::new(
+        pos.line,
+        segment_last_col(&segs, segment_index(&segs, pos.col)),
+    ))
+}
+
+/// `gm`: half a window width ([`HostContext::window_width`]) right of the
+/// start of `pos`'s screen line, or as far as that screen line reaches.
+pub fn screen_line_middle<B: TextBuffer + ?Sized>(buf: &B, ctx: &HostContext, pos: Pos) -> Pos {
+    let segs = screen_segments(buf, ctx, pos.line);
+    let idx = segment_index(&segs, pos.col);
+    let t = Text::new(buf);
+    let col = t.with_line(pos.line, |chars| {
+        col_in_segment(chars, ctx, &segs, idx, ctx.window_width / 2)
+    });
+    Pos::new(pos.line, col)
+}
+
+/// `gM`: `percent` percent of the way across `pos`'s whole line text, by
+/// display width — halfway (`50`) for a bare `gM`, regardless of how the
+/// line wraps.
+pub fn line_text_percent<B: TextBuffer + ?Sized>(
+    buf: &B,
+    ctx: &HostContext,
+    pos: Pos,
+    percent: usize,
+) -> Pos {
+    let t = Text::new(buf);
+    let width = t.with_line(pos.line, |chars| vcol_before(chars, ctx, chars.len()));
+    let want = width.saturating_mul(percent) / 100;
+    Pos::new(pos.line, col_for_vcol(&t, ctx, pos.line, want))
+}
+
+/// `[count]go`: the character at byte `count` of the buffer (1-based,
+/// each line break counting as one byte), or the buffer's last character
+/// when `count` runs past its end. A byte inside a multi-byte character
+/// lands on that character.
+pub fn byte_offset<B: TextBuffer + ?Sized>(buf: &B, count: usize) -> Pos {
+    let mut remaining = count.saturating_sub(1);
+    let last = buf.line_count().saturating_sub(1);
+    for line in 0..=last {
+        let text = buf.line(line).unwrap_or_default();
+        let bytes = text.len() + 1;
+        if remaining < bytes || line == last {
+            let col = text
+                .char_indices()
+                .take_while(|&(b, _)| b <= remaining)
+                .count()
+                .saturating_sub(1);
+            return Pos::new(line, col);
+        }
+        remaining -= bytes;
+    }
+    Pos::new(last, 0)
 }
 
 /// Where a line-wise jump (`gg`, `G`, `N%`, …) lands on `line`: its first
@@ -1201,6 +1497,87 @@ pub(crate) fn find_match<B: TextBuffer + ?Sized>(
     }
 }
 
+/// `])`/`]}` (`backward = false`) or `[(`/`[{` (`backward = true`): the
+/// `count`-th unmatched `open` bracket searching backward, or unmatched
+/// `close` bracket searching forward, from `pos` — unlike [`match_pair`],
+/// the cursor need not be on a bracket itself. Shares [`find_match`]'s
+/// escaped-bracket and smart-quote handling.
+pub fn unmatched_bracket<B: TextBuffer + ?Sized>(
+    buf: &B,
+    pos: Pos,
+    open: char,
+    close: char,
+    count: usize,
+    backward: bool,
+) -> Option<Pos> {
+    let t = Text::new(buf);
+    let mut pos = t.clamp(pos);
+    let (initc, findc) = if backward {
+        (close, open)
+    } else {
+        (open, close)
+    };
+    for _ in 0..count.max(1) {
+        pos = find_match(&t, pos, initc, findc, backward, true, false)?;
+    }
+    Some(pos)
+}
+
+/// `]m` (`forward`) / `[m`: the `count`-th next/previous method start — a
+/// `{` that isn't already open at `pos` (`:h ]m`). A `{` already open when
+/// the scan starts (one whose matching `}` lies ahead of/behind `pos`)
+/// counts as entered rather than as a match, so starting inside a method
+/// body lands on the *next* method's own `{`, not the current one's.
+/// `None` when fewer than `count` remain before the buffer's end.
+pub fn method_start<B: TextBuffer + ?Sized>(
+    buf: &B,
+    pos: Pos,
+    count: usize,
+    forward: bool,
+) -> Option<Pos> {
+    let t = Text::new(buf);
+    let mut cur = t.clamp(pos);
+    let mut remaining = count.max(1);
+    let mut depth: i32 = 0;
+    loop {
+        let step = if forward {
+            t.inc(&mut cur)
+        } else {
+            t.dec(&mut cur)
+        };
+        if step == -1 {
+            return None;
+        }
+        let Some(c) = t.char_at(cur) else { continue };
+        if forward {
+            match c {
+                '{' if depth == 0 => {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return Some(cur);
+                    }
+                    depth += 1;
+                }
+                '{' => depth += 1,
+                '}' if depth > 0 => depth -= 1,
+                _ => {}
+            }
+        } else {
+            match c {
+                '}' => depth += 1,
+                '{' if depth == 0 => {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return Some(cur);
+                    }
+                }
+                '{' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Whether the character at `col` is preceded by an odd number of
 /// backslashes.
 fn escaped_at(line: &[char], col: usize) -> bool {
@@ -1447,6 +1824,64 @@ pub fn paragraph<B: TextBuffer + ?Sized>(
         // landing clamps this back onto the buffer with
         // `operator::clamp_cursor_col`, same as `crate::search`'s own
         // landing positions.
+        t.line_len(curr)
+    } else {
+        0
+    };
+    Some(Pos::new(curr, col))
+}
+
+/// Whether `line` starts a section (`:h [[`): a `{` in the first column, or
+/// the same nroff section macro [`starts_para`] recognises — but not a
+/// blank line, which only bounds a paragraph.
+fn starts_section<B: TextBuffer + ?Sized>(t: &Text<'_, B>, line: usize) -> bool {
+    t.with_line(line, |l| match l.first() {
+        Some('{') => true,
+        Some('.') => in_macro(SECT_MACROS, &l[1..]),
+        _ => false,
+    })
+}
+
+/// `]]` (`forward`) / `[[`: `count` sections forward or backward — the
+/// next/previous line starting with `{` in the first column, or an nroff
+/// section macro (`:h 'sections'`). Runs to the end/start of the buffer
+/// when fewer than `count` sections remain, landing one past the last
+/// line's last character going forward (same end-of-buffer convention as
+/// [`paragraph`]) or on the first line going backward.
+pub fn section<B: TextBuffer + ?Sized>(
+    buf: &B,
+    pos: Pos,
+    count: usize,
+    forward: bool,
+) -> Option<Pos> {
+    let t = Text::new(buf);
+    let last = t.last_line();
+    let mut curr = pos.line.min(last);
+    let mut ran_off_the_end = false;
+    for remaining in (0..count.max(1)).rev() {
+        ran_off_the_end = false;
+        loop {
+            let next = if forward {
+                (curr < last).then_some(curr + 1)
+            } else {
+                curr.checked_sub(1)
+            };
+            match next {
+                Some(n) => curr = n,
+                None => {
+                    if remaining > 0 {
+                        return None;
+                    }
+                    ran_off_the_end = true;
+                    break;
+                }
+            }
+            if starts_section(&t, curr) {
+                break;
+            }
+        }
+    }
+    let col = if forward && ran_off_the_end {
         t.line_len(curr)
     } else {
         0
@@ -1743,5 +2178,71 @@ mod tests {
             engine.handle_key(&mut buf, &ctx, Key::Char(c));
         }
         assert!(engine.command_failed);
+    }
+
+    fn wrapped_ctx(width: usize) -> HostContext {
+        HostContext {
+            window_width: width,
+            wrap: true,
+            ..HostContext::default()
+        }
+    }
+
+    #[test]
+    fn wrap_segments_hard_breaks_and_linebreak_backs_up_to_a_word_boundary() {
+        assert_eq!(wrap_segments("helloworld", 5, false), vec![(0, 5), (5, 10)]);
+        assert_eq!(wrap_segments("hello world", 8, true), vec![(0, 6), (6, 11)]);
+        assert_eq!(wrap_segments("", 8, false), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn screen_vertical_steps_through_segments_before_the_next_line() {
+        // Line 0 wraps into (0,10),(10,20); line 1 is one screen line.
+        let buf = VecBuffer::from_text("aaaaaaaaaabbbbbbbbbb\nshort");
+        let ctx = wrapped_ctx(10);
+        let (to, want) = screen_vertical(&buf, &ctx, p(0, 3), 3, 1, true).unwrap();
+        assert_eq!((to, want), (p(0, 13), 13));
+        let (to, want) = screen_vertical(&buf, &ctx, to, want, 1, true).unwrap();
+        assert_eq!((to, want), (p(1, 3), 3));
+        assert!(screen_vertical(&buf, &ctx, to, want, 1, true).is_none());
+        let (to, _) = screen_vertical(&buf, &ctx, to, want, 1, false).unwrap();
+        assert_eq!(to, p(0, 13));
+        let (to, _) = screen_vertical(&buf, &ctx, to, 13, 5, false).unwrap();
+        assert_eq!(to, p(0, 3));
+    }
+
+    #[test]
+    fn screen_vertical_without_wrap_moves_by_buffer_line() {
+        let buf = VecBuffer::from_text("aaaaaaaaaabbbbbbbbbb\nshort");
+        let mut ctx = wrapped_ctx(10);
+        ctx.wrap = false;
+        let (to, _) = screen_vertical(&buf, &ctx, p(0, 13), 13, 1, true).unwrap();
+        assert_eq!(to, p(1, 4));
+    }
+
+    #[test]
+    fn screen_line_motions_work_on_the_cursors_segment() {
+        let buf = VecBuffer::from_text("aaaaaaaaaa   bbbbbbb");
+        let ctx = wrapped_ctx(10);
+        assert_eq!(screen_line_start(&buf, &ctx, p(0, 15)), p(0, 10));
+        assert_eq!(screen_line_first_non_blank(&buf, &ctx, p(0, 15)), p(0, 13));
+        assert_eq!(screen_line_end(&buf, &ctx, p(0, 3), 1), Some(p(0, 9)));
+        assert_eq!(screen_line_end(&buf, &ctx, p(0, 3), 2), Some(p(0, 19)));
+        assert_eq!(screen_line_end(&buf, &ctx, p(0, 13), 2), None);
+        assert_eq!(screen_line_middle(&buf, &ctx, p(0, 12)), p(0, 15));
+        assert_eq!(line_text_percent(&buf, &ctx, p(0, 0), 50), p(0, 10));
+        assert_eq!(line_text_percent(&buf, &ctx, p(0, 0), 100), p(0, 19));
+    }
+
+    #[test]
+    fn byte_offset_counts_line_breaks_and_clamps_past_the_end() {
+        let buf = VecBuffer::from_text("ab\ncd");
+        assert_eq!(byte_offset(&buf, 1), p(0, 0));
+        assert_eq!(byte_offset(&buf, 3), p(0, 1));
+        assert_eq!(byte_offset(&buf, 5), p(1, 1));
+        assert_eq!(byte_offset(&buf, 99), p(1, 1));
+        let buf = VecBuffer::from_text("éa");
+        assert_eq!(byte_offset(&buf, 2), p(0, 0));
+        assert_eq!(byte_offset(&buf, 3), p(0, 1));
     }
 }

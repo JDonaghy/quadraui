@@ -21,6 +21,7 @@ use crate::interactive::{
 };
 use crate::primitive::{LayoutCtx, Primitive, Units};
 use crate::primitives::chart::ChartState;
+use crate::primitives::data_table::DataTableState;
 use crate::primitives::form::FormState;
 use crate::primitives::list::ListViewState;
 use crate::primitives::scrollbar::{wheel_delta, wheel_row_delta, ThumbDrag};
@@ -107,6 +108,7 @@ pub enum SectionBodyState {
     None,
     Tree(TreeViewState),
     List(ListViewState),
+    Table(DataTableState),
     Form(FormState),
     Terminal(TerminalState),
     Chart(ChartState),
@@ -117,6 +119,7 @@ impl SectionBodyState {
         match body {
             SectionBody::Tree(_) => Self::Tree(TreeViewState::default()),
             SectionBody::List(_) => Self::List(ListViewState::default()),
+            SectionBody::Table(_) => Self::Table(DataTableState::default()),
             SectionBody::Form(_) => Self::Form(FormState::default()),
             SectionBody::Terminal(_) => Self::Terminal(TerminalState::default()),
             SectionBody::Chart(_) => Self::Chart(ChartState::default()),
@@ -129,6 +132,7 @@ impl SectionBodyState {
             (self, body),
             (Self::Tree(_), SectionBody::Tree(_))
                 | (Self::List(_), SectionBody::List(_))
+                | (Self::Table(_), SectionBody::Table(_))
                 | (Self::Form(_), SectionBody::Form(_))
                 | (Self::Terminal(_), SectionBody::Terminal(_))
                 | (Self::Chart(_), SectionBody::Chart(_))
@@ -149,6 +153,7 @@ impl SectionBodyState {
             Self::None => None,
             Self::Tree(s) => Some(s),
             Self::List(s) => Some(s),
+            Self::Table(s) => Some(s),
             Self::Form(s) => Some(s),
             Self::Terminal(s) => Some(s),
             Self::Chart(s) => Some(s),
@@ -226,6 +231,9 @@ macro_rules! with_body_widget {
         match ($body, $layout, $state) {
             (SectionBody::Tree($w), SectionBodyLayout::Tree($l), SectionBodyState::Tree($s)) => $e,
             (SectionBody::List($w), SectionBodyLayout::List($l), SectionBodyState::List($s)) => $e,
+            (SectionBody::Table($w), SectionBodyLayout::Table($l), SectionBodyState::Table($s)) => {
+                $e
+            }
             (SectionBody::Form($w), SectionBodyLayout::Form($l), SectionBodyState::Form($s)) => $e,
             (
                 SectionBody::Terminal($w),
@@ -250,6 +258,7 @@ macro_rules! with_body_paint {
         match ($body, $layout) {
             (SectionBody::Tree($w), SectionBodyLayout::Tree($l)) => $e,
             (SectionBody::List($w), SectionBodyLayout::List($l)) => $e,
+            (SectionBody::Table($w), SectionBodyLayout::Table($l)) => $e,
             (SectionBody::Form($w), SectionBodyLayout::Form($l)) => $e,
             (SectionBody::Terminal($w), SectionBodyLayout::Terminal($l)) => $e,
             (SectionBody::MessageList($w), SectionBodyLayout::MessageList($l)) => $e,
@@ -265,6 +274,7 @@ fn body_id(body: &SectionBody) -> Option<WidgetId> {
     match body {
         SectionBody::Tree(w) => Some(w.id),
         SectionBody::List(w) => Some(w.id),
+        SectionBody::Table(w) => Some(w.id),
         SectionBody::Form(w) => Some(w.id),
         SectionBody::Terminal(w) => Some(w.id),
         SectionBody::MessageList(w) => Some(w.id),
@@ -539,6 +549,7 @@ impl MultiSectionView {
                 l.scroll_offset,
                 l.items.len() + usize::from(l.title.is_some()),
             ),
+            SectionBody::Table(t) => (t.scroll_offset, t.row_count()),
             _ => return None,
         };
         let body = layout.section(idx)?.body_bounds;
@@ -945,6 +956,7 @@ impl Interactive for MultiSectionView {
             let body_focus = match &section.body {
                 SectionBody::Tree(w) => Interactive::focus(w),
                 SectionBody::List(w) => Interactive::focus(w),
+                SectionBody::Table(w) => Interactive::focus(w),
                 SectionBody::Form(w) => Interactive::focus(w),
                 SectionBody::Terminal(w) => Interactive::focus(w),
                 SectionBody::MessageList(w) => Interactive::focus(w),
@@ -1117,6 +1129,7 @@ fn with_body_regions(body: &SectionBody, view: &SectionBodyView) -> Vec<(Rect, S
     match (body, &view.layout) {
         (SectionBody::Tree(w), SectionBodyLayout::Tree(l)) => Interactive::sub_regions(w, l),
         (SectionBody::List(w), SectionBodyLayout::List(l)) => Interactive::sub_regions(w, l),
+        (SectionBody::Table(w), SectionBodyLayout::Table(l)) => Interactive::sub_regions(w, l),
         (SectionBody::Form(w), SectionBodyLayout::Form(l)) => Interactive::sub_regions(w, l),
         (SectionBody::Terminal(w), SectionBodyLayout::Terminal(l)) => {
             Interactive::sub_regions(w, l)

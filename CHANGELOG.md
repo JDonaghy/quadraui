@@ -61,6 +61,140 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-28
+### Added
+- `ToolbarEvent::MenuRequested`/`OverflowRequested` now carry `rect` — the
+  clicked `MenuButton` pill's or `»` overflow affordance's own painted
+  bounds, in surface-absolute coordinates — so a host can anchor the
+  opened `ContextMenu` without re-deriving the item's position itself
+  (#3647). `quadraui-py`'s `ToolbarStrip(on_menu=..., on_overflow=...)`
+  and `quadraui-node`'s `ToolbarStrip({ onMenu, onOverflow })` now pass it
+  as a second argument; the original single-argument
+  `on_menu(id)`/`on_overflow(id)` (Python) shape still works unchanged.
+- `EditorWidget::selected_text` is now public, and the Python and Node
+  `CodeEditor`/`Document` bindings expose `undo()`, `redo()`, `cut()`,
+  `copy()`, `paste(text)`, `select_all()` and `selected_text()`, so a
+  host's Edit menu can drive a `CodeEditor` session directly, with no
+  key to synthesize.
+- `MultiSectionView` sections can now hold a `DataTable` body
+  (`SectionBody::Table`), sized and scrolled by the view's own shared
+  per-section gutter; the Python and Node bindings gained a
+  `MultiSectionView` node constructor plus a `TableBody` section-body
+  helper (`quadraui.app.MultiSectionView`/`TableBody`,
+  `@quadraui/node`'s `MultiSectionView`/`TableBody`).
+- `TreeTableModel` (the `tree_table_controller` wire descriptor) and
+  `TreeTableController::set_cell_padding_x` take `cell_padding_x`, forwarded
+  to the flattened `DataTable::cell_padding_x` — pixels on GTK/macOS/Win,
+  whole cells on TUI — so a right-aligned column keeps a gap before the next
+  column's text. The Python `TreeTable(cell_padding_x=...)` node passes it
+  through.
+- `DataTable`/`TreeTable` context-menu and other-button click events
+  (`DataTableEvent`/`TreeTableEvent::ContextMenuRequested`, `RowClicked`,
+  and the `TreeTableController`/`TreeTableModel` wire counterparts of
+  `ContextMenuRequested`) now carry `col: Option<usize>`, the column
+  under the pointer, alongside `idx`/`position` (#3905).
+- `ToolbarEvent::OverflowRequested` now carries `hidden: Vec<WidgetId>` --
+  every top-level button `ToolbarOverflow::Menu` dropped to make room for
+  the `»` affordance, in original bar order (`ToolbarLayout::overflowed_ids`)
+  -- and the Python `ToolbarStrip` helper exposes `overflow_priorities`, so
+  an app can build a priority-based overflow menu without re-running the
+  bar's own width budget (#3907).
+- `PaintSurface::surface_draw_text_run_font`/`surface_measure_text_font` paint
+  and measure text against a `TextFont` (family/size/weight), defaulting to
+  `surface_draw_text_run_styled`/`surface_measure_text_styled` (weight only)
+  so every existing backend keeps compiling and painting unchanged.
+  `PaintEnv::style_override`/`LayoutCtx::style_override` carry a node's
+  resolved `StyleOverride` to paint and layout, and `TextDisplay`'s shared
+  pixel painter reads it: a `font_size`/`font_weight` override now paints at
+  that size/weight and reserves a tall-enough row for it, on both the pixel
+  paint path and `Primitive::layout`. TUI's own story is narrower — a bold
+  `font_weight` override paints bold cells, and `font_size`/`font_family` are
+  ignored, since a terminal has one font. `style_override::push_ambient_style_override`/
+  `pop_ambient_style_override` attach a node's override automatically to every
+  `DrawsPrimitives::draw_primitive`/`draw_dyn`/`layout_primitive` call made
+  inside the pushed scope, so `quadraui-binding-core`'s wire-decoded `"style"`
+  key reaches a `Text` node's paint and layout with no change at the leaf's
+  own call site.
+- Win-GUI's `run_native(client_side_titlebar=True)` now opts a window into a
+  custom caption: `WM_NCCALCSIZE` stops reserving the native caption band,
+  and a `"title_bar": true` wire leaf's own bounds register as the reserved
+  drag/maximize zone `WinBackend::nc_hit_test` already classified
+  `WM_NCHITTEST` against, so a Python app's own title-bar leaf drags and
+  maximizes the window on Windows the same way it already does on GTK and
+  macOS. The default (`False`) keeps the native Windows caption exactly as
+  before.
+
+### Fixed
+- A `Row`/`Column` child whose resolved size runs past the container's end (e.g. a wrapped `Text` taller than its column) is now cut at that end by `layout::stack::stack_rects`, so its overflow no longer paints over the widget below it, such as the shell status bar. An `auto_scroll` `TextDisplay` whose last line wraps taller than the viewport now shows that line from its top instead of painting nothing.
+- `EditorWidget`'s per-frame `max_col` and `'hlsearch'` highlighting no
+  longer cost `O(document size)`/`O(visible lines)` compiles on every
+  frame regardless of whether anything changed (#3780): `max_col` reads
+  `quadraui_editor::Document::max_line_chars`'s cache, recomputed only
+  after an edit that could change which line is longest, and the active
+  search pattern is compiled once per frame
+  (`quadraui_editor::compile_search`/`line_matches_compiled`) instead of
+  once per visible line.
+- `quadraui-vim` resolves every Normal-mode motion through one table shared
+  by operator-pending and Visual mode, so `v`/`V`/`Ctrl-V` force any motion
+  (`dvG`, `dv}`, `dVf{c}`, `dv%`, `dvn`, `dv/pat<CR>`, `dv'a`, …) instead of
+  cancelling the operator; `d<C-v>{motion}` no longer overwrites `gv`'s last
+  selection or the `'<`/`'>` marks; Visual-mode `gn`/`gN` extend the
+  selection to the next/previous match; and Visual `N%`, `[count]ge` and
+  `[count]g_` honour their count. An operator over `n`/`N` or an exact mark
+  (`` d`a ``, `d'a`) now sets the pcmark (`''`/`` `` ``) the same as the
+  equivalent cursor motion does.
+- `EditorWidget`'s per-cursor-move, per-insert and per-frame cost no
+  longer grows with the document's line count (#3897): `scroll_by`,
+  `scroll_to_cursor` and `descriptor` now resolve a cursor's row and
+  build only the window a frame actually paints through
+  `quadraui-editor`'s new `View::visible_row_count`/
+  `View::visible_rows_window`/`View::row_index_for_pos`, instead of
+  cloning the whole document's row plan on every call. `Document`'s
+  `max_line_chars` (the longest-line bound `EditorWidget` resolves its
+  horizontal scroll range from every frame) now stays current in O(1)
+  through a single-line edit instead of forcing a full rescan on the
+  very next read. `quadraui-vim`'s `it`/`at` text objects no longer
+  flatten the whole buffer into one `Vec<char>` before scanning for the
+  enclosing tag.
+- A view's wrap/fold row-plan cache is now keyed on which document it was
+  built for, so a cross-document jump (a vim global mark, the jumplist)
+  can no longer serve a view the previous document's row plan just
+  because the two happen to share the same edit-revision number.
+- macOS: mouse-wheel and trackpad scrolling in engine-handled views
+  (`TreeTable`/`DataTable` bodies, and every other scrollable widget) now
+  moves content the same direction as Finder and every other Mac app.
+  `NSEvent.scrollingDeltaY` already uses quadraui's "positive y = up"
+  convention natively, and has the user's natural-scrolling preference
+  baked in, but the macOS translator (`macos::events::ns_scroll`) was
+  negating it as if it followed GTK/crossterm's opposite "positive = down"
+  convention, reversing the scroll direction (#3902).
+- `TextDisplay`'s shared native painter (GTK, macOS, Win-GUI) now paints
+  `StyledSpan::bold`/`italic`/`underline` through
+  `PaintSurface::surface_draw_text_run_styled`, instead of dropping the
+  styling and painting every span in the plain weight. Width measurement
+  goes through `surface_measure_text_styled` so a bold span's layout
+  agrees with what it paints.
+- GTK now paints a node's `style` `font_size`, `font_weight` and
+  `font_family` (#3917): `GtkBackend` (and its editor-font twin) override
+  `PaintSurface::surface_draw_text_run_font`/`surface_measure_text_font`
+  with a Pango `FontDescription` derived from the role font, so a
+  `style: { font_size: 20 }` heading paints, and lays out, at 20px instead
+  of the chrome size.
+- `ContextMenuController::open` now snaps its anchor to the nearest whole
+  native unit before resolving the menu's placement (#3921): an anchor
+  derived from another widget's painted center (a fractional cell row on
+  TUI) could register a `ModalStack` hit rect that drifted away from what
+  actually painted, so a click on the visibly open menu fell through to
+  the shell chrome underneath (the sidebar divider, in the reported case)
+  instead of activating the item.
+- `DataTable`'s `ColumnWidth::Content { min, max }` now measures a column's
+  cells, not just its header title (#3923): the layout's `Content` arm
+  measures every sampled cell's text through the same measurer the header
+  uses (the first 200 rows the table holds, or the whole materialised band
+  for a windowed table) and sizes to whichever is widest, so a column whose
+  values are longer than its title paints them in full instead of cutting
+  them off at the title's width.
+
 ## [0.25.1] - 2026-12-26
 ### Added
 - `quadraui-node`'s `TabOptions` gains an `icon?: Icon` field, and the

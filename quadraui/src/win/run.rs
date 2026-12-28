@@ -539,7 +539,7 @@ pub(crate) fn render_frame<A: AppLogic>(backend: &mut WinBackend, app: &A, viewp
 /// (same "compiles everywhere, only *works* on Windows" posture as the
 /// rest of `src/win/` — see `Cargo.toml`'s `win`-example comments).
 ///
-/// ## Downstream impact (CLAUDE.md rule 8): `single_instance` field
+/// ## Downstream impact (CLAUDE.md rule 8): `single_instance`/`custom_caption` fields
 ///
 /// `RunConfig` is a plain, all-`pub`-field struct with no
 /// `#[non_exhaustive]`, so adding [`Self::single_instance`] is only safe
@@ -604,6 +604,11 @@ pub struct RunConfig {
     /// Only the starting size — the window stays resizable. Set via
     /// [`Self::with_initial_size`].
     pub initial_size: Option<(u32, u32)>,
+    /// Fold a host-drawn title-bar row into the client area instead of
+    /// reserving the native caption (`WM_NCCALCSIZE` zeroes its height;
+    /// the [`crate::backend::TITLE_BAR_DRAG_ZONE_ID`] zone answers
+    /// `HTCAPTION`). `false` keeps the native caption.
+    pub custom_caption: bool,
 }
 
 impl RunConfig {
@@ -615,6 +620,7 @@ impl RunConfig {
             single_instance: false,
             app_icon: None,
             initial_size: None,
+            custom_caption: false,
         }
     }
 
@@ -623,6 +629,12 @@ impl RunConfig {
     /// the full contract. Defaults to `false`.
     pub fn with_single_instance(mut self, single_instance: bool) -> Self {
         self.single_instance = single_instance;
+        self
+    }
+
+    /// Set [`Self::custom_caption`].
+    pub fn with_custom_caption(mut self, custom_caption: bool) -> Self {
+        self.custom_caption = custom_caption;
         self
     }
 
@@ -673,6 +685,7 @@ impl Default for RunConfig {
             single_instance: false,
             app_icon: None,
             initial_size: None,
+            custom_caption: false,
         }
     }
 }
@@ -1401,6 +1414,7 @@ mod win32 {
         title: &str,
         app_icon: Option<&ImageSource>,
         (window_width, window_height): (i32, i32),
+        custom_caption: bool,
     ) -> windows::core::Result<CreatedWindow<A>> {
         // SAFETY: `GetModuleHandleW(PCWSTR::null())` is the documented
         // idiom for "give me this process's own module handle" — the
@@ -1459,6 +1473,7 @@ mod win32 {
         // see the real window size yet, matching the other two runners'
         // same limitation.
         let mut backend = WinBackend::new();
+        backend.custom_caption = custom_caption;
         // Needs no `HWND` (unlike `attach_surface` below), so this can — and
         // must — run before `app.setup`: a `send_notification` call from
         // inside `AppLogic::setup` needs the AUMID already set and
@@ -1860,6 +1875,7 @@ mod win32 {
                     &config.title,
                     config.app_icon.as_ref(),
                     config.window_size(),
+                    config.custom_caption,
                 )?
             };
             let (hwnd, state_ptr, smoke_failed) = created;
@@ -3002,18 +3018,12 @@ mod win32 {
                 LRESULT(0)
             }
             WM_NCCALCSIZE => {
-                // Fold a host's drawn title-bar band into the native
-                // caption instead of stacking a second, always-drawn row
-                // underneath a still-real native one — the custom-caption
-                // half of this issue's ask (the other half is
-                // `WM_NCHITTEST`, below).
-                //
-                // `wparam != 0` is the "validate/adjust the proposed
-                // client rect" form (the one this window ever receives);
-                // the `NCCALCSIZE_PARAMS` it points at is in/out, and
-                // `rgrc[0]` starts out holding the *proposed new window
-                // rect* (screen coordinates) before any adjustment.
-                if wparam.0 != 0 {
+                // With `custom_caption` on, fold the host's drawn
+                // title-bar band into the caption (`WM_NCHITTEST` below
+                // is the other half). `wparam != 0`: `rgrc[0]` holds the
+                // proposed window rect (screen coords), adjusted in place.
+                let custom_caption = ws.state.borrow().backend.custom_caption;
+                if custom_caption && wparam.0 != 0 {
                     // SAFETY: `WM_NCCALCSIZE`'s contract guarantees
                     // `lparam` points at a live `NCCALCSIZE_PARAMS` for
                     // the duration of this call when `wparam != 0`.
@@ -3022,27 +3032,17 @@ mod win32 {
                     // `DefWindowProcW` shrinks `rgrc[0]` for the standard
                     // caption + resize-border reservation.
                     let outer_top = params.rgrc[0].top;
-                    // SAFETY: same as `WM_NCCREATE`'s `DefWindowProcW` (top
-                    // of this function) — forwarded unchanged; `params`
-                    // above is a live borrow of the same `*mut
-                    // NCCALCSIZE_PARAMS` this call also writes through
-                    // (that's the point — this lets `DefWindowProcW` do
-                    // its own in-place adjustment before `outer_top` is
-                    // reapplied below), which is fine since nothing reads
-                    // `params` again until after this call returns.
+                    // SAFETY: same as `WM_NCCREATE`'s `DefWindowProcW`;
+                    // `DefWindowProcW` writes through the same pointer
+                    // `params` borrows, which nothing reads until it returns.
                     unsafe {
                         DefWindowProcW(hwnd, msg, wparam, lparam);
                     }
                     // Push `top` back out to that outer edge — zeroing
-                    // the caption-height reservation entirely (this
-                    // issue's "keeps the window's outer bounds but
-                    // zeroes the caption height") while leaving whatever
-                    // `DefWindowProcW` just did to `left`/`right`/`bottom`
-                    // (the resize-border inset) alone. The client area —
-                    // and so the app's own drawn band, painted at its
-                    // top — now extends all the way to the window's top
-                    // edge instead of stopping below a reserved native
-                    // caption strip.
+                    // the caption-height reservation, leaving the
+                    // resize-border inset `DefWindowProcW` applied to
+                    // `left`/`right`/`bottom` alone, so the client area
+                    // extends to the window's top edge.
                     params.rgrc[0].top = outer_top;
                     LRESULT(0)
                 } else {
@@ -3052,18 +3052,16 @@ mod win32 {
                 }
             }
             WM_NCHITTEST => {
-                // The `WM_NCHITTEST` half of the custom-caption
-                // extension. Ask Windows for its own answer first — it
-                // still owns the resize-border edges and anything else
-                // outside the client area — and only reclassify an
-                // ordinary `HTCLIENT` answer into `HTCAPTION` when the
-                // point falls inside a host-registered title-bar drag
-                // band that isn't itself covered by a smaller zone.
-                // See `WinBackend::nc_hit_test`'s doc for the exact
-                // classification this defers to.
+                // Windows' own answer first (it owns the resize borders);
+                // only an `HTCLIENT` answer is reclassified, per
+                // `WinBackend::nc_hit_test`.
                 // SAFETY: same as `WM_NCCREATE`'s `DefWindowProcW`.
                 let default = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
                 if default.0 as u32 != HTCLIENT {
+                    return default;
+                }
+                // `custom_caption` off: every band point stays `HTCLIENT`.
+                if !ws.state.borrow().backend.custom_caption {
                     return default;
                 }
                 // `lparam` carries **screen** coordinates for this
@@ -3617,7 +3615,7 @@ mod win32 {
                 std::process::id(),
                 std::thread::current().id()
             );
-            let config = crate::win::run::RunConfig::new(title.clone());
+            let config = crate::win::run::RunConfig::new(title.clone()).with_custom_caption(true);
 
             let runner = std::thread::spawn(move || run(app, config));
 

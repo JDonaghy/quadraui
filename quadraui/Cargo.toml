@@ -1,6 +1,6 @@
 [package]
 name = "quadraui"
-version = "0.25.1"
+version = "0.26.0"
 edition.workspace = true
 description = "Cross-platform Rust UI toolkit: write one AppLogic and run it unmodified on TUI, GTK4 (Linux), macOS, and Windows backends"
 license.workspace = true
@@ -665,7 +665,7 @@ regex = "1"
 # view holds. Unconditional, like `regex`: the app layer is backend-neutral
 # core. Neither crate depends back on this one, so there is no package
 # cycle.
-quadraui-editor = { version = "0.1.5", path = "../quadraui-editor" }
+quadraui-editor = { version = "0.1.7", path = "../quadraui-editor" }
 quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
 # Optional (`syntax` feature): `SyntaxLanguage`/`Syntax` for
 # `app::EditorWidget::with_language`. `default-features = false` plus

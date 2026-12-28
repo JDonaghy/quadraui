@@ -4,7 +4,7 @@ name = "quadraui-binding-core"
 # both the crate's and every binding leaf's own patch — see
 # `quadraui/docs/decisions/BINDING_VERSION_POLICY.md`. Checked in CI by
 # `scripts/release_decide.py check-binding-versions`.
-version = "0.25.0"
+version = "0.26.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -51,8 +51,14 @@ descriptor decode and a callback boundary around this engine.\
 # `TuiDriver`-backed `ErasedShellDriver` impl and `scripted.rs`'s
 # `paint_cells` override are the only two production call sites gated on
 # this, everything else in this crate is already backend-neutral.
-default = ["tui"]
+default = ["tui", "syntax"]
 tui = ["quadraui/tui", "quadraui/tui-images", "dep:ratatui"]
+# Default-on: tree-sitter highlighting for `CodeEditorHandle::set_language`
+# (`quadraui`'s `syntax` feature plus every `quadraui-syntax` grammar).
+# The grammars are C code that doesn't build for `wasm32-unknown-unknown`,
+# so a `default-features = false` consumer gets a `CodeEditorHandle` that
+# accepts a language name and paints plain text.
+syntax = ["quadraui/syntax", "dep:quadraui-syntax"]
 # Gate `host::NativeExitPolicy`'s own `run_native`-style exit-policy
 # downgrade, which needs to know which native runner a binding is wrapping
 # (see that type's own doc). Forward to `quadraui`'s own same-named feature
@@ -83,7 +89,8 @@ schema = ["quadraui/schema", "dep:schemars"]
 # together on a minor release, and `scripts/release_decide.py
 # check-binding-versions` fails the bump PR if this line ever drifts from
 # the other two.
-quadraui = { path = "../quadraui", version = "0.25", default-features = false }
+#
+quadraui = { path = "../quadraui", version = "0.26", default-features = false }
 # Optional, pulled in by this crate's own `tui` feature:
 # `ScriptedPrimitive::paint_cells` (`scripted.rs`) names
 # `ratatui::buffer::Buffer` by type, the exact signature
@@ -92,6 +99,21 @@ quadraui = { path = "../quadraui", version = "0.25", default-features = false }
 # unifies both into one dependency graph entry; a mismatched version would
 # make the two crates' `Buffer` types distinct and fail to type-check.
 ratatui = { version = "0.30", optional = true }
+# `code_editor.rs`'s own dependency, not `quadraui`'s re-export: naming
+# `Edit`/`Effect::HostCommand` in `EditorWidget::update`'s return value
+# needs this crate directly, since `quadraui` itself re-exports
+# `quadraui_editor` (see `quadraui::app`'s own `pub use`) but not
+# `quadraui-text`. Same path/version `quadraui/Cargo.toml` depends on, so
+# it's always the same crate, never a second copy.
+quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
+# `code_editor.rs`'s own dependency, not `quadraui`'s re-export: resolving
+# `CodeEditorHandle`'s `language` string to a `SyntaxLanguage`
+# (`from_language_id`/`from_name`) needs this crate directly. Default
+# features (every grammar this crate ships, not just the `rust`+`sql` pair
+# `quadraui`'s own `syntax` feature compiles in for its demo) — a
+# general-purpose binding's `language=` should cover whatever a host's
+# file is in, not just the grammars one in-tree example exercises.
+quadraui-syntax = { version = "0.1.0", path = "../quadraui-syntax", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 # The decode medium for every entry point in `wire.rs` (via `wire::materialize`,
 # a `serde_json::Value`-producing `Visitor` with two deltas from `Value`'s own

@@ -259,6 +259,7 @@ def test_send_notification_queued_from_a_handler_does_not_raise():
     app.run(1)
 
 
+@pytest.mark.usefixtures("working_trash")
 def test_move_to_trash_queued_from_a_handler_actually_moves_the_file(tmp_path):
     victim = tmp_path / "doomed.txt"
     victim.write_text("bye")
@@ -275,6 +276,7 @@ def test_move_to_trash_queued_from_a_handler_actually_moves_the_file(tmp_path):
     assert not victim.exists()
 
 
+@pytest.mark.usefixtures("working_trash")
 def test_restore_from_trash_queued_from_a_handler_actually_restores_the_file(
     tmp_path,
 ):
@@ -332,6 +334,7 @@ def _write_stub_handler_tools(tmp_path):
     return bin_dir, tmp_path
 
 
+@pytest.mark.usefixtures("freedesktop_handlers")
 def test_list_handlers_from_a_handler_matches_the_direct_result(tmp_path, monkeypatch):
     # `list_handlers` is a query with a value to hand back immediately,
     # not a command to queue -- same exception
@@ -359,6 +362,7 @@ def test_list_handlers_from_a_handler_matches_the_direct_result(tmp_path, monkey
     assert app.list_handlers(str(scratch)) == expected
 
 
+@pytest.mark.usefixtures("freedesktop_handlers")
 def test_open_with_queued_from_a_handler_delegates_to_the_stubbed_launcher(
     tmp_path, monkeypatch
 ):
@@ -379,6 +383,7 @@ def test_open_with_queued_from_a_handler_delegates_to_the_stubbed_launcher(
     app.run(1)  # must not raise
 
 
+@pytest.mark.usefixtures("freedesktop_handlers")
 def test_choose_handler_queued_from_a_handler_delivers_the_resolution_to_the_handler(
     tmp_path, monkeypatch
 ):
@@ -422,6 +427,7 @@ def test_choose_handler_queued_from_a_handler_delivers_the_resolution_to_the_han
     ]
 
 
+@pytest.mark.usefixtures("freedesktop_handlers")
 def test_choose_handler_escape_resolves_the_handler_to_none(tmp_path, monkeypatch):
     bin_dir, data_dir = _write_stub_handler_tools(tmp_path)
     monkeypatch.setenv("PATH", str(bin_dir))

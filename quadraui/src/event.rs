@@ -746,6 +746,27 @@ pub enum UiEvent {
     CompositionCancelled,
 
     // ── Mouse ──────────────────────────────────────────────────────────
+    /// `widget` is the painted leaf the press landed on (`None` over empty
+    /// space), filled in by hit-testing before dispatch.
+    ///
+    /// **A press on a [`crate::primitive::DynWidget`] leaf that has its own
+    /// semantic answer for it never reaches an app's event handler in this
+    /// shape.** [`crate::primitive::DynWidget::handle`]/
+    /// [`crate::interactive::Interactive::handle`] runs first; a
+    /// [`crate::compose::Handled::Event`] outcome (e.g. `ListView` turning a
+    /// row press into `ListViewEvent::SelectionChanged`, `IconGrid` into
+    /// `IconGridEvent::SelectionChanged`, a `Button` into
+    /// `ButtonEvent::Activated`) **replaces** this `MouseDown` outright — the
+    /// app's handler sees only the semantic event, carrying the widget's id
+    /// itself (via [`crate::interactive::WidgetAction::into_ui_event`]), not
+    /// a `MouseDown` followed by it. A handler that needs "this press landed
+    /// on widget X" reads `widget` off that semantic event (or off the
+    /// [`Self::FocusChanged`]/[`Self::MouseUp`] the same press may also
+    /// produce, neither of which this replacement touches), not off a raw
+    /// `MouseDown` it assumes always arrives. A widget that answers
+    /// [`crate::compose::Handled::Ignored`] (or isn't a `DynWidget` leaf at
+    /// all, e.g. a plain `Text`) leaves this event to reach the handler
+    /// unchanged, `widget` populated.
     MouseDown {
         widget: Option<WidgetId>,
         button: MouseButton,
@@ -1528,21 +1549,26 @@ pub fn mouse_moved(x: f32, y: f32, buttons: ButtonMask) -> UiEvent {
 /// Build a [`UiEvent::Scroll`], owning the native-to-quadraui sign flip
 /// once instead of every backend re-deriving (and re-commenting) it.
 ///
-/// `dy_native_down_positive` is the backend's raw vertical delta using the
-/// convention where **positive means scroll-down / content-forward** — GTK
-/// `EventControllerScroll`'s `dy`, Cocoa `NSEvent.scrollingDeltaY`, and
-/// crossterm's `ScrollUp`/`ScrollDown` (translated to the equivalent -1.0 /
-/// +1.0 notch) all use this convention natively. `UiEvent::Scroll::delta`'s
-/// convention is the opposite — **positive `y` = up, toward the top of
-/// content** — so this negates once, here, rather than in each caller.
+/// `dy_native_down_positive` is the caller's vertical delta using the
+/// convention where **positive means scroll-down / content-forward** —
+/// GTK `EventControllerScroll`'s `dy` and crossterm's `ScrollUp`/
+/// `ScrollDown` (translated to the equivalent -1.0 / +1.0 notch) use
+/// this convention natively. `UiEvent::Scroll::delta`'s convention is
+/// the opposite — **positive `y` = up, toward the top of content** —
+/// so this negates once, here, rather than in each caller.
 ///
 /// `dx` is passed straight through unnegated: every native backend
 /// quadraui supports already agrees with quadraui's positive-x-is-right
 /// convention, so there is no flip to own.
 ///
-/// Win-GUI is the one native backend that does *not* follow the
-/// positive-down convention on its raw delta (`win::events::win_wheel_to_uievent`'s
-/// doc explains why) — its translator does not call this constructor.
+/// Two native backends do *not* follow the positive-down convention on
+/// their raw delta and so pre-negate before calling this constructor,
+/// cancelling this function's negation back out: Win-GUI
+/// (`win::events::win_wheel_to_uievent`'s doc explains why it skips
+/// this constructor entirely) and Cocoa, whose `NSEvent.scrollingDeltaY`
+/// already matches quadraui's "positive = up" sign natively
+/// (`macos::events::ns_scroll` negates its `dy` before calling in, so
+/// the two negations cancel).
 pub fn scroll(dx: f32, dy_native_down_positive: f32, x: f32, y: f32) -> UiEvent {
     UiEvent::Scroll {
         widget: None,
