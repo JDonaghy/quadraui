@@ -625,6 +625,21 @@ pub struct WinBackend {
     /// is a plain `Vec` with no WinAPI dependency. `pub(crate)` so
     /// [`super::testing::WinDriver::inventory`] can read it back.
     pub(crate) zones: Vec<crate::testing::ZoneRec>,
+    /// Whether this window reserves no native caption band and instead
+    /// folds a host-drawn title-bar row into the client area — set once
+    /// from `RunConfig::custom_caption` at window creation and read by
+    /// `win::run`'s `WM_NCCALCSIZE` handler. `false` (the default) keeps
+    /// the native caption exactly as Windows draws it; `Self::zones`'
+    /// [`Self::TITLE_BAR_DRAG_ZONE`] registration (and so
+    /// [`Self::nc_hit_test`]'s reclassification) still works either way,
+    /// since a real native caption answers `HTCAPTION` for
+    /// `WM_NCHITTEST` before `win::run`'s zone lookup ever runs.
+    /// `target_os`-gated like `hwnd`/`surface`: both the write (`mod
+    /// win32`'s `create_window`) and the read (`mod win32`'s `wndproc`)
+    /// live inside that Windows-only module, so on every other host this
+    /// field is otherwise dead code.
+    #[cfg(target_os = "windows")]
+    pub(crate) custom_caption: bool,
     /// Bounds of every tooltip/toast painted so far this frame, via
     /// [`Backend::draw_tooltip_with_chrome`]/[`Backend::draw_toast_overlay`].
     /// Cleared at the start of each frame by [`Self::begin_frame`], same
@@ -784,6 +799,8 @@ impl WinBackend {
             focus_tree: crate::focus::FocusTree::new(),
             user_events: crate::runtime::UserEventQueue::new(),
             zones: Vec::new(),
+            #[cfg(target_os = "windows")]
+            custom_caption: false,
             overlay_bounds_this_frame: Vec::new(),
             frame_scheduler: crate::runtime::FrameScheduler::new(),
             caret_blink: crate::caret_blink::CaretBlinkState::default(),
@@ -1336,12 +1353,15 @@ impl WinBackend {
 
     /// Reserved [`WidgetId`] a host registers (via [`Backend::register_zone`])
     /// for the drawn title-bar band it wants Windows to treat as a native
-    /// caption — the drag-to-move / double-click-to-maximize row. Matches
-    /// [`crate::compose::app_shell::ShellView`]'s own `"app-shell:title-bar"`
-    /// zone id, so a host built on `ShellView` gets [`Self::nc_hit_test`]
-    /// for free; a bespoke host (one that doesn't use `ShellView`) opts in
-    /// with one `register_zone` call of its own each frame.
-    pub const TITLE_BAR_DRAG_ZONE: &'static str = "app-shell:title-bar";
+    /// caption — the drag-to-move / double-click-to-maximize row. The same
+    /// id as [`crate::backend::TITLE_BAR_DRAG_ZONE_ID`], so a host built on
+    /// [`crate::compose::app_shell::ShellView`] (which registers it under
+    /// that name) gets [`Self::nc_hit_test`] for free, and so does a
+    /// render-tree leaf wrapped in a binding's `"title_bar"` wire marker
+    /// (`quadraui_binding_core::layout::LayoutNode::TitleBarContent`); a
+    /// bespoke host that uses neither opts in with one `register_zone`
+    /// call of its own each frame.
+    pub const TITLE_BAR_DRAG_ZONE: &'static str = crate::backend::TITLE_BAR_DRAG_ZONE_ID;
 
     /// Classify a client-area point (DIPs, same units [`Backend::viewport`]
     /// reports) for `win::run`'s `WM_NCHITTEST` handler:

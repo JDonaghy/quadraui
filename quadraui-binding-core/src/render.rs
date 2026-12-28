@@ -368,6 +368,26 @@ pub fn paint_layout(
             paint_styled(backend, area, styled, hits);
         }
         LayoutNode::TitleBarContent(inner) => {
+            // Registers the whole band as the reserved drag zone before
+            // carving/recursing into its wrapped content, so Win32's
+            // `WM_NCHITTEST` reclassifies empty space in it to
+            // `HTCAPTION` (see `quadraui::backend::TITLE_BAR_DRAG_ZONE_ID`'s
+            // doc) and a click there resolves to the same
+            // `PaintedHit::Container` convention `push_container_hit`
+            // uses elsewhere -- pushed first so a narrower descendant
+            // hit painted after it wins. `InteractionEngine::handle`'s
+            // own `HitDetail::ContainerBody` arm special-cases this
+            // reserved id to call `Backend::begin_window_drag`/
+            // `toggle_window_maximize` directly, so GTK/macOS get a
+            // working drag/maximize band through the exact same
+            // mechanism a `ShellApp`'s own title bar already uses, with
+            // no extra wiring on the binding's side.
+            let drag_zone = WidgetId::new(quadraui::backend::TITLE_BAR_DRAG_ZONE_ID);
+            backend.register_zone(drag_zone, area);
+            hits.push(PaintedHit::Container {
+                id: drag_zone,
+                area,
+            });
             let inset = backend.titlebar_control_inset();
             let carved = crate::layout::carve_titlebar_leading_edge(area, inset);
             paint_layout(backend, carved, inner, hits);
@@ -2345,6 +2365,50 @@ mod tests {
             assert_eq!(rects[1].width, 32.0, "align {align:?}");
             assert!(rects[0].height > 0.0, "align {align:?}");
         }
+    }
+
+    /// A `"title_bar"` wire leaf's drag band round-trips to Win32's
+    /// `WM_NCHITTEST` contract end to end: a render callback marks the
+    /// *empty* part of its title row — a spacer leaf with nothing to
+    /// click — `"title_bar": true`, and keeps its actual controls (a
+    /// `"close"` button, here) as ordinary sibling leaves alongside it,
+    /// never inside the marker. `paint_layout`'s `TitleBarContent` arm
+    /// registers only the spacer's own bounds as
+    /// [`quadraui::backend::TITLE_BAR_DRAG_ZONE_ID`], so
+    /// [`quadraui::win::backend::WinBackend::nc_hit_test`] answers
+    /// `Some(true)` (drag/maximize the window) over the spacer and
+    /// `None` (no opinion — Win32's own `WM_NCCALCSIZE`-zeroed client
+    /// area already makes this an ordinary `HTCLIENT` click with no
+    /// exclusion needed) over the button next to it, which was never
+    /// inside the registered band at all.
+    #[cfg(feature = "win")]
+    #[test]
+    fn title_bar_leaf_registers_the_win32_drag_band_around_its_spacer_only() {
+        use quadraui::win::backend::WinBackend;
+
+        let area = Rect::new(0.0, 0.0, 200.0, 32.0);
+        let mut spacer = leaf_child("spacer", SectionSize::EqualShare, None, None);
+        spacer.node = LayoutNode::TitleBarContent(Box::new(spacer.node));
+        let node = LayoutNode::Row(row(
+            vec![
+                spacer,
+                leaf_child("close", SectionSize::Fixed(40), None, None),
+            ],
+            Justify::Start,
+            Align::Stretch,
+        ));
+        let mut backend = WinBackend::new();
+        let mut hits = Vec::new();
+        paint_layout(&mut backend, area, &node, &mut hits);
+
+        // Inside the spacer's own 160-unit-wide band: drags/maximizes.
+        assert_eq!(backend.nc_hit_test(50.0, 16.0), Some(true));
+        // Over the "close" button, painted as an ordinary sibling leaf
+        // outside the band entirely (x 160..200): no opinion from the
+        // band at all.
+        assert_eq!(backend.nc_hit_test(180.0, 16.0), None);
+        // Outside the row's bounds entirely: no opinion either way.
+        assert_eq!(backend.nc_hit_test(100.0, 100.0), None);
     }
 
     /// The `Column([Text(...)], { padding: 12 })` shape every binding

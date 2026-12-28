@@ -55,6 +55,23 @@ use crate::update::UpdateService;
 use crate::{Accelerator, AcceleratorId, GlobalShortcutId, TabBar};
 use serde::{Deserialize, Serialize};
 
+/// Reserved [`crate::types::WidgetId`] a host registers (via
+/// [`Backend::register_zone`]) for the drawn title-bar band it wants a
+/// windowed backend to treat as its own native caption: dragging empty
+/// space in the band moves the window, double-clicking it
+/// maximizes/restores, exactly like a real OS titlebar. Backend-neutral
+/// (not gated on any backend feature) so every caller that wants to name
+/// this id — [`crate::compose::app_shell::ShellView::render`], a
+/// binding's own `"title_bar"` wire leaf marker, a bespoke host's own
+/// `register_zone` call — shares the exact same string without needing
+/// the `win` feature on. Only Win32's `win::backend::WinBackend::nc_hit_test`
+/// (aliased to this same id as `WinBackend::TITLE_BAR_DRAG_ZONE`) reads
+/// it back today; GTK/macOS reach the equivalent drag/maximize gesture
+/// through [`Backend::begin_window_drag`]/[`Backend::toggle_window_maximize`]
+/// instead, since both already have a native CSD-style deferred-press
+/// mechanism that needs no registered zone.
+pub const TITLE_BAR_DRAG_ZONE_ID: &str = "app-shell:title-bar";
+
 /// Which edge or corner of a window a resize gesture originates from.
 /// Mirrors `gdk4::SurfaceEdge` 1:1 (see [`Backend::begin_window_resize`]) so
 /// the GTK backend's conversion is a plain match with no ambiguity, but the
