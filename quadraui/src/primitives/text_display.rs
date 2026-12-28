@@ -791,7 +791,7 @@ mod native_surface_paint {
         content_budget_cols, px_to_cols, wrap_display_line, wrap_row_count, TextDisplay,
         TextDisplayLineMeasure, WRAP_CONTINUATION_MARKER,
     };
-    use crate::paint_surface::PaintSurface;
+    use crate::paint_surface::{PaintSurface, TextFont};
     use crate::theme::Theme;
     use crate::types::Decoration;
     use crate::Rect;
@@ -818,6 +818,17 @@ mod native_surface_paint {
     /// helpers have no live surface to measure with, so paint must use
     /// the same approximation they do or a click could resolve to a
     /// different row than what's on screen.
+    ///
+    /// `font` carries a node's own style-override font tokens (see
+    /// [`crate::style_override::StyleOverride::text_font`]), or `None`
+    /// for no override — title and line-span text paints through
+    /// [`PaintSurface::surface_draw_text_run_font`] either way, which
+    /// falls back to exactly [`PaintSurface::surface_draw_text_run_styled`]'s
+    /// own call when `font` is `None` (an empty [`TextFont`]), so a
+    /// display with no override paints identically to before this
+    /// parameter existed. The gutter (timestamp prefix, continuation
+    /// marker) and scrollbar chrome never read `font` — only the
+    /// node's own text content does.
     pub(crate) fn paint(
         display: &TextDisplay,
         rect: Rect,
@@ -825,13 +836,24 @@ mod native_surface_paint {
         theme: &Theme,
         line_height: f32,
         char_width: f32,
+        font: Option<&TextFont>,
     ) {
-        paint_with_thumb(display, rect, surface, theme, line_height, char_width, None);
+        paint_with_thumb(
+            display,
+            rect,
+            surface,
+            theme,
+            line_height,
+            char_width,
+            None,
+            font,
+        );
     }
 
     /// [`paint`], with the scrollbar thumb taken from `thumb` when it is
     /// `Some` — a windowed display's thumb, sized from the real extent
     /// rather than the band `display` holds.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_with_thumb(
         display: &TextDisplay,
         rect: Rect,
@@ -840,6 +862,7 @@ mod native_surface_paint {
         line_height: f32,
         char_width: f32,
         thumb: Option<Option<Rect>>,
+        font: Option<&TextFont>,
     ) {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
@@ -847,21 +870,29 @@ mod native_surface_paint {
 
         surface.surface_fill_rect(rect, theme.background);
 
+        let font_for_span = |span_bold: bool| -> TextFont {
+            let mut f = font.cloned().unwrap_or_default();
+            if span_bold {
+                f.weight = Some(crate::style_override::FontWeight::Bold);
+            }
+            f
+        };
+
         // Optional title row at the top. Body shrinks by `line_height`
         // when present.
         let (body_y, body_h) = if let Some(ref title) = display.title {
             let mut cursor_x = rect.x;
             for span in &title.spans {
                 let span_fg = span.fg.unwrap_or(theme.foreground);
-                let (sw, _) = surface.surface_measure_text_styled(&span.text, span.bold);
-                surface.surface_draw_text_run_styled(
+                let this_font = font_for_span(span.bold);
+                let (sw, _) = surface.surface_measure_text_font(&span.text, &this_font);
+                surface.surface_draw_text_run_font(
                     Rect::new(cursor_x, rect.y, sw.max(1.0), line_height),
                     &span.text,
                     span_fg,
-                    span.bold,
+                    &this_font,
                     span.italic,
                     span.underline,
-                    1.0,
                 );
                 cursor_x += sw;
             }
@@ -958,21 +989,21 @@ mod native_surface_paint {
 
                 for span in row_spans {
                     let span_fg = span.fg.unwrap_or(line_fg);
-                    let (sw, _) = surface.surface_measure_text_styled(&span.text, span.bold);
+                    let this_font = font_for_span(span.bold);
+                    let (sw, _) = surface.surface_measure_text_font(&span.text, &this_font);
                     if let Some(span_bg) = span.bg {
                         surface.surface_fill_rect(
                             Rect::new(cursor_x, row_y, sw, line_height),
                             span_bg,
                         );
                     }
-                    surface.surface_draw_text_run_styled(
+                    surface.surface_draw_text_run_font(
                         Rect::new(cursor_x, row_y, sw.max(1.0), line_height),
                         &span.text,
                         span_fg,
-                        span.bold,
+                        &this_font,
                         span.italic,
                         span.underline,
-                        1.0,
                     );
                     cursor_x += sw;
                 }
@@ -1096,6 +1127,80 @@ mod native_surface_paint {
             }
         }
 
+        /// Records every call to [`PaintSurface::surface_draw_text_run_font`]/
+        /// [`PaintSurface::surface_measure_text_font`] with the
+        /// [`crate::paint_surface::TextFont`] each call carried — unlike
+        /// [`RecordingSurface`], which never overrides those two verbs (so
+        /// every existing test above observes the pre-existing
+        /// `surface_draw_text_run_styled` default unchanged), this surface
+        /// exists only to prove a style override's font tokens *reach*
+        /// the new, font-aware verb at all.
+        #[derive(Default)]
+        struct FontRecordingSurface {
+            font_runs: Vec<(String, crate::paint_surface::TextFont)>,
+        }
+
+        impl PaintSurface for FontRecordingSurface {
+            fn surface_begin_frame(&mut self, _viewport: Viewport) {}
+            fn surface_end_frame(&mut self) {}
+            fn surface_viewport(&self) -> Viewport {
+                Viewport::new(240.0, 160.0, 1.0)
+            }
+            fn surface_line_height(&self) -> f32 {
+                16.0
+            }
+            fn surface_char_width(&self) -> f32 {
+                8.0
+            }
+            fn surface_measure_text(&self, text: &str) -> (f32, f32) {
+                (text.chars().count() as f32 * 8.0, 14.0)
+            }
+            fn surface_measure_text_font(
+                &self,
+                text: &str,
+                font: &crate::paint_surface::TextFont,
+            ) -> (f32, f32) {
+                let _ = (text, font);
+                self.surface_measure_text(text)
+            }
+            fn surface_fill_rect(&mut self, _rect: Rect, _color: Color) {}
+            fn surface_fill_rounded_rect(&mut self, _rect: Rect, _radius: f32, _color: Color) {}
+            fn surface_stroke_rect(&mut self, _rect: Rect, _color: Color, _stroke_width: f32) {}
+            fn surface_stroke_rounded_rect(
+                &mut self,
+                _rect: Rect,
+                _radius: f32,
+                _color: Color,
+                _stroke_width: f32,
+            ) {
+            }
+            fn surface_draw_text_run(&mut self, _rect: Rect, _text: &str, _color: Color) {}
+            fn surface_draw_text_run_font(
+                &mut self,
+                _rect: Rect,
+                text: &str,
+                _color: Color,
+                font: &crate::paint_surface::TextFont,
+                _italic: bool,
+                _underline: bool,
+            ) {
+                self.font_runs.push((text.to_string(), font.clone()));
+            }
+            fn surface_draw_line(
+                &mut self,
+                _from: crate::Point,
+                _to: crate::Point,
+                _color: Color,
+                _stroke_width: f32,
+            ) {
+            }
+            fn surface_push_clip(&mut self, _rect: Rect) {}
+            fn surface_pop_clip(&mut self) {}
+            fn surface_draw_image(&mut self, _rect: Rect, _image: &Image) -> ImagePaintResult {
+                ImagePaintResult::Unsupported
+            }
+        }
+
         fn td_line(text: &str) -> TextDisplayLine {
             TextDisplayLine {
                 spans: vec![StyledSpan::plain(text)],
@@ -1125,7 +1230,7 @@ mod native_surface_paint {
             let mut surface = RecordingSurface::default();
             let rect = Rect::new(0.0, 0.0, 240.0, 160.0);
 
-            paint(&td, rect, &mut surface, &theme, 16.0, 8.0);
+            paint(&td, rect, &mut surface, &theme, 16.0, 8.0, None);
 
             assert!(
                 surface
@@ -1150,6 +1255,7 @@ mod native_surface_paint {
                 &theme,
                 16.0,
                 8.0,
+                None,
             );
 
             assert!(surface.fills.is_empty());
@@ -1164,7 +1270,7 @@ mod native_surface_paint {
             let mut surface = RecordingSurface::default();
             let rect = Rect::new(0.0, 0.0, 240.0, 32.0);
 
-            paint(&td, rect, &mut surface, &theme, 16.0, 8.0);
+            paint(&td, rect, &mut surface, &theme, 16.0, 8.0, None);
 
             assert!(
                 surface
@@ -1198,6 +1304,7 @@ mod native_surface_paint {
                 &theme,
                 16.0,
                 8.0,
+                None,
             );
 
             assert!(
@@ -1223,6 +1330,7 @@ mod native_surface_paint {
                 &theme,
                 16.0,
                 8.0,
+                None,
             );
 
             assert!(
@@ -1264,6 +1372,7 @@ mod native_surface_paint {
                 &theme,
                 16.0,
                 8.0,
+                None,
             );
 
             let row_ys: std::collections::BTreeSet<i64> = surface
@@ -1317,6 +1426,7 @@ mod native_surface_paint {
                 &theme,
                 16.0,
                 8.0,
+                None,
             );
 
             assert!(
@@ -1334,6 +1444,44 @@ mod native_surface_paint {
                     .any(|(_, t, _, bold)| t == " Connection" && !*bold),
                 "expected the plain span painted with bold: false, got {:?}",
                 surface.text_runs,
+            );
+        }
+
+        /// A node style override's `font_size`/`font_weight` reaches
+        /// [`PaintSurface::surface_draw_text_run_font`] carrying that
+        /// font — the seam this issue adds. With no override attached
+        /// (`font: None`), every test above already proves the call lands
+        /// on the pre-existing `surface_draw_text_run_styled` default
+        /// instead, unchanged.
+        #[test]
+        fn style_override_font_reaches_the_font_aware_verb() {
+            let mut td = make_td(0, false);
+            td.lines.push(TextDisplayLine::plain("Heading"));
+            let theme = Theme::default();
+            let mut surface = FontRecordingSurface::default();
+            let over = crate::style_override::StyleOverride::new()
+                .font_size(20.0)
+                .font_weight(crate::style_override::FontWeight::Bold);
+            let font = over.text_font();
+
+            paint(
+                &td,
+                Rect::new(0.0, 0.0, 240.0, 32.0),
+                &mut surface,
+                &theme,
+                16.0,
+                8.0,
+                Some(&font),
+            );
+
+            assert!(
+                surface
+                    .font_runs
+                    .iter()
+                    .any(|(t, f)| t == "Heading" && f.size == Some(20.0) && f.is_bold()),
+                "expected \"Heading\" painted through surface_draw_text_run_font \
+                 with size 20.0 and bold weight, got {:?}",
+                surface.font_runs,
             );
         }
     }
@@ -1562,11 +1710,21 @@ pub(crate) mod cell_paint {
 
     /// Paint `display` at the already-resolved `resolved` layout onto
     /// `surface`.
+    ///
+    /// `force_bold` is a node style override's resolved `font_weight ==
+    /// Bold`, or `false` for no override — TUI's whole story for a style
+    /// override's font tokens, since a terminal cell grid has one font at
+    /// one size (`font_size`/`font_family` have no cell-grid equivalent
+    /// and never reach this function at all). It ORs onto each span's own
+    /// `bold`, so a bold span inside a non-bold-override line still paints
+    /// bold, and every span inside a bold-override line paints bold
+    /// regardless of its own flag.
     pub(crate) fn paint(
         display: &TextDisplay,
         resolved: &TextDisplayPrimitiveLayout,
         surface: &mut dyn CellSurface,
         theme: &Theme,
+        force_bold: bool,
     ) {
         let area = resolved.area;
         if area.width < 1.0 || area.height < 1.0 {
@@ -1593,6 +1751,7 @@ pub(crate) mod cell_paint {
                 let style = CellStyle {
                     fg: Some(span.fg.unwrap_or(theme.foreground)),
                     bg: Some(span.bg.unwrap_or(bg)),
+                    bold: span.bold || force_bold,
                     ..CellStyle::default()
                 };
                 for ch in span.text.chars() {
@@ -1671,6 +1830,7 @@ pub(crate) mod cell_paint {
                     let style = CellStyle {
                         fg: Some(span.fg.unwrap_or(line_fg)),
                         bg: Some(span.bg.unwrap_or(bg)),
+                        bold: span.bold || force_bold,
                         ..CellStyle::default()
                     };
                     for ch in span.text.chars() {
@@ -1775,6 +1935,40 @@ impl TextDisplayPrimitiveLayout {
     }
 }
 
+/// The pixel row pitch `default` widens to for a style override's
+/// `font_size` — the one function both
+/// [`crate::primitive::Primitive::layout`] (below) and the pixel paint
+/// path (`native_surface_paint::paint_with_thumb`) call,
+/// so a heading painted at a larger `font_size` reserves the same taller
+/// row in both; a terminal cell grid has no analogous per-row pixel
+/// height to widen, so TUI's own layout/paint path never calls this.
+///
+/// Resolved against the override's own base tokens plus its `focus`
+/// branch only, never `hover`/`pressed` — geometry that changed on hover
+/// or press would make the page reflow under the pointer, which nothing
+/// in this crate's hover/press model does today.
+///
+/// `font_size` is a point size, not a line-height; converting one to the
+/// other here uses the same fixed 1.2x ratio most UI fonts resolve a
+/// line box to, since no live surface is on hand to measure the real
+/// metric with at layout time (the same kind of approximation
+/// `char_width` already stands in for proportional glyph width with).
+/// `font_family` plays no part — a wider/narrower family does not change
+/// row height.
+fn resolved_row_pitch(
+    default: f32,
+    style_override: Option<&crate::style_override::StyleOverride>,
+    focused: bool,
+) -> f32 {
+    let size = style_override
+        .map(|o| o.resolve(false, false, focused))
+        .and_then(|r| r.font_size);
+    match size {
+        Some(size) if size > 0.0 => default.max(size * 1.2),
+        _ => default,
+    }
+}
+
 impl crate::primitive::Primitive for TextDisplay {
     type Layout = TextDisplayPrimitiveLayout;
     type Event = TextDisplayHit;
@@ -1838,7 +2032,11 @@ impl crate::primitive::Primitive for TextDisplay {
                 .map(|s| s.scroll.get(&self.scroll_offset))
         });
         let live = self.live_at(scroll);
-        let row_pitch = ctx.text_line_height(self.font_role());
+        let row_pitch = resolved_row_pitch(
+            ctx.text_line_height(self.font_role()),
+            ctx.style_override(),
+            self.has_focus,
+        );
         let base = |td: &TextDisplay| match ctx.units() {
             crate::primitive::Units::Cells => {
                 cell_layout(td, crate::primitive::cell_grid_rect(rect))
@@ -1934,8 +2132,16 @@ impl crate::primitive::Primitive for TextDisplay {
             all(feature = "macos", target_os = "macos")
         ))]
         {
-            let line_height = surface.surface_line_height();
+            let resolved_override = env
+                .style_override
+                .map(|o| o.resolve(false, false, self.has_focus));
+            let line_height = resolved_row_pitch(
+                surface.surface_line_height(),
+                env.style_override,
+                self.has_focus,
+            );
             let char_width = surface.surface_char_width();
+            let font = resolved_override.as_ref().map(|r| r.text_font());
             let state = env.widget_state_as::<TextDisplayState>();
             let live = self.live(state);
             let (painted, thumb) = match &layout.window {
@@ -1950,6 +2156,7 @@ impl crate::primitive::Primitive for TextDisplay {
                 line_height,
                 char_width,
                 thumb,
+                font.as_ref(),
             );
         }
         #[cfg(not(any(
@@ -1981,7 +2188,15 @@ impl crate::primitive::Primitive for TextDisplay {
             Some(w) => w.live.as_ref(),
             None => live.as_ref(),
         };
-        cell_paint::paint(painted, layout, cells, theme);
+        // TUI's own story for a style override's font tokens: bold is
+        // the one distinction a cell grid can paint, so only
+        // `font_weight` crosses over — `font_size`/`font_family` have no
+        // terminal-cell equivalent and are ignored.
+        let force_bold = env
+            .style_override
+            .map(|o| o.resolve(false, false, self.has_focus))
+            .is_some_and(|r| r.font_weight == Some(crate::style_override::FontWeight::Bold));
+        cell_paint::paint(painted, layout, cells, theme, force_bold);
     }
 }
 
@@ -2880,6 +3095,65 @@ mod cell_paint_tests {
         assert_eq!(fg, ratatui::style::Color::Rgb(99, 0, 0));
     }
 
+    /// TUI's whole story for a node style override's font tokens: a
+    /// `font_weight: Bold` override, resolved through the real
+    /// [`crate::primitive::Primitive::paint_cells`] path with a
+    /// [`crate::PaintEnv::with_style_override`]-attached override, paints
+    /// bold cells even though every span itself is plain. `font_size`/
+    /// `font_family` have no terminal-cell equivalent and are not
+    /// asserted on here — see `style_override`'s own module doc.
+    #[test]
+    fn style_override_font_weight_bold_paints_bold_cells() {
+        use crate::primitive::{LayoutCtx, Primitive};
+        use crate::style_override::{FontWeight, StyleOverride};
+        use crate::{PaintEnv, Style};
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 5));
+        let display = TextDisplay {
+            id: WidgetId::new("td"),
+            lines: vec![line("plain span")],
+            scroll_offset: 0,
+            items_window: None,
+            auto_scroll: false,
+            max_lines: 0,
+            has_focus: false,
+            title: None,
+            show_scrollbar: false,
+        };
+        let theme = Theme::default();
+        let style = Style::default();
+        let over = StyleOverride::new().font_weight(FontWeight::Bold);
+        let env = PaintEnv::new(&theme, &style).with_style_override(Some(&over));
+
+        let area = Rect::new(0, 0, 20, 5);
+        let layout = Primitive::layout(
+            &display,
+            &LayoutCtx::new(1.0, 1.0, false),
+            crate::event::Rect::new(
+                area.x as f32,
+                area.y as f32,
+                area.width as f32,
+                area.height as f32,
+            ),
+        );
+        let mut sink = None;
+        let mut surface = crate::tui::cell_surface::TuiCellSurface::over(
+            &mut buf,
+            crate::backend::ColorDepth::TrueColor,
+            &mut sink,
+        );
+        Primitive::paint_cells(&display, &layout, &mut surface, &env);
+
+        assert!(
+            buf[(0u16, 0u16)]
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD),
+            "expected a bold `font_weight` override to paint bold cells even though \
+             the span itself is plain, got modifier {:?}",
+            buf[(0u16, 0u16)].modifier,
+        );
+    }
+
     #[test]
     fn auto_scroll_pins_to_bottom() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 20, 3));
@@ -3700,7 +3974,13 @@ mod cell_test_paint {
     ) {
         let resolved = cell_layout(display, q_rect(area));
         let mut sink = None;
-        cell_paint::paint(display, &resolved, &mut surface(buf, &mut sink), theme);
+        cell_paint::paint(
+            display,
+            &resolved,
+            &mut surface(buf, &mut sink),
+            theme,
+            false,
+        );
     }
 
     fn q_rect(area: ratatui::layout::Rect) -> Rect {

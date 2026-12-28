@@ -197,6 +197,10 @@ pub struct LayoutCtx<'a> {
     /// The cascading style context in effect for this call — see
     /// [`Self::with_style_context`] and [`Self::style_context`].
     style_context: Option<crate::style::StyleContext>,
+    /// The painted node's own style override, if one applies to this
+    /// call — see [`Self::with_style_override`] and
+    /// [`Self::style_override`].
+    style_override: Option<&'a crate::style_override::StyleOverride>,
 }
 
 /// Prints the three scalar metrics plus whether a text measurer is
@@ -212,6 +216,7 @@ impl std::fmt::Debug for LayoutCtx<'_> {
             .field("style", &self.style.is_some())
             .field("scroll_px", &self.paint_state().scroll_px())
             .field("style_context", &self.style_context)
+            .field("style_override", &self.style_override.is_some())
             .finish()
     }
 }
@@ -255,6 +260,7 @@ impl LayoutCtx<'static> {
             scales_text_rows: false,
             paint_state: None,
             style_context: None,
+            style_override: None,
         }
     }
 }
@@ -454,6 +460,36 @@ impl<'a> LayoutCtx<'a> {
     /// field unset.
     pub fn style_context(&self) -> crate::style::StyleContext {
         self.style_context.unwrap_or_default()
+    }
+
+    /// This ctx with `style_override` attached — see
+    /// [`crate::style_override::StyleOverride`]. A caller that resolved a
+    /// node's own style override (`font_family`/`font_size`/`font_weight`
+    /// in particular — every other token already reaches [`Self::style`]
+    /// through [`crate::Backend::set_style`]/[`crate::Backend::set_theme`])
+    /// attaches it here before laying the node out, mirroring how
+    /// [`PaintEnv::with_style_override`] attaches the same value for the
+    /// matching paint call, so a `Primitive::layout` sizing a row off
+    /// [`Self::style_override`]'s `font_size` agrees with what paint
+    /// renders.
+    pub fn with_style_override<'b>(
+        self,
+        style_override: &'b crate::style_override::StyleOverride,
+    ) -> LayoutCtx<'b>
+    where
+        'a: 'b,
+    {
+        LayoutCtx {
+            style_override: Some(style_override),
+            ..self
+        }
+    }
+
+    /// The style override attached with [`Self::with_style_override`], or
+    /// `None` when the node being laid out has none — a `Primitive::layout`
+    /// that never reads this sizes exactly as it always has.
+    pub fn style_override(&self) -> Option<&'a crate::style_override::StyleOverride> {
+        self.style_override
     }
 
     /// The style attached with [`Self::with_style`], else
@@ -802,6 +838,28 @@ pub struct PaintEnv<'a> {
     /// before painting each one through its own [`Primitive::paint`]/
     /// [`Primitive::paint_cells`].
     pub style_context: crate::style::StyleContext,
+    /// The painted node's own [`crate::style_override::StyleOverride`],
+    /// if the caller attached one with [`Self::with_style_override`].
+    ///
+    /// This is the one channel `font_family`/`font_size`/`font_weight`
+    /// reach a widget's paint through: every other
+    /// [`crate::style_override::StyleOverride`] token already reaches
+    /// [`Self::theme`]/[`Self::style`] by the caller swapping the live
+    /// [`crate::Backend::set_theme`]/[`crate::Backend::set_style`] before
+    /// painting (see [`crate::style_override`]'s own "Font and
+    /// interaction-state tokens" doc for why those three don't). A widget
+    /// that wants to paint at the override's font calls
+    /// [`crate::style_override::StyleOverride::resolve`] against its own
+    /// hover/press/focus state, then reads `font_family`/`font_size`/
+    /// `font_weight` off the result — or builds a
+    /// [`crate::paint_surface::TextFont`] from it with
+    /// [`crate::style_override::StyleOverride::text_font`] to pass to
+    /// [`crate::paint_surface::PaintSurface::surface_draw_text_run_font`]/
+    /// [`crate::paint_surface::PaintSurface::surface_measure_text_font`].
+    /// `None` (the default [`Self::new`] starts from) — a widget that
+    /// never reads this paints at its role font's own default size and
+    /// weight, exactly as before this field existed.
+    pub style_override: Option<&'a crate::style_override::StyleOverride>,
 }
 
 /// The empty interaction [`PaintEnv::new`] starts from.
@@ -815,6 +873,7 @@ impl std::fmt::Debug for PaintEnv<'_> {
             .field("interaction", self.interaction)
             .field("widget_state", &self.widget_state.is_some())
             .field("style_context", &self.style_context)
+            .field("style_override", &self.style_override.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -831,12 +890,25 @@ impl<'a> PaintEnv<'a> {
             interaction: &NO_INTERACTION,
             widget_state: None,
             style_context: crate::style::StyleContext::default(),
+            style_override: None,
         }
     }
 
     /// This env with the widget's persistent state replaced.
     pub fn with_widget_state(mut self, widget_state: Option<&'a dyn std::any::Any>) -> Self {
         self.widget_state = widget_state;
+        self
+    }
+
+    /// This env with [`Self::style_override`] replaced — a caller that
+    /// resolved a node's own [`crate::style_override::StyleOverride`]
+    /// attaches it here before painting that node through its own
+    /// [`Primitive::paint`]/[`Primitive::paint_cells`].
+    pub fn with_style_override(
+        mut self,
+        style_override: Option<&'a crate::style_override::StyleOverride>,
+    ) -> Self {
+        self.style_override = style_override;
         self
     }
 

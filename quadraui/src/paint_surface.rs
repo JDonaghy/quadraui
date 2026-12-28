@@ -67,6 +67,7 @@
 //! only this one piece of it is unsealed.
 
 use crate::backend::ImagePaintResult;
+use crate::style_override::FontWeight;
 use crate::{Color, Image, Point, Rect, Viewport};
 
 /// A row-major coverage bitmap, `0` transparent to `255` opaque: `width`
@@ -89,6 +90,38 @@ impl AlphaSheet {
             height,
             alpha,
         }
+    }
+}
+
+/// A per-node font request for [`PaintSurface::surface_draw_text_run_font`]/
+/// [`PaintSurface::surface_measure_text_font`]: the `font_family`/
+/// `font_size`/`font_weight` tokens a [`crate::style_override::StyleOverride`]
+/// decoded for one node, carried to the rasteriser as a single value
+/// rather than three loose arguments. Every field `None` (the default)
+/// means "this token wasn't overridden — paint at whatever this surface
+/// would already use" for that one token, independently of the other two.
+///
+/// Build one from a resolved override with
+/// [`crate::style_override::StyleOverride::text_font`].
+#[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
+pub struct TextFont {
+    /// Font family name (e.g. `"Fira Code"`), or `None` for this
+    /// surface's own default face.
+    pub family: Option<String>,
+    /// Point size in surface-native pixels, or `None` for the role
+    /// font's own default size.
+    pub size: Option<f32>,
+    /// Weight, or `None` for the role font's own default weight.
+    pub weight: Option<FontWeight>,
+}
+
+impl TextFont {
+    /// `true` when [`Self::weight`] is [`FontWeight::Bold`] — the one
+    /// distinction every `PaintSurface` default this struct feeds can
+    /// honour without a real point-size/family-aware font API.
+    pub fn is_bold(&self) -> bool {
+        matches!(self.weight, Some(FontWeight::Bold))
     }
 }
 
@@ -348,6 +381,25 @@ pub trait PaintSurface {
         self.surface_measure_text(text)
     }
 
+    /// [`Self::surface_measure_text_styled`] with a full [`TextFont`]
+    /// request (`family`/`size`/`weight`) in place of a single `bold`
+    /// flag — the measurement half of
+    /// [`Self::surface_draw_text_run_font`].
+    ///
+    /// Defaults to reading only [`TextFont::is_bold`] and forwarding to
+    /// [`Self::surface_measure_text_styled`], ignoring `font.family`/
+    /// `font.size` entirely — additive and behaviour-preserving for every
+    /// existing implementor, the same way [`Self::surface_measure_text_styled`]
+    /// itself defaults onto [`Self::surface_measure_text`]. A pixel
+    /// backend that wants real point-size/family measurement overrides
+    /// this directly; see [`Self::surface_draw_text_run_font`]'s own doc
+    /// for the TUI story (size/family ignored there too, by construction
+    /// — `CellSurface` has no font API for this default to even reach).
+    fn surface_measure_text_font(&self, text: &str, font: &TextFont) -> (f32, f32) {
+        let _ = (font.family.as_deref(), font.size);
+        self.surface_measure_text_styled(text, font.is_bold())
+    }
+
     // ─── Fills + strokes ────────────────────────────────────────────────
     /// Fill `rect` with a solid `color`.
     fn surface_fill_rect(&mut self, rect: Rect, color: Color);
@@ -500,6 +552,58 @@ pub trait PaintSurface {
     ) {
         let _ = (bold, italic, underline, scale_x);
         self.surface_draw_text_run(rect, text, color);
+    }
+
+    /// [`Self::surface_draw_text_run_styled`] with a full [`TextFont`]
+    /// request (`family`/`size`/`weight`) in place of a single `bold`
+    /// flag — the verb a node's own
+    /// [`crate::style_override::StyleOverride::font_family`]/
+    /// [`crate::style_override::StyleOverride::font_size`]/
+    /// [`crate::style_override::StyleOverride::font_weight`] paints
+    /// through once a widget resolves them (see
+    /// [`crate::style_override::StyleOverride::text_font`] and
+    /// [`crate::PaintEnv::style_override`]).
+    ///
+    /// Defaults to reading only [`TextFont::is_bold`] and forwarding to
+    /// [`Self::surface_draw_text_run_styled`] with `scale_x` at `1.0`,
+    /// ignoring `font.family`/`font.size` entirely — additive and
+    /// behaviour-preserving for every existing implementor, the same way
+    /// [`Self::surface_draw_text_run_styled`] itself defaults onto
+    /// [`Self::surface_draw_text_run`]. No in-tree pixel backend
+    /// overrides this yet (GTK/macOS/Win each gain a real point-size/
+    /// family-aware override in their own follow-up issue); every one of
+    /// them keeps painting through this default, at its role font's
+    /// regular size, until then.
+    ///
+    /// **TUI never reaches this at all.** [`crate::tui::backend::TuiBackend`]
+    /// implements neither this trait nor `CellSurface`'s equivalent — a
+    /// terminal cell grid has exactly one font at one size, so
+    /// `font.size`/`font.family` have nothing to act on there. TUI's own
+    /// story for a style override's font tokens is `font_weight: bold`
+    /// painting bold cells (via `CellStyle::bold`, the same flag a
+    /// `StyledSpan`'s own `bold` already paints) and `font_size`/
+    /// `font_family` being silently ignored — see each cell-painting
+    /// primitive's own call site for where that flag is set.
+    #[allow(clippy::too_many_arguments)]
+    fn surface_draw_text_run_font(
+        &mut self,
+        rect: Rect,
+        text: &str,
+        color: Color,
+        font: &TextFont,
+        italic: bool,
+        underline: bool,
+    ) {
+        let _ = (font.family.as_deref(), font.size);
+        self.surface_draw_text_run_styled(
+            rect,
+            text,
+            color,
+            font.is_bold(),
+            italic,
+            underline,
+            1.0,
+        );
     }
 
     /// [`Self::surface_draw_text_run_styled`] with an explicit
