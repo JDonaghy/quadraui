@@ -2299,7 +2299,7 @@ mod tests {
             .with_overflow(super::super::ToolbarOverflow::Menu);
         // Whole-cell metrics: 24 cells is too narrow for the three
         // bracketed labels in either unit regime, so the `Menu` ladder
-        // drops one and grows the affordance.
+        // drops trailing buttons and grows the affordance.
         let primitive_layout = Primitive::layout(
             &crowded,
             &LayoutCtx::new(1.0, 1.0, false),
@@ -2343,11 +2343,26 @@ mod tests {
                 hidden: primitive_layout.layout.overflowed_ids(),
             }),
         );
+        // How many buttons drop depends on the text-measurement regime
+        // (one in whole cells, more under pixel metrics), but the default
+        // tie-break always drops from the trailing end, so `hidden` is a
+        // non-empty suffix of the bar, in original order.
+        let bar = [
+            WidgetId::new("tb:a"),
+            WidgetId::new("tb:b"),
+            WidgetId::new("tb:c"),
+        ];
+        let hidden = primitive_layout.layout.overflowed_ids();
+        assert!(
+            !hidden.is_empty() && hidden.len() <= bar.len(),
+            "a crowded `Menu` bar names at least one dropped button: {hidden:?}"
+        );
         assert_eq!(
-            primitive_layout.layout.overflowed_ids(),
-            vec![WidgetId::new("tb:c")],
-            "the trailing-most button (closest to the affordance) must be the one \
-             the default tie-break drops, and `OverflowRequested::hidden` must name it"
+            hidden.as_slice(),
+            &bar[bar.len() - hidden.len()..],
+            "the trailing-most buttons (closest to the affordance) are the ones \
+             the default tie-break drops, and `OverflowRequested::hidden` names \
+             them in original bar order"
         );
     }
 
