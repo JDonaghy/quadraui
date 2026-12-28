@@ -1727,9 +1727,11 @@ fn all_tab_stops<A: AppLogic>(app: &A, area: A::AreaId) -> Vec<(WidgetId, crate:
 /// ([`crate::primitive::painted_focus_ring`]); otherwise the stop's rect.
 ///
 /// Returns `None` when nothing is focused, when the focused id isn't a
-/// stop this frame (e.g. it scrolled out of view), and when the widget
-/// draws its own focus — callers skip `Backend::draw_focus_ring` for the
-/// frame in each case.
+/// stop this frame (e.g. it scrolled out of view), when the widget draws
+/// its own focus, and when [`FocusTree::is_focus_visible`] is `false` — a
+/// click (`set_focus`) focuses without showing the ring; only a keyboard
+/// move (`focus_next`/`focus_prev`) or an explicit `set_focus_visible(true)`
+/// does. Callers skip `Backend::draw_focus_ring` for the frame in each case.
 #[cfg(any(
     feature = "tui",
     feature = "gtk",
@@ -1745,6 +1747,9 @@ where
     B: crate::Backend,
     A: AppLogic,
 {
+    if !backend.focus_tree().is_focus_visible() {
+        return None;
+    }
     let id = backend.focus_tree().focused()?.0;
     let stop = all_tab_stops(app, area)
         .into_iter()
@@ -3348,6 +3353,44 @@ mod widget_routing_tests {
 
         preprocess_event(key(crate::event::NamedKey::Tab), &mut backend, &mut app);
         assert_eq!(backend.focus_tree().focused(), Some(&(b, None)));
+    }
+
+    /// `focused_stop_rect` must track
+    /// [`crate::focus::FocusTree::is_focus_visible`], not just which stop
+    /// is focused: `None` right after [`crate::focus::FocusTree::set_focus`]
+    /// (a click), `Some` once a keyboard move
+    /// ([`crate::focus::FocusTree::focus_next`]) earns the ring. The
+    /// `tui_*` driver counterpart (`FocusDemo`, click vs. Tab) lives in
+    /// `tests/tui_example_driver.rs`.
+    #[test]
+    fn focused_stop_rect_tracks_focus_visible_not_just_focused() {
+        let id = WidgetId::new("stop");
+        let mut backend = TuiBackend::new();
+        let app = TabCycleApp {
+            id,
+            received: Vec::new(),
+            extra_tab_stops: vec![(id, COUNTER_RECT)],
+            frame_tree: false,
+        };
+        backend
+            .focus_tree_mut()
+            .sync_tab_order(&app.extra_tab_stops);
+
+        backend.focus_tree_mut().set_focus(Some((id, None)));
+        assert!(!backend.focus_tree().is_focus_visible());
+        assert_eq!(
+            focused_stop_rect(&backend, &app, ()),
+            None,
+            "a click focuses the stop without showing the ring"
+        );
+
+        backend.focus_tree_mut().focus_next();
+        assert!(backend.focus_tree().is_focus_visible());
+        assert_eq!(
+            focused_stop_rect(&backend, &app, ()),
+            Some(COUNTER_RECT),
+            "a keyboard move shows the ring"
+        );
     }
 
     /// The regression this guards against: an app that overrides both

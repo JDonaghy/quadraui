@@ -11859,6 +11859,21 @@ mod three_widget_focus_demo {
         fn paint(&self, layout: &Rect, surface: &mut dyn PaintSurface, _env: &quadraui::PaintEnv) {
             surface.surface_draw_text_run(*layout, self.label, Color::rgb(255, 255, 255));
         }
+
+        fn paint_cells(
+            &self,
+            layout: &Rect,
+            cells: &mut dyn quadraui::CellSurface,
+            _env: &quadraui::PaintEnv,
+        ) {
+            cells.put_str_clipped(
+                layout.x as u16,
+                layout.y as u16,
+                self.label,
+                layout.width as u16,
+                quadraui::CellSurfaceStyle::default(),
+            );
+        }
     }
 
     impl Interactive for LabelWidget {
@@ -12044,9 +12059,91 @@ mod three_widget_focus_demo {
             }
         }
     }
+
+    /// Two [`LabelWidget`]s, both tab stops and both named in
+    /// [`AppLogic::frame_tree`] (so a `MouseDown` reaches the generic
+    /// click-to-focus the same way [`SingleWidgetFocusDemo`] does) — the
+    /// fixture `runtime::focused_stop_rect`'s painted-ring driver test
+    /// needs a real focus *move* for: with only one stop, landing on the
+    /// stop it already occupies isn't a change `FocusTree::focus_next`
+    /// reports, so nothing re-renders between the click and the `Tab` and
+    /// the test couldn't observe the ring either way.
+    pub struct TwoWidgetClickFocusDemo;
+
+    impl TwoWidgetClickFocusDemo {
+        pub fn new() -> Self {
+            Self
+        }
+
+        fn stops() -> [(WidgetId, Rect, &'static str); 2] {
+            [
+                (
+                    WidgetId::new("widget-a"),
+                    Rect::new(0.0, 0.0, 15.0, 1.0),
+                    "widget-a",
+                ),
+                (
+                    WidgetId::new("widget-b"),
+                    Rect::new(0.0, 1.0, 15.0, 1.0),
+                    "widget-b",
+                ),
+            ]
+        }
+    }
+
+    impl AppLogic for TwoWidgetClickFocusDemo {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let mut frame = ScreenLayout::new();
+            for (id, rect, label) in Self::stops() {
+                frame.push(Surface::Widget {
+                    rect,
+                    widget: Box::new(LabelWidget { id, label }),
+                });
+            }
+            frame.draw(backend);
+        }
+
+        fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+            Self::stops()
+                .into_iter()
+                .map(|(id, rect, _)| (id, rect))
+                .collect()
+        }
+
+        fn frame_tree(&self, _area: ()) -> quadraui::FrameTree {
+            let mut frame = ScreenLayout::new();
+            for (id, rect, label) in Self::stops() {
+                frame.push(Surface::Widget {
+                    rect,
+                    widget: Box::new(LabelWidget { id, label }),
+                });
+            }
+            frame.into_frame_tree()
+        }
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            match event {
+                UiEvent::KeyPressed {
+                    key: Key::Char('q'),
+                    ..
+                } => Reaction::Exit,
+                // Redraw on every `FocusChanged`, matching
+                // `examples/common/focus_demo.rs`'s own `AppLogic::handle` —
+                // the TUI driver's `dispatch` only repaints on a
+                // `Reaction::Redraw` outcome, and a `Tab` that moves focus
+                // must repaint so its test can observe the ring.
+                UiEvent::FocusChanged(_) => Reaction::Redraw,
+                _ => Reaction::Continue,
+            }
+        }
+    }
 }
 
-use three_widget_focus_demo::{SingleWidgetFocusDemo, ThreeWidgetFocusDemo};
+use three_widget_focus_demo::{
+    SingleWidgetFocusDemo, ThreeWidgetFocusDemo, TwoWidgetClickFocusDemo,
+};
 
 fn three_widget_focus_driver() -> TuiDriver<ThreeWidgetFocusDemo> {
     TuiDriver::new(ThreeWidgetFocusDemo::new(), 20, 4)
@@ -12054,6 +12151,10 @@ fn three_widget_focus_driver() -> TuiDriver<ThreeWidgetFocusDemo> {
 
 fn single_widget_focus_driver() -> TuiDriver<SingleWidgetFocusDemo> {
     TuiDriver::new(SingleWidgetFocusDemo::new(), 20, 4)
+}
+
+fn two_widget_click_focus_driver() -> TuiDriver<TwoWidgetClickFocusDemo> {
+    TuiDriver::new(TwoWidgetClickFocusDemo::new(), 20, 4)
 }
 
 /// Tab order across three `Surface::Widget`s, the middle one declaring
@@ -12138,6 +12239,56 @@ fn tab_shows_the_focus_ring_and_a_click_on_the_focused_widget_hides_it() {
     assert!(
         !driver.backend().focus_tree().is_focus_visible(),
         "a mouse click hides the ring even though focus didn't move:\n{}",
+        driver.screen()
+    );
+}
+
+/// The painted counterpart of the `is_focus_visible` state assertions
+/// above: a mouse click on a focusable widget must not actually paint the
+/// focus ring, and a subsequent keyboard `Tab` must. Each widget's rect is
+/// exactly one row tall, so `draw_focus_ring`'s `h == 1` case rasterises
+/// the TUI ring as an underline across the row rather than a box —
+/// `style_at` reads that modifier directly, the same way
+/// `tab_mnemonics_demo_strips_the_ampersand_and_underlines_the_mnemonic`
+/// reads a mnemonic underline.
+#[test]
+fn click_focuses_without_painting_the_ring_but_tab_does() {
+    use quadraui::tui::testing::Modifier;
+
+    let mut driver = two_widget_click_focus_driver();
+
+    driver.click(1.0, 0.0);
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        Some(&quadraui::WidgetId::new("widget-a")),
+        "the click must focus widget-a:\n{}",
+        driver.screen()
+    );
+    let after_click = driver
+        .style_at(1, 0)
+        .expect("widget-a's cell is inside the screen");
+    assert!(
+        !after_click.modifiers.contains(Modifier::UNDERLINED),
+        "a mouse click must not paint the focus ring:\n{}",
+        driver.screen()
+    );
+
+    // Tab moves focus on to widget-b — a real change, so this frame
+    // actually repaints, unlike the single-stop case where Tab lands back
+    // on the same stop and nothing re-renders.
+    driver.press_named(NamedKey::Tab);
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        Some(&quadraui::WidgetId::new("widget-b")),
+        "Tab must move focus to widget-b:\n{}",
+        driver.screen()
+    );
+    let after_tab = driver
+        .style_at(1, 1)
+        .expect("widget-b's cell is inside the screen");
+    assert!(
+        after_tab.modifiers.contains(Modifier::UNDERLINED),
+        "a keyboard Tab must paint the focus ring:\n{}",
         driver.screen()
     );
 }
