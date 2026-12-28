@@ -185,6 +185,9 @@ export type MouseButtonName = "Left" | "Right" | "Middle" | "X1" | "X2";
 /** How `Harness.clickAt` clicks: which button, how many times (1 or 2), with which modifiers held. */
 export type ClickOptions = { button?: MouseButtonName; clicks?: 1 | 2; modifiers?: Modifiers };
 
+/** An absolute rect on the rendered frame, in cell units -- `Harness.widgetRect`'s own shape. */
+export type Rect = { x: number; y: number; width: number; height: number };
+
 /** The wire `Key` for a key named the way a person says it: `"Down"`, `"Enter"`, `"F2"`, or any single character. */
 function keyPayload(key: string): unknown {
   const fn = /^[fF]([1-9][0-9]?)$/.exec(key);
@@ -387,22 +390,46 @@ export class Tab {
   }
 }
 
-/** One button of a toolbar strip, clicked through the engine's own hit test against the label as it painted. */
+/**
+ * One button of a toolbar strip, clicked through the toolbar's own
+ * painted slot rect (`Harness.toolbarButtonRect`) rather than its label --
+ * a label that also appears elsewhere on screen (a heading, another
+ * button) never mislands this click.
+ */
 export class ToolbarButton {
   harness: Harness;
-  index: number;
+  /** The enclosing toolbar's own wire `id`, or `null` if it has none (then this button has no addressable rect). */
+  barId: string | null;
+  /** This button's (or its owning `Group`'s) index in the toolbar's own `buttons`. */
+  item: number;
+  /** This button's index within its owning `Group`'s own `items`, or `null` for a top-level button. */
+  child: number | null;
   id: string;
   label: string;
 
-  constructor(harness: Harness, index: number, id: string, label: string) {
+  constructor(
+    harness: Harness,
+    barId: string | null,
+    item: number,
+    child: number | null,
+    id: string,
+    label: string,
+  ) {
     this.harness = harness;
-    this.index = index;
+    this.barId = barId;
+    this.item = item;
+    this.child = child;
     this.id = id;
     this.label = label;
   }
 
   click(): void {
-    this.harness.clickText(this.label);
+    if (this.barId === null) {
+      throw new WidgetNotFoundError(
+        `toolbar button ${JSON.stringify(this.label)} has no addressable toolbar id to click by its own painted rect`,
+      );
+    }
+    this.harness.clickToolbarButton(this.barId, this.item, this.child);
   }
 }
 
@@ -570,10 +597,14 @@ export class Widget {
     if (entries === undefined) {
       throw new TypeError(`a ${JSON.stringify(this.role)} widget has no buttons`);
     }
+    const barId = this.id;
     const out: ToolbarButton[] = [];
     // A `Group` holds its buttons in `items` (its own `label` names the
-    // group for assistive technology, it is not a button): descend into it.
-    const collect = (entry: unknown, top: number): void => {
+    // group for assistive technology, it is not a button): descend into
+    // it, keeping the child's own index within the group so its click
+    // addresses that one slot (`ToolbarSubPart::GroupChild`) rather than
+    // the group's own top-level one.
+    const collect = (entry: unknown, item: number, child: number | null): void => {
       if (typeof entry !== "object" || entry === null) {
         return;
       }
@@ -581,15 +612,15 @@ export class Widget {
         if (typeof payload !== "object" || payload === null) {
           continue;
         }
-        const item = payload as { id?: string; label?: string; items?: unknown[] };
-        if (Array.isArray(item.items)) {
-          item.items.forEach((child) => collect(child, top));
-        } else if (item.label !== undefined) {
-          out.push(new ToolbarButton(this.harness, top, item.id ?? "", item.label));
+        const node = payload as { id?: string; label?: string; items?: unknown[] };
+        if (Array.isArray(node.items)) {
+          node.items.forEach((groupChild, childIdx) => collect(groupChild, item, childIdx));
+        } else if (node.label !== undefined) {
+          out.push(new ToolbarButton(this.harness, barId, item, child, node.id ?? "", node.label));
         }
       }
     };
-    entries.forEach((entry: unknown, i: number) => collect(entry, i));
+    entries.forEach((entry: unknown, i: number) => collect(entry, i, null));
     return out;
   }
 
@@ -611,9 +642,12 @@ export class Widget {
   // --- acting ---------------------------------------------------------------
 
   /**
-   * Clicks this widget through the engine's own hit test, by finding what
-   * it painted on the frame. Defined for widgets a user clicks as a whole
-   * (a button); click a row or a tab through `row(...)`/`tabs[...]`.
+   * Clicks this widget's own painted rect (`Harness.widgetRect`), by `id`
+   * rather than by the text it renders -- a label that also appears
+   * elsewhere on screen (a heading above it, say) never mislands this
+   * click the way `harness.clickText(label)` could. Defined for widgets a
+   * user clicks as a whole (a button); click a row or a tab through
+   * `row(...)`/`tabs[...]`.
    */
   click(): void {
     if (this.role !== "button") {
@@ -622,11 +656,12 @@ export class Widget {
           " part of it, or harness.clickText(...) for an exact label",
       );
     }
-    const label = this.textOf("label") || this.text;
-    if (label === "") {
-      throw new WidgetNotFoundError(`button ${this.id} renders no label to click`);
+    if (this.id === null) {
+      throw new WidgetNotFoundError(
+        "button renders no id to click by its own painted rect -- give it one, or use harness.clickText(...)",
+      );
     }
-    this.harness.clickText(label);
+    this.harness.clickWidget(this.id);
   }
 
   /** Moves focus here, the way Tab does. */
@@ -978,6 +1013,52 @@ export class Harness {
   /** Double-clicks the middle of where `text` painted on the frame. */
   doubleClickText(text: string, nth = 0): void {
     this.clickText(text, nth, { clicks: 2 });
+  }
+
+  /**
+   * The absolute rect `id` painted into this frame -- the engine's own
+   * hit-test target, read from its painted-layout record rather than
+   * re-derived from the text it renders. `null` when no widget painted
+   * `id` this frame.
+   */
+  widgetRect(id: string): Rect | null {
+    return (this.qui.widgetRect(id) as Rect | null) ?? null;
+  }
+
+  /** Clicks the centre of `rect`; `options` is `clickAt`'s. */
+  clickRect(rect: Rect, options: ClickOptions = {}): void {
+    this.clickAt(rect.x + rect.width / 2, rect.y + rect.height / 2, options);
+  }
+
+  /**
+   * Clicks widget `id` through its own painted rect ({@link widgetRect}),
+   * never through the text it renders -- the way `Widget.click()` clicks a
+   * button. Throws `WidgetNotFoundError` when `id` painted no rect this
+   * frame.
+   */
+  clickWidget(id: string, options: ClickOptions = {}): void {
+    const rect = this.widgetRect(id);
+    if (rect === null) {
+      throw new WidgetNotFoundError(`no widget painted as ${JSON.stringify(id)} this frame`);
+    }
+    this.clickRect(rect, options);
+  }
+
+  /**
+   * Clicks one button of the `Toolbar` whose own wire id is `bar`: top-level
+   * item `item` of its `buttons`, or (`child` given) that item's `Group`
+   * child `child`. The way `ToolbarButton.click()` clicks a toolbar button.
+   * Throws `WidgetNotFoundError` when `bar`/`item`/`child` painted no rect
+   * this frame.
+   */
+  clickToolbarButton(bar: string, item: number, child: number | null = null, options: ClickOptions = {}): void {
+    const rect = (this.qui.toolbarButtonRect(bar, item, child ?? undefined) as Rect | null) ?? null;
+    if (rect === null) {
+      throw new WidgetNotFoundError(
+        `toolbar ${JSON.stringify(bar)} painted no rect for item ${item}${child === null ? "" : ` child ${child}`} this frame`,
+      );
+    }
+    this.clickRect(rect, options);
   }
 
   /** The centre cell of every place `text` painted, in reading order. */
