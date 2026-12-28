@@ -452,3 +452,75 @@ fn striped_descriptor_tints_every_other_row() {
         quadraui::tui::ratatui_color(theme.row_alt_bg(theme.background))
     );
 }
+
+/// A `ColumnWidth::Content` column whose title is short but whose cells are
+/// long sizes to its widest cell, not just its title: with plenty of room
+/// in the viewport, every cell value paints in full and never falls back
+/// to an ellipsis truncation.
+#[test]
+fn content_column_sizes_to_its_widest_cell_not_just_its_header() {
+    let rows = vec![
+        DataRow {
+            cells: vec![StyledText::plain("1"), StyledText::plain("ada@example.com")],
+            decoration: Default::default(),
+        },
+        DataRow {
+            cells: vec![
+                StyledText::plain("2"),
+                StyledText::plain("alexandria.southerland@example.com"),
+            ],
+            decoration: Default::default(),
+        },
+    ];
+    let table = DataTable {
+        selection_mode: quadraui::SelectionMode::Multi,
+        selected_indices: Vec::new(),
+        id: WidgetId::new("table:content"),
+        columns: vec![
+            Column {
+                title: "ID".to_string(),
+                width: ColumnWidth::Content {
+                    min: 0.0,
+                    max: 10.0,
+                },
+                align: ColumnAlign::Left,
+            },
+            Column {
+                title: "Email".to_string(),
+                width: ColumnWidth::Content {
+                    min: 0.0,
+                    max: 60.0,
+                },
+                align: ColumnAlign::Left,
+            },
+        ],
+        rows,
+        selected_idx: None,
+        scroll_offset: 0,
+        items_window: None,
+        scroll_px: None,
+        sort: None,
+        has_focus: true,
+        show_scrollbar: false,
+        min_total_width: None,
+        h_scroll: 0.0,
+        column_overrides: vec![],
+        footer: None,
+        bordered: false,
+        striped: false,
+        glyphs: None,
+        row_height: None,
+        cell_padding_x: None,
+    };
+    let wide_table: Rect = Rect::new(1.0, 1.0, 70.0, 6.0);
+    let driver = one_widget::driver(table, wide_table, 72, 8, apply);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("alexandria.southerland@example.com"),
+        "longest cell must paint in full when the column has room: {screen}"
+    );
+    assert!(
+        !screen.contains('…'),
+        "a `Content` column with room to fit its widest cell must never ellipsis: {screen}"
+    );
+}
