@@ -70,8 +70,31 @@
 //! field, so [`StyleOverride::apply_theme`]/[`StyleOverride::apply_style`]
 //! never touch them. They are read straight off a resolved override
 //! instead: a paint path calls [`StyleOverride::resolve`] to fold the
-//! matching state branch over the base tokens, then reads
-//! `font_family`/`font_size`/`font_weight` off the result directly.
+//! matching state branch over the base tokens, then either reads
+//! `font_family`/`font_size`/`font_weight` off the result directly or
+//! builds a [`crate::paint_surface::TextFont`] from it with
+//! [`StyleOverride::text_font`] to pass to
+//! [`crate::paint_surface::PaintSurface::surface_draw_text_run_font`]/
+//! [`crate::paint_surface::PaintSurface::surface_measure_text_font`].
+//!
+//! A widget reaches the resolved override itself through
+//! [`crate::primitive::PaintEnv::style_override`] (paint time) and
+//! [`crate::primitive::LayoutCtx::style_override`] (layout time, so a
+//! `font_size` override widens the row the same way in both) — the
+//! caller that owns the node (`quadraui-binding-core`'s wire-decoded
+//! `"style"`/`"class"` keys, for an app built on this crate directly) is
+//! responsible for attaching it with
+//! [`crate::primitive::PaintEnv::with_style_override`]/
+//! [`crate::primitive::LayoutCtx::with_style_override`] before painting
+//! or laying out that node; a widget that never reads either accessor
+//! paints and sizes exactly as if no override existed.
+//!
+//! **TUI's story for these three is narrower than every other token.**
+//! A terminal cell grid has exactly one font at one size: `font_weight:
+//! bold` paints bold cells (the same `CellStyle::bold`/`StyledSpan::bold`
+//! flag every other bold text already paints with), and `font_size`/
+//! `font_family` are silently ignored — there is no terminal escape this
+//! crate's TUI backend emits for either.
 //!
 //! # Built-in style sets
 //!
@@ -373,6 +396,23 @@ macro_rules! define_style_override {
             pub fn font_weight(mut self, value: FontWeight) -> Self {
                 self.font_weight = Some(value);
                 self
+            }
+
+            /// This override's `font_family`/`font_size`/`font_weight`
+            /// as a [`crate::paint_surface::TextFont`] — the shape
+            /// [`crate::paint_surface::PaintSurface::surface_draw_text_run_font`]/
+            /// [`crate::paint_surface::PaintSurface::surface_measure_text_font`]
+            /// take. Call [`Self::resolve`] first (folding whichever of
+            /// `hover`/`pressed`/`focus` currently applies over this
+            /// override's own base tokens), then this method on the
+            /// result — the same two-step this struct's own module doc
+            /// describes under "Font and interaction-state tokens".
+            pub fn text_font(&self) -> crate::paint_surface::TextFont {
+                crate::paint_surface::TextFont {
+                    family: self.font_family.clone(),
+                    size: self.font_size,
+                    weight: self.font_weight,
+                }
             }
 
             /// Builder setter for [`Self::hover`]: `build` receives a fresh
