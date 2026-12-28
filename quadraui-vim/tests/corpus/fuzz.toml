@@ -1,0 +1,225 @@
+# Vim-behaviour corpus: differential-fuzz regressions
+#
+# Unlike every other file in this directory, this one is NOT vendored from
+# vimcode: each `[[case]]` is one of the 11 cases the Neovim differential
+# fuzz harness (`tools/vimfuzz/nvim_compare.py`) once found mismatching,
+# recorded straight from the "ready-to-paste corpus fixture" block that
+# harness prints for a mismatch (its `expect` is Neovim's own recorded
+# result, via `nvim --embed --headless`). The label keeps the originating
+# seed/case index (`seedN:I`) so a regression can be traced back to
+# `vimfuzz generate --seed N --count 300`'s output.
+#
+# To add a new case here: find it as a MISMATCH in a `nvim_compare.py` run,
+# paste its printed `[[case]]` block in below.
+
+[[case]]
+label = "vimfuzz:seed1:111 >i("
+lines = ["fn main() {", "    let foo = bar(1, \"two words\", [3, 4]);", "    if (foo && (bar || baz)) { return x; }", "", "  // comment line here", "}"]
+keys = ">i("
+
+[[case.selections]]
+anchor = { line = 0, col = 6 }
+head = { line = 0, col = 6 }
+
+[case.expect]
+lines = ["\tfn main() {", "    let foo = bar(1, \"two words\", [3, 4]);", "    if (foo && (bar || baz)) { return x; }", "", "  // comment line here", "}"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "vimfuzz:seed1:212 <gg"
+lines = ["fn main() {", "    let foo = bar(1, \"two words\", [3, 4]);", "    if (foo && (bar || baz)) { return x; }", "", "  // comment line here", "}"]
+keys = "<gg"
+
+[[case.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[case.expect]
+lines = ["fn main() {", "let foo = bar(1, \"two words\", [3, 4]);", "if (foo && (bar || baz)) { return x; }", "", "  // comment line here", "}"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "vimfuzz:seed2:130 <}"
+lines = ["   indented line", "no indent", ""]
+keys = "<}"
+
+[[case.selections]]
+anchor = { line = 0, col = 8 }
+head = { line = 0, col = 8 }
+
+[case.expect]
+lines = ["indented line", "no indent", ""]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 8 }
+head = { line = 0, col = 8 }
+
+[[case]]
+label = "vimfuzz:seed3:79 <b"
+lines = ["   indented line", "no indent", ""]
+keys = "<b"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["   indented line", "no indent", ""]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 0 }
+head = { line = 1, col = 0 }
+
+[[case]]
+label = "vimfuzz:seed5:194 >h"
+lines = ["   indented line", "no indent", ""]
+keys = ">h"
+
+[[case.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[case.expect]
+lines = ["\t   indented line", "no indent", ""]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 0 }
+head = { line = 0, col = 0 }
+
+[[case]]
+label = "vimfuzz:seed2:66 Vky"
+lines = ["   indented line", "no indent", ""]
+keys = "Vky"
+
+[[case.selections]]
+anchor = { line = 1, col = 8 }
+head = { line = 1, col = 8 }
+
+[case.expect]
+lines = ["   indented line", "no indent", ""]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 8 }
+head = { line = 0, col = 8 }
+
+[case.expect.regs]
+'"' = { text = "   indented line\nno indent\n", type = "linewise" }
+
+[[case]]
+label = "vimfuzz:seed2:271 vggd"
+lines = ["fn main() {", "    let foo = bar(1, \"two words\", [3, 4]);", "    if (foo && (bar || baz)) { return x; }", "", "  // comment line here", "}"]
+keys = "vggd"
+
+[[case.selections]]
+anchor = { line = 2, col = 20 }
+head = { line = 2, col = 20 }
+
+[case.expect]
+lines = ["fn main() {| baz)) { return x; }", "", "  // comment line here", "}"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 11 }
+head = { line = 0, col = 11 }
+
+[case.expect.regs]
+'"' = { text = "\n    let foo = bar(1, \"two words\", [3, 4]);\n    if (foo && (bar |", type = "charwise" }
+
+[[case]]
+label = "vimfuzz:seed2:288 d}"
+lines = ["fn main() {", "    let foo = bar(1, \"two words\", [3, 4]);", "    if (foo && (bar || baz)) { return x; }", "", "  // comment line here", "}"]
+keys = "d}"
+
+[[case.selections]]
+anchor = { line = 3, col = 0 }
+head = { line = 3, col = 0 }
+
+[case.expect]
+lines = ["fn main() {", "    let foo = bar(1, \"two words\", [3, 4]);", "    if (foo && (bar || baz)) { return x; }"]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect.regs]
+'"' = { text = "\n  // comment line here\n}\n", type = "linewise" }
+
+[[case]]
+label = "vimfuzz:seed3:159 ce"
+lines = ["   indented line", "no indent", ""]
+keys = "ce"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["   indented line", "no indent", ""]
+mode = "insert"
+
+[[case.expect.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect.regs]
+'"' = { text = "", type = "charwise" }
+
+# Known deviation, not a regression: `ciw` on a truly empty line that is
+# also the buffer's physical last line falls back across that line's own
+# leading newline in real Neovim (no distinction there between "ends with a
+# newline" and "last line is empty" -- see `nvim_compare.py`'s
+# `_IW_IN_EMPTY_LAST_LINE`/`is_known_deviation`), so this fixture's `expect`
+# intentionally does not match quadraui-vim's own `ciw` here.
+
+[[case]]
+label = "vimfuzz:seed4:237 ciw"
+lines = ["   indented line", "no indent", ""]
+keys = "ciw"
+
+[[case.selections]]
+anchor = { line = 2, col = 0 }
+head = { line = 2, col = 0 }
+
+[case.expect]
+lines = ["   indented line", "no inden"]
+mode = "insert"
+
+[[case.expect.selections]]
+anchor = { line = 1, col = 8 }
+head = { line = 1, col = 8 }
+
+[case.expect.regs]
+'"' = { text = "t\n", type = "charwise" }
+
+[[case]]
+label = "vimfuzz:seed4:254 vld"
+lines = ["   indented line", "no indent", ""]
+keys = "vld"
+
+[[case.selections]]
+anchor = { line = 0, col = 15 }
+head = { line = 0, col = 15 }
+
+[case.expect]
+lines = ["   indented linno indent", ""]
+mode = "normal"
+
+[[case.expect.selections]]
+anchor = { line = 0, col = 15 }
+head = { line = 0, col = 15 }
+
+[case.expect.regs]
+'"' = { text = "e\n", type = "charwise" }
