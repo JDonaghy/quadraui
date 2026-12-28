@@ -205,9 +205,12 @@ pub fn win_files_dropped(paths: Vec<std::path::PathBuf>, x: i16, y: i16, scale: 
 ///
 /// No sign flip: Win32's positive delta (wheel rotated forward/away from
 /// the user, or horizontally to the right) already matches quadraui's
-/// "positive `y` = up, positive `x` = right" convention — unlike GTK/
-/// macOS, whose native deltas run the opposite way and are negated in
-/// their translators.
+/// "positive `y` = up, positive `x` = right" convention — unlike GTK,
+/// whose native delta runs the opposite way and is negated in its
+/// translator. Cocoa's native delta matches this same convention too
+/// (see `macos::events::ns_scroll`'s doc), but by a different route:
+/// its translator pre-negates before calling the shared
+/// `crate::event::scroll` constructor rather than skipping it.
 pub fn win_wheel_to_uievent(
     raw_delta: i16,
     x: i16,
