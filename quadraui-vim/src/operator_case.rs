@@ -42,6 +42,7 @@ fn map_char(op: Op, c: char) -> char {
         | Op::ShiftLeft
         | Op::ShiftRight
         | Op::HostIndent
+        | Op::Format { .. }
         | Op::Discard => c,
     }
 }

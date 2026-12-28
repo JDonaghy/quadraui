@@ -438,7 +438,7 @@ pub(crate) fn cls<B: TextBuffer + ?Sized>(
 // ---------------------------------------------------------------------
 
 /// Display cells `c` occupies when it starts at display column `vcol`.
-fn cells(ctx: &HostContext, c: char, vcol: usize) -> usize {
+pub(crate) fn cells(ctx: &HostContext, c: char, vcol: usize) -> usize {
     if c == '\t' {
         let ts = ctx.tabstop.max(1);
         ts - vcol % ts

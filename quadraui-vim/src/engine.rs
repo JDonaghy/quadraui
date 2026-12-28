@@ -251,6 +251,10 @@ pub struct HostContext {
     /// Visible rows in the host's viewport, for `Ctrl-F`/`Ctrl-B`/`H`/`L`-
     /// style scroll motions.
     pub viewport_rows: usize,
+    /// `'textwidth'` — the display width `gq`/`gw` reflow text to. `0`
+    /// (the default) means the window width less one, capped at 79, as
+    /// in Vim.
+    pub textwidth: usize,
     /// Text columns of the host's window — where a wrapped line breaks
     /// onto its next screen line, and the width `gm` takes half of.
     pub window_width: usize,
@@ -377,6 +381,7 @@ impl Default for HostContext {
             startofline: false,
             joinspaces: false,
             viewport_rows: 22,
+            textwidth: 0,
             window_width: 80,
             wrap: true,
             linebreak: false,
@@ -2845,16 +2850,13 @@ impl VimEngine {
             // after it anyway.
             Key::Char('@') => self.pending = Pending::OperatorFunc,
             Key::Char('v') => return crate::visual::reselect(self, buf),
-            // `gq`/`gw`: real Vim operators this crate doesn't implement —
-            // their motion/text-object argument can be several keys long,
-            // the same shape `d`/`y`/`c` already parse, so it's swallowed
-            // through that same operator-pending grammar with a no-op
-            // `Op::Discard` (`Op::Discard`'s own doc) rather than cancelling
-            // after a single key (`gqap` must not leave `a`/`p` to run as
-            // unrelated fresh commands).
-            Key::Char('q' | 'w') => {
+            // `gq`/`gw`: the `'textwidth'` reflow operator
+            // (`crate::operator_format`), taking any motion or text object.
+            Key::Char(c @ ('q' | 'w')) => {
                 self.pending = Pending::Operator(operator::Pending {
-                    op: operator::Op::Discard,
+                    op: operator::Op::Format {
+                        keep_cursor: c == 'w',
+                    },
                     count,
                     register,
                     force: None,
@@ -2921,10 +2923,10 @@ impl VimEngine {
             Key::Named(NamedKey::Enter) => self.scroll_cursor_to(buf, ctx, ZLanding::Top, true),
             Key::Char('.') => self.scroll_cursor_to(buf, ctx, ZLanding::Center, true),
             Key::Char('-') => self.scroll_cursor_to(buf, ctx, ZLanding::Bottom, true),
-            // `zf`: real Vim's fold-create operator, not implemented —
-            // same full-argument swallow as `gq`/`gw` above (`zfjdd` must
-            // not leave `j` to move the cursor before `dd` deletes the
-            // wrong line).
+            // `zf`: real Vim's fold-create operator, not implemented — its
+            // argument is parsed and discarded through the operator grammar
+            // (`Op::Discard`), so `zfjdd` doesn't leave `j` to move the
+            // cursor before `dd` deletes the wrong line.
             Key::Char('f') => {
                 self.pending = Pending::Operator(operator::Pending {
                     op: operator::Op::Discard,
@@ -3907,34 +3909,152 @@ mod tests {
         assert_eq!(buf.text(), "def");
     }
 
-    /// `gqap`/`gwap` — this issue's own regression rows: `gq`/`gw` are
-    /// Vim's own formatting operators, not implemented here, so each takes
-    /// the full `ap` ("around paragraph") text object as its argument
-    /// through the same operator-pending grammar `d`/`y`/`c` use, parsing
-    /// and discarding it — `a` must never run as "insert after the
-    /// cursor" and `p` must never paste the non-empty unnamed register
-    /// `yy` just filled.
+    fn ctx_with_textwidth(tw: usize) -> HostContext {
+        HostContext {
+            textwidth: tw,
+            ..HostContext::default()
+        }
+    }
+
+    fn type_keys(engine: &mut VimEngine, buf: &mut VecBuffer, ctx: &HostContext, keys: &str) {
+        for c in keys.chars() {
+            engine.handle_key(buf, ctx, Key::Char(c));
+        }
+    }
+
+    /// `gqap`/`gwap` take the full `ap` text object as their argument:
+    /// `a` never runs as "append" and `p` never pastes the register `yy`
+    /// filled. A paragraph already inside `'textwidth'` is left as is.
     #[test]
-    fn gqap_and_gwap_swallow_their_full_text_object_argument() {
+    fn gqap_and_gwap_consume_their_full_text_object_argument() {
         for op in ['q', 'w'] {
             let mut buf = VecBuffer::from_text("alpha beta\n\ngamma");
             let ctx = HostContext::default();
             let mut engine = VimEngine::new();
-            engine.handle_key(&mut buf, &ctx, Key::Char('y'));
-            engine.handle_key(&mut buf, &ctx, Key::Char('y'));
+            type_keys(&mut engine, &mut buf, &ctx, "yy");
             let before = buf.text();
-            engine.handle_key(&mut buf, &ctx, Key::Char('g'));
-            engine.handle_key(&mut buf, &ctx, Key::Char(op));
-            engine.handle_key(&mut buf, &ctx, Key::Char('a'));
-            engine.handle_key(&mut buf, &ctx, Key::Char('p'));
+            type_keys(&mut engine, &mut buf, &ctx, &format!("g{op}ap"));
             assert_eq!(buf.text(), before, "g{op}ap must not edit or paste");
-            assert_eq!(
-                engine.mode(),
-                Mode::Normal,
-                "g{op}ap must stay in Normal mode"
-            );
+            assert_eq!(engine.mode(), Mode::Normal);
             assert!(!engine.has_pending_normal_input());
         }
+    }
+
+    /// `gqap` reflows only the cursor's paragraph, joining short lines and
+    /// breaking long ones at `'textwidth'`; the blank line and the next
+    /// paragraph are untouched, and the cursor lands on the first
+    /// non-blank of the last formatted line.
+    #[test]
+    fn gqap_reflows_the_paragraph_to_textwidth() {
+        let mut buf = VecBuffer::from_text("aa bb\ncc dd ee ff gg\n\nhh ii jj kk ll");
+        let ctx = ctx_with_textwidth(8);
+        let mut engine = VimEngine::new();
+        type_keys(&mut engine, &mut buf, &ctx, "gqap");
+        assert_eq!(buf.text(), "aa bb cc\ndd ee ff\ngg\n\nhh ii jj kk ll");
+        assert_eq!(engine.selections().primary().head, Pos::new(3, 0));
+    }
+
+    /// `gqG` over several paragraphs keeps each blank separator line and
+    /// formats every paragraph on its own.
+    #[test]
+    fn gq_keeps_blank_lines_between_paragraphs() {
+        let mut buf = VecBuffer::from_text("aa\nbb\n\ncc\ndd");
+        let ctx = ctx_with_textwidth(20);
+        let mut engine = VimEngine::new();
+        type_keys(&mut engine, &mut buf, &ctx, "gqG");
+        assert_eq!(buf.text(), "aa bb\n\ncc dd");
+        assert_eq!(engine.selections().primary().head, Pos::new(2, 0));
+    }
+
+    /// `gqw` is charwise as a motion but `gq` is always linewise: the
+    /// whole line is formatted, not just the word.
+    #[test]
+    fn gq_with_a_charwise_motion_formats_whole_lines() {
+        let mut buf = VecBuffer::from_text("one two three four");
+        let ctx = ctx_with_textwidth(9);
+        let mut engine = VimEngine::new();
+        type_keys(&mut engine, &mut buf, &ctx, "gqw");
+        assert_eq!(buf.text(), "one two\nthree\nfour");
+    }
+
+    /// `gww` is `gw`'s doubled line form, and `gw` leaves the cursor on
+    /// the character it started on.
+    #[test]
+    fn gww_formats_the_line_and_keeps_the_cursor() {
+        let mut buf = VecBuffer::from_text("one two three four");
+        let ctx = ctx_with_textwidth(9);
+        let mut engine = VimEngine::new();
+        type_keys(&mut engine, &mut buf, &ctx, "llgww");
+        assert_eq!(buf.text(), "one two\nthree\nfour");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 2));
+    }
+
+    /// `2gqq` formats two lines; a word wider than `'textwidth'` sits on a
+    /// line of its own rather than being split.
+    #[test]
+    fn counted_gqq_formats_count_lines_and_never_splits_a_word() {
+        let mut buf = VecBuffer::from_text("a\nabcdefghij b\nc");
+        let ctx = ctx_with_textwidth(4);
+        let mut engine = VimEngine::new();
+        type_keys(&mut engine, &mut buf, &ctx, "2gqq");
+        assert_eq!(buf.text(), "a\nabcdefghij\nb\nc");
+    }
+
+    /// `'joinspaces'` puts two spaces after a sentence end where `gq`
+    /// joins two lines, the same rule `J` follows.
+    #[test]
+    fn gq_join_follows_joinspaces() {
+        let mut buf = VecBuffer::from_text("End.\nNext");
+        let ctx = HostContext {
+            joinspaces: true,
+            ..ctx_with_textwidth(40)
+        };
+        let mut engine = VimEngine::new();
+        type_keys(&mut engine, &mut buf, &ctx, "gqj");
+        assert_eq!(buf.text(), "End.  Next");
+    }
+
+    /// `'textwidth'` `0` falls back to the window width less one (Vim's
+    /// rule), so a narrow window still wraps.
+    #[test]
+    fn gq_with_zero_textwidth_uses_the_window_width() {
+        let mut buf = VecBuffer::from_text("aaaa bbbb cccc");
+        let ctx = HostContext {
+            window_width: 10,
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        type_keys(&mut engine, &mut buf, &ctx, "gqq");
+        assert_eq!(buf.text(), "aaaa bbbb\ncccc");
+    }
+
+    /// `gq` is one undoable change: it opens and closes its own undo
+    /// group, and `.` repeats it on the next paragraph.
+    #[test]
+    fn gq_is_one_undo_step_and_dot_repeatable() {
+        let mut buf = VecBuffer::from_text("aa bb cc\n\ndd ee ff");
+        let ctx = ctx_with_textwidth(5);
+        let mut engine = VimEngine::new();
+        type_keys(&mut engine, &mut buf, &ctx, "gqa");
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('p'));
+        assert!(effects.contains(&Effect::UndoGroupBegin));
+        assert!(effects.contains(&Effect::UndoGroupEnd));
+        assert_eq!(buf.text(), "aa bb\ncc\n\ndd ee ff");
+        type_keys(&mut engine, &mut buf, &ctx, "G.");
+        assert_eq!(buf.text(), "aa bb\ncc\n\ndd ee\nff");
+    }
+
+    /// Visual `gq` formats every line the selection touches, whatever its
+    /// kind, and returns to Normal mode.
+    #[test]
+    fn visual_gq_formats_the_selected_lines() {
+        let mut buf = VecBuffer::from_text("aa bb cc\ndd\nee ff gg");
+        let ctx = ctx_with_textwidth(5);
+        let mut engine = VimEngine::new();
+        type_keys(&mut engine, &mut buf, &ctx, "vjgq");
+        assert_eq!(buf.text(), "aa bb\ncc dd\nee ff gg");
+        assert_eq!(engine.mode(), Mode::Normal);
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
     }
 
     /// `zfapdd` — same shape as `zfjdd` above, but with a text-object

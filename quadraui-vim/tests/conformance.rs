@@ -536,12 +536,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("misc", "misc:. after :normal"),
     ("misc", "misc:. after :g normal"),
     ("misc", "misc:dot after @: "),
-    // `gq`/`gw` (format) have no real formatter — `VimEngine` forwards
-    // them as `Effect::HostCommand` rather than reflowing the buffer
-    // itself, same permanent deviation as the `op:gqq`/`op:gwip`/…
-    // fixtures already listed under `op` elsewhere in this file.
-    ("misc", "misc:gqgq"),
-    ("misc", "misc:gwgw"),
     // `r`/`gR` replacing with a literal `<Tab>` keystroke insert the
     // character itself rather than expanding/consuming the tab's full
     // screen width to the next `'tabstop'`/`'softtabstop'` stop the way
@@ -675,14 +669,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("op", "op:=G braces"),
     ("op", "op:=ip flat"),
     ("op", "op:== single"),
-    // `gq`/`gw` (format) — not `d`/`y`/`p`.
-    ("op", "op:gqq tw20"),
-    ("op", "op:gqip tw20"),
-    ("op", "op:gqj joins short"),
-    ("op", "op:gwip cursor"),
-    ("op", "op:gqq cursor"),
-    ("op", "op:gqq indented"),
-    ("op", "op:Vgq"),
     // `!` (filter through an external command) — needs a host process, not
     // part of this crate's buffer-only seam.
     ("op", "op:!Gsort"),
@@ -867,9 +853,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `=` has no real indenter (`:h v_ib`'s formatter), same permanent
     // deviation as `op:=ip flat` above.
     ("vis", "vis:Vj="),
-    // `gq` (format) — not `d`/`y`/`c`/a text object, same gap as
-    // `op:gqq tw20`/… above.
-    ("vis", "vis:vjgq"),
     // ---------------------------------------------------------------
     // `dot`: `.` for every operator/motion/text-object/Insert command,
     // with counts (this issue's own area). Every failure here falls into
@@ -1351,6 +1334,28 @@ fn apply_undo_redo_effects(
     }
 }
 
+/// The reference host's one `:set` option: `:set tw=N`/`:set textwidth=N`
+/// (`Effect::ExCommand`) updates [`HostContext::textwidth`], the option
+/// `gq`/`gw` read. Every other `:set` is left unapplied, so the
+/// deviations listed for those options above stay honest.
+fn apply_set_textwidth(ctx: &mut HostContext, effects: &[Effect]) {
+    for effect in effects {
+        let Effect::ExCommand(cmd) = effect else {
+            continue;
+        };
+        let Some(args) = cmd.trim().strip_prefix("set ") else {
+            continue;
+        };
+        for arg in args.split_whitespace() {
+            if let Some((name, value)) = arg.split_once('=') {
+                if matches!(name, "tw" | "textwidth") {
+                    assign_usize(&mut ctx.textwidth, value);
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------
 // Running one fixture.
 // ---------------------------------------------------------------------
@@ -1401,7 +1406,7 @@ fn mode_name(mode: Mode) -> &'static str {
 /// unsupported key, or an `expect.mode` this crate's `Mode` can't name).
 fn run_fixture(fixture: &Fixture) -> Result<(), String> {
     let keys = parse_keys(&fixture.keys).ok_or("unsupported key notation in `keys`")?;
-    let ctx = host_context_from_setup(&fixture.setup);
+    let mut ctx = host_context_from_setup(&fixture.setup);
     let mut buf = VecBuffer::from_text(&fixture.lines.join("\n"));
     let selections = build_selections(&fixture.selections);
     let mode = initial_mode(&selections);
@@ -1410,6 +1415,7 @@ fn run_fixture(fixture: &Fixture) -> Result<(), String> {
     for (key, mods) in keys {
         let remaining =
             drive_key_through_history(&mut engine, &mut buf, &ctx, &mut history, key, mods);
+        apply_set_textwidth(&mut ctx, &remaining);
         apply_undo_redo_effects(&mut engine, &mut buf, &mut history, remaining);
     }
 
