@@ -29,7 +29,7 @@ use wrap::WrapCache;
 
 /// Opaque id for one open [`crate::Document`], unique within the
 /// [`Editor`] that minted it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DocumentId(pub(crate) u64);
 
 /// Opaque id for one [`View`], unique within the [`Editor`] that minted

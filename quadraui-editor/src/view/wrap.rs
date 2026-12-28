@@ -27,7 +27,7 @@ use quadraui_text::{Pos, Selection, TextBuffer};
 use crate::document::{Document, LineEdit};
 
 use super::folds::FoldRegion;
-use super::View;
+use super::{DocumentId, View};
 
 /// Computes wrap segment boundaries for a line, as `(start_char,
 /// end_char)` pairs — purely a display-time choice, never touching what's
@@ -132,12 +132,19 @@ fn build_full(doc: &Document, view: &View) -> (Vec<VisualRow>, Vec<usize>) {
 
 /// [`visible_rows`]'s own memo of the plan it last built for one
 /// [`View`] — see the module's own doc comment. Keyed on every input
-/// [`build_full`] reads, so a stale key (geometry changed) forces a full
-/// rebuild rather than serving a plan that no longer matches.
+/// [`build_full`] reads, *including* which [`Document`] it was built for
+/// ([`Self::document`]), so a stale key (geometry changed, or the view
+/// jumped to a different document) forces a full rebuild rather than
+/// serving a plan that no longer matches. Two documents sharing a
+/// revision number (both freshly opened, or both edited the same number
+/// of times) would otherwise look like a cache hit on `doc_revision`
+/// alone once a cross-document jump reassigns `View::document` without
+/// touching this cache.
 #[derive(Default)]
 pub(crate) struct WrapCache {
     rows: Vec<VisualRow>,
     row_start: Vec<usize>,
+    document: DocumentId,
     doc_revision: u64,
     line_count: usize,
     wrap: bool,
@@ -148,7 +155,8 @@ pub(crate) struct WrapCache {
 
 impl WrapCache {
     fn geometry_matches(&self, view: &View) -> bool {
-        self.wrap == view.wrap
+        self.document == view.document
+            && self.wrap == view.wrap
             && self.linebreak == view.linebreak
             && self.viewport_cols == view.viewport_cols
             && self.folds == view.folds
@@ -166,6 +174,7 @@ impl WrapCache {
     ) {
         self.rows = rows;
         self.row_start = row_start;
+        self.document = view.document;
         self.doc_revision = doc.revision();
         self.line_count = doc.line_count();
         self.wrap = view.wrap;
@@ -264,14 +273,11 @@ fn ensure_fresh<'v>(doc: &Document, view: &'v View) -> RefMut<'v, WrapCache> {
         if cache.doc_revision == doc.revision() {
             return cache;
         }
-        let single_line_edit = doc.revision() == cache.doc_revision + 1
-            && matches!(doc.last_line_edit(), LineEdit::Single { .. });
-        if single_line_edit {
-            let LineEdit::Single { line } = doc.last_line_edit() else {
-                unreachable!("matched above");
-            };
-            if cache.patch_single_line(doc, view, line) {
-                return cache;
+        if doc.revision() == cache.doc_revision + 1 {
+            if let LineEdit::Single { line } = doc.last_line_edit() {
+                if cache.patch_single_line(doc, view, line) {
+                    return cache;
+                }
             }
         }
     }
@@ -643,6 +649,30 @@ mod tests {
     }
 
     #[test]
+    fn visible_rows_rebuilds_after_a_cross_document_jump_even_at_the_same_revision() {
+        // Two freshly-opened documents share a revision (0) and a line
+        // count, but different content: a cross-document jump (vim
+        // global mark, jumplist, ...) reassigns `View::document` without
+        // touching `wrap_cache`, which keyed only on revision/geometry
+        // before the document id was added to it — a false cache hit
+        // would hand the new document the old one's plan.
+        let doc1 = Document::from_text("one\ntwo", UndoKind::Linear);
+        let doc2 = Document::from_text("aaaaaaaaaaaaaaaaaaaa\nbb", UndoKind::Linear);
+        assert_eq!(doc1.revision(), doc2.revision());
+
+        let mut v = view(80);
+        v.document = DocumentId(1);
+        let for_doc1 = v.visible_rows(&doc1);
+        assert_eq!(for_doc1[0].seg_end, 3); // "one"
+
+        // Jump to the other document, same as `Editor::handle_jump` does.
+        v.document = DocumentId(2);
+        let for_doc2 = v.visible_rows(&doc2);
+        assert_eq!(for_doc2[0].seg_end, 20); // "aaaaaaaaaaaaaaaaaaaa", not "one"
+        assert_eq!(for_doc2.len(), 2);
+    }
+
+    #[test]
     fn visible_rows_patches_an_unwrapped_single_line_edit_in_place() {
         let mut doc = Document::from_text("one\ntwo\nthree", UndoKind::Linear);
         let v = view(80);
@@ -655,7 +685,8 @@ mod tests {
         let expected = fresh_view.visible_rows(&doc);
         assert_eq!(patched, expected);
         assert_eq!(patched[1].seg_end, 5); // "two!!"
-                                           // Lines before/after the edit keep their own untouched rows.
+
+        // Lines before/after the edit keep their own untouched rows.
         assert_eq!((patched[0].line, patched[0].seg_end), (0, 3));
         assert_eq!((patched[2].line, patched[2].seg_end), (2, 5));
     }
