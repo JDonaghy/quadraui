@@ -17333,31 +17333,50 @@ fn db_client_app_er_diagram_card_keeps_a_crisp_border_when_partly_scrolled_out_o
     driver.press_named(NamedKey::Enter);
 
     // Zoom in anchored near the top of the canvas, repeatedly — this
-    // reliably pans a card's header above the canvas's own top edge
-    // while leaving its body partly visible, the scenario that used to
-    // drop the border entirely.
-    let center = Point::new(65.0, 22.0);
+    // pans cards' headers above the canvas's own top edge while their
+    // bodies stay partly visible, the scenario that used to drop the
+    // border entirely. Exactly which step leaves a card straddling the
+    // edge depends on the canvas's height (the fit-to-view zoom it
+    // starts from), so the border is checked after every step for as
+    // long as a pk marker is still on screen, rather than once after a
+    // fixed step count. The anchor is placed relative to the canvas's
+    // own hint row, so it lands on the same canvas point whatever
+    // height the shell chrome above it takes.
+    let (_, hint_y) = driver.find("Drag to pan").unwrap_or_else(|| {
+        panic!(
+            "the ER diagram's hint row should be painted:\n{}",
+            driver.screen()
+        )
+    });
+    let center = Point::new(65.0, hint_y + 18.0);
+    let mut zoomed_steps_with_pk = 0;
     for _ in 0..10 {
         driver.dispatch(UiEvent::Scroll {
             widget: None,
             delta: quadraui::ScrollDelta { x: 0.0, y: 1.0 },
             position: center,
         });
+        if driver.find("🔑").is_none() {
+            break;
+        }
+        zoomed_steps_with_pk += 1;
+        let screen = driver.screen();
+        assert!(
+            screen.contains('┌')
+                || screen.contains('└')
+                || screen.contains('┐')
+                || screen.contains('┘'),
+            "a table card's border should still paint as real box-drawing \
+             glyphs after {zoomed_steps_with_pk} zoom step(s), with cards \
+             only partly visible, not vanish entirely:\n{screen}"
+        );
     }
-
-    let screen = driver.screen();
     assert!(
-        driver.find("🔑").is_some(),
-        "a pk marker should still be on screen after zooming in:\n{screen}"
-    );
-    assert!(
-        screen.contains('┌')
-            || screen.contains('└')
-            || screen.contains('┐')
-            || screen.contains('┘'),
-        "a table card's border should still paint as real box-drawing \
-         glyphs after zooming such that it is only partly visible, not \
-         vanish entirely:\n{screen}"
+        zoomed_steps_with_pk >= 5,
+        "a pk marker should stay on screen through several zoom steps, \
+         or the scenario never reaches a partly-visible card (lasted \
+         {zoomed_steps_with_pk} step(s)):\n{}",
+        driver.screen()
     );
 }
 
