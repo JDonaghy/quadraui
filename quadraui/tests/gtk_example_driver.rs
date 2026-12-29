@@ -2246,3 +2246,97 @@ fn chat_multi_line_input_paints_every_line() {
         "the second line paints below the first: {first:?} then {second:?}"
     );
 }
+
+// ─── TextDisplay: a widened style-override row pitch stays centred and visible ──
+
+/// A style override's `font_size` large enough to widen
+/// `TextDisplay`'s row (`resolved_row_pitch` in
+/// `src/primitives/text_display.rs`) must still show its line once
+/// `measure`'s own answer is used to centre it in a taller slot:
+/// `measure` has to report the same widened pitch `layout`/`paint` use,
+/// or the row this app assigns from `measure`'s height is too short for
+/// the line `layout` actually lays out, and the line is dropped as
+/// overflowing its own box.
+struct CenteredHeadingApp;
+
+const CENTERED_HEADING_SLOT_W: f32 = 200.0;
+const CENTERED_HEADING_SLOT_H: f32 = 240.0;
+const CENTERED_HEADING_FONT_SIZE: f32 = 40.0;
+
+impl quadraui::AppLogic for CenteredHeadingApp {
+    type AreaId = ();
+
+    fn render(&self, backend: &mut dyn quadraui::Backend, _area: ()) {
+        use quadraui::primitive::LayoutCtx;
+        use quadraui::{DrawsPrimitives, FontRole, StyleOverride, TextDisplay, TextDisplayLine};
+
+        let td = TextDisplay {
+            id: WidgetId::new("heading"),
+            lines: vec![TextDisplayLine::plain("Heading")],
+            scroll_offset: 0,
+            items_window: None,
+            auto_scroll: false,
+            max_lines: 0,
+            has_focus: false,
+            title: None,
+            show_scrollbar: false,
+        };
+        let over = StyleOverride::new().font_size(CENTERED_HEADING_FONT_SIZE);
+
+        // Mirrors `DrawsPrimitives::layout_primitive`'s own ctx build
+        // (minus the real-glyph measurer, not needed for one short,
+        // unwrapped line) so `measure` sees the same metrics `layout`
+        // does, with the ambient style override `with_scoped_style`
+        // below attaches to both.
+        let style = backend.style();
+        let ctx = LayoutCtx::new(
+            LayoutCtx::resolve_row_height(backend.chrome_line_height(), &style),
+            backend.char_width(),
+            backend.nerd_fonts_enabled(),
+        )
+        .with_editor_line_height(backend.line_height())
+        .with_chrome_line_height(backend.chrome_line_height())
+        .with_chrome_text_line_height(backend.measure_text("M", FontRole::Chrome).1)
+        .with_scaled_text_rows(backend.scales_text_rows())
+        .with_style_override(&over);
+
+        let avail =
+            quadraui::primitive::Size::new(CENTERED_HEADING_SLOT_W, CENTERED_HEADING_SLOT_H);
+        let measured = quadraui::Primitive::measure(&td, &ctx, avail)
+            .height
+            .expect("TextDisplay always reports a height");
+
+        let slot = quadraui::Rect::new(0.0, 0.0, CENTERED_HEADING_SLOT_W, CENTERED_HEADING_SLOT_H);
+        let inner = quadraui::Rect::new(
+            slot.x,
+            slot.y + (slot.height - measured) / 2.0,
+            slot.width,
+            measured,
+        );
+
+        quadraui::with_scoped_style(backend, &over, |backend| {
+            backend.draw_primitive(inner, &td);
+        });
+    }
+
+    fn handle(&mut self, _event: UiEvent, _backend: &mut dyn quadraui::Backend) -> Reaction {
+        Reaction::Continue
+    }
+}
+
+/// The repro this issue describes: a `TextDisplay` with a style
+/// override's `font_size` widening its row, centred in a slot taller
+/// than one row, paints its line instead of dropping it.
+#[test]
+fn text_display_with_widened_font_size_row_stays_visible_when_centered() {
+    let driver = GtkDriver::new(
+        CenteredHeadingApp,
+        CENTERED_HEADING_SLOT_W as i32,
+        CENTERED_HEADING_SLOT_H as i32,
+    );
+    assert!(
+        driver.screen_contains("Heading"),
+        "measure's widened row pitch should keep the centred line on screen, got {:?}",
+        driver.painted_texts(),
+    );
+}
