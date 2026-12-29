@@ -739,6 +739,25 @@ pub struct VimEngine {
     /// onto [`Self::undo_cursor_stack`] themselves; the replay as a whole
     /// gets one entry once it ends ([`Self::finish_replay_undo`]).
     pub(crate) replay_undo: Option<ReplayUndo>,
+    /// The line `U` (`:h U`) restores/toggles — Vim's "the line where the
+    /// latest change was made". Set the first time a single-line change
+    /// lands on a line other than this one ([`Self::track_line_for_u`]);
+    /// left alone by every further change confined to the same line,
+    /// including `U`'s own edit, so a streak of changes on one line
+    /// always has one baseline to restore to. `None` once nothing has
+    /// changed a single line yet, or after a change that touches more
+    /// than one line at once.
+    pub(crate) u_line: Option<usize>,
+    /// [`Self::u_line`]'s snapshot: the line's content before the streak
+    /// of changes currently open on it, or — right after `U` ran — the
+    /// content `U` just swapped away, so pressing `U` again toggles back
+    /// to it (`:h U`'s "U acts as a toggle").
+    pub(crate) u_snapshot: Option<String>,
+    /// The column `U` lands the cursor on in [`Self::u_line`], captured
+    /// only when [`Self::u_line`] starts tracking a new line (the cursor's
+    /// column then, or `0` if the cursor wasn't on that line) — never
+    /// updated by `U`'s own edit, same as Vim's own `b_u_line_colnr`.
+    pub(crate) u_col: usize,
 }
 
 /// [`VimEngine::replay_undo`]'s bookkeeping for the replay in progress.
@@ -876,6 +895,42 @@ pub(crate) fn is_unbound_chord(key: &Key, mods: Modifiers) -> bool {
     (mods.ctrl || mods.alt || mods.cmd) && !is_composed_text(key, mods)
 }
 
+/// The one line index every edit in `applied` is confined to, for
+/// [`VimEngine::track_line_for_u`] — `None` if `applied` is empty, if any
+/// single edit itself touches more than one line (an [`Edit::Insert`]
+/// whose text contains `\n`, or an [`Edit::Delete`] whose range crosses a
+/// line boundary), or if the edits land on more than one distinct line
+/// between them.
+fn single_line_touched(applied: &[(Edit, Option<marks::DeleteLineLens>)]) -> Option<usize> {
+    let mut line = None;
+    for (edit, _) in applied {
+        let this_line = match edit {
+            Edit::Insert { pos, text } => {
+                if text.contains('\n') {
+                    return None;
+                }
+                pos.line
+            }
+            Edit::Delete { range } => {
+                if range.start.line != range.end.line {
+                    return None;
+                }
+                range.start.line
+            }
+            // `Edit` is `#[non_exhaustive]`: an engine-specific variant
+            // this crate doesn't construct itself has no line of its own
+            // to report here.
+            _ => return None,
+        };
+        match line {
+            None => line = Some(this_line),
+            Some(l) if l == this_line => {}
+            Some(_) => return None,
+        }
+    }
+    line
+}
+
 impl Default for VimEngine {
     fn default() -> Self {
         Self::new()
@@ -934,6 +989,9 @@ impl VimEngine {
             insert_segment_entry: None,
             cmd_start_pos: Pos::default(),
             replay_undo: None,
+            u_line: None,
+            u_snapshot: None,
+            u_col: 0,
         }
     }
 
@@ -1000,6 +1058,9 @@ impl VimEngine {
             insert_segment_entry: None,
             cmd_start_pos: start,
             replay_undo: None,
+            u_line: None,
+            u_snapshot: None,
+            u_col: 0,
         }
     }
 
@@ -1405,6 +1466,10 @@ impl VimEngine {
         // Where the cursor sits right now — feeds `Self::cmd_start_pos`
         // below if this key turns out to start a fresh command.
         let pos_before_this_key = self.primary_pos();
+        // The cursor's own line, before this key's dispatch can change it —
+        // `Self::track_line_for_u` below reads this back as the pre-edit
+        // content of whichever line this key's edits turn out to touch.
+        let line_before_this_key = buf.line(pos_before_this_key.line).map(|c| c.into_owned());
         // Captured *before* dispatch, so the `q`/register-name pair that
         // starts a fresh recording (recording is still `None` for both)
         // and the `q` that stops one (dispatch below clears it before
@@ -1503,6 +1568,11 @@ impl VimEngine {
             self.last_outcome = KeyOutcome::Pending;
         }
         effects.extend(self.finish_edit_batch(buf, &applied, was_insert_like));
+        self.track_line_for_u(
+            &applied,
+            pos_before_this_key,
+            line_before_this_key.as_deref(),
+        );
         // Record where the cursor sat when this key opened a fresh,
         // host-visible undo step, for `u`/`U` to land back on (see
         // [`Self::undo_cursor_stack`]'s own doc comment):
@@ -1582,6 +1652,86 @@ impl VimEngine {
     fn push_undo_cursor(&mut self, target: Pos) {
         self.undo_cursor_stack.push(target);
         self.redo_cursor_stack.clear();
+    }
+
+    /// Updates [`Self::u_line`]/[`Self::u_snapshot`]/[`Self::u_col`] for
+    /// `U` (`:h U`), mirroring Vim's own `u_saveline`: a single key's
+    /// edits confined to one line start fresh tracking of it only the
+    /// first time that line diverges from whichever one was tracked
+    /// before — every further change confined to the *same* line
+    /// (including `U`'s own swap, which never changes which line it
+    /// tracks) leaves [`Self::u_snapshot`] untouched, so a streak of
+    /// changes on one line always restores to how it looked before the
+    /// streak began. `applied` empty is a no-op (nothing changed); a
+    /// change not confined to one line (a join, a linewise delete/put,
+    /// anything spanning more than one line) drops the tracking, since
+    /// `U` has nothing left of its own to restore once that happens.
+    /// `line_before_this_key` is `cursor_before.line`'s content before
+    /// this key ran — the only line this can start tracking from, since
+    /// it's the only one with a pre-edit snapshot on hand.
+    fn track_line_for_u(
+        &mut self,
+        applied: &[(Edit, Option<marks::DeleteLineLens>)],
+        cursor_before: Pos,
+        line_before_this_key: Option<&str>,
+    ) {
+        if applied.is_empty() {
+            return;
+        }
+        let Some(line) = single_line_touched(applied) else {
+            self.u_line = None;
+            self.u_snapshot = None;
+            return;
+        };
+        if self.u_line == Some(line) {
+            return;
+        }
+        if line != cursor_before.line {
+            return;
+        }
+        self.u_line = Some(line);
+        self.u_col = cursor_before.col;
+        self.u_snapshot = Some(line_before_this_key.unwrap_or_default().to_string());
+    }
+
+    /// `U` (`:h U`): restores [`Self::u_line`] to [`Self::u_snapshot`],
+    /// swapping in the content that was there before — then remembers
+    /// what it just swapped away, so pressing `U` again toggles back to
+    /// it. A bare `u` afterward undoes this edit like any other
+    /// ([`Effect::UndoGroupBegin`]/[`Effect::UndoGroupEnd`] bracket it the
+    /// same way `` ~ ``'s direct delete-then-reinsert does), rather than
+    /// this engine asking the host to literally undo — real Vim's own `U`
+    /// is itself a normal, undoable change, not a replay of `u`.
+    /// A bell (`Self::command_failed`) when nothing is tracked yet, or
+    /// the tracked line no longer exists.
+    fn undo_line<B: TextBuffer>(&mut self, buf: &mut B) -> Vec<Effect> {
+        let (Some(line), Some(before)) = (self.u_line, self.u_snapshot.clone()) else {
+            self.command_failed = true;
+            return Vec::new();
+        };
+        let Some(current) = buf.line(line).map(|c| c.into_owned()) else {
+            self.command_failed = true;
+            return Vec::new();
+        };
+        let mut effects = vec![Effect::UndoGroupBegin];
+        let len = buf.line_len(line);
+        let swapped = buf
+            .apply(Edit::delete(Range::new(
+                Pos::new(line, 0),
+                Pos::new(line, len),
+            )))
+            .is_ok()
+            && buf.apply(Edit::insert(Pos::new(line, 0), before)).is_ok();
+        if swapped {
+            self.u_snapshot = Some(current);
+            self.curswant = None;
+            let landing = operator::clamp_cursor_col(buf, Pos::new(line, self.u_col));
+            self.set_primary_cursor(landing);
+        } else {
+            self.command_failed = true;
+        }
+        effects.push(Effect::UndoGroupEnd);
+        effects
     }
 
     /// The mark/Insert-session half of a key's bookkeeping, shared by
@@ -1826,6 +1976,15 @@ impl VimEngine {
         let mut tracked = marks::TrackedBuffer::new(buf, &mut applied);
         let mut effects = crate::search::submit(self, &mut tracked, ctx, reg, pending);
         effects.extend(self.finish_edit_batch(buf, &applied, was_insert_like));
+        if !applied.is_empty() {
+            // No pre-edit snapshot of whichever line(s) this submission
+            // touched is available here (unlike `Self::dispatch_key`'s own
+            // keystroke-by-keystroke tracking), so `U` can't safely target
+            // it — drops whatever was tracked before instead of risking a
+            // stale target.
+            self.u_line = None;
+            self.u_snapshot = None;
+        }
 
         self.record_host_prompt_keystroke(
             &Key::Named(NamedKey::Enter),
@@ -2577,9 +2736,9 @@ impl VimEngine {
             Key::Char('H') => self.motion_h(buf, ctx, count),
             Key::Char('M') => self.motion_m(buf, ctx),
             Key::Char('L') => self.motion_l(buf, ctx, count),
-            Key::Char('u' | 'U') => {
+            Key::Char('u') => {
                 // The cursor lands back where it was *before* the change
-                // being undone, same as Vim's own `u` (`:h undo-redo`) —
+                // being undone (`:h undo-redo`) —
                 // `Self::undo_cursor_stack`'s own doc comment. `count`
                 // undoes that many steps in one go, so only the oldest
                 // step's pre-change position in this batch is the one
@@ -2620,6 +2779,9 @@ impl VimEngine {
                 }
                 return vec![Effect::Undo { count }];
             }
+            // Vim ignores a count on `U` (`:h U`); it always toggles the
+            // one tracked line between its two states.
+            Key::Char('U') => return self.undo_line(buf),
             Key::Char('m') => self.pending = Pending::Mark,
             Key::Char('`') => self.pending = Pending::JumpMark(true),
             Key::Char('\'') => self.pending = Pending::JumpMark(false),
@@ -4568,11 +4730,60 @@ four five",
 
         let effects = engine.handle_key_mod(&mut buf, &ctx, Key::Char('r'), ctrl_mods());
         assert_eq!(effects, vec![Effect::Redo { count: 1 }]);
+    }
 
-        // `U` is this crate's simplified stand-in for Vim's real per-line
-        // undo/redo-toggle: identical to a plain `u`.
+    #[test]
+    fn capital_u_restores_the_line_then_toggles_back_on_a_second_press() {
+        // `:h U`: three single-character deletes on one line are all one
+        // streak — `U` restores the whole streak at once, and pressing it
+        // again toggles right back to where the streak left the line.
+        let mut buf = VecBuffer::from_text("abcdef");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        for _ in 0..3 {
+            engine.handle_key(&mut buf, &ctx, Key::Char('x'));
+        }
+        assert_eq!(buf.text(), "def");
+
         let effects = engine.handle_key(&mut buf, &ctx, Key::Char('U'));
-        assert_eq!(effects, vec![Effect::Undo { count: 1 }]);
+        assert_eq!(effects, vec![Effect::UndoGroupBegin, Effect::UndoGroupEnd]);
+        assert_eq!(buf.text(), "abcdef");
+        assert_eq!(engine.primary_pos(), Pos::new(0, 0));
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('U'));
+        assert_eq!(buf.text(), "def");
+    }
+
+    #[test]
+    fn capital_u_with_nothing_changed_yet_fails_without_touching_the_buffer() {
+        let mut buf = VecBuffer::from_text("abcdef");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('U'));
+        assert!(effects.is_empty());
+        assert_eq!(buf.text(), "abcdef");
+    }
+
+    #[test]
+    fn capital_u_only_restores_the_line_last_changed() {
+        // Moving to a different line and changing it there resets which
+        // line `U` targets (`:h U`'s "as soon as you move to a different
+        // line U is reset").
+        let mut buf = VecBuffer::from_text("one\ntwo");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('x'));
+        assert_eq!(buf.text(), "ne\ntwo");
+
+        engine.move_to(Pos::new(1, 0));
+        engine.handle_key(&mut buf, &ctx, Key::Char('x'));
+        assert_eq!(buf.text(), "ne\nwo");
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('U'));
+        assert_eq!(buf.text(), "ne\ntwo");
     }
 
     #[test]
