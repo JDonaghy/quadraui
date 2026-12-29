@@ -246,7 +246,8 @@ pub(crate) fn build_shell_adapter<A: ShellApp + 'static>(
         .with_max_width(config.max_sidebar_width)
         .with_activity_bar_width(config.activity_bar_width)
         .with_position(config.position)
-        .with_bottom_bands(config.bottom_bands);
+        .with_bottom_bands(config.bottom_bands)
+        .with_title(config.title);
 
     // Replay every `ShellConfig::with_panel_icon` override onto the
     // built `ShellView`. `ShellView::with_panel_icon` is a consuming
@@ -390,6 +391,49 @@ fn paint_title_bar_band_fill(
     crate::DrawsPrimitives::draw_dyn(backend, band, &bar, &());
 }
 
+/// Paints [`ShellView::title`] into the title bar's content band on a
+/// backend with no native window ([`crate::Backend::backend_caps`]'s
+/// `window_chrome` is `false` — TUI today). A no-op when `title` is
+/// empty, there is no title bar, or `window_chrome` is `true`: there, the
+/// same title string already reaches the OS window title through each
+/// native shell runner's own `RunConfig`, so painting it again in the band
+/// would duplicate it.
+///
+/// Called right after [`paint_title_bar_band_fill`], before the app's own
+/// [`ShellApp::render_content`] — an app that paints its own content into
+/// [`ShellLayout::title_bar_bounds`] (or
+/// [`ShellLayout::title_bar_content_bounds`]) still paints over this
+/// default, the same way it already overrides the band fill.
+fn paint_default_title_text(
+    backend: &mut dyn Backend,
+    layout: &ShellLayout,
+    title: &str,
+    leading_padding_px: f32,
+) {
+    if title.is_empty() || backend.backend_caps().window_chrome {
+        return;
+    }
+    let Some(tb) = layout.title_bar_bounds else {
+        return;
+    };
+    let content = layout
+        .title_bar_content_bounds(backend, leading_padding_px)
+        .unwrap_or(tb);
+    let theme = backend.theme();
+    let bar = StatusBar {
+        id: WidgetId::new("app-shell:title-bar-default-text"),
+        left_segments: vec![StatusBarSegment {
+            text: format!(" {title} "),
+            fg: theme.title_fg,
+            bg: theme.title_bar_band_fill(),
+            bold: false,
+            action_id: None,
+        }],
+        right_segments: Vec::new(),
+    };
+    crate::DrawsPrimitives::draw_dyn(backend, content, &bar, &());
+}
+
 impl<A: ShellApp> AppLogic for ShellAdapter<A> {
     type AreaId = ();
 
@@ -444,9 +488,17 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
 
         // Fill the title-bar band behind the backend's own native window
         // controls (macOS's traffic lights) plus the configured leading
-        // padding, before the app paints its own content on top — see
-        // `paint_title_bar_band_fill`'s own doc.
+        // padding, then paint the app title into the band's content area
+        // on a backend with no native window of its own — both before the
+        // app paints its own content on top. See `paint_title_bar_band_fill`
+        // and `paint_default_title_text`'s own docs.
         paint_title_bar_band_fill(backend, &layout, self.shell.title_bar_leading_padding_px);
+        paint_default_title_text(
+            backend,
+            &layout,
+            &self.shell.title,
+            self.shell.title_bar_leading_padding_px,
+        );
 
         if let Some(ref ctrl_cell) = self.bottom_panel {
             let maximised = ctrl_cell.borrow().panel.maximised;
@@ -1679,5 +1731,67 @@ mod tests {
             recalculated_panel,
             viewport_h_resized * 0.30,
         );
+    }
+
+    /// On TUI (no native window, so no `RunConfig`-driven OS title),
+    /// `ShellConfig::title` must appear in the title-bar band by default
+    /// when the app's own `render_content` leaves that band unpainted —
+    /// otherwise the configured title is silently inert on this backend.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn default_title_paints_into_the_title_bar_band_on_tui() {
+        let config =
+            ShellConfig::new("my-title", Vec::<PanelDefinition>::new()).with_title_bar(1.0);
+        let mut driver = crate::tui::testing::driver_with_shell(NoopApp, config, 60, 8);
+        driver.render();
+        assert!(
+            driver.screen_contains("my-title"),
+            "has_title_bar with no titleBarView/render_content content must still show \
+             the configured title on a backend with no native window"
+        );
+    }
+
+    /// An app that paints its own content into the title bar band (a
+    /// real `titleBarView`/`render_content` override) still wins over the
+    /// default title text — the default never bleeds through once the app
+    /// has opted to draw there itself.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn app_painted_title_bar_content_overrides_the_default_title_text() {
+        struct CustomTitleBarApp;
+        impl ShellApp for CustomTitleBarApp {
+            fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
+                let Some(tb) = layout.title_bar_bounds else {
+                    return;
+                };
+                let bar = StatusBar {
+                    id: WidgetId::new("custom-title-bar"),
+                    left_segments: vec![StatusBarSegment {
+                        text: "CUSTOM".into(),
+                        fg: crate::types::Color::rgb(255, 255, 255),
+                        bg: crate::types::Color::rgb(0, 0, 0),
+                        bold: false,
+                        action_id: None,
+                    }],
+                    right_segments: Vec::new(),
+                };
+                crate::DrawsPrimitives::draw_dyn(backend, tb, &bar, &());
+            }
+            fn handle(
+                &mut self,
+                _event: UiEvent,
+                _backend: &mut dyn Backend,
+                _ctx: &ShellContext,
+            ) -> Reaction {
+                Reaction::Continue
+            }
+        }
+
+        let config =
+            ShellConfig::new("ignored-title", Vec::<PanelDefinition>::new()).with_title_bar(1.0);
+        let mut driver = crate::tui::testing::driver_with_shell(CustomTitleBarApp, config, 60, 8);
+        driver.render();
+        assert!(driver.screen_contains("CUSTOM"));
+        assert!(!driver.screen_contains("ignored-title"));
     }
 }

@@ -392,6 +392,17 @@ pub struct ShellView {
     pub position: ShellPosition,
     /// Whether a title bar band is reserved along the top edge.
     pub has_title_bar: bool,
+    /// App title text. On a backend with a native window
+    /// ([`crate::Backend::backend_caps`]'s `window_chrome`) this is purely
+    /// informational here — the OS window title is set independently, from
+    /// the same source string, by each native shell runner. On a backend
+    /// with no native window (TUI) this is the only place the title can
+    /// show, so [`ShellAdapter`](crate::shell_adapter)'s default render
+    /// paints it into the title-bar band when [`Self::has_title_bar`] is
+    /// set and the app's own [`ShellApp::render_content`](crate::shell::ShellApp::render_content)
+    /// leaves that band otherwise unpainted. Empty by default; set via
+    /// [`Self::with_title`].
+    pub title: String,
     /// Title bar height in line-height multiples.
     pub title_bar_height_lh: f32,
     /// Fixed-pixel floor under the title bar height: the resolved height
@@ -717,6 +728,14 @@ impl ShellView {
     pub fn with_title_bar(mut self, height_lh: f32) -> Self {
         self.has_title_bar = true;
         self.title_bar_height_lh = height_lh;
+        self
+    }
+
+    /// Set [`Self::title`] — see its own doc for how it reaches the title
+    /// bar band on a backend with no native window (TUI).
+    #[must_use]
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
         self
     }
 
@@ -1569,6 +1588,7 @@ impl ShellView {
             activity_bar_width_px: None,
             position: ShellPosition::Left,
             has_title_bar: false,
+            title: String::new(),
             title_bar_height_lh: 1.5,
             title_bar_min_px: None,
             title_bar_leading_padding_px: 0.0,

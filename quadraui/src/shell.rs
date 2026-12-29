@@ -21,6 +21,13 @@ use crate::{Backend, Reaction, ResizeEdge, UiEvent};
 pub struct ShellConfig {
     pub panels: Vec<PanelDefinition>,
     pub bottom_items: Vec<PanelDefinition>,
+    /// App title. On a backend with a native window (GTK, macOS, Win)
+    /// this reaches the OS window title through that backend's own
+    /// shell runner; on TUI, which has no native window, it is instead
+    /// painted into the title-bar band by default — see
+    /// [`crate::compose::app_shell::ShellView::title`] for the full
+    /// behaviour — whenever [`Self::has_title_bar`] is set and the app's
+    /// own [`ShellApp::render_content`] leaves that band unpainted.
     pub title: String,
     pub default_sidebar_width: f32,
     pub min_sidebar_width: f32,

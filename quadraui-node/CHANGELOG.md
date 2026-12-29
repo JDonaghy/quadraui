@@ -31,6 +31,13 @@ fragment step for this package (that mechanism, and
   system clipboard without the native-borrow error calling `QuiApp`'s own
   clipboard methods directly from inside a handler raises (#3931).
 
+### Fixed
+
+- The shell config's `title` is no longer silently inert on the TUI
+  backend: with `has_title_bar: true` and no `titleBarView`, the title
+  bar band now shows `title` by default instead of staying blank. A
+  `titleBarView` still paints over it exactly as before (#3749).
+
 ## [0.26.0] - 2026-12-28
 ### Added
 
