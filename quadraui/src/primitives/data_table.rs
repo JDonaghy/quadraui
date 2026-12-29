@@ -100,7 +100,7 @@ pub struct Column {
     pub title: String,
     /// A second, muted part painted after `title` with a space between —
     /// a column's type or unit ("id INTEGER", with "INTEGER" dimmed).
-    /// `None` paints `title` alone, exactly as before this field existed.
+    /// `None` paints `title` alone.
     /// Measured alongside `title` for [`ColumnWidth::Content`]; when the
     /// column is too narrow to show both in full, `detail` is truncated
     /// before `title` ever is.
