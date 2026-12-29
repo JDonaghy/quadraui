@@ -259,6 +259,17 @@ pub struct TuiBackend {
     /// cell's `underline_color` back to `Reset` each frame, instead of
     /// leaving behind the colour ConPTY misparses as blink/faint.
     underline_color_supported: bool,
+    /// Whether `super::run::paint_frame` fills the frame with
+    /// [`Self::current_theme`]'s background/foreground before `app.render`,
+    /// and resolves every cell still carrying
+    /// [`ratatui::style::Color::Reset`] back to them afterward — see
+    /// [`Self::fill_theme_background`]'s doc. Defaults to `true`;
+    /// [`super::run::RunConfig::fill_theme_background`] (live runner) or
+    /// [`Self::set_fill_theme_background`] directly (headless
+    /// [`super::testing::TuiDriver`] test) flips it off for an app that
+    /// wants the terminal's own default background on purpose, e.g. a
+    /// transparent terminal window.
+    fill_theme_background: bool,
     /// Whether this session's terminal has confirmed Kitty-protocol
     /// graphics-with-Unicode-placeholders support — the boolean half of
     /// [`Self::kitty_graphics`]'s state, paired with the
@@ -443,6 +454,7 @@ impl TuiBackend {
             sgr_pixel_mouse: super::caps::detect_sgr_pixel_mouse(),
             cell_pixel_size: TerminalCellSize::new(1.0, 1.0),
             underline_color_supported: super::caps::detect_underline_color_support(),
+            fill_theme_background: true,
             kitty_graphics_supported: super::caps::detect_kitty_graphics(),
             kitty_graphics_cell_px: None,
             #[cfg(feature = "tui-images")]
@@ -726,6 +738,82 @@ impl TuiBackend {
         }
         for cell in &mut buf.content {
             cell.underline_color = ratatui::style::Color::Reset;
+        }
+    }
+
+    /// Whether [`super::run::paint_frame`] makes [`Self::current_theme`]
+    /// own the whole frame's background/foreground by default — see the
+    /// `fill_theme_background` field's doc for the two call sites that
+    /// read this.
+    pub fn fill_theme_background(&self) -> bool {
+        self.fill_theme_background
+    }
+
+    /// Opt out of (or back into) the behaviour
+    /// [`Self::fill_theme_background`] describes. Real hosts set this via
+    /// [`super::run::RunConfig::fill_theme_background`]; a headless
+    /// [`super::testing::TuiDriver`] test calls this directly since it
+    /// builds its own `TuiBackend` rather than going through
+    /// `RunConfig`/`setup_terminal`.
+    pub fn set_fill_theme_background(&mut self, enabled: bool) {
+        self.fill_theme_background = enabled;
+    }
+
+    /// Fill every cell in `buf` with [`Self::current_theme`]'s
+    /// background/foreground — a no-op when [`Self::fill_theme_background`]
+    /// is `false`.
+    ///
+    /// Runs from [`super::run::paint_frame`] *before* `app.render`, not
+    /// after: [`crate::cell_surface::CellSurface::tint_bg`]'s TUI
+    /// implementation blends its colour onto a cell's *existing*
+    /// background, which only works when that background is a literal RGB
+    /// colour already there to read back — a fresh ratatui `Buffer` cell's
+    /// default `fg`/`bg` is [`ratatui::style::Color::Reset`], which carries
+    /// none. Filling the theme in first gives every such call something
+    /// real to blend against, the same way a pixel backend's surface
+    /// starts a frame already cleared to its own background rather than to
+    /// nothing.
+    pub(crate) fn fill_frame_with_theme(&self, buf: &mut ratatui::buffer::Buffer) {
+        if !self.fill_theme_background {
+            return;
+        }
+        let area = buf.area;
+        let style = ratatui::style::Style::default()
+            .fg(super::ratatui_color(self.current_theme.foreground))
+            .bg(super::ratatui_color(self.current_theme.background));
+        buf.set_style(area, style);
+    }
+
+    /// Resolve every cell still carrying
+    /// [`ratatui::style::Color::Reset`] fg/bg back to
+    /// [`Self::current_theme`]'s foreground/background — a no-op when
+    /// [`Self::fill_theme_background`] is `false`.
+    ///
+    /// Catches what [`Self::fill_frame_with_theme`]'s pre-render fill
+    /// can't: a cell a widget explicitly painted this frame with
+    /// `CellStyle { bg: None, .. }`/`fg: None` resolves to `Reset`
+    /// (`super::cell_surface::resolve_cell_style`'s documented contract for
+    /// "no explicit colour"), overwriting whatever the pre-fill put there.
+    /// Runs once per frame, over the whole buffer, from
+    /// [`super::run::paint_frame`] right after every rasteriser for the
+    /// frame has painted — the same choke-point shape as
+    /// [`Self::strip_unsupported_underline_colors`], for the same reason:
+    /// a future primitive that paints `bg: None`/`fg: None` text can't
+    /// miss this sweep the way it could a parameter threaded through every
+    /// rasteriser.
+    pub(crate) fn resolve_reset_cells_to_theme(&self, buf: &mut ratatui::buffer::Buffer) {
+        if !self.fill_theme_background {
+            return;
+        }
+        let fg = super::ratatui_color(self.current_theme.foreground);
+        let bg = super::ratatui_color(self.current_theme.background);
+        for cell in &mut buf.content {
+            if cell.fg == ratatui::style::Color::Reset {
+                cell.fg = fg;
+            }
+            if cell.bg == ratatui::style::Color::Reset {
+                cell.bg = bg;
+            }
         }
     }
 
