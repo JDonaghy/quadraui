@@ -62,6 +62,6 @@ mod syntax;
 pub use highlight::HighlightSpan;
 pub use language::SyntaxLanguage;
 pub use syntax::{
-    BreadcrumbSymbol, Syntax, SyntaxCaptureInfo, SyntaxNodeInfo, SyntaxNodeSummary,
+    invert_edit, BreadcrumbSymbol, Syntax, SyntaxCaptureInfo, SyntaxNodeInfo, SyntaxNodeSummary,
     SyntaxRangeInfo, SyntaxReparseOutcome, SyntaxStats,
 };

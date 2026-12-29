@@ -115,6 +115,36 @@ impl Default for RopeBuffer {
     }
 }
 
+// Only `crate::document::feed_syntax_edits` (behind the `syntax` feature)
+// reads a rope this way today; every other `RopeBuffer` consumer goes
+// through `TextBuffer`.
+#[cfg(feature = "syntax")]
+impl RopeBuffer {
+    /// Total byte length of the buffer's content — `O(1)`, maintained by
+    /// the rope itself, unlike [`TextBuffer::text`]'s default `.len()`
+    /// which would first have to assemble the whole text. The byte
+    /// length tree-sitter's `parse_with` chunked-input callback contract
+    /// needs to know when to stop (see [`Self::chunk_at_byte`]).
+    pub(crate) fn len_bytes(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    /// A chunk of text starting at byte offset `byte_idx`, read straight
+    /// off the rope's own internal storage — the shape tree-sitter's
+    /// `parse_with` chunked-input callback wants, with no upfront
+    /// whole-document copy. `crate::Document` feeds this directly to
+    /// `quadraui_syntax::Syntax::reparse_with_edits_from_chunks` for
+    /// undo/redo, instead of handing it a `String` already assembled by
+    /// [`TextBuffer::text`]. Empty at or past the end of the text.
+    pub(crate) fn chunk_at_byte(&self, byte_idx: usize) -> &str {
+        if byte_idx >= self.rope.len_bytes() {
+            return "";
+        }
+        let (chunk, chunk_byte_idx, _, _) = self.rope.chunk_at_byte(byte_idx);
+        &chunk[byte_idx - chunk_byte_idx..]
+    }
+}
+
 impl TextBuffer for RopeBuffer {
     fn line_count(&self) -> usize {
         self.rope.len_lines().max(1)
@@ -277,5 +307,43 @@ mod tests {
         let got = buf.line(0).unwrap();
         assert!(got.contains("MARK"));
         assert_eq!(got.chars().count(), line.chars().count() + 4);
+    }
+
+    /// `chunk_at_byte` draining from `0` must reassemble exactly the same
+    /// text [`TextBuffer::text`] reports, across a buffer long/chunked
+    /// enough that no single `ropey` chunk covers it whole.
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn chunk_at_byte_drains_to_the_same_text_as_a_long_chunked_buffer() {
+        let line: String = "word ".repeat(2000);
+        let mut buf = RopeBuffer::from_text(&line);
+        buf.apply(Edit::insert(Pos::new(0, 3000), "MARK")).unwrap();
+        let want = buf.text();
+        assert_eq!(buf.len_bytes(), want.len());
+
+        let mut assembled = String::with_capacity(want.len());
+        let mut i = 0;
+        while i < buf.len_bytes() {
+            let chunk = buf.chunk_at_byte(i);
+            assert!(!chunk.is_empty(), "no progress at byte {i}");
+            assembled.push_str(chunk);
+            i += chunk.len();
+        }
+        assert_eq!(assembled, want);
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn chunk_at_byte_is_empty_at_and_past_the_end() {
+        let buf = RopeBuffer::from_text("hi");
+        assert_eq!(buf.chunk_at_byte(2), "");
+        assert_eq!(buf.chunk_at_byte(99), "");
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn len_bytes_matches_the_utf8_byte_length_of_the_text() {
+        let buf = RopeBuffer::from_text("héllo\n字");
+        assert_eq!(buf.len_bytes(), buf.text().len());
     }
 }

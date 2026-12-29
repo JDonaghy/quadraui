@@ -373,9 +373,113 @@ impl Syntax {
             .parser
             .parse(text, Some(&old_tree))
             .expect("tree-sitter parse failed");
+        let seed = (edit.start_byte, edit.new_end_byte);
+        self.finish_incremental(old_tree, new_tree, owned_text, edit, seed)
+    }
 
-        let mut rehighlight_start = edit.start_byte;
-        let mut rehighlight_end = edit.new_end_byte;
+    /// Reparses against a text source that hands back its content lazily,
+    /// one chunk at a time, through tree-sitter's own `parse_with_options`
+    /// callback — the shape a rope-backed buffer (`ropey::Rope`) offers
+    /// through its internal chunks, with no upfront whole-document copy —
+    /// rather than requiring the caller to first assemble the whole new
+    /// text into one contiguous `String`.
+    ///
+    /// `edits` are the exact [`InputEdit`]s that turn this `Syntax`'s
+    /// current tree into the text `chunk_at`/`new_len` describe, each
+    /// already in the order [`Tree::edit`] needs: a redo's own recorded
+    /// forward edits, in their original order, or an undo's recorded
+    /// forward edits each run through [`invert_edit`] and taken in
+    /// *reverse* order. Every one of them is applied to the tree (cheap —
+    /// an `O(1)` offset adjustment, no text touched) before the single
+    /// reparse that follows, so an undo/redo step grouping several edits
+    /// pays for one incremental reparse, not one per edit in the group.
+    ///
+    /// `chunk_at(i)` returns a nonempty slice of the new text starting at
+    /// byte offset `i`, of any length, or `""` at or past `new_len`.
+    /// Falls back to a full reparse — still read through `chunk_at`
+    /// instead of a `String` — when there is no previous tree to edit.
+    /// `edits` empty is a no-op [`SyntaxReparseOutcome::Unchanged`]: there
+    /// is nothing to feed the tree, and the text is therefore unchanged
+    /// too (this `Syntax`'s own contract, matching every other reparse
+    /// entry point here).
+    pub fn reparse_with_edits_from_chunks<'a, F>(
+        &mut self,
+        edits: &[InputEdit],
+        new_len: usize,
+        mut chunk_at: F,
+    ) -> SyntaxReparseOutcome
+    where
+        F: FnMut(usize) -> &'a str,
+    {
+        if edits.is_empty() {
+            self.stats.unchanged_parses += 1;
+            return SyntaxReparseOutcome::Unchanged;
+        }
+        let Some(mut old_tree) = self.last_tree.take() else {
+            let text = Self::collect_chunks(new_len, &mut chunk_at);
+            self.full_reparse(&text);
+            return SyntaxReparseOutcome::Full;
+        };
+        for edit in edits {
+            old_tree.edit(edit);
+        }
+        let mut read = |byte_idx: usize, _point: Point| chunk_at(byte_idx);
+        let new_tree = self
+            .parser
+            .parse_with_options(&mut read, Some(&old_tree), None)
+            .expect("tree-sitter parse failed");
+        let owned_text = Self::collect_chunks(new_len, &mut chunk_at);
+        // A single edit gets the same tight seed `reparse_with_edit` uses;
+        // several edits were each expressed in their own, progressively
+        // shifted coordinate frame (see `invert_edit`'s own doc), so
+        // combining their byte ranges into one meaningful seed isn't
+        // simple arithmetic. The widening below only ever grows a seed,
+        // never shrinks it, so starting from the whole text is still
+        // correct for a multi-edit step — just coarser than a single
+        // edit's own tight bound.
+        let seed = match edits {
+            [one] => (one.start_byte, one.new_end_byte),
+            _ => (0, new_len),
+        };
+        self.finish_incremental(old_tree, new_tree, owned_text, edits[0], seed)
+    }
+
+    /// Assembles `len` bytes of text by draining `chunk_at` from byte `0`
+    /// — the one place [`Self::reparse_with_edits_from_chunks`] still
+    /// pays an `O(len)` copy, for [`Self::last_text`]: every other
+    /// `Syntax` method (`extract_highlights`, `node_at`, …) needs the
+    /// text as one contiguous `&str`, so maintaining it is unavoidable
+    /// regardless of how the parse itself read its input.
+    fn collect_chunks<'a, F: FnMut(usize) -> &'a str>(len: usize, chunk_at: &mut F) -> String {
+        let mut text = String::with_capacity(len);
+        let mut i = 0;
+        while i < len {
+            let chunk = chunk_at(i);
+            if chunk.is_empty() {
+                break;
+            }
+            text.push_str(chunk);
+            i += chunk.len();
+        }
+        text
+    }
+
+    /// Shared tail of [`Self::reparse_with_edit`]/
+    /// [`Self::reparse_with_edits_from_chunks`] once both have a
+    /// freshly-parsed `new_tree`: widens `rehighlight_seed` to a
+    /// structurally safe boundary and commits the new tree/text/stats.
+    /// See [`SyntaxReparseOutcome::Incremental`] for what the widening
+    /// guards against.
+    fn finish_incremental(
+        &mut self,
+        old_tree: Tree,
+        new_tree: Tree,
+        owned_text: String,
+        edit: InputEdit,
+        rehighlight_seed: (usize, usize),
+    ) -> SyntaxReparseOutcome {
+        let text = owned_text.as_str();
+        let (mut rehighlight_start, mut rehighlight_end) = rehighlight_seed;
         for r in old_tree.changed_ranges(&new_tree) {
             rehighlight_start = rehighlight_start.min(r.start_byte);
             rehighlight_end = rehighlight_end.max(r.end_byte);
@@ -862,6 +966,28 @@ impl Syntax {
             }
         }
         Ok(out)
+    }
+}
+
+/// The inverse of `edit`: turns an [`InputEdit`] describing `text A ->
+/// text B` into one describing `text B -> text A`, by swapping
+/// `old_end_byte`/`new_end_byte` and their matching [`Point`]s —
+/// `start_byte`/`start_position` are shared by both directions, since
+/// neither edit touches the text before them.
+///
+/// [`Syntax::reparse_with_edits_from_chunks`] is how an undo step replays
+/// a group's own recorded forward edits backwards against the tree: each
+/// one run through this, taken in the group's *reverse* order, puts the
+/// tree back exactly where it was before those edits ever landed — no
+/// diffing the text to recover what changed.
+pub fn invert_edit(edit: InputEdit) -> InputEdit {
+    InputEdit {
+        start_byte: edit.start_byte,
+        old_end_byte: edit.new_end_byte,
+        new_end_byte: edit.old_end_byte,
+        start_position: edit.start_position,
+        old_end_position: edit.new_end_position,
+        new_end_position: edit.old_end_position,
     }
 }
 
