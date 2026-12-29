@@ -663,15 +663,29 @@ fn os_clipboard_write(text: &str) {
 }
 
 /// [`EditorWidget::read_only_guard_before`]'s snapshot, compared against
-/// in [`EditorWidget::read_only_guard_after`]. `could_redo` — whether
-/// [`EditorWidget::can_redo`] was already true going in — is what tells
-/// that second half which direction undoes the wrapped call: a real
-/// `Document::undo` (vim's `u`, VS Code's `Ctrl-Z`) always leaves at
-/// least one more entry to redo than there was before it ran, which a
-/// fresh edit or a `Document::redo` can never do.
+/// in [`EditorWidget::read_only_guard_after`]: the text, plus exactly
+/// where the document's undo history stood, so the second half can tell
+/// how far and which way the wrapped call moved it.
 struct ReadOnlyGuard {
     text: String,
-    could_redo: bool,
+    history: HistoryPosition,
+}
+
+/// Where a document's undo history stands — the one signal that names
+/// both direction and distance of a move through it, which
+/// [`EditorWidget::can_undo`]/[`EditorWidget::can_redo`] alone can't
+/// (`can_redo` is true after *every* undo, whether or not it already was
+/// before).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryPosition {
+    /// An [`UndoKind::Linear`] history with this many redo steps queued
+    /// ([`Document::linear_redo_depth`]): every undo adds one, every
+    /// redo takes one away, a fresh commit resets it to `0`.
+    Linear(usize),
+    /// An [`UndoKind::Tree`] history at this node
+    /// ([`Document::undo_tree_current_id`]), `None` while the tree is
+    /// still empty.
+    Tree(Option<usize>),
 }
 
 impl EditorWidget {
@@ -1255,15 +1269,15 @@ impl EditorWidget {
     /// Starts the guard [`Self::dispatch_key`]/[`Self::run_command_line`]
     /// wrap a keymap-driven key or `:` command line in — the one shape
     /// this widget can't classify ahead of time as "edits" or "doesn't"
-    /// (vim's `dd` edits, `j` doesn't; `:d` edits, `:42` doesn't). Closes
-    /// any dangling undo group first ([`Self::close_open_group`]), so
-    /// whatever edit the wrapped call makes (if it makes one at all)
-    /// commits as its own isolated step rather than silently joining one
-    /// already open — [`Self::read_only_guard_after`] pops exactly that
-    /// step back off, nothing more, nothing less. Returns the snapshot to
-    /// compare against after, or `None` when [`Self::read_only`] is
-    /// unset, in which case the wrapped call runs exactly as a writable
-    /// widget's would, with [`Self::read_only_guard_after`] then a no-op.
+    /// (vim's `dd` edits, `j` doesn't; `:d` edits, `:42` doesn't; `u`
+    /// restores an older state). Closes any dangling undo group first
+    /// ([`Self::close_open_group`]), so whatever edit the wrapped call
+    /// makes (if it makes one at all) commits as its own isolated step
+    /// rather than silently joining one already open. Returns the
+    /// snapshot to compare against after, or `None` when
+    /// [`Self::read_only`] is unset, in which case the wrapped call runs
+    /// exactly as a writable widget's would, with
+    /// [`Self::read_only_guard_after`] then a no-op.
     fn read_only_guard_before(&mut self) -> Option<ReadOnlyGuard> {
         if !self.read_only {
             return None;
@@ -1271,30 +1285,45 @@ impl EditorWidget {
         self.close_open_group();
         Some(ReadOnlyGuard {
             text: self.text(),
-            could_redo: self.can_redo(),
+            history: self.history_position()?,
+        })
+    }
+
+    /// Where this widget's document's undo history stands right now —
+    /// see [`HistoryPosition`]. `None` with no view/document to read.
+    fn history_position(&self) -> Option<HistoryPosition> {
+        let view = self.session_view()?;
+        let doc = self.doc(view.document())?;
+        Some(match doc.linear_redo_depth() {
+            Some(depth) => HistoryPosition::Linear(depth),
+            None => HistoryPosition::Tree(doc.undo_tree_current_id()),
         })
     }
 
     /// [`Self::read_only_guard_before`]'s other half: if the wrapped call
-    /// changed the text, closes whatever group it left open
-    /// ([`Self::close_open_group`]) and pops every step it just committed
-    /// back off through the same machinery a real `u`/`Ctrl-Z`
-    /// ([`Self::step_history`]) uses, until the text matches `before`
-    /// again — bounded, so a bug elsewhere can leave a stray edit behind
-    /// rather than spin forever.
+    /// changed the text or moved the undo history, closes whatever group
+    /// it left open ([`Self::close_open_group`]) and walks the history
+    /// back to exactly where `before` recorded it, through the same
+    /// machinery a real `u`/`Ctrl-R` ([`Self::step_history`]) uses.
     ///
-    /// `u`/`Ctrl-Z` apply their own `Document::undo` *inside* the call
-    /// this wraps (`Editor::apply_effects`'s `Effect::Undo` handling), so
-    /// by the time this runs the document has already stepped *backward*
-    /// through history — stepping backward again, as every other guarded
-    /// call needs, would only walk it further from `before.text` until
-    /// history runs out. [`ReadOnlyGuard::could_redo`] tells the two
-    /// cases apart: it is always false going into a forward edit (a
-    /// fresh commit always clears whatever could be redone) and always
-    /// true coming out of an undo (which always leaves at least the step
-    /// just taken behind to redo), so `self.can_redo() && !before.could_redo`
-    /// names the call an undo and the correction below runs the opposite
-    /// direction from usual.
+    /// `u`/`Ctrl-Z`/`Ctrl-R` apply their own `Document::undo`/`redo`
+    /// *inside* the call this wraps (`Editor::apply_effects`'s
+    /// `Effect::Undo`/`Effect::Redo` handling), so the correction's
+    /// direction depends on what the call did, read off [`HistoryPosition`]:
+    ///
+    /// - **Linear, more redos queued than before:** the call undid that
+    ///   many steps; redoing exactly that many puts every step back.
+    /// - **Linear, otherwise:** the call either redid some steps (fewer
+    ///   queued) or committed a fresh edit (none queued, as one step,
+    ///   since the group was closed going in); undoing until the text
+    ///   matches again, at most as many steps as the redos it consumed
+    ///   (or one, for an edit), restores it. The redo history an edit
+    ///   discarded stays discarded — a linear history has nowhere to keep
+    ///   it.
+    /// - **Tree:** jumps straight back to the recorded node
+    ///   ([`Document::undo_tree_jump_to`]), whatever the call did; a
+    ///   refused edit's node stays behind as an abandoned branch, the way
+    ///   every edit made after an undo does on a tree.
     ///
     /// The correction itself never touches
     /// [`quadraui_editor::Editor::take_last_edits`] (restoring a
@@ -1304,25 +1333,61 @@ impl EditorWidget {
     /// and shift (or drop) a decoration by a change that no longer
     /// exists. Sets [`Self::message`] to say the edit was refused. A
     /// no-op when `before` is `None` (read-only was off going in) or the
-    /// call never touched the text.
+    /// call touched neither the text nor the history.
     fn read_only_guard_after(&mut self, before: Option<ReadOnlyGuard>) {
         let Some(before) = before else {
             return;
         };
         self.close_open_group();
-        if self.text() == before.text {
+        let Some(after) = self.history_position() else {
+            return;
+        };
+        if self.text() == before.text && after == before.history {
             return;
         }
-        let undo_was_taken = self.can_redo() && !before.could_redo;
-        let mut attempts = 0;
-        while self.text() != before.text && self.step_history(!undo_was_taken) && attempts < 64 {
-            attempts += 1;
+        match (before.history, after) {
+            (HistoryPosition::Linear(was), HistoryPosition::Linear(now)) if now > was => {
+                for _ in was..now {
+                    if !self.step_history(false) {
+                        break;
+                    }
+                }
+            }
+            (HistoryPosition::Linear(was), HistoryPosition::Linear(now)) => {
+                let max_steps = (was - now).max(1);
+                let mut steps = 0;
+                while steps < max_steps && self.text() != before.text && self.step_history(true) {
+                    steps += 1;
+                }
+            }
+            (HistoryPosition::Tree(Some(node)), HistoryPosition::Tree(_)) => {
+                self.jump_to_undo_node(node);
+            }
+            _ => {
+                self.step_history(true);
+            }
         }
         let mut session = self.session.borrow_mut();
         let _ = session.take_last_edits();
         let _ = session.take_last_edits_overflowed();
         drop(session);
         self.message = Some(Self::READ_ONLY_MESSAGE.to_string());
+    }
+
+    /// Restores undo-tree node `node` ([`Document::undo_tree_jump_to`])
+    /// and collapses this view's selections to a bare cursor, the way
+    /// [`Self::step_history`] leaves them after a single step.
+    fn jump_to_undo_node(&mut self, node: usize) {
+        let Some(doc_id) = self.session_view().map(|v| v.document()) else {
+            return;
+        };
+        if self.edit_doc(doc_id, |doc| doc.undo_tree_jump_to(node)) != Some(true) {
+            return;
+        }
+        if let Some(mut view) = self.session_view_mut() {
+            let head = view.selections().primary().head;
+            view.set_selections(Selections::single(Selection::new(head, head)));
+        }
     }
 
     /// Applies a `keymap.toggle` / `keymap.set` [`Effect::HostCommand`] to
@@ -5786,6 +5851,99 @@ mod tests {
             ed.can_redo(),
             "the pending redo must still be there for later"
         );
+    }
+
+    /// Three separate commits on `ed`, one `x` each, from "abcd".
+    fn three_commits(ed: &mut EditorWidget) {
+        for expected in ["bcd", "cd", "d"] {
+            ed.update(key('x'));
+            assert_eq!(ed.text(), expected);
+        }
+    }
+
+    #[test]
+    fn vim_read_only_u_refuses_a_further_undo_with_a_redo_already_pending() {
+        // Undo once while writable, so a redo is already queued going
+        // into the refused `u` — the guarded call is then a genuine
+        // further step backward with real history left on both sides.
+        let mut ed = EditorWidget::vim("e", "abcd");
+        three_commits(&mut ed);
+        ed.update(key('u'));
+        assert_eq!(ed.text(), "cd");
+        assert!(ed.can_redo());
+
+        ed.set_read_only(true);
+        ed.update(key('u'));
+        assert_eq!(ed.text(), "cd", "u must refuse, not walk further back");
+        assert_eq!(ed.message(), Some(EditorWidget::READ_ONLY_MESSAGE));
+        ed.update(key('u'));
+        assert_eq!(ed.text(), "cd", "a second u must not drift either");
+        ed.update(key('3'));
+        ed.update(key('u'));
+        assert_eq!(ed.text(), "cd", "a counted u must refuse every step");
+        ed.update(ctrl('r'));
+        assert_eq!(ed.text(), "cd", "Ctrl-R must refuse too");
+
+        // The history itself is untouched: back to writable, one undo
+        // and one redo each still land exactly one step away.
+        ed.set_read_only(false);
+        ed.update(key('u'));
+        assert_eq!(ed.text(), "bcd");
+        ed.update(ctrl('r'));
+        ed.update(ctrl('r'));
+        assert_eq!(ed.text(), "d");
+    }
+
+    #[test]
+    fn vscode_read_only_ctrl_z_refuses_a_further_undo_with_a_redo_already_pending() {
+        let mut ed = EditorWidget::vscode("e", "abcd");
+        ed.set_text("one");
+        ed.set_text("two");
+        ed.set_text("three");
+        ed.update(ctrl('z'));
+        assert_eq!(ed.text(), "two");
+        assert!(ed.can_redo());
+
+        ed.set_read_only(true);
+        ed.update(ctrl('z'));
+        assert_eq!(
+            ed.text(),
+            "two",
+            "Ctrl-Z must refuse, not walk further back"
+        );
+        assert_eq!(ed.message(), Some(EditorWidget::READ_ONLY_MESSAGE));
+        ed.update(ctrl('z'));
+        assert_eq!(ed.text(), "two");
+
+        ed.set_read_only(false);
+        ed.update(ctrl('z'));
+        assert_eq!(ed.text(), "one");
+    }
+
+    #[test]
+    fn tree_history_read_only_u_and_edits_restore_the_exact_node() {
+        let mut ed = EditorWidget::new_with_undo_kind(
+            "e",
+            "abcd",
+            Box::new(VimKeymap::new(Default::default())),
+            UndoKind::Tree,
+        );
+        three_commits(&mut ed);
+        ed.update(key('u'));
+        assert_eq!(ed.text(), "cd");
+
+        ed.set_read_only(true);
+        ed.update(key('u'));
+        assert_eq!(ed.text(), "cd");
+        ed.update(ctrl('r'));
+        assert_eq!(ed.text(), "cd");
+        ed.update(key('x'));
+        assert_eq!(ed.text(), "cd");
+        assert_eq!(ed.message(), Some(EditorWidget::READ_ONLY_MESSAGE));
+
+        ed.set_read_only(false);
+        ed.update(key('u'));
+        assert_eq!(ed.text(), "bcd");
     }
 
     #[test]
