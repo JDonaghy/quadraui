@@ -598,21 +598,22 @@ impl CodeEditorHandle {
     /// for an undo/redo (see [`Self::revision`]'s own doc and this
     /// module's doc for why).
     ///
-    /// Reads `self.widget.session_mut().take_last_edits()` rather than
+    /// Reads `self.widget.take_last_edits()` rather than
     /// `Document::take_pending_edits` directly: the session's own
     /// `Editor::finish_edit` already drains a document's pending-edits
     /// queue once per key (to re-map every other view open on it), so by
     /// the time [`EditorWidget::update`] returns, that queue is always
-    /// empty — `Editor::last_edits` is the copy `finish_edit` keeps for a
-    /// host (this one) with no view of its own to resync.
+    /// empty — `Editor::last_edits` is the copy `finish_edit` keeps, and
+    /// the widget drains that into its own buffer after every input to
+    /// shift its decoration layers, so the widget is where it's read.
     fn take_last_edits(&mut self) -> Vec<Edit> {
-        self.widget.session_mut().take_last_edits()
+        self.widget.take_last_edits()
     }
 
     /// Whether [`Self::take_last_edits`] is about to come back (or just
     /// came back) short — see [`HandleEventResult::edits_complete`].
     fn take_last_edits_overflowed(&mut self) -> bool {
-        self.widget.session_mut().take_last_edits_overflowed()
+        self.widget.take_last_edits_overflowed()
     }
 
     /// Feeds one app-level `UiEvent` (as a binding's own event handler,

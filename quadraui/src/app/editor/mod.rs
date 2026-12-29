@@ -231,6 +231,16 @@ pub struct EditorWidget {
     /// [`Session::take_last_edits`], so a host never has to re-anchor a
     /// diagnostic itself just because a line moved.
     decorations: Decorations,
+    /// Every edit [`EditorWidget::sync_decorations`] has drained from the
+    /// session since [`EditorWidget::take_last_edits`] was last called, in
+    /// order, capped at [`MAX_PENDING_EDITS`]. The widget drains
+    /// [`Session::take_last_edits`] itself to shift [`Self::decorations`],
+    /// so this is where a host that also mirrors the edits reads them.
+    pending_edits: Vec<Edit>,
+    /// Whether an edit was dropped off [`Self::pending_edits`]' front (or
+    /// the session's own buffer overflowed) since
+    /// [`EditorWidget::take_last_edits_overflowed`] was last called.
+    pending_edits_overflowed: bool,
     /// Column width [`quadraui_editor::decorations::indent_guides::for_line`]
     /// draws a guide rule at every multiple of — `0` (the default) draws
     /// none, since this crate has no tabstop of its own to default to
@@ -784,6 +794,8 @@ impl EditorWidget {
             #[cfg(feature = "syntax")]
             theme: Theme::default(),
             decorations: Decorations::new(),
+            pending_edits: Vec::new(),
+            pending_edits_overflowed: false,
             indent_width: 0,
             read_only: false,
         }
@@ -906,6 +918,27 @@ impl EditorWidget {
     /// [`Self::update`] makes from then on — nothing further to call.
     pub fn decorations_mut(&mut self) -> &mut Decorations {
         &mut self.decorations
+    }
+
+    /// Drains every edit this widget's session has made to the document
+    /// since this was last called, in order — the widget-level
+    /// counterpart of [`Session::take_last_edits`]. The widget itself
+    /// drains the session's buffer after each input to shift
+    /// [`Self::decorations`], so a host mirroring the document's edits
+    /// reads them here rather than from [`Self::session_mut`].
+    pub fn take_last_edits(&mut self) -> Vec<Edit> {
+        self.sync_decorations();
+        std::mem::take(&mut self.pending_edits)
+    }
+
+    /// Drains whether [`Self::take_last_edits`] is missing at least one
+    /// edit (dropped off the front of a buffer that was never drained) —
+    /// the widget-level counterpart of
+    /// [`Session::take_last_edits_overflowed`]. A host mirroring the
+    /// document treats `true` as "re-fetch the whole text".
+    pub fn take_last_edits_overflowed(&mut self) -> bool {
+        self.sync_decorations();
+        std::mem::take(&mut self.pending_edits_overflowed)
     }
 
     /// Whether this widget refuses edits — see [`Self::set_read_only`].
@@ -1416,8 +1449,15 @@ impl EditorWidget {
         drop(session);
         if overflowed {
             self.decorations = Decorations::new();
+            self.pending_edits_overflowed = true;
         } else if !edits.is_empty() {
             self.decorations.notify_edits(&edits);
+        }
+        self.pending_edits.extend(edits);
+        if self.pending_edits.len() > MAX_PENDING_EDITS {
+            let overflow = self.pending_edits.len() - MAX_PENDING_EDITS;
+            self.pending_edits.drain(0..overflow);
+            self.pending_edits_overflowed = true;
         }
     }
 
@@ -2962,6 +3002,11 @@ fn bracket_match_positions(lines: &[EditorLine], pair: Option<(Pos, Pos)>) -> Ve
 
 /// This crate's own [`DiagnosticSeverity`], for `quadraui_editor`'s —
 /// the boundary [`EditorWidget::decorate_line`] converts through, since
+/// The most edits [`EditorWidget::take_last_edits`] keeps un-drained, so
+/// a host that never reads them doesn't grow the buffer for the widget's
+/// whole lifetime.
+const MAX_PENDING_EDITS: usize = 4096;
+
 /// `quadraui_editor::decorations` carries no dependency on this crate's
 /// widget-primitive types (see that module's own doc).
 fn diagnostic_severity(sev: EdDiagnosticSeverity) -> DiagnosticSeverity {
@@ -5487,6 +5532,26 @@ mod tests {
 
     fn decoration_range(a: (usize, usize), b: (usize, usize)) -> Range {
         Range::new(Pos::new(a.0, a.1), Pos::new(b.0, b.1))
+    }
+
+    #[test]
+    fn take_last_edits_reports_the_edits_the_decoration_sync_drained() {
+        // The widget drains the session's own last-edits buffer after
+        // every input to shift its decorations; a host mirroring the
+        // document still sees each edit, once, through the widget.
+        let mut ed = EditorWidget::vscode("e", "");
+        ed.update(key('h'));
+        ed.update(key('i'));
+        let edits = ed.take_last_edits();
+        assert_eq!(
+            edits,
+            vec![
+                Edit::insert(Pos::new(0, 0), "h"),
+                Edit::insert(Pos::new(0, 1), "i"),
+            ]
+        );
+        assert!(!ed.take_last_edits_overflowed());
+        assert!(ed.take_last_edits().is_empty(), "a second drain is empty");
     }
 
     #[test]
