@@ -17,6 +17,13 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Added
 
+- `SplitTree(root, options)`, `SplitTreeLeaf(content)` and
+  `SplitTreeSplit(first, second, options)`: the app-layer constructor for
+  an N-pane `split_tree` wire node, built from a recursive spec (a leaf
+  pane or a nested split), matching `quadraui.app`'s own `SplitTree` (#3688).
+  `SplitTree`'s and `Split`'s `onResize` now also fire, through the shared
+  `SplitDividerDragged` event -- `Split` had no `onResize` option at all
+  before this.
 - `QuiAppActions.clipboardReadText()`, `clipboardReadPrimarySelection()` and
   `clipboardReadImage()`: the read-side counterparts of the existing
   `clipboardWriteText()`, applied immediately like it rather than queued,

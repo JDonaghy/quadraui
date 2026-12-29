@@ -2373,6 +2373,20 @@ export class App {
       return false;
     }
 
+    // A `Split`/`SplitTree` divider drag, keyed by the split's own id. The
+    // framework has already applied the new ratio; `on_resize` only
+    // reports it. `Split`'s own option adapter drops `split_index` (it has
+    // one divider), so this always passes both.
+    if ("SplitDividerDragged" in obj) {
+      const payload = obj.SplitDividerDragged as { tree: string; split_index: number; new_ratio: number };
+      const callback = this._registry[payload.tree]?.on_resize;
+      if (callback !== undefined) {
+        this._invokeCallback(callback, payload.split_index, payload.new_ratio);
+        return true;
+      }
+      return false;
+    }
+
     // A `MultiSectionView` section body's own event, wrapped under
     // `MultiSectionViewEvent::Body(section, Box<UiEvent>)`: recurse into
     // `_dispatch` with that inner `UiEvent` first, so a body built by

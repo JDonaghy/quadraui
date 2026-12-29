@@ -112,6 +112,9 @@ export { CodeEditor, Document } from "./codeEditor";
 export type { CodeEditorOptions, DocPos, DocSelection, DocCommand } from "./codeEditor";
 export {
   Split,
+  SplitTree,
+  SplitTreeLeaf,
+  SplitTreeSplit,
   Column,
   Row,
   SidebarPanel,
@@ -169,6 +172,9 @@ export {
 export type { Node, Renderable, ComponentLike, LayoutOptions, SizeSpec } from "./nodes";
 export type {
   SplitOptions,
+  SplitTreeOptions,
+  SplitTreeSplitOptions,
+  SplitTreeSpec,
   ColumnOptions,
   RowOptions,
   SidebarPanelOptions,

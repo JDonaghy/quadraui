@@ -384,6 +384,12 @@ export interface SplitOptions extends LayoutOptions {
    * paints `┃`/`━`. Pixel backends paint their thin sash regardless.
    */
   divider?: DividerValue;
+  /**
+   * Fires for each move of this divider's drag (`SplitDividerDragged`),
+   * after the framework has already applied it -- for an app that
+   * persists the layout, or pins `ratio` from its own state.
+   */
+  onResize?: (ratio: number) => void;
 }
 
 /**
@@ -393,7 +399,7 @@ export interface SplitOptions extends LayoutOptions {
  * no state this layer needs to track; see `QuiApp.widgetState`'s own doc.
  */
 export function Split(first: Renderable, second: Renderable, options: SplitOptions = {}): Node {
-  const { id = null, orientation = "horizontal", ratio = 0.5, firstMin, secondMin, divider } = options;
+  const { id = null, orientation = "horizontal", ratio = 0.5, firstMin, secondMin, divider, onResize } = options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = {
@@ -409,7 +415,115 @@ export function Split(first: Renderable, second: Renderable, options: SplitOptio
     return { split: payload };
   }
 
-  return sized({ kind: "split", id, callbacks: {}, children: { first, second }, build }, options);
+  const callbacks = callbacksFrom({
+    // `SplitDividerDragged` carries a `split_index` for every split kind
+    // (`SplitTree`'s own pre-order index among its dividers); a plain
+    // `Split` has exactly one divider, so it's dropped here.
+    on_resize: onResize !== undefined ? ((_splitIndex: number, ratio: number) => onResize(ratio)) as AnyCallback : undefined,
+  });
+  return sized({ kind: "split", id, callbacks, children: { first, second }, build }, options);
+}
+
+/**
+ * One `SplitTree` node: a leaf pane (built by {@link SplitTreeLeaf}) or a
+ * nested split (built by {@link SplitTreeSplit}) -- never constructed
+ * directly.
+ */
+export type SplitTreeSpec =
+  | { readonly isLeaf: true; readonly content: Renderable }
+  | {
+      readonly isLeaf: false;
+      readonly first: SplitTreeSpec;
+      readonly second: SplitTreeSpec;
+      readonly orientation: "horizontal" | "vertical";
+      readonly ratio: number;
+      readonly divider?: DividerValue;
+    };
+
+/** A {@link SplitTree} pane holding `content`. */
+export function SplitTreeLeaf(content: Renderable): SplitTreeSpec {
+  return { isLeaf: true, content };
+}
+
+export interface SplitTreeSplitOptions {
+  orientation?: "horizontal" | "vertical";
+  ratio?: number;
+  /** Same line family {@link SplitOptions.divider} documents. */
+  divider?: DividerValue;
+}
+
+/**
+ * A {@link SplitTree} divider between two sub-trees (each a
+ * {@link SplitTreeLeaf} or another {@link SplitTreeSplit}). `ratio` is the
+ * first side's share, read back as uncontrolled the same way {@link Split}'s
+ * own `ratio` is.
+ */
+export function SplitTreeSplit(first: SplitTreeSpec, second: SplitTreeSpec, options: SplitTreeSplitOptions = {}): SplitTreeSpec {
+  const { orientation = "horizontal", ratio = 0.5, divider } = options;
+  return { isLeaf: false, first, second, orientation, ratio, divider };
+}
+
+/** Collects every leaf's `content`, in pre-order, into `out`. */
+function splitTreeLeaves(spec: SplitTreeSpec, out: Renderable[]): void {
+  if (spec.isLeaf) {
+    out.push(spec.content);
+    return;
+  }
+  splitTreeLeaves(spec.first, out);
+  splitTreeLeaves(spec.second, out);
+}
+
+/**
+ * `spec` -> the wire `SplitTreeNode`, substituting each leaf's resolved
+ * child (from `leaves`, in the same pre-order `splitTreeLeaves` walked) for
+ * its own unresolved `content`. `cursor` is a one-element array used as a
+ * mutable index across the recursion.
+ */
+function splitTreeWire(spec: SplitTreeSpec, leaves: unknown[], cursor: [number]): Record<string, unknown> {
+  if (spec.isLeaf) {
+    const leaf = leaves[cursor[0]];
+    cursor[0] += 1;
+    return { leaf };
+  }
+  const payload: Record<string, unknown> = {
+    orientation: spec.orientation,
+    ratio: spec.ratio,
+    first: splitTreeWire(spec.first, leaves, cursor),
+    second: splitTreeWire(spec.second, leaves, cursor),
+  };
+  if (spec.divider !== undefined) payload.divider = spec.divider;
+  return { split: payload };
+}
+
+export interface SplitTreeOptions extends LayoutOptions {
+  id?: string;
+  /**
+   * Fires for each move of any divider's drag (`SplitDividerDragged`),
+   * where `splitIndex` is the pre-order index of the dragged
+   * {@link SplitTreeSplit} node among `root`'s own splits.
+   */
+  onResize?: (splitIndex: number, ratio: number) => void;
+}
+
+/**
+ * An N-pane tiling layout (`split_tree`): `root` is a
+ * {@link SplitTreeLeaf}`(content)` or a {@link SplitTreeSplit}`(first,
+ * second, options)` nesting more of either. Every divider is draggable; a
+ * drag persists in the framework's widget-state store the same way
+ * {@link Split}'s does.
+ */
+export function SplitTree(root: SplitTreeSpec, options: SplitTreeOptions = {}): Node {
+  const { id = null, onResize } = options;
+
+  const leaves: Renderable[] = [];
+  splitTreeLeaves(root, leaves);
+
+  function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
+    return { split_tree: { id: nodeId, root: splitTreeWire(root, children.leaves as unknown[], [0]) } };
+  }
+
+  const callbacks = callbacksFrom({ on_resize: onResize as AnyCallback | undefined });
+  return sized({ kind: "split_tree", id, callbacks, children: { leaves }, build }, options);
 }
 
 export interface ColumnOptions extends LayoutOptions {
