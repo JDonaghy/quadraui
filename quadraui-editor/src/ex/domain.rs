@@ -228,7 +228,9 @@ fn execute_inner<D: ExDomain>(
             | Verb::Later
             | Verb::Map
             | Verb::Unmap
-            | Verb::Keymaps,
+            | Verb::Keymaps
+            | Verb::Join
+            | Verb::Sort,
         )
         | None => {
             let resolved = match range {

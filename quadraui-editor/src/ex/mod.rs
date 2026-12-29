@@ -16,9 +16,12 @@
 //! `keymap`, which surfaces as a [`crate::keymap::KeymapCommand`] id in an
 //! [`quadraui_text::Effect::HostCommand`] for the host to apply), a bare
 //! `:<n>` (jump to line `n`), `:d`, `:m`, `:t`/`:co`, `:norm`,
-//! `:earlier`/`:later` (step-count form only), and `:map`/`:unmap`/
+//! `:earlier`/`:later` (step-count form only), `:map`/`:unmap`/
 //! `:Keymaps` (see [`crate::keymap::mapping`] for the mapping table these
-//! three read and write — [`ExState::mappings`]). An app
+//! three read and write — [`ExState::mappings`]), `:j`/`:join` (replayed
+//! through a throwaway [`quadraui_vim::VimEngine`]'s own `J`/`gJ`), `:>`/
+//! `:<` (shift by `'shiftwidth'`, through
+//! [`quadraui_vim::shift_lines_buffer`]), and `:sort`. An app
 //! that wants fewer of them — a small SQL box accepting only `:w`/`:q`,
 //! say — shrinks [`ExState::builtins`] down from its default
 //! [`BuiltinSet::ALL`]; anything turned off falls through to
@@ -100,6 +103,12 @@ impl BuiltinSet {
     pub const UNDO_NAV: BuiltinSet = BuiltinSet(1 << 9);
     /// `:map`/`:unmap`/`:Keymaps` — see [`crate::keymap::mapping`].
     pub const MAP: BuiltinSet = BuiltinSet(1 << 10);
+    /// `:j`/`:join`.
+    pub const JOIN: BuiltinSet = BuiltinSet(1 << 11);
+    /// `:>`/`:<` (shift), including their doubled `>>`/`<<` forms.
+    pub const SHIFT: BuiltinSet = BuiltinSet(1 << 12);
+    /// `:sort`.
+    pub const SORT: BuiltinSet = BuiltinSet(1 << 13);
 
     /// Every built-in this crate implements — [`ExState`]'s default.
     pub const ALL: BuiltinSet = BuiltinSet(
@@ -113,7 +122,10 @@ impl BuiltinSet {
             | Self::COPY.0
             | Self::NORMAL.0
             | Self::UNDO_NAV.0
-            | Self::MAP.0,
+            | Self::MAP.0
+            | Self::JOIN.0
+            | Self::SHIFT.0
+            | Self::SORT.0,
     );
     /// No built-ins at all — every ex command line surfaces to the host
     /// unexecuted (a bare range still just jumps nowhere and reports
