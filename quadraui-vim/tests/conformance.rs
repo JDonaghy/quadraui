@@ -794,17 +794,15 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // what `` `[ ``/`` `] `` plus a host's own undo storage can restore.
     // ---------------------------------------------------------------
 
-    // `U` is this crate's simplified stand-in for Vim's real per-line
-    // undo/redo-toggle (`:h U`), which needs its own line-snapshot
-    // storage this issue doesn't add — same simplification vimcode's own
-    // Neovim-conformance harness settled on, and its
-    // `tests/nvim_conformance.rs` records the `[""]`/`["def"]` these two
-    // fixtures expect as an exporter artifact of `nvim_buf_set_lines`'s
-    // undofile interaction: typing `xxxU` on `"abcdef"` through a real,
+    // `undo:U` expects `[""]` for `xxxU` on `"abcdef"`, an exporter
+    // artifact of `nvim_buf_set_lines`'s undofile interaction recorded by
+    // vimcode's own Neovim-conformance harness (`tests/nvim_conformance.rs`)
+    // rather than real Vim behavior: typing `xxxU` through a real,
     // interactive `nvim --headless` gives back `"abcdef"`, matching
-    // `:h U`'s documented behavior, not what got recorded here.
+    // `:h U`'s documented per-line restore, which is what this crate's own
+    // `U` now does too — this fixture's own expectation is simply wrong,
+    // not a gap on this crate's side.
     ("undo", "undo:U"),
-    ("undo", "undo:UU"),
     // `:%s` actually substituting — this crate forwards `:`-command text
     // verbatim as `Effect::HostCommand` rather than running an ex layer
     // (`:h :s`), so nothing happens for `u` to undo.
