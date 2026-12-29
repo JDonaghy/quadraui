@@ -62,9 +62,7 @@ pub(super) fn execute_inner(
 /// leading-ASCII-letters name extraction the way every other built-in
 /// does. Checked here, before that extraction runs; `None` when `rest`
 /// doesn't start with `>`/`<` at all, so the caller falls through to the
-/// ordinary name-based dispatch. `cfg(test)`: `super::corpus` reads this
-/// same leading-run rule through [`is_shift_prefix`] to classify a
-/// segment without actually running it.
+/// ordinary name-based dispatch.
 fn try_shift(
     rest: &str,
     range: &LineRange,
