@@ -169,8 +169,11 @@ pub struct EditorWidget {
     /// currently show it — so this names the pattern to hide rather than
     /// clearing the session's shared state outright, which the very next
     /// key would otherwise resync right back from the keymap's own
-    /// memory of it. `None` once a new search makes the session's own
-    /// pattern different from this one again.
+    /// memory of it. [`EditorWidget::run_search`] clears this
+    /// unconditionally on the very next `/`/`?` this widget's own prompt
+    /// submits, same as real vim turning `'hlsearch'` back on for any
+    /// search command — even one that lands back on the pattern `:noh`
+    /// just suppressed.
     hlsearch_suppressed_for: Option<String>,
     /// Whether a bare `:`/`/`/`?` keypress in vim's Normal mode opens the
     /// built-in prompt (on by default) — see
@@ -1399,7 +1402,12 @@ impl EditorWidget {
     /// `n`/`N`/`*`/`#` repeat, so this widget only forwards the request
     /// and applies whatever host-facing effect (a jump, an `E486`
     /// message) comes back.
+    ///
+    /// Clears [`Self::hlsearch_suppressed_for`] first: vim turns
+    /// `'hlsearch'` back on for *any* search command, including one that
+    /// lands back on the exact pattern a prior `:noh` suppressed.
     fn run_search(&mut self, pattern: String, forward: bool) -> Vec<Effect> {
+        self.hlsearch_suppressed_for = None;
         let mut host = self.new_host();
         let effects = self
             .session
@@ -3778,6 +3786,27 @@ mod tests {
         type_str(&mut ed, "noh");
         press(&mut ed, NamedKey::Enter);
         assert!(ed.descriptor(Rect::default()).lines[0].spans.is_empty());
+    }
+
+    #[test]
+    fn noh_suppression_lifts_once_the_same_pattern_is_searched_again() {
+        let mut ed = EditorWidget::vim("e", "aa");
+        ed.update(key('/'));
+        type_str(&mut ed, "a");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.descriptor(Rect::default()).lines[0].spans.len(), 2);
+        ed.update(key(':'));
+        type_str(&mut ed, "noh");
+        press(&mut ed, NamedKey::Enter);
+        assert!(ed.descriptor(Rect::default()).lines[0].spans.is_empty());
+        ed.update(key('/'));
+        type_str(&mut ed, "a");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(
+            ed.descriptor(Rect::default()).lines[0].spans.len(),
+            2,
+            "searching for the same pattern :noh suppressed should show the highlight again"
+        );
     }
 
     #[test]
