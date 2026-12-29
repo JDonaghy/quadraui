@@ -1467,10 +1467,18 @@ fn editor_demo_driver() -> WinDriver<Run<EditorDemo>> {
     WinDriver::new(Run::new(EditorDemo::new()), EDITOR_DEMO_W, EDITOR_DEMO_H)
 }
 
-/// Clicks the editor's first line, giving it keyboard focus.
+/// Clicks the editor's first line, giving it keyboard focus, then moves
+/// the cursor to column 0 with vim's `0`.
+///
+/// The keyword highlighter paints `fn` as its own styled run, and the Win
+/// text-run recording keeps each run separate, so the needle is the
+/// non-keyword run `main()` rather than `fn main`.
 fn focus_editor_demo(driver: &mut WinDriver<Run<EditorDemo>>) {
-    let (x, y) = driver.find("fn main").expect("editor text painted");
+    let (x, y) = driver
+        .find("main()")
+        .unwrap_or_else(|| panic!("editor text painted: {:?}", driver.painted_texts()));
     driver.click(x, y);
+    driver.type_char('0');
 }
 
 #[test]
