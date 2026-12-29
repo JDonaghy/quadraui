@@ -523,7 +523,7 @@ def test_tabs_padding_and_margin_inset_the_whole_node_on_tui():
     lines = app.screen().splitlines()
     assert lines[0].strip() == "", "no padding row stays blank"
     assert lines[1][:2] == "  ", "padding columns stay blank in the tab strip row"
-    content_row = lines[4]
+    content_row = lines[2]
     assert content_row[:2] == "  ", "padding columns stay blank in the content row"
     assert content_row[2] == "X"
 
