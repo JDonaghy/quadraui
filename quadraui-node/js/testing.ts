@@ -812,6 +812,17 @@ export class Harness {
       return main;
     });
     this.refresh();
+    // Settles the first render's own queued focus move -- most notably
+    // an `autoFocus` node's one-shot `actions.setFocus` call
+    // (`App._renderOnce`, `./app/runtime.ts`) -- before this harness's
+    // first dispatch. A live session already settles that move in the
+    // background, ticking long before a real key could physically
+    // arrive; this gives a headless harness the same head start, so a
+    // test's very first `press`/`type` lands on the focused widget
+    // instead of nothing. See `QuiApp.settle`'s own doc
+    // (`quadraui-node/src/lib.rs`) for why this never runs a registered
+    // `onTick` the way stepping with nothing queued would.
+    this.qui.settle();
   }
 
   // --- the frame ------------------------------------------------------------
@@ -825,6 +836,21 @@ export class Harness {
   refresh(): void {
     this.qui.screen();
     this.rootWidget = null;
+  }
+
+  /**
+   * Flushes any focus move (or dialog/toast/overlay action) the last
+   * render queued, and repaints if anything applied -- `QuiApp.settle`'s
+   * own doc has the full rationale. The constructor already calls this
+   * once so a fresh harness's first dispatch sees an `autoFocus` id
+   * already focused; call it again after a render that might queue a
+   * fresh move of its own, such as a `resize` that swaps in a different
+   * `autoFocus` node. Returns whether anything was applied.
+   */
+  settle(): boolean {
+    const applied = this.qui.settle();
+    this.invalidate();
+    return applied;
   }
 
   /** The rendered frame as text, exactly as the terminal shows it. */

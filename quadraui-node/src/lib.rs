@@ -3726,6 +3726,43 @@ impl QuiApp {
         self.guarded(env, |app| app.step_once())
     }
 
+    /// Flushes [`Self::driver`]'s deferred-action/dialog queues against
+    /// the current frame and repaints if anything applied -- the same
+    /// [`flush_deferred_actions`]/[`flush_deferred_dialogs`] drain
+    /// [`NodeAppLogic::handle`]/[`NodeAppLogic::tick`] run right after a
+    /// dispatch, called here directly against [`Self::driver`]'s own
+    /// backend/logic rather than through either of those, so this never
+    /// runs a registered tick handler the way an empty-queue [`Self::step`]
+    /// would. Exists for `actions.setFocus`'s own one-shot queued move
+    /// (`LayoutOptions.autoFocus`'s first-render call, `js/app/runtime.ts`'s
+    /// `_renderOnce`): a live `startTui`/`startNative` session already
+    /// settles that move in the background, ticking long before a real key
+    /// could physically arrive, but a headless caller with nothing else
+    /// queued never ticks at all until its first dispatch -- by which
+    /// point that dispatch's own key has already been routed with no
+    /// focus to receive it. `js/testing.ts`'s `Harness` calls this once
+    /// right after its first render for exactly that reason. Returns
+    /// whether anything was applied. Raises `LiveRunnerActiveError` while
+    /// `startTui`/`startNative` is active -- see [`Self::screen`]'s doc.
+    #[napi]
+    pub fn settle(&mut self, env: Env) -> Result<bool> {
+        self.check_not_live()?;
+        self.guarded(env, |app| {
+            let applied = {
+                let (backend, host) = app.driver.parts_mut();
+                let logic = host.logic_mut();
+                let applied = flush_deferred_actions(backend, logic);
+                flush_deferred_dialogs(backend, logic) || applied
+            };
+            take_pending_error(app.driver.app_mut().logic_mut())?;
+            if applied {
+                app.driver.render();
+                take_pending_error(app.driver.app_mut().logic_mut())?;
+            }
+            Ok(applied)
+        })
+    }
+
     /// Runs up to `max_steps` steps (default 1). Stops early once the app
     /// exits. Returns `true` if still running afterwards, `false` once
     /// exited.

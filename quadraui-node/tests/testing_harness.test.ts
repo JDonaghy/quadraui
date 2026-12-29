@@ -23,6 +23,7 @@ const {
   Tabs,
   Text,
   TextDisplay,
+  TextField,
   Toolbar,
   ToolbarStrip,
   Tree,
@@ -614,6 +615,49 @@ test("Harness.tick on an app with no onTick is refused", () => {
   const app = new App(30, 4, { view: () => TextDisplay([line("hi")], { id: "t:out" }) });
   const h = harness(app);
   assert.throws(() => h.tick(1), /onTick/);
+});
+
+// --- autoFocus ------------------------------------------------------------
+
+test("an autoFocus field receives its very first keystroke, with no explicit settle", () => {
+  // `App._renderOnce` queues the `autoFocus` move on the first render
+  // (the constructor's own priming one); only an idle tick actually
+  // applies a queued `QuiAppActions` move. A live session gets that tick
+  // for free in the background before any real key can arrive -- this
+  // harness must settle the same way before its own first dispatch, or
+  // this first `type` call would lose its first character to nothing
+  // being focused yet.
+  let value = "";
+  const app = new App(40, 5, {
+    view: () => TextField(value, { id: "f", autoFocus: true, onChange: (v: string) => (value = v) }),
+  });
+  const h = harness(app);
+  h.type("abc");
+  assert.equal(value, "abc");
+});
+
+test("Harness.settle flushes a focus move queued by a later render, same as the constructor's own first one", () => {
+  const state = { showB: false, lastA: "", lastB: "" };
+  const app = new App(40, 5, {
+    view: () =>
+      Column([
+        TextField("a", { id: "f:a", autoFocus: !state.showB, onChange: (v: string) => (state.lastA = v) }),
+        TextField("b", { id: "f:b", autoFocus: state.showB, onChange: (v: string) => (state.lastB = v) }),
+      ]),
+  });
+  const h = harness(app);
+  h.type("x");
+  assert.equal(state.lastA, "ax");
+
+  // Switching the view's own `autoFocus` target and resizing (which
+  // re-renders with nothing queued otherwise) leaves the new move queued
+  // exactly like the constructor's first render did -- `settle` applies it
+  // without needing a throwaway key first.
+  state.showB = true;
+  h.resize(40, 6);
+  h.settle();
+  h.type("y");
+  assert.equal(state.lastB, "by");
 });
 
 // --- wrapping a plain QuiApp ---------------------------------------------------
