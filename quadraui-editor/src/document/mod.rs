@@ -25,7 +25,9 @@ use undo::UndoHistory;
 pub use undo::UndoKind;
 
 #[cfg(feature = "syntax")]
-use quadraui_syntax::Syntax;
+use quadraui_syntax::tree_sitter::InputEdit;
+#[cfg(feature = "syntax")]
+use quadraui_syntax::{invert_edit, Syntax, SyntaxReparseOutcome};
 
 /// Everything undo/redo restores wholesale when jumping between committed
 /// states: the buffer's content, its line endings and its marks.
@@ -55,6 +57,18 @@ struct Snapshot {
     endings: LineEndings,
     marks: MarkSet,
     cursors: Option<CursorState>,
+    /// The exact tree-sitter `InputEdit`s that turned *this* snapshot's
+    /// predecessor's text into this snapshot's own text, in the order
+    /// [`quadraui_syntax::Syntax::reparse_with_edits_from_chunks`] needs
+    /// them — `Document::restore`'s source for undo (inverted, reverse
+    /// order) and redo (as-is, in order), instead of diffing the whole
+    /// text. `None` when they couldn't be tracked exactly for this step
+    /// (no `Syntax` attached at the time, or a mid-step full reparse),
+    /// in which case `restore` falls back to the diff-based path. `Some`
+    /// of an empty `Vec` means the step genuinely changed nothing the
+    /// tree cares about (a line-ending conversion, a mark edit).
+    #[cfg(feature = "syntax")]
+    syntax_edits: Option<Vec<InputEdit>>,
 }
 
 /// One view's selections, tagged with that view's owner id (the same id
@@ -179,6 +193,32 @@ pub struct Document {
     /// that compares `revision` before and after a call and finds it
     /// bumped by exactly one can trust this describes that one change.
     last_line_edit: Cell<LineEdit>,
+    /// The `InputEdit`s that produced the document's *current* live
+    /// content from whatever preceded it in the undo history — the same
+    /// meaning as [`Snapshot::syntax_edits`], kept for the live state
+    /// (which has no `Snapshot` of its own until the next commit).
+    /// [`Self::undo`] inverts this, in reverse order, to feed the tree
+    /// exactly what undoing needs; [`Self::commit_group`]/[`Self::restore`]
+    /// are its only writers. `None` whenever it can't be trusted — see
+    /// [`Snapshot::syntax_edits`].
+    #[cfg(feature = "syntax")]
+    live_syntax_edits: Option<Vec<InputEdit>>,
+    /// `InputEdit`s recorded from every [`Self::apply`] call since the
+    /// currently-open group started — becomes the committed step's own
+    /// [`Snapshot::syntax_edits`] (or, if
+    /// [`Self::pending_group_syntax_edits_trustworthy`] went `false`,
+    /// `None`) once [`Self::commit_group`] runs.
+    #[cfg(feature = "syntax")]
+    pending_group_syntax_edits: Vec<InputEdit>,
+    /// Set `false` the moment any edit in the currently-open group
+    /// couldn't be captured as an exact `InputEdit` — a mid-group full
+    /// reparse (shouldn't happen once a `Syntax` has parsed once, but
+    /// handled defensively) or a `Syntax::apply_edit` error on an edit
+    /// the buffer itself already accepted (would mean the two have
+    /// drifted out of sync, never expected). Reset to `true` at the
+    /// start of every group by [`Self::commit_group`].
+    #[cfg(feature = "syntax")]
+    pending_group_syntax_edits_trustworthy: bool,
 }
 
 /// What the most recent edit changed about the buffer's line layout —
@@ -280,6 +320,12 @@ impl Document {
             max_line_chars: Cell::new(None),
             revision: 0,
             last_line_edit: Cell::new(LineEdit::None),
+            #[cfg(feature = "syntax")]
+            live_syntax_edits: Some(Vec::new()),
+            #[cfg(feature = "syntax")]
+            pending_group_syntax_edits: Vec::new(),
+            #[cfg(feature = "syntax")]
+            pending_group_syntax_edits_trustworthy: true,
         }
     }
 
@@ -553,6 +599,13 @@ impl Document {
         }
         syntax.reparse(&self.buffer.text());
         self.syntax = Some(syntax);
+        // `self.live_syntax_edits`/every committed `Snapshot::syntax_edits`
+        // so far may have gaps from whatever happened while this document
+        // had no `Syntax` attached (or a different one) — untrustworthy
+        // for replaying against *this* fresh tree. The next undo/redo
+        // falls back to `Syntax::reparse_incremental_owned`'s full-text
+        // diff instead of risking a wrong `InputEdit` sequence.
+        self.live_syntax_edits = None;
     }
 
     /// Byte size above which [`Self::attach_syntax`] leaves a document as
@@ -581,10 +634,19 @@ impl Document {
             endings: self.endings.clone(),
             marks: self.marks.clone(),
             cursors: self.cursor_state.clone(),
+            #[cfg(feature = "syntax")]
+            syntax_edits: self.live_syntax_edits.clone(),
         }
     }
 
-    fn restore(&mut self, snapshot: Snapshot) {
+    fn restore(&mut self, snapshot: Snapshot, direction: SyntaxRestoreDirection) {
+        let _ = direction;
+        #[cfg(feature = "syntax")]
+        let transition_edits = match direction {
+            SyntaxRestoreDirection::Undo => self.live_syntax_edits.clone(),
+            SyntaxRestoreDirection::Redo => snapshot.syntax_edits.clone(),
+            SyntaxRestoreDirection::Unknown => None,
+        };
         self.buffer = snapshot.buffer;
         self.endings = snapshot.endings;
         self.marks = snapshot.marks;
@@ -593,12 +655,36 @@ impl Document {
         self.revision += 1;
         self.last_line_edit.set(LineEdit::Bulk);
         #[cfg(feature = "syntax")]
-        if let Some(syntax) = &mut self.syntax {
-            // `reparse_incremental_owned` takes `buffer.text()`'s own
-            // `String` by value instead of a borrow, so the restored text
-            // is moved straight into `Syntax`'s own copy with no second
-            // copy on top of the one `TextBuffer::text()` already makes.
-            syntax.reparse_incremental_owned(self.buffer.text());
+        {
+            self.live_syntax_edits = snapshot.syntax_edits.clone();
+            if let Some(syntax) = &mut self.syntax {
+                let fed_exactly = match (direction, transition_edits) {
+                    (SyntaxRestoreDirection::Undo, Some(edits)) => {
+                        // Each edit's own byte offsets are already
+                        // expressed relative to whatever text immediately
+                        // preceded *it* (see `invert_edit`'s own doc), so
+                        // inverting and reversing is all `Tree::edit`
+                        // needs — no text access, no diffing.
+                        let inverted: Vec<InputEdit> =
+                            edits.iter().rev().copied().map(invert_edit).collect();
+                        feed_syntax_edits(&self.buffer, syntax, &inverted);
+                        true
+                    }
+                    (SyntaxRestoreDirection::Redo, Some(edits)) => {
+                        feed_syntax_edits(&self.buffer, syntax, &edits);
+                        true
+                    }
+                    _ => false,
+                };
+                if !fed_exactly {
+                    // No exact edit log for this transition (a
+                    // cross-branch jump, or a step whose edits couldn't
+                    // be tracked — see `Snapshot::syntax_edits`) — fall
+                    // back to diffing the whole text, same as every
+                    // restore did before this edit log existed.
+                    syntax.reparse_incremental_owned(self.buffer.text());
+                }
+            }
         }
     }
 
@@ -698,7 +784,24 @@ impl Document {
             // out-of-sync `Syntax` (which cannot happen here, since `edit`
             // just applied cleanly to the same buffer it was derived from)
             // would only cost staler highlights, never a wrong document.
-            let _ = syntax.apply_edit(&edit);
+            //
+            // The `InputEdit` tree-sitter actually used is also recorded
+            // into the currently-open group's own edit log, so an
+            // eventual undo/redo of this step can replay it exactly
+            // (`Self::restore`) instead of diffing the whole document.
+            // Anything other than a clean incremental reparse means that
+            // log can no longer be trusted for this step.
+            match syntax.apply_edit(&edit) {
+                Ok(SyntaxReparseOutcome::Incremental {
+                    edit: input_edit, ..
+                }) => {
+                    self.pending_group_syntax_edits.push(input_edit);
+                }
+                Ok(SyntaxReparseOutcome::Unchanged) => {}
+                Ok(SyntaxReparseOutcome::Full) | Err(_) => {
+                    self.pending_group_syntax_edits_trustworthy = false;
+                }
+            }
         }
         self.pending_edits.push(edit);
         if !self.has_editor && self.pending_edits.len() > MAX_PENDING_EDITS {
@@ -783,7 +886,20 @@ impl Document {
             return;
         };
         let dirty = std::mem::take(&mut self.group_dirty);
+        // Taken (and the trust flag reset) unconditionally, mirroring
+        // `group_dirty` right above: a group that opened and closed
+        // without `dirty` ever going `true` must not leave anything
+        // behind for the *next* group to inherit either.
+        #[cfg(feature = "syntax")]
+        let group_edits = std::mem::take(&mut self.pending_group_syntax_edits);
+        #[cfg(feature = "syntax")]
+        let group_edits_trustworthy =
+            std::mem::replace(&mut self.pending_group_syntax_edits_trustworthy, true);
         if dirty {
+            #[cfg(feature = "syntax")]
+            {
+                self.live_syntax_edits = group_edits_trustworthy.then_some(group_edits);
+            }
             let after = self.snapshot();
             self.undo.commit(before, after);
         }
@@ -802,7 +918,7 @@ impl Document {
         self.close_foreign_group(owner);
         match self.undo.undo(self.snapshot()) {
             Some(prior) => {
-                self.restore(prior);
+                self.restore(prior, SyntaxRestoreDirection::Undo);
                 true
             }
             None => false,
@@ -821,7 +937,7 @@ impl Document {
         self.close_foreign_group(owner);
         match self.undo.redo(self.snapshot()) {
             Some(next) => {
-                self.restore(next);
+                self.restore(next, SyntaxRestoreDirection::Redo);
                 true
             }
             None => false,
@@ -879,12 +995,52 @@ impl Document {
         self.close_foreign_group(owner);
         match self.undo.tree_jump_to(id) {
             Some(state) => {
-                self.restore(state);
+                // A tree jump can cross several edges at once (or move
+                // sideways to an abandoned sibling branch); no single
+                // edit list describes that whole move, so this always
+                // takes `Self::restore`'s diff-based fallback rather than
+                // the single-edge `Undo`/`Redo` paths `Self::undo`/
+                // `Self::redo` use.
+                self.restore(state, SyntaxRestoreDirection::Unknown);
                 true
             }
             None => false,
         }
     }
+}
+
+/// Which direction [`Document::restore`] is crossing the undo history in
+/// — read only by the `#[cfg(feature = "syntax")]` half of it, to know
+/// whether an attached `Syntax` can be caught up with the exact recorded
+/// `InputEdit`s of a single edge ([`Document::undo`]/[`Document::redo`])
+/// or must fall back to diffing the whole text
+/// ([`Document::undo_tree_jump_to`], which can cross several edges at
+/// once with no single edit list describing the whole jump).
+#[derive(Clone, Copy)]
+enum SyntaxRestoreDirection {
+    /// Feed [`Document::live_syntax_edits`] — the edits that produced
+    /// the *current*, about-to-be-left state — inverted, in reverse
+    /// order.
+    Undo,
+    /// Feed the restored [`Snapshot`]'s own `syntax_edits` — the edits
+    /// that produced *it* — forward, in order.
+    Redo,
+    /// No single edit list describes this transition: diff instead.
+    Unknown,
+}
+
+/// Feeds `edits` to `syntax`'s tree — one cheap `Tree::edit` call each,
+/// no text touched — then one incremental reparse read through
+/// [`RopeBuffer::chunk_at_byte`]'s chunked access to `buffer` (already
+/// holding the restored text by the time [`Document::restore`] calls
+/// this), instead of [`Syntax::reparse_incremental_owned`] rebuilding
+/// and diffing the whole document. `edits` must already be in the order
+/// `Document::restore` determined for the transition (a redo's own
+/// recorded edits forward, or an undo's inverted and reversed).
+#[cfg(feature = "syntax")]
+fn feed_syntax_edits(buffer: &RopeBuffer, syntax: &mut Syntax, edits: &[InputEdit]) {
+    let new_len = buffer.len_bytes();
+    let _ = syntax.reparse_with_edits_from_chunks(edits, new_len, |i| buffer.chunk_at_byte(i));
 }
 
 /// Lets a keymap engine (`VimEngine`, `EditEngine`) drive a `Document`
@@ -1726,6 +1882,68 @@ mod tests {
             );
         }
 
+        /// A whole grouped undo step (several [`Document::apply`] calls
+        /// between [`Document::begin_undo_group`]/[`Document::end_undo_group`])
+        /// must undo/redo as cleanly as the single-edit case above — each
+        /// edit's own recorded `InputEdit` replayed through
+        /// `Syntax::reparse_with_edits_from_chunks`, not a diff of the
+        /// whole text.
+        #[test]
+        fn grouped_undo_redo_keeps_the_syntax_tree_in_sync() {
+            let mut doc = Document::from_text("fn main() {\n}\n", UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+
+            doc.begin_undo_group();
+            doc.apply(Edit::insert(pos(1, 0), "    let x = 1;\n"))
+                .unwrap();
+            doc.apply(Edit::insert(pos(2, 0), "    let y = 2;\n"))
+                .unwrap();
+            doc.apply(Edit::delete(range((1, 10), (1, 11)))).unwrap(); // "=" -> ""
+            doc.apply(Edit::insert(pos(1, 10), "z")).unwrap();
+            doc.end_undo_group();
+            let after = doc.text();
+            let after_highlights = doc.syntax().unwrap().extract_highlights(&doc.text());
+
+            assert!(doc.undo());
+            assert_eq!(doc.text(), "fn main() {\n}\n");
+            assert_eq!(doc.syntax().unwrap().text(), Some(doc.text().as_str()));
+            let mut fresh_seed = Syntax::new_for_language(SyntaxLanguage::Rust);
+            assert_eq!(
+                doc.syntax().unwrap().extract_highlights(&doc.text()),
+                fresh_seed.parse("fn main() {\n}\n")
+            );
+
+            assert!(doc.redo());
+            assert_eq!(doc.text(), after);
+            assert_eq!(doc.syntax().unwrap().text(), Some(doc.text().as_str()));
+            assert_eq!(
+                doc.syntax().unwrap().extract_highlights(&doc.text()),
+                after_highlights,
+                "redo must restore the same highlight set the grouped edit originally produced"
+            );
+        }
+
+        /// Reattaching a fresh `Syntax` mid-history (after `detach_syntax`,
+        /// or just a second `attach_syntax` call) must not let the next
+        /// undo replay `InputEdit`s recorded against a tree this one never
+        /// saw — `Document::attach_syntax` resets the edit log, so this
+        /// falls back to `Syntax::reparse_incremental_owned`'s diff
+        /// instead, and still lands on the right text.
+        #[test]
+        fn reattaching_syntax_mid_history_falls_back_correctly_on_the_next_undo() {
+            let mut doc = Document::from_text("fn main() {}", UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+            doc.apply(Edit::insert(pos(0, 0), "struct Foo;\n")).unwrap();
+
+            let detached = doc.detach_syntax();
+            assert!(detached.is_some());
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+
+            assert!(doc.undo());
+            assert_eq!(doc.text(), "fn main() {}");
+            assert_eq!(doc.syntax().unwrap().text(), Some(doc.text().as_str()));
+        }
+
         #[test]
         fn attach_syntax_skips_a_document_past_the_size_limit() {
             // One line long enough on its own to push the document's text
@@ -1745,6 +1963,57 @@ mod tests {
             let mut doc = Document::from_text("fn main() {}", UndoKind::Linear);
             doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
             assert!(doc.syntax().is_some());
+        }
+
+        /// Once the first parse is done, undoing a single edit on a
+        /// 100k-line file must cost nowhere near what
+        /// `Syntax::reparse_incremental_owned`'s full-text diff and
+        /// rebuild would. `Document::restore` instead replays the
+        /// edit's own recorded `InputEdit` through
+        /// `Syntax::reparse_with_edits_from_chunks`, reading the
+        /// restored text through `RopeBuffer::chunk_at_byte` rather than
+        /// assembling and diffing it first. A debug build on a loaded CI
+        /// runner can't promise a release-build bound this tight, so
+        /// this keeps a generous debug ceiling too; the release run is
+        /// the one the tight bound is actually about.
+        #[test]
+        fn undo_on_a_100k_line_file_is_fast_after_the_first_parse() {
+            const LINES: usize = 100_000;
+            // Nested functions with real bodies (~20 lines each), not one
+            // top-level item per line: a real 100k-line Rust file is a
+            // few thousand top-level items at most, never one per source
+            // line, and tree-sitter's own incremental reparse/diff cost
+            // scales with top-level sibling count, not file size.
+            let mut text = String::with_capacity(LINES * 24);
+            let mut remaining = LINES;
+            let mut fn_i = 0usize;
+            while remaining > 2 {
+                let body = 20.min(remaining - 2);
+                text.push_str(&format!("fn f{fn_i}() {{\n"));
+                for j in 0..body {
+                    text.push_str(&format!("    let v{j} = {j};\n"));
+                }
+                text.push_str("}\n");
+                remaining -= body + 2;
+                fn_i += 1;
+            }
+
+            let mut doc = Document::from_text(&text, UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+
+            let mid_line = text[..text.len() / 2].matches('\n').count();
+            doc.apply(Edit::insert(pos(mid_line, 0), "    // x\n"))
+                .unwrap();
+
+            const BOUND_MS: f64 = if cfg!(debug_assertions) { 300.0 } else { 8.0 };
+            let start = std::time::Instant::now();
+            assert!(doc.undo());
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(doc.text(), text);
+            assert!(
+                elapsed_ms < BOUND_MS,
+                "undo on a 100k-line file took {elapsed_ms:.3}ms, over the {BOUND_MS}ms bound"
+            );
         }
     }
 }

@@ -14,7 +14,8 @@
 ))]
 
 use proptest::prelude::*;
-use quadraui_syntax::{Syntax, SyntaxLanguage};
+use quadraui_syntax::tree_sitter::InputEdit;
+use quadraui_syntax::{invert_edit, Syntax, SyntaxLanguage, SyntaxReparseOutcome, SyntaxStats};
 use quadraui_text::{Edit, Pos, Range, TextBuffer, VecBuffer};
 
 /// Snippets inserted by the random edits: tokens that open and close
@@ -114,6 +115,82 @@ fn fresh(language: SyntaxLanguage, text: &str) -> Syntax {
     syntax
 }
 
+/// A chunk provider over `text` that hands back at most `chunk_size` bytes
+/// per call (snapped to a char boundary, as a real rope's own chunks
+/// always are) — small enough that [`Syntax::reparse_with_edits_from_chunks`]
+/// has to call it several times per reparse instead of reading `text`
+/// whole in one call, the way [`Syntax::reparse_incremental`]'s own
+/// internal `&str` source would.
+fn chunked_reader<'a>(text: &'a str, chunk_size: usize) -> impl FnMut(usize) -> &'a str {
+    move |i: usize| {
+        if i >= text.len() {
+            return "";
+        }
+        let mut end = (i + chunk_size).min(text.len());
+        while end < text.len() && !text.is_char_boundary(end) {
+            end += 1;
+        }
+        &text[i..end]
+    }
+}
+
+/// Undoes `edits` (in the order they were originally recorded) against
+/// `syntax`'s current tree by inverting and reversing them — no text
+/// diffing — then asserts the result matches a fresh parse of `want_text`
+/// exactly (or, on text that doesn't parse cleanly, at least covers every
+/// line — see [`check_language`]'s own comment on tree-sitter's error
+/// recovery).
+fn assert_undo_matches_fresh(
+    syntax: &mut Syntax,
+    language: SyntaxLanguage,
+    edits: &[InputEdit],
+    want_text: &str,
+) {
+    let inverted: Vec<InputEdit> = edits.iter().rev().copied().map(invert_edit).collect();
+    syntax.reparse_with_edits_from_chunks(&inverted, want_text.len(), chunked_reader(want_text, 5));
+    assert_eq!(
+        syntax.text(),
+        Some(want_text),
+        "undo must restore the exact text"
+    );
+    let want = fresh(language, want_text);
+    if want.tree().is_some_and(|t| t.root_node().has_error()) {
+        assert_eq!(syntax.line_highlights().len(), want.line_highlights().len());
+        return;
+    }
+    assert_eq!(
+        syntax.line_highlights(),
+        want.line_highlights(),
+        "undo diverged from a fresh parse of {want_text:?}"
+    );
+}
+
+/// [`assert_undo_matches_fresh`]'s counterpart: replays `edits` forward,
+/// in their original order.
+fn assert_redo_matches_fresh(
+    syntax: &mut Syntax,
+    language: SyntaxLanguage,
+    edits: &[InputEdit],
+    want_text: &str,
+) {
+    syntax.reparse_with_edits_from_chunks(edits, want_text.len(), chunked_reader(want_text, 5));
+    assert_eq!(
+        syntax.text(),
+        Some(want_text),
+        "redo must restore the exact text"
+    );
+    let want = fresh(language, want_text);
+    if want.tree().is_some_and(|t| t.root_node().has_error()) {
+        assert_eq!(syntax.line_highlights().len(), want.line_highlights().len());
+        return;
+    }
+    assert_eq!(
+        syntax.line_highlights(),
+        want.line_highlights(),
+        "redo diverged from a fresh parse of {want_text:?}"
+    );
+}
+
 fn check_language(language: SyntaxLanguage, seed: &str, ops: &[Op]) {
     let mut buffer = VecBuffer::from_text(seed);
     let mut by_edit = Syntax::new_for_language(language);
@@ -121,13 +198,24 @@ fn check_language(language: SyntaxLanguage, seed: &str, ops: &[Op]) {
         .apply_edit(&Edit::insert(Pos::new(0, 0), seed))
         .unwrap();
     let mut by_text = fresh(language, seed);
+    // Every `InputEdit` `by_edit.apply_edit` actually used, in order —
+    // the "undo group" [`assert_undo_matches_fresh`]/
+    // [`assert_redo_matches_fresh`] replay below, covering a *grouped*
+    // undo/redo (the whole random sequence) on top of each step's own
+    // from-scratch check above.
+    let mut recorded_edits: Vec<InputEdit> = Vec::new();
 
     for (step, op) in ops.iter().enumerate() {
         let edit = resolve(&buffer, op);
         buffer.apply(edit.clone()).unwrap();
         let text = buffer.text();
 
-        by_edit.apply_edit(&edit).unwrap();
+        if let SyntaxReparseOutcome::Incremental {
+            edit: input_edit, ..
+        } = by_edit.apply_edit(&edit).unwrap()
+        {
+            recorded_edits.push(input_edit);
+        }
         by_text.reparse_incremental(&text);
 
         assert_eq!(by_edit.text(), Some(text.as_str()), "step {step}: {edit:?}");
@@ -159,6 +247,13 @@ fn check_language(language: SyntaxLanguage, seed: &str, ops: &[Op]) {
         1,
         "apply_edit reparsed from scratch after the first parse"
     );
+
+    // Undo the whole group of random edits back to the seed text, then
+    // redo it forward again — both via `reparse_with_edits_from_chunks`,
+    // never a text diff, and each checked against a fresh parse.
+    let final_text = buffer.text();
+    assert_undo_matches_fresh(&mut by_edit, language, &recorded_edits, seed);
+    assert_redo_matches_fresh(&mut by_edit, language, &recorded_edits, &final_text);
 }
 
 macro_rules! incremental_property {
@@ -250,5 +345,94 @@ mod apply_edit {
     fn line_highlights_before_any_parse_is_one_empty_line() {
         let syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
         assert_eq!(syntax.line_highlights(), vec![Vec::new()]);
+    }
+}
+
+/// `reparse_with_edits_from_chunks`/`invert_edit`: undo/redo feeding the
+/// tree exact recorded `InputEdit`s, read through a chunked text source,
+/// instead of diffing the whole document — the shape `Document::restore`
+/// uses. Checked deterministically here, on one edit and on a group of
+/// several; `check_language`'s property test above covers the same
+/// contract on a grouped, randomised sequence across every grammar.
+#[cfg(feature = "rust")]
+mod undo_redo {
+    use super::*;
+
+    #[test]
+    fn undo_then_redo_of_a_single_edit_matches_a_fresh_parse() {
+        let seed = "fn main() {}";
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax
+            .apply_edit(&Edit::insert(Pos::new(0, 0), seed))
+            .unwrap();
+
+        let mut buffer = VecBuffer::from_text(seed);
+        let insert = Edit::insert(Pos::new(0, 11), " let x = 1;");
+        buffer.apply(insert.clone()).unwrap();
+        let after = buffer.text();
+
+        let outcome = syntax.apply_edit(&insert).unwrap();
+        assert_eq!(syntax.text(), Some(after.as_str()));
+        let edit = match outcome {
+            SyntaxReparseOutcome::Incremental { edit, .. } => edit,
+            other => panic!("expected an incremental reparse, got {other:?}"),
+        };
+
+        assert_undo_matches_fresh(&mut syntax, SyntaxLanguage::Rust, &[edit], seed);
+        assert_redo_matches_fresh(&mut syntax, SyntaxLanguage::Rust, &[edit], &after);
+    }
+
+    #[test]
+    fn undo_then_redo_of_a_grouped_multi_edit_session_matches_a_fresh_parse() {
+        let seed = "fn main() {\n}\n";
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax
+            .apply_edit(&Edit::insert(Pos::new(0, 0), seed))
+            .unwrap();
+
+        // One "Insert-mode session": several edits a real editor groups
+        // into a single undo step. `buffer` is a parallel ground truth
+        // for what the session's own text ends up as, so this doesn't
+        // have to hand-compute byte/char offsets after each edit.
+        let mut buffer = VecBuffer::from_text(seed);
+        let session = [
+            Edit::insert(Pos::new(1, 0), "    let x = 1;\n"),
+            Edit::insert(Pos::new(2, 0), "    let y = 2;\n"),
+            Edit::delete(Range::new(Pos::new(1, 10), Pos::new(1, 11))), // "=" -> ""
+            Edit::insert(Pos::new(1, 10), "z"),
+        ];
+        let mut edits = Vec::new();
+        for edit in &session {
+            buffer.apply(edit.clone()).unwrap();
+            match syntax.apply_edit(edit).unwrap() {
+                SyntaxReparseOutcome::Incremental { edit, .. } => edits.push(edit),
+                SyntaxReparseOutcome::Unchanged => {}
+                other => panic!("expected an incremental reparse, got {other:?}"),
+            }
+        }
+        let after = buffer.text();
+        assert_eq!(syntax.text(), Some(after.as_str()));
+
+        assert_undo_matches_fresh(&mut syntax, SyntaxLanguage::Rust, &edits, seed);
+        assert_redo_matches_fresh(&mut syntax, SyntaxLanguage::Rust, &edits, &after);
+    }
+
+    #[test]
+    fn an_empty_edit_list_is_a_no_op() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax
+            .apply_edit(&Edit::insert(Pos::new(0, 0), "fn a() {}"))
+            .unwrap();
+        let before_stats = syntax.stats();
+        let outcome = syntax.reparse_with_edits_from_chunks(&[], 9, chunked_reader("fn a() {}", 5));
+        assert_eq!(outcome, SyntaxReparseOutcome::Unchanged);
+        assert_eq!(syntax.text(), Some("fn a() {}"));
+        assert_eq!(
+            syntax.stats(),
+            SyntaxStats {
+                unchanged_parses: 1,
+                ..before_stats
+            }
+        );
     }
 }
