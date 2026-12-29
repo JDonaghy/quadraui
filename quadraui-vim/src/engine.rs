@@ -3189,8 +3189,9 @@ impl VimEngine {
     /// moving the cursor; `<CR>`/`.`/`-` do the same and then also move it
     /// to the line's first non-blank. `h`/`l`/`H`/`L`/`s`/`e` scroll
     /// horizontally instead (`count` applies only to `h`/`l`; `H`/`L`
-    /// always step half a screen width, same as real Vim). Any other key
-    /// is reported unhandled.
+    /// always step half a screen width, same as real Vim), and are a no-op
+    /// when `ctx.wrap` is set, matching real Vim's "only works when 'wrap'
+    /// is off" (`:h zh`). Any other key is reported unhandled.
     fn handle_z_key<B: TextBuffer>(
         &mut self,
         buf: &mut B,
@@ -3205,18 +3206,23 @@ impl VimEngine {
             Key::Named(NamedKey::Enter) => self.scroll_cursor_to(buf, ctx, ZLanding::Top, true),
             Key::Char('.') => self.scroll_cursor_to(buf, ctx, ZLanding::Center, true),
             Key::Char('-') => self.scroll_cursor_to(buf, ctx, ZLanding::Bottom, true),
-            Key::Char('h') => self.scroll_h_by(buf, ctx, count, false),
-            Key::Char('l') => self.scroll_h_by(buf, ctx, count, true),
-            Key::Char('H') => self.scroll_h_half_screen(buf, ctx, false),
-            Key::Char('L') => self.scroll_h_half_screen(buf, ctx, true),
-            Key::Char('s') => {
+            // `zh`/`zl`/`zH`/`zL`/`zs`/`ze` only work when `'wrap'` is off
+            // (`:h zh`); with `'wrap'` on, a wrapped line has no horizontal
+            // viewport to scroll, so real Vim leaves the cursor and
+            // `w_leftcol` untouched.
+            Key::Char('h') if !ctx.wrap => self.scroll_h_by(buf, ctx, count, false),
+            Key::Char('l') if !ctx.wrap => self.scroll_h_by(buf, ctx, count, true),
+            Key::Char('H') if !ctx.wrap => self.scroll_h_half_screen(buf, ctx, false),
+            Key::Char('L') if !ctx.wrap => self.scroll_h_half_screen(buf, ctx, true),
+            Key::Char('s') if !ctx.wrap => {
                 let display_col = motion::display_col(buf, ctx, self.primary_pos());
                 self.scroll_left = scroll::scroll_cursor_left_edge(display_col);
             }
-            Key::Char('e') => {
+            Key::Char('e') if !ctx.wrap => {
                 let display_col = motion::display_col(buf, ctx, self.primary_pos());
                 self.scroll_left = scroll::scroll_cursor_right_edge(ctx, display_col);
             }
+            Key::Char('h' | 'l' | 'H' | 'L' | 's' | 'e') => {}
             // `zf`: real Vim's fold-create operator, not implemented — its
             // argument is parsed and discarded through the operator grammar
             // (`Op::Discard`), so `zfjdd` doesn't leave `j` to move the
@@ -4253,6 +4259,10 @@ mod tests {
     fn ctx_with_window_width(window_width: usize) -> HostContext {
         HostContext {
             window_width,
+            // `zh`/`zl`/`zH`/`zL`/`zs`/`ze` only run with `'wrap'` off
+            // (`:h zh`); these tests exercise that behaviour, not the
+            // wrapped-line no-op.
+            wrap: false,
             ..HostContext::default()
         }
     }
@@ -4327,6 +4337,26 @@ mod tests {
         assert_eq!(engine.scroll_left(), 6);
     }
 
+    /// `zl`/`zh`/`zH`/`zL`/`zs`/`ze` only work when `'wrap'` is off
+    /// (`:h zh`). With `'wrap'` on (the default), they leave the cursor
+    /// and [`VimEngine::scroll_left`] untouched.
+    #[test]
+    fn z_horizontal_scroll_is_a_no_op_when_wrap_is_on() {
+        let mut buf = VecBuffer::from_text("hello world");
+        let ctx = HostContext {
+            window_width: 5,
+            ..HostContext::default()
+        };
+        assert!(ctx.wrap);
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('5'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('0'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('z'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        assert_eq!(engine.scroll_left(), 0);
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+    }
+
     /// Normal-mode `<PageDown>`/`<PageUp>` alias `Ctrl-F`/`Ctrl-B` exactly.
     #[test]
     fn page_down_up_alias_ctrl_f_ctrl_b() {
@@ -4383,6 +4413,32 @@ mod tests {
         engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Delete));
         assert_eq!(buf.text(), "bc");
         assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+    }
+
+    /// `<Del>` takes a count the same way `x` does: `3<Del>` deletes three
+    /// characters forward in one go, not one at a time.
+    #[test]
+    fn del_takes_a_count_like_x() {
+        let mut buf = VecBuffer::from_text("abcdef");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('3'));
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Delete));
+        assert_eq!(buf.text(), "def");
+    }
+
+    /// `<Del>` fills a named register the same way `x` does: `"a<Del>`
+    /// deletes into register `a` instead of the unnamed register.
+    #[test]
+    fn del_fills_a_named_register_like_x() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('"'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('a'));
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Delete));
+        assert_eq!(buf.text(), "bc");
+        assert_eq!(engine.register('a'), Some(("a".to_string(), false)));
     }
 
     fn ctx_with_textwidth(tw: usize) -> HostContext {

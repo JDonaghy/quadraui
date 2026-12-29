@@ -1084,9 +1084,10 @@ fn host_context_from_setup(setup: &str) -> HostContext {
             "wrapscan" => ctx.wrapscan = parse_lua_bool(&value),
             "smarttab" => ctx.smarttab = parse_lua_bool(&value),
             "softtabstop" => assign_usize(&mut ctx.softtabstop, &value),
+            "wrap" => ctx.wrap = parse_lua_bool(&value),
             // Not read by this crate's current grammar (cindent,
             // backspace, completeopt, fold*, hidden, magic, showmatch,
-            // smartindent, wrap, …).
+            // smartindent, …).
             _ => {}
         }
     }
