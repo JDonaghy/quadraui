@@ -9,6 +9,15 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+### Added
+
+- `QuiAppActions.clipboard_read_text()`, `clipboard_read_primary_selection()`
+  and `clipboard_read_image()`: the read-side counterparts of the existing
+  `clipboard_write_text()`, applied immediately like it rather than queued,
+  so a registered handler (e.g. an Edit > Paste menu action) can read the
+  system clipboard without the `RuntimeError: Already borrowed` calling
+  `QuiApp`'s own clipboard methods directly from inside a handler raises
+  (#3931).
 
 ## [0.26.0] - 2026-12-28
 ### Added

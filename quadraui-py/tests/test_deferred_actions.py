@@ -9,7 +9,8 @@ the matching `QuiApp` method directly from inside the handler would.
 `apply_tab_activated` is the one method here with no restricted `QuiApp`
 counterpart at all -- see its own doc.
 
-`clipboard_write_text`/`clipboard_read_file_list`/`clipboard_write_file_list`
+`clipboard_write_text`/`clipboard_read_text`/`clipboard_read_primary_selection`/
+`clipboard_read_image`/`clipboard_read_file_list`/`clipboard_write_file_list`
 are the exception to "queued, applied after dispatch": they touch this
 app's own standalone clipboard backend, never the live `(Backend,
 PyAppLogic)` pair a handler's dispatch holds borrowed, so they apply
@@ -707,6 +708,88 @@ def test_clipboard_write_text_is_usable_from_a_handler():
     app.run(1)
 
     assert calls == [True]
+
+
+def test_direct_clipboard_read_text_from_a_handler_raises_already_borrowed():
+    """`QuiApp.clipboard_read_text` has the same re-entrancy hazard
+    `test_direct_clipboard_write_text_from_a_handler_raises_already_borrowed`
+    documents for `clipboard_write_text` -- `actions.clipboard_read_text`
+    (below) is the way around it for an Edit > Paste handler that needs
+    clipboard text to hand to its own document state."""
+    app = QuiApp(40, 20)
+    errors = []
+
+    def on_event(_event):
+        try:
+            app.clipboard_read_text()
+        except RuntimeError as err:
+            errors.append(err)
+
+    app.set_handler(on_event)
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+    assert len(errors) == 1
+    assert "borrow" in str(errors[0]).lower()
+
+
+def test_clipboard_read_text_from_a_handler_matches_the_direct_result():
+    app = QuiApp(40, 20)
+    actions = app.actions()
+    results = []
+
+    def on_event(_event):
+        results.append(actions.clipboard_read_text())
+
+    app.set_handler(on_event)
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+    assert len(results) == 1
+    assert results[0] is None or isinstance(results[0], str)
+    assert results[0] == app.clipboard_read_text() or results[0] is None
+
+
+def test_clipboard_write_then_read_text_from_a_handler_does_not_raise():
+    # Not an exact roundtrip assertion: a real system clipboard (arboard,
+    # a background `wl-copy`/`xclip`/`xsel` write still in flight from an
+    # earlier test's own write) can legitimately interleave with this
+    # write, so only the shape (`str` or `None`) and "did not raise" are
+    # asserted here -- same tolerance `test_clipboard.py`'s own roundtrip
+    # test documents.
+    app = QuiApp(40, 20)
+    actions = app.actions()
+    results = []
+
+    def on_event(_event):
+        actions.clipboard_write_text("quadraui-py actions clipboard roundtrip marker")
+        results.append(actions.clipboard_read_text())
+
+    app.set_handler(on_event)
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+    assert len(results) == 1
+    assert results[0] is None or isinstance(results[0], str)
+
+
+def test_clipboard_read_primary_selection_and_read_image_are_usable_from_a_handler():
+    # Mirrors `test_clipboard_read_file_list_from_a_handler_matches_the_direct_result`
+    # below: both collapse to `None` on the headless `TuiBackend` this
+    # binding's clipboard always wraps, deterministically.
+    app = QuiApp(40, 20)
+    actions = app.actions()
+    results = []
+
+    def on_event(_event):
+        results.append(actions.clipboard_read_primary_selection())
+        results.append(actions.clipboard_read_image())
+
+    app.set_handler(on_event)
+    app.push_key_event(ord("a"))
+    app.run(1)
+
+    assert results == [None, None]
 
 
 def test_clipboard_read_file_list_from_a_handler_matches_the_direct_result():

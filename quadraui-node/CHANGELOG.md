@@ -15,6 +15,14 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+### Added
+
+- `QuiAppActions.clipboardReadText()`, `clipboardReadPrimarySelection()` and
+  `clipboardReadImage()`: the read-side counterparts of the existing
+  `clipboardWriteText()`, applied immediately like it rather than queued,
+  so a registered handler (e.g. an Edit > Paste menu action) can read the
+  system clipboard without the native-borrow error calling `QuiApp`'s own
+  clipboard methods directly from inside a handler raises (#3931).
 
 ## [0.26.0] - 2026-12-28
 ### Added

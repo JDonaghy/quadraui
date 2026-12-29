@@ -14,6 +14,7 @@ leaves have no harness verb (a form field, a chart bar); those take a raw
 import importlib.util
 import pathlib
 import sys
+import time
 
 import pytest
 
@@ -380,6 +381,48 @@ def test_edit_select_all_then_cut_empties_the_editor_and_undo_restores_it(db, h)
     assert db.doc.get_text() == ""
     h.click_text("Edit")
     h.click_text("Undo")
+    assert db.doc.get_text() == "SELECT 1;"
+
+
+def _wait_for_clipboard_text(actions, expected, attempts=50, delay=0.01):
+    """Polls `actions.clipboard_read_text()` until it matches `expected` or
+    `attempts` is exhausted, since a real system clipboard write
+    (`arboard`, or a background `wl-copy`/`xclip`/`xsel` call) can land a
+    moment after `clipboard_write_text` returns -- see
+    `test_clipboard.py`'s own roundtrip-tolerance doc for why. Returns
+    whether it converged, so a caller can skip rather than flake on an
+    environment with no working clipboard at all."""
+    for _ in range(attempts):
+        if actions.clipboard_read_text() == expected:
+            return True
+        time.sleep(delay)
+    return False
+
+
+def test_edit_paste_inserts_the_system_clipboards_text(db, h):
+    db.doc.set_text("")
+    db.app.actions.clipboard_write_text("SELECT 1;")
+    if not _wait_for_clipboard_text(db.app.actions, "SELECT 1;"):
+        pytest.skip("no working system clipboard in this environment")
+    h.refresh()
+    h.click_text("Edit")
+    h.click_text("Paste")
+    assert db.doc.get_text() == "SELECT 1;"
+
+
+def test_edit_copy_then_paste_roundtrips_the_selection(db, h):
+    db.doc.set_text("SELECT 1;")
+    h.refresh()
+    h.click_text("Edit")
+    h.click_text("Select All")
+    h.click_text("Edit")
+    h.click_text("Copy")
+    if not _wait_for_clipboard_text(db.app.actions, "SELECT 1;"):
+        pytest.skip("no working system clipboard in this environment")
+    db.doc.set_text("")
+    h.refresh()
+    h.click_text("Edit")
+    h.click_text("Paste")
     assert db.doc.get_text() == "SELECT 1;"
 
 
