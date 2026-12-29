@@ -2084,8 +2084,8 @@ impl crate::primitive::Primitive for TextDisplay {
     ) -> crate::NaturalSize {
         let line_h = ctx.text_line_height(self.font_role()).max(1.0);
         let row_h = match ctx.units() {
-            // A cell grid has no per-row pixel height to widen — see
-            // `resolved_row_pitch`'s doc comment.
+            // TUI measures whole cells, which have no per-row pixel
+            // height to widen — see `resolved_row_pitch`'s doc comment.
             crate::primitive::Units::Cells => line_h,
             _ => resolved_row_pitch(line_h, ctx.style_override(), self.has_focus).max(1.0),
         };
