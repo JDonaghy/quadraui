@@ -204,6 +204,7 @@ test("Scroll node helper builds the expected wire shape and omits defaults", () 
     id: "scroll:pinned",
     axis: "horizontal",
     offset: 4.0,
+    showScrollbar: true,
     padding: 2,
     margin: 1.0,
   });
@@ -214,6 +215,7 @@ test("Scroll node helper builds the expected wire shape and omits defaults", () 
       id: "scroll:pinned",
       axis: "horizontal",
       offset: 4.0,
+      show_scrollbar: true,
       content: { ignored: true },
     },
     padding: 2,

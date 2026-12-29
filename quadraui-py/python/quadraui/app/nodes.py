@@ -579,6 +579,7 @@ def Scroll(
     id: Optional[str] = None,
     axis: Literal["vertical", "horizontal"] = "vertical",
     offset: Optional[float] = None,
+    show_scrollbar: Optional[bool] = None,
     padding: Any = None,
     margin: Optional[float] = None,
     size: "SizeSpec" = None,
@@ -594,7 +595,14 @@ def Scroll(
     every render to pin it from the app's own state. `padding`/`margin`
     inset the viewport before `content` is measured/painted; there's no
     `gap` -- a scroll has only one content subtree, nothing to space it
-    from."""
+    from.
+
+    `show_scrollbar`, on either axis: omitted, the bar is painted along
+    the scrolling edge whenever the content overflows. `True` also makes
+    the pane itself a Tab stop (and clickable to focus) that the arrow
+    keys along `axis`, PageUp/PageDown and Home/End scroll, as
+    `TextDisplay(show_scrollbar=True)` does. `False` paints no bar and
+    gives its gutter back to the content."""
 
     def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"id": node_id, "content": children["content"]}
@@ -602,6 +610,8 @@ def Scroll(
             payload["axis"] = axis
         if offset is not None:
             payload["offset"] = offset
+        if show_scrollbar is not None:
+            payload["show_scrollbar"] = show_scrollbar
         wire: Dict[str, Any] = {"scroll": payload}
         if padding is not None:
             wire["padding"] = padding

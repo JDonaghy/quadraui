@@ -2987,6 +2987,7 @@ The sibling keys every node dict may carry.
 | `content` | `LayoutNode` | yes |  |
 | `id` | `string` | yes |  |
 | `offset` | `number \| null` | no |  |
+| `show_scrollbar` | `boolean \| null` | no |  |
 
 <a id="wire-layoutsidebarpanelnode"></a>
 #### `LayoutSidebarPanelNode`

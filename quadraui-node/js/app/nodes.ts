@@ -499,6 +499,7 @@ export interface ScrollOptions extends LayoutOptions {
   id?: string;
   axis?: LayoutScrollPayload["axis"];
   offset?: LayoutScrollPayload["offset"];
+  showScrollbar?: boolean;
   padding?: PaddingValue;
   margin?: number;
 }
@@ -513,14 +514,22 @@ export interface ScrollOptions extends LayoutOptions {
  * it from the app's own state. `padding`/`margin` inset the viewport
  * before `content` is measured/painted; there's no `gap` -- a scroll has
  * only one content subtree, nothing to space it from.
+ *
+ * `showScrollbar`, on either axis: omitted, the bar is painted along the
+ * scrolling edge whenever the content overflows. `true` also makes the
+ * pane itself a Tab stop (and clickable to focus) that the arrow keys
+ * along `axis`, PageUp/PageDown and Home/End scroll, as
+ * a Rust `TextDisplay` with `show_scrollbar` does. `false` paints no bar and gives
+ * its gutter back to the content.
  */
 export function Scroll(content: Renderable, options: ScrollOptions = {}): Node {
-  const { id = null, axis, offset, padding, margin } = options;
+  const { id = null, axis, offset, showScrollbar, padding, margin } = options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = { id: nodeId, content: children.content };
     if (axis !== undefined && axis !== "vertical") payload.axis = axis;
     if (offset !== undefined) payload.offset = offset;
+    if (showScrollbar !== undefined) payload.show_scrollbar = showScrollbar;
     const wire: Record<string, unknown> = { scroll: payload };
     if (padding !== undefined) wire.padding = padding;
     if (margin !== undefined) wire.margin = margin;
