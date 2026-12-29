@@ -1586,6 +1586,31 @@ pub(crate) mod cell_paint {
             assert!(!without_nerd_fonts.contains('\u{f071}'));
         }
 
+        /// A cell grid has no inline per-glyph graphics slot in a
+        /// single-row `[ icon label ]` run, so an [`Icon::from_image`]
+        /// icon degrades to its fallback character here regardless of
+        /// `nerd_fonts_enabled` — the TUI story for an image-backed
+        /// icon the module doc on `crate::primitives::toolbar` and
+        /// [`Icon::from_image`]'s own doc both describe: readable
+        /// fallback text, never a blank cell.
+        #[test]
+        fn image_backed_icon_degrades_to_fallback_char_on_a_cell_grid() {
+            let area = RRect::new(0, 0, 14, 1);
+            let mut button = mk_button("Bold");
+            let source = crate::ImageSource::Path("/tmp/bold.svg".into());
+            button.icon = Some(Icon::from_image(source, "B"));
+
+            let (buf, _) = paint_button(area, &button, &Theme::default());
+            let row: String = (area.x..area.x + area.width)
+                .map(|x| cell_char(&buf, x, area.y))
+                .collect();
+            assert!(
+                row.contains('B'),
+                "an image-backed icon must still paint its fallback char, got {row:?}"
+            );
+            assert!(row.contains("Bold"));
+        }
+
         /// A huge/non-finite `icon_gap` must neither panic nor allocate
         /// anywhere near its raw size — the unit-level clamp is covered
         /// directly by [`icon_gap_cells_clamps_non_finite_and_huge_gaps`];
