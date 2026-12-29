@@ -1862,6 +1862,11 @@ path = "examples/gtk_toolbar.rs"
 required-features = ["gtk"]
 
 [[example]]
+name = "gtk_toolbar_button_size"
+path = "examples/gtk_toolbar_button_size.rs"
+required-features = ["gtk"]
+
+[[example]]
 name = "gtk_toolbar_overflow"
 path = "examples/gtk_toolbar_overflow.rs"
 required-features = ["gtk"]

@@ -109,9 +109,9 @@ fn default_icon_gap() -> f32 {
 /// instead — a toolbar "big button" variant (e.g. a ribbon-style
 /// action) rather than a pill-shaped one.
 ///
-/// **TUI story: [`crate::primitives::toolbar::ToolbarButton::Action`]
-/// only, today.** [`super::toolbar::cell_paint`]'s `Action` painter
-/// reads only [`ButtonSpec::size`] (and
+/// **Applies to [`crate::primitives::toolbar::ToolbarButton::Action`]
+/// only.** On a cell grid, [`super::toolbar::cell_paint`]'s `Action`
+/// painter reads only [`ButtonSpec::size`] (and
 /// [`ButtonSpec::variant`](ButtonVariant) for colour) off the `spec` —
 /// the icon/label it actually paints are the `Action`'s own legacy
 /// `icon`/`label` fields, not `ButtonSpec::icon`/`ButtonSpec::label`,
@@ -121,13 +121,23 @@ fn default_icon_gap() -> f32 {
 /// toolbar's own area has one, falling back to a single row — icon and
 /// label fitted into that same stack-sized slot, the label truncated
 /// with `…` if it still doesn't fit, `key_hint` dropped either way —
-/// when the area is only one row tall. Stacking onto two rows applies
-/// only to a top-level `Action` on a horizontal toolbar: a `Large`
-/// child of a [`crate::primitives::toolbar::ToolbarButton::Group`] keeps
-/// its stack-sized slot but always paints that same single-row fitted
-/// fallback, and a vertical (rail) toolbar paints a `Large` action
-/// exactly like a [`Self::Normal`] one. A standalone [`Button`] — and
-/// every other `spec`-carrying kind
+/// when the area is only one row tall. Stacking applies to a top-level
+/// `Action` and to a `Large` child of a
+/// [`crate::primitives::toolbar::ToolbarButton::Group`] on a horizontal
+/// toolbar; a vertical (rail) toolbar paints a `Large` action exactly
+/// like a [`Self::Normal`] one.
+///
+/// On a pixel surface (GTK/macOS/Win), a `Large` action — top-level or a
+/// `Group` child — is measured as wide as the wider of its icon and
+/// label and paints the shared `Button` chrome with the icon centred
+/// above the label whenever its slot is tall enough for both lines
+/// (each read off the `Action`'s own `icon`/`label`, falling back to the
+/// spec's), or the spec's ordinary single-row content clipped to the
+/// slot otherwise. A toolbar holding a `Group` with a `Large` child
+/// measures one text line taller so the stack fits, and one more when
+/// that `Group` also carries a `caption`, which paints below the stack.
+///
+/// A standalone [`Button`] — and every other `spec`-carrying kind
 /// ([`crate::DialogButton`]/[`crate::ToastButton`]/
 /// [`crate::ButtonRowItem`]) — keeps painting through its existing
 /// single-row layout regardless of this field; same "a new field is
@@ -1755,6 +1765,38 @@ pub(crate) mod native_surface_paint {
         icon_gap.clamp(0.0, max_width)
     }
 
+    /// The colour `button`'s label paints in: `theme.muted_fg` when
+    /// disabled, `theme.button_primary_fg()` on a `Primary` variant,
+    /// `theme.foreground` otherwise. [`paint`] and every caller that
+    /// lays `button`'s content out itself (the toolbar's stacked
+    /// `ButtonSize::Large` painter) read it from here.
+    pub(crate) fn content_fg(button: &Button, theme: &Theme) -> Color {
+        if button.disabled {
+            theme.muted_fg
+        } else if matches!(button.variant, ButtonVariant::Primary) {
+            theme.button_primary_fg()
+        } else {
+            theme.foreground
+        }
+    }
+
+    /// The colour `button`'s icon paints in: its own `Icon::color` when
+    /// set and the button is enabled, [`content_fg`] otherwise — a
+    /// disabled button dims its icon with its label, so it never reads
+    /// as enabled through the icon alone.
+    pub(crate) fn icon_fg(button: &Button, theme: &Theme) -> Color {
+        let fg = content_fg(button, theme);
+        if button.disabled {
+            fg
+        } else {
+            button
+                .icon
+                .as_ref()
+                .and_then(|icon| icon.color)
+                .unwrap_or(fg)
+        }
+    }
+
     /// Paint a [`Button`] into `rect` on `surface`, returning
     /// [`ButtonLayout`] for host click dispatch. `style` supplies the
     /// corner radius the fill/border paint with.
@@ -1870,13 +1912,7 @@ pub(crate) mod native_surface_paint {
         }
 
         if !button.label.is_empty() || button.icon.is_some() {
-            let fg = if button.disabled {
-                theme.muted_fg
-            } else if matches!(button.variant, ButtonVariant::Primary) {
-                theme.button_primary_fg()
-            } else {
-                theme.foreground
-            };
+            let fg = content_fg(button, theme);
 
             // `style.text_transform` applied to the already-resolved
             // label content, before it is measured or painted, so the
@@ -1920,18 +1956,7 @@ pub(crate) mod native_surface_paint {
             let text_y = rect.y + ((rect.height - content_h) / 2.0).max(0.0);
             let mut x = centered_x;
 
-            // A disabled button dims its label to `theme.muted_fg` above;
-            // an icon with its own explicit `Icon::color` must dim the
-            // same way rather than keep painting at full saturation, or a
-            // disabled control reads as enabled through its icon alone.
-            let icon_color = if button.disabled {
-                fg
-            } else {
-                icon_metrics
-                    .as_ref()
-                    .and_then(|(icon, _, _)| icon.color)
-                    .unwrap_or(fg)
-            };
+            let icon_color = icon_fg(button, theme);
 
             match (icon_metrics, button.icon_position) {
                 (Some((icon, w, _)), ButtonIconPosition::Leading) => {

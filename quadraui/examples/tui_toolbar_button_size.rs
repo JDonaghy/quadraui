@@ -6,10 +6,8 @@
 //! second row) — see `examples/common/toolbar_button_size_demo.rs`'s
 //! module doc for the full story.
 //!
-//! TUI-only: `ButtonSize::Large`'s stacked layout is implemented in
-//! `Toolbar`'s own cell-grid rasteriser (`primitives/toolbar/cell_paint.rs`)
-//! only, per "one backend per issue" — no `gtk_toolbar_button_size`
-//! pairing in this issue.
+//! `gtk_toolbar_button_size` runs the same `AppLogic` on GTK, where the
+//! pixel painter stacks the same `Large` items.
 //!
 //! - l          toggle the "New" button's size
 //! - click      fire either button's action
