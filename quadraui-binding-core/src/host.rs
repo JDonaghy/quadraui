@@ -47,8 +47,8 @@ use crate::engine::{widget_part_tooltip, InteractionEngine};
 use crate::hit::{HitDetail, PaintedHit};
 use crate::layout::{LayoutNode, LayoutTabs, LeafDescriptor, StyleSets};
 use crate::render::{
-    layout_container_rects, natural_main_length, scroll_content_slots, scroll_viewport_and_track,
-    ScrollMetrics, ScrollSlots,
+    layout_container_rects, natural_main_length, scroll_content_slots, scroll_gutter,
+    scroll_viewport_and_track, ScrollMetrics, ScrollSlots,
 };
 use quadraui::layout::stack::{
     apply_split_gap, quantise_spacing_horizontal, quantise_spacing_vertical, shrink_main_axis,
@@ -749,8 +749,11 @@ pub fn resolve_layout_node(
             let inner = scroll_node
                 .spacing
                 .inset(area, metrics.char_width, metrics.line_height);
-            let (viewport, _track) =
-                scroll_viewport_and_track(inner, scroll_node.axis, metrics.line_height);
+            let (viewport, _track) = scroll_viewport_and_track(
+                inner,
+                scroll_node.axis,
+                scroll_gutter(scroll_node, metrics.line_height),
+            );
             let content_len =
                 natural_main_length(backend, &scroll_node.content, scroll_node.axis, metrics);
             let visible_len = match scroll_node.axis {
@@ -2209,6 +2212,7 @@ mod tests {
                 offset: self.offset,
                 content: Box::new(content),
                 spacing: Default::default(),
+                show_scrollbar: None,
             });
             resolve_layout_node(&self.engine, backend, area, &mut node);
             let mut hits = Vec::new();
@@ -2350,6 +2354,7 @@ mod tests {
                 offset: self.offset,
                 content: Box::new(styled_content),
                 spacing: Default::default(),
+                show_scrollbar: None,
             });
             resolve_layout_node(&self.engine, backend, area, &mut node);
             let mut hits = Vec::new();

@@ -1172,6 +1172,7 @@ class LayoutScrollPayload(TypedDict):
     content: LayoutNode
     id: str
     offset: NotRequired[Optional[float]]
+    show_scrollbar: NotRequired[Optional[bool]]
 
 LayoutSidebarPanelNode = TypedDict(
     "LayoutSidebarPanelNode",

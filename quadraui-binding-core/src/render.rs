@@ -530,7 +530,11 @@ fn paint_scroll(
     let inner = scroll_node
         .spacing
         .inset(area, metrics.char_width, metrics.line_height);
-    let (viewport, track) = scroll_viewport_and_track(inner, scroll_node.axis, metrics.line_height);
+    let (viewport, track) = scroll_viewport_and_track(
+        inner,
+        scroll_node.axis,
+        scroll_gutter(scroll_node, metrics.line_height),
+    );
     let content_len = natural_main_length(backend, &scroll_node.content, scroll_node.axis, metrics);
     let mut scroll_view = scroll_view_at(
         WidgetId::new(scroll_node.id.as_str()),
@@ -550,7 +554,10 @@ fn paint_scroll(
     // see that function's own doc) agree on the same offset.
     scroll_view.clamp_offset();
     let offset = scroll_view.scroll_offset;
-    let scrollbar = scroll_view.scrollbar(track, metrics.line_height);
+    let scrollbar = scroll_node
+        .reserves_scrollbar()
+        .then(|| scroll_view.scrollbar(track, metrics.line_height))
+        .flatten();
 
     let slots = scroll_content_slots(
         backend,
@@ -594,6 +601,7 @@ fn paint_scroll(
         offset,
         scrollbar: scrollbar.clone(),
         children,
+        tab_stop: scroll_node.is_tab_stop(),
     });
 
     backend.push_clip(viewport);
@@ -722,23 +730,33 @@ pub(crate) fn scroll_view_at(
     scroll_view
 }
 
+/// The scrollbar gutter `scroll_node` reserves: one `line_height` (the
+/// strip a standalone `"scroll_view"` leaf paints its own track into), or
+/// zero for `show_scrollbar: false`.
+pub(crate) fn scroll_gutter(scroll_node: &LayoutScroll, line_height: f32) -> f32 {
+    if scroll_node.reserves_scrollbar() {
+        line_height
+    } else {
+        0.0
+    }
+}
+
 /// Splits a [`LayoutNode::Scroll`]'s own inset area into the content
-/// viewport and the scrollbar gutter: a fixed `line_height`-wide strip
-/// along the scrolling axis's trailing edge, same convention
-/// a standalone `"scroll_view"` leaf already paints its own track into. Reserved unconditionally (not only when
-/// [`quadraui::ScrollView::scrollbar`] actually returns `Some`) so the
-/// viewport a frame paints into never changes shape between a frame with
-/// nothing to scroll and one with something to — [`ScrollView::scrollbar`]
-/// itself still returns `None` for the former, so nothing paints into the
-/// reserved strip either way.
+/// viewport and the scrollbar gutter: a fixed `gutter`-wide strip along
+/// the scrolling axis's trailing edge ([`scroll_gutter`]). Reserved
+/// whether or not [`quadraui::ScrollView::scrollbar`] actually returns
+/// `Some`, so the viewport a frame paints into never changes shape
+/// between a frame with nothing to scroll and one with something to —
+/// [`ScrollView::scrollbar`] itself still returns `None` for the former,
+/// so nothing paints into the reserved strip either way.
 pub(crate) fn scroll_viewport_and_track(
     inner: Rect,
     axis: ScrollAxis,
-    line_height: f32,
+    gutter: f32,
 ) -> (Rect, Rect) {
     match axis {
         ScrollAxis::Vertical => {
-            let track_width = line_height.max(0.0).min(inner.width);
+            let track_width = gutter.max(0.0).min(inner.width);
             let track = Rect::new(
                 inner.x + inner.width - track_width,
                 inner.y,
@@ -749,7 +767,7 @@ pub(crate) fn scroll_viewport_and_track(
             (viewport, track)
         }
         ScrollAxis::Horizontal => {
-            let track_height = line_height.max(0.0).min(inner.height);
+            let track_height = gutter.max(0.0).min(inner.height);
             let track = Rect::new(
                 inner.x,
                 inner.y + inner.height - track_height,
@@ -3006,6 +3024,7 @@ mod tests {
                 offset: Some(self.offset),
                 content: Box::new(button_column(self.button_count)),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             let mut hits = Vec::new();
             paint_layout(backend, area, &node, &mut hits);
@@ -3158,6 +3177,7 @@ mod tests {
                 offset: Some(self.offset),
                 content: Box::new(text_display_column(self.child_count)),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             let mut hits = Vec::new();
             paint_layout(backend, area, &node, &mut hits);
@@ -3237,6 +3257,7 @@ mod tests {
                     },
                 })),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             let mut hits = Vec::new();
             paint_layout(backend, area, &node, &mut hits);
@@ -3292,6 +3313,7 @@ mod tests {
                     },
                 })),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             let mut hits = Vec::new();
             paint_layout(backend, area, &node, &mut hits);
@@ -3347,6 +3369,7 @@ mod tests {
                     },
                 })),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             let mut hits = Vec::new();
             paint_layout(backend, area, &node, &mut hits);
@@ -3415,6 +3438,7 @@ mod tests {
                     },
                 })),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             let mut hits = Vec::new();
             paint_layout(backend, area, &node, &mut hits);

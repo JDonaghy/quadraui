@@ -69,6 +69,8 @@ pub enum PaintedHit {
     /// [`ScrollChildHit`] per direct `Leaf` child of matching-axis
     /// `Column`/`Row` content, for scrolling a newly focused child into
     /// view; it is empty for `Atomic` content or non-`Leaf` children.
+    /// `tab_stop` is [`crate::layout::LayoutScroll::is_tab_stop`]: the pane
+    /// itself is one focus stop (`show_scrollbar: true`).
     Scroll {
         id: WidgetId,
         viewport: Rect,
@@ -77,6 +79,7 @@ pub enum PaintedHit {
         offset: f32,
         scrollbar: Option<Scrollbar>,
         children: Vec<ScrollChildHit>,
+        tab_stop: bool,
     },
     /// A clickable Row/Column's inset `area` (see
     /// [`crate::layout::LayoutContainer::id`]) in the ABSOLUTE frame.
@@ -471,6 +474,7 @@ mod tests {
             offset: 0.0,
             scrollbar: None,
             children: Vec::new(),
+            tab_stop: false,
         };
         let mut hits = vec![button, scroll];
         let hits_before = hits.len();
@@ -529,6 +533,7 @@ mod tests {
             offset: 0.0,
             scrollbar,
             children: Vec::new(),
+            tab_stop: false,
         }];
         clip_hits_to_viewport(&mut hits, 0, viewport);
 

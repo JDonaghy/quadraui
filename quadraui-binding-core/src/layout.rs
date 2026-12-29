@@ -344,6 +344,28 @@ pub struct LayoutScroll {
     /// — this node's own `padding`/`margin` (no `gap`: there's only one
     /// content subtree).
     pub spacing: Spacing,
+    /// The wire's `"show_scrollbar"`, for either axis. `None` (omitted)
+    /// reserves the scrollbar gutter and paints the bar whenever the
+    /// content overflows, without making the pane a focus stop.
+    /// `Some(true)` does the same and also makes the pane itself one Tab
+    /// stop, which the arrow keys along `axis`, PageUp/PageDown and
+    /// Home/End then scroll, as [`quadraui::TextDisplay::show_scrollbar`]
+    /// does for a text pane. `Some(false)` reserves no gutter and paints
+    /// no bar: the viewport takes the whole inset area.
+    pub show_scrollbar: Option<bool>,
+}
+
+impl LayoutScroll {
+    /// Whether this scroll reserves a scrollbar gutter and paints its bar
+    /// (everything but an explicit `show_scrollbar: false`).
+    pub fn reserves_scrollbar(&self) -> bool {
+        self.show_scrollbar != Some(false)
+    }
+
+    /// Whether the pane itself is a Tab stop (`show_scrollbar: true`).
+    pub fn is_tab_stop(&self) -> bool {
+        self.show_scrollbar == Some(true)
+    }
 }
 
 /// A [`LayoutNode::SplitTree`]'s decoded shape: the `quadraui::SplitTree`

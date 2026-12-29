@@ -875,6 +875,7 @@ def test_scroll_node_helper_builds_the_expected_wire_shape_and_omits_defaults():
         id="scroll:pinned",
         axis="horizontal",
         offset=4.0,
+        show_scrollbar=True,
         padding=2,
         margin=1.0,
     )
@@ -885,8 +886,91 @@ def test_scroll_node_helper_builds_the_expected_wire_shape_and_omits_defaults():
             "id": "scroll:pinned",
             "axis": "horizontal",
             "offset": 4.0,
+            "show_scrollbar": True,
             "content": {"ignored": True},
         },
         "padding": 2,
         "margin": 1.0,
     }
+
+
+def _fixed_columns(count):
+    # Miller-columns-style content: `count` fixed-width text columns in a
+    # row, wider together than a 40-cell viewport.
+    return [
+        {
+            "id": f"col:{i}",
+            "text_display": {"id": f"col:{i}", "lines": [{"spans": [{"text": f"Column{i}"}]}]},
+            "size": {"Fixed": 120},
+        }
+        for i in range(6)
+    ]
+
+
+def _horizontal_scroll_app(show_scrollbar):
+    app = QuiApp(40, 10)
+
+    def render():
+        payload = {"id": "scroll:cols", "axis": "horizontal", "content": {"row": _fixed_columns(6)}}
+        if show_scrollbar is not None:
+            payload["show_scrollbar"] = show_scrollbar
+        return {"column": [{"id": "btn:first", "button": {"id": "btn:first", "label": "First"}},
+                           {"scroll": payload}]}
+
+    app.set_render(render)
+    return app
+
+
+_BAR_GLYPHS = set("▄▁▀█▌▐─━")
+
+
+def _bottom_row(app):
+    return app.screen().splitlines()[9]
+
+
+def _press(app, named):
+    app.push_event({"KeyPressed": {"key": {"Named": named}, "modifiers": {}, "repeat": False}})
+    app.run(1)
+
+
+def test_horizontal_scroll_with_show_scrollbar_paints_a_bar_along_its_bottom_edge():
+    app = _horizontal_scroll_app(True)
+    assert set(_bottom_row(app).strip()) <= _BAR_GLYPHS
+    assert _bottom_row(app).strip(), "an overflowing horizontal scroll paints its bar"
+
+
+def test_show_scrollbar_false_paints_no_bar_and_gives_the_gutter_to_the_content():
+    app = _horizontal_scroll_app(False)
+    assert not (set(_bottom_row(app)) & _BAR_GLYPHS), "show_scrollbar=False paints no bar"
+
+
+def test_show_scrollbar_true_makes_the_scroll_pane_a_tab_stop_the_arrow_keys_scroll():
+    app = _horizontal_scroll_app(True)
+    app.screen()
+    received = []
+    app.set_handler(lambda event: received.append(event))
+
+    # First Tab focuses the button, the second the scroll pane itself.
+    _press(app, "Tab")
+    _press(app, "Tab")
+    assert {"FocusChanged": "scroll:cols"} in received, received
+
+    received.clear()
+    _press(app, "End")
+    assert any("ScrollOffsetChanged" in e and e["ScrollOffsetChanged"]["widget"] == "scroll:cols" for e in received), received
+    assert app.screen_contains("Column5")
+    assert not app.screen_contains("Column0")
+
+    received.clear()
+    _press(app, "Left")
+    assert any("ScrollOffsetChanged" in e for e in received), "Left scrolls a focused horizontal pane"
+
+
+def test_scroll_without_show_scrollbar_is_not_a_tab_stop():
+    app = _horizontal_scroll_app(None)
+    app.screen()
+    received = []
+    app.set_handler(lambda event: received.append(event))
+    _press(app, "Tab")
+    _press(app, "Tab")
+    assert {"FocusChanged": "scroll:cols"} not in received, received

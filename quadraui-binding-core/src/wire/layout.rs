@@ -846,7 +846,9 @@ fn layout_grid_from_value(
     })
 }
 
-/// Decodes a `"scroll"` node: `{"id", "axis", "offset", "content"}`.
+/// Decodes a `"scroll"` node: `{"id", "axis", "offset", "show_scrollbar",
+/// "content"}`. `"show_scrollbar"` is an optional bool (see
+/// [`LayoutScroll::show_scrollbar`] for what omitting it means).
 /// `"axis"` is optional (defaulting to `"vertical"`); `"offset"` is
 /// optional and, when present, pins the controlled scroll position (see
 /// [`LayoutScroll::offset`]'s own doc for the controlled/uncontrolled
@@ -875,10 +877,11 @@ fn layout_scroll_from_value(
         &context,
         "scroll",
         value,
-        &["id", "axis", "offset", "content"],
+        &["id", "axis", "offset", "show_scrollbar", "content"],
     )?;
     let axis = scroll_axis_from_value(&context, value)?;
     let offset = opt_f32(value, "offset", &context)?;
+    let show_scrollbar = opt_bool(value, "show_scrollbar", &context)?;
     let content_value = required_dict(value, "content", &context)?;
     let content = layout_node_from_value(
         &format!("{context} › content"),
@@ -892,6 +895,7 @@ fn layout_scroll_from_value(
         offset,
         content: Box::new(content),
         spacing,
+        show_scrollbar,
     })
 }
 
@@ -1572,6 +1576,8 @@ pub mod schema {
         pub axis: Option<ScrollAxisValue>,
         #[serde(default)]
         pub offset: Option<f32>,
+        #[serde(default)]
+        pub show_scrollbar: Option<bool>,
         pub content: Box<LayoutNode>,
     }
 

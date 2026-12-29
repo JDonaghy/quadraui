@@ -308,10 +308,17 @@ fn tab_stops_from_hits(hits: &[PaintedHit]) -> Vec<(WidgetId, Rect)> {
     hits.iter()
         .filter_map(|hit| match hit {
             PaintedHit::Split { .. } | PaintedHit::SplitTree { .. } => None,
-            // A `Scroll` is chrome around its own content, like
-            // `Split` above -- its content's own
-            // leaves are the tab stops, reached via their own
-            // `PaintedHit` arms once scrolled into view.
+            // A `Scroll` is chrome around its own content, like `Split`
+            // above -- its content's own leaves are the tab stops,
+            // reached via their own `PaintedHit` arms once scrolled into
+            // view -- unless `show_scrollbar: true` makes the pane itself
+            // a stop, ahead of its content's.
+            PaintedHit::Scroll {
+                id,
+                viewport,
+                tab_stop: true,
+                ..
+            } => Some((*id, *viewport)),
             PaintedHit::Scroll { .. } => None,
             // A clickable container is pointer-only, never a focus stop.
             PaintedHit::Container { .. } => None,
@@ -327,6 +334,15 @@ fn tab_stops_from_hits(hits: &[PaintedHit]) -> Vec<(WidgetId, Rect)> {
             },
         })
         .collect()
+}
+
+/// Whether `id` is a `Scroll` pane in `hits` that is itself a tab stop
+/// (`show_scrollbar: true`), so a key reaching the engine while it holds
+/// focus scrolls it directly.
+fn is_focused_scroll_pane(hits: &[PaintedHit], id: WidgetId) -> bool {
+    hits.iter().any(
+        |hit| matches!(hit, PaintedHit::Scroll { id: hit_id, tab_stop: true, .. } if *hit_id == id),
+    )
 }
 
 /// Whether `id` is a generic leaf in `hits` that keeps a plain Tab/
@@ -3939,9 +3955,11 @@ impl InteractionEngine {
         // focused leaf is a direct child of, through that `Scroll`'s own
         // `ScrollView::handle_key` — the keyboard counterpart of the wheel
         // handling below — and returns straight away with a
-        // `ScrollOffsetChanged`. With no enclosing `Scroll`, or one whose
-        // content already fits or is already at that bound, the key falls
-        // through unchanged.
+        // `ScrollOffsetChanged`. A focused `Scroll` pane itself (a
+        // `show_scrollbar: true` tab stop) takes the arrow keys along its
+        // axis too. With no such `Scroll`, or one whose content already
+        // fits or is already at that bound, the key falls through
+        // unchanged.
         if let UiEvent::KeyPressed { key, modifiers, .. } = &event {
             let paging = matches!(
                 key,
@@ -3950,25 +3968,25 @@ impl InteractionEngine {
                     | Key::Named(NamedKey::Home)
                     | Key::Named(NamedKey::End)
             );
-            if let Some(focused) = backend
-                .focus_tree()
-                .focused_id()
-                .copied()
-                .filter(|_| paging)
-            {
-                let scrolled = enclosing_scroll_child(&self.hit_map.borrow(), focused).and_then(
-                    |(scroll_id, ..)| {
-                        let mut view = scroll_view_at(&self.hit_map.borrow(), scroll_id)?;
-                        view.focused = true;
-                        let step = match view.axis {
-                            ScrollAxis::Vertical => backend.line_height(),
-                            ScrollAxis::Horizontal => backend.char_width(),
-                        };
-                        let ScrollViewEvent::Scrolled { offset: new_offset } =
-                            view.handle_key(key, modifiers, step)?;
-                        Some((scroll_id, new_offset))
-                    },
-                );
+            let focused = backend.focus_tree().focused_id().copied();
+            let focused_scroll =
+                focused.filter(|id| is_focused_scroll_pane(&self.hit_map.borrow(), *id));
+            if let Some(focused) = focused.filter(|_| paging || focused_scroll.is_some()) {
+                let scroll_id = focused_scroll.or_else(|| {
+                    enclosing_scroll_child(&self.hit_map.borrow(), focused)
+                        .map(|(scroll_id, ..)| scroll_id)
+                });
+                let scrolled = scroll_id.and_then(|scroll_id| {
+                    let mut view = scroll_view_at(&self.hit_map.borrow(), scroll_id)?;
+                    view.focused = true;
+                    let step = match view.axis {
+                        ScrollAxis::Vertical => backend.line_height(),
+                        ScrollAxis::Horizontal => backend.char_width(),
+                    };
+                    let ScrollViewEvent::Scrolled { offset: new_offset } =
+                        view.handle_key(key, modifiers, step)?;
+                    Some((scroll_id, new_offset))
+                });
                 if let Some((scroll_id, new_offset)) = scrolled {
                     apply_scroll_offset(&self.widget_state, scroll_id, new_offset);
                     event = UiEvent::ScrollOffsetChanged {
@@ -13162,6 +13180,7 @@ mod tests {
                 offset: self.offset,
                 content: Box::new(content),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             resolve_layout_node(&self.engine, backend, area, &mut node);
             let mut hits = Vec::new();
@@ -13291,6 +13310,7 @@ mod tests {
                 offset: None,
                 content: Box::new((self.content_builder)()),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             resolve_layout_node(&self.engine, backend, area, &mut node);
             let mut hits = Vec::new();

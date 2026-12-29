@@ -1145,6 +1145,7 @@ export interface LayoutScrollPayload {
   content: LayoutNode;
   id: string;
   offset?: number | null;
+  show_scrollbar?: boolean | null;
 }
 
 /** The sibling keys every node dict may carry. */
