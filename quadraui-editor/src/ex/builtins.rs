@@ -1,6 +1,8 @@
 //! The built-in verbs beyond `:s` (which lives in [`super::substitute`]):
-//! `:g`/`:v`, `:noh`, `:set`, `:d`, `:m`, `:t`/`:co`, `:norm`, and
-//! `:earlier`/`:later`.
+//! `:g`/`:v`, `:noh`, `:set`, `:d`, `:m`, `:t`/`:co`, `:norm`, `:j`/`:join`,
+//! `:>`/`:<`, `:sort`, and `:earlier`/`:later`.
+
+use std::cmp::Ordering;
 
 use quadraui_text::{Edit, Effect, Pos, Range, Selections, TextBuffer};
 use quadraui_vim::vim_regex::{self, Compiled};
@@ -584,6 +586,105 @@ pub fn normal(
     Ok(effects)
 }
 
+/// `:[range]j[oin][!] [count]` — joins every line in `range` into one,
+/// replayed through a throwaway [`VimEngine`]'s own `J`/`gJ` (`!` picks
+/// `gJ`, vim's own no-space join) rather than a copy of their join-spacing
+/// rules (`:h J`'s blank-line/`)`/sentence-end cases, `'joinspaces'`).
+///
+/// With no trailing `count` in `args`, the join starts at `range`'s first
+/// line and covers every line in it (a minimum of two — the default
+/// `range` with no range at all, `(current_line, current_line)`, is
+/// exactly one line, so this is also where `:join`'s own "join the
+/// current and next line" default comes from). A trailing `count`
+/// overrides that span: it starts at `range`'s *last* line instead and
+/// covers `count` lines total (`:h :join`) — the same "trailing count
+/// anchors the other end" convention Normal mode `J`'s own count uses,
+/// just anchored at the range's last line rather than the cursor.
+pub fn join(
+    range: &LineRange,
+    args: &str,
+    bang: bool,
+    state: &mut ExState,
+    doc: &mut Document,
+) -> Result<Vec<Effect>, String> {
+    let (start, end) =
+        range::resolve_range(range, (state.current_line, state.current_line), state, doc)?;
+    let trimmed = args.trim();
+    let (join_line, total) = if trimmed.is_empty() {
+        (start, (end - start + 1).max(2))
+    } else {
+        let count: usize = trimmed
+            .parse()
+            .map_err(|_| format!("E474: Invalid argument: {trimmed}"))?;
+        (end, count.max(2))
+    };
+    if join_line + 1 >= doc.line_count() {
+        return Ok(Vec::new());
+    }
+
+    let keys_text = format!("{total}{}", if bang { "gJ" } else { "J" });
+    let keys = parse_key_sequence(&keys_text);
+    let mut engine = VimEngine::new();
+    engine.set_selections(Selections::cursor(Pos::new(join_line, 0)));
+
+    let mut effects = Vec::new();
+    doc.begin_undo_group();
+    for (key, mods) in &keys {
+        for effect in engine.handle_key_mod(doc, &state.ctx, key.clone(), *mods) {
+            match effect {
+                Effect::UndoGroupBegin | Effect::UndoGroupEnd => {}
+                other => effects.push(other),
+            }
+        }
+    }
+    doc.end_undo_group();
+    state.current_line = engine
+        .selections()
+        .primary()
+        .head
+        .line
+        .min(doc.line_count().saturating_sub(1));
+    Ok(effects)
+}
+
+/// `:>`/`:<[levels]][range] [count]` — shifts every line in `range` by one
+/// `'shiftwidth'` per repeated `>`/`<` character the command was written
+/// with (`levels` — `:>>>` is three), right when `right`, left otherwise.
+///
+/// With no trailing `count` in `args`, the shifted span is exactly
+/// `range`. A trailing `count` overrides it: the span starts at `range`'s
+/// first line and covers `count` lines total (`:h :>`), independent of
+/// `range`'s own end. Unlike Normal mode `>>`'s own cursor rule (always
+/// the shifted span's *first* line — [`quadraui_vim::shift_lines_buffer`]
+/// has no cursor opinion of its own to inherit that from), the ex command
+/// leaves the cursor on the shifted span's *last* line.
+pub fn shift(
+    range: &LineRange,
+    args: &str,
+    right: bool,
+    levels: usize,
+    state: &mut ExState,
+    doc: &mut Document,
+) -> Result<Vec<Effect>, String> {
+    let (start, mut end) =
+        range::resolve_range(range, (state.current_line, state.current_line), state, doc)?;
+    let trimmed = args.trim();
+    if !trimmed.is_empty() {
+        let count: usize = trimmed
+            .parse()
+            .map_err(|_| format!("E474: Invalid argument: {trimmed}"))?;
+        if count == 0 {
+            return Err(format!("E474: Invalid argument: {trimmed}"));
+        }
+        end = start + count - 1;
+    }
+    end = end.min(doc.line_count().saturating_sub(1));
+
+    quadraui_vim::shift_lines_buffer(doc, &state.ctx, start, end, right, levels);
+    state.current_line = end.min(doc.line_count().saturating_sub(1));
+    Ok(Vec::new())
+}
+
 /// Parses a `:m`/`:t` destination address — the same address grammar as a
 /// range endpoint, except `0` names the line *before* the first (there's
 /// no such line to resolve through [`range::resolve_address`], which
@@ -605,22 +706,65 @@ fn parse_destination(args: &str, state: &ExState, doc: &Document) -> Result<i64,
 
 /// The range spanning whole lines `start..=end`, extended to swallow
 /// whichever adjacent newline keeps it from leaving a phantom empty line
-/// behind: the one that follows the block, normally — or, when `end` is
+/// behind — the one that follows the block, normally — or, when `end` is
 /// the buffer's last line (so there's no following newline to remove) and
-/// `start > 0`, the one that precedes it instead. Deleting the whole
-/// buffer (`start == 0` and `end` the last line) has no newline to take
-/// either way; `Document` always keeps at least one empty line.
-fn whole_lines_range(doc: &Document, start: usize, end: usize) -> Range {
+/// `start > 0`, the one that precedes it instead — plus the prefix/suffix
+/// a replacement insert at that same range's start needs to put back
+/// whichever one of those this took (`""`/`"\n"` either way around, never
+/// both): [`whole_lines_range`]'s delete-only callers (`delete`, and the
+/// delete half of `move_lines`/`copy`'s own relocation) just discard
+/// them, [`replace_whole_lines`] does not. Deleting the whole buffer
+/// (`start == 0` and `end` the last line) has no newline to take either
+/// way; `Document` always keeps at least one empty line.
+fn whole_lines_edit(
+    doc: &Document,
+    start: usize,
+    end: usize,
+) -> (Range, &'static str, &'static str) {
     if end + 1 < doc.line_count() {
-        Range::new(Pos::new(start, 0), Pos::new(end + 1, 0))
+        (
+            Range::new(Pos::new(start, 0), Pos::new(end + 1, 0)),
+            "",
+            "\n",
+        )
     } else if start > 0 {
-        Range::new(
-            Pos::new(start - 1, doc.line_len(start - 1)),
-            Pos::new(end, doc.line_len(end)),
+        (
+            Range::new(
+                Pos::new(start - 1, doc.line_len(start - 1)),
+                Pos::new(end, doc.line_len(end)),
+            ),
+            "\n",
+            "",
         )
     } else {
-        Range::new(Pos::new(start, 0), Pos::new(end, doc.line_len(end)))
+        (
+            Range::new(Pos::new(start, 0), Pos::new(end, doc.line_len(end))),
+            "",
+            "",
+        )
     }
+}
+
+/// The range spanning whole lines `start..=end` — see [`whole_lines_edit`]
+/// for which adjacent newline it swallows and why.
+fn whole_lines_range(doc: &Document, start: usize, end: usize) -> Range {
+    whole_lines_edit(doc, start, end).0
+}
+
+/// Replaces whole lines `start..=end` with `text` (`\n`-joined lines, no
+/// trailing `\n`) in place — [`sort`]'s own edit.
+fn replace_whole_lines(
+    doc: &mut Document,
+    start: usize,
+    end: usize,
+    text: &str,
+) -> Result<(), String> {
+    let (range, prefix, suffix) = whole_lines_edit(doc, start, end);
+    let pos = range.start;
+    doc.apply(Edit::delete(range)).map_err(|e| e.to_string())?;
+    doc.apply(Edit::insert(pos, format!("{prefix}{text}{suffix}")))
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// The text of lines `start..=end`, joined with `\n`, no trailing `\n`.
@@ -652,6 +796,176 @@ fn insert_lines_after(doc: &mut Document, dest: i64, text: &str) -> Result<(), S
         .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// `:[range]sort[!] [i][u][r][n] [/{pattern}/]` — sorts `range` (the whole
+/// file when no range is given, `:h :sort`) by comparing each line's *sort
+/// key*: the matched text itself when a `/pattern/` is given with the `r`
+/// flag, the text following the match when a `/pattern/` is given without
+/// it, or the whole line when no `/pattern/` is given at all. `i` compares
+/// that key case-insensitively; `n` compares the first decimal number
+/// found in it instead of the key's text, with every key that has none
+/// sorting before every key that does (and keeping its own original
+/// relative order there, same as any other tie — [`Vec::sort_by`] is
+/// stable). `u` then collapses each run of keys that compare equal down to
+/// its first line. `!` reverses the comparison itself rather than the
+/// final order, so a tie's relative order survives `!` exactly as it
+/// survives the unreversed sort.
+pub fn sort(
+    range: &LineRange,
+    args: &str,
+    bang: bool,
+    state: &mut ExState,
+    doc: &mut Document,
+) -> Result<Vec<Effect>, String> {
+    let opts = parse_sort_args(args)?;
+    let pattern = match &opts.pattern {
+        Some(pat) => Some(vim_regex::compile_with_keyword_class(
+            pat,
+            false,
+            false,
+            false,
+            "",
+            None,
+            ("0-9A-Za-z_", "A-Za-z_"),
+            true,
+        )?),
+        None => None,
+    };
+
+    let whole_file = (0, doc.line_count().saturating_sub(1));
+    let (start, end) = range::resolve_range(range, whole_file, state, doc)?;
+
+    let mut lines: Vec<String> = (start..=end)
+        .map(|line| doc.line(line).map(|c| c.into_owned()).unwrap_or_default())
+        .collect();
+
+    lines.sort_by(|a, b| {
+        let ord = compare_sort_keys(a, b, &opts, pattern.as_ref());
+        if bang {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+    if opts.unique {
+        lines.dedup_by(|a, b| compare_sort_keys(a, b, &opts, pattern.as_ref()) == Ordering::Equal);
+    }
+
+    let new_text = lines.join("\n");
+    replace_whole_lines(doc, start, end, &new_text)?;
+    state.current_line = start.min(doc.line_count().saturating_sub(1));
+    Ok(Vec::new())
+}
+
+#[derive(Default)]
+struct SortOptions {
+    ignore_case: bool,
+    unique: bool,
+    use_match: bool,
+    numeric: bool,
+    pattern: Option<String>,
+}
+
+/// Parses `:sort`'s own argument grammar: any mix of single-letter flags
+/// (`i`/`u`/`r`/`n`, combined in one token or spread across several) and
+/// one `/{pattern}/`-shaped delimited pattern, in either order and
+/// separated by whitespace outside the pattern's own delimiters — the same
+/// delimiter scheme [`split_delimited`] already gives `:s`/`:g`.
+fn parse_sort_args(args: &str) -> Result<SortOptions, String> {
+    let mut opts = SortOptions::default();
+    let mut rest = args.to_string();
+    loop {
+        let trimmed = rest.trim_start().to_string();
+        let Some(c) = trimmed.chars().next() else {
+            break;
+        };
+        if c.is_alphanumeric() {
+            let end = trimmed
+                .find(|ch: char| !ch.is_alphanumeric())
+                .unwrap_or(trimmed.len());
+            let token = &trimmed[..end];
+            for flag in token.chars() {
+                match flag {
+                    'i' => opts.ignore_case = true,
+                    'u' => opts.unique = true,
+                    'r' => opts.use_match = true,
+                    'n' => opts.numeric = true,
+                    other => return Err(format!("E474: Invalid argument: {other}")),
+                }
+            }
+            rest = trimmed[end..].to_string();
+        } else {
+            let delim = c;
+            let body = &trimmed[delim.len_utf8()..];
+            let parts = split_delimited(body, delim, 2);
+            opts.pattern = Some(parts.first().cloned().unwrap_or_default());
+            rest = parts.get(1).cloned().unwrap_or_default();
+        }
+    }
+    Ok(opts)
+}
+
+/// The sort key `:sort` compares `line` by — see [`sort`]'s own doc for
+/// how `opts.pattern`/`opts.use_match` pick it.
+fn sort_key(line: &str, opts: &SortOptions, pattern: Option<&Compiled>) -> String {
+    match pattern {
+        None => line.to_string(),
+        Some(compiled) => match compiled.captures(line) {
+            Some(caps) => {
+                let (s, e) = compiled.span(&caps);
+                if opts.use_match {
+                    line[s..e].to_string()
+                } else {
+                    line[e..].to_string()
+                }
+            }
+            None => String::new(),
+        },
+    }
+}
+
+/// The first decimal number (with an immediately preceding `-` counted as
+/// part of it) found anywhere in `s`, or `None` when it has none —
+/// `opts.numeric`'s own comparison key.
+fn first_number(s: &str) -> Option<i64> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = if i > 0 && chars[i - 1] == '-' {
+                i - 1
+            } else {
+                i
+            };
+            let mut end = i;
+            while end < chars.len() && chars[end].is_ascii_digit() {
+                end += 1;
+            }
+            let text: String = chars[start..end].iter().collect();
+            return text.parse().ok();
+        }
+        i += 1;
+    }
+    None
+}
+
+fn compare_sort_keys(a: &str, b: &str, opts: &SortOptions, pattern: Option<&Compiled>) -> Ordering {
+    let ka = sort_key(a, opts, pattern);
+    let kb = sort_key(b, opts, pattern);
+    if opts.numeric {
+        return match (first_number(&ka), first_number(&kb)) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(x), Some(y)) => x.cmp(&y),
+        };
+    }
+    if opts.ignore_case {
+        ka.to_lowercase().cmp(&kb.to_lowercase())
+    } else {
+        ka.cmp(&kb)
+    }
 }
 
 #[cfg(test)]
@@ -894,5 +1208,131 @@ mod tests {
         let mut st = state();
         normal(&LineRange::Default, " ihi<Esc>", false, &mut st, &mut doc).unwrap();
         assert_eq!(doc.text(), "hi");
+    }
+
+    #[test]
+    fn join_with_no_range_joins_the_current_and_next_line() {
+        let mut doc = Document::from_text("a\nb\nc", UndoKind::Linear);
+        let mut st = state();
+        join(&LineRange::Default, "", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a b\nc");
+        assert_eq!(st.current_line, 0);
+    }
+
+    #[test]
+    fn join_with_a_count_anchors_at_the_ranges_last_line() {
+        // `:2j 3` — matches the corpus's own "ex:j with range and count".
+        let mut doc = Document::from_text("a\nb\nc\nd\ne", UndoKind::Linear);
+        let mut st = state();
+        let (range, rest) = range::parse_range("2j 3");
+        join(&range, &rest[1..], false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a\nb c d\ne");
+        assert_eq!(st.current_line, 1);
+    }
+
+    #[test]
+    fn join_bang_inserts_no_space() {
+        let mut doc = Document::from_text("a\n  b", UndoKind::Linear);
+        let mut st = state();
+        join(&LineRange::Default, "", true, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a  b");
+    }
+
+    #[test]
+    fn shift_right_indents_every_line_in_the_range() {
+        let mut doc = Document::from_text("a\nb\nc", UndoKind::Linear);
+        let mut ctx = HostContext::default();
+        ctx.shiftwidth = 4;
+        ctx.expandtab = true;
+        let mut st = ExState { ctx, ..state() };
+        let (range, rest) = range::parse_range("2,3>");
+        shift(&range, &rest[1..], true, 1, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a\n    b\n    c");
+        // Unlike Normal mode's own `>>` (first line), the ex command lands
+        // on the shifted range's *last* line.
+        assert_eq!(st.current_line, 2);
+    }
+
+    #[test]
+    fn shift_doubled_characters_multiply_the_shiftwidth() {
+        let mut doc = Document::from_text("a", UndoKind::Linear);
+        let mut ctx = HostContext::default();
+        ctx.shiftwidth = 4;
+        ctx.expandtab = true;
+        let mut st = ExState { ctx, ..state() };
+        shift(&LineRange::Default, "", true, 3, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "            a");
+    }
+
+    #[test]
+    fn shift_with_a_count_extends_from_the_ranges_first_line() {
+        let mut doc = Document::from_text("a\nb\nc\nd", UndoKind::Linear);
+        let mut ctx = HostContext::default();
+        ctx.shiftwidth = 4;
+        ctx.expandtab = true;
+        let mut st = ExState { ctx, ..state() };
+        let (range, rest) = range::parse_range("2> 2");
+        shift(&range, &rest[1..], true, 1, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a\n    b\n    c\nd");
+        assert_eq!(st.current_line, 2);
+    }
+
+    #[test]
+    fn sort_orders_the_whole_file_by_default() {
+        let mut doc = Document::from_text("c\na\nb", UndoKind::Linear);
+        let mut st = state();
+        sort(&LineRange::Default, "", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a\nb\nc");
+        assert_eq!(st.current_line, 0);
+    }
+
+    #[test]
+    fn sort_bang_reverses_the_comparison() {
+        let mut doc = Document::from_text("c\na\nb", UndoKind::Linear);
+        let mut st = state();
+        sort(&LineRange::Default, "", true, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "c\nb\na");
+    }
+
+    #[test]
+    fn sort_u_drops_duplicate_lines() {
+        let mut doc = Document::from_text("b\na\nb", UndoKind::Linear);
+        let mut st = state();
+        sort(&LineRange::Default, "u", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a\nb");
+    }
+
+    #[test]
+    fn sort_n_compares_the_first_number_non_numbers_first() {
+        let mut doc = Document::from_text("b\n2\na\n1", UndoKind::Linear);
+        let mut st = state();
+        sort(&LineRange::Default, "n", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "b\na\n1\n2");
+    }
+
+    #[test]
+    fn sort_pattern_with_r_sorts_on_the_match_itself() {
+        let mut doc = Document::from_text("b 2\na 1", UndoKind::Linear);
+        let mut st = state();
+        sort(&LineRange::Default, "/\\d/ r", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a 1\nb 2");
+    }
+
+    #[test]
+    fn sort_on_a_range_leaves_the_rest_of_the_file_untouched() {
+        let mut doc = Document::from_text("c\nb\na", UndoKind::Linear);
+        let mut st = state();
+        let (range, rest) = range::parse_range("2,3sort");
+        sort(&range, &rest[4..], false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "c\na\nb");
+        assert_eq!(st.current_line, 1);
+    }
+
+    #[test]
+    fn sort_rejects_an_unknown_flag() {
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut st = state();
+        let err = sort(&LineRange::Default, "z", false, &mut st, &mut doc).unwrap_err();
+        assert!(err.contains("E474"));
     }
 }

@@ -115,3 +115,4 @@ pub use engine::FoldQuery;
 pub use engine::{
     default_autoindent, default_display_width, HostContext, HostHooks, Mode, VimEngine, VisualKind,
 };
+pub use operator_shift_join::shift_lines_buffer;

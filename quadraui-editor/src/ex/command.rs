@@ -49,8 +49,48 @@ pub(super) fn execute_inner(
     if rest.is_empty() {
         return goto_range(&range, doc, state);
     }
+    if let Some(result) = try_shift(rest, &range, doc, state) {
+        return result;
+    }
     let (name, bang, args) = split_command(rest);
     dispatch(name, bang, args, &range, doc, state)
+}
+
+/// `:>`/`:<` — not a named command at all (`:h :>`'s own syntax is the
+/// shift character itself, optionally repeated for extra `'shiftwidth'`s:
+/// `:>>>` is three), so it can't go through [`split_command`]'s
+/// leading-ASCII-letters name extraction the way every other built-in
+/// does. Checked here, before that extraction runs; `None` when `rest`
+/// doesn't start with `>`/`<` at all, so the caller falls through to the
+/// ordinary name-based dispatch. `cfg(test)`: `super::corpus` reads this
+/// same leading-run rule through [`is_shift_prefix`] to classify a
+/// segment without actually running it.
+fn try_shift(
+    rest: &str,
+    range: &LineRange,
+    doc: &mut Document,
+    state: &mut ExState,
+) -> Option<Result<Vec<Effect>, String>> {
+    let c = rest.chars().next()?;
+    if c != '>' && c != '<' {
+        return None;
+    }
+    let levels = rest.chars().take_while(|&ch| ch == c).count();
+    let args = &rest[levels..];
+    if !state.builtins.contains(BuiltinSet::SHIFT) {
+        let name = c.to_string().repeat(levels);
+        return Some(Ok(passthrough(&name, false, args)));
+    }
+    Some(builtins::shift(range, args, c == '>', levels, state, doc))
+}
+
+/// Does `rest` (a command line with its range already consumed) start with
+/// [`try_shift`]'s own `>`/`<` run — regardless of whether
+/// [`BuiltinSet::SHIFT`] is enabled? `cfg(test)`: `super::corpus`'s
+/// fixture filter is this function's only caller.
+#[cfg(test)]
+pub(super) fn is_shift_prefix(rest: &str) -> bool {
+    matches!(rest.chars().next(), Some('>') | Some('<'))
 }
 
 /// A bare range with no command (`:5`, `:.+3`, `:'<,'>`) moves the cursor
@@ -142,6 +182,10 @@ pub(super) enum Verb {
     Unmap,
     /// `:Keymaps`.
     Keymaps,
+    /// `:j`/`:join`.
+    Join,
+    /// `:sort`.
+    Sort,
 }
 
 impl Verb {
@@ -158,6 +202,8 @@ impl Verb {
             Verb::Normal => BuiltinSet::NORMAL,
             Verb::Earlier | Verb::Later => BuiltinSet::UNDO_NAV,
             Verb::Map | Verb::Unmap | Verb::Keymaps => BuiltinSet::MAP,
+            Verb::Join => BuiltinSet::JOIN,
+            Verb::Sort => BuiltinSet::SORT,
         }
     }
 }
@@ -193,6 +239,10 @@ pub(super) fn classify(name: &str) -> Option<Verb> {
         Some(Verb::Unmap)
     } else if name == "Keymaps" {
         Some(Verb::Keymaps)
+    } else if matches_abbrev(name, "join", 1) {
+        Some(Verb::Join)
+    } else if matches_abbrev(name, "sort", 3) {
+        Some(Verb::Sort)
     } else {
         None
     }
@@ -232,6 +282,8 @@ pub(super) fn dispatch(
             crate::keymap::mapping::KEYMAPS_EDIT_COMMAND.to_string(),
             Vec::new(),
         )]),
+        Some(Verb::Join) => builtins::join(range, args, bang, state, doc),
+        Some(Verb::Sort) => builtins::sort(range, args, bang, state, doc),
         None => Ok(passthrough(name, bang, args)),
     }
 }
@@ -311,5 +363,58 @@ mod tests {
         let mut state = ExState::new();
         let effects = execute_line("1,2m1", &mut doc, &mut state);
         assert!(matches!(effects.as_slice(), [Effect::Message(m)] if m.contains("E134")));
+    }
+
+    #[test]
+    fn a_leading_shift_character_is_not_an_alphabetic_command_name() {
+        let mut doc = Document::from_text("a", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line(">>", &mut doc, &mut state);
+        assert_eq!(doc.text(), "\t\ta"); // two levels at the default shiftwidth (8, noexpandtab).
+    }
+
+    #[test]
+    fn disabling_shift_falls_through_to_the_host_with_the_repeated_character_as_the_name() {
+        let mut doc = Document::from_text("a", UndoKind::Linear);
+        let mut state = ExState {
+            builtins: BuiltinSet::ALL.without(BuiltinSet::SHIFT),
+            ..ExState::new()
+        };
+        let effects = execute_line(">>", &mut doc, &mut state);
+        assert_eq!(doc.text(), "a", ">> should not have run");
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand(">>".to_string(), Vec::new())]
+        );
+    }
+
+    #[test]
+    fn disabling_join_falls_through_to_the_host() {
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut state = ExState {
+            builtins: BuiltinSet::ALL.without(BuiltinSet::JOIN),
+            ..ExState::new()
+        };
+        let effects = execute_line("join", &mut doc, &mut state);
+        assert_eq!(doc.text(), "a\nb", "join should not have run");
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand("join".to_string(), Vec::new())]
+        );
+    }
+
+    #[test]
+    fn disabling_sort_falls_through_to_the_host() {
+        let mut doc = Document::from_text("b\na", UndoKind::Linear);
+        let mut state = ExState {
+            builtins: BuiltinSet::ALL.without(BuiltinSet::SORT),
+            ..ExState::new()
+        };
+        let effects = execute_line("sort", &mut doc, &mut state);
+        assert_eq!(doc.text(), "b\na", "sort should not have run");
+        assert_eq!(
+            effects,
+            vec![Effect::HostCommand("sort".to_string(), Vec::new())]
+        );
     }
 }
