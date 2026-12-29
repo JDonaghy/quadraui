@@ -130,31 +130,29 @@ test("the Settings button opens the settings pane", () => {
   h.assertText("Row limit", "Auto-complete", "Connection string template");
 });
 
-// --- SQL editor: host-owned buffer (Editor leaves every key unconsumed) -----
+// --- SQL editor: a Document behind a CodeEditor ------------------------------
 
-test("typing while the editor is focused edits its own buffer", () => {
+test("typing while the editor is focused edits its document", () => {
   const db = app();
   const h = harness(db.app);
-  db.sqlLines = ["SELECT 1"];
-  db.cursorLine = 0;
-  db.cursorCol = 8;
+  db.doc.setText("SELECT 1");
   h.refresh();
   h.focus("db:editor");
+  h.press("End", { ctrl: true });
   h.type(";");
-  assert.equal(db.sqlLines[0], "SELECT 1;");
+  assert.equal(db.doc.getText(), "SELECT 1;");
   h.assertText("SELECT 1;");
 });
 
 test("Backspace while the editor is focused deletes the character before the cursor", () => {
   const db = app();
   const h = harness(db.app);
-  db.sqlLines = ["SELECT 1;"];
-  db.cursorLine = 0;
-  db.cursorCol = 9;
+  db.doc.setText("SELECT 1;");
   h.refresh();
   h.focus("db:editor");
+  h.press("End", { ctrl: true });
   h.press("Backspace");
-  assert.equal(db.sqlLines[0], "SELECT 1");
+  assert.equal(db.doc.getText(), "SELECT 1");
 });
 
 // A bare "q"/"Escape" is the App framework's own default quit key,
@@ -170,7 +168,7 @@ test("typing a letter that collides with the quit key doesn't quit while the edi
   const h = harness(db.app);
   h.focus("db:editor");
   h.type("q");
-  assert.ok(db.sqlLines[0].endsWith("q"), `expected the "q" to land in the buffer, got ${db.sqlLines[0]}`);
+  assert.ok(db.doc.getText().includes("q"), `expected the "q" to land in the buffer, got ${db.doc.getText()}`);
   assert.equal(db.app.step(), true, "the live session must not quit from a buffer-consumed keystroke");
 });
 
@@ -254,7 +252,7 @@ test("the status bar shows the active connection, table and row count", () => {
 
 // --- top menu bar (real MenuBar/Menu/MenuItem nodes) --------------------------
 
-test("the menu bar shows File/Edit/Query/Help, and Edit is disabled", () => {
+test("the menu bar shows File/Edit/Query/Help, and Edit lists its items", () => {
   const db = app();
   const h = harness(db.app);
   h.assertText("File", "Edit", "Query", "Help");
@@ -262,7 +260,30 @@ test("the menu bar shows File/Edit/Query/Help, and Edit is disabled", () => {
   h.press("F10");
   h.press("Right"); // bar focus starts on File -> step to Edit
   h.press("Enter");
-  h.assertNotText("Undo"); // a disabled menu's dropdown never opens
+  h.assertText("Undo", "Redo", "Cut", "Copy", "Paste", "Select All");
+});
+
+test("Edit > Select All then Cut empties the editor, and Undo restores it", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.doc.setText("SELECT 1;");
+  h.refresh();
+  db["_onMenuActivate"]("menu:edit:select-all");
+  db["_onMenuActivate"]("menu:edit:cut");
+  assert.equal(db.doc.getText(), "");
+  db["_onMenuActivate"]("menu:edit:undo");
+  assert.equal(db.doc.getText(), "SELECT 1;");
+});
+
+test("a multi-statement section collapses from its header", () => {
+  const db = new DbClientApp(100, 44);
+  const h = harness(db.app);
+  db["_openMultiQuery"]();
+  h.refresh();
+  h.assertText("Result Set 1", "Ada Lovelace", "Result Set 2");
+  h.clickText("Result Set 1");
+  assert.deepEqual(db.multiCollapsed, [true, false, false]);
+  h.assertNotText("Ada Lovelace");
 });
 
 test("File > Save Query activates the same action as the toolbar's Save button", () => {
@@ -580,7 +601,7 @@ test("the Back button leaves the terminal for the main view", () => {
   h.assertText("SELECT");
 });
 
-// --- multi-statement query tab: a real SplitTree of MultiSectionView panes --
+// --- multi-statement query tab: collapsible MultiSectionView sections --------
 
 test("Query > Multi-Statement Results shows all three independent result sets", () => {
   const db = new DbClientApp(100, 44);
@@ -898,10 +919,10 @@ test("the toolbar carries Save, Run, Auto-run, Format, New Conn and Export like 
 test("Format upper-cases SQL keywords, like the Rust port's format_sql", () => {
   const db = app();
   const h = harness(db.app);
-  db.sqlLines = ["select  *   from users limit 5;"];
+  db.doc.setText("select  *   from users limit 5;");
   h.refresh();
   toolbarButton(h, "Format").click();
-  assert.deepEqual(db.sqlLines, ["SELECT * FROM users LIMIT 5;"]);
+  assert.equal(db.doc.getText(), "SELECT * FROM users LIMIT 5;");
   h.assertText("formatted SQL");
 });
 
@@ -912,7 +933,8 @@ test("Auto-run toggles, and once on a keystroke in the editor re-runs the query"
   toolbarButton(h, "Auto-run").click();
   assert.equal(db.autoRun, true);
   db.message = "";
-  db["_editorInsert"]("x");
+  h.focus("db:editor");
+  h.type("x");
   assert.match(db.message, /ran query against users/);
 });
 
