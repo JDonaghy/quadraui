@@ -23,6 +23,7 @@ const N_ROWS: usize = 30;
 
 fn column(title: &str) -> Column {
     Column {
+        detail: None,
         title: title.to_string(),
         width: ColumnWidth::Flex(1.0),
         align: ColumnAlign::Left,
@@ -478,6 +479,7 @@ fn content_column_sizes_to_its_widest_cell_not_just_its_header() {
         id: WidgetId::new("table:content"),
         columns: vec![
             Column {
+                detail: None,
                 title: "ID".to_string(),
                 width: ColumnWidth::Content {
                     min: 0.0,
@@ -486,6 +488,7 @@ fn content_column_sizes_to_its_widest_cell_not_just_its_header() {
                 align: ColumnAlign::Left,
             },
             Column {
+                detail: None,
                 title: "Email".to_string(),
                 width: ColumnWidth::Content {
                     min: 0.0,

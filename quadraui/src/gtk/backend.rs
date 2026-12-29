@@ -5802,6 +5802,7 @@ mod tests {
                 selected_indices: Vec::new(),
                 id: WidgetId::new("test:data-table-glyphs"),
                 columns: vec![crate::Column {
+                    detail: None,
                     title: String::new(),
                     width: crate::ColumnWidth::Flex(1.0),
                     align: crate::ColumnAlign::Left,
@@ -5886,6 +5887,7 @@ mod tests {
                 selected_indices: Vec::new(),
                 id: WidgetId::new("test:data-table"),
                 columns: vec![crate::Column {
+                    detail: None,
                     title: "col".to_string(),
                     width: crate::ColumnWidth::Flex(1.0),
                     align: crate::ColumnAlign::Left,

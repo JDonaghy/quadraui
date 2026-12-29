@@ -23,6 +23,7 @@ fn row(cells: [&str; 3]) -> DataRow {
 
 fn col(title: &str, width: ColumnWidth, align: ColumnAlign) -> Column {
     Column {
+        detail: None,
         title: title.into(),
         width,
         align,

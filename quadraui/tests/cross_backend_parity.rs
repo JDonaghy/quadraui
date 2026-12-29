@@ -671,11 +671,13 @@ fn declared_width_in_chars<D: ColumnUnitProbe>(d: &D, width: ColumnWidth) -> f32
         id: WidgetId::new("table:column-unit-probe"),
         columns: vec![
             Column {
+                detail: None,
                 title: "Probe".to_string(),
                 width,
                 align: ColumnAlign::Left,
             },
             Column {
+                detail: None,
                 title: "Filler".to_string(),
                 width: ColumnWidth::Flex(1.0),
                 align: ColumnAlign::Left,

@@ -21,7 +21,7 @@
 
 use crate::event::Rect as QRect;
 use crate::primitives::board::{BoardLayout, BoardMeasure, BoardModel};
-use crate::primitives::data_table::{ColumnMeasure, DataTable, DataTableLayout};
+use crate::primitives::data_table::{Column, ColumnMeasure, DataTable, DataTableLayout};
 use crate::primitives::form::{
     FieldKind, FormField, FormFieldMeasure, FormItemMeasure, ValidationState,
 };
@@ -863,6 +863,18 @@ pub fn pixel_board_layout(model: &BoardModel, x: f32, y: f32, w: f32, h: f32) ->
 
 // ── DataTable ────────────────────────────────────────────────────────
 
+/// A header cell's own measured width through `measure`: `title`, plus a
+/// space and `detail` when the column carries one — the same text
+/// `native_surface_paint::paint_header` paints, so a `Content` column
+/// sizes to exactly what its header shows.
+fn header_width(measure: &dyn TextMeasure, col: &Column) -> f32 {
+    let title_w = measure.width_of(&col.title);
+    match &col.detail {
+        Some(detail) => title_w + measure.width_of(" ") + measure.width_of(detail),
+        None => title_w,
+    }
+}
+
 /// Compute a [`DataTable`]'s layout via `measure`.
 ///
 /// Column headers are measured via `measure: &dyn TextMeasure` for
@@ -883,7 +895,7 @@ pub fn pixel_data_table_layout(
         line_height,
         header_height,
         pixel::DATA_TABLE_SCROLLBAR_WIDTH,
-        |col| ColumnMeasure::new(measure.width_of(&col.title)),
+        |col| ColumnMeasure::new(header_width(measure, col)),
     )
 }
 
@@ -921,7 +933,7 @@ pub(crate) fn pixel_data_table_layout_with_header(
             // own measurement of the same text never lands a hair over
             // the column it sized.
             if own_columns.contains(&std::ptr::from_ref(col)) {
-                ColumnMeasure::new(header_measure.width_of(&col.title).ceil())
+                ColumnMeasure::new(header_width(header_measure, col).ceil())
             } else {
                 ColumnMeasure::new(measure.width_of(&col.title))
             }

@@ -174,6 +174,7 @@ impl NavRow for TreeTableNode {
 ///     id: WidgetId::new("tree_table:files"),
 ///     columns: vec![Column {
 ///         title: "Name".to_string(),
+///         detail: None,
 ///         width: Default::default(),
 ///         align: Default::default(),
 ///     }],
@@ -938,6 +939,7 @@ pub(crate) mod native_surface_paint {
                 selected_indices: Vec::new(),
                 id: WidgetId::new("tt"),
                 columns: vec![Column {
+                    detail: None,
                     title: "Name".into(),
                     width: ColumnWidth::Flex(1.0),
                     align: ColumnAlign::Left,
@@ -1193,16 +1195,19 @@ pub(crate) mod native_surface_paint {
             let mut t = table(&["row0"]);
             t.columns = vec![
                 Column {
+                    detail: None,
                     title: "Name".into(),
                     width: ColumnWidth::Flex(3.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Modified".into(),
                     width: ColumnWidth::FixedCells(14.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Size".into(),
                     width: ColumnWidth::FixedCells(10.0),
                     align: ColumnAlign::Right,
@@ -1254,11 +1259,13 @@ mod tests {
             id: WidgetId::new("tt"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".into(),
                     width: ColumnWidth::Flex(2.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Size".into(),
                     width: ColumnWidth::FixedCells(6.0),
                     align: ColumnAlign::Right,
@@ -1436,21 +1443,25 @@ mod tests {
             id: WidgetId::new("tt:narrow"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".into(),
                     width: ColumnWidth::Flex(3.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Modified".into(),
                     width: ColumnWidth::FixedCells(14.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Kind".into(),
                     width: ColumnWidth::FixedCells(8.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Size".into(),
                     width: ColumnWidth::FixedCells(10.0),
                     align: ColumnAlign::Right,
@@ -1611,6 +1622,7 @@ mod primitive_parity_tests {
             selected_indices: Vec::new(),
             id: WidgetId::new("files"),
             columns: vec![Column {
+                detail: None,
                 title: "Name".to_string(),
                 width: ColumnWidth::Flex(1.0),
                 align: ColumnAlign::Left,

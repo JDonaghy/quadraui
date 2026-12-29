@@ -3134,11 +3134,13 @@ mod tests {
             id: WidgetId::new("files"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".to_string(),
                     width: ColumnWidth::default(),
                     align: ColumnAlign::default(),
                 },
                 Column {
+                    detail: None,
                     title: "Size".to_string(),
                     width: ColumnWidth::default(),
                     align: ColumnAlign::default(),
@@ -3203,11 +3205,13 @@ mod tests {
             id: WidgetId::new("people"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".to_string(),
                     width: ColumnWidth::default(),
                     align: ColumnAlign::default(),
                 },
                 Column {
+                    detail: None,
                     title: "Age".to_string(),
                     width: ColumnWidth::default(),
                     align: ColumnAlign::default(),
@@ -3281,6 +3285,7 @@ mod tests {
             selected_indices: Vec::new(),
             id: WidgetId::new("big"),
             columns: vec![Column {
+                detail: None,
                 title: "Value".to_string(),
                 width: ColumnWidth::default(),
                 align: ColumnAlign::default(),
@@ -3578,6 +3583,7 @@ mod tests {
                     body: SectionBody::Table(DataTable {
                         id: WidgetId::new("results"),
                         columns: vec![Column {
+                            detail: None,
                             title: "Name".to_string(),
                             width: ColumnWidth::default(),
                             align: ColumnAlign::default(),

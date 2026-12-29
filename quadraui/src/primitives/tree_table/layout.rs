@@ -97,6 +97,7 @@ mod tests {
             selected_indices: Vec::new(),
             id: WidgetId::new("tt"),
             columns: vec![Column {
+                detail: None,
                 title: "N".into(),
                 width,
                 align: ColumnAlign::Left,

@@ -1005,11 +1005,13 @@ mod tests {
                 id: WidgetId::new("tt:unit"),
                 columns: vec![
                     Column {
+                        detail: None,
                         title: "Name".into(),
                         width: ColumnWidth::Flex(1.0),
                         align: ColumnAlign::Left,
                     },
                     Column {
+                        detail: None,
                         title: "Size".into(),
                         width: ColumnWidth::FixedCells(4.0),
                         align: ColumnAlign::Right,

@@ -98,6 +98,14 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Column {
     pub title: String,
+    /// A second, muted part painted after `title` with a space between —
+    /// a column's type or unit ("id INTEGER", with "INTEGER" dimmed).
+    /// `None` paints `title` alone, exactly as before this field existed.
+    /// Measured alongside `title` for [`ColumnWidth::Content`]; when the
+    /// column is too narrow to show both in full, `detail` is truncated
+    /// before `title` ever is.
+    #[serde(default)]
+    pub detail: Option<String>,
     /// Sizing strategy for this column.
     #[serde(default)]
     pub width: ColumnWidth,
@@ -261,6 +269,7 @@ impl DataTableGlyphs {
 ///     id: WidgetId::new("table:results"),
 ///     columns: vec![Column {
 ///         title: "Name".to_string(),
+///         detail: None,
 ///         width: Default::default(),
 ///         align: Default::default(),
 ///     }],
@@ -1295,6 +1304,7 @@ where
                     let cw = *avg_char_width_px.get_or_insert_with(|| {
                         let sample = Column {
                             title: layout_metrics::pixel::TAB_CELL_WIDTH_SAMPLE.to_string(),
+                            detail: None,
                             width: ColumnWidth::default(),
                             align: ColumnAlign::default(),
                         };
@@ -1347,6 +1357,7 @@ where
                     let text: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
                     let sample = Column {
                         title: text,
+                        detail: None,
                         width: ColumnWidth::default(),
                         align: ColumnAlign::default(),
                     };
@@ -1485,6 +1496,50 @@ pub(crate) mod native_surface_paint {
         }
     }
 
+    /// Fit a header's bold `title` and optional muted `detail` into
+    /// `max_width`: `detail` shrinks (and, once empty, drops) before
+    /// `title` ever does. Returns the (possibly truncated) title with its
+    /// width, and — when something of `detail` still fits — its own
+    /// (possibly truncated) text, width and the space width reserved
+    /// between the two.
+    #[allow(clippy::type_complexity)]
+    fn fit_header_parts(
+        surface: &dyn PaintSurface,
+        title: &str,
+        detail: Option<&str>,
+        max_width: f32,
+    ) -> (String, f32, Option<(String, f32)>, f32) {
+        let (title_w, _) = surface.surface_measure_text_styled(title, true);
+        let fit_title_only = |surface: &dyn PaintSurface| -> (String, f32) {
+            if title_w <= max_width {
+                (title.to_string(), title_w)
+            } else {
+                crate::paint_surface::fit_text_prefix(surface, title, true, max_width)
+            }
+        };
+        let Some(detail) = detail else {
+            let (t, tw) = fit_title_only(surface);
+            return (t, tw, None, 0.0);
+        };
+        let (space_w, _) = surface.surface_measure_text_styled(" ", false);
+        let (detail_w, _) = surface.surface_measure_text_styled(detail, false);
+        if title_w + space_w + detail_w <= max_width {
+            return (
+                title.to_string(),
+                title_w,
+                Some((detail.to_string(), detail_w)),
+                space_w,
+            );
+        }
+        let budget = (max_width - title_w - space_w).max(0.0);
+        let (d, dw) = crate::paint_surface::fit_text_prefix(surface, detail, false, budget);
+        if !d.is_empty() {
+            return (title.to_string(), title_w, Some((d, dw)), space_w);
+        }
+        let (t, tw) = fit_title_only(surface);
+        (t, tw, None, 0.0)
+    }
+
     fn align_text_x(col_x: f32, col_w: f32, text_w: f32, align: ColumnAlign) -> f32 {
         match align {
             ColumnAlign::Left => col_x,
@@ -1596,16 +1651,16 @@ pub(crate) mod native_surface_paint {
             let cell = ctx.content_rect(rc, rect.y, header_height);
 
             surface.surface_push_clip(cell);
-            let (raw_tw, _) = surface.surface_measure_text_styled(&title, true);
             // An overflowing column header is ellipsis-truncated via the
-            // shared `fit_text_prefix` rather than clipped mid-glyph.
-            let (title, tw) = if raw_tw <= cell.width {
-                (title, raw_tw)
-            } else {
-                crate::paint_surface::fit_text_prefix(surface, &title, true, cell.width)
-            };
+            // shared `fit_text_prefix` rather than clipped mid-glyph;
+            // `detail` is truncated (and, once empty, dropped) before
+            // `title` ever is.
+            let detail = col.detail.as_deref().map(|d| style.text_transform.apply(d));
+            let (title, tw, detail, space_w) =
+                fit_header_parts(surface, &title, detail.as_deref(), cell.width);
+            let total_w = tw + detail.as_ref().map_or(0.0, |(_, dw)| space_w + dw);
             let (_, th) = surface.surface_measure_text_styled(&title, true);
-            let text_x = align_text_x(cell.x, cell.width, tw, col.align);
+            let text_x = align_text_x(cell.x, cell.width, total_w, col.align);
             // Centred within `header_height`, which on a pixel backend is
             // sized off `Style::row_height` and so can be much taller
             // than the title's own measured height.
@@ -1619,6 +1674,14 @@ pub(crate) mod native_surface_paint {
                 false,
                 1.0,
             );
+            if let Some((detail, dw)) = detail {
+                let detail_x = text_x + tw + space_w;
+                surface.surface_draw_text_run(
+                    Rect::new(detail_x, text_y, dw.max(1.0), th.max(1.0)),
+                    &detail,
+                    theme.muted_fg,
+                );
+            }
             surface.surface_pop_clip();
         }
 
@@ -2178,11 +2241,13 @@ pub(crate) mod native_surface_paint {
                 id: WidgetId::new("dt"),
                 columns: vec![
                     Column {
+                        detail: None,
                         title: "Name".into(),
                         width: ColumnWidth::Flex(2.0),
                         align: ColumnAlign::Left,
                     },
                     Column {
+                        detail: None,
                         title: "Value".into(),
                         width: ColumnWidth::Flex(1.0),
                         align: ColumnAlign::Right,
@@ -4155,6 +4220,7 @@ mod tests {
     fn make_table(ncols: usize, nrows: usize) -> DataTable {
         let columns: Vec<Column> = (0..ncols)
             .map(|i| Column {
+                detail: None,
                 title: format!("Col{i}"),
                 width: ColumnWidth::Flex(1.0),
                 align: ColumnAlign::Left,
@@ -4392,6 +4458,38 @@ mod tests {
         });
         assert!(
             (layout.columns[0].width - "A Fairly Long Header".len() as f32).abs() < 0.01,
+            "{:?}",
+            layout.columns[0]
+        );
+    }
+
+    /// A `Content` column with a header `detail` resolves to the width
+    /// of `title` + a space + `detail` — the same combined text
+    /// `native_surface_paint::paint_header`/`paint_cells::draw_header`
+    /// paint — not `title` alone. Mirrors the measurer every real
+    /// backend supplies (`layout_metrics::header_width`,
+    /// `paint_cells::header_cell_width`): a char-counting one applied to
+    /// `title` and, when present, `detail`.
+    #[test]
+    fn content_column_with_detail_measures_title_plus_space_plus_detail() {
+        let mut table = make_table(2, 0);
+        table.columns[0].title = "id".to_string();
+        table.columns[0].detail = Some("INTEGER".to_string());
+        table.columns[0].width = ColumnWidth::Content {
+            min: 0.0,
+            max: 100.0,
+        };
+        let measure = |col: &Column| {
+            let title_w = col.title.chars().count() as f32;
+            ColumnMeasure::new(match &col.detail {
+                Some(detail) => title_w + 1.0 + detail.chars().count() as f32,
+                None => title_w,
+            })
+        };
+        let layout = table.layout(200.0, 20.0, 1.0, 1.0, 0.0, measure);
+        // "id" (2) + " " (1) + "INTEGER" (7) == 10.
+        assert!(
+            (layout.columns[0].width - 10.0).abs() < 0.01,
             "{:?}",
             layout.columns[0]
         );
@@ -5705,11 +5803,13 @@ mod primitive_parity_tests {
             id: WidgetId::new("pods"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".to_string(),
                     width: ColumnWidth::Flex(2.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Age".to_string(),
                     width: ColumnWidth::FixedCells(5.0),
                     align: ColumnAlign::Right,

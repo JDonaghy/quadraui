@@ -3334,6 +3334,7 @@ mod tests {
                 selected_indices: Vec::new(),
                 id: WidgetId::new("table"),
                 columns: vec![Column {
+                    detail: None,
                     title: "col".to_string(),
                     width: ColumnWidth::FixedCells(10.0),
                     align: Default::default(),

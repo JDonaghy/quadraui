@@ -3142,11 +3142,13 @@ mod tests {
             id: WidgetId::new("test:data-table-primitive-pilot"),
             columns: vec![
                 crate::Column {
+                    detail: None,
                     title: "Name".to_string(),
                     width: crate::ColumnWidth::Flex(2.0),
                     align: crate::ColumnAlign::Left,
                 },
                 crate::Column {
+                    detail: None,
                     title: "Age".to_string(),
                     width: crate::ColumnWidth::FixedCells(5.0),
                     align: crate::ColumnAlign::Right,
@@ -3540,6 +3542,7 @@ mod tests {
             columns: ["a", "b", "c", "d"]
                 .iter()
                 .map(|t| crate::Column {
+                    detail: None,
                     title: (*t).into(),
                     width: crate::ColumnWidth::FixedCells(30.0),
                     align: crate::ColumnAlign::Left,
@@ -4682,6 +4685,7 @@ mod tests {
             selected_indices: Vec::new(),
             id: WidgetId::new("table"),
             columns: vec![crate::primitives::data_table::Column {
+                detail: None,
                 title: "Name".into(),
                 width: crate::primitives::data_table::ColumnWidth::Flex(1.0),
                 align: crate::primitives::data_table::ColumnAlign::Left,

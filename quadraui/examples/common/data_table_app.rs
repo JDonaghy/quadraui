@@ -111,12 +111,18 @@ impl DataTableApp {
     fn default_columns() -> Vec<Column> {
         vec![
             Column {
+                detail: None,
                 title: "Name".into(),
                 width: ColumnWidth::Flex(3.0),
                 align: ColumnAlign::Left,
             },
             Column {
                 title: "Status".into(),
+                // A column's muted type suffix (Beekeeper Studio's own
+                // grid dims a column's SQL type next to its name, e.g.
+                // "id INTEGER") — shown here on a plain status column so
+                // the demo exercises it with no extra column needed.
+                detail: Some("enum".into()),
                 width: ColumnWidth::Flex(1.5),
                 align: ColumnAlign::Left,
             },
@@ -126,12 +132,14 @@ impl DataTableApp {
             // itself be Flex-declared for `resolve_columns`'s flex-redistribution
             // pass to have a chance of affecting its override.
             Column {
+                detail: None,
                 title: "Age".into(),
                 width: ColumnWidth::Flex(0.5),
                 align: ColumnAlign::Right,
             },
             Column {
                 title: "Restarts".into(),
+                detail: None,
                 width: ColumnWidth::FixedCells(10.0),
                 align: ColumnAlign::Right,
             },

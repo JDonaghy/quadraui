@@ -107,6 +107,7 @@ mod tests {
                     selected_indices: Vec::new(),
                     id: WidgetId::new(format!("row-{i}")),
                     columns: vec![crate::Column {
+                        detail: None,
                         title: label.to_string(),
                         width: crate::ColumnWidth::Flex(1.0),
                         align: crate::ColumnAlign::Left,

@@ -1501,6 +1501,7 @@ mod tests {
         DataTable {
             id: WidgetId::new("table"),
             columns: vec![Column {
+                detail: None,
                 title: "Name".to_string(),
                 width: ColumnWidth::default(),
                 align: ColumnAlign::default(),

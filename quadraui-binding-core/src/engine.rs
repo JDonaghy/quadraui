@@ -10476,11 +10476,13 @@ mod tests {
             id: WidgetId::new("table"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".to_string(),
                     width: ColumnWidth::FixedCells(8.0),
                     align: Default::default(),
                 },
                 Column {
+                    detail: None,
                     title: "Age".to_string(),
                     width: ColumnWidth::FixedCells(8.0),
                     align: Default::default(),
@@ -14536,6 +14538,51 @@ mod tests {
     /// coordinates.
     fn data_table_driver(selected_idx: Option<usize>) -> TuiDriver<DataTableLogic> {
         bordered_data_table_driver(selected_idx, false)
+    }
+
+    /// A `"data_table"` leaf decoded straight from its wire dict, with a
+    /// `"detail"` key on one column — confirms `Column::detail` round-trips
+    /// through `quadraui::decode_widget` (the same seam both quadraui-node
+    /// and quadraui-py decode every widget through, with no binding-side
+    /// copy of `Column`'s field list) and paints alongside its title.
+    #[test]
+    fn data_table_column_detail_decodes_from_wire_and_paints() {
+        let widget = quadraui::decode_widget(
+            "data_table",
+            serde_json::json!({
+                "id": "table:wire-detail",
+                "columns": [
+                    {"title": "id", "detail": "INTEGER", "width": {"Flex": 1.0}},
+                    {"title": "name", "width": {"Flex": 1.0}},
+                ],
+                "rows": [
+                    {"cells": [{"spans": [{"text": "1"}]}, {"spans": [{"text": "Alice"}]}]},
+                ],
+            }),
+        )
+        .expect("data_table decodes with a column 'detail' key");
+        let data_table = widget
+            .as_any()
+            .downcast_ref::<DataTable>()
+            .expect("data_table decodes to quadraui::DataTable")
+            .clone();
+        assert_eq!(
+            data_table.columns[0].detail.as_deref(),
+            Some("INTEGER"),
+            "the wire 'detail' key must decode onto Column::detail"
+        );
+
+        let logic = DataTableLogic {
+            data_table,
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let driver = TuiDriver::new(logic, 40, 6);
+        assert!(
+            driver.screen_contains("id INTEGER"),
+            "the decoded detail should paint after the title:\n{}",
+            driver.screen()
+        );
     }
 
     /// Clicking a tab body inside a `LayoutTabs` tab group — with no app

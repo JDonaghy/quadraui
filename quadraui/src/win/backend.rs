@@ -7486,6 +7486,7 @@ mod tests {
             selected_indices: Vec::new(),
             id: WidgetId::new("table"),
             columns: vec![crate::Column {
+                detail: None,
                 title: "col".to_string(),
                 width: crate::ColumnWidth::Flex(1.0),
                 align: crate::ColumnAlign::Left,
@@ -7824,6 +7825,7 @@ mod tests {
             id: WidgetId::new("table"),
             columns: vec![
                 crate::Column {
+                    detail: None,
                     title: "a rather long column title".to_string(),
                     width: crate::ColumnWidth::Content {
                         min: 0.0,
@@ -7836,6 +7838,7 @@ mod tests {
                 // or both runs read back the full viewport width
                 // regardless of font.
                 crate::Column {
+                    detail: None,
                     title: String::new(),
                     width: crate::ColumnWidth::FixedPx(0.0),
                     align: crate::ColumnAlign::Left,

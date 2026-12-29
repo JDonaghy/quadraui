@@ -4753,6 +4753,50 @@ fn data_table_initial_screen_shows_footer_totals() {
     );
 }
 
+/// `Status`' column header carries a muted `detail` ("enum"), painted
+/// after the title with a space between, in a different (dimmer)
+/// foreground and never bold — the TUI half of `Column::detail`'s
+/// contract (`native_surface_paint::paint_header` is the pixel-backend
+/// half).
+#[test]
+fn data_table_header_detail_paints_muted_after_the_title() {
+    use quadraui::tui::testing::Modifier;
+
+    let driver = TuiDriver::new(DataTableApp::new(), 100, 20);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("Status enum"),
+        "header should show the title and its detail, space-separated:\n{screen}"
+    );
+
+    let (title_x, title_y) = driver
+        .find("Status")
+        .unwrap_or_else(|| panic!("'Status' header should paint:\n{screen}"));
+    let (detail_x, detail_y) = driver
+        .find("enum")
+        .unwrap_or_else(|| panic!("'enum' detail should paint:\n{screen}"));
+
+    let title_style = driver
+        .style_at(title_x as u16, title_y as u16)
+        .expect("title cell should be on screen");
+    let detail_style = driver
+        .style_at(detail_x as u16, detail_y as u16)
+        .expect("detail cell should be on screen");
+
+    assert!(
+        title_style.modifiers.contains(Modifier::BOLD),
+        "the header title paints bold, as before"
+    );
+    assert!(
+        !detail_style.modifiers.contains(Modifier::BOLD),
+        "the muted detail must not paint bold like the title"
+    );
+    assert_ne!(
+        title_style.fg, detail_style.fg,
+        "the detail's muted foreground must differ from the title's"
+    );
+}
+
 #[test]
 fn data_table_small_plugin_panel_paints_header_above_body_rows() {
     // Mirrors a consumer embedding `DataTable` in a short results/plugin

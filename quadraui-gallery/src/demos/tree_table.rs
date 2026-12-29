@@ -108,21 +108,25 @@ fn remote_children() -> Vec<TreeTableNodeData> {
 fn columns_for(width: f32) -> Vec<Column> {
     let all = [
         Column {
+            detail: None,
             title: "Name".into(),
             width: ColumnWidth::Flex(3.0),
             align: ColumnAlign::Left,
         },
         Column {
+            detail: None,
             title: "Date Modified".into(),
             width: ColumnWidth::FixedCells(14.0),
             align: ColumnAlign::Left,
         },
         Column {
+            detail: None,
             title: "Size".into(),
             width: ColumnWidth::FixedCells(8.0),
             align: ColumnAlign::Right,
         },
         Column {
+            detail: None,
             title: "Kind".into(),
             width: ColumnWidth::FixedCells(10.0),
             align: ColumnAlign::Left,
