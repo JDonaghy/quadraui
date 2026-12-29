@@ -2,7 +2,10 @@
 // `clipboardWriteText`/`clipboardReadText`/`clipboardReadPrimarySelection`/
 // `clipboardReadImage`/`clipboardWriteImage`/`clipboardWriteHtml`/
 // `clipboardReadFileList` -- a port of
-// `quadraui-py/tests/test_clipboard.py`.
+// `quadraui-py/tests/test_clipboard.py` -- plus `app.actions()`'s own
+// mirror of `clipboardWriteText`/`clipboardReadText`/
+// `clipboardReadPrimarySelection`/`clipboardReadImage`, usable from inside
+// a registered handler where calling the `QuiApp` method directly raises.
 //
 // Unlike a native-window run (which this crate's `QuiApp` has no analog
 // of), these calls never touch the controlling terminal's raw mode, so
@@ -127,4 +130,82 @@ test("clipboardReadFileList is null on a text-only backend", () => {
 test("clipboardReadPrimarySelection is null on a text-only backend", () => {
   const app = new QuiApp(40, 20);
   assert.equal(app.clipboardReadPrimarySelection(), null);
+});
+
+// ── `QuiAppActions`'s own clipboard methods ──────────────────────────────
+//
+// A registered handler already holds this `QuiApp`'s one borrow for the
+// whole dispatch that invoked it, so calling `clipboardReadText` (or any
+// other clipboard method) directly on `app` from inside it raises napi-rs's
+// own native-borrow error instead of returning. `app.actions()`'s clipboard
+// methods apply straight through the same shared `TuiBackend` cell instead
+// -- a port of `quadraui-py/tests/test_deferred_actions.py`'s "Clipboard
+// methods: applied immediately, not queued" section -- so an Edit > Paste
+// handler can read the clipboard without that hazard.
+
+test("calling clipboardReadText directly on app from inside a handler raises", () => {
+  const app = new QuiApp(40, 20);
+  let threw = false;
+  app.setHandler(() => {
+    try {
+      app.clipboardReadText();
+    } catch {
+      threw = true;
+    }
+  });
+  app.pushKeyEvent("a".codePointAt(0));
+  app.step();
+  assert.ok(threw, "a reentrant clipboardReadText call must raise, not succeed");
+});
+
+test("actions().clipboardReadText is usable from a handler", () => {
+  const app = new QuiApp(40, 20);
+  const actions = app.actions();
+  const results: Array<string | null> = [];
+  app.setHandler(() => {
+    results.push(actions.clipboardReadText());
+  });
+  app.pushKeyEvent("a".codePointAt(0));
+  app.step();
+  assert.equal(results.length, 1);
+  assert.ok(results[0] === null || typeof results[0] === "string");
+});
+
+test("actions().clipboardWriteText then clipboardReadText round trips or null, from a handler", () => {
+  const app = new QuiApp(40, 20);
+  const actions = app.actions();
+  const written = "quadraui-node actions clipboard roundtrip marker";
+  const results: Array<string | null> = [];
+  app.setHandler(() => {
+    actions.clipboardWriteText(written);
+    results.push(actions.clipboardReadText());
+  });
+  app.pushKeyEvent("a".codePointAt(0));
+  app.step();
+  assert.ok(results[0] === written || results[0] === null);
+});
+
+test("actions().clipboardReadPrimarySelection/clipboardReadImage are usable from a handler", () => {
+  const app = new QuiApp(40, 20);
+  const actions = app.actions();
+  const results: unknown[] = [];
+  app.setHandler(() => {
+    results.push(actions.clipboardReadPrimarySelection());
+    results.push(actions.clipboardReadImage());
+  });
+  app.pushKeyEvent("a".codePointAt(0));
+  app.step();
+  assert.deepEqual(results, [null, null]);
+});
+
+test("actions().clipboard methods do not require app.step to apply", () => {
+  // Unlike every other `QuiAppActions` method, the clipboard ones never go
+  // through the deferred-action queue `flushDeferredActions` drains --
+  // calling them outside a handler, with no `app.step`/`app.run` in
+  // between, still takes effect immediately.
+  const app = new QuiApp(40, 20);
+  const actions = app.actions();
+  actions.clipboardWriteText("quadraui-node actions-clipboard-directly marker");
+  const result = actions.clipboardReadText();
+  assert.ok(result === null || typeof result === "string");
 });

@@ -3173,14 +3173,15 @@ impl QuiAppWaker {
 /// `win`): whichever live [`Backend`] that dispatch was given is the one
 /// each queued action lands on.
 ///
-/// `clipboard_write_text`/`clipboard_read_file_list`/
-/// `clipboard_write_file_list` are the one exception to "queued, applied
-/// after the handler returns": see
+/// `clipboard_write_text`/`clipboard_read_text`/
+/// `clipboard_read_primary_selection`/`clipboard_read_image`/
+/// `clipboard_read_file_list`/`clipboard_write_file_list` are the one
+/// exception to "queued, applied after the handler returns": see
 /// [`QuiAppActions::clipboard_write_text`]'s own doc for why those apply
 /// immediately instead. [`Self::list_trash`] is a second: it is a query
 /// with a value to hand back right away, not a command, so it reads off
-/// the same backend-neutral [`TuiBackend`] those three clipboard methods
-/// already share rather than queuing anything.
+/// the same backend-neutral [`TuiBackend`] those clipboard methods already
+/// share rather than queuing anything.
 #[pyclass(module = "quadraui", unsendable)]
 struct QuiAppActions {
     queue: Rc<RefCell<VecDeque<DeferredAction>>>,
@@ -3877,6 +3878,42 @@ impl QuiAppActions {
             backend.services().clipboard().write_text(text)
         });
         Ok(())
+    }
+
+    /// Reads the system clipboard's current plain-text contents, or `None`
+    /// on an empty / non-text clipboard, or a platform error reading it —
+    /// same effect as [`QuiApp::clipboard_read_text`], usable from inside a
+    /// registered event/tick handler where calling that method directly on
+    /// `QuiApp` raises PyO3's raw `RuntimeError: Already borrowed`. See
+    /// [`Self::clipboard_write_text`]'s doc for why this applies
+    /// immediately rather than through [`flush_deferred_actions`].
+    fn clipboard_read_text(&self) -> PyResult<Option<String>> {
+        Ok(with_clipboard_backend(&self.clipboard, |backend| {
+            backend.services().clipboard().read_text()
+        }))
+    }
+
+    /// Reads the X11/Wayland PRIMARY selection — same effect as
+    /// [`QuiApp::clipboard_read_primary_selection`]. See
+    /// [`Self::clipboard_write_text`]'s doc for why this applies
+    /// immediately rather than through [`flush_deferred_actions`].
+    fn clipboard_read_primary_selection(&self) -> PyResult<Option<String>> {
+        Ok(with_clipboard_backend(&self.clipboard, |backend| {
+            backend.services().clipboard().read_primary_selection()
+        }))
+    }
+
+    /// Reads the current clipboard contents as `(width, height, pixels)` —
+    /// same effect, same `None` collapsing of "empty" and "unsupported", as
+    /// [`QuiApp::clipboard_read_image`]. See
+    /// [`Self::clipboard_write_text`]'s doc for why this applies
+    /// immediately rather than through [`flush_deferred_actions`].
+    fn clipboard_read_image(&self) -> PyResult<Option<(u32, u32, Vec<u8>)>> {
+        Ok(with_clipboard_backend(&self.clipboard, |backend| {
+            backend.services().clipboard().read_image()
+        })
+        .ok()
+        .map(|img| (img.width, img.height, img.pixels)))
     }
 
     /// Reads the list of file paths currently on the clipboard (a

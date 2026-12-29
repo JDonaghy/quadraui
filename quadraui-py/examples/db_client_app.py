@@ -1527,9 +1527,7 @@ class DbClientApp:
                     MenuSeparator(),
                     MenuItem("Cut", id="menu:edit:cut"),
                     MenuItem("Copy", id="menu:edit:copy"),
-                    # GAP: a handler can write the clipboard (`actions.clipboard_write_text`)
-                    # but not read it, so Paste has no text to hand `Document.paste`.
-                    MenuItem("Paste", id="menu:edit:paste", enabled=False),
+                    MenuItem("Paste", id="menu:edit:paste"),
                     MenuSeparator(),
                     MenuItem("Select All", id="menu:edit:select-all"),
                 ],
@@ -1592,6 +1590,7 @@ class DbClientApp:
             "menu:edit:redo": self.doc.redo,
             "menu:edit:cut": self.edit_cut,
             "menu:edit:copy": self.edit_copy,
+            "menu:edit:paste": self.edit_paste,
             "menu:edit:select-all": self.doc.select_all,
             "menu:query:run": self.run_query,
             "menu:query:palette": self.open_palette,
@@ -1618,6 +1617,12 @@ class DbClientApp:
     def edit_cut(self) -> None:
         self.edit_copy()
         self.doc.cut()
+
+    def edit_paste(self) -> None:
+        """Reads the system clipboard and hands its text to the editor."""
+        text = self.app.actions.clipboard_read_text()
+        if text:
+            self.doc.paste(text)
 
     def show_bottom_tab(self, tab_id: str) -> None:
         self.bottom_tab = tab_id

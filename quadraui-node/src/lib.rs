@@ -275,7 +275,7 @@ use serde_json::Value as JsonValue;
 use quadraui::shell::ShellRequest;
 use quadraui::shell_adapter::{shell_app_logic, ShellHost};
 use quadraui::tui::testing::{driver_with_shell, TuiDriver};
-use quadraui::tui::{RunConfig, StepOutcome, TuiRunner};
+use quadraui::tui::{RunConfig, StepOutcome, TuiBackend, TuiRunner};
 use quadraui::DrawsPrimitives;
 use quadraui::{
     A11yChild, A11yInfo, AppLogic, Backend, BackendCaps, BottomPanelEvent, CanvasRegion,
@@ -2477,6 +2477,23 @@ fn service_result(what: &str, result: quadraui::ServiceResult<()>) -> Result<()>
     result.map_err(|err| internal_error(format!("{what}: {err:?}")))
 }
 
+/// Runs `f` against the lazily constructed, lifetime-persistent clipboard
+/// [`TuiBackend`] behind `cell` -- shared by [`QuiApp`]'s own clipboard
+/// methods (`clipboard.rs`) and [`QuiAppActions`]'s own clipboard methods,
+/// which hold a clone of the same `Rc` so a handler can reach the clipboard
+/// without re-borrowing the `QuiApp` napi-rs instance itself. The napi-rs
+/// analog of `quadraui-py`'s own `with_clipboard_backend`; see [`QuiApp`]'s
+/// `clipboard` field doc for why the backend is constructed once and kept
+/// alive rather than fresh per call.
+fn with_clipboard_backend<R>(
+    cell: &Rc<RefCell<Option<TuiBackend>>>,
+    f: impl FnOnce(&TuiBackend) -> R,
+) -> R {
+    let mut slot = cell.borrow_mut();
+    let backend = slot.get_or_insert_with(TuiBackend::new);
+    f(backend)
+}
+
 /// Mirrors [`invalid_descriptor_error`] for a byte buffer whose length
 /// doesn't match the `width`/`height` it's supposed to encode --
 /// [`QuiApp::clipboard_write_image`]'s own check -- the napi-rs analog of
@@ -2959,6 +2976,11 @@ impl QuiShellControl {
 /// records the already-decoded action on a queue shared with the owning
 /// `QuiApp`, rather than applying it right away; `viewport` instead reads
 /// a cached value shared the same way, with no queue involved at all.
+/// `clipboardReadText`/`clipboardWriteText`/`clipboardReadPrimarySelection`/
+/// `clipboardReadImage` (`clipboard.rs`) are a third shape: see
+/// [`QuiAppActions::clipboard_write_text`]'s own doc for why those apply
+/// straight through the shared clipboard backend instead of either of the
+/// above.
 ///
 /// Call `QuiApp::actions()` once up front, from top-level script code, and
 /// share the result with whatever closure is registered as the event/tick
@@ -2974,6 +2996,10 @@ pub struct QuiAppActions {
     /// Shares [`QuiApp::viewport_cache`] -- see [`ViewportCache`]'s own
     /// doc and [`QuiAppActions::viewport`] (`metrics.rs`).
     viewport_cache: ViewportCache,
+    /// Shares `QuiApp`'s own lazily constructed clipboard [`TuiBackend`] --
+    /// see that field's doc comment on [`QuiApp`] for why clipboard access
+    /// never needs to go through `queue`.
+    clipboard: Rc<RefCell<Option<TuiBackend>>>,
 }
 
 #[napi]
@@ -3453,6 +3479,24 @@ pub struct QuiApp {
     /// with every [`QuiAppWaker`] handle [`Self::waker`] has ever returned
     /// -- see [`WakeNotify`]'s own doc.
     wake_notify: WakeNotify,
+    /// Lazily constructed on the first `clipboardReadText`/
+    /// `clipboardWriteText`/... call and then kept alive for this
+    /// `QuiApp`'s whole lifetime, independent of whether `startTui`/
+    /// `startNative` is (or has ever been) running. [`TuiBackend`]'s
+    /// wrapped `TuiClipboard` holds an `arboard::Clipboard` handle that
+    /// must stay alive for its Linux X11/Wayland clipboard-serving thread
+    /// to keep running: constructing and dropping a fresh `TuiBackend` per
+    /// call would risk the clipboard being silently cleared again right
+    /// after a write.
+    ///
+    /// `Rc<RefCell<..>>`, not a bare field, so [`QuiApp::actions`] can hand
+    /// a [`QuiAppActions`] a clone of the same cell: clipboard access never
+    /// touches `self.driver` (the live `(Backend, NodeAppLogic)` pair a
+    /// handler's own dispatch already holds borrowed), so
+    /// `QuiAppActions`'s clipboard methods apply straight through this
+    /// cell instead of going through the deferred-action queue every other
+    /// `QuiAppActions` method uses.
+    clipboard: Rc<RefCell<Option<TuiBackend>>>,
 }
 
 #[napi]
@@ -3595,6 +3639,7 @@ impl QuiApp {
             live_exited: Cell::new(false),
             current_waker,
             wake_notify: Arc::new(Mutex::new(None)),
+            clipboard: Rc::new(RefCell::new(None)),
         })
     }
 
@@ -3868,6 +3913,7 @@ impl QuiApp {
             queue: Rc::clone(&self.driver.app().logic().deferred_actions),
             dialogs: Rc::clone(&self.driver.app().logic().deferred_dialogs),
             viewport_cache: Rc::clone(&self.driver.app().logic().viewport_cache),
+            clipboard: Rc::clone(&self.clipboard),
         })
     }
 
