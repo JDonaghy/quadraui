@@ -802,6 +802,13 @@ impl Document {
                     self.pending_group_syntax_edits_trustworthy = false;
                 }
             }
+        } else {
+            // No `Syntax` is attached right now, so this step records no
+            // `InputEdit`s at all — not an empty-but-trustworthy log. Left
+            // untouched, `commit_group` would store `Some(vec![])`, which
+            // `restore` treats identically to "nothing changed" and skips
+            // re-syncing the tree once a `Syntax` is attached later.
+            self.pending_group_syntax_edits_trustworthy = false;
         }
         self.pending_edits.push(edit);
         if !self.has_editor && self.pending_edits.len() > MAX_PENDING_EDITS {
@@ -968,6 +975,11 @@ impl Document {
         self.undo.clear();
         self.group_start = None;
         self.group_depth.clear();
+        #[cfg(feature = "syntax")]
+        {
+            self.pending_group_syntax_edits.clear();
+            self.pending_group_syntax_edits_trustworthy = true;
+        }
     }
 
     /// The undo tree's current node id — `None` on [`UndoKind::Linear`],
@@ -1941,6 +1953,40 @@ mod tests {
 
             assert!(doc.undo());
             assert_eq!(doc.text(), "fn main() {}");
+            assert_eq!(doc.syntax().unwrap().text(), Some(doc.text().as_str()));
+        }
+
+        /// Steps committed with no `Syntax` attached at all must not leave
+        /// behind a trusted-but-empty edit log: `Document::apply` has
+        /// nothing to push into `pending_group_syntax_edits` for them, so
+        /// it must mark the step untrustworthy itself, the same way a
+        /// failed/full reparse does. Otherwise `commit_group` stores
+        /// `Some(vec![])`, which `restore` treats exactly like "nothing
+        /// changed" and skips re-syncing the tree once a `Syntax` is
+        /// attached later — leaving it stuck on stale text through every
+        /// undo and redo across that point in history.
+        #[test]
+        fn undoing_past_edits_made_before_syntax_was_attached_stays_in_sync() {
+            let mut doc = Document::from_text("fn main() {}", UndoKind::Linear);
+            doc.apply(Edit::insert(pos(0, 0), "struct Foo;\n")).unwrap();
+            doc.apply(Edit::insert(pos(0, 0), "struct Bar;\n")).unwrap();
+
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+
+            assert!(doc.undo());
+            assert_eq!(doc.text(), "struct Foo;\nfn main() {}");
+            assert_eq!(doc.syntax().unwrap().text(), Some(doc.text().as_str()));
+
+            assert!(doc.undo());
+            assert_eq!(doc.text(), "fn main() {}");
+            assert_eq!(doc.syntax().unwrap().text(), Some(doc.text().as_str()));
+
+            assert!(doc.redo());
+            assert_eq!(doc.text(), "struct Foo;\nfn main() {}");
+            assert_eq!(doc.syntax().unwrap().text(), Some(doc.text().as_str()));
+
+            assert!(doc.redo());
+            assert_eq!(doc.text(), "struct Bar;\nstruct Foo;\nfn main() {}");
             assert_eq!(doc.syntax().unwrap().text(), Some(doc.text().as_str()));
         }
 
