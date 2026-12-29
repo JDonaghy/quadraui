@@ -907,6 +907,8 @@ jobs:
     # requirements with the published package of the same version, and
     # checks that every in-repo dependent of a bumped crate requires the
     # bumped version. Exit 2 means crates.io was unreachable, not a clash.
+    # Not gated on `bump-shape`: it builds nothing and must run on every PR,
+    # including a release bump PR.
     name: Editor crate version check
     runs-on: ubuntu-latest
     timeout-minutes: 10
