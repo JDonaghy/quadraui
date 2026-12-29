@@ -179,6 +179,12 @@ pub struct EditorWidget {
     /// built-in prompt (on by default) — see
     /// [`EditorWidget::with_command_line`].
     auto_prompt: bool,
+    /// Every non-empty `:` command line submitted through the built-in
+    /// prompt, oldest first — vim's own `:history` for this widget's
+    /// prompt. [`Prompt::history_up`]/[`Prompt::history_down`] walk it on
+    /// `<Up>`/`<Down>` while the prompt is open; [`EditorWidget::submit_prompt`]
+    /// appends to it.
+    cmdline_history: Vec<String>,
     /// `Effect::HostCommand`s the active keymap routed straight to
     /// [`EditorHost::unknown_command`] (bypassing the `:` command line
     /// entirely — e.g. an unrecognised VS Code command) since the last
@@ -735,6 +741,7 @@ impl EditorWidget {
             prompt: None,
             hlsearch_suppressed_for: None,
             auto_prompt: true,
+            cmdline_history: Vec::new(),
             host_commands: Vec::new(),
             copied_text: None,
             #[cfg(feature = "syntax")]
@@ -978,6 +985,14 @@ impl EditorWidget {
         self.prompt.as_ref().map(Prompt::text)
     }
 
+    /// The open prompt's insert point, as a char offset into
+    /// [`EditorWidget::prompt_input`] — `None` when no prompt is open. For
+    /// a host that paints its own caret over the prompt text rather than
+    /// relying on the built-in rendering's plain string.
+    pub fn prompt_cursor(&self) -> Option<usize> {
+        self.prompt.as_ref().map(Prompt::cursor)
+    }
+
     /// Opens the built-in `:` command line, as if the user had just
     /// pressed `:` in vim's Normal mode — for an app driving its own
     /// trigger key (see [`EditorWidget::with_command_line`]) or a
@@ -1162,8 +1177,26 @@ impl EditorWidget {
                     return self.update_prompt(key, mods);
                 }
                 if let Some(kind) = self.prompt_trigger(&key, mods) {
+                    // Checked before `drop_pending_mapping` clears any
+                    // state the keymap reads its own mode from — real
+                    // vim fills a `:` opened from a Visual mode with
+                    // `'<,'>` (its own selection-range marks), and the
+                    // Visual selection has to stay live, not collapse,
+                    // for `run_command_line` to resolve it at submit
+                    // time.
+                    let seed_visual_range = kind == PromptKind::Command
+                        && matches!(
+                            self.mode_label().as_str(),
+                            "Visual" | "VisualLine" | "VisualBlock"
+                        );
                     self.drop_pending_mapping();
-                    self.prompt = Some(Prompt::new(kind));
+                    let mut prompt = Prompt::new(kind);
+                    if seed_visual_range {
+                        for c in "'<,'>".chars() {
+                            prompt.push(c);
+                        }
+                    }
+                    self.prompt = Some(prompt);
                     return Vec::new();
                 }
                 // `n`/`N` reach the keymap exactly like any other key
@@ -1250,22 +1283,25 @@ impl EditorWidget {
         effects
     }
 
-    /// `:`/`/`/`?` in vim's Normal mode open the built-in prompt — real
-    /// vim's own trigger keys, and the only ones this widget binds
-    /// itself (VS Code mode has no `:`-command convention of its own —
-    /// an app wanting a find/command surface there drives
+    /// `:`/`/`/`?` in vim's Normal mode, and `:` alone in vim's Visual
+    /// modes, open the built-in prompt — real vim's own trigger keys, and
+    /// the only ones this widget binds itself (VS Code mode has no
+    /// `:`-command convention of its own — an app wanting a find/command
+    /// surface there drives
     /// [`EditorWidget::open_command_line`]/[`EditorWidget::open_search`]
-    /// from whatever key it chooses instead). `None` when
+    /// from whatever key it chooses instead). `/`/`?` stay Normal-only:
+    /// the keymap's own engine already collects those itself while in
+    /// Visual mode, so a trigger here would just race it. `None` when
     /// [`EditorWidget::with_command_line`] has turned the trigger off, a
-    /// chord/count is still pending, or `key` isn't one of the three.
+    /// chord/count is still pending, or `key`/mode don't match.
     fn prompt_trigger(&self, key: &Key, mods: Modifiers) -> Option<PromptKind> {
-        if !self.auto_prompt
-            || self.keymap_name() != "vim"
-            || mods.ctrl
-            || mods.alt
-            || mods.cmd
-            || !matches!(self.mode_label().as_str(), "" | "Normal")
-        {
+        if !self.auto_prompt || self.keymap_name() != "vim" || mods.ctrl || mods.alt || mods.cmd {
+            return None;
+        }
+        let mode = self.mode_label();
+        let is_normal = matches!(mode.as_str(), "" | "Normal");
+        let is_visual = matches!(mode.as_str(), "Visual" | "VisualLine" | "VisualBlock");
+        if !is_normal && !is_visual {
             return None;
         }
         if self
@@ -1275,20 +1311,40 @@ impl EditorWidget {
             return None;
         }
         match key {
-            Key::Char(':') => Some(PromptKind::Command),
-            Key::Char('/') => Some(PromptKind::SearchForward),
-            Key::Char('?') => Some(PromptKind::SearchBackward),
+            Key::Char(':') if is_normal || is_visual => Some(PromptKind::Command),
+            Key::Char('/') if is_normal => Some(PromptKind::SearchForward),
+            Key::Char('?') if is_normal => Some(PromptKind::SearchBackward),
             _ => None,
         }
     }
 
-    /// Applies one key to the open prompt: types into it, or Enter/
-    /// Escape/Backspace act on it (Backspace on an already-empty line
-    /// cancels it, vim's own convention). Always returns `Vec::new()` —
-    /// a submitted `:` command line's own unhandled effects (`:w`/`:q`/a
-    /// plugin command) come back from [`EditorWidget::run_command_line`]
-    /// via [`EditorWidget::submit_prompt`] directly, not through here.
+    /// Applies one key to the open prompt: types into it, moves or edits
+    /// around [`Prompt::cursor`] (`<Left>`/`<Right>`/`<Home>`/`<End>`,
+    /// `<C-u>`/`<C-w>`), walks [`EditorWidget::cmdline_history`]
+    /// (`<Up>`/`<Down>`, command-line prompts only — vim keeps no history
+    /// of `/`/`?` patterns through this widget), or Enter/Escape/Backspace
+    /// act on it (Backspace on an already-empty line cancels it, vim's own
+    /// convention). Always returns `Vec::new()` — a submitted `:` command
+    /// line's own unhandled effects (`:w`/`:q`/a plugin command) come back
+    /// from [`EditorWidget::run_command_line`] via
+    /// [`EditorWidget::submit_prompt`] directly, not through here.
     fn update_prompt(&mut self, key: Key, mods: Modifiers) -> Vec<Effect> {
+        if mods.ctrl && !mods.alt && !mods.cmd {
+            match key {
+                Key::Char('u') => {
+                    if let Some(prompt) = self.prompt.as_mut() {
+                        prompt.kill_to_start();
+                    }
+                }
+                Key::Char('w') => {
+                    if let Some(prompt) = self.prompt.as_mut() {
+                        prompt.kill_word_back();
+                    }
+                }
+                _ => {}
+            }
+            return Vec::new();
+        }
         if mods.ctrl || mods.alt || mods.cmd {
             return Vec::new();
         }
@@ -1304,6 +1360,44 @@ impl EditorWidget {
                 let cancel = self.prompt.as_mut().map(Prompt::backspace).unwrap_or(false);
                 if cancel {
                     self.prompt = None;
+                }
+            }
+            Key::Named(NamedKey::Left) => {
+                if let Some(prompt) = self.prompt.as_mut() {
+                    prompt.move_left();
+                }
+            }
+            Key::Named(NamedKey::Right) => {
+                if let Some(prompt) = self.prompt.as_mut() {
+                    prompt.move_right();
+                }
+            }
+            Key::Named(NamedKey::Home) => {
+                if let Some(prompt) = self.prompt.as_mut() {
+                    prompt.move_home();
+                }
+            }
+            Key::Named(NamedKey::End) => {
+                if let Some(prompt) = self.prompt.as_mut() {
+                    prompt.move_end();
+                }
+            }
+            Key::Named(NamedKey::Up) => {
+                if let Some(prompt) = self
+                    .prompt
+                    .as_mut()
+                    .filter(|p| p.kind == PromptKind::Command)
+                {
+                    prompt.history_up(&self.cmdline_history);
+                }
+            }
+            Key::Named(NamedKey::Down) => {
+                if let Some(prompt) = self
+                    .prompt
+                    .as_mut()
+                    .filter(|p| p.kind == PromptKind::Command)
+                {
+                    prompt.history_down(&self.cmdline_history);
                 }
             }
             Key::Char(c) => {
@@ -1327,6 +1421,9 @@ impl EditorWidget {
     /// them, and replays them through the engine's own command line.
     fn submit_prompt(&mut self, prompt: Prompt) -> Vec<Effect> {
         let text = prompt.text();
+        if prompt.kind == PromptKind::Command && !text.is_empty() {
+            self.cmdline_history.push(text.clone());
+        }
         let trigger = match prompt.kind {
             PromptKind::Command => ':',
             PromptKind::SearchForward => '/',
@@ -3840,6 +3937,153 @@ mod tests {
         ed.update(key(':'));
         assert_eq!(ed.prompt_kind(), None);
         assert!(ed.text().contains(':'), "the ':' should have been typed");
+    }
+
+    #[test]
+    fn colon_from_vim_visual_mode_opens_the_prompt_pre_filled_with_the_visual_range() {
+        let mut ed = EditorWidget::vim("e", "one\ntwo\nthree");
+        for c in "jv".chars() {
+            ed.update(key(c));
+        }
+        assert_eq!(ed.mode_label(), "Visual");
+        ed.update(key(':'));
+        assert_eq!(ed.prompt_kind(), Some(PromptKind::Command));
+        assert_eq!(ed.prompt_input().as_deref(), Some("'<,'>"));
+        // The cursor lands after the pre-filled text, ready to type a
+        // command right after it (`'<,'>d`), not in the middle of it.
+        assert_eq!(ed.prompt_cursor(), Some("'<,'>".chars().count()));
+    }
+
+    #[test]
+    fn colon_from_vim_visual_mode_runs_the_pre_filled_range_against_the_selection() {
+        let mut ed = EditorWidget::vim("e", "one\ntwo\nthree");
+        // `jvl` selects a couple of characters on line "two" — a
+        // charwise Visual range still expands to whole lines for an ex
+        // command's own `'<,'>`.
+        for c in "jvl".chars() {
+            ed.update(key(c));
+        }
+        ed.update(key(':'));
+        for c in "d".chars() {
+            ed.update(key(c));
+        }
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Enter),
+            Modifiers::default(),
+        ));
+        assert_eq!(
+            ed.text(),
+            "one\nthree",
+            "'<,'>d deletes the whole line the Visual selection touched"
+        );
+    }
+
+    #[test]
+    fn slash_from_vim_visual_mode_still_goes_through_the_keymaps_own_prompt() {
+        // `/`/`?` stay Normal-only at the widget level: the vim engine
+        // already opens its own prompt for them from Visual mode, so the
+        // widget must not race it with a second one of its own.
+        let mut ed = EditorWidget::vim("e", "one\ntwo");
+        for c in "v".chars() {
+            ed.update(key(c));
+        }
+        ed.update(key('/'));
+        assert_eq!(
+            ed.prompt_kind(),
+            None,
+            "the widget's own prompt must not open for '/' in Visual mode"
+        );
+    }
+
+    #[test]
+    fn ctrl_u_ctrl_w_and_arrows_edit_the_open_command_line_in_place() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        ed.open_command_line();
+        for c in "s/foo bar/baz/".chars() {
+            ed.update(key(c));
+        }
+        assert_eq!(ed.prompt_input().as_deref(), Some("s/foo bar/baz/"));
+        ed.update(EditorInput::key(
+            Key::Char('w'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        ));
+        assert_eq!(
+            ed.prompt_input().as_deref(),
+            Some("s/foo "),
+            "Ctrl-W kills the word before the cursor"
+        );
+        for c in "bar".chars() {
+            ed.update(key(c));
+        }
+        assert_eq!(ed.prompt_input().as_deref(), Some("s/foo bar"));
+        ed.update(EditorInput::key(
+            Key::Char('u'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        ));
+        assert_eq!(
+            ed.prompt_input().as_deref(),
+            Some(""),
+            "Ctrl-U kills from the start up to the cursor"
+        );
+    }
+
+    #[test]
+    fn up_and_down_walk_the_command_line_history() {
+        let mut ed = EditorWidget::vim("e", "a\nb");
+        ed.open_command_line();
+        for c in "1".chars() {
+            ed.update(key(c));
+        }
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Enter),
+            Modifiers::default(),
+        ));
+        ed.open_command_line();
+        for c in "2".chars() {
+            ed.update(key(c));
+        }
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Enter),
+            Modifiers::default(),
+        ));
+        ed.open_command_line();
+        for c in "x".chars() {
+            ed.update(key(c));
+        }
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Up),
+            Modifiers::default(),
+        ));
+        assert_eq!(
+            ed.prompt_input().as_deref(),
+            Some("2"),
+            "the first <Up> recalls the most recently run line"
+        );
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Up),
+            Modifiers::default(),
+        ));
+        assert_eq!(ed.prompt_input().as_deref(), Some("1"));
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Down),
+            Modifiers::default(),
+        ));
+        assert_eq!(ed.prompt_input().as_deref(), Some("2"));
+        ed.update(EditorInput::key(
+            Key::Named(NamedKey::Down),
+            Modifiers::default(),
+        ));
+        assert_eq!(
+            ed.prompt_input().as_deref(),
+            Some("x"),
+            "walking back past the newest entry restores what was being typed"
+        );
     }
 
     #[test]
