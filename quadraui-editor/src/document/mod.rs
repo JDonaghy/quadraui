@@ -969,6 +969,17 @@ impl Document {
         self.undo.can_redo()
     }
 
+    /// How many consecutive [`Self::redo`] steps an [`UndoKind::Linear`]
+    /// history holds: `0` right after a fresh commit, one more after
+    /// every [`Self::undo`], one fewer after every [`Self::redo`]. A
+    /// caller comparing two readings taken around some other code learns
+    /// exactly how far, and which way, that code moved the history.
+    /// `None` on [`UndoKind::Tree`], whose position
+    /// [`Self::undo_tree_current_id`] names exactly instead.
+    pub fn linear_redo_depth(&self) -> Option<usize> {
+        self.undo.linear_redo_depth()
+    }
+
     /// Drops all undo history. Subsequent edits can still be undone, but
     /// never back past this point.
     pub fn clear_undo_history(&mut self) {
@@ -1102,6 +1113,29 @@ mod tests {
         assert!(!doc.undo());
         assert!(doc.redo());
         assert_eq!(doc.text(), "hello world");
+    }
+
+    #[test]
+    fn linear_redo_depth_counts_queued_redos_and_is_none_on_a_tree() {
+        let mut doc = Document::from_text("a", UndoKind::Linear);
+        assert_eq!(doc.linear_redo_depth(), Some(0));
+        doc.apply(Edit::insert(pos(0, 1), "b")).unwrap();
+        doc.apply(Edit::insert(pos(0, 2), "c")).unwrap();
+        assert!(doc.undo());
+        assert_eq!(doc.linear_redo_depth(), Some(1));
+        assert!(doc.undo());
+        assert_eq!(doc.linear_redo_depth(), Some(2));
+        assert!(doc.redo());
+        assert_eq!(doc.linear_redo_depth(), Some(1));
+        doc.apply(Edit::insert(pos(0, 0), "z")).unwrap();
+        assert_eq!(
+            doc.linear_redo_depth(),
+            Some(0),
+            "a fresh commit discards every queued redo"
+        );
+
+        let tree = Document::from_text("a", UndoKind::Tree);
+        assert_eq!(tree.linear_redo_depth(), None);
     }
 
     #[test]
