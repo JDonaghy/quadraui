@@ -3627,7 +3627,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-editor"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "criterion",
  "proptest",
@@ -3744,7 +3744,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-syntax"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "codebook-tree-sitter-latex",
  "proptest",

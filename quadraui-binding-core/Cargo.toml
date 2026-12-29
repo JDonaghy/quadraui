@@ -113,7 +113,7 @@ quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
 # `quadraui`'s own `syntax` feature compiles in for its demo) — a
 # general-purpose binding's `language=` should cover whatever a host's
 # file is in, not just the grammars one in-tree example exercises.
-quadraui-syntax = { version = "0.1.0", path = "../quadraui-syntax", optional = true }
+quadraui-syntax = { version = "0.1.1", path = "../quadraui-syntax", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 # The decode medium for every entry point in `wire.rs` (via `wire::materialize`,
 # a `serde_json::Value`-producing `Visitor` with two deltas from `Value`'s own
