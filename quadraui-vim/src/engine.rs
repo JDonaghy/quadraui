@@ -614,6 +614,14 @@ pub struct VimEngine {
     /// cursor out of the current window — see `H`/`M`/`L`, which read this
     /// field without any dedicated motion of their own having touched it.
     pub(crate) scroll_top: usize,
+    /// First display column of the current line shown in the host's
+    /// viewport (Vim's `w_leftcol`) — moved by `zh`/`zl`/`zH`/`zL`/`zs`/
+    /// `ze`, the horizontal counterpart of [`Self::scroll_top`]. This crate
+    /// has no horizontal analogue of [`crate::scroll::clamp_scroll_top`]'s
+    /// implicit per-key redraw: unlike a buffer's lines, which every host
+    /// shows in full, nothing here else ever requires a particular column
+    /// on screen, so nothing else ever moves this field.
+    pub(crate) scroll_left: usize,
     /// Vim's `'scroll'` option: the line count `Ctrl-D`/`Ctrl-U` last used
     /// (set by an explicit count, read back by a later call with none) —
     /// see [`VimEngine::effective_scroll`].
@@ -787,8 +795,10 @@ enum Pending {
     /// `g`, with the count typed before it and whichever register was
     /// named before that (`"agp`'s `a`).
     G(Option<usize>, Option<char>),
-    /// `z`, waiting for `t`/`z`/`b`/`<CR>`/`.`/`-` to complete it.
-    Z,
+    /// `z`, with the count typed before it (used by `zh`/`zl`), waiting
+    /// for `t`/`z`/`b`/`<CR>`/`.`/`-`/`h`/`l`/`H`/`L`/`s`/`e` to complete
+    /// it.
+    Z(Option<usize>),
     /// `Ctrl-W`, waiting for the window-command key — host-owned, same as
     /// `gd`/`gr`/`g@`.
     CtrlW,
@@ -978,6 +988,7 @@ impl VimEngine {
             pending_command_line: None,
             pending_command_line_register: false,
             scroll_top: 0,
+            scroll_left: 0,
             remembered_scroll: None,
             insert_session_open: None,
             insert_session_edited: false,
@@ -1048,6 +1059,7 @@ impl VimEngine {
             pending_command_line: None,
             pending_command_line_register: false,
             scroll_top: 0,
+            scroll_left: 0,
             remembered_scroll: None,
             insert_session_open: None,
             insert_session_edited: false,
@@ -1118,6 +1130,23 @@ impl VimEngine {
     /// its own value on every call.
     pub fn set_scroll_top(&mut self, scroll_top: usize) {
         self.scroll_top = scroll_top;
+    }
+
+    /// First display column of the current line this engine believes the
+    /// host's viewport is showing (Vim's `w_leftcol`) — moved by `zh`/`zl`/
+    /// `zH`/`zL`/`zs`/`ze`. A host that renders a horizontally-scrollable
+    /// view reads this back after every key, the horizontal counterpart of
+    /// [`Self::scroll_top`].
+    pub fn scroll_left(&self) -> usize {
+        self.scroll_left
+    }
+
+    /// Overwrites [`Self::scroll_left`] — for a host whose own view can
+    /// move independently of this engine (a horizontal scrollbar drag) to
+    /// push the real left column back in before the next key, the
+    /// horizontal counterpart of [`Self::set_scroll_top`].
+    pub fn set_scroll_left(&mut self, scroll_left: usize) {
+        self.scroll_left = scroll_left;
     }
 
     /// This engine's own idea of which document its buffer currently is —
@@ -2362,12 +2391,12 @@ impl VimEngine {
                 }
                 return self.handle_g_key(buf, ctx, reg, key, count, register);
             }
-            Pending::Z => {
+            Pending::Z(z_count) => {
                 if is_unbound_chord(&key, mods) {
                     self.mark_unhandled();
                     return Vec::new();
                 }
-                self.handle_z_key(buf, ctx, key);
+                self.handle_z_key(buf, ctx, key, z_count.unwrap_or(1));
                 return Vec::new();
             }
             Pending::Swallow => {
@@ -2681,6 +2710,17 @@ impl VimEngine {
             Key::Named(NamedKey::Right) => self.move_to(motion::right(buf, ctx, pos, count, ">")),
             Key::Char('j') | Key::Named(NamedKey::Down) => self.move_v(buf, ctx, count, true),
             Key::Char('k') | Key::Named(NamedKey::Up) => self.move_v(buf, ctx, count, false),
+            // `<PageDown>`/`<PageUp>`: real Vim's own aliases for
+            // `Ctrl-F`/`Ctrl-B`, unlike the `Ctrl` chords above not gated
+            // on any modifier.
+            Key::Named(NamedKey::PageDown) => {
+                self.ctrl_f(buf, ctx, count);
+                return Vec::new();
+            }
+            Key::Named(NamedKey::PageUp) => {
+                self.ctrl_b(buf, ctx, count);
+                return Vec::new();
+            }
             Key::Char(c @ ('w' | 'W')) => {
                 let to = motion::word_forward(buf, ctx, pos, count, c == 'W');
                 self.move_to_or_fail(pos, to);
@@ -2766,7 +2806,7 @@ impl VimEngine {
                 self.line_jump_to(buf, ctx, to, want);
             }
             Key::Char('g') => self.pending = Pending::G(explicit_count, named_register),
-            Key::Char('z') => self.pending = Pending::Z,
+            Key::Char('z') => self.pending = Pending::Z(explicit_count),
             Key::Char('H') => self.motion_h(buf, ctx, count),
             Key::Char('M') => self.motion_m(buf, ctx),
             Key::Char('L') => self.motion_l(buf, ctx, count),
@@ -2910,7 +2950,10 @@ impl VimEngine {
             }
             Key::Char('~') => return operator_case::toggle_case_at_cursor(self, buf, count),
             Key::Char('J') => return operator_shift_join::join_lines(self, buf, ctx, count),
-            Key::Char('x') => {
+            // `<Del>`: Vim's own alias for `x` (`:h i_<Del>` covers Insert
+            // mode; Normal mode's own binding is undocumented but real, and
+            // matches `x` exactly, including its count/register).
+            Key::Char('x') | Key::Named(NamedKey::Delete) => {
                 return operator::delete_char_forward(self, buf, reg, count, named_register)
             }
             Key::Char('X') => {
@@ -3144,10 +3187,17 @@ impl VimEngine {
     /// The key after a `z` prefix in Normal mode: `t`/`z`/`b` scroll the
     /// window so the cursor's line sits at the top/center/bottom without
     /// moving the cursor; `<CR>`/`.`/`-` do the same and then also move it
-    /// to the line's first non-blank. Any other key is a no-op (`zl`/`zh`/
-    /// `zL`/`zH`/`ze`/`zs`, Vim's horizontal scroll, aren't part of this
-    /// crate's grammar).
-    fn handle_z_key<B: TextBuffer>(&mut self, buf: &mut B, ctx: &HostContext, key: Key) {
+    /// to the line's first non-blank. `h`/`l`/`H`/`L`/`s`/`e` scroll
+    /// horizontally instead (`count` applies only to `h`/`l`; `H`/`L`
+    /// always step half a screen width, same as real Vim). Any other key
+    /// is reported unhandled.
+    fn handle_z_key<B: TextBuffer>(
+        &mut self,
+        buf: &mut B,
+        ctx: &HostContext,
+        key: Key,
+        count: usize,
+    ) {
         match key {
             Key::Char('t') => self.scroll_cursor_to(buf, ctx, ZLanding::Top, false),
             Key::Char('z') => self.scroll_cursor_to(buf, ctx, ZLanding::Center, false),
@@ -3155,6 +3205,18 @@ impl VimEngine {
             Key::Named(NamedKey::Enter) => self.scroll_cursor_to(buf, ctx, ZLanding::Top, true),
             Key::Char('.') => self.scroll_cursor_to(buf, ctx, ZLanding::Center, true),
             Key::Char('-') => self.scroll_cursor_to(buf, ctx, ZLanding::Bottom, true),
+            Key::Char('h') => self.scroll_h_by(buf, ctx, count, false),
+            Key::Char('l') => self.scroll_h_by(buf, ctx, count, true),
+            Key::Char('H') => self.scroll_h_half_screen(buf, ctx, false),
+            Key::Char('L') => self.scroll_h_half_screen(buf, ctx, true),
+            Key::Char('s') => {
+                let display_col = motion::display_col(buf, ctx, self.primary_pos());
+                self.scroll_left = scroll::scroll_cursor_left_edge(display_col);
+            }
+            Key::Char('e') => {
+                let display_col = motion::display_col(buf, ctx, self.primary_pos());
+                self.scroll_left = scroll::scroll_cursor_right_edge(ctx, display_col);
+            }
             // `zf`: real Vim's fold-create operator, not implemented — its
             // argument is parsed and discarded through the operator grammar
             // (`Op::Discard`), so `zfjdd` doesn't leave `j` to move the
@@ -3515,6 +3577,53 @@ impl VimEngine {
         };
         if first_non_blank {
             self.move_to(motion::first_non_blank(buf, line));
+        }
+    }
+
+    /// `zh`/`zl`: scrolls [`Self::scroll_left`] `count` display columns
+    /// left/right and pulls the cursor onto the new viewport if the scroll
+    /// left it off-screen (vimcode's `scroll_left_by`/`scroll_right_by`'s
+    /// own trailing `clamp_cursor_to_horizontal_viewport` call) — without
+    /// that, a host that re-derives its scroll from the cursor on every
+    /// key would immediately scroll back and undo this.
+    fn scroll_h_by<B: TextBuffer>(
+        &mut self,
+        buf: &B,
+        ctx: &HostContext,
+        count: usize,
+        right: bool,
+    ) {
+        self.scroll_left = if right {
+            scroll::scroll_right_by(self.scroll_left, count)
+        } else {
+            scroll::scroll_left_by(self.scroll_left, count)
+        };
+        self.clamp_cursor_to_scroll_left(buf, ctx);
+    }
+
+    /// `zH`/`zL`: [`Self::scroll_h_by`], stepping half a screen width
+    /// regardless of any count typed before it, same as real Vim.
+    fn scroll_h_half_screen<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext, right: bool) {
+        self.scroll_left = if right {
+            scroll::scroll_right_half_screen(ctx, self.scroll_left)
+        } else {
+            scroll::scroll_left_half_screen(ctx, self.scroll_left)
+        };
+        self.clamp_cursor_to_scroll_left(buf, ctx);
+    }
+
+    /// Moves the cursor's column onto the horizontal viewport at
+    /// [`Self::scroll_left`] — [`scroll::clamp_display_col_to_horizontal_viewport`]'s
+    /// engine-side half, converting back from a display column to the
+    /// buffer column a tab or wide character may make it differ from.
+    fn clamp_cursor_to_scroll_left<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext) {
+        let pos = self.primary_pos();
+        let display_col = motion::display_col(buf, ctx, pos);
+        let clamped =
+            scroll::clamp_display_col_to_horizontal_viewport(ctx, self.scroll_left, display_col);
+        if clamped != display_col {
+            let col = motion::col_for_display_col(buf, ctx, pos.line, clamped);
+            self.move_to(Pos::new(pos.line, col));
         }
     }
 
@@ -4139,6 +4248,141 @@ mod tests {
         engine.handle_key(&mut buf, &ctx, Key::Char('d'));
         engine.handle_key(&mut buf, &ctx, Key::Char('d'));
         assert_eq!(buf.text(), "def");
+    }
+
+    fn ctx_with_window_width(window_width: usize) -> HostContext {
+        HostContext {
+            window_width,
+            ..HostContext::default()
+        }
+    }
+
+    /// `zl`/`zh` scroll [`VimEngine::scroll_left`] by one column and pull
+    /// the cursor back onto the new viewport, same as vimcode's own
+    /// `ensure_cursor_visible` snap.
+    #[test]
+    fn zl_zh_scroll_one_column_and_pull_the_cursor_into_view() {
+        let mut buf = VecBuffer::from_text("hello world");
+        let ctx = ctx_with_window_width(5);
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('z'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        assert_eq!(engine.scroll_left(), 1);
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 1));
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('z'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('h'));
+        assert_eq!(engine.scroll_left(), 0);
+    }
+
+    /// `3zl` scrolls by the count typed before `z` rather than always one
+    /// column.
+    #[test]
+    fn zl_takes_a_count() {
+        let mut buf = VecBuffer::from_text("hello world");
+        let ctx = ctx_with_window_width(5);
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('3'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('z'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        assert_eq!(engine.scroll_left(), 3);
+    }
+
+    /// `zL`/`zH` scroll half the window width, ignoring any count typed
+    /// before them.
+    #[test]
+    fn zl_capital_scrolls_half_the_window_width() {
+        let mut buf = VecBuffer::from_text("hello world, this is a long line of text");
+        let ctx = ctx_with_window_width(10);
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('z'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('L'));
+        assert_eq!(engine.scroll_left(), 5);
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('z'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('H'));
+        assert_eq!(engine.scroll_left(), 0);
+    }
+
+    /// `ze` puts the cursor's display column at the window's right edge;
+    /// `zs` puts it at the left edge.
+    #[test]
+    fn zs_ze_put_the_cursor_at_the_window_edge() {
+        let mut buf = VecBuffer::from_text("hello world");
+        let ctx = ctx_with_window_width(5);
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('l'));
+        // Cursor at column 6 ("w" of "world").
+        engine.handle_key(&mut buf, &ctx, Key::Char('z'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('e'));
+        assert_eq!(engine.scroll_left(), 2); // 6 - (5 - 1)
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('z'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('s'));
+        assert_eq!(engine.scroll_left(), 6);
+    }
+
+    /// Normal-mode `<PageDown>`/`<PageUp>` alias `Ctrl-F`/`Ctrl-B` exactly.
+    #[test]
+    fn page_down_up_alias_ctrl_f_ctrl_b() {
+        let buf = VecBuffer::from_text(
+            &(0..10)
+                .map(|i| format!("l{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let ctx = HostContext::default();
+
+        let mut via_ctrl = VimEngine::new();
+        let mut buf_ctrl = buf.clone();
+        via_ctrl.handle_key_mod(
+            &mut buf_ctrl,
+            &ctx,
+            Key::Char('f'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+
+        let mut via_named = VimEngine::new();
+        let mut buf_named = buf.clone();
+        via_named.handle_key(&mut buf_named, &ctx, Key::Named(NamedKey::PageDown));
+
+        assert_eq!(via_ctrl.scroll_top(), via_named.scroll_top());
+        assert_eq!(
+            via_ctrl.selections().primary().head,
+            via_named.selections().primary().head
+        );
+
+        via_ctrl.handle_key_mod(
+            &mut buf_ctrl,
+            &ctx,
+            Key::Char('b'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        via_named.handle_key(&mut buf_named, &ctx, Key::Named(NamedKey::PageUp));
+        assert_eq!(via_ctrl.scroll_top(), via_named.scroll_top());
+    }
+
+    /// `<Del>` in Normal mode is `x`'s alias: it deletes forward under the
+    /// cursor, same count and register.
+    #[test]
+    fn del_aliases_x() {
+        let mut buf = VecBuffer::from_text("abc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Delete));
+        assert_eq!(buf.text(), "bc");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
     }
 
     fn ctx_with_textwidth(tw: usize) -> HostContext {

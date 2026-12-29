@@ -771,22 +771,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `ins:C-o :s`-style fixture above).
     ("scroll", "scroll:so=5 30G H"),
     ("scroll", "scroll:so=5 C-e"),
-    // `zl`/`zh`/`zL`/`zH`/`ze`/`zs` — Vim's *horizontal* scroll, a
-    // different axis (`'sidescroll'`/screen columns) from the vertical
-    // `zt`/`zz`/`zb` this issue lists; `crate::scroll` has no column-
-    // viewport concept at all yet.
-    (
-        "scroll",
-        "scroll:zl scrolls view right and pulls the cursor into it",
-    ),
-    (
-        "scroll",
-        "scroll:zh scrolls view left and pulls the cursor into it",
-    ),
-    ("scroll", "scroll:zL scrolls a half screenwidth right"),
-    ("scroll", "scroll:zH scrolls a half screenwidth left"),
-    ("scroll", "scroll:ze scrolls so cursor is at the right edge"),
-    ("scroll", "scroll:zs scrolls so cursor is at the left edge"),
     // ---------------------------------------------------------------
     // `undo`: `u`/`Ctrl-R`/`U` with counts (this issue's own area). Every
     // failure here either depends on a feature this crate doesn't have at
