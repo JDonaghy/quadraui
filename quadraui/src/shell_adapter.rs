@@ -400,10 +400,13 @@ fn paint_title_bar_band_fill(
 /// would duplicate it.
 ///
 /// Called right after [`paint_title_bar_band_fill`], before the app's own
-/// [`ShellApp::render_content`] — an app that paints its own content into
-/// [`ShellLayout::title_bar_bounds`] (or
-/// [`ShellLayout::title_bar_content_bounds`]) still paints over this
-/// default, the same way it already overrides the band fill.
+/// [`ShellApp::render_content`] — but only when
+/// [`ShellApp::paints_title_bar`] reports `false`. An app whose title-bar
+/// content fills the whole band can instead rely on being painted over the
+/// same way it already overrides the band fill; one that doesn't (a narrow
+/// or right-aligned title-bar view) reports `true` and the caller skips
+/// this call entirely, so there is nothing left for the default text to
+/// bleed through underneath.
 fn paint_default_title_text(
     backend: &mut dyn Backend,
     layout: &ShellLayout,
@@ -491,14 +494,20 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
         // padding, then paint the app title into the band's content area
         // on a backend with no native window of its own — both before the
         // app paints its own content on top. See `paint_title_bar_band_fill`
-        // and `paint_default_title_text`'s own docs.
+        // and `paint_default_title_text`'s own docs. Skipped entirely when
+        // the app reports it paints its own title-bar content this frame
+        // (`ShellApp::paints_title_bar`): a partial-width or right-aligned
+        // title-bar view wouldn't otherwise cover every cell the default
+        // text occupies.
         paint_title_bar_band_fill(backend, &layout, self.shell.title_bar_leading_padding_px);
-        paint_default_title_text(
-            backend,
-            &layout,
-            &self.shell.title,
-            self.shell.title_bar_leading_padding_px,
-        );
+        if !self.app.paints_title_bar() {
+            paint_default_title_text(
+                backend,
+                &layout,
+                &self.shell.title,
+                self.shell.title_bar_leading_padding_px,
+            );
+        }
 
         if let Some(ref ctrl_cell) = self.bottom_panel {
             let maximised = ctrl_cell.borrow().panel.maximised;
@@ -1792,6 +1801,58 @@ mod tests {
         let mut driver = crate::tui::testing::driver_with_shell(CustomTitleBarApp, config, 60, 8);
         driver.render();
         assert!(driver.screen_contains("CUSTOM"));
+        assert!(!driver.screen_contains("ignored-title"));
+    }
+
+    /// An app whose title-bar content only covers *part* of the band (a
+    /// narrow left-aligned label, leaving the rest of the row blank) still
+    /// suppresses the default title text once it reports
+    /// `ShellApp::paints_title_bar() == true` — the default paint must not
+    /// run at all, rather than relying on the app's own paint happening to
+    /// cover every cell it occupies.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn narrow_title_bar_content_that_opts_out_suppresses_the_default_title() {
+        struct NarrowTitleBarApp;
+        impl ShellApp for NarrowTitleBarApp {
+            fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
+                let Some(tb) = layout.title_bar_bounds else {
+                    return;
+                };
+                // Only wide enough for "ab" — far short of the full band,
+                // unlike `CustomTitleBarApp`'s full-width `StatusBar` above.
+                let narrow = Rect::new(tb.x, tb.y, 2.0, tb.height);
+                let bar = StatusBar {
+                    id: WidgetId::new("narrow-title-bar"),
+                    left_segments: vec![StatusBarSegment {
+                        text: "ab".into(),
+                        fg: crate::types::Color::rgb(255, 255, 255),
+                        bg: crate::types::Color::rgb(0, 0, 0),
+                        bold: false,
+                        action_id: None,
+                    }],
+                    right_segments: Vec::new(),
+                };
+                crate::DrawsPrimitives::draw_dyn(backend, narrow, &bar, &());
+            }
+            fn paints_title_bar(&self) -> bool {
+                true
+            }
+            fn handle(
+                &mut self,
+                _event: UiEvent,
+                _backend: &mut dyn Backend,
+                _ctx: &ShellContext,
+            ) -> Reaction {
+                Reaction::Continue
+            }
+        }
+
+        let config =
+            ShellConfig::new("ignored-title", Vec::<PanelDefinition>::new()).with_title_bar(1.0);
+        let mut driver = crate::tui::testing::driver_with_shell(NarrowTitleBarApp, config, 60, 8);
+        driver.render();
+        assert!(driver.screen_contains("ab"));
         assert!(!driver.screen_contains("ignored-title"));
     }
 }
