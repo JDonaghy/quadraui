@@ -1722,7 +1722,7 @@ mod tests {
         assert_eq!(driver.terminal_cursor_position(), Some((9, 4)));
     }
 
-    // ── Theme owns the frame (quadraui#3959) ────────────────────────────
+    // ── Theme owns the frame ────────────────────────────────────────
 
     /// Paints one `bg: None` text run at row 0 via the raw
     /// `CellSurface` seam and leaves every other cell of the frame
