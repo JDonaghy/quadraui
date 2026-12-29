@@ -69,8 +69,7 @@ pub enum PaintedHit {
     /// [`ScrollChildHit`] per direct `Leaf` child of matching-axis
     /// `Column`/`Row` content, for scrolling a newly focused child into
     /// view; it is empty for `Atomic` content or non-`Leaf` children.
-    /// `tab_stop` is [`crate::layout::LayoutScroll::is_tab_stop`]: the pane
-    /// itself is one focus stop (`show_scrollbar: true`).
+    /// `tab_stop`: the pane itself is a focus stop (`show_scrollbar: true`).
     Scroll {
         id: WidgetId,
         viewport: Rect,

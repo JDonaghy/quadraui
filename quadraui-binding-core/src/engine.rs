@@ -316,10 +316,9 @@ fn tab_stops_from_hits(hits: &[PaintedHit]) -> Vec<(WidgetId, Rect)> {
             PaintedHit::Scroll {
                 id,
                 viewport,
-                tab_stop: true,
+                tab_stop,
                 ..
-            } => Some((*id, *viewport)),
-            PaintedHit::Scroll { .. } => None,
+            } => tab_stop.then_some((*id, *viewport)),
             // A clickable container is pointer-only, never a focus stop.
             PaintedHit::Container { .. } => None,
             // Through `DynWidget`'s own focus contract: a widget that
@@ -334,15 +333,6 @@ fn tab_stops_from_hits(hits: &[PaintedHit]) -> Vec<(WidgetId, Rect)> {
             },
         })
         .collect()
-}
-
-/// Whether `id` is a `Scroll` pane in `hits` that is itself a tab stop
-/// (`show_scrollbar: true`), so a key reaching the engine while it holds
-/// focus scrolls it directly.
-fn is_focused_scroll_pane(hits: &[PaintedHit], id: WidgetId) -> bool {
-    hits.iter().any(
-        |hit| matches!(hit, PaintedHit::Scroll { id: hit_id, tab_stop: true, .. } if *hit_id == id),
-    )
 }
 
 /// Whether `id` is a generic leaf in `hits` that keeps a plain Tab/
@@ -3969,8 +3959,10 @@ impl InteractionEngine {
                     | Key::Named(NamedKey::End)
             );
             let focused = backend.focus_tree().focused_id().copied();
-            let focused_scroll =
-                focused.filter(|id| is_focused_scroll_pane(&self.hit_map.borrow(), *id));
+            let focused_scroll = focused.filter(|id| {
+                let pane = |h: &_| matches!(h, PaintedHit::Scroll { id: s, tab_stop: true, .. } if s == id);
+                self.hit_map.borrow().iter().any(pane)
+            });
             if let Some(focused) = focused.filter(|_| paging || focused_scroll.is_some()) {
                 let scroll_id = focused_scroll.or_else(|| {
                     enclosing_scroll_child(&self.hit_map.borrow(), focused)

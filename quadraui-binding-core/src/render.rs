@@ -530,11 +530,8 @@ fn paint_scroll(
     let inner = scroll_node
         .spacing
         .inset(area, metrics.char_width, metrics.line_height);
-    let (viewport, track) = scroll_viewport_and_track(
-        inner,
-        scroll_node.axis,
-        scroll_gutter(scroll_node, metrics.line_height),
-    );
+    let gutter = scroll_node.scrollbar_gutter(metrics.line_height);
+    let (viewport, track) = scroll_viewport_and_track(inner, scroll_node.axis, gutter);
     let content_len = natural_main_length(backend, &scroll_node.content, scroll_node.axis, metrics);
     let mut scroll_view = scroll_view_at(
         WidgetId::new(scroll_node.id.as_str()),
@@ -554,8 +551,8 @@ fn paint_scroll(
     // see that function's own doc) agree on the same offset.
     scroll_view.clamp_offset();
     let offset = scroll_view.scroll_offset;
-    let scrollbar = scroll_node
-        .reserves_scrollbar()
+    let shown = scroll_node.show_scrollbar != Some(false);
+    let scrollbar = shown
         .then(|| scroll_view.scrollbar(track, metrics.line_height))
         .flatten();
 
@@ -601,7 +598,7 @@ fn paint_scroll(
         offset,
         scrollbar: scrollbar.clone(),
         children,
-        tab_stop: scroll_node.is_tab_stop(),
+        tab_stop: scroll_node.show_scrollbar == Some(true),
     });
 
     backend.push_clip(viewport);
@@ -730,20 +727,9 @@ pub(crate) fn scroll_view_at(
     scroll_view
 }
 
-/// The scrollbar gutter `scroll_node` reserves: one `line_height` (the
-/// strip a standalone `"scroll_view"` leaf paints its own track into), or
-/// zero for `show_scrollbar: false`.
-pub(crate) fn scroll_gutter(scroll_node: &LayoutScroll, line_height: f32) -> f32 {
-    if scroll_node.reserves_scrollbar() {
-        line_height
-    } else {
-        0.0
-    }
-}
-
 /// Splits a [`LayoutNode::Scroll`]'s own inset area into the content
 /// viewport and the scrollbar gutter: a fixed `gutter`-wide strip along
-/// the scrolling axis's trailing edge ([`scroll_gutter`]). Reserved
+/// the scrolling axis's trailing edge. Reserved
 /// whether or not [`quadraui::ScrollView::scrollbar`] actually returns
 /// `Some`, so the viewport a frame paints into never changes shape
 /// between a frame with nothing to scroll and one with something to —
