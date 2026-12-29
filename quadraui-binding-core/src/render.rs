@@ -1193,6 +1193,11 @@ fn natural_size(
         backend.char_width(),
         backend.nerd_fonts_enabled(),
     );
+    let style_override = quadraui::style_override::ambient_style_override();
+    let ctx = match style_override.as_ref() {
+        Some(over) => ctx.with_style_override(over),
+        None => ctx,
+    };
     let natural = widget.measure(&ctx, avail);
     NaturalSize {
         width: natural.width,
