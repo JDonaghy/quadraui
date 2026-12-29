@@ -51,21 +51,25 @@ impl DataTableDemo {
         Self {
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".into(),
                     width: ColumnWidth::Flex(3.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Status".into(),
                     width: ColumnWidth::Flex(1.5),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Age".into(),
                     width: ColumnWidth::Flex(0.5),
                     align: ColumnAlign::Right,
                 },
                 Column {
+                    detail: None,
                     title: "Restarts".into(),
                     width: ColumnWidth::FixedCells(10.0),
                     align: ColumnAlign::Right,
@@ -212,11 +216,13 @@ impl DataTableDemo {
                 id: WidgetId::new("gallery:data-table:keybindings"),
                 columns: vec![
                     Column {
+                        detail: None,
                         title: "Key".into(),
                         width: ColumnWidth::Flex(1.0),
                         align: ColumnAlign::Left,
                     },
                     Column {
+                        detail: None,
                         title: "Action".into(),
                         width: ColumnWidth::Flex(2.0),
                         align: ColumnAlign::Left,

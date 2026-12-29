@@ -431,6 +431,7 @@ class Color(TypedDict):
 class Column(TypedDict):
     """Column definition for a `DataTable`."""
     align: NotRequired[ColumnAlign]  # Horizontal text alignment within the column.
+    detail: NotRequired[Optional[str]]  # A second, muted part painted after `title` with a space between — a column's type or unit ("id INTEGER", with "INTEGER" dimmed).
     title: str
     width: NotRequired[ColumnWidth]  # Sizing strategy for this column.
 

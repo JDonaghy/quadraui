@@ -434,6 +434,7 @@ export interface Color {
 /** Column definition for a `DataTable`. */
 export interface Column {
   align?: ColumnAlign; // Horizontal text alignment within the column.
+  detail?: string | null; // A second, muted part painted after `title` with a space between — a column's type or unit ("id INTEGER", with "INTEGER" dimmed).
   title: string;
   width?: ColumnWidth; // Sizing strategy for this column.
 }

@@ -36,6 +36,7 @@ fn tree_table(id: &'static str) -> TreeTable {
         selected_indices: Vec::new(),
         id: WidgetId::new(id),
         columns: vec![Column {
+            detail: None,
             title: "name".into(),
             width: ColumnWidth::Flex(1.0),
             align: ColumnAlign::Left,

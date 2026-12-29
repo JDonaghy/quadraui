@@ -166,11 +166,13 @@ mod tests {
                 id: WidgetId::new("files"),
                 columns: vec![
                     Column {
+                        detail: None,
                         title: "Name".into(),
                         width: ColumnWidth::Flex(2.0),
                         align: ColumnAlign::Left,
                     },
                     Column {
+                        detail: None,
                         title: "Size".into(),
                         width: ColumnWidth::FixedCells(6.0),
                         align: ColumnAlign::Right,

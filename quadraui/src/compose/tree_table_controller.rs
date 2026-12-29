@@ -2155,6 +2155,7 @@ mod tests {
 
     fn columns() -> Vec<Column> {
         vec![Column {
+            detail: None,
             title: "Name".into(),
             width: ColumnWidth::Flex(1.0),
             align: ColumnAlign::Left,
@@ -3265,11 +3266,13 @@ mod tests {
             let rect = Rect::new(0.0, 0.0, 20.0, 6.0);
             let two_columns = vec![
                 Column {
+                    detail: None,
                     title: "Name".into(),
                     width: crate::primitives::data_table::ColumnWidth::Native(10.0),
                     align: crate::ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Extra".into(),
                     width: crate::primitives::data_table::ColumnWidth::Native(5.0),
                     align: crate::ColumnAlign::Left,
@@ -3660,16 +3663,19 @@ mod tests {
                 )]);
                 m.columns = vec![
                     Column {
+                        detail: None,
                         title: "Name".into(),
                         width: ColumnWidth::Flex(1.0),
                         align: ColumnAlign::Left,
                     },
                     Column {
+                        detail: None,
                         title: "Size".into(),
                         width: ColumnWidth::Native(6.0),
                         align: ColumnAlign::Right,
                     },
                     Column {
+                        detail: None,
                         title: "Kind".into(),
                         width: ColumnWidth::Native(10.0),
                         align: ColumnAlign::Left,
@@ -4022,11 +4028,13 @@ mod tests {
             let mut m = model(vec![leaf("a", "alpha"), leaf("b", "beta")]);
             m.columns = vec![
                 Column {
+                    detail: None,
                     title: "Name".into(),
                     width: crate::primitives::data_table::ColumnWidth::Native(10.0),
                     align: crate::ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Extra".into(),
                     width: crate::primitives::data_table::ColumnWidth::Native(5.0),
                     align: crate::ColumnAlign::Left,

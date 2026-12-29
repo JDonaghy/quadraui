@@ -27,6 +27,7 @@ fn table(mode: SelectionMode) -> DataTable {
         items_window: None,
         scroll_px: None,
         columns: vec![Column {
+            detail: None,
             title: "Name".to_string(),
             width: Default::default(),
             align: Default::default(),

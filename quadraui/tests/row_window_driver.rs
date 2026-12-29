@@ -106,6 +106,7 @@ impl WindowApp {
                 selection_mode: Default::default(),
                 selected_indices: Vec::new(),
                 columns: vec![Column {
+                    detail: None,
                     title: "Name".into(),
                     width: Default::default(),
                     align: Default::default(),

@@ -142,11 +142,13 @@ fn sample_table() -> DataTable {
         id: WidgetId::new("pods"),
         columns: vec![
             Column {
+                detail: None,
                 title: "Name".to_string(),
                 width: ColumnWidth::Flex(2.0),
                 align: ColumnAlign::Left,
             },
             Column {
+                detail: None,
                 title: "Age".to_string(),
                 width: ColumnWidth::FixedCells(5.0),
                 align: ColumnAlign::Right,

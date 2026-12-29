@@ -1348,6 +1348,7 @@ mod tests {
                 selected_indices: Vec::new(),
                 id: WidgetId::new("files"),
                 columns: vec![Column {
+                    detail: None,
                     title: "Name".to_string(),
                     width: ColumnWidth::Flex(1.0),
                     align: ColumnAlign::Left,

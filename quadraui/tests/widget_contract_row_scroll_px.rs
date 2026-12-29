@@ -88,6 +88,7 @@ fn data_table() -> DataTable {
         selected_indices: Vec::new(),
         id: WidgetId::new("rows:table"),
         columns: vec![Column {
+            detail: None,
             title: "Name".into(),
             width: ColumnWidth::Flex(1.0),
             align: ColumnAlign::Left,

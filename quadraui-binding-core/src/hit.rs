@@ -636,6 +636,7 @@ mod tests {
             selected_indices: Vec::new(),
             id: WidgetId::new(id),
             columns: vec![Column {
+                detail: None,
                 title: "Name".into(),
                 width: ColumnWidth::Flex(1.0),
                 align: ColumnAlign::Left,
@@ -683,6 +684,7 @@ mod tests {
         quadraui::TreeTableModel {
             id: WidgetId::new("tree_table_model:drag"),
             columns: vec![Column {
+                detail: None,
                 title: "Name".into(),
                 width: ColumnWidth::Flex(1.0),
                 align: ColumnAlign::Left,

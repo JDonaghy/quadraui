@@ -350,6 +350,7 @@ fn draw_data_table_paints_in_chrome_font() {
             selected_indices: Vec::new(),
             id: id("data-table"),
             columns: vec![Column {
+                detail: None,
                 title: "col".to_string(),
                 width: ColumnWidth::Flex(1.0),
                 align: ColumnAlign::Left,

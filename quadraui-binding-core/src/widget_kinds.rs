@@ -1518,6 +1518,7 @@ mod tests {
             selected_indices: Vec::new(),
             id,
             columns: vec![quadraui::Column {
+                detail: None,
                 title: "Name".to_string(),
                 width: Default::default(),
                 align: Default::default(),

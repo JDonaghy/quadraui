@@ -41,11 +41,13 @@ fn table(id: &'static str) -> DataTable {
         id: WidgetId::new(id),
         columns: vec![
             Column {
+                detail: None,
                 title: "name".into(),
                 width: ColumnWidth::Flex(1.0),
                 align: ColumnAlign::Left,
             },
             Column {
+                detail: None,
                 title: "status".into(),
                 width: ColumnWidth::Flex(1.0),
                 align: ColumnAlign::Left,

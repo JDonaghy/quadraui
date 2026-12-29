@@ -502,11 +502,13 @@ fn table_view() -> MultiSectionView {
         id: table_id(),
         columns: vec![
             Column {
+                detail: None,
                 title: "Name".to_string(),
                 width: ColumnWidth::default(),
                 align: ColumnAlign::default(),
             },
             Column {
+                detail: None,
                 title: "Size".to_string(),
                 width: ColumnWidth::default(),
                 align: ColumnAlign::default(),

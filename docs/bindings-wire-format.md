@@ -1811,6 +1811,7 @@ Column definition for a `DataTable`.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `align` | `ColumnAlign` | no | Horizontal text alignment within the column. |
+| `detail` | `string \| null` | no | A second, muted part painted after `title` with a space between — a column's type or unit ("id INTEGER", with "INTEGER" dimmed). |
 | `title` | `string` | yes |  |
 | `width` | `ColumnWidth` | no | Sizing strategy for this column. |
 
