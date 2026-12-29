@@ -1,6 +1,6 @@
 [package]
 name = "quadraui-editor"
-version = "0.1.7"
+version = "0.1.8"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -36,7 +36,7 @@ syntax = ["dep:quadraui-syntax"]
 
 [dependencies]
 quadraui-text = { version = "0.1.3", path = "../quadraui-text" }
-quadraui-syntax = { version = "0.1.0", path = "../quadraui-syntax", optional = true, default-features = false, features = [
+quadraui-syntax = { version = "0.1.1", path = "../quadraui-syntax", optional = true, default-features = false, features = [
     "rust",
 ] }
 quadraui-edit = { version = "0.1.1", path = "../quadraui-edit" }
