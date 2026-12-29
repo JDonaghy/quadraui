@@ -1232,3 +1232,32 @@ test("Ctrl+T and Ctrl+W reach the same handlers as File > New Query and Close Ta
   h.press("w", { ctrl: true });
   assert.deepEqual(calls, ["menu:file:new-query", "menu:file:close-tab"]);
 });
+
+// --- AI assistant panel ------------------------------------------------------
+
+test("View > Toggle AI Assistant shows the chat with its greeting, and again returns to the explorer", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.clickText("View");
+  h.clickText("Toggle AI Assistant");
+  h.assertText("Hi!");
+  h.clickText("View");
+  h.clickText("Toggle AI Assistant");
+  h.assertText("CONNECTIONS");
+});
+
+test("a question gets a markdown reply after the thinking delay, with chips that load the editor", () => {
+  const db = new DbClientApp(100, 60);
+  const h = harness(db.app);
+  h.clickText("View");
+  h.clickText("Toggle AI Assistant");
+  db._onAiSubmit("why is this slow");
+  assert.equal(db.aiChat.fields.busy, true);
+  h.tick(9);
+  assert.equal(db.aiChat.fields.busy, true);
+  h.tick(1);
+  assert.equal(db.aiChat.fields.busy, false);
+  h.assertText("sequential");
+  h.find({ id: "db:ai-chip:0" }).click();
+  assert.match(db.doc.getText(), /CREATE INDEX CONCURRENTLY/);
+});

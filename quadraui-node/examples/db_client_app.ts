@@ -8,9 +8,11 @@
 // quadraui-node primitives that have a real, working `js/app/nodes.ts`
 // constructor today -- no raw wire descriptors, no workarounds.
 //
-// Left out of this port (permanently blocked -- see the plan): the AI
-// assistant panel (Chat -- no constructible wire descriptor, filed as
-// quadraui#3421) and the export wizard's embedded destination picker (no
+// The AI assistant is a `Chat` over a `ChatModel` in a second sidebar
+// panel, with scripted markdown replies and suggestion chips.
+//
+// Left out of this port (permanently blocked -- see the plan): the
+// export wizard's embedded destination picker (no
 // embeddable PathPicker descriptor, filed as quadraui#3422) -- the real
 // OS-native folder dialog is the wizard's sanctioned replacement for that
 // step, not a lesser stand-in (see Phase 3 step 3 below).
@@ -108,11 +110,14 @@
 
 const nodeFs = require("node:fs");
 const appModule = require("@quadraui/node/app");
+const { markdownToStyled } = require("@quadraui/node");
 const {
   App,
   ShellApp,
   Button,
   Chart,
+  Chat,
+  ChatModel,
   Column,
   ComboBox,
   CommandCenter,
@@ -397,6 +402,78 @@ const PERF_MAX_RUNS = 10;
 
 /** `onTick` cadence, in seconds -- `db_client_app.rs`'s `AI_TICK_INTERVAL`. */
 const DB_TICK_INTERVAL = 0.1;
+/** Ticks the scripted assistant "thinks" before replying (~1s). */
+const AI_THINKING_TICKS = 10;
+const AI_GREETING =
+  "Hi! I'm a scripted demo assistant \u2014 ask me about slow queries, indexes, or the schema " +
+  "and I'll show a canned, SQL-flavored reply.";
+
+/** A suggested query offered under a reply; clicking it loads `sql` into the editor. */
+interface AiChip {
+  label: string;
+  sql: string;
+}
+
+/** A scripted reply (markdown) matched loosely against the user's message. */
+function craftAiReply(userText: string): { reply: string; chips: AiChip[] } {
+  const needle = userText.toLowerCase();
+  if (["slow", "index", "perf", "speed"].some((k) => needle.includes(k))) {
+    return {
+      reply:
+        "That query is probably doing a sequential scan. A few things to check:\n" +
+        "- Is there an index on the column in your WHERE clause?\n" +
+        "- Does EXPLAIN ANALYZE show a Seq Scan instead of an Index Scan?\n" +
+        "- Are you filtering on a function result (e.g. lower(email)), which needs a matching expression index?\n" +
+        "Try one of these next:",
+      chips: [
+        {
+          label: "CREATE INDEX idx_orders_user_id",
+          sql: "CREATE INDEX CONCURRENTLY idx_orders_user_id ON orders (user_id);",
+        },
+        {
+          label: "EXPLAIN ANALYZE SELECT ...",
+          sql: "EXPLAIN ANALYZE SELECT * FROM orders WHERE user_id = 1;",
+        },
+      ],
+    };
+  }
+  if (needle.includes("join")) {
+    return {
+      reply:
+        "For joining orders to users, the usual shape is:\n" +
+        "- Join on orders.user_id = users.id\n" +
+        "- Filter early, before the join, when you can\n" +
+        "- Alias both tables (o, u) so the query reads cleanly\n" +
+        "Here's a chip with the exact query:",
+      chips: [
+        {
+          label: "SELECT u.name, o.total_cents ...",
+          sql: "SELECT u.name, o.total_cents FROM orders o JOIN users u ON u.id = o.user_id;",
+        },
+      ],
+    };
+  }
+  if (["schema", "table", "column"].some((k) => needle.includes(k))) {
+    return {
+      reply:
+        "This connection has users, orders, and products in public. Want a closer look?\n" +
+        "- Open the ER diagram tab to see how they relate\n" +
+        "- Or use Compare schema... to diff two versions",
+      chips: [
+        {
+          label: "SELECT * FROM information_schema.columns",
+          sql: "SELECT * FROM information_schema.columns WHERE table_schema = 'public';",
+        },
+      ],
+    };
+  }
+  return {
+    reply:
+      "I'm a scripted demo, so I only know a few canned topics \u2014 try asking about a slow query, a join, or the schema.",
+    chips: [],
+  };
+}
+
 /** Ticks a toast stays up before auto-dismissing (~2.4s) -- the Rust port's `TOAST_TICKS`. */
 const TOAST_TICKS = 24;
 /** Ticks the export wizard's Progress bar takes to reach 100% -- the Rust port's `EXPORT_RUN_TICKS`. */
@@ -976,6 +1053,7 @@ const ErDiagram = defineWidget<ErDiagramProps, ErDragState>(erDiagramSpec);
 
 const OUTPUT_MAX_LINES = 200;
 const PANEL_CONNECTIONS = "panel:connections";
+const PANEL_AI = "panel:ai";
 const PANEL_SEARCH = "panel:search";
 const PANEL_HISTORY = "panel:history";
 const PANEL_EXTENSIONS = "panel:extensions";
@@ -999,6 +1077,7 @@ function shellConfig(pixelHost: boolean) {
   title: "quadraui SQL",
   panels: [
     { id: PANEL_CONNECTIONS, icon: "D", tooltip: "Database Explorer", title: "EXPLORER" },
+    { id: PANEL_AI, icon: "A", tooltip: "AI Assistant", title: "AI ASSISTANT" },
     { id: PANEL_SEARCH, icon: "F", tooltip: "Search", title: "SEARCH" },
     { id: PANEL_HISTORY, icon: "H", tooltip: "Query History", title: "QUERY HISTORY" },
     { id: PANEL_EXTENSIONS, icon: "E", tooltip: "Extensions", title: "EXTENSIONS" },
@@ -1058,6 +1137,17 @@ class DbClientApp {
   perfRunSeq = PERF_INITIAL_RUN_MS.length;
   /** Ticks left before the pending benchmark run lands; non-zero while it spins. */
   perfPendingTicks = 0;
+  /** The assistant's transcript and input; the `Chat` stores its own write-back events on it. */
+  aiChat = new ChatModel({
+    status: { spans: [{ text: "AI Assistant" }] },
+    submit_on_enter: true,
+    hint: { spans: [{ text: "Enter to send \u00b7 Shift+Enter for a newline" }] },
+  });
+  /** Suggested queries under the latest reply. */
+  aiChips: AiChip[] = [];
+  /** Ticks left until the pending scripted reply lands; 0 when idle. */
+  aiThinkingTicks = 0;
+  aiPendingText = "";
   /** The benchmark `Spinner`'s `frame_idx`, advanced once per tick while a run is pending. */
   perfSpinnerFrame = 0;
   erDiagramOpen = false;
@@ -1107,6 +1197,7 @@ class DbClientApp {
 
   constructor(width = 100, height = 30, options: { pixelHost?: boolean } = {}) {
     this.pixelHost = options.pixelHost ?? false;
+    this.aiChat.pushTurn("Assistant", AI_GREETING);
     this.app = new ShellApp(width, height, {
       view: () => this._view(),
       onEvent: (event: unknown) => this.onEvent(event),
@@ -1185,6 +1276,10 @@ class DbClientApp {
       this.perfSpinnerFrame += 1;
       if (this.perfPendingTicks === 0) this._finishPerfRun();
     }
+    if (this.aiThinkingTicks > 0) {
+      this.aiThinkingTicks -= 1;
+      if (this.aiThinkingTicks === 0) this._finishAiReply();
+    }
     if (this.exportPendingTicks > 0) {
       this.exportPendingTicks -= 1;
       const done = EXPORT_RUN_TICKS - this.exportPendingTicks;
@@ -1194,6 +1289,44 @@ class DbClientApp {
       this.toastTicksLeft -= 1;
       if (this.toastTicksLeft === 0) this.app.actions.dismissOverlay(TOAST_ID);
     }
+  }
+
+  /** Shows the AI panel in the sidebar, or goes back to the explorer. */
+  private _toggleAiPanel(): void {
+    this.activePanel = this.activePanel === PANEL_AI ? PANEL_CONNECTIONS : PANEL_AI;
+    this.app.shell?.setSidebarVisible(true);
+    this.app.shell?.showPanel(this.activePanel);
+  }
+
+  /** Shows the question and a spinner; the reply (rendered from markdown) lands after `AI_THINKING_TICKS`. */
+  private _onAiSubmit(text: string): void {
+    if (this.aiThinkingTicks > 0) return;
+    this.aiChat.pushTurn("User", text);
+    this.aiChat.clearInput();
+    this.aiChat.fields.busy = true;
+    this.aiPendingText = text;
+    this.aiThinkingTicks = AI_THINKING_TICKS;
+  }
+
+  private _finishAiReply(): void {
+    const { reply, chips } = craftAiReply(this.aiPendingText);
+    this.aiChips = chips;
+    this.aiChat.pushTurn("Assistant", markdownToStyled(reply));
+    this.aiChat.fields.busy = false;
+  }
+
+  private _aiView(): Renderable {
+    const chips = this.aiChips.map((chip, i) =>
+      Button(chip.label, {
+        id: `db:ai-chip:${i}`,
+        size: "content",
+        onClick: () => {
+          this.doc.setText(chip.sql);
+          this.message = `loaded: ${chip.label}`;
+        },
+      }),
+    );
+    return Column([Chat(this.aiChat, { id: "db:ai-chat", onSubmit: (t: string) => this._onAiSubmit(t) }), ...chips]);
   }
 
   private _toggleExpand(path: TreePath): void {
@@ -1482,6 +1615,7 @@ class DbClientApp {
     actions.push({ label: "New Query (multi-statement)", run: () => this._openMultiQuery() });
     actions.push({ label: "Open Performance tab", run: () => this._openPerformance() });
     actions.push({ label: "Export results...", run: () => this._openExportWizard() });
+    actions.push({ label: "Toggle AI Assistant", run: () => this._toggleAiPanel() });
     actions.push({ label: "Open Terminal", run: () => this._openTerminal() });
     // Every table of every connection, like the Rust port's palette.
     const seen = new Set<string>();
@@ -2016,6 +2150,9 @@ class DbClientApp {
       case "menu:view:toggle-bottom":
         this.app.shell?.toggleBottomPanel();
         break;
+      case "menu:view:toggle-ai":
+        this._toggleAiPanel();
+        break;
       case "menu:view:show-output":
         this.bottomTab = BOTTOM_OUTPUT_TAB;
         this.app.shell?.showBottomTab(BOTTOM_OUTPUT_TAB);
@@ -2085,6 +2222,7 @@ class DbClientApp {
         [
           MenuItem("Toggle Sidebar", { id: "menu:view:toggle-sidebar", keyEquivalent: "Ctrl+B" }),
           MenuItem("Toggle Bottom Panel", { id: "menu:view:toggle-bottom" }),
+          MenuItem("Toggle AI Assistant", { id: "menu:view:toggle-ai" }),
           MenuSeparator(),
           MenuItem("Show Output", { id: "menu:view:show-output" }),
           MenuItem("Show Terminal Panel", { id: "menu:view:show-terminal" }),
@@ -2210,6 +2348,7 @@ class DbClientApp {
   /** Body of the sidebar panel the activity bar selected. */
   private _sidebarView(): Renderable {
     if (this.activePanel === PANEL_CONNECTIONS) return this._sidebarLeaf();
+    if (this.activePanel === PANEL_AI) return this._aiView();
     const label: Record<string, string> = {
       [PANEL_SEARCH]: "Search across queries",
       [PANEL_HISTORY]: "Recent queries",
