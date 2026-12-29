@@ -81,8 +81,11 @@ mod keys;
 use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
 
+use quadraui_editor::decorations::{bracket_match, indent_guides};
+use quadraui_editor::{DecorationStyle, Decorations, DiagnosticSeverity as EdDiagnosticSeverity};
 use quadraui_editor::{Document, DocumentId, EditorHost, VimKeymap, VsCodeKeymap};
-use quadraui_editor::{Editor as Session, Keymap, UndoKind, View as SessionView, ViewId};
+use quadraui_editor::{Editor as Session, GitLineStatus as EdGitLineStatus, Keymap};
+use quadraui_editor::{UndoKind, View as SessionView, ViewId};
 #[cfg(feature = "syntax")]
 use quadraui_syntax::{Syntax, SyntaxLanguage};
 use quadraui_text::{
@@ -94,11 +97,10 @@ use super::node::{widget, Node};
 use crate::behaviour::scroll::ensure_visible;
 use crate::event::{Key, NamedKey, Rect, UiEvent};
 use crate::interactive::PointerKind;
-#[cfg(feature = "syntax")]
-use crate::primitives::editor::Style;
 use crate::primitives::editor::{
-    CursorPos, CursorShape, Editor, EditorCursor, EditorEvent, EditorHit, EditorLine,
-    EditorSelection, EditorStyledSpan, SelectionKind,
+    AnnotationRun, CursorPos, CursorShape, DiagnosticMark, DiagnosticSeverity, Editor,
+    EditorCursor, EditorEvent, EditorHit, EditorLine, EditorSelection, EditorStyledSpan,
+    GitLineStatus, SelectionKind, SpellMark, Style,
 };
 #[cfg(feature = "syntax")]
 use crate::theme::Theme;
@@ -222,6 +224,23 @@ pub struct EditorWidget {
     /// palette until an app sets its own.
     #[cfg(feature = "syntax")]
     theme: Theme,
+    /// Diagnostics, gutter signs, spell errors, ghost text, semantic
+    /// tokens, blame and search matches anchored to this widget's own
+    /// document — see [`EditorWidget::decorations_mut`]. Shifted (or
+    /// dropped) by every edit [`EditorWidget::update`] makes, through
+    /// [`Session::take_last_edits`], so a host never has to re-anchor a
+    /// diagnostic itself just because a line moved.
+    decorations: Decorations,
+    /// Column width [`quadraui_editor::decorations::indent_guides::for_line`]
+    /// draws a guide rule at every multiple of — `0` (the default) draws
+    /// none, since this crate has no tabstop of its own to default to
+    /// (each keymap's own `ctx` carries one, but neither is reachable
+    /// generically here) — see [`EditorWidget::with_indent_width`].
+    indent_width: usize,
+    /// Refuses every edit with [`Self::message`] set, while leaving
+    /// navigation, selection, search and copy untouched — see
+    /// [`EditorWidget::set_read_only`].
+    read_only: bool,
 }
 
 /// One input for an [`EditorWidget`], reported by its
@@ -764,6 +783,9 @@ impl EditorWidget {
             copied_text: None,
             #[cfg(feature = "syntax")]
             theme: Theme::default(),
+            decorations: Decorations::new(),
+            indent_width: 0,
+            read_only: false,
         }
     }
 
@@ -856,6 +878,52 @@ impl EditorWidget {
     /// Whether the line-number gutter is shown.
     pub fn line_numbers(&self) -> bool {
         self.line_numbers
+    }
+
+    /// Sets the column width [`Self::decorations`]' indent guides draw a
+    /// rule at every multiple of (`0`, the default, draws none) — see
+    /// [`Self::indent_width`]'s own field doc for why this widget has no
+    /// tabstop of its own to default to.
+    pub fn with_indent_width(mut self, indent_width: usize) -> Self {
+        self.indent_width = indent_width;
+        self
+    }
+
+    /// The diagnostics, gutter signs, spell errors, ghost text, semantic
+    /// tokens, blame and search-match layers this widget paints through
+    /// the [`crate::Editor`] primitive — see [`Self::decorations_mut`] for
+    /// how a host populates them.
+    pub fn decorations(&self) -> &Decorations {
+        &self.decorations
+    }
+
+    /// The mutable counterpart of [`Self::decorations`]: a host pushes a
+    /// diagnostic, gutter sign, ghost-text suggestion, semantic token,
+    /// blame line or search match straight onto the layer it belongs to
+    /// (`editor.decorations_mut().diagnostics.insert(range, diagnostic)`,
+    /// …) and every [`Self::descriptor`] built afterwards paints it. Every
+    /// layer shifts (or, per its own module doc, drops) with the edits
+    /// [`Self::update`] makes from then on — nothing further to call.
+    pub fn decorations_mut(&mut self) -> &mut Decorations {
+        &mut self.decorations
+    }
+
+    /// Whether this widget refuses edits — see [`Self::set_read_only`].
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Turns read-only mode on or off: while on, [`Self::dispatch_key`]/
+    /// [`Self::run_command_line`]/[`Self::cut`]/[`Self::paste`]/
+    /// [`Self::undo`]/[`Self::redo`] all refuse to change the document and
+    /// set [`Self::message`] to say so, while navigation, selection,
+    /// search and [`Self::copy`] keep working exactly as they do on a
+    /// writable widget — a viewer or diff pane's own text stays frozen
+    /// with no separate, narrower API to drive it. [`Self::set_text`] is
+    /// unaffected: a host loading new content into a read-only viewer is
+    /// not the user editing it.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
     }
 
     /// Turns the built-in `:`/`/`/`?` Normal-mode trigger on (the
@@ -1119,6 +1187,72 @@ impl EditorWidget {
         );
     }
 
+    /// The message [`Self::read_only_guard_after`]/[`Self::refuse_if_read_only`]
+    /// leave in [`Self::message`] for a blocked edit.
+    const READ_ONLY_MESSAGE: &'static str = "Cannot edit: read-only";
+
+    /// Sets [`Self::message`] and returns `true` when [`Self::read_only`]
+    /// is set, for a direct editing method ([`Self::cut`],
+    /// [`Self::paste_into_primary`], [`Self::undo`], [`Self::redo`]) that
+    /// always either edits the document or restores a prior state of it —
+    /// unlike [`Self::dispatch_key`]/[`Self::run_command_line`], which let
+    /// a key or `:` line through unconditionally since the very same one
+    /// means "navigate" in one keymap (or ex form) and "edit" in another;
+    /// see [`Self::read_only_guard_before`] for those two instead. `false`
+    /// (do nothing else) when the widget isn't read-only.
+    fn refuse_if_read_only(&mut self) -> bool {
+        if self.read_only {
+            self.message = Some(Self::READ_ONLY_MESSAGE.to_string());
+        }
+        self.read_only
+    }
+
+    /// Starts the guard [`Self::dispatch_key`]/[`Self::run_command_line`]
+    /// wrap a keymap-driven key or `:` command line in — the one shape
+    /// this widget can't classify ahead of time as "edits" or "doesn't"
+    /// (vim's `dd` edits, `j` doesn't; `:d` edits, `:42` doesn't). Closes
+    /// any dangling undo group first ([`Self::close_open_group`]), so
+    /// whatever edit the wrapped call makes (if it makes one at all)
+    /// commits as its own isolated step rather than silently joining one
+    /// already open — [`Self::read_only_guard_after`] pops exactly that
+    /// step back off, nothing more, nothing less. Returns the document's
+    /// text to compare against after, or `None` when [`Self::read_only`]
+    /// is unset, in which case the wrapped call runs exactly as a
+    /// writable widget's would, with [`Self::read_only_guard_after`]
+    /// then a no-op.
+    fn read_only_guard_before(&mut self) -> Option<String> {
+        if !self.read_only {
+            return None;
+        }
+        self.close_open_group();
+        Some(self.text())
+    }
+
+    /// [`Self::read_only_guard_before`]'s other half: if the wrapped call
+    /// changed the text, closes whatever group it left open
+    /// ([`Self::close_open_group`]) and pops every step it just committed
+    /// back off through the same machinery a real `u`/`Ctrl-Z`
+    /// ([`Self::step_history`]) uses, until the text matches `before`
+    /// again — bounded, so a bug elsewhere can leave a stray edit behind
+    /// rather than spin forever — leaving undo history exactly as it was
+    /// before the call, and [`Self::message`] saying the edit was
+    /// refused. A no-op when `before` is `None` (read-only was off going
+    /// in) or the call never touched the text.
+    fn read_only_guard_after(&mut self, before: Option<String>) {
+        let Some(before) = before else {
+            return;
+        };
+        self.close_open_group();
+        if self.text() == before {
+            return;
+        }
+        let mut attempts = 0;
+        while self.text() != before && self.step_history(true) && attempts < 64 {
+            attempts += 1;
+        }
+        self.message = Some(Self::READ_ONLY_MESSAGE.to_string());
+    }
+
     /// Applies a `keymap.toggle` / `keymap.set` [`Effect::HostCommand`] to
     /// this widget's own session, switching between the two keymaps this
     /// crate ships (`"vim"` and `"vscode"`) through [`Self::set_keymap`] —
@@ -1192,9 +1326,18 @@ impl EditorWidget {
         }
         let unhandled = match input.kind {
             InputKind::Key { key, mods } => {
+                // Every keypress starts from a clean slate: whatever
+                // message the *previous* key (or a direct call like
+                // `Self::undo`) left behind has already been seen, and a
+                // key that sets no new one of its own (plain navigation,
+                // say) should read as "nothing to report" rather than
+                // still showing it stale.
+                self.message = None;
                 if self.prompt.is_some() {
                     self.drop_pending_mapping();
-                    return self.update_prompt(key, mods);
+                    let unhandled = self.update_prompt(key, mods);
+                    self.sync_decorations();
+                    return unhandled;
                 }
                 if let Some(kind) = self.prompt_trigger(&key, mods) {
                     self.drop_pending_mapping();
@@ -1246,11 +1389,36 @@ impl EditorWidget {
                 } else {
                     self.paste_clipboard_text(&text);
                 }
+                self.sync_decorations();
                 return Vec::new();
             }
         };
+        self.sync_decorations();
         self.scroll_to_cursor();
         unhandled
+    }
+
+    /// Feeds every edit this call's input just made into
+    /// [`Self::decorations`], through [`Session::take_last_edits`] — the
+    /// same drain [`quadraui_editor::view::Editor`] already keeps for
+    /// re-mapping every other view's selections and fold regions, so a
+    /// diagnostic or gutter sign this widget is showing shifts (or, per
+    /// [`Decorations`]'s own module doc, drops) right along with them.
+    /// Clears every layer outright instead of shifting it when the drain
+    /// itself says it dropped an edit off the front
+    /// ([`Session::take_last_edits_overflowed`]): a decoration anchored
+    /// to a position [`Decorations::notify_edit`] never saw shift for is
+    /// worse than one the host just has to re-push.
+    fn sync_decorations(&mut self) {
+        let mut session = self.session.borrow_mut();
+        let edits = session.take_last_edits();
+        let overflowed = session.take_last_edits_overflowed();
+        drop(session);
+        if overflowed {
+            self.decorations = Decorations::new();
+        } else if !edits.is_empty() {
+            self.decorations.notify_edits(&edits);
+        }
     }
 
     /// Drops any chord the session's own mapping resolution is mid-way
@@ -1269,12 +1437,14 @@ impl EditorWidget {
     /// session call needs. See that method's own doc for the resolution
     /// itself.
     fn dispatch_key(&mut self, key: Key, mods: Modifiers) -> Vec<Effect> {
+        let guard = self.read_only_guard_before();
         let mut host = self.new_host();
         let effects =
             self.session
                 .borrow_mut()
                 .dispatch_key(&mut host, self.view, key.into(), mods.into());
         self.take_host(host);
+        self.read_only_guard_after(guard);
         effects
     }
 
@@ -1532,6 +1702,7 @@ impl EditorWidget {
                 .last_search()
                 .map(|(pattern, _)| pattern.to_string());
         }
+        let guard = self.read_only_guard_before();
         let mut host = self.new_host();
         let effects = self
             .session
@@ -1539,6 +1710,7 @@ impl EditorWidget {
             .run_command_line(&mut host, self.view, line);
         self.take_host(host);
         self.scroll_to_cursor();
+        self.read_only_guard_after(guard);
         effects
     }
 
@@ -1802,6 +1974,9 @@ impl EditorWidget {
     /// menu/toolbar with no key to synthesize. Returns whether there was
     /// anything to undo; see [`Self::can_undo`] to check first.
     pub fn undo(&mut self) -> bool {
+        if self.refuse_if_read_only() {
+            return false;
+        }
         let changed = self.step_history(true);
         self.scroll_to_cursor();
         changed
@@ -1810,6 +1985,9 @@ impl EditorWidget {
     /// [`Self::undo`]'s counterpart; see [`Self::can_redo`] to check
     /// first.
     pub fn redo(&mut self) -> bool {
+        if self.refuse_if_read_only() {
+            return false;
+        }
         let changed = self.step_history(false);
         self.scroll_to_cursor();
         changed
@@ -1873,6 +2051,9 @@ impl EditorWidget {
     /// Code's own `Ctrl+X`, reachable with no key to synthesize. `false`
     /// (a no-op) under the same condition as [`Self::copy`].
     pub fn cut(&mut self) -> bool {
+        if self.refuse_if_read_only() {
+            return false;
+        }
         let Some((text, linewise)) = self.selected_text() else {
             return false;
         };
@@ -1963,7 +2144,7 @@ impl EditorWidget {
     /// in place, like a char-wise paste. `false` (a no-op) if `text` is
     /// empty.
     fn paste_into_primary(&mut self, text: &str, linewise: bool) -> bool {
-        if text.is_empty() {
+        if text.is_empty() || self.refuse_if_read_only() {
             return false;
         }
         let Some(view) = self.session_view() else {
@@ -2453,6 +2634,25 @@ impl EditorWidget {
         editor.gutter_char_width = self.gutter_cells();
         editor.is_active = true;
         editor.cursorline = true;
+        // Gates the gutter's git column — the rasteriser only tints the
+        // line-number digit with a gutter sign's own colour when this is
+        // set (`paint_gutter_row`'s own doc), the same way `line_numbers`
+        // being off already gates the whole gutter through
+        // `gutter_char_width`.
+        editor.has_git_diff = !self.decorations.gutter_signs.is_empty();
+        // Worst diagnostic severity per buffer line, over every
+        // diagnostic this widget holds — not just the visible
+        // window's own `editor.lines`, matching the gutter glyph's own
+        // whole-buffer scrollbar-adjacent convention (a line scrolled
+        // off-screen can still show a diagnostic once scrolled back
+        // into view with no extra frame to recompute it in).
+        editor.diagnostic_gutter = self.diagnostic_gutter_map();
+        // The bracket pair under the primary cursor, mapped onto
+        // whichever visible row(s) its own buffer line(s) landed on —
+        // dropped outright once either side scrolls off-screen, same as
+        // `on_screen` above already does for a selection head.
+        editor.bracket_match_positions =
+            bracket_match_positions(&editor.lines, bracket_match::find_match(&doc, primary.head));
 
         let visual = visual_kind(&view);
         // vim's own cursor shape per mode: a bar in Insert, an underline
@@ -2577,7 +2777,7 @@ impl EditorWidget {
             (segment_text, spans)
         };
 
-        EditorLine {
+        let mut line = EditorLine {
             raw_text: segment_text,
             // No trailing space: the pixel painter right-aligns this
             // inside `gutter_char_width` and keeps its own one-column gap
@@ -2607,7 +2807,123 @@ impl EditorWidget {
             is_ghost_continuation: false,
             indent_guides: Vec::new(),
             colorcolumns: Vec::new(),
+        };
+        // Every decoration layer's columns are against the buffer line's
+        // own full text, same as `full_spans` above — a wrap segment's
+        // own `raw_text` is a shorter slice of it, so a decoration whose
+        // range reaches past this segment would land on a column that
+        // doesn't exist in `line.raw_text`. Showing decorations only on
+        // the unwrapped (or first, whole) segment avoids that rather than
+        // re-deriving which segment each one's range actually falls in.
+        if seg_start == 0 && seg_end == char_count {
+            self.decorate_line(&mut line, text);
         }
+        line
+    }
+
+    /// Worst diagnostic severity per buffer line, over every entry in
+    /// [`Self::decorations`]'s own diagnostic layer — [`crate::Editor::diagnostic_gutter`]'s
+    /// own shape. [`DiagnosticSeverity`]'s `Ord` numbers `Error` lowest
+    /// (LSP's own 1–4 scale), so a line touched by several diagnostics
+    /// keeps the worst with a plain `min`.
+    fn diagnostic_gutter_map(&self) -> std::collections::HashMap<usize, DiagnosticSeverity> {
+        let mut map = std::collections::HashMap::new();
+        for (_, range, diag) in self.decorations.diagnostics.iter() {
+            let sev = diagnostic_severity(diag.severity);
+            for line_idx in range.start.line..=range.end.line {
+                map.entry(line_idx)
+                    .and_modify(|cur: &mut DiagnosticSeverity| *cur = (*cur).min(sev))
+                    .or_insert(sev);
+            }
+        }
+        map
+    }
+
+    /// Paints every [`Self::decorations`] layer that touches buffer line
+    /// `line.line_idx` onto `line`'s own fields — diagnostics, spell
+    /// errors, a gutter sign, blame, ghost text, indent guides and the
+    /// semantic-token/search-match spans [`Decorations`]'s own module doc
+    /// documents the z-order for (appended after whatever `line.spans`
+    /// already carries, so a later one — already true of
+    /// [`EditorWidget::editor_line_for_row`]'s own syntax/search spans —
+    /// wins on any column both cover). `text` is the buffer line's own
+    /// full, untruncated text (not `line.raw_text`, which may already be
+    /// a shorter wrap segment — see the only caller).
+    fn decorate_line(&self, line: &mut EditorLine, text: &str) {
+        let line_idx = line.line_idx;
+        let char_len = text.chars().count();
+        line.diagnostics = self
+            .decorations
+            .diagnostics
+            .on_line(line_idx)
+            .map(|(_, start, end, d)| DiagnosticMark {
+                start_col: start,
+                end_col: end.unwrap_or(char_len),
+                severity: diagnostic_severity(d.severity),
+                message: d.message.clone(),
+            })
+            .collect();
+        line.spell_errors = self
+            .decorations
+            .spell_errors
+            .on_line(line_idx)
+            .map(|(_, start, end, ())| SpellMark {
+                start_col: start,
+                end_col: end.unwrap_or(char_len),
+            })
+            .collect();
+        if let Some((_, _, sign)) = self
+            .decorations
+            .gutter_signs
+            .iter()
+            .find(|(_, range, _)| range.start.line == line_idx)
+        {
+            line.git_diff = Some(git_line_status(sign.status));
+        }
+        if let Some((_, _, blame)) = self
+            .decorations
+            .blame
+            .iter()
+            .find(|(_, range, _)| range.start.line == line_idx)
+        {
+            line.annotation_runs = vec![AnnotationRun {
+                text: blame.clone(),
+                fg: None,
+            }];
+        }
+        if let Some((_, _, ghost)) = self
+            .decorations
+            .ghost_text
+            .iter()
+            .find(|(_, range, _)| range.start.line == line_idx)
+        {
+            line.ghost_suffix = Some(ghost.clone());
+        }
+        if self.indent_width > 0 {
+            line.indent_guides = indent_guides::for_line(text, self.indent_width);
+        }
+        let byte_offsets = char_byte_offsets(text);
+        let col_to_byte = |col: usize| byte_offsets.get(col).copied().unwrap_or(text.len());
+        for (_, start, end, token) in self.decorations.semantic_tokens.on_line(line_idx) {
+            let (start_byte, end_byte) = (col_to_byte(start), col_to_byte(end.unwrap_or(char_len)));
+            if start_byte < end_byte {
+                line.spans.push(EditorStyledSpan {
+                    start_byte,
+                    end_byte,
+                    style: decoration_style(token.style),
+                });
+            }
+        }
+        let search_ranges: Vec<(usize, usize)> = self
+            .decorations
+            .search_matches
+            .on_line(line_idx)
+            .filter_map(|(_, start, end, ())| {
+                let (s, e) = (col_to_byte(start), col_to_byte(end.unwrap_or(char_len)));
+                (s < e).then_some((s, e))
+            })
+            .collect();
+        line.spans.extend(cmdline::match_spans(search_ranges));
     }
 }
 
@@ -2620,6 +2936,66 @@ fn char_byte_offsets(text: &str) -> Vec<usize> {
     let mut offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
     offsets.push(text.len());
     offsets
+}
+
+/// `pair`'s `(open, close)` buffer positions converted to the
+/// `(view_line, col)` pairs [`crate::Editor::bracket_match_positions`]
+/// wants, against the currently visible `lines` — [`crate::Editor`]'s own
+/// "up to 2 entries" convention, so a pair whose buffer line has scrolled
+/// off-screen is silently dropped rather than carried as a position with
+/// nothing on-screen to paint it at.
+fn bracket_match_positions(lines: &[EditorLine], pair: Option<(Pos, Pos)>) -> Vec<(usize, usize)> {
+    let Some((open, close)) = pair else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (view_line, line) in lines.iter().enumerate() {
+        if line.line_idx == open.line {
+            out.push((view_line, open.col));
+        }
+        if line.line_idx == close.line {
+            out.push((view_line, close.col));
+        }
+    }
+    out
+}
+
+/// This crate's own [`DiagnosticSeverity`], for `quadraui_editor`'s —
+/// the boundary [`EditorWidget::decorate_line`] converts through, since
+/// `quadraui_editor::decorations` carries no dependency on this crate's
+/// widget-primitive types (see that module's own doc).
+fn diagnostic_severity(sev: EdDiagnosticSeverity) -> DiagnosticSeverity {
+    match sev {
+        EdDiagnosticSeverity::Error => DiagnosticSeverity::Error,
+        EdDiagnosticSeverity::Warning => DiagnosticSeverity::Warning,
+        EdDiagnosticSeverity::Information => DiagnosticSeverity::Information,
+        EdDiagnosticSeverity::Hint => DiagnosticSeverity::Hint,
+    }
+}
+
+/// This crate's own [`GitLineStatus`], for `quadraui_editor`'s — see
+/// [`diagnostic_severity`].
+fn git_line_status(status: EdGitLineStatus) -> GitLineStatus {
+    match status {
+        EdGitLineStatus::Added => GitLineStatus::Added,
+        EdGitLineStatus::Modified => GitLineStatus::Modified,
+        EdGitLineStatus::Deleted => GitLineStatus::Deleted,
+    }
+}
+
+/// This crate's own [`Style`], for `quadraui_editor`'s
+/// [`DecorationStyle`] — see [`diagnostic_severity`].
+fn decoration_style(s: DecorationStyle) -> Style {
+    let (r, g, b, a) = s.fg;
+    Style {
+        fg: crate::types::Color::rgba(r, g, b, a),
+        bg: s
+            .bg
+            .map(|(r, g, b, a)| crate::types::Color::rgba(r, g, b, a)),
+        bold: s.bold,
+        italic: s.italic,
+        font_scale: s.font_scale,
+    }
 }
 
 /// Maps a [`quadraui_syntax::Syntax`] highlight scope — the query's
@@ -5107,6 +5483,140 @@ mod tests {
             "line one\nline two",
             "the stale g must not combine with w across a keymap swap"
         );
+    }
+
+    fn decoration_range(a: (usize, usize), b: (usize, usize)) -> Range {
+        Range::new(Pos::new(a.0, a.1), Pos::new(b.0, b.1))
+    }
+
+    #[test]
+    fn decorations_paint_through_the_descriptor_and_shift_with_an_edit_above_them() {
+        let mut ed = EditorWidget::vim("e", "fn main() {\n    let bad = 1;\n    let ok = 2;\n}");
+        ed.decorations_mut().diagnostics.insert(
+            decoration_range((1, 8), (1, 11)),
+            quadraui_editor::Diagnostic {
+                severity: EdDiagnosticSeverity::Error,
+                message: "unused".into(),
+            },
+        );
+        ed.decorations_mut().gutter_signs.insert(
+            decoration_range((2, 0), (3, 0)),
+            quadraui_editor::GutterSign {
+                status: EdGitLineStatus::Modified,
+            },
+        );
+        // The cursor sits on line 0's `{`; `Editor::bracket_match_positions`
+        // is a pure function of it, recomputed fresh every descriptor.
+        ed.update(EditorInput::place(0, 10, false));
+
+        let before = ed.descriptor(Rect::new(0.0, 0.0, 80.0, 10.0));
+        assert_eq!(
+            before.diagnostic_gutter.get(&1),
+            Some(&DiagnosticSeverity::Error)
+        );
+        assert!(!before.lines[1].diagnostics.is_empty());
+        assert_eq!(before.lines[2].git_diff, Some(GitLineStatus::Modified));
+        assert_eq!(before.bracket_match_positions, vec![(0, 10), (3, 0)]);
+
+        // vim `O` opens a new, empty line above the cursor's own line
+        // (line 0) — every line below, and every decoration anchored to
+        // one, shifts down by one.
+        ed.update(key('O'));
+        press(&mut ed, NamedKey::Escape);
+        ed.update(EditorInput::place(1, 10, false));
+
+        let after = ed.descriptor(Rect::new(0.0, 0.0, 80.0, 10.0));
+        assert_eq!(
+            after.diagnostic_gutter.get(&1),
+            None,
+            "the diagnostic is no longer on the line it started on"
+        );
+        assert_eq!(
+            after.diagnostic_gutter.get(&2),
+            Some(&DiagnosticSeverity::Error),
+            "it shifted down with the text it was anchored to"
+        );
+        assert!(!after.lines[2].diagnostics.is_empty());
+        assert_eq!(after.lines[3].git_diff, Some(GitLineStatus::Modified));
+        assert_eq!(after.bracket_match_positions, vec![(1, 10), (4, 0)]);
+    }
+
+    #[test]
+    fn vim_read_only_refuses_delete_paste_and_undo_but_keeps_navigation_and_copy() {
+        let mut ed = EditorWidget::vim("e", "one\ntwo\nthree");
+        ed.set_read_only(true);
+
+        // `:d` (ex delete): refused, with a message, and the text stands.
+        ed.open_command_line();
+        ed.update(key('d'));
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.text(), "one\ntwo\nthree");
+        assert_eq!(ed.message(), Some(EditorWidget::READ_ONLY_MESSAGE));
+
+        // Paste: refused, same message, same text.
+        ed.update(EditorInput::paste("xx".to_string()));
+        assert_eq!(ed.text(), "one\ntwo\nthree");
+        assert_eq!(ed.message(), Some(EditorWidget::READ_ONLY_MESSAGE));
+
+        // `dd` (vim delete-line, keymap-driven): refused too, same as the
+        // ex form above — no edit reaches the document either way.
+        ed.update(key('d'));
+        ed.update(key('d'));
+        assert_eq!(ed.text(), "one\ntwo\nthree");
+
+        // Undo: nothing to report, since nothing was ever actually
+        // committed to undo.
+        assert!(!ed.undo());
+        assert_eq!(ed.text(), "one\ntwo\nthree");
+
+        // Navigation, selection and copy still work unchanged.
+        ed.update(key('l'));
+        ed.update(key('l'));
+        assert_eq!(ed.selections().unwrap().primary().head, Pos::new(0, 2));
+        ed.update(key('v'));
+        ed.update(key('l'));
+        assert_eq!(ed.selected_text(), Some(("e".to_string(), false)));
+        assert!(ed.copy());
+    }
+
+    #[test]
+    fn vscode_read_only_refuses_delete_and_paste_but_keeps_navigation_and_copy() {
+        let mut ed = EditorWidget::vscode("e", "one\ntwo\nthree");
+        ed.set_read_only(true);
+
+        // The built-in `:` prompt runs the same ex grammar regardless of
+        // the active keymap — `Self::open_command_line` opens it with no
+        // vim-only trigger key needed.
+        ed.open_command_line();
+        ed.update(key('d'));
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.text(), "one\ntwo\nthree");
+        assert_eq!(ed.message(), Some(EditorWidget::READ_ONLY_MESSAGE));
+
+        ed.update(EditorInput::paste("xx".to_string()));
+        assert_eq!(ed.text(), "one\ntwo\nthree");
+
+        // VS Code's own Backspace, keymap-driven: refused too.
+        ed.update(EditorInput::place(0, 1, false));
+        press(&mut ed, NamedKey::Backspace);
+        assert_eq!(ed.text(), "one\ntwo\nthree");
+
+        // Navigation and copy still work unchanged.
+        press(&mut ed, NamedKey::Right);
+        assert_eq!(ed.selections().unwrap().primary().head, Pos::new(0, 1));
+    }
+
+    #[test]
+    fn a_key_clears_the_previous_messages_the_next_one_does_not_replace() {
+        let mut ed = EditorWidget::vim("e", "one");
+        ed.set_read_only(true);
+        ed.update(EditorInput::paste("x".to_string()));
+        assert_eq!(ed.message(), Some(EditorWidget::READ_ONLY_MESSAGE));
+
+        // A plain navigation key sets no message of its own, but must
+        // still clear the stale one left by the previous input.
+        ed.update(key('l'));
+        assert_eq!(ed.message(), None);
     }
 
     #[cfg(feature = "syntax")]
