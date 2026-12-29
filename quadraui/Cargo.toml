@@ -1757,6 +1757,11 @@ path = "examples/tui_editor_widget.rs"
 required-features = ["tui"]
 
 [[example]]
+name = "tui_editor_decorations"
+path = "examples/tui_editor_decorations.rs"
+required-features = ["tui"]
+
+[[example]]
 name = "tui_container_click"
 path = "examples/tui_container_click.rs"
 required-features = ["tui"]

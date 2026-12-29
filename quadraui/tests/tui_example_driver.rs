@@ -130,6 +130,8 @@ mod demo;
 mod dialog_table_demo;
 #[path = "../examples/common/diff_view_demo.rs"]
 mod diff_view_demo;
+#[path = "../examples/common/editor_decorations.rs"]
+mod editor_decorations_ex;
 #[path = "../examples/common/editor_widget.rs"]
 mod editor_widget_ex;
 #[path = "../examples/common/file_dialog_demo.rs"]
@@ -15275,6 +15277,112 @@ fn editor_widget_vscode_whole_line_copy_pastes_as_a_line_through_the_runtime() {
         .filter(|l| l.contains("let greeting"))
         .count();
     assert_eq!(rows, 2, "{}", driver.screen());
+}
+
+// ─── EditorDecorationsDemo: quadraui_editor::decorations through EditorWidget ──
+
+fn editor_decorations_driver(
+) -> TuiDriver<quadraui::app::Run<editor_decorations_ex::EditorDecorationsDemo>> {
+    TuiDriver::new(
+        quadraui::app::Run::new(editor_decorations_ex::EditorDecorationsDemo::new()),
+        40,
+        8,
+    )
+}
+
+#[test]
+fn editor_decorations_paint_and_shift_with_an_edit_above_them() {
+    let mut driver = editor_decorations_driver();
+    // The two `click()`s below land a row apart but inside the double-click
+    // detector's 1.5-cell radius — without this they'd fold into a
+    // double-click (word-select) instead of two plain single clicks.
+    driver.set_double_click_folding(false);
+    let theme = quadraui::Theme::default();
+    let find =
+        |driver: &TuiDriver<quadraui::app::Run<editor_decorations_ex::EditorDecorationsDemo>>,
+         needle: &str| {
+            let (x, y) = driver
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} painted"));
+            (x as u16, y as u16)
+        };
+
+    // Clicking the open brace both focuses the editor and places the
+    // cursor on it — `Editor::bracket_match_positions` needs it there,
+    // and `EditorDecorationsDemo::new`'s own seeded cursor doesn't
+    // survive a later click moving it anyway.
+    let (brace_x, brace_row) = find(&driver, "{");
+    driver.click(brace_x as f32, brace_row as f32);
+
+    assert!(driver.screen_contains("●"), "{}", driver.screen());
+    let (_, bad_row) = find(&driver, "bad");
+    let (_, ok_row) = find(&driver, "ok");
+    let (close_x, close_row) = find(&driver, "}");
+
+    assert_eq!(
+        driver.style_at(0, bad_row).expect("gutter cell").fg,
+        quadraui::tui::ratatui_color(theme.diagnostic_error),
+        "the diagnostic's own gutter glyph before the edit"
+    );
+    assert_eq!(
+        driver.style_at(0, ok_row).expect("gutter cell").fg,
+        quadraui::tui::ratatui_color(theme.git_modified),
+        "the gutter sign's own line-number tint before the edit"
+    );
+    // The open brace itself is under the block cursor, which paints its
+    // own `theme.cursor` background over whatever's there — the close
+    // brace is the one cell that shows the bracket-match tint unmasked.
+    assert_eq!(
+        driver.style_at(close_x, close_row).expect("brace cell").bg,
+        quadraui::tui::ratatui_color(theme.bracket_match_bg),
+        "the bracket-match highlight on the close brace before the edit"
+    );
+
+    // vim `O` opens a new, empty line above the cursor's own line (the
+    // cursor starts parked on the opening brace) — every line below,
+    // and every decoration anchored to one, shifts down by one.
+    driver.type_char('O');
+    driver.press_named(NamedKey::Escape);
+
+    let (_, bad_row_after) = find(&driver, "bad");
+    let (_, ok_row_after) = find(&driver, "ok");
+    assert_eq!(
+        bad_row_after,
+        bad_row + 1,
+        "the diagnostic's own line moved down by one"
+    );
+    assert_eq!(
+        ok_row_after,
+        ok_row + 1,
+        "the gutter sign's own line moved down by one"
+    );
+    assert_eq!(
+        driver.style_at(0, bad_row_after).expect("gutter cell").fg,
+        quadraui::tui::ratatui_color(theme.diagnostic_error),
+        "the diagnostic followed the text it's anchored to"
+    );
+    assert_eq!(
+        driver.style_at(0, ok_row_after).expect("gutter cell").fg,
+        quadraui::tui::ratatui_color(theme.git_modified),
+        "the gutter sign followed the text it's anchored to"
+    );
+
+    // Bracket match is a pure function of the cursor position, not an
+    // anchored layer — clicking back onto the (now-shifted) open brace
+    // re-finds the same pair one row lower than before.
+    let (brace_x_after, brace_row_after) = find(&driver, "{");
+    let (close_x_after, close_row_after) = find(&driver, "}");
+    assert_eq!(brace_row_after, brace_row + 1);
+    assert_eq!(close_row_after, close_row + 1);
+    driver.click(brace_x_after as f32, brace_row_after as f32);
+    assert_eq!(
+        driver
+            .style_at(close_x_after, close_row_after)
+            .expect("brace cell")
+            .bg,
+        quadraui::tui::ratatui_color(theme.bracket_match_bg),
+        "its match followed the close brace to its own new line"
+    );
 }
 
 // ─── DbClientApp: Beekeeper-Studio-shaped SQL client showcase ──────────────
