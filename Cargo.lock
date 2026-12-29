@@ -3781,7 +3781,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-vim"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fancy-regex 0.11.0",
  "quadraui-text",
