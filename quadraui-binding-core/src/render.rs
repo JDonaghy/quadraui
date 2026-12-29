@@ -60,6 +60,26 @@ impl<'de> Deserialize<'de> for RenderFrame {
     }
 }
 
+/// A `"tabs"` layout node's strip height on `backend`: the same
+/// [`quadraui::Workspace::strip_height`] every in-tree tab strip
+/// ([`quadraui::compose::TabGroup`]) sizes against, so paint
+/// ([`paint_layout`]'s `LayoutNode::Tabs` arm) and click routing
+/// (`crate::host::resolve_layout_node`'s own `LayoutNode::Tabs` arm) can't
+/// drift apart. One row on a cell grid; [`Style::tab_height`] (or the
+/// chrome line height, when taller) on a pixel backend, following a
+/// `set_style` override.
+pub(crate) fn tabs_strip_height(backend: &dyn Backend) -> f32 {
+    let style = backend.style();
+    let ctx = DynLayoutCtx::new(
+        backend.line_height(),
+        backend.char_width(),
+        backend.nerd_fonts_enabled(),
+    )
+    .with_chrome_line_height(backend.chrome_line_height())
+    .with_style(&style);
+    quadraui::Workspace::strip_height(&ctx)
+}
+
 /// Paints a [`LayoutNode::Tabs`]'s strip into `rect` through the widget
 /// contract and records it as a [`PaintedHit::Widget`], so a click or key
 /// on it routes through [`TabBar`]'s own [`quadraui::Interactive`] impl.
@@ -314,7 +334,7 @@ pub fn paint_layout(
             let char_width = backend.char_width();
             let line_height = backend.line_height();
             let area = tabs.spacing.inset(area, char_width, line_height);
-            let strip_height = (3.0 * backend.line_height()).min(area.height);
+            let strip_height = tabs_strip_height(backend).min(area.height);
             let strip_rect = Rect::new(area.x, area.y, area.width, strip_height);
             let bar = TabBar {
                 chrome: tabs.tab_bar.chrome.with_focused_index(tabs.focused_index),
@@ -2158,10 +2178,12 @@ mod tests {
         let inset = spacing.inset(area, TUI_CHAR_WIDTH, TUI_LINE_HEIGHT);
         assert_eq!(inset, Rect::new(2.0, 1.0, 80.0 - 4.0, 24.0 - 2.0));
 
-        // Mirrors `paint_layout`'s `LayoutNode::Tabs` arm: a 3-line-high
-        // strip reserved from the (already inset) area, clamped to its
-        // height.
-        let strip_height = (3.0 * TUI_LINE_HEIGHT).min(inset.height);
+        // Mirrors `paint_layout`'s `LayoutNode::Tabs` arm: the shared
+        // `tabs_strip_height` reserved from the (already inset) area,
+        // clamped to its height — one row on a cell grid.
+        let backend = TuiBackend::new();
+        let strip_height = tabs_strip_height(&backend).min(inset.height);
+        assert_eq!(strip_height, 1.0, "a cell grid's strip is one row tall");
         let content_height = (inset.height - strip_height).max(0.0);
         assert!(strip_height > 0.0, "tab strip must not clip to zero height");
         assert!(
@@ -2183,6 +2205,25 @@ mod tests {
         };
         let inset = spacing.inset(area, PIXEL_CHAR_WIDTH, PIXEL_LINE_HEIGHT);
         assert_eq!(inset, Rect::new(8.0, 8.0, 200.0 - 16.0, 100.0 - 16.0));
+    }
+
+    /// On a pixel backend, `tabs_strip_height` resolves to
+    /// [`Style::tab_height`] (35 by default) — not the chrome line
+    /// height — and follows a `set_style` override, mirroring
+    /// `compose::TabGroup`'s own
+    /// `strip_height_uses_style_tab_height_not_chrome_line_height` test.
+    #[test]
+    fn tabs_strip_height_uses_style_tab_height_on_a_pixel_backend() {
+        let mut backend = quadraui::testing::RecordingBackend {
+            line_height: PIXEL_LINE_HEIGHT,
+            char_width: PIXEL_CHAR_WIDTH,
+            chrome_line_height: Some(18.0),
+            ..Default::default()
+        };
+        assert_eq!(tabs_strip_height(&backend), 35.0);
+
+        backend.set_style(Style::default().with_tab_height(48.0));
+        assert_eq!(tabs_strip_height(&backend), 48.0);
     }
 
     // ── `layout_container_rects`: per-child size/min/max/justify/align ──
