@@ -950,6 +950,10 @@ impl ShellApp for ShellContent {
         self.0.render_in(backend, main, &extras);
     }
 
+    fn paints_title_bar(&self) -> bool {
+        self.0.title_bar_callback.is_some()
+    }
+
     fn handle(
         &mut self,
         event: UiEvent,

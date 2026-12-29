@@ -3,7 +3,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { ShellApp, Button, Column, Text } = require("@quadraui/node/app");
+const { ShellApp, Button, Column, Row, Text } = require("@quadraui/node/app");
 const { harness } = require("@quadraui/node/testing");
 
 const SHELL_CONFIG = {
@@ -129,12 +129,14 @@ test("a narrow titleBarView owns the whole band, and the config title does not b
     view: () => Text("main content"),
     shell: {
       config: FULL_CONFIG,
-      titleBarView: () => Text("ab"),
+      // A `Row` paints only the cells its children take, unlike a bare
+      // `Text`, which fills its whole rect and would hide any bleed-through.
+      titleBarView: () => Row([Text("ab")]),
     },
   });
   const h = harness(app);
-  h.assertText("ab", "main content");
-  h.assertNotText(SHELL_CONFIG.title);
+  h.assertText("main content");
+  assert.equal(h.screenLines()[0].trim(), "ab");
 });
 
 test("shell control shows, hides and toggles the sidebar and bottom panel", () => {
