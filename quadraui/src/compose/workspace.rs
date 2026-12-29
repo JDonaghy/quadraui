@@ -443,7 +443,14 @@ impl Workspace {
     /// The tab strip's height for `ctx`: [`crate::Style::tab_height`] (or
     /// the chrome line height, when taller) on a pixel backend, one row on
     /// a cell grid.
-    pub(crate) fn strip_height(ctx: &LayoutCtx) -> f32 {
+    ///
+    /// The one formula every tab strip sizes against — [`compose::TabGroup`]
+    /// (via its own `layout`) and `quadraui-binding-core`'s `"tabs"` layout
+    /// node (paint and click routing both) call this rather than each
+    /// carrying its own copy.
+    ///
+    /// [`compose::TabGroup`]: crate::compose::TabGroup
+    pub fn strip_height(ctx: &LayoutCtx) -> f32 {
         let lh = ctx.chrome_line_height();
         if lh > 1.0 {
             lh.max(ctx.style().tab_height)

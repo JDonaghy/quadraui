@@ -713,7 +713,7 @@ pub fn resolve_layout_node(
             let char_width = backend.char_width();
             let line_height = backend.line_height();
             let inner = tabs.spacing.inset(area, char_width, line_height);
-            let strip_height = (3.0 * line_height).min(inner.height);
+            let strip_height = crate::render::tabs_strip_height(backend).min(inner.height);
             let content_rect = Rect::new(
                 inner.x,
                 inner.y + strip_height,
@@ -1802,7 +1802,7 @@ mod tests {
     use crate::layout::{
         LayoutContainer, LayoutLeaf, LayoutNode, LayoutSplit, LayoutTabEntry, LeafDescriptor,
     };
-    use crate::render::{collect_leaf_tooltips, draw_bands, paint_layout};
+    use crate::render::{collect_leaf_tooltips, draw_bands, paint_layout, tabs_strip_height};
     use quadraui::Spacing;
 
     /// A [`BindingHost::widgets`] map holding just `button` under its
@@ -3746,6 +3746,27 @@ mod tests {
         let mut resolved = test_layout_tabs(vec![false, true, false]);
         resolve_layout_tabs_active(&engine, &mut resolved);
         assert_eq!(resolved.selected, 1);
+    }
+
+    /// A `"tabs"` node's content starts exactly one row below its strip on
+    /// a cell grid — [`tabs_strip_height`] resolves to one row there, not
+    /// three — and a click on that first content row reaches the content
+    /// widget rather than missing into the strip or empty space, proving
+    /// `paint_layout`'s `LayoutNode::Tabs` arm and this module's own
+    /// `resolve_layout_node` arm agree on the same shared height.
+    #[test]
+    fn resolve_layout_node_tabs_content_starts_one_row_below_the_strip_on_a_cell_grid() {
+        let backend = TuiBackend::new();
+        let strip_height = tabs_strip_height(&backend);
+        assert_eq!(strip_height, 1.0, "one row on a cell grid, not three");
+
+        let engine = InteractionEngine::new();
+        paint_tabs(&engine, test_layout_tabs(vec![true, false, false]));
+        let hits = engine.hit_map();
+        let point = Point::new(2.0, strip_height);
+        let (id, _) = crate::hit::hit_test_painted(&hits, point)
+            .expect("a click one row below the strip must hit the content widget");
+        assert_eq!(id, WidgetId::new("content-0-btn"));
     }
 
     /// Nothing stored for an id under any shape — e.g. one that was never
