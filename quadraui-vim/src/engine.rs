@@ -2183,11 +2183,12 @@ impl VimEngine {
                 }
                 if let Key::Char('p' | 'P') = key {
                     // `[p`/`[P`/`]p`/`]P`: indent-adjusted put — `:h ]p`.
-                    // `[`/`]` both land their text before/after the
-                    // cursor the same as plain `P`/`p` regardless of
-                    // which of `p`/`P` completes the chord (`:h [p`'s own
-                    // "Like ["P"], but adjust...").
-                    let side = if first == ']' {
+                    // Only `]p` behaves like plain `p` (after the cursor);
+                    // `[p`, `]P` and `[P` all behave like plain `P`
+                    // (before the cursor) — `:h ]P`'s "Like "P", but
+                    // adjust the indent to current line" groups those
+                    // three together.
+                    let side = if first == ']' && key == Key::Char('p') {
                         operator::PutSide::After
                     } else {
                         operator::PutSide::Before

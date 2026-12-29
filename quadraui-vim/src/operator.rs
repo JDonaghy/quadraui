@@ -2419,13 +2419,29 @@ mod tests {
     }
 
     #[test]
-    fn bracket_upper_p_pastes_above_reindented_to_the_current_lines_indent() {
+    fn bracket_lower_p_from_left_pastes_above_reindented_to_the_current_lines_indent() {
         // `[p`: like `]p`, but lands before the current line (`:h [p`),
         // same as plain `P` vs `p`.
         let mut buf = VecBuffer::from_text("    a\nb");
         let ctx = indent_ctx();
         let mut engine = VimEngine::new();
         for c in "yyj[p".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "    a\na\nb");
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn bracket_upper_p_from_right_pastes_above_reindented_to_the_current_lines_indent() {
+        // `]P`: `:h ]P` groups `[P`, `]P` and `[p` together under "Like
+        // "P", but adjust the indent to current line" — only `]p` lands
+        // after the cursor like plain `p`; `]P` lands before it like
+        // plain `P`.
+        let mut buf = VecBuffer::from_text("    a\nb");
+        let ctx = indent_ctx();
+        let mut engine = VimEngine::new();
+        for c in "yyj]P".chars() {
             engine.handle_key(&mut buf, &ctx, Key::Char(c));
         }
         assert_eq!(buf.text(), "    a\na\nb");
