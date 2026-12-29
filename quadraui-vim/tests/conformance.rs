@@ -536,13 +536,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("misc", "misc:. after :normal"),
     ("misc", "misc:. after :g normal"),
     ("misc", "misc:dot after @: "),
-    // `r`/`gR` replacing with a literal `<Tab>` keystroke insert the
-    // character itself rather than expanding/consuming the tab's full
-    // screen width to the next `'tabstop'`/`'softtabstop'` stop the way
-    // Insert mode's own `<Tab>` does — a gap in `r`/`gR`'s own key
-    // handling, not reused from Insert mode's tab-expansion.
-    ("misc", "misc:r Tab"),
-    ("misc", "misc:gR spans a tab's full width"),
     // Replace mode's `<BS>` keeps deleting past the point the Replace
     // session began, instead of stopping once every typed character has
     // been restored to its pre-session original (`:h i_Backspace` applies
@@ -648,10 +641,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // object itself.
     // ---------------------------------------------------------------
 
-    // `]p`/`[p` (indent-adjusted put) — a different feature from plain
-    // `p`/`P`.
-    ("op", "op:]p"),
-    ("op", "op:[p"),
     // These fixtures drive `:set <option>=<value><CR>` to change
     // 'tabstop'/'expandtab'/'shiftwidth'/'shiftround' at runtime before
     // shifting; `:`-commands are swallowed verbatim (not parsed) until

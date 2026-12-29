@@ -1493,6 +1493,70 @@ pub(crate) fn put<B: TextBuffer, R: RegisterStore>(
     effects
 }
 
+/// `[p`/`[P`/`]p`/`]P`: like [`put`]'s `P`/`p`, but (only for a linewise
+/// register — `:h ]p`'s own "Like ["p"], but adjust the indent to the
+/// current line") reindents every pasted line by the delta between the
+/// current line's own indent and the register's first line's, so the
+/// pasted block picks up the destination's indentation instead of
+/// carrying its source's. A non-linewise register has no indent of its
+/// own to adjust from, so it pastes unchanged, same as plain `p`/`P`.
+pub(crate) fn put_indent_adjusted<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    count: usize,
+    register: Option<char>,
+    side: PutSide,
+) -> Vec<Effect> {
+    let name = register.unwrap_or(crate::register::UNNAMED);
+    let Some((text, shape)) = crate::register::read_shaped(reg, name, &engine.last_inserted_text)
+    else {
+        return Vec::new();
+    };
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if shape != Shape::Line {
+        return put(engine, buf, reg, count, register, side, false);
+    }
+    if !put_fits(&text, count) {
+        return vec![Effect::Message(format!(
+            "paste of {count} repeats would exceed the {MAX_PUT_LEN}-byte put limit; cancelled"
+        ))];
+    }
+    let ts = ctx.tabstop.max(1);
+    let pos = engine.primary_pos();
+    let (dest_cols, _) = crate::operator_shift_join::leading_indent(buf, pos.line, ts);
+    let adjusted = reindent_block(&text, ts, ctx.expandtab, dest_cols);
+    engine.curswant = None;
+    let mut effects = vec![Effect::UndoGroupBegin];
+    put_linewise(engine, buf, &adjusted, count, pos, side, false);
+    effects.push(Effect::UndoGroupEnd);
+    effects
+}
+
+/// Reindents every line of a linewise register's `text` (`\n`-terminated)
+/// by the delta between `dest_cols` and its own first line's indent,
+/// clamped at 0 so a destination shallower than the source never goes
+/// negative — the shape [`put_indent_adjusted`] hands to [`put_linewise`].
+fn reindent_block(text: &str, ts: usize, expand: bool, dest_cols: usize) -> String {
+    let (src_cols, _) =
+        crate::operator_shift_join::leading_indent_of(text.lines().next().unwrap_or(""), ts);
+    let delta = dest_cols as isize - src_cols as isize;
+    let mut out = String::new();
+    for line in text.lines() {
+        let (cols, chars) = crate::operator_shift_join::leading_indent_of(line, ts);
+        let new_cols = (cols as isize + delta).max(0) as usize;
+        out.push_str(&crate::operator_shift_join::build_indent(
+            new_cols, ts, expand,
+        ));
+        out.extend(line.chars().skip(chars));
+        out.push('\n');
+    }
+    out
+}
+
 fn put_charwise<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -2328,6 +2392,73 @@ mod tests {
             engine.handle_key(&mut buf, &ctx, Key::Char(c));
         }
         assert_eq!(buf.line_count(), 1, "the huge paste must never have run");
+    }
+
+    fn indent_ctx() -> HostContext {
+        HostContext {
+            shiftwidth: 4,
+            expandtab: true,
+            tabstop: 4,
+            ..HostContext::default()
+        }
+    }
+
+    #[test]
+    fn bracket_p_pastes_below_reindented_to_the_current_lines_indent() {
+        // `]p`: `:h ]p`'s own "Like \"p\", but adjust the indent to the
+        // current line" — the yanked (4-space-indented) line lands with no
+        // indent at all, matching `b`'s own.
+        let mut buf = VecBuffer::from_text("    a\nb");
+        let ctx = indent_ctx();
+        let mut engine = VimEngine::new();
+        for c in "yyj]p".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "    a\nb\na");
+        assert_eq!(engine.selections().primary().head, Pos::new(2, 0));
+    }
+
+    #[test]
+    fn bracket_lower_p_from_left_pastes_above_reindented_to_the_current_lines_indent() {
+        // `[p`: like `]p`, but lands before the current line (`:h [p`),
+        // same as plain `P` vs `p`.
+        let mut buf = VecBuffer::from_text("    a\nb");
+        let ctx = indent_ctx();
+        let mut engine = VimEngine::new();
+        for c in "yyj[p".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "    a\na\nb");
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn bracket_upper_p_from_right_pastes_above_reindented_to_the_current_lines_indent() {
+        // `]P`: `:h ]P` groups `[P`, `]P` and `[p` together under "Like
+        // "P", but adjust the indent to current line" — only `]p` lands
+        // after the cursor like plain `p`; `]P` lands before it like
+        // plain `P`.
+        let mut buf = VecBuffer::from_text("    a\nb");
+        let ctx = indent_ctx();
+        let mut engine = VimEngine::new();
+        for c in "yyj]P".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "    a\na\nb");
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn bracket_p_on_a_charwise_register_pastes_unchanged() {
+        // A charwise register has no line of its own to reindent from —
+        // `]p` falls back to plain `p`.
+        let mut buf = VecBuffer::from_text("ab\nc");
+        let ctx = indent_ctx();
+        let mut engine = VimEngine::new();
+        for c in "ylj]p".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "ab\nca");
     }
 
     /// A paragraph with no trailing blank line to close it, so `}` from
