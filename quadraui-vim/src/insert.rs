@@ -863,6 +863,15 @@ fn strip_stale_autoindent<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
     }
 }
 
+/// `:h 'softtabstop'`: with `'noexpandtab'`, a `<Tab>` that rounds to a
+/// `'softtabstop'`/`'shiftwidth'` stop narrower than `'tabstop'` fills with
+/// spaces until a literal `'\t'` from the cursor's current display column
+/// would land exactly on that stop — Vim's "it uses a <Tab> if the result is
+/// the same as using spaces" ("turns them into tabs once a full tabstop is
+/// covered"). Once enough of those space-filled presses accumulate to cover
+/// a whole `'tabstop'`, the next press's own `'\t'` jumps the rest of the
+/// way, so the run ends up a mix of leading spaces and trailing tabs that
+/// [`rounded_backspace_start`] unwinds the same way it was built.
 fn insert_tab<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &HostContext) {
     let pos = engine.primary_pos();
     let vcol = display_col_at_insert(buf, ctx, pos);
@@ -872,8 +881,16 @@ fn insert_tab<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &HostCont
         for _ in 0..width {
             insert_literal(engine, buf, ctx, ' ');
         }
-    } else {
+        return;
+    }
+    let ts = ctx.tabstop.max(1);
+    let tab_width_here = ts - vcol % ts;
+    if tab_width_here == width {
         insert_literal(engine, buf, ctx, '\t');
+    } else {
+        for _ in 0..width {
+            insert_literal(engine, buf, ctx, ' ');
+        }
     }
 }
 
@@ -2163,6 +2180,43 @@ mod tests {
         engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Backspace));
         esc(&mut engine, &mut buf, &ctx);
         assert_eq!(buf.text(), "   a");
+    }
+
+    #[test]
+    fn tab_and_backspace_round_to_softtabstop_with_noexpandtab() {
+        let mut buf = VecBuffer::from_text("");
+        let ctx = HostContext {
+            tabstop: 8,
+            softtabstop: 4,
+            expandtab: false,
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "i");
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Tab));
+        assert_eq!(
+            engine.primary_pos(),
+            Pos::new(0, buf.text().chars().count()),
+            "cursor stays at the end of what was typed"
+        );
+        assert_eq!(
+            buf.text(),
+            "    ",
+            "sts=4 < ts=8: the stop can't be reached with a tab, so it fills with spaces"
+        );
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Tab));
+        assert_eq!(
+            buf.text(),
+            "    \t",
+            "the second press's own stop lands on the tabstop, so it closes with one tab"
+        );
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Backspace));
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(
+            buf.text(),
+            "    ",
+            "<BS> undoes the tab it closed with, landing back on the first softtabstop stop"
+        );
     }
 
     #[test]
