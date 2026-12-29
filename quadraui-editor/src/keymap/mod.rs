@@ -324,6 +324,51 @@ pub trait Keymap {
     fn record_jump(&mut self, from: Pos, to: Pos) {
         let _ = (from, to);
     }
+
+    /// The pattern this keymap's own grammar last searched for — vim's
+    /// `/`/`?`/`*`/`#`/`gn`, updated by [`Self::handle_key`] and
+    /// [`Self::submit_prompt`] alike — or `None` if it has never
+    /// searched (or has no search grammar of its own at all). [`crate::Editor`]
+    /// reads this after every key and prompt submission to keep its own
+    /// session-wide last-search pattern (and, through it,
+    /// [`crate::ex::ExState::last_pattern`], what an empty `:s//`/`:g//`
+    /// reuses) in step with whatever `*`/`#`/`gn` just updated inside
+    /// this keymap, instead of a host keeping a second copy that drifts
+    /// from it the moment either one changes alone. `VsCodeKeymap`'s
+    /// default is `None`: its grammar has no search of its own.
+    fn last_search_pattern(&self) -> Option<&str> {
+        None
+    }
+
+    /// The direction [`Self::last_search_pattern`] was last searched in
+    /// — `true` for forward (`/`, `*`, `gn`), `false` for backward (`?`,
+    /// `#`). Meaningless (and always `true`) while
+    /// [`Self::last_search_pattern`] is `None`.
+    fn last_search_forward(&self) -> bool {
+        true
+    }
+
+    /// Applies the subset of `ctx` a `:set` line can change
+    /// (`:h` `'shiftwidth'`/`'tabstop'`/`'expandtab'`/…, see
+    /// [`crate::ex::builtins::set_option`]'s own option table) onto this
+    /// keymap's own options, so `:set sw=2`/`:set et` changes what
+    /// `>>`/`<<` (vim) or the VS Code grammar's own indent commands do on
+    /// the very next key — not just the copy [`crate::ex::ExState::ctx`]
+    /// itself keeps, which this keymap never reads on its own.
+    /// [`crate::Editor::run_command_line`] calls this once after every
+    /// `:` line, for whichever keymap is driving the view it ran against.
+    /// `ctx` is always [`quadraui_vim::HostContext`]'s own field names —
+    /// the vim-flavoured option names [`crate::ex`]'s `:set` grammar
+    /// uses regardless of which keymap is active — so `VsCodeKeymap`'s
+    /// own override maps the handful its grammar reads
+    /// (`shiftwidth`/`tabstop`/`expandtab`) onto its differently-named
+    /// fields (`indent_size`/`tab_size`/`insert_spaces`) rather than
+    /// taking this type directly. The default does nothing: a keymap
+    /// with no options of its own (none exist yet besides the two
+    /// adapters below) has nothing to apply.
+    fn apply_set_options(&mut self, ctx: &VimHostContext) {
+        let _ = ctx;
+    }
 }
 
 /// The [`Keymap::name`] of [`VimKeymap`], and the value `keymap.set` /
@@ -475,6 +520,16 @@ impl Keymap for VsCodeKeymap {
 
     fn last_key_outcome(&self) -> quadraui_text::KeyOutcome {
         self.engine.last_key_outcome()
+    }
+
+    /// Maps the three `:set` options this engine's own grammar reads
+    /// onto their differently-named fields — see [`Keymap::apply_set_options`]'s
+    /// own doc for why this doesn't take [`Self::ctx`]'s own type
+    /// directly.
+    fn apply_set_options(&mut self, ctx: &VimHostContext) {
+        self.ctx.indent_size = ctx.shiftwidth;
+        self.ctx.tab_size = ctx.tabstop;
+        self.ctx.insert_spaces = ctx.expandtab;
     }
 }
 
@@ -645,6 +700,43 @@ impl Keymap for VimKeymap {
 
     fn record_jump(&mut self, from: Pos, to: Pos) {
         self.engine.push_jump(from, to);
+    }
+
+    fn last_search_pattern(&self) -> Option<&str> {
+        let pattern = self.engine.last_search_pattern();
+        (!pattern.is_empty()).then_some(pattern)
+    }
+
+    fn last_search_forward(&self) -> bool {
+        self.engine.last_search_forward()
+    }
+
+    /// Copies every option a `:set` line can change onto [`Self::ctx`]
+    /// directly — the two types are the same, [`quadraui_vim::HostContext`],
+    /// so no field mapping is needed, unlike [`VsCodeKeymap`]'s own
+    /// override. Every other field (the viewport/wrap geometry
+    /// [`Keymap::sync_viewport`]/[`Keymap::sync_wrap`] push in on every
+    /// key, and the host hooks) is left untouched: a `:set` line never
+    /// sets those, and a wholesale `self.ctx = ctx.clone()` would blow
+    /// them away with whatever stale default `ctx` itself carries.
+    fn apply_set_options(&mut self, ctx: &VimHostContext) {
+        self.ctx.shiftwidth = ctx.shiftwidth;
+        self.ctx.shiftround = ctx.shiftround;
+        self.ctx.tabstop = ctx.tabstop;
+        self.ctx.softtabstop = ctx.softtabstop;
+        self.ctx.expandtab = ctx.expandtab;
+        self.ctx.iskeyword.clone_from(&ctx.iskeyword);
+        self.ctx.whichwrap.clone_from(&ctx.whichwrap);
+        self.ctx.startofline = ctx.startofline;
+        self.ctx.joinspaces = ctx.joinspaces;
+        self.ctx.ignorecase = ctx.ignorecase;
+        self.ctx.smartcase = ctx.smartcase;
+        self.ctx.wrapscan = ctx.wrapscan;
+        self.ctx.nrformats.clone_from(&ctx.nrformats);
+        #[allow(deprecated)] // `HostContext::autoindent` itself is `#[deprecated]`.
+        {
+            self.ctx.autoindent = ctx.autoindent;
+        }
     }
 }
 

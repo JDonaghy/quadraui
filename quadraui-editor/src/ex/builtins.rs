@@ -4,7 +4,7 @@
 
 use quadraui_text::{Edit, Effect, Pos, Range, Selections, TextBuffer};
 use quadraui_vim::vim_regex::{self, Compiled};
-use quadraui_vim::{HostContext, VimEngine};
+use quadraui_vim::{default_autoindent, HostContext, VimEngine};
 
 use crate::document::Document;
 use crate::keymap::mapping::parse_key_sequence;
@@ -279,12 +279,19 @@ fn keymap_token(token: &str) -> Option<Result<KeymapCommand, String>> {
 fn canonical_option_name(name: &str) -> Option<&'static str> {
     match name {
         "shiftwidth" | "sw" => Some("shiftwidth"),
+        "shiftround" | "sr" => Some("shiftround"),
         "tabstop" | "ts" => Some("tabstop"),
+        "softtabstop" | "sts" => Some("softtabstop"),
         "expandtab" | "et" => Some("expandtab"),
         "iskeyword" | "isk" => Some("iskeyword"),
         "whichwrap" | "ww" => Some("whichwrap"),
         "startofline" | "sol" => Some("startofline"),
         "joinspaces" | "js" => Some("joinspaces"),
+        "ignorecase" | "ic" => Some("ignorecase"),
+        "smartcase" | "scs" => Some("smartcase"),
+        "wrapscan" | "ws" => Some("wrapscan"),
+        "nrformats" | "nf" => Some("nrformats"),
+        "autoindent" | "ai" => Some("autoindent"),
         _ => None,
     }
 }
@@ -295,12 +302,19 @@ fn apply_set_token(ctx: &mut HostContext, token: &str) -> Result<Option<String>,
         canonical_option_name(name).ok_or_else(|| format!("E518: Unknown option: {name}"))?;
     match canonical {
         "shiftwidth" => apply_uint(&mut ctx.shiftwidth, canonical, action),
+        "shiftround" => apply_bool(&mut ctx.shiftround, canonical, action),
         "tabstop" => apply_uint(&mut ctx.tabstop, canonical, action),
+        "softtabstop" => apply_uint(&mut ctx.softtabstop, canonical, action),
         "expandtab" => apply_bool(&mut ctx.expandtab, canonical, action),
         "iskeyword" => apply_str(&mut ctx.iskeyword, canonical, action),
         "whichwrap" => apply_str(&mut ctx.whichwrap, canonical, action),
         "startofline" => apply_bool(&mut ctx.startofline, canonical, action),
         "joinspaces" => apply_bool(&mut ctx.joinspaces, canonical, action),
+        "ignorecase" => apply_bool(&mut ctx.ignorecase, canonical, action),
+        "smartcase" => apply_bool(&mut ctx.smartcase, canonical, action),
+        "wrapscan" => apply_bool(&mut ctx.wrapscan, canonical, action),
+        "nrformats" => apply_list(&mut ctx.nrformats, canonical, action),
+        "autoindent" => apply_autoindent(ctx, action),
         _ => unreachable!("canonical_option_name only returns names handled above"),
     }
 }
@@ -368,6 +382,80 @@ fn apply_str(
         }
         SetAction::Query | SetAction::Default => Ok(Some(format!("{name}={field}"))),
         SetAction::Toggle | SetAction::SetBool(_) => Err(format!("E474: Invalid argument: {name}")),
+    }
+}
+
+/// Like [`apply_str`], but `field` is a comma-separated keyword list
+/// ([`HostContext::nrformats`]'s own shape) rather than one opaque
+/// string — assigning splits on `,` and drops any empty entry (so a
+/// trailing comma, or `nrformats=`, clears the list), and a query joins
+/// it back the same way.
+fn apply_list(
+    field: &mut Vec<String>,
+    name: &str,
+    action: SetAction<'_>,
+) -> Result<Option<String>, String> {
+    match action {
+        SetAction::Assign(v) => {
+            *field = v
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            Ok(None)
+        }
+        SetAction::Query | SetAction::Default => Ok(Some(format!("{name}={}", field.join(",")))),
+        SetAction::Toggle | SetAction::SetBool(_) => Err(format!("E474: Invalid argument: {name}")),
+    }
+}
+
+/// `'autoindent'`/`'ai'`: unlike every other option here, this one is a
+/// host hook ([`HostContext::autoindent`]) rather than a plain field, so
+/// it needs its own action handling instead of [`apply_bool`]'s. Setting
+/// it installs/clears [`default_autoindent`]; a host whose own
+/// [`HostContext::hooks`] already answers
+/// [`crate::keymap::mapping`]-independent autoindent (`HostHooks::autoindent`)
+/// sees no effect from this at all — [`HostContext::resolve_autoindent`]
+/// reads `hooks` first when one is set, same as
+/// [`HostContext::autoindent`]'s own doc already notes.
+#[allow(deprecated)] // `HostContext::autoindent` itself is `#[deprecated]`.
+fn apply_autoindent(
+    ctx: &mut HostContext,
+    action: SetAction<'_>,
+) -> Result<Option<String>, String> {
+    match action {
+        SetAction::Assign(v) => match v {
+            "on" | "true" | "1" => {
+                ctx.autoindent = Some(default_autoindent);
+                Ok(None)
+            }
+            "off" | "false" | "0" => {
+                ctx.autoindent = None;
+                Ok(None)
+            }
+            _ => Err(format!("E474: Invalid argument: autoindent={v}")),
+        },
+        SetAction::Toggle => {
+            ctx.autoindent = if ctx.autoindent.is_some() {
+                None
+            } else {
+                Some(default_autoindent)
+            };
+            Ok(None)
+        }
+        SetAction::SetBool(value) => {
+            ctx.autoindent = value.then_some(default_autoindent as fn(&str) -> String);
+            Ok(None)
+        }
+        SetAction::Default => {
+            ctx.autoindent = Some(default_autoindent);
+            Ok(None)
+        }
+        SetAction::Query => Ok(Some(if ctx.autoindent.is_some() {
+            "autoindent".to_string()
+        } else {
+            "noautoindent".to_string()
+        })),
     }
 }
 
@@ -623,6 +711,60 @@ mod tests {
 
         let effects = set_option(&mut ctx, "sw?");
         assert_eq!(effects, vec![Effect::Message("shiftwidth=2".to_string())]);
+    }
+
+    /// `:set ic` (`'ignorecase'`) was `E518: Unknown option` before every
+    /// option the vim/VS Code engines already read through
+    /// [`HostContext`] got its own `:set` token — every abbreviation in
+    /// this test now assigns, toggles and queries cleanly.
+    #[test]
+    fn set_covers_every_option_the_engines_already_read() {
+        let mut ctx = HostContext::default();
+        assert!(set_option(&mut ctx, "sts=4").is_empty());
+        assert_eq!(ctx.softtabstop, 4);
+        assert!(set_option(&mut ctx, "sr").is_empty());
+        assert!(ctx.shiftround);
+        assert!(set_option(&mut ctx, "ic").is_empty());
+        assert!(ctx.ignorecase);
+        assert!(set_option(&mut ctx, "scs").is_empty());
+        assert!(ctx.smartcase);
+        assert!(set_option(&mut ctx, "nows").is_empty());
+        assert!(!ctx.wrapscan);
+        assert!(set_option(&mut ctx, "nf=octal,hex").is_empty());
+        assert_eq!(ctx.nrformats, vec!["octal".to_string(), "hex".to_string()]);
+
+        assert_eq!(
+            set_option(&mut ctx, "ic?"),
+            vec![Effect::Message("ignorecase".to_string())]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "nf?"),
+            vec![Effect::Message("nrformats=octal,hex".to_string())]
+        );
+    }
+
+    /// `'autoindent'` is a host hook rather than a plain field, so it
+    /// needs its own `:set`/`:set no`/`:set !`/`:set ?` coverage distinct
+    /// from [`apply_bool`]'s.
+    #[test]
+    #[allow(deprecated)] // reads the deprecated `HostContext::autoindent` field directly.
+    fn set_ai_toggles_the_autoindent_hook() {
+        let mut ctx = HostContext::default();
+        assert!(ctx.autoindent.is_some(), "Neovim's own default is on");
+
+        assert!(set_option(&mut ctx, "noai").is_empty());
+        assert!(ctx.autoindent.is_none());
+        assert_eq!(
+            set_option(&mut ctx, "ai?"),
+            vec![Effect::Message("noautoindent".to_string())]
+        );
+
+        assert!(set_option(&mut ctx, "ai!").is_empty());
+        assert!(ctx.autoindent.is_some());
+        assert_eq!(
+            set_option(&mut ctx, "ai?"),
+            vec![Effect::Message("autoindent".to_string())]
+        );
     }
 
     fn host(name: &str, args: &[&str]) -> Effect {

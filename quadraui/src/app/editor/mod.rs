@@ -50,13 +50,17 @@
 //! built-in [`cmdline::Prompt`] (see [`EditorWidget::prompt_kind`]/
 //! [`EditorWidget::prompt_input`], and [`EditorWidget::with_command_line`]
 //! to turn the trigger off and drive it from an app's own key instead):
-//! `:` runs its line through [`quadraui_editor::execute_line`] once Enter
-//! submits it; `/`/`?` search, highlighting every match while the prompt
-//! is open and jumping to the nearest one on submit, with `n`/`N`
-//! repeating it afterwards. [`EditorWidget::mode_label`] reports
-//! `"Command"`/`"Search"` while either is open, so a status line built
-//! from it (see `examples/common/editor_widget.rs`) reflects the prompt
-//! with no special-casing of its own.
+//! `:` runs its line through [`quadraui_editor::Editor::run_command_line`]
+//! once Enter submits it; `/`/`?` search through
+//! [`quadraui_editor::Editor::submit_search`], highlighting every match
+//! while the prompt is open and jumping to the nearest one on submit,
+//! with `n`/`N` left to reach vim's own native grammar unintercepted
+//! (`*`/`#`/`gn` already update the same session-wide search state
+//! [`quadraui_editor::Editor::last_search`] tracks, so they stay in
+//! step). [`EditorWidget::mode_label`] reports `"Command"`/`"Search"`
+//! while either is open, so a status line built from it (see
+//! `examples/common/editor_widget.rs`) reflects the prompt with no
+//! special-casing of its own.
 //!
 //! [`EditorWidget::undo`]/[`EditorWidget::redo`]/[`EditorWidget::cut`]/
 //! [`EditorWidget::copy`]/[`EditorWidget::paste`]/
@@ -73,9 +77,8 @@ mod keys;
 use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
 
-use quadraui_editor::{execute_line, Document, DocumentId, EditorHost, VimKeymap, VsCodeKeymap};
-use quadraui_editor::{Editor as Session, ExState, Keymap, UndoKind, View as SessionView, ViewId};
-use quadraui_editor::{MapMode, Resolution, Rhs};
+use quadraui_editor::{Document, DocumentId, EditorHost, VimKeymap, VsCodeKeymap};
+use quadraui_editor::{Editor as Session, Keymap, UndoKind, View as SessionView, ViewId};
 #[cfg(feature = "syntax")]
 use quadraui_syntax::{Syntax, SyntaxLanguage};
 use quadraui_text::{
@@ -156,21 +159,19 @@ pub struct EditorWidget {
     /// The `:`/`/`/`?` prompt's transient typed-so-far state while one is
     /// open; `None` the rest of the time.
     prompt: Option<Prompt>,
-    /// [`quadraui_editor::execute_line`]'s own cross-call state (`:s`'s
-    /// last pattern, `'<`/`'>`, …) — the ex-core layer's own doc comment
-    /// leaves collecting a command line and wiring its result back into
-    /// the session view's selections to the host; this is that wiring.
-    ex_state: ExState,
-    /// A chord of [`ExState::mappings`]-candidate keys buffered across
-    /// calls while [`quadraui_editor::Resolution::Pending`] keeps it open
-    /// (a multi-key lhs like `gcc`) — see [`EditorWidget::dispatch_key`].
-    /// Empty the rest of the time.
-    pending_mapping_keys: Vec<(TextKey, TextModifiers)>,
-    /// The pattern and direction the open or last-submitted `/`/`?`
-    /// search used: what `n`/`N` repeat, and what keeps matches
-    /// highlighted once the prompt has closed (vim's own `'hlsearch'`)
-    /// until a new search or `:noh`.
-    search: Option<(String, bool)>,
+    /// The pattern [`quadraui_editor::Editor::last_search`] held the last
+    /// time `:noh[lsearch]` ran, if it's still the most recent one — see
+    /// [`EditorWidget::highlight_pattern`]. `:noh` itself has no opinion
+    /// on what `*`/`#`/`gn`/`n`/`N` should keep doing (vim's own grammar,
+    /// reached with no interception from this widget at all, already
+    /// drives all of those through the session's own search state), only
+    /// on whether this widget's own incremental-highlight paint should
+    /// currently show it — so this names the pattern to hide rather than
+    /// clearing the session's shared state outright, which the very next
+    /// key would otherwise resync right back from the keymap's own
+    /// memory of it. `None` once a new search makes the session's own
+    /// pattern different from this one again.
+    hlsearch_suppressed_for: Option<String>,
     /// Whether a bare `:`/`/`/`?` keypress in vim's Normal mode opens the
     /// built-in prompt (on by default) — see
     /// [`EditorWidget::with_command_line`].
@@ -729,9 +730,7 @@ impl EditorWidget {
             line_numbers: true,
             message: None,
             prompt: None,
-            ex_state: ExState::new(),
-            pending_mapping_keys: Vec::new(),
-            search: None,
+            hlsearch_suppressed_for: None,
             auto_prompt: true,
             host_commands: Vec::new(),
             copied_text: None,
@@ -909,9 +908,9 @@ impl EditorWidget {
     /// whatever `f` applied, and every view — this one included — is
     /// clamped back inside the document's content afterwards. `&self`,
     /// like [`EditorWidget::doc_mut`]: the session's `RefCell` lets this
-    /// run while another `&self`/`&mut self` field of the widget (e.g.
-    /// `self.ex_state`) is read or written in the same statement, which a
-    /// `&mut self` receiver here could not borrow-check around.
+    /// run while another field of the widget is read or written in the
+    /// same statement, which a `&mut self` receiver here could not
+    /// borrow-check around.
     fn edit_doc<R>(&self, id: DocumentId, f: impl FnOnce(&mut Document) -> R) -> Option<R> {
         self.session
             .borrow_mut()
@@ -1030,12 +1029,12 @@ impl EditorWidget {
 
     /// Swaps the keymap, keeping the selections and closing whatever the
     /// outgoing keymap left open (a vim Insert session's undo group).
-    /// Drops any chord [`Self::pending_mapping_keys`] is mid-way through
-    /// buffering: it was resolved against the outgoing keymap's modes, and
-    /// replaying it through the new keymap would run keys it never saw
-    /// pressed.
+    /// Drops any chord the session's own mapping resolution is mid-way
+    /// through buffering for this view — [`Session::set_keymap`] already
+    /// does this itself, since it was resolved against the outgoing
+    /// keymap's modes, and replaying it through the new keymap would run
+    /// keys it never saw pressed.
     pub fn set_keymap(&mut self, keymap: Box<dyn Keymap>) {
-        self.pending_mapping_keys.clear();
         let mut host = self.new_host();
         self.session
             .borrow_mut()
@@ -1056,12 +1055,13 @@ impl EditorWidget {
     /// Insert/Replace session ([`Self::has_open_insert_session`]), so [`Document::undo`]/
     /// [`Document::redo`], which both refuse while its undo group is
     /// open, can act. It sends the session's own `<Esc>` straight to the
-    /// keymap, bypassing [`ExState::mappings`], so the same keymap
-    /// instance ends the session the way a user's `<Esc>` would: the
-    /// engine's registers, marks, search pattern, macros, `.` repeat and
-    /// host context all carry on, and the mode reads `"Normal"` again.
-    /// Any chord buffered in [`Self::pending_mapping_keys`] is dropped.
-    /// In every other state this does nothing at all.
+    /// keymap ([`Self::run_key`]), bypassing the mapping table, so the
+    /// same keymap instance ends the session the way a user's `<Esc>`
+    /// would: the engine's registers, marks, search pattern, macros, `.`
+    /// repeat and host context all carry on, and the mode reads
+    /// `"Normal"` again. Any chord the session was mid-way through
+    /// buffering for this view is dropped. In every other state this
+    /// does nothing at all.
     fn close_open_group(&mut self) {
         let mut host = self.new_host();
         // A burst's close is only an `UndoGroupEnd`, which leaves nothing
@@ -1074,8 +1074,8 @@ impl EditorWidget {
         if !self.has_open_insert_session() {
             return;
         }
-        self.pending_mapping_keys.clear();
-        self.dispatch_key_to_keymap(
+        self.session.borrow_mut().drop_pending_mapping(self.view);
+        self.run_key(
             TextKey::Named(quadraui_text::NamedKey::Escape),
             TextModifiers::default(),
         );
@@ -1155,39 +1155,41 @@ impl EditorWidget {
         let unhandled = match input.kind {
             InputKind::Key { key, mods } => {
                 if self.prompt.is_some() {
-                    self.pending_mapping_keys.clear();
+                    self.drop_pending_mapping();
                     return self.update_prompt(key, mods);
                 }
                 if let Some(kind) = self.prompt_trigger(&key, mods) {
-                    self.pending_mapping_keys.clear();
+                    self.drop_pending_mapping();
                     self.prompt = Some(Prompt::new(kind));
                     return Vec::new();
                 }
-                if let Some(forward) = self.repeat_search_key(&key, mods) {
-                    self.pending_mapping_keys.clear();
-                    self.jump_to_match(forward);
-                    self.scroll_to_cursor();
-                    return Vec::new();
-                }
+                // `n`/`N` reach the keymap exactly like any other key
+                // below — no widget-level repeat of their own: vim's
+                // native grammar already reads whichever search (a `/`/
+                // `?` this widget's own prompt submitted, or a `*`/`#`/
+                // `gn` it never saw at all) the session's shared search
+                // state ([`quadraui_editor::Editor::last_search`]) last
+                // pointed at, so a second, widget-owned copy of "the last
+                // search" can never drift from it.
                 self.dispatch_key(key, mods)
             }
             InputKind::Place { line, col, extend } => {
-                self.pending_mapping_keys.clear();
+                self.drop_pending_mapping();
                 self.place_cursor(line, col, extend);
                 Vec::new()
             }
             InputKind::SelectWord { line, col, extend } => {
-                self.pending_mapping_keys.clear();
+                self.drop_pending_mapping();
                 self.select_word(line, col, extend);
                 Vec::new()
             }
             InputKind::Scroll { lines } => {
-                self.pending_mapping_keys.clear();
+                self.drop_pending_mapping();
                 self.scroll_by(lines);
                 return Vec::new();
             }
             InputKind::Paste(text) => {
-                self.pending_mapping_keys.clear();
+                self.drop_pending_mapping();
                 if let Some(prompt) = self.prompt.as_mut() {
                     for c in text.chars().filter(|c| *c != '\n' && *c != '\r') {
                         prompt.push(c);
@@ -1202,119 +1204,47 @@ impl EditorWidget {
         unhandled
     }
 
-    /// Which [`MapMode`] a key press resolves against right now. Only a
-    /// vim-keymap session has the Normal/Insert/Visual states
-    /// `n`/`i`/`v` distinguish between: `VsCodeKeymap` never reports a
-    /// mode at all, so every key under it resolves against
-    /// [`MapMode::Any`] — the mode letter a non-modal mapping is meant to
-    /// use (see [`quadraui_editor::keymap::mapping`]'s own module doc).
-    /// Under vim, an empty [`EditorWidget::mode_label`] means the engine
-    /// hasn't reported one yet (a fresh session, before its first key) —
-    /// the same case [`EditorWidget::prompt_trigger`]/
-    /// [`EditorWidget::repeat_search_key`] already treat as Normal —
-    /// and `"Replace"` counts as Insert, vim's own `:map`/`:imap`
-    /// convention not distinguishing the two.
-    fn active_map_mode(&self) -> MapMode {
-        if self.keymap_name() != "vim" {
-            return MapMode::Any;
-        }
-        match self.mode_label().as_str() {
-            "" | "Normal" => MapMode::Normal,
-            "Insert" | "Replace" => MapMode::Insert,
-            label if label.starts_with("Visual") => MapMode::Visual,
-            _ => MapMode::Any,
-        }
+    /// Drops any chord the session's own mapping resolution is mid-way
+    /// through buffering for this view (see
+    /// [`quadraui_editor::Editor::dispatch_key`]) without running it — a
+    /// pointer action, a keymap switch, or anything else that isn't the
+    /// chord's own next key.
+    fn drop_pending_mapping(&mut self) {
+        self.session.borrow_mut().drop_pending_mapping(self.view);
     }
 
-    /// Routes one key not already claimed by
-    /// [`EditorWidget::prompt_trigger`]/[`EditorWidget::repeat_search_key`]:
-    /// resolves it against
-    /// [`ExState::mappings`] first, buffering a growing chord across
-    /// calls in [`Self::pending_mapping_keys`] while
-    /// [`Resolution::Pending`] keeps it open (a multi-key lhs like
-    /// `gcc`). [`Resolution::None`] replays the whole buffered sequence
-    /// straight through [`EditorWidget::dispatch_key_to_keymap`] — the
-    /// same keys the keymap would have seen one at a time had no table
-    /// ever been in the way — so a key with no mapping at all still
-    /// reaches it. [`Resolution::Matched`] runs the mapping instead of
-    /// touching the keymap directly.
+    /// Resolves one key against the session's own mapping table and
+    /// active keymap — [`Session::dispatch_key`] owns the whole chord
+    /// table (`ExState::mappings`)/ex-command/replay wiring a mapping's
+    /// rhs needs; this widget only supplies the `Host` plumbing every
+    /// session call needs. See that method's own doc for the resolution
+    /// itself.
     fn dispatch_key(&mut self, key: Key, mods: Modifiers) -> Vec<Effect> {
-        let mode = self.active_map_mode();
-        let mut keys = std::mem::take(&mut self.pending_mapping_keys);
-        keys.push((key.into(), mods.into()));
-        match self.ex_state.mappings.resolve(mode, &keys) {
-            Resolution::None => keys
-                .into_iter()
-                .flat_map(|(key, mods)| self.dispatch_key_to_keymap(key, mods))
-                .collect(),
-            Resolution::Pending => {
-                self.pending_mapping_keys = keys;
-                Vec::new()
-            }
-            Resolution::Matched(rhs) => self.run_mapping_rhs(&rhs),
-        }
+        let mut host = self.new_host();
+        let effects =
+            self.session
+                .borrow_mut()
+                .dispatch_key(&mut host, self.view, key.into(), mods.into());
+        self.take_host(host);
+        effects
     }
 
     /// Runs one key straight through the session's active keymap,
-    /// bypassing [`ExState::mappings`] entirely — the one path
-    /// [`EditorWidget::dispatch_key`] and [`EditorWidget::run_mapping_rhs`]'s
-    /// own [`Rhs::Keys`] replay both use, so a mapping's `Keys` rhs can
-    /// never resolve into a second mapping (see
-    /// [`quadraui_editor::keymap::mapping`]'s own module doc for why
-    /// that's the rule every mapping here follows).
-    ///
-    /// A `@{reg}`/`.` the key starts is stepped here one replayed key at
-    /// a time ([`Session::handle_key_stepped`] + [`Session::step_replay`]),
-    /// and every [`Effect::ExCommand`] a step produces — a macro's own
-    /// `:s/a/b/<CR>`, which the engine collects itself because replayed
-    /// keys never reach this widget's `:` prompt — runs through
-    /// [`EditorWidget::run_command_line`] before the next replayed key,
-    /// the same order Vim runs them in.
-    fn dispatch_key_to_keymap(&mut self, key: TextKey, mods: TextModifiers) -> Vec<Effect> {
+    /// bypassing the mapping table entirely — for
+    /// [`EditorWidget::close_open_group`]'s own synthetic `<Esc>`, a
+    /// session key this widget sends on the user's behalf rather than
+    /// one it actually pressed. [`Session::handle_key`] already steps
+    /// any replay the key starts and runs any `:` line the keymap (or a
+    /// replayed key) produces, so there's nothing left for this wrapper
+    /// to do beyond the `Host` plumbing every session call needs.
+    fn run_key(&mut self, key: TextKey, mods: TextModifiers) -> Vec<Effect> {
         let mut host = self.new_host();
         let effects = self
             .session
             .borrow_mut()
-            .handle_key_stepped(&mut host, self.view, key, mods);
+            .handle_key(&mut host, self.view, key, mods);
         self.take_host(host);
-        let mut unhandled = self.run_ex_commands(effects);
-        while self.session.borrow().has_pending_replay(self.view) {
-            let mut host = self.new_host();
-            let effects = self.session.borrow_mut().step_replay(&mut host, self.view);
-            self.take_host(host);
-            unhandled.extend(self.run_ex_commands(effects));
-        }
-        unhandled
-    }
-
-    /// Runs each [`Effect::ExCommand`] in `effects` through
-    /// [`EditorWidget::run_command_line`], in order, returning every other
-    /// effect (and whatever the command lines themselves leave unhandled)
-    /// for the app.
-    fn run_ex_commands(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
-        let mut unhandled = Vec::new();
-        for effect in effects {
-            match effect {
-                Effect::ExCommand(line) => unhandled.extend(self.run_command_line(&line)),
-                other => unhandled.push(other),
-            }
-        }
-        unhandled
-    }
-
-    /// Carries out one [`Resolution::Matched`] mapping's rhs: an
-    /// [`Rhs::Ex`] line runs through [`EditorWidget::run_command_line`]
-    /// exactly as if the user had typed it at the `:` prompt; an
-    /// [`Rhs::Keys`] sequence replays through
-    /// [`EditorWidget::dispatch_key_to_keymap`], one key at a time.
-    fn run_mapping_rhs(&mut self, rhs: &Rhs) -> Vec<Effect> {
-        match rhs {
-            Rhs::Ex(line) => self.run_command_line(line),
-            Rhs::Keys(keys) => keys
-                .iter()
-                .flat_map(|(key, mods)| self.dispatch_key_to_keymap(key.clone(), *mods))
-                .collect(),
-        }
+        effects
     }
 
     /// `:`/`/`/`?` in vim's Normal mode open the built-in prompt — real
@@ -1345,34 +1275,6 @@ impl EditorWidget {
             Key::Char(':') => Some(PromptKind::Command),
             Key::Char('/') => Some(PromptKind::SearchForward),
             Key::Char('?') => Some(PromptKind::SearchBackward),
-            _ => None,
-        }
-    }
-
-    /// `n`/`N` in vim's Normal mode repeat the last `/`/`?` search —
-    /// `n` in the same direction it searched, `N` in the opposite one
-    /// (vim's own convention: after a `?` search, `n` goes backward).
-    /// `None` when there's no previous search to repeat, or the same
-    /// guards as [`EditorWidget::prompt_trigger`] apply.
-    fn repeat_search_key(&self, key: &Key, mods: Modifiers) -> Option<bool> {
-        if self.keymap_name() != "vim"
-            || mods.ctrl
-            || mods.alt
-            || mods.cmd
-            || !matches!(self.mode_label().as_str(), "" | "Normal")
-        {
-            return None;
-        }
-        if self
-            .session_view()
-            .is_some_and(|v| v.has_pending_normal_input())
-        {
-            return None;
-        }
-        let (_, forward) = self.search.as_ref()?;
-        match key {
-            Key::Char('n') => Some(*forward),
-            Key::Char('N') => Some(!*forward),
             _ => None,
         }
     }
@@ -1438,14 +1340,8 @@ impl EditorWidget {
         self.session.borrow_mut().record_keys(self.view, &keys);
         match prompt.kind {
             PromptKind::Command => self.run_command_line(&text),
-            PromptKind::SearchForward => {
-                self.start_search(text, true);
-                Vec::new()
-            }
-            PromptKind::SearchBackward => {
-                self.start_search(text, false);
-                Vec::new()
-            }
+            PromptKind::SearchForward => self.run_search(text, true),
+            PromptKind::SearchBackward => self.run_search(text, false),
         }
     }
 
@@ -1472,50 +1368,20 @@ impl EditorWidget {
     /// as a keymap-originated effect from [`EditorWidget::update`].
     fn run_command_line(&mut self, line: &str) -> Vec<Effect> {
         if Self::is_nohlsearch_command(line) {
-            self.search = None;
+            self.hlsearch_suppressed_for = self
+                .session
+                .borrow()
+                .last_search()
+                .map(|(pattern, _)| pattern.to_string());
         }
-        let Some((doc_id, primary)) = self
-            .session_view()
-            .map(|view| (view.document(), *view.selections().primary()))
-        else {
-            return Vec::new();
-        };
-        self.ex_state.current_line = primary.head.line;
-        if !primary.is_cursor() {
-            let (a, b) = (primary.anchor.line, primary.head.line);
-            self.ex_state.visual_range = Some((a.min(b), a.max(b)));
-        }
-        // `ex_state` moves out to a local for the duration of the
-        // `edit_doc` borrow below: both are otherwise fields of `self`,
-        // and `edit_doc`'s `&self` receiver (needed so a shared session
-        // can still be mutated through a widget that only holds
-        // `&EditorWidget`) borrows the whole widget opaquely, so holding
-        // its session borrow and writing `self.ex_state` at the same
-        // time doesn't borrow-check the way two plain disjoint field
-        // accesses would.
-        let mut ex_state = std::mem::take(&mut self.ex_state);
+        let mut host = self.new_host();
         let effects = self
-            .edit_doc(doc_id, |doc| execute_line(line, doc, &mut ex_state))
-            .unwrap_or_default();
-        self.ex_state = ex_state;
-        self.apply_ex_effects(effects)
-    }
-
-    /// Applies the effects [`execute_line`] (or a search jump) produced
-    /// that name this widget's own view — see
-    /// [`EditorWidget::run_command_line`] — and returns everything else
-    /// for the app to handle.
-    fn apply_ex_effects(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
-        let mut unhandled = Vec::new();
-        for effect in effects {
-            match effect {
-                Effect::Jump { file: None, pos } => self.jump_recording(pos),
-                Effect::Message(text) => self.message = Some(text),
-                other => unhandled.push(other),
-            }
-        }
+            .session
+            .borrow_mut()
+            .run_command_line(&mut host, self.view, line);
+        self.take_host(host);
         self.scroll_to_cursor();
-        unhandled
+        effects
     }
 
     /// Moves the primary cursor to `pos`, collapsing every other
@@ -1527,76 +1393,44 @@ impl EditorWidget {
         }
     }
 
-    /// [`EditorWidget::jump_to`] for a jump the keymap's jump history
-    /// records (a `/`/`?` match, `n`/`N`, a bare `:<n>` range): tells the
-    /// view's keymap through [`SessionView::record_jump`] that the cursor
-    /// is leaving its current position, so vim's ` `` ` and `Ctrl-O` come
-    /// back to it.
-    fn jump_recording(&mut self, pos: Pos) {
-        if let Some(mut view) = self.session_view_mut() {
-            let from = view.selections().primary().head;
-            view.record_jump(from, pos);
-            view.set_selections(Selections::cursor(pos));
-        }
-    }
-
-    /// Starts a `/`/`?` search for `pattern`, direction `forward`: an
-    /// empty `pattern` (`/<CR>` with nothing typed) re-uses the last
-    /// search's own pattern, vim's own convention — just a direction
-    /// change if there's one to reuse, a no-op otherwise. Records the
-    /// result for [`EditorWidget::repeat_search_key`] and the matches
-    /// [`EditorWidget::descriptor`] highlights, then jumps to the
-    /// nearest match.
-    fn start_search(&mut self, pattern: String, forward: bool) {
-        let pattern = if pattern.is_empty() {
-            match self.search.as_ref() {
-                Some((last, _)) => last.clone(),
-                None => return,
-            }
-        } else {
-            pattern
-        };
-        self.search = Some((pattern, forward));
-        self.jump_to_match(forward);
+    /// Submits a `/`/`?` search for `pattern`, direction `forward`,
+    /// through [`Session::submit_search`] — vim's own engine state is the
+    /// single source of truth for the match jumped to and the pattern
+    /// `n`/`N`/`*`/`#` repeat, so this widget only forwards the request
+    /// and applies whatever host-facing effect (a jump, an `E486`
+    /// message) comes back.
+    fn run_search(&mut self, pattern: String, forward: bool) -> Vec<Effect> {
+        let mut host = self.new_host();
+        let effects = self
+            .session
+            .borrow_mut()
+            .submit_search(&mut host, self.view, &pattern, forward);
+        self.take_host(host);
         self.scroll_to_cursor();
-    }
-
-    /// Jumps to the next match of the current search in direction
-    /// `forward`, wrapping around the document — a no-op with an
-    /// `E486`-style [`EditorWidget::message`] if there's no match (or no
-    /// search at all).
-    fn jump_to_match(&mut self, forward: bool) {
-        let Some((pattern, _)) = self.search.clone() else {
-            return;
-        };
-        let Some(from) = self.selections().map(|s| s.primary().head) else {
-            return;
-        };
-        let pos = {
-            let Some(view) = self.session_view() else {
-                return;
-            };
-            let Some(doc) = self.doc(view.document()) else {
-                return;
-            };
-            quadraui_editor::find_match(&doc, from, &pattern, forward)
-        };
-        match pos {
-            Some(pos) => self.jump_recording(pos),
-            None => self.message = Some(format!("E486: Pattern not found: {pattern}")),
-        }
+        effects
     }
 
     /// The pattern live for incremental highlight: the open search
-    /// prompt's own in-progress text, or (once it's closed) the last
-    /// submitted search — vim's own `'hlsearch'`, kept highlighted until
-    /// a new search or `:noh`. `None` while a `:` command line (not a
-    /// search) is open, or there's never been a search.
+    /// prompt's own in-progress text, or (once it's closed) the
+    /// session's last search — vim's own `'hlsearch'`, kept highlighted
+    /// until a new search changes the pattern or `:noh` suppresses this
+    /// one. `None` while a `:` command line (not a search) is open,
+    /// there's never been a search, or `:noh` just suppressed exactly
+    /// this pattern (a later search that lands back on the same pattern
+    /// un-suppresses it, same as a genuinely new one).
     fn highlight_pattern(&self) -> Option<String> {
         if let Some(prompt) = &self.prompt {
             return prompt.is_search().then(|| prompt.text());
         }
-        self.search.as_ref().map(|(pattern, _)| pattern.clone())
+        let pattern = self
+            .session
+            .borrow()
+            .last_search()
+            .map(|(pattern, _)| pattern.to_string())?;
+        if self.hlsearch_suppressed_for.as_deref() == Some(pattern.as_str()) {
+            return None;
+        }
+        Some(pattern)
     }
 
     /// `doc`'s attached [`quadraui_syntax::Syntax`] highlights for just the
@@ -4886,8 +4720,8 @@ mod tests {
     fn a_click_between_a_mappings_keys_drops_the_pending_chord() {
         // `gw` is mapped to `:d` (delete the cursor's line). Pressing `g`
         // alone leaves it a strict prefix -- `Resolution::Pending` -- so
-        // it never reaches the vim engine at all; it only sits in
-        // `EditorWidget::pending_mapping_keys` waiting for a second key.
+        // it never reaches the vim engine at all; it only sits in the
+        // session's own pending chord buffer waiting for a second key.
         let mut ed = EditorWidget::vim("e", "line one\nline two");
         ed.run_command_line(":map n gw :d");
         ed.update(key('g'));
