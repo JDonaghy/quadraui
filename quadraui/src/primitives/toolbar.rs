@@ -1804,6 +1804,265 @@ pub fn measure_button_slot(
     }
 }
 
+// ── Group degrade tiers (unit-agnostic) ───────────────────────────────
+//
+// A horizontal `Group` too wide for its bar degrades the same ladder on
+// every backend: [`crate::primitive::Primitive::layout`]'s
+// `Units::Cells` branch (via [`cell_layout`]) feeds it [`cell_item_width`],
+// its `Units::Pixels` branch feeds it [`measure_button_slot`] fed by the
+// calling backend's own `measure_text` — one algorithm, parametrised by
+// whichever measurer names the unit, so a terminal session and a
+// GTK/macOS/Win-GUI one pick the same tier for the same relative
+// overflow, each in its own unit.
+
+/// How a horizontal [`ToolbarButton::Group`] degrades when the bar is too
+/// narrow to paint it at full size — tried in this order by
+/// [`choose_group_tiers`], independently per group (see that function's
+/// own doc):
+///
+/// 1. [`Self::Full`]: every child keeps its icon, label and key hint.
+/// 2. [`Self::IconOnly`]: child labels/key-hints drop, icons stay — same
+///    `[ icon ]` compaction a standalone icon-only `Action` already gets
+///    from its own measurer.
+/// 3. [`Self::Flat`]: the group itself disappears — its children splice
+///    into the bar as ordinary top-level items, each painting its own
+///    `[ … ]` bracket, with no shared border or divider at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupDegradeTier {
+    Full,
+    IconOnly,
+    Flat,
+}
+
+/// [`GroupDegradeTier::IconOnly`]'s per-child transform: clear `label`/
+/// `key_hint` on an [`ToolbarButton::Action`] that has an icon to fall
+/// back to (an icon-less child can't shrink further, so it's left
+/// untouched and stays at [`GroupDegradeTier::Full`] size even inside an
+/// `IconOnly` group).
+pub(crate) fn group_child_icon_only(btn: &ToolbarButton) -> ToolbarButton {
+    match btn {
+        ToolbarButton::Action {
+            id,
+            icon: Some(icon),
+            enabled,
+            is_active,
+            tooltip,
+            spec,
+            ..
+        } => ToolbarButton::Action {
+            id: *id,
+            label: String::new(),
+            icon: Some(icon.clone()),
+            key_hint: None,
+            enabled: *enabled,
+            is_active: *is_active,
+            tooltip: tooltip.clone(),
+            spec: spec.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// `btn` as it paints at [`GroupDegradeTier::IconOnly`] — a no-op clone
+/// for anything but a [`ToolbarButton::Group`], whose children each go
+/// through [`group_child_icon_only`]. The single place that builds this
+/// variant, so [`group_full_and_icon_only_width`] (measuring it) and
+/// [`tiered_buttons`] (splicing it into the bar) can't drift apart on
+/// what "icon-only" means for a group.
+fn group_icon_only_variant(btn: &ToolbarButton) -> ToolbarButton {
+    match btn {
+        ToolbarButton::Group {
+            id,
+            items,
+            exclusive,
+            label,
+            caption,
+        } => ToolbarButton::Group {
+            id: *id,
+            items: items.iter().map(group_child_icon_only).collect(),
+            exclusive: *exclusive,
+            label: label.clone(),
+            caption: caption.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Build `buttons` as it paints with each top-level item at its own
+/// `tiers[i]` (one entry per `buttons` index — a non-`Group` item's own
+/// tier is ignored, so a caller may leave it at [`GroupDegradeTier::Full`]
+/// unconditionally), plus a map from each original top-level index to its
+/// new index (`None` when that index doesn't name a single item — only
+/// possible for a flattened `Group`, which has no slot of its own once its
+/// children splice into the bar).
+pub(crate) fn tiered_buttons(
+    buttons: &[ToolbarButton],
+    tiers: &[GroupDegradeTier],
+) -> (Vec<ToolbarButton>, Vec<Option<usize>>) {
+    let mut out = Vec::with_capacity(buttons.len());
+    let mut map = Vec::with_capacity(buttons.len());
+    for (b, tier) in buttons.iter().zip(tiers.iter()) {
+        match (b, tier) {
+            (ToolbarButton::Group { .. }, GroupDegradeTier::IconOnly) => {
+                map.push(Some(out.len()));
+                out.push(group_icon_only_variant(b));
+            }
+            (ToolbarButton::Group { items, .. }, GroupDegradeTier::Flat) => {
+                map.push(None);
+                out.extend(items.iter().cloned());
+            }
+            (other, _) => {
+                map.push(Some(out.len()));
+                out.push(other.clone());
+            }
+        }
+    }
+    (out, map)
+}
+
+/// `btn`'s own contribution to the bar's width at
+/// [`GroupDegradeTier::Full`] vs. [`GroupDegradeTier::IconOnly`], under
+/// `measure` — the unit [`choose_group_tiers`]'s caller lays out in. A
+/// non-`Group` `btn` (never actually passed by [`choose_group_tiers`],
+/// which only calls this for a top-level `Group`) measures equal for
+/// both, since [`group_icon_only_variant`] is a no-op for it.
+///
+/// Measuring the whole (possibly icon-only) `Group` through `measure`
+/// rather than re-deriving its shared-chrome arithmetic here means this
+/// can never drift from however `measure` itself charges a `Group`'s
+/// border/divider chrome (`cell_item_width`'s own `Group` arm, or
+/// `measure_button`'s).
+///
+/// An icon-less child has no label to drop, so `IconOnly` is a no-op for a
+/// group whose children are all icon-less — this returns equal widths for
+/// `Full` and `IconOnly` in that case, which [`choose_group_tiers`] reads
+/// as "don't bother stepping this group; it buys nothing".
+pub(crate) fn group_full_and_icon_only_width(
+    btn: &ToolbarButton,
+    measure: impl Fn(&ToolbarButton) -> f32,
+) -> (f32, f32) {
+    let icon_only = group_icon_only_variant(btn);
+    (measure(btn), measure(&icon_only))
+}
+
+/// Pick the narrowest-fitting [`GroupDegradeTier`] for each top-level item
+/// in `bar.buttons` (one entry per index; a non-`Group` item's own entry is
+/// always [`GroupDegradeTier::Full`] and never read by [`tiered_buttons`])
+/// so the whole bar fits inside `width` — in whichever unit `measure`
+/// reports — degrading as few groups as little as possible.
+///
+/// Two passes, each walking groups right-to-left — the stable order every
+/// other overflow/priority rule in this widget already uses for "degrade
+/// the trailing item first":
+///
+/// 1. Step every group that [`group_full_and_icon_only_width`] says
+///    actually gets narrower at [`GroupDegradeTier::IconOnly`] to that
+///    tier, stopping as soon as the bar fits. A group whose children are
+///    all icon-less (so the step would be a no-op) is left at `Full`
+///    rather than relabelled `IconOnly` for no visual change.
+/// 2. Only if the bar still doesn't fit once every such group has made
+///    that step: step every remaining group to [`GroupDegradeTier::Flat`]
+///    in turn, right-to-left, unconditionally — `Flat` keeps every
+///    child's full label and only drops the group's own shared
+///    `[`/`]`/divider chrome, so for a group whose children have icons to
+///    fall back to it is typically *wider* than `IconOnly`, not narrower;
+///    it's still the last tier available once step 1 has spent every
+///    group's cheaper option and the bar remains too wide.
+///
+/// Running every group's step 1 before any group's step 2 matters: since
+/// `Flat` isn't always narrower than `IconOnly`, stepping the trailing
+/// group straight to `Flat` before trying `IconOnly` on the others could
+/// make the bar *wider* and overflow it instead of fitting. A bar that
+/// fits once exactly one group drops to `IconOnly` leaves every other
+/// group at `Full` — captions and `Large` stacking survive on every group
+/// that doesn't itself need to shrink, rather than the whole bar dropping
+/// together.
+pub(crate) fn choose_group_tiers(
+    bar: &Toolbar,
+    width: f32,
+    measure: impl Fn(&ToolbarButton) -> f32 + Copy,
+) -> Vec<GroupDegradeTier> {
+    let total_width = |buttons: &[ToolbarButton]| -> f32 { buttons.iter().map(measure).sum() };
+    let mut tiers = vec![GroupDegradeTier::Full; bar.buttons.len()];
+    let fits = |tiers: &[GroupDegradeTier]| -> bool {
+        let (tiered, _) = tiered_buttons(&bar.buttons, tiers);
+        total_width(&tiered) <= width
+    };
+    if fits(&tiers) {
+        return tiers;
+    }
+    let group_indices: Vec<usize> = bar
+        .buttons
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| matches!(b, ToolbarButton::Group { .. }))
+        .map(|(i, _)| i)
+        .rev()
+        .collect();
+    for &idx in &group_indices {
+        let (full, icon_only) = group_full_and_icon_only_width(&bar.buttons[idx], measure);
+        if icon_only < full {
+            tiers[idx] = GroupDegradeTier::IconOnly;
+            if fits(&tiers) {
+                return tiers;
+            }
+        }
+    }
+    for &idx in &group_indices {
+        tiers[idx] = GroupDegradeTier::Flat;
+        if fits(&tiers) {
+            return tiers;
+        }
+    }
+    tiers
+}
+
+/// `bar` as it actually paints inside `width` — in whichever unit
+/// `measure` reports — unchanged when everything fits, otherwise degraded
+/// per-group per [`choose_group_tiers`], with [`Toolbar::focused_index`]
+/// and [`Toolbar::hovered_index`] both remapped to match (or cleared, for
+/// a flattened `Group`'s own now-nonexistent slot).
+///
+/// [`Toolbar::focused_group_child`] and [`Toolbar::hovered_group_child`]
+/// name their group by its index in [`Toolbar::buttons`] — the same index
+/// space [`Toolbar::focused_index`]/[`Toolbar::hovered_index`] use — so
+/// their `item` half is remapped through the same `index_map` those two
+/// fields use: unchanged for a group still at [`GroupDegradeTier::Full`]
+/// or `IconOnly` (only shifted if an earlier, now-flattened group spliced
+/// extra items in front of it), and cleared when the pair's own group
+/// flattened to [`GroupDegradeTier::Flat`] and so has no slot of its own
+/// — same as that group's own `focused_index`/`hovered_index` slot
+/// above.
+pub(crate) fn toolbar_effective(
+    bar: &Toolbar,
+    width: f32,
+    measure: impl Fn(&ToolbarButton) -> f32 + Copy,
+) -> Toolbar {
+    if !bar
+        .buttons
+        .iter()
+        .any(|b| matches!(b, ToolbarButton::Group { .. }))
+    {
+        return bar.clone();
+    }
+    let tiers = choose_group_tiers(bar, width, measure);
+    if tiers.iter().all(|t| *t == GroupDegradeTier::Full) {
+        return bar.clone();
+    }
+    let (buttons, index_map) = tiered_buttons(&bar.buttons, &tiers);
+    let remap = |i: Option<usize>| i.and_then(|i| index_map.get(i).copied().flatten());
+    let remap_group_child = |pair: Option<(usize, usize)>| {
+        pair.and_then(|(item, child)| remap(Some(item)).map(|item| (item, child)))
+    };
+    let mut effective = bar.clone();
+    effective.buttons = buttons;
+    effective.focused_index = remap(bar.focused_index);
+    effective.hovered_index = remap(bar.hovered_index);
+    effective.focused_group_child = remap_group_child(bar.focused_group_child);
+    effective.hovered_group_child = remap_group_child(bar.hovered_group_child);
+    effective
+}
+
 /// Compute the cell-unit width of a single toolbar item.
 ///
 /// The cell-grid twin of [`measure_button`]: every caller that lays a

@@ -86,12 +86,13 @@ pub struct ToolbarPrimitiveLayout {
     /// the resolved layout is otherwise unit-agnostic.
     pub caret_extent: f32,
     /// The button list `layout`'s own `item_idx`s address, when it
-    /// differs from [`Toolbar::buttons`] — a TUI cell grid narrow enough
-    /// to flatten a [`ToolbarButton::Group`] (see `cell_layout`'s
-    /// `GroupDegradeTier::Flat`) resolves against this tiered list
-    /// instead. `None` on a pixel surface, or on a cell grid wide enough
-    /// that nothing degraded, meaning `layout`'s indices already address
-    /// [`Toolbar::buttons`] directly.
+    /// differs from [`Toolbar::buttons`] — a bar narrow enough that a
+    /// top-level [`ToolbarButton::Group`] degraded (see `GroupDegradeTier`)
+    /// resolves against this tiered list instead, on either a cell grid or
+    /// a pixel surface's plain `Clip`/`Horizontal` shape. `None` when
+    /// nothing degraded, or on a shape the degrade ladder doesn't reach
+    /// (`Wrap`/`Menu` overflow, a vertical rail), meaning `layout`'s
+    /// indices already address [`Toolbar::buttons`] directly.
     pub(crate) effective_buttons: Option<Vec<ToolbarButton>>,
 }
 
@@ -349,6 +350,42 @@ impl Primitive for Toolbar {
             ctx,
             role: crate::FontRole::Chrome,
         };
+        let pixel_item_width =
+            |btn: &ToolbarButton| super::measure_button_slot(&measure, btn, self.button_padding);
+
+        // Group degrade tiers only reach the plain `Clip`/`Horizontal`
+        // shape — the same scope the cell-grid resolver already keeps
+        // (see `cell_layout::tui_toolbar_effective_layout_with_overflow`'s
+        // own doc): `Wrap`, `Menu` and a vertical rail have no
+        // `GroupDegradeTier` of their own. A `Group` too wide for `rect`
+        // here degrades through `super::toolbar_effective` fed this
+        // backend's own glyph widths, the exact ladder a terminal session
+        // already walks in cells — so a GTK/macOS/Win-GUI ribbon drops a
+        // group to icon-only (then flat) under the same relative overflow
+        // a TUI toolbar would, instead of just clipping it.
+        if options.overflow == super::ToolbarOverflow::Clip
+            && options.orientation == super::ToolbarOrientation::Horizontal
+        {
+            let effective = super::toolbar_effective(self, rect.width, pixel_item_width);
+            let mut layout =
+                effective.layout_with_options(0.0, 0.0, rect.width, rect.height, options, |btn| {
+                    ToolbarItemMeasure::new(pixel_item_width(btn))
+                });
+            exclude_group_caption_from_children(
+                &mut layout,
+                &effective,
+                rect.height,
+                ctx.line_height,
+            );
+            return ToolbarPrimitiveLayout {
+                area: rect,
+                layout,
+                valign: self.valign,
+                caret_extent: MENU_BUTTON_CARET_PX,
+                effective_buttons: Some(effective.buttons),
+            };
+        }
+
         // A `Wrap` bar measures each line at one text row; the other two
         // keep the whole rect as the single line's height — the same
         // split every pixel wrapper's own `*_layout_with_overflow` makes.
@@ -364,13 +401,7 @@ impl Primitive for Toolbar {
             line_height,
             options,
             &self.overflow_priorities,
-            |btn| {
-                ToolbarItemMeasure::new(super::measure_button_slot(
-                    &measure,
-                    btn,
-                    self.button_padding,
-                ))
-            },
+            |btn| ToolbarItemMeasure::new(pixel_item_width(btn)),
         );
         // Rows a `Wrap` layout placed past the requested height are kept
         // in `visible_items` (so a host can read `cross_extent` and grow
@@ -414,12 +445,34 @@ impl Primitive for Toolbar {
         {
             // The descriptor's own `focused_index` is the one piece of
             // paint state that is not pointer-derived, and the painter
-            // reads it off `self`.
+            // reads it off `self` — or, once a `Group` has degraded (see
+            // `Primitive::layout`'s `effective_buttons`), off the same
+            // tiered/remapped bar `layout`'s own `item_idx`s address.
+            // Recomputed here rather than carried on `layout` itself —
+            // same split `super::cell_paint`'s own entry points already
+            // keep between a layout call and a paint call — through the
+            // real `surface` text measurer, so the tier this picks can
+            // never drift from whichever one `Primitive::layout` already
+            // committed to for the same bar and the same width.
+            struct SurfaceMeasure<'a>(&'a dyn crate::paint_surface::PaintSurface);
+            impl crate::primitives::layout_metrics::TextMeasure for SurfaceMeasure<'_> {
+                fn width_of(&self, text: &str) -> f32 {
+                    self.0.surface_measure_text(text).0
+                }
+            }
+            let effective = layout.effective_buttons.as_ref().map(|_| {
+                let measure = SurfaceMeasure(&*surface);
+                super::toolbar_effective(self, layout.area.width, |btn| {
+                    super::measure_button_slot(&measure, btn, self.button_padding)
+                })
+            });
+            let bar: &Toolbar = effective.as_ref().unwrap_or(self);
+
             let (hovered, pressed) = self.interaction_ids(layout, env);
             let translated =
                 translate_toolbar_layout(layout.layout.clone(), layout.area.x, layout.area.y);
             super::native_surface_paint::paint(
-                self,
+                bar,
                 &translated,
                 surface,
                 theme,
@@ -2548,6 +2601,246 @@ mod tests {
                     is_active: true,
                 },
             )]
+        );
+    }
+
+    // ── Pixel-backend group degrade tiers ──────────────────────────────
+    //
+    // `Primitive::layout`'s `Units::Pixels` branch walks the same
+    // `GroupDegradeTier` ladder `cell_layout`'s own tests already cover in
+    // whole cells (`cell_layout::tests`), fed this backend's own glyph
+    // widths instead — so a GTK/macOS/Win-GUI ribbon degrades a group
+    // under relative overflow instead of only ever clipping it.
+
+    fn action_with_icon(id: &str, label: &str, icon: &str) -> ToolbarButton {
+        ToolbarButton::Action {
+            id: WidgetId::new(id),
+            label: label.to_string(),
+            icon: Some(icon.to_string()),
+            key_hint: None,
+            enabled: true,
+            is_active: false,
+            tooltip: String::new(),
+            spec: None,
+        }
+    }
+
+    fn group(id: &str, items: Vec<ToolbarButton>) -> ToolbarButton {
+        ToolbarButton::Group {
+            id: WidgetId::new(id),
+            exclusive: false,
+            label: None,
+            caption: None,
+            items,
+        }
+    }
+
+    /// A `Clip`/`Horizontal` bar holding one `Group` of two icon-bearing
+    /// actions — 158px at `GroupDegradeTier::Full`
+    /// (`measure_button`'s `Group` arm: `64 + 88` content plus `6`
+    /// chrome), 70px at `IconOnly` (`32 + 32 + 6`) — laid out into a
+    /// 100px rect: `Full` doesn't fit, `IconOnly` does, so this must stop
+    /// there rather than flattening.
+    #[test]
+    fn pixel_group_degrades_to_icon_only_when_too_narrow() {
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![group(
+            "g",
+            vec![
+                action_with_icon("g:back", "Back", "I"),
+                action_with_icon("g:forward", "Forward", "I"),
+            ],
+        )]);
+        let ctx = LayoutCtx::new(24.0, 8.0, false);
+        let layout = Primitive::layout(&bar, &ctx, Rect::new(0.0, 0.0, 100.0, 24.0));
+
+        let effective = layout
+            .effective_buttons
+            .as_ref()
+            .expect("a too-wide group must report an effective (degraded) button list");
+        let ToolbarButton::Group { items, .. } = &effective[0] else {
+            panic!("expected a group at index 0: {effective:?}");
+        };
+        assert!(
+            items
+                .iter()
+                .all(|c| matches!(c, ToolbarButton::Action { label, .. } if label.is_empty())),
+            "every child drops its label at IconOnly: {items:?}"
+        );
+        let group_width = layout.layout.visible_items[0].bounds.width;
+        assert!(
+            (group_width - 70.0).abs() < 0.01,
+            "the degraded group must paint its IconOnly width, not Full's 158px: {group_width}"
+        );
+    }
+
+    /// A `Group` whose children are both icon-less can't shrink at
+    /// `IconOnly` (that tier is a no-op for it — nothing to drop) — a bar
+    /// too narrow for it at `Full` (54px: `24 + 24` content plus `6`
+    /// chrome) must skip straight to `Flat` (48px: the two children
+    /// spliced in as standalone items, no shared chrome), the same
+    /// skip-ahead `cell_layout::tests::mixed_tiers_remap_indices_and_group_child_pairs`
+    /// already covers in cells.
+    #[test]
+    fn pixel_group_flattens_when_icon_only_buys_nothing() {
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![group(
+            "g",
+            vec![action("g:a", "A", true), action("g:b", "B", true)],
+        )]);
+        let ctx = LayoutCtx::new(24.0, 8.0, false);
+        let layout = Primitive::layout(&bar, &ctx, Rect::new(0.0, 0.0, 50.0, 24.0));
+
+        let effective = layout
+            .effective_buttons
+            .as_ref()
+            .expect("a too-wide group must report an effective (degraded) button list");
+        assert_eq!(
+            effective,
+            &vec![action("g:a", "A", true), action("g:b", "B", true)],
+            "the group itself disappears; its children splice in as top-level items: {effective:?}"
+        );
+    }
+
+    /// The degrade ladder only reaches the plain `Clip`/`Horizontal`
+    /// shape — a `Wrap`/`Menu` overflow or a vertical rail leaves
+    /// `effective_buttons` at `None` even when the same over-wide `Group`
+    /// from [`pixel_group_degrades_to_icon_only_when_too_narrow`] would
+    /// have degraded on `Clip`/`Horizontal`. Matches the scope
+    /// `cell_layout::tui_toolbar_effective_layout_with_overflow`'s own
+    /// doc already keeps for the cell-grid resolver.
+    #[test]
+    fn pixel_overflow_outside_clip_horizontal_never_degrades_a_group() {
+        let buttons = vec![group(
+            "g",
+            vec![
+                action_with_icon("g:back", "Back", "I"),
+                action_with_icon("g:forward", "Forward", "I"),
+            ],
+        )];
+        let ctx = LayoutCtx::new(24.0, 8.0, false);
+        let cases = [
+            (
+                super::super::ToolbarOverflow::Wrap,
+                super::super::ToolbarOrientation::Horizontal,
+            ),
+            (
+                super::super::ToolbarOverflow::Menu,
+                super::super::ToolbarOrientation::Horizontal,
+            ),
+            (
+                super::super::ToolbarOverflow::Clip,
+                super::super::ToolbarOrientation::Vertical,
+            ),
+        ];
+        for (overflow, orientation) in cases {
+            let bar = Toolbar::new(WidgetId::new("tb"))
+                .with_buttons(buttons.clone())
+                .with_layout_options(
+                    super::super::ToolbarLayoutOptions::new()
+                        .with_overflow(overflow)
+                        .with_orientation(orientation),
+                );
+            let layout = Primitive::layout(&bar, &ctx, Rect::new(0.0, 0.0, 100.0, 100.0));
+            assert_eq!(
+                layout.effective_buttons, None,
+                "{overflow:?}/{orientation:?} must not run the group degrade ladder"
+            );
+        }
+    }
+
+    /// `Primitive::paint` actually paints the degraded group — not just
+    /// `Primitive::layout` reporting it — through the same shared pixel
+    /// painter every GTK/macOS/Win-GUI backend calls: once a `Group` too
+    /// wide for its bar drops to `IconOnly`, its children's labels must
+    /// never reach the surface, only their icon glyphs. `#[cfg(feature =
+    /// "gtk")]` picks the one pixel-paint backend this host can build and
+    /// run; the code under test lives in `super::toolbar_effective` and
+    /// `native_surface_paint::paint`, shared verbatim by GTK, macOS and
+    /// Win-GUI, so this is the seam test for all three (see `CLAUDE.md`'s
+    /// "One backend per issue").
+    #[cfg(feature = "gtk")]
+    #[test]
+    fn pixel_paint_degrades_the_same_group_layout_already_picked() {
+        use crate::backend::ImagePaintResult;
+        use crate::event::{Point, Viewport};
+        use crate::paint_surface::PaintSurface;
+        use crate::types::Color;
+
+        /// Records every text run painted — enough to tell an icon-only
+        /// child's glyph-only run apart from a `Full` child's
+        /// icon-plus-label run, with no Cairo/CoreGraphics/Direct2D host.
+        /// `surface_measure_text` mirrors the `LayoutCtx::new(24.0, 8.0,
+        /// false)` fallback below (`char_width` per character, no real
+        /// measurer attached) so `Primitive::paint`'s own re-measure picks
+        /// the exact tier `Primitive::layout` already did.
+        #[derive(Default)]
+        struct RecordingSurface {
+            text_runs: Vec<(Rect, String, Color)>,
+        }
+        impl PaintSurface for RecordingSurface {
+            fn surface_begin_frame(&mut self, _viewport: Viewport) {}
+            fn surface_end_frame(&mut self) {}
+            fn surface_viewport(&self) -> Viewport {
+                Viewport::new(300.0, 100.0, 1.0)
+            }
+            fn surface_line_height(&self) -> f32 {
+                24.0
+            }
+            fn surface_char_width(&self) -> f32 {
+                8.0
+            }
+            fn surface_measure_text(&self, text: &str) -> (f32, f32) {
+                (text.chars().count() as f32 * 8.0, 16.0)
+            }
+            fn surface_fill_rect(&mut self, _rect: Rect, _color: Color) {}
+            fn surface_fill_rounded_rect(&mut self, _rect: Rect, _radius: f32, _color: Color) {}
+            fn surface_stroke_rect(&mut self, _rect: Rect, _color: Color, _stroke_width: f32) {}
+            fn surface_draw_text_run(&mut self, rect: Rect, text: &str, color: Color) {
+                self.text_runs.push((rect, text.to_string(), color));
+            }
+            fn surface_draw_line(&mut self, _from: Point, _to: Point, _color: Color, _sw: f32) {}
+            fn surface_push_clip(&mut self, _rect: Rect) {}
+            fn surface_pop_clip(&mut self) {}
+            fn surface_draw_image(
+                &mut self,
+                _rect: Rect,
+                _image: &crate::Image,
+            ) -> ImagePaintResult {
+                ImagePaintResult::Unsupported
+            }
+        }
+
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![group(
+            "g",
+            vec![
+                action_with_icon("g:back", "Back", "I"),
+                action_with_icon("g:forward", "Forward", "I"),
+            ],
+        )]);
+        let ctx = LayoutCtx::new(24.0, 8.0, false);
+        let layout = Primitive::layout(&bar, &ctx, Rect::new(0.0, 0.0, 100.0, 24.0));
+        assert!(
+            layout.effective_buttons.is_some(),
+            "sanity: the group must have degraded at this width"
+        );
+
+        let theme = crate::Theme::default();
+        let style = crate::Style::default();
+        let env = crate::PaintEnv::new(&theme, &style);
+        let mut surface = RecordingSurface::default();
+        Primitive::paint(&bar, &layout, &mut surface, &env);
+
+        assert!(
+            surface.text_runs.iter().any(|(_, t, _)| t.trim() == "I"),
+            "the icon-only child's glyph must still paint: {:?}",
+            surface.text_runs
+        );
+        assert!(
+            !surface
+                .text_runs
+                .iter()
+                .any(|(_, t, _)| t.contains("Back") || t.contains("Forward")),
+            "a degraded child's label must never reach the surface: {:?}",
+            surface.text_runs
         );
     }
 }
