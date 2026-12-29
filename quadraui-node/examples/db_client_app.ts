@@ -1076,13 +1076,13 @@ function shellConfig(pixelHost: boolean) {
   has_status_bar: true,
   title: "quadraui SQL",
   panels: [
-    { id: PANEL_CONNECTIONS, icon: "D", tooltip: "Database Explorer", title: "EXPLORER" },
-    { id: PANEL_AI, icon: "A", tooltip: "AI Assistant", title: "AI ASSISTANT" },
-    { id: PANEL_SEARCH, icon: "F", tooltip: "Search", title: "SEARCH" },
-    { id: PANEL_HISTORY, icon: "H", tooltip: "Query History", title: "QUERY HISTORY" },
-    { id: PANEL_EXTENSIONS, icon: "E", tooltip: "Extensions", title: "EXTENSIONS" },
+    { id: PANEL_CONNECTIONS, icon: { codicon: "database", fallback: "D" }, tooltip: "Database Explorer", title: "EXPLORER" },
+    { id: PANEL_AI, icon: { codicon: "sparkle", fallback: "A" }, tooltip: "AI Assistant", title: "AI ASSISTANT" },
+    { id: PANEL_SEARCH, icon: { codicon: "search", fallback: "F" }, tooltip: "Search", title: "SEARCH" },
+    { id: PANEL_HISTORY, icon: { codicon: "history", fallback: "H" }, tooltip: "Query History", title: "QUERY HISTORY" },
+    { id: PANEL_EXTENSIONS, icon: { codicon: "extensions", fallback: "E" }, tooltip: "Extensions", title: "EXTENSIONS" },
   ],
-  bottom_items: [{ id: SETTINGS_ITEM, icon: "S", tooltip: "Settings", title: "SETTINGS" }],
+  bottom_items: [{ id: SETTINGS_ITEM, icon: { codicon: "settings-gear", fallback: "S" }, tooltip: "Settings", title: "SETTINGS" }],
   bottom_panel: {
     tabs: [
       { id: BOTTOM_OUTPUT_TAB, label: "OUTPUT" },
