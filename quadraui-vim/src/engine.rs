@@ -345,6 +345,20 @@ pub struct HostContext {
     /// buffer instead of stopping with "no match" when the cursor is
     /// already past every match in the searched direction.
     pub wrapscan: bool,
+    /// `'smarttab'` — with [`Self::softtabstop`] at `0`, an Insert-mode
+    /// `<Tab>`/`<BS>` pressed while every character before the cursor on
+    /// the line is blank rounds to the next/previous
+    /// [`Self::shiftwidth`] stop instead of [`Self::tabstop`] (`:h
+    /// 'smarttab'`: "a <Tab> in front of a line inserts blanks according
+    /// to 'shiftwidth' ... a <BS> will delete a 'shiftwidth' worth of
+    /// space"). Off this pair always rounds to `tabstop`/one character.
+    pub smarttab: bool,
+    /// `'softtabstop'` — with a non-zero value, Insert-mode `<Tab>`/`<BS>`
+    /// round to this many columns instead of [`Self::tabstop`], anywhere
+    /// on the line (not just the leading indent [`Self::smarttab`]
+    /// covers), taking priority over `smarttab` when both would apply.
+    /// `0` (the default) disables it.
+    pub softtabstop: usize,
 }
 
 /// [`HostContext::display_width`]'s default: terminal cell width, with a
@@ -395,6 +409,8 @@ impl Default for HostContext {
             ignorecase: false,
             smartcase: false,
             wrapscan: true,
+            smarttab: true,
+            softtabstop: 0,
         }
     }
 }

@@ -1,7 +1,8 @@
 //! Insert and Replace mode: entry (`i I a A o O gi gI`, `R`), the editing
 //! keys typed while in either (`<BS> <Del> Ctrl-W Ctrl-U Ctrl-H Ctrl-T
 //! Ctrl-D Ctrl-R{reg} Ctrl-A Ctrl-@ Ctrl-V{char} Ctrl-K{digraph}
-//! Ctrl-O{cmd}`, the arrows), and the host hooks their grammar reads
+//! Ctrl-O{cmd} Ctrl-E Ctrl-Y Ctrl-G{u,U}`, the arrows), and the host hooks
+//! their grammar reads
 //! ([`HostContext::resolve_autoindent`], [`HostContext::resolve_abbrev_lookup`],
 //! [`HostContext::resolve_before_insert_char`] (autopairs, run just before a
 //! literal character lands) and [`HostContext::resolve_completion_trigger`]
@@ -155,6 +156,9 @@ enum Pending {
     CtrlX,
     /// `Ctrl-R`, waiting for the register letter.
     RegisterWait,
+    /// `Ctrl-G`, waiting for `u`/`U` (`i_CTRL-G_u`); any other key is
+    /// swallowed, same as an unrecognised `Ctrl-X` sub-command.
+    CtrlG,
 }
 
 impl InsertState {
@@ -664,7 +668,7 @@ fn type_insert_key<B: TextBuffer, R: RegisterStore>(
             let pos = engine.primary_pos();
             engine.set_primary_cursor(Pos::new(pos.line, buf.line_len(pos.line)));
         }
-        Key::Named(NamedKey::Backspace) => backspace(engine, buf),
+        Key::Named(NamedKey::Backspace) => backspace(engine, buf, ctx),
         Key::Named(NamedKey::Delete) => delete_forward_char(engine, buf),
         Key::Named(NamedKey::Enter) => newline(engine, buf, ctx),
         Key::Named(NamedKey::Tab) => insert_tab(engine, buf, ctx),
@@ -862,8 +866,8 @@ fn strip_stale_autoindent<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
 fn insert_tab<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &HostContext) {
     let pos = engine.primary_pos();
     let vcol = display_col_at_insert(buf, ctx, pos);
-    let tabstop = ctx.tabstop.max(1);
-    let width = tabstop - vcol % tabstop;
+    let unit = tab_rounding_unit(buf, ctx, pos);
+    let width = unit - vcol % unit;
     if ctx.expandtab {
         for _ in 0..width {
             insert_literal(engine, buf, ctx, ' ');
@@ -871,6 +875,32 @@ fn insert_tab<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &HostCont
     } else {
         insert_literal(engine, buf, ctx, '\t');
     }
+}
+
+/// The column interval `<Tab>` rounds up to (and `<BS>` rounds down to,
+/// [`rounded_backspace_start`]) at display column `vcol`: `'softtabstop'`
+/// when it's non-zero, `'shiftwidth'` when `'smarttab'` is on and every
+/// character before `pos` on the line is blank (`:h 'smarttab'`'s "a
+/// <Tab> in front of a line"/"a <BS> ... at the start of the line"),
+/// `'tabstop'` otherwise.
+fn tab_rounding_unit<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> usize {
+    if ctx.softtabstop > 0 {
+        ctx.softtabstop
+    } else if ctx.smarttab && cursor_in_leading_indent(buf, pos) {
+        ctx.shiftwidth.max(1)
+    } else {
+        ctx.tabstop.max(1)
+    }
+}
+
+/// Whether every character on `pos`'s line before it is blank (space or
+/// tab) — Vim's "in front of a line"/"at the start of the line" (`:h
+/// 'smarttab'`), including a cursor at column `0`, which is vacuously
+/// true.
+fn cursor_in_leading_indent<B: TextBuffer>(buf: &B, pos: Pos) -> bool {
+    buf.line(pos.line)
+        .map(|line| line.chars().take(pos.col).all(|c| c == ' ' || c == '\t'))
+        .unwrap_or(true)
 }
 
 /// The display column the cursor sits at, for a position that may not
@@ -893,10 +923,11 @@ pub(crate) fn display_col_at_insert<B: TextBuffer>(buf: &B, ctx: &HostContext, p
     vcol
 }
 
-fn backspace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
+fn backspace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &HostContext) {
     let pos = engine.primary_pos();
     if pos.col > 0 {
-        let from = Pos::new(pos.line, pos.col - 1);
+        let from = rounded_backspace_start(buf, ctx, pos)
+            .unwrap_or_else(|| Pos::new(pos.line, pos.col - 1));
         if buf.apply(Edit::delete(Range::new(from, pos))).is_err() {
             return;
         }
@@ -912,6 +943,40 @@ fn backspace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
     if let Some(state) = engine.insert.as_mut() {
         state.pending_autoindent = None;
     }
+}
+
+/// `<BS>`'s start position when [`tab_rounding_unit`]'s rounding applies:
+/// the previous `'softtabstop'`/`'shiftwidth'` stop below the cursor's
+/// display column, provided every character between there and the cursor
+/// is blank (space or tab) — a run of anything else (plain text, or a
+/// `'tabstop'`-only stop with nothing special to round to) falls back to
+/// `None`, so the caller deletes one character instead.
+fn rounded_backspace_start<B: TextBuffer>(buf: &B, ctx: &HostContext, pos: Pos) -> Option<Pos> {
+    if ctx.softtabstop == 0 && !(ctx.smarttab && cursor_in_leading_indent(buf, pos)) {
+        return None;
+    }
+    let unit = tab_rounding_unit(buf, ctx, pos);
+    let vcol = display_col_at_insert(buf, ctx, pos);
+    if vcol == 0 {
+        return None;
+    }
+    let target_vcol = ((vcol - 1) / unit) * unit;
+    let chars: Vec<char> = buf.line(pos.line).unwrap_or_default().chars().collect();
+    let mut col = 0;
+    let mut at = 0;
+    while col < pos.col && at < target_vcol {
+        at += if chars[col] == '\t' {
+            let ts = ctx.tabstop.max(1);
+            ts - at % ts
+        } else {
+            (ctx.display_width)(chars[col])
+        };
+        col += 1;
+    }
+    if at != target_vcol || chars[col..pos.col].iter().any(|c| *c != ' ' && *c != '\t') {
+        return None;
+    }
+    Some(Pos::new(pos.line, col))
 }
 
 fn delete_forward_char<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
@@ -948,11 +1013,11 @@ fn ctrl_char<B: TextBuffer>(
             Vec::new()
         }
         'u' | 'U' => {
-            delete_to_indent_or_start(engine, buf);
+            delete_to_indent_or_start(engine, buf, ctx);
             Vec::new()
         }
         'h' | 'H' => {
-            backspace(engine, buf);
+            backspace(engine, buf, ctx);
             Vec::new()
         }
         't' | 'T' => {
@@ -1007,10 +1072,73 @@ fn ctrl_char<B: TextBuffer>(
             newline(engine, buf, ctx);
             Vec::new()
         }
-        // `Ctrl-E`/`Ctrl-Y` (scroll a character in from the line below/above)
-        // aren't implemented.
+        'e' => {
+            copy_char_from_adjacent_line(engine, buf, ctx, 1);
+            Vec::new()
+        }
+        'y' => {
+            copy_char_from_adjacent_line(engine, buf, ctx, -1);
+            Vec::new()
+        }
+        'g' | 'G' => {
+            if let Some(state) = engine.insert.as_mut() {
+                state.pending = Pending::CtrlG;
+            }
+            Vec::new()
+        }
         _ => Vec::new(),
     }
+}
+
+/// `Ctrl-E`/`Ctrl-Y` (`:h i_CTRL-E`/`i_CTRL-Y`): copies the character at
+/// the cursor's display column on the line below (`delta` `1`) or above
+/// (`-1`) into the buffer at the cursor, same as typing it literally.
+/// Nothing happens when that line doesn't exist or is too short to have
+/// a character at that column.
+fn copy_char_from_adjacent_line<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    delta: isize,
+) {
+    let pos = engine.primary_pos();
+    let Some(other_line) = pos.line.checked_add_signed(delta) else {
+        return;
+    };
+    if other_line >= buf.line_count() {
+        return;
+    }
+    let vcol = display_col_at_insert(buf, ctx, pos);
+    let Some(c) = char_at_display_col(buf, ctx, other_line, vcol) else {
+        return;
+    };
+    insert_literal(engine, buf, ctx, c);
+}
+
+/// The character on `line` covering display column `vcol`, or `None` if
+/// the line has no character reaching that far (`copy_char_from_adjacent_line`'s
+/// "nothing happens").
+fn char_at_display_col<B: TextBuffer>(
+    buf: &B,
+    ctx: &HostContext,
+    line: usize,
+    vcol: usize,
+) -> Option<char> {
+    let text = buf.line(line)?;
+    let mut at = 0;
+    for c in text.chars() {
+        let w = if c == '\t' {
+            let ts = ctx.tabstop.max(1);
+            ts - at % ts
+        } else {
+            (ctx.display_width)(c)
+        };
+        if vcol < at + w {
+            return Some(c);
+        }
+        at += w;
+    }
+    None
 }
 
 /// [`HostHooks::completion_trigger`]'s call site, shared by `Ctrl-N`/
@@ -1057,7 +1185,7 @@ fn reinsert<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, text: String) {
 fn delete_word_back<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &HostContext) {
     let pos = engine.primary_pos();
     if pos.col == 0 {
-        backspace(engine, buf);
+        backspace(engine, buf, ctx);
         return;
     }
     let mut target = motion::word_backward(buf, ctx, pos, 1, false);
@@ -1076,10 +1204,14 @@ fn delete_word_back<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &Ho
 /// `Ctrl-U`: deletes back to where this session's insert started; a
 /// second press (or one with nothing left to undo back to) deletes back
 /// to the indent instead, keeping it (`:h i_CTRL-U`).
-fn delete_to_indent_or_start<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
+fn delete_to_indent_or_start<B: TextBuffer>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+) {
     let pos = engine.primary_pos();
     if pos.line > 0 && pos.col == 0 {
-        backspace(engine, buf);
+        backspace(engine, buf, ctx);
         return;
     }
     let indent_end = buf
@@ -1333,8 +1465,31 @@ fn continue_pending<B: TextBuffer, R: RegisterStore>(
                 &format!("completion.{sub}"),
             ));
         }
+        Pending::CtrlG => {
+            if let Some(state) = engine.insert.as_mut() {
+                state.pending = Pending::None;
+            }
+            if matches!(key, Key::Char('u') | Key::Char('U')) {
+                return Some(split_undo_sequence(engine));
+            }
+        }
     }
     Some(Vec::new())
+}
+
+/// `Ctrl-G u`/`Ctrl-G U` (`:h i_CTRL-G_u`): ends the session's undo
+/// group early and reopens a fresh one, so edits made before and after
+/// it undo separately — unlike an arrow key's own [`break_session`],
+/// this leaves the session's count/`.`-repeat alone.
+fn split_undo_sequence(engine: &mut VimEngine) -> Vec<Effect> {
+    let Some(state) = engine.insert.as_mut() else {
+        return Vec::new();
+    };
+    if state.undo_group_open {
+        vec![Effect::UndoGroupEnd, Effect::UndoGroupBegin]
+    } else {
+        Vec::new()
+    }
 }
 
 fn is_ctrl_x_char(_ctx: &HostContext, c: &char) -> bool {
@@ -1394,7 +1549,7 @@ fn type_replace_key<B: TextBuffer, R: RegisterStore>(
             let pos = engine.primary_pos();
             engine.set_primary_cursor(Pos::new(pos.line, buf.line_len(pos.line)));
         }
-        Key::Named(NamedKey::Backspace) => replace_backspace(engine, buf),
+        Key::Named(NamedKey::Backspace) => replace_backspace(engine, buf, ctx),
         Key::Named(NamedKey::Delete) => delete_forward_char(engine, buf),
         Key::Named(NamedKey::Enter) => replace_newline(engine, buf),
         Key::Named(NamedKey::Tab) => replace_char(engine, buf, ctx, '\t'),
@@ -1502,12 +1657,12 @@ fn replace_newline<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
     }
 }
 
-fn replace_backspace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B) {
+fn replace_backspace<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, ctx: &HostContext) {
     let Some(state) = engine.insert.as_mut() else {
         return;
     };
     let Some(undo) = state.replace_stack.pop() else {
-        backspace(engine, buf);
+        backspace(engine, buf, ctx);
         return;
     };
     let pos = engine.primary_pos();
@@ -1565,6 +1720,20 @@ mod tests {
         for c in s.chars() {
             engine.handle_key(buf, ctx, Key::Char(c));
         }
+    }
+
+    /// Like [`keys`], collecting every keystroke's effects in order.
+    fn keys_with_effects(
+        engine: &mut VimEngine,
+        buf: &mut VecBuffer,
+        ctx: &HostContext,
+        s: &str,
+    ) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        for c in s.chars() {
+            effects.extend(engine.handle_key(buf, ctx, Key::Char(c)));
+        }
+        effects
     }
 
     /// `Ctrl-` held alongside whichever [`Key::Char`] the test sends next.
@@ -1814,6 +1983,186 @@ mod tests {
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('d'), ctrl());
         assert_eq!(buf.text(), "    a");
         esc(&mut engine, &mut buf, &ctx);
+    }
+
+    #[test]
+    fn ctrl_e_copies_the_character_below_the_cursor() {
+        let mut buf = VecBuffer::from_text("a\ncd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "A"); // end of "a", col 1
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('e'), ctrl());
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "ad\ncd");
+        assert_eq!(head(&engine), Pos::new(0, 1));
+    }
+
+    #[test]
+    fn ctrl_y_copies_the_character_above_the_cursor() {
+        let mut buf = VecBuffer::from_text("ab\nc");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(1, 0));
+        keys(&mut engine, &mut buf, &ctx, "A"); // end of "c", col 1
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('y'), ctrl());
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "ab\ncb");
+        assert_eq!(head(&engine), Pos::new(1, 1));
+    }
+
+    #[test]
+    fn ctrl_e_does_nothing_past_the_line_belows_end() {
+        let mut buf = VecBuffer::from_text("abc\nd");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "A"); // end of "abc", col 3
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('e'), ctrl());
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "abc\nd");
+    }
+
+    #[test]
+    fn ctrl_y_does_nothing_on_the_first_line() {
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "A");
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('y'), ctrl());
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "ab");
+    }
+
+    #[test]
+    fn ctrl_g_u_splits_the_undo_group_without_breaking_the_session() {
+        // `ifoo<C-g>ubar<Esc>`: `Ctrl-G u` closes and reopens the undo
+        // group mid-session, same pair of effects an arrow key's own
+        // `break_session` emits — but, unlike an arrow key, leaves the
+        // session's count/`.`-repeat alone (`state.broken` stays `false`,
+        // so a repeat count given to `i` would still replay in full).
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        let mut effects = engine.handle_key(&mut buf, &ctx, Key::Char('i'));
+        effects.extend(keys_with_effects(&mut engine, &mut buf, &ctx, "foo"));
+        effects.extend(engine.handle_key_mod(&mut buf, &ctx, Key::Char('g'), ctrl()));
+        effects.extend(engine.handle_key(&mut buf, &ctx, Key::Char('u')));
+        effects.extend(keys_with_effects(&mut engine, &mut buf, &ctx, "bar"));
+        effects.extend(engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Escape)));
+        assert_eq!(
+            effects,
+            vec![
+                Effect::UndoGroupBegin,
+                Effect::ModeChanged("Insert".to_string()),
+                Effect::UndoGroupEnd,
+                Effect::UndoGroupBegin,
+                Effect::UndoGroupEnd,
+                Effect::ModeChanged("Normal".to_string()),
+            ]
+        );
+        assert_eq!(buf.text(), "foobarab");
+    }
+
+    #[test]
+    fn tab_rounds_to_shiftwidth_in_the_leading_indent_with_smarttab() {
+        let mut buf = VecBuffer::from_text("x");
+        let ctx = HostContext {
+            shiftwidth: 4,
+            expandtab: true,
+            tabstop: 8,
+            ..HostContext::default()
+        };
+        assert!(ctx.smarttab, "smarttab defaults on, matching Neovim");
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "i");
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Tab));
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "    x");
+    }
+
+    #[test]
+    fn tab_uses_tabstop_once_past_the_leading_indent_even_with_smarttab() {
+        let mut buf = VecBuffer::from_text("a");
+        let ctx = HostContext {
+            shiftwidth: 4,
+            expandtab: true,
+            tabstop: 4,
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "A");
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Tab));
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "a   ");
+    }
+
+    #[test]
+    fn backspace_rounds_to_shiftwidth_in_the_leading_indent_with_smarttab() {
+        let mut buf = VecBuffer::from_text("      a");
+        let ctx = HostContext {
+            shiftwidth: 4,
+            expandtab: true,
+            tabstop: 4,
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 3));
+        keys(&mut engine, &mut buf, &ctx, "i");
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Backspace));
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(
+            buf.text(),
+            "   a",
+            "one <BS> removes a whole shiftwidth stop"
+        );
+    }
+
+    #[test]
+    fn softtabstop_takes_priority_over_smarttab_and_tabstop() {
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext {
+            shiftwidth: 4,
+            expandtab: true,
+            tabstop: 8,
+            softtabstop: 2,
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 1));
+        keys(&mut engine, &mut buf, &ctx, "i");
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Tab));
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(
+            buf.text(),
+            "a b",
+            "sts=2 rounds to its own stop, not sw=4/ts=8"
+        );
+        engine.set_primary_cursor(Pos::new(0, 2)); // right after the inserted space
+        keys(&mut engine, &mut buf, &ctx, "i");
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Backspace));
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(
+            buf.text(),
+            "ab",
+            "<BS> removes the whole softtabstop it inserted"
+        );
+    }
+
+    #[test]
+    fn backspace_without_smarttab_or_softtabstop_deletes_one_character() {
+        let mut buf = VecBuffer::from_text("    a");
+        let ctx = HostContext {
+            shiftwidth: 4,
+            expandtab: true,
+            tabstop: 4,
+            smarttab: false,
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        engine.set_primary_cursor(Pos::new(0, 4));
+        keys(&mut engine, &mut buf, &ctx, "i");
+        engine.handle_key(&mut buf, &ctx, Key::Named(NamedKey::Backspace));
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "   a");
     }
 
     #[test]
