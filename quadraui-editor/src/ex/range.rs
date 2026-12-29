@@ -104,8 +104,21 @@ pub(crate) fn parse_range_with<'s, A>(
         return (whole, rest);
     }
     let (first, rest) = parse_address_with(input, host);
-    let Some(first) = first else {
-        return (DomainRange::Default, input);
+    let (first, rest) = match first {
+        Some(first) => (first, rest),
+        // No address at all before a `,`/`;` (`:,/pat/d`, `:;+1d`) means
+        // the first address is `.` — vim's own default for a pair's
+        // omitted left side, same as the right side already defaults to
+        // `.` a few lines down. Anything else with no address at all
+        // (`write foo.txt`) is genuinely not a range.
+        None if input.starts_with(',') || input.starts_with(';') => (
+            DomainAddress {
+                base: DomainRef::Line(LineRef::Current),
+                offset: 0,
+            },
+            input,
+        ),
+        None => return (DomainRange::Default, input),
     };
     if host.is_some() {
         if let Some(after_colon) = rest.strip_prefix(':') {
@@ -317,7 +330,12 @@ impl AddressSpace for LineSpace<'_> {
                 .visual_range
                 .map(|(_, end)| end)
                 .ok_or_else(|| "E20: Mark not set".to_string()),
-            c => Err(format!("E20: Mark not set: '{c}")),
+            c => self
+                .state
+                .marks
+                .get(&c)
+                .copied()
+                .ok_or_else(|| format!("E20: Mark not set: '{c}")),
         }
     }
 
@@ -633,5 +651,21 @@ mod tests {
         let (range, _) = parse_range("2,+1d");
         let (start, end) = resolve_range(&range, (0, 0), &state, &doc).unwrap();
         assert_eq!((start, end), (1, 1));
+    }
+
+    #[test]
+    fn a_pair_with_no_first_address_defaults_it_to_the_current_line() {
+        let doc = Document::from_text("a\nb\nc\nd", UndoKind::Linear);
+        let state = state_at(1);
+        let (range, rest) = parse_range(",/c/d");
+        assert_eq!(rest, "d");
+        let (start, end) = resolve_range(&range, (0, 0), &state, &doc).unwrap();
+        // Current line (1) through the next line matching "c" (2).
+        assert_eq!((start, end), (1, 2));
+
+        let (range, rest) = parse_range(";+1d");
+        assert_eq!(rest, "d");
+        let (start, end) = resolve_range(&range, (0, 0), &state, &doc).unwrap();
+        assert_eq!((start, end), (1, 2));
     }
 }

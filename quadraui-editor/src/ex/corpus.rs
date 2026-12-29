@@ -14,8 +14,8 @@
 //! that doesn't match — `keys` with a motion or Normal-mode key outside an
 //! ex command line (visual mode, marks, registers, macros, a `/search`
 //! before the `:`, …), or naming a command this layer has no built-in for
-//! at all (`:sort`, `:y`/`:put`, `:undo`/`:redo`, quickfix/window/buffer
-//! management, …) — is excluded by that structural rule itself, checked by
+//! at all (quickfix/window/buffer/tab management, `:retab`, `:r !cmd`, …)
+//! — is excluded by that structural rule itself, checked by
 //! [`segment_is_known`] below.
 
 use std::collections::HashSet;
@@ -98,10 +98,6 @@ const EXCLUDED: &[(&str, &str)] = &[
         "needs `:set ic`, which isn't one of the options `HostContext` exposes",
     ),
     (
-        "sub:bar chain",
-        "`|` ex-command chaining isn't implemented — `:s/a/x/|s/b/y/` runs as one `:s` whose pattern is `a` and whose flags are the literal text `|s/b/y/`",
-    ),
-    (
         r"sub:\n multiline",
         "`:s` only ever sees one line's own text at a time (`Document::line`); a pattern spanning two lines can never match",
     ),
@@ -114,28 +110,8 @@ const EXCLUDED: &[(&str, &str)] = &[
         "same one-line-at-a-time limitation as `sub:\\n multiline`",
     ),
     (
-        r"sub:\r newline",
-        "a literal `\\r` in the replacement splits the matched line into two; vim leaves the cursor on the resulting second line, but `ExState::current_line` stays on the original (pre-split) line index",
-    ),
-    (
-        r"sub:\r in middle then cursor",
-        "same post-split cursor placement gap as `sub:\\r newline`",
-    ),
-    (
-        r"ex:%s/x/y/g with \r cursor",
-        "same post-split cursor placement gap as `sub:\\r newline`",
-    ),
-    (
         "g:normal dd",
         "`VimEngine` has no operators yet (`d`/`c`/`y` — see its own module doc); `dd` has no handler at all",
-    ),
-    (
-        "g:d with count",
-        "`:d`'s trailing `[count]` isn't implemented — `builtins::delete` never sees the sub-command's own `args`",
-    ),
-    (
-        "ex:d 2",
-        "`:d`'s trailing `[count]` isn't implemented — `builtins::delete` never sees the command's own `args`",
     ),
 ];
 
@@ -172,20 +148,14 @@ fn segment_is_known(line: &str) -> bool {
     if rest.is_empty() {
         return true; // a bare range jump — always known.
     }
-    let name_end = rest
-        .find(|c: char| !c.is_ascii_alphabetic())
-        .unwrap_or(rest.len());
-    let name = &rest[..name_end];
+    let (name, _, after) = command::split_command(rest);
     if !command::is_known_builtin(name) {
         return false;
     }
     if !command::is_global_name(name) {
         return true;
     }
-    let after_bang = rest[name_end..]
-        .strip_prefix('!')
-        .unwrap_or(&rest[name_end..]);
-    let trimmed = after_bang.trim_start();
+    let trimmed = after.trim_start();
     let Some(delim) = trimmed.chars().next().filter(|c| !c.is_alphanumeric()) else {
         return true; // no pattern at all — degenerate, not this filter's job.
     };
@@ -328,7 +298,7 @@ fn ex_corpus_runs_through_execute_line() {
         failures.join("\n")
     );
     assert!(
-        ran > 100,
+        ran > 150,
         "expected to drive a large share of the ex-area corpus through execute_line, only ran {ran}"
     );
 }

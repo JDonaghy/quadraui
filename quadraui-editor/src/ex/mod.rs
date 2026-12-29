@@ -11,18 +11,21 @@
 //! [`crate::EditorHost`] to interpret (`:w`, `:wq`, `:e foo`, any plugin
 //! command).
 //!
-//! Built-ins: `:s` (via `quadraui-vim`'s `vim_regex`), `:g`/`:v`, `:noh`,
+//! Built-ins: `:s` (via `quadraui-vim`'s `vim_regex`, including a
+//! `|`-chained follow-up command — `:s/a/x/|s/b/y/`), `:g`/`:v`, `:noh`,
 //! `:set` (the options [`quadraui_vim::HostContext`] exposes, plus
 //! `keymap`, which surfaces as a [`crate::keymap::KeymapCommand`] id in an
 //! [`quadraui_text::Effect::HostCommand`] for the host to apply), a bare
-//! `:<n>` (jump to line `n`), `:d`, `:m`, `:t`/`:co`, `:norm`,
-//! `:earlier`/`:later` (step-count form only), and `:map`/`:unmap`/
-//! `:Keymaps` (see [`crate::keymap::mapping`] for the mapping table these
-//! three read and write — [`ExState::mappings`]). An app
-//! that wants fewer of them — a small SQL box accepting only `:w`/`:q`,
-//! say — shrinks [`ExState::builtins`] down from its default
-//! [`BuiltinSet::ALL`]; anything turned off falls through to
-//! [`crate::EditorHost`] exactly as an unrecognised command would.
+//! `:<n>` (jump to line `n`), `:d`, `:y`, `:pu[t]`, `:m`, `:t`/`:co`,
+//! `:j[oin]`, `:>`/`:<` (and their doubled/tripled forms), `:sor[t]`,
+//! `:norm`, `:earlier`/`:later` (step-count form only), `:undo`/`:redo`,
+//! `:k{x}`/`:ma[rk]`, `:&`/`:&&`, and `:map`/`:unmap`/`:Keymaps` (see
+//! [`crate::keymap::mapping`] for the mapping table these three read and
+//! write — [`ExState::mappings`]). An app that wants fewer of them — a
+//! small SQL box accepting only `:w`/`:q`, say — shrinks
+//! [`ExState::builtins`] down from its default [`BuiltinSet::ALL`];
+//! anything turned off falls through to [`crate::EditorHost`] exactly as
+//! an unrecognised command would.
 //!
 //! This module has no opinion on *how* a host collects a command line from
 //! the user (a dedicated command-line widget, a `:`-triggered mode in its
@@ -72,7 +75,7 @@ use crate::keymap::mapping::MappingTable;
 /// A bitset over a handful of flags rather than a `bitflags`-crate type:
 /// this is the only place in the crate that needs one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BuiltinSet(u16);
+pub struct BuiltinSet(u32);
 
 impl BuiltinSet {
     /// `:s`/`:substitute`.
@@ -100,6 +103,19 @@ impl BuiltinSet {
     pub const UNDO_NAV: BuiltinSet = BuiltinSet(1 << 9);
     /// `:map`/`:unmap`/`:Keymaps` — see [`crate::keymap::mapping`].
     pub const MAP: BuiltinSet = BuiltinSet(1 << 10);
+    /// `:y`/`:yank`.
+    pub const YANK: BuiltinSet = BuiltinSet(1 << 11);
+    /// `:pu`/`:put`.
+    pub const PUT: BuiltinSet = BuiltinSet(1 << 12);
+    /// `:j`/`:join`.
+    pub const JOIN: BuiltinSet = BuiltinSet(1 << 13);
+    /// `:>`/`:<` (shift, including their doubled/tripled forms) and
+    /// `:&`/`:&&` (repeat the last `:s`).
+    pub const SHIFT: BuiltinSet = BuiltinSet(1 << 14);
+    /// `:sort`.
+    pub const SORT: BuiltinSet = BuiltinSet(1 << 15);
+    /// `:undo`/`:redo` and `:k{x}`/`:ma[rk] {x}`.
+    pub const UNDO_MARK: BuiltinSet = BuiltinSet(1 << 16);
 
     /// Every built-in this crate implements — [`ExState`]'s default.
     pub const ALL: BuiltinSet = BuiltinSet(
@@ -113,7 +129,13 @@ impl BuiltinSet {
             | Self::COPY.0
             | Self::NORMAL.0
             | Self::UNDO_NAV.0
-            | Self::MAP.0,
+            | Self::MAP.0
+            | Self::YANK.0
+            | Self::PUT.0
+            | Self::JOIN.0
+            | Self::SHIFT.0
+            | Self::SORT.0
+            | Self::UNDO_MARK.0,
     );
     /// No built-ins at all — every ex command line surfaces to the host
     /// unexecuted (a bare range still just jumps nowhere and reports
@@ -180,6 +202,22 @@ pub struct ExState {
     /// host's own job: this crate stores and edits the table, it doesn't
     /// intercept input itself.
     pub mappings: MappingTable,
+    /// `:d`/`:y`'s target register and `:pu`/`:put`'s source — the same
+    /// [`quadraui_text::RegisterStore`] shape
+    /// [`crate::keymap::VimKeymap`]'s own grammar reads and writes, so a
+    /// host whose keymap and `:`-line share one register store (most
+    /// will: `crate::Editor` does) only has to copy entries across
+    /// rather than keep two independent register tables in sync entry by
+    /// entry — [`crate::Editor::run_command_line`] does exactly that
+    /// around every [`execute_line`] call, the same pattern [`Self::ctx`]
+    /// already documents for `:set`.
+    pub registers: crate::registers::Registers,
+    /// `:k{x}`/`:ma[rk] {x}` — a named mark's 0-based line, read back by
+    /// [`range::LineRef::Mark`] for any letter other than `<`/`>`. Local
+    /// to this `ExState`, the same scope as [`Self::visual_range`]'s own
+    /// `'<`/`'>` — a host whose keymap sets marks of its own (vim's
+    /// `m{x}`) copies them in here the same way it copies registers.
+    pub marks: std::collections::HashMap<char, usize>,
 }
 
 impl ExState {

@@ -49,6 +49,21 @@ pub(super) fn execute_inner(
     if rest.is_empty() {
         return goto_range(&range, doc, state);
     }
+    // `:k{x}` glues its mark name directly onto `k` with no separator at
+    // all, even when `x` is itself a letter (`:ka` sets mark `a`) — the
+    // one builtin whose name a generic "leading ASCII letters" scan in
+    // `split_command` could never isolate correctly, so it's parsed here
+    // instead, before that scan ever runs.
+    if state.builtins.contains(BuiltinSet::UNDO_MARK) {
+        if let Some((mark, after)) = rest.strip_prefix('k').and_then(|r| {
+            let mut chars = r.chars();
+            let mark = chars.next()?;
+            Some((mark, chars.as_str()))
+        }) {
+            let _ = after; // `:k{x}` takes no further arguments.
+            return builtins::set_mark(mark, &range, state, doc);
+        }
+    }
     let (name, bang, args) = split_command(rest);
     dispatch(name, bang, args, &range, doc, state)
 }
@@ -77,14 +92,23 @@ fn goto_range(
 }
 
 /// Splits `rest` (the command line with its range already consumed) into
-/// the command's name (its leading ASCII letters), whether a `!` directly
-/// follows, and everything after that — unparsed, since each built-in's
-/// own argument grammar differs (`:s`'s delimiter, `:set`'s
-/// space-separated tokens, `:norm`'s raw keys, …).
+/// the command's name, whether a `!` directly follows, and everything
+/// after that — unparsed, since each built-in's own argument grammar
+/// differs (`:s`'s delimiter, `:set`'s space-separated tokens, `:norm`'s
+/// raw keys, …).
+///
+/// A name is either a leading run of ASCII letters (every ordinary
+/// command), or — since none of those ever start with one of these
+/// symbols — a leading run of just `>` (`:>`, doubled `:>>` for two
+/// shift levels, `:2>` for a count), just `<` (`:<`/`:<<`), or just `&`
+/// (`:&`, doubled `:&&` to also keep the previous `:s`'s flags).
 pub(super) fn split_command(rest: &str) -> (&str, bool, &str) {
-    let end = rest
-        .find(|c: char| !c.is_ascii_alphabetic())
-        .unwrap_or(rest.len());
+    let end = match rest.chars().next() {
+        Some(c @ ('>' | '<' | '&')) => rest.find(|x: char| x != c).unwrap_or(rest.len()),
+        _ => rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len()),
+    };
     let name = &rest[..end];
     let after = &rest[end..];
     match after.strip_prefix('!') {
@@ -142,6 +166,30 @@ pub(super) enum Verb {
     Unmap,
     /// `:Keymaps`.
     Keymaps,
+    /// `:y`/`:yank`.
+    Yank,
+    /// `:pu`/`:put`.
+    Put,
+    /// `:j`/`:join`.
+    Join,
+    /// `:>`/`:>>`/… (`levels` is how many `>`s) or `:<`/`:<<`/….
+    Shift {
+        right: bool,
+        levels: usize,
+    },
+    /// `:&` (`keep_flags: false`) or `:&&` (`keep_flags: true`).
+    RepeatSubstitute {
+        keep_flags: bool,
+    },
+    /// `:sort`.
+    Sort,
+    /// `:undo`.
+    Undo,
+    /// `:redo`.
+    Redo,
+    /// `:ma[rk]` (`:k{x}` is parsed before `classify` ever runs — see
+    /// [`execute_inner`] — so it never reaches here).
+    Mark,
 }
 
 impl Verb {
@@ -158,6 +206,12 @@ impl Verb {
             Verb::Normal => BuiltinSet::NORMAL,
             Verb::Earlier | Verb::Later => BuiltinSet::UNDO_NAV,
             Verb::Map | Verb::Unmap | Verb::Keymaps => BuiltinSet::MAP,
+            Verb::Yank => BuiltinSet::YANK,
+            Verb::Put => BuiltinSet::PUT,
+            Verb::Join => BuiltinSet::JOIN,
+            Verb::Shift { .. } | Verb::RepeatSubstitute { .. } => BuiltinSet::SHIFT,
+            Verb::Sort => BuiltinSet::SORT,
+            Verb::Undo | Verb::Redo | Verb::Mark => BuiltinSet::UNDO_MARK,
         }
     }
 }
@@ -193,6 +247,34 @@ pub(super) fn classify(name: &str) -> Option<Verb> {
         Some(Verb::Unmap)
     } else if name == "Keymaps" {
         Some(Verb::Keymaps)
+    } else if matches_abbrev(name, "yank", 1) {
+        Some(Verb::Yank)
+    } else if matches_abbrev(name, "put", 2) {
+        Some(Verb::Put)
+    } else if matches_abbrev(name, "join", 1) {
+        Some(Verb::Join)
+    } else if !name.is_empty() && name.chars().all(|c| c == '>') {
+        Some(Verb::Shift {
+            right: true,
+            levels: name.len(),
+        })
+    } else if !name.is_empty() && name.chars().all(|c| c == '<') {
+        Some(Verb::Shift {
+            right: false,
+            levels: name.len(),
+        })
+    } else if name == "&" {
+        Some(Verb::RepeatSubstitute { keep_flags: false })
+    } else if !name.is_empty() && name.chars().all(|c| c == '&') {
+        Some(Verb::RepeatSubstitute { keep_flags: true })
+    } else if matches_abbrev(name, "sort", 3) {
+        Some(Verb::Sort)
+    } else if name == "undo" {
+        Some(Verb::Undo)
+    } else if name == "redo" {
+        Some(Verb::Redo)
+    } else if matches_abbrev(name, "mark", 2) {
+        Some(Verb::Mark)
     } else {
         None
     }
@@ -220,7 +302,7 @@ pub(super) fn dispatch(
         }
         Some(Verb::NoHlSearch) => Ok(builtins::noh()),
         Some(Verb::Set) => Ok(builtins::set_option(&mut state.ctx, args)),
-        Some(Verb::Delete) => builtins::delete(range, state, doc),
+        Some(Verb::Delete) => builtins::delete(range, args, state, doc),
         Some(Verb::Move) => builtins::move_lines(range, args, state, doc),
         Some(Verb::Copy) => builtins::copy(range, args, state, doc),
         Some(Verb::Normal) => builtins::normal(range, args, bang, state, doc),
@@ -232,6 +314,24 @@ pub(super) fn dispatch(
             crate::keymap::mapping::KEYMAPS_EDIT_COMMAND.to_string(),
             Vec::new(),
         )]),
+        Some(Verb::Yank) => builtins::yank(range, args, state, doc),
+        Some(Verb::Put) => builtins::put(range, args, bang, state, doc),
+        Some(Verb::Join) => builtins::join(range, args, bang, state, doc),
+        Some(Verb::Shift { right, levels }) => {
+            builtins::shift(range, args, right, levels, state, doc)
+        }
+        Some(Verb::RepeatSubstitute { keep_flags }) => {
+            let args = if keep_flags {
+                format!("&{args}")
+            } else {
+                args.to_string()
+            };
+            substitute::substitute(range, &args, bang, state, doc)
+        }
+        Some(Verb::Sort) => builtins::sort(range, args, bang, state, doc),
+        Some(Verb::Undo) => builtins::undo_redo(doc, state, true),
+        Some(Verb::Redo) => builtins::undo_redo(doc, state, false),
+        Some(Verb::Mark) => builtins::set_mark_command(range, args, state, doc),
         None => Ok(passthrough(name, bang, args)),
     }
 }

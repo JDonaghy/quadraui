@@ -91,9 +91,27 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   `VimKeymap`/`VsCodeKeymap` both delegate to their own L1 engine's
   `last_key_outcome`, so a host gets one fallback path for running its
   own bindings regardless of which keymap is active (#3772).
+- New `ex` built-ins: `:y`/`:yank` and `:d`/`:delete` take an optional
+  register letter (uppercase appends) and a trailing `[count]`; `:pu`/
+  `:put[!]` inserts a register's content as whole lines; `:j`/`:join[!]`;
+  `:>`/`:<` (and their doubled/tripled `:>>>`/`:<<` forms) shift indent
+  by `'shiftwidth'`; `:sor[t][!] [i][n][r][u] [/pattern/]`; `:undo`/
+  `:redo`; `:k{x}`/`:ma[rk] {x}` sets a named mark `'x` the range grammar
+  can address; `:&`/`:&&` repeats the last `:s` dropping/keeping its
+  flags. `ExState::registers`/`ExState::marks` hold the new per-session
+  register and mark state (#3785).
 
 ### Fixed
 
+- An `ex` range pair with no address before `,`/`;` (`:,/pat/d`,
+  `:;+1d`) now defaults that side to `.`, matching vim, instead of the
+  whole line failing to parse as a range at all.
+- `:s/a/x/|s/b/y/` now runs the second `:s` as a chained follow-up
+  command instead of feeding `|s/b/y/` to the first one as literal
+  (and rejected) flags.
+- A `:s` replacement containing a literal `\r` that splits the matched
+  line in two now leaves the cursor on the resulting line a real vim
+  would, instead of the original (pre-split) line index.
 - All four path dependencies (`quadraui-text`, `quadraui-syntax`,
   `quadraui-edit`, `quadraui-vim`) now carry an explicit `version`
   requirement; a version-less path dependency fails `cargo package`'s

@@ -6,6 +6,7 @@ use quadraui_vim::vim_regex::{self, Captures, Compiled};
 
 use crate::document::Document;
 
+use super::command;
 use super::range::{self, LineRange};
 use super::ExState;
 
@@ -43,7 +44,12 @@ pub fn substitute(
         return Ok(plan.count_report(texts));
     }
 
-    let mut last_matched: Option<usize> = None;
+    // The highest-numbered line this call matched, and the extra lines
+    // its own replacement split it into (a literal `\r` in `replacement`
+    // inserts a newline, same as `\n` in a fresh `Edit::insert` — see
+    // [`expand_replacement`]). Tracked together since the cursor lands on
+    // *that* line's own last resulting line, not just its original index.
+    let mut last_matched: Option<(usize, usize)> = None;
     // Descending so a replacement that inserts a literal newline (`\r`)
     // and splits a line in two never shifts a not-yet-processed line's
     // index — every line this loop still has to visit sits above the one
@@ -59,7 +65,11 @@ pub fn substitute(
         // The loop runs in descending order, but vim leaves the cursor on
         // the *highest* substituted line — track the max seen regardless
         // of visit order rather than just the last one.
-        last_matched = Some(last_matched.map_or(line, |prev| prev.max(line)));
+        let split_lines = new_text.matches('\n').count();
+        last_matched = Some(match last_matched {
+            Some((prev, prev_split)) if prev > line => (prev, prev_split),
+            _ => (line, split_lines),
+        });
         let old_len = text.chars().count();
         doc.apply(Edit::delete(Range::new(
             Pos::new(line, 0),
@@ -70,13 +80,23 @@ pub fn substitute(
             .map_err(|e| e.to_string())?;
     }
 
-    match last_matched {
-        Some(line) => {
-            state.current_line = line.min(doc.line_count().saturating_sub(1));
-            Ok(Vec::new())
+    let mut effects = match last_matched {
+        Some((line, split_lines)) => {
+            state.current_line = (line + split_lines).min(doc.line_count().saturating_sub(1));
+            Vec::new()
         }
-        None => Ok(plan.not_found()),
+        None => plan.not_found(),
+    };
+    // `:s/a/x/|s/b/y/` — vim's "see `|` as part of their argument" rule
+    // (`:h :bar`) doesn't apply to `:s`: once its own `/pattern/replacement/
+    // [flags] [count]` grammar is fully consumed, anything left starting
+    // with an unescaped `|` is the next ex command on this same line,
+    // running with no range of its own (defaulting to whatever line this
+    // call's own cursor move just landed on).
+    if let Some(continuation) = plan.continuation {
+        effects.extend(command::execute_inner(&continuation, doc, state)?);
     }
+    Ok(effects)
 }
 
 /// One `:s` call's arguments, parsed and compiled, independent of what
@@ -96,23 +116,38 @@ pub(super) struct SubstitutePlan {
     pub count_only: bool,
     /// The trailing `[count]`, if given.
     pub count: Option<usize>,
+    /// Whatever follows an unescaped `|` after this call's own flags/count
+    /// — the next ex command chained onto this one (`:s/a/x/|s/b/y/`).
+    /// `None` when there's nothing past this call's own grammar, or the
+    /// delimiter this call's own pattern used was itself `|` (so there's
+    /// no bar left over to mean anything else).
+    pub(super) continuation: Option<String>,
 }
 
 impl SubstitutePlan {
     pub(super) fn parse(args: &str, state: &mut ExState) -> Result<Self, String> {
         let trimmed = args.trim_start();
+        // A leading `&` is also "bare" — `:&`/`:&&` (`super::command`'s
+        // `Verb::RepeatSubstitute`) spell "reuse the previous pattern and
+        // replacement" by handing this a flags string starting with `&`,
+        // the same flag letter [`parse_flags_and_count`]'s own `&`
+        // already merges in the previous call's flags. The cost is that
+        // `&` itself can no longer be this call's own delimiter (`:s&a&b&`)
+        // — vim allows it, but nothing in this crate's own corpus does,
+        // and the ambiguity with `:&`'s bare form is otherwise
+        // unresolvable from the text alone.
         let starts_bare = trimmed
             .chars()
             .next()
-            .map(|c| c.is_alphanumeric())
+            .map(|c| c.is_alphanumeric() || c == '&')
             .unwrap_or(true);
 
-        let (pattern, replacement, flags_and_count) = if starts_bare {
+        let (pattern, replacement, flags_and_count, delim) = if starts_bare {
             let (pattern, replacement, _) = state
                 .last_substitution
                 .clone()
                 .ok_or_else(|| "E33: No previous substitute regular expression".to_string())?;
-            (pattern, replacement, trimmed.to_string())
+            (pattern, replacement, trimmed.to_string(), None)
         } else {
             let delim = trimmed.chars().next().expect("checked non-empty above");
             let body = &trimmed[delim.len_utf8()..];
@@ -128,9 +163,10 @@ impl SubstitutePlan {
             };
             let replacement = parts.get(1).cloned().unwrap_or_default();
             let flags_and_count = parts.get(2).cloned().unwrap_or_default();
-            (pattern, replacement, flags_and_count)
+            (pattern, replacement, flags_and_count, Some(delim))
         };
 
+        let (flags_and_count, continuation) = split_trailing_bar(&flags_and_count, delim);
         let (letters, count) = parse_flags_and_count(&flags_and_count, state)?;
         validate_flags(&letters)?;
 
@@ -162,6 +198,7 @@ impl SubstitutePlan {
             no_error: letters.contains('e'),
             count_only: letters.contains('n'),
             count,
+            continuation,
         })
     }
 
@@ -439,6 +476,28 @@ fn expand_replacement(
         }
     }
     out
+}
+
+/// Splits `s` at the first unescaped `|`, for a chained ex command
+/// (`:s/a/x/|s/b/y/`'s trailing `|s/b/y/`) — `None` for the second part
+/// when there's no such `|`, or when `delim` is itself `|` (this call's
+/// own pattern already claimed every `|` as its own delimiter, so none is
+/// left over to mean "next command").
+fn split_trailing_bar(s: &str, delim: Option<char>) -> (String, Option<String>) {
+    if delim == Some('|') {
+        return (s.to_string(), None);
+    }
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+            continue;
+        }
+        if c == '|' {
+            return (s[..i].to_string(), Some(s[i + 1..].to_string()));
+        }
+    }
+    (s.to_string(), None)
 }
 
 /// Splits `s` on the first `max_parts - 1` unescaped occurrences of
