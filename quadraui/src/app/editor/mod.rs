@@ -35,10 +35,10 @@
 //! vim's `"+p`/`"*p` reads, which bypass `Effect` entirely, and through
 //! the same leg for the keymap-neutral [`EditorWidget::copy`]/
 //! [`EditorWidget::cut`]/[`EditorWidget::paste`]. Every leg reads and
-//! writes the real OS clipboard on a build with `tui`, `gtk` or `macos`
-//! enabled (`win` has no leg here yet — see [`os_clipboard_handle`]'s own
-//! doc) and falls back to this widget's in-process mirror otherwise, the
-//! same one every other build always used. [`install_os_clipboard`] lets
+//! writes the real OS clipboard on a build with `tui`, `gtk`, `macos` or
+//! `win` enabled (see [`os_clipboard_handle`]'s own doc) and falls back to
+//! this widget's in-process mirror otherwise, the same one every other
+//! build always used. [`install_os_clipboard`] lets
 //! a host (or a test, with a fake — see `tests::FakeClipboard`) install
 //! the exact [`crate::backend::Clipboard`] this leg reaches through
 //! instead of the default one built the first time it's needed;
@@ -489,17 +489,19 @@ pub fn install_os_clipboard(clipboard: Rc<dyn crate::backend::Clipboard>) {
 /// native-tool legs when `tui` is enabled (the terminal-reachable one,
 /// preferred over the other two since a `tui` build is the one case this
 /// leg matters most for), [`crate::gtk::services::GtkClipboard`]'s
-/// local-desktop one otherwise, then
-/// [`crate::macos::services::MacClipboard`]'s. A `win` build (no
-/// `arboard` dependency) and this crate's own unit-test build (see
-/// [`maybe_default_os_clipboard`]) never call this at all, leaving the OS
-/// leg `None` until something installs one.
+/// local-desktop one otherwise, then [`crate::macos::services::MacClipboard`]'s,
+/// then [`crate::win::services::WinClipboard`]'s — a no-op off
+/// `target_os = "windows"` (see its own doc), which is harmless here since
+/// a `win` build only ever runs there. This crate's own unit-test build
+/// (see [`maybe_default_os_clipboard`]) never calls this at all, leaving
+/// the OS leg `None` until something installs one.
 #[cfg(all(
     not(test),
     any(
         feature = "tui",
         feature = "gtk",
-        all(feature = "macos", target_os = "macos")
+        all(feature = "macos", target_os = "macos"),
+        feature = "win"
     )
 ))]
 fn default_os_clipboard() -> Rc<dyn crate::backend::Clipboard> {
@@ -520,21 +522,30 @@ fn default_os_clipboard() -> Rc<dyn crate::backend::Clipboard> {
     {
         Rc::new(crate::macos::services::MacClipboard::new())
     }
+    #[cfg(all(
+        not(feature = "tui"),
+        not(feature = "gtk"),
+        not(all(feature = "macos", target_os = "macos")),
+        feature = "win"
+    ))]
+    {
+        Rc::new(crate::win::services::WinClipboard)
+    }
 }
 
 /// [`default_os_clipboard`], when this build would ever call it (outside
 /// this crate's own unit-test build, with at least one of `tui`/`gtk`/
-/// `macos` enabled) — `None` otherwise. Kept separate so
+/// `macos`/`win` enabled) — `None` otherwise. Kept separate so
 /// [`os_clipboard_handle`] has one unconditional assignment to make
 /// rather than a call cfg'd out entirely, which would leave its `RefMut`
-/// binding's own `mut` unused on a `win` build or this crate's own
-/// unit-test build.
+/// binding's own `mut` unused on this crate's own unit-test build.
 #[cfg(all(
     not(test),
     any(
         feature = "tui",
         feature = "gtk",
-        all(feature = "macos", target_os = "macos")
+        all(feature = "macos", target_os = "macos"),
+        feature = "win"
     )
 ))]
 fn maybe_default_os_clipboard() -> Option<Rc<dyn crate::backend::Clipboard>> {
@@ -546,7 +557,8 @@ fn maybe_default_os_clipboard() -> Option<Rc<dyn crate::backend::Clipboard>> {
     any(
         feature = "tui",
         feature = "gtk",
-        all(feature = "macos", target_os = "macos")
+        all(feature = "macos", target_os = "macos"),
+        feature = "win"
     )
 )))]
 fn maybe_default_os_clipboard() -> Option<Rc<dyn crate::backend::Clipboard>> {
