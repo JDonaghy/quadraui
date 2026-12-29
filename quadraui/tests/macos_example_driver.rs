@@ -1751,6 +1751,10 @@ fn macos_toolbar_overflow_menu_hit_tests_overflow_and_lists_dropped_items() {
     // "Save" is this demo's highest-priority button among the ones that
     // don't fit — it survives.
     assert!(driver.screen_contains("Save"), "{screen:?}");
+    assert!(
+        !driver.screen_contains("New File"),
+        "New File is dropped at this width, not painted: {screen:?}"
+    );
 
     let (ox, oy) = driver
         .find("»")
@@ -1766,9 +1770,14 @@ fn macos_toolbar_overflow_menu_hit_tests_overflow_and_lists_dropped_items() {
         "clicking the affordance should report the dropped items: {:?}",
         driver.painted_texts()
     );
+    // The report lists dropped items in original bar order, and the
+    // status line elides at this driver's width, so the trailing
+    // "Build Project" can be cut off. "New File" is the bar's first
+    // button and is dropped at this width (only Save/Deploy/» paint
+    // above), so it leads the report and always survives the elision.
     assert!(
-        driver.screen_contains("Build Project"),
-        "the dropped item's label should appear in the report: {:?}",
+        driver.screen_contains("Overflowed: New File"),
+        "the dropped items' labels should appear in the report: {:?}",
         driver.painted_texts()
     );
 }
