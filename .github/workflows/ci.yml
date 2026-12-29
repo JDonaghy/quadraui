@@ -897,6 +897,29 @@ jobs:
       - name: Verify Cargo.lock is not stale
         run: python3 scripts/release_decide.py check-lock
 
+  editor-crate-versions:
+    # The release publish step skips an editor-layer crate whose version is
+    # already on crates.io, so a crate that changed while keeping its
+    # published version never ships, and `quadraui` then builds against the
+    # stale registry copy. `publish-dry-run` cannot see this (it tolerates
+    # unpublished sibling versions) and `semver-checks` covers only
+    # `quadraui`. This compares each editor crate's `src/` and dependency
+    # requirements with the published package of the same version, and
+    # checks that every in-repo dependent of a bumped crate requires the
+    # bumped version. Exit 2 means crates.io was unreachable, not a clash.
+    name: Editor crate version check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: editor_crate_versions.py unit tests
+        run: python3 scripts/test_editor_crate_versions.py
+      - name: Editor crates are bumped when they change
+        run: python3 scripts/editor_crate_versions.py
+
   tui:
     name: tui + win (build, test, clippy) — ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

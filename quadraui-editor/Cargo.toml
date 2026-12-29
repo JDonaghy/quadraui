@@ -36,7 +36,7 @@ syntax = ["dep:quadraui-syntax"]
 
 [dependencies]
 quadraui-text = { version = "0.1.3", path = "../quadraui-text" }
-quadraui-syntax = { version = "0.1.1", path = "../quadraui-syntax", optional = true, default-features = false, features = [
+quadraui-syntax = { version = "0.1.2", path = "../quadraui-syntax", optional = true, default-features = false, features = [
     "rust",
 ] }
 quadraui-edit = { version = "0.1.1", path = "../quadraui-edit" }
