@@ -21,6 +21,8 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Added
 
+- `shift_lines_buffer`: shift a line range by `'shiftwidth'` on any
+  buffer, the same logic `>>`/`<<` use, for hosts implementing `:>`/`:<`.
 - Section, unmatched-bracket and method-start motions: `[[`/`]]` (the
   previous/next line starting with `{` in column one, or an nroff
   section macro), `[(`/`])` and `[{`/`]}` (the previous/next unmatched

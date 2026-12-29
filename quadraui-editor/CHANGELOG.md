@@ -25,6 +25,11 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   history has queued (`None` on an undo tree). Comparing two readings tells
   exactly how far, and in which direction, the code between them moved the
   history -- which `can_redo` alone can't, since it's true after every undo.
+- Ex built-ins `:j`/`:join` (with `!` and a trailing count), `:>`/`:<`
+  (repeatable `>>`/`<<`, shifted by `'shiftwidth'`, trailing count anchored
+  at the range's last line as in vim) and `:sort` (with `!`, `i`, `n`, `u`),
+  each gated by the new `BuiltinSet::JOIN`, `BuiltinSet::SHIFT` and
+  `BuiltinSet::SORT` flags, all on in `BuiltinSet::ALL`.
 - `View::visible_row_count`, `View::visible_rows_window` and
   `View::row_index_for_pos`: the same row-plan [`View::visible_rows`]
   builds, without ever materializing or cloning more of it than the
