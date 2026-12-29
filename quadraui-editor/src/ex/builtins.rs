@@ -653,8 +653,10 @@ pub fn join(
 ///
 /// With no trailing `count` in `args`, the shifted span is exactly
 /// `range`. A trailing `count` overrides it: the span starts at `range`'s
-/// first line and covers `count` lines total (`:h :>`), independent of
-/// `range`'s own end. Unlike Normal mode `>>`'s own cursor rule (always
+/// *last* line and covers `count` lines total (`:h :>`), independent of
+/// `range`'s own start — the same `EX_COUNT` rule vim's `do_one_cmd`
+/// applies to every count-taking ex command (`ea.line1 = ea.line2;
+/// ea.line2 += n - 1;`). Unlike Normal mode `>>`'s own cursor rule (always
 /// the shifted span's *first* line — [`quadraui_vim::shift_lines_buffer`]
 /// has no cursor opinion of its own to inherit that from), the ex command
 /// leaves the cursor on the shifted span's *last* line.
@@ -666,7 +668,7 @@ pub fn shift(
     state: &mut ExState,
     doc: &mut Document,
 ) -> Result<Vec<Effect>, String> {
-    let (start, mut end) =
+    let (mut start, mut end) =
         range::resolve_range(range, (state.current_line, state.current_line), state, doc)?;
     let trimmed = args.trim();
     if !trimmed.is_empty() {
@@ -674,8 +676,9 @@ pub fn shift(
             .parse()
             .map_err(|_| format!("E474: Invalid argument: {trimmed}"))?;
         if count == 0 {
-            return Err(format!("E474: Invalid argument: {trimmed}"));
+            return Err("E939: Positive count required".to_string());
         }
+        start = end;
         end = start + count - 1;
     }
     end = end.min(doc.line_count().saturating_sub(1));
@@ -1265,7 +1268,7 @@ mod tests {
     }
 
     #[test]
-    fn shift_with_a_count_extends_from_the_ranges_first_line() {
+    fn shift_with_a_count_extends_from_the_ranges_last_line() {
         let mut doc = Document::from_text("a\nb\nc\nd", UndoKind::Linear);
         let mut ctx = HostContext::default();
         ctx.shiftwidth = 4;
@@ -1275,6 +1278,30 @@ mod tests {
         shift(&range, &rest[1..], true, 1, &mut st, &mut doc).unwrap();
         assert_eq!(doc.text(), "a\n    b\n    c\nd");
         assert_eq!(st.current_line, 2);
+    }
+
+    #[test]
+    fn shift_with_a_count_and_a_multi_line_range_anchors_at_the_ranges_last_line() {
+        // `:2,3> 2` — vim's `EX_COUNT` rule replaces the whole range with
+        // the range's last line plus `count - 1` more, so this shifts
+        // lines 3-4, not 2-3.
+        let mut doc = Document::from_text("a\nb\nc\nd\ne", UndoKind::Linear);
+        let mut ctx = HostContext::default();
+        ctx.shiftwidth = 4;
+        ctx.expandtab = true;
+        let mut st = ExState { ctx, ..state() };
+        let (range, rest) = range::parse_range("2,3> 2");
+        shift(&range, &rest[1..], true, 1, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a\nb\n    c\n    d\ne");
+        assert_eq!(st.current_line, 3);
+    }
+
+    #[test]
+    fn shift_with_a_zero_count_reports_e939() {
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut st = state();
+        let err = shift(&LineRange::Default, "0", true, 1, &mut st, &mut doc).unwrap_err();
+        assert!(err.contains("E939"));
     }
 
     #[test]
