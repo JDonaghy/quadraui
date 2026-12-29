@@ -90,7 +90,24 @@ pub(crate) fn compute_layout(
     let mut band_h = area.height;
 
     let title_bar_bounds = if cfg.has_title_bar {
-        let h = snap(cfg.title_bar_height_lh * lh).max(title_bar_min_px.unwrap_or(0.0));
+        // `title_bar_height_lh`'s default (1.5) is a pixel-backend value —
+        // VS Code's title bar sits between one and two text rows tall. On
+        // a cell grid that same multiple has to resolve to a whole number
+        // of rows, and rounding snaps 1.5 up to 2, leaving a blank row
+        // under a one-row title bar (a `MenuBar`, say) in every TUI app
+        // that keeps the default. Floor instead, so the default lands on
+        // one row; an app that wants more rows still gets them by setting
+        // `title_bar_height_lh` to a value whose floor is that count (2.0,
+        // 3.0, …). Pixel backends are unaffected: `snap` is the identity
+        // there, exactly as before.
+        let raw = cfg.title_bar_height_lh * lh;
+        let h = if is_cell_grid {
+            // Never floor to zero when a title bar is reserved at all.
+            raw.max(lh).floor()
+        } else {
+            snap(raw)
+        }
+        .max(title_bar_min_px.unwrap_or(0.0));
         let r = Rect::new(area.x, band_y, area.width, h);
         band_y += h;
         band_h -= h;
