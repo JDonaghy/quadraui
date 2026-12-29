@@ -211,10 +211,27 @@ mod wrap {
     /// measurement and per-row painting without either needing to know
     /// which row it's computing for, at the cost of a line with no
     /// timestamp wrapping very slightly earlier than the pixels available
-    /// to it would strictly allow. That trade-off is what keeps
-    /// [`wrap_row_count`] (measurement, no row index) and the paint loops
-    /// (per-row, but budgeted once up front) unable to disagree.
+    /// to it would strictly allow — *unless* `line` has no timestamp and
+    /// its full span text already fits `col_budget` unreserved: a line
+    /// that fits renders on row 0 alone, which never draws the
+    /// continuation marker, so reserving the marker's gutter for it would
+    /// wrap a line that never needed to. That one case returns
+    /// `col_budget` untouched; every other case keeps the conservative
+    /// formula above, so [`wrap_row_count`] (measurement, no row index)
+    /// and the paint loops (per-row, but budgeted once up front) still
+    /// can't disagree — a line this function says fits in one row never
+    /// wraps, so no row ever needs the marker gutter it didn't reserve.
     pub(crate) fn content_budget_cols(line: &TextDisplayLine, col_budget: usize) -> usize {
+        if line.timestamp.is_none() {
+            let text_cols: usize = line
+                .spans
+                .iter()
+                .map(|s| crate::text_util::display_width(&s.text))
+                .sum();
+            if text_cols <= col_budget {
+                return col_budget.max(1);
+            }
+        }
         let gutter = line_timestamp_cols(line).max(wrap_continuation_marker_width());
         col_budget.saturating_sub(gutter).max(1)
     }
@@ -298,6 +315,44 @@ mod wrap {
                 )
                 .len()
             );
+        }
+
+        #[test]
+        fn a_line_that_fits_its_budget_reserves_no_marker_gutter() {
+            // 9 display cells in a 10-cell budget: the whole line fits on
+            // row 0, which never draws the continuation marker, so no
+            // gutter should be reserved and the line stays on one row.
+            let line = make_td_line("123456789");
+            assert_eq!(content_budget_cols(&line, 10), 10);
+            assert_eq!(wrap_row_count(&line, 10), 1);
+            assert_eq!(
+                wrap_display_line(&line, content_budget_cols(&line, 10)).len(),
+                1
+            );
+        }
+
+        #[test]
+        fn a_timestamped_line_that_fits_the_raw_budget_still_reserves_its_gutter() {
+            // Same 9-cell line and 10-cell budget, but now with a
+            // timestamp: row 0 *does* draw a prefix, so the conservative
+            // formula still applies and the gutter is reserved.
+            let mut line = make_td_line("123456789");
+            line.timestamp = Some("1".to_string());
+            let gutter = line_timestamp_cols(&line).max(wrap_continuation_marker_width());
+            assert_eq!(content_budget_cols(&line, 10), 10 - gutter);
+        }
+
+        #[test]
+        fn a_line_too_wide_for_its_budget_still_wraps_with_the_marker_gutter() {
+            // 11 display cells in a 10-cell budget: it doesn't fit even
+            // unreserved, so the conservative marker-gutter formula still
+            // applies and the line wraps.
+            let line = make_td_line("12345678901");
+            assert_eq!(
+                content_budget_cols(&line, 10),
+                10_usize.saturating_sub(wrap_continuation_marker_width())
+            );
+            assert_eq!(wrap_row_count(&line, 10), 2);
         }
 
         #[test]
@@ -2975,13 +3030,16 @@ mod interactive_tests {
             "Send a request to see its response here.", // 40 chars
         )];
         let ctx = LayoutCtx::new(1.0, 1.0, false);
-        // 40 cols is exactly the line's own length, but
-        // `content_budget_cols` reserves one column for the wrap-marker
-        // gutter, leaving only 39 usable columns, so the line still wraps
-        // onto 2 rows -- a padded `Column` only needs to be this close,
-        // not narrower than the whole line, to trigger it.
-        let wrapped = Primitive::measure(&td, &ctx, crate::primitive::Size::new(40.0, 40.0));
+        // 39 cols is one narrower than the line's own length, so it
+        // doesn't fit and still wraps onto 2 rows -- a padded `Column`
+        // only needs to be this close, not much narrower than the whole
+        // line, to trigger it.
+        let wrapped = Primitive::measure(&td, &ctx, crate::primitive::Size::new(39.0, 40.0));
         assert_eq!(wrapped.height, Some(2.0));
+        // 40 cols is exactly the line's own length: it fits on its one
+        // row, with no gutter reserved for a marker row 0 never draws.
+        let exact_fit = Primitive::measure(&td, &ctx, crate::primitive::Size::new(40.0, 40.0));
+        assert_eq!(exact_fit.height, Some(1.0));
         // Plenty of room: the same line stays on its one row.
         let unwrapped = Primitive::measure(&td, &ctx, crate::primitive::Size::new(200.0, 40.0));
         assert_eq!(unwrapped.height, Some(1.0));
@@ -3011,11 +3069,10 @@ mod interactive_tests {
         let char_width = 8.0;
         let line_height = 16.0;
         let ctx = LayoutCtx::new(line_height, char_width, false);
-        // `pixel_col_budget` floors 320px / 8px-per-col to 40 columns --
-        // exactly the line's own length -- but the wrap-marker gutter
-        // still reserves one of them, so the line wraps onto 2 rows here
-        // too.
-        let width = 320.0;
+        // `pixel_col_budget` floors 312px / 8px-per-col to 39 columns --
+        // one short of the line's own 40-character length -- so the line
+        // doesn't fit and wraps onto 2 rows.
+        let width = 312.0;
         let wrapped = Primitive::measure(&td, &ctx, crate::primitive::Size::new(width, 1000.0));
         assert_eq!(wrapped.height, Some(2.0 * line_height));
 
@@ -3498,6 +3555,50 @@ mod cell_paint_tests {
         assert!(
             row1.contains("brown fox"),
             "continuation row should carry the rest of the line, got {row1:?}"
+        );
+    }
+
+    #[test]
+    fn a_line_that_exactly_fills_its_slot_paints_on_one_row_with_no_marker() {
+        // 10-cell-wide slot, 9-character line, no timestamp: the line
+        // fits with a cell to spare, so it must paint on row 0 alone —
+        // no `↳` continuation row, and no `9` pushed onto a second row.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 5));
+        let display = TextDisplay {
+            id: WidgetId::new("td"),
+            lines: vec![line("123456789")],
+            scroll_offset: 0,
+            items_window: None,
+            auto_scroll: false,
+            max_lines: 0,
+            has_focus: false,
+            title: None,
+            show_scrollbar: false,
+        };
+        draw_text_display(
+            &mut buf,
+            Rect::new(0, 0, 10, 5),
+            &display,
+            &Theme::default(),
+        );
+        let row0: String = (0..10).map(|x| cell_char(&buf, x, 0)).collect();
+        let row1: String = (0..10).map(|x| cell_char(&buf, x, 1)).collect();
+        assert_eq!(row0.trim_end(), "123456789");
+        assert_eq!(
+            row1.trim_end(),
+            "",
+            "the line fits on row 0, so row 1 should be blank, got {row1:?}"
+        );
+
+        let layout = tui_text_display_layout(&display, Rect::new(0, 0, 10, 10));
+        let line0 = layout
+            .visible_lines
+            .iter()
+            .find(|v| v.line_idx == 0)
+            .expect("line 0 visible");
+        assert_eq!(
+            line0.bounds.height, 1.0,
+            "a line that fits its slot occupies exactly one row"
         );
     }
 
