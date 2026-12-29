@@ -344,5 +344,5 @@
 9: 0-98 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(20, 22, 30), modifiers: NONE }; 99-99 CellStyle { fg: Rgb(110, 115, 130), bg: Rgb(20, 22, 30), modifiers: NONE };
 10: 0-98 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(20, 22, 30), modifiers: NONE }; 99-99 CellStyle { fg: Rgb(110, 115, 130), bg: Rgb(20, 22, 30), modifiers: NONE };
 11: 0-98 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(20, 22, 30), modifiers: NONE }; 99-99 CellStyle { fg: Rgb(110, 115, 130), bg: Rgb(20, 22, 30), modifiers: NONE };
-12: 0-98 CellStyle { fg: Reset, bg: Reset, modifiers: NONE }; 99-99 CellStyle { fg: Rgb(110, 115, 130), bg: Rgb(20, 22, 30), modifiers: NONE };
+12: 0-98 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(20, 22, 30), modifiers: NONE }; 99-99 CellStyle { fg: Rgb(110, 115, 130), bg: Rgb(20, 22, 30), modifiers: NONE };
 13: 0-27 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(40, 40, 60), modifiers: NONE }; 28-60 CellStyle { fg: Rgb(40, 40, 60), bg: Rgb(40, 40, 60), modifiers: NONE }; 61-99 CellStyle { fg: Rgb(220, 220, 220), bg: Rgb(40, 40, 60), modifiers: NONE };
