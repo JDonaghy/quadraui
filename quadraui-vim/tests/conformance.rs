@@ -587,28 +587,17 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("word", "word:[# backward to matching #if/#else"),
     // `>>`, `:`-commands and `'virtualedit'` — not this issue's `d`/`y`.
     ("word", "word:virtualedit=all lets l pass $"),
-    // `<BS>`/`<Tab>` rounding to a `'shiftwidth'`/`'softtabstop'` stop
-    // within the indent (`'smarttab'`) — this crate's `<BS>`/`<Tab>`
-    // always move/insert one character at a time.
-    ("ins", "ins:BS over indent (nvim smarttab)"),
-    ("ins", "ins:BS mid indent"),
+    // A `:`-command embedded in `keys` (`:set ts=8 sts=2<CR>`, `:set
+    // noet<CR>`, `:s/a/b/<CR>`) — this crate has no command-line mode
+    // yet, so the `:set` that would turn on `'softtabstop'` for these two
+    // never runs and `<Tab>`/`<BS>` round to `'tabstop'`/one character
+    // instead, same gap as every other `:`-command fixture below.
     ("ins", "ins:Tab uses softtabstop not tabstop"),
     ("ins", "ins:BS over softtabstop removes a whole soft-tab"),
-    // Backspacing over a line's pre-existing leading whitespace (not an
-    // autoindent this session itself inserted) joins with the previous
-    // line one character early, rather than deleting that whitespace as
-    // one `'backspace'`-"indent" unit first.
-    ("ins", "ins:BS join with autoindent"),
-    // A `:`-command embedded in `keys` (`:set ts=8<CR>`, `:set noet<CR>`,
-    // `:s/a/b/<CR>`) — this crate has no command-line mode yet.
     ("ins", "ins:Tab at start (nosmarttab)"),
     ("ins", "ins:Tab mid line ts8"),
     ("ins", "ins:C-t noet"),
     ("ins", "ins:C-o :s"),
-    // `Ctrl-E`/`Ctrl-Y` (copy the character below/above the cursor) aren't
-    // part of this issue's Insert-key list and aren't implemented.
-    ("ins", "ins:C-e"),
-    ("ins", "ins:C-y"),
     // Completion (`Ctrl-N`/`Ctrl-P`/`Ctrl-X{sub}`) is forwarded to the host
     // as `Effect::HostCommand` and never touches the buffer itself — these
     // fixtures expect Neovim's own completion engine to have inserted text.
@@ -816,9 +805,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `:h U`'s documented behavior, not what got recorded here.
     ("undo", "undo:U"),
     ("undo", "undo:UU"),
-    // `Ctrl-G u` (start a new undo-able change without leaving Insert
-    // mode) isn't a key this crate's Insert-mode grammar binds.
-    ("undo", "undo:C-g u splits"),
     // `:%s` actually substituting — this crate forwards `:`-command text
     // verbatim as `Effect::HostCommand` rather than running an ex layer
     // (`:h :s`), so nothing happens for `u` to undo.
@@ -1114,9 +1100,11 @@ fn host_context_from_setup(setup: &str) -> HostContext {
             "ignorecase" => ctx.ignorecase = parse_lua_bool(&value),
             "smartcase" => ctx.smartcase = parse_lua_bool(&value),
             "wrapscan" => ctx.wrapscan = parse_lua_bool(&value),
+            "smarttab" => ctx.smarttab = parse_lua_bool(&value),
+            "softtabstop" => assign_usize(&mut ctx.softtabstop, &value),
             // Not read by this crate's current grammar (cindent,
             // backspace, completeopt, fold*, hidden, magic, showmatch,
-            // smartindent, smarttab, softtabstop, wrap, …).
+            // smartindent, wrap, …).
             _ => {}
         }
     }
