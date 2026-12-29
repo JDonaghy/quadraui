@@ -1719,6 +1719,12 @@ pub fn valign_offset_y(
 /// (`spec: None`) action keeps measuring its own `label`/`icon`/
 /// `key_hint` fields, unchanged — it paints centred on the bare slot
 /// `item`, never the shrunken pill, so it needs no such inset.
+///
+/// A [`crate::primitives::button::ButtonSize::Large`] spec measures the
+/// wider of its stacked icon and label ([`large_stacked_content`])
+/// instead of `content_width`'s side-by-side total, with the same two
+/// insets — the stack paints one above the other, so the slot need only
+/// fit the wider row.
 pub fn measure_button(
     measure: &dyn crate::primitives::layout_metrics::TextMeasure,
     btn: &ToolbarButton,
@@ -1732,9 +1738,14 @@ pub fn measure_button(
             ..
         } => {
             if let Some(spec) = spec {
-                return spec.content_width(measure)
-                    + 2.0 * ACTION_H_PAD
-                    + 2.0 * PILL_FILL_MARGIN_PX;
+                let content_w = if spec.size == crate::primitives::button::ButtonSize::Large {
+                    let (icon, label) = large_stacked_content(label, icon.as_deref(), spec);
+                    icon.map_or(0.0, |i| measure.width_of(i))
+                        .max(measure.width_of(label))
+                } else {
+                    spec.content_width(measure)
+                };
+                return content_w + 2.0 * ACTION_H_PAD + 2.0 * PILL_FILL_MARGIN_PX;
             }
             let text = action_text(label, icon.as_deref(), key_hint.as_deref());
             measure.width_of(&text) + 2.0 * ACTION_H_PAD
@@ -1898,6 +1909,28 @@ pub(crate) fn is_large_action(spec: &Option<crate::primitives::button::ButtonSpe
         spec.as_ref().map(|s| s.size),
         Some(crate::primitives::button::ButtonSize::Large)
     )
+}
+
+/// The icon glyph and label a
+/// [`crate::primitives::button::ButtonSize::Large`] `Action` stacks on
+/// a pixel surface: the `Action`'s own `icon`/`label` (the fields the
+/// cell painter stacks too), each falling back to the `spec`'s own
+/// `icon.glyph`/`label` when the `Action` leaves it unset or empty.
+/// [`measure_button`] (slot width) and
+/// `native_surface_paint::paint_large_action` (paint) both read it, so
+/// the slot is always as wide as the wider of the two rows it paints.
+pub(crate) fn large_stacked_content<'a>(
+    label: &'a str,
+    icon: Option<&'a str>,
+    spec: &'a crate::primitives::button::ButtonSpec,
+) -> (Option<&'a str>, &'a str) {
+    let icon = icon.or_else(|| spec.icon.as_ref().map(|i| i.glyph.as_str()));
+    let label = if label.is_empty() {
+        spec.label.as_str()
+    } else {
+        label
+    };
+    (icon, label)
 }
 
 /// An empty toolbar with an empty `WidgetId` — the `new(required…)`/
@@ -3143,6 +3176,22 @@ pub(crate) mod native_surface_paint {
                         resolved.disabled = resolved.disabled || !*enabled;
                         let resolved_button = resolved.to_button(*id, is_focused);
                         let pill = pill_rect(bar, item, PILL_FILL_MARGIN_PX, options.valign);
+                        if spec.size == button::ButtonSize::Large {
+                            let (icon, label) =
+                                super::large_stacked_content(label, icon.as_deref(), spec);
+                            paint_large_action(
+                                &resolved_button,
+                                icon,
+                                label,
+                                pill,
+                                surface,
+                                theme,
+                                style,
+                                is_hovered,
+                                is_pressed || *is_active,
+                            );
+                            continue;
+                        }
                         button::native_surface_paint::paint(
                             &resolved_button,
                             surface,
@@ -3281,6 +3330,79 @@ pub(crate) mod native_surface_paint {
                     );
                 }
             }
+        }
+    }
+
+    /// Paint a [`button::ButtonSize::Large`] `Action` into `rect`: the
+    /// shared `Button` chrome (fill, border, focus ring — `button`
+    /// painted with no content of its own), then `icon` centred on the
+    /// upper row and `label` centred on the row below it, the pair
+    /// centred vertically in `rect` — the pixel twin of the cell grid's
+    /// stacked `Large` action. `icon`/`label` come from
+    /// [`super::large_stacked_content`], the same pair
+    /// [`super::measure_button`] sized the slot for.
+    ///
+    /// A `rect` shorter than two of the surface's text lines paints
+    /// `button`'s ordinary single-row layout instead, clipped to `rect` so a slot
+    /// sized for the stack never spills into its neighbour.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_large_action(
+        button: &button::Button,
+        icon: Option<&str>,
+        label: &str,
+        rect: Rect,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        style: &Style,
+        is_hovered: bool,
+        is_pressed: bool,
+    ) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let label = style.text_transform.apply(label);
+        let (iw, ih) = icon.map_or((0.0, 0.0), |i| surface.surface_measure_text(i));
+        let (lw, lh) = if label.is_empty() {
+            (0.0, 0.0)
+        } else {
+            surface.surface_measure_text(&label)
+        };
+        // The fit check counts in `surface_line_height` — the same unit
+        // `Primitive::measure` reserves the stack's rows in — not the
+        // glyphs' own measured heights, which a font's ascent/descent can
+        // push slightly past one line.
+        let rows = f32::from(u8::from(icon.is_some()) + u8::from(!label.is_empty()));
+        if rect.height + 0.5 < rows * surface.surface_line_height() {
+            surface.surface_push_clip(rect);
+            button::native_surface_paint::paint(
+                button, surface, theme, rect, style, is_hovered, is_pressed,
+            );
+            surface.surface_pop_clip();
+            return;
+        }
+
+        let mut chrome = button.clone();
+        chrome.label.clear();
+        chrome.icon = None;
+        button::native_surface_paint::paint(
+            &chrome, surface, theme, rect, style, is_hovered, is_pressed,
+        );
+
+        let top = rect.y + ((rect.height - ih - lh) / 2.0).max(0.0);
+        let label_y = (top + ih).min(rect.y + rect.height - lh);
+        if let Some(icon) = icon {
+            surface.surface_draw_text_run(
+                Rect::new(rect.x + (rect.width - iw) / 2.0, top, iw, ih),
+                icon,
+                button::native_surface_paint::icon_fg(button, theme),
+            );
+        }
+        if !label.is_empty() {
+            surface.surface_draw_text_run(
+                Rect::new(rect.x + (rect.width - lw) / 2.0, label_y, lw, lh),
+                &label,
+                button::native_surface_paint::content_fg(button, theme),
+            );
         }
     }
 
@@ -3428,6 +3550,8 @@ pub(crate) mod native_surface_paint {
             // with a `spec`.
             if let ToolbarButton::Action {
                 id,
+                label,
+                icon,
                 enabled,
                 is_active,
                 spec: Some(spec),
@@ -3437,6 +3561,21 @@ pub(crate) mod native_surface_paint {
                 let mut resolved = spec.clone();
                 resolved.disabled = resolved.disabled || !*enabled;
                 let resolved_button = resolved.to_button(*id, is_focused);
+                if spec.size == button::ButtonSize::Large {
+                    let (icon, label) = super::large_stacked_content(label, icon.as_deref(), spec);
+                    paint_large_action(
+                        &resolved_button,
+                        icon,
+                        label,
+                        r,
+                        surface,
+                        theme,
+                        style,
+                        is_hovered,
+                        is_pressed || *is_active,
+                    );
+                    continue;
+                }
                 button::native_surface_paint::paint(
                     &resolved_button,
                     surface,
@@ -4485,6 +4624,155 @@ pub(crate) mod native_surface_paint {
                 "no carved strip: the caption must not paint; text runs were {:?}",
                 surface.text_runs,
             );
+        }
+
+        /// A ribbon-style bar: one captioned (or uncaptioned) `Group`
+        /// holding a [`button::ButtonSize::Large`] "Paste" child (icon
+        /// `P`) beside a plain "Cut" one.
+        fn mk_large_group_bar(caption: Option<&str>) -> Toolbar {
+            let mut spec = crate::primitives::button::ButtonSpec::new("Paste");
+            spec.size = button::ButtonSize::Large;
+            Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::Group {
+                id: WidgetId::new("clipboard"),
+                exclusive: false,
+                label: None,
+                caption: caption.map(str::to_string),
+                items: vec![
+                    ToolbarButton::Action {
+                        spec: Some(spec),
+                        id: WidgetId::new("paste"),
+                        label: "Paste".to_string(),
+                        icon: Some("P".to_string()),
+                        key_hint: None,
+                        enabled: true,
+                        is_active: false,
+                        tooltip: String::new(),
+                    },
+                    ToolbarButton::Action {
+                        spec: None,
+                        id: WidgetId::new("cut"),
+                        label: "Cut".to_string(),
+                        icon: None,
+                        key_hint: None,
+                        enabled: true,
+                        is_active: false,
+                        tooltip: String::new(),
+                    },
+                ],
+            }])
+        }
+
+        /// Lay `bar` out through [`crate::primitive::Primitive`] at its own
+        /// measured pixel height (14px lines, 7px glyphs — the same
+        /// metrics [`RecordingSurface`] measures with) and paint it.
+        fn paint_measured(bar: &Toolbar, height: Option<f32>) -> (ToolbarLayout, RecordingSurface) {
+            use crate::primitive::Primitive;
+            let ctx = crate::LayoutCtx::new(14.0, 7.0, false);
+            let natural = Primitive::measure(bar, &ctx, crate::primitive::Size::new(400.0, 400.0));
+            let h = height.unwrap_or_else(|| natural.height.expect("toolbar reports a height"));
+            let layout = Primitive::layout(bar, &ctx, Rect::new(0.0, 0.0, 400.0, h)).layout;
+            let mut surface = RecordingSurface::default();
+            paint(
+                bar,
+                &layout,
+                &mut surface,
+                &Theme::default(),
+                &Style::default(),
+                None,
+                None,
+                ToolbarPaintOptions::default(),
+            );
+            (layout, surface)
+        }
+
+        fn run<'a>(surface: &'a RecordingSurface, text: &str) -> &'a (Rect, String, Color) {
+            surface
+                .text_runs
+                .iter()
+                .find(|(_, t, _)| t == text)
+                .unwrap_or_else(|| panic!("no {text:?} run in {:?}", surface.text_runs))
+        }
+
+        /// A `Large` group child on a pixel surface, at the bar's own
+        /// measured height, paints its icon and label as two separate
+        /// runs — icon on the upper row, label directly below, both
+        /// centred on the child's own slot — not one `P Paste` row.
+        #[test]
+        fn large_group_child_stacks_icon_over_label_at_measured_height() {
+            let bar = mk_large_group_bar(None);
+            let (layout, surface) = paint_measured(&bar, None);
+            let child = layout.visible_items[0].group_children[0].bounds;
+            let (icon_rect, _, _) = run(&surface, "P");
+            let (label_rect, _, _) = run(&surface, "Paste");
+            assert!(
+                label_rect.y >= icon_rect.y + icon_rect.height - 0.01,
+                "label {label_rect:?} must sit below icon {icon_rect:?}"
+            );
+            let centre = child.x + child.width / 2.0;
+            for r in [icon_rect, label_rect] {
+                assert!(
+                    (r.x + r.width / 2.0 - centre).abs() < 0.01,
+                    "{r:?} must centre on child slot {child:?}"
+                );
+                assert!(r.y >= child.y && r.y + r.height <= child.y + child.height + 0.01);
+            }
+            assert!(
+                !surface.text_runs.iter().any(|(_, t, _)| t.contains("P ")),
+                "no single-row icon+label run: {:?}",
+                surface.text_runs
+            );
+        }
+
+        /// The `Large` child's slot is as wide as the wider of its two
+        /// stacked rows (plus the usual action padding), not as wide as
+        /// the icon and label laid side by side.
+        #[test]
+        fn large_group_child_slot_fits_the_wider_row_only() {
+            let bar = mk_large_group_bar(None);
+            let (layout, _) = paint_measured(&bar, None);
+            let child = layout.visible_items[0].group_children[0].bounds;
+            let expected = "Paste".len() as f32 * 7.0
+                + 2.0 * super::super::ACTION_H_PAD
+                + 2.0 * PILL_FILL_MARGIN_PX;
+            assert!(
+                (child.width - expected).abs() < 0.01,
+                "slot width {} != {expected}",
+                child.width
+            );
+        }
+
+        /// A captioned group with a `Large` child measures three lines
+        /// tall on a pixel surface and paints the caption below the
+        /// stacked label — the Excel ribbon shape.
+        #[test]
+        fn captioned_large_group_paints_caption_below_the_stack() {
+            let bar = mk_large_group_bar(Some("Clipboard"));
+            let (_, surface) = paint_measured(&bar, None);
+            let (icon_rect, _, _) = run(&surface, "P");
+            let (label_rect, _, _) = run(&surface, "Paste");
+            let (caption_rect, _, caption_fg) = run(&surface, "Clipboard");
+            assert!(icon_rect.y < label_rect.y, "icon above label");
+            assert!(
+                caption_rect.y >= label_rect.y + label_rect.height - 0.01,
+                "caption {caption_rect:?} must sit below label {label_rect:?}"
+            );
+            assert_eq!(*caption_fg, Theme::default().muted_fg);
+        }
+
+        /// A slot only one line tall can't fit the stack: the `Large`
+        /// child paints the shared single-row `Button` content instead,
+        /// clipped to its own slot.
+        #[test]
+        fn large_group_child_falls_back_to_one_row_in_a_short_slot() {
+            let bar = mk_large_group_bar(None);
+            let (_, surface) = paint_measured(&bar, Some(14.0));
+            assert!(
+                !surface.text_runs.iter().any(|(_, t, _)| t == "P"),
+                "no stacked icon run in a one-line slot: {:?}",
+                surface.text_runs
+            );
+            let (label_rect, _, _) = run(&surface, "Paste");
+            assert!(label_rect.y < 14.0);
         }
 
         /// Regression for the caret tracking `field.cursor` rather than

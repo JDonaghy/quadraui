@@ -30,6 +30,10 @@ use data_table_app::DataTableApp;
 mod toolbar_app;
 use toolbar_app::ToolbarApp;
 
+#[path = "../examples/common/toolbar_button_size_demo.rs"]
+mod toolbar_button_size_demo;
+use toolbar_button_size_demo::ToolbarButtonSizeDemo;
+
 #[path = "../examples/common/shell_app.rs"]
 mod shell_app;
 use shell_app::ShellApp;
@@ -597,6 +601,67 @@ fn data_table_body_rows_draw_separators_at_same_x_as_header() {
              header's: header pixel {header_px:?}, body pixels down the row {body_pxs:?}"
         );
     }
+}
+
+// ─── ToolbarButtonSizeDemo: `ButtonSize::Large` on a pixel surface ─────────
+
+/// The ribbon group's `Large` "Bold" child paints its icon and label as
+/// two separate runs, the label below the icon, and the group's "Font"
+/// caption below the label — icon over label over caption.
+#[test]
+fn gtk_toolbar_button_size_large_group_child_stacks_above_its_caption() {
+    let driver = GtkDriver::new(ToolbarButtonSizeDemo::new(), W, H);
+    assert!(
+        driver.painted_texts().contains(&"B"),
+        "the Large child's icon paints as its own run: {:?}",
+        driver.painted_texts()
+    );
+    let icon = driver.find_bounds("B").expect("icon painted");
+    let label = driver.find_bounds("Bold").expect("label painted");
+    let caption = driver.find_bounds("Font").expect("caption painted");
+    assert!(
+        label.y >= icon.y + icon.height - 0.5,
+        "{label:?} below {icon:?}"
+    );
+    assert!(
+        caption.y >= label.y + label.height - 0.5,
+        "{caption:?} below {label:?}"
+    );
+    assert!(
+        (icon.x + icon.width / 2.0 - (label.x + label.width / 2.0)).abs() < 1.0,
+        "icon {icon:?} and label {label:?} share a centre"
+    );
+}
+
+/// Clicking the stacked "Bold" label fires that child's action.
+#[test]
+fn gtk_toolbar_button_size_clicking_a_large_group_child_fires_it() {
+    let mut driver = GtkDriver::new(ToolbarButtonSizeDemo::new(), W, H);
+    let (x, y) = driver.find("Bold").expect("label painted");
+    driver.click(x, y);
+    driver.render();
+    let status = driver.find_bounds("  Bold ").expect("status names Bold");
+    assert!(status.y > y, "status line paints below the toolbar");
+}
+
+/// The top-level "New" action stacks too, and `l` puts it back on one
+/// row.
+#[test]
+fn gtk_toolbar_button_size_top_level_large_toggles_to_one_row() {
+    let mut driver = GtkDriver::new(ToolbarButtonSizeDemo::new(), W, H);
+    let icon = driver.find_bounds("+").expect("icon painted");
+    let label = driver.find_bounds("New").expect("label painted");
+    assert!(label.y > icon.y, "Large: {label:?} below {icon:?}");
+    driver.type_char('l');
+    driver.render();
+    assert!(driver.screen_contains("size:Normal"));
+    let label = driver.find_bounds("New").expect("label painted");
+    assert!(
+        !driver.painted_texts().contains(&"+"),
+        "Normal: no separate icon run: {:?}",
+        driver.painted_texts()
+    );
+    assert!(label.y < icon.y + icon.height + label.height);
 }
 
 // ─── ToolbarApp / ShellApp / MenuBarApp: using paint-time text recording ──

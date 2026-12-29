@@ -210,10 +210,10 @@ impl Primitive for Toolbar {
     /// axis — two, when any top-level [`ToolbarButton::Group`] carries a
     /// `caption` (see [`super::cell_paint::draw_group_horizontal`]'s own
     /// caption row on a cell grid, [`super::native_surface_paint::paint_group`]'s
-    /// on a pixel surface), or — on a cell grid only,
-    /// [`crate::primitives::button::ButtonSize::Large`] being TUI-only
-    /// today — holds a [`crate::primitives::button::ButtonSize::Large`]
-    /// child (see that same function's own stacked-content row); three,
+    /// on a pixel surface), or holds a
+    /// [`crate::primitives::button::ButtonSize::Large`] child (see that
+    /// same function's own stacked-content row on a cell grid,
+    /// `native_surface_paint::paint_large_action` on a pixel surface); three,
     /// when a single `Group` both carries a `caption` and holds a `Large`
     /// child, since the caption then needs its own row *below* the
     /// stacked icon+label pair (see [`super::cell_layout::group_caption_row`]).
@@ -250,9 +250,8 @@ impl Primitive for Toolbar {
                 }
             )
         });
-        // Cells-only: a `Large` child only stacks icon over label on a
-        // cell grid (`ButtonSize::Large` has no pixel-backend story yet),
-        // so neither of these ever grows the `Units::Pixels` row.
+        // A `Large` child stacks icon over label on both unit regimes,
+        // so it needs a second text line on either.
         let has_large_group_child = self.buttons.iter().any(|btn| {
             matches!(btn, ToolbarButton::Group { items, .. }
             if items.iter().any(|item| matches!(
@@ -271,22 +270,17 @@ impl Primitive for Toolbar {
                 ToolbarButton::Action { spec, .. } if super::is_large_action(spec)
             )))
         });
+        let lines = if has_captioned_large_group_child {
+            3.0
+        } else if has_group_caption || has_large_group_child {
+            2.0
+        } else {
+            1.0
+        };
         let row = match ctx.units() {
-            Units::Cells => {
-                if has_captioned_large_group_child {
-                    3.0
-                } else if has_group_caption || has_large_group_child {
-                    2.0
-                } else {
-                    1.0
-                }
-            }
+            Units::Cells => lines,
             Units::Pixels => {
-                let base = if has_group_caption {
-                    ctx.line_height * 2.0
-                } else {
-                    ctx.line_height
-                };
+                let base = ctx.line_height * lines;
                 // `button_padding`/`button_height` grow the bar's own
                 // natural height so a host that doesn't explicitly size
                 // the bar still gets the breathing room they ask for —
@@ -1393,9 +1387,8 @@ mod tests {
     /// "extra row" accounting [`super::cell_paint::draw_group_horizontal`]'s
     /// own stacked-content row needs a caller to actually reserve, the
     /// same growth a captioned `Group` already gets above. The
-    /// `Units::Pixels` arm stays at one line regardless: `Large` has no
-    /// pixel-backend story yet, so there is nothing there to reserve a
-    /// row for.
+    /// `Units::Pixels` arm grows by one text line the same way, for
+    /// `native_surface_paint::paint_large_action`'s stacked label row.
     #[cfg(feature = "tui")]
     #[test]
     fn measure_grows_one_row_for_a_group_with_a_large_child_on_a_cell_grid() {
@@ -1434,8 +1427,34 @@ mod tests {
         );
         assert_eq!(
             Primitive::measure(&with_large_child, &pixel_ctx, avail).height,
-            Some(pixel_ctx.line_height),
-            "Units::Pixels never grows for a Large group child"
+            Some(pixel_ctx.line_height * 2.0),
+            "Units::Pixels grows one line for a Large group child"
+        );
+    }
+
+    /// [`Primitive::measure`]'s `Units::Pixels` arm reserves three text
+    /// lines for a `Group` that both carries a `caption` and holds a
+    /// [`crate::primitives::button::ButtonSize::Large`] child — the
+    /// stacked icon, the stacked label, and the caption below them.
+    #[test]
+    fn pixel_measure_grows_three_lines_for_a_captioned_group_with_a_large_child() {
+        let mut spec = crate::primitives::button::ButtonSpec::new("G0");
+        spec.size = crate::primitives::button::ButtonSize::Large;
+        let mut child = action("tb:g0", "G0", true);
+        if let ToolbarButton::Action { spec: s, .. } = &mut child {
+            *s = Some(spec);
+        }
+        let both = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::Group {
+            id: WidgetId::new("tb:g"),
+            items: vec![child],
+            exclusive: false,
+            label: None,
+            caption: Some("Caption".to_string()),
+        }]);
+        let ctx = LayoutCtx::new(24.0, 8.0, false);
+        assert_eq!(
+            Primitive::measure(&both, &ctx, Size::new(1000.0, 1000.0)).height,
+            Some(72.0)
         );
     }
 
