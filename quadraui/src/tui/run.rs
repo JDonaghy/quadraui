@@ -105,11 +105,18 @@ pub struct RunConfig {
     /// `tests/conformance/scenarios/**/*_keyboard.scn.json` — so turning
     /// it off costs an app nothing that a conformant `AppLogic` needs.
     pub mouse: bool,
+    /// Whether every unpainted or `bg: None`/`fg: None` cell shows the
+    /// theme's background/foreground (default) rather than the terminal's
+    /// own default colours (`false`, e.g. for a transparent terminal).
+    pub fill_theme_background: bool,
 }
 
 impl Default for RunConfig {
     fn default() -> Self {
-        Self { mouse: true }
+        Self {
+            mouse: true,
+            fill_theme_background: true,
+        }
     }
 }
 
@@ -128,6 +135,14 @@ impl RunConfig {
     pub fn no_mouse() -> Self {
         Self {
             mouse: false,
+            ..Default::default()
+        }
+    }
+
+    /// `Default`, with [`Self::fill_theme_background`] off.
+    pub fn transparent_background() -> Self {
+        Self {
+            fill_theme_background: false,
             ..Default::default()
         }
     }
@@ -306,6 +321,7 @@ fn setup_terminal(config: RunConfig) -> io::Result<TerminalSetup> {
     // arrive this session, instead of finding out by a mouse gesture
     // silently never firing.
     backend.set_mouse_enabled(config.mouse);
+    backend.set_fill_theme_background(config.fill_theme_background);
     // Record the SGR-Pixels negotiation outcome — see
     // `crate::backend::BackendCaps::sgr_pixel_mouse`'s doc. `cell_pixel_size`
     // stays the identity `(1.0, 1.0)` whenever `sgr_pixel_mouse` is `false`,
@@ -925,6 +941,8 @@ where
                 frame_area.height as f32,
                 1.0,
             ));
+            // Before render, so `tint_bg` blends onto the theme, not `Reset`.
+            backend.resolve_reset_cells_to_theme(frame.buffer_mut());
             backend.enter_frame_scope(frame, |b| {
                 // TUI is single-area; always pass the default `AreaId`,
                 // then paint open popups above the frame.
@@ -938,6 +956,8 @@ where
             // why this single per-frame sweep, not a parameter threaded
             // through each rasteriser, is the chosen choke point.
             backend.strip_unsupported_underline_colors(frame.buffer_mut());
+            // Again after, for cells a widget painted `bg: None`/`fg: None`.
+            backend.resolve_reset_cells_to_theme(frame.buffer_mut());
             // Open popups stay above the selection highlight and focus
             // ring painted below: their cells are put back afterwards.
             let popup_cells = painted_popup_cells(frame.buffer_mut());
@@ -1191,6 +1211,8 @@ fn disable_sgr_pixel_mouse(w: &mut impl io::Write) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::style::Color as RatatuiColor;
+
     use crate::runner::{AppLogic, Reaction};
     use crate::tui::testing::TuiDriver;
     use crate::{Backend, Key, Point, Rect, TextRegion, UiEvent, WidgetId};
@@ -1676,6 +1698,97 @@ mod tests {
         driver.render();
 
         assert_eq!(driver.terminal_cursor_position(), Some((9, 4)));
+    }
+
+    // ── Theme owns the frame ────────────────────────────────────────
+
+    /// Paints one `bg: None` text run at row 0 via the raw
+    /// `CellSurface` seam and leaves every other cell of the frame
+    /// untouched by any rasteriser — the "unpainted gap" and "bg-less
+    /// text" shapes `paint_frame`'s pre-render fill and post-render sweep
+    /// both exist to cover.
+    struct ThemeFillApp;
+
+    impl AppLogic for ThemeFillApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            if let Some(surface) = backend.cell_surface() {
+                surface.put_str_clipped(
+                    0,
+                    0,
+                    "hi",
+                    40,
+                    crate::CellSurfaceStyle {
+                        fg: Some(crate::Color::rgb(255, 0, 0)),
+                        bg: None,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            Reaction::Continue
+        }
+    }
+
+    /// Every cell — the `bg: None` text run and the untouched gap below
+    /// it alike — paints the theme's background, never
+    /// `RatatuiColor::Reset` (the terminal's own default background).
+    #[test]
+    fn unpainted_gap_and_bg_less_text_paint_the_theme_background() {
+        let driver = TuiDriver::new(ThemeFillApp, 10, 4);
+        let expected_bg = crate::tui::ratatui_color(crate::Theme::default().background);
+        for y in 0..4 {
+            for (_, style) in driver.styled_row(y) {
+                assert_ne!(
+                    style.bg,
+                    RatatuiColor::Reset,
+                    "row {y} has a cell left at the terminal's own default background"
+                );
+                assert_eq!(
+                    style.bg, expected_bg,
+                    "row {y} is not the theme's background"
+                );
+            }
+        }
+    }
+
+    /// `fg: None` on the same text run resolves to the theme's
+    /// foreground too, not `RatatuiColor::Reset` — the `fg` is set in
+    /// [`ThemeFillApp`], so only the untouched gap rows exercise this;
+    /// assert on one of those directly.
+    #[test]
+    fn unpainted_gap_paints_the_theme_foreground() {
+        let driver = TuiDriver::new(ThemeFillApp, 10, 4);
+        let expected_fg = crate::tui::ratatui_color(crate::Theme::default().foreground);
+        for (_, style) in driver.styled_row(2) {
+            assert_ne!(style.fg, RatatuiColor::Reset);
+            assert_eq!(style.fg, expected_fg);
+        }
+    }
+
+    /// `TuiBackend::set_fill_theme_background(false)` — the opt-out
+    /// `RunConfig::fill_theme_background`/`transparent_background` drives
+    /// on a live host — leaves every `bg: None` cell and every
+    /// untouched gap cell at the terminal's own default background/
+    /// foreground instead. `ThemeFillApp`'s text run sets an explicit
+    /// `fg`, so only its `bg` (left `None`) is asserted on row 0; the
+    /// fully untouched row 2 asserts both.
+    #[test]
+    fn fill_theme_background_opt_out_keeps_the_terminal_default() {
+        let mut driver = TuiDriver::new(ThemeFillApp, 10, 4);
+        driver.parts_mut().0.set_fill_theme_background(false);
+        driver.render();
+        for y in 0..4 {
+            for (_, style) in driver.styled_row(y) {
+                assert_eq!(style.bg, RatatuiColor::Reset);
+            }
+        }
+        for (_, style) in driver.styled_row(2) {
+            assert_eq!(style.fg, RatatuiColor::Reset);
+        }
     }
 }
 

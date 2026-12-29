@@ -259,6 +259,8 @@ pub struct TuiBackend {
     /// cell's `underline_color` back to `Reset` each frame, instead of
     /// leaving behind the colour ConPTY misparses as blink/faint.
     underline_color_supported: bool,
+    /// See [`Self::set_fill_theme_background`].
+    fill_theme_background: bool,
     /// Whether this session's terminal has confirmed Kitty-protocol
     /// graphics-with-Unicode-placeholders support — the boolean half of
     /// [`Self::kitty_graphics`]'s state, paired with the
@@ -443,6 +445,7 @@ impl TuiBackend {
             sgr_pixel_mouse: super::caps::detect_sgr_pixel_mouse(),
             cell_pixel_size: TerminalCellSize::new(1.0, 1.0),
             underline_color_supported: super::caps::detect_underline_color_support(),
+            fill_theme_background: true,
             kitty_graphics_supported: super::caps::detect_kitty_graphics(),
             kitty_graphics_cell_px: None,
             #[cfg(feature = "tui-images")]
@@ -726,6 +729,28 @@ impl TuiBackend {
         }
         for cell in &mut buf.content {
             cell.underline_color = ratatui::style::Color::Reset;
+        }
+    }
+
+    /// Whether every unpainted or `bg: None`/`fg: None` cell resolves to
+    /// the theme's background/foreground (default `true`) or stays at the
+    /// terminal's own default colours. Set via `RunConfig` on a live host.
+    pub fn set_fill_theme_background(&mut self, enabled: bool) {
+        self.fill_theme_background = enabled;
+    }
+
+    /// Resolve every `Reset` fg/bg cell in `buf` to the theme's colours,
+    /// unless [`Self::set_fill_theme_background`] turned that off.
+    pub(crate) fn resolve_reset_cells_to_theme(&self, buf: &mut ratatui::buffer::Buffer) {
+        if !self.fill_theme_background {
+            return;
+        }
+        let fg = super::ratatui_color(self.current_theme.foreground);
+        let bg = super::ratatui_color(self.current_theme.background);
+        let reset = ratatui::style::Color::Reset;
+        for cell in &mut buf.content {
+            cell.fg = if cell.fg == reset { fg } else { cell.fg };
+            cell.bg = if cell.bg == reset { bg } else { cell.bg };
         }
     }
 
