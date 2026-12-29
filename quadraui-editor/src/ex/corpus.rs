@@ -114,18 +114,6 @@ const EXCLUDED: &[(&str, &str)] = &[
         "same one-line-at-a-time limitation as `sub:\\n multiline`",
     ),
     (
-        r"sub:\r newline",
-        "a literal `\\r` in the replacement splits the matched line into two; vim leaves the cursor on the resulting second line, but `ExState::current_line` stays on the original (pre-split) line index",
-    ),
-    (
-        r"sub:\r in middle then cursor",
-        "same post-split cursor placement gap as `sub:\\r newline`",
-    ),
-    (
-        r"ex:%s/x/y/g with \r cursor",
-        "same post-split cursor placement gap as `sub:\\r newline`",
-    ),
-    (
         "g:normal dd",
         "`VimEngine` has no operators yet (`d`/`c`/`y` — see its own module doc); `dd` has no handler at all",
     ),

@@ -44,6 +44,12 @@ pub fn substitute(
     }
 
     let mut last_matched: Option<usize> = None;
+    // A literal `\r` in the replacement expands to an embedded `\n`, which
+    // splits the line it lands on into several; every such split below
+    // (or at) the highest matched line pushes that line's own final
+    // position further down the buffer, so the extra lines every match
+    // introduces are summed here rather than just the last one's.
+    let mut extra_lines = 0usize;
     // Descending so a replacement that inserts a literal newline (`\r`)
     // and splits a line in two never shifts a not-yet-processed line's
     // index — every line this loop still has to visit sits above the one
@@ -60,6 +66,7 @@ pub fn substitute(
         // the *highest* substituted line — track the max seen regardless
         // of visit order rather than just the last one.
         last_matched = Some(last_matched.map_or(line, |prev| prev.max(line)));
+        extra_lines += new_text.matches('\n').count();
         let old_len = text.chars().count();
         doc.apply(Edit::delete(Range::new(
             Pos::new(line, 0),
@@ -72,7 +79,11 @@ pub fn substitute(
 
     match last_matched {
         Some(line) => {
-            state.current_line = line.min(doc.line_count().saturating_sub(1));
+            // Every matched line's own index is at most `line` (its
+            // definition as the maximum), so every split's extra lines —
+            // whichever matched line produced them — land at or above
+            // `line`'s own final position and all shift it down equally.
+            state.current_line = (line + extra_lines).min(doc.line_count().saturating_sub(1));
             Ok(Vec::new())
         }
         None => Ok(plan.not_found()),
@@ -646,5 +657,37 @@ mod tests {
         let (range, _) = range::parse_range("%");
         substitute(&range, "/a/b/", false, &mut st, &mut doc).unwrap();
         assert_eq!(st.current_line, 2);
+    }
+
+    #[test]
+    fn a_literal_r_split_lands_the_cursor_on_the_new_second_line() {
+        let mut doc = Document::from_text("abc", UndoKind::Linear);
+        let mut st = state();
+        substitute(&LineRange::Default, r"/b/\r/", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a\nc");
+        assert_eq!(st.current_line, 1);
+    }
+
+    #[test]
+    fn a_global_literal_r_split_lands_the_cursor_on_the_lines_own_last_piece() {
+        let mut doc = Document::from_text("a,b,c", UndoKind::Linear);
+        let mut st = state();
+        substitute(&LineRange::Default, r"/,/\r/g", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a\nb\nc");
+        assert_eq!(st.current_line, 2);
+    }
+
+    #[test]
+    fn an_earlier_lines_split_shifts_a_later_matched_lines_final_cursor_down() {
+        let mut doc = Document::from_text("a,a\nb,b", UndoKind::Linear);
+        let mut st = state();
+        let (range, _) = range::parse_range("%");
+        // Line 0 splits into two lines by its own `\r`, pushing line 1's
+        // own split further down the final buffer — the cursor has to
+        // land on the highest matched line's *final* position (after
+        // every earlier split has shifted it), not its pre-split index.
+        substitute(&range, r"/,/\r/", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "a\na\nb\nb");
+        assert_eq!(st.current_line, 3);
     }
 }
