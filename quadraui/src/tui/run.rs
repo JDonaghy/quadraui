@@ -105,19 +105,9 @@ pub struct RunConfig {
     /// `tests/conformance/scenarios/**/*_keyboard.scn.json` — so turning
     /// it off costs an app nothing that a conformant `AppLogic` needs.
     pub mouse: bool,
-    /// Whether the runner makes the active theme own the whole frame:
-    /// fill every cell with [`crate::Theme::background`]/
-    /// [`crate::Theme::foreground`] before `app.render`, and resolve any
-    /// cell a widget then painted with `CellStyle { bg: None, .. }`/
-    /// `fg: None` back to them too — see
-    /// [`crate::tui::backend::TuiBackend::fill_theme_background`]'s doc
-    /// for the exact mechanism.
-    ///
-    /// Defaults to `true`. Set to `false` for an app that wants the
-    /// terminal's own default background to show through on purpose —
-    /// e.g. a transparent terminal window — leaving every unpainted or
-    /// `bg: None`/`fg: None` cell at the terminal's own default
-    /// foreground/background (SGR `39`/`49`) instead.
+    /// Whether every unpainted or `bg: None`/`fg: None` cell shows the
+    /// theme's background/foreground (default) rather than the terminal's
+    /// own default colours (`false`, e.g. for a transparent terminal).
     pub fill_theme_background: bool,
 }
 
@@ -149,10 +139,7 @@ impl RunConfig {
         }
     }
 
-    /// Convenience constructor for a transparent-terminal app: equivalent
-    /// to `RunConfig { fill_theme_background: false, ..Default::default()
-    /// }`. See [`Self::fill_theme_background`]'s doc for what this opts
-    /// out of. Same `#[non_exhaustive]` rationale as [`Self::no_mouse`].
+    /// `Default`, with [`Self::fill_theme_background`] off.
     pub fn transparent_background() -> Self {
         Self {
             fill_theme_background: false,
@@ -334,8 +321,6 @@ fn setup_terminal(config: RunConfig) -> io::Result<TerminalSetup> {
     // arrive this session, instead of finding out by a mouse gesture
     // silently never firing.
     backend.set_mouse_enabled(config.mouse);
-    // Record the theme-owns-the-frame choice — see
-    // `TuiBackend::fill_theme_background`'s doc.
     backend.set_fill_theme_background(config.fill_theme_background);
     // Record the SGR-Pixels negotiation outcome — see
     // `crate::backend::BackendCaps::sgr_pixel_mouse`'s doc. `cell_pixel_size`
@@ -956,12 +941,8 @@ where
                 frame_area.height as f32,
                 1.0,
             ));
-            // Make the theme own the whole frame by default, before any
-            // widget paints a single cell — see
-            // `TuiBackend::fill_frame_with_theme`'s doc for why this must
-            // run before `app.render` rather than folded into the sweep
-            // below.
-            backend.fill_frame_with_theme(frame.buffer_mut());
+            // Before render, so `tint_bg` blends onto the theme, not `Reset`.
+            backend.resolve_reset_cells_to_theme(frame.buffer_mut());
             backend.enter_frame_scope(frame, |b| {
                 // TUI is single-area; always pass the default `AreaId`,
                 // then paint open popups above the frame.
@@ -975,10 +956,7 @@ where
             // why this single per-frame sweep, not a parameter threaded
             // through each rasteriser, is the chosen choke point.
             backend.strip_unsupported_underline_colors(frame.buffer_mut());
-            // Resolve any cell a widget painted this frame with
-            // `CellStyle { bg: None, .. }`/`fg: None` — which resolved to
-            // `Reset`, overwriting the pre-render fill above — back to the
-            // theme. See `TuiBackend::resolve_reset_cells_to_theme`'s doc.
+            // Again after, for cells a widget painted `bg: None`/`fg: None`.
             backend.resolve_reset_cells_to_theme(frame.buffer_mut());
             // Open popups stay above the selection highlight and focus
             // ring painted below: their cells are put back afterwards.
