@@ -1,21 +1,27 @@
 //! Scroll and screen-position motions: `Ctrl-D`/`Ctrl-U`/`Ctrl-F`/`Ctrl-B`/
-//! `Ctrl-E`/`Ctrl-Y`, `H`/`M`/`L`, and `zt`/`zz`/`zb` (plus their
-//! first-non-blank `z<CR>`/`z.`/`z-` forms). Ported from vimcode's
+//! `Ctrl-E`/`Ctrl-Y`, `H`/`M`/`L`, `zt`/`zz`/`zb` (plus their
+//! first-non-blank `z<CR>`/`z.`/`z-` forms), and the horizontal-scroll
+//! `zh`/`zl`/`zH`/`zL`/`zs`/`ze`. Ported from vimcode's
 //! `Engine::scroll_and_move_by`/`page_down`/`page_up`/
 //! `scroll_viewport_with_cursor`/`scroll_cursor_top`/`_center`/`_bottom`/
-//! `screen_top_target`/`screen_bottom_target`/`middle_visible_line`
-//! (`src/core/engine/motions.rs`, `src/core/engine/accessors.rs`),
-//! re-expressed as pure functions over [`HostContext::viewport_rows`] and
-//! [`HostContext::resolve_fold_query`] instead of vimcode's own
-//! `View::scroll_top` field and `View::folds` list — [`crate::VimEngine`]
-//! keeps the persistent `scroll_top` state itself and calls these to move
-//! it.
+//! `screen_top_target`/`screen_bottom_target`/`middle_visible_line`/
+//! `scroll_left_by`/`scroll_right_by`/`scroll_left_half_screen`/
+//! `scroll_right_half_screen`/`clamp_cursor_to_horizontal_viewport`
+//! (`src/core/engine/motions.rs`, `src/core/engine/accessors.rs`,
+//! `src/core/engine/keys.rs`'s own `z` dispatch), re-expressed as pure
+//! functions over [`HostContext::viewport_rows`]/[`HostContext::window_width`]
+//! and [`HostContext::resolve_fold_query`] instead of vimcode's own
+//! `View::scroll_top`/`View::scroll_left` fields and `View::folds` list —
+//! [`crate::VimEngine`] keeps the persistent `scroll_top`/`scroll_left`
+//! state itself and calls these to move it.
 //!
-//! Every function here is stateless and fold-aware: a closed fold occupies
-//! exactly one screen row regardless of how many buffer lines it spans, so
-//! "the window's last row" is a buffer line only [`next_visible_line`] can
-//! find — plain `scroll_top + viewport - 1` arithmetic under-counts by
-//! however many lines are folded away.
+//! Every vertical function here is stateless and fold-aware: a closed fold
+//! occupies exactly one screen row regardless of how many buffer lines it
+//! spans, so "the window's last row" is a buffer line only
+//! [`next_visible_line`] can find — plain `scroll_top + viewport - 1`
+//! arithmetic under-counts by however many lines are folded away. The
+//! horizontal functions have no fold analogue: a column position is never
+//! hidden the way a line can be.
 
 use quadraui_text::{Pos, TextBuffer};
 
@@ -298,6 +304,72 @@ pub(crate) fn clamp_scroll_top<B: TextBuffer + ?Sized>(
     top.min(max_top)
 }
 
+/// `zh`: the new `scroll_left` after scrolling `count` display columns
+/// left — vimcode's `scroll_left_by`. Never goes negative.
+pub(crate) fn scroll_left_by(scroll_left: usize, count: usize) -> usize {
+    scroll_left.saturating_sub(count)
+}
+
+/// `zl`: the new `scroll_left` after scrolling `count` display columns
+/// right — vimcode's `scroll_right_by`. Unlike vertical scrolling, there is
+/// no buffer-length ceiling: a line shorter than the new viewport leaves
+/// trailing blank columns, same as real Vim.
+pub(crate) fn scroll_right_by(scroll_left: usize, count: usize) -> usize {
+    scroll_left + count
+}
+
+/// Vim's half-screen-width step for `zH`/`zL`: half [`HostContext::window_width`],
+/// rounded down, never `0`.
+pub(crate) fn half_window_width(ctx: &HostContext) -> usize {
+    (ctx.window_width / 2).max(1)
+}
+
+/// `zH`: the new `scroll_left` after scrolling half a screen width left.
+pub(crate) fn scroll_left_half_screen(ctx: &HostContext, scroll_left: usize) -> usize {
+    scroll_left_by(scroll_left, half_window_width(ctx))
+}
+
+/// `zL`: the new `scroll_left` after scrolling half a screen width right.
+pub(crate) fn scroll_right_half_screen(ctx: &HostContext, scroll_left: usize) -> usize {
+    scroll_right_by(scroll_left, half_window_width(ctx))
+}
+
+/// `zs`: the new `scroll_left` putting the cursor's display column at the
+/// window's left edge.
+pub(crate) fn scroll_cursor_left_edge(cursor_display_col: usize) -> usize {
+    cursor_display_col
+}
+
+/// `ze`: the new `scroll_left` putting the cursor's display column at the
+/// window's right edge.
+pub(crate) fn scroll_cursor_right_edge(ctx: &HostContext, cursor_display_col: usize) -> usize {
+    cursor_display_col.saturating_sub(ctx.window_width.saturating_sub(1))
+}
+
+/// Clamps a display column onto the horizontal viewport at `scroll_left` —
+/// `zh`/`zl`/`zH`/`zL`'s own cursor-follows-the-scroll adjustment, so that a
+/// host's own per-key redraw doesn't immediately scroll back to the cursor
+/// and undo it, the same reason [`clamp_scroll_top`] exists for the
+/// vertical direction. [`HostContext::window_width`] of `0` (not yet known
+/// to the host) disables this rather than clamping every column to `0`.
+pub(crate) fn clamp_display_col_to_horizontal_viewport(
+    ctx: &HostContext,
+    scroll_left: usize,
+    display_col: usize,
+) -> usize {
+    if ctx.window_width == 0 {
+        return display_col;
+    }
+    let right_edge = scroll_left + ctx.window_width;
+    if display_col < scroll_left {
+        scroll_left
+    } else if display_col >= right_edge {
+        right_edge - 1
+    } else {
+        display_col
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +391,13 @@ mod tests {
     fn ctx_with_rows(rows: usize) -> HostContext {
         HostContext {
             viewport_rows: rows,
+            ..HostContext::default()
+        }
+    }
+
+    fn ctx_with_width(width: usize) -> HostContext {
+        HostContext {
+            window_width: width,
             ..HostContext::default()
         }
     }
@@ -404,5 +483,44 @@ mod tests {
         // Scroll/cursor callers through the same function see the same
         // "can't go past it" clamp rather than landing inside the fold.
         assert_eq!(scroll_and_move_by(&buf, &ctx, 1, 1, 1), (1, 1));
+    }
+
+    #[test]
+    fn zh_zl_scroll_by_columns_and_never_go_negative() {
+        assert_eq!(scroll_left_by(5, 1), 4);
+        assert_eq!(scroll_left_by(0, 3), 0);
+        assert_eq!(scroll_right_by(0, 1), 1);
+        assert_eq!(scroll_right_by(10, 5), 15);
+    }
+
+    #[test]
+    fn zh_zl_half_screen_steps_by_half_the_window_width() {
+        let ctx = ctx_with_width(80);
+        assert_eq!(scroll_left_half_screen(&ctx, 50), 10);
+        assert_eq!(scroll_right_half_screen(&ctx, 0), 40);
+    }
+
+    #[test]
+    fn zs_ze_put_the_cursor_at_the_window_edge() {
+        let ctx = ctx_with_width(40);
+        assert_eq!(scroll_cursor_left_edge(12), 12);
+        assert_eq!(scroll_cursor_right_edge(&ctx, 50), 11);
+    }
+
+    #[test]
+    fn horizontal_clamp_pulls_an_off_screen_column_into_view() {
+        let ctx = ctx_with_width(40);
+        // Left of the window: clamps to its left edge.
+        assert_eq!(clamp_display_col_to_horizontal_viewport(&ctx, 10, 5), 10);
+        // Right of the window: clamps to its last visible column.
+        assert_eq!(clamp_display_col_to_horizontal_viewport(&ctx, 10, 60), 49);
+        // Already visible: unchanged.
+        assert_eq!(clamp_display_col_to_horizontal_viewport(&ctx, 10, 20), 20);
+    }
+
+    #[test]
+    fn horizontal_clamp_is_a_no_op_with_an_unknown_window_width() {
+        let ctx = ctx_with_width(0);
+        assert_eq!(clamp_display_col_to_horizontal_viewport(&ctx, 10, 999), 999);
     }
 }
