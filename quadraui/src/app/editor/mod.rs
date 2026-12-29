@@ -640,6 +640,18 @@ fn os_clipboard_write(text: &str) {
     }
 }
 
+/// [`EditorWidget::read_only_guard_before`]'s snapshot, compared against
+/// in [`EditorWidget::read_only_guard_after`]. `could_redo` — whether
+/// [`EditorWidget::can_redo`] was already true going in — is what tells
+/// that second half which direction undoes the wrapped call: a real
+/// `Document::undo` (vim's `u`, VS Code's `Ctrl-Z`) always leaves at
+/// least one more entry to redo than there was before it ran, which a
+/// fresh edit or a `Document::redo` can never do.
+struct ReadOnlyGuard {
+    text: String,
+    could_redo: bool,
+}
+
 impl EditorWidget {
     /// A session on `text` driven by `keymap`, addressed as `id`, with a
     /// linear undo history (`u`/`<C-r>` only; a fresh edit after an undo
@@ -1213,17 +1225,19 @@ impl EditorWidget {
     /// whatever edit the wrapped call makes (if it makes one at all)
     /// commits as its own isolated step rather than silently joining one
     /// already open — [`Self::read_only_guard_after`] pops exactly that
-    /// step back off, nothing more, nothing less. Returns the document's
-    /// text to compare against after, or `None` when [`Self::read_only`]
-    /// is unset, in which case the wrapped call runs exactly as a
-    /// writable widget's would, with [`Self::read_only_guard_after`]
-    /// then a no-op.
-    fn read_only_guard_before(&mut self) -> Option<String> {
+    /// step back off, nothing more, nothing less. Returns the snapshot to
+    /// compare against after, or `None` when [`Self::read_only`] is
+    /// unset, in which case the wrapped call runs exactly as a writable
+    /// widget's would, with [`Self::read_only_guard_after`] then a no-op.
+    fn read_only_guard_before(&mut self) -> Option<ReadOnlyGuard> {
         if !self.read_only {
             return None;
         }
         self.close_open_group();
-        Some(self.text())
+        Some(ReadOnlyGuard {
+            text: self.text(),
+            could_redo: self.can_redo(),
+        })
     }
 
     /// [`Self::read_only_guard_before`]'s other half: if the wrapped call
@@ -1232,22 +1246,47 @@ impl EditorWidget {
     /// back off through the same machinery a real `u`/`Ctrl-Z`
     /// ([`Self::step_history`]) uses, until the text matches `before`
     /// again — bounded, so a bug elsewhere can leave a stray edit behind
-    /// rather than spin forever — leaving undo history exactly as it was
-    /// before the call, and [`Self::message`] saying the edit was
-    /// refused. A no-op when `before` is `None` (read-only was off going
-    /// in) or the call never touched the text.
-    fn read_only_guard_after(&mut self, before: Option<String>) {
+    /// rather than spin forever.
+    ///
+    /// `u`/`Ctrl-Z` apply their own `Document::undo` *inside* the call
+    /// this wraps (`Editor::apply_effects`'s `Effect::Undo` handling), so
+    /// by the time this runs the document has already stepped *backward*
+    /// through history — stepping backward again, as every other guarded
+    /// call needs, would only walk it further from `before.text` until
+    /// history runs out. [`ReadOnlyGuard::could_redo`] tells the two
+    /// cases apart: it is always false going into a forward edit (a
+    /// fresh commit always clears whatever could be redone) and always
+    /// true coming out of an undo (which always leaves at least the step
+    /// just taken behind to redo), so `self.can_redo() && !before.could_redo`
+    /// names the call an undo and the correction below runs the opposite
+    /// direction from usual.
+    ///
+    /// The correction itself never touches
+    /// [`quadraui_editor::Editor::take_last_edits`] (restoring a
+    /// snapshot replays no edit, same as a real `u`/`Ctrl-Z`), but the
+    /// refused call's own forward edit did; this drains and discards
+    /// that now-undone edit before it can reach [`Self::sync_decorations`]
+    /// and shift (or drop) a decoration by a change that no longer
+    /// exists. Sets [`Self::message`] to say the edit was refused. A
+    /// no-op when `before` is `None` (read-only was off going in) or the
+    /// call never touched the text.
+    fn read_only_guard_after(&mut self, before: Option<ReadOnlyGuard>) {
         let Some(before) = before else {
             return;
         };
         self.close_open_group();
-        if self.text() == before {
+        if self.text() == before.text {
             return;
         }
+        let undo_was_taken = self.can_redo() && !before.could_redo;
         let mut attempts = 0;
-        while self.text() != before && self.step_history(true) && attempts < 64 {
+        while self.text() != before.text && self.step_history(!undo_was_taken) && attempts < 64 {
             attempts += 1;
         }
+        let mut session = self.session.borrow_mut();
+        let _ = session.take_last_edits();
+        let _ = session.take_last_edits_overflowed();
+        drop(session);
         self.message = Some(Self::READ_ONLY_MESSAGE.to_string());
     }
 
@@ -2845,13 +2884,13 @@ fn bracket_match_positions(lines: &[EditorLine], pair: Option<(Pos, Pos)>) -> Ve
     out
 }
 
-/// This crate's own [`DiagnosticSeverity`], for `quadraui_editor`'s —
-/// the boundary [`EditorWidget::decorate_line`] converts through, since
 /// The most edits [`EditorWidget::take_last_edits`] keeps un-drained, so
 /// a host that never reads them doesn't grow the buffer for the widget's
 /// whole lifetime.
 const MAX_PENDING_EDITS: usize = 4096;
 
+/// This crate's own [`DiagnosticSeverity`], for `quadraui_editor`'s —
+/// the boundary [`EditorWidget::decorate_line`] converts through, since
 /// `quadraui_editor::decorations` carries no dependency on this crate's
 /// widget-primitive types (see that module's own doc).
 fn diagnostic_severity(sev: EdDiagnosticSeverity) -> DiagnosticSeverity {
@@ -5352,6 +5391,135 @@ mod tests {
         // Navigation and copy still work unchanged.
         press(&mut ed, NamedKey::Right);
         assert_eq!(ed.selections().unwrap().primary().head, Pos::new(0, 1));
+    }
+
+    fn ctrl(c: char) -> EditorInput {
+        EditorInput::key(
+            Key::Char(c),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        )
+    }
+
+    #[test]
+    fn vim_read_only_u_refuses_a_committed_set_text_instead_of_undoing_it() {
+        // The normal read-only viewer pattern: `Self::set_text` always
+        // commits an undo step, even while read-only. `u` must refuse
+        // it rather than walk the document's own `Document::undo`
+        // backward through that step and then keep going.
+        let mut ed = EditorWidget::vim("e", "one");
+        ed.set_read_only(true);
+        ed.set_text("two\nthree");
+        assert_eq!(ed.text(), "two\nthree");
+
+        ed.update(key('u'));
+        assert_eq!(
+            ed.text(),
+            "two\nthree",
+            "u must refuse, not undo the content set_text committed"
+        );
+        assert_eq!(ed.message(), Some(EditorWidget::READ_ONLY_MESSAGE));
+
+        // A second `u` must not keep walking the history backward either.
+        ed.update(key('u'));
+        assert_eq!(ed.text(), "two\nthree");
+    }
+
+    #[test]
+    fn vscode_read_only_ctrl_z_refuses_a_committed_set_text_instead_of_undoing_it() {
+        let mut ed = EditorWidget::vscode("e", "one");
+        ed.set_read_only(true);
+        ed.set_text("two\nthree");
+        assert_eq!(ed.text(), "two\nthree");
+
+        ed.update(ctrl('z'));
+        assert_eq!(
+            ed.text(),
+            "two\nthree",
+            "Ctrl-Z must refuse, not undo the content set_text committed"
+        );
+        assert_eq!(ed.message(), Some(EditorWidget::READ_ONLY_MESSAGE));
+    }
+
+    #[test]
+    fn vim_read_only_ctrl_r_refuses_a_real_pending_redo_instead_of_applying_it() {
+        // Build up real redo history while writable, then turn read-only
+        // on with that redo still pending — the one case where the
+        // guarded call's own effect (`Effect::Redo`) moves the document
+        // *forward* rather than backward, the opposite of the usual `u`/
+        // a plain edit.
+        let mut ed = EditorWidget::vim("e", "one");
+        ed.update(key('x'));
+        assert_eq!(ed.text(), "ne");
+        ed.update(key('u'));
+        assert_eq!(ed.text(), "one");
+        assert!(ed.can_redo());
+
+        ed.set_read_only(true);
+        ed.update(ctrl('r'));
+        assert_eq!(
+            ed.text(),
+            "one",
+            "Ctrl-R must refuse, not redo the pending change"
+        );
+        assert_eq!(ed.message(), Some(EditorWidget::READ_ONLY_MESSAGE));
+        assert!(
+            ed.can_redo(),
+            "the pending redo must still be there for later"
+        );
+    }
+
+    #[test]
+    fn read_only_refusal_leaves_decorations_anchored_and_reports_no_edit() {
+        // Same setup and edit as
+        // `decorations_paint_through_the_descriptor_and_shift_with_an_edit_above_them`,
+        // but read-only: the `O` must never reach the document, so
+        // nothing shifts and no edit surfaces to a host mirroring it.
+        let text = "fn main() {\n    let bad = 1;\n    let ok = 2;\n}";
+        let mut ed = EditorWidget::vim("e", text);
+        ed.decorations_mut().diagnostics.insert(
+            decoration_range((1, 8), (1, 11)),
+            quadraui_editor::Diagnostic {
+                severity: EdDiagnosticSeverity::Error,
+                message: "unused".into(),
+            },
+        );
+        ed.decorations_mut().gutter_signs.insert(
+            decoration_range((2, 0), (3, 0)),
+            quadraui_editor::GutterSign {
+                status: EdGitLineStatus::Modified,
+            },
+        );
+        ed.set_read_only(true);
+        ed.update(EditorInput::place(0, 10, false));
+
+        ed.update(key('O'));
+        assert_eq!(
+            ed.text(),
+            text,
+            "the refused edit must not reach the document"
+        );
+        assert_eq!(ed.message(), Some(EditorWidget::READ_ONLY_MESSAGE));
+        press(&mut ed, NamedKey::Escape);
+
+        assert!(
+            ed.take_last_edits().is_empty(),
+            "a refused edit must not surface to a host mirroring the document"
+        );
+
+        let after = ed.descriptor(Rect::new(0.0, 0.0, 80.0, 10.0));
+        assert_eq!(
+            after.diagnostic_gutter.get(&1),
+            Some(&DiagnosticSeverity::Error),
+            "the diagnostic must stay anchored to its original line"
+        );
+        assert_eq!(
+            after.lines[2].git_diff,
+            Some(GitLineStatus::Modified),
+            "the gutter sign must stay anchored to its original line"
+        );
     }
 
     #[test]
