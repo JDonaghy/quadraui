@@ -1685,11 +1685,38 @@ pub(crate) mod native_surface_paint {
     use crate::backend::PressableVisual;
     use crate::event::Rect;
     use crate::paint_surface::PaintSurface;
+    use crate::primitives::image::{Image, ImageFit};
     use crate::style::Style;
     use crate::theme::Theme;
-    use crate::types::Color;
+    use crate::types::{Color, Icon, WidgetId};
 
     use super::FOCUS_RING_GAP;
+
+    /// Paint one icon run into `rect`: [`Icon::image`] through
+    /// [`PaintSurface::surface_draw_image`] (the same decode path a
+    /// standalone [`crate::Image`] widget paints through — `fit:
+    /// Contain` scales the decoded asset to `rect` without stretching
+    /// its aspect ratio) when set, otherwise [`Icon::glyph`] as a text
+    /// run. `rect` is sized from [`Icon::glyph`]'s own measured width —
+    /// see [`Icon::from_image`]'s doc for why that's `== fallback` for
+    /// an image-backed icon, so the reserved box is still a sensible
+    /// size even though no text is actually measured against the
+    /// surface's codicon-font fallback chain for it.
+    fn paint_icon(surface: &mut dyn PaintSurface, rect: Rect, icon: &Icon, color: Color) {
+        match &icon.image {
+            Some(source) => {
+                let image = Image {
+                    id: WidgetId::new("button-icon-image"),
+                    source: source.clone(),
+                    intrinsic_size: None,
+                    fit: ImageFit::Contain,
+                    fallback_text: icon.fallback.clone(),
+                };
+                surface.surface_draw_image(rect, &image);
+            }
+            None => surface.surface_draw_text_run(rect, &icon.glyph, color),
+        }
+    }
 
     /// Resolved pixel geometry for a primitive's focus-visible ring:
     /// the outset rect to stroke, the corner radius to stroke it with,
@@ -1960,9 +1987,10 @@ pub(crate) mod native_surface_paint {
 
             match (icon_metrics, button.icon_position) {
                 (Some((icon, w, _)), ButtonIconPosition::Leading) => {
-                    surface.surface_draw_text_run(
+                    paint_icon(
+                        surface,
                         Rect::new(x, text_y, w, content_h),
-                        &icon.glyph,
+                        icon,
                         icon_color,
                     );
                     x += w + gap;
@@ -1983,9 +2011,10 @@ pub(crate) mod native_surface_paint {
                         );
                         x += label_w + gap;
                     }
-                    surface.surface_draw_text_run(
+                    paint_icon(
+                        surface,
                         Rect::new(x, text_y, w, content_h),
-                        &icon.glyph,
+                        icon,
                         icon_color,
                     );
                 }
@@ -2020,6 +2049,9 @@ pub(crate) mod native_surface_paint {
             /// Every `surface_draw_text_run` call, in paint order —
             /// `(rect, text, color)`.
             text_runs: Vec<(Rect, String, Color)>,
+            /// Every `surface_draw_image` call, in paint order —
+            /// `(rect, source)`.
+            images: Vec<(Rect, crate::ImageSource)>,
         }
 
         impl PaintSurface for RecordingSurface {
@@ -2059,8 +2091,9 @@ pub(crate) mod native_surface_paint {
             fn surface_draw_line(&mut self, _from: Point, _to: Point, _color: Color, _sw: f32) {}
             fn surface_push_clip(&mut self, _rect: Rect) {}
             fn surface_pop_clip(&mut self) {}
-            fn surface_draw_image(&mut self, _rect: Rect, _image: &Image) -> ImagePaintResult {
-                ImagePaintResult::Unsupported
+            fn surface_draw_image(&mut self, rect: Rect, image: &Image) -> ImagePaintResult {
+                self.images.push((rect, image.source.clone()));
+                ImagePaintResult::Painted
             }
         }
 
@@ -2302,6 +2335,60 @@ pub(crate) mod native_surface_paint {
                 .text_runs
                 .iter()
                 .any(|(_, text, _)| text == "Save Draft"));
+        }
+
+        /// An [`Icon::from_image`] icon paints through
+        /// `surface_draw_image`, never as a text run — the image-backed
+        /// escape hatch for an icon outside the bundled codicon font's
+        /// coverage.
+        #[test]
+        fn image_backed_icon_paints_via_surface_draw_image_not_text_run() {
+            let mut button = Button::new(WidgetId::new("b"), "Bold");
+            let source = crate::ImageSource::Path("/tmp/bold.svg".into());
+            button.icon = Some(Icon::from_image(source.clone(), "B"));
+            let theme = Theme::default();
+            let style = Style::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(&button, &mut surface, &theme, RECT, &style, false, false);
+
+            assert_eq!(
+                surface.images.len(),
+                1,
+                "exactly one image must paint: {:?}",
+                surface.images
+            );
+            assert_eq!(surface.images[0].1, source);
+            assert!(
+                !surface.text_runs.iter().any(|(_, text, _)| text == "B"),
+                "the fallback text must not also paint as a text run: {:?}",
+                surface.text_runs
+            );
+            assert!(
+                surface.text_runs.iter().any(|(_, text, _)| text == "Bold"),
+                "the label must still paint as a text run: {:?}",
+                surface.text_runs
+            );
+        }
+
+        /// A plain glyph icon (no [`Icon::image`]) keeps painting as a
+        /// text run, never through `surface_draw_image` — the
+        /// pre-existing behaviour every other `Icon` still gets.
+        #[test]
+        fn glyph_icon_paints_via_text_run_not_surface_draw_image() {
+            let mut button = Button::new(WidgetId::new("b"), "Save");
+            button.icon = Some(Icon::new("\u{eb4b}", "S"));
+            let theme = Theme::default();
+            let style = Style::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(&button, &mut surface, &theme, RECT, &style, false, false);
+
+            assert!(surface.images.is_empty());
+            assert!(surface
+                .text_runs
+                .iter()
+                .any(|(_, text, _)| text == "\u{eb4b}"));
         }
 
         #[test]

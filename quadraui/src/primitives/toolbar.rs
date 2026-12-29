@@ -73,6 +73,17 @@
 //! an ASCII fallback registers the pair in a [`ToolbarIcons`] side table
 //! and calls [`ToolbarIcons::apply`] to bake the right half into the
 //! `Toolbar` it hands to the backend.
+//!
+//! ## Image-backed icons
+//!
+//! For an icon outside the bundled codicon font's coverage, set
+//! [`ToolbarButton::Action::spec`] to a [`crate::primitives::button::ButtonSpec`]
+//! whose `icon` is [`Icon::from_image`]. GTK/macOS/Win paint it through
+//! [`crate::primitives::button::native_surface_paint::paint`] (the same
+//! painter a `spec`-backed action already uses); TUI has no inline
+//! per-glyph graphics slot in its `[ icon label (k) ]` cell run, so set
+//! `Action::icon` (the plain string field above) to the same fallback
+//! text — TUI reads that field directly and never consults `spec.icon`.
 
 // The cell-grid half of this widget, split out of one file because the
 // terminal rasteriser is the largest single painter here: `cell_layout`

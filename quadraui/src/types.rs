@@ -251,9 +251,17 @@ impl StyledText {
 ///   [`Icon::codicon`] resolves one in Rust. Lets a Python/JS app pass a
 ///   codicon icon in a descriptor dict without hand-encoding a PUA
 ///   codepoint.
+///
+/// A third source, [`Self::from_image`], carries a [`crate::ImageSource`]
+/// instead of either of the above, for an icon the bundled codicon font
+/// has no coverage for. It has no dedicated wire shape yet — a Rust
+/// caller builds it directly — so the two wire shapes above are
+/// unaffected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Icon {
-    /// Nerd Font / icon-font glyph string.
+    /// Nerd Font / icon-font glyph string. Equal to [`Self::fallback`]
+    /// for an [`Self::from_image`]-built icon — see that constructor's
+    /// doc for why.
     pub glyph: String,
     /// ASCII or basic-Unicode fallback used when `glyph` cannot render.
     pub fallback: String,
@@ -272,6 +280,26 @@ pub struct Icon {
     /// `item_fg` on TUI, so `color` has no effect there either.
     #[serde(default)]
     pub color: Option<Color>,
+    /// Decoded-image source backing this icon instead of a font glyph —
+    /// set only by [`Self::from_image`]; `None` for every other
+    /// constructor. A painter that honours this field (today:
+    /// [`crate::primitives::button::native_surface_paint::paint`], a
+    /// [`crate::primitives::button::ButtonSpec`]-backed
+    /// [`crate::Button`]/[`crate::primitives::toolbar::ToolbarButton::Action`])
+    /// draws through [`crate::PaintSurface::surface_draw_image`] at the
+    /// icon's resolved rect instead of painting [`Self::glyph`] as text.
+    /// A painter that doesn't (every other `Icon` consumer today) keeps
+    /// painting [`Self::glyph`]/[`Self::fallback`] as text — harmless,
+    /// since [`Self::from_image`] sets `glyph == fallback`.
+    ///
+    /// `skip_serializing_if`: the manual [`Deserialize`] impl below has
+    /// no wire shape that reads this field back (see [`Self::from_image`]'s
+    /// doc), so a `None` icon — every existing one — round-trips through
+    /// the exact two-field/three-field JSON shape it always has; only an
+    /// image-backed icon's serialized form carries a key its own
+    /// `Deserialize` can't consume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<crate::ImageSource>,
 }
 
 impl Icon {
@@ -280,6 +308,7 @@ impl Icon {
             glyph: glyph.into(),
             fallback: fallback.into(),
             color: None,
+            image: None,
         }
     }
 
@@ -288,6 +317,34 @@ impl Icon {
     pub fn with_color(mut self, color: Color) -> Self {
         self.color = Some(color);
         self
+    }
+
+    /// Build an [`Icon`] backed by a decoded image
+    /// ([`crate::ImageSource::Bytes`] / [`crate::ImageSource::Path`])
+    /// instead of a font glyph — for an icon outside the bundled codicon
+    /// font's coverage (see `codicon_names`'s module doc for the audited
+    /// gaps: underline, a dedicated paste icon, cell-border presets,
+    /// most number-format glyphs, and more that a host's own SVG/PNG/
+    /// JPEG set can cover instead).
+    ///
+    /// `glyph` is set equal to `fallback` rather than left empty: every
+    /// `Icon` consumer that hasn't been taught to check [`Self::image`]
+    /// (every one except
+    /// [`crate::primitives::button::native_surface_paint::paint`] today)
+    /// keeps measuring/painting [`Self::glyph`] as plain text, so an
+    /// un-updated call site degrades to `fallback` text instead of
+    /// rendering nothing. Pick a short `fallback` (one or two
+    /// characters) for the best result there, the same convention any
+    /// other `Icon`'s `fallback` already follows.
+    #[must_use]
+    pub fn from_image(source: crate::ImageSource, fallback: impl Into<String>) -> Self {
+        let fallback = fallback.into();
+        Self {
+            glyph: fallback.clone(),
+            fallback,
+            color: None,
+            image: Some(source),
+        }
     }
 
     /// Build an [`Icon`] from one of the bundled codicon set's names
@@ -335,6 +392,7 @@ impl Icon {
             glyph: glyph.to_string(),
             fallback: fallback.into(),
             color: None,
+            image: None,
         })
     }
 
@@ -397,6 +455,7 @@ impl<'de> Deserialize<'de> for Icon {
                 glyph,
                 fallback,
                 color,
+                image: None,
             }),
             IconWire::Codicon {
                 codicon,
@@ -412,6 +471,7 @@ impl<'de> Deserialize<'de> for Icon {
                     glyph: glyph.to_string(),
                     fallback,
                     color,
+                    image: None,
                 })
             }
         }
@@ -1537,5 +1597,46 @@ mod tests {
         assert!(!json.contains("\"codicon\""));
         let round_tripped: Icon = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, icon);
+    }
+
+    /// [`Icon::from_image`] sets `glyph == fallback` — see that
+    /// constructor's doc — so an un-updated painter that still reads
+    /// [`Icon::resolve`]/[`Icon::glyph`] as plain text degrades to the
+    /// fallback text rather than painting an empty glyph.
+    #[test]
+    fn from_image_sets_glyph_equal_to_fallback() {
+        let source = crate::ImageSource::Path("/tmp/bold.svg".into());
+        let icon = Icon::from_image(source.clone(), "B");
+        assert_eq!(icon.glyph, "B");
+        assert_eq!(icon.fallback, "B");
+        assert_eq!(icon.image, Some(source));
+        assert_eq!(icon.resolve(true), "B");
+        assert_eq!(icon.resolve(false), "B");
+    }
+
+    /// A `None` `image` (every icon built before this field existed)
+    /// still serializes to the exact pre-existing two-field shape — the
+    /// `skip_serializing_if` on `Icon::image` keeps a plain glyph icon's
+    /// wire form byte-for-byte unchanged.
+    #[test]
+    fn glyph_icon_wire_form_is_unchanged_by_the_image_field() {
+        let icon = Icon::new("\u{eb4b}", "S");
+        let json = serde_json::to_string(&icon).unwrap();
+        assert!(!json.contains("\"image\""), "got {json}");
+    }
+
+    /// [`Icon::image`] has no wire shape yet (see [`Icon::from_image`]'s
+    /// doc): serializing an image-backed icon and deserializing it back
+    /// drops the image, since `IconWire` has no variant that reads it —
+    /// a known, documented gap rather than a silent data-loss surprise.
+    #[test]
+    fn from_image_icon_does_not_round_trip_through_wire_json_yet() {
+        let source = crate::ImageSource::Path("/tmp/bold.svg".into());
+        let icon = Icon::from_image(source, "B");
+        let json = serde_json::to_string(&icon).unwrap();
+        assert!(json.contains("\"image\""));
+        let round_tripped: Icon = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped.image, None);
+        assert_eq!(round_tripped.glyph, "B");
     }
 }

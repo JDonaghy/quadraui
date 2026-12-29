@@ -808,6 +808,7 @@ pub(crate) mod row_content_paint {
                 glyph: "\u{f15b}".to_string(),
                 fallback: "F".to_string(),
                 color: None,
+                image: None,
             };
             let mut drawn: Option<(Rect, String, Color)> = None;
             let cursor_x = paint_row_icon(
@@ -835,6 +836,7 @@ pub(crate) mod row_content_paint {
                 glyph: "\u{f15b}".to_string(),
                 fallback: "F".to_string(),
                 color: Some(Color::rgb(200, 0, 0)),
+                image: None,
             };
             let mut drawn_fg = None;
             paint_row_icon(
@@ -857,6 +859,7 @@ pub(crate) mod row_content_paint {
                 glyph: "XY".to_string(),
                 fallback: "F".to_string(),
                 color: None,
+                image: None,
             };
             let mut drawn_glyph = String::new();
             paint_row_icon(
