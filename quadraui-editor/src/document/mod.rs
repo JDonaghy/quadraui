@@ -367,6 +367,42 @@ impl Document {
         self.group_depth.remove(&owner);
     }
 
+    /// Commits whatever undo group is currently open — whichever owner it
+    /// belongs to, not just [`Self::current_owner`]'s — as its own step,
+    /// and resets [`Self::current_owner`] back to `None`. A no-op with
+    /// nothing open.
+    ///
+    /// A host driving a bare `Document` directly, with no
+    /// `crate::view::Editor`/`View` of its own (an ex-style
+    /// find-and-replace routine, say, sharing the document with an
+    /// `Editor` elsewhere in the app), calls this once before its own
+    /// [`Self::begin_undo_group`]/[`Self::apply`] call. Without it, that
+    /// call would reuse whatever group [`Self::current_owner`] was last
+    /// left pointing at by `crate::view::Editor` driving the same
+    /// document — a vim Insert session, or a VS Code typing burst not yet
+    /// closed by `crate::view::Editor::close_undo_burst` — landing the
+    /// host's own edit inside a step whose "before" snapshot predates it,
+    /// so undoing that step afterwards would discard more than the host
+    /// ever wrote.
+    ///
+    /// This only closes the group as [`Self::group_start`]/
+    /// [`Self::group_depth`] see it; it has no way to tell a keymap still
+    /// mid-burst that its own burst just ended (that needs the keymap
+    /// itself — [`crate::keymap::Keymap::close_undo_burst`], reachable
+    /// only through `crate::view::Editor::close_undo_burst`, which takes a
+    /// full `EditorHost`). The next key that keymap handles may find the
+    /// document's group already closed and start its own single-edit step
+    /// instead of resuming the burst — exactly as if the user had paused
+    /// typing — and resyncs cleanly the next time that keymap reports its
+    /// own burst boundary.
+    pub fn close_pending_undo_group(&mut self) {
+        if let Some((owner, _)) = self.group_start {
+            self.group_depth.remove(&owner);
+        }
+        self.commit_group();
+        self.current_owner = None;
+    }
+
     /// Sets the selections the next undo snapshot records — see
     /// [`Self::cursor_state`].
     pub(crate) fn set_cursor_state(&mut self, state: Option<CursorState>) {
@@ -1477,6 +1513,84 @@ mod tests {
         doc.set_edit_owner(Some(1));
         doc.end_undo_group();
         assert!(!doc.can_undo());
+    }
+
+    /// A host driving the same owner id a `crate::view::Editor` just left
+    /// an explicit group open for (`Self::current_owner` never moved away
+    /// from it, since [`Document::set_edit_owner`] is `pub(crate)`-only)
+    /// must not have its own [`Document::begin_undo_group`]/`apply`/
+    /// `end_undo_group` call silently fold into that still-open group —
+    /// without [`Document::close_pending_undo_group`], undoing once the
+    /// burst eventually closes discards the host's edit *and* everything
+    /// the still-open group had already accumulated, in one step. This is
+    /// the exact repro reported against a host find-and-replace: type
+    /// "foo", replace with "qux" through a path that never closes the
+    /// pending burst, then undo once — expected to restore "foo", not wipe
+    /// the buffer.
+    #[test]
+    fn a_host_begin_undo_group_without_closing_pending_first_merges_into_it() {
+        let mut doc = Document::from_text("", UndoKind::Linear);
+
+        // A keymap-driven typing burst, still open — e.g. the user hasn't
+        // paused long enough for VS Code's own burst boundary yet.
+        doc.set_edit_owner(Some(1));
+        doc.begin_undo_group();
+        doc.apply(Edit::insert(pos(0, 0), "foo")).unwrap();
+        assert_eq!(doc.text(), "foo");
+
+        // The host (no `Editor`/`View` of its own) calls `Document`
+        // directly, with `current_owner` still stuck at `Some(1)` from
+        // the burst above: its own nested begin/end only narrows the
+        // burst's depth back to where it was, rather than closing it.
+        doc.begin_undo_group();
+        doc.apply(Edit::insert(pos(0, 3), "qux")).unwrap();
+        doc.end_undo_group();
+        assert_eq!(doc.text(), "fooqux");
+
+        // The burst's own eventual close (e.g. `Ctrl+Z` itself ending the
+        // burst right before undoing, through `crate::view::Editor::
+        // close_undo_burst`) now commits "foo"+"qux" as one merged step,
+        // since the host's edit never split it.
+        doc.end_undo_group();
+
+        // Reproduces the reported corruption: one `undo()` wipes the
+        // whole buffer instead of only reverting the host's own "qux".
+        assert!(doc.undo());
+        assert_eq!(
+            doc.text(),
+            "",
+            "demonstrates the bug: the host's edit merged into the \
+             still-open burst, so undoing it discards \"foo\" too"
+        );
+    }
+
+    /// [`Document::close_pending_undo_group`] called first fixes the
+    /// scenario above: the host's edit becomes its own step, and the
+    /// burst it interrupted is preserved as a separate, earlier step.
+    #[test]
+    fn close_pending_undo_group_lets_a_host_edit_stay_its_own_step() {
+        let mut doc = Document::from_text("", UndoKind::Linear);
+
+        doc.set_edit_owner(Some(1));
+        doc.begin_undo_group();
+        doc.apply(Edit::insert(pos(0, 0), "foo")).unwrap();
+        assert_eq!(doc.text(), "foo");
+
+        doc.close_pending_undo_group();
+        doc.begin_undo_group();
+        doc.apply(Edit::insert(pos(0, 3), "qux")).unwrap();
+        doc.end_undo_group();
+        assert_eq!(doc.text(), "fooqux");
+
+        assert!(doc.undo());
+        assert_eq!(
+            doc.text(),
+            "foo",
+            "the host's own \"qux\" must undo on its own, leaving the \
+             interrupted burst's \"foo\" untouched"
+        );
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "", "the burst undoes as its own step too");
     }
 
     /// Load/save fidelity: line endings, final newline and encoding survive
