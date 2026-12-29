@@ -26,8 +26,10 @@ pub struct ShellConfig {
     /// shell runner; on TUI, which has no native window, it is instead
     /// painted into the title-bar band by default — see
     /// [`crate::compose::app_shell::ShellView::title`] for the full
-    /// behaviour — whenever [`Self::has_title_bar`] is set and the app's
-    /// own [`ShellApp::render_content`] leaves that band unpainted.
+    /// behaviour — whenever [`Self::has_title_bar`] is set, unless the
+    /// app opts out by reporting [`ShellApp::paints_title_bar`] `true`
+    /// because its own [`ShellApp::render_content`] paints the band
+    /// itself.
     pub title: String,
     pub default_sidebar_width: f32,
     pub min_sidebar_width: f32,
@@ -853,6 +855,22 @@ pub trait ShellApp {
     /// [`crate::compose::app_shell::ShellView::with_bottom_bands`] /
     /// [`ShellConfig::bottom_bands`] are unaffected.
     fn render_bottom_band(&self, _backend: &mut dyn Backend, _id: &WidgetId, _bounds: Rect) {}
+
+    /// Whether [`Self::render_content`] paints its own content into
+    /// [`ShellLayout::title_bar_bounds`] (or
+    /// [`ShellLayout::title_bar_content_bounds`]) this frame. When `true`,
+    /// [`ShellAdapter`](crate::shell_adapter::ShellAdapter) skips its own
+    /// default [`ShellConfig::title`] paint for the frame instead of
+    /// relying on the app's content to happen to cover every cell the
+    /// default text occupies — a partial-width or right-aligned title-bar
+    /// view (a narrow `Text`, a trailing-only button row) would otherwise
+    /// still show the configured title bleeding through underneath it.
+    ///
+    /// Default: `false` — apps that never paint their own title-bar
+    /// content keep getting the default title paint unchanged.
+    fn paints_title_bar(&self) -> bool {
+        false
+    }
 
     /// Handle events the shell didn't consume. The [`ShellContext`]
     /// provides the active panel ID and layout bounds so the consumer

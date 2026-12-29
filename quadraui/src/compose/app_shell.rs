@@ -399,9 +399,13 @@ pub struct ShellView {
     /// with no native window (TUI) this is the only place the title can
     /// show, so [`ShellAdapter`](crate::shell_adapter)'s default render
     /// paints it into the title-bar band when [`Self::has_title_bar`] is
-    /// set and the app's own [`ShellApp::render_content`](crate::shell::ShellApp::render_content)
-    /// leaves that band otherwise unpainted. Empty by default; set via
-    /// [`Self::with_title`].
+    /// set, unless the app reports
+    /// [`ShellApp::paints_title_bar`](crate::shell::ShellApp::paints_title_bar)
+    /// `true` for the frame — an app painting its own title-bar content
+    /// through [`ShellApp::render_content`](crate::shell::ShellApp::render_content)
+    /// opts out that way instead of relying on its paint happening to
+    /// cover every cell the default text occupies. Empty by default; set
+    /// via [`Self::with_title`].
     pub title: String,
     /// Title bar height in line-height multiples.
     pub title_bar_height_lh: f32,

@@ -124,6 +124,19 @@ test("the config title paints into the title bar when no titleBarView is given",
   assert.ok(lines[0].includes(SHELL_CONFIG.title), "title bar is the top row");
 });
 
+test("a narrow titleBarView owns the whole band, and the config title does not bleed through", () => {
+  const app = new ShellApp(100, 30, {
+    view: () => Text("main content"),
+    shell: {
+      config: FULL_CONFIG,
+      titleBarView: () => Text("ab"),
+    },
+  });
+  const h = harness(app);
+  h.assertText("ab", "main content");
+  h.assertNotText(SHELL_CONFIG.title);
+});
+
 test("shell control shows, hides and toggles the sidebar and bottom panel", () => {
   const app = new ShellApp(100, 30, { view: () => Text("main content"), shell: { config: SHELL_CONFIG } });
   const h = harness(app);
