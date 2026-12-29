@@ -48,6 +48,13 @@ pub struct ShellConfig {
     pub activity_bar_width_px: Option<f32>,
     pub position: ShellPosition,
     pub has_title_bar: bool,
+    /// Title bar height, in line-height multiples. `1.5` by default — a
+    /// pixel-backend value matching VS Code's title bar, which sits
+    /// between one and two text rows tall. **On a cell grid (TUI)** the
+    /// resolved height floors to whole rows instead of rounding, so the
+    /// `1.5` default lands on one row rather than snapping up to two; set
+    /// this to `2.0` or higher for a title bar that reserves more than one
+    /// TUI row. Set via [`Self::with_title_bar`].
     pub title_bar_height_lh: f32,
     /// Fixed-pixel floor under `title_bar_height_lh * line_height`, on pixel
     /// backends. `Some(35.0)` by default, matching VS Code's tab/title bar.

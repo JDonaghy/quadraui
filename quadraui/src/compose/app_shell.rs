@@ -2490,6 +2490,34 @@ mod tests {
         assert_eq!(h, 30.0);
     }
 
+    /// On a cell grid the same 1.5-line-height default floors to one row
+    /// instead of rounding up to two, and the main content column starts
+    /// right under it — the row directly below a one-row `MenuBar` stays
+    /// usable instead of being left blank.
+    #[test]
+    fn title_bar_default_height_is_one_row_on_a_cell_grid() {
+        let mut s = shell();
+        s.has_title_bar = true; // default title_bar_height_lh (1.5), no with_title_bar call
+        let l = s.shell_layout(area(), 1.0);
+        let tb = l.title_bar_bounds.unwrap();
+        assert_eq!(tb.height, 1.0);
+        assert_eq!(l.main_content_bounds.y, 1.0);
+    }
+
+    /// A pixel backend is unaffected by the cell-grid floor: the same
+    /// 1.5-line-height default still resolves to the exact multiple.
+    #[test]
+    fn title_bar_default_height_is_unchanged_on_a_pixel_backend() {
+        let mut s = shell();
+        s.has_title_bar = true;
+        let h = s
+            .shell_layout(area(), 20.0)
+            .title_bar_bounds
+            .unwrap()
+            .height;
+        assert_eq!(h, 30.0);
+    }
+
     /// `with_title_bar_min_px` is a floor, not an override: when the
     /// line-height-derived height already clears it, the multiple still
     /// wins — unlike `with_activity_bar_width_px`, which always wins.
@@ -4020,8 +4048,9 @@ mod tests {
             .title_bar_bounds
             .expect("row now reserved");
         // Falls back to the default height (1.5 line-heights) since
-        // `with_title_bar` was never called: (1.5 * lh=1.0).round() == 2.0.
-        assert_eq!(tb.height, 2.0);
+        // `with_title_bar` was never called. On a cell grid the height
+        // floors to whole rows: (1.5 * lh=1.0).floor() == 1.0.
+        assert_eq!(tb.height, 1.0);
 
         s.set_title_bar_visible(false);
         assert!(!s.title_bar_visible());
@@ -4046,12 +4075,12 @@ mod tests {
         assert_eq!(l.main_content_bounds.y, area().y);
 
         // Toggle back on: restores the height configured via
-        // `with_title_bar` (2.0, from 1.5 lh) — hiding does not forget it
-        // and fall back to some other default.
+        // `with_title_bar` (1.0 row, floored from 1.5 lh) — hiding does
+        // not forget it and fall back to some other default.
         s.set_title_bar_visible(true);
         let l = s.shell_layout(area(), 1.0);
         let tb = l.title_bar_bounds.unwrap();
-        assert_eq!(tb.height, 2.0);
+        assert_eq!(tb.height, 1.0);
         assert_eq!(l.activity_bar_bounds.y, tb.y + tb.height);
     }
 
