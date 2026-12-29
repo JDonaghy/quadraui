@@ -755,9 +755,18 @@ pub struct VimEngine {
     pub(crate) u_snapshot: Option<String>,
     /// The column `U` lands the cursor on in [`Self::u_line`], captured
     /// only when [`Self::u_line`] starts tracking a new line (the cursor's
-    /// column then, or `0` if the cursor wasn't on that line) — never
-    /// updated by `U`'s own edit, same as Vim's own `b_u_line_colnr`.
+    /// column then, or `0` if the cursor wasn't on that line). Swapped with
+    /// the cursor's own column by every `U` that lands on [`Self::u_line`],
+    /// same as Vim's own `u_undoline` swapping `b_u_line_colnr` with
+    /// `cursor.col`, so each `U` restores the column the *other* state was
+    /// last left at.
     pub(crate) u_col: usize,
+    /// Set by [`Self::undo_line`] for the `U` keystroke that just ran, and
+    /// consumed by [`Self::dispatch_key`] to keep that `U` out of
+    /// [`Self::last_change`] — Vim's own `nv_Undo` → `u_undoline()` never
+    /// calls `prep_redo`, so `.` after `U` repeats the change made
+    /// *before* `U`, not `U` itself.
+    pub(crate) u_toggle_ran: bool,
 }
 
 /// [`VimEngine::replay_undo`]'s bookkeeping for the replay in progress.
@@ -992,6 +1001,7 @@ impl VimEngine {
             u_line: None,
             u_snapshot: None,
             u_col: 0,
+            u_toggle_ran: false,
         }
     }
 
@@ -1061,6 +1071,7 @@ impl VimEngine {
             u_line: None,
             u_snapshot: None,
             u_col: 0,
+            u_toggle_ran: false,
         }
     }
 
@@ -1638,8 +1649,18 @@ impl VimEngine {
         // (`crate::repeat::record_keystroke`'s own doc comment) — after
         // everything above, so a keystroke that opens or closes an Insert
         // session is recorded with the mark/block-insert bookkeeping that
-        // belongs to it already applied.
-        repeat::record_keystroke(self, &dot_key, mods, dot_was_neutral, !applied.is_empty());
+        // belongs to it already applied. `U`'s own edit is excluded
+        // (`Self::u_toggle_ran`, consumed here): Vim's `u_undoline` never
+        // calls `prep_redo`, so `.` after `U` repeats the change from
+        // before `U`, not `U` itself.
+        let u_toggle_ran = std::mem::take(&mut self.u_toggle_ran);
+        repeat::record_keystroke(
+            self,
+            &dot_key,
+            mods,
+            dot_was_neutral,
+            !applied.is_empty() && !u_toggle_ran,
+        );
         if was_recording {
             macros::record_keystroke(self, &dot_key, mods);
         }
@@ -1705,6 +1726,10 @@ impl VimEngine {
     /// A bell (`Self::command_failed`) when nothing is tracked yet, or
     /// the tracked line no longer exists.
     fn undo_line<B: TextBuffer>(&mut self, buf: &mut B) -> Vec<Effect> {
+        // This `U` keystroke is never a dot-repeat candidate — consumed by
+        // `Self::dispatch_key` right before it records this key, same as
+        // Vim's own `u_undoline` never calling `prep_redo`.
+        self.u_toggle_ran = true;
         let (Some(line), Some(before)) = (self.u_line, self.u_snapshot.clone()) else {
             self.command_failed = true;
             return Vec::new();
@@ -1713,6 +1738,12 @@ impl VimEngine {
             self.command_failed = true;
             return Vec::new();
         };
+        // Vim's own `u_undoline` swaps `b_u_line_colnr` with the cursor's
+        // current column (only when the cursor is actually on the tracked
+        // line) before landing on the old value — captured here, before
+        // this edit, since the delete+insert below can move the cursor.
+        let cursor_before = self.primary_pos();
+        let landing_col = self.u_col;
         let mut effects = vec![Effect::UndoGroupBegin];
         let len = buf.line_len(line);
         let swapped = buf
@@ -1724,8 +1755,11 @@ impl VimEngine {
             && buf.apply(Edit::insert(Pos::new(line, 0), before)).is_ok();
         if swapped {
             self.u_snapshot = Some(current);
+            if cursor_before.line == line {
+                self.u_col = cursor_before.col;
+            }
             self.curswant = None;
-            let landing = operator::clamp_cursor_col(buf, Pos::new(line, self.u_col));
+            let landing = operator::clamp_cursor_col(buf, Pos::new(line, landing_col));
             self.set_primary_cursor(landing);
         } else {
             self.command_failed = true;
@@ -4753,6 +4787,47 @@ four five",
 
         engine.handle_key(&mut buf, &ctx, Key::Char('U'));
         assert_eq!(buf.text(), "def");
+    }
+
+    #[test]
+    fn capital_u_is_never_the_dot_repeat_candidate() {
+        // `:h U`: Vim's `u_undoline` never calls `prep_redo`, so `.` after
+        // `U` repeats the change made *before* `U`, not `U` itself.
+        let mut buf = VecBuffer::from_text("abcdef");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('x'));
+        assert_eq!(buf.text(), "bcdef");
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('U'));
+        assert_eq!(buf.text(), "abcdef");
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('.'));
+        assert_eq!(buf.text(), "bcdef");
+    }
+
+    #[test]
+    fn capital_u_swaps_its_landing_column_on_every_toggle() {
+        // `:h U`: Vim's `u_undoline` swaps `b_u_line_colnr` with the
+        // cursor's own column on every `U`, so the second `U` lands back
+        // where the first one's cursor sat, not where tracking started.
+        let mut buf = VecBuffer::from_text("abcdef");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        engine.move_to(Pos::new(0, 5));
+        engine.handle_key(&mut buf, &ctx, Key::Char('x'));
+        assert_eq!(buf.text(), "abcde");
+        engine.move_to(Pos::new(0, 0));
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('U'));
+        assert_eq!(buf.text(), "abcdef");
+        assert_eq!(engine.primary_pos(), Pos::new(0, 5));
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('U'));
+        assert_eq!(buf.text(), "abcde");
+        assert_eq!(engine.primary_pos(), Pos::new(0, 0));
     }
 
     #[test]
