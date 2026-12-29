@@ -69,6 +69,14 @@ pub struct Editor {
     /// a second copy of its own that drifts the moment either one
     /// changes alone.
     last_search: Option<(String, bool)>,
+    /// The pattern and direction [`Self::sync_search_state`] last read
+    /// off each view's own keymap, keyed by view — compared against on
+    /// the next call so a different view's search updating
+    /// [`Self::last_search`] doesn't itself look like *this* view's
+    /// keymap just changed its own pattern (it didn't: only the session
+    /// copy moved). Absent for a view whose keymap has never reported a
+    /// pattern of its own.
+    view_search_sync: HashMap<ViewId, (String, bool)>,
     /// A chord of [`ExState::mappings`]-candidate keys buffered across
     /// [`Self::dispatch_key`] calls, per view, while
     /// [`Resolution::Pending`] keeps it open (a multi-key lhs like
@@ -281,6 +289,7 @@ impl Editor {
         if let Some(doc) = self.documents.get_mut(&v.document) {
             doc.forget_owner(view.0);
         }
+        self.view_search_sync.remove(&view);
         true
     }
 
@@ -957,12 +966,20 @@ impl Editor {
     }
 
     /// Copies `view`'s keymap's own last search pattern (if any, and
-    /// changed) into [`Self::last_search`] and
+    /// changed *for this view*) into [`Self::last_search`] and
     /// [`crate::ex::ExState::last_pattern`] — see [`Self::last_search`]
     /// field's own doc. Called after every key [`Self::drive_view_keymap`]
-    /// runs and after [`Self::submit_search`]; a no-op for a keymap
-    /// with no search grammar of its own (`VsCodeKeymap`'s default), or
-    /// whose pattern hasn't changed since the last call.
+    /// runs and after [`Self::submit_search`]; a no-op for a keymap with
+    /// no search grammar of its own (`VsCodeKeymap`'s default).
+    ///
+    /// Compares against [`Self::view_search_sync`]'s own record for
+    /// `view`, not against [`Self::last_search`] directly: a different
+    /// view's search can move the session-wide copy between two calls
+    /// for *this* view without `view`'s own keymap pattern having
+    /// changed at all, and syncing on that difference would stomp the
+    /// other view's more recent search back to this one's stale pattern
+    /// on the very next keystroke here, even a motion with no search
+    /// grammar of its own.
     fn sync_search_state(&mut self, view: ViewId) {
         let Some(v) = self.views.get(&view) else {
             return;
@@ -972,13 +989,15 @@ impl Editor {
         };
         let forward = v.keymap.last_search_forward();
         if self
-            .last_search
-            .as_ref()
+            .view_search_sync
+            .get(&view)
             .is_some_and(|(p, f)| p == pattern && *f == forward)
         {
             return;
         }
         let pattern = pattern.to_string();
+        self.view_search_sync
+            .insert(view, (pattern.clone(), forward));
         self.ex_state.last_pattern = Some(pattern.clone());
         self.last_search = Some((pattern, forward));
     }
@@ -2558,6 +2577,50 @@ mod tests {
         // both occurrences.
         editor.run_command_line(&mut host, view, "%s//Q/g");
         assert_eq!(editor.document(doc).unwrap().text(), "foo\nQ\nbaz\nQ");
+    }
+
+    /// Two views on their own documents, each driven by its own
+    /// [`VimKeymap`], share one [`Editor::last_search`] — but a plain
+    /// motion key in the view that *isn't* the one that just searched
+    /// must not stomp the other view's more recent pattern back to this
+    /// view's own stale one. View A runs `/foo`, then view B (whose own
+    /// last search is still `bar` from before) presses a bare `j`; after
+    /// that, view A's `:s//` must still reuse `foo`, not `bar`.
+    #[test]
+    fn a_plain_key_in_one_view_does_not_revert_another_views_shared_search() {
+        let mut editor = Editor::new();
+        let doc_a = editor.open_document("foo\nfoo", UndoKind::Linear);
+        let doc_b = editor.open_document("bar\nbar", UndoKind::Linear);
+        let view_a = editor.new_view(doc_a, Box::new(VimKeymap::new(VimHostContext::default())));
+        let view_b = editor.new_view(doc_b, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        // View B searches for "bar" first, so its own keymap's internal
+        // last-search pattern is "bar".
+        editor.submit_search(&mut host, view_b, "bar", true);
+        assert_eq!(editor.last_search(), Some(("bar", true)));
+
+        // View A then searches for "foo" — the session-wide copy moves
+        // to "foo", but view B's own keymap still privately remembers
+        // "bar"; nothing has told it otherwise.
+        editor.submit_search(&mut host, view_a, "foo", true);
+        assert_eq!(editor.last_search(), Some(("foo", true)));
+
+        // A plain motion in view B — no search grammar of its own —
+        // must not look like view B just re-searched "bar" and revert
+        // the session-wide copy back to it.
+        editor.handle_key(&mut host, view_b, Key::Char('j'), Modifiers::default());
+        assert_eq!(
+            editor.last_search(),
+            Some(("foo", true)),
+            "a plain key in view B must not revert the session's shared \
+             search state back to view B's own stale pattern"
+        );
+
+        // So an empty `:s//` run in view A still reuses "foo" — not
+        // "bar", which doesn't even appear in `doc_a` to replace.
+        editor.run_command_line(&mut host, view_a, "s//Q/g");
+        assert_eq!(editor.document(doc_a).unwrap().text(), "foo\nQ");
     }
 
     /// `:set sw=2 et` copies onto the active keymap through
