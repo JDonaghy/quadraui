@@ -2082,7 +2082,13 @@ impl crate::primitive::Primitive for TextDisplay {
         ctx: &crate::primitive::LayoutCtx,
         avail: crate::primitive::Size,
     ) -> crate::NaturalSize {
-        let row_h = ctx.text_line_height(self.font_role()).max(1.0);
+        let line_h = ctx.text_line_height(self.font_role()).max(1.0);
+        let row_h = match ctx.units() {
+            // A cell grid has no per-row pixel height to widen — see
+            // `resolved_row_pitch`'s doc comment.
+            crate::primitive::Units::Cells => line_h,
+            _ => resolved_row_pitch(line_h, ctx.style_override(), self.has_focus).max(1.0),
+        };
         let rows = self.wrapped_row_count(ctx, avail.width) as f32
             + f32::from(u8::from(self.title.is_some()));
         let width = self.natural_cols() as f32 * ctx.char_width;
@@ -3083,6 +3089,52 @@ mod interactive_tests {
             2.0 * line_height,
             "pixel_layout should wrap this line to the same row count measure reported"
         );
+    }
+
+    /// `measure` reports the row widened to the style override's
+    /// `font_size` (`resolved_row_pitch`), the same height `layout` lays
+    /// the row out at -- a container sizing a centred display off
+    /// `measure` must give it room for the pitch it actually paints at,
+    /// not the theme's unwidened line height.
+    #[test]
+    fn measure_widens_its_row_to_a_style_override_font_size() {
+        let td = display(1, false);
+        let line_height = 16.0;
+        let char_width = 8.0;
+        let over = crate::style_override::StyleOverride::new().font_size(20.0);
+        let bare = LayoutCtx::new(line_height, char_width, false);
+        let with_override = bare.with_style_override(&over);
+        let avail = crate::primitive::Size::new(200.0, 1000.0);
+
+        let unwidened = Primitive::measure(&td, &bare, avail);
+        assert_eq!(unwidened.height, Some(line_height));
+
+        let widened = Primitive::measure(&td, &with_override, avail);
+        // 20.0 * 1.2 == 24.0, wider than the theme's 16.0 line height.
+        assert_eq!(widened.height, Some(24.0));
+
+        let layout = Primitive::layout(&td, &with_override, Rect::new(0.0, 0.0, 200.0, 1000.0));
+        assert_eq!(
+            layout.layout.visible_lines[0].bounds.height, 24.0,
+            "layout's own row pitch must agree with what measure reported"
+        );
+    }
+
+    /// On a cell grid `measure` has no pixel row pitch to widen -- a
+    /// `font_size` override changes nothing, same as before this issue's
+    /// fix touched the pixel path.
+    #[test]
+    fn measure_on_a_cell_grid_ignores_a_font_size_override() {
+        let td = display(1, false);
+        let over = crate::style_override::StyleOverride::new().font_size(20.0);
+        let bare = LayoutCtx::new(1.0, 1.0, false);
+        let with_override = bare.with_style_override(&over);
+        let avail = crate::primitive::Size::new(40.0, 40.0);
+
+        let unwidened = Primitive::measure(&td, &bare, avail);
+        let widened = Primitive::measure(&td, &with_override, avail);
+        assert_eq!(unwidened.height, Some(1.0));
+        assert_eq!(widened.height, unwidened.height);
     }
 }
 
