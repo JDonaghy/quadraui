@@ -82,7 +82,9 @@ use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
 
 use quadraui_editor::decorations::{bracket_match, indent_guides};
-use quadraui_editor::{DecorationStyle, Decorations, DiagnosticSeverity as EdDiagnosticSeverity};
+use quadraui_editor::{
+    DecorationId, DecorationStyle, Decorations, DiagnosticSeverity as EdDiagnosticSeverity,
+};
 use quadraui_editor::{Document, DocumentId, EditorHost, VimKeymap, VsCodeKeymap};
 use quadraui_editor::{Editor as Session, GitLineStatus as EdGitLineStatus, Keymap};
 use quadraui_editor::{UndoKind, View as SessionView, ViewId};
@@ -978,6 +980,33 @@ impl EditorWidget {
     /// [`Self::update`] makes from then on — nothing further to call.
     pub fn decorations_mut(&mut self) -> &mut Decorations {
         &mut self.decorations
+    }
+
+    /// Sets `line`'s inline annotation (the [`Decorations::blame`] layer
+    /// every line's `annotation_runs` paints from), replacing whatever
+    /// annotation that line already had rather than stacking a second
+    /// one beside it. Returns the new entry's id.
+    pub fn set_annotation(&mut self, line: usize, text: String) -> DecorationId {
+        let blame = &mut self.decorations.blame;
+        let stale: Vec<DecorationId> = blame
+            .iter()
+            .filter(|(_, range, _)| range.start.line == line)
+            .map(|(id, _, _)| id)
+            .collect();
+        for id in stale {
+            blame.remove(id);
+        }
+        blame.insert(Range::new(Pos::new(line, 0), Pos::new(line, 0)), text)
+    }
+
+    /// The `()`/`[]`/`{}` pair the primary cursor sits on, in buffer
+    /// positions (open, close), or `None` when it isn't on one or that
+    /// one has no match — the unclipped form of the descriptor's
+    /// viewport-mapped `bracket_match_positions`.
+    pub fn bracket_match(&self) -> Option<(Pos, Pos)> {
+        let view = self.session_view()?;
+        let doc = self.doc(view.document())?;
+        bracket_match::find_match(&doc, view.selections().primary().head)
     }
 
     /// Drains every edit this widget's session has made to the document
@@ -6452,6 +6481,38 @@ mod tests {
     /// makes a doubly-indented line's `indent_guides` non-empty — see
     /// `quadraui_editor::decorations::indent_guides::for_line`'s own doc
     /// for why a single indent level draws no guide yet.
+    /// `set_annotation` on a line that already has one replaces it, and
+    /// leaves other lines' annotations alone.
+    #[test]
+    fn set_annotation_replaces_the_same_lines_entry_only() {
+        let mut ed = EditorWidget::vim("e", "one\ntwo");
+        ed.set_annotation(0, "alice".to_string());
+        ed.set_annotation(1, "carol".to_string());
+        let bob = ed.set_annotation(0, "bob".to_string());
+        let mut entries: Vec<(usize, String)> = ed
+            .decorations()
+            .blame
+            .iter()
+            .map(|(_, r, t)| (r.start.line, t.clone()))
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![(0, "bob".to_string()), (1, "carol".to_string())]
+        );
+        assert_eq!(ed.decorations().blame.get(bob).unwrap().1, "bob");
+    }
+
+    /// `bracket_match` answers in buffer positions for the pair under the
+    /// primary cursor, and `None` off any bracket.
+    #[test]
+    fn bracket_match_reports_the_buffer_pair_under_the_cursor() {
+        let mut ed = EditorWidget::vim("e", "fn f() {\n}");
+        assert_eq!(ed.bracket_match(), None, "cursor starts on `f`");
+        ed.update(EditorInput::place(0, 7, false));
+        assert_eq!(ed.bracket_match(), Some((Pos::new(0, 7), Pos::new(1, 0))));
+    }
+
     #[test]
     fn set_indent_width_drives_the_descriptors_indent_guides() {
         let mut ed = EditorWidget::vim("e", "fn main() {\n        let x = 1;\n}");

@@ -50,6 +50,33 @@ pub enum DiagnosticSeverity {
     Hint = 4,
 }
 
+impl DiagnosticSeverity {
+    /// Every severity, worst first.
+    pub const ALL: [DiagnosticSeverity; 4] = [
+        DiagnosticSeverity::Error,
+        DiagnosticSeverity::Warning,
+        DiagnosticSeverity::Information,
+        DiagnosticSeverity::Hint,
+    ];
+
+    /// `self`'s lowercase name — `"error"`, `"warning"`, `"information"`
+    /// or `"hint"` — the string form a binding puts on the wire.
+    pub fn name(self) -> &'static str {
+        match self {
+            DiagnosticSeverity::Error => "error",
+            DiagnosticSeverity::Warning => "warning",
+            DiagnosticSeverity::Information => "information",
+            DiagnosticSeverity::Hint => "hint",
+        }
+    }
+
+    /// The severity [`Self::name`] returns `name` for, or `None` when
+    /// `name` is none of the four.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.name() == name)
+    }
+}
+
 /// Per-line git diff status, this crate's own copy of the same shape as
 /// `quadraui::GitLineStatus`, for the same reason as [`DiagnosticSeverity`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -291,6 +318,18 @@ mod tests {
         let rebuilt = DecorationId::from_raw(raw);
         assert_eq!(rebuilt, id);
         assert_eq!(layer.get(rebuilt).unwrap().1, "payload");
+    }
+
+    #[test]
+    fn diagnostic_severity_names_round_trip_and_reject_unknowns() {
+        for severity in DiagnosticSeverity::ALL {
+            assert_eq!(
+                DiagnosticSeverity::from_name(severity.name()),
+                Some(severity)
+            );
+        }
+        assert_eq!(DiagnosticSeverity::from_name("Error"), None);
+        assert_eq!(DiagnosticSeverity::from_name("catastrophic"), None);
     }
 
     #[test]

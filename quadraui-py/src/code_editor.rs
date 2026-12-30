@@ -240,7 +240,11 @@ impl CodeEditorHandle {
         message: String,
     ) -> PyResult<u64> {
         self.inner
-            .set_diagnostic(start_line, start_col, end_line, end_col, severity, message)
+            .set_diagnostic(
+                ((start_line, start_col), (end_line, end_col)),
+                severity,
+                message,
+            )
             .map_err(code_editor_error)
     }
 

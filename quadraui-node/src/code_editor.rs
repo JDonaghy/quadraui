@@ -280,10 +280,10 @@ impl CodeEditorHandle {
         let id = self
             .inner
             .set_diagnostic(
-                start_line as usize,
-                start_col as usize,
-                end_line as usize,
-                end_col as usize,
+                (
+                    (start_line as usize, start_col as usize),
+                    (end_line as usize, end_col as usize),
+                ),
                 &severity,
                 message,
             )
@@ -305,26 +305,10 @@ impl CodeEditorHandle {
     }
 
     /// Every diagnostic currently anchored to the document, in no
-    /// particular order. `id` goes through the same `u64 as i64` cast
-    /// `setDiagnostic` documents — napi-rs maps `i64` to/from a JS
-    /// `number`.
+    /// particular order; every `id` is a plain JS `number`.
     #[napi]
     pub fn diagnostics(&self) -> serde_json::Value {
-        let diags: Vec<serde_json::Value> = self
-            .inner
-            .diagnostics()
-            .into_iter()
-            .map(|d| {
-                json!({
-                    "id": d.id as i64,
-                    "start": d.start,
-                    "end": d.end,
-                    "severity": d.severity,
-                    "message": d.message,
-                })
-            })
-            .collect();
-        serde_json::to_value(diags).unwrap_or(serde_json::Value::Null)
+        self.inner.diagnostics()
     }
 
     /// Sets `line`'s inline annotation (virtual text shown after its
@@ -352,24 +336,10 @@ impl CodeEditorHandle {
     }
 
     /// Every annotation currently anchored to the document, in no
-    /// particular order. `id` goes through the same `u64 as i64` cast
-    /// `setAnnotation` documents — napi-rs maps `i64` to/from a JS
-    /// `number`.
+    /// particular order; every `id` is a plain JS `number`.
     #[napi]
     pub fn annotations(&self) -> serde_json::Value {
-        let annotations: Vec<serde_json::Value> = self
-            .inner
-            .annotations()
-            .into_iter()
-            .map(|a| {
-                json!({
-                    "id": a.id as i64,
-                    "line": a.line,
-                    "text": a.text,
-                })
-            })
-            .collect();
-        serde_json::to_value(annotations).unwrap_or(serde_json::Value::Null)
+        self.inner.annotations()
     }
 
     /// `{open: {line, col}, close: {line, col}}` for the `()`/`[]`/`{}`
