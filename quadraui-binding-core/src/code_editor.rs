@@ -31,7 +31,7 @@ use quadraui::app::quadraui_editor::{
     view::FoldRegion, DecorationId, Diagnostic, DiagnosticSeverity, DocumentId, Keymap, UndoKind,
     View, VimKeymap, VsCodeKeymap,
 };
-use quadraui::app::{EditorInput, EditorWidget};
+use quadraui::app::{EditorInput, EditorWidget, PromptKind};
 use quadraui::event::{Rect, UiEvent};
 use quadraui::types::WidgetId;
 #[cfg(feature = "syntax")]
@@ -487,6 +487,45 @@ impl CodeEditorHandle {
     /// The active keymap's name: `"vim"` or `"vscode"`.
     pub fn keymap_name(&self) -> String {
         self.widget.keymap_name().to_string()
+    }
+
+    /// Which prompt is open right now, if any — `"command"` for the built-in
+    /// `:` line, `"search_forward"`/`"search_backward"` for `/`/`?` — or
+    /// `None` when none is open. See `EditorWidget::prompt_kind`.
+    pub fn prompt_kind(&self) -> Option<&'static str> {
+        self.widget.prompt_kind().map(|kind| match kind {
+            PromptKind::Command => "command",
+            PromptKind::SearchForward => "search_forward",
+            PromptKind::SearchBackward => "search_backward",
+        })
+    }
+
+    /// The text typed into the open prompt so far, without its leading
+    /// `:`/`/`/`?` glyph — `None` when no prompt is open. See
+    /// `EditorWidget::prompt_input`.
+    pub fn prompt_input(&self) -> Option<String> {
+        self.widget.prompt_input()
+    }
+
+    /// The open prompt's own cursor, as a byte offset into
+    /// [`Self::prompt_input`] — `None` when no prompt is open. See
+    /// `EditorWidget::prompt_cursor`.
+    pub fn prompt_cursor(&self) -> Option<usize> {
+        self.widget.prompt_cursor()
+    }
+
+    /// Opens the built-in search prompt without a key to synthesize —
+    /// `forward` for `/`, `false` for `?` — for a host's own Find/Find
+    /// Previous menu item or toolbar button. See `EditorWidget::open_search`.
+    pub fn open_search(&mut self, forward: bool) {
+        self.widget.open_search(forward);
+    }
+
+    /// Closes whichever prompt is open without acting on it, the same as
+    /// the user pressing Escape while typing one — for a host's own Cancel
+    /// affordance with no key to synthesize. See `EditorWidget::cancel_prompt`.
+    pub fn cancel_prompt(&mut self) {
+        self.widget.cancel_prompt();
     }
 
     /// Swaps the active keymap, keeping selections — `"vim"` or
@@ -1551,6 +1590,76 @@ mod tests {
             serde_json::json!({
                 "open": {"line": 0, "col": 10},
                 "close": {"line": 0, "col": 11},
+            })
+        );
+    }
+
+    /// `open_search`/`cancel_prompt` open and close the built-in search
+    /// prompt with no key to synthesize, and `prompt_kind`/`prompt_input`/
+    /// `prompt_cursor` report `None` with no prompt open, then track every
+    /// character typed into it afterwards -- the structured, non-key path
+    /// a host paints its own prompt UI from.
+    #[test]
+    fn open_search_cancel_and_prompt_state_round_trip() {
+        let mut handle = CodeEditorHandle::new("one\ntwo", None, None, None, true).expect("valid");
+        assert_eq!(handle.prompt_kind(), None);
+        assert_eq!(handle.prompt_input(), None);
+        assert_eq!(handle.prompt_cursor(), None);
+
+        handle.open_search(true);
+        assert_eq!(handle.prompt_kind(), Some("search_forward"));
+        assert_eq!(handle.prompt_input(), Some(String::new()));
+        assert_eq!(handle.prompt_cursor(), Some(0));
+
+        handle.handle_event(&char_event('o'), false);
+        handle.handle_event(&char_event('n'), false);
+        assert_eq!(handle.prompt_input(), Some("on".to_string()));
+        assert_eq!(handle.prompt_cursor(), Some(2));
+
+        handle.cancel_prompt();
+        assert_eq!(handle.prompt_kind(), None, "cancel closes the prompt");
+        assert_eq!(handle.prompt_input(), None);
+        assert_eq!(handle.prompt_cursor(), None);
+    }
+
+    /// `open_search(false)` opens the backward (`?`) prompt, distinct
+    /// from the forward (`/`) one.
+    #[test]
+    fn open_search_backward_reports_the_backward_kind() {
+        let mut handle = CodeEditorHandle::new("one", None, None, None, true).expect("valid");
+        handle.open_search(false);
+        assert_eq!(handle.prompt_kind(), Some("search_backward"));
+    }
+
+    /// A search opened through `open_search`, typed into via ordinary
+    /// `CharTyped` events, then submitted with Enter, jumps the cursor to
+    /// the match and closes the prompt -- the same engine path a raw `/`
+    /// keystroke would drive, just opened without one. Only the vim
+    /// keymap's own grammar actually runs a submitted search
+    /// (`Keymap::submit_prompt`'s default, `VsCodeKeymap`'s, is a no-op);
+    /// `open_search`/`cancel_prompt`/`prompt_kind`/`prompt_input`/
+    /// `prompt_cursor` themselves track the same transient state under
+    /// either keymap, since `EditorWidget` never gates them on one.
+    #[test]
+    fn search_submitted_with_enter_jumps_the_cursor_to_the_match_and_closes_the_prompt() {
+        let mut handle = CodeEditorHandle::new("foo bar foo", None, None, None, true)
+            .expect("valid keymap, no language");
+        handle.open_search(true);
+        for c in "bar".chars() {
+            handle.handle_event(&char_event(c), false);
+        }
+        let enter = key_event(
+            Key::Named(quadraui::event::NamedKey::Enter),
+            Modifiers::default(),
+        );
+        let result = handle.handle_event(&enter, false);
+        assert!(result.consumed);
+        assert_eq!(handle.prompt_kind(), None, "submitting closes the prompt");
+        assert_eq!(
+            handle.selection(),
+            serde_json::json!({
+                "anchor": {"line": 0, "col": 4},
+                "head": {"line": 0, "col": 4},
             })
         );
     }

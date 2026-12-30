@@ -828,6 +828,81 @@ def test_document_get_bracket_match_reports_the_pair_under_the_cursor():
     }
 
 
+def test_document_open_search_cancel_and_prompt_state_round_trip():
+    """`Document.open_search`/`cancel_prompt` open and close the built-in
+    search prompt with no key to synthesize, and `get_prompt_kind`/
+    `get_prompt_input`/`get_prompt_cursor` report `None` with no prompt
+    open, then track every character `handle_key` types into it
+    afterwards."""
+    doc = Document("one\ntwo", "vim")
+    assert doc.get_prompt_kind() is None
+    assert doc.get_prompt_input() is None
+    assert doc.get_prompt_cursor() is None
+
+    doc.open_search(True)
+    assert doc.get_prompt_kind() == "search_forward"
+    assert doc.get_prompt_input() == ""
+    assert doc.get_prompt_cursor() == 0
+
+    doc.handle_key(_char("o"))
+    doc.handle_key(_char("n"))
+    assert doc.get_prompt_input() == "on"
+    assert doc.get_prompt_cursor() == 2
+
+    doc.cancel_prompt()
+    assert doc.get_prompt_kind() is None, "cancel closes the prompt"
+    assert doc.get_prompt_input() is None
+    assert doc.get_prompt_cursor() is None
+
+
+def test_document_open_search_backward_reports_the_backward_kind():
+    doc = Document("one", "vim")
+    doc.open_search(False)
+    assert doc.get_prompt_kind() == "search_backward"
+
+
+def test_document_search_submitted_with_enter_jumps_the_cursor_to_the_match():
+    """A search opened through `open_search`, typed into via ordinary
+    `handle_key` calls, then submitted with Enter, jumps the cursor to the
+    match and closes the prompt -- the same engine path a raw `/`
+    keystroke would drive, just opened without one. Only the vim keymap's
+    own grammar actually runs a submitted search; `open_search` itself
+    tracks the same transient state under either keymap."""
+    doc = Document("foo bar foo", "vim")
+    doc.open_search(True)
+    for c in "bar":
+        doc.handle_key(_char(c))
+    assert doc.handle_key(_named("Enter")) is True
+    assert doc.get_prompt_kind() is None, "submitting closes the prompt"
+    assert doc.get_selection() == {
+        "anchor": {"line": 0, "col": 4},
+        "head": {"line": 0, "col": 4},
+    }
+
+
+def test_code_editor_ctrl_f_opens_search_through_the_real_app_harness():
+    """A host wiring `Ctrl-F` to `doc.open_search(True)` in its own
+    `on_event` (as `code_editor_demo.py` does) opens the prompt with no
+    `/` key to synthesize, through the same real `App`/`on_event` path
+    every other editor input test drives."""
+    doc = Document("needle in a haystack", "vim")
+
+    def on_event(event):
+        press = event.get("KeyPressed") if isinstance(event, dict) else None
+        if press is not None and press["key"].get("Char") == "f" and press["modifiers"].get("ctrl"):
+            doc.open_search(True)
+            return True
+        return app._focused_id == "ed" and doc.handle_key(event)
+
+    app = App(40, 10, view=lambda: Column(CodeEditor(doc, id="ed", keymap="vim")), on_event=on_event)
+    _focus(app, "ed")
+    assert doc.get_prompt_kind() is None
+
+    app.push_event({"KeyPressed": {"key": {"Char": "f"}, "modifiers": {**_NO_MODS, "ctrl": True}, "repeat": False}})
+    app.step()
+    assert doc.get_prompt_kind() == "search_forward"
+
+
 def _parity_table_method_names(column: int) -> list:
     """Every lowercase-leading method name in `column` (0-indexed, after the
     leading `|`) of every data row of `docs/CODE_EDITOR_BINDING_PARITY.md`'s

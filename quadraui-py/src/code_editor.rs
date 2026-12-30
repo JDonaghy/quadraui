@@ -151,6 +151,39 @@ impl CodeEditorHandle {
         self.inner.set_keymap(keymap).map_err(code_editor_error)
     }
 
+    /// Which prompt is open right now, if any: `"command"` for the
+    /// built-in `:` line, `"search_forward"`/`"search_backward"` for
+    /// `/`/`?`, or `None` when none is open.
+    fn prompt_kind(&self) -> Option<&'static str> {
+        self.inner.prompt_kind()
+    }
+
+    /// The text typed into the open prompt so far, without its leading
+    /// `:`/`/`/`?` glyph — `None` when no prompt is open.
+    fn prompt_input(&self) -> Option<String> {
+        self.inner.prompt_input()
+    }
+
+    /// The open prompt's own cursor, as a byte offset into
+    /// [`Self::prompt_input`] — `None` when no prompt is open.
+    fn prompt_cursor(&self) -> Option<usize> {
+        self.inner.prompt_cursor()
+    }
+
+    /// Opens the built-in search prompt with no key to synthesize —
+    /// `forward=True` for `/`, `False` for `?` — for a host's own Find/
+    /// Find Previous menu item or toolbar button.
+    fn open_search(&mut self, forward: bool) {
+        self.inner.open_search(forward);
+    }
+
+    /// Closes whichever prompt is open without acting on it, the same as
+    /// the user pressing Escape while typing one — for a host's own
+    /// Cancel affordance with no key to synthesize.
+    fn cancel_prompt(&mut self) {
+        self.inner.cancel_prompt();
+    }
+
     /// Informs the session of the real rendered viewport size, in cells.
     /// Optional: scroll-to-cursor behaves reasonably without it (a
     /// 200-line floor keeps [`Self::descriptor_json`] painting a full

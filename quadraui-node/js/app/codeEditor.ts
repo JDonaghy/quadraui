@@ -188,6 +188,59 @@ export class Document {
   }
 
   /**
+   * Which prompt is open right now, if any: `"command"` for the
+   * built-in `:` line, `"search_forward"`/`"search_backward"` for
+   * `/`/`?` -- or `null` when none is open. {@link Document.openSearch}/
+   * {@link Document.cancelPrompt} themselves track this transient state
+   * under either keymap, since `EditorWidget` never gates them on one --
+   * but only the vim keymap's own grammar actually runs a submitted
+   * search or command line (see {@link Document.openSearch}'s own doc).
+   */
+  getPromptKind(): "command" | "search_forward" | "search_backward" | null {
+    return (this._handle.promptKind() as "command" | "search_forward" | "search_backward" | null) ?? null;
+  }
+
+  /**
+   * The text typed into the open prompt so far, without its leading
+   * `:`/`/`/`?` glyph -- `null` when no prompt is open.
+   */
+  getPromptInput(): string | null {
+    return this._handle.promptInput() ?? null;
+  }
+
+  /**
+   * The open prompt's own cursor, as a byte offset into
+   * {@link Document.getPromptInput}'s result -- `null` when no prompt
+   * is open.
+   */
+  getPromptCursor(): number | null {
+    return this._handle.promptCursor() ?? null;
+  }
+
+  /**
+   * Opens the built-in search prompt with no key to synthesize --
+   * `forward` true for `/`, false for `?` -- for a host's own Find/Find
+   * Previous menu item or toolbar button, instead of synthesizing the
+   * trigger key. A later {@link Document.handleKey} call feeding the
+   * typed pattern and an Enter key submits it exactly as a raw `/`/`?`
+   * keystroke would: only the active vim keymap's own search grammar
+   * runs the match jump (`vscode`'s has none, so the prompt still opens
+   * and tracks typed text, but Enter is a no-op).
+   */
+  openSearch(forward: boolean): void {
+    this._handle.openSearch(forward);
+  }
+
+  /**
+   * Closes whichever prompt is open without acting on it, the same as
+   * the user pressing Escape while typing one -- for a host's own
+   * Cancel affordance with no key to synthesize.
+   */
+  cancelPrompt(): void {
+    this._handle.cancelPrompt();
+  }
+
+  /**
    * Which undo backend this session's document uses -- `"linear"` or
    * `"tree"`, set once at construction via `undo` (see the constructor's
    * own doc).

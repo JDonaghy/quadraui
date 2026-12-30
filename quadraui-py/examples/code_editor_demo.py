@@ -24,6 +24,14 @@ glyph are visible once the fold above it opens. `doc.set_indent_width(4)`
 turns on indent guides for every indented line; `doc.set_annotation`
 leaves a blame-style inline note after `fn main`'s own header line.
 
+Ctrl-F opens the built-in `/` search prompt via `doc.open_search(True)`
+with no `/` key to synthesize -- the structured, non-key path a host's
+own Find menu item would call. While a prompt is open the status line
+shows its own glyph and typed-so-far text instead of the usual hints
+(`doc.get_prompt_kind`/`get_prompt_input`), the same way typing a raw
+`/` already would; typing a pattern and pressing Enter still runs the
+real vim search and jumps to the match, and Escape cancels it.
+
     maturin develop
     python quadraui-py/examples/code_editor_demo.py --tui      # a real terminal
     python quadraui-py/examples/code_editor_demo.py --native   # a native window
@@ -36,6 +44,8 @@ from typing import Any, Dict, List, Literal
 from quadraui.app import App, CodeEditor, Column, Document, Node, Text
 
 Keymap = Literal["vim", "vscode"]
+
+_PROMPT_GLYPHS = {"command": ":", "search_forward": "/", "search_backward": "?"}
 
 doc = Document(
     'fn main() {\n    // a comment long enough to need wrapping in a narrow window\n    println!("hi");\n}\n',
@@ -68,6 +78,20 @@ def on_selection_change(selection: Dict[str, Any]) -> None:
         status = f"selecting {anchor['line']}:{anchor['col']} -> {head['line']}:{head['col']}"
 
 
+def status_line() -> str:
+    """The prompt's own glyph and typed-so-far text while one is open
+    (`doc.get_prompt_kind`/`get_prompt_input`) -- the structured
+    introspection a host paints its own prompt UI from, mirroring the
+    raw `/` keystroke's own effect -- or the usual hints otherwise."""
+    kind = doc.get_prompt_kind()
+    if kind is not None:
+        return f" {_PROMPT_GLYPHS[kind]}{doc.get_prompt_input() or ''}"
+    return (
+        f"{status}   Alt-M: keymap={keymap}   Alt-W: wrap={doc.get_wrap()}   "
+        "Alt-F: fold   Ctrl-F: find   Ctrl-Q: quit"
+    )
+
+
 def view() -> Node:
     return Column(
         CodeEditor(
@@ -79,11 +103,7 @@ def view() -> Node:
             on_command=on_command,
             on_selection_change=on_selection_change,
         ),
-        Text(
-            f"{status}   Alt-M: keymap={keymap}   Alt-W: wrap={doc.get_wrap()}   "
-            "Alt-F: fold   Ctrl-Q: quit",
-            id="status",
-        ),
+        Text(status_line(), id="status"),
     )
 
 
@@ -101,6 +121,9 @@ def on_event(event: Any) -> bool:
         return True
     if char == "f" and press["modifiers"].get("alt"):
         doc.toggle_fold(doc.get_selection()["head"]["line"])
+        return True
+    if char == "f" and press["modifiers"].get("ctrl"):
+        doc.open_search(True)
         return True
     if char == "q" and press["modifiers"].get("ctrl"):
         app.quit()

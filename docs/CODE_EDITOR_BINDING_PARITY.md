@@ -42,3 +42,4 @@ leaves the other `—` until its own PR lands (see each repo issue's own
 | Add, remove, clear or list diagnostics anchored to the buffer | `set_diagnostic` / `remove_diagnostic` / `clear_diagnostics` / `get_diagnostics` | `setDiagnostic` / `removeDiagnostic` / `clearDiagnostics` / `getDiagnostics` |
 | Set, remove, clear or list a line's inline annotation (virtual text — `EditorLine::annotation_runs`) | `set_annotation` / `remove_annotation` / `clear_annotations` / `get_annotations` | `setAnnotation` / `removeAnnotation` / `clearAnnotations` / `getAnnotations` |
 | Read the `()`/`[]`/`{}` pair the primary cursor sits on | `get_bracket_match` | `getBracketMatch` |
+| Open/cancel the `:`/`/`/`?` prompt with no key to synthesize, and read its own kind/typed-so-far text/cursor | `open_search` / `cancel_prompt` / `get_prompt_kind` / `get_prompt_input` / `get_prompt_cursor` | `openSearch` / `cancelPrompt` / `getPromptKind` / `getPromptInput` / `getPromptCursor` |

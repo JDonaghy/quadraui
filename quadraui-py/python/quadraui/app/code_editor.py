@@ -118,6 +118,43 @@ class Document:
         """The active keymap's name: `"vim"` or `"vscode"`."""
         return self._handle.keymap_name()
 
+    def get_prompt_kind(self) -> Optional[str]:
+        """Which prompt is open right now, if any: `"command"` for the
+        built-in `:` line, `"search_forward"`/`"search_backward"` for
+        `/`/`?` -- or `None` when none is open. `open_search`/`cancel_prompt`
+        themselves track this transient state under either keymap, since
+        `EditorWidget` never gates them on one -- but only the vim
+        keymap's own grammar actually runs a submitted search or command
+        line (see `open_search`'s own doc)."""
+        return self._handle.prompt_kind()
+
+    def get_prompt_input(self) -> Optional[str]:
+        """The text typed into the open prompt so far, without its
+        leading `:`/`/`/`?` glyph -- `None` when no prompt is open."""
+        return self._handle.prompt_input()
+
+    def get_prompt_cursor(self) -> Optional[int]:
+        """The open prompt's own cursor, as a byte offset into
+        `get_prompt_input`'s result -- `None` when no prompt is open."""
+        return self._handle.prompt_cursor()
+
+    def open_search(self, forward: bool) -> None:
+        """Opens the built-in search prompt with no key to synthesize --
+        `forward=True` for `/`, `False` for `?` -- for a host's own Find/
+        Find Previous menu item or toolbar button, instead of
+        synthesizing the trigger key. A later `handle_key` call feeding
+        the typed pattern and an Enter key submits it exactly as a raw
+        `/`/`?` keystroke would: only the active vim keymap's own search
+        grammar runs the match jump (`vscode`'s has none, so the prompt
+        still opens and tracks typed text, but Enter is a no-op)."""
+        self._handle.open_search(forward)
+
+    def cancel_prompt(self) -> None:
+        """Closes whichever prompt is open without acting on it, the same
+        as the user pressing Escape while typing one -- for a host's own
+        Cancel affordance with no key to synthesize."""
+        self._handle.cancel_prompt()
+
     def get_language(self) -> Optional[str]:
         """The LSP-style id (`"rust"`, `"sql"`, …) of the language
         currently highlighted, or `None` if none is attached."""

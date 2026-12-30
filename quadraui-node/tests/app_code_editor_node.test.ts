@@ -719,6 +719,26 @@ test("Document getBracketMatch reports the pair under the cursor", () => {
   });
 });
 
+test("CodeEditor Ctrl-F (the example app's own binding) opens search through the real app harness", () => {
+  const doc = new Document("needle in a haystack", "vim");
+  const app: any = new App(40, 10, {
+    view: () => Column([CodeEditor(doc, { id: "ed", keymap: "vim" })]),
+    onEvent: (e: unknown) => {
+      const press = (e as Record<string, any>)?.KeyPressed;
+      if (press?.key?.Char?.toLowerCase() === "f" && press.modifiers?.ctrl) {
+        doc.openSearch(true);
+        return true;
+      }
+      return app._focusedId === "ed" && doc.handleKey(e);
+    },
+  });
+  const h = harness(app);
+  h.focus("ed");
+  assert.equal(doc.getPromptKind(), null);
+  h.press("f", { ctrl: true });
+  assert.equal(doc.getPromptKind(), "search_forward");
+});
+
 test("Document openAllFolds clears every closed region at once", () => {
   const doc = new Document("one\ntwo\nthree\nfour\nfive\nsix", "vim");
   doc.closeFold(0, 1);
@@ -727,6 +747,63 @@ test("Document openAllFolds clears every closed region at once", () => {
   assert.equal(doc.foldAt(0), null);
   assert.equal(doc.foldAt(3), null);
 });
+
+test(
+  "Document openSearch/cancelPrompt open and close the search prompt with no key to synthesize, " +
+    "and promptKind/promptInput/promptCursor track it",
+  () => {
+    const doc = new Document("one\ntwo", "vim");
+    assert.equal(doc.getPromptKind(), null);
+    assert.equal(doc.getPromptInput(), null);
+    assert.equal(doc.getPromptCursor(), null);
+
+    doc.openSearch(true);
+    assert.equal(doc.getPromptKind(), "search_forward");
+    assert.equal(doc.getPromptInput(), "");
+    assert.equal(doc.getPromptCursor(), 0);
+
+    doc.handleKey({ CharTyped: "o" });
+    doc.handleKey({ CharTyped: "n" });
+    assert.equal(doc.getPromptInput(), "on");
+    assert.equal(doc.getPromptCursor(), 2);
+
+    doc.cancelPrompt();
+    assert.equal(doc.getPromptKind(), null, "cancel closes the prompt");
+    assert.equal(doc.getPromptInput(), null);
+    assert.equal(doc.getPromptCursor(), null);
+  },
+);
+
+test("Document openSearch(false) opens the backward (?) kind", () => {
+  const doc = new Document("one", "vim");
+  doc.openSearch(false);
+  assert.equal(doc.getPromptKind(), "search_backward");
+});
+
+test(
+  "Document search opened through openSearch, typed via handleKey, then submitted with Enter, " +
+    "jumps the cursor to the match and closes the prompt",
+  () => {
+    // Only the vim keymap's own grammar actually runs a submitted search
+    // (`VsCodeKeymap`'s `submit_prompt` is a no-op); `openSearch`/
+    // `cancelPrompt`/`getPromptKind`/`getPromptInput`/`getPromptCursor`
+    // themselves track the same transient state under either keymap.
+    const doc = new Document("foo bar foo", "vim");
+    doc.openSearch(true);
+    for (const c of "bar") {
+      doc.handleKey({ CharTyped: c });
+    }
+    const consumed = doc.handleKey({
+      KeyPressed: { key: { Named: "Enter" }, modifiers: {}, repeat: false },
+    });
+    assert.equal(consumed, true);
+    assert.equal(doc.getPromptKind(), null, "submitting closes the prompt");
+    assert.deepEqual(doc.getSelection(), {
+      anchor: { line: 0, col: 4 },
+      head: { line: 0, col: 4 },
+    });
+  },
+);
 
 /**
  * Every lowercase-leading method name in `column` (0-indexed, after the
