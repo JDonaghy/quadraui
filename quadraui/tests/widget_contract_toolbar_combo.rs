@@ -13,6 +13,24 @@ use quadraui::{
     ToolbarButton, ToolbarEvent, ToolbarItemWidth, UiEvent, WidgetId,
 };
 
+/// A plain, icon-less action — used only as a [`ToolbarButton::Group`]
+/// child, so `IconOnly` buys the group nothing and
+/// [`quadraui::ToolbarButton`]'s own degrade ladder (see
+/// `choose_group_tiers`) steps straight to `Flat` once the bar is too
+/// narrow for `Full`.
+fn plain_action(id: &str, label: &str) -> ToolbarButton {
+    ToolbarButton::Action {
+        id: WidgetId::new(id),
+        label: label.into(),
+        icon: None,
+        key_hint: None,
+        enabled: true,
+        is_active: false,
+        tooltip: String::new(),
+        spec: None,
+    }
+}
+
 const BAR: Rect = Rect {
     x: 0.0,
     y: 0.0,
@@ -197,4 +215,106 @@ fn a_disabled_combo_is_inert() {
     driver.click(x + 1.0, y);
     assert!(driver.app().events.is_empty(), "{:?}", driver.app().events);
     assert!(!driver.screen_contains("Two"), "{}", driver.screen());
+}
+
+/// Narrow enough that the leading [`ToolbarButton::Group`] below degrades
+/// to `GroupDegradeTier::Flat`: its two icon-less children splice into
+/// the bar as ordinary items, shifting the font combo's tiered index one
+/// slot ahead of its own [`Toolbar::buttons`] index. A regression bed for
+/// a popup keyed in the wrong index space.
+const NARROW_BAR: Rect = Rect {
+    x: 0.0,
+    y: 0.0,
+    width: 26.0,
+    height: 1.0,
+};
+
+struct FlattenedGroupBeforeComboApp {
+    bar: Toolbar,
+    events: Vec<ToolbarEvent>,
+}
+
+impl FlattenedGroupBeforeComboApp {
+    fn new() -> Self {
+        Self {
+            bar: Toolbar::new(WidgetId::new("bar")).with_buttons(vec![
+                ToolbarButton::Group {
+                    id: WidgetId::new("edit"),
+                    items: vec![plain_action("cut", "Cut"), plain_action("copy", "Copy")],
+                    exclusive: false,
+                    label: None,
+                    caption: None,
+                },
+                combo(
+                    "font",
+                    &["Arial", "Calibri", "Georgia"],
+                    "Calibri",
+                    false,
+                    false,
+                ),
+            ]),
+            events: Vec::new(),
+        }
+    }
+
+    fn last(&self) -> Option<&ToolbarEvent> {
+        self.events.last()
+    }
+}
+
+impl AppLogic for FlattenedGroupBeforeComboApp {
+    type AreaId = ();
+
+    fn render(&self, backend: &mut dyn Backend, _area: ()) {
+        backend.draw_dyn(NARROW_BAR, &self.bar, &());
+    }
+
+    fn frame_tree(&self, _area: ()) -> FrameTree {
+        let mut tree = FrameTree::new();
+        tree.push(self.bar.id, NARROW_BAR, Box::new(self.bar.clone()));
+        tree
+    }
+
+    fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+        match event {
+            UiEvent::Toolbar(bar, event) => {
+                assert_eq!(bar, self.bar.id, "events arrive under the bar's id");
+                self.bar.apply_combo_event(&event);
+                self.events.push(event);
+                Reaction::Redraw
+            }
+            _ => Reaction::Continue,
+        }
+    }
+}
+
+#[test]
+fn a_combo_after_a_flattened_group_still_opens_and_commits() {
+    let mut driver = TuiDriver::new(FlattenedGroupBeforeComboApp::new(), 26, 8);
+    driver.set_double_click_folding(false);
+    // The group's two children now splice into the bar ahead of the
+    // combo — proof the group actually flattened, not just "the combo
+    // still paints".
+    assert!(driver.screen_contains("[ Cut ]"), "{}", driver.screen());
+    assert!(driver.screen_contains("[ Copy ]"), "{}", driver.screen());
+
+    let (x, y) = driver.find("[Calibri").expect("font combo paints");
+    driver.click(x + 1.0, y);
+    assert_eq!(
+        driver.app().last(),
+        Some(&ToolbarEvent::ComboOpened {
+            id: WidgetId::new("font")
+        }),
+        "a row press on the flattened bar must still resolve this combo's \
+         own popup key, not whatever sits at its tiered index"
+    );
+    let (ax, ay) = driver.find("Arial").expect("list paints");
+    driver.click(ax, ay);
+    assert_eq!(
+        driver.app().last(),
+        Some(&ToolbarEvent::ComboCommitted {
+            id: WidgetId::new("font"),
+            value: "Arial".into()
+        })
+    );
 }
