@@ -1136,6 +1136,15 @@ pub struct Compiled {
     pub group_map: Vec<usize>,
     pos_constraints: Vec<PosConstraint>,
     visual_range: Option<(usize, usize)>,
+    /// `true` when a match of this pattern can consume an embedded `\n` —
+    /// a literal `\n` atom, a `\_`-prefixed atom/class, or a `\n` inside a
+    /// `[...]` collection. A caller that otherwise matches one document
+    /// line at a time (`:s`'s own per-line walk) needs this to know when
+    /// it must widen its match window to a multi-line join instead, since
+    /// a pattern like `foo\_sbar` can never match a single line's text on
+    /// its own — it needs the `\n` that joins it to the next one, present
+    /// only once lines are matched as a joined whole-buffer string.
+    pub spans_lines: bool,
 }
 
 impl Compiled {
@@ -1349,6 +1358,14 @@ pub fn compile_with_keyword_class(
         Some(CaseOverride::Match) => false,
         None => ignorecase && !(smartcase && smartcase_applies && pat_has_uppercase(pattern)),
     };
+    // Every emission point that lets a match reach across a line boundary
+    // writes a newline into the translated regex source, either as the
+    // two-character escape `\n` (the atom-level `\n`, every
+    // `\_`-prefixed atom/class, a literal `\n` inside a `[...]`
+    // collection) or as a raw newline byte (`\%d10`'s character-code
+    // literal) — nothing else in this translator ever emits either form,
+    // so their presence is exactly the signal `spans_lines` needs.
+    let spans_lines = t.regex.contains("\\n") || t.regex.contains('\n');
     let src = format!("(?m{}){}", if case_insensitive { "i" } else { "" }, t.regex);
     let regex = if t.has_backref || t.has_lookaround {
         match fancy_regex::Regex::new(&src) {
@@ -1367,6 +1384,7 @@ pub fn compile_with_keyword_class(
         group_map: t.group_map,
         pos_constraints: t.pos_constraints,
         visual_range,
+        spans_lines,
     })
 }
 
@@ -1811,6 +1829,48 @@ mod tests {
     #[test]
     fn underscore_unknown_atom_is_rejected() {
         assert!(translate("\\_q", Magic::Magic, "").is_err());
+    }
+
+    #[test]
+    fn spans_lines_is_set_for_a_literal_backslash_n() {
+        let c = compile("foo\\nbar", false, false, true, "", None).unwrap();
+        assert!(c.spans_lines);
+        assert!(c.is_match("foo\nbar"));
+    }
+
+    #[test]
+    fn spans_lines_is_set_for_underscore_atoms_and_classes() {
+        assert!(
+            compile("a\\_.b", false, false, true, "", None)
+                .unwrap()
+                .spans_lines
+        );
+        assert!(
+            compile("a\\_sb", false, false, true, "", None)
+                .unwrap()
+                .spans_lines
+        );
+        assert!(
+            compile("a\\_[xyz]b", false, false, true, "", None)
+                .unwrap()
+                .spans_lines
+        );
+    }
+
+    #[test]
+    fn spans_lines_is_unset_for_a_plain_pattern() {
+        assert!(
+            !compile("foobar", false, false, true, "", None)
+                .unwrap()
+                .spans_lines
+        );
+        // `\_^`/`\_$` don't themselves introduce a `\n` into the regex —
+        // they're just anchors usable outside their usual position.
+        assert!(
+            !compile("a\\_^b", false, false, true, "", None)
+                .unwrap()
+                .spans_lines
+        );
     }
 
     #[test]

@@ -98,18 +98,6 @@ const EXCLUDED: &[(&str, &str)] = &[
         "needs `:set ic`, which isn't one of the options `HostContext` exposes",
     ),
     (
-        r"sub:\n multiline",
-        "`:s` only ever sees one line's own text at a time (`Document::line`); a pattern spanning two lines can never match",
-    ),
-    (
-        r"sub:\_s spans lines",
-        "same one-line-at-a-time limitation as `sub:\\n multiline`",
-    ),
-    (
-        r"sub:& with \n in pattern",
-        "same one-line-at-a-time limitation as `sub:\\n multiline`",
-    ),
-    (
         "g:normal dd",
         "`VimEngine` has no operators yet (`d`/`c`/`y` — see its own module doc); `dd` has no handler at all",
     ),
