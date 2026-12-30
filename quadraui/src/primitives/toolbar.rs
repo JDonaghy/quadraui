@@ -4843,7 +4843,9 @@ pub(crate) mod native_surface_paint {
         use super::*;
         use crate::backend::ImagePaintResult;
         use crate::event::Viewport;
-        use crate::primitives::toolbar::{ToolbarItemMeasure, ToolbarVAlign};
+        use crate::primitives::toolbar::{
+            ToolbarHit, ToolbarItemMeasure, ToolbarSplitPart, ToolbarVAlign,
+        };
         use crate::types::Color;
         use crate::Image;
 
@@ -5736,6 +5738,140 @@ pub(crate) mod native_surface_paint {
                 .iter()
                 .find(|(_, t, _)| t == text)
                 .unwrap_or_else(|| panic!("no {text:?} run in {:?}", surface.text_runs))
+        }
+
+        fn mk_split(id: &str, label: &str) -> ToolbarButton {
+            ToolbarButton::SplitButton {
+                id: WidgetId::new(id),
+                label: label.into(),
+                icon: None,
+                menu: vec![],
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+                spec: None,
+            }
+        }
+
+        /// A top-level split "Paste", then a group of a split "Sum" and a
+        /// pull-down "Format".
+        fn mk_split_bar() -> Toolbar {
+            Toolbar::new(WidgetId::new("tb")).with_buttons(vec![
+                mk_split("tb:paste", "Paste"),
+                ToolbarButton::Group {
+                    id: WidgetId::new("tb:grp"),
+                    items: vec![
+                        mk_split("tb:sum", "Sum"),
+                        ToolbarButton::MenuButton {
+                            id: WidgetId::new("tb:fmt"),
+                            label: "Format".into(),
+                            icon: None,
+                            menu: vec![],
+                        },
+                    ],
+                    exclusive: false,
+                    label: None,
+                    caption: None,
+                },
+            ])
+        }
+
+        /// The bounds of `id`, top-level or a group child.
+        fn bounds_in(layout: &ToolbarLayout, id: &str) -> Rect {
+            let id = WidgetId::new(id);
+            layout
+                .visible_items
+                .iter()
+                .find_map(|vis| {
+                    if vis.action_id == Some(id) {
+                        return Some(vis.bounds);
+                    }
+                    vis.group_children
+                        .iter()
+                        .find(|c| c.action_id == Some(id))
+                        .map(|c| c.bounds)
+                })
+                .expect("the button lays out")
+        }
+
+        /// Each split paints its label in the primary half and a `▾` in
+        /// the trailing strip the layout hit-tests as its menu half.
+        #[test]
+        fn a_split_paints_its_chevron_in_the_strip_its_menu_half_hit_tests() {
+            let bar = mk_split_bar();
+            let (layout, surface) = paint_measured(&bar, None);
+            let chevrons: Vec<&Rect> = surface
+                .text_runs
+                .iter()
+                .filter(|(_, t, _)| t == super::super::MENU_CHEVRON)
+                .map(|(r, _, _)| r)
+                .collect();
+            for (id, label) in [("tb:paste", "Paste"), ("tb:sum", "Sum")] {
+                let b = bounds_in(&layout, id);
+                let strip_x = b.x + b.width - super::super::MENU_BUTTON_CARET_PX;
+                let (label_rect, _, _) = run(&surface, label);
+                assert!(
+                    label_rect.x + label_rect.width <= strip_x,
+                    "{label} clears the strip"
+                );
+                let chevron = chevrons
+                    .iter()
+                    .find(|r| r.x >= strip_x && r.x < b.x + b.width)
+                    .unwrap_or_else(|| panic!("{id} paints a chevron in its strip"));
+                assert_eq!(
+                    layout.hit_test(chevron.x + 1.0, chevron.y + 1.0),
+                    ToolbarHit::SplitButton {
+                        id: WidgetId::new(id),
+                        part: ToolbarSplitPart::Menu
+                    }
+                );
+                assert_eq!(
+                    layout.hit_test(label_rect.x + 1.0, label_rect.y + 1.0),
+                    ToolbarHit::SplitButton {
+                        id: WidgetId::new(id),
+                        part: ToolbarSplitPart::Primary
+                    }
+                );
+            }
+        }
+
+        /// A pull-down inside a group paints its label and `▾` rather
+        /// than a blank slot.
+        #[test]
+        fn a_grouped_menu_button_paints_its_label_and_chevron() {
+            let (_, surface) = paint_measured(&mk_split_bar(), None);
+            run(&surface, "Format \u{25BE}");
+        }
+
+        /// A hover on a split tints one pill spanning both halves.
+        #[test]
+        fn a_hovered_split_tints_one_pill_across_both_halves() {
+            let bar = mk_split_bar();
+            let (layout, _) = paint_measured(&bar, None);
+            let mut surface = RecordingSurface::default();
+            let theme = Theme::default();
+            let hovered = WidgetId::new("tb:paste");
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                Some(&hovered),
+                None,
+                ToolbarPaintOptions::default(),
+            );
+            let b = bounds_in(&layout, "tb:paste");
+            let pill = surface
+                .fills
+                .iter()
+                .find(|(r, c)| *c == theme.hover_bg && r.x >= b.x && r.x < b.x + b.width)
+                .map(|(r, _)| *r)
+                .expect("a hover pill paints");
+            assert!(
+                pill.x + pill.width > b.x + b.width - super::super::MENU_BUTTON_CARET_PX,
+                "the pill reaches into the chevron strip: {pill:?} in {b:?}"
+            );
         }
 
         /// A `Large` group child on a pixel surface, at the bar's own
