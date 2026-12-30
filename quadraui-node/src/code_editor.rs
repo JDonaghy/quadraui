@@ -177,6 +177,44 @@ impl CodeEditorHandle {
         self.inner.set_keymap(&keymap).map_err(code_editor_error)
     }
 
+    /// Which prompt is open right now, if any: `"command"` for the
+    /// built-in `:` line, `"search_forward"`/`"search_backward"` for
+    /// `/`/`?`, or `null` when none is open.
+    #[napi(js_name = "promptKind")]
+    pub fn prompt_kind(&self) -> Option<String> {
+        self.inner.prompt_kind().map(str::to_string)
+    }
+
+    /// The text typed into the open prompt so far, without its leading
+    /// `:`/`/`/`?` glyph — `null` when no prompt is open.
+    #[napi(js_name = "promptInput")]
+    pub fn prompt_input(&self) -> Option<String> {
+        self.inner.prompt_input()
+    }
+
+    /// The open prompt's own cursor, as a byte offset into
+    /// `promptInput` — `null` when no prompt is open.
+    #[napi(js_name = "promptCursor")]
+    pub fn prompt_cursor(&self) -> Option<u32> {
+        self.inner.prompt_cursor().map(|c| c as u32)
+    }
+
+    /// Opens the built-in search prompt with no key to synthesize —
+    /// `forward` true for `/`, false for `?` — for a host's own Find/
+    /// Find Previous menu item or toolbar button.
+    #[napi(js_name = "openSearch")]
+    pub fn open_search(&mut self, forward: bool) {
+        self.inner.open_search(forward);
+    }
+
+    /// Closes whichever prompt is open without acting on it, the same as
+    /// the user pressing Escape while typing one — for a host's own
+    /// Cancel affordance with no key to synthesize.
+    #[napi(js_name = "cancelPrompt")]
+    pub fn cancel_prompt(&mut self) {
+        self.inner.cancel_prompt();
+    }
+
     /// Informs the session of the real rendered viewport size, in cells.
     /// Optional: scroll-to-cursor behaves reasonably without it (a
     /// 200-line floor keeps `descriptorJson` painting a full first

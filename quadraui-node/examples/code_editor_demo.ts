@@ -24,6 +24,14 @@
 // turns on indent guides for every indented line; `doc.setAnnotation`
 // leaves a blame-style inline note after `fn main`'s own header line.
 //
+// Ctrl-F opens the built-in `/` search prompt via `doc.openSearch(true)`
+// with no `/` key to synthesize -- the structured, non-key path a host's
+// own Find menu item would call. While a prompt is open the status line
+// shows its own glyph and typed-so-far text instead of the usual hints
+// (`doc.getPromptKind`/`getPromptInput`), the same way typing a raw `/`
+// already would; typing a pattern and pressing Enter still runs the real
+// vim search and jumps to the match, and Escape cancels it.
+//
 //     node examples/code_editor_demo.ts --tui      # a real terminal
 //     node examples/code_editor_demo.ts --native   # a native window
 //     node examples/code_editor_demo.ts            # headless smoke run
@@ -51,6 +59,7 @@ doc.setIndentWidth(4);
 doc.setAnnotation(0, "// alice, 2 days ago");
 doc.setDiagnostic(2, 4, 2, 20, "warning", "unnecessary println");
 const state = { keymap: "vim" as "vim" | "vscode", status: "" };
+const PROMPT_GLYPHS: Record<string, string> = { command: ":", search_forward: "/", search_backward: "?" };
 
 function onSelectionChange(selection: { anchor: { line: number; col: number }; head: { line: number; col: number } }) {
   const { anchor, head } = selection;
@@ -58,6 +67,20 @@ function onSelectionChange(selection: { anchor: { line: number; col: number }; h
     anchor.line === head.line && anchor.col === head.col
       ? `cursor at ${head.line}:${head.col}`
       : `selecting ${anchor.line}:${anchor.col} -> ${head.line}:${head.col}`;
+}
+
+/**
+ * The prompt's own glyph and typed-so-far text while one is open
+ * (`doc.getPromptKind`/`getPromptInput`) -- the structured introspection
+ * a host paints its own prompt UI from, mirroring the raw `/` keystroke's
+ * own effect -- or the usual hints otherwise.
+ */
+function statusLine(): string {
+  const kind = doc.getPromptKind();
+  if (kind !== null) {
+    return ` ${PROMPT_GLYPHS[kind]}${doc.getPromptInput() ?? ""}`;
+  }
+  return `${state.status}   Alt-M: keymap=${state.keymap}   Alt-W: wrap=${doc.getWrap()}   Alt-F: fold   Ctrl-F: find   Ctrl-Q: quit`;
 }
 
 const app = new App(60, 16, {
@@ -71,10 +94,7 @@ const app = new App(60, 16, {
         onCommand: (name: string, args: string[]) => (state.status = `:${name} ${args.join(" ")} ran`),
         onSelectionChange,
       }),
-      Text(
-        `${state.status}   Alt-M: keymap=${state.keymap}   Alt-W: wrap=${doc.getWrap()}   Alt-F: fold   Ctrl-Q: quit`,
-        { id: "status" },
-      ),
+      Text(statusLine(), { id: "status" }),
     ]),
   onEvent: (e: unknown) => {
     const press = (e as Record<string, any>)?.KeyPressed;
@@ -89,6 +109,10 @@ const app = new App(60, 16, {
     }
     if (char === "f" && press.modifiers?.alt) {
       doc.toggleFold(doc.getSelection().head.line);
+      return true;
+    }
+    if (char === "f" && press.modifiers?.ctrl) {
+      doc.openSearch(true);
       return true;
     }
     if (char === "q" && press.modifiers?.ctrl) {
