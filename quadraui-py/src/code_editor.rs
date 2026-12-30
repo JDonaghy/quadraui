@@ -210,6 +210,94 @@ impl CodeEditorHandle {
         self.inner.toggle_fold(line)
     }
 
+    /// The column width the per-line indent guides in
+    /// [`Self::descriptor_json`] draw a rule at every multiple of — `0`
+    /// (the default) draws none.
+    fn indent_width(&self) -> usize {
+        self.inner.indent_width()
+    }
+
+    /// Sets [`Self::indent_width`]. Takes effect on the next
+    /// [`Self::descriptor_json`].
+    fn set_indent_width(&mut self, indent_width: usize) {
+        self.inner.set_indent_width(indent_width);
+    }
+
+    /// Adds a diagnostic over the buffer span `start_line:start_col` ..
+    /// `end_line:end_col`, painted through [`Self::descriptor_json`]'s
+    /// per-line `diagnostics`/`diagnostic_gutter`, and shifted (or
+    /// dropped) with later edits. `severity` is one of `"error"`/
+    /// `"warning"`/`"information"`/`"hint"` (LSP's own four, worst
+    /// first). Raises `ValueError` for any other string. Returns the id a
+    /// later [`Self::remove_diagnostic`] takes it back out with.
+    fn set_diagnostic(
+        &mut self,
+        start_line: usize,
+        start_col: usize,
+        end_line: usize,
+        end_col: usize,
+        severity: &str,
+        message: String,
+    ) -> PyResult<u64> {
+        self.inner
+            .set_diagnostic(start_line, start_col, end_line, end_col, severity, message)
+            .map_err(code_editor_error)
+    }
+
+    /// Removes the diagnostic [`Self::set_diagnostic`] returned `id` for.
+    /// Returns whether it was still there to remove.
+    fn remove_diagnostic(&mut self, id: u64) -> bool {
+        self.inner.remove_diagnostic(id)
+    }
+
+    /// Drops every diagnostic at once.
+    fn clear_diagnostics(&mut self) {
+        self.inner.clear_diagnostics();
+    }
+
+    /// Every diagnostic currently anchored to the document, in no
+    /// particular order: `[{"id", "start", "end", "severity", "message"}]`.
+    fn diagnostics(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        to_python(py, &self.inner.diagnostics())
+    }
+
+    /// Sets `line`'s inline annotation (virtual text shown after its
+    /// content — git blame, a plugin's own commentary, …), replacing
+    /// whatever annotation was on that line before — painted through
+    /// [`Self::descriptor_json`]'s per-line `annotation_runs`. Returns
+    /// the id a later [`Self::remove_annotation`] takes it back out with.
+    fn set_annotation(&mut self, line: usize, text: String) -> u64 {
+        self.inner.set_annotation(line, text)
+    }
+
+    /// Removes the annotation [`Self::set_annotation`] returned `id` for.
+    /// Returns whether it was still there to remove.
+    fn remove_annotation(&mut self, id: u64) -> bool {
+        self.inner.remove_annotation(id)
+    }
+
+    /// Drops every annotation at once.
+    fn clear_annotations(&mut self) {
+        self.inner.clear_annotations();
+    }
+
+    /// Every annotation currently anchored to the document, in no
+    /// particular order: `[{"id", "line", "text"}]`.
+    fn annotations(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        to_python(py, &self.inner.annotations())
+    }
+
+    /// `{"open": {"line", "col"}, "close": {"line", "col"}}` for the
+    /// `()`/`[]`/`{}` pair the primary cursor sits on right now, or
+    /// `None` if it isn't on one, or that one has no match in the
+    /// buffer. Buffer positions, independent of which rows are currently
+    /// scrolled into view — unlike [`Self::descriptor_json`]'s own
+    /// `bracket_match_positions`, which is already mapped onto (and
+    /// dropped when either side scrolls past) the visible viewport.
+    fn bracket_match(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        to_python(py, &self.inner.bracket_match())
+    }
+
     /// Undoes one step of the document's history, independent of the
     /// active keymap — the same session `u`/`Ctrl-R` (vim) or `Ctrl-Z`
     /// (VS Code) reach through their own keymap grammar, callable

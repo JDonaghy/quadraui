@@ -78,6 +78,22 @@ pub struct DecorationStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DecorationId(u64);
 
+impl DecorationId {
+    /// `self`'s raw id, for a host that must hand it across an FFI/wire
+    /// boundary (a binding's own `u64`/`number`) instead of this opaque
+    /// type — see [`Self::from_raw`] for the inverse.
+    pub fn into_raw(self) -> u64 {
+        self.0
+    }
+
+    /// The counterpart of [`Self::into_raw`]: reconstructs the id a
+    /// previous [`RangeLayer::insert`] minted, for a later
+    /// [`RangeLayer::remove`]/[`RangeLayer::get`] call.
+    pub fn from_raw(raw: u64) -> Self {
+        DecorationId(raw)
+    }
+}
+
 /// One decoration layer: a host-owned set of `(Range, T)` entries anchored
 /// to a [`crate::Document`]'s buffer.
 ///
@@ -262,6 +278,19 @@ mod tests {
 
     fn range(a: (usize, usize), b: (usize, usize)) -> Range {
         Range::new(Pos::new(a.0, a.1), Pos::new(b.0, b.1))
+    }
+
+    /// [`DecorationId::into_raw`]/[`DecorationId::from_raw`] round-trip a
+    /// [`RangeLayer::insert`]ed id through the plain `u64` a binding puts
+    /// on the wire, and the reconstructed id still finds the same entry.
+    #[test]
+    fn decoration_id_round_trips_through_its_raw_u64() {
+        let mut layer = RangeLayer::new();
+        let id = layer.insert(range((0, 0), (0, 1)), "payload".to_string());
+        let raw = id.into_raw();
+        let rebuilt = DecorationId::from_raw(raw);
+        assert_eq!(rebuilt, id);
+        assert_eq!(layer.get(rebuilt).unwrap().1, "payload");
     }
 
     #[test]

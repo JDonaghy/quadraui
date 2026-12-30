@@ -735,6 +735,99 @@ def test_document_open_all_folds_clears_every_closed_region_at_once():
     assert doc.fold_at(3) is None
 
 
+def test_document_diagnostic_lifecycle_round_trips_and_paints_through_the_descriptor():
+    doc = Document("one\ntwo\nthree", "vim")
+    assert doc.get_diagnostics() == []
+
+    diagnostic_id = doc.set_diagnostic(1, 0, 1, 3, "error", "boom")
+    diagnostics = doc.get_diagnostics()
+    assert len(diagnostics) == 1
+    assert diagnostics[0]["id"] == diagnostic_id
+    assert diagnostics[0]["start"] == {"line": 1, "col": 0}
+    assert diagnostics[0]["end"] == {"line": 1, "col": 3}
+    assert diagnostics[0]["severity"] == "error"
+    assert diagnostics[0]["message"] == "boom"
+
+    lines = doc._handle.descriptor_json()["lines"]
+    assert len(lines[1]["diagnostics"]) == 1
+
+    assert doc.remove_diagnostic(diagnostic_id) is True
+    assert doc.remove_diagnostic(diagnostic_id) is False, "already removed"
+    assert doc.get_diagnostics() == []
+
+    doc.set_diagnostic(0, 0, 0, 1, "warning", "again")
+    doc.clear_diagnostics()
+    assert doc.get_diagnostics() == []
+
+
+def test_document_set_diagnostic_raises_for_an_unknown_severity():
+    doc = Document("one", "vim")
+    with pytest.raises(ValueError):
+        doc.set_diagnostic(0, 0, 0, 1, "catastrophic", "oops")
+
+
+def test_document_annotation_lifecycle_round_trips_and_paints_as_annotation_runs():
+    doc = Document("one\ntwo", "vim")
+    assert doc.get_annotations() == []
+
+    annotation_id = doc.set_annotation(0, "// blame: alice")
+    annotations = doc.get_annotations()
+    assert len(annotations) == 1
+    assert annotations[0]["id"] == annotation_id
+    assert annotations[0]["line"] == 0
+    assert annotations[0]["text"] == "// blame: alice"
+
+    lines = doc._handle.descriptor_json()["lines"]
+    assert len(lines[0]["annotation_runs"]) == 1
+    assert lines[1]["annotation_runs"] == []
+
+    assert doc.remove_annotation(annotation_id) is True
+    assert doc.get_annotations() == []
+
+    doc.set_annotation(1, "second")
+    doc.clear_annotations()
+    assert doc.get_annotations() == []
+
+
+def test_document_indent_width_round_trips_and_drives_the_descriptors_indent_guides():
+    doc = Document("fn main() {\n        let x = 1;\n}", "vim")
+    assert doc.get_indent_width() == 0, "no guides by default"
+    lines = doc._handle.descriptor_json()["lines"]
+    assert lines[1]["indent_guides"] == []
+
+    doc.set_indent_width(4)
+    assert doc.get_indent_width() == 4
+    lines = doc._handle.descriptor_json()["lines"]
+    assert lines[1]["indent_guides"] == [4]
+
+
+def test_code_editor_indent_width_kwarg_drives_the_same_state_as_the_setter():
+    doc = Document("fn main() {\n        let x = 1;\n}", "vim")
+    app = App(
+        40,
+        10,
+        view=lambda: Column(CodeEditor(doc, id="ed", keymap="vim", indent_width=4)),
+        on_event=lambda e: False,
+    )
+    app.step()
+    assert doc.get_indent_width() == 4
+
+
+def test_document_get_bracket_match_reports_the_pair_under_the_cursor():
+    from quadraui.testing import harness
+
+    doc = Document("fn main() {}", "vim", line_numbers=False)
+    assert doc.get_bracket_match() is None
+
+    app = _editor_app(doc)
+    ui = harness(app)
+    ui.click_at(10, 0)
+    assert doc.get_bracket_match() == {
+        "open": {"line": 0, "col": 10},
+        "close": {"line": 0, "col": 11},
+    }
+
+
 def _parity_table_method_names(column: int) -> list:
     """Every lowercase-leading method name in `column` (0-indexed, after the
     leading `|`) of every data row of `docs/CODE_EDITOR_BINDING_PARITY.md`'s

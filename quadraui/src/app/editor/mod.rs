@@ -948,6 +948,19 @@ impl EditorWidget {
         self
     }
 
+    /// Sets the indent-guide column width on a widget already in use —
+    /// the non-consuming form of [`EditorWidget::with_indent_width`], for
+    /// a host that toggles indent guides from a setting at runtime.
+    pub fn set_indent_width(&mut self, indent_width: usize) {
+        self.indent_width = indent_width;
+    }
+
+    /// The column width [`Self::decorations`]' indent guides draw a rule
+    /// at every multiple of — `0` means none.
+    pub fn indent_width(&self) -> usize {
+        self.indent_width
+    }
+
     /// The diagnostics, gutter signs, spell errors, ghost text, semantic
     /// tokens, blame and search-match layers this widget paints through
     /// the [`crate::Editor`] primitive — see [`Self::decorations_mut`] for
@@ -6407,6 +6420,26 @@ mod tests {
         assert!(!after.lines[2].diagnostics.is_empty());
         assert_eq!(after.lines[3].git_diff, Some(GitLineStatus::Modified));
         assert_eq!(after.bracket_match_positions, vec![(1, 10), (4, 0)]);
+    }
+
+    /// `indent_width`/`set_indent_width` round-trip, and a non-zero width
+    /// makes a doubly-indented line's `indent_guides` non-empty — see
+    /// `quadraui_editor::decorations::indent_guides::for_line`'s own doc
+    /// for why a single indent level draws no guide yet.
+    #[test]
+    fn set_indent_width_drives_the_descriptors_indent_guides() {
+        let mut ed = EditorWidget::vim("e", "fn main() {\n        let x = 1;\n}");
+        assert_eq!(ed.indent_width(), 0, "no guides by default");
+        assert!(ed.descriptor(Rect::new(0.0, 0.0, 80.0, 10.0)).lines[1]
+            .indent_guides
+            .is_empty());
+
+        ed.set_indent_width(4);
+        assert_eq!(ed.indent_width(), 4);
+        assert_eq!(
+            ed.descriptor(Rect::new(0.0, 0.0, 80.0, 10.0)).lines[1].indent_guides,
+            vec![4]
+        );
     }
 
     #[test]

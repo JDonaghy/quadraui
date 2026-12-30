@@ -203,6 +203,78 @@ class Document:
         Returns whether the view's fold state changed."""
         return self._handle.toggle_fold(line)
 
+    def get_indent_width(self) -> int:
+        """The column width the per-line indent guides a render reads
+        off the descriptor draw a rule at every multiple of -- `0` (the
+        default) draws none -- see `CodeEditor`'s own `indent_width=`
+        kwarg for the declarative form."""
+        return self._handle.indent_width()
+
+    def set_indent_width(self, indent_width: int) -> None:
+        """Sets `get_indent_width`; the next render reflects it."""
+        self._handle.set_indent_width(indent_width)
+
+    def set_diagnostic(
+        self, start_line: int, start_col: int, end_line: int, end_col: int, severity: str, message: str
+    ) -> int:
+        """Adds a diagnostic over the buffer span `start_line:start_col`
+        .. `end_line:end_col` -- painted as that span's squiggle and the
+        worst-severity glyph in the line-number gutter on the next
+        render, and shifted (or dropped once its own text is deleted)
+        with every later edit. `severity` is one of `"error"`/
+        `"warning"`/`"information"`/`"hint"` (LSP's own four, worst
+        first); raises `ValueError` for any other string. Returns the id
+        a later `remove_diagnostic` takes it back out with."""
+        diagnostic_id: int = self._handle.set_diagnostic(start_line, start_col, end_line, end_col, severity, message)
+        return diagnostic_id
+
+    def remove_diagnostic(self, diagnostic_id: int) -> bool:
+        """Removes the diagnostic `set_diagnostic` returned `diagnostic_id`
+        for. Returns whether it was still there to remove."""
+        return self._handle.remove_diagnostic(diagnostic_id)
+
+    def clear_diagnostics(self) -> None:
+        """Drops every diagnostic at once."""
+        self._handle.clear_diagnostics()
+
+    def get_diagnostics(self) -> List[Dict[str, Any]]:
+        """Every diagnostic currently anchored to the document, in no
+        particular order: `[{"id", "start", "end", "severity", "message"}]`."""
+        diagnostics: List[Dict[str, Any]] = self._handle.diagnostics()
+        return diagnostics
+
+    def set_annotation(self, line: int, text: str) -> int:
+        """Sets `line`'s inline annotation (virtual text shown after its
+        content -- git blame, a plugin's own commentary, …), replacing
+        whatever annotation was on that line before. Returns the id a
+        later `remove_annotation` takes it back out with."""
+        annotation_id: int = self._handle.set_annotation(line, text)
+        return annotation_id
+
+    def remove_annotation(self, annotation_id: int) -> bool:
+        """Removes the annotation `set_annotation` returned `annotation_id`
+        for. Returns whether it was still there to remove."""
+        return self._handle.remove_annotation(annotation_id)
+
+    def clear_annotations(self) -> None:
+        """Drops every annotation at once."""
+        self._handle.clear_annotations()
+
+    def get_annotations(self) -> List[Dict[str, Any]]:
+        """Every annotation currently anchored to the document, in no
+        particular order: `[{"id", "line", "text"}]`."""
+        annotations: List[Dict[str, Any]] = self._handle.annotations()
+        return annotations
+
+    def get_bracket_match(self) -> Optional[Dict[str, Dict[str, int]]]:
+        """`{"open": {"line", "col"}, "close": {"line", "col"}}` for the
+        `()`/`[]`/`{}` pair the primary cursor sits on right now, or
+        `None` if it isn't on one, or that one has no match in the
+        buffer. Buffer positions, independent of which rows are
+        currently scrolled into view."""
+        bracket_match: Optional[Dict[str, Dict[str, int]]] = self._handle.bracket_match()
+        return bracket_match
+
     def undo(self) -> bool:
         """Undoes one step of the document's history, independent of the
         active keymap -- for an Edit menu/toolbar item with no key to
@@ -305,6 +377,7 @@ def CodeEditor(
     language: Optional[str] = None,
     line_numbers: Optional[bool] = None,
     wrap: Optional[bool] = None,
+    indent_width: Optional[int] = None,
     size: Optional[Tuple[int, int]] = None,
     on_change: Optional[Callable[[str], None]] = None,
     on_selection_change: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -336,7 +409,12 @@ def CodeEditor(
     wrap on (`True`) or off (`False`) when it differs from
     `doc.get_wrap()` (`doc.set_wrap`) -- declarative, like `line_numbers`;
     `None` (the default) leaves whatever `doc` already has (off, unless
-    `doc.set_wrap(True)` turned it on). `size`, if given, is the
+    `doc.set_wrap(True)` turned it on). `indent_width`, if given and
+    different from `doc.get_indent_width()`, sets the column width its
+    per-line indent guides draw a rule at every multiple of
+    (`doc.set_indent_width`) -- declarative, like `wrap`; `None` (the
+    default) leaves whatever `doc` already has (no guides, unless
+    `doc.set_indent_width(n)` turned them on). `size`, if given, is the
     `(rows, cols)` real rendered viewport (`doc.set_viewport_size`) --
     forwarded on every render so wrap and scroll-into-view use the
     host's actual layout instead of the view's pre-layout default; `None`
@@ -355,6 +433,8 @@ def CodeEditor(
         doc.set_line_numbers(line_numbers)
     if wrap is not None and doc.get_wrap() != wrap:
         doc.set_wrap(wrap)
+    if indent_width is not None and doc.get_indent_width() != indent_width:
+        doc.set_indent_width(indent_width)
     if size is not None:
         doc.set_viewport_size(size[0], size[1])
     doc._on_change = on_change

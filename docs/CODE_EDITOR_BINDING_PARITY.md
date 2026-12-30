@@ -38,3 +38,7 @@ leaves the other `—` until its own PR lands (see each repo issue's own
 | Read/toggle whether long lines wrap at the viewport edge | `get_wrap` / `set_wrap` / `CodeEditor(wrap=)` | `getWrap` / `setWrap` / `CodeEditor({wrap})` |
 | Define, close, open, or open every fold region | `define_fold` / `close_fold` / `open_fold` / `open_all_folds` | `defineFold` / `closeFold` / `openFold` / `openAllFolds` |
 | Read the closed fold at a line, or toggle it like vim's `za` | `fold_at` / `toggle_fold` | `foldAt` / `toggleFold` |
+| Read/set the indent-guide column width | `get_indent_width` / `set_indent_width` / `CodeEditor(indent_width=)` | `getIndentWidth` / `setIndentWidth` / `CodeEditor({indentWidth})` |
+| Add, remove, clear or list diagnostics anchored to the buffer | `set_diagnostic` / `remove_diagnostic` / `clear_diagnostics` / `get_diagnostics` | `setDiagnostic` / `removeDiagnostic` / `clearDiagnostics` / `getDiagnostics` |
+| Set, remove, clear or list a line's inline annotation (virtual text — `EditorLine::annotation_runs`) | `set_annotation` / `remove_annotation` / `clear_annotations` / `get_annotations` | `setAnnotation` / `removeAnnotation` / `clearAnnotations` / `getAnnotations` |
+| Read the `()`/`[]`/`{}` pair the primary cursor sits on | `get_bracket_match` | `getBracketMatch` |

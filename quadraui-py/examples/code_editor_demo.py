@@ -18,6 +18,12 @@ fold (`doc.toggle_fold`, like vim's `za`) around the cursor's own line;
 the `fn main` body starts pre-folded, so the first thing on screen is
 its single collapsed header line.
 
+A warning diagnostic (`doc.set_diagnostic`) sits on the `println!` call
+from the start -- its squiggle and the line-number gutter's warning
+glyph are visible once the fold above it opens. `doc.set_indent_width(4)`
+turns on indent guides for every indented line; `doc.set_annotation`
+leaves a blame-style inline note after `fn main`'s own header line.
+
     maturin develop
     python quadraui-py/examples/code_editor_demo.py --tui      # a real terminal
     python quadraui-py/examples/code_editor_demo.py --native   # a native window
@@ -36,6 +42,9 @@ doc = Document(
     "vim",
 )
 doc.close_fold(0, 3)
+doc.set_indent_width(4)
+doc.set_annotation(0, "// alice, 2 days ago")
+doc.set_diagnostic(2, 4, 2, 20, "warning", "unnecessary println")
 keymap: Keymap = "vim"
 status = ""
 

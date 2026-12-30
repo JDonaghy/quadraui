@@ -70,6 +70,31 @@ export interface DocFoldRegion {
   end: number;
 }
 
+/** LSP's own four diagnostic severities, worst first -- see {@link Document.setDiagnostic}. */
+export type DiagnosticSeverity = "error" | "warning" | "information" | "hint";
+
+/** One entry of {@link Document.getDiagnostics} -- a diagnostic anchored to a buffer span. */
+export interface DocDiagnostic {
+  id: number;
+  start: DocPos;
+  end: DocPos;
+  severity: DiagnosticSeverity;
+  message: string;
+}
+
+/** One entry of {@link Document.getAnnotations} -- a line's inline annotation (virtual text). */
+export interface DocAnnotation {
+  id: number;
+  line: number;
+  text: string;
+}
+
+/** {@link Document.getBracketMatch}'s result: the `()`/`[]`/`{}` pair the primary cursor sits on. */
+export interface DocBracketMatch {
+  open: DocPos;
+  close: DocPos;
+}
+
 type HandleEventResult = {
   consumed: boolean;
   version?: number;
@@ -262,6 +287,86 @@ export class Document {
     return this._handle.toggleFold(line);
   }
 
+  /** The column width the per-line indent guides in a render read off `descriptorJson` draw a rule at every multiple of -- `0` (the default) draws none. */
+  getIndentWidth(): number {
+    return this._handle.indentWidth();
+  }
+
+  /** Sets {@link Document.getIndentWidth}; the next render reflects it. */
+  setIndentWidth(indentWidth: number): void {
+    this._handle.setIndentWidth(indentWidth);
+  }
+
+  /**
+   * Adds a diagnostic over the buffer span `startLine:startCol` ..
+   * `endLine:endCol` -- painted as that span's squiggle and the
+   * worst-severity glyph in the line-number gutter on the next render,
+   * and shifted (or dropped once its own text is deleted) with every
+   * later edit. Throws for a `severity` other than LSP's own four.
+   * Returns the id a later {@link Document.removeDiagnostic} takes it
+   * back out with.
+   */
+  setDiagnostic(
+    startLine: number,
+    startCol: number,
+    endLine: number,
+    endCol: number,
+    severity: DiagnosticSeverity,
+    message: string,
+  ): number {
+    return this._handle.setDiagnostic(startLine, startCol, endLine, endCol, severity, message);
+  }
+
+  /** Removes the diagnostic {@link Document.setDiagnostic} returned `id` for. Returns whether it was still there to remove. */
+  removeDiagnostic(id: number): boolean {
+    return this._handle.removeDiagnostic(id);
+  }
+
+  /** Drops every diagnostic at once. */
+  clearDiagnostics(): void {
+    this._handle.clearDiagnostics();
+  }
+
+  /** Every diagnostic currently anchored to the document, in no particular order. */
+  getDiagnostics(): DocDiagnostic[] {
+    return this._handle.diagnostics() as DocDiagnostic[];
+  }
+
+  /**
+   * Sets `line`'s inline annotation (virtual text shown after its
+   * content -- git blame, a plugin's own commentary, …), replacing
+   * whatever annotation was on that line before. Returns the id a later
+   * {@link Document.removeAnnotation} takes it back out with.
+   */
+  setAnnotation(line: number, text: string): number {
+    return this._handle.setAnnotation(line, text);
+  }
+
+  /** Removes the annotation {@link Document.setAnnotation} returned `id` for. Returns whether it was still there to remove. */
+  removeAnnotation(id: number): boolean {
+    return this._handle.removeAnnotation(id);
+  }
+
+  /** Drops every annotation at once. */
+  clearAnnotations(): void {
+    this._handle.clearAnnotations();
+  }
+
+  /** Every annotation currently anchored to the document, in no particular order. */
+  getAnnotations(): DocAnnotation[] {
+    return this._handle.annotations() as DocAnnotation[];
+  }
+
+  /**
+   * The `()`/`[]`/`{}` pair the primary cursor sits on right now, or
+   * `null` if it isn't on one, or that one has no match in the buffer.
+   * Buffer positions, independent of which rows are currently scrolled
+   * into view.
+   */
+  getBracketMatch(): DocBracketMatch | null {
+    return this._handle.bracketMatch() as DocBracketMatch | null;
+  }
+
   /**
    * Undoes one step of the document's history, independent of the
    * active keymap -- for an Edit menu/toolbar item with no key to
@@ -427,6 +532,14 @@ export interface CodeEditorOptions {
    */
   wrap?: boolean;
   /**
+   * Sets the column width `doc`'s per-line indent guides draw a rule at
+   * every multiple of (`doc.setIndentWidth`) when given and different
+   * from `doc.getIndentWidth()` -- declarative, like `wrap`. Leave unset
+   * (the default) to keep whatever `doc` already has (no guides, unless
+   * `doc.setIndentWidth(n)` turned them on).
+   */
+  indentWidth?: number;
+  /**
    * The real rendered viewport size, in rows/cols -- forwarded to
    * `doc.setViewportSize` on every render so wrap and scroll-into-view
    * use the host's actual layout instead of the view's pre-layout
@@ -459,6 +572,7 @@ export function CodeEditor(doc: Document, options: CodeEditorOptions = {}): Node
     language,
     lineNumbers,
     wrap,
+    indentWidth,
     size,
     onChange,
     onSelectionChange,
@@ -478,6 +592,9 @@ export function CodeEditor(doc: Document, options: CodeEditorOptions = {}): Node
   }
   if (wrap !== undefined && doc.getWrap() !== wrap) {
     doc.setWrap(wrap);
+  }
+  if (indentWidth !== undefined && doc.getIndentWidth() !== indentWidth) {
+    doc.setIndentWidth(indentWidth);
   }
   if (size !== undefined) {
     doc.setViewportSize(size[0], size[1]);

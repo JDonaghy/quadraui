@@ -53,14 +53,15 @@ use std::fmt;
 #[cfg(feature = "syntax")]
 use quadraui::app::quadraui_editor::Document;
 use quadraui::app::quadraui_editor::{
-    view::FoldRegion, DocumentId, Keymap, UndoKind, View, VimKeymap, VsCodeKeymap,
+    decorations::bracket_match, view::FoldRegion, DecorationId, Diagnostic, DiagnosticSeverity,
+    DocumentId, Keymap, UndoKind, View, VimKeymap, VsCodeKeymap,
 };
 use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::event::{Rect, UiEvent};
 use quadraui::types::WidgetId;
 #[cfg(feature = "syntax")]
 use quadraui_syntax::{Syntax, SyntaxLanguage};
-use quadraui_text::{Edit, Effect, Pos};
+use quadraui_text::{Edit, Effect, Pos, Range};
 use serde::Serialize;
 
 /// The fixed internal `quadraui::types::WidgetId` every [`CodeEditorHandle`]
@@ -84,6 +85,9 @@ pub enum CodeEditorError {
     /// grammar compiled in for. `known` is every language id this build
     /// does have, for an error message that says what *is* available.
     UnknownLanguage { got: String, known: Vec<String> },
+    /// `set_diagnostic`'s `severity` named something other than
+    /// `"error"`/`"warning"`/`"information"`/`"hint"`.
+    InvalidDiagnosticSeverity(String),
 }
 
 impl fmt::Display for CodeEditorError {
@@ -99,6 +103,10 @@ impl fmt::Display for CodeEditorError {
                 f,
                 "unknown language {got:?} -- this build has: {}",
                 known.join(", ")
+            ),
+            CodeEditorError::InvalidDiagnosticSeverity(got) => write!(
+                f,
+                "severity must be \"error\", \"warning\", \"information\" or \"hint\", got {got:?}"
             ),
         }
     }
@@ -144,6 +152,30 @@ fn resolve_language(name: &str) -> Result<SyntaxLanguage, CodeEditorError> {
                 .map(|l| l.language_id().to_string())
                 .collect(),
         })
+}
+
+/// Resolves a `set_diagnostic` `severity=` string to the
+/// [`DiagnosticSeverity`] it names — LSP's own four, lowercase.
+fn resolve_diagnostic_severity(name: &str) -> Result<DiagnosticSeverity, CodeEditorError> {
+    match name {
+        "error" => Ok(DiagnosticSeverity::Error),
+        "warning" => Ok(DiagnosticSeverity::Warning),
+        "information" => Ok(DiagnosticSeverity::Information),
+        "hint" => Ok(DiagnosticSeverity::Hint),
+        other => Err(CodeEditorError::InvalidDiagnosticSeverity(
+            other.to_string(),
+        )),
+    }
+}
+
+/// [`resolve_diagnostic_severity`]'s inverse, for [`CodeEditorHandle::diagnostics`].
+fn diagnostic_severity_name(severity: DiagnosticSeverity) -> &'static str {
+    match severity {
+        DiagnosticSeverity::Error => "error",
+        DiagnosticSeverity::Warning => "warning",
+        DiagnosticSeverity::Information => "information",
+        DiagnosticSeverity::Hint => "hint",
+    }
 }
 
 /// The [`DocumentId`] `widget`'s session view shows — `None` only if the
@@ -245,6 +277,30 @@ fn fold_region_json(region: Option<&FoldRegion>) -> serde_json::Value {
         Some(r) => serde_json::json!({ "start": r.start, "end": r.end }),
         None => serde_json::Value::Null,
     }
+}
+
+/// One entry of [`CodeEditorHandle::diagnostics`] — a
+/// [`quadraui_editor::decorations::Decorations::diagnostics`] layer entry
+/// with its [`DecorationId`] flattened to a plain `u64` for the wire.
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnosticWire {
+    pub id: u64,
+    pub start: PosWire,
+    pub end: PosWire,
+    pub severity: String,
+    pub message: String,
+}
+
+/// One entry of [`CodeEditorHandle::annotations`] — a
+/// [`quadraui_editor::decorations::Decorations::blame`] layer entry (the
+/// layer that feeds `EditorLine::annotation_runs` — see
+/// [`CodeEditorHandle::set_annotation`]'s own doc), with its
+/// [`DecorationId`] flattened to a plain `u64` for the wire.
+#[derive(Debug, Clone, Serialize)]
+pub struct AnnotationWire {
+    pub id: u64,
+    pub line: usize,
+    pub text: String,
 }
 
 /// One [`Edit`] on the wire — [`HandleEventResult::edits`]'s element
@@ -591,6 +647,153 @@ impl CodeEditorHandle {
     pub fn toggle_fold(&mut self, line: usize) -> bool {
         let view_id = self.widget.view_id();
         self.widget.session_mut().toggle_fold(view_id, line)
+    }
+
+    /// The column width [`Self::descriptor_json`]'s per-line indent
+    /// guides draw a rule at every multiple of — `0` (the default) draws
+    /// none — see `EditorWidget::indent_width`.
+    pub fn indent_width(&self) -> usize {
+        self.widget.indent_width()
+    }
+
+    /// Sets [`Self::indent_width`], effective on the next
+    /// [`Self::descriptor_json`] — see `EditorWidget::set_indent_width`.
+    pub fn set_indent_width(&mut self, indent_width: usize) {
+        self.widget.set_indent_width(indent_width);
+    }
+
+    /// Adds a diagnostic over the buffer span `start_line:start_col` ..
+    /// `end_line:end_col` — see `Decorations::diagnostics`'s own doc for
+    /// how it paints (through [`Self::descriptor_json`]'s per-line
+    /// `diagnostics`/`diagnostic_gutter`) and shifts (or drops) with
+    /// later edits. `severity` is one of `"error"`/`"warning"`/
+    /// `"information"`/`"hint"` (LSP's own four, worst first). Returns
+    /// the id a later [`Self::remove_diagnostic`] takes it back out with.
+    pub fn set_diagnostic(
+        &mut self,
+        start_line: usize,
+        start_col: usize,
+        end_line: usize,
+        end_col: usize,
+        severity: &str,
+        message: String,
+    ) -> Result<u64, CodeEditorError> {
+        let severity = resolve_diagnostic_severity(severity)?;
+        let range = Range::new(Pos::new(start_line, start_col), Pos::new(end_line, end_col));
+        let id = self
+            .widget
+            .decorations_mut()
+            .diagnostics
+            .insert(range, Diagnostic { severity, message });
+        Ok(id.into_raw())
+    }
+
+    /// Removes the diagnostic [`Self::set_diagnostic`] returned `id` for.
+    /// Returns whether it was still there to remove.
+    pub fn remove_diagnostic(&mut self, id: u64) -> bool {
+        self.widget
+            .decorations_mut()
+            .diagnostics
+            .remove(DecorationId::from_raw(id))
+            .is_some()
+    }
+
+    /// Drops every diagnostic at once.
+    pub fn clear_diagnostics(&mut self) {
+        self.widget.decorations_mut().diagnostics.clear();
+    }
+
+    /// Every diagnostic currently anchored to the document, in no
+    /// particular order.
+    pub fn diagnostics(&self) -> Vec<DiagnosticWire> {
+        self.widget
+            .decorations()
+            .diagnostics
+            .iter()
+            .map(|(id, range, diag)| DiagnosticWire {
+                id: id.into_raw(),
+                start: range.start.into(),
+                end: range.end.into(),
+                severity: diagnostic_severity_name(diag.severity).to_string(),
+                message: diag.message.clone(),
+            })
+            .collect()
+    }
+
+    /// Sets `line`'s inline annotation (virtual text shown after its
+    /// content — git blame, a plugin's own commentary, …), replacing
+    /// whatever annotation was on that line before. Backed by
+    /// `Decorations::blame`, the layer [`Self::descriptor_json`]'s
+    /// per-line `annotation_runs` paints from (`EditorWidget::decorate_line`'s
+    /// own doc) — named `set_annotation` here, not `set_blame`, since
+    /// nothing about this binding's surface requires the text to be git
+    /// blame. Returns the id a later [`Self::remove_annotation`] takes it
+    /// back out with.
+    pub fn set_annotation(&mut self, line: usize, text: String) -> u64 {
+        let range = Range::new(Pos::new(line, 0), Pos::new(line, 0));
+        self.widget
+            .decorations_mut()
+            .blame
+            .insert(range, text)
+            .into_raw()
+    }
+
+    /// Removes the annotation [`Self::set_annotation`] returned `id` for.
+    /// Returns whether it was still there to remove.
+    pub fn remove_annotation(&mut self, id: u64) -> bool {
+        self.widget
+            .decorations_mut()
+            .blame
+            .remove(DecorationId::from_raw(id))
+            .is_some()
+    }
+
+    /// Drops every annotation at once.
+    pub fn clear_annotations(&mut self) {
+        self.widget.decorations_mut().blame.clear();
+    }
+
+    /// Every annotation currently anchored to the document, in no
+    /// particular order.
+    pub fn annotations(&self) -> Vec<AnnotationWire> {
+        self.widget
+            .decorations()
+            .blame
+            .iter()
+            .map(|(id, range, text)| AnnotationWire {
+                id: id.into_raw(),
+                line: range.start.line,
+                text: text.clone(),
+            })
+            .collect()
+    }
+
+    /// `{"open": {"line", "col"}, "close": {"line", "col"}}` for the
+    /// `()`/`[]`/`{}` pair the primary cursor sits on right now, or
+    /// `Value::Null` if it isn't on one, or that one has no match in the
+    /// buffer — see `quadraui_editor::decorations::bracket_match::find_match`.
+    /// Buffer positions, independent of which rows are currently
+    /// scrolled into view — unlike [`Self::descriptor_json`]'s own
+    /// `bracket_match_positions`, which is already mapped onto (and
+    /// dropped when either side scrolls past) the visible viewport.
+    pub fn bracket_match(&self) -> serde_json::Value {
+        let Some(head) = self.widget.selections().map(|s| s.primary().head) else {
+            return serde_json::Value::Null;
+        };
+        let Some(doc_id) = doc_id_of(&self.widget) else {
+            return serde_json::Value::Null;
+        };
+        let session = self.widget.session();
+        let Some(doc) = session.document(doc_id) else {
+            return serde_json::Value::Null;
+        };
+        match bracket_match::find_match(doc, head) {
+            Some((open, close)) => serde_json::json!({
+                "open": PosWire::from(open),
+                "close": PosWire::from(close),
+            }),
+            None => serde_json::Value::Null,
+        }
     }
 
     /// Undoes one step of the document's history, independent of the
@@ -1331,5 +1534,160 @@ mod tests {
         .expect("valid keymap, no language");
         assert!(handle.toggle_fold(0));
         assert_eq!(handle.fold_at(0), serde_json::json!({"start": 0, "end": 2}));
+    }
+
+    /// `set_diagnostic`/`remove_diagnostic`/`clear_diagnostics` round-trip
+    /// through `diagnostics()`, and the same entry paints through
+    /// `descriptor_json`'s per-line `diagnostics` field — the two must
+    /// agree, since both read the same `Decorations::diagnostics` layer.
+    #[test]
+    fn diagnostic_lifecycle_round_trips_and_paints_through_the_descriptor() {
+        let mut handle = CodeEditorHandle::new("one\ntwo\nthree", None, None, None, true)
+            .expect("valid keymap, no language");
+        assert!(handle.diagnostics().is_empty());
+
+        let id = handle
+            .set_diagnostic(1, 0, 1, 3, "error", "boom".to_string())
+            .expect("error is a known severity");
+        let diags = handle.diagnostics();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].id, id);
+        assert_eq!(diags[0].start, PosWire { line: 1, col: 0 });
+        assert_eq!(diags[0].end, PosWire { line: 1, col: 3 });
+        assert_eq!(diags[0].severity, "error");
+        assert_eq!(diags[0].message, "boom");
+
+        let descriptor = handle.widget.descriptor(Rect::default());
+        assert_eq!(descriptor.lines[1].diagnostics.len(), 1);
+        assert_eq!(descriptor.lines[1].diagnostics[0].message, "boom");
+
+        assert!(handle.remove_diagnostic(id));
+        assert!(!handle.remove_diagnostic(id), "already removed");
+        assert!(handle.diagnostics().is_empty());
+
+        handle
+            .set_diagnostic(0, 0, 0, 1, "warning", "again".to_string())
+            .unwrap();
+        handle.clear_diagnostics();
+        assert!(handle.diagnostics().is_empty());
+    }
+
+    /// An unknown `severity` string is rejected rather than silently
+    /// coerced to some default.
+    #[test]
+    fn set_diagnostic_rejects_an_unknown_severity() {
+        let mut handle = CodeEditorHandle::new("one", None, None, None, true).expect("valid");
+        let err = handle
+            .set_diagnostic(0, 0, 0, 1, "catastrophic", "oops".to_string())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CodeEditorError::InvalidDiagnosticSeverity("catastrophic".to_string())
+        );
+    }
+
+    /// A diagnostic anchored to a line shifts with a real edit that
+    /// pushes its line down — the same `Decorations`-layer behaviour
+    /// every other decoration layer already gets for free
+    /// (`EditorWidget::update` drains the session's edits into
+    /// `sync_decorations` on every call), now reachable from the binding
+    /// surface.
+    #[test]
+    fn diagnostic_shifts_with_a_real_edit_above_it() {
+        let mut handle = CodeEditorHandle::new("one\ntwo\nthree", Some("vscode"), None, None, true)
+            .expect("valid");
+        let id = handle
+            .set_diagnostic(2, 0, 2, 5, "error", "on three".to_string())
+            .unwrap();
+
+        // The cursor starts at (0, 0); pasting a new line there pushes
+        // every line below it down by one.
+        assert!(handle.paste("zero\n".to_string()));
+        let diags = handle.diagnostics();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].id, id);
+        assert_eq!(
+            diags[0].start.line, 3,
+            "the diagnostic's line shifted down with the insert above it"
+        );
+    }
+
+    /// `set_annotation`/`remove_annotation`/`clear_annotations` round-trip
+    /// through `annotations()`, and the same entry paints as the line's
+    /// `annotation_runs` in `descriptor_json`.
+    #[test]
+    fn annotation_lifecycle_round_trips_and_paints_through_the_descriptor() {
+        let mut handle = CodeEditorHandle::new("one\ntwo", None, None, None, true)
+            .expect("valid keymap, no language");
+        assert!(handle.annotations().is_empty());
+
+        let id = handle.set_annotation(0, "// blame: alice".to_string());
+        let annotations = handle.annotations();
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].id, id);
+        assert_eq!(annotations[0].line, 0);
+        assert_eq!(annotations[0].text, "// blame: alice");
+
+        let descriptor = handle.widget.descriptor(Rect::default());
+        assert_eq!(descriptor.lines[0].annotation_runs.len(), 1);
+        assert_eq!(
+            descriptor.lines[0].annotation_runs[0].text,
+            "// blame: alice"
+        );
+        assert!(descriptor.lines[1].annotation_runs.is_empty());
+
+        assert!(handle.remove_annotation(id));
+        assert!(handle.annotations().is_empty());
+
+        handle.set_annotation(1, "second".to_string());
+        handle.clear_annotations();
+        assert!(handle.annotations().is_empty());
+    }
+
+    /// `indent_width`/`set_indent_width` round-trip, and a non-zero width
+    /// makes `descriptor_json`'s per-line `indent_guides` non-empty for a
+    /// doubly-indented line.
+    #[test]
+    fn indent_width_round_trips_and_drives_the_descriptors_indent_guides() {
+        let mut handle =
+            CodeEditorHandle::new("fn main() {\n        let x = 1;\n}", None, None, None, true)
+                .expect("valid keymap, no language");
+        assert_eq!(handle.indent_width(), 0, "no guides by default");
+        let before = handle.widget.descriptor(Rect::default());
+        assert!(before.lines[1].indent_guides.is_empty());
+
+        handle.set_indent_width(4);
+        assert_eq!(handle.indent_width(), 4);
+        let after = handle.widget.descriptor(Rect::default());
+        assert_eq!(after.lines[1].indent_guides, vec![4]);
+    }
+
+    /// `bracket_match` reports the pair the primary cursor sits on, in
+    /// buffer coordinates, and `Value::Null` once the cursor moves off
+    /// any bracket.
+    #[test]
+    fn bracket_match_reports_the_pair_under_the_cursor() {
+        let mut handle =
+            CodeEditorHandle::new("fn main() {}", Some("vscode"), None, None, true).expect("valid");
+        assert_eq!(handle.bracket_match(), serde_json::Value::Null);
+
+        let press = serde_json::to_value(quadraui::event::UiEvent::Editor(
+            quadraui::types::WidgetId::new(CODE_EDITOR_HANDLE_ID),
+            quadraui::EditorEvent::Pointer {
+                hit: quadraui::EditorHit::BufferPos { line: 0, col: 10 },
+                col: 10,
+                kind: quadraui::interactive::PointerKind::Down(quadraui::event::MouseButton::Left),
+                mods: Modifiers::default(),
+            },
+        ))
+        .unwrap();
+        handle.handle_event(&press, false);
+        assert_eq!(
+            handle.bracket_match(),
+            serde_json::json!({
+                "open": {"line": 0, "col": 10},
+                "close": {"line": 0, "col": 11},
+            })
+        );
     }
 }

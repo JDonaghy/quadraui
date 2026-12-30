@@ -244,6 +244,116 @@ impl CodeEditorHandle {
         self.inner.toggle_fold(line as usize)
     }
 
+    /// The column width the per-line indent guides in `descriptorJson`
+    /// draw a rule at every multiple of — `0` (the default) draws none.
+    #[napi(js_name = "indentWidth")]
+    pub fn indent_width(&self) -> u32 {
+        self.inner.indent_width() as u32
+    }
+
+    /// Sets `indentWidth`. Takes effect on the next `descriptorJson`.
+    #[napi(js_name = "setIndentWidth")]
+    pub fn set_indent_width(&mut self, indent_width: u32) {
+        self.inner.set_indent_width(indent_width as usize);
+    }
+
+    /// Adds a diagnostic over the buffer span `startLine:startCol` ..
+    /// `endLine:endCol`, painted through `descriptorJson`'s per-line
+    /// `diagnostics`/`diagnostic_gutter`, and shifted (or dropped) with
+    /// later edits. `severity` is one of `"error"`/`"warning"`/
+    /// `"information"`/`"hint"` (LSP's own four, worst first). Throws for
+    /// any other string. Returns the id a later `removeDiagnostic` takes
+    /// it back out with, as an `i64` rather than a bare `u64` — same
+    /// `applyOnQuit`/`endPowerSaveBlock` story in `lib.rs`: napi-rs maps
+    /// `i64` to/from a JS `number`, and this session's own decoration ids
+    /// fit well inside `i64::MAX` in practice.
+    #[napi(js_name = "setDiagnostic")]
+    pub fn set_diagnostic(
+        &mut self,
+        start_line: u32,
+        start_col: u32,
+        end_line: u32,
+        end_col: u32,
+        severity: String,
+        message: String,
+    ) -> Result<i64> {
+        let id = self
+            .inner
+            .set_diagnostic(
+                start_line as usize,
+                start_col as usize,
+                end_line as usize,
+                end_col as usize,
+                &severity,
+                message,
+            )
+            .map_err(code_editor_error)?;
+        Ok(id as i64)
+    }
+
+    /// Removes the diagnostic `setDiagnostic` returned `id` for. Returns
+    /// whether it was still there to remove.
+    #[napi(js_name = "removeDiagnostic")]
+    pub fn remove_diagnostic(&mut self, id: i64) -> bool {
+        self.inner.remove_diagnostic(id as u64)
+    }
+
+    /// Drops every diagnostic at once.
+    #[napi(js_name = "clearDiagnostics")]
+    pub fn clear_diagnostics(&mut self) {
+        self.inner.clear_diagnostics();
+    }
+
+    /// Every diagnostic currently anchored to the document, in no
+    /// particular order.
+    #[napi]
+    pub fn diagnostics(&self) -> serde_json::Value {
+        serde_json::to_value(self.inner.diagnostics()).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Sets `line`'s inline annotation (virtual text shown after its
+    /// content — git blame, a plugin's own commentary, …), replacing
+    /// whatever annotation was on that line before — painted through
+    /// `descriptorJson`'s per-line `annotation_runs`. Returns the id a
+    /// later `removeAnnotation` takes it back out with — see
+    /// `setDiagnostic`'s own doc for why this is an `i64`.
+    #[napi(js_name = "setAnnotation")]
+    pub fn set_annotation(&mut self, line: u32, text: String) -> i64 {
+        self.inner.set_annotation(line as usize, text) as i64
+    }
+
+    /// Removes the annotation `setAnnotation` returned `id` for. Returns
+    /// whether it was still there to remove.
+    #[napi(js_name = "removeAnnotation")]
+    pub fn remove_annotation(&mut self, id: i64) -> bool {
+        self.inner.remove_annotation(id as u64)
+    }
+
+    /// Drops every annotation at once.
+    #[napi(js_name = "clearAnnotations")]
+    pub fn clear_annotations(&mut self) {
+        self.inner.clear_annotations();
+    }
+
+    /// Every annotation currently anchored to the document, in no
+    /// particular order.
+    #[napi]
+    pub fn annotations(&self) -> serde_json::Value {
+        serde_json::to_value(self.inner.annotations()).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// `{open: {line, col}, close: {line, col}}` for the `()`/`[]`/`{}`
+    /// pair the primary cursor sits on right now, or `null` if it isn't
+    /// on one, or that one has no match in the buffer. Buffer positions,
+    /// independent of which rows are currently scrolled into view —
+    /// unlike `descriptorJson`'s own `bracket_match_positions`, which is
+    /// already mapped onto (and dropped when either side scrolls past)
+    /// the visible viewport.
+    #[napi(js_name = "bracketMatch")]
+    pub fn bracket_match(&self) -> serde_json::Value {
+        self.inner.bracket_match()
+    }
+
     /// Undoes one step of the document's history, independent of the
     /// active keymap — the same session `u`/`Ctrl-R` (vim) or `Ctrl-Z`
     /// (VS Code) reach through their own keymap grammar, callable
