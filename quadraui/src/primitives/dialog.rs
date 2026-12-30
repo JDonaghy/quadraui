@@ -474,7 +474,11 @@ impl DialogLayout {
         // slot bounding box in `hit_regions`).
         if let Some(ref tl) = self.body_toolbar_layout {
             match tl.hit_test(x, y) {
-                ToolbarHit::Button(id) => return DialogHit::BodyToolbarButton(id),
+                ToolbarHit::Button(id)
+                | ToolbarHit::SplitButton {
+                    id,
+                    part: crate::primitives::toolbar::ToolbarSplitPart::Primary,
+                } => return DialogHit::BodyToolbarButton(id),
                 // `Dialog`'s body toolbar never embeds a `Field`/
                 // `MenuButton` or opts into `ToolbarOverflow::Menu`
                 // today; falls through to the generic `hit_regions` scan
@@ -482,7 +486,8 @@ impl DialogLayout {
                 ToolbarHit::Empty
                 | ToolbarHit::Overflow
                 | ToolbarHit::Field(_)
-                | ToolbarHit::MenuButton(_) => {}
+                | ToolbarHit::MenuButton(_)
+                | ToolbarHit::SplitButton { .. } => {}
             }
         }
         for (rect, hit) in &self.hit_regions {

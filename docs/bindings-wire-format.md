@@ -1007,6 +1007,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_ToolbarButtonGroup`](#wire-_toolbarbuttongroup)
 - [`_ToolbarButtonLabel`](#wire-_toolbarbuttonlabel)
 - [`_ToolbarButtonMenuButton`](#wire-_toolbarbuttonmenubutton)
+- [`_ToolbarButtonSplitButton`](#wire-_toolbarbuttonsplitbutton)
 - [`_ToolbarButtonStack`](#wire-_toolbarbuttonstack)
 - [`_ToolbarEventButtonClicked`](#wire-_toolbareventbuttonclicked)
 - [`_ToolbarEventFieldChanged`](#wire-_toolbareventfieldchanged)
@@ -7050,6 +7051,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `Stack` | `_ToolbarButtonStack` | A column-stacked run of small buttons inside a `Self::Group` — the Excel ribbon's Cut/Copy/Format Painter column beside a `crate::primitives::button::ButtonSize::Large` Paste, or its Bold/Italic/Underline block as two rows of three. |
 | `Field` | `_ToolbarButtonField` | An embedded `crate::primitives::text_field::TextField` — the Finder-style trailing-edge search box. |
 | `MenuButton` | `_ToolbarButtonMenuButton` | A pull-down button — "Group by ▾", "Action ▾" — painted as an `Self::Action`-shaped pill plus a trailing `▾` affordance. |
+| `SplitButton` | `_ToolbarButtonSplitButton` | A split button — Excel's Paste / Insert / Sum — whose body runs an action and whose `▾` chevron opens a pull-down: an `Self::Action` and a `Self::MenuButton` sharing one pill, one hover/pressed look and one keyboard focus stop. |
 
 <a id="wire-_toolbarbuttonfield"></a>
 #### `_ToolbarButtonField`
@@ -7088,6 +7090,20 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `id` | `WidgetId` | yes |  |
 | `label` | `string` | yes |  |
 | `menu` | `ContextMenuItem[]` | yes |  |
+
+<a id="wire-_toolbarbuttonsplitbutton"></a>
+#### `_ToolbarButtonSplitButton`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `enabled` | `boolean` | no | When false the button renders dimmed and neither half dispatches. |
+| `icon` | `string \| null` | no |  |
+| `id` | `WidgetId` | yes |  |
+| `is_active` | `boolean` | no | Toggled visual on the whole button. |
+| `label` | `string` | yes |  |
+| `menu` | `ContextMenuItem[]` | yes |  |
+| `spec` | `ButtonSpec \| null` | no | Optional `crate::ButtonSpec` override — the size and variant vocabulary `Self::Action`'s own `spec` carries. |
+| `tooltip` | `string` | no | Optional hover tooltip, shown over either half. |
 
 <a id="wire-_toolbarbuttonstack"></a>
 #### `_ToolbarButtonStack`

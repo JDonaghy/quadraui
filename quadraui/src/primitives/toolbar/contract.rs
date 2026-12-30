@@ -47,7 +47,7 @@ use crate::Handled;
 
 use super::{
     Toolbar, ToolbarButton, ToolbarEvent, ToolbarHit, ToolbarItemKind, ToolbarItemMeasure,
-    ToolbarLayout, ToolbarVAlign, MENU_BUTTON_CARET_PX,
+    ToolbarLayout, ToolbarSplitPart, ToolbarVAlign, MENU_BUTTON_CARET_PX,
 };
 
 /// Cell-unit width of a [`ToolbarButton::MenuButton`]'s trailing `▾`
@@ -733,6 +733,25 @@ fn toolbar_sub_regions(layout: &ToolbarPrimitiveLayout) -> Vec<(Rect, SubTarget)
                     ToolbarSubPart::Button(vis.item_idx).sub_target(),
                 ));
             }
+            // Both halves of a split button name the same id (one shared
+            // hover/pressed look); the chevron's own region comes first
+            // so a point on it resolves to `DropdownArrow`.
+            ToolbarItemKind::SplitButton if vis.clickable => {
+                let chevron = vis
+                    .action_id
+                    .as_ref()
+                    .and_then(|id| layout.layout.split_menu_rect(id, vis.bounds));
+                if let Some(chevron) = chevron {
+                    out.push((
+                        chevron,
+                        ToolbarSubPart::DropdownArrow(vis.item_idx).sub_target(),
+                    ));
+                }
+                out.push((
+                    vis.bounds,
+                    ToolbarSubPart::Button(vis.item_idx).sub_target(),
+                ));
+            }
             ToolbarItemKind::Overflow => {
                 out.push((vis.bounds, ToolbarSubPart::OverflowChevron.sub_target()));
             }
@@ -983,6 +1002,21 @@ impl Interactive for Toolbar {
                             .absolute(layout.layout.menu_button_bounds(&id).unwrap_or_default());
                         Handled::Event(ToolbarEvent::MenuRequested { id, rect })
                     }
+                    ToolbarHit::SplitButton { id, part } => {
+                        cx.request_focus(None);
+                        if let Some(idx) = item {
+                            state.cursor = Some(idx);
+                        }
+                        match part {
+                            ToolbarSplitPart::Primary => match self.click(id) {
+                                Some(event) => Handled::Event(event),
+                                None => Handled::Consumed,
+                            },
+                            ToolbarSplitPart::Menu => {
+                                Handled::Event(self.split_menu_event(id, layout))
+                            }
+                        }
+                    }
                     ToolbarHit::Overflow => {
                         cx.request_focus(None);
                         let rect =
@@ -1010,7 +1044,9 @@ impl Interactive for Toolbar {
                 state.pressed_id = None;
                 Handled::Consumed
             }
-            RoutedEvent::Key(KeyEvent { key, .. }) => self.handle_key_routed(state, key, layout),
+            RoutedEvent::Key(KeyEvent { key, modifiers, .. }) => {
+                self.handle_key_routed(state, key, modifiers.alt, layout)
+            }
             // The assistive-technology default action activates whatever
             // the keyboard cursor already names, falling back to the
             // first enabled item — the same "describe what a real
@@ -1079,7 +1115,8 @@ impl Toolbar {
         match Self::part_button(buttons, part)? {
             ToolbarButton::Action { id, .. }
             | ToolbarButton::Field { id, .. }
-            | ToolbarButton::MenuButton { id, .. } => Some(*id),
+            | ToolbarButton::MenuButton { id, .. }
+            | ToolbarButton::SplitButton { id, .. } => Some(*id),
             _ => None,
         }
     }
@@ -1096,16 +1133,26 @@ impl Toolbar {
                     ToolbarButton::Action { .. }
                         | ToolbarButton::Field { .. }
                         | ToolbarButton::MenuButton { .. }
+                        | ToolbarButton::SplitButton { .. }
                 )
             }),
-            ToolbarSubPart::DropdownArrow(i) => buttons
-                .get(i)
-                .filter(|b| matches!(b, ToolbarButton::MenuButton { .. })),
+            ToolbarSubPart::DropdownArrow(i) => buttons.get(i).filter(|b| {
+                matches!(
+                    b,
+                    ToolbarButton::MenuButton { .. } | ToolbarButton::SplitButton { .. }
+                )
+            }),
             ToolbarSubPart::GroupChild { item, child } => match buttons.get(item)? {
-                ToolbarButton::Group { items, .. } => super::group_leaves(items)
-                    .get(child)
-                    .copied()
-                    .filter(|b| matches!(b, ToolbarButton::Action { .. })),
+                ToolbarButton::Group { items, .. } => {
+                    super::group_leaves(items).get(child).copied().filter(|b| {
+                        matches!(
+                            b,
+                            ToolbarButton::Action { .. }
+                                | ToolbarButton::MenuButton { .. }
+                                | ToolbarButton::SplitButton { .. }
+                        )
+                    })
+                }
                 _ => None,
             },
             ToolbarSubPart::OverflowChevron => None,
@@ -1117,7 +1164,8 @@ impl Toolbar {
     /// else its own non-empty `tooltip`. `None` for every other part.
     fn part_tooltip(buttons: &[ToolbarButton], part: ToolbarSubPart) -> Option<String> {
         match Self::part_button(buttons, part)? {
-            ToolbarButton::Action { tooltip, spec, .. } => spec
+            ToolbarButton::Action { tooltip, spec, .. }
+            | ToolbarButton::SplitButton { tooltip, spec, .. } => spec
                 .as_ref()
                 .and_then(|spec| spec.tooltip.clone())
                 .filter(|text| !text.is_empty())
@@ -1143,6 +1191,7 @@ impl Toolbar {
                 matches!(
                     btn,
                     ToolbarButton::Action { enabled: true, .. }
+                        | ToolbarButton::SplitButton { enabled: true, .. }
                         | ToolbarButton::Field { .. }
                         | ToolbarButton::MenuButton { .. }
                 )
@@ -1159,9 +1208,16 @@ impl Toolbar {
             match btn {
             ToolbarButton::Action { id: btn_id, .. }
             | ToolbarButton::Field { id: btn_id, .. }
-            | ToolbarButton::MenuButton { id: btn_id, .. } => btn_id == id,
+            | ToolbarButton::MenuButton { id: btn_id, .. }
+            | ToolbarButton::SplitButton { id: btn_id, .. } => btn_id == id,
             ToolbarButton::Group { items, .. } => super::group_leaves(items).into_iter().any(|child| {
-                matches!(child, ToolbarButton::Action { id: child_id, .. } if child_id == id)
+                matches!(
+                    child,
+                    ToolbarButton::Action { id: child_id, .. }
+                        | ToolbarButton::MenuButton { id: child_id, .. }
+                        | ToolbarButton::SplitButton { id: child_id, .. }
+                        if child_id == id
+                )
             }),
             _ => false,
         }
@@ -1176,9 +1232,16 @@ impl Toolbar {
             match btn {
             ToolbarButton::Action { id: btn_id, .. }
             | ToolbarButton::Field { id: btn_id, .. }
-            | ToolbarButton::MenuButton { id: btn_id, .. } => btn_id == id,
+            | ToolbarButton::MenuButton { id: btn_id, .. }
+            | ToolbarButton::SplitButton { id: btn_id, .. } => btn_id == id,
             ToolbarButton::Group { items, .. } => super::group_leaves(items).into_iter().any(|child| {
-                matches!(child, ToolbarButton::Action { id: child_id, .. } if child_id == id)
+                matches!(
+                    child,
+                    ToolbarButton::Action { id: child_id, .. }
+                        | ToolbarButton::MenuButton { id: child_id, .. }
+                        | ToolbarButton::SplitButton { id: child_id, .. }
+                        if child_id == id
+                )
             }),
             _ => false,
         }
@@ -1191,9 +1254,10 @@ impl Toolbar {
     /// that one resolves to `None`.
     fn item_index_for_hit(&self, hit: &ToolbarHit, layout: &ToolbarLayout) -> Option<usize> {
         match hit {
-            ToolbarHit::Button(id) | ToolbarHit::Field(id) | ToolbarHit::MenuButton(id) => {
-                self.index_of(id)
-            }
+            ToolbarHit::Button(id)
+            | ToolbarHit::Field(id)
+            | ToolbarHit::MenuButton(id)
+            | ToolbarHit::SplitButton { id, .. } => self.index_of(id),
             ToolbarHit::Overflow => {
                 let _ = layout;
                 None
@@ -1219,10 +1283,12 @@ impl Toolbar {
     /// [`ToolbarEvent::FieldCommitted`].
     fn activate_index(&self, idx: usize, layout: &ToolbarPrimitiveLayout) -> Handled<ToolbarEvent> {
         match self.buttons.get(idx) {
-            Some(ToolbarButton::Action { id, .. }) => match self.click(*id) {
-                Some(event) => Handled::Event(event),
-                None => Handled::Ignored,
-            },
+            Some(ToolbarButton::Action { id, .. } | ToolbarButton::SplitButton { id, .. }) => {
+                match self.click(*id) {
+                    Some(event) => Handled::Event(event),
+                    None => Handled::Ignored,
+                }
+            }
             Some(ToolbarButton::MenuButton { id, .. }) => {
                 let rect =
                     layout.absolute(layout.layout.menu_button_bounds(id).unwrap_or_default());
@@ -1236,6 +1302,13 @@ impl Toolbar {
             }
             _ => Handled::Ignored,
         }
+    }
+
+    /// The [`ToolbarEvent::MenuRequested`] a split button's menu half
+    /// stands for, anchored at the whole button's absolute bounds.
+    fn split_menu_event(&self, id: WidgetId, layout: &ToolbarPrimitiveLayout) -> ToolbarEvent {
+        let rect = layout.absolute(layout.layout.menu_button_bounds(&id).unwrap_or_default());
+        ToolbarEvent::MenuRequested { id, rect }
     }
 
     /// Dispatch one keystroke against live [`ToolbarState`].
@@ -1253,11 +1326,23 @@ impl Toolbar {
         &self,
         state: &mut ToolbarState,
         key: &Key,
+        alt: bool,
         layout: &ToolbarPrimitiveLayout,
     ) -> Handled<ToolbarEvent> {
         let stops = self.enabled_item_indices();
         if stops.is_empty() {
             return Handled::Ignored;
+        }
+        // Alt+Down on a split button opens its menu half — the keyboard
+        // twin of a click on the chevron, while Enter/Space below runs
+        // the primary half.
+        if alt && *key == Key::Named(NamedKey::Down) {
+            if let Some(idx) = self.activatable_cursor(state.cursor) {
+                if let Some(ToolbarButton::SplitButton { id, .. }) = self.buttons.get(idx) {
+                    state.cursor = Some(idx);
+                    return Handled::Event(self.split_menu_event(*id, layout));
+                }
+            }
         }
         let nav = match key {
             Key::Named(NamedKey::Left) | Key::Named(NamedKey::Up) => NavKey::Up,

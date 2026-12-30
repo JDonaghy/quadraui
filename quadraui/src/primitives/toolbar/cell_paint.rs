@@ -114,6 +114,37 @@ fn action_content_cells(icon: Option<&str>, label: &str, key_hint: Option<&str>)
     cells
 }
 
+/// A non-`Large` [`ToolbarButton::SplitButton`]'s cells: its primary
+/// action's `[ icon label ` then `│▾]` — the divider, then the chevron
+/// in the two-cell strip [`super::SPLIT_CHEVRON_CELLS`] reserves.
+fn split_button_cells(icon: Option<&str>, label: &str) -> Vec<char> {
+    let mut cells = vec!['[', ' '];
+    cells.extend(action_content_cells(icon, label, None));
+    cells.extend([' ', '\u{2502}', '\u{25BE}', ']']);
+    cells
+}
+
+/// Put `cells` on `row` from `x`, wide-char aware, stopping before the
+/// first glyph that would cross `max_w` cells.
+fn put_cells(
+    surface: &mut dyn CellSurface,
+    x: u16,
+    row: u16,
+    max_w: u16,
+    cells: impl IntoIterator<Item = char>,
+    style: CellStyle,
+) {
+    let mut col: u16 = 0;
+    for ch in cells {
+        let cw = char_cell_width(ch);
+        if col + cw > max_w {
+            break;
+        }
+        surface.put_char(x + col, row, ch, style);
+        col += cw;
+    }
+}
+
 /// Draw a [`Toolbar`] into `area` on `surface`. Returns the layout for host
 /// click dispatch.
 ///
@@ -441,6 +472,70 @@ fn draw_toolbar_item(
                 // picks the fallback half on this backend).
                 draw_embedded_text_field(surface, field_rect, field, theme);
             }
+        }
+        // A `Large` split paints as the stacked action whose label row
+        // carries the chevron; any other size as one `[ label │▾]` row.
+        // Both halves share the one id, so a hover or press on either
+        // tints the whole button.
+        ToolbarButton::SplitButton {
+            id,
+            label,
+            icon,
+            enabled,
+            is_active,
+            ..
+        } => {
+            if let Some(large) = super::split_large_action(btn) {
+                draw_toolbar_item(
+                    surface,
+                    rows,
+                    text_row,
+                    vis,
+                    &large,
+                    item_focused,
+                    item_hovered,
+                    theme,
+                    hovered_id,
+                    pressed_id,
+                    bar_bg,
+                    fg,
+                    muted,
+                    hover_bg,
+                    hover_fg,
+                    active_bg,
+                    focus_bg,
+                    hovered_group_child,
+                    focused_group_child,
+                );
+                return;
+            }
+            let is_hovered = *enabled && (hovered_id == Some(id) || item_hovered);
+            let is_pressed = *enabled && pressed_id == Some(id);
+            let (cell_fg, cell_bg) = if !*enabled {
+                (muted, bar_bg)
+            } else if is_pressed || *is_active {
+                (fg, active_bg)
+            } else if is_hovered {
+                (hover_fg, hover_bg)
+            } else if *enabled && item_focused {
+                (fg, focus_bg)
+            } else {
+                (fg, bar_bg)
+            };
+            let style = solid_style(cell_fg, cell_bg);
+            for y in rows.clone() {
+                for dx in 0..item_w {
+                    surface.put_char(item_x + dx, y, ' ', style);
+                }
+            }
+            put_cells(
+                surface,
+                item_x,
+                text_row,
+                item_w,
+                split_button_cells(icon.as_deref(), label),
+                style,
+            );
         }
         ToolbarButton::MenuButton {
             id, label, icon, ..
@@ -795,9 +890,16 @@ fn draw_group_horizontal(
             }
         }
 
-        let Some(btn) = leaves.get(child.item_idx).copied() else {
+        let Some(leaf) = leaves.get(child.item_idx).copied() else {
             continue;
         };
+        // A `Large` split child paints as the `Large` action whose label
+        // carries the chevron.
+        let large_split = super::split_large_action(leaf);
+        let btn = large_split.as_ref().unwrap_or(leaf);
+        // The pull-down affordance a menu or split child appends after
+        // its content, inside the cells its own measure reserved.
+        let mut chevron: &[char] = &[];
         let (label, icon, key_hint, enabled, large): (
             &str,
             Option<&str>,
@@ -805,6 +907,19 @@ fn draw_group_horizontal(
             bool,
             bool,
         ) = match btn {
+            ToolbarButton::MenuButton { label, icon, .. } => {
+                chevron = &[' ', '\u{25BE}'];
+                (label.as_str(), icon.as_deref(), None, true, false)
+            }
+            ToolbarButton::SplitButton {
+                label,
+                icon,
+                enabled,
+                ..
+            } => {
+                chevron = &[' ', '\u{2502}', '\u{25BE}'];
+                (label.as_str(), icon.as_deref(), None, *enabled, false)
+            }
             ToolbarButton::Action {
                 label,
                 icon,
@@ -877,7 +992,12 @@ fn draw_group_horizontal(
         //
         // A `Large` child with no second row to stack into fits the same
         // way a top-level `Large` action's own 1-row fallback does.
-        let is_action = matches!(btn, ToolbarButton::Action { .. });
+        let is_action = matches!(
+            btn,
+            ToolbarButton::Action { .. }
+                | ToolbarButton::MenuButton { .. }
+                | ToolbarButton::SplitButton { .. }
+        );
         let mut cells: Vec<char> = Vec::with_capacity(cw as usize);
         if large {
             cells.push(' ');
@@ -891,6 +1011,7 @@ fn draw_group_horizontal(
             cells.push(' ');
             cells.push(' ');
             cells.extend(action_content_cells(icon, label, key_hint));
+            cells.extend_from_slice(chevron);
             cells.push(' ');
             cells.push(' ');
         } else {
@@ -1126,6 +1247,44 @@ pub fn draw_toolbar_oriented(
             ToolbarButton::Field { field, .. } => {
                 let field_rect = Rect::new(area.x, row, area.width, 1);
                 draw_embedded_text_field(surface, field_rect, field, theme);
+            }
+            // One row per item on a rail, so a `Large` split paints its
+            // one-row form too.
+            ToolbarButton::SplitButton {
+                id,
+                label,
+                icon,
+                enabled,
+                is_active,
+                ..
+            } => {
+                let is_hovered =
+                    *enabled && (hovered_id == Some(id) || bar.hovered_index == Some(vis.item_idx));
+                let is_pressed = *enabled && pressed_id == Some(id);
+                let is_focused = *enabled && bar.focused_index == Some(vis.item_idx);
+                let (cell_fg, cell_bg) = if !*enabled {
+                    (muted, bar_bg)
+                } else if is_pressed || *is_active {
+                    (fg, active_bg)
+                } else if is_hovered {
+                    (hover_fg, hover_bg)
+                } else if is_focused {
+                    (fg, focus_bg)
+                } else {
+                    (fg, bar_bg)
+                };
+                let style = solid_style(cell_fg, cell_bg);
+                for dx in 0..area.width {
+                    surface.put_char(area.x + dx, row, ' ', style);
+                }
+                put_cells(
+                    surface,
+                    area.x,
+                    row,
+                    area.width,
+                    split_button_cells(icon.as_deref(), label),
+                    style,
+                );
             }
             ToolbarButton::MenuButton { icon, label, .. } => {
                 let mut cells: Vec<char> = Vec::new();

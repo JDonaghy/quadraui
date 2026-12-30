@@ -3475,6 +3475,7 @@ class _ToolbarButtonDict(TypedDict):
     Stack: NotRequired[_ToolbarButtonStack]  # A column-stacked run of small buttons inside a `Self::Group` — the Excel ribbon's Cut/Copy/Format Painter column beside a `crate::primitives::button::ButtonSize::Large` Paste, or its Bold/Italic/Underline block as two rows of three.
     Field: NotRequired[_ToolbarButtonField]  # An embedded `crate::primitives::text_field::TextField` — the Finder-style trailing-edge search box.
     MenuButton: NotRequired[_ToolbarButtonMenuButton]  # A pull-down button — "Group by ▾", "Action ▾" — painted as an `Self::Action`-shaped pill plus a trailing `▾` affordance.
+    SplitButton: NotRequired[_ToolbarButtonSplitButton]  # A split button — Excel's Paste / Insert / Sum — whose body runs an action and whose `▾` chevron opens a pull-down: an `Self::Action` and a `Self::MenuButton` sharing one pill, one hover/pressed look and one keyboard focus stop.
 
 class _ToolbarButtonField(TypedDict):
     field: TextField
@@ -3497,6 +3498,16 @@ class _ToolbarButtonMenuButton(TypedDict):
     id: WidgetId
     label: str
     menu: List[ContextMenuItem]
+
+class _ToolbarButtonSplitButton(TypedDict):
+    enabled: NotRequired[bool]  # When false the button renders dimmed and neither half dispatches.
+    icon: NotRequired[Optional[str]]
+    id: WidgetId
+    is_active: NotRequired[bool]  # Toggled visual on the whole button.
+    label: str
+    menu: List[ContextMenuItem]
+    spec: NotRequired[Optional[ButtonSpec]]  # Optional `crate::ButtonSpec` override — the size and variant vocabulary `Self::Action`'s own `spec` carries.
+    tooltip: NotRequired[str]  # Optional hover tooltip, shown over either half.
 
 class _ToolbarButtonStack(TypedDict):
     items: List[ToolbarButton]
