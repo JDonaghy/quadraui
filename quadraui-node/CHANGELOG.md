@@ -17,6 +17,15 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Added
 
+- The test harness (`@quadraui/node/testing`) makes a `ShellApp`'s activity
+  bar addressable: `QuiApp.activityBarWire()` and
+  `QuiApp.activityBarItemRect(id)` back a new `activity_bar`/`activity_item`
+  region in `Harness`'s widget tree, so `find`/`findAll({ id: "panel:..." })`
+  or `{ role: "activity_item", text: "..." }` locates a panel's row by its
+  own id, tooltip or title and reads its active/keyboard-selected state --
+  previously only the bar's single-cell glyph was reachable, through
+  `clickText`. `Harness.clickPanel(id)` switches to a panel through the
+  same real click round trip every other click helper uses (#3750).
 - `SplitTree(root, options)`, `SplitTreeLeaf(content)` and
   `SplitTreeSplit(first, second, options)`: the app-layer constructor for
   an N-pane `split_tree` wire node, built from a recursive spec (a leaf

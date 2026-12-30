@@ -38,7 +38,11 @@
 // button is clicked through the engine's own hit test:
 // `h.clickText("Refresh")` (and `button.click()`) finds the label on the
 // rendered frame and pushes a `MouseDown` at those coordinates, so the
-// test never hardcodes one.
+// test never hardcodes one. A shell app's activity bar is addressable the
+// same way a sidebar or bottom-panel tab is: `find({ id: "panel:files" })`
+// / `find({ role: "activity_item", text: "Files" })` locates a panel's
+// row by its own id or tooltip, and `h.clickPanel("panel:files")` switches
+// to it without depending on the glyph painted in its single TUI cell.
 //
 // **Asserting.** `h.screen()` is the rendered frame's text,
 // `h.contains(...)` a substring check, and `h.assertText(...)` /
@@ -81,7 +85,15 @@ export class WidgetNotFoundError extends Error {
 
 // Layout nodes that hold other nodes rather than painting a primitive; every
 // other non-meta key on a node names the primitive kind it paints.
-const CONTAINER_ROLES = new Set(["row", "column", "split", "tabs", "sidebar_panel", "split_tree"]);
+const CONTAINER_ROLES = new Set([
+  "row",
+  "column",
+  "split",
+  "tabs",
+  "sidebar_panel",
+  "split_tree",
+  "activity_bar",
+]);
 
 // Every wire key a node dict may carry alongside its one role key, taken
 // from `quadraui-binding-core`'s own decoder rather than guessed: the six
@@ -896,7 +908,20 @@ export class Harness {
       if (this.wire === null) {
         this.refresh();
       }
-      this.rootWidget = buildTree(this, this.wire);
+      // The activity bar is chrome, not app-rendered content: its items
+      // come straight off the shell config (id/tooltip/title/active
+      // state), so it is read fresh from the native side here rather than
+      // staged into `this.wire` by the render callback above -- calling
+      // back into the native app from inside its own render callback
+      // would double-borrow it. `null`/`undefined` on a plain app with no
+      // shell config.
+      const activityBar =
+        typeof this.qui.activityBarWire === "function" ? this.qui.activityBarWire() : null;
+      const wire =
+        activityBar === null || activityBar === undefined
+          ? this.wire
+          : [...(Array.isArray(this.wire) ? this.wire : [this.wire]), activityBar];
+      this.rootWidget = buildTree(this, wire);
     }
     return this.rootWidget;
   }
@@ -1071,6 +1096,24 @@ export class Harness {
   }
 
   /**
+   * Switches to shell-chrome panel `id` by clicking its activity-bar row
+   * -- the same real `MouseDown`/`MouseUp` round trip a user's click
+   * sends, resolved through the row's own painted icon cell rather than
+   * its (not on-screen in TUI) tooltip text. `id` is a top panel's or a
+   * bottom item's own id (`config.panels[i].id` / `config.bottom_items[j].id`
+   * in `shell.config`). Throws `WidgetNotFoundError` on a plain app with
+   * no shell config, or when `id` names neither a panel nor a bottom item
+   * currently on screen.
+   */
+  clickPanel(id: string): void {
+    const rect = (this.qui.activityBarItemRect?.(id) as Rect | null | undefined) ?? null;
+    if (rect === null) {
+      throw new WidgetNotFoundError(`no activity-bar item ${JSON.stringify(id)} on screen`);
+    }
+    this.clickRect(rect);
+  }
+
+  /**
    * Clicks one button of the `Toolbar` whose own wire id is `bar`: top-level
    * item `item` of its `buttons`, or (`child` given) that item's `Group`
    * child `child`. The way `ToolbarButton.click()` clicks a toolbar button.
@@ -1227,6 +1270,13 @@ function appendChildren(harnessRef: Harness, widget: Widget, role: string, paylo
     });
   } else if (role === "split_tree") {
     appendSplitTree(harnessRef, widget, payload.root, visible);
+  } else if (role === "activity_bar") {
+    // Each panel/bottom item becomes its own addressable `activity_item`
+    // widget -- `find({ id: "panel:pipeline" })`, or by its tooltip/title
+    // text -- instead of only the bar's single-cell glyph `clickText` hits.
+    for (const item of [...(payload.top_items ?? []), ...(payload.bottom_items ?? [])]) {
+      appendNode(harnessRef, widget, { activity_item: item }, visible);
+    }
   }
 }
 

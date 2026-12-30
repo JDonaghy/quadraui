@@ -216,6 +216,13 @@ pub trait ShellHost: AppLogic<AreaId = ()> {
     fn app_any(&self) -> &dyn std::any::Any;
     /// Mutable form of [`Self::app_any`].
     fn app_any_mut(&mut self) -> &mut dyn std::any::Any;
+    /// The chrome's own [`ShellView`] — panels, bottom items, active
+    /// panel, sidebar visibility — for a host that needs to read the
+    /// activity bar's current items (id, tooltip, title, active state)
+    /// without reaching into backend-specific layout. A language
+    /// binding's test harness reads this to make the activity bar's rows
+    /// addressable the same way a sidebar or bottom-panel tab is.
+    fn shell_view(&self) -> &ShellView;
 }
 
 impl<A: ShellApp + 'static> ShellHost for ShellAdapter<A> {
@@ -224,6 +231,9 @@ impl<A: ShellApp + 'static> ShellHost for ShellAdapter<A> {
     }
     fn app_any_mut(&mut self) -> &mut dyn std::any::Any {
         &mut self.app
+    }
+    fn shell_view(&self) -> &ShellView {
+        &self.shell
     }
 }
 
