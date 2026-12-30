@@ -705,15 +705,24 @@ const CONTAINER_EVENT_MAP: Record<
     ScrollChanged: ["on_scroll", (p) => [p.scroll_offset]],
   },
   DataTable: {
-    RowDoubleClicked: ["on_activate", (p) => [p.idx]],
-    RowActivated: ["on_activate", (p) => [p.idx]],
+    // `RowDoubleClicked`/`RowActivated` are dispatched by `_dispatch`'s own
+    // `DataTable` block above this map, not here -- they need the last
+    // `ColumnFocused` column as a trailing `onActivate` argument, which
+    // this table's flat per-variant payload alone can't supply.
     RowSelected: ["on_select", (p) => [p.idx]],
     HeaderClicked: ["on_header_click", (p) => [p.col]],
     ColumnResized: ["on_column_resized", (p) => [p.col, p.overrides]],
     SelectionSet: ["on_selection", (p) => [p.indices]],
-    ContextMenuRequested: ["on_context_menu", (p) => [p.idx, p.position]],
-    RowClicked: ["on_click", (p) => [p.idx, p.button]],
+    // `col` is the column under the pointer ([`DataTableLayout::column_hit`]
+    // on the Rust side), `None`/`null` when the press landed outside every
+    // column -- same shape `RowClicked`'s own `col` below carries.
+    ContextMenuRequested: ["on_context_menu", (p) => [p.idx, p.position, p.col]],
+    RowClicked: ["on_click", (p) => [p.idx, p.button, p.col]],
     ScrollChanged: ["on_scroll", (p) => [p.scroll_offset]],
+    // Left/Right moved the keyboard's column cursor, or a press landed on
+    // a different column than it was last on -- see `DataTable::
+    // focus_column` on the Rust side.
+    ColumnFocused: ["on_column_focus", (p) => [p.col]],
   },
   List: {
     SelectionChanged: ["on_select", (p) => [p.idx]],
@@ -1192,6 +1201,13 @@ export class App {
   private _preserve: ReadonlyArray<object> = [];
   private _rollback: (() => void) | null = null;
   private _migrateNextRender = false;
+  /** Every `DataTable`'s last `ColumnFocused` column, by widget id -- a
+   * press or Left/Right move updates this ahead of the row event that
+   * follows it (see `_dispatch`'s own `DataTable` block), so
+   * `RowDoubleClicked`/`RowActivated`'s `onActivate` can report the column
+   * as a trailing argument the same way `ContextMenuRequested`'s own `col`
+   * field already does. */
+  private _dataTableColumnCursor: Map<string, number> = new Map();
 
   /**
    * `width`/`height` are the cell grid a headless run (a test, `step()`,
@@ -2341,6 +2357,35 @@ export class App {
       (obj.kind === "drag_started" || obj.kind === "drag_over" || obj.kind === "dropped")
     ) {
       return this._dispatchDragGesture(obj);
+    }
+
+    // A `DataTable` press, double-click or keyboard column move that needs
+    // more than its own flat payload: `ColumnFocused` (a press or
+    // Left/Right landing on a different column than the table's own
+    // `cursor_col`, see `DataTable::focus_column` on the Rust side) latches
+    // this table's last-known column, so `RowDoubleClicked`/`RowActivated`
+    // -- whose own payload carries no `col` -- can report it to
+    // `onActivate` as a trailing argument, the same way
+    // `ContextMenuRequested`'s own `col` field already does. Every other
+    // `DataTable` variant, including `ColumnFocused` itself, falls through
+    // unhandled to `CONTAINER_EVENT_MAP` below.
+    if ("DataTable" in obj) {
+      const [widgetId, activation] = (obj as { DataTable: [string, unknown] }).DataTable;
+      if (typeof activation === "object" && activation !== null) {
+        if ("ColumnFocused" in activation) {
+          const { col } = (activation as { ColumnFocused: { col: number } }).ColumnFocused;
+          this._dataTableColumnCursor.set(widgetId, col);
+        } else if ("RowDoubleClicked" in activation || "RowActivated" in activation) {
+          const key = "RowDoubleClicked" in activation ? "RowDoubleClicked" : "RowActivated";
+          const { idx } = (activation as Record<string, { idx: number }>)[key];
+          const callback = this._registry[widgetId]?.on_activate;
+          if (callback !== undefined) {
+            this._invokeCallback(callback, idx, this._dataTableColumnCursor.get(widgetId));
+            return true;
+          }
+          return false;
+        }
+      }
     }
 
     // A windowed widget asking for another slice of its rows: a top-level
