@@ -13,10 +13,10 @@
 //! documented gap rather than something quietly skipped. Everything else
 //! that doesn't match — `keys` with a motion or Normal-mode key outside an
 //! ex command line (visual mode, marks, registers, macros, a `/search`
-//! before the `:`, …), or naming a command this layer has no built-in for
-//! at all (`:y`/`:put`, `:undo`/`:redo`, quickfix/window/buffer
-//! management, …) — is excluded by that structural rule itself, checked by
-//! [`segment_is_known`] below.
+//! before the `:`, a bare `:undo`/`:redo` with no leading edit to undo,
+//! …), or naming a command this layer has no built-in for at all
+//! (`:undojoin`, quickfix/window/buffer management, …) — is excluded by
+//! that structural rule itself, checked by [`segment_is_known`] below.
 
 use std::collections::HashSet;
 
@@ -96,10 +96,6 @@ const EXCLUDED: &[(&str, &str)] = &[
     (
         "sub:ic applies",
         "needs `:set ic`, which isn't one of the options `HostContext` exposes",
-    ),
-    (
-        "sub:bar chain",
-        "`|` ex-command chaining isn't implemented — `:s/a/x/|s/b/y/` runs as one `:s` whose pattern is `a` and whose flags are the literal text `|s/b/y/`",
     ),
     (
         r"sub:\n multiline",

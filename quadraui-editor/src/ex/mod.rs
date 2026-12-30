@@ -26,12 +26,32 @@
 //! [`execute_line_with_registers`]), and `:k{x}`/`:ma[rk] {x}` (a named
 //! mark on the addressed line, stored as a zero-width
 //! [`crate::document::MarkSet`] mark — see [`ExState::named_marks`] —
-//! which a later `'x` address resolves back through [`range::LineRef::Mark`]).
-//! An app
+//! which a later `'x` address resolves back through [`range::LineRef::Mark`]),
+//! `:u[ndo]`/`:red[o]` (a plain [`crate::document::Document::undo`]/
+//! [`crate::document::Document::redo`] step), and `:&[&]` (repeats the
+//! last `:s`, `&&` also keeping its flags — see
+//! [`substitute::SubstitutePlan::repeat`]). An app
 //! that wants fewer of them — a small SQL box accepting only `:w`/`:q`,
 //! say — shrinks [`ExState::builtins`] down from its default
 //! [`BuiltinSet::ALL`]; anything turned off falls through to
 //! [`crate::EditorHost`] exactly as an unrecognised command would.
+//!
+//! [`execute_line_with_registers`] also splits one command line on every
+//! top-level, unescaped `|` (vim's own `:h :bar`) before running each
+//! piece as its own command — `:s/a/x/|s/b/y/` is two `:s` calls, not one
+//! whose flags happen to be the literal text `|s/b/y/`. A handful of
+//! built-ins (`:g`/`:v`, `:norm`, `:sort`) read everything after their own
+//! name as a single argument instead, the same exception vim itself
+//! makes, so a `|` inside one of those is never split. `\|` stays literal
+//! anywhere (a pattern's own alternation, say), the same backslash escape
+//! [`substitute::split_delimited`] already respects elsewhere. Every
+//! segment's edits still land as one undo step, same as an unchained
+//! line already did.
+//!
+//! [`ExState::last_command_line`] is the line [`execute_line_with_registers`]
+//! most recently ran (before any `|`-splitting), for a host wiring up
+//! vim's `@:` (replay the last ex command line) to read back — see
+//! [`crate::keymap::Keymap::sync_last_ex_command`].
 //!
 //! This module has no opinion on *how* a host collects a command line from
 //! the user (a dedicated command-line widget, a `:`-triggered mode in its
@@ -125,6 +145,13 @@ impl BuiltinSet {
     pub const PUT: BuiltinSet = BuiltinSet(1 << 15);
     /// `:k`/`:ma[rk]`.
     pub const MARK: BuiltinSet = BuiltinSet(1 << 16);
+    /// `:u[ndo]`/`:red[o]` — a plain, one-step
+    /// [`crate::document::Document::undo`]/
+    /// [`crate::document::Document::redo`], distinct from
+    /// [`Self::UNDO_NAV`]'s own `:earlier`/`:later`.
+    pub const UNDO_REDO: BuiltinSet = BuiltinSet(1 << 17);
+    /// `:&[&]` — repeats the last `:s`.
+    pub const REPEAT_SUBSTITUTE: BuiltinSet = BuiltinSet(1 << 18);
 
     /// Every built-in this crate implements — [`ExState`]'s default.
     pub const ALL: BuiltinSet = BuiltinSet(
@@ -144,7 +171,9 @@ impl BuiltinSet {
             | Self::SORT.0
             | Self::YANK.0
             | Self::PUT.0
-            | Self::MARK.0,
+            | Self::MARK.0
+            | Self::UNDO_REDO.0
+            | Self::REPEAT_SUBSTITUTE.0,
     );
     /// No built-ins at all — every ex command line surfaces to the host
     /// unexecuted (a bare range still just jumps nowhere and reports
@@ -234,6 +263,14 @@ pub struct ExState {
     /// `m`/`` ` ``/`'` through `quadraui-vim`'s `VimEngine` keeps that
     /// engine's marks separately; the two are not the same store.
     pub named_marks: HashMap<char, MarkId>,
+    /// The last `:` command line [`execute_line`]/[`execute_line_with_registers`]
+    /// ran, its leading `:` already stripped and any `|`-chaining still
+    /// intact — vim's own `:` register (`:h quote_:`), what a later `@:`
+    /// replays. Set unconditionally at the top of every call, even one
+    /// that errors or surfaces as an [`quadraui_text::Effect::HostCommand`]
+    /// the host can't run: real vim's own `:` register remembers the line
+    /// as typed, not just a successful one.
+    pub last_command_line: Option<String>,
 }
 
 impl ExState {

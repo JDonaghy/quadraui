@@ -369,6 +369,19 @@ pub trait Keymap {
     fn apply_set_options(&mut self, ctx: &VimHostContext) {
         let _ = ctx;
     }
+
+    /// Pushes `line` in as the `:` command line a host most recently ran
+    /// through [`crate::ex::execute_line_with_registers`] (its own
+    /// [`crate::ex::ExState::last_command_line`]) — vim's own `:`
+    /// register (`:h quote_:`), what a later `@:` replays. `None` once
+    /// there's nothing recorded yet, or for a host with no `:` layer of
+    /// its own at all. [`crate::Editor::run_command_line`] calls this
+    /// once after every `:` line, the same hook
+    /// [`Self::apply_set_options`] already gets. The default does
+    /// nothing: `VsCodeKeymap`'s grammar has no `@:` of its own.
+    fn sync_last_ex_command(&mut self, line: Option<&str>) {
+        let _ = line;
+    }
 }
 
 /// The [`Keymap::name`] of [`VimKeymap`], and the value `keymap.set` /
@@ -548,6 +561,22 @@ impl Keymap for VsCodeKeymap {
 pub struct VimKeymap {
     engine: VimEngine,
     pub ctx: VimHostContext,
+    /// Set right after a bare, chord-starting `@` reaches
+    /// [`Keymap::handle_key`]/[`Keymap::handle_key_stepped`] — the one
+    /// key that, with no other chord already in progress, always leaves
+    /// `quadraui-vim`'s own engine waiting on a register name next
+    /// (`Pending::MacroPlay`). `:` isn't one of that engine's own
+    /// registers (its `a`-`z`/`0`-`9` macro registers are a different
+    /// store from this crate's own `:` command line), so the very next
+    /// key is checked against it here instead of being left to the
+    /// engine's own `_ => {}` no-op. Cleared by that very next key
+    /// regardless of what it was, the same as the engine's own
+    /// `Pending::MacroPlay` always resets on its next key even when that
+    /// key names no real register.
+    awaiting_at_colon: bool,
+    /// The last `:` command line a host ran through
+    /// [`Self::sync_last_ex_command`] — what `@:` replays.
+    last_ex_command: Option<String>,
 }
 
 impl VimKeymap {
@@ -555,6 +584,8 @@ impl VimKeymap {
         Self {
             engine: VimEngine::new(),
             ctx,
+            awaiting_at_colon: false,
+            last_ex_command: None,
         }
     }
 
@@ -591,6 +622,55 @@ impl VimKeymap {
         }
         effects
     }
+
+    /// Whether `key`/`mods` complete an `@:` already pending
+    /// (`awaiting_at_colon`'s own flag — see [`Self::awaiting_at_colon`])
+    /// and whether this key instead *starts* one, computed up front so
+    /// [`Self::dispatch_tracking_at_colon`]'s own closure is free to move
+    /// `key` into the engine call right after without a borrow conflict.
+    /// Consumes [`Self::awaiting_at_colon`] unconditionally, the same way
+    /// the engine's own `Pending::MacroPlay` always resets on its next
+    /// key regardless of what that key was. Only a *fresh* `@` — no
+    /// chord or count already in progress — ever leaves the engine
+    /// waiting on a register name; one reached mid chord (`g@{motion}`'s
+    /// own `@`, say) means something else entirely to it, and must never
+    /// be mistaken for one `@:` itself started.
+    fn at_colon_flags(&mut self, key: &Key, mods: Modifiers) -> (bool, bool) {
+        let replay_last_command =
+            std::mem::take(&mut self.awaiting_at_colon) && *key == Key::Char(':');
+        let fresh_at = !replay_last_command
+            && *key == Key::Char('@')
+            && mods == Modifiers::default()
+            && self.engine.mode() == quadraui_vim::Mode::Normal
+            && !self.engine.has_pending_normal_input();
+        (replay_last_command, fresh_at)
+    }
+
+    /// [`Self::drive`] plus `@:` tracking, shared by [`Keymap::handle_key`]
+    /// and [`Keymap::handle_key_stepped`] — the two differ only in which
+    /// `VimEngine` method `run` itself calls. `key`/`mods` (baked into
+    /// `run`'s own closure by its caller) are forwarded to the engine
+    /// exactly as typed either way; `replay_last_command`/`fresh_at`
+    /// (from [`Self::at_colon_flags`]) only ever change what comes
+    /// *back*, by substituting [`Self::last_ex_command`] for the
+    /// engine's own (empty) response to the `:` that completes `@:`.
+    fn dispatch_tracking_at_colon(
+        &mut self,
+        replay_last_command: bool,
+        fresh_at: bool,
+        selections: &mut Selections,
+        run: impl FnOnce(&mut VimEngine, &VimHostContext) -> Vec<Effect>,
+    ) -> Vec<Effect> {
+        let effects = self.drive(selections, run);
+        self.awaiting_at_colon = fresh_at;
+        if replay_last_command {
+            return match self.last_ex_command.clone() {
+                Some(line) => vec![Effect::ExCommand(line)],
+                None => Vec::new(),
+            };
+        }
+        effects
+    }
 }
 
 impl Keymap for VimKeymap {
@@ -606,7 +686,8 @@ impl Keymap for VimKeymap {
         selections: &mut Selections,
         mut registers: &mut dyn RegisterStore,
     ) -> Vec<Effect> {
-        self.drive(selections, |engine, ctx| {
+        let (replay_last_command, fresh_at) = self.at_colon_flags(&key, mods);
+        self.dispatch_tracking_at_colon(replay_last_command, fresh_at, selections, |engine, ctx| {
             engine.handle_key_mod_with_registers(doc, ctx, &mut registers, key, mods)
         })
     }
@@ -619,7 +700,8 @@ impl Keymap for VimKeymap {
         selections: &mut Selections,
         mut registers: &mut dyn RegisterStore,
     ) -> Vec<Effect> {
-        self.drive(selections, |engine, ctx| {
+        let (replay_last_command, fresh_at) = self.at_colon_flags(&key, mods);
+        self.dispatch_tracking_at_colon(replay_last_command, fresh_at, selections, |engine, ctx| {
             engine.handle_key_stepped(doc, ctx, &mut registers, key, mods)
         })
     }
@@ -737,6 +819,10 @@ impl Keymap for VimKeymap {
         {
             self.ctx.autoindent = ctx.autoindent;
         }
+    }
+
+    fn sync_last_ex_command(&mut self, line: Option<&str>) {
+        self.last_ex_command = line.map(str::to_string);
     }
 }
 
@@ -1151,5 +1237,107 @@ mod tests {
             Some("vscode")
         );
         assert_eq!(KeymapCommand::Query.target("vim", "vscode"), None);
+    }
+
+    #[test]
+    fn at_colon_replays_the_last_ex_command_line() {
+        let mut doc = Document::from_text("hi", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut regs = Registers::new();
+        let mut vim = VimKeymap::new(VimHostContext::default());
+        vim.sync_last_ex_command(Some("d"));
+
+        let effects = vim.handle_key(
+            Key::Char('@'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert_eq!(
+            effects,
+            Vec::new(),
+            "a bare `@` alone just waits for its register/`:`"
+        );
+        let effects = vim.handle_key(
+            Key::Char(':'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert_eq!(effects, vec![Effect::ExCommand("d".to_string())]);
+    }
+
+    #[test]
+    fn at_colon_with_nothing_recorded_yet_is_a_no_op() {
+        let mut doc = Document::from_text("hi", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut regs = Registers::new();
+        let mut vim = VimKeymap::new(VimHostContext::default());
+
+        vim.handle_key(
+            Key::Char('@'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        let effects = vim.handle_key(
+            Key::Char(':'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert_eq!(effects, Vec::new());
+    }
+
+    #[test]
+    fn a_key_other_than_colon_after_at_sign_still_plays_its_own_register() {
+        // `@:` must not swallow an ordinary `@{reg}` — only the second
+        // key of `@:` itself is special-cased.
+        use quadraui_text::RegisterStore;
+
+        let mut doc = Document::from_text("ab", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut regs = Registers::new();
+        regs.set_register('a', "x".to_string(), false);
+        let mut vim = VimKeymap::new(VimHostContext::default());
+        vim.sync_last_ex_command(Some("d"));
+
+        vim.handle_key(
+            Key::Char('@'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        vim.handle_key(
+            Key::Char('a'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert_eq!(
+            doc.text(),
+            "b",
+            "register a's own macro (`x`) must have played"
+        );
+
+        // The flag `@a` left behind must also be gone — a later bare `:`
+        // on its own must not be mistaken for `@:`'s own completion.
+        let effects = vim.handle_key(
+            Key::Char(':'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert!(
+            effects.iter().all(|e| !matches!(e, Effect::ExCommand(_))),
+            "a bare `:` right after `@a` must not replay the last command line: {effects:?}"
+        );
     }
 }
