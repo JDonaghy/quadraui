@@ -132,6 +132,9 @@ mod dialog_table_demo;
 mod diff_view_demo;
 #[path = "../examples/common/editor_decorations.rs"]
 mod editor_decorations_ex;
+#[path = "../examples/common/editor_embed_demo.rs"]
+mod editor_embed_demo;
+use editor_embed_demo::EditorEmbedApp;
 #[path = "../examples/common/editor_widget.rs"]
 mod editor_widget_ex;
 #[path = "../examples/common/file_dialog_demo.rs"]
@@ -15277,6 +15280,126 @@ fn editor_widget_vscode_whole_line_copy_pastes_as_a_line_through_the_runtime() {
         .filter(|l| l.contains("let greeting"))
         .count();
     assert_eq!(rows, 2, "{}", driver.screen());
+}
+
+// ─── EditorEmbedApp: EditorWidget in a plain AppLogic host (no View) ───────
+
+/// Clicking a top-level menu label opens its dropdown — the painted File
+/// menu reaching `AppMenu::handle_ui_event`, independent of the editor
+/// below it.
+#[test]
+fn editor_embed_file_menu_opens_its_dropdown() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    let (x, y) = driver
+        .find("File")
+        .unwrap_or_else(|| panic!("File menu label should be painted:\n{}", driver.screen()));
+    driver.click(x, y);
+    assert!(
+        driver.screen_contains("Open"),
+        "clicking File should open its dropdown:\n{}",
+        driver.screen()
+    );
+}
+
+/// File/Open swaps in the second sample buffer through
+/// `EditorWidget::set_text`, the host's own job — the editor itself
+/// never touches storage.
+#[test]
+fn editor_embed_open_swaps_the_sample_buffer() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    assert!(driver.screen_contains("greeting"), "{}", driver.screen());
+
+    let (x, y) = driver.find("File").expect("File menu label painted");
+    driver.click(x, y);
+    let (x, y) = driver.find("Open").expect("Open item painted");
+    driver.click(x, y);
+
+    assert!(
+        driver.screen_contains("helper"),
+        "File/Open should swap in the second sample buffer:\n{}",
+        driver.screen()
+    );
+    assert!(!driver.screen_contains("greeting"), "{}", driver.screen());
+}
+
+/// File/Save reads `EditorWidget::text` and reports its length — this
+/// host's own "save", with no file I/O inside the widget.
+#[test]
+fn editor_embed_save_reports_the_document_length() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    let len = driver.app().editor.text().len();
+
+    let (x, y) = driver.find("File").expect("File menu label painted");
+    driver.click(x, y);
+    let (x, y) = driver.find("Save").expect("Save item painted");
+    driver.click(x, y);
+
+    assert!(
+        driver.screen_contains(&format!("saved {len} chars")),
+        "{}",
+        driver.screen()
+    );
+}
+
+/// Edit/Find drives `EditorWidget::find` by id, independent of the
+/// active (vim) keymap, and selects the match it lands on.
+#[test]
+fn editor_embed_find_selects_a_match_and_reports_its_position() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+
+    let (x, y) = driver.find("Edit").expect("Edit menu label painted");
+    driver.click(x, y);
+    let (x, y) = driver.find("Find").expect("Find item painted");
+    driver.click(x, y);
+
+    assert!(
+        driver.screen_contains("found at"),
+        "Edit/Find should report where it landed:\n{}",
+        driver.screen()
+    );
+}
+
+/// View/Toggle runs the `"keymap.toggle"` command by id
+/// (`EditorWidget::run_command`), switching from vim to VS Code keys.
+#[test]
+fn editor_embed_view_toggle_switches_the_keymap() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    assert_eq!(driver.app().editor.keymap_name(), "vim");
+
+    let (x, y) = driver.find("View").expect("View menu label painted");
+    driver.click(x, y);
+    let (x, y) = driver.find("Toggle").expect("Toggle item painted");
+    driver.click(x, y);
+
+    assert_eq!(driver.app().editor.keymap_name(), "vscode");
+    assert!(
+        driver.screen_contains("keymap: vscode"),
+        "{}",
+        driver.screen()
+    );
+}
+
+/// A key the menu doesn't consume reaches the editor through
+/// `EditorWidget::handle_ui_event` — this host's one call for routing
+/// an event with no `View`/`FrameTree` of its own.
+#[test]
+fn editor_embed_keys_reach_the_editor_through_handle_ui_event() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    driver.type_char('i');
+    driver.type_char('x');
+    assert!(
+        driver.app().editor.text().starts_with("xfn main"),
+        "typing after 'i' should insert through handle_ui_event: {:?}",
+        driver.app().editor.text()
+    );
+}
+
+/// `Ctrl-Q` quits, same convention as every other `EditorWidget` demo.
+#[test]
+fn editor_embed_ctrl_q_exits() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    driver.ctrl_char('q');
+    assert!(driver.exited(), "Ctrl-Q should exit the embed demo");
 }
 
 // ─── EditorDecorationsDemo: quadraui_editor::decorations through EditorWidget ──

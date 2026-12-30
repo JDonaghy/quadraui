@@ -378,6 +378,10 @@ conformance) once your app grows past one screen.
   unit tests that need *some* backend to hand a function, not a specific
   one's real rendering — see its doc for what it records and which
   platform services it leaves `unimplemented!()`.
+- **A text editor**: [`EDITOR_WIDGET_EMBEDDING.md`](EDITOR_WIDGET_EMBEDDING.md)
+  walks through embedding `EditorWidget` in a `View` app, in a plain
+  `AppLogic` host, with your own `:` commands, and with the host (not the
+  widget) owning save.
 
 [`AppLogic`]: ../src/runner.rs
 [`ShellApp`]: ../src/shell.rs
