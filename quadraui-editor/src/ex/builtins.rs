@@ -570,8 +570,9 @@ pub fn mark(
     if !name.is_ascii_alphabetic() {
         return Err("E191: Argument must be a letter or forward/backward quote".to_string());
     }
-    if !chars.as_str().trim().is_empty() {
-        return Err(format!("E488: Trailing characters: {}", chars.as_str()));
+    let trailing = chars.as_str().trim();
+    if !trailing.is_empty() {
+        return Err(format!("E488: Trailing characters: {trailing}"));
     }
     set_mark(range, name, state, doc)
 }

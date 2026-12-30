@@ -685,7 +685,7 @@ impl Document {
         };
         self.buffer = snapshot.buffer;
         self.endings = snapshot.endings;
-        self.marks = snapshot.marks;
+        self.marks.restore(snapshot.marks);
         self.cursor_state = snapshot.cursors;
         self.max_line_chars.set(None);
         self.revision += 1;
