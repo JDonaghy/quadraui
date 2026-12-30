@@ -456,8 +456,57 @@ for (const testCase of HANDLE_EVENT_CASES) {
     if ("edits_complete" in expect) {
       assert.equal(result.editsComplete, expect.edits_complete, JSON.stringify(result));
     }
+    if ("selection" in expect) {
+      assert.deepEqual(result.selection, expect.selection, JSON.stringify(result));
+    }
   });
 }
+
+function editorAppNoGutter(doc: InstanceType<typeof Document>) {
+  const app: any = new App(40, 10, {
+    view: () => Column([CodeEditor(doc, { id: "ed", keymap: "vscode" })]),
+    onEvent: (e: unknown) => app._focusedId === "ed" && doc.handleKey(e),
+  });
+  return app;
+}
+
+test("CodeEditor mouse press places the cursor through the real app harness", () => {
+  // End-to-end (not the raw CodeEditorHandle shared cases above): a real
+  // click, routed through the app's own generic native-leaf pointer
+  // routing exactly like a user's mouse would, places the cursor --
+  // proving `Document.handleKey`'s `app._focusedId === "ed"` gate covers
+  // a mouse press too, with no extra wiring.
+  const doc = new Document("hello world", "vscode", undefined, "linear", false);
+  const h = harness(editorAppNoGutter(doc));
+  h.clickAt(2, 0);
+  assert.deepEqual(doc.getSelection(), { anchor: { line: 0, col: 2 }, head: { line: 0, col: 2 } });
+});
+
+test("CodeEditor mouse drag extends the selection through the real app harness", () => {
+  const doc = new Document("hello world", "vscode", undefined, "linear", false);
+  const h = harness(editorAppNoGutter(doc));
+  h.dragAt([0, 0], [10, 0]);
+  assert.deepEqual(doc.getSelection(), { anchor: { line: 0, col: 0 }, head: { line: 0, col: 10 } });
+});
+
+test("CodeEditor double click selects the word through the real app harness", () => {
+  const doc = new Document("hello world", "vscode", undefined, "linear", false);
+  const h = harness(editorAppNoGutter(doc));
+  h.doubleClickAt(1, 0);
+  assert.deepEqual(doc.getSelection(), { anchor: { line: 0, col: 0 }, head: { line: 0, col: 5 } });
+});
+
+test("CodeEditor wheel scroll through the real app harness", () => {
+  const lines = Array.from({ length: 40 }, (_, i) => `line${String(i).padStart(2, "0")}`);
+  const doc = new Document(lines.join("\n"), "vscode", undefined, "linear", false);
+  doc.setViewportSize(5, 40);
+  const h = harness(editorAppNoGutter(doc));
+  h.focus("ed");
+  const scrollBefore = (doc._handle.descriptorJson() as Record<string, unknown>).scroll_top as number;
+  h.scrollAt(2, 2, -1);
+  const scrollAfter = (doc._handle.descriptorJson() as Record<string, unknown>).scroll_top as number;
+  assert.ok(scrollAfter > scrollBefore, `${scrollAfter} vs ${scrollBefore}`);
+});
 
 test("Document setViewportSize feeds scroll-to-cursor the real rows", () => {
   // `Document.setViewportSize` (and `CodeEditor`'s `size` option) is the
@@ -503,4 +552,58 @@ test("CodeEditor size option drives the same viewport as setViewportSize", () =>
   h.press("G");
   const descriptor = doc._handle.descriptorJson() as Record<string, unknown>;
   assert.ok((descriptor.scroll_top as number) >= 45);
+});
+
+/**
+ * Every lowercase-leading method name in `column` (0-indexed, after the
+ * leading `|`) of every data row of `docs/CODE_EDITOR_BINDING_PARITY.md`'s
+ * table -- `quadraui-py`'s own test parses the same file for its own
+ * column. A cell naming more than one method (`` `a` / `b` ``) contributes
+ * both; a cell naming a constructor or free function (`` `Document()` ``,
+ * `` `new Document()` ``, `` `CodeEditor(keymap=)` ``) contributes nothing
+ * -- those aren't a `Document` instance method, so there is nothing on
+ * `Document` to check them against (a free identifier starts uppercase, or
+ * `new `, in every row this table has today).
+ */
+function parityTableMethodNames(column: number): string[] {
+  const text = fs.readFileSync(
+    path.join(__dirname, "..", "..", "docs", "CODE_EDITOR_BINDING_PARITY.md"),
+    "utf8",
+  );
+  const names: string[] = [];
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("|") || /^[-|: ]*$/.test(line)) {
+      continue;
+    }
+    const cells = line
+      .replace(/^\||\|$/g, "")
+      .split("|")
+      .map((c: string) => c.trim());
+    if (cells.length <= column || cells[0].startsWith("`EditorWidget`")) {
+      continue;
+    }
+    for (const rawPart of cells[column].split("/")) {
+      const part = rawPart.trim().replace(/`/g, "").trim();
+      if (part.startsWith("new ")) {
+        continue;
+      }
+      const match = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
+      if (match && /[a-z]/.test(match[1][0])) {
+        names.push(match[1]);
+      }
+    }
+  }
+  return names;
+}
+
+test("CodeEditor binding parity table names a real method in both bindings", () => {
+  const names = parityTableMethodNames(2);
+  assert.ok(names.length > 0, "the parity table's Node column produced no method names to check");
+  for (const name of names) {
+    assert.equal(
+      typeof (Document.prototype as any)[name],
+      "function",
+      `docs/CODE_EDITOR_BINDING_PARITY.md names Document.${name}, which doesn't exist`,
+    );
+  }
 });

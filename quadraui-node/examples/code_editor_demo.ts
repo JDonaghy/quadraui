@@ -2,6 +2,16 @@
 // `Document`. Alt-M swaps vim/VS Code keys; `:w` shows the command event
 // fired instead of saving (there's nothing to save here). Ctrl-Q quits.
 //
+// A mouse press places the cursor, a drag extends the selection, a
+// double-click selects a word, and the wheel scrolls -- all through the
+// same `onEvent` wiring the keyboard already uses (see `Document.handleKey`'s
+// own doc for why no extra gating is needed for them). The status line
+// echoes the current selection on every `onSelectionChange`, so a click
+// or drag's effect is visible without a real mouse: `harness.clickAt`/
+// `dragAt`/`doubleClickAt`/`scrollAt` drive the same path headlessly (see
+// `quadraui-node/tests/app_code_editor_node.test.ts`'s own "through the
+// real app harness" cases).
+//
 //     node examples/code_editor_demo.ts --tui      # a real terminal
 //     node examples/code_editor_demo.ts --native   # a native window
 //     node examples/code_editor_demo.ts            # headless smoke run
@@ -23,6 +33,14 @@ const { App, CodeEditor, Column, Document, Text } = require("@quadraui/node/app"
 const doc = new Document('fn main() {\n    println!("hi");\n}\n', "vim");
 const state = { keymap: "vim" as "vim" | "vscode", status: "" };
 
+function onSelectionChange(selection: { anchor: { line: number; col: number }; head: { line: number; col: number } }) {
+  const { anchor, head } = selection;
+  state.status =
+    anchor.line === head.line && anchor.col === head.col
+      ? `cursor at ${head.line}:${head.col}`
+      : `selecting ${anchor.line}:${anchor.col} -> ${head.line}:${head.col}`;
+}
+
 const app = new App(60, 16, {
   view: () =>
     Column([
@@ -31,6 +49,7 @@ const app = new App(60, 16, {
         keymap: state.keymap,
         onModeChanged: (mode: string) => (state.status = `-- ${mode} --`),
         onCommand: (name: string, args: string[]) => (state.status = `:${name} ${args.join(" ")} ran`),
+        onSelectionChange,
       }),
       Text(`${state.status}   Alt-M: keymap=${state.keymap}   Ctrl-Q: quit`, { id: "status" }),
     ]),

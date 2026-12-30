@@ -4,8 +4,9 @@
 //! session (the real vim/VS Code keymap engine, undo, and the built-in
 //! `:`/`/`/`?` command line) every native binding exposes — see that
 //! type's own module doc for the full design (lean change events, the
-//! `include_text` escape hatch, why pointer/scroll input is out of
-//! scope). This file only decodes a Python `dict`/PyO3 argument into
+//! `include_text` escape hatch, how a mouse press/drag/double-click/
+//! wheel scroll reaches it). This file only decodes a Python `dict`/PyO3
+//! argument into
 //! what that type already speaks (`&str`, `serde_json::Value`) and
 //! re-encodes its result back into Python; every behaviour lives there,
 //! shared with `quadraui-node`'s `CodeEditorHandle`.
@@ -14,12 +15,15 @@
 //! [`CodeEditorHandle::descriptor_json`]'s result as the same `"editor"`
 //! wire leaf `python/quadraui/app/nodes.py`'s `Editor()` already builds
 //! by hand — painting is unchanged from that builder's own native leaf;
-//! only where the descriptor's data comes from differs. Keyboard input
-//! reaches [`CodeEditorHandle::handle_event`] the same way `Editor()`'s
-//! own doc prescribes for a "typed-in buffer": as the plain top-level
-//! `KeyPressed`/`CharTyped` event an app's own event handler already
-//! receives for a focused, unclaimed key — `code_editor.py`'s
-//! `Document.handle_key` is that recipe, packaged.
+//! only where the descriptor's data comes from differs. Keyboard input,
+//! and a mouse press/drag/double-click/wheel scroll, reach
+//! [`CodeEditorHandle::handle_event`] the same way `Editor()`'s own doc
+//! prescribes for a "typed-in buffer": as the plain top-level event an
+//! app's own event handler already receives for a focused, unclaimed key
+//! (`KeyPressed`/`CharTyped`), or the `Editor`-addressed pointer/wheel
+//! event the app's generic native-leaf routing already resolved against
+//! this handle's own node id — `code_editor.py`'s `Document.handle_key`
+//! is that recipe, packaged.
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -225,8 +229,19 @@ impl CodeEditorHandle {
     /// Feeds one app-level event (as an app's own event handler, or the
     /// test harness, already shapes it — a dict mirroring `UiEvent`'s own
     /// tagged representation) into the session — a no-op reporting
-    /// `consumed: False` for anything other than a `KeyPressed`/
-    /// `CharTyped`. `include_text` (default `True`, for a caller that
+    /// `consumed: False` for an event this session has nothing to do
+    /// with. Consumes a `KeyPressed`/`CharTyped`, and a pointer press,
+    /// drag, double-click or wheel scroll already resolved into an
+    /// `Editor`-tagged event (the generic native-leaf pointer routing
+    /// every app already runs for the `"editor"` wire leaf
+    /// `descriptor_json` renders) — this never checks that event's own
+    /// literal target id against anything (this handle has no real node
+    /// id of its own to compare against), so a caller with more than one
+    /// `CodeEditor` on screen has to pick which one's `handle_event` an
+    /// event reaches itself, exactly like it already must for a
+    /// `KeyPressed`, which carries no target at all; `code_editor.py`'s
+    /// own `Document.handle_key` doc has the recipe. `include_text`
+    /// (default `True`, for a caller that
     /// hasn't moved off the old whole-document payload) fetches the
     /// document's full text into the result's `text` field; `False`
     /// never does, not even on a real edit — see

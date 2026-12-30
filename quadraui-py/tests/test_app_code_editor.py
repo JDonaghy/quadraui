@@ -11,6 +11,7 @@ Run against a built wheel/extension, e.g.:
 
 import json
 import pathlib
+import re
 
 import pytest
 
@@ -18,6 +19,8 @@ from quadraui import CodeEditorHandle
 from quadraui.app import App, CodeEditor, Column, Document
 
 _NO_MODS = {"shift": False, "ctrl": False, "alt": False, "cmd": False}
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 # One case list, shared verbatim with `quadraui-node`'s
 # `app_code_editor_node.test.ts` -- see that fixture's own `_comment` for
@@ -523,6 +526,57 @@ def test_edit_menu_click_undo_drives_the_document_with_no_keys_to_synthesize():
     assert doc.get_text() == "hello"
 
 
+def test_code_editor_mouse_press_places_the_cursor_through_the_real_app_harness():
+    """End-to-end (not the raw `CodeEditorHandle` fixture cases below):
+    a real click, routed through the app's own generic native-leaf
+    pointer routing exactly like a user's mouse would, places the cursor
+    -- proving `Document.handle_key`'s `app._focused_id == "ed"` gate
+    (the recipe `_editor_app` uses) covers a mouse press too, with no
+    extra wiring."""
+    from quadraui.testing import harness
+
+    doc = Document("hello world", "vscode", line_numbers=False)
+    app = _editor_app(doc)
+    ui = harness(app)
+    ui.click_at(2, 0)
+    assert doc.get_selection() == {"anchor": {"line": 0, "col": 2}, "head": {"line": 0, "col": 2}}
+
+
+def test_code_editor_mouse_drag_extends_the_selection_through_the_real_app_harness():
+    from quadraui.testing import harness
+
+    doc = Document("hello world", "vscode", line_numbers=False)
+    app = _editor_app(doc)
+    ui = harness(app)
+    ui.drag_at((0, 0), (10, 0))
+    assert doc.get_selection() == {"anchor": {"line": 0, "col": 0}, "head": {"line": 0, "col": 10}}
+
+
+def test_code_editor_double_click_selects_the_word_through_the_real_app_harness():
+    from quadraui.testing import harness
+
+    doc = Document("hello world", "vscode", line_numbers=False)
+    app = _editor_app(doc)
+    ui = harness(app)
+    ui.double_click_at(1, 0)
+    assert doc.get_selection() == {"anchor": {"line": 0, "col": 0}, "head": {"line": 0, "col": 5}}
+
+
+def test_code_editor_wheel_scroll_through_the_real_app_harness():
+    from quadraui.testing import harness
+
+    lines = [f"line{i:02}" for i in range(40)]
+    doc = Document("\n".join(lines), "vscode", line_numbers=False)
+    doc.set_viewport_size(5, 40)
+    app = _editor_app(doc)
+    ui = harness(app)
+    ui.focus("ed")
+    scroll_before = doc._handle.descriptor_json()["scroll_top"]
+    ui.scroll_at(2, 2, -1)
+    scroll_after = doc._handle.descriptor_json()["scroll_top"]
+    assert scroll_after > scroll_before
+
+
 @pytest.mark.parametrize("case", _HANDLE_EVENT_CASES, ids=lambda c: c["name"])
 def test_code_editor_handle_event_shared_cases(case):
     """Runs the language-neutral case list both bindings share --
@@ -548,6 +602,8 @@ def test_code_editor_handle_event_shared_cases(case):
         assert result["edits"] == expect["edits"], result
     if "edits_complete" in expect:
         assert result["edits_complete"] == expect["edits_complete"], result
+    if "selection" in expect:
+        assert result["selection"] == expect["selection"], result
 
 
 def test_document_line_numbers_kwarg_and_setter_without_a_render_override():
@@ -602,3 +658,40 @@ def test_code_editor_size_kwarg_drives_the_same_viewport_as_the_setter():
     app.push_event(_char("G"))
     app.step()
     assert doc._handle.descriptor_json()["scroll_top"] >= 45
+
+
+def _parity_table_method_names(column: int) -> list:
+    """Every lowercase-leading method name in `column` (0-indexed, after the
+    leading `|`) of every data row of `docs/CODE_EDITOR_BINDING_PARITY.md`'s
+    table -- `quadraui-node`'s own test parses the same file for its own
+    column. A cell naming more than one method (`` `a` / `b` ``) contributes
+    both; a cell naming a constructor or free function (`` `Document()` ``,
+    `` `new Document()` ``, `` `CodeEditor(keymap=)` ``) contributes nothing
+    -- those aren't a `Document` instance method, so there is nothing on
+    `Document` to check them against (a free identifier starts uppercase,
+    or `new `, in every row this table has today)."""
+    text = (_REPO_ROOT / "docs" / "CODE_EDITOR_BINDING_PARITY.md").read_text()
+    names = []
+    for line in text.splitlines():
+        if not line.startswith("|") or set(line.replace("|", "").strip()) <= {"-", " ", ":"}:
+            continue
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if len(cells) <= column or cells[0].startswith("`EditorWidget`"):
+            continue
+        for part in cells[column].split("/"):
+            part = part.strip().strip("`").strip()
+            if part.startswith("new "):
+                continue
+            match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)", part)
+            if match and match.group(1)[0].islower():
+                names.append(match.group(1))
+    return names
+
+
+def test_code_editor_binding_parity_table_names_a_real_method_in_both_bindings():
+    """`docs/CODE_EDITOR_BINDING_PARITY.md`'s Python column names a real
+    `Document` method -- a row can't drift from the binding it describes."""
+    names = _parity_table_method_names(1)
+    assert names, "the parity table's Python column produced no method names to check"
+    for name in names:
+        assert hasattr(Document, name), f"docs/CODE_EDITOR_BINDING_PARITY.md names Document.{name}, which doesn't exist"

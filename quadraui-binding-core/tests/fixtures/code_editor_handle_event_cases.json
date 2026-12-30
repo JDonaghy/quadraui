@@ -8,10 +8,14 @@
     "Each case builds a fresh CodeEditorHandle(initial_text, keymap, None,",
     "None, true), feeds every entry of `events` to handle_event in order",
     "(each event is the literal UiEvent wire shape handle_event already",
-    "accepts), and checks `expect` against the LAST event's result only.",
-    "`expect.edits`/`expect.text`/`expect.edits_complete`, when present,",
-    "must match exactly; `expect.text_is_none`, when present, asserts",
-    "`result.text is None` (Python) / `result.text === null` (Node)",
+    "accepts -- a mouse press/drag/double-click/wheel case is the same",
+    "`{\"Editor\": [\"code-editor\", EditorEvent]}` shape the generic",
+    "native-leaf pointer routing both bindings already run for the",
+    "\"editor\" wire leaf resolves against CODE_EDITOR_HANDLE_ID), and",
+    "checks `expect` against the LAST event's result only.",
+    "`expect.edits`/`expect.text`/`expect.edits_complete`/`expect.selection`,",
+    "when present, must match exactly; `expect.text_is_none`, when present,",
+    "asserts `result.text is None` (Python) / `result.text === null` (Node)",
     "instead of a value compare."
   ],
   "cases": [
@@ -92,6 +96,138 @@
         "consumed": true,
         "text_changed": true,
         "edits": [{ "op": "delete", "start": { "line": 0, "col": 1 }, "end": { "line": 0, "col": 2 } }]
+      }
+    },
+    {
+      "name": "mouse_press_on_text_places_the_cursor",
+      "initial_text": "hello\nworld",
+      "keymap": "vscode",
+      "include_text": false,
+      "events": [
+        {
+          "Editor": [
+            "code-editor",
+            {
+              "Pointer": {
+                "hit": { "BufferPos": { "line": 1, "col": 3 } },
+                "col": 3,
+                "kind": { "Down": "Left" },
+                "mods": { "shift": false, "ctrl": false, "alt": false, "cmd": false }
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "consumed": true,
+        "selection": { "anchor": { "line": 1, "col": 3 }, "head": { "line": 1, "col": 3 } }
+      }
+    },
+    {
+      "name": "mouse_drag_extends_the_selection_from_the_press",
+      "initial_text": "hello world",
+      "keymap": "vscode",
+      "include_text": false,
+      "events": [
+        {
+          "Editor": [
+            "code-editor",
+            {
+              "Pointer": {
+                "hit": { "BufferPos": { "line": 0, "col": 0 } },
+                "col": 0,
+                "kind": { "Down": "Left" },
+                "mods": { "shift": false, "ctrl": false, "alt": false, "cmd": false }
+              }
+            }
+          ]
+        },
+        {
+          "Editor": [
+            "code-editor",
+            {
+              "Pointer": {
+                "hit": { "BufferPos": { "line": 0, "col": 5 } },
+                "col": 5,
+                "kind": "Move",
+                "mods": { "shift": false, "ctrl": false, "alt": false, "cmd": false }
+              }
+            }
+          ],
+          "hit": { "kind": "widget_body" }
+        }
+      ],
+      "expect": {
+        "consumed": true,
+        "selection": { "anchor": { "line": 0, "col": 0 }, "head": { "line": 0, "col": 5 } }
+      }
+    },
+    {
+      "name": "double_click_selects_the_word",
+      "initial_text": "hello world",
+      "keymap": "vscode",
+      "include_text": false,
+      "events": [
+        {
+          "Editor": [
+            "code-editor",
+            {
+              "Pointer": {
+                "hit": { "BufferPos": { "line": 0, "col": 1 } },
+                "col": 1,
+                "kind": { "DoubleClick": "Left" },
+                "mods": { "shift": false, "ctrl": false, "alt": false, "cmd": false }
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "consumed": true,
+        "selection": { "anchor": { "line": 0, "col": 0 }, "head": { "line": 0, "col": 5 } }
+      }
+    },
+    {
+      "name": "wheel_scroll_is_consumed_and_leaves_the_selection_untouched",
+      "initial_text": "one\ntwo\nthree",
+      "keymap": "vscode",
+      "include_text": false,
+      "events": [
+        {
+          "Editor": [
+            "code-editor",
+            { "Wheel": { "dx": 0.0, "dy": -1.0, "mods": { "shift": false, "ctrl": false, "alt": false, "cmd": false } } }
+          ]
+        }
+      ],
+      "expect": {
+        "consumed": true,
+        "selection": { "anchor": { "line": 0, "col": 0 }, "head": { "line": 0, "col": 0 } }
+      }
+    },
+    {
+      "name": "editor_events_own_literal_target_id_is_not_checked",
+      "initial_text": "hi",
+      "keymap": "vscode",
+      "include_text": false,
+      "events": [
+        {
+          "Editor": [
+            "some-other-editor",
+            {
+              "Pointer": {
+                "hit": { "BufferPos": { "line": 0, "col": 1 } },
+                "col": 1,
+                "kind": { "Down": "Left" },
+                "mods": { "shift": false, "ctrl": false, "alt": false, "cmd": false }
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "consumed": true,
+        "selection": { "anchor": { "line": 0, "col": 1 }, "head": { "line": 0, "col": 1 } }
       }
     }
   ]

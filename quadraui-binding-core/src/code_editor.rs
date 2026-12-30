@@ -23,11 +23,26 @@
 //! top-level `KeyPressed`/`CharTyped` event an app's own event handler
 //! already receives for a focused, unclaimed key.
 //!
-//! **Pointer/scroll input is deliberately out of scope here.**
-//! `EditorInput`'s `Place`/`SelectWord`/`Scroll` variants have no public
-//! constructor outside `quadraui::app::editor`'s own private dispatch
-//! (only `EditorInput::key` is public) — a mouse-driven `CodeEditor` needs
-//! a follow-up issue adding one.
+//! **Pointer press/drag/double-click and wheel scroll reach the same
+//! method.** The `"editor"` wire leaf [`CodeEditorHandle::descriptor_json`]
+//! renders is the same shape a binding's own `Editor()` builder paints, so
+//! the generic native-leaf pointer routing every binding host already
+//! runs for that leaf (`quadraui-binding-core::engine`'s
+//! `InteractionEngine`) resolves a press, drag, double-click or wheel
+//! gesture into a [`quadraui::event::UiEvent::Editor`] before
+//! [`CodeEditorHandle::handle_event`] ever sees it — there is no
+//! hit-testing left for this module to do. `EditorWidget::translate_input`
+//! is the one step still needed: the same translation into an
+//! [`EditorInput`] `EditorWidget::node`'s own `on_leaf` closure runs for a
+//! `View`/`FrameTree` host. [`CodeEditorHandle`]'s own `widget` is built
+//! with the fixed internal [`CODE_EDITOR_HANDLE_ID`], never the real wire
+//! node id a binding's `CodeEditor()` painted it at (that id is patched
+//! onto [`CodeEditorHandle::descriptor_json`]'s result afterwards, never
+//! handed to this module), so [`handle_event`](CodeEditorHandle::handle_event)
+//! cannot and does not compare a `UiEvent::Editor`'s own literal target
+//! against it — exactly like a `KeyPressed`, which carries no target at
+//! all, a caller filters by id itself before calling `handle_event`
+//! (`code_editor.py`'s own `Document.handle_key` doc has the recipe).
 //!
 //! **The change event is lean by default.** [`CodeEditorHandle::handle_event`]
 //! never calls [`EditorWidget::text`] (a full-document `String` copy) to
@@ -51,8 +66,8 @@ use std::fmt;
 use quadraui::app::quadraui_editor::Document;
 use quadraui::app::quadraui_editor::{DocumentId, Keymap, UndoKind, VimKeymap, VsCodeKeymap};
 use quadraui::app::{EditorInput, EditorWidget};
-use quadraui::event::{Key, Rect, UiEvent};
-use quadraui::types::Modifiers;
+use quadraui::event::{Rect, UiEvent};
+use quadraui::types::WidgetId;
 #[cfg(feature = "syntax")]
 use quadraui_syntax::{Syntax, SyntaxLanguage};
 use quadraui_text::{Edit, Effect, Pos};
@@ -169,17 +184,51 @@ fn language_id_of(widget: &EditorWidget) -> Option<String> {
         .map(|syntax| syntax.language_id().to_string())
 }
 
-/// `key`/`mods` for the `Key` input [`CodeEditorHandle::handle_event`]
-/// feeds `EditorWidget::update` — `None` for any `event` that isn't a
-/// `KeyPressed`/`CharTyped` `UiEvent` (a pointer/scroll/focus/etc. event
-/// `handle_event` has nothing to do with; see this module's own doc).
-fn key_input_for(event: &serde_json::Value) -> Option<(Key, Modifiers)> {
-    let ui: UiEvent = serde_json::from_value(event.clone()).ok()?;
-    match ui {
-        UiEvent::KeyPressed { key, modifiers, .. } => Some((key, modifiers)),
-        UiEvent::CharTyped(c) => Some((Key::Char(c), Modifiers::default())),
-        _ => None,
+/// The [`EditorInput`] [`CodeEditorHandle::handle_event`] feeds
+/// `widget.update` for `event` — `None` for one `widget` has nothing to
+/// do with (a focus/resize/etc. event, or a pointer gesture the
+/// `EditorEvent::Pointer`/`Wheel` arms themselves don't recognise, e.g. a
+/// bare release). `event` is decoded from the plain JSON value a
+/// binding's own event handler already shapes: a `KeyPressed`/`CharTyped`
+/// the same way a binding's `Editor()` doc prescribes for a "typed-in
+/// buffer", or a `UiEvent::Editor` the generic native-leaf pointer
+/// routing every binding host already runs for the `"editor"` wire leaf.
+///
+/// Re-addresses a `UiEvent::Editor`'s own target to `widget`'s internal
+/// [`CODE_EDITOR_HANDLE_ID`] before handing it to
+/// [`EditorWidget::translate_input`], rather than trusting the wire
+/// event's literal id: `widget` is built with that fixed internal id (see
+/// [`CODE_EDITOR_HANDLE_ID`]'s own doc), never the real node id a
+/// binding's `CodeEditor()` painted it at, so a target comparison against
+/// `widget.id()` would never match. Exactly like a `KeyPressed` (which
+/// carries no target at all), a caller filters a pointer/wheel event by
+/// id *before* calling [`CodeEditorHandle::handle_event`] — a `Document`
+/// with more than one `CodeEditor` on screen at once gates every event,
+/// key or pointer alike, on `app._focused_id == id`; see this module's
+/// own doc for why that gate already covers a click that lands on (and
+/// so first moves focus to) a different editor.
+///
+/// Also strips a sibling top-level `"hit"` key before decoding: the
+/// generic native-leaf pointer routing every binding host runs enriches
+/// a drag-continuation `MouseMoved`'s resolved replacement event with
+/// one (unlike the initiating press/double-click, whose own replacement
+/// carries none), for a binding's own event handler to read a row/column
+/// hit without re-deriving it — a detail `UiEvent`'s externally-tagged
+/// `Deserialize` has no variant for, so a plain `serde_json::from_value`
+/// on the whole object fails outright once that key is present.
+fn input_for(widget: &EditorWidget, event: &serde_json::Value) -> Option<EditorInput> {
+    let mut event = event.clone();
+    if let serde_json::Value::Object(fields) = &mut event {
+        fields.remove("hit");
     }
+    let ui: UiEvent = serde_json::from_value(event).ok()?;
+    let ui = match ui {
+        UiEvent::Editor(_, editor_event) => {
+            UiEvent::Editor(WidgetId::new(CODE_EDITOR_HANDLE_ID), editor_event)
+        }
+        other => other,
+    };
+    widget.translate_input(&ui)
 }
 
 /// `{"anchor": {"line", "col"}, "head": {"line", "col"}}` for the
@@ -619,8 +668,12 @@ impl CodeEditorHandle {
     /// Feeds one app-level `UiEvent` (as a binding's own event handler,
     /// or a test harness, already shapes it — a JSON value mirroring
     /// `UiEvent`'s own tagged representation) into the session — a
-    /// no-op reporting `consumed: false` for anything other than a
-    /// `KeyPressed`/`CharTyped`.
+    /// no-op reporting `consumed: false` for an event this session has
+    /// nothing to do with. Consumes a `KeyPressed`/`CharTyped`, and a
+    /// pointer press, drag, double-click or wheel scroll already
+    /// resolved into a `UiEvent::Editor` — see this module's own doc for
+    /// why that event's own literal target id is never checked here, and
+    /// who has to.
     ///
     /// `include_text`, when `true`, fetches [`Self::text`] into the
     /// result's `text` field — the whole-document payload every binding
@@ -638,14 +691,14 @@ impl CodeEditorHandle {
         event: &serde_json::Value,
         include_text: bool,
     ) -> HandleEventResult {
-        let Some((key, mods)) = key_input_for(event) else {
+        let Some(input) = input_for(&self.widget, event) else {
             return HandleEventResult::not_consumed();
         };
         let revision_before = self.revision();
         let mode_before = self.widget.mode_label().to_string();
         let selection_before = selection_json(&self.widget);
 
-        let effects = self.widget.update(EditorInput::key(key, mods));
+        let effects = self.widget.update(input);
         let host_commands = self.widget.take_host_commands();
         let edits = self.take_last_edits();
         let edits_complete = !self.take_last_edits_overflowed();
@@ -688,6 +741,8 @@ impl CodeEditorHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quadraui::event::Key;
+    use quadraui::types::Modifiers;
 
     fn char_event(c: char) -> serde_json::Value {
         serde_json::to_value(UiEvent::CharTyped(c)).unwrap()
@@ -884,7 +939,7 @@ mod tests {
         );
     }
 
-    /// A pointer/focus/etc. event `handle_event` has nothing to do with
+    /// A focus/resize/etc. event `handle_event` has nothing to do with
     /// reports `consumed: false` and leaves every other field at its
     /// harmless default.
     #[test]
@@ -895,6 +950,175 @@ mod tests {
         assert!(!result.consumed);
         assert!(result.text.is_none());
         assert!(result.edits.is_empty());
+    }
+
+    /// A `UiEvent::Editor`'s own literal target id is never compared
+    /// against anything inside `handle_event` — `widget` is built with
+    /// the fixed internal [`CODE_EDITOR_HANDLE_ID`], never the real node
+    /// id a binding's `CodeEditor()` painted it at, so a caller (a
+    /// `Document` with more than one `CodeEditor` on screen) has to
+    /// filter by id itself before calling `handle_event`, exactly like it
+    /// already must for a `KeyPressed`, which carries no target at all —
+    /// see `input_for`'s own doc. A press addressed to some other id
+    /// still places this session's own cursor.
+    #[test]
+    fn editor_events_own_literal_target_id_is_not_checked() {
+        let mut handle = CodeEditorHandle::new("hi", None, None, None, true).expect("valid");
+        let event = serde_json::to_value(quadraui::event::UiEvent::Editor(
+            quadraui::types::WidgetId::new("some-other-editor"),
+            quadraui::EditorEvent::Pointer {
+                hit: quadraui::EditorHit::BufferPos { line: 0, col: 1 },
+                col: 1,
+                kind: quadraui::interactive::PointerKind::Down(quadraui::event::MouseButton::Left),
+                mods: Modifiers::default(),
+            },
+        ))
+        .unwrap();
+        let result = handle.handle_event(&event, true);
+        assert!(result.consumed);
+        assert_eq!(
+            handle.selection(),
+            serde_json::json!({
+                "anchor": {"line": 0, "col": 1},
+                "head": {"line": 0, "col": 1},
+            })
+        );
+    }
+
+    /// A left-button press on the text area places the cursor at the
+    /// buffer position the generic native-leaf pointer routing already
+    /// resolved — the same `UiEvent::Editor(id, EditorEvent::Pointer {
+    /// hit: BufferPos, kind: Down(Left), .. })`
+    /// `press_on_editor_text_dispatches_the_pointer_parity_event`
+    /// (`engine.rs`) already proves the `"editor"` leaf's own routing
+    /// produces for a `CodeEditor`-rendered leaf too.
+    #[test]
+    fn mouse_press_on_text_places_the_cursor() {
+        let mut handle =
+            CodeEditorHandle::new("hello\nworld", Some("vscode"), None, None, true).expect("valid");
+        let event = serde_json::to_value(quadraui::event::UiEvent::Editor(
+            quadraui::types::WidgetId::new(CODE_EDITOR_HANDLE_ID),
+            quadraui::EditorEvent::Pointer {
+                hit: quadraui::EditorHit::BufferPos { line: 1, col: 3 },
+                col: 3,
+                kind: quadraui::interactive::PointerKind::Down(quadraui::event::MouseButton::Left),
+                mods: Modifiers::default(),
+            },
+        ))
+        .unwrap();
+        let result = handle.handle_event(&event, true);
+        assert!(result.consumed);
+        assert_eq!(
+            handle.selection(),
+            serde_json::json!({
+                "anchor": {"line": 1, "col": 3},
+                "head": {"line": 1, "col": 3},
+            })
+        );
+    }
+
+    /// A move while a text drag is already in progress (any `Move`, per
+    /// [`EditorWidget::translate_input`]'s own `Pointer` arm) extends the
+    /// selection from the anchor the initial press left, rather than
+    /// replacing it — the drag leg of press/drag/double-click/wheel
+    /// parity.
+    #[test]
+    fn mouse_drag_extends_the_selection_from_the_press() {
+        let mut handle =
+            CodeEditorHandle::new("hello world", Some("vscode"), None, None, true).expect("valid");
+        let press = serde_json::to_value(quadraui::event::UiEvent::Editor(
+            quadraui::types::WidgetId::new(CODE_EDITOR_HANDLE_ID),
+            quadraui::EditorEvent::Pointer {
+                hit: quadraui::EditorHit::BufferPos { line: 0, col: 0 },
+                col: 0,
+                kind: quadraui::interactive::PointerKind::Down(quadraui::event::MouseButton::Left),
+                mods: Modifiers::default(),
+            },
+        ))
+        .unwrap();
+        handle.handle_event(&press, false);
+
+        let mut drag = serde_json::to_value(quadraui::event::UiEvent::Editor(
+            quadraui::types::WidgetId::new(CODE_EDITOR_HANDLE_ID),
+            quadraui::EditorEvent::Pointer {
+                hit: quadraui::EditorHit::BufferPos { line: 0, col: 5 },
+                col: 5,
+                kind: quadraui::interactive::PointerKind::Move,
+                mods: Modifiers::default(),
+            },
+        ))
+        .unwrap();
+        // The generic native-leaf pointer routing's own drag-continuation
+        // enrichment: a sibling top-level `"hit"` key alongside the
+        // `Editor` tag, present on a real `MouseMoved`'s resolved
+        // replacement event (unlike the press that started the drag).
+        drag.as_object_mut().unwrap().insert(
+            "hit".to_string(),
+            serde_json::json!({"kind": "widget_body"}),
+        );
+        let result = handle.handle_event(&drag, false);
+        assert!(result.consumed);
+        assert_eq!(
+            handle.selection(),
+            serde_json::json!({
+                "anchor": {"line": 0, "col": 0},
+                "head": {"line": 0, "col": 5},
+            })
+        );
+    }
+
+    /// A double-click on a word selects it whole, the far edge of the
+    /// run becoming the head — the double-click leg of press/drag/
+    /// double-click/wheel parity.
+    #[test]
+    fn double_click_selects_the_word() {
+        let mut handle =
+            CodeEditorHandle::new("hello world", Some("vscode"), None, None, true).expect("valid");
+        let event = serde_json::to_value(quadraui::event::UiEvent::Editor(
+            quadraui::types::WidgetId::new(CODE_EDITOR_HANDLE_ID),
+            quadraui::EditorEvent::Pointer {
+                hit: quadraui::EditorHit::BufferPos { line: 0, col: 1 },
+                col: 1,
+                kind: quadraui::interactive::PointerKind::DoubleClick(
+                    quadraui::event::MouseButton::Left,
+                ),
+                mods: Modifiers::default(),
+            },
+        ))
+        .unwrap();
+        let result = handle.handle_event(&event, true);
+        assert!(result.consumed);
+        assert_eq!(
+            handle.selection(),
+            serde_json::json!({
+                "anchor": {"line": 0, "col": 0},
+                "head": {"line": 0, "col": 5},
+            })
+        );
+    }
+
+    /// A wheel gesture over the editor scrolls it without moving the
+    /// cursor or selection — the wheel leg of press/drag/double-click/
+    /// wheel parity. Scrolling past the document's own end just clamps,
+    /// so this only asserts the event was consumed and the selection
+    /// stayed put.
+    #[test]
+    fn wheel_scroll_is_consumed_and_leaves_the_selection_untouched() {
+        let mut handle = CodeEditorHandle::new("one\ntwo\nthree", Some("vscode"), None, None, true)
+            .expect("valid");
+        let selection_before = handle.selection();
+        let event = serde_json::to_value(quadraui::event::UiEvent::Editor(
+            quadraui::types::WidgetId::new(CODE_EDITOR_HANDLE_ID),
+            quadraui::EditorEvent::Wheel {
+                dx: 0.0,
+                dy: -1.0,
+                mods: Modifiers::default(),
+            },
+        ))
+        .unwrap();
+        let result = handle.handle_event(&event, true);
+        assert!(result.consumed);
+        assert_eq!(handle.selection(), selection_before);
     }
 
     /// The Edit-menu methods mutate the document directly, with no key:

@@ -30,10 +30,19 @@ every semantic event (`on_change`, `on_selection_change`,
 `on_mode_changed`, `on_command`, `on_host_command`) back through whichever
 `CodeEditor(doc, ...)` call rendered the current frame.
 
-**Pointer/scroll input is out of scope.** See `CodeEditorHandle`'s own
-doc for why (no public `EditorInput` constructor for them outside the
-Rust `EditorWidget::node`'s own dispatch) -- a mouse-driven `CodeEditor`
-needs a follow-up issue.
+**Mouse press/drag/double-click and wheel scroll reach `handle_key` too**
+(the name predates them; it still covers every input this widget takes).
+The `"editor"` wire leaf `CodeEditor` renders is the exact shape a plain
+`Editor()` leaf would be, so this binding's own generic native-leaf
+pointer routing already resolves a press, drag, double-click or wheel
+gesture into an `Editor`-tagged event before `handle_key` ever sees it --
+the same `app._focused_id == id` gate already in place for keys covers
+these too, with no extra wiring: clicking a different widget moves focus
+there (`FocusChanged`, dispatched ahead of the click's own event) before
+the click itself arrives, so the gate already reads `False` for a click
+that lands elsewhere, and `True` for one that lands here. See
+`CodeEditorHandle`'s own Rust doc for the shared translation both legs
+go through.
 """
 
 from __future__ import annotations
@@ -199,13 +208,25 @@ class Document:
         `on_change`/`on_selection_change`/`on_mode_changed`/`on_command`/
         `on_host_command` the most recent `CodeEditor(doc, ...)` render
         registered for exactly what changed. Returns whether the event
-        was a `KeyPressed`/`CharTyped` this session consumed -- forward
-        it from the app's own `on_event`, e.g.::
+        was a `KeyPressed`/`CharTyped`, or a mouse press/drag/double-click/
+        wheel scroll already resolved into an `Editor`-tagged event, that
+        this session consumed -- forward it from the app's own `on_event`,
+        gated on focus the same way for either kind of input, e.g.::
 
             app = App(80, 24,
                 view=lambda: CodeEditor(doc, id="ed", keymap="vim", on_command=on_command),
                 on_event=lambda e: app._focused_id == "ed" and doc.handle_key(e),
             )
+
+        This session never checks an `Editor`-tagged event's own literal
+        target id (it has no way to -- see `CodeEditorHandle`'s own Rust
+        doc), so the `app._focused_id == "ed"` gate above is load-bearing
+        for a host with more than one `CodeEditor` on screen, not just a
+        convenience: it is what keeps a click on a *different* editor from
+        also reaching this one. It still works for a click that starts
+        here, since the native engine's click-to-focus sends `FocusChanged`
+        ahead of the click's own event, so `_focused_id` already reads
+        `"ed"` by the time that event's own `doc.handle_key` call runs.
 
         Only fetches the native handle's full document text (an
         O(document size) copy) when `on_change` is actually registered --

@@ -2750,6 +2750,28 @@ impl EditorWidget {
         })
     }
 
+    /// Translates `event` into the [`EditorInput`] [`Self::update`]
+    /// applies, for a host whose own generic native-leaf pointer routing
+    /// has already resolved a raw pointer/wheel gesture into
+    /// [`UiEvent::Editor`] against this widget's own [`Self::id`] (so
+    /// there is no hit-testing left to do, unlike
+    /// [`Self::handle_ui_event_at`], which still has to translate a raw
+    /// pointer [`UiEvent`] itself) — `quadraui-binding-core`'s
+    /// `CodeEditorHandle::handle_event` is that host. Also recognises a
+    /// `KeyPressed`/`CharTyped`/[`UiEvent::ClipboardPaste`] the same way
+    /// [`Self::node`]'s own `on_leaf` closure would for a focused
+    /// [`super::View`]/`FrameTree` host; `focused` is always `true` here
+    /// since a caller with no `FrameTree` of its own has already decided
+    /// whether to route `event` to this widget at all before calling
+    /// this. `None` for an event this widget has nothing to do with.
+    pub fn translate_input(&self, event: &UiEvent) -> Option<EditorInput> {
+        let kind = input_for(self.id, true, event)?;
+        Some(EditorInput {
+            kind,
+            viewport: None,
+        })
+    }
+
     /// `event` resolved through [`crate::Editor`]'s own
     /// [`Interactive::handle`], against the layout it would paint at
     /// `rect`/`cell_width`/`line_height` — the same resolution a
@@ -5945,6 +5967,50 @@ mod tests {
         );
         let top = ed.session_view().expect("view").scroll_top();
         assert_eq!(top, 3, "a wheel notch should scroll the session by 3 lines");
+    }
+
+    /// `translate_input` is the one translation step a host with its own
+    /// generic native-leaf pointer routing still needs — a `UiEvent::Editor`
+    /// already addressed to this widget's own id needs no hit-testing,
+    /// unlike `handle_ui_event`'s raw-pointer leg above. A left-button
+    /// press on a `BufferPos` hit becomes a `Place` input that moves the
+    /// cursor there.
+    #[test]
+    fn translate_input_resolves_an_editor_pointer_event_into_a_place() {
+        let mut ed = EditorWidget::vscode("e", "hello world");
+        let input = ed
+            .translate_input(&UiEvent::Editor(
+                ed.id(),
+                EditorEvent::Pointer {
+                    hit: EditorHit::BufferPos { line: 0, col: 6 },
+                    col: 6,
+                    kind: PointerKind::Down(crate::MouseButton::Left),
+                    mods: Modifiers::default(),
+                },
+            ))
+            .expect("a pointer press on this widget's own id translates");
+        ed.update(input);
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(primary.head, Pos::new(0, 6));
+    }
+
+    /// `translate_input` returns `None` for a `UiEvent::Editor` addressed
+    /// to a different widget — the generic routing resolved the gesture
+    /// to some other node, not this session's to consume.
+    #[test]
+    fn translate_input_ignores_an_editor_event_for_another_id() {
+        let ed = EditorWidget::vscode("e", "hello");
+        let other = WidgetId::new("some-other-editor");
+        assert_ne!(other, ed.id());
+        let input = ed.translate_input(&UiEvent::Editor(
+            other,
+            EditorEvent::Wheel {
+                dx: 0.0,
+                dy: 1.0,
+                mods: Modifiers::default(),
+            },
+        ));
+        assert!(input.is_none());
     }
 
     #[test]

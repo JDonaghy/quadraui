@@ -29,10 +29,19 @@
 // `onCommand`, `onHostCommand`) back through whichever `CodeEditor(doc,
 // options)` call rendered the current frame.
 //
-// **Pointer/scroll input is out of scope.** See `CodeEditorHandle`'s own
-// doc for why (no public `EditorInput` constructor for them outside the
-// Rust `EditorWidget::node`'s own dispatch) -- a mouse-driven `CodeEditor`
-// needs a follow-up issue.
+// **Mouse press/drag/double-click and wheel scroll reach `handleKey` too**
+// (the name predates them; it still covers every input this widget takes).
+// The `"editor"` wire leaf `CodeEditor` renders is the exact shape a plain
+// `Editor()` leaf would be, so this binding's own generic native-leaf
+// pointer routing already resolves a press, drag, double-click or wheel
+// gesture into an `Editor`-tagged event before `handleKey` ever sees it --
+// the same `app._focusedId === id` gate already in place for keys covers
+// these too, with no extra wiring: clicking a different widget moves focus
+// there (`FocusChanged`, dispatched ahead of the click's own event) before
+// the click itself arrives, so the gate already reads `false` for a click
+// that lands elsewhere, and `true` for one that lands here. See
+// `CodeEditorHandle`'s own Rust doc for the shared translation both legs
+// go through.
 
 import type { Node } from "./nodes";
 import { CodeEditorHandle } from "../index";
@@ -262,8 +271,10 @@ export class Document {
    * `onChange`/`onSelectionChange`/`onModeChanged`/`onCommand`/
    * `onHostCommand` the most recent `CodeEditor(doc, options)` render
    * registered for exactly what changed. Returns whether the event was a
-   * `KeyPressed`/`CharTyped` this session consumed -- forward it from the
-   * app's own `onEvent`, e.g.:
+   * `KeyPressed`/`CharTyped`, or a mouse press/drag/double-click/wheel
+   * scroll already resolved into an `Editor`-tagged event, that this
+   * session consumed -- forward it from the app's own `onEvent`, gated
+   * on focus the same way for either kind of input, e.g.:
    *
    * ```ts
    * const app = new App(80, 24, {
@@ -271,6 +282,16 @@ export class Document {
    *   onEvent: (e) => app._focusedId === "ed" && doc.handleKey(e),
    * });
    * ```
+   *
+   * This session never checks an `Editor`-tagged event's own literal
+   * target id (it has no way to -- see `CodeEditorHandle`'s own Rust
+   * doc), so the `app._focusedId === "ed"` gate above is load-bearing
+   * for a host with more than one `CodeEditor` on screen, not just a
+   * convenience: it is what keeps a click on a *different* editor from
+   * also reaching this one. It still works for a click that starts
+   * here, since the native engine's click-to-focus sends `FocusChanged`
+   * ahead of the click's own event, so `_focusedId` already reads
+   * `"ed"` by the time that event's own `doc.handleKey` call runs.
    *
    * Only fetches the native handle's full document text (an
    * O(document size) copy across the N-API boundary) when `onChange` is
@@ -360,8 +381,8 @@ export interface CodeEditorOptions {
 /**
  * Renders `doc`'s current state as an `Editor` leaf -- "any app, few lines"
  * for a real, vim/VS-Code-engine-backed buffer. See this module's own doc
- * for the beside-`Editor()` design decision, the one line of `onEvent`
- * wiring keyboard input still needs, and the pointer/scroll scope cut.
+ * for the beside-`Editor()` design decision and the one line of `onEvent`
+ * wiring keyboard and mouse input both share.
  */
 export function CodeEditor(doc: Document, options: CodeEditorOptions = {}): Node {
   const {
