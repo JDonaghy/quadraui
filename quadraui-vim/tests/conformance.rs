@@ -1819,6 +1819,136 @@ mod drift {
 }
 
 // ---------------------------------------------------------------------
+// README drift: `tools/gen_vim_feature_table.py` writes a per-area
+// "Pass rate" table (`pass = total cases - KNOWN_DEVIATIONS`) into every
+// editor-layer crate's README, between a pair of sentinel HTML comments.
+// This mirrors `quadraui/tests/readme_truth.rs`'s own approach (derive
+// ground truth from the crate itself, fail if a doc stops agreeing with
+// it) rather than re-running the python script from a Rust test.
+// ---------------------------------------------------------------------
+
+mod readme_drift {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::{CorpusFile, AREAS, KNOWN_DEVIATIONS};
+
+    const BEGIN_MARKER: &str = "<!-- BEGIN GENERATED: tools/gen_vim_feature_table.py -->";
+    const END_MARKER: &str = "<!-- END GENERATED: tools/gen_vim_feature_table.py -->";
+
+    /// Every README `tools/gen_vim_feature_table.py` writes the generated
+    /// table into, relative to the repo root (this crate's
+    /// `CARGO_MANIFEST_DIR`'s own parent).
+    const TARGET_READMES: &[&str] = &[
+        "quadraui-vim/README.md",
+        "quadraui-text/README.md",
+        "quadraui-edit/README.md",
+        "quadraui-editor/README.md",
+        "quadraui-syntax/README.md",
+    ];
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("quadraui-vim crate dir always has a parent (the repo root)")
+            .to_path_buf()
+    }
+
+    /// `{area: total case count}`, parsed the same way [`vim_corpus_conformance`]
+    /// parses `AREAS` — the vendored TOML is the ground truth for "how many
+    /// cases exist", not a count anything should hand-maintain.
+    fn area_totals() -> BTreeMap<&'static str, usize> {
+        AREAS
+            .iter()
+            .map(|&(area, toml_src)| {
+                let cases = toml::from_str::<CorpusFile>(toml_src)
+                    .expect("vendored corpus file must parse")
+                    .cases;
+                (area, cases.len())
+            })
+            .collect()
+    }
+
+    /// `{area: known-deviation count}` from [`KNOWN_DEVIATIONS`]. An area
+    /// with zero entries (`num`, `vb` today) is simply absent.
+    fn known_deviation_counts() -> BTreeMap<&'static str, usize> {
+        let mut counts = BTreeMap::new();
+        for &(area, _label) in KNOWN_DEVIATIONS {
+            *counts.entry(area).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// `pass = total - known_deviations` per area — the exact number
+    /// `vim_corpus_conformance`'s own per-area summary line prints, as
+    /// long as that test is green (no `Regression`/`StaleDeviation`).
+    fn expected_pass_rates() -> BTreeMap<&'static str, (usize, usize)> {
+        let totals = area_totals();
+        let deviations = known_deviation_counts();
+        totals
+            .into_iter()
+            .map(|(area, total)| {
+                let dev = deviations.get(area).copied().unwrap_or(0);
+                (area, (total.saturating_sub(dev), total))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_editor_crate_readme_has_the_generated_table_markers() {
+        for rel in TARGET_READMES {
+            let path = repo_root().join(rel);
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            assert!(
+                text.contains(BEGIN_MARKER) && text.contains(END_MARKER),
+                "{rel} is missing the generated-table markers ({BEGIN_MARKER:?} / \
+                 {END_MARKER:?}) that `tools/gen_vim_feature_table.py` writes \
+                 between — add them once by hand (see the other editor-layer \
+                 crates' READMEs for the shape), then run \
+                 `tools/gen_vim_feature_table.py` to fill the table in."
+            );
+        }
+    }
+
+    #[test]
+    fn every_editor_crate_readmes_pass_rates_match_the_corpus() {
+        let expected = expected_pass_rates();
+        let mut problems = Vec::new();
+
+        for rel in TARGET_READMES {
+            let path = repo_root().join(rel);
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let Some(start) = text.find(BEGIN_MARKER) else {
+                // Covered by `every_editor_crate_readme_has_the_generated_table_markers`.
+                continue;
+            };
+            let Some(end) = text.find(END_MARKER) else {
+                continue;
+            };
+            let block = &text[start..end];
+
+            for (&area, &(pass, total)) in &expected {
+                let needle = format!("{pass}/{total}");
+                if !block.contains(&needle) {
+                    problems.push(format!(
+                        "{rel}: generated table doesn't contain \"{needle}\" for area \
+                         '{area}' (computed as {pass} passing of {total} total cases, \
+                         from tests/corpus/{area}.toml and KNOWN_DEVIATIONS in this \
+                         file) — rerun `tools/gen_vim_feature_table.py` to regenerate \
+                         every editor-layer crate's README."
+                    ));
+                }
+            }
+        }
+
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+}
+
+// ---------------------------------------------------------------------
 // Unit tests for the bidirectional gate itself, over small synthetic
 // fixtures rather than the real corpus — so the gate's own behaviour is
 // pinned independent of which real cases happen to pass today.
