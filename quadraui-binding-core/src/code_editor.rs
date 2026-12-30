@@ -286,9 +286,8 @@ pub struct HandleEventResult {
     /// `false` — see [`HandleEventResult::not_consumed`].
     pub consumed: bool,
     /// The document's [`Document::revision`] after this call — unchanged
-    /// from before the call when `!text_changed`, except on a
-    /// [`CodeEditorHandle::read_only`] handle, whose refused edit is
-    /// applied and undone again (two revision bumps, the same text).
+    /// when `!text_changed`, except that a read-only refusal (applied,
+    /// then undone) bumps it.
     pub version: u64,
     /// The edits this call actually made to the buffer, in order. Empty
     /// for a key that changed nothing, *and* for an undo/redo (which
@@ -379,41 +378,27 @@ impl CodeEditorHandle {
         Ok(Self { widget })
     }
 
-    /// A second handle on this handle's own document: a fresh view (its
-    /// own cursor, selections, scroll, folds and mode) over the very same
-    /// buffer, built through `EditorWidget::from_shared_session` on
-    /// `EditorWidget::shared_session` — an edit through either handle is
-    /// visible through the other immediately, and both share one undo
-    /// history, one set of registers and one in-process clipboard. The new
-    /// view starts with a fresh keymap of the same name as this one's
-    /// (swap it with [`Self::set_keymap`]), this handle's own
-    /// [`Self::line_numbers`], and writable; [`Self::read_only`], the
-    /// gutter, wrap, indent guides and the decoration layers
-    /// (diagnostics, annotations) are per handle, not per document.
-    /// Highlighting is per document, so the new handle already has this
-    /// one's [`Self::language`].
+    /// A second handle on this document (`EditorWidget::from_shared_session`):
+    /// its own cursor, selections, scroll, folds and mode over one shared
+    /// buffer, undo history, registers and clipboard; writable, with a fresh
+    /// same-named keymap and this gutter. Read-only, wrap, indent guides
+    /// and decorations are per handle; highlighting is per document.
     pub fn share_document(&self) -> Result<Self, CodeEditorError> {
         let keymap = resolve_keymap(self.widget.keymap_name())?;
-        let doc_id = doc_id_of(&self.widget);
         let session = self.widget.shared_session();
-        let view = match doc_id {
-            Some(doc_id) => session.borrow_mut().new_view(doc_id, keymap),
-            None => self.widget.view_id(),
-        };
+        let view = doc_id_of(&self.widget).map_or(self.widget.view_id(), |doc| {
+            session.borrow_mut().new_view(doc, keymap)
+        });
         let widget = EditorWidget::from_shared_session(CODE_EDITOR_HANDLE_ID, session, view)
             .with_line_numbers(self.widget.line_numbers());
         Ok(Self { widget })
     }
 
-    /// Whether `self` and `other` edit the same document — `true` for a
-    /// handle and every [`Self::share_document`] made from it (or from
-    /// one of those), `false` for two independently constructed handles
-    /// even when their text happens to match.
+    /// Whether `self` and `other` edit the same document (one is a
+    /// [`Self::share_document`] of the other, transitively).
     pub fn shares_document_with(&self, other: &CodeEditorHandle) -> bool {
-        std::rc::Rc::ptr_eq(
-            &self.widget.shared_session(),
-            &other.widget.shared_session(),
-        ) && doc_id_of(&self.widget) == doc_id_of(&other.widget)
+        let (a, b) = (self.widget.shared_session(), other.widget.shared_session());
+        std::rc::Rc::ptr_eq(&a, &b) && doc_id_of(&self.widget) == doc_id_of(&other.widget)
     }
 
     /// Whether this handle refuses edits — see [`Self::set_read_only`].
@@ -421,15 +406,10 @@ impl CodeEditorHandle {
         self.widget.read_only()
     }
 
-    /// Turns read-only mode on or off — see `EditorWidget::set_read_only`.
-    /// While on, keys, the `:` command line, [`Self::cut`],
-    /// [`Self::paste`], [`Self::undo`] and [`Self::redo`] leave the
-    /// document unchanged and set the session message to say so;
-    /// navigation, selection, search and [`Self::copy`] keep working.
-    /// [`Self::set_text`] still replaces the text: a host loading new
-    /// content into a viewer is not the user editing it. Per handle: a
-    /// [`Self::share_document`] sibling stays writable unless it is set
-    /// read-only itself.
+    /// Per-handle read-only mode (`EditorWidget::set_read_only`): keys, `:`,
+    /// cut, paste, undo and redo leave the text unchanged and say so in the
+    /// message; navigation, search and copy still work, and
+    /// [`Self::set_text`] still loads content.
     pub fn set_read_only(&mut self, read_only: bool) {
         self.widget.set_read_only(read_only);
     }
@@ -801,15 +781,6 @@ impl CodeEditorHandle {
         let revision_before = self.revision();
         self.widget.update(EditorInput::paste(text));
         self.discard_last_edits();
-        self.text_changed_since(revision_before)
-    }
-
-    /// Whether the document's text changed since [`Self::revision`] read
-    /// `revision_before`. Always `false` while [`Self::read_only`]: the
-    /// widget refuses an edit by applying it and then walking the undo
-    /// history straight back, which bumps the revision twice but leaves
-    /// the text exactly as it was.
-    fn text_changed_since(&self, revision_before: u64) -> bool {
         !self.widget.read_only() && self.revision() != revision_before
     }
 
@@ -896,7 +867,7 @@ impl CodeEditorHandle {
             .collect();
 
         let version = self.revision();
-        let text_changed = self.text_changed_since(revision_before);
+        let text_changed = !self.widget.read_only() && version != revision_before;
         let mode_after = self.widget.mode_label().to_string();
         let selection_after = selection_json(&self.widget);
 
