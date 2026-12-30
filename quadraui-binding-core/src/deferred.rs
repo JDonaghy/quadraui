@@ -36,9 +36,14 @@ use crate::DecodeError;
 
 /// One queued host call. Each variant carries exactly the arguments the
 /// matching immediate call takes, already validated and converted at
-/// queue time, except [`Self::Popover`]/[`Self::LayoutDialog`]: decoding
-/// their `"content"` subtree needs the live backend's theme, so they keep
-/// the raw descriptor and [`apply_deferred_action`] decodes it.
+/// queue time, except [`Self::Popover`]/[`Self::LayoutDialog`]: resolving
+/// their `"content"` subtree's `"class"` keys needs the live backend's
+/// theme, so they keep the raw descriptor and [`apply_deferred_action`]
+/// decodes it for real against that theme. A binding's own `show_overlay`
+/// can still validate the raw descriptor's shape synchronously before
+/// queuing either variant, via [`validate_content_bearing_overlay`], so a
+/// malformed one is reported from the call that produced it rather than
+/// from the later flush.
 pub enum DeferredAction {
     MessageDialog(MessageDialogOptions),
     ContextMenu(Vec<ContextMenuItem>, Point),
@@ -304,6 +309,40 @@ pub fn decode_overlay(
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
+    }
+}
+
+/// Decodes a `"popover"`/`"layout_dialog"` descriptor's `"float"`/`"dialog"`
+/// chrome and `"content"` subtree against a throwaway default [`Theme`] and
+/// empty [`crate::layout::StyleSets`], discarding the result -- lets a
+/// binding's own `show_overlay` surface report a malformed descriptor (a
+/// missing required field, a wrong type, an unknown key) synchronously,
+/// from the call that produced it, through the exact same typed
+/// [`DecodeError`] its render-callback decode already maps to an exception
+/// subclass, rather than only once [`apply_deferred_action`] redoes this
+/// same decode against the live backend's theme once the queued action
+/// flushes. A no-op for any other `kind` -- every other overlay kind's own
+/// [`decode_overlay`] arm already decodes and validates its descriptor in
+/// full, with no live-backend dependency to defer.
+///
+/// Safe to run twice: resolving a `"class"` name never fails a decode
+/// either way (an unknown one just falls back to no override, the same
+/// `StyleSets::resolve` behavior [`crate::wire::decode_layout_node`]'s own
+/// throwaway context already relies on), so this pass fails exactly when
+/// the later one would, and otherwise its decoded value is simply dropped.
+pub fn validate_content_bearing_overlay(
+    what: &str,
+    kind: &str,
+    descriptor: &serde_json::Value,
+) -> Result<(), DecodeError> {
+    let sets = crate::layout::StyleSets::new();
+    let theme = Theme::default();
+    let styles = StyleContext::new(&sets, &theme);
+    let diagnostics = crate::wire::DecodeDiagnostics::warn();
+    match kind {
+        "popover" => decode_popover(what, descriptor, styles, &diagnostics).map(drop),
+        "layout_dialog" => decode_layout_dialog(what, descriptor, styles, &diagnostics).map(drop),
+        _ => Ok(()),
     }
 }
 
@@ -717,6 +756,49 @@ mod tests {
         assert!(matches!(err, DeferredError::Decode(_)));
     }
 
+    /// A popover's `"float"` chrome missing a required field fails
+    /// [`validate_content_bearing_overlay`] with the exact typed
+    /// [`DecodeError`] [`apply_deferred_action`] would raise later -- the
+    /// call a binding's own `show_overlay` makes before ever queuing a
+    /// [`DeferredAction`], so a malformed descriptor is reported from the
+    /// call that produced it, through its own typed exception mapping,
+    /// rather than only once a later, unrelated flush applies the action.
+    #[test]
+    fn a_malformed_popover_fails_validation_before_queuing() {
+        let popover = serde_json::json!({
+            "float": {"id": "p"},
+            "content": {"id": "x", "text_display": {"id": "x", "lines": []}},
+        });
+        let err = validate_content_bearing_overlay("showOverlay", "popover", &popover)
+            .err()
+            .expect("a float chrome with no anchor does not decode");
+        assert!(err.to_string().contains("anchor"), "{err}");
+    }
+
+    /// Same as [`a_malformed_popover_fails_validation_before_queuing`] for
+    /// `"layout_dialog"`'s own `"dialog"` chrome key -- a dialog needs no
+    /// `"anchor"`, so this exercises a different required field
+    /// (`"content"` itself, missing here) through the same early-validation
+    /// path, and lands on [`DecodeError::MissingField`] rather than
+    /// [`DecodeError::Borrow`].
+    #[test]
+    fn a_malformed_layout_dialog_fails_validation_before_queuing() {
+        let dialog = serde_json::json!({"dialog": {"id": "d", "title": "Dialog"}});
+        let err = validate_content_bearing_overlay("showOverlay", "layout_dialog", &dialog)
+            .err()
+            .expect("a layout dialog with no content does not decode");
+        assert!(matches!(err, DecodeError::MissingField { .. }), "{err:?}");
+    }
+
+    /// A no-op for any kind that is not content-bearing -- its own
+    /// [`decode_overlay`] arm already validates in full, with no live
+    /// theme to defer.
+    #[test]
+    fn validate_content_bearing_overlay_is_a_noop_for_every_other_kind() {
+        validate_content_bearing_overlay("showOverlay", "toast", &serde_json::json!({}))
+            .expect("not a content-bearing overlay kind");
+    }
+
     #[test]
     fn decode_overlay_returns_each_kinds_dismiss_id() {
         let menu = serde_json::json!({"items": []});
@@ -733,7 +815,17 @@ mod tests {
         );
         assert_eq!(id, "tip:1");
 
-        let popover = serde_json::json!({"float": {"id": "pop:1"}, "content": {}});
+        let popover = serde_json::json!({
+            "float": {
+                "id": "pop:1",
+                "anchor": {
+                    "rect": {"x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0},
+                    "preferred": "Bottom",
+                    "margin": 0.0,
+                },
+            },
+            "content": {"id": "a", "button": {"id": "a", "label": "A"}},
+        });
         let (_, id) =
             decode_overlay("t", "popover", &popover, Some([10.0, 4.0, 0.0, 0.0])).expect("decodes");
         assert_eq!(id, "pop:1");
