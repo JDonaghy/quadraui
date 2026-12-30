@@ -166,3 +166,66 @@ test("cellColors reads back the painted RGB colours at a cell", () => {
   assert.ok(colors !== null);
   assert.equal(colors.length, 2);
 });
+
+test("cellStyle reads back glyph, colours and text modifiers at a cell", () => {
+  // Mirrors `quadraui`'s own
+  // `style_at_distinguishes_preview_tab_from_permanent_tab`: a preview tab
+  // paints `Modifier::ITALIC` and a dimmer fg, neither of which `screen()`
+  // can tell apart from the permanent tab beside it -- both stringify
+  // identically.
+  const app = new QuiApp(20, 1);
+  app.setRender(() => ({
+    tab_bar: {
+      id: "tabbar:1",
+      tabs: [
+        { label: "perm", is_preview: false, is_closable: false },
+        { label: "prev", is_preview: true, is_closable: false },
+      ],
+      show_tab_close: false,
+    },
+  }));
+  const line = app.screen().split("\n")[0]!;
+  assert.equal(line, "perm│prev│          ");
+
+  // Outside the viewport -> null, not an error.
+  assert.equal(app.cellStyle(100, 100), null);
+
+  const permStyle = app.cellStyle(0, 0);
+  const previewStyle = app.cellStyle(5, 0);
+  assert.ok(permStyle !== null && previewStyle !== null);
+
+  assert.equal(permStyle.ch, "p");
+  assert.equal(permStyle.italic, false);
+  assert.equal(previewStyle.ch, "p");
+  assert.equal(previewStyle.italic, true);
+  assert.notDeepEqual(permStyle.fg, previewStyle.fg);
+
+  // Every colour/modifier field `cellColors` doesn't surface is present.
+  assert.deepEqual(Object.keys(permStyle).sort(), [
+    "bg",
+    "bold",
+    "ch",
+    "crossedOut",
+    "dim",
+    "fg",
+    "hidden",
+    "italic",
+    "rapidBlink",
+    "reversed",
+    "slowBlink",
+    "underline",
+  ]);
+});
+
+test("cellStyle reads bold back from a markdown `**bold**` span", () => {
+  const app = new QuiApp(40, 1);
+  app.setRender(() => ({ markdown: { id: "md:1", source: "**bold** plain" } }));
+  const line = app.screen().split("\n")[0]!;
+
+  const boldStyle = app.cellStyle(line.indexOf("bold"), 0);
+  const plainStyle = app.cellStyle(line.indexOf("plain"), 0);
+  assert.ok(boldStyle !== null && plainStyle !== null);
+  assert.equal(boldStyle.ch, "b");
+  assert.equal(boldStyle.bold, true);
+  assert.equal(plainStyle.bold, false);
+});

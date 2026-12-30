@@ -49,6 +49,9 @@
 // `h.assertNotText(...)` the same checks with the whole frame printed in
 // the failure message. Widget-level state the app itself does not track
 // (scroll offset, active tab, split ratio) reads off `widget.state`.
+// `h.cellStyle(x, y)` / `h.styleOf(text)` read a cell's colours and text
+// modifiers (bold/italic/underline/reversed/...), for a selection
+// highlight or a status colour `screen()`'s plain text can't tell apart.
 //
 // **Staleness.** A `Widget`/`Row`/`Tab` is a snapshot of one frame. Any
 // action re-renders, so re-query after acting rather than reusing a
@@ -199,6 +202,27 @@ export type ClickOptions = { button?: MouseButtonName; clicks?: 1 | 2; modifiers
 
 /** An absolute rect on the rendered frame, in cell units -- `Harness.widgetRect`'s own shape. */
 export type Rect = { x: number; y: number; width: number; height: number };
+
+/**
+ * Everything painted at one cell of the rendered frame -- `Harness.cellStyle`'s
+ * own shape, straight off `QuiApp.cellStyle`. `fg`/`bg` are `[r, g, b]`;
+ * the rest are ratatui's own text modifiers, so a selection highlight, a
+ * bold header or an italic preview tab is assertable by more than its text.
+ */
+export type CellPaint = {
+  ch: string;
+  fg: [number, number, number];
+  bg: [number, number, number];
+  bold: boolean;
+  dim: boolean;
+  italic: boolean;
+  underline: boolean;
+  reversed: boolean;
+  crossedOut: boolean;
+  slowBlink: boolean;
+  rapidBlink: boolean;
+  hidden: boolean;
+};
 
 /** The wire `Key` for a key named the way a person says it: `"Down"`, `"Enter"`, `"F2"`, or any single character. */
 function keyPayload(key: string): unknown {
@@ -874,6 +898,16 @@ export class Harness {
     return this.screen().split("\n");
   }
 
+  /**
+   * Everything painted at one cell of the rendered frame -- glyph, colours
+   * and text modifiers -- or `null` outside the viewport. `screen()`/
+   * `contains()` only see the glyph; this is how a test proves a selection
+   * highlight, a bold header or an italic preview tab actually painted.
+   */
+  cellStyle(x: number, y: number): CellPaint | null {
+    return this.qui.cellStyle(Math.floor(x), Math.floor(y)) as CellPaint | null;
+  }
+
   /** Whether `text` is somewhere on the rendered frame. */
   contains(text: string): boolean {
     return this.qui.screenContains(text);
@@ -1141,6 +1175,25 @@ export class Harness {
       }
     });
     return out;
+  }
+
+  /**
+   * `cellStyle` at the centre of where `text` painted -- `locateAll`'s own
+   * cell, plus a style read, so a selection highlight, a bold header or
+   * an italic preview tab is assertable by the text's own name instead of
+   * a coordinate. Throws, printing the whole frame, unless `text` appears
+   * at least `nth + 1` times.
+   */
+  styleOf(text: string, nth = 0): CellPaint | null {
+    const found = this.locateAll(text);
+    const at = found[nth];
+    if (at === undefined) {
+      throw new WidgetNotFoundError(
+        `${JSON.stringify(text)} appears ${found.length} time(s) on screen, no occurrence ${nth}` +
+          `\n--- screen ---\n${this.screen()}`,
+      );
+    }
+    return this.cellStyle(at[0], at[1]);
   }
 
   /** Pumps one event-loop iteration without pushing anything. */

@@ -11,6 +11,8 @@
 
 use super::*;
 
+use quadraui::tui::testing::Modifier;
+
 /// `[[fg_r, fg_g, fg_b], [bg_r, bg_g, bg_b]]` -- [`QuiApp::cell_colors`]'s
 /// return shape, named so the signature doesn't trip clippy's
 /// `type_complexity` lint -- mirrors `quadraui-py`'s own `CellColors`.
@@ -153,6 +155,53 @@ impl QuiApp {
                 return Ok(None);
             };
             Ok(Some((ratatui_rgb(style.fg), ratatui_rgb(style.bg))))
+        })
+    }
+
+    /// Everything painted at one headless-backend cell -- glyph, colours,
+    /// and ratatui's own text modifiers -- as `{ch, fg, bg, bold, dim,
+    /// italic, underline, reversed, crossedOut, slowBlink, rapidBlink,
+    /// hidden}`, or `null` outside the current viewport.
+    /// [`quadraui::tui::testing::TuiDriver::style_at`] gives the colours
+    /// and modifiers `cellColors` drops; [`quadraui::tui::testing::
+    /// TuiDriver::styled_row`] (already indexed, not re-derived) gives the
+    /// glyph. Exists so a test can prove a selection highlight, a bold
+    /// header or an italic preview tab actually painted, not just that its
+    /// text is somewhere on screen.
+    #[napi(
+        js_name = "cellStyle",
+        ts_return_type = "{ ch: string; fg: [number, number, number]; bg: [number, number, number]; bold: boolean; dim: boolean; italic: boolean; underline: boolean; reversed: boolean; crossedOut: boolean; slowBlink: boolean; rapidBlink: boolean; hidden: boolean } | null"
+    )]
+    pub fn cell_style(&mut self, env: Env, x: u16, y: u16) -> Result<Option<serde_json::Value>> {
+        self.check_not_live()?;
+        self.guarded(env, |app| {
+            app.driver.render();
+            take_pending_error(app.driver.app_mut().logic_mut())?;
+            let Some(style) = app.driver.style_at(x, y) else {
+                return Ok(None);
+            };
+            let ch = app
+                .driver
+                .styled_row(y)
+                .get(x as usize)
+                .map(|(ch, _)| *ch)
+                .unwrap_or(' ');
+            let (fg_r, fg_g, fg_b) = ratatui_rgb(style.fg);
+            let (bg_r, bg_g, bg_b) = ratatui_rgb(style.bg);
+            Ok(Some(serde_json::json!({
+                "ch": ch.to_string(),
+                "fg": [fg_r, fg_g, fg_b],
+                "bg": [bg_r, bg_g, bg_b],
+                "bold": style.modifiers.contains(Modifier::BOLD),
+                "dim": style.modifiers.contains(Modifier::DIM),
+                "italic": style.modifiers.contains(Modifier::ITALIC),
+                "underline": style.modifiers.contains(Modifier::UNDERLINED),
+                "reversed": style.modifiers.contains(Modifier::REVERSED),
+                "crossedOut": style.modifiers.contains(Modifier::CROSSED_OUT),
+                "slowBlink": style.modifiers.contains(Modifier::SLOW_BLINK),
+                "rapidBlink": style.modifiers.contains(Modifier::RAPID_BLINK),
+                "hidden": style.modifiers.contains(Modifier::HIDDEN),
+            })))
         })
     }
 }
