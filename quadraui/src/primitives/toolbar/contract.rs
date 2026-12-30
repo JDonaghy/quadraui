@@ -98,6 +98,10 @@ pub struct ToolbarPrimitiveLayout {
     /// label on one text row of its slot, a pixel surface paints the
     /// slot's pill (`super::pill_rect`).
     pub(crate) units: Units,
+    /// One text row in the unit this layout was resolved in — `1.0` on a
+    /// cell grid, [`LayoutCtx::line_height`] on a pixel surface. The row
+    /// pitch a [`ToolbarButton::Combo`]'s popup list resolves at.
+    pub(crate) row_height: f32,
 }
 
 impl ToolbarPrimitiveLayout {
@@ -321,6 +325,7 @@ impl Primitive for Toolbar {
                     caret_extent: MENU_BUTTON_CARET_CELLS,
                     effective_buttons: Some(effective.buttons),
                     units: Units::Cells,
+                    row_height: 1.0,
                 };
             }
         }
@@ -370,6 +375,7 @@ impl Primitive for Toolbar {
                 caret_extent: MENU_BUTTON_CARET_PX,
                 effective_buttons: Some(effective.buttons),
                 units: Units::Pixels,
+                row_height: ctx.line_height,
             };
         }
 
@@ -410,6 +416,7 @@ impl Primitive for Toolbar {
             caret_extent: MENU_BUTTON_CARET_PX,
             effective_buttons: None,
             units: Units::Pixels,
+            row_height: ctx.line_height,
         }
     }
 
@@ -715,7 +722,8 @@ fn toolbar_sub_regions(layout: &ToolbarPrimitiveLayout) -> Vec<(Rect, SubTarget)
                     ));
                 }
             }
-            ToolbarItemKind::MenuButton => {
+            ToolbarItemKind::Combo if !vis.clickable => {}
+            ToolbarItemKind::MenuButton | ToolbarItemKind::Combo => {
                 let caret = layout.caret_extent.min(vis.bounds.width);
                 if caret > 0.0 {
                     out.push((
@@ -770,6 +778,19 @@ fn toolbar_sub_regions(layout: &ToolbarPrimitiveLayout) -> Vec<(Rect, SubTarget)
 }
 
 // ── Interactive ─────────────────────────────────────────────────────
+
+/// The combo box a [`ToolbarButton::Combo`]'s list is built from: `combo`
+/// itself once the user has typed (its `text` differs from `committed`),
+/// otherwise a copy with no filter text, so an untouched combo lists
+/// every option rather than only those matching its current value.
+/// Every list index — a highlight, a picked row — addresses this list.
+pub(crate) fn combo_list(combo: &crate::ComboBox) -> crate::ComboBox {
+    let mut list = combo.clone();
+    if list.text == list.committed {
+        list.text.clear();
+    }
+    list
+}
 
 impl WidgetAction for ToolbarEvent {
     fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
@@ -993,6 +1014,20 @@ impl Interactive for Toolbar {
                         cx.request_focus(sub);
                         Handled::Consumed
                     }
+                    // A click on a combo toggles its list.
+                    ToolbarHit::Combo(id) => {
+                        cx.request_focus(None);
+                        if let Some(idx) = item {
+                            state.cursor = Some(idx);
+                        }
+                        match self.combo(&id) {
+                            Some((_, combo, _)) if combo.open => {
+                                Handled::Event(ToolbarEvent::ComboCancelled { id })
+                            }
+                            Some(_) => Handled::Event(ToolbarEvent::ComboOpened { id }),
+                            None => Handled::Consumed,
+                        }
+                    }
                     ToolbarHit::MenuButton(id) => {
                         cx.request_focus(None);
                         if let Some(idx) = item {
@@ -1044,7 +1079,19 @@ impl Interactive for Toolbar {
                 state.pressed_id = None;
                 Handled::Consumed
             }
+            RoutedEvent::PopupEvent { popup, event } => self.handle_combo_popup(*popup, event),
+            RoutedEvent::PopupDismissed { popup, .. } => {
+                match self.combo_at_popup(*popup) {
+                    Some((id, combo, _)) if combo.open => {
+                        Handled::Event(ToolbarEvent::ComboCancelled { id: *id })
+                    }
+                    _ => Handled::Ignored,
+                }
+            }
             RoutedEvent::Key(KeyEvent { key, modifiers, .. }) => {
+                if let Some(handled) = self.handle_combo_key(state, key, modifiers) {
+                    return handled;
+                }
                 self.handle_key_routed(state, key, modifiers.alt, layout)
             }
             // The assistive-technology default action activates whatever
@@ -1059,6 +1106,32 @@ impl Interactive for Toolbar {
             _ => Handled::Ignored,
         }
     }
+
+    /// Every open [`ToolbarButton::Combo`]'s list, anchored under its own
+    /// slot — the held [`crate::ComboBox`]'s own dropdown popup, keyed by
+    /// the combo's [`Toolbar::buttons`] index. Until the user types, the
+    /// list shows every option; see [`ToolbarButton::Combo`]'s doc.
+    fn popups(&self, _state: &ToolbarState, layout: &Self::Layout) -> Vec<crate::popup::Popup> {
+        let buttons = layout.effective_buttons.as_deref().unwrap_or(&self.buttons);
+        layout
+            .layout
+            .visible_items
+            .iter()
+            .filter(|vis| vis.kind == ToolbarItemKind::Combo && vis.clickable)
+            .filter_map(|vis| match buttons.get(vis.item_idx)? {
+                ToolbarButton::Combo { combo, .. } if combo.open => Some(
+                    combo_list(combo).dropdown_popup(
+                        crate::popup::PopupKey(vis.item_idx as u64),
+                        vis.bounds,
+                        layout.row_height,
+                    ),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const OPENS_POPUPS: bool = true;
 
     /// `Click` whenever anything on the bar can be activated — the
     /// gesture [`Self::handle`]'s own [`A11yAction::Click`] arm serves.
@@ -1115,6 +1188,7 @@ impl Toolbar {
         match Self::part_button(buttons, part)? {
             ToolbarButton::Action { id, .. }
             | ToolbarButton::Field { id, .. }
+            | ToolbarButton::Combo { id, .. }
             | ToolbarButton::MenuButton { id, .. }
             | ToolbarButton::SplitButton { id, .. } => Some(*id),
             _ => None,
@@ -1132,6 +1206,7 @@ impl Toolbar {
                     b,
                     ToolbarButton::Action { .. }
                         | ToolbarButton::Field { .. }
+                        | ToolbarButton::Combo { .. }
                         | ToolbarButton::MenuButton { .. }
                         | ToolbarButton::SplitButton { .. }
                 )
@@ -1139,7 +1214,9 @@ impl Toolbar {
             ToolbarSubPart::DropdownArrow(i) => buttons.get(i).filter(|b| {
                 matches!(
                     b,
-                    ToolbarButton::MenuButton { .. } | ToolbarButton::SplitButton { .. }
+                    ToolbarButton::MenuButton { .. }
+                        | ToolbarButton::SplitButton { .. }
+                        | ToolbarButton::Combo { .. }
                 )
             }),
             ToolbarSubPart::GroupChild { item, child } => match buttons.get(item)? {
@@ -1194,7 +1271,7 @@ impl Toolbar {
                         | ToolbarButton::SplitButton { enabled: true, .. }
                         | ToolbarButton::Field { .. }
                         | ToolbarButton::MenuButton { .. }
-                )
+                ) || matches!(btn, ToolbarButton::Combo { combo, .. } if !combo.disabled)
             })
             .map(|(idx, _)| idx)
             .collect()
@@ -1207,6 +1284,7 @@ impl Toolbar {
         self.buttons.iter().any(|btn| match btn {
             ToolbarButton::Action { id: btn_id, .. }
             | ToolbarButton::Field { id: btn_id, .. }
+            | ToolbarButton::Combo { id: btn_id, .. }
             | ToolbarButton::MenuButton { id: btn_id, .. }
             | ToolbarButton::SplitButton { id: btn_id, .. } => btn_id == id,
             ToolbarButton::Group { items, .. } => {
@@ -1231,6 +1309,7 @@ impl Toolbar {
         self.buttons.iter().position(|btn| match btn {
             ToolbarButton::Action { id: btn_id, .. }
             | ToolbarButton::Field { id: btn_id, .. }
+            | ToolbarButton::Combo { id: btn_id, .. }
             | ToolbarButton::MenuButton { id: btn_id, .. }
             | ToolbarButton::SplitButton { id: btn_id, .. } => btn_id == id,
             ToolbarButton::Group { items, .. } => {
@@ -1256,6 +1335,7 @@ impl Toolbar {
         match hit {
             ToolbarHit::Button(id)
             | ToolbarHit::Field(id)
+            | ToolbarHit::Combo(id)
             | ToolbarHit::MenuButton(id)
             | ToolbarHit::SplitButton { id, .. } => self.index_of(id),
             ToolbarHit::Overflow => {
@@ -1300,8 +1380,143 @@ impl Toolbar {
                     value: field.value.clone(),
                 })
             }
+            Some(ToolbarButton::Combo { id, combo, .. }) => Handled::Event(if combo.open {
+                ToolbarEvent::ComboCancelled { id: *id }
+            } else {
+                ToolbarEvent::ComboOpened { id: *id }
+            }),
             _ => Handled::Ignored,
         }
+    }
+
+    /// The top-level [`ToolbarButton::Combo`] `id` names: its id, held
+    /// combo box and `editable` flag.
+    fn combo(&self, id: &WidgetId) -> Option<(&WidgetId, &crate::ComboBox, bool)> {
+        self.buttons.iter().find_map(|btn| match btn {
+            ToolbarButton::Combo {
+                id: btn_id,
+                combo,
+                editable,
+                ..
+            } if btn_id == id => Some((btn_id, combo, *editable)),
+            _ => None,
+        })
+    }
+
+    /// The [`ToolbarButton::Combo`] at [`Self::buttons`] index `idx`.
+    fn combo_at(&self, idx: usize) -> Option<(&WidgetId, &crate::ComboBox, bool)> {
+        match self.buttons.get(idx)? {
+            ToolbarButton::Combo {
+                id,
+                combo,
+                editable,
+                ..
+            } => Some((id, combo, *editable)),
+            _ => None,
+        }
+    }
+
+    /// The [`ToolbarButton::Combo`] whose list `popup` keys — see
+    /// [`Interactive::popups`].
+    fn combo_at_popup(
+        &self,
+        popup: crate::popup::PopupKey,
+    ) -> Option<(&WidgetId, &crate::ComboBox, bool)> {
+        self.combo_at(usize::try_from(popup.0).ok()?)
+    }
+
+    /// An event over an open combo list: a left press (or the double
+    /// click a quick second press folds into) on a row commits that row;
+    /// anything else over the list is swallowed.
+    fn handle_combo_popup(
+        &self,
+        popup: crate::popup::PopupKey,
+        event: &RoutedEvent,
+    ) -> Handled<ToolbarEvent> {
+        let Some((id, combo, _)) = self.combo_at_popup(popup) else {
+            return Handled::Ignored;
+        };
+        match event {
+            RoutedEvent::Pointer {
+                kind:
+                    PointerKind::Down(MouseButton::Left) | PointerKind::DoubleClick(MouseButton::Left),
+                sub: Some(SubTarget(index)),
+                ..
+            } => match combo_list(combo).pick(*index as usize) {
+                Some(crate::ComboBoxEvent::Committed { value, .. }) => {
+                    Handled::Event(ToolbarEvent::ComboCommitted { id: *id, value })
+                }
+                _ => Handled::Consumed,
+            },
+            _ => Handled::Consumed,
+        }
+    }
+
+    /// A keystroke while the keyboard cursor sits on a
+    /// [`ToolbarButton::Combo`], or `None` to let the bar's own
+    /// navigation have it.
+    ///
+    /// Over an open list, Up/Down move its highlight, Enter commits the
+    /// highlighted row (else an editable combo's typed text) and Escape
+    /// cancels. On an editable combo, printable keys and Backspace edit
+    /// its text whether or not the list is open. On a closed combo,
+    /// Alt+Down and Enter open the list (Space too, on a non-editable
+    /// one); Left/Right still walk the bar.
+    fn handle_combo_key(
+        &self,
+        state: &ToolbarState,
+        key: &Key,
+        modifiers: &crate::types::Modifiers,
+    ) -> Option<Handled<ToolbarEvent>> {
+        let idx = state
+            .cursor
+            .filter(|idx| self.enabled_item_indices().contains(idx))?;
+        let (id, combo, editable) = self.combo_at(idx)?;
+        let id = *id;
+        let mut focused = combo.clone();
+        focused.focused = true;
+        if editable && matches!(key, Key::Char(_) | Key::Named(NamedKey::Backspace)) {
+            return Some(match focused.handle_key(key, modifiers) {
+                Some(crate::ComboBoxEvent::TextChanged { text, .. }) => {
+                    Handled::Event(ToolbarEvent::ComboChanged { id, value: text })
+                }
+                _ => Handled::Consumed,
+            });
+        }
+        if combo.open {
+            let event = match key {
+                Key::Named(NamedKey::Up | NamedKey::Down) => {
+                    let mut list = combo_list(combo);
+                    list.focused = true;
+                    match list.handle_key(key, modifiers) {
+                        Some(crate::ComboBoxEvent::HighlightChanged { index, .. }) => {
+                            ToolbarEvent::ComboHighlighted { id, index }
+                        }
+                        _ => return Some(Handled::Consumed),
+                    }
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let picked = combo
+                        .highlighted
+                        .and_then(|index| combo_list(combo).pick(index));
+                    let value = match picked {
+                        Some(crate::ComboBoxEvent::Committed { value, .. }) => value,
+                        _ => combo.text.clone(),
+                    };
+                    ToolbarEvent::ComboCommitted { id, value }
+                }
+                Key::Named(NamedKey::Escape) => ToolbarEvent::ComboCancelled { id },
+                _ => return None,
+            };
+            return Some(Handled::Event(event));
+        }
+        let opens = match key {
+            Key::Named(NamedKey::Down) => modifiers.alt,
+            Key::Named(NamedKey::Enter) => true,
+            Key::Char(' ') => !editable,
+            _ => false,
+        };
+        opens.then_some(Handled::Event(ToolbarEvent::ComboOpened { id }))
     }
 
     /// The [`ToolbarEvent::MenuRequested`] a split button's menu half

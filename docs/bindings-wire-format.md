@@ -1002,6 +1002,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TextDisplayEventKeyPressed`](#wire-_textdisplayeventkeypressed)
 - [`_TextDisplayEventScrolled`](#wire-_textdisplayeventscrolled)
 - [`_ToolbarButtonAction`](#wire-_toolbarbuttonaction)
+- [`_ToolbarButtonCombo`](#wire-_toolbarbuttoncombo)
 - [`_ToolbarButtonDict`](#wire-_toolbarbuttondict)
 - [`_ToolbarButtonField`](#wire-_toolbarbuttonfield)
 - [`_ToolbarButtonGroup`](#wire-_toolbarbuttongroup)
@@ -1010,6 +1011,11 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_ToolbarButtonSplitButton`](#wire-_toolbarbuttonsplitbutton)
 - [`_ToolbarButtonStack`](#wire-_toolbarbuttonstack)
 - [`_ToolbarEventButtonClicked`](#wire-_toolbareventbuttonclicked)
+- [`_ToolbarEventComboCancelled`](#wire-_toolbareventcombocancelled)
+- [`_ToolbarEventComboChanged`](#wire-_toolbareventcombochanged)
+- [`_ToolbarEventComboCommitted`](#wire-_toolbareventcombocommitted)
+- [`_ToolbarEventComboHighlighted`](#wire-_toolbareventcombohighlighted)
+- [`_ToolbarEventComboOpened`](#wire-_toolbareventcomboopened)
 - [`_ToolbarEventFieldChanged`](#wire-_toolbareventfieldchanged)
 - [`_ToolbarEventFieldCleared`](#wire-_toolbareventfieldcleared)
 - [`_ToolbarEventFieldCommitted`](#wire-_toolbareventfieldcommitted)
@@ -4618,6 +4624,11 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `FieldCleared` | `_ToolbarEventFieldCleared` | A `ToolbarButton::Field`'s clear (×) control was activated, or Escape was pressed while it had focus and a non-empty value — the field's value is now empty. |
 | `MenuRequested` | `_ToolbarEventMenuRequested` | A `ToolbarButton::MenuButton`'s pull-down was asked for — a click anywhere on its pill (body or `▾` affordance), or Enter/Space while the keyboard cursor sits on it. |
 | `OverflowRequested` | `_ToolbarEventOverflowRequested` | The trailing `»` affordance a `ToolbarOverflow::Menu` layout paints was activated. |
+| `ComboOpened` | `_ToolbarEventComboOpened` | A `ToolbarButton::Combo`'s list was asked open — a click on the combo, or Enter / Alt+Down while the keyboard cursor sits on it. |
+| `ComboChanged` | `_ToolbarEventComboChanged` | An editable `ToolbarButton::Combo`'s text was edited — every keystroke. |
+| `ComboHighlighted` | `_ToolbarEventComboHighlighted` | Up/Down moved an open `ToolbarButton::Combo`'s list cursor. |
+| `ComboCommitted` | `_ToolbarEventComboCommitted` | A `ToolbarButton::Combo` value was chosen — a click on a list row, or Enter (the highlighted row, else an editable combo's typed text). |
+| `ComboCancelled` | `_ToolbarEventComboCancelled` | A `ToolbarButton::Combo`'s list was dismissed without a choice — Escape, an outside press, or a second click on the combo. |
 
 <a id="wire-toolbaritemwidth"></a>
 #### `ToolbarItemWidth`
@@ -7038,6 +7049,16 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `spec` | `ButtonSpec \| null` | no | Optional `crate::ButtonSpec` override, carrying the B3a vocabulary (variant intent, icon placement/gap, a richer tooltip) this variant's own legacy fields above can't express. |
 | `tooltip` | `string` | no | Optional hover tooltip. |
 
+<a id="wire-_toolbarbuttoncombo"></a>
+#### `_ToolbarButtonCombo`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `combo` | `ComboBox` | yes |  |
+| `editable` | `boolean` | no |  |
+| `id` | `WidgetId` | yes |  |
+| `width` | `ToolbarItemWidth` | yes |  |
+
 <a id="wire-_toolbarbuttondict"></a>
 #### `_ToolbarButtonDict`
 
@@ -7052,6 +7073,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `Field` | `_ToolbarButtonField` | An embedded `crate::primitives::text_field::TextField` — the Finder-style trailing-edge search box. |
 | `MenuButton` | `_ToolbarButtonMenuButton` | A pull-down button — "Group by ▾", "Action ▾" — painted as an `Self::Action`-shaped pill plus a trailing `▾` affordance. |
 | `SplitButton` | `_ToolbarButtonSplitButton` | A split button — Excel's Paste / Insert / Sum — whose body runs an action and whose `▾` chevron opens a pull-down: an `Self::Action` and a `Self::MenuButton` sharing one pill, one hover/pressed look and one keyboard focus stop. |
+| `Combo` | `_ToolbarButtonCombo` | A dropdown combo — Excel's Font (`Calibri ▾`), Size (`11 ▾`) and Number Format (`General ▾`) boxes: the current value, a trailing `▾` chevron, and a popup list of `combo`'s `ComboBox::options`. |
 
 <a id="wire-_toolbarbuttonfield"></a>
 #### `_ToolbarButtonField`
@@ -7120,6 +7142,44 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `id` | `WidgetId` | yes |  |
 | `is_active` | `boolean` | yes |  |
+
+<a id="wire-_toolbareventcombocancelled"></a>
+#### `_ToolbarEventComboCancelled`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `WidgetId` | yes |  |
+
+<a id="wire-_toolbareventcombochanged"></a>
+#### `_ToolbarEventComboChanged`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `WidgetId` | yes |  |
+| `value` | `string` | yes |  |
+
+<a id="wire-_toolbareventcombocommitted"></a>
+#### `_ToolbarEventComboCommitted`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `WidgetId` | yes |  |
+| `value` | `string` | yes |  |
+
+<a id="wire-_toolbareventcombohighlighted"></a>
+#### `_ToolbarEventComboHighlighted`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `WidgetId` | yes |  |
+| `index` | `number` | yes |  |
+
+<a id="wire-_toolbareventcomboopened"></a>
+#### `_ToolbarEventComboOpened`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `WidgetId` | yes |  |
 
 <a id="wire-_toolbareventfieldchanged"></a>
 #### `_ToolbarEventFieldChanged`

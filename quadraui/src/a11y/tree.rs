@@ -1587,6 +1587,7 @@ fn toolbar_child_key(idx: usize, button: &ToolbarButton) -> String {
         ToolbarButton::Stack { .. } => format!("stack.{idx}"),
         ToolbarButton::Group { id, .. } => format!("group.{}", id.as_str()),
         ToolbarButton::Field { id, .. } => format!("field.{}", id.as_str()),
+        ToolbarButton::Combo { id, .. } => format!("combo.{}", id.as_str()),
         ToolbarButton::MenuButton { id, .. } => format!("menubutton.{}", id.as_str()),
         ToolbarButton::SplitButton { id, .. } => format!("splitbutton.{}", id.as_str()),
     }
@@ -1651,6 +1652,7 @@ fn toolbar_group_child_info(item: &ToolbarButton, exclusive: bool) -> A11yInfo {
         | ToolbarButton::Group { .. }
         | ToolbarButton::Stack { .. }
         | ToolbarButton::Field { .. }
+        | ToolbarButton::Combo { .. }
         | ToolbarButton::SplitButton { .. } => A11yInfo::new().with_role(A11yRole::Presentation),
     }
 }
@@ -1750,6 +1752,10 @@ fn toolbar_child(idx: usize, button: &ToolbarButton, role: ToolbarItemRole) -> A
                 info = info.with_value(field.value.clone());
             }
             A11yChild::new(key, info)
+        }
+        // A dropdown combo reads as the standalone `ComboBox` it holds.
+        ToolbarButton::Combo { combo, .. } => {
+            A11yChild::new(key, crate::a11y::A11yPrimitive::a11y_info(combo))
         }
         // A pull-down button — reads as a plain button; the submenu it
         // opens isn't part of this static tree.

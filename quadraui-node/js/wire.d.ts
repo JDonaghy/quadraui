@@ -2154,7 +2154,7 @@ export interface Toolbar {
 export type ToolbarButton = ("Separator" | "Spacer") | _ToolbarButtonDict;
 
 /** Semantic event a `Toolbar` click or Enter/Space activation stands for. */
-export type ToolbarEvent = { ButtonClicked: _ToolbarEventButtonClicked; } | { GroupSelected: _ToolbarEventGroupSelected; } | { FieldChanged: _ToolbarEventFieldChanged; } | { FieldCommitted: _ToolbarEventFieldCommitted; } | { FieldCleared: _ToolbarEventFieldCleared; } | { MenuRequested: _ToolbarEventMenuRequested; } | { OverflowRequested: _ToolbarEventOverflowRequested; };
+export type ToolbarEvent = { ButtonClicked: _ToolbarEventButtonClicked; } | { GroupSelected: _ToolbarEventGroupSelected; } | { FieldChanged: _ToolbarEventFieldChanged; } | { FieldCommitted: _ToolbarEventFieldCommitted; } | { FieldCleared: _ToolbarEventFieldCleared; } | { MenuRequested: _ToolbarEventMenuRequested; } | { OverflowRequested: _ToolbarEventOverflowRequested; } | { ComboOpened: _ToolbarEventComboOpened; } | { ComboChanged: _ToolbarEventComboChanged; } | { ComboHighlighted: _ToolbarEventComboHighlighted; } | { ComboCommitted: _ToolbarEventComboCommitted; } | { ComboCancelled: _ToolbarEventComboCancelled; };
 
 /** Main-axis width policy for a `ToolbarButton::Field`, passed to `Toolbar::layout_with_options` via `measure_button`/`tui_item_width`. */
 export type ToolbarItemWidth = { Fixed: number; } | { Flex: _ToolbarItemWidthFlex; };
@@ -3487,7 +3487,14 @@ export interface _ToolbarButtonAction {
   tooltip?: string; // Optional hover tooltip.
 }
 
-export type _ToolbarButtonDict = { Action: _ToolbarButtonAction; } | { Label: _ToolbarButtonLabel; } | { Group: _ToolbarButtonGroup; } | { Stack: _ToolbarButtonStack; } | { Field: _ToolbarButtonField; } | { MenuButton: _ToolbarButtonMenuButton; } | { SplitButton: _ToolbarButtonSplitButton; };
+export interface _ToolbarButtonCombo {
+  combo: ComboBox;
+  editable?: boolean;
+  id: WidgetId;
+  width: ToolbarItemWidth;
+}
+
+export type _ToolbarButtonDict = { Action: _ToolbarButtonAction; } | { Label: _ToolbarButtonLabel; } | { Group: _ToolbarButtonGroup; } | { Stack: _ToolbarButtonStack; } | { Field: _ToolbarButtonField; } | { MenuButton: _ToolbarButtonMenuButton; } | { SplitButton: _ToolbarButtonSplitButton; } | { Combo: _ToolbarButtonCombo; };
 
 export interface _ToolbarButtonField {
   field: TextField;
@@ -3534,6 +3541,29 @@ export interface _ToolbarButtonStack {
 export interface _ToolbarEventButtonClicked {
   id: WidgetId;
   is_active: boolean;
+}
+
+export interface _ToolbarEventComboCancelled {
+  id: WidgetId;
+}
+
+export interface _ToolbarEventComboChanged {
+  id: WidgetId;
+  value: string;
+}
+
+export interface _ToolbarEventComboCommitted {
+  id: WidgetId;
+  value: string;
+}
+
+export interface _ToolbarEventComboHighlighted {
+  id: WidgetId;
+  index: number;
+}
+
+export interface _ToolbarEventComboOpened {
+  id: WidgetId;
 }
 
 export interface _ToolbarEventFieldChanged {
