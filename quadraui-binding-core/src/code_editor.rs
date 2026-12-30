@@ -730,12 +730,17 @@ impl CodeEditorHandle {
     /// blame. Returns the id a later [`Self::remove_annotation`] takes it
     /// back out with.
     pub fn set_annotation(&mut self, line: usize, text: String) -> u64 {
+        let blame = &mut self.widget.decorations_mut().blame;
+        let stale: Vec<DecorationId> = blame
+            .iter()
+            .filter(|(_, range, _)| range.start.line == line)
+            .map(|(id, _, _)| id)
+            .collect();
+        for id in stale {
+            blame.remove(id);
+        }
         let range = Range::new(Pos::new(line, 0), Pos::new(line, 0));
-        self.widget
-            .decorations_mut()
-            .blame
-            .insert(range, text)
-            .into_raw()
+        blame.insert(range, text).into_raw()
     }
 
     /// Removes the annotation [`Self::set_annotation`] returned `id` for.
@@ -1642,6 +1647,35 @@ mod tests {
         handle.set_annotation(1, "second".to_string());
         handle.clear_annotations();
         assert!(handle.annotations().is_empty());
+    }
+
+    /// Calling `set_annotation` twice on the *same* line replaces the
+    /// earlier entry instead of accumulating a second one on top of it.
+    #[test]
+    fn set_annotation_on_the_same_line_twice_replaces_rather_than_accumulates() {
+        let mut handle = CodeEditorHandle::new("one\ntwo", None, None, None, true)
+            .expect("valid keymap, no language");
+
+        let first = handle.set_annotation(0, "// blame: alice".to_string());
+        let second = handle.set_annotation(0, "// blame: bob".to_string());
+        assert_ne!(
+            first, second,
+            "a fresh id is still minted for the new entry"
+        );
+
+        let annotations = handle.annotations();
+        assert_eq!(
+            annotations.len(),
+            1,
+            "re-annotating a line must replace, not accumulate"
+        );
+        assert_eq!(annotations[0].id, second);
+        assert_eq!(annotations[0].line, 0);
+        assert_eq!(annotations[0].text, "// blame: bob");
+
+        let descriptor = handle.widget.descriptor(Rect::default());
+        assert_eq!(descriptor.lines[0].annotation_runs.len(), 1);
+        assert_eq!(descriptor.lines[0].annotation_runs[0].text, "// blame: bob");
     }
 
     /// `indent_width`/`set_indent_width` round-trip, and a non-zero width
