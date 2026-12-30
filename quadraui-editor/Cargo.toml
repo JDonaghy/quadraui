@@ -5,8 +5,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 # crates.io/docs.rs metadata. `readme` points *above* this crate's own dir on
-# purpose — there is no crate-local README here, same as quadraui-text/
-# quadraui-edit/quadraui-syntax.
+# purpose — the authoritative README for crates.io/docs.rs is still the
+# repo root one, same as quadraui-text/quadraui-edit/quadraui-syntax. This
+# crate's own README.md (generated vim-feature-support table plus a
+# crate-overview paragraph) is a GitHub-browsing convenience, not wired
+# into this field.
 readme = "../README.md"
 documentation = "https://docs.rs/quadraui-editor"
 description = "UI-free editor document model for quadraui: rope buffer, linear/tree undo storage, range marks and optional syntax attachment"
