@@ -1648,9 +1648,10 @@ impl ToolbarLayout {
         }
     }
 
-    /// Main-axis extent of the trailing chevron strip a non-`Large`
-    /// [`ToolbarButton::SplitButton`] hit-tests as
-    /// [`ToolbarSplitPart::Menu`], in this layout's own unit.
+    /// Main-axis extent of the trailing chevron strip a single-row split
+    /// hit-tests as [`ToolbarSplitPart::Menu`], in this layout's own
+    /// unit — a non-`Large` split, or a `Large` one whose own slot has
+    /// no spare row to stack into (see [`Self::split_menu_rect`]).
     ///
     /// Every layout entry point derives it from its measurer: the split's
     /// own measured width minus its [`split_primary_action`]'s — two cells
@@ -1663,14 +1664,25 @@ impl ToolbarLayout {
     }
 
     /// The menu half of the [`ToolbarButton::SplitButton`] `id` laid out
-    /// at `bounds`: the lower half of a `Large` split (its label-and-
-    /// chevron row), the trailing [`Self::split_chevron_extent`] strip of
-    /// any other. `None` when `id` names no split in this layout, or its
-    /// chevron has no room. The one geometry [`Self::hit_test`] and the
-    /// widget contract's sub-regions both classify a point against.
+    /// at `bounds`: the lower half of a `Large` split's own slot, when
+    /// that slot is tall enough for the icon-over-label stack
+    /// [`super::cell_paint::draw_toolbar_item`]/[`super::cell_paint::draw_group_horizontal`]
+    /// paint it as (`bounds.height >= 2.0` — their own
+    /// `text_row + 1 < rows.end`/`content_rows.end` check in this
+    /// layout's unit). Shorter than that — a 1-row TUI bar, a vertical
+    /// rail's one-row-per-item slot (`draw_toolbar_oriented` never
+    /// stacks), or a `Group` child with no spare row — every painter
+    /// falls back to the same single-row `[ … ▾]` shape a non-`Large`
+    /// split paints (`draw_stacked_action_fallback_row`,
+    /// `draw_group_horizontal`'s own fallback, `split_button_cells`), so
+    /// the menu half here is the same trailing
+    /// [`Self::split_chevron_extent`] strip too. `None` when `id` names
+    /// no split in this layout, or its chevron has no room. The one
+    /// geometry [`Self::hit_test`] and the widget contract's
+    /// sub-regions both classify a point against.
     pub(crate) fn split_menu_rect(&self, id: &WidgetId, bounds: Rect) -> Option<Rect> {
         let (_, large) = self.split_buttons.iter().find(|(sid, _)| sid == id)?;
-        if *large {
+        if *large && bounds.height >= 2.0 {
             let upper = (bounds.height / 2.0).floor();
             return (bounds.height - upper > 0.0).then(|| {
                 Rect::new(
@@ -1721,18 +1733,39 @@ impl ToolbarLayout {
         let (splits, menus) = split_and_menu_ids(buttons);
         self.split_buttons = splits;
         self.group_menu_buttons = menus;
-        self.split_chevron = buttons
+        let leaves: Vec<&ToolbarButton> = buttons
             .iter()
             .flat_map(|btn| match btn {
                 ToolbarButton::Group { items, .. } => group_leaves(items),
                 other => vec![other],
             })
+            .collect();
+        // Prefer a non-`Large` split: its own delta is the exact strip
+        // every painter trails its chevron in. A toolbar with only
+        // `Large` splits falls back to the width a `Large` split's own
+        // appended " ▾" adds over its chevron-free stacked form — the
+        // same delta, just measured on the stacked shape — so
+        // [`Self::split_menu_rect`]'s single-row fallback still gets a
+        // non-zero, unit-correct strip instead of `0` (every click then
+        // reporting [`ToolbarSplitPart::Primary`], unreachable menu).
+        let chevron_delta = |btn: &ToolbarButton| -> Option<f32> {
+            let primary = split_primary_action(btn)?;
+            Some((measure(btn).width - measure(&primary).width).max(0.0))
+        };
+        self.split_chevron = leaves
+            .iter()
+            .copied()
             .find_map(|btn| match btn {
                 ToolbarButton::SplitButton { spec, .. } if !is_large_action(spec) => {
-                    let primary = split_primary_action(btn)?;
-                    Some((measure(btn).width - measure(&primary).width).max(0.0))
+                    chevron_delta(btn)
                 }
                 _ => None,
+            })
+            .or_else(|| {
+                leaves.iter().copied().find_map(|btn| match btn {
+                    ToolbarButton::SplitButton { .. } => chevron_delta(btn),
+                    _ => None,
+                })
             })
             .unwrap_or(0.0);
         self

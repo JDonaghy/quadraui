@@ -3165,4 +3165,133 @@ mod tests {
             }
         );
     }
+
+    /// [`split_button`] with an icon and
+    /// [`crate::primitives::button::ButtonSize::Large`] set — the same
+    /// shape [`a_large_splits_lower_row_is_its_menu_half`] builds by
+    /// hand, factored out for the single-row fallback tests below.
+    #[cfg(feature = "tui")]
+    fn large_split(id: &str, label: &str, icon: &str) -> ToolbarButton {
+        let mut spec = crate::primitives::button::ButtonSpec::new(label);
+        spec.size = crate::primitives::button::ButtonSize::Large;
+        let mut split = split_button(id, label);
+        if let ToolbarButton::SplitButton {
+            spec: s, icon: i, ..
+        } = &mut split
+        {
+            *s = Some(spec);
+            *i = Some(icon.to_string());
+        }
+        split
+    }
+
+    /// A top-level `Large` split on a bar only 1 row tall has no spare
+    /// row to stack its icon over its label into, so
+    /// [`super::cell_paint::draw_toolbar_item`] falls back to the same
+    /// single-row `[ icon label ▾ ]` [`draw_stacked_action_fallback_row`]
+    /// paints for a plain `Large` action — the body must still hit-test
+    /// as [`ToolbarSplitPart::Primary`], with only the trailing chevron
+    /// strip as [`ToolbarSplitPart::Menu`].
+    #[cfg(feature = "tui")]
+    #[test]
+    fn a_large_splits_1row_fallback_still_has_a_primary_half() {
+        let bar = Toolbar::new(WidgetId::new("tb"))
+            .with_buttons(vec![large_split("tb:paste", "Paste", "P")]);
+        let layout = Primitive::layout(
+            &bar,
+            &LayoutCtx::new(1.0, 1.0, false),
+            Rect::new(0.0, 0.0, 40.0, 1.0),
+        );
+        let b = bounds_of(&layout, "tb:paste");
+        let id = WidgetId::new("tb:paste");
+        assert_eq!(
+            layout.hit_test(b.x, b.y),
+            ToolbarHit::SplitButton {
+                id,
+                part: ToolbarSplitPart::Primary
+            },
+            "a 1-row Large split's own body must stay clickable"
+        );
+        assert_eq!(
+            layout.hit_test(b.x + b.width - 0.5, b.y),
+            ToolbarHit::SplitButton {
+                id,
+                part: ToolbarSplitPart::Menu
+            }
+        );
+    }
+
+    /// The same single-row fallback, with the `Large` split nested in a
+    /// `Group` — [`super::cell_paint::draw_group_horizontal`]'s own
+    /// fallback (no second content row to stack into) must agree with
+    /// [`ToolbarLayout::split_menu_rect`] the same way.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn a_large_splits_group_child_1row_fallback_still_has_a_primary_half() {
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::Group {
+            id: WidgetId::new("tb:grp"),
+            items: vec![large_split("tb:paste", "Paste", "P")],
+            exclusive: false,
+            label: None,
+            caption: None,
+        }]);
+        let layout = Primitive::layout(
+            &bar,
+            &LayoutCtx::new(1.0, 1.0, false),
+            Rect::new(0.0, 0.0, 40.0, 1.0),
+        );
+        let b = bounds_of(&layout, "tb:paste");
+        let id = WidgetId::new("tb:paste");
+        assert_eq!(
+            layout.hit_test(b.x, b.y),
+            ToolbarHit::SplitButton {
+                id,
+                part: ToolbarSplitPart::Primary
+            },
+            "a 1-row Large split's body must stay clickable inside a Group too"
+        );
+        assert_eq!(
+            layout.hit_test(b.x + b.width - 0.5, b.y),
+            ToolbarHit::SplitButton {
+                id,
+                part: ToolbarSplitPart::Menu
+            }
+        );
+    }
+
+    /// A vertical rail never has a second row to stack into (every item
+    /// is exactly one row — see [`super::cell_paint::draw_toolbar_oriented`]'s
+    /// own doc), so a `Large` split there always paints the single-row
+    /// fallback shape, never the two-row stack.
+    ///
+    /// Unlike the other two single-row fallbacks above, this doesn't also
+    /// check a trailing `Menu` point: [`super::cell_layout::tui_toolbar_effective_layout_with_overflow`]'s
+    /// `Vertical` arm measures every item at a fixed 1-row-tall slot (by
+    /// design — a rail's row height never varies with content), which
+    /// feeds [`ToolbarLayout::split_chevron_extent`] a `0` delta
+    /// regardless of split size. That is pre-existing for a non-`Large`
+    /// split on a rail too, so fixing it is a seam of its own rather
+    /// than part of this `Large`-specific fallback.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn a_large_split_on_a_vertical_rail_still_has_a_primary_half() {
+        let bar = Toolbar::new(WidgetId::new("tb"))
+            .with_buttons(vec![large_split("tb:paste", "Paste", "P")])
+            .with_orientation(super::super::ToolbarOrientation::Vertical);
+        let layout = Primitive::layout(
+            &bar,
+            &LayoutCtx::new(1.0, 1.0, false),
+            Rect::new(0.0, 0.0, 12.0, 5.0),
+        );
+        let b = bounds_of(&layout, "tb:paste");
+        let id = WidgetId::new("tb:paste");
+        assert_eq!(
+            layout.hit_test(b.x, b.y),
+            ToolbarHit::SplitButton {
+                id,
+                part: ToolbarSplitPart::Primary
+            },
+            "a vertical rail's Large split body must stay clickable"
+        );
+    }
 }
