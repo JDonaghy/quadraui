@@ -13,7 +13,7 @@ use crate::document::marks::shift_pos_for_edit;
 use crate::document::{Document, UndoKind};
 use crate::ex::{execute_line_with_registers, ExState};
 use crate::host::EditorHost;
-use crate::keymap::mapping::{MapMode, Resolution, Rhs};
+use crate::keymap::mapping::{MapMode, MappingTable, Resolution, Rhs};
 use crate::keymap::Keymap;
 use crate::registers::{GlobalMarks, Registers};
 
@@ -353,6 +353,34 @@ impl Editor {
 
     pub fn global_marks_mut(&mut self) -> &mut GlobalMarks {
         &mut self.global_marks
+    }
+
+    /// The live `:map`/`:unmap`-maintained table of user key mappings
+    /// (see [`crate::keymap::mapping`]) — [`crate::ex::ExState::mappings`]'s
+    /// own copy, the one [`Self::run_command_line`] and
+    /// [`Self::dispatch_key`] both read and write. A host serving
+    /// [`crate::keymap::mapping::KEYMAPS_EDIT_COMMAND`]'s scratch buffer
+    /// reads this through [`Self::mappings_text`] instead, and writes it
+    /// back with [`Self::set_mappings`].
+    pub fn mappings(&self) -> &MappingTable {
+        &self.ex_state.mappings
+    }
+
+    /// Replaces the whole table [`Self::mappings`] reads — a host's
+    /// `:Keymaps` save handler, or a startup load of a persisted table,
+    /// neither of which goes through `:map`/`:unmap` one line at a time.
+    pub fn set_mappings(&mut self, mappings: MappingTable) {
+        self.ex_state.mappings = mappings;
+    }
+
+    /// [`Self::mappings`] serialised through
+    /// [`crate::keymap::mapping::MappingTable::to_text`] — what a host
+    /// seeds [`crate::keymap::mapping::KEYMAPS_EDIT_COMMAND`]'s scratch
+    /// buffer with, and what it persists across restarts; reload it with
+    /// [`crate::keymap::mapping::MappingTable::load_from_text`] and
+    /// [`Self::set_mappings`].
+    pub fn mappings_text(&self) -> String {
+        self.ex_state.mappings.to_text()
     }
 
     /// Persists `view`'s document through `host` — a host's own save
@@ -2621,6 +2649,34 @@ mod tests {
             editor.view(view).unwrap().selections().primary().head,
             Pos::new(0, 0)
         );
+    }
+
+    #[test]
+    fn mappings_text_and_set_mappings_give_a_host_no_widget_access_to_the_table() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("one\ntwo", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.run_command_line(&mut host, view, "map n Q :1");
+        assert_eq!(
+            editor.mappings_text(),
+            "n Q :1\n",
+            "mappings_text serialises the same table :map just wrote"
+        );
+        assert!(editor.mappings().get(MapMode::Normal, "Q").is_some());
+
+        // A host's own `:Keymaps` save handler (or a startup reload from
+        // disk) replaces the whole table at once, with no `:map` line at
+        // all.
+        let mut replacement = MappingTable::new();
+        replacement.add(MapMode::Normal, "R", ":2").unwrap();
+        editor.set_mappings(replacement);
+        assert!(
+            editor.mappings().get(MapMode::Normal, "Q").is_none(),
+            "set_mappings replaces the table rather than merging into it"
+        );
+        assert!(editor.mappings().get(MapMode::Normal, "R").is_some());
     }
 
     /// `/foo<CR>`, then `*` on a *different* word moves the engine's own
