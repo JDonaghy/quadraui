@@ -1204,23 +1204,23 @@ impl Toolbar {
     /// [`ToolbarButton::Field`] or [`ToolbarButton::MenuButton`] in this
     /// bar — including a [`ToolbarButton::Group`] child.
     fn contains_id(&self, id: &WidgetId) -> bool {
-        self.buttons.iter().any(|btn| {
-            match btn {
+        self.buttons.iter().any(|btn| match btn {
             ToolbarButton::Action { id: btn_id, .. }
             | ToolbarButton::Field { id: btn_id, .. }
             | ToolbarButton::MenuButton { id: btn_id, .. }
             | ToolbarButton::SplitButton { id: btn_id, .. } => btn_id == id,
-            ToolbarButton::Group { items, .. } => super::group_leaves(items).into_iter().any(|child| {
-                matches!(
-                    child,
-                    ToolbarButton::Action { id: child_id, .. }
-                        | ToolbarButton::MenuButton { id: child_id, .. }
-                        | ToolbarButton::SplitButton { id: child_id, .. }
-                        if child_id == id
-                )
-            }),
+            ToolbarButton::Group { items, .. } => {
+                super::group_leaves(items).into_iter().any(|child| {
+                    matches!(
+                        child,
+                        ToolbarButton::Action { id: child_id, .. }
+                            | ToolbarButton::MenuButton { id: child_id, .. }
+                            | ToolbarButton::SplitButton { id: child_id, .. }
+                            if child_id == id
+                    )
+                })
+            }
             _ => false,
-        }
         })
     }
 
@@ -1228,23 +1228,23 @@ impl Toolbar {
     /// of the [`ToolbarButton::Group`] that holds it. `None` for an id
     /// this bar doesn't carry.
     fn index_of(&self, id: &WidgetId) -> Option<usize> {
-        self.buttons.iter().position(|btn| {
-            match btn {
+        self.buttons.iter().position(|btn| match btn {
             ToolbarButton::Action { id: btn_id, .. }
             | ToolbarButton::Field { id: btn_id, .. }
             | ToolbarButton::MenuButton { id: btn_id, .. }
             | ToolbarButton::SplitButton { id: btn_id, .. } => btn_id == id,
-            ToolbarButton::Group { items, .. } => super::group_leaves(items).into_iter().any(|child| {
-                matches!(
-                    child,
-                    ToolbarButton::Action { id: child_id, .. }
-                        | ToolbarButton::MenuButton { id: child_id, .. }
-                        | ToolbarButton::SplitButton { id: child_id, .. }
-                        if child_id == id
-                )
-            }),
+            ToolbarButton::Group { items, .. } => {
+                super::group_leaves(items).into_iter().any(|child| {
+                    matches!(
+                        child,
+                        ToolbarButton::Action { id: child_id, .. }
+                            | ToolbarButton::MenuButton { id: child_id, .. }
+                            | ToolbarButton::SplitButton { id: child_id, .. }
+                            if child_id == id
+                    )
+                })
+            }
             _ => false,
-        }
         })
     }
 
@@ -3021,6 +3021,255 @@ mod tests {
                 .any(|(_, t, _)| t.contains("Back") || t.contains("Forward")),
             "a degraded child's label must never reach the surface: {:?}",
             surface.text_runs
+        );
+    }
+
+    fn split_button(id: &str, label: &str) -> ToolbarButton {
+        ToolbarButton::SplitButton {
+            id: WidgetId::new(id),
+            label: label.to_string(),
+            icon: None,
+            menu: vec![],
+            enabled: true,
+            is_active: false,
+            tooltip: "Paste from the clipboard".to_string(),
+            spec: None,
+        }
+    }
+
+    /// A top-level split, then a `Group` holding a split and a menu
+    /// button — every placement a split/menu half can hit-test from.
+    fn split_bar() -> Toolbar {
+        Toolbar::new(WidgetId::new("tb")).with_buttons(vec![
+            split_button("tb:paste", "Paste"),
+            ToolbarButton::Group {
+                id: WidgetId::new("tb:grp"),
+                items: vec![
+                    split_button("tb:sum", "Sum"),
+                    menu_button("tb:fmt", "Format"),
+                ],
+                exclusive: false,
+                label: None,
+                caption: None,
+            },
+        ])
+    }
+
+    /// Bar-relative bounds of the button `id`, top-level or a group child.
+    fn bounds_of(layout: &ToolbarPrimitiveLayout, id: &str) -> Rect {
+        let id = WidgetId::new(id);
+        layout
+            .layout
+            .visible_items
+            .iter()
+            .find_map(|vis| {
+                if vis.action_id == Some(id) {
+                    return Some(vis.bounds);
+                }
+                vis.group_children
+                    .iter()
+                    .find(|c| c.action_id == Some(id))
+                    .map(|c| c.bounds)
+            })
+            .expect("the button lays out")
+    }
+
+    fn press(
+        bar: &Toolbar,
+        layout: &ToolbarPrimitiveLayout,
+        x: f32,
+        y: f32,
+    ) -> Handled<ToolbarEvent> {
+        let mut host = MockHost::new(Units::Pixels);
+        let mut state = ToolbarState::default();
+        let mut cx = EventCx::new(bar.id, &mut host);
+        Interactive::handle(
+            bar,
+            &mut state,
+            &pointer(PointerKind::Down(MouseButton::Left), x, y),
+            layout,
+            &mut cx,
+        )
+    }
+
+    #[test]
+    fn a_split_buttons_body_runs_its_action_and_its_chevron_opens_its_menu() {
+        let bar = split_bar();
+        for layout in layouts(&bar) {
+            for id in ["tb:paste", "tb:sum"] {
+                let b = bounds_of(&layout, id);
+                let wid = WidgetId::new(id);
+                assert_eq!(
+                    layout.hit_test(b.x, b.y),
+                    ToolbarHit::SplitButton {
+                        id: wid,
+                        part: ToolbarSplitPart::Primary
+                    }
+                );
+                assert_eq!(
+                    press(&bar, &layout, b.x, b.y),
+                    Handled::Event(ToolbarEvent::ButtonClicked {
+                        id: wid,
+                        is_active: true
+                    }),
+                    "{id} body in {:?}",
+                    layout.caret_extent
+                );
+                let chevron_x = b.x + b.width - 0.5;
+                assert_eq!(
+                    layout.hit_test(chevron_x, b.y),
+                    ToolbarHit::SplitButton {
+                        id: wid,
+                        part: ToolbarSplitPart::Menu
+                    }
+                );
+                assert_eq!(
+                    press(&bar, &layout, chevron_x, b.y),
+                    Handled::Event(ToolbarEvent::MenuRequested {
+                        id: wid,
+                        rect: Rect::new(
+                            layout.area.x + b.x,
+                            layout.area.y + b.y,
+                            b.width,
+                            b.height
+                        ),
+                    }),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_button_inside_a_group_requests_its_dropdown() {
+        let bar = split_bar();
+        for layout in layouts(&bar) {
+            let b = bounds_of(&layout, "tb:fmt");
+            assert_eq!(
+                press(&bar, &layout, b.x + 0.5, b.y),
+                Handled::Event(ToolbarEvent::MenuRequested {
+                    id: WidgetId::new("tb:fmt"),
+                    rect: Rect::new(layout.area.x + b.x, layout.area.y + b.y, b.width, b.height),
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn both_halves_of_a_split_name_one_id_and_tooltip() {
+        let bar = split_bar();
+        for layout in layouts(&bar) {
+            let regions = Interactive::sub_regions(&bar, &layout);
+            let b = bounds_of(&layout, "tb:paste");
+            let body = (b.x + 0.5, b.y + 0.5);
+            let chevron = (b.x + b.width - 0.5, b.y + 0.5);
+            let sub_at = |(x, y): (f32, f32)| {
+                regions
+                    .iter()
+                    .find(|(r, _)| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+                    .map(|(_, sub)| *sub)
+                    .expect("a region covers the point")
+            };
+            let (body_sub, chevron_sub) = (sub_at(body), sub_at(chevron));
+            assert_eq!(
+                ToolbarSubPart::from_sub_target(chevron_sub),
+                Some(ToolbarSubPart::DropdownArrow(0))
+            );
+            assert_eq!(
+                ToolbarSubPart::from_sub_target(body_sub),
+                Some(ToolbarSubPart::Button(0))
+            );
+            for sub in [body_sub, chevron_sub] {
+                assert_eq!(
+                    Interactive::sub_region_id(&bar, &layout, sub),
+                    Some(WidgetId::new("tb:paste"))
+                );
+                assert_eq!(
+                    Interactive::sub_region_tooltip(&bar, &layout, sub).as_deref(),
+                    Some("Paste from the clipboard")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn enter_runs_a_focused_split_and_alt_down_opens_its_menu() {
+        let bar = split_bar();
+        let layout = pixel_layout_of(&bar);
+        let mut host = MockHost::new(Units::Pixels);
+        let mut state = ToolbarState::default();
+        let mut cx = EventCx::new(bar.id, &mut host);
+        assert_eq!(
+            Interactive::handle(&bar, &mut state, &key(NamedKey::Enter), &layout, &mut cx),
+            Handled::Event(ToolbarEvent::ButtonClicked {
+                id: WidgetId::new("tb:paste"),
+                is_active: true
+            })
+        );
+        let alt_down = RoutedEvent::Key(KeyEvent {
+            key: Key::Named(NamedKey::Down),
+            modifiers: Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        });
+        let b = bounds_of(&layout, "tb:paste");
+        assert_eq!(
+            Interactive::handle(&bar, &mut state, &alt_down, &layout, &mut cx),
+            Handled::Event(ToolbarEvent::MenuRequested {
+                id: WidgetId::new("tb:paste"),
+                rect: Rect::new(layout.area.x + b.x, layout.area.y + b.y, b.width, b.height),
+            })
+        );
+    }
+
+    #[test]
+    fn a_disabled_split_is_inert_and_no_focus_stop() {
+        let mut split = split_button("tb:paste", "Paste");
+        if let ToolbarButton::SplitButton { enabled, .. } = &mut split {
+            *enabled = false;
+        }
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![split]);
+        assert_eq!(Interactive::focus(&bar), FocusSpec::None);
+        for layout in layouts(&bar) {
+            let b = bounds_of(&layout, "tb:paste");
+            assert_eq!(layout.hit_test(b.x, b.y), ToolbarHit::Empty);
+            assert_eq!(layout.hit_test(b.x + b.width - 0.5, b.y), ToolbarHit::Empty);
+        }
+    }
+
+    /// A `Large` split's menu half is its lower (label-and-chevron) row.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn a_large_splits_lower_row_is_its_menu_half() {
+        let mut spec = crate::primitives::button::ButtonSpec::new("Paste");
+        spec.size = crate::primitives::button::ButtonSize::Large;
+        let mut split = split_button("tb:paste", "Paste");
+        if let ToolbarButton::SplitButton { spec: s, icon, .. } = &mut split {
+            *s = Some(spec);
+            *icon = Some("P".to_string());
+        }
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![split]);
+        let layout = Primitive::layout(
+            &bar,
+            &LayoutCtx::new(1.0, 1.0, false),
+            Rect::new(0.0, 0.0, 40.0, 2.0),
+        );
+        let b = bounds_of(&layout, "tb:paste");
+        let id = WidgetId::new("tb:paste");
+        assert_eq!(
+            layout.hit_test(b.x + b.width - 0.5, b.y),
+            ToolbarHit::SplitButton {
+                id,
+                part: ToolbarSplitPart::Primary
+            }
+        );
+        assert_eq!(
+            layout.hit_test(b.x, b.y + 1.0),
+            ToolbarHit::SplitButton {
+                id,
+                part: ToolbarSplitPart::Menu
+            }
         );
     }
 }

@@ -762,7 +762,8 @@ pub enum ToolbarButton {
     /// A bordered cluster of buttons — back/forward sharing one pill, or
     /// a view-mode segmented control where exactly one child is on.
     ///
-    /// `items` holds [`Self::Action`]/[`Self::Label`] children only; a
+    /// `items` holds [`Self::Action`]/[`Self::Label`]/[`Self::Stack`]/
+    /// [`Self::MenuButton`]/[`Self::SplitButton`] children only; a
     /// nested `Group`/`Separator`/`Spacer` is never painted and never
     /// clickable (defensive — a well-behaved caller never nests one).
     /// Every backend lays the group out as one slot in the main-axis
@@ -1243,7 +1244,7 @@ impl ToolbarIcons {
         nerd_fonts_enabled: bool,
     ) -> Cow<'a, ToolbarButton> {
         match btn {
-            ToolbarButton::Action { id, .. } => {
+            ToolbarButton::Action { id, .. } | ToolbarButton::SplitButton { id, .. } => {
                 if let Some(icon) = self.get(id) {
                     let resolved = if nerd_fonts_enabled {
                         icon.glyph.clone()
@@ -1252,6 +1253,9 @@ impl ToolbarIcons {
                     };
                     let mut cloned = btn.clone();
                     if let ToolbarButton::Action {
+                        icon: icon_field, ..
+                    }
+                    | ToolbarButton::SplitButton {
                         icon: icon_field, ..
                     } = &mut cloned
                     {
@@ -1452,11 +1456,12 @@ pub struct GroupChildBounds {
     /// place, which is plain `items` order for a group with no Stack.
     pub item_idx: usize,
     pub bounds: Rect,
-    /// `true` iff this child is an [`ToolbarButton::Action`] with
-    /// `enabled == true`.
+    /// `true` iff this child is an enabled [`ToolbarButton::Action`] or
+    /// [`ToolbarButton::SplitButton`], or a [`ToolbarButton::MenuButton`].
     pub clickable: bool,
-    /// `id` of the underlying `Action`. `None` for a `Label` child (or
-    /// any other item kind a well-behaved `Group` never nests).
+    /// `id` of the underlying `Action`/`MenuButton`/`SplitButton`. `None`
+    /// for a `Label` child (or any other item kind a well-behaved `Group`
+    /// never nests).
     pub action_id: Option<WidgetId>,
     /// `true` iff this child is an `Action` with `is_active == true`.
     pub is_active: bool,
@@ -1693,9 +1698,9 @@ impl ToolbarLayout {
         if !self.split_buttons.iter().any(|(sid, _)| sid == id) {
             return None;
         }
-        let on_menu = self.split_menu_rect(id, *bounds).is_some_and(|r| {
-            x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
-        });
+        let on_menu = self
+            .split_menu_rect(id, *bounds)
+            .is_some_and(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height);
         Some(ToolbarHit::SplitButton {
             id: *id,
             part: if on_menu {
@@ -2359,6 +2364,14 @@ pub(crate) fn group_child_icon_only(btn: &ToolbarButton) -> ToolbarButton {
             items: items.iter().map(group_child_icon_only).collect(),
             rows: *rows,
         },
+        // A split keeps its chevron and menu; only the label drops.
+        ToolbarButton::SplitButton { icon: Some(_), .. } => {
+            let mut split = btn.clone();
+            if let ToolbarButton::SplitButton { label, .. } = &mut split {
+                label.clear();
+            }
+            split
+        }
         other => other.clone(),
     }
 }
@@ -2656,8 +2669,10 @@ pub(crate) fn cell_item_width(btn: &ToolbarButton) -> f32 {
         // action it paints as.
         ToolbarButton::SplitButton { .. } => match split_large_action(btn) {
             Some(large) => cell_item_width(&large),
-            None => split_primary_action(btn).map_or(0.0, |primary| cell_item_width(&primary))
-                + SPLIT_CHEVRON_CELLS,
+            None => {
+                split_primary_action(btn).map_or(0.0, |primary| cell_item_width(&primary))
+                    + SPLIT_CHEVRON_CELLS
+            }
         },
     }
 }
@@ -4258,8 +4273,7 @@ pub(crate) mod native_surface_paint {
         options: ToolbarPaintOptions,
         state: PillState,
     ) {
-        let highlight = match PressableVisual::resolve(state.pressed, state.active, state.hovered)
-        {
+        let highlight = match PressableVisual::resolve(state.pressed, state.active, state.hovered) {
             PressableVisual::PressedOrActive => Some(theme.selected_bg),
             PressableVisual::Hovered => Some(theme.hover_bg),
             PressableVisual::Resting => None,
