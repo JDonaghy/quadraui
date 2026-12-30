@@ -1129,10 +1129,17 @@ impl Editor {
         if v.keymap.name() != crate::keymap::VIM_KEYMAP_NAME {
             return MapMode::Any;
         }
-        match v.mode_label.as_str() {
-            "" | "Normal" => MapMode::Normal,
-            "Insert" | "Replace" => MapMode::Insert,
-            label if label.starts_with("Visual") => MapMode::Visual,
+        if v.mode_label.is_empty() {
+            return MapMode::Normal;
+        }
+        match quadraui_text::ModeId::from_name(&v.mode_label) {
+            Some(quadraui_text::ModeId::Normal) => MapMode::Normal,
+            Some(quadraui_text::ModeId::Insert | quadraui_text::ModeId::Replace) => MapMode::Insert,
+            Some(
+                quadraui_text::ModeId::Visual
+                | quadraui_text::ModeId::VisualLine
+                | quadraui_text::ModeId::VisualBlock,
+            ) => MapMode::Visual,
             _ => MapMode::Any,
         }
     }

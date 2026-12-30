@@ -36,8 +36,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use quadraui_text::{
-    next_grapheme_col, prev_grapheme_col, Edit, Effect, Key, KeyOutcome, Modifiers, NamedKey, Pos,
-    Range, Selection, Selections, TextBuffer,
+    next_grapheme_col, prev_grapheme_col, CommandId, Edit, Effect, Key, KeyOutcome, Modifiers,
+    NamedKey, Pos, Range, Selection, Selections, TextBuffer,
 };
 
 use crate::comment::{self, CommentStyleOwned};
@@ -1071,7 +1071,7 @@ impl EditEngine {
             Key::Char(']') if plain_ctrl => vscode_indent(buf, sel, ctx),
             Key::Char('[') if plain_ctrl => vscode_outdent(buf, sel, ctx),
             Key::Char('g') | Key::Char('G') if plain_ctrl => {
-                return vec![Effect::HostCommand("goToLine".to_string(), Vec::new())];
+                return vec![Effect::host_command(CommandId::GO_TO_LINE, Vec::new())];
             }
             Key::Char('/') if plain_ctrl => vscode_toggle_comment(buf, sel, ctx),
             Key::Char('k') | Key::Char('K') if plain_ctrl => {
