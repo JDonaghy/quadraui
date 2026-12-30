@@ -1581,6 +1581,20 @@ pub(crate) mod native_surface_paint {
             Rect::new(cell.x + pad, cell.y, width, cell.height)
         }
 
+        /// Narrows an already-resolved column rect — [`Self::column_rect`]
+        /// or a `cell_hook`'s own narrower sub-rect — to exclude the 1px
+        /// separator rule on the right edge of every column but the last.
+        /// The rect a uniform cell-span `bg` fills: padding included,
+        /// separator excluded, matching the TUI cell painter's rule.
+        pub(crate) fn exclude_separator(&self, col_idx: usize, rect: Rect) -> Rect {
+            let last = self.layout.columns.len().saturating_sub(1);
+            if col_idx >= last {
+                rect
+            } else {
+                Rect::new(rect.x, rect.y, (rect.width - 1.0).max(0.0), rect.height)
+            }
+        }
+
         /// A half-pixel-inset 1-unit divider rule on the right edge of
         /// every column but the last, filling `y..y + h`. `skip_empty`
         /// drops the rule for a zero-width column: body rows do, the
@@ -1692,14 +1706,23 @@ pub(crate) mod native_surface_paint {
     /// per-span coloured — [`paint_row`]'s `cell_hook` stands in for.
     /// Clips to `cell_rect`, so an overflowing cell never bleeds into
     /// its neighbour.
+    ///
+    /// `fill_rect` is the cell's whole unclipped rect (padding included,
+    /// separator excluded) a uniform span `bg` fills before any text
+    /// paints over it. A `highlighted` (selected or hovered) row keeps
+    /// its own row `bg` instead — the same precedence the TUI cell
+    /// painter applies.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_cell(
         surface: &mut dyn PaintSurface,
         theme: &Theme,
         style: &Style,
         cell: Option<&StyledText>,
+        fill_rect: Rect,
         cell_rect: Rect,
         align: ColumnAlign,
         is_muted: bool,
+        highlighted: bool,
     ) {
         let Some(styled) = cell.filter(|c| !c.spans.is_empty()) else {
             return;
@@ -1713,6 +1736,17 @@ pub(crate) mod native_surface_paint {
         // a `StyledText` rather than a plain `String`.
         let styled = style.text_transform.apply_to_styled_text(styled);
         let styled = &*styled;
+
+        // A cell whose spans all share one `bg` tints its whole rect;
+        // mixed `bg`s tint only their own glyphs below.
+        let uniform_bg = (!highlighted)
+            .then(|| styled.spans.first().and_then(|s| s.bg))
+            .flatten()
+            .filter(|bg| styled.spans.iter().all(|s| s.bg == Some(*bg)));
+        if let Some(bg) = uniform_bg {
+            surface.surface_fill_rect(fill_rect, bg);
+        }
+
         let (col_x, col_w) = (cell_rect.x, cell_rect.width);
         surface.surface_push_clip(cell_rect);
 
@@ -1761,6 +1795,14 @@ pub(crate) mod native_surface_paint {
                 };
                 if paint_w <= 0.0 {
                     break;
+                }
+                // A mixed cell (no single `bg` shared by every span,
+                // handled above) still tints each span's own run.
+                if let Some(bg) = span.bg.filter(|_| !highlighted && uniform_bg.is_none()) {
+                    surface.surface_fill_rect(
+                        Rect::new(run_x, cell_rect.y, paint_w.max(1.0), cell_rect.height),
+                        bg,
+                    );
                 }
                 surface.surface_draw_text_run(
                     Rect::new(run_x, text_y, paint_w.max(1.0), sh.max(1.0)),
@@ -1842,9 +1884,11 @@ pub(crate) mod native_surface_paint {
                 theme,
                 ctx.style,
                 row.cells.get(col_idx),
+                ctx.exclude_separator(col_idx, cell_rect),
                 ctx.content_rect(rc, row_y, line_height),
                 align,
                 is_muted,
+                is_selected || is_hovered,
             );
         }
 
@@ -2816,6 +2860,96 @@ pub(crate) mod native_surface_paint {
                 .iter()
                 .any(|(r, c)| *c == theme.separator && (r.x - expected_sep_x).abs() < 0.01));
             assert_eq!(layout.h_scroll, 5.0);
+        }
+
+        /// A cell whose spans all share one `bg` fills its own column's
+        /// rect (padding included, separator excluded) with that colour
+        /// before any text paints over it; a mixed-`bg` cell only tints
+        /// each span's own glyphs; a selected row keeps its own
+        /// selection colour instead of either.
+        #[test]
+        fn pixel_uniform_span_bg_fills_cell_mixed_tints_glyphs_selection_wins() {
+            let tint = Color::rgb(20, 180, 20);
+            let span_a_bg = Color::rgb(220, 40, 40);
+            let mut table = two_col_table();
+            // Row 0 (selected): a uniform tint that the selection colour
+            // must win over.
+            for cell in &mut table.rows[0].cells {
+                for span in &mut cell.spans {
+                    span.bg = Some(tint);
+                }
+            }
+            // Row 1 (unselected): column 0 mixed (only its first span
+            // tinted), column 1 uniformly tinted.
+            table.rows[1].cells[0] = StyledText {
+                spans: vec![
+                    StyledSpan {
+                        bg: Some(span_a_bg),
+                        ..StyledSpan::plain("ab")
+                    },
+                    StyledSpan::plain("cd"),
+                ],
+            };
+            for span in &mut table.rows[1].cells[1].spans {
+                span.bg = Some(tint);
+            }
+            table.selected_idx = Some(0);
+
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            let layout = paint_with_state(
+                &table,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                rect,
+                16.0,
+                &hover(None),
+                None,
+                false,
+            );
+
+            // Row 0 is selected: the selection tint (already asserted via
+            // `fills_alpha` above) wins, so no opaque `tint` fill for its
+            // own cells reaches `surface.fills` at its row's y.
+            let row0_y = rect.y + layout.header_height;
+            assert!(
+                !surface
+                    .fills
+                    .iter()
+                    .any(|(r, c)| *c == tint && (r.y - row0_y).abs() < 0.5),
+                "a selected row's cell bg must not win over the selection colour"
+            );
+
+            // Row 1, column 1 is uniformly tinted (unselected): the whole
+            // column rect, minus the separator, gets the tint fill.
+            let row1_y = rect.y + layout.header_height + 16.0;
+            let col1_x = rect.x + layout.columns[1].x;
+            assert!(
+                surface.fills.iter().any(|(r, c)| *c == tint
+                    && (r.y - row1_y).abs() < 0.5
+                    && (r.x - col1_x).abs() < 0.5
+                    && (r.width - layout.columns[1].width).abs() < 0.5),
+                "row 1's uniformly tinted column must fill its own whole rect: {:?}",
+                surface.fills
+            );
+
+            // Row 1, column 0 is a mixed cell: no whole-column fill, but
+            // its first span still carries its own `bg` behind its own
+            // run.
+            assert!(
+                !surface
+                    .fills
+                    .iter()
+                    .any(|(r, c)| *c == span_a_bg && r.width > 20.0),
+                "a mixed cell must not get a whole-column fill: {:?}",
+                surface.fills
+            );
+            assert!(
+                surface.fills.iter().any(|(_, c)| *c == span_a_bg),
+                "the mixed cell's own-bg span must still tint its own run"
+            );
         }
 
         /// [`paint_row`]'s `cell_hook` is tried for every column before the
