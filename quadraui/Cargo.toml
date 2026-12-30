@@ -1137,6 +1137,11 @@ harness = false
 required-features = ["terminal"]
 
 [[example]]
+name = "tui_editor_embed"
+path = "examples/tui_editor_embed.rs"
+required-features = ["tui"]
+
+[[example]]
 name = "tui_style_classes"
 path = "examples/tui_style_classes.rs"
 required-features = ["tui"]
