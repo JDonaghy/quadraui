@@ -1751,9 +1751,9 @@ class App:
                         if callback is None:
                             return False
                         col = payload.get("col", self._data_table_column_cursor.get(widget_id))
-                        full_args: Tuple[Any, ...] = tuple(payload[key] for key in keys) + (col,)
-                        n = _bindable_prefix_len(callback, full_args)
-                        self._invoke_callback(callback, *full_args[:n])
+                        cell_args: Tuple[Any, ...] = tuple(payload[key] for key in keys) + (col,)
+                        n = _bindable_prefix_len(callback, cell_args)
+                        self._invoke_callback(callback, *cell_args[:n])
                         return True
 
         # A windowed widget asking for another slice of its rows: a
