@@ -34,6 +34,10 @@ use toolbar_app::ToolbarApp;
 mod toolbar_button_size_demo;
 use toolbar_button_size_demo::ToolbarButtonSizeDemo;
 
+#[path = "../examples/common/toolbar_stack_demo.rs"]
+mod toolbar_stack_demo;
+use toolbar_stack_demo::ToolbarStackDemo;
+
 #[path = "../examples/common/shell_app.rs"]
 mod shell_app;
 use shell_app::ShellApp;
@@ -662,6 +666,99 @@ fn gtk_toolbar_button_size_top_level_large_toggles_to_one_row() {
         driver.painted_texts()
     );
     assert!(label.y < icon.y + icon.height + label.height);
+}
+
+// ─── ToolbarStackDemo: stacked small-button columns on a pixel surface ─────
+
+/// The absolute bounds of the toolbar group child whose action id is
+/// `id`, resolved by the driver's own backend at the rect the demo
+/// paints (and hit-tests) its toolbar in.
+fn gtk_toolbar_stack_child(driver: &GtkDriver<ToolbarStackDemo>, id: &str) -> quadraui::Rect {
+    use quadraui::DrawsPrimitives;
+    let backend = driver.backend();
+    let rect = ToolbarStackDemo::toolbar_rect(backend);
+    let layout = backend.layout_primitive(rect, &driver.app().toolbar());
+    let child = layout
+        .layout
+        .visible_items
+        .iter()
+        .flat_map(|vis| vis.group_children.iter())
+        .find(|c| c.action_id.as_ref().map(|a| a.as_str()) == Some(id))
+        .unwrap_or_else(|| panic!("{id} has a group-child entry"));
+    quadraui::Rect::new(
+        rect.x + child.bounds.x,
+        rect.y + child.bounds.y,
+        child.bounds.width,
+        child.bounds.height,
+    )
+}
+
+/// Cut / Copy / Painter stack in one column beside the `Large` Paste on
+/// a pixel surface too: three rows tiling exactly the Paste button's
+/// height, each label painted inside its own row, top to bottom.
+#[test]
+fn gtk_toolbar_stack_three_small_buttons_match_the_large_paste_height() {
+    let driver = GtkDriver::new(ToolbarStackDemo::new(), W, H);
+    let paste = gtk_toolbar_stack_child(&driver, "demo:paste");
+    let rows =
+        ["demo:cut", "demo:copy", "demo:painter"].map(|id| gtk_toolbar_stack_child(&driver, id));
+    assert!(rows[0].x > paste.x, "the stack sits right of Paste");
+    for r in &rows[1..] {
+        assert!((r.x - rows[0].x).abs() < 0.5, "one column: {rows:?}");
+    }
+    assert!(
+        (rows[0].y - paste.y).abs() < 0.5,
+        "starts on Paste's top edge"
+    );
+    for pair in rows.windows(2) {
+        assert!(
+            (pair[1].y - (pair[0].y + pair[0].height)).abs() < 0.5,
+            "rows tile with no gap: {rows:?}"
+        );
+    }
+    let total: f32 = rows.iter().map(|r| r.height).sum();
+    assert!(
+        (total - paste.height).abs() < 0.5,
+        "three rows ({total}) span the Large Paste's height ({})",
+        paste.height
+    );
+    for (label, row) in ["Cut", "Copy", "Painter"].iter().zip(&rows) {
+        let text = driver
+            .find_bounds(label)
+            .unwrap_or_else(|| panic!("{label} painted: {:?}", driver.painted_texts()));
+        let mid = text.y + text.height / 2.0;
+        assert!(
+            mid >= row.y && mid <= row.y + row.height,
+            "{label}'s text {text:?} paints inside its own row {row:?}"
+        );
+    }
+}
+
+/// Each stacked button — and the Large Paste beside them — fires its own
+/// id when clicked at the centre of its own row.
+#[test]
+fn gtk_toolbar_stack_each_inner_button_fires_by_its_own_id() {
+    for id in [
+        "demo:paste",
+        "demo:cut",
+        "demo:copy",
+        "demo:painter",
+        "demo:bold",
+        "demo:italic",
+        "demo:underline",
+        "demo:strike",
+    ] {
+        let mut driver = GtkDriver::new(ToolbarStackDemo::new(), W, H);
+        let b = gtk_toolbar_stack_child(&driver, id);
+        driver.click(b.x + b.width / 2.0, b.y + b.height / 2.0);
+        driver.render();
+        let fired = format!("  fired {id} ");
+        assert!(
+            driver.screen_contains(&fired),
+            "a click inside {id}'s row fires it: {:?}",
+            driver.painted_texts()
+        );
+    }
 }
 
 // ─── ToolbarApp / ShellApp / MenuBarApp: using paint-time text recording ──
