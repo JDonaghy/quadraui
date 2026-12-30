@@ -1588,6 +1588,7 @@ fn toolbar_child_key(idx: usize, button: &ToolbarButton) -> String {
         ToolbarButton::Group { id, .. } => format!("group.{}", id.as_str()),
         ToolbarButton::Field { id, .. } => format!("field.{}", id.as_str()),
         ToolbarButton::MenuButton { id, .. } => format!("menubutton.{}", id.as_str()),
+        ToolbarButton::SplitButton { id, .. } => format!("splitbutton.{}", id.as_str()),
     }
 }
 
@@ -1597,6 +1598,9 @@ fn toolbar_child_key(idx: usize, button: &ToolbarButton) -> String {
 /// the plain [`A11yRole::Button`] a non-exclusive group's independent
 /// actions keep.
 fn toolbar_group_child_info(item: &ToolbarButton, exclusive: bool) -> A11yInfo {
+    if let Some(primary) = crate::primitives::toolbar::split_primary_action(item) {
+        return toolbar_group_child_info(&primary, exclusive);
+    }
     match item {
         ToolbarButton::Action {
             label,
@@ -1633,13 +1637,21 @@ fn toolbar_group_child_info(item: &ToolbarButton, exclusive: bool) -> A11yInfo {
             }
             info
         }
-        // A well-behaved `Group` never nests one of these.
+        ToolbarButton::MenuButton { label, .. } => {
+            let mut info = A11yInfo::new().with_role(A11yRole::Button);
+            if let Some(label) = non_empty(label.clone()) {
+                info = info.with_label(label);
+            }
+            info
+        }
+        // A well-behaved `Group` never nests one of these. A
+        // `SplitButton` returned through its primary action above.
         ToolbarButton::Separator
         | ToolbarButton::Spacer
         | ToolbarButton::Group { .. }
         | ToolbarButton::Stack { .. }
         | ToolbarButton::Field { .. }
-        | ToolbarButton::MenuButton { .. } => A11yInfo::new().with_role(A11yRole::Presentation),
+        | ToolbarButton::SplitButton { .. } => A11yInfo::new().with_role(A11yRole::Presentation),
     }
 }
 
@@ -1747,6 +1759,23 @@ fn toolbar_child(idx: usize, button: &ToolbarButton, role: ToolbarItemRole) -> A
                 info = info.with_label(label);
             }
             A11yChild::new(key, info)
+        }
+        // A split button reads as its primary action, with its pull-down
+        // chevron as a second, nested button — the two hit zones a
+        // pointer user sees.
+        ToolbarButton::SplitButton { label, enabled, .. } => {
+            let primary = crate::primitives::toolbar::split_primary_action(button)
+                .expect("a SplitButton has a primary action");
+            let mut chevron = A11yInfo::new()
+                .with_role(A11yRole::Button)
+                .with_disabled(!*enabled);
+            chevron = chevron.with_label(match non_empty(label.clone()) {
+                Some(label) => format!("{label} menu"),
+                None => "Menu".to_string(),
+            });
+            let mut node = toolbar_child(idx, &primary, role);
+            node.key = key.clone();
+            node.with_children(vec![A11yChild::new(format!("{key}.menu"), chevron)])
         }
     }
 }

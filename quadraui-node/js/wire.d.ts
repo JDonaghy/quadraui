@@ -3487,7 +3487,7 @@ export interface _ToolbarButtonAction {
   tooltip?: string; // Optional hover tooltip.
 }
 
-export type _ToolbarButtonDict = { Action: _ToolbarButtonAction; } | { Label: _ToolbarButtonLabel; } | { Group: _ToolbarButtonGroup; } | { Stack: _ToolbarButtonStack; } | { Field: _ToolbarButtonField; } | { MenuButton: _ToolbarButtonMenuButton; };
+export type _ToolbarButtonDict = { Action: _ToolbarButtonAction; } | { Label: _ToolbarButtonLabel; } | { Group: _ToolbarButtonGroup; } | { Stack: _ToolbarButtonStack; } | { Field: _ToolbarButtonField; } | { MenuButton: _ToolbarButtonMenuButton; } | { SplitButton: _ToolbarButtonSplitButton; };
 
 export interface _ToolbarButtonField {
   field: TextField;
@@ -3513,6 +3513,17 @@ export interface _ToolbarButtonMenuButton {
   id: WidgetId;
   label: string;
   menu: ContextMenuItem[];
+}
+
+export interface _ToolbarButtonSplitButton {
+  enabled?: boolean; // When false the button renders dimmed and neither half dispatches.
+  icon?: string | null;
+  id: WidgetId;
+  is_active?: boolean; // Toggled visual on the whole button.
+  label: string;
+  menu: ContextMenuItem[];
+  spec?: ButtonSpec | null; // Optional `crate::ButtonSpec` override — the size and variant vocabulary `Self::Action`'s own `spec` carries.
+  tooltip?: string; // Optional hover tooltip, shown over either half.
 }
 
 export interface _ToolbarButtonStack {

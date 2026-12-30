@@ -164,11 +164,16 @@ impl SidebarPanelLayout {
         if let (Some(tb), Some(toolbar)) = (self.toolbar_bounds, &self.toolbar) {
             if contains(tb, x, y) {
                 return match toolbar.hit_test(x - tb.x, y - tb.y) {
-                    ToolbarHit::Button(id) => SidebarPanelHit::ToolbarButton(id),
+                    ToolbarHit::Button(id)
+                    | ToolbarHit::SplitButton {
+                        id,
+                        part: crate::primitives::toolbar::ToolbarSplitPart::Primary,
+                    } => SidebarPanelHit::ToolbarButton(id),
                     ToolbarHit::Empty
                     | ToolbarHit::Overflow
                     | ToolbarHit::Field(_)
-                    | ToolbarHit::MenuButton(_) => SidebarPanelHit::ToolbarEmpty,
+                    | ToolbarHit::MenuButton(_)
+                    | ToolbarHit::SplitButton { .. } => SidebarPanelHit::ToolbarEmpty,
                 };
             }
         }
@@ -678,12 +683,13 @@ pub(crate) mod native_surface_paint {
                 // own doc.
                 ToolbarButton::Spacer => {}
                 // A sidebar panel header with a segmented `Group`,
-                // embedded `Field`, or `MenuButton` paints only the
-                // header background for those slots.
+                // embedded `Field`, `MenuButton` or `SplitButton` paints
+                // only the header background for those slots.
                 ToolbarButton::Group { .. }
                 | ToolbarButton::Stack { .. }
                 | ToolbarButton::Field { .. }
-                | ToolbarButton::MenuButton { .. } => {}
+                | ToolbarButton::MenuButton { .. }
+                | ToolbarButton::SplitButton { .. } => {}
             }
         }
 
