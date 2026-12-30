@@ -314,7 +314,9 @@ pub struct Toolbar {
     /// Group-child counterpart of [`Self::hovered_index`]: which child of
     /// a top-level [`ToolbarButton::Group`] a host wants painted hovered,
     /// named `(group's own index in `Self::buttons`, child's index in
-    /// that group's own `items`)` — the same `(item, child)` pair
+    /// that group's [`group_leaves`])` — its own `items`, with a
+    /// [`ToolbarButton::Stack`]'s buttons expanded in place, so stepping
+    /// the child index walks a Stack column-major — the same `(item, child)` pair
     /// [`crate::primitives::toolbar::contract::ToolbarSubPart::GroupChild`]
     /// already addresses a group child by.
     ///
@@ -7209,5 +7211,54 @@ mod tests {
         assert_eq!(children.len(), 2);
         assert_eq!(children[0].checked, Some(false));
         assert_eq!(children[1].checked, Some(true));
+    }
+
+    /// Stack rows tile their span exactly — whole-unit boundaries, the
+    /// last row taking the remainder — for any span and row count.
+    #[test]
+    fn stack_row_span_tiles_the_span_exactly() {
+        for (h, rows) in [(3.0, 3), (4.0, 3), (2.0, 3), (60.0, 2), (61.0, 3)] {
+            let spans: Vec<(f32, f32)> = (0..rows)
+                .map(|r| stack_row_span(10.0, h, r, rows))
+                .collect();
+            assert_eq!(spans[0].0, 10.0, "{h}/{rows}: starts at the top");
+            for pair in spans.windows(2) {
+                assert_eq!(pair[1].0, pair[0].0 + pair[0].1, "{h}/{rows}: no gap");
+            }
+            let total: f32 = spans.iter().map(|s| s.1).sum();
+            assert_eq!(total, h, "{h}/{rows}: rows sum to the span");
+            assert!(spans.iter().all(|s| s.0.fract() == 0.0), "{spans:?}");
+        }
+    }
+
+    /// `group_leaves` expands a Stack in place, column-major, and
+    /// `group_leaf_rows` tags each expanded button with its row.
+    #[test]
+    fn group_leaves_expand_a_stack_in_place() {
+        let items = vec![
+            mk_action("a", "A", true),
+            ToolbarButton::Stack {
+                rows: 2,
+                items: vec![
+                    mk_action("b", "B", true),
+                    mk_action("c", "C", true),
+                    mk_action("d", "D", true),
+                ],
+            },
+            mk_action("e", "E", true),
+        ];
+        let ids: Vec<&str> = group_leaves(&items)
+            .iter()
+            .map(|b| match b {
+                ToolbarButton::Action { id, .. } => id.as_str(),
+                _ => "?",
+            })
+            .collect();
+        assert_eq!(ids, ["a", "b", "c", "d", "e"]);
+        assert_eq!(
+            group_leaf_rows(&items),
+            [None, Some((0, 2)), Some((1, 2)), Some((0, 2)), None]
+        );
+        assert_eq!(group_content_rows(&items), 2);
     }
 }

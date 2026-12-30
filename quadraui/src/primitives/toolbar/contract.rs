@@ -218,6 +218,9 @@ impl Primitive for Toolbar {
     /// when a single `Group` both carries a `caption` and holds a `Large`
     /// child, since the caption then needs its own row *below* the
     /// stacked icon+label pair (see [`super::cell_layout::group_caption_row`]).
+    /// A [`ToolbarButton::Stack`] child needs one row per stacked button
+    /// ([`super::group_content_rows`]), plus the caption's own row; the
+    /// tallest group sets the bar's height.
     /// A container that stretches its children ignores this; one that
     /// sizes a toolbar to its content gets a strip exactly as wide (and
     /// as tall) as the buttons it holds need.
