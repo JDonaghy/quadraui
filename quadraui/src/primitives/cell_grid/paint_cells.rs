@@ -376,16 +376,14 @@ pub(crate) fn paint(
                 (span_bounds(ah, ay, row), span_bounds(aw, ax, &col))
             {
                 let usable = grid.col_text_cells(layout, ci, cw);
-                crate::primitives::text_field::cell_paint::put_text_row(
+                paint_edit_cell(
                     cells,
                     ry,
                     cx,
-                    cx + usable,
-                    usable as usize,
-                    0,
+                    usable,
                     &edit.text,
                     edit.placeholder.as_deref().unwrap_or(""),
-                    Some(edit.cursor),
+                    edit.cursor,
                     edit.selection_anchor,
                     fg,
                     theme.muted_fg,
@@ -416,6 +414,49 @@ pub(crate) fn paint(
             }
         }
     }
+}
+
+/// Paints one cell's live edit buffer and caret through the text field's
+/// own row painter ([`crate::primitives::text_field::cell_paint::put_text_row`])
+/// — a reverse-video block caret and a reverse-video selection, with
+/// `placeholder` dimmed when `text` is empty. Takes the edit's text,
+/// caret/selection and colors directly rather than a `&CellGrid`, so any
+/// grid-shaped widget with its own inline cell editor can paint it through
+/// the same helper [`paint`] uses for [`CellGrid::editing`].
+///
+/// `(ry, cx, usable)` is the cell's own screen row and the x-span its text
+/// paints into (after reserving any trailing separator column) — the same
+/// bounds the caller already resolved to paint that cell's plain text when
+/// no edit is active.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_edit_cell(
+    cells: &mut dyn CellSurface,
+    ry: u16,
+    cx: u16,
+    usable: u16,
+    text: &str,
+    placeholder: &str,
+    cursor: usize,
+    selection_anchor: Option<usize>,
+    fg: Color,
+    muted_fg: Color,
+    cursor_bg: Color,
+) {
+    crate::primitives::text_field::cell_paint::put_text_row(
+        cells,
+        ry,
+        cx,
+        cx + usable,
+        usable as usize,
+        0,
+        text,
+        placeholder,
+        Some(cursor),
+        selection_anchor,
+        fg,
+        muted_fg,
+        cursor_bg,
+    );
 }
 
 #[cfg(test)]
