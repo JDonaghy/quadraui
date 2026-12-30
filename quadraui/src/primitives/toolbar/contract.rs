@@ -94,6 +94,10 @@ pub struct ToolbarPrimitiveLayout {
     /// (`Wrap`/`Menu` overflow, a vertical rail), meaning `layout`'s
     /// indices already address [`Toolbar::buttons`] directly.
     pub(crate) effective_buttons: Option<Vec<ToolbarButton>>,
+    /// The unit this layout was resolved in: a cell grid paints a button's
+    /// label on one text row of its slot, a pixel surface paints the
+    /// slot's pill (`super::pill_rect`).
+    pub(crate) units: Units,
 }
 
 impl ToolbarPrimitiveLayout {
@@ -316,6 +320,7 @@ impl Primitive for Toolbar {
                     valign: self.valign,
                     caret_extent: MENU_BUTTON_CARET_CELLS,
                     effective_buttons: Some(effective.buttons),
+                    units: Units::Cells,
                 };
             }
         }
@@ -364,6 +369,7 @@ impl Primitive for Toolbar {
                 valign: self.valign,
                 caret_extent: MENU_BUTTON_CARET_PX,
                 effective_buttons: Some(effective.buttons),
+                units: Units::Pixels,
             };
         }
 
@@ -403,6 +409,7 @@ impl Primitive for Toolbar {
             valign: self.valign,
             caret_extent: MENU_BUTTON_CARET_PX,
             effective_buttons: None,
+            units: Units::Pixels,
         }
     }
 
@@ -848,6 +855,39 @@ impl Interactive for Toolbar {
     fn sub_region_tooltip(&self, layout: &Self::Layout, sub: SubTarget) -> Option<String> {
         let buttons = layout.effective_buttons.as_deref().unwrap_or(&self.buttons);
         Self::part_tooltip(buttons, ToolbarSubPart::from_sub_target(sub)?)
+    }
+
+    /// What a top-level button (or its dropdown arrow) actually paints
+    /// inside `region`, its slot: the label's one text row on a cell grid,
+    /// the hover/press pill on a pixel surface — so a tooltip sits right
+    /// under the visible button even when the bar is taller than it (a
+    /// toolbar filling a title band). A `Group` child or the `»`
+    /// affordance anchors to its slot unchanged.
+    fn sub_region_anchor(&self, layout: &Self::Layout, sub: SubTarget, region: Rect) -> Rect {
+        match ToolbarSubPart::from_sub_target(sub) {
+            Some(ToolbarSubPart::Button(_) | ToolbarSubPart::DropdownArrow(_)) => {
+                match layout.units {
+                    Units::Cells => {
+                        let rows = region.height.max(1.0);
+                        let row = match layout.valign {
+                            ToolbarVAlign::Top => 0.0,
+                            ToolbarVAlign::Center => ((rows - 1.0) / 2.0).floor(),
+                            ToolbarVAlign::Bottom => rows - 1.0,
+                        };
+                        Rect::new(
+                            region.x,
+                            region.y + row,
+                            region.width,
+                            region.height.min(1.0),
+                        )
+                    }
+                    Units::Pixels => {
+                        super::pill_rect(self, region, super::PILL_FILL_MARGIN_PX, layout.valign)
+                    }
+                }
+            }
+            _ => region,
+        }
     }
 
     fn handle(
@@ -1816,6 +1856,73 @@ mod tests {
             // A separator and a disabled action address nothing.
             assert!(!parts.contains(&ToolbarSubPart::Button(1)));
             assert!(!parts.contains(&ToolbarSubPart::Button(2)));
+        }
+    }
+
+    /// A button's tooltip anchor is what the bar paints for it inside
+    /// its slot, not the slot: on a pixel surface the pill
+    /// ([`super::super::pill_rect`]) — `button_height` tall and centred
+    /// per `valign` in a taller bar — and on a cell grid the label's one
+    /// text row.
+    #[test]
+    fn a_button_anchors_to_its_painted_pill_or_label_row_not_its_slot() {
+        let tall_bar = |valign| {
+            Toolbar::new(WidgetId::new("tb"))
+                .with_buttons(vec![action("tb:a", "A", true)])
+                .with_valign(valign)
+                .with_button_height(Some(20.0))
+        };
+        let anchor_of = |bar: &Toolbar, layout: &ToolbarPrimitiveLayout| {
+            let (region, sub) = Interactive::sub_regions(bar, layout)
+                .into_iter()
+                .find(|(_, sub)| {
+                    Interactive::sub_region_id(bar, layout, *sub) == Some(WidgetId::new("tb:a"))
+                })
+                .expect("the action is addressable");
+            (
+                region,
+                Interactive::sub_region_anchor(bar, layout, sub, region),
+            )
+        };
+
+        let bar = tall_bar(ToolbarVAlign::Center);
+        let layout = Primitive::layout(
+            &bar,
+            &LayoutCtx::new(24.0, 8.0, false),
+            Rect::new(10.0, 5.0, 400.0, 52.0),
+        );
+        let (slot, anchor) = anchor_of(&bar, &layout);
+        assert_eq!(slot.height, 52.0, "the slot spans the whole bar");
+        assert_eq!(
+            anchor,
+            super::super::pill_rect(
+                &bar,
+                slot,
+                super::super::PILL_FILL_MARGIN_PX,
+                ToolbarVAlign::Center
+            ),
+        );
+        assert_eq!(anchor.height, 20.0);
+        assert_eq!(anchor.y, slot.y + 16.0, "centred: (52 - 20) / 2");
+
+        #[cfg(feature = "tui")]
+        for (valign, row) in [
+            (ToolbarVAlign::Top, 0.0),
+            (ToolbarVAlign::Center, 2.0),
+            (ToolbarVAlign::Bottom, 4.0),
+        ] {
+            let bar = tall_bar(valign);
+            let layout = Primitive::layout(
+                &bar,
+                &LayoutCtx::new(1.0, 1.0, false),
+                Rect::new(3.0, 2.0, 40.0, 5.0),
+            );
+            let (slot, anchor) = anchor_of(&bar, &layout);
+            assert_eq!(
+                anchor,
+                Rect::new(slot.x, slot.y + row, slot.width, 1.0),
+                "{valign:?}: the label's own row"
+            );
         }
     }
 

@@ -1848,6 +1848,48 @@ pub fn valign_offset_y(
     }
 }
 
+/// Resolve the highlight-pill rect for an `Action`/`MenuButton` slot:
+/// inset from `item` by the fixed `base_margin` on every edge, with a
+/// height of `bar.button_height` when set — centred (or top/bottom-
+/// aligned, per `valign`) within the inset slot — or the slot's own
+/// full inset height otherwise. `valign` is the
+/// same [`ToolbarPaintOptions::valign`] the item's own text paints
+/// with (not `bar.valign` directly — they agree through
+/// `Primitive::paint`, but a direct `native_surface_paint::paint`
+/// caller may pass a different one, and the pill must track it).
+/// `base_margin` is [`PILL_FILL_MARGIN_PX`] for the fill, or the
+/// painter's ring margin for the focus ring. `item` itself is
+/// already [`Toolbar::button_padding`] wider/taller than the bare
+/// text measurement (see [`measure_button_slot`]), so the pill grows
+/// with it.
+///
+/// A `spec`-backed `Action` paints its own filled/bordered chrome at
+/// this same rect (with [`PILL_FILL_MARGIN_PX`]) instead of at the
+/// bare `item`, so `bar.button_height`/`valign` size and position its
+/// pill identically to the plain pill/label path's highlight, and its
+/// label — centred within the returned rect by
+/// `button::native_surface_paint::paint` — keeps `button_padding` of
+/// clearance from the pill's edges.
+pub(crate) fn pill_rect(
+    bar: &Toolbar,
+    item: Rect,
+    base_margin: f32,
+    valign: ToolbarVAlign,
+) -> Rect {
+    let x = item.x + base_margin;
+    let w = (item.width - 2.0 * base_margin).max(0.0);
+    let avail_y = item.y + base_margin;
+    let avail_h = (item.height - 2.0 * base_margin).max(0.0);
+    match bar.button_height {
+        Some(h) => {
+            let h = h.min(avail_h).max(0.0);
+            let y = valign_offset_y(valign, avail_y, avail_h, h);
+            Rect::new(x, y, w, h)
+        }
+        None => Rect::new(x, avail_y, w, avail_h),
+    }
+}
+
 /// Compute the pixel/DIP width of a single toolbar item via `measure`.
 ///
 /// This is the shared button-measure formula for every pixel backend.
@@ -3441,9 +3483,9 @@ fn distribute_flex_width(sizes: &mut [f32], buttons: &[ToolbarButton], extra: &m
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
     use super::{
-        action_text, overflow_indicator_button, valign_offset_y, GroupChildBounds, Toolbar,
-        ToolbarButton, ToolbarItemKind, ToolbarLayout, ToolbarPaintOptions, ToolbarRailStyle,
-        ToolbarVAlign, PILL_FILL_MARGIN_PX,
+        action_text, overflow_indicator_button, pill_rect, valign_offset_y, GroupChildBounds,
+        Toolbar, ToolbarButton, ToolbarItemKind, ToolbarLayout, ToolbarPaintOptions,
+        ToolbarRailStyle, PILL_FILL_MARGIN_PX,
     };
     use crate::backend::PressableVisual;
     use crate::event::{Point, Rect};
@@ -3464,43 +3506,6 @@ pub(crate) mod native_surface_paint {
     // so `measure_button` can count it for a spec-backed `Action`'s pill
     // inset too — see its own doc.
     const PILL_RING_MARGIN_PX: f32 = 1.5;
-
-    /// Resolve the highlight-pill rect for an `Action`/`MenuButton` slot:
-    /// inset from `item` by the fixed `base_margin` on every edge, with a
-    /// height of `bar.button_height` when set — centred (or top/bottom-
-    /// aligned, per `valign`) within the inset slot — or the slot's own
-    /// full inset height otherwise, today's behaviour. `valign` is the
-    /// same [`ToolbarPaintOptions::valign`] the item's own text paints
-    /// with (not `bar.valign` directly — they agree through
-    /// `Primitive::paint`, but a direct `native_surface_paint::paint`
-    /// caller may pass a different one, and the pill must track it).
-    /// `base_margin` is [`PILL_FILL_MARGIN_PX`] for the fill, or
-    /// [`PILL_RING_MARGIN_PX`] for the focus ring. `item` itself is
-    /// already [`Toolbar::button_padding`] wider/taller than the bare
-    /// text measurement (see [`measure_button_slot`]), so the pill grows
-    /// with it.
-    ///
-    /// A `spec`-backed `Action` paints its own filled/bordered chrome at
-    /// this same rect (with [`PILL_FILL_MARGIN_PX`]) instead of at the
-    /// bare `item`, so `bar.button_height`/`valign` size and position its
-    /// pill identically to the plain pill/label path's highlight, and its
-    /// label — centred within the returned rect by
-    /// `button::native_surface_paint::paint` — keeps `button_padding` of
-    /// clearance from the pill's edges.
-    fn pill_rect(bar: &Toolbar, item: Rect, base_margin: f32, valign: ToolbarVAlign) -> Rect {
-        let x = item.x + base_margin;
-        let w = (item.width - 2.0 * base_margin).max(0.0);
-        let avail_y = item.y + base_margin;
-        let avail_h = (item.height - 2.0 * base_margin).max(0.0);
-        match bar.button_height {
-            Some(h) => {
-                let h = h.min(avail_h).max(0.0);
-                let y = valign_offset_y(valign, avail_y, avail_h, h);
-                Rect::new(x, y, w, h)
-            }
-            None => Rect::new(x, avail_y, w, avail_h),
-        }
-    }
 
     /// Lay `bar` out in `rect`, measuring every item through `surface`'s
     /// own text measurement, and paint it at rest, clipped to `rect` —
