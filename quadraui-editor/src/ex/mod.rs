@@ -219,12 +219,17 @@ pub struct ExState {
     pub registers: Registers,
     /// `:k{x}`/`:ma[rk] {x}`'s own marks, by name — each a zero-width
     /// [`crate::document::MarkSet`] mark on the [`crate::Document`] the
-    /// call that set it targeted, so it shifts and survives undo exactly
-    /// as any other mark does. Only a document the host keeps paired with
-    /// this `ExState` (one [`crate::View`], typically) ever sees a name
-    /// resolve: swapping in a different document leaves a stale id here,
-    /// which simply fails to resolve rather than naming the wrong
-    /// document's line — the same one-document-at-a-time limitation
+    /// call that set it targeted, so it shifts with every edit the same
+    /// way any other mark does. An undo/redo that jumps past the point the
+    /// mark was set can still drop it (the restored snapshot simply never
+    /// had it), in which case the name resolves to `E20` rather than
+    /// reviving a stale line — [`crate::document::MarkSet`]'s own id space
+    /// stays retired either way, so a name whose mark undo dropped never
+    /// comes back aliased to an unrelated mark. Only a document the host
+    /// keeps paired with this `ExState` (one [`crate::View`], typically)
+    /// ever sees a name resolve: swapping in a different document leaves a
+    /// stale id here, which simply fails to resolve rather than naming the
+    /// wrong document's line — the same one-document-at-a-time limitation
     /// [`Self::visual_range`] already has. A host wiring Normal mode's own
     /// `m`/`` ` ``/`'` through `quadraui-vim`'s `VimEngine` keeps that
     /// engine's marks separately; the two are not the same store.
@@ -689,6 +694,21 @@ mod tests {
     }
 
     #[test]
+    fn k_sets_the_same_mark_as_mark_with_a_separating_space_too() {
+        let mut doc = Document::from_text("a\nb\nc", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("3k x", &mut doc, &mut state);
+        let effects = execute_line("'x", &mut doc, &mut state);
+        assert_eq!(
+            effects,
+            vec![Effect::Jump {
+                file: None,
+                pos: quadraui_text::Pos::new(2, 0)
+            }]
+        );
+    }
+
+    #[test]
     fn re_setting_a_mark_replaces_it_rather_than_leaving_a_stale_entry() {
         let mut doc = Document::from_text("a\nb\nc\nd", UndoKind::Linear);
         let mut state = ExState::new();
@@ -740,6 +760,38 @@ mod tests {
         assert_eq!(
             effects,
             vec![Effect::Message("E471: Argument required".to_string())]
+        );
+    }
+
+    #[test]
+    fn undoing_past_a_mark_then_setting_another_name_never_aliases_the_first() {
+        // Regression for the id-reuse bug: undoing past the point a named
+        // mark was set used to roll `MarkSet`'s own id counter back too,
+        // so the very next mark set anywhere (even under a different
+        // name) could be handed the same id and then have `set_mark`'s
+        // replace-on-reset path delete it out from under the first name.
+        let mut doc = Document::from_text("a\nb\nc", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("1d", &mut doc, &mut state);
+        execute_line("2mark x", &mut doc, &mut state);
+        doc.undo();
+        execute_line("1mark y", &mut doc, &mut state);
+        execute_line("2mark z", &mut doc, &mut state);
+
+        // `x`'s mark was dropped by the undo it predates restoring past;
+        // it must report missing rather than resolve to `y` or `z`'s line.
+        assert_eq!(
+            execute_line("'x", &mut doc, &mut state),
+            vec![Effect::Message("E20: Mark not set: 'x".to_string())]
+        );
+        // `z`'s own `set_mark` must not have deleted `y`'s mark by reusing
+        // its id.
+        assert_eq!(
+            execute_line("'y", &mut doc, &mut state),
+            vec![Effect::Jump {
+                file: None,
+                pos: quadraui_text::Pos::new(0, 0)
+            }]
         );
     }
 

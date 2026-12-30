@@ -420,6 +420,18 @@ fn mark_has_no_domain_neutral_meaning_and_surfaces_to_the_host() {
 }
 
 #[test]
+fn k_mark_surfaces_to_the_host_the_same_shape_as_mark_does() {
+    let mut s = sheet();
+    let mut state = ExState::new();
+    let effects = execute_domain_line("1kx", &mut s, &mut state);
+    assert_eq!(
+        effects,
+        vec![Effect::HostCommand("k".to_string(), vec!["x".to_string()])]
+    );
+    assert_eq!(s.host_range, Some(Some((cell(0, 0), cell(0, 0)))));
+}
+
+#[test]
 fn substitute_n_flag_counts_without_editing() {
     let mut s = sheet();
     let mut state = ExState::new();

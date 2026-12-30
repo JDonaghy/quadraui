@@ -116,30 +116,43 @@ pub(super) fn is_shift_prefix(rest: &str) -> bool {
     matches!(rest.chars().next(), Some('>') | Some('<'))
 }
 
-/// `:k{a-zA-Z}` — `:mark`'s other spelling (`:h :k`), with the mark name
-/// packed directly against the command letter rather than separated by
-/// whitespace, so it can't go through [`split_command`]'s
-/// leading-ASCII-letters name extraction the way every other built-in
-/// does — that would swallow the mark name into the command name itself
-/// (`"kx"` is a two-letter run, not `"k"` plus an argument). Checked here,
-/// before that extraction runs; `None` when `rest` doesn't start with `k`
-/// followed by exactly one more ASCII letter and nothing else, so the
-/// caller falls through to the ordinary name-based dispatch (a bare `:k`,
-/// `:keepalt`, …).
+/// `:k {a-zA-Z}`/`:k{a-zA-Z}`'s mark name — `:mark`'s other spelling
+/// (`:h :k`). Vim accepts the mark name either packed directly against the
+/// command letter or separated from it by whitespace, so this can't go
+/// through [`split_command`]'s leading-ASCII-letters name extraction the
+/// way every other built-in does — that would swallow the mark name into
+/// the command name itself (`"kx"` is a two-letter run, not `"k"` plus an
+/// argument). `None` when `rest` doesn't start with `k`, optional
+/// whitespace, then exactly one more ASCII letter and nothing but
+/// whitespace after it. Shared by [`try_mark_k`] (the line instance) and
+/// `super::domain::execute_inner` (a host domain, where `:k`/`:mark` are
+/// always [`Effect::HostCommand`]), so both spellings reach the host as
+/// the same `HostCommand("k", [name])` shape.
+pub(super) fn split_k_mark(rest: &str) -> Option<char> {
+    let mut chars = rest.chars();
+    if chars.next()? != 'k' {
+        return None;
+    }
+    let after_k = chars.as_str().trim_start();
+    let mut name_chars = after_k.chars();
+    let name = name_chars.next().filter(|c| c.is_ascii_alphabetic())?;
+    if !name_chars.as_str().trim().is_empty() {
+        return None;
+    }
+    Some(name)
+}
+
+/// Checked before [`split_command`]'s own name extraction runs; `None`
+/// when [`split_k_mark`] doesn't recognise `rest`, so the caller falls
+/// through to the ordinary name-based dispatch (a bare `:k`, `:keepalt`,
+/// …).
 fn try_mark_k(
     rest: &str,
     range: &LineRange,
     doc: &mut Document,
     state: &mut ExState,
 ) -> Option<Result<Vec<Effect>, String>> {
-    let mut chars = rest.chars();
-    if chars.next()? != 'k' {
-        return None;
-    }
-    let name = chars.next().filter(|c| c.is_ascii_alphabetic())?;
-    if !chars.as_str().is_empty() {
-        return None;
-    }
+    let name = split_k_mark(rest)?;
     if !state.builtins.contains(BuiltinSet::MARK) {
         return Some(Ok(passthrough("k", false, &name.to_string())));
     }
