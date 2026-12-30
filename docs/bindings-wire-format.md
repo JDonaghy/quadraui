@@ -1007,6 +1007,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_ToolbarButtonGroup`](#wire-_toolbarbuttongroup)
 - [`_ToolbarButtonLabel`](#wire-_toolbarbuttonlabel)
 - [`_ToolbarButtonMenuButton`](#wire-_toolbarbuttonmenubutton)
+- [`_ToolbarButtonStack`](#wire-_toolbarbuttonstack)
 - [`_ToolbarEventButtonClicked`](#wire-_toolbareventbuttonclicked)
 - [`_ToolbarEventFieldChanged`](#wire-_toolbareventfieldchanged)
 - [`_ToolbarEventFieldCleared`](#wire-_toolbareventfieldcleared)
@@ -7046,6 +7047,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `Action` | `_ToolbarButtonAction` | A clickable action button. |
 | `Label` | `_ToolbarButtonLabel` | A non-clickable label segment (e.g. |
 | `Group` | `_ToolbarButtonGroup` | A bordered cluster of buttons — back/forward sharing one pill, or a view-mode segmented control where exactly one child is on. |
+| `Stack` | `_ToolbarButtonStack` | A column-stacked run of small buttons inside a `Self::Group` — the Excel ribbon's Cut/Copy/Format Painter column beside a `crate::primitives::button::ButtonSize::Large` Paste, or its Bold/Italic/Underline block as two rows of three. |
 | `Field` | `_ToolbarButtonField` | An embedded `crate::primitives::text_field::TextField` — the Finder-style trailing-edge search box. |
 | `MenuButton` | `_ToolbarButtonMenuButton` | A pull-down button — "Group by ▾", "Action ▾" — painted as an `Self::Action`-shaped pill plus a trailing `▾` affordance. |
 
@@ -7086,6 +7088,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `id` | `WidgetId` | yes |  |
 | `label` | `string` | yes |  |
 | `menu` | `ContextMenuItem[]` | yes |  |
+
+<a id="wire-_toolbarbuttonstack"></a>
+#### `_ToolbarButtonStack`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `items` | `ToolbarButton[]` | yes |  |
+| `rows` | `number` | no |  |
 
 <a id="wire-_toolbareventbuttonclicked"></a>
 #### `_ToolbarEventButtonClicked`

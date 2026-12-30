@@ -57,19 +57,19 @@ fn tui_toolbar_effective(bar: &Toolbar, width: f32) -> Toolbar {
 
 /// Which row within `rows` [`super::cell_paint::draw_group_horizontal`]
 /// paints a [`ToolbarButton::Group`]'s `caption` text on, given the row
-/// the group's own content already paints on (`text_row`) and whether
-/// that group holds a [`crate::primitives::button::ButtonSize::Large`]
-/// child (`has_large_child`).
+/// the group's own content starts on (`text_row`) and how many rows that
+/// content spans (`content_rows` — [`super::group_content_rows`]).
 ///
 /// A plain group's content is one row (`text_row`), so the caption goes
 /// directly under it when `rows` has a second row to spare, otherwise
 /// directly over it, otherwise `None` (a single-row slot has no second
 /// row to spare — the caption silently doesn't paint, the same graceful
 /// degrade every other TUI chrome in this module falls back to under
-/// width pressure). A `Large` child's content is *two* rows
-/// (`text_row`, `text_row + 1` — the stacked icon and label), so its
-/// caption goes two rows under `text_row` when there's room, otherwise
-/// one row over it (never between the stacked pair), otherwise `None`.
+/// width pressure). Taller content — a
+/// [`crate::primitives::button::ButtonSize::Large`] child's icon over
+/// label, a [`ToolbarButton::Stack`]'s rows — puts the caption
+/// `content_rows` rows under `text_row` when there's room, otherwise one
+/// row over it (never between content rows), otherwise `None`.
 ///
 /// The single source of truth for "which row is the caption's" — both
 /// the paint path (which row to paint `caption` on, and which rows to
@@ -79,19 +79,11 @@ fn tui_toolbar_effective(bar: &Toolbar, width: f32) -> Toolbar {
 pub(super) fn group_caption_row(
     text_row: u16,
     rows: &std::ops::Range<u16>,
-    has_large_child: bool,
+    content_rows: u16,
 ) -> Option<u16> {
-    if has_large_child {
-        return if text_row + 2 < rows.end {
-            Some(text_row + 2)
-        } else if text_row > rows.start {
-            Some(text_row - 1)
-        } else {
-            None
-        };
-    }
-    if text_row + 1 < rows.end {
-        Some(text_row + 1)
+    let below = text_row + content_rows.max(1);
+    if below < rows.end {
+        Some(below)
     } else if text_row > rows.start {
         Some(text_row - 1)
     } else {
@@ -140,16 +132,22 @@ fn exclude_group_caption_rows(
         else {
             continue;
         };
-        let has_large_child = items
-            .iter()
-            .any(|item| matches!(item, ToolbarButton::Action { spec, .. } if super::is_large_action(spec)));
-        let Some(caption_row) = group_caption_row(text_row, &rows, has_large_child) else {
+        let content_rows = super::group_content_rows(items) as u16;
+        let Some(caption_row) = group_caption_row(text_row, &rows, content_rows) else {
             continue;
         };
         trim_caption_row(&mut vis.bounds, text_row, caption_row);
         for child in &mut vis.group_children {
             trim_caption_row(&mut child.bounds, text_row, caption_row);
         }
+        // Stacked buttons re-tile the carved span row by row rather than
+        // keeping whatever a per-row trim left of their original rows.
+        super::restack_group_children(
+            &mut vis.group_children,
+            items,
+            vis.bounds.y,
+            vis.bounds.height,
+        );
     }
 }
 

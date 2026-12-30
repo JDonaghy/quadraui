@@ -3472,6 +3472,7 @@ class _ToolbarButtonDict(TypedDict):
     Action: NotRequired[_ToolbarButtonAction]  # A clickable action button.
     Label: NotRequired[_ToolbarButtonLabel]  # A non-clickable label segment (e.g.
     Group: NotRequired[_ToolbarButtonGroup]  # A bordered cluster of buttons — back/forward sharing one pill, or a view-mode segmented control where exactly one child is on.
+    Stack: NotRequired[_ToolbarButtonStack]  # A column-stacked run of small buttons inside a `Self::Group` — the Excel ribbon's Cut/Copy/Format Painter column beside a `crate::primitives::button::ButtonSize::Large` Paste, or its Bold/Italic/Underline block as two rows of three.
     Field: NotRequired[_ToolbarButtonField]  # An embedded `crate::primitives::text_field::TextField` — the Finder-style trailing-edge search box.
     MenuButton: NotRequired[_ToolbarButtonMenuButton]  # A pull-down button — "Group by ▾", "Action ▾" — painted as an `Self::Action`-shaped pill plus a trailing `▾` affordance.
 
@@ -3496,6 +3497,10 @@ class _ToolbarButtonMenuButton(TypedDict):
     id: WidgetId
     label: str
     menu: List[ContextMenuItem]
+
+class _ToolbarButtonStack(TypedDict):
+    items: List[ToolbarButton]
+    rows: NotRequired[int]
 
 class _ToolbarEventButtonClicked(TypedDict):
     id: WidgetId

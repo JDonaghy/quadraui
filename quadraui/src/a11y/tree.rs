@@ -1584,6 +1584,7 @@ fn toolbar_child_key(idx: usize, button: &ToolbarButton) -> String {
         ToolbarButton::Separator => format!("separator.{idx}"),
         ToolbarButton::Label { .. } => format!("label.{idx}"),
         ToolbarButton::Spacer => format!("spacer.{idx}"),
+        ToolbarButton::Stack { .. } => format!("stack.{idx}"),
         ToolbarButton::Group { id, .. } => format!("group.{}", id.as_str()),
         ToolbarButton::Field { id, .. } => format!("field.{}", id.as_str()),
         ToolbarButton::MenuButton { id, .. } => format!("menubutton.{}", id.as_str()),
@@ -1636,6 +1637,7 @@ fn toolbar_group_child_info(item: &ToolbarButton, exclusive: bool) -> A11yInfo {
         ToolbarButton::Separator
         | ToolbarButton::Spacer
         | ToolbarButton::Group { .. }
+        | ToolbarButton::Stack { .. }
         | ToolbarButton::Field { .. }
         | ToolbarButton::MenuButton { .. } => A11yInfo::new().with_role(A11yRole::Presentation),
     }
@@ -1690,14 +1692,16 @@ fn toolbar_child(idx: usize, button: &ToolbarButton, role: ToolbarItemRole) -> A
             A11yChild::new(key, info)
         }
         // A spacer is an invisible layout gap: no node an assistive
-        // technology should ever land on.
-        ToolbarButton::Spacer => {
+        // technology should ever land on. A top-level `Stack` is inert
+        // (it paints only inside a `Group`), so it reads the same way.
+        ToolbarButton::Spacer | ToolbarButton::Stack { .. } => {
             A11yChild::new(key, A11yInfo::new().with_role(A11yRole::Presentation))
         }
         // `exclusive` picks `radiogroup` (a segmented control) over the
         // plain `group` a cluster of independent actions (back/forward)
         // reads as; each child nests underneath carrying its own role —
-        // see `toolbar_group_child_info`.
+        // see `toolbar_group_child_info`. A `Stack`'s buttons nest as
+        // ordinary children, in their column-major `group_leaves` order.
         ToolbarButton::Group {
             items,
             exclusive,
@@ -1713,8 +1717,8 @@ fn toolbar_child(idx: usize, button: &ToolbarButton, role: ToolbarItemRole) -> A
             if let Some(label) = label.clone().and_then(non_empty) {
                 info = info.with_label(label);
             }
-            let children = items
-                .iter()
+            let children = crate::primitives::toolbar::group_leaves(items)
+                .into_iter()
                 .enumerate()
                 .map(|(cidx, item)| {
                     let ckey = format!("{key}.{}", toolbar_child_key(cidx, item));

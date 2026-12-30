@@ -395,8 +395,9 @@ fn draw_toolbar_item(
         }
         // A `Spacer`'s slot is painted already (the bar-background
         // fill loop above), and it is never clickable, so there is
-        // nothing further to draw here.
-        ToolbarButton::Spacer => {}
+        // nothing further to draw here. A top-level `Stack` is inert the
+        // same way; it paints only as a `Group` child.
+        ToolbarButton::Spacer | ToolbarButton::Stack { .. } => {}
         ToolbarButton::Group { items, caption, .. } => {
             draw_group_horizontal(
                 surface,
@@ -700,6 +701,12 @@ fn stacked_action_fallback_content(icon: Option<&str>, label: &str, content_w: u
 /// caption took the only spare row) falls back to the single-row fit
 /// [`stacked_action_fallback_content`] also gives a top-level `Large`
 /// action with no second row to stack into.
+///
+/// A [`ToolbarButton::Stack`] child's buttons each fill only their own
+/// row(s) of `content_rows` (their [`GroupChildBounds::bounds`]), paint
+/// their text on the first of them, and draw their `│` divider along
+/// those rows only — so a column of three reads as three one-row buttons
+/// beside a full-height neighbour.
 #[allow(clippy::too_many_arguments)]
 fn draw_group_horizontal(
     surface: &mut dyn CellSurface,
@@ -737,11 +744,11 @@ fn draw_group_horizontal(
     // (`text_row`, `text_row + 1`), so a caption on a group that holds
     // one lands two rows under `text_row` instead of one — see
     // `group_caption_row`'s own doc.
-    let has_large_child = items
-        .iter()
-        .any(|item| matches!(item, ToolbarButton::Action { spec, .. } if is_large_action(spec)));
-    let caption_row = caption.and_then(|_| group_caption_row(text_row, &rows, has_large_child));
+    let caption_row = caption
+        .and_then(|_| group_caption_row(text_row, &rows, super::group_content_rows(items) as u16));
     let content_rows = caption_rows_excluding(&rows, text_row, caption_row);
+    let leaves = super::group_leaves(items);
+    let leaf_rows = super::group_leaf_rows(items);
 
     // The group's own leading/trailing bracket cells.
     for y in content_rows.clone() {
@@ -751,6 +758,10 @@ fn draw_group_horizontal(
         }
     }
 
+    let first_x = vis
+        .group_children
+        .first()
+        .map_or(item_x, |c| c.bounds.x.round() as u16);
     for child in &vis.group_children {
         let cx = child.bounds.x.round() as u16;
         let cw = child.bounds.width.round() as u16;
@@ -758,15 +769,33 @@ fn draw_group_horizontal(
             continue;
         }
 
-        // Divider cell immediately before this child (every child but
-        // the first).
-        if child.item_idx > 0 && cx > item_x {
-            for y in content_rows.clone() {
+        // A stacked button owns only its own row(s) of the content span,
+        // and paints its text on the first of them; every other child
+        // owns the whole span and paints on the bar's `text_row`.
+        let stacked = matches!(leaf_rows.get(child.item_idx), Some(Some(_)));
+        let (child_rows, child_text_row) = if stacked {
+            let top = (child.bounds.y.round() as u16).max(content_rows.start);
+            let bottom = ((child.bounds.y + child.bounds.height).round() as u16)
+                .min(content_rows.end)
+                .max(top);
+            (top..bottom, top)
+        } else {
+            (content_rows.clone(), text_row)
+        };
+        if child_rows.is_empty() {
+            continue;
+        }
+
+        // Divider cell immediately before this child — every child with
+        // a neighbour to its left, so not the first child, nor any
+        // button in a leading Stack's first column.
+        if cx > first_x && cx > item_x {
+            for y in child_rows.clone() {
                 surface.put_char(cx - 1, y, '│', solid_style(muted, group_bg));
             }
         }
 
-        let Some(btn) = items.get(child.item_idx) else {
+        let Some(btn) = leaves.get(child.item_idx).copied() else {
             continue;
         };
         let (label, icon, key_hint, enabled, large): (
@@ -788,7 +817,7 @@ fn draw_group_horizontal(
                 icon.as_deref(),
                 key_hint.as_deref(),
                 *enabled,
-                is_large_action(spec),
+                is_large_action(spec) && !stacked,
             ),
             ToolbarButton::Label { text, .. } => (text.as_str(), None, None, true, false),
             _ => continue,
@@ -811,7 +840,7 @@ fn draw_group_horizontal(
             (fg, group_bg)
         };
 
-        for y in content_rows.clone() {
+        for y in child_rows.clone() {
             for dx in 0..cw {
                 surface.put_char(cx + dx, y, ' ', solid_style(cell_fg, cell_bg));
             }
@@ -874,7 +903,7 @@ fn draw_group_horizontal(
             if col + cw2 > cw {
                 break;
             }
-            surface.put_char(cx + col, text_row, ch, solid_style(cell_fg, cell_bg));
+            surface.put_char(cx + col, child_text_row, ch, solid_style(cell_fg, cell_bg));
             col += cw2;
         }
     }
@@ -1063,7 +1092,7 @@ pub fn draw_toolbar_oriented(
             }
             // The spacer's rows are already bar-background from the fill
             // loop above; nothing more to paint, and it's never clickable.
-            ToolbarButton::Spacer => {}
+            ToolbarButton::Spacer | ToolbarButton::Stack { .. } => {}
             // A vertical rail's `row_h` is always 1 (one item per row —
             // see this function's own doc), so `draw_group_horizontal`'s
             // caption row never finds the extra row it needs here; the

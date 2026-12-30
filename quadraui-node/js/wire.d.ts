@@ -3487,7 +3487,7 @@ export interface _ToolbarButtonAction {
   tooltip?: string; // Optional hover tooltip.
 }
 
-export type _ToolbarButtonDict = { Action: _ToolbarButtonAction; } | { Label: _ToolbarButtonLabel; } | { Group: _ToolbarButtonGroup; } | { Field: _ToolbarButtonField; } | { MenuButton: _ToolbarButtonMenuButton; };
+export type _ToolbarButtonDict = { Action: _ToolbarButtonAction; } | { Label: _ToolbarButtonLabel; } | { Group: _ToolbarButtonGroup; } | { Stack: _ToolbarButtonStack; } | { Field: _ToolbarButtonField; } | { MenuButton: _ToolbarButtonMenuButton; };
 
 export interface _ToolbarButtonField {
   field: TextField;
@@ -3513,6 +3513,11 @@ export interface _ToolbarButtonMenuButton {
   id: WidgetId;
   label: string;
   menu: ContextMenuItem[];
+}
+
+export interface _ToolbarButtonStack {
+  items: ToolbarButton[];
+  rows?: number;
 }
 
 export interface _ToolbarEventButtonClicked {
