@@ -618,6 +618,107 @@ test("Document toggleFold closes then reopens a defined region", () => {
   assert.equal(doc.foldAt(0), null);
 });
 
+test("Document diagnostic lifecycle round-trips and paints through the descriptor", () => {
+  const doc = new Document("one\ntwo\nthree", "vim");
+  assert.deepEqual(doc.getDiagnostics(), []);
+
+  const id = doc.setDiagnostic(1, 0, 1, 3, "error", "boom");
+  const diags = doc.getDiagnostics();
+  assert.equal(diags.length, 1);
+  assert.equal(diags[0].id, id);
+  assert.deepEqual(diags[0].start, { line: 1, col: 0 });
+  assert.deepEqual(diags[0].end, { line: 1, col: 3 });
+  assert.equal(diags[0].severity, "error");
+  assert.equal(diags[0].message, "boom");
+
+  const descriptor = doc._handle.descriptorJson() as Record<string, unknown>;
+  const lines = descriptor.lines as Record<string, unknown>[];
+  assert.equal((lines[1].diagnostics as unknown[]).length, 1);
+
+  assert.equal(doc.removeDiagnostic(id), true);
+  assert.equal(doc.removeDiagnostic(id), false, "already removed");
+  assert.deepEqual(doc.getDiagnostics(), []);
+
+  doc.setDiagnostic(0, 0, 0, 1, "warning", "again");
+  doc.clearDiagnostics();
+  assert.deepEqual(doc.getDiagnostics(), []);
+});
+
+test("Document setDiagnostic throws for an unknown severity", () => {
+  const doc = new Document("one", "vim");
+  assert.throws(() => doc.setDiagnostic(0, 0, 0, 1, "catastrophic" as any, "oops"));
+});
+
+test("Document annotation lifecycle round-trips and paints as annotationRuns", () => {
+  const doc = new Document("one\ntwo", "vim");
+  assert.deepEqual(doc.getAnnotations(), []);
+
+  const id = doc.setAnnotation(0, "// blame: alice");
+  const annotations = doc.getAnnotations();
+  assert.equal(annotations.length, 1);
+  assert.equal(annotations[0].id, id);
+  assert.equal(annotations[0].line, 0);
+  assert.equal(annotations[0].text, "// blame: alice");
+
+  const descriptor = doc._handle.descriptorJson() as Record<string, unknown>;
+  const lines = descriptor.lines as Record<string, unknown>[];
+  assert.equal((lines[0].annotation_runs as unknown[]).length, 1);
+  assert.equal((lines[1].annotation_runs as unknown[]).length, 0);
+
+  assert.equal(doc.removeAnnotation(id), true);
+  assert.deepEqual(doc.getAnnotations(), []);
+
+  doc.setAnnotation(1, "second");
+  doc.clearAnnotations();
+  assert.deepEqual(doc.getAnnotations(), []);
+});
+
+test("Document indentWidth round-trips and drives the descriptor's indent guides", () => {
+  const doc = new Document("fn main() {\n        let x = 1;\n}", "vim");
+  assert.equal(doc.getIndentWidth(), 0, "no guides by default");
+  let descriptor = doc._handle.descriptorJson() as Record<string, unknown>;
+  let lines = descriptor.lines as Record<string, unknown>[];
+  assert.deepEqual(lines[1].indent_guides, []);
+
+  doc.setIndentWidth(4);
+  assert.equal(doc.getIndentWidth(), 4);
+  descriptor = doc._handle.descriptorJson() as Record<string, unknown>;
+  lines = descriptor.lines as Record<string, unknown>[];
+  assert.deepEqual(lines[1].indent_guides, [4]);
+});
+
+test("CodeEditor indentWidth option drives the same state as setIndentWidth", () => {
+  const doc = new Document("fn main() {\n        let x = 1;\n}", "vim");
+  const app: any = new App(40, 10, {
+    view: () => Column([CodeEditor(doc, { id: "ed", keymap: "vim", indentWidth: 4 })]),
+    onEvent: () => false,
+  });
+  app.step();
+  assert.equal(doc.getIndentWidth(), 4);
+});
+
+test("Document getBracketMatch reports the pair under the cursor", () => {
+  const doc = new Document("fn main() {}", "vscode");
+  assert.equal(doc.getBracketMatch(), null);
+  doc.handleKey({
+    Editor: [
+      "ed",
+      {
+        Pointer: {
+          hit: { BufferPos: { line: 0, col: 10 } },
+          col: 10,
+          kind: { Down: "Left" },
+          mods: {},
+        },
+      },
+    ],
+  });
+  assert.deepEqual(doc.getBracketMatch(), {
+    open: { line: 0, col: 10 },
+    close: { line: 0, col: 11 },
+  });
+});
+
 test("Document openAllFolds clears every closed region at once", () => {
   const doc = new Document("one\ntwo\nthree\nfour\nfive\nsix", "vim");
   doc.closeFold(0, 1);

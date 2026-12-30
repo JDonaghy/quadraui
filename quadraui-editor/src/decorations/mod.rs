@@ -50,6 +50,33 @@ pub enum DiagnosticSeverity {
     Hint = 4,
 }
 
+impl DiagnosticSeverity {
+    /// Every severity, worst first.
+    pub const ALL: [DiagnosticSeverity; 4] = [
+        DiagnosticSeverity::Error,
+        DiagnosticSeverity::Warning,
+        DiagnosticSeverity::Information,
+        DiagnosticSeverity::Hint,
+    ];
+
+    /// `self`'s lowercase name — `"error"`, `"warning"`, `"information"`
+    /// or `"hint"` — the string form a binding puts on the wire.
+    pub fn name(self) -> &'static str {
+        match self {
+            DiagnosticSeverity::Error => "error",
+            DiagnosticSeverity::Warning => "warning",
+            DiagnosticSeverity::Information => "information",
+            DiagnosticSeverity::Hint => "hint",
+        }
+    }
+
+    /// The severity [`Self::name`] returns `name` for, or `None` when
+    /// `name` is none of the four.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.name() == name)
+    }
+}
+
 /// Per-line git diff status, this crate's own copy of the same shape as
 /// `quadraui::GitLineStatus`, for the same reason as [`DiagnosticSeverity`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,6 +104,22 @@ pub struct DecorationStyle {
 /// that minted it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DecorationId(u64);
+
+impl DecorationId {
+    /// `self`'s raw id, for a host that must hand it across an FFI/wire
+    /// boundary (a binding's own `u64`/`number`) instead of this opaque
+    /// type — see [`Self::from_raw`] for the inverse.
+    pub fn into_raw(self) -> u64 {
+        self.0
+    }
+
+    /// The counterpart of [`Self::into_raw`]: reconstructs the id a
+    /// previous [`RangeLayer::insert`] minted, for a later
+    /// [`RangeLayer::remove`]/[`RangeLayer::get`] call.
+    pub fn from_raw(raw: u64) -> Self {
+        DecorationId(raw)
+    }
+}
 
 /// One decoration layer: a host-owned set of `(Range, T)` entries anchored
 /// to a [`crate::Document`]'s buffer.
@@ -262,6 +305,31 @@ mod tests {
 
     fn range(a: (usize, usize), b: (usize, usize)) -> Range {
         Range::new(Pos::new(a.0, a.1), Pos::new(b.0, b.1))
+    }
+
+    /// [`DecorationId::into_raw`]/[`DecorationId::from_raw`] round-trip a
+    /// [`RangeLayer::insert`]ed id through the plain `u64` a binding puts
+    /// on the wire, and the reconstructed id still finds the same entry.
+    #[test]
+    fn decoration_id_round_trips_through_its_raw_u64() {
+        let mut layer = RangeLayer::new();
+        let id = layer.insert(range((0, 0), (0, 1)), "payload".to_string());
+        let raw = id.into_raw();
+        let rebuilt = DecorationId::from_raw(raw);
+        assert_eq!(rebuilt, id);
+        assert_eq!(layer.get(rebuilt).unwrap().1, "payload");
+    }
+
+    #[test]
+    fn diagnostic_severity_names_round_trip_and_reject_unknowns() {
+        for severity in DiagnosticSeverity::ALL {
+            assert_eq!(
+                DiagnosticSeverity::from_name(severity.name()),
+                Some(severity)
+            );
+        }
+        assert_eq!(DiagnosticSeverity::from_name("Error"), None);
+        assert_eq!(DiagnosticSeverity::from_name("catastrophic"), None);
     }
 
     #[test]

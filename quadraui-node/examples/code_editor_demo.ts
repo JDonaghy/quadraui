@@ -18,6 +18,12 @@
 // the `fn main` body starts pre-folded, so the first thing on screen is
 // its single collapsed header line.
 //
+// A warning diagnostic (`doc.setDiagnostic`) sits on the `println!` call
+// from the start -- its squiggle and the line-number gutter's warning
+// glyph are visible once the fold above it opens. `doc.setIndentWidth(4)`
+// turns on indent guides for every indented line; `doc.setAnnotation`
+// leaves a blame-style inline note after `fn main`'s own header line.
+//
 //     node examples/code_editor_demo.ts --tui      # a real terminal
 //     node examples/code_editor_demo.ts --native   # a native window
 //     node examples/code_editor_demo.ts            # headless smoke run
@@ -41,6 +47,9 @@ const doc = new Document(
   "vim",
 );
 doc.closeFold(0, 3);
+doc.setIndentWidth(4);
+doc.setAnnotation(0, "// alice, 2 days ago");
+doc.setDiagnostic(2, 4, 2, 20, "warning", "unnecessary println");
 const state = { keymap: "vim" as "vim" | "vscode", status: "" };
 
 function onSelectionChange(selection: { anchor: { line: number; col: number }; head: { line: number; col: number } }) {

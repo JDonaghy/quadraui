@@ -82,7 +82,9 @@ use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
 
 use quadraui_editor::decorations::{bracket_match, indent_guides};
-use quadraui_editor::{DecorationStyle, Decorations, DiagnosticSeverity as EdDiagnosticSeverity};
+use quadraui_editor::{
+    DecorationId, DecorationStyle, Decorations, DiagnosticSeverity as EdDiagnosticSeverity,
+};
 use quadraui_editor::{Document, DocumentId, EditorHost, VimKeymap, VsCodeKeymap};
 use quadraui_editor::{Editor as Session, GitLineStatus as EdGitLineStatus, Keymap};
 use quadraui_editor::{UndoKind, View as SessionView, ViewId};
@@ -948,6 +950,19 @@ impl EditorWidget {
         self
     }
 
+    /// Sets the indent-guide column width on a widget already in use —
+    /// the non-consuming form of [`EditorWidget::with_indent_width`], for
+    /// a host that toggles indent guides from a setting at runtime.
+    pub fn set_indent_width(&mut self, indent_width: usize) {
+        self.indent_width = indent_width;
+    }
+
+    /// The column width [`Self::decorations`]' indent guides draw a rule
+    /// at every multiple of — `0` means none.
+    pub fn indent_width(&self) -> usize {
+        self.indent_width
+    }
+
     /// The diagnostics, gutter signs, spell errors, ghost text, semantic
     /// tokens, blame and search-match layers this widget paints through
     /// the [`crate::Editor`] primitive — see [`Self::decorations_mut`] for
@@ -965,6 +980,33 @@ impl EditorWidget {
     /// [`Self::update`] makes from then on — nothing further to call.
     pub fn decorations_mut(&mut self) -> &mut Decorations {
         &mut self.decorations
+    }
+
+    /// Sets `line`'s inline annotation (the [`Decorations::blame`] layer
+    /// every line's `annotation_runs` paints from), replacing whatever
+    /// annotation that line already had rather than stacking a second
+    /// one beside it. Returns the new entry's id.
+    pub fn set_annotation(&mut self, line: usize, text: String) -> DecorationId {
+        let blame = &mut self.decorations.blame;
+        let stale: Vec<DecorationId> = blame
+            .iter()
+            .filter(|(_, range, _)| range.start.line == line)
+            .map(|(id, _, _)| id)
+            .collect();
+        for id in stale {
+            blame.remove(id);
+        }
+        blame.insert(Range::new(Pos::new(line, 0), Pos::new(line, 0)), text)
+    }
+
+    /// The `()`/`[]`/`{}` pair the primary cursor sits on, in buffer
+    /// positions (open, close), or `None` when it isn't on one or that
+    /// one has no match — the unclipped form of the descriptor's
+    /// viewport-mapped `bracket_match_positions`.
+    pub fn bracket_match(&self) -> Option<(Pos, Pos)> {
+        let view = self.session_view()?;
+        let doc = self.doc(view.document())?;
+        bracket_match::find_match(&doc, view.selections().primary().head)
     }
 
     /// Drains every edit this widget's session has made to the document
@@ -6433,6 +6475,58 @@ mod tests {
         assert!(!after.lines[2].diagnostics.is_empty());
         assert_eq!(after.lines[3].git_diff, Some(GitLineStatus::Modified));
         assert_eq!(after.bracket_match_positions, vec![(1, 10), (4, 0)]);
+    }
+
+    /// `indent_width`/`set_indent_width` round-trip, and a non-zero width
+    /// makes a doubly-indented line's `indent_guides` non-empty — see
+    /// `quadraui_editor::decorations::indent_guides::for_line`'s own doc
+    /// for why a single indent level draws no guide yet.
+    /// `set_annotation` on a line that already has one replaces it, and
+    /// leaves other lines' annotations alone.
+    #[test]
+    fn set_annotation_replaces_the_same_lines_entry_only() {
+        let mut ed = EditorWidget::vim("e", "one\ntwo");
+        ed.set_annotation(0, "alice".to_string());
+        ed.set_annotation(1, "carol".to_string());
+        let bob = ed.set_annotation(0, "bob".to_string());
+        let mut entries: Vec<(usize, String)> = ed
+            .decorations()
+            .blame
+            .iter()
+            .map(|(_, r, t)| (r.start.line, t.clone()))
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![(0, "bob".to_string()), (1, "carol".to_string())]
+        );
+        assert_eq!(ed.decorations().blame.get(bob).unwrap().1, "bob");
+    }
+
+    /// `bracket_match` answers in buffer positions for the pair under the
+    /// primary cursor, and `None` off any bracket.
+    #[test]
+    fn bracket_match_reports_the_buffer_pair_under_the_cursor() {
+        let mut ed = EditorWidget::vim("e", "fn f() {\n}");
+        assert_eq!(ed.bracket_match(), None, "cursor starts on `f`");
+        ed.update(EditorInput::place(0, 7, false));
+        assert_eq!(ed.bracket_match(), Some((Pos::new(0, 7), Pos::new(1, 0))));
+    }
+
+    #[test]
+    fn set_indent_width_drives_the_descriptors_indent_guides() {
+        let mut ed = EditorWidget::vim("e", "fn main() {\n        let x = 1;\n}");
+        assert_eq!(ed.indent_width(), 0, "no guides by default");
+        assert!(ed.descriptor(Rect::new(0.0, 0.0, 80.0, 10.0)).lines[1]
+            .indent_guides
+            .is_empty());
+
+        ed.set_indent_width(4);
+        assert_eq!(ed.indent_width(), 4);
+        assert_eq!(
+            ed.descriptor(Rect::new(0.0, 0.0, 80.0, 10.0)).lines[1].indent_guides,
+            vec![4]
+        );
     }
 
     #[test]
