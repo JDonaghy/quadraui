@@ -17,6 +17,13 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Added
 
+- `QuiApp.cellStyle(x, y)` and the test harness's `Harness.cellStyle(x, y)`
+  / `Harness.styleOf(text)`: the per-cell colour readback `cellColors`
+  already gave, plus the glyph and ratatui's own text modifiers (`bold`,
+  `dim`, `italic`, `underline`, `reversed`, `crossedOut`, `slowBlink`,
+  `rapidBlink`, `hidden`) it dropped -- so a test can assert a selection
+  highlight, a bold header or an italic preview tab actually painted, not
+  just that its text is somewhere on screen (#3701).
 - The test harness (`@quadraui/node/testing`) makes a `ShellApp`'s activity
   bar addressable: `QuiApp.activityBarWire()` and
   `QuiApp.activityBarItemRect(id)` back a new `activity_bar`/`activity_item`

@@ -486,6 +486,41 @@ test("screen and contains read the rendered frame", () => {
   assert.ok(h.screenLines().some((line_: string) => line_.includes("alpha")));
 });
 
+test("cellStyle and styleOf read colours and modifiers screen() can't tell apart", () => {
+  // A preview tab paints `italic: true` and a dimmer `fg` than the
+  // permanent tab beside it; both stringify identically, so only a style
+  // read -- not `screen()`/`contains()` -- can tell them apart.
+  const app = new App(20, 3, {
+    view: () =>
+      Tabs(
+        [
+          Tab(TextDisplay([], { id: "t:c0" }), { title: "perm", id: "t:tab0" }),
+          Tab(TextDisplay([], { id: "t:c1" }), { title: "prev", id: "t:tab1", isPreview: true }),
+        ],
+        { id: "t:tabs", showTabClose: false },
+      ),
+  });
+  const h = harness(app);
+  assert.equal(h.screenLines()[0], "perm│prev│          ");
+
+  // Outside the viewport -> null, not an error.
+  assert.equal(h.cellStyle(100, 100), null);
+
+  const permStyle = h.cellStyle(0, 0);
+  const previewStyle = h.cellStyle(5, 0);
+  assert.ok(permStyle !== null && previewStyle !== null);
+  assert.equal(permStyle.italic, false);
+  assert.equal(previewStyle.italic, true);
+  assert.notDeepEqual(permStyle.fg, previewStyle.fg);
+
+  // `styleOf` is the same read, found by the tab's own label instead of a
+  // coordinate -- `ch` differs (it lands mid-label, not on "p"), but the
+  // colours/modifiers painted across the whole label agree.
+  const { ch: _ch, ...previewStyleRest } = previewStyle;
+  assert.deepEqual(h.styleOf("prev"), { ...previewStyleRest, ch: "e" });
+  assert.throws(() => h.styleOf("nope"), WidgetNotFoundError);
+});
+
 test("a toolbar reports its buttons", () => {
   const app = new App(30, 6, {
     view: () =>
