@@ -226,6 +226,60 @@ test("h.clickPanel raises on an id with nothing painted", () => {
   assert.throws(() => h.clickPanel("panel:does-not-exist"));
 });
 
+test("a short viewport that overflows the activity bar still resolves every row to its own panel, not a shifted neighbour", () => {
+  // Three top panels and three bottom items, but a viewport short enough
+  // that the rail has no room for the last panel: bottom items win the
+  // collision and pin to the trailing edge in full, so "panel:c" is the
+  // one row that doesn't fit and drops. A fixed `bottomItems.length + i`
+  // offset would have pointed at this dropped row's old static index
+  // regardless of what actually painted; resolving from the real
+  // painted layout instead answers `null` for the row that isn't on
+  // screen and the correct row for everything that is.
+  const config = {
+    title: "Overflow",
+    panels: [
+      { id: "panel:a", icon: "A", tooltip: "Alpha", title: "ALPHA" },
+      { id: "panel:b", icon: "B", tooltip: "Bravo", title: "BRAVO" },
+      { id: "panel:c", icon: "C", tooltip: "Charlie", title: "CHARLIE" },
+    ],
+    bottom_items: [
+      { id: "bottom:x", icon: "X", tooltip: "X-ray" },
+      { id: "bottom:y", icon: "Y", tooltip: "Yankee" },
+      { id: "bottom:z", icon: "Z", tooltip: "Zulu" },
+    ],
+  };
+  const events: unknown[] = [];
+  const app = new ShellApp(80, 5, {
+    view: () => Text("main"),
+    shell: { config, onShellEvent: (e: unknown) => events.push(e) },
+  });
+  const h = harness(app);
+
+  // The dropped row: no rect to click, and `find` must not pretend
+  // otherwise -- `clickPanel` raises instead of landing on a neighbour.
+  assert.throws(() => h.clickPanel("panel:c"));
+
+  // The still-on-screen rows resolve to their own, distinct rects.
+  const rectOf = (id: string) => app.qui.activityBarItemRect(id);
+  const a = rectOf("panel:a");
+  const bottomX = rectOf("bottom:x");
+  const bottomY = rectOf("bottom:y");
+  const bottomZ = rectOf("bottom:z");
+  for (const rect of [a, bottomX, bottomY, bottomZ]) {
+    assert.ok(rect, "every on-screen row must have a rect");
+  }
+  const ys = [a, bottomX, bottomY, bottomZ].map((r: { y: number }) => r.y);
+  assert.equal(new Set(ys).size, ys.length, "every on-screen row paints at its own row");
+
+  // Switching to a row that IS on screen reaches that row, not a
+  // neighbour a stale static offset would have landed on instead.
+  h.clickPanel("panel:b");
+  h.refresh();
+  assert.ok(events.some((e) => JSON.stringify(e).includes("panel:b")));
+  assert.equal(h.find({ id: "panel:b" }).get("is_active"), true);
+  assert.equal(h.find({ id: "panel:a" }).get("is_active"), false);
+});
+
 test("shell control can be driven from inside a callback", () => {
   let app: InstanceType<typeof ShellApp>;
   app = new ShellApp(100, 30, {

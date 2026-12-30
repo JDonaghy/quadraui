@@ -4105,11 +4105,24 @@ impl QuiApp {
     /// The absolute rect of one activity-bar row this frame -- a panel's
     /// or bottom item's own icon cell, by its panel `id` -- resolved
     /// through the same painted-layout sub-rect record
-    /// [`Self::toolbar_button_rect`] reads, via
-    /// [`quadraui::primitives::activity_bar::ActivityBar::sub_regions`]'s
-    /// own `visible_items` order (bottom-pinned items first, then top
-    /// panels — see that primitive's own doc on
-    /// [`quadraui::primitives::activity_bar::ActivityBarLayout::visible_items`]).
+    /// [`Self::toolbar_button_rect`] reads.
+    ///
+    /// The `SubTarget` index a row answers to is its position in *this
+    /// frame's own* [`quadraui::primitives::activity_bar::ActivityBarLayout::hit_regions`]
+    /// (same order as `visible_items`, which
+    /// [`quadraui::primitives::activity_bar::ActivityBar::sub_regions`] enumerates
+    /// verbatim), not `bottom_items.len() + <panel index>`: a bar that
+    /// overflows a short viewport drops whichever rows don't fit
+    /// ([`quadraui::primitives::activity_bar::ActivityBar::layout`] skips
+    /// non-`Action` items and any row clipped to zero height), so a
+    /// fixed arithmetic offset would point at the wrong row -- or the
+    /// wrong panel's rect entirely -- once a row upstream of `id` is
+    /// missing. Reading the actual painted
+    /// [`quadraui::primitives::activity_bar::ActivityBarPrimitiveLayout`]
+    /// back out via [`quadraui::primitive::PaintedWidgets::painted_layout`]
+    /// finds `id`'s real row, or correctly answers `None` when that row
+    /// didn't paint this frame.
+    ///
     /// `null` on a plain app with no shell config, when `id` names
     /// neither a panel nor a bottom item, or when the row isn't currently
     /// on screen. `js/testing.ts`'s `Harness.clickPanel` clicks through
@@ -4117,25 +4130,19 @@ impl QuiApp {
     /// mouse-click round trip every other click helper uses.
     #[napi(js_name = "activityBarItemRect")]
     pub fn activity_bar_item_rect(&self, id: String) -> Option<serde_json::Value> {
-        let AppHost::Shell(host) = self.driver.app() else {
+        let AppHost::Shell(_) = self.driver.app() else {
             return None;
         };
-        let shell = host.shell_view();
         let target = WidgetId::new(id);
-        let bottom_len = shell.bottom_items.len();
-        let idx = shell
-            .bottom_items
-            .iter()
-            .position(|p| p.id == target)
-            .or_else(|| {
-                shell
-                    .panels
-                    .iter()
-                    .position(|p| p.id == target)
-                    .map(|i| bottom_len + i)
-            })?;
         let bar_id = WidgetId::new(quadraui::compose::app_shell::APP_SHELL_ACTIVITY_BAR_ID);
         let rect = quadraui::primitive::with_painted_widgets(|painted| {
+            let (_, layout) = painted.painted_layout(&bar_id)?;
+            let bar_layout = layout
+                .downcast_ref::<quadraui::primitives::activity_bar::ActivityBarPrimitiveLayout>(
+            )?;
+            let idx = bar_layout.layout.hit_regions.iter().position(|(_, hit)| {
+                matches!(hit, quadraui::ActivityBarHit::Item(hit_id) if *hit_id == target)
+            })?;
             painted.painted_sub_rect(&bar_id, quadraui::interactive::SubTarget(idx as u64))
         })?;
         Some(rect_to_json(rect))
