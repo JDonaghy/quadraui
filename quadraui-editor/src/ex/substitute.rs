@@ -759,6 +759,28 @@ mod tests {
     }
 
     #[test]
+    fn a_negated_class_in_a_spanning_pattern_does_not_run_past_the_next_line() {
+        // `\S` (negated) must not itself cross the line boundary it's
+        // matched through via the leading `\n` — only the `\n` atom joins
+        // "a" to "bc"; `\S\+` then stops at "bc"'s own end instead of
+        // continuing to consume "de" on the line after that.
+        let mut doc = Document::from_text("a\nbc\nde", UndoKind::Linear);
+        let mut st = state();
+        let (range, _) = range::parse_range("%");
+        substitute(&range, r"/a\n\S\+/X/", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "X\nde");
+    }
+
+    #[test]
+    fn a_negated_collection_in_a_spanning_pattern_does_not_run_past_the_next_line() {
+        let mut doc = Document::from_text(",\nfoo;\nbar", UndoKind::Linear);
+        let mut st = state();
+        let (range, _) = range::parse_range("%");
+        substitute(&range, r"/,\n[^;]*/X/", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "X;\nbar");
+    }
+
+    #[test]
     fn a_spanning_pattern_with_no_match_leaves_the_buffer_alone() {
         let mut doc = Document::from_text("foo\nbaz", UndoKind::Linear);
         let mut st = state();

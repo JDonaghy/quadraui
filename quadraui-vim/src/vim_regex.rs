@@ -120,6 +120,10 @@ pub struct Translation {
     /// Zero-width position assertions (`\%23l`, `\%23c`, `\%V`) that must be
     /// applied as a post-match filter — see [`PosConstraint`].
     pub pos_constraints: Vec<PosConstraint>,
+    /// `true` if translating this pattern emitted an atom that can actually
+    /// consume an embedded `\n` — see [`Compiled::spans_lines`], which this
+    /// feeds directly.
+    pub spans_lines: bool,
 }
 
 impl Translation {
@@ -196,26 +200,35 @@ pub fn escape_vim_literal(s: &str, magic: bool) -> String {
 }
 
 /// Character-class expansions for Vim's single-letter classes.
+///
+/// Every *negated* class (`[^...]`) excludes `\n` from the table itself —
+/// in real Vim, only a `\_`-prefixed atom ever crosses a line boundary, so
+/// bare `\D`/`\S`/`\W`/etc. must not match the embedded `\n` that joins
+/// lines together once a multi-line pool is searched as one string (`:h
+/// /\S` and friends never mention `<NL>`; only `:h /\_` does). The
+/// `\_`-prefixed path (`Translator::run`'s `'_'` arm) wraps whatever this
+/// returns in `(?:…|\n)`, which adds `\n` back explicitly — so excluding it
+/// here doesn't change `\_`-prefixed behaviour at all, only the bare one.
 fn class_for(c: char) -> Option<&'static str> {
     Some(match c {
         's' => "[ \\t]",
-        'S' => "[^ \\t]",
+        'S' => "[^ \\t\\n]",
         'd' => "[0-9]",
-        'D' => "[^0-9]",
+        'D' => "[^0-9\\n]",
         'w' => "[0-9A-Za-z_]",
-        'W' => "[^0-9A-Za-z_]",
+        'W' => "[^0-9A-Za-z_\\n]",
         'a' => "[A-Za-z]",
-        'A' => "[^A-Za-z]",
+        'A' => "[^A-Za-z\\n]",
         'l' => "[a-z]",
-        'L' => "[^a-z]",
+        'L' => "[^a-z\\n]",
         'u' => "[A-Z]",
-        'U' => "[^A-Z]",
+        'U' => "[^A-Z\\n]",
         'x' => "[0-9A-Fa-f]",
-        'X' => "[^0-9A-Fa-f]",
+        'X' => "[^0-9A-Fa-f\\n]",
         'o' => "[0-7]",
-        'O' => "[^0-7]",
+        'O' => "[^0-7\\n]",
         'h' => "[A-Za-z_]",
-        'H' => "[^A-Za-z_]",
+        'H' => "[^A-Za-z_\\n]",
         'i' => "[0-9A-Za-z_]",
         'I' => "[A-Za-z_]",
         // `k`/`K` are handled dynamically by `Translator::class_for_dynamic`
@@ -223,8 +236,8 @@ fn class_for(c: char) -> Option<&'static str> {
         // here only as the defensive fallback `keyword_class_fallback` uses
         'k' => "[0-9A-Za-z_]",
         'K' => "[A-Za-z_]",
-        'f' => "[^ \\t]",
-        'F' => "[^ \\t0-9]",
+        'f' => "[^ \\t\\n]",
+        'F' => "[^ \\t0-9\\n]",
         'p' => "[ -~]",
         'P' => "[ -~&&[^0-9]]",
         _ => return None,
@@ -260,6 +273,17 @@ struct Translator<'a> {
     last_atom_start: Option<usize>,
     /// Position assertions collected from `\%23l` / `\%23c` / `\%V`.
     pos_constraints: Vec<PosConstraint>,
+    /// `true` once an atom has been emitted that can actually consume an
+    /// embedded `\n` — set exactly at the emission points that do so (a
+    /// literal `\n` atom or in-collection `\n` escape, a `\_`-prefixed
+    /// atom/class/collection, or a `\%d10`/`\%x0a` character-code literal
+    /// equal to `\n`), never inferred from the translated text afterwards.
+    /// A substring check on the output (`out.contains("\\n")`) would be
+    /// exact only as long as nothing else ever wrote that two-character
+    /// sequence — the negated-class fix above now writes `\n` into every
+    /// bare negated class/collection precisely so it *doesn't* cross lines,
+    /// which would make that substring check misfire for every one of them.
+    spans_lines: bool,
     /// `[...]`-body fragments for `\k` / `\K` (`:h /\k`), derived from the
     /// host's current `'iskeyword'` option and supplied by the caller —
     /// see [`translate_with_keyword_class`].
@@ -391,6 +415,12 @@ impl<'a> Translator<'a> {
         self.out.push('[');
         if self.peek() == Some('^') {
             self.out.push('^');
+            // Vim's `[^...]` never crosses a line boundary bare — only a
+            // `\_[^...]` does, and that wrapper (`Translator::run`'s `'_'`
+            // arm) re-adds `\n` explicitly via `(?:…|\n)`, so excluding it
+            // here too is a no-op for that path and the needed fix for the
+            // bare one.
+            self.out.push_str("\\n");
             self.i += 1;
         }
         if self.peek() == Some(']') {
@@ -405,7 +435,10 @@ impl<'a> Translator<'a> {
                 '\\' => {
                     let n = self.bump().unwrap_or('\\');
                     match n {
-                        'n' => self.out.push_str("\\n"),
+                        'n' => {
+                            self.spans_lines = true;
+                            self.out.push_str("\\n");
+                        }
                         't' => self.out.push_str("\\t"),
                         'r' => self.out.push_str("\\r"),
                         'e' => self.out.push_str("\\x1b"),
@@ -500,6 +533,9 @@ impl<'a> Translator<'a> {
             .map_err(|_| "E-vimcode: invalid character code".to_string())?;
         let ch =
             char::from_u32(code).ok_or_else(|| "E-vimcode: invalid character code".to_string())?;
+        if ch == '\n' {
+            self.spans_lines = true;
+        }
         push_literal(&mut self.out, ch);
         Ok(())
     }
@@ -705,7 +741,10 @@ impl<'a> Translator<'a> {
                         }
                         _ => return Err("E68: Invalid character after \\z".to_string()),
                     },
-                    'n' => self.out.push_str("\\n"),
+                    'n' => {
+                        self.spans_lines = true;
+                        self.out.push_str("\\n");
+                    }
                     't' => self.out.push_str("\\t"),
                     'r' => self.out.push_str("\\r"),
                     'e' => self.out.push_str("\\x1b"),
@@ -730,19 +769,24 @@ impl<'a> Translator<'a> {
                         // `\_x` — like the plain atom `x`, but end-of-line
                         // (the `\n` embedded in the whole-buffer match text)
                         // is also accepted, so the atom can span lines.
-                        Some('.') => self.out.push_str("(?:.|\\n)"),
+                        Some('.') => {
+                            self.spans_lines = true;
+                            self.out.push_str("(?:.|\\n)");
+                        }
                         Some('^') => self.out.push('^'),
                         Some('$') => self.out.push('$'),
                         Some('[') => {
                             let mark = self.out.len();
                             self.collection()?;
                             let cls = self.out.split_off(mark);
+                            self.spans_lines = true;
                             self.out.push_str("(?:");
                             self.out.push_str(&cls);
                             self.out.push_str("|\\n)");
                         }
                         Some(x) if self.class_for_dynamic(x).is_some() => {
                             let cls = self.class_for_dynamic(x).expect("checked Some above");
+                            self.spans_lines = true;
                             self.out.push_str("(?:");
                             self.out.push_str(&cls);
                             self.out.push_str("|\\n)");
@@ -948,6 +992,7 @@ pub fn translate_with_keyword_class(
         bracket_stack: Vec::new(),
         last_atom_start: None,
         pos_constraints: Vec::new(),
+        spans_lines: false,
         keyword_class: (
             keyword_class.to_string(),
             keyword_class_no_digits.to_string(),
@@ -964,6 +1009,7 @@ pub fn translate_with_keyword_class(
         has_backref,
         has_lookaround,
         pos_constraints,
+        spans_lines,
         ..
     } = t;
 
@@ -1000,6 +1046,7 @@ pub fn translate_with_keyword_class(
         has_backref,
         has_lookaround,
         pos_constraints,
+        spans_lines,
     })
 }
 
@@ -1358,14 +1405,14 @@ pub fn compile_with_keyword_class(
         Some(CaseOverride::Match) => false,
         None => ignorecase && !(smartcase && smartcase_applies && pat_has_uppercase(pattern)),
     };
-    // Every emission point that lets a match reach across a line boundary
-    // writes a newline into the translated regex source, either as the
-    // two-character escape `\n` (the atom-level `\n`, every
-    // `\_`-prefixed atom/class, a literal `\n` inside a `[...]`
-    // collection) or as a raw newline byte (`\%d10`'s character-code
-    // literal) — nothing else in this translator ever emits either form,
-    // so their presence is exactly the signal `spans_lines` needs.
-    let spans_lines = t.regex.contains("\\n") || t.regex.contains('\n');
+    // `t.spans_lines` is set directly by `Translator` at each emission point
+    // that lets a match reach across a line boundary (the atom-level `\n`,
+    // every `\_`-prefixed atom/class, a literal `\n` inside a `[...]`
+    // collection, or `\%d10`'s character-code literal) — not inferred from
+    // the translated text, since a bare negated class/collection now also
+    // writes `\n` into its own output (to *exclude* it) without spanning
+    // lines at all.
+    let spans_lines = t.spans_lines;
     let src = format!("(?m{}){}", if case_insensitive { "i" } else { "" }, t.regex);
     let regex = if t.has_backref || t.has_lookaround {
         match fancy_regex::Regex::new(&src) {
@@ -1503,7 +1550,10 @@ mod tests {
         // *not* depend on `'iskeyword'`), and stays that way here too.
         assert_eq!(tr("\\w"), "[0-9A-Za-z_]");
         assert_eq!(tr("\\s"), "[ \\t]");
-        assert_eq!(tr("\\S"), "[^ \\t]");
+        // Negated: excludes `\n` too, so a bare `\S` never crosses a line
+        // boundary once matched against a multi-line pool (only `\_S`
+        // does, via its own `(?:…|\n)` wrapper).
+        assert_eq!(tr("\\S"), "[^ \\t\\n]");
         // The bare `translate`/`tr` helper (used by every other test in
         // this file) fixes `\k`/`\K` at the historical ASCII class,
         // deliberately: those two are the ones this module can't get right
@@ -1540,7 +1590,10 @@ mod tests {
     #[test]
     fn collections() {
         assert_eq!(tr("[bc]a"), "[bc]a");
-        assert_eq!(tr("[^abc]"), "[^abc]");
+        // A negated collection excludes `\n` too, for the same
+        // never-crosses-a-line-bare reason as the negated single-letter
+        // classes above — only `\_[^...]` does, via its own wrapper.
+        assert_eq!(tr("[^abc]"), "[^\\nabc]");
         assert_eq!(tr("[]a]"), "[\\]a]");
         assert_eq!(tr("[a-z]"), "[a-z]");
         // Unterminated `[` is a literal bracket.
@@ -1871,6 +1924,49 @@ mod tests {
                 .unwrap()
                 .spans_lines
         );
+    }
+
+    #[test]
+    fn spans_lines_is_unset_for_negated_classes_and_collections() {
+        // The negated-class/collection fix writes `\n` into the *excluded*
+        // set itself (so a bare `\S`/`[^abc]` can't cross a line) — that
+        // must not be mistaken for a pattern that spans lines.
+        assert!(
+            !compile("a\\Sb", false, false, true, "", None)
+                .unwrap()
+                .spans_lines
+        );
+        assert!(
+            !compile("a[^xyz]b", false, false, true, "", None)
+                .unwrap()
+                .spans_lines
+        );
+    }
+
+    #[test]
+    fn negated_class_does_not_match_newline() {
+        // Only `\_S` crosses a line boundary — bare `\S` must not, even
+        // though its Rust translation is `[^ \t]`-shaped.
+        let c = compile("a\\Sb", false, false, true, "", None).unwrap();
+        assert!(c.is_match("aXb"));
+        assert!(!c.is_match("a\nb"));
+    }
+
+    #[test]
+    fn negated_collection_does_not_match_newline() {
+        let c = compile("a[^xyz]b", false, false, true, "", None).unwrap();
+        assert!(c.is_match("aXb"));
+        assert!(!c.is_match("a\nb"));
+    }
+
+    #[test]
+    fn underscore_negated_class_and_collection_still_match_newline() {
+        // `\_`-prefixed forms are exactly the ones that should still cross
+        // a line boundary, negated or not.
+        let c = compile("a\\_Sb", false, false, true, "", None).unwrap();
+        assert!(c.is_match("a\nb"));
+        let c = compile("a\\_[^xyz]b", false, false, true, "", None).unwrap();
+        assert!(c.is_match("a\nb"));
     }
 
     #[test]
