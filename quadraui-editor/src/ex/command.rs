@@ -1,7 +1,7 @@
 //! Splits one ex command line into its range (see [`super::range`]) and
 //! command name, then dispatches to a built-in or surfaces it unexecuted.
 
-use quadraui_text::{Effect, Pos, RegisterStore};
+use quadraui_text::{CommandId, Effect, Pos, RegisterStore};
 
 use crate::document::Document;
 
@@ -477,8 +477,8 @@ pub(super) fn dispatch(
         Some(Verb::Later) => builtins::earlier_later(doc, args, false),
         Some(Verb::Map) => state.mappings.map_command(args),
         Some(Verb::Unmap) => state.mappings.unmap_command(args),
-        Some(Verb::Keymaps) => Ok(vec![Effect::HostCommand(
-            crate::keymap::mapping::KEYMAPS_EDIT_COMMAND.to_string(),
+        Some(Verb::Keymaps) => Ok(vec![Effect::host_command(
+            CommandId::from_static(crate::keymap::mapping::KEYMAPS_EDIT_COMMAND),
             Vec::new(),
         )]),
         Some(Verb::Join) => builtins::join(range, args, bang, state, doc),
@@ -505,7 +505,7 @@ pub(super) fn passthrough(name: &str, bang: bool, args: &str) -> Vec<Effect> {
         name.to_string()
     };
     let args = args.split_whitespace().map(str::to_string).collect();
-    vec![Effect::HostCommand(name, args)]
+    vec![Effect::host_command(name, args)]
 }
 
 #[cfg(test)]

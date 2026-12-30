@@ -295,7 +295,7 @@ fn begin_session(
     engine.insert = Some(InsertState::new(entry, count.max(1), target));
     vec![
         Effect::UndoGroupBegin,
-        Effect::ModeChanged(engine.mode.to_string()),
+        Effect::mode_changed(engine.mode.id()),
     ]
 }
 
@@ -630,7 +630,7 @@ fn end_session<B: TextBuffer, R: RegisterStore>(
     engine.insert = None;
     engine.mode = Mode::Normal;
     engine.clamp_cursor_to_normal(buf);
-    effects.push(Effect::ModeChanged(engine.mode.to_string()));
+    effects.push(Effect::mode_changed(engine.mode.id()));
     effects
 }
 
@@ -1178,7 +1178,7 @@ fn trigger_completion<B: TextBuffer>(
             engine.set_primary_cursor(new_pos);
             Vec::new()
         }
-        None => vec![Effect::HostCommand(trigger.to_string(), Vec::new())],
+        None => vec![Effect::host_command(trigger, Vec::new())],
     }
 }
 

@@ -218,10 +218,7 @@ pub fn set_option(ctx: &mut HostContext, args: &str) -> Vec<Effect> {
     for token in args.split_whitespace() {
         if let Some(result) = keymap_token(token) {
             effects.push(match result {
-                Ok(cmd) => {
-                    let (name, args) = cmd.to_command();
-                    Effect::HostCommand(name.to_string(), args)
-                }
+                Ok(cmd) => cmd.to_effect(),
                 Err(message) => Effect::Message(message),
             });
             continue;

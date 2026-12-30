@@ -105,7 +105,7 @@ ratatui = { version = "0.30", optional = true }
 # `quadraui_editor` (see `quadraui::app`'s own `pub use`) but not
 # `quadraui-text`. Same path/version `quadraui/Cargo.toml` depends on, so
 # it's always the same crate, never a second copy.
-quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
+quadraui-text = { version = "0.1.4", path = "../quadraui-text" }
 # `code_editor.rs`'s own dependency, not `quadraui`'s re-export: resolving
 # `CodeEditorHandle`'s `language` string to a `SyntaxLanguage`
 # (`from_language_id`/`from_name`) needs this crate directly. Default
