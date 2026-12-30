@@ -68,6 +68,9 @@ fragment step for this package (that mechanism, and
   from the `showOverlay` call itself, instead of only once a later,
   unrelated `step()` applies the queued action and raises
   `DecodeFailedError` (#3699).
+- The test harness's `Tab.title` now also reads a raw `tab_bar` leaf's
+  `label` field, falling back to it when `title` is absent, instead of
+  always returning an empty string for a `TabItem` wire entry (#3703).
 
 ## [0.26.0] - 2026-12-28
 ### Added
