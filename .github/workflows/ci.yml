@@ -371,22 +371,27 @@ jobs:
     # reads that package metadata automatically, with no extra flag here —
     # so marking a per-primitive rasteriser submodule `#[doc(hidden)]`
     # (`src/{gtk,macos,tui,win}/mod.rs`) never shows up in this diff at all,
-    # on this job or a future macOS-runner one.
+    # on this job or a future macOS-runner one. None of the five editor
+    # crates below carry that metadata block — they have no rasteriser
+    # submodules to hide — so this is a no-op for them, not a gap.
     #
     # No `features:`/`feature-group:` input: left at the action's default,
     # which heuristically enables every non-unstable, non-internal feature
-    # (tui, gtk, win, terminal, macos). That is a *larger* surface
-    # than the `doc` job below documents — `doc` deliberately excludes
-    # `macos` since `lib.rs` gates `mod macos` on `target_os = "macos"` (see
-    # that job's own comment), so on this ubuntu runner `macos`'s public API
-    # is invisible to rustdoc/cargo-semver-checks on *both* sides of a diff
-    # here too, and a macOS-only API break is not caught by this job. `gtk`
-    # needs the same system libraries as that job and the `gtk` job further
-    # down, hence the apt-get step. `win` and `macos` are target-gated
-    # internally (see their own Cargo.toml feature comments), so enabling
-    # them on this ubuntu runner is a no-op for their platform-specific
-    # code, same reasoning the `tui` job's win/macos compile gates already
-    # rely on.
+    # (tui, gtk, win, terminal, macos for `quadraui`; each editor crate's own
+    # default features). For `quadraui` that is a *larger* surface than the
+    # `doc` job below documents — `doc` deliberately excludes `macos` since
+    # `lib.rs` gates `mod macos` on `target_os = "macos"` (see that job's own
+    # comment), so on this ubuntu runner `macos`'s public API is invisible to
+    # rustdoc/cargo-semver-checks on *both* sides of a diff here too, and a
+    # macOS-only API break is not caught by this job. `gtk` needs the same
+    # system libraries as that job and the `gtk` job further down, hence the
+    # apt-get step — gated to the `quadraui` matrix leg only
+    # (`matrix.needs_gtk`), since none of the five editor crates depend on
+    # gtk4 (their `Cargo.toml`s only mention it in a version-floor comment).
+    # `win` and `macos` are target-gated internally (see their own
+    # Cargo.toml feature comments), so enabling them on this ubuntu runner
+    # is a no-op for their platform-specific code, same reasoning the `tui`
+    # job's win/macos compile gates already rely on.
     #
     # Required vs. advisory: a breaking public-API change is routine
     # *between* releases on `develop` — that's what `CHANGELOG.md`'s
@@ -412,7 +417,7 @@ jobs:
     # the split above exists to avoid. Step-level `continue-on-error` keeps
     # the step's failure out of the job's conclusion, so the check run is
     # green when the diff is advisory and red only on the promotion PR.
-    name: cargo-semver-checks (public API vs. published crates.io)
+    name: cargo-semver-checks (${{ matrix.package }})
     runs-on: ubuntu-latest
     needs: bump-shape
     # Skipped on a bump-shaped PR, which never touches the public
@@ -421,12 +426,40 @@ jobs:
     # every change merged into develop since the last promotion), so the
     # release-blocking check in the "Classify" step below is unaffected.
     if: ${{ !cancelled() && needs.bump-shape.outputs.is_bump != 'true' }}
-    # #1292: this job builds quadraui's full heuristic feature surface
+    # One matrix entry per published crate: `quadraui` plus the five editor
+    # crates (`quadraui-text`, `quadraui-vim`, `quadraui-edit`,
+    # `quadraui-editor`, `quadraui-syntax`) that `CLAUDE.md`'s *Downstream
+    # consumers* table and this repo's own `release.yml` publish
+    # independently. Each gets its own check run (`cargo-semver-checks
+    # (<package>)`), so a break in one editor crate is attributed to that
+    # crate rather than hiding inside a single aggregate job. `fail-fast:
+    # false`: a hard failure in one matrix leg (the release-gate `exit 1`
+    # below, on the develop -> main promotion PR) must not cancel the
+    # others before they've reported their own crate's diff.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: quadraui
+            needs_gtk: true
+          - package: quadraui-text
+            needs_gtk: false
+          - package: quadraui-vim
+            needs_gtk: false
+          - package: quadraui-edit
+            needs_gtk: false
+          - package: quadraui-editor
+            needs_gtk: false
+          - package: quadraui-syntax
+            needs_gtk: false
+    # #1292: this job builds a crate's full heuristic feature surface
     # *twice* (current tree + the crates.io baseline) plus rustdoc, from a
     # cold `target/` (see the `rust-cache` step below for why there's no
     # warm one to rely on) — call it 2x the cached, single-build `doc` job's
     # own 25-minute budget, rounded up for margin, since this is a hard
-    # block on the `develop` -> `main` promotion PR specifically.
+    # block on the `develop` -> `main` promotion PR specifically. The five
+    # editor crates are each far smaller than `quadraui` itself, so this
+    # ceiling is generous for them too.
     timeout-minutes: 45
     # A semver diff answers "does the public API differ from what's on
     # crates.io", not "does it lint clean" — the registry baseline crate is
@@ -453,6 +486,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install GTK4 system libraries
+        if: matrix.needs_gtk
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev libpango1.0-dev libcairo2-dev
@@ -464,7 +498,7 @@ jobs:
         # job-level `continue-on-error`.
         continue-on-error: true
         with:
-          package: quadraui
+          package: ${{ matrix.package }}
           manifest-path: Cargo.toml
       # Any non-success outcome lands here, including an infrastructure
       # failure (apt, registry, rustdoc) rather than a real API diff. Both
@@ -474,6 +508,7 @@ jobs:
       - name: Classify the semver diff (advisory on develop, required on main)
         env:
           SEMVER_OUTCOME: ${{ steps.semver.outcome }}
+          PACKAGE: ${{ matrix.package }}
           # `true` only on the develop -> main release promotion PR, the one
           # PR that can turn an accumulated API break into a published
           # crates.io version (see CLAUDE.md's "Branching + releases").
@@ -485,7 +520,7 @@ jobs:
           fi
           # One line: a newline inside an annotation command terminates it,
           # so the rest would be printed as plain log text instead.
-          MSG="cargo-semver-checks reports a public-API difference from the published crates.io release of quadraui (the step above names the offending items). Either give quadraui/Cargo.toml the bump Cargo's pre-1.0 semver convention requires (0.MINOR for a break) on the develop -> main promotion PR, or follow CLAUDE.md rule 3 to make the change non-breaking."
+          MSG="cargo-semver-checks reports a public-API difference from the published crates.io release of $PACKAGE (the step above names the offending items). Either give $PACKAGE/Cargo.toml the bump Cargo's pre-1.0 semver convention requires (0.MINOR for a break) on the develop -> main promotion PR, or follow CLAUDE.md rule 3 to make the change non-breaking."
           if [ "$RELEASE_GATE" = "true" ]; then
             echo "::error title=Public-API break blocks this release::$MSG"
             exit 1
@@ -902,8 +937,12 @@ jobs:
     # already on crates.io, so a crate that changed while keeping its
     # published version never ships, and `quadraui` then builds against the
     # stale registry copy. `publish-dry-run` cannot see this (it tolerates
-    # unpublished sibling versions) and `semver-checks` covers only
-    # `quadraui`. This compares each editor crate's `src/` and dependency
+    # unpublished sibling versions), and `semver-checks` — even though its
+    # matrix now also diffs each editor crate's public API against its own
+    # published release — only flags a *public-API* difference; a
+    # behavior-only change (bug fix, internal refactor) that keeps the same
+    # public API needs a version bump to ship too, and neither job sees
+    # that. This compares each editor crate's `src/` and dependency
     # requirements with the published package of the same version, and
     # checks that every in-repo dependent of a bumped crate requires the
     # bumped version. Exit 2 means crates.io was unreachable, not a clash.
