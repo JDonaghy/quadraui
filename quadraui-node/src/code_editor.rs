@@ -186,6 +186,64 @@ impl CodeEditorHandle {
         self.inner.set_viewport_size(rows as usize, cols as usize);
     }
 
+    /// Whether the view wraps long lines at the viewport edge instead of
+    /// scrolling horizontally.
+    #[napi]
+    pub fn wrap(&self) -> bool {
+        self.inner.wrap()
+    }
+
+    /// Turns line wrap on or off. Takes effect on the next
+    /// `descriptorJson`.
+    #[napi(js_name = "setWrap")]
+    pub fn set_wrap(&mut self, wrap: bool) {
+        self.inner.set_wrap(wrap);
+    }
+
+    /// Records `start..=end` as a fold region without opening or closing
+    /// it.
+    #[napi(js_name = "defineFold")]
+    pub fn define_fold(&mut self, start: u32, end: u32) {
+        self.inner.define_fold(start as usize, end as usize);
+    }
+
+    /// Closes the fold `start..=end`, hiding `start+1..=end` under the
+    /// always-visible header `start`.
+    #[napi(js_name = "closeFold")]
+    pub fn close_fold(&mut self, start: u32, end: u32) {
+        self.inner.close_fold(start as usize, end as usize);
+    }
+
+    /// Opens (reveals) the fold whose header is `start`, keeping its
+    /// definition for a later reclose.
+    #[napi(js_name = "openFold")]
+    pub fn open_fold(&mut self, start: u32) {
+        self.inner.open_fold(start as usize);
+    }
+
+    /// Opens every fold in the view, keeping every definition.
+    #[napi(js_name = "openAllFolds")]
+    pub fn open_all_folds(&mut self) {
+        self.inner.open_all_folds();
+    }
+
+    /// `{start, end}` for the closed fold whose header is `line`, or
+    /// `null`.
+    #[napi(js_name = "foldAt")]
+    pub fn fold_at(&self, line: u32) -> serde_json::Value {
+        self.inner.fold_at(line as usize)
+    }
+
+    /// Toggles the fold at `line`, like vim's `za`: opens the closed
+    /// fold around `line` if there is one; otherwise closes the
+    /// innermost fold already defined there, or — when nothing is
+    /// defined yet — an indent-derived range. Returns whether the view's
+    /// fold state changed.
+    #[napi(js_name = "toggleFold")]
+    pub fn toggle_fold(&mut self, line: u32) -> bool {
+        self.inner.toggle_fold(line as usize)
+    }
+
     /// Undoes one step of the document's history, independent of the
     /// active keymap — the same session `u`/`Ctrl-R` (vim) or `Ctrl-Z`
     /// (VS Code) reach through their own keymap grammar, callable

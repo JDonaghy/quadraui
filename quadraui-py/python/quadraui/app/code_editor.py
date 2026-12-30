@@ -158,6 +158,51 @@ class Document:
         declarative, re-render-to-update form of this."""
         self._handle.set_viewport_size(rows, cols)
 
+    def get_wrap(self) -> bool:
+        """Whether the view wraps long lines at the viewport edge instead
+        of scrolling horizontally. `False` until `set_wrap(True)` --
+        see `CodeEditor`'s own `wrap=` kwarg for the declarative form."""
+        return self._handle.wrap()
+
+    def set_wrap(self, wrap: bool) -> None:
+        """Turns line wrap on or off; the next render reflects it."""
+        self._handle.set_wrap(wrap)
+
+    def define_fold(self, start: int, end: int) -> None:
+        """Records `start..=end` as a fold region without opening or
+        closing it -- a later `close_fold`/`toggle_fold` call with the
+        same bounds recloses exactly this region."""
+        self._handle.define_fold(start, end)
+
+    def close_fold(self, start: int, end: int) -> None:
+        """Closes the fold spanning `start..=end`, hiding lines
+        `start+1..=end` under the always-visible header line `start`."""
+        self._handle.close_fold(start, end)
+
+    def open_fold(self, start: int) -> None:
+        """Opens (reveals) the fold whose header is `start`, keeping its
+        definition for a later `close_fold`/`toggle_fold` to reclose the
+        exact same span."""
+        self._handle.open_fold(start)
+
+    def open_all_folds(self) -> None:
+        """Opens every fold in the view, keeping every definition."""
+        self._handle.open_all_folds()
+
+    def fold_at(self, line: int) -> Optional[Dict[str, int]]:
+        """`{"start", "end"}` for the closed fold whose header is
+        `line`, or `None` if `line` isn't a fold header right now."""
+        region: Optional[Dict[str, int]] = self._handle.fold_at(line)
+        return region
+
+    def toggle_fold(self, line: int) -> bool:
+        """Toggles the fold at `line`, like vim's `za`: opens the
+        closed fold around `line` if there is one; otherwise closes the
+        innermost fold already defined there, or -- when nothing is
+        defined yet -- an indent-derived range detected around `line`.
+        Returns whether the view's fold state changed."""
+        return self._handle.toggle_fold(line)
+
     def undo(self) -> bool:
         """Undoes one step of the document's history, independent of the
         active keymap -- for an Edit menu/toolbar item with no key to
@@ -259,6 +304,7 @@ def CodeEditor(
     keymap: Optional[Keymap] = None,
     language: Optional[str] = None,
     line_numbers: Optional[bool] = None,
+    wrap: Optional[bool] = None,
     size: Optional[Tuple[int, int]] = None,
     on_change: Optional[Callable[[str], None]] = None,
     on_selection_change: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -286,7 +332,11 @@ def CodeEditor(
     (`doc.set_line_numbers`) -- declarative like `keymap`, so a host can
     drive it straight from a setting; `None` (the default) leaves
     whatever `doc` already has (shown, unless `Document(line_numbers=False)`
-    or `doc.set_line_numbers(False)` hid it). `size`, if given, is the
+    or `doc.set_line_numbers(False)` hid it). `wrap`, if given, turns line
+    wrap on (`True`) or off (`False`) when it differs from
+    `doc.get_wrap()` (`doc.set_wrap`) -- declarative, like `line_numbers`;
+    `None` (the default) leaves whatever `doc` already has (off, unless
+    `doc.set_wrap(True)` turned it on). `size`, if given, is the
     `(rows, cols)` real rendered viewport (`doc.set_viewport_size`) --
     forwarded on every render so wrap and scroll-into-view use the
     host's actual layout instead of the view's pre-layout default; `None`
@@ -303,6 +353,8 @@ def CodeEditor(
         doc.set_language(language)
     if line_numbers is not None and doc.get_line_numbers() != line_numbers:
         doc.set_line_numbers(line_numbers)
+    if wrap is not None and doc.get_wrap() != wrap:
+        doc.set_wrap(wrap)
     if size is not None:
         doc.set_viewport_size(size[0], size[1])
     doc._on_change = on_change

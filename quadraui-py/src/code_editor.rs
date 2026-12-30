@@ -160,6 +160,56 @@ impl CodeEditorHandle {
         self.inner.set_viewport_size(rows, cols);
     }
 
+    /// Whether the view wraps long lines at the viewport edge instead of
+    /// scrolling horizontally.
+    fn wrap(&self) -> bool {
+        self.inner.wrap()
+    }
+
+    /// Turns line wrap on or off. Takes effect on the next
+    /// [`Self::descriptor_json`].
+    fn set_wrap(&mut self, wrap: bool) {
+        self.inner.set_wrap(wrap);
+    }
+
+    /// Records `start..=end` as a fold region without opening or closing
+    /// it — see `quadraui_editor::View::define_fold`.
+    fn define_fold(&mut self, start: usize, end: usize) {
+        self.inner.define_fold(start, end);
+    }
+
+    /// Closes the fold `start..=end`, hiding `start+1..=end` under the
+    /// always-visible header `start`.
+    fn close_fold(&mut self, start: usize, end: usize) {
+        self.inner.close_fold(start, end);
+    }
+
+    /// Opens (reveals) the fold whose header is `start`, keeping its
+    /// definition for a later reclose.
+    fn open_fold(&mut self, start: usize) {
+        self.inner.open_fold(start);
+    }
+
+    /// Opens every fold in the view, keeping every definition.
+    fn open_all_folds(&mut self) {
+        self.inner.open_all_folds();
+    }
+
+    /// `{"start", "end"}` for the closed fold whose header is `line`, or
+    /// `None`.
+    fn fold_at(&self, py: Python<'_>, line: usize) -> PyResult<Py<PyAny>> {
+        to_python(py, &self.inner.fold_at(line))
+    }
+
+    /// Toggles the fold at `line`, like vim's `za`: opens the closed
+    /// fold around `line` if there is one; otherwise closes the
+    /// innermost fold already defined there, or — when nothing is
+    /// defined yet — an indent-derived range. Returns whether the
+    /// view's fold state changed.
+    fn toggle_fold(&mut self, line: usize) -> bool {
+        self.inner.toggle_fold(line)
+    }
+
     /// Undoes one step of the document's history, independent of the
     /// active keymap — the same session `u`/`Ctrl-R` (vim) or `Ctrl-Z`
     /// (VS Code) reach through their own keymap grammar, callable

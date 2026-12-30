@@ -35,3 +35,6 @@ leaves the other `—` until its own PR lands (see each repo issue's own
 | Show/hide the line-number gutter | `set_line_numbers` | `setLineNumbers` |
 | Feed a `KeyPressed`/`CharTyped` key into the session | `handle_key` | `handleKey` |
 | Feed a mouse press, drag, double-click or wheel scroll (`EditorWidget::translate_input`, via the generic native-leaf pointer routing's own `Editor`-tagged event) into the session | `handle_key` | `handleKey` |
+| Read/toggle whether long lines wrap at the viewport edge | `get_wrap` / `set_wrap` / `CodeEditor(wrap=)` | `getWrap` / `setWrap` / `CodeEditor({wrap})` |
+| Define, close, open, or open every fold region | `define_fold` / `close_fold` / `open_fold` / `open_all_folds` | `defineFold` / `closeFold` / `openFold` / `openAllFolds` |
+| Read the closed fold at a line, or toggle it like vim's `za` | `fold_at` / `toggle_fold` | `foldAt` / `toggleFold` |

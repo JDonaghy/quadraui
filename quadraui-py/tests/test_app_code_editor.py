@@ -660,6 +660,81 @@ def test_code_editor_size_kwarg_drives_the_same_viewport_as_the_setter():
     assert doc._handle.descriptor_json()["scroll_top"] >= 45
 
 
+def test_document_wrap_defaults_off_and_set_wrap_marks_continuation_rows():
+    """`doc.get_wrap()` is `False` until `set_wrap(True)` -- once on, a
+    line longer than the narrow viewport produces a wrap-continuation
+    row (`EditorLine.is_wrap_continuation`) instead of scrolling off the
+    right edge."""
+    doc = Document("one two three four five six seven eight nine ten", "vim", line_numbers=False)
+    doc.set_viewport_size(5, 10)
+    assert doc.get_wrap() is False
+    lines = doc._handle.descriptor_json()["lines"]
+    assert not any(line["is_wrap_continuation"] for line in lines), lines
+
+    doc.set_wrap(True)
+    assert doc.get_wrap() is True
+    lines = doc._handle.descriptor_json()["lines"]
+    assert any(line["is_wrap_continuation"] for line in lines), lines
+
+
+def test_code_editor_wrap_kwarg_drives_the_same_state_as_the_setter():
+    doc = Document("a long line that needs wrapping", "vim", line_numbers=False)
+    doc.set_viewport_size(5, 10)
+    app = App(
+        10,
+        5,
+        view=lambda: Column(CodeEditor(doc, id="ed", keymap="vim", wrap=True)),
+        on_event=lambda e: app._focused_id == "ed" and doc.handle_key(e),
+    )
+    app.step()
+    assert doc.get_wrap() is True
+    lines = doc._handle.descriptor_json()["lines"]
+    assert any(line["is_wrap_continuation"] for line in lines), lines
+
+
+def test_document_fold_lifecycle_hides_and_reveals_lines_on_screen():
+    """`close_fold` hides its body from the rendered screen under the
+    always-visible header; `open_fold` reveals it again; `fold_at`
+    reports the region only while it's closed."""
+    doc = Document("one\ntwo\nthree\nfour\nfive", "vim")
+    assert doc.fold_at(0) is None
+
+    doc.close_fold(0, 2)
+    assert doc.fold_at(0) == {"start": 0, "end": 2}
+    app = _editor_app(doc)
+    assert app.screen_contains("one")
+    assert not app.screen_contains("two"), app.screen()
+    assert not app.screen_contains("three"), app.screen()
+    assert app.screen_contains("four")
+
+    doc.open_fold(0)
+    assert doc.fold_at(0) is None
+    app = _editor_app(doc)
+    assert app.screen_contains("two")
+    assert app.screen_contains("three")
+
+
+def test_document_toggle_fold_closes_then_reopens_a_defined_region():
+    doc = Document("one\ntwo\nthree\nfour", "vim")
+    doc.define_fold(0, 2)
+    assert doc.fold_at(0) is None, "defined, not yet closed"
+
+    assert doc.toggle_fold(0) is True
+    assert doc.fold_at(0) == {"start": 0, "end": 2}
+
+    assert doc.toggle_fold(0) is True
+    assert doc.fold_at(0) is None
+
+
+def test_document_open_all_folds_clears_every_closed_region_at_once():
+    doc = Document("one\ntwo\nthree\nfour\nfive\nsix", "vim")
+    doc.close_fold(0, 1)
+    doc.close_fold(3, 5)
+    doc.open_all_folds()
+    assert doc.fold_at(0) is None
+    assert doc.fold_at(3) is None
+
+
 def _parity_table_method_names(column: int) -> list:
     """Every lowercase-leading method name in `column` (0-indexed, after the
     leading `|`) of every data row of `docs/CODE_EDITOR_BINDING_PARITY.md`'s

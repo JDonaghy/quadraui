@@ -554,6 +554,79 @@ test("CodeEditor size option drives the same viewport as setViewportSize", () =>
   assert.ok((descriptor.scroll_top as number) >= 45);
 });
 
+test("Document getWrap defaults off and setWrap marks continuation rows", () => {
+  // `doc.getWrap()` is `false` until `setWrap(true)` -- once on, a line
+  // longer than the narrow viewport produces a wrap-continuation row
+  // (`EditorLine.isWrapContinuation`) instead of scrolling off the right
+  // edge.
+  const doc = new Document("one two three four five six seven eight nine ten", "vim", undefined, "linear", false);
+  doc.setViewportSize(5, 10);
+  assert.equal(doc.getWrap(), false);
+  let lines = (doc._handle.descriptorJson() as Record<string, unknown>).lines as Record<string, unknown>[];
+  assert.ok(!lines.some((line) => line.is_wrap_continuation), JSON.stringify(lines));
+
+  doc.setWrap(true);
+  assert.equal(doc.getWrap(), true);
+  lines = (doc._handle.descriptorJson() as Record<string, unknown>).lines as Record<string, unknown>[];
+  assert.ok(lines.some((line) => line.is_wrap_continuation), JSON.stringify(lines));
+});
+
+test("CodeEditor wrap option drives the same state as setWrap", () => {
+  const doc = new Document("a long line that needs wrapping", "vim", undefined, "linear", false);
+  doc.setViewportSize(5, 10);
+  const app: any = new App(10, 5, {
+    view: () => Column([CodeEditor(doc, { id: "ed", keymap: "vim", wrap: true })]),
+    onEvent: () => false,
+  });
+  app.step();
+  assert.equal(doc.getWrap(), true);
+  const lines = (doc._handle.descriptorJson() as Record<string, unknown>).lines as Record<string, unknown>[];
+  assert.ok(lines.some((line) => line.is_wrap_continuation), JSON.stringify(lines));
+});
+
+test("Document fold lifecycle hides and reveals lines on screen", () => {
+  // `closeFold` hides its body from the rendered screen under the
+  // always-visible header; `openFold` reveals it again; `foldAt` reports
+  // the region only while it's closed.
+  const doc = new Document("one\ntwo\nthree\nfour\nfive", "vim");
+  assert.equal(doc.foldAt(0), null);
+
+  doc.closeFold(0, 2);
+  assert.deepEqual(doc.foldAt(0), { start: 0, end: 2 });
+  let app = editorApp(doc);
+  assert.ok(app.screenContains("one"));
+  assert.ok(!app.screenContains("two"), app.screen());
+  assert.ok(!app.screenContains("three"), app.screen());
+  assert.ok(app.screenContains("four"));
+
+  doc.openFold(0);
+  assert.equal(doc.foldAt(0), null);
+  app = editorApp(doc);
+  assert.ok(app.screenContains("two"));
+  assert.ok(app.screenContains("three"));
+});
+
+test("Document toggleFold closes then reopens a defined region", () => {
+  const doc = new Document("one\ntwo\nthree\nfour", "vim");
+  doc.defineFold(0, 2);
+  assert.equal(doc.foldAt(0), null, "defined, not yet closed");
+
+  assert.equal(doc.toggleFold(0), true);
+  assert.deepEqual(doc.foldAt(0), { start: 0, end: 2 });
+
+  assert.equal(doc.toggleFold(0), true);
+  assert.equal(doc.foldAt(0), null);
+});
+
+test("Document openAllFolds clears every closed region at once", () => {
+  const doc = new Document("one\ntwo\nthree\nfour\nfive\nsix", "vim");
+  doc.closeFold(0, 1);
+  doc.closeFold(3, 5);
+  doc.openAllFolds();
+  assert.equal(doc.foldAt(0), null);
+  assert.equal(doc.foldAt(3), null);
+});
+
 /**
  * Every lowercase-leading method name in `column` (0-indexed, after the
  * leading `|`) of every data row of `docs/CODE_EDITOR_BINDING_PARITY.md`'s

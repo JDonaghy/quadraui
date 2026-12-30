@@ -12,6 +12,12 @@
 // `quadraui-node/tests/app_code_editor_node.test.ts`'s own "through the
 // real app harness" cases).
 //
+// Alt-W toggles line wrap (`doc.setWrap`) -- the narrow window makes the
+// long comment line reflow onto a second screen row. Alt-F toggles the
+// fold (`doc.toggleFold`, like vim's `za`) around the cursor's own line;
+// the `fn main` body starts pre-folded, so the first thing on screen is
+// its single collapsed header line.
+//
 //     node examples/code_editor_demo.ts --tui      # a real terminal
 //     node examples/code_editor_demo.ts --native   # a native window
 //     node examples/code_editor_demo.ts            # headless smoke run
@@ -30,7 +36,11 @@ export type {};
 
 const { App, CodeEditor, Column, Document, Text } = require("@quadraui/node/app");
 
-const doc = new Document('fn main() {\n    println!("hi");\n}\n', "vim");
+const doc = new Document(
+  'fn main() {\n    // a comment long enough to need wrapping in a narrow window\n    println!("hi");\n}\n',
+  "vim",
+);
+doc.closeFold(0, 3);
 const state = { keymap: "vim" as "vim" | "vscode", status: "" };
 
 function onSelectionChange(selection: { anchor: { line: number; col: number }; head: { line: number; col: number } }) {
@@ -47,17 +57,29 @@ const app = new App(60, 16, {
       CodeEditor(doc, {
         id: "ed",
         keymap: state.keymap,
+        wrap: doc.getWrap(),
         onModeChanged: (mode: string) => (state.status = `-- ${mode} --`),
         onCommand: (name: string, args: string[]) => (state.status = `:${name} ${args.join(" ")} ran`),
         onSelectionChange,
       }),
-      Text(`${state.status}   Alt-M: keymap=${state.keymap}   Ctrl-Q: quit`, { id: "status" }),
+      Text(
+        `${state.status}   Alt-M: keymap=${state.keymap}   Alt-W: wrap=${doc.getWrap()}   Alt-F: fold   Ctrl-Q: quit`,
+        { id: "status" },
+      ),
     ]),
   onEvent: (e: unknown) => {
     const press = (e as Record<string, any>)?.KeyPressed;
     const char = press?.key?.Char?.toLowerCase();
     if (char === "m" && press.modifiers?.alt) {
       state.keymap = state.keymap === "vim" ? "vscode" : "vim";
+      return true;
+    }
+    if (char === "w" && press.modifiers?.alt) {
+      doc.setWrap(!doc.getWrap());
+      return true;
+    }
+    if (char === "f" && press.modifiers?.alt) {
+      doc.toggleFold(doc.getSelection().head.line);
       return true;
     }
     if (char === "q" && press.modifiers?.ctrl) {
