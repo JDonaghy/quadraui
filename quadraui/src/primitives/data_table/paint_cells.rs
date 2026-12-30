@@ -344,12 +344,31 @@ pub(crate) fn draw_cell(
     col_idx: usize,
     (col_x_raw, col_w): (i32, u16),
     y: u16,
-    (row_fg, row_bg): (Color, Color),
+    colors: RowColors,
 ) {
+    let RowColors {
+        fg: row_fg,
+        bg: row_bg,
+        highlighted,
+    } = colors;
     let styled = match row.cells.get(col_idx) {
         Some(c) if !c.spans.is_empty() => c,
         _ => return,
     };
+    let (inner_x0, inner_x1) = ctx.bounds();
+    // A cell whose spans all share one `bg` tints its whole column width
+    // (padding included, separator excluded); mixed `bg`s tint only their
+    // own glyphs. A selected or hovered row keeps its own `row_bg`.
+    let uniform_bg = (!highlighted)
+        .then(|| styled.spans[0].bg)
+        .flatten()
+        .filter(|bg| styled.spans.iter().all(|s| s.bg == Some(*bg)));
+    if let Some(bg) = uniform_bg {
+        let fill_x1 = (col_x_raw + usable_width(ctx, col_idx, col_w) as i32).min(inner_x1);
+        for cx in col_x_raw.max(inner_x0)..fill_x1 {
+            surface.put_char(cx as u16, y, ' ', solid_style(row_fg, bg));
+        }
+    }
     // `style.text_transform` mapped over each span's own text, leaving
     // every span's colour untouched — the same per-span mapping the
     // pixel-backend cell painter applies.
@@ -359,7 +378,7 @@ pub(crate) fn draw_cell(
     if full_text.is_empty() {
         return;
     }
-    let (table, (inner_x0, inner_x1)) = (ctx.table, ctx.bounds());
+    let table = ctx.table;
 
     let align = column_align(table, col_idx);
     let (pad, usable_w) = padded_usable(ctx, col_idx, col_w);
@@ -380,12 +399,16 @@ pub(crate) fn draw_cell(
         } else {
             span.fg.unwrap_or(row_fg)
         };
+        let span_bg = match span.bg {
+            Some(bg) if !highlighted => bg,
+            _ => row_bg,
+        };
         for ch in span.text.chars() {
             if chars_emitted == visible_chars {
                 if needs_ellipsis {
                     let cx = col_x_raw + start + width_used as i32;
                     if cx >= inner_x0 && cx < inner_x1 {
-                        surface.put_char(cx as u16, y, '…', solid_style(span_fg, row_bg));
+                        surface.put_char(cx as u16, y, '…', solid_style(span_fg, span_bg));
                     }
                 }
                 break 'cell;
@@ -397,9 +420,9 @@ pub(crate) fn draw_cell(
             let w = crate::text_util::char_cell_width(ch);
             if cx >= inner_x0 {
                 if w == 2 && cx + 1 < inner_x1 {
-                    surface.put_wide(cx as u16, y, ch, solid_style(span_fg, row_bg));
+                    surface.put_wide(cx as u16, y, ch, solid_style(span_fg, span_bg));
                 } else {
-                    surface.put_char(cx as u16, y, ch, solid_style(span_fg, row_bg));
+                    surface.put_char(cx as u16, y, ch, solid_style(span_fg, span_bg));
                 }
             }
             width_used += w;
@@ -408,7 +431,16 @@ pub(crate) fn draw_cell(
     }
 }
 
-/// Selected/hovered/zebra-striped `(row_fg, row_bg)` for body row
+/// A body row's resolved colours: `highlighted` is set on a selected or
+/// hovered row, whose `bg` then wins over any cell span's own `bg`.
+#[derive(Clone, Copy)]
+pub(crate) struct RowColors {
+    pub fg: Color,
+    pub bg: Color,
+    pub highlighted: bool,
+}
+
+/// Selected/hovered/zebra-striped [`RowColors`] for body row
 /// `abs_idx` — shared by [`draw_row`] and `tree_table`'s per-row tree-cell
 /// hook (`draw_tree_table_row`) so both resolve the exact same colors
 /// instead of each re-deriving this precedence.
@@ -426,7 +458,7 @@ pub(crate) fn resolve_row_colors(
     abs_idx: usize,
     hovered_idx: Option<usize>,
     striped: bool,
-) -> (Color, Color) {
+) -> RowColors {
     let theme = ctx.theme;
     let is_selected = ctx.table.is_row_selected(abs_idx);
     let is_hovered = hovered_idx == Some(abs_idx) && !is_selected;
@@ -440,7 +472,11 @@ pub(crate) fn resolve_row_colors(
     } else {
         theme.background
     };
-    (row_fg, row_bg)
+    RowColors {
+        fg: row_fg,
+        bg: row_bg,
+        highlighted: is_selected || is_hovered,
+    }
 }
 
 /// Paint one body row: selection/hover/zebra-stripe background, every
@@ -457,7 +493,7 @@ pub(crate) fn draw_row(
 ) {
     let table = ctx.table;
     let row = &table.rows[abs_idx];
-    let (row_fg, row_bg) = resolve_row_colors(ctx, abs_idx, hovered_idx, striped);
+    let colors = resolve_row_colors(ctx, abs_idx, hovered_idx, striped);
 
     let (x0, x1) = ctx.bounds();
     let paint = |surface: &mut dyn CellSurface, col_idx: usize, col_x: i32, col_w: u16| {
@@ -469,17 +505,9 @@ pub(crate) fn draw_row(
                 return;
             }
         }
-        draw_cell(
-            surface,
-            ctx,
-            row,
-            col_idx,
-            (col_x, col_w),
-            y,
-            (row_fg, row_bg),
-        );
+        draw_cell(surface, ctx, row, col_idx, (col_x, col_w), y, colors);
     };
-    draw_band(surface, ctx, y, (row_fg, row_bg), true, paint);
+    draw_band(surface, ctx, y, (colors.fg, colors.bg), true, paint);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1650,6 +1678,83 @@ mod tests {
         // Row 3 (odd, not selected): only tinted when striped.
         assert_eq!(unstriped[(0, 4)].bg, body_bg);
         assert_eq!(striped_buf[(0, 4)].bg, alt_bg);
+    }
+
+    /// A row whose cells all carry `bg: Some(c)` paints `c` across every
+    /// column's full width (padding included) while the `│` separators
+    /// keep the row's own background; the selected row paints the
+    /// selection colour instead of `c`.
+    #[test]
+    fn tui_uniform_span_bg_fills_each_column_selection_wins() {
+        use crate::types::{Color, StyledSpan};
+        let tint = Color::rgb(0x20, 0x80, 0x20);
+        let mut table = make_table();
+        table.cell_padding_x = Some(1.0);
+        for row in &mut table.rows {
+            for cell in &mut row.cells {
+                for span in &mut cell.spans {
+                    span.bg = Some(tint);
+                }
+            }
+        }
+        let area = Rect::new(0, 0, 40, 10);
+        let theme = Theme::default();
+        let mut buf = Buffer::empty(area);
+        paint_hovered(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &table,
+            &theme,
+            None,
+        );
+        let tint_bg = ratatui_color(tint);
+        let body_bg = ratatui_color(theme.background);
+        let sel_bg = ratatui_color(theme.selection_bg);
+
+        // Row 1 (unselected, y = 2): tinted everywhere but the separators.
+        let mut separators = 0;
+        for x in 0..area.width {
+            let cell = &buf[(x, 2)];
+            if cell.symbol() == "│" {
+                separators += 1;
+                assert_eq!(cell.bg, body_bg, "separator at x={x} must keep row bg");
+            } else {
+                assert_eq!(cell.bg, tint_bg, "x={x} must carry the span bg");
+            }
+        }
+        assert_eq!(separators, 2, "both column separators must still paint");
+
+        // Row 0 (selected, y = 1): selection wins over the span bg.
+        for x in 0..area.width {
+            assert_eq!(buf[(x, 1)].bg, sel_bg, "selected row x={x}");
+        }
+
+        // Mixed `bg`s: only each span's own glyphs are tinted.
+        let mut table = make_table();
+        table.selected_idx = None;
+        table.rows[1].cells[0] = StyledText {
+            spans: vec![
+                StyledSpan {
+                    bg: Some(tint),
+                    ..StyledSpan::plain("ab")
+                },
+                StyledSpan::plain("cd"),
+            ],
+        };
+        let mut buf = Buffer::empty(area);
+        paint_hovered(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &table,
+            &theme,
+            None,
+        );
+        let line: String = (0..area.width).map(|x| buf[(x, 2)].symbol()).collect();
+        let a = find_char_pos(&line, "abcd").expect("mixed cell text painted") as u16;
+        assert_eq!(buf[(a, 2)].bg, tint_bg);
+        assert_eq!(buf[(a + 1, 2)].bg, tint_bg);
+        assert_eq!(buf[(a + 2, 2)].bg, body_bg);
+        assert_eq!(buf[(a + 4, 2)].bg, body_bg, "padding past the text stays");
     }
 
     /// `theme.row_alt_bg`'s tint is faint enough that a terminal

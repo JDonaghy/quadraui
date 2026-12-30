@@ -108,7 +108,7 @@ fn draw_tree_table_row(
     style: &TreeStyle,
     nerd_fonts_enabled: bool,
 ) {
-    let (row_fg, row_bg) = resolve_row_colors(ctx, abs_idx, hovered_idx, striped);
+    let colors = resolve_row_colors(ctx, abs_idx, hovered_idx, striped);
     let mut hook = |surface: &mut dyn CellSurface, col_idx: usize, cell_rect: Rect| -> bool {
         if col_idx != 0 {
             return false;
@@ -121,7 +121,7 @@ fn draw_tree_table_row(
             node.is_expanded,
             node.icon.as_ref(),
             nerd_fonts_enabled,
-            (row_fg, row_bg),
+            (colors.fg, colors.bg),
         );
         let text_start = (text_start as u16).min(cell_rect.width);
         draw_cell(
@@ -134,7 +134,7 @@ fn draw_tree_table_row(
                 cell_rect.width - text_start,
             ),
             y,
-            (row_fg, row_bg),
+            colors,
         );
         true
     };
