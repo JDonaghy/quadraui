@@ -408,7 +408,7 @@ export class Tab {
   }
 
   get title(): string {
-    return textOf(this.descriptor.title);
+    return textOf(this.descriptor.title ?? this.descriptor.label);
   }
 
   get active(): boolean {
