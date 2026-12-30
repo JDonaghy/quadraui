@@ -15402,6 +15402,67 @@ fn editor_embed_ctrl_q_exits() {
     assert!(driver.exited(), "Ctrl-Q should exit the embed demo");
 }
 
+/// A click inside the editor's own rect reaches `EditorWidget` through
+/// `handle_ui_event`'s pointer translation (no `View`/`FrameTree` of its
+/// own resolves it first) and places the cursor where it landed.
+#[test]
+fn editor_embed_click_inside_the_editor_moves_the_cursor() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    let (x, y) = driver
+        .find("greeting")
+        .unwrap_or_else(|| panic!("\"greeting\" should be painted:\n{}", driver.screen()));
+    driver.click(x, y);
+    let head = driver
+        .app()
+        .editor
+        .selections()
+        .expect("a session view")
+        .primary()
+        .head;
+    assert_eq!(
+        (head.line, head.col),
+        (1, 8),
+        "clicking \"greeting\" should place the cursor on its first \
+         character:\n{}",
+        driver.screen()
+    );
+}
+
+/// A wheel gesture over the editor's own rect scrolls it, through the
+/// same pointer translation — `Editor::handle`'s own wheel arm carries no
+/// bounds check of its own, so `handle_ui_event_at` applies one before
+/// routing it there.
+#[test]
+fn editor_embed_wheel_scroll_moves_the_viewport() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    let lines: Vec<String> = (0..40).map(|n| format!("line{n}")).collect();
+    driver.app_mut().editor.set_text(&lines.join("\n"));
+    driver.render();
+    assert!(driver.screen_contains("line0"), "{}", driver.screen());
+
+    // Inside the editor's own rect (below the menu bar's row 0, above
+    // the status bar's last row) — a position the demo's own
+    // `editor_rect` would place a real pointer at.
+    for _ in 0..15 {
+        driver.dispatch(UiEvent::Scroll {
+            widget: None,
+            delta: quadraui::ScrollDelta { x: 0.0, y: -1.0 },
+            position: Point::new(5.0, 5.0),
+        });
+    }
+
+    assert!(
+        !driver.screen_contains("line0"),
+        "scrolling down should move \"line0\" off the top of the viewport:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("line39"),
+        "scrolling down far enough should reach the document's last line:\n{}",
+        driver.screen()
+    );
+}
+
 // ─── EditorDecorationsDemo: quadraui_editor::decorations through EditorWidget ──
 
 fn editor_decorations_driver(

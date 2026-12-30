@@ -95,12 +95,14 @@ use quadraui_text::{
 
 use super::node::{widget, Node};
 use crate::behaviour::scroll::ensure_visible;
+use crate::compose::widget_host;
 use crate::event::{Key, NamedKey, Rect, UiEvent};
-use crate::interactive::PointerKind;
+use crate::interactive::{Interactive, PointerKind};
+use crate::primitive::{LayoutCtx, Primitive};
 use crate::primitives::editor::{
     AnnotationRun, CursorPos, CursorShape, DiagnosticMark, DiagnosticSeverity, Editor,
-    EditorCursor, EditorEvent, EditorHit, EditorLine, EditorSelection, EditorStyledSpan,
-    GitLineStatus, SelectionKind, SpellMark, Style,
+    EditorCursor, EditorEvent, EditorHit, EditorLine, EditorSelection, EditorState,
+    EditorStyledSpan, GitLineStatus, SelectionKind, SpellMark, Style,
 };
 #[cfg(feature = "syntax")]
 use crate::theme::Theme;
@@ -260,6 +262,14 @@ pub struct EditorWidget {
     /// same under a keymap, like `VsCodeKeymap`, with no search grammar
     /// of its own to drive it). `None` before the first [`EditorWidget::find`].
     last_find: Option<(String, bool)>,
+    /// The drag/scrollbar gesture in progress, for
+    /// [`EditorWidget::handle_ui_event_at`]'s own translation of a raw
+    /// pointer [`UiEvent`] into the [`EditorEvent`] [`crate::Editor`]'s
+    /// [`crate::interactive::Interactive::handle`] would report from
+    /// inside a [`super::View`]/`FrameTree` host. A `View` host keeps the
+    /// same state in [`crate::interactive::EventCx`]'s own per-widget
+    /// store instead; this is its stand-in for a host with none.
+    pointer_state: EditorState,
 }
 
 /// One input for an [`EditorWidget`], reported by its
@@ -834,6 +844,7 @@ impl EditorWidget {
             indent_width: 0,
             read_only: false,
             last_find: None,
+            pointer_state: EditorState::default(),
         }
     }
 
@@ -2697,7 +2708,11 @@ impl EditorWidget {
     /// host's own focus tracking says about this widget right now — both
     /// are what [`Self::node`]'s `on_leaf` closure derives from the
     /// runtime for a `View` host instead, the translation this method
-    /// makes public for one with no `FrameTree` to derive it from.
+    /// makes public for one with no `FrameTree` to derive it from. A
+    /// pointer press, drag, double-click or wheel over `rect` resolves
+    /// through the same [`crate::Editor`] primitive [`Self::node`]
+    /// otherwise drives (see [`Self::translate_pointer`]), so clicking
+    /// and scrolling work the same as a `View` host's own routing.
     /// Returns the same [`Effect`]s [`Self::update`] does.
     pub fn handle_ui_event(&mut self, event: &UiEvent, rect: Rect, focused: bool) -> Vec<Effect> {
         self.handle_ui_event_at(event, rect, focused, 1.0, 1.0)
@@ -2716,6 +2731,14 @@ impl EditorWidget {
         cell_width: f32,
         line_height: f32,
     ) -> Vec<Effect> {
+        let synthetic;
+        let event = match self.translate_pointer(event, rect, cell_width, line_height) {
+            Some(editor_event) => {
+                synthetic = UiEvent::Editor(self.id, editor_event);
+                &synthetic
+            }
+            None => event,
+        };
         let Some(kind) = input_for(self.id(), focused, event) else {
             return Vec::new();
         };
@@ -2725,6 +2748,66 @@ impl EditorWidget {
             kind,
             viewport: Some((rows, cols)),
         })
+    }
+
+    /// `event` resolved through [`crate::Editor`]'s own
+    /// [`Interactive::handle`], against the layout it would paint at
+    /// `rect`/`cell_width`/`line_height` — the same resolution a
+    /// [`super::View`]/`FrameTree` runtime performs before
+    /// [`crate::UiEvent::Editor`] ever reaches [`input_for`]. `None` for
+    /// an event that is not one of the four raw pointer/wheel
+    /// [`UiEvent`]s the primitive turns into its own
+    /// [`crate::primitives::editor::EditorEvent`] (left for
+    /// [`Self::handle_ui_event_at`] to pass through unchanged — a key or
+    /// paste, or a pointer gesture the primitive itself ignores), one
+    /// outside `rect` with no drag of this widget's own in progress (the
+    /// primitive's own [`crate::primitives::editor::EditorLayout::hit_test`]
+    /// already resolves everywhere inside `rect` to
+    /// [`EditorHit::Empty`], but a wheel gesture carries no such
+    /// bounds-check of its own, so this method applies one), or one the
+    /// primitive answers with [`crate::Handled::Ignored`]/`Consumed`.
+    ///
+    /// Tracks the drag/scrollbar gesture itself in
+    /// [`Self::pointer_state`], the same state [`EventCx`]'s own
+    /// per-widget store would keep for a `View` host — so a drag or
+    /// scrollbar thumb still follows the pointer once it leaves `rect`,
+    /// exactly as [`crate::interactive::EventHost::capture_pointer`]
+    /// keeps routing it there for that host.
+    ///
+    /// [`EventCx`]: crate::interactive::EventCx
+    fn translate_pointer(
+        &mut self,
+        event: &UiEvent,
+        rect: Rect,
+        cell_width: f32,
+        line_height: f32,
+    ) -> Option<EditorEvent> {
+        let position = pointer_position(event)?;
+        let dragging =
+            self.pointer_state.drag_anchor.is_some() || self.pointer_state.scrollbar_drag.is_some();
+        let follows_capture =
+            dragging && matches!(event, UiEvent::MouseMoved { .. } | UiEvent::MouseUp { .. });
+        if !rect.contains(position) && !follows_capture {
+            return None;
+        }
+        let descriptor = self.descriptor_with_cell_metrics(rect, cell_width, line_height);
+        let ctx = LayoutCtx::new(line_height, cell_width, false);
+        let layout = Primitive::layout(&descriptor, &ctx, rect);
+        let subs = Interactive::sub_regions(&descriptor, &layout);
+        let routed = widget_host::routed_event(event, rect, &subs)?;
+        let units = ctx.units();
+        let driven = widget_host::drive(
+            &descriptor,
+            self.id,
+            &mut self.pointer_state,
+            &routed,
+            &layout,
+            units,
+        );
+        match driven.handled {
+            crate::Handled::Event(editor_event) => Some(editor_event),
+            _ => None,
+        }
     }
 
     /// Sets the view's known viewport size directly — for a host that
@@ -3448,6 +3531,21 @@ fn syntax_scope_color(scope: &str, theme: &Theme) -> crate::types::Color {
         "attribute" | "lifetime" | "module" => theme.accent_fg,
         "operator" | "punctuation" | "escape" => theme.muted_fg,
         _ => theme.foreground,
+    }
+}
+
+/// `event`'s pointer position, for one of the four raw mouse
+/// [`UiEvent`]s [`EditorWidget::translate_pointer`] resolves — `None`
+/// for every other event, including the already-resolved
+/// [`UiEvent::Editor`] a `View` host's own `FrameTree` reports.
+fn pointer_position(event: &UiEvent) -> Option<crate::event::Point> {
+    match event {
+        UiEvent::MouseDown { position, .. }
+        | UiEvent::MouseUp { position, .. }
+        | UiEvent::MouseMoved { position, .. }
+        | UiEvent::DoubleClick { position, .. }
+        | UiEvent::Scroll { position, .. } => Some(*position),
+        _ => None,
     }
 }
 
@@ -5793,12 +5891,60 @@ mod tests {
     #[test]
     fn handle_ui_event_routes_a_key_the_same_as_update() {
         let mut ed = EditorWidget::vim("e", "hello");
-        for c in "i".chars() {
-            ed.update(key(c));
-        }
+        ed.update(key('i'));
         let rect = Rect::new(0.0, 0.0, 40.0, 10.0);
         ed.handle_ui_event(&UiEvent::CharTyped('x'), rect, true);
         assert_eq!(ed.text(), "xhello");
+    }
+
+    /// A raw `UiEvent::MouseDown` inside `rect` resolves through the
+    /// `Editor` primitive's own `Interactive::handle` — the same
+    /// translation a `View`/`FrameTree` host's runtime performs before
+    /// `EditorWidget::update` ever sees an `EditorInput` — and places the
+    /// cursor where it landed, with no `UiEvent::Editor` of the host's
+    /// own construction required.
+    #[test]
+    fn handle_ui_event_translates_a_raw_mouse_down_into_a_placed_cursor() {
+        let mut ed = EditorWidget::vscode("e", "hello world\nsecond line").with_line_numbers(false);
+        ed.set_viewport_size(10, 40);
+        let rect = Rect::new(0.0, 0.0, 40.0, 10.0);
+
+        // No line-number gutter here, so column 7 on row 1 (buffer line
+        // 1) lands directly on `"second line"`'s `'l'` in `"line"`.
+        ed.handle_ui_event(
+            &UiEvent::MouseDown {
+                widget: None,
+                button: crate::MouseButton::Left,
+                position: crate::event::Point::new(7.0, 1.0),
+                modifiers: Modifiers::default(),
+            },
+            rect,
+            true,
+        );
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(primary.head, Pos::new(1, 7));
+    }
+
+    /// A raw `UiEvent::Scroll` inside `rect` reaches the session the same
+    /// way, scrolling it without any pointer press first.
+    #[test]
+    fn handle_ui_event_translates_a_raw_wheel_scroll() {
+        let lines = (0..40).map(|n| format!("line{n}")).collect::<Vec<_>>();
+        let mut ed = EditorWidget::vscode("e", &lines.join("\n"));
+        ed.set_viewport_size(5, 40);
+        let rect = Rect::new(0.0, 0.0, 40.0, 5.0);
+
+        ed.handle_ui_event(
+            &UiEvent::Scroll {
+                widget: None,
+                delta: crate::ScrollDelta { x: 0.0, y: -1.0 },
+                position: crate::event::Point::new(2.0, 2.0),
+            },
+            rect,
+            true,
+        );
+        let top = ed.session_view().expect("view").scroll_top();
+        assert_eq!(top, 3, "a wheel notch should scroll the session by 3 lines");
     }
 
     #[test]
