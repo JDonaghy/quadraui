@@ -984,7 +984,7 @@ pub enum ToolbarSplitPart {
     Menu,
 }
 
-/// Main-axis width policy for a [`ToolbarButton::Field`], passed to
+/// Main-axis width policy for a [`ToolbarButton::Field`] or [`ToolbarButton::Combo`], passed to
 /// [`Toolbar::layout_with_options`] via [`measure_button`]/`tui_item_width`.
 ///
 /// `#[non_exhaustive]`: a future percentage-of-bar-width policy is

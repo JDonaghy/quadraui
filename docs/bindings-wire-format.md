@@ -4633,7 +4633,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 <a id="wire-toolbaritemwidth"></a>
 #### `ToolbarItemWidth`
 
-Main-axis width policy for a `ToolbarButton::Field`, passed to `Toolbar::layout_with_options` via `measure_button`/`tui_item_width`.
+Main-axis width policy for a `ToolbarButton::Field` or `ToolbarButton::Combo`, passed to `Toolbar::layout_with_options` via `measure_button`/`tui_item_width`.
 
 Exactly one of the tags below is present on the wire (a discriminated union):
 

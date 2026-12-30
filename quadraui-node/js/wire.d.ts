@@ -2156,7 +2156,7 @@ export type ToolbarButton = ("Separator" | "Spacer") | _ToolbarButtonDict;
 /** Semantic event a `Toolbar` click or Enter/Space activation stands for. */
 export type ToolbarEvent = { ButtonClicked: _ToolbarEventButtonClicked; } | { GroupSelected: _ToolbarEventGroupSelected; } | { FieldChanged: _ToolbarEventFieldChanged; } | { FieldCommitted: _ToolbarEventFieldCommitted; } | { FieldCleared: _ToolbarEventFieldCleared; } | { MenuRequested: _ToolbarEventMenuRequested; } | { OverflowRequested: _ToolbarEventOverflowRequested; } | { ComboOpened: _ToolbarEventComboOpened; } | { ComboChanged: _ToolbarEventComboChanged; } | { ComboHighlighted: _ToolbarEventComboHighlighted; } | { ComboCommitted: _ToolbarEventComboCommitted; } | { ComboCancelled: _ToolbarEventComboCancelled; };
 
-/** Main-axis width policy for a `ToolbarButton::Field`, passed to `Toolbar::layout_with_options` via `measure_button`/`tui_item_width`. */
+/** Main-axis width policy for a `ToolbarButton::Field` or `ToolbarButton::Combo`, passed to `Toolbar::layout_with_options` via `measure_button`/`tui_item_width`. */
 export type ToolbarItemWidth = { Fixed: number; } | { Flex: _ToolbarItemWidthFlex; };
 
 /** Main-axis direction a `Toolbar` lays its buttons out along, passed to `Toolbar::layout_with_options`. */

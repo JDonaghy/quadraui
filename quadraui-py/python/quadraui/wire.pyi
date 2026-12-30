@@ -2212,7 +2212,7 @@ class ToolbarEvent(TypedDict):
     ComboCancelled: NotRequired[_ToolbarEventComboCancelled]  # A `ToolbarButton::Combo`'s list was dismissed without a choice — Escape, an outside press, or a second click on the combo.
 
 class ToolbarItemWidth(TypedDict):
-    """Main-axis width policy for a `ToolbarButton::Field`, passed to `Toolbar::layout_with_options` via `measure_button`/`tui_item_width`."""
+    """Main-axis width policy for a `ToolbarButton::Field` or `ToolbarButton::Combo`, passed to `Toolbar::layout_with_options` via `measure_button`/`tui_item_width`."""
     Fixed: NotRequired[float]  # Always this wide: cells for TUI, device px/DIPs for GTK / macOS / Win — the same dual-unit convention `crate::primitives::form::ControlWidth::Fixed` already uses, so a single `f32` reused verbatim by `tui_item_width` (cells) and `measure_button` (px).
     Flex: NotRequired[_ToolbarItemWidthFlex]  # At least `min`, growing up to `max` to absorb main-axis room that would otherwise sit blank — see `distribute_flex_width`.
 
