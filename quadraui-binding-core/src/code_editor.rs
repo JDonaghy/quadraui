@@ -47,13 +47,14 @@
 //! calls [`CodeEditorHandle::text`] on request; the default keeps a
 //! 100k-line document's full text off the wire on every keystroke.
 
-#[cfg(feature = "syntax")]
-use std::cell::RefMut;
+use std::cell::{Ref, RefMut};
 use std::fmt;
 
 #[cfg(feature = "syntax")]
 use quadraui::app::quadraui_editor::Document;
-use quadraui::app::quadraui_editor::{DocumentId, Keymap, UndoKind, VimKeymap, VsCodeKeymap};
+use quadraui::app::quadraui_editor::{
+    view::FoldRegion, DocumentId, Keymap, UndoKind, View, VimKeymap, VsCodeKeymap,
+};
 use quadraui::app::{EditorInput, EditorWidget};
 use quadraui::event::{Rect, UiEvent};
 use quadraui::types::WidgetId;
@@ -160,6 +161,18 @@ fn document_mut(widget: &mut EditorWidget) -> Option<RefMut<'_, Document>> {
     RefMut::filter_map(widget.session_mut(), |s| s.document_mut(doc_id)).ok()
 }
 
+/// `widget`'s own [`View`], read-only.
+fn view_ref(widget: &EditorWidget) -> Option<Ref<'_, View>> {
+    let view_id = widget.view_id();
+    Ref::filter_map(widget.session(), |s| s.view(view_id)).ok()
+}
+
+/// The mutable counterpart of [`view_ref`].
+fn view_mut(widget: &mut EditorWidget) -> Option<RefMut<'_, View>> {
+    let view_id = widget.view_id();
+    RefMut::filter_map(widget.session_mut(), |s| s.view_mut(view_id)).ok()
+}
+
 /// The LSP-style language id (`"rust"`, `"sql"`, …) of whatever
 /// [`Syntax`] `widget`'s document currently has attached, or `None` if it
 /// has none.
@@ -223,6 +236,14 @@ impl From<Pos> for PosWire {
             line: pos.line,
             col: pos.col,
         }
+    }
+}
+
+/// `{"start", "end"}` for a fold region, or `Value::Null`.
+fn fold_region_json(region: Option<&FoldRegion>) -> serde_json::Value {
+    match region {
+        Some(r) => serde_json::json!({ "start": r.start, "end": r.end }),
+        None => serde_json::Value::Null,
     }
 }
 
@@ -515,6 +536,61 @@ impl CodeEditorHandle {
     /// sharpens it once the host knows its own layout.
     pub fn set_viewport_size(&mut self, rows: usize, cols: usize) {
         self.widget.set_viewport_size(rows, cols);
+    }
+
+    /// Whether the view wraps long lines — see `View::wrap`.
+    pub fn wrap(&self) -> bool {
+        view_ref(&self.widget).is_some_and(|view| view.wrap())
+    }
+
+    /// Turns line wrap on/off, effective on the next [`Self::descriptor_json`].
+    pub fn set_wrap(&mut self, wrap: bool) {
+        if let Some(mut view) = view_mut(&mut self.widget) {
+            view.set_wrap(wrap);
+        }
+    }
+
+    /// Records `start..=end` as a fold region — see `View::define_fold`.
+    pub fn define_fold(&mut self, start: usize, end: usize) {
+        if let Some(mut view) = view_mut(&mut self.widget) {
+            view.define_fold(start, end);
+        }
+    }
+
+    /// Closes the fold `start..=end` — see `View::close_fold`.
+    pub fn close_fold(&mut self, start: usize, end: usize) {
+        if let Some(mut view) = view_mut(&mut self.widget) {
+            view.close_fold(start, end);
+        }
+    }
+
+    /// Opens the fold whose header is `start` — see `View::open_fold`.
+    pub fn open_fold(&mut self, start: usize) {
+        if let Some(mut view) = view_mut(&mut self.widget) {
+            view.open_fold(start);
+        }
+    }
+
+    /// Opens every fold — see `View::open_all_folds`.
+    pub fn open_all_folds(&mut self) {
+        if let Some(mut view) = view_mut(&mut self.widget) {
+            view.open_all_folds();
+        }
+    }
+
+    /// `{"start", "end"}` for the closed fold at `line`, or `Value::Null`.
+    pub fn fold_at(&self, line: usize) -> serde_json::Value {
+        fold_region_json(
+            view_ref(&self.widget)
+                .as_deref()
+                .and_then(|v| v.fold_at(line)),
+        )
+    }
+
+    /// Toggles the fold at `line` like vim's `za` — see `Editor::toggle_fold`.
+    pub fn toggle_fold(&mut self, line: usize) -> bool {
+        let view_id = self.widget.view_id();
+        self.widget.session_mut().toggle_fold(view_id, line)
     }
 
     /// Undoes one step of the document's history, independent of the
@@ -1176,5 +1252,84 @@ mod tests {
             !result.edits_complete,
             "more single-char edits piled up than the session's last-edits buffer keeps"
         );
+    }
+
+    /// `wrap`/`set_wrap` round-trip through the session's view — off by
+    /// default, flips when set.
+    #[test]
+    fn wrap_defaults_off_and_set_wrap_flips_it() {
+        let mut handle = CodeEditorHandle::new("a long line", None, None, None, true)
+            .expect("valid keymap, no language");
+        assert!(!handle.wrap(), "wrap is off by default");
+        handle.set_wrap(true);
+        assert!(handle.wrap());
+        handle.set_wrap(false);
+        assert!(!handle.wrap());
+    }
+
+    /// `close_fold`/`open_fold`/`fold_at` round-trip a fold region, and
+    /// `open_all_folds` clears every closed region at once.
+    #[test]
+    fn fold_lifecycle_round_trips_through_close_open_and_fold_at() {
+        let mut handle = CodeEditorHandle::new("a\nb\nc\nd\ne", None, None, None, true)
+            .expect("valid keymap, no language");
+        assert_eq!(handle.fold_at(1), serde_json::Value::Null);
+
+        handle.close_fold(1, 3);
+        assert_eq!(handle.fold_at(1), serde_json::json!({"start": 1, "end": 3}));
+        assert_eq!(
+            handle.fold_at(2),
+            serde_json::Value::Null,
+            "only the header reports a fold"
+        );
+
+        handle.open_fold(1);
+        assert_eq!(handle.fold_at(1), serde_json::Value::Null);
+
+        // The definition survives the reopen, so a bare `close_fold` call
+        // with the same bounds recloses the identical region.
+        handle.close_fold(1, 3);
+        handle.close_fold(0, 4);
+        handle.open_all_folds();
+        assert_eq!(handle.fold_at(1), serde_json::Value::Null);
+        assert_eq!(handle.fold_at(0), serde_json::Value::Null);
+    }
+
+    /// `define_fold` records a region without closing it; `toggle_fold`
+    /// (vim's `za`) then closes it on the first call and reopens it on
+    /// the second, matching `quadraui_editor::View::toggle_fold`.
+    #[test]
+    fn toggle_fold_closes_a_defined_region_then_reopens_it() {
+        let mut handle = CodeEditorHandle::new("a\nb\nc\nd\ne", None, None, None, true)
+            .expect("valid keymap, no language");
+        handle.define_fold(1, 3);
+        assert_eq!(
+            handle.fold_at(1),
+            serde_json::Value::Null,
+            "defined, not yet closed"
+        );
+
+        assert!(handle.toggle_fold(1));
+        assert_eq!(handle.fold_at(1), serde_json::json!({"start": 1, "end": 3}));
+
+        assert!(handle.toggle_fold(1));
+        assert_eq!(handle.fold_at(1), serde_json::Value::Null);
+    }
+
+    /// `toggle_fold` with nothing defined falls back to an indent-derived
+    /// range — the same fallback `quadraui_editor::View::toggle_fold`
+    /// documents for vim's `za` with no fold under the cursor yet.
+    #[test]
+    fn toggle_fold_with_nothing_defined_detects_an_indent_derived_range() {
+        let mut handle = CodeEditorHandle::new(
+            "fn main() {\n    let x = 1;\n    let y = 2;\n}\nafter",
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("valid keymap, no language");
+        assert!(handle.toggle_fold(0));
+        assert_eq!(handle.fold_at(0), serde_json::json!({"start": 0, "end": 2}));
     }
 }

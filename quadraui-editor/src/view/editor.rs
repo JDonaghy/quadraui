@@ -303,6 +303,27 @@ impl Editor {
         self.views.get_mut(&id)
     }
 
+    /// [`View::toggle_fold`] for `view`, reached here rather than through
+    /// [`Self::view_mut`] because that method's indent-derived fallback
+    /// also needs `view`'s own document: `documents` and `views` are
+    /// separate fields on this type, so a caller split across
+    /// [`Self::view_mut`] and [`Self::document`] — each of which borrows
+    /// the whole `Editor` for its own call — can never hold both at once,
+    /// while this method, reading `self.views`/`self.documents` directly,
+    /// can. `false` if `view` isn't open.
+    pub fn toggle_fold(&mut self, view: ViewId, line: usize) -> bool {
+        let Some(document) = self.views.get(&view).map(View::document) else {
+            return false;
+        };
+        let Some(view) = self.views.get_mut(&view) else {
+            return false;
+        };
+        let Some(doc) = self.documents.get(&document) else {
+            return false;
+        };
+        view.toggle_fold(doc, line)
+    }
+
     /// Closes `view`. If its document has an undo group still open on
     /// `view`'s behalf (an Insert session this view never got to close),
     /// it is committed first — see [`Document::forget_owner`] — rather
@@ -2116,6 +2137,35 @@ mod tests {
         });
         assert!(editor.view(a).unwrap().fold_at(5).is_none());
         assert!(editor.view(b).unwrap().fold_at(5).is_none());
+    }
+
+    /// [`Editor::toggle_fold`] forwards to [`View::toggle_fold`] with its
+    /// own document split out of the same struct — a caller reaching
+    /// [`Editor::view_mut`] and [`Editor::document`] separately could
+    /// never hold both at once, since each borrows the whole `Editor` for
+    /// its own call.
+    #[test]
+    fn toggle_fold_closes_and_reopens_an_indent_derived_range() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("fn f() {\n    a;\n    b;\n}\nafter", UndoKind::Linear);
+        let view = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+
+        assert!(editor.toggle_fold(view, 0));
+        assert_eq!(
+            editor.view(view).unwrap().fold_at(0),
+            Some(&crate::view::FoldRegion { start: 0, end: 2 })
+        );
+
+        assert!(editor.toggle_fold(view, 0));
+        assert!(editor.view(view).unwrap().fold_at(0).is_none());
+
+        assert!(
+            !editor.toggle_fold(ViewId(9999), 0),
+            "an unopened view has nothing to toggle"
+        );
     }
 
     /// Property-style coverage of the whole bug class, run without a

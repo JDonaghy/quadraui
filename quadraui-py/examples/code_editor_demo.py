@@ -12,6 +12,12 @@ or drag's effect is visible without a real mouse: `harness.click_at`/
 (see `quadraui-py/tests/test_app_code_editor.py`'s own
 `..._through_the_real_app_harness` cases).
 
+Alt-W toggles line wrap (`doc.set_wrap`) -- the narrow window makes the
+long comment line reflow onto a second screen row. Alt-F toggles the
+fold (`doc.toggle_fold`, like vim's `za`) around the cursor's own line;
+the `fn main` body starts pre-folded, so the first thing on screen is
+its single collapsed header line.
+
     maturin develop
     python quadraui-py/examples/code_editor_demo.py --tui      # a real terminal
     python quadraui-py/examples/code_editor_demo.py --native   # a native window
@@ -25,7 +31,11 @@ from quadraui.app import App, CodeEditor, Column, Document, Node, Text
 
 Keymap = Literal["vim", "vscode"]
 
-doc = Document('fn main() {\n    println!("hi");\n}\n', "vim")
+doc = Document(
+    'fn main() {\n    // a comment long enough to need wrapping in a narrow window\n    println!("hi");\n}\n',
+    "vim",
+)
+doc.close_fold(0, 3)
 keymap: Keymap = "vim"
 status = ""
 
@@ -55,11 +65,16 @@ def view() -> Node:
             doc,
             id="ed",
             keymap=keymap,
+            wrap=doc.get_wrap(),
             on_mode_changed=on_mode_changed,
             on_command=on_command,
             on_selection_change=on_selection_change,
         ),
-        Text(f"{status}   Alt-M: keymap={keymap}   Ctrl-Q: quit", id="status"),
+        Text(
+            f"{status}   Alt-M: keymap={keymap}   Alt-W: wrap={doc.get_wrap()}   "
+            "Alt-F: fold   Ctrl-Q: quit",
+            id="status",
+        ),
     )
 
 
@@ -71,6 +86,12 @@ def on_event(event: Any) -> bool:
     char = press["key"].get("Char", "").lower()
     if char == "m" and press["modifiers"].get("alt"):
         keymap = "vscode" if keymap == "vim" else "vim"
+        return True
+    if char == "w" and press["modifiers"].get("alt"):
+        doc.set_wrap(not doc.get_wrap())
+        return True
+    if char == "f" and press["modifiers"].get("alt"):
+        doc.toggle_fold(doc.get_selection()["head"]["line"])
         return True
     if char == "q" and press["modifiers"].get("ctrl"):
         app.quit()

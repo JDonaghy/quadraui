@@ -64,6 +64,12 @@ export interface DocCommand {
   args: string[];
 }
 
+/** A fold region: `start` is the always-visible header line, `end` the last hidden line (inclusive) -- see {@link Document.foldAt}. */
+export interface DocFoldRegion {
+  start: number;
+  end: number;
+}
+
 type HandleEventResult = {
   consumed: boolean;
   version?: number;
@@ -200,6 +206,60 @@ export class Document {
    */
   setViewportSize(rows: number, cols: number): void {
     this._handle.setViewportSize(rows, cols);
+  }
+
+  /** Whether the view wraps long lines at the viewport edge instead of scrolling horizontally. */
+  getWrap(): boolean {
+    return this._handle.wrap();
+  }
+
+  /** Turns line wrap on or off; the next render reflects it. */
+  setWrap(wrap: boolean): void {
+    this._handle.setWrap(wrap);
+  }
+
+  /**
+   * Records `start..=end` as a fold region without opening or closing
+   * it -- a later {@link Document.closeFold}/{@link Document.toggleFold}
+   * call with the same bounds recloses exactly this region.
+   */
+  defineFold(start: number, end: number): void {
+    this._handle.defineFold(start, end);
+  }
+
+  /** Closes the fold spanning `start..=end`, hiding lines `start+1..=end` under the always-visible header line `start`. */
+  closeFold(start: number, end: number): void {
+    this._handle.closeFold(start, end);
+  }
+
+  /**
+   * Opens (reveals) the fold whose header is `start`, keeping its
+   * definition for a later {@link Document.closeFold}/{@link Document.toggleFold}
+   * to reclose the exact same span.
+   */
+  openFold(start: number): void {
+    this._handle.openFold(start);
+  }
+
+  /** Opens every fold in the view, keeping every definition. */
+  openAllFolds(): void {
+    this._handle.openAllFolds();
+  }
+
+  /** `{start, end}` for the closed fold whose header is `line`, or `null` if `line` isn't a fold header right now. */
+  foldAt(line: number): DocFoldRegion | null {
+    return this._handle.foldAt(line) as DocFoldRegion | null;
+  }
+
+  /**
+   * Toggles the fold at `line`, like vim's `za`: opens the closed fold
+   * around `line` if there is one; otherwise closes the innermost fold
+   * already defined there, or -- when nothing is defined yet -- an
+   * indent-derived range detected around `line`. Returns whether the
+   * view's fold state changed.
+   */
+  toggleFold(line: number): boolean {
+    return this._handle.toggleFold(line);
   }
 
   /**
@@ -359,6 +419,14 @@ export interface CodeEditorOptions {
    */
   lineNumbers?: boolean;
   /**
+   * Turns line wrap on (`true`) or off (`false`) via `doc.setWrap` when
+   * given and different from `doc.getWrap()` -- declarative, like
+   * `lineNumbers`. Leave unset (the default) to keep whatever `doc`
+   * already has (off, unless `new Document(...)` followed by
+   * `doc.setWrap(true)` turned it on).
+   */
+  wrap?: boolean;
+  /**
    * The real rendered viewport size, in rows/cols -- forwarded to
    * `doc.setViewportSize` on every render so wrap and scroll-into-view
    * use the host's actual layout instead of the view's pre-layout
@@ -390,6 +458,7 @@ export function CodeEditor(doc: Document, options: CodeEditorOptions = {}): Node
     keymap,
     language,
     lineNumbers,
+    wrap,
     size,
     onChange,
     onSelectionChange,
@@ -406,6 +475,9 @@ export function CodeEditor(doc: Document, options: CodeEditorOptions = {}): Node
   }
   if (lineNumbers !== undefined && doc.getLineNumbers() !== lineNumbers) {
     doc.setLineNumbers(lineNumbers);
+  }
+  if (wrap !== undefined && doc.getWrap() !== wrap) {
+    doc.setWrap(wrap);
   }
   if (size !== undefined) {
     doc.setViewportSize(size[0], size[1]);
