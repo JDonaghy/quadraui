@@ -72,6 +72,9 @@ use toolbar_app::ToolbarApp;
 mod toolbar_button_size_demo;
 use toolbar_button_size_demo::ToolbarButtonSizeDemo;
 
+#[path = "../examples/common/toolbar_split_demo.rs"]
+mod toolbar_split_demo;
+use toolbar_split_demo::ToolbarSplitDemo;
 #[path = "../examples/common/toolbar_stack_demo.rs"]
 mod toolbar_stack_demo;
 use toolbar_stack_demo::ToolbarStackDemo;
@@ -18347,6 +18350,83 @@ fn cascade_titlebar_demo_click_close_button_toggles_the_status_message() {
     driver.click(x, y);
 
     assert!(driver.screen_contains("closed"), "{}", driver.screen());
+}
+
+// ─── ToolbarSplitDemo: split buttons and a grouped pull-down ────────────────
+
+fn toolbar_split_driver() -> TuiDriver<ToolbarSplitDemo> {
+    let mut driver = TuiDriver::new(ToolbarSplitDemo::new(), 80, 8);
+    driver.set_double_click_folding(false);
+    driver
+}
+
+/// The Large Paste stacks its icon over `Paste ▾`; the grouped splits
+/// paint their `│▾` chevron, and the grouped pull-down its label and `▾`.
+#[test]
+fn toolbar_split_paints_every_split_with_a_chevron() {
+    let driver = toolbar_split_driver();
+    let screen = driver.screen();
+    assert!(driver.screen_contains("Paste ▾"), "{screen}");
+    assert!(driver.screen_contains("S Sum │▾"), "{screen}");
+    assert!(driver.screen_contains("^ Sort │▾"), "{screen}");
+    assert!(driver.screen_contains("Find ▾"), "{screen}");
+}
+
+/// A split's body runs its action; its chevron requests its menu — the
+/// same split, two routed events.
+#[test]
+fn toolbar_split_body_and_chevron_route_different_events() {
+    let mut driver = toolbar_split_driver();
+    let sum = driver.find_bounds("S Sum │▾").expect("Sum paints");
+    driver.click(sum.x + 2.0, sum.y);
+    assert_eq!(
+        driver.app().last_message,
+        "ran demo:sum",
+        "{}",
+        driver.screen()
+    );
+    driver.click(sum.x + sum.width - 1.0, sum.y);
+    assert_eq!(
+        driver.app().last_message,
+        "menu for demo:sum (3 items)",
+        "{}",
+        driver.screen()
+    );
+}
+
+/// A Large split's icon row runs Paste; its `Paste ▾` row opens the menu.
+#[test]
+fn toolbar_split_large_paste_splits_on_its_rows() {
+    let mut driver = toolbar_split_driver();
+    let label = driver.find_bounds("Paste ▾").expect("Paste paints");
+    driver.click(label.x, label.y - 1.0);
+    assert_eq!(
+        driver.app().last_message,
+        "ran demo:paste",
+        "{}",
+        driver.screen()
+    );
+    driver.click(label.x, label.y);
+    assert_eq!(
+        driver.app().last_message,
+        "menu for demo:paste (2 items)",
+        "{}",
+        driver.screen()
+    );
+}
+
+/// The pull-down inside the Editing group opens its menu.
+#[test]
+fn toolbar_split_grouped_menu_button_requests_its_menu() {
+    let mut driver = toolbar_split_driver();
+    let (x, y) = driver.find("Find").expect("Find paints");
+    driver.click(x, y);
+    assert_eq!(
+        driver.app().last_message,
+        "menu for demo:find (3 items)",
+        "{}",
+        driver.screen()
+    );
 }
 
 // ─── ToolbarStackDemo: stacked small-button columns in a ribbon Group ───────

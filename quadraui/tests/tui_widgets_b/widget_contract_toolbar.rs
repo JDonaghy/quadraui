@@ -504,6 +504,163 @@ fn an_item_gap_descriptor_shifts_the_second_button_by_the_gap() {
     );
 }
 
+// ── Split buttons, and pull-down buttons inside a Group ─────────────────────
+
+fn split(id: &str, label: &str) -> ToolbarButton {
+    ToolbarButton::SplitButton {
+        id: WidgetId::new(id),
+        label: label.to_string(),
+        icon: None,
+        menu: vec![],
+        enabled: true,
+        is_active: false,
+        tooltip: String::new(),
+        spec: None,
+    }
+}
+
+/// A top-level split "Paste", then a `Group` holding a split "Sum" and a
+/// menu button "Format" — the ribbon shapes a split and a menu button
+/// take.
+fn split_driver() -> TuiDriver<ToolbarApp> {
+    let app = ToolbarApp {
+        bar: Toolbar::new(WidgetId::new("tb:main")).with_buttons(vec![
+            split("tb:paste", "Paste"),
+            ToolbarButton::Group {
+                id: WidgetId::new("tb:edit"),
+                items: vec![
+                    split("tb:sum", "Sum"),
+                    ToolbarButton::MenuButton {
+                        id: WidgetId::new("tb:fmt"),
+                        label: "Format".to_string(),
+                        icon: None,
+                        menu: vec![],
+                    },
+                ],
+                exclusive: false,
+                label: None,
+                caption: None,
+            },
+        ]),
+        ..ToolbarApp::new()
+    };
+    let mut driver = TuiDriver::new(app, COLS, ROWS);
+    driver.set_double_click_folding(false);
+    driver
+}
+
+#[test]
+fn a_split_button_paints_its_label_and_a_chevron_after_a_divider() {
+    let driver = split_driver();
+    assert!(driver.screen_contains("[ Paste │▾]"), "{}", driver.screen());
+    assert!(driver.screen_contains("Sum │▾"), "{}", driver.screen());
+}
+
+#[test]
+fn a_menu_button_inside_a_group_paints_its_label_and_chevron() {
+    let driver = split_driver();
+    assert!(driver.screen_contains("Format ▾"), "{}", driver.screen());
+}
+
+#[test]
+fn clicking_a_split_buttons_body_runs_its_action() {
+    let mut driver = split_driver();
+    let (x, y) = driver.find("Paste").expect("the split paints");
+    driver.click(x, y);
+    let (x, y) = driver.find("Sum").expect("the grouped split paints");
+    driver.click(x, y);
+    assert_eq!(
+        driver.app().applied,
+        vec![
+            "clicked(tb:paste, true)".to_string(),
+            "clicked(tb:sum, true)".to_string()
+        ],
+        "{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn clicking_a_split_buttons_chevron_requests_its_menu() {
+    let mut driver = split_driver();
+    let paste = driver.find_bounds("[ Paste │▾]").expect("the split paints");
+    // The `▾` is the strip's second-to-last cell.
+    driver.click(paste.x + paste.width - 2.0, paste.y);
+    let sum = driver
+        .find_bounds("Sum │▾")
+        .expect("the grouped split paints");
+    driver.click(sum.x + sum.width - 1.0, sum.y);
+    assert_eq!(
+        driver.app().applied,
+        vec!["menu(tb:paste)".to_string(), "menu(tb:sum)".to_string()],
+        "{}",
+        driver.screen()
+    );
+    // The menu anchors at the whole button, not just the chevron cell.
+    let anchor = driver
+        .app()
+        .last_anchor
+        .expect("MenuRequested carries a rect");
+    assert!(anchor.x <= sum.x && anchor.width > 2.0, "{anchor:?}");
+}
+
+#[test]
+fn clicking_a_menu_button_inside_a_group_requests_its_dropdown() {
+    let mut driver = split_driver();
+    let (x, y) = driver
+        .find("Format")
+        .expect("the grouped menu button paints");
+    driver.click(x, y);
+    assert_eq!(
+        driver.app().applied,
+        vec!["menu(tb:fmt)".to_string()],
+        "{}",
+        driver.screen()
+    );
+}
+
+/// Hovering the chevron tints the body too: one shared hover look.
+#[test]
+fn hovering_a_split_buttons_chevron_tints_both_halves() {
+    let mut driver = split_driver();
+    driver.mouse_move(2.0, 4.0);
+    let paste = driver.find_bounds("[ Paste │▾]").expect("the split paints");
+    let (body_x, row) = (paste.x as u16 + 2, paste.y as u16);
+    let resting = driver.style_at(body_x, row).expect("a body cell");
+    driver.mouse_move(paste.x + paste.width - 2.0, paste.y);
+    let hovered = driver.style_at(body_x, row).expect("a body cell");
+    let chevron = driver
+        .style_at((paste.x + paste.width) as u16 - 2, row)
+        .expect("the chevron cell");
+    assert_ne!(resting.bg, hovered.bg, "the body tints on a chevron hover");
+    assert_eq!(hovered.bg, chevron.bg, "both halves share one tint");
+    assert!(driver.app().applied.is_empty());
+}
+
+#[test]
+fn alt_down_on_a_focused_split_opens_its_menu() {
+    let mut driver = split_driver();
+    let (x, y) = driver.find("Paste").expect("the split paints");
+    driver.click(x, y);
+    driver.dispatch(UiEvent::KeyPressed {
+        key: quadraui::Key::Named(NamedKey::Down),
+        modifiers: quadraui::Modifiers {
+            alt: true,
+            ..Default::default()
+        },
+        repeat: false,
+    });
+    assert_eq!(
+        driver.app().applied,
+        vec![
+            "clicked(tb:paste, true)".to_string(),
+            "menu(tb:paste)".to_string()
+        ],
+        "{}",
+        driver.screen()
+    );
+}
+
 // ── Cascading style context (#3731) ─────────────────────────────────────────
 
 mod style_context {
