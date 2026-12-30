@@ -91,7 +91,7 @@ AREA_NOTES = {
         "(`:set`, `:s`) — this crate has no command-line mode yet",
     ),
     "abbrev": (
-        "`HostContext::abbrev_lookup`: a host-supplied word → expansion "
+        "`HostHooks::abbrev_lookup`: a host-supplied word → expansion "
         "table, triggered on a non-keyword character, `<CR>`, or `<Esc>` "
         "with nothing typed after; a `Ctrl-V`-escaped character never "
         "triggers it. Covered by `src/insert.rs`'s own unit tests, which "

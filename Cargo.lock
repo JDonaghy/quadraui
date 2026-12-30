@@ -3617,7 +3617,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-edit"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "quadraui-text",
@@ -3627,7 +3627,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-editor"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "proptest",
@@ -3744,7 +3744,7 @@ dependencies = [
 
 [[package]]
 name = "quadraui-syntax"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "codebook-tree-sitter-latex",
  "proptest",
@@ -3774,14 +3774,14 @@ dependencies = [
 
 [[package]]
 name = "quadraui-text"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "unicode-segmentation",
 ]
 
 [[package]]
 name = "quadraui-vim"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "fancy-regex 0.11.0",
  "quadraui-text",

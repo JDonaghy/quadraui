@@ -55,7 +55,7 @@
 //! // Ctrl+Right moves to the end of the word, as VS Code's does.
 //! engine.handle_key(
 //!     Key::Named(NamedKey::Right),
-//!     Modifiers { ctrl: true, ..Modifiers::default() },
+//!     Modifiers::CTRL,
 //!     &mut buf,
 //!     &mut sel,
 //!     &ctx,

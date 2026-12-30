@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 
 use quadraui_text::{Edit, Effect, Pos, Range, RegisterStore, Selections, TextBuffer};
 use quadraui_vim::vim_regex::{self, Compiled};
-use quadraui_vim::{default_autoindent, HostContext, VimEngine};
+use quadraui_vim::{HostContext, VimEngine};
 
 use crate::document::Document;
 use crate::keymap::mapping::parse_key_sequence;
@@ -324,7 +324,7 @@ fn apply_set_token(ctx: &mut HostContext, token: &str) -> Result<Option<String>,
         "smartcase" => apply_bool(&mut ctx.smartcase, canonical, action),
         "wrapscan" => apply_bool(&mut ctx.wrapscan, canonical, action),
         "nrformats" => apply_list(&mut ctx.nrformats, canonical, action),
-        "autoindent" => apply_autoindent(ctx, action),
+        "autoindent" => apply_bool(&mut ctx.autoindent, "autoindent", action),
         _ => unreachable!("canonical_option_name only returns names handled above"),
     }
 }
@@ -416,56 +416,6 @@ fn apply_list(
         }
         SetAction::Query | SetAction::Default => Ok(Some(format!("{name}={}", field.join(",")))),
         SetAction::Toggle | SetAction::SetBool(_) => Err(format!("E474: Invalid argument: {name}")),
-    }
-}
-
-/// `'autoindent'`/`'ai'`: unlike every other option here, this one is a
-/// host hook ([`HostContext::autoindent`]) rather than a plain field, so
-/// it needs its own action handling instead of [`apply_bool`]'s. Setting
-/// it installs/clears [`default_autoindent`]; a host whose own
-/// [`HostContext::hooks`] already answers
-/// [`crate::keymap::mapping`]-independent autoindent (`HostHooks::autoindent`)
-/// sees no effect from this at all — [`HostContext::resolve_autoindent`]
-/// reads `hooks` first when one is set, same as
-/// [`HostContext::autoindent`]'s own doc already notes.
-#[allow(deprecated)] // `HostContext::autoindent` itself is `#[deprecated]`.
-fn apply_autoindent(
-    ctx: &mut HostContext,
-    action: SetAction<'_>,
-) -> Result<Option<String>, String> {
-    match action {
-        SetAction::Assign(v) => match v {
-            "on" | "true" | "1" => {
-                ctx.autoindent = Some(default_autoindent);
-                Ok(None)
-            }
-            "off" | "false" | "0" => {
-                ctx.autoindent = None;
-                Ok(None)
-            }
-            _ => Err(format!("E474: Invalid argument: autoindent={v}")),
-        },
-        SetAction::Toggle => {
-            ctx.autoindent = if ctx.autoindent.is_some() {
-                None
-            } else {
-                Some(default_autoindent)
-            };
-            Ok(None)
-        }
-        SetAction::SetBool(value) => {
-            ctx.autoindent = value.then_some(default_autoindent as fn(&str) -> String);
-            Ok(None)
-        }
-        SetAction::Default => {
-            ctx.autoindent = Some(default_autoindent);
-            Ok(None)
-        }
-        SetAction::Query => Ok(Some(if ctx.autoindent.is_some() {
-            "autoindent".to_string()
-        } else {
-            "noautoindent".to_string()
-        })),
     }
 }
 
@@ -1345,24 +1295,22 @@ mod tests {
         );
     }
 
-    /// `'autoindent'` is a host hook rather than a plain field, so it
-    /// needs its own `:set`/`:set no`/`:set !`/`:set ?` coverage distinct
-    /// from [`apply_bool`]'s.
+    /// `:set ai`/`:set noai`/`:set ai!`/`:set ai?` drive
+    /// [`HostContext::autoindent`] through its short name.
     #[test]
-    #[allow(deprecated)] // reads the deprecated `HostContext::autoindent` field directly.
-    fn set_ai_toggles_the_autoindent_hook() {
+    fn set_ai_toggles_autoindent() {
         let mut ctx = HostContext::default();
-        assert!(ctx.autoindent.is_some(), "Neovim's own default is on");
+        assert!(ctx.autoindent, "Neovim's own default is on");
 
         assert!(set_option(&mut ctx, "noai").is_empty());
-        assert!(ctx.autoindent.is_none());
+        assert!(!ctx.autoindent);
         assert_eq!(
             set_option(&mut ctx, "ai?"),
             vec![Effect::Message("noautoindent".to_string())]
         );
 
         assert!(set_option(&mut ctx, "ai!").is_empty());
-        assert!(ctx.autoindent.is_some());
+        assert!(ctx.autoindent);
         assert_eq!(
             set_option(&mut ctx, "ai?"),
             vec![Effect::Message("autoindent".to_string())]

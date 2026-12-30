@@ -363,10 +363,8 @@ fn key_press_matches(lhs: &(Key, Modifiers), pressed: &(Key, Modifiers)) -> bool
     if lhs.0 != pressed.0 {
         return false;
     }
-    let relevant = |mods: &Modifiers| Modifiers {
-        shift: shift_bit_matters(&lhs.0, mods) && mods.shift,
-        ..*mods
-    };
+    let relevant =
+        |mods: &Modifiers| (*mods).with_shift(shift_bit_matters(&lhs.0, mods) && mods.shift);
     relevant(&lhs.1) == relevant(&pressed.1)
 }
 
@@ -655,13 +653,7 @@ mod tests {
     fn an_any_mode_mapping_resolves_regardless_of_the_queried_mode() {
         let mut table = MappingTable::new();
         table.add(MapMode::Any, "<A-m>", ":Keymaps").unwrap();
-        let keys = [(
-            Key::Char('m'),
-            Modifiers {
-                alt: true,
-                ..Modifiers::default()
-            },
-        )];
+        let keys = [(Key::Char('m'), Modifiers::ALT)];
         for mode in [MapMode::Normal, MapMode::Insert, MapMode::Command] {
             assert_eq!(
                 table.resolve(mode, &keys),
@@ -679,13 +671,7 @@ mod tests {
         // true)`, and `resolve` must still match it.
         let mut table = MappingTable::new();
         table.add(MapMode::Normal, "K", ":d").unwrap();
-        let pressed = [(
-            Key::Char('K'),
-            Modifiers {
-                shift: true,
-                ..Modifiers::default()
-            },
-        )];
+        let pressed = [(Key::Char('K'), Modifiers::SHIFT)];
         assert_eq!(
             table.resolve(MapMode::Normal, &pressed),
             Resolution::Matched(Rhs::Ex("d".to_string()))
@@ -700,13 +686,7 @@ mod tests {
         // itself already encodes it.
         let mut table = MappingTable::new();
         table.add(MapMode::Normal, "#", ":d").unwrap();
-        let pressed = [(
-            Key::Char('#'),
-            Modifiers {
-                shift: true,
-                ..Modifiers::default()
-            },
-        )];
+        let pressed = [(Key::Char('#'), Modifiers::SHIFT)];
         assert_eq!(
             table.resolve(MapMode::Normal, &pressed),
             Resolution::Matched(Rhs::Ex("d".to_string()))
@@ -722,21 +702,8 @@ mod tests {
         let mut table = MappingTable::new();
         table.add(MapMode::Normal, "<C-z>", ":undo").unwrap();
         table.add(MapMode::Normal, "<C-S-z>", ":redo").unwrap();
-        let plain_ctrl_z = [(
-            Key::Char('z'),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        )];
-        let ctrl_shift_z = [(
-            Key::Char('z'),
-            Modifiers {
-                ctrl: true,
-                shift: true,
-                ..Modifiers::default()
-            },
-        )];
+        let plain_ctrl_z = [(Key::Char('z'), Modifiers::CTRL)];
+        let ctrl_shift_z = [(Key::Char('z'), Modifiers::CTRL | Modifiers::SHIFT)];
         assert_eq!(
             table.resolve(MapMode::Normal, &plain_ctrl_z),
             Resolution::Matched(Rhs::Ex("undo".to_string()))
@@ -836,24 +803,11 @@ mod tests {
     fn parse_key_sequence_understands_modifiers_and_falls_back_on_unknown_tokens() {
         assert_eq!(
             parse_key_sequence("<C-r>"),
-            vec![(
-                Key::Char('r'),
-                Modifiers {
-                    ctrl: true,
-                    ..Modifiers::default()
-                }
-            )]
+            vec![(Key::Char('r'), Modifiers::CTRL)]
         );
         assert_eq!(
             parse_key_sequence("<A-S-Tab>"),
-            vec![(
-                Key::Named(NamedKey::Tab),
-                Modifiers {
-                    alt: true,
-                    shift: true,
-                    ..Modifiers::default()
-                }
-            )]
+            vec![(Key::Named(NamedKey::Tab), Modifiers::ALT | Modifiers::SHIFT)]
         );
         // Unknown bracket content isn't a parse error: it's read as plain
         // characters starting with the literal `<`.

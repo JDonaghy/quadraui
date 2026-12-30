@@ -325,13 +325,7 @@ fn decode_one(c: char) -> (Key, Modifiers) {
                 // Ctrl-a..Ctrl-z, minus Tab/Enter/Backspace above (already
                 // matched as their own named key before this falls
                 // through) — reverse of `encode_key`'s `& 0x1f`.
-                return (
-                    Key::Char(((c as u8) | 0x60) as char),
-                    Modifiers {
-                        ctrl: true,
-                        ..Modifiers::default()
-                    },
-                );
+                return (Key::Char(((c as u8) | 0x60) as char), Modifiers::CTRL);
             }
             return (Key::Char(c), Modifiers::default());
         }
@@ -353,10 +347,7 @@ mod tests {
     }
 
     fn ctrl() -> Modifiers {
-        Modifiers {
-            ctrl: true,
-            ..Modifiers::default()
-        }
+        Modifiers::CTRL
     }
 
     fn feed<B: TextBuffer>(engine: &mut VimEngine, buf: &mut B, c: &HostContext, keys: &str) {

@@ -110,8 +110,6 @@ pub mod textobj;
 pub mod vim_regex;
 mod visual;
 
-#[allow(deprecated)] // re-exports `FoldQuery` itself; see its own `#[deprecated]` note.
-pub use engine::FoldQuery;
 pub use engine::{
     default_autoindent, default_display_width, HostContext, HostHooks, Mode, VimEngine, VisualKind,
 };
