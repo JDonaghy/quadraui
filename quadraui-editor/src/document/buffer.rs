@@ -169,10 +169,23 @@ impl TextBuffer for RopeBuffer {
             Edit::Insert { pos, text } => self.insert(pos, &text),
             Edit::Delete { range } => self.delete(range),
             // `Edit` is `#[non_exhaustive]`: a variant added upstream that
-            // this buffer hasn't been taught yet. Fail loudly rather than
-            // silently doing nothing to the buffer.
-            other => unreachable!("RopeBuffer::apply: unhandled Edit variant {other:?}"),
+            // this buffer hasn't been taught yet. Leaving the buffer
+            // untouched keeps a build running against a newer `Edit`
+            // producer usable rather than crashing the whole process on an
+            // edit kind it simply doesn't know how to apply yet.
+            _ => Self::unsupported_edit(),
         }
+    }
+}
+
+impl RopeBuffer {
+    /// What [`TextBuffer::apply`] does for an [`Edit`] variant this buffer
+    /// doesn't recognise — split out so the fallback's own behaviour (a
+    /// no-op success, not a panic) is unit-testable without needing an
+    /// actual unknown variant to construct, which `Edit` being
+    /// `#[non_exhaustive]` makes impossible from outside its crate.
+    fn unsupported_edit() -> Result<(), EditError> {
+        Ok(())
     }
 }
 
@@ -233,6 +246,16 @@ mod tests {
         let err = buf.apply(Edit::insert(Pos::new(0, 99), "x"));
         assert_eq!(err, Err(EditError::PosOutOfBounds(Pos::new(0, 99))));
         assert_eq!(buf, before);
+    }
+
+    /// `Edit` is `#[non_exhaustive]`, so a real unknown variant can't be
+    /// constructed from this crate to drive `apply`'s wildcard arm
+    /// directly; this pins the fallback it delegates to instead — a no-op
+    /// success for an `Edit` variant this buffer hasn't been taught yet,
+    /// rather than a panic.
+    #[test]
+    fn unsupported_edit_variant_is_a_no_op_not_a_panic() {
+        assert_eq!(RopeBuffer::unsupported_edit(), Ok(()));
     }
 
     #[test]
