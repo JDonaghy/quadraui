@@ -15,9 +15,10 @@
 //! run here: `:s` (over every address [`ExDomain::addresses`] lists for
 //! the range), `:g`/`:v` (matching each row's [`AddressSpace::row_text`]),
 //! `:d` (whole rows), `:noh`, `:set`, and a bare range (jump). The
-//! text-buffer verbs `:m`, `:t`/`:co`, `:norm`, `:earlier`/`:later` and
-//! `:map`/`:unmap`/`:Keymaps` have no domain-neutral meaning, so they
-//! surface to the host as
+//! text-buffer verbs `:m`, `:t`/`:co`, `:norm`, `:earlier`/`:later`,
+//! `:map`/`:unmap`/`:Keymaps` and `:ma[rk]` have no domain-neutral
+//! meaning (`:mark`'s own target, `crate::document::MarkSet`, is a line
+//! instance's own), so they surface to the host as
 //! [`Effect::HostCommand`] — as does every verb the host owns itself
 //! (`:sort`, `:fmt`, `:w`). Before any `HostCommand`, the resolved range
 //! is handed to [`ExDomain::host_range`] so the host knows what `:sort`
@@ -232,7 +233,8 @@ fn execute_inner<D: ExDomain>(
             | Verb::Join
             | Verb::Sort
             | Verb::Yank
-            | Verb::Put,
+            | Verb::Put
+            | Verb::Mark,
         )
         | None => {
             let resolved = match range {

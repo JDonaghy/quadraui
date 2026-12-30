@@ -28,9 +28,11 @@ pub enum LineRef {
     /// A literal 1-based line number, as typed (`0` names the line
     /// *before* the first — only meaningful as a `:m`/`:t` destination).
     Number(usize),
-    /// `'<` / `'>` (or any other `'x`) — a named mark. Only `<`/`>` (the
-    /// last Visual selection's bounds, from [`ExState::visual_range`]) are
-    /// currently resolvable; any other letter reports "mark not set".
+    /// `'<` / `'>` (or any other `'x`) — a named mark. `<`/`>` are the
+    /// last Visual selection's bounds, from [`ExState::visual_range`]; any
+    /// other letter is whatever [`ExState::named_marks`] holds for it —
+    /// set by `:k{x}`/`:ma[rk] {x}` (`super::builtins::set_mark`), or
+    /// "mark not set" if nothing has.
     Mark(char),
     /// `/pat/` — the next line at-or-after the current one (wrapping)
     /// whose text matches `pat`. An empty pattern reuses
@@ -317,7 +319,13 @@ impl AddressSpace for LineSpace<'_> {
                 .visual_range
                 .map(|(_, end)| end)
                 .ok_or_else(|| "E20: Mark not set".to_string()),
-            c => Err(format!("E20: Mark not set: '{c}")),
+            c => self
+                .state
+                .named_marks
+                .get(&c)
+                .and_then(|id| self.doc.mark(*id))
+                .map(|m| m.range.start.line)
+                .ok_or_else(|| format!("E20: Mark not set: '{c}")),
         }
     }
 
