@@ -24,25 +24,14 @@
 //! already receives for a focused, unclaimed key.
 //!
 //! **Pointer press/drag/double-click and wheel scroll reach the same
-//! method.** The `"editor"` wire leaf [`CodeEditorHandle::descriptor_json`]
-//! renders is the same shape a binding's own `Editor()` builder paints, so
-//! the generic native-leaf pointer routing every binding host already
-//! runs for that leaf (`quadraui-binding-core::engine`'s
-//! `InteractionEngine`) resolves a press, drag, double-click or wheel
-//! gesture into a [`quadraui::event::UiEvent::Editor`] before
-//! [`CodeEditorHandle::handle_event`] ever sees it — there is no
-//! hit-testing left for this module to do. `EditorWidget::translate_input`
-//! is the one step still needed: the same translation into an
-//! [`EditorInput`] `EditorWidget::node`'s own `on_leaf` closure runs for a
-//! `View`/`FrameTree` host. [`CodeEditorHandle`]'s own `widget` is built
-//! with the fixed internal [`CODE_EDITOR_HANDLE_ID`], never the real wire
-//! node id a binding's `CodeEditor()` painted it at (that id is patched
-//! onto [`CodeEditorHandle::descriptor_json`]'s result afterwards, never
-//! handed to this module), so [`handle_event`](CodeEditorHandle::handle_event)
-//! cannot and does not compare a `UiEvent::Editor`'s own literal target
-//! against it — exactly like a `KeyPressed`, which carries no target at
-//! all, a caller filters by id itself before calling `handle_event`
-//! (`code_editor.py`'s own `Document.handle_key` doc has the recipe).
+//! method.** The generic native-leaf pointer routing every binding host
+//! runs for the `"editor"` wire leaf (`engine`'s `InteractionEngine`)
+//! already resolves such a gesture into a [`quadraui::event::UiEvent::Editor`],
+//! which [`EditorWidget::translate_input`] turns into an [`EditorInput`].
+//! That event's target id is not checked: the widget carries the internal
+//! [`CODE_EDITOR_HANDLE_ID`], not the wire node id, so — as for a
+//! `KeyPressed` — a caller filters by id before calling
+//! [`CodeEditorHandle::handle_event`].
 //!
 //! **The change event is lean by default.** [`CodeEditorHandle::handle_event`]
 //! never calls [`EditorWidget::text`] (a full-document `String` copy) to
@@ -185,37 +174,12 @@ fn language_id_of(widget: &EditorWidget) -> Option<String> {
 }
 
 /// The [`EditorInput`] [`CodeEditorHandle::handle_event`] feeds
-/// `widget.update` for `event` — `None` for one `widget` has nothing to
-/// do with (a focus/resize/etc. event, or a pointer gesture the
-/// `EditorEvent::Pointer`/`Wheel` arms themselves don't recognise, e.g. a
-/// bare release). `event` is decoded from the plain JSON value a
-/// binding's own event handler already shapes: a `KeyPressed`/`CharTyped`
-/// the same way a binding's `Editor()` doc prescribes for a "typed-in
-/// buffer", or a `UiEvent::Editor` the generic native-leaf pointer
-/// routing every binding host already runs for the `"editor"` wire leaf.
-///
-/// Re-addresses a `UiEvent::Editor`'s own target to `widget`'s internal
-/// [`CODE_EDITOR_HANDLE_ID`] before handing it to
-/// [`EditorWidget::translate_input`], rather than trusting the wire
-/// event's literal id: `widget` is built with that fixed internal id (see
-/// [`CODE_EDITOR_HANDLE_ID`]'s own doc), never the real node id a
-/// binding's `CodeEditor()` painted it at, so a target comparison against
-/// `widget.id()` would never match. Exactly like a `KeyPressed` (which
-/// carries no target at all), a caller filters a pointer/wheel event by
-/// id *before* calling [`CodeEditorHandle::handle_event`] — a `Document`
-/// with more than one `CodeEditor` on screen at once gates every event,
-/// key or pointer alike, on `app._focused_id == id`; see this module's
-/// own doc for why that gate already covers a click that lands on (and
-/// so first moves focus to) a different editor.
-///
-/// Also strips a sibling top-level `"hit"` key before decoding: the
-/// generic native-leaf pointer routing every binding host runs enriches
-/// a drag-continuation `MouseMoved`'s resolved replacement event with
-/// one (unlike the initiating press/double-click, whose own replacement
-/// carries none), for a binding's own event handler to read a row/column
-/// hit without re-deriving it — a detail `UiEvent`'s externally-tagged
-/// `Deserialize` has no variant for, so a plain `serde_json::from_value`
-/// on the whole object fails outright once that key is present.
+/// `widget.update` for `event` (a `KeyPressed`/`CharTyped` or a resolved
+/// `UiEvent::Editor`), or `None` for one it has nothing to do with. A
+/// `UiEvent::Editor` is re-addressed to [`CODE_EDITOR_HANDLE_ID`] (see this
+/// module's doc), and the sibling top-level `"hit"` key the pointer routing
+/// adds to a drag-continuation event is stripped, since `UiEvent`'s
+/// `Deserialize` rejects it.
 fn input_for(widget: &EditorWidget, event: &serde_json::Value) -> Option<EditorInput> {
     let mut event = event.clone();
     if let serde_json::Value::Object(fields) = &mut event {
@@ -668,12 +632,9 @@ impl CodeEditorHandle {
     /// Feeds one app-level `UiEvent` (as a binding's own event handler,
     /// or a test harness, already shapes it — a JSON value mirroring
     /// `UiEvent`'s own tagged representation) into the session — a
-    /// no-op reporting `consumed: false` for an event this session has
-    /// nothing to do with. Consumes a `KeyPressed`/`CharTyped`, and a
-    /// pointer press, drag, double-click or wheel scroll already
-    /// resolved into a `UiEvent::Editor` — see this module's own doc for
-    /// why that event's own literal target id is never checked here, and
-    /// who has to.
+    /// no-op reporting `consumed: false` for anything other than a
+    /// `KeyPressed`/`CharTyped` or a resolved `UiEvent::Editor` pointer
+    /// or wheel gesture (see this module's doc).
     ///
     /// `include_text`, when `true`, fetches [`Self::text`] into the
     /// result's `text` field — the whole-document payload every binding
