@@ -1160,6 +1160,28 @@ impl EditorWidget {
         self.session.borrow().registers().get_register(name)
     }
 
+    /// The session's shared `:map`/`:unmap` table
+    /// (`quadraui_editor::Editor::mappings_text`), serialised the same
+    /// way `:Keymaps`' own scratch buffer is — what a host seeds a
+    /// `quadraui_editor::keymap::mapping::KEYMAPS_EDIT_COMMAND` buffer
+    /// with, and what it persists across restarts. Reload it with
+    /// [`EditorWidget::set_mappings_text`].
+    pub fn mappings_text(&self) -> String {
+        self.session.borrow().mappings_text()
+    }
+
+    /// Replaces the session's shared mapping table from `text` — a
+    /// host's `:Keymaps` save handler, or a startup load of a persisted
+    /// table. Mirrors `quadraui_editor::keymap::mapping::MappingTable::load_from_text`'s
+    /// own error reporting: one message per malformed line, 1-based,
+    /// and the table is left unchanged on any error.
+    pub fn set_mappings_text(&mut self, text: &str) -> Result<(), Vec<String>> {
+        let mut mappings = self.session.borrow().mappings().clone();
+        mappings.load_from_text(text)?;
+        self.session.borrow_mut().set_mappings(mappings);
+        Ok(())
+    }
+
     /// The keymap's name for its current mode (`"Normal"`, `"Insert"`, …);
     /// empty until it reports one. While the built-in `:` command line or
     /// `/`/`?` search prompt is open, this reports `"Command"`/`"Search"`
@@ -6398,6 +6420,43 @@ mod tests {
             ed.text(),
             "line one\nline two",
             "the stale g must not combine with w across a keymap swap"
+        );
+    }
+
+    #[test]
+    fn mappings_text_round_trips_through_set_mappings_text() {
+        let mut ed = EditorWidget::vim("e", "line one\nline two");
+        ed.run_command_line(":map n gw :d");
+        assert_eq!(ed.mappings_text(), "n gw :d\n");
+
+        // A host's `:Keymaps` save handler hands the edited buffer back
+        // here; the new table takes over immediately, including for a
+        // chord already registered under the old one.
+        ed.set_mappings_text("n K :d\n").unwrap();
+        assert_eq!(ed.mappings_text(), "n K :d\n");
+        ed.update(key('g'));
+        ed.update(key('w'));
+        assert_eq!(
+            ed.text(),
+            "line one\nline two",
+            "gw is no longer mapped once the table was replaced"
+        );
+        ed.update(key('K'));
+        assert_eq!(ed.text(), "line two", "K now runs :d instead");
+    }
+
+    #[test]
+    fn set_mappings_text_rejects_a_malformed_line_and_keeps_the_old_table() {
+        let mut ed = EditorWidget::vim("e", "line one");
+        ed.run_command_line(":map n K :d");
+        let err = ed
+            .set_mappings_text("not a valid mapping line")
+            .unwrap_err();
+        assert_eq!(err.len(), 1, "one error for the one malformed line");
+        assert_eq!(
+            ed.mappings_text(),
+            "n K :d\n",
+            "a rejected buffer must not clobber the table it was loaded against"
         );
     }
 
