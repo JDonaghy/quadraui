@@ -470,6 +470,31 @@ export class ToolbarButton {
 }
 
 /**
+ * Flattens a `tree_table_controller` node's hierarchical `nodes` into the
+ * same row-per-visible-line shape `rows`/`rowTexts`/`row()` already give a
+ * `tree`/`data_table`/`list`: one entry per node, descending into `children`
+ * only for a branch whose id is in `expanded` -- the loaded slice is never
+ * wider than what the descriptor actually sent, and a collapsed branch's
+ * (possibly unloaded) children never appear.
+ */
+function flattenTreeTableControllerNodes(nodes: unknown, expanded: Set<string>): any[] {
+  const out: any[] = [];
+  for (const node of (nodes as any[] | undefined) ?? []) {
+    const isExpanded = node.has_children === true && expanded.has(node.id);
+    // `children`/`children_window` are dropped from the flattened row itself --
+    // otherwise `Row.text` (which reads every string anywhere in its
+    // descriptor) would also pick up a branch's own, still-unflattened
+    // children, collapsed or not.
+    const { children: _children, children_window: _childrenWindow, ...own } = node;
+    out.push({ ...own, is_expanded: isExpanded });
+    if (isExpanded && Array.isArray(node.children)) {
+      out.push(...flattenTreeTableControllerNodes(node.children, expanded));
+    }
+  }
+  return out;
+}
+
+/**
  * One node of the tree the app's last render produced: its wire `id`, its
  * `role` (the primitive kind it paints, or the layout kind it holds other
  * widgets in), the text it renders, and the actions a user can perform on
@@ -536,8 +561,21 @@ export class Widget {
 
   // --- rows ----------------------------------------------------------------
 
-  /** Every row this widget renders, in render order. */
+  /**
+   * Every row this widget renders, in render order. For a `tree_table_controller`
+   * this flattens the hierarchical `nodes` into one row per visible line, the
+   * same shape every other row-bearing role already gives. A windowed widget
+   * (`items_window` set) only ever holds the loaded slice: `row({ index })`
+   * addresses a row by its position in that slice, the same position
+   * `Row.index` reports, not by its absolute index into the real collection --
+   * use `selectedRow` for the absolute-indexed selection.
+   */
   get rows(): Row[] {
+    if (this.role === "tree_table_controller") {
+      const expanded = new Set<string>(this.descriptor?.expanded ?? []);
+      const flat = flattenTreeTableControllerNodes(this.descriptor?.nodes, expanded);
+      return flat.map((row, i) => new Row(this, i, row));
+    }
     const rows = this.descriptor?.rows ?? this.descriptor?.items;
     if (rows === undefined) {
       throw new TypeError(`a ${JSON.stringify(this.role)} widget has no rows`);
@@ -581,17 +619,31 @@ export class Widget {
     return row;
   }
 
-  /** The row the app rendered as selected, or `null` when nothing is. */
+  /**
+   * The row the app rendered as selected, or `null` when nothing is. A
+   * `tree`'s `selected_path` and a `tree_table_controller`'s `selected_id`
+   * both name a row directly, so they resolve against whatever `rows` loaded.
+   * A flat table/list's `selected_idx` (and the engine's own tracked
+   * `state.selectedIndex`) is always an absolute index into the *real*
+   * collection -- when `items_window` is set, `rows` only holds the loaded
+   * slice starting at `items_window.start`, so that offset is subtracted
+   * before indexing into it.
+   */
   get selectedRow(): Row | null {
     if (this.descriptor?.selected_path !== undefined) {
       const wanted = JSON.stringify(this.descriptor.selected_path);
       return this.rows.find((row) => JSON.stringify(row.path) === wanted) ?? null;
     }
+    if (this.descriptor?.selected_id !== undefined && this.descriptor?.selected_id !== null) {
+      const wanted = this.descriptor.selected_id;
+      return this.rows.find((row) => row.descriptor?.id === wanted) ?? null;
+    }
     const selected = this.state.selectedIndex ?? this.descriptor?.selected_idx;
     if (selected === undefined || selected === null) {
       return null;
     }
-    return this.rows[selected] ?? null;
+    const windowStart = this.descriptor?.items_window?.start ?? 0;
+    return this.rows[selected - windowStart] ?? null;
   }
 
   // --- tabs ----------------------------------------------------------------
