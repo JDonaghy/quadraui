@@ -837,14 +837,29 @@ pub(crate) mod native_surface_paint {
                 .first()
                 .map(|c| c.align)
                 .unwrap_or(ColumnAlign::Left);
+            // The tree-cell prefix (indent + chevron + icon) already
+            // painted its own slice of `cell_rect`; a uniform span `bg`
+            // fills from the label onward to the column's own separator-
+            // excluded edge, not back over the prefix.
+            let col_fill = ctx.exclude_separator(0, cell_rect);
+            let fill_rect = Rect::new(
+                cell.label_rect.x,
+                cell.label_rect.y,
+                (col_fill.x + col_fill.width - cell.label_rect.x).max(0.0),
+                cell.label_rect.height,
+            );
+            let is_selected = ctx.table.is_row_selected(abs_idx);
+            let is_hovered = hovered_idx == Some(abs_idx) && !is_selected;
             paint_cell(
                 surface,
                 ctx.theme,
                 ctx.style,
                 row.cells.first(),
+                fill_rect,
                 cell.label_rect,
                 align,
                 is_muted,
+                is_selected || is_hovered,
             );
             true
         };
