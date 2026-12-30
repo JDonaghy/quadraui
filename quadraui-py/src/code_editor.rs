@@ -78,6 +78,36 @@ impl CodeEditorHandle {
         Ok(Self { inner })
     }
 
+    /// A second handle on this handle's own document — a fresh view with
+    /// its own cursor, selections, folds, mode, read-only flag and
+    /// decorations over the very same buffer, so an edit through either
+    /// is visible through the other immediately and both share one undo
+    /// history. See `CodeEditorHandle::share_document`.
+    fn share_document(&self) -> PyResult<CodeEditorHandle> {
+        let inner = self.inner.share_document().map_err(code_editor_error)?;
+        Ok(Self { inner })
+    }
+
+    /// Whether `other` edits the same document as this handle — see
+    /// `CodeEditorHandle::shares_document_with`.
+    fn shares_document_with(&self, other: &CodeEditorHandle) -> bool {
+        self.inner.shares_document_with(&other.inner)
+    }
+
+    /// Whether this handle refuses edits — see [`Self::set_read_only`].
+    fn read_only(&self) -> bool {
+        self.inner.read_only()
+    }
+
+    /// Turns read-only mode on or off: while on, keys, the `:` command
+    /// line, `cut`, `paste`, `undo` and `redo` leave the document
+    /// unchanged and set the session message to say so; navigation,
+    /// selection, search and `copy` keep working, and `set_text` still
+    /// replaces the text. Per handle, not per document.
+    fn set_read_only(&mut self, read_only: bool) {
+        self.inner.set_read_only(read_only);
+    }
+
     /// Which undo backend this session's document uses: `"linear"` or
     /// `"tree"` — see [`Self::new`]'s own `undo=` doc.
     fn undo_kind(&self) -> Option<String> {

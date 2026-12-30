@@ -12,7 +12,11 @@ Checked by `test_code_editor_binding_parity_table_names_a_real_method_in_both_bi
 (`quadraui-py/tests/test_app_code_editor.py`) and `CodeEditor binding parity table
 names a real method in both bindings` (`quadraui-node/tests/app_code_editor_node.test.ts`):
 each parses this file's table and asserts the named Python/Node method exists
-on `Document`, so a row can't drift from the bindings it describes.
+on `Document`, so a row can't drift from the bindings it describes. The
+reverse check (`test_every_public_document_method_has_a_parity_table_row` /
+`every public Document method has a CodeEditor binding parity table row`)
+asserts every public `Document` method is named in its column, so a
+capability can't reach a binding without a row here.
 
 Add a row here, in the same PR, whenever a new `EditorWidget` capability
 reaches both bindings — one row per capability, not per PR; a PR that adds
@@ -29,10 +33,12 @@ leaves the other `—` until its own PR lands (see each repo issue's own
 | Read/swap the active keymap | `get_keymap_name` / `CodeEditor(keymap=)` | `getKeymapName` / `CodeEditor({keymap})` |
 | Undo / redo one step | `undo` / `redo` | `undo` / `redo` |
 | Select the whole document | `select_all` | `selectAll` |
+| Read the primary selection's text, for the host's own system clipboard | `selected_text` | `selectedText` |
 | Copy / cut / paste through the session's own clipboard | `copy` / `cut` / `paste` | `copy` / `cut` / `paste` |
 | Inform the session of the real rendered viewport size | `set_viewport_size` | `setViewportSize` |
-| Attach/detach tree-sitter highlighting | `set_language` | `setLanguage` |
-| Show/hide the line-number gutter | `set_line_numbers` | `setLineNumbers` |
+| Read which undo backend the document uses | `get_undo_kind` | `getUndoKind` |
+| Read/attach/detach tree-sitter highlighting | `get_language` / `set_language` / `CodeEditor(language=)` | `getLanguage` / `setLanguage` / `CodeEditor({language})` |
+| Read/show/hide the line-number gutter | `get_line_numbers` / `set_line_numbers` / `CodeEditor(line_numbers=)` | `getLineNumbers` / `setLineNumbers` / `CodeEditor({lineNumbers})` |
 | Feed a `KeyPressed`/`CharTyped` key into the session | `handle_key` | `handleKey` |
 | Feed a mouse press, drag, double-click or wheel scroll (`EditorWidget::translate_input`, via the generic native-leaf pointer routing's own `Editor`-tagged event) into the session | `handle_key` | `handleKey` |
 | Read/toggle whether long lines wrap at the viewport edge | `get_wrap` / `set_wrap` / `CodeEditor(wrap=)` | `getWrap` / `setWrap` / `CodeEditor({wrap})` |
@@ -43,3 +49,5 @@ leaves the other `—` until its own PR lands (see each repo issue's own
 | Set, remove, clear or list a line's inline annotation (virtual text — `EditorLine::annotation_runs`) | `set_annotation` / `remove_annotation` / `clear_annotations` / `get_annotations` | `setAnnotation` / `removeAnnotation` / `clearAnnotations` / `getAnnotations` |
 | Read the `()`/`[]`/`{}` pair the primary cursor sits on | `get_bracket_match` | `getBracketMatch` |
 | Open/cancel the `:`/`/`/`?` prompt with no key to synthesize, and read its own kind/typed-so-far text/cursor | `open_search` / `cancel_prompt` / `get_prompt_kind` / `get_prompt_input` / `get_prompt_cursor` | `openSearch` / `cancelPrompt` / `getPromptKind` / `getPromptInput` / `getPromptCursor` |
+| Open a second view on the same document (`EditorWidget::shared_session` → `EditorWidget::from_shared_session`), and test whether two share one | `share` / `shares_document_with` | `share` / `sharesDocumentWith` |
+| Read/set read-only mode (`EditorWidget::read_only` / `EditorWidget::set_read_only`) | `get_read_only` / `set_read_only` / `CodeEditor(read_only=)` | `getReadOnly` / `setReadOnly` / `CodeEditor({readOnly})` |

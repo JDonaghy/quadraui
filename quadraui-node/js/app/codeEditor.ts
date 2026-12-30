@@ -157,6 +157,50 @@ export class Document {
     this._handle = new CodeEditorHandle(text, keymap, language ?? null, undo, lineNumbers);
   }
 
+  /**
+   * A second `Document` on this one's own buffer -- e.g. a split pane or
+   * a read-only preview beside the main editor. It has its own cursor,
+   * selections, folds, mode, read-only flag, diagnostics, annotations
+   * and `CodeEditor(...)` callbacks, but edits land in the same text and
+   * the same undo history: whatever either one types is visible through
+   * the other immediately. It starts with a fresh keymap of the same
+   * name as this one's, this one's line-number setting, and writable.
+   */
+  share(): Document {
+    const shared = Object.create(Document.prototype) as Document;
+    (shared as { _handle: InstanceType<typeof CodeEditorHandle> })._handle = this._handle.shareDocument();
+    return shared;
+  }
+
+  /**
+   * Whether `other` edits the same buffer as this `Document` -- `true`
+   * for every {@link Document.share} made from it (or from one of
+   * those), `false` for an independently constructed one even with the
+   * same text.
+   */
+  sharesDocumentWith(other: Document): boolean {
+    return this._handle.sharesDocumentWith(other._handle);
+  }
+
+  /** Whether this `Document` refuses edits -- see {@link Document.setReadOnly}. */
+  getReadOnly(): boolean {
+    return this._handle.readOnly();
+  }
+
+  /**
+   * Turns read-only mode on or off. While on, typed keys, the `:` command
+   * line, `cut`, `paste`, `undo` and `redo` leave the text unchanged (the
+   * session message says why, and `onChange` doesn't fire); navigation,
+   * selection, search and `copy` keep working, and `setText` still
+   * replaces the text -- loading new content into a viewer is not the
+   * user editing it. Per `Document`: a {@link Document.share} sibling
+   * keeps its own setting. See `CodeEditor`'s own `readOnly` option for
+   * the declarative form.
+   */
+  setReadOnly(readOnly: boolean): void {
+    this._handle.setReadOnly(readOnly);
+  }
+
   /** The document's whole text. */
   getText(): string {
     return this._handle.text();
@@ -593,6 +637,13 @@ export interface CodeEditorOptions {
    */
   indentWidth?: number;
   /**
+   * Turns read-only mode on (`true`) or off (`false`) via
+   * `doc.setReadOnly` when given and different from `doc.getReadOnly()`
+   * -- declarative, like `wrap`. Leave unset (the default) to keep
+   * whatever `doc` already has.
+   */
+  readOnly?: boolean;
+  /**
    * The real rendered viewport size, in rows/cols -- forwarded to
    * `doc.setViewportSize` on every render so wrap and scroll-into-view
    * use the host's actual layout instead of the view's pre-layout
@@ -626,6 +677,7 @@ export function CodeEditor(doc: Document, options: CodeEditorOptions = {}): Node
     lineNumbers,
     wrap,
     indentWidth,
+    readOnly,
     size,
     onChange,
     onSelectionChange,
@@ -648,6 +700,9 @@ export function CodeEditor(doc: Document, options: CodeEditorOptions = {}): Node
   }
   if (indentWidth !== undefined && doc.getIndentWidth() !== indentWidth) {
     doc.setIndentWidth(indentWidth);
+  }
+  if (readOnly !== undefined && doc.getReadOnly() !== readOnly) {
+    doc.setReadOnly(readOnly);
   }
   if (size !== undefined) {
     doc.setViewportSize(size[0], size[1]);

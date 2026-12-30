@@ -91,6 +91,40 @@ impl CodeEditorHandle {
         Ok(Self { inner })
     }
 
+    /// A second handle on this handle's own document — a fresh view with
+    /// its own cursor, selections, folds, mode, read-only flag and
+    /// decorations over the very same buffer, so an edit through either
+    /// is visible through the other immediately and both share one undo
+    /// history. See `CodeEditorHandle::share_document`.
+    #[napi(js_name = "shareDocument")]
+    pub fn share_document(&self) -> Result<CodeEditorHandle> {
+        let inner = self.inner.share_document().map_err(code_editor_error)?;
+        Ok(Self { inner })
+    }
+
+    /// Whether `other` edits the same document as this handle — see
+    /// `CodeEditorHandle::shares_document_with`.
+    #[napi(js_name = "sharesDocumentWith")]
+    pub fn shares_document_with(&self, other: &CodeEditorHandle) -> bool {
+        self.inner.shares_document_with(&other.inner)
+    }
+
+    /// Whether this handle refuses edits — see [`Self::set_read_only`].
+    #[napi(js_name = "readOnly")]
+    pub fn read_only(&self) -> bool {
+        self.inner.read_only()
+    }
+
+    /// Turns read-only mode on or off: while on, keys, the `:` command
+    /// line, `cut`, `paste`, `undo` and `redo` leave the document
+    /// unchanged and set the session message to say so; navigation,
+    /// selection, search and `copy` keep working, and `setText` still
+    /// replaces the text. Per handle, not per document.
+    #[napi(js_name = "setReadOnly")]
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.inner.set_read_only(read_only);
+    }
+
     /// Whether the line-number gutter is shown.
     #[napi(js_name = "lineNumbers")]
     pub fn line_numbers(&self) -> bool {

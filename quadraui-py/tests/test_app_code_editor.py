@@ -938,3 +938,102 @@ def test_code_editor_binding_parity_table_names_a_real_method_in_both_bindings()
     assert names, "the parity table's Python column produced no method names to check"
     for name in names:
         assert hasattr(Document, name), f"docs/CODE_EDITOR_BINDING_PARITY.md names Document.{name}, which doesn't exist"
+
+
+def _split_app(left, right, *, right_read_only=None):
+    """Two `CodeEditor`s side by side in one column, `left` focused by id
+    `"left"` and `right` by `"right"`, each forwarding only its own
+    focused events."""
+
+    def on_event(event):
+        if app._focused_id == "left":
+            return left.handle_key(event)
+        if app._focused_id == "right":
+            return right.handle_key(event)
+        return False
+
+    app = App(
+        40,
+        12,
+        view=lambda: Column(
+            CodeEditor(left, id="left", keymap="vim"),
+            CodeEditor(right, id="right", keymap="vim", read_only=right_read_only),
+        ),
+        on_event=on_event,
+    )
+    return app
+
+
+def test_document_share_renders_one_buffer_in_two_code_editors():
+    doc = Document("hello", "vim")
+    other = doc.share()
+    assert doc.shares_document_with(other)
+    assert not doc.shares_document_with(Document("hello", "vim"))
+    app = _split_app(doc, other)
+    _focus(app, "left")
+    app.push_event(_char("i"))
+    app.step()
+    _type(app, "AB")
+    assert other.get_text() == "ABhello", "the shared document sees the left pane's edit"
+    assert app.screen().count("ABhello") == 2, app.screen()
+
+    _focus(app, "right")
+    app.push_event(_char("x"))
+    app.step()
+    # The left pane's insert at the right pane's cursor pushed that cursor
+    # along with the text, so `x` there deletes the `h` after "AB".
+    assert doc.get_text() == "ABello", "an edit through the right pane lands in the left one too"
+    assert app.screen().count("ABello") == 2, app.screen()
+    assert doc.get_mode_label() == "Insert"
+    assert other.get_mode_label() != "Insert", "each pane keeps its own mode"
+
+
+def test_code_editor_read_only_refuses_typing_but_a_shared_sibling_still_edits():
+    doc = Document("hello", "vim")
+    viewer = doc.share()
+    app = _split_app(doc, viewer, right_read_only=True)
+    app._render()
+    assert viewer.get_read_only()
+    assert not doc.get_read_only()
+
+    _focus(app, "right")
+    app.push_event(_char("x"))
+    app.step()
+    assert viewer.get_text() == "hello", "x in a read-only pane deletes nothing"
+    assert not viewer.paste("zz")
+    assert not viewer.undo()
+    app.push_event(_char("l"))
+    app.step()
+    assert viewer.get_selection()["head"] == {"line": 0, "col": 1}, "navigation still works"
+
+    _focus(app, "left")
+    app.push_event(_char("x"))
+    app.step()
+    assert doc.get_text() == "ello"
+    assert viewer.get_text() == "ello", "the read-only pane shows the writable one's edit"
+
+    viewer.set_read_only(False)
+    assert not viewer.get_read_only()
+    viewer.set_text("loaded")
+    assert doc.get_text() == "loaded"
+
+
+def test_document_read_only_handle_event_reports_no_text_change():
+    doc = Document("hello", "vscode")
+    doc.set_read_only(True)
+    result = doc._handle.handle_event(_char("Z"), include_text=False)
+    assert result["consumed"]
+    assert not result["text_changed"]
+    assert result["edits"] == []
+    assert result["message"]
+    assert doc.get_text() == "hello"
+
+
+def test_every_public_document_method_has_a_parity_table_row():
+    """The reverse of the check above: every public `Document` method is
+    named in the parity table's Python column, so a capability can't
+    reach this binding without a row in the table."""
+    documented = set(_parity_table_method_names(1))
+    public = {name for name in vars(Document) if not name.startswith("_") and callable(getattr(Document, name))}
+    missing = sorted(public - documented)
+    assert not missing, f"Document methods with no row in docs/CODE_EDITOR_BINDING_PARITY.md: {missing}"

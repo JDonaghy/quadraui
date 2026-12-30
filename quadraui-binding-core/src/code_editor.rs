@@ -286,7 +286,9 @@ pub struct HandleEventResult {
     /// `false` — see [`HandleEventResult::not_consumed`].
     pub consumed: bool,
     /// The document's [`Document::revision`] after this call — unchanged
-    /// from before the call when `!text_changed`.
+    /// from before the call when `!text_changed`, except on a
+    /// [`CodeEditorHandle::read_only`] handle, whose refused edit is
+    /// applied and undone again (two revision bumps, the same text).
     pub version: u64,
     /// The edits this call actually made to the buffer, in order. Empty
     /// for a key that changed nothing, *and* for an undo/redo (which
@@ -375,6 +377,61 @@ impl CodeEditorHandle {
         #[cfg(not(feature = "syntax"))]
         let _ = language;
         Ok(Self { widget })
+    }
+
+    /// A second handle on this handle's own document: a fresh view (its
+    /// own cursor, selections, scroll, folds and mode) over the very same
+    /// buffer, built through `EditorWidget::from_shared_session` on
+    /// `EditorWidget::shared_session` — an edit through either handle is
+    /// visible through the other immediately, and both share one undo
+    /// history, one set of registers and one in-process clipboard. The new
+    /// view starts with a fresh keymap of the same name as this one's
+    /// (swap it with [`Self::set_keymap`]), this handle's own
+    /// [`Self::line_numbers`], and writable; [`Self::read_only`], the
+    /// gutter, wrap, indent guides and the decoration layers
+    /// (diagnostics, annotations) are per handle, not per document.
+    /// Highlighting is per document, so the new handle already has this
+    /// one's [`Self::language`].
+    pub fn share_document(&self) -> Result<Self, CodeEditorError> {
+        let keymap = resolve_keymap(self.widget.keymap_name())?;
+        let doc_id = doc_id_of(&self.widget);
+        let session = self.widget.shared_session();
+        let view = match doc_id {
+            Some(doc_id) => session.borrow_mut().new_view(doc_id, keymap),
+            None => self.widget.view_id(),
+        };
+        let widget = EditorWidget::from_shared_session(CODE_EDITOR_HANDLE_ID, session, view)
+            .with_line_numbers(self.widget.line_numbers());
+        Ok(Self { widget })
+    }
+
+    /// Whether `self` and `other` edit the same document — `true` for a
+    /// handle and every [`Self::share_document`] made from it (or from
+    /// one of those), `false` for two independently constructed handles
+    /// even when their text happens to match.
+    pub fn shares_document_with(&self, other: &CodeEditorHandle) -> bool {
+        std::rc::Rc::ptr_eq(
+            &self.widget.shared_session(),
+            &other.widget.shared_session(),
+        ) && doc_id_of(&self.widget) == doc_id_of(&other.widget)
+    }
+
+    /// Whether this handle refuses edits — see [`Self::set_read_only`].
+    pub fn read_only(&self) -> bool {
+        self.widget.read_only()
+    }
+
+    /// Turns read-only mode on or off — see `EditorWidget::set_read_only`.
+    /// While on, keys, the `:` command line, [`Self::cut`],
+    /// [`Self::paste`], [`Self::undo`] and [`Self::redo`] leave the
+    /// document unchanged and set the session message to say so;
+    /// navigation, selection, search and [`Self::copy`] keep working.
+    /// [`Self::set_text`] still replaces the text: a host loading new
+    /// content into a viewer is not the user editing it. Per handle: a
+    /// [`Self::share_document`] sibling stays writable unless it is set
+    /// read-only itself.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.widget.set_read_only(read_only);
     }
 
     /// Which undo backend this session's document uses: `"linear"` or
@@ -744,7 +801,16 @@ impl CodeEditorHandle {
         let revision_before = self.revision();
         self.widget.update(EditorInput::paste(text));
         self.discard_last_edits();
-        self.revision() != revision_before
+        self.text_changed_since(revision_before)
+    }
+
+    /// Whether the document's text changed since [`Self::revision`] read
+    /// `revision_before`. Always `false` while [`Self::read_only`]: the
+    /// widget refuses an edit by applying it and then walking the undo
+    /// history straight back, which bumps the revision twice but leaves
+    /// the text exactly as it was.
+    fn text_changed_since(&self, revision_before: u64) -> bool {
+        !self.widget.read_only() && self.revision() != revision_before
     }
 
     /// Drops the edits a direct (non-key) mutation left in the session's
@@ -830,7 +896,7 @@ impl CodeEditorHandle {
             .collect();
 
         let version = self.revision();
-        let text_changed = version != revision_before;
+        let text_changed = self.text_changed_since(revision_before);
         let mode_after = self.widget.mode_label().to_string();
         let selection_after = selection_json(&self.widget);
 
@@ -1329,6 +1395,90 @@ mod tests {
             !result.edits_complete,
             "more single-char edits piled up than the session's last-edits buffer keeps"
         );
+    }
+
+    /// `share_document` builds a second handle on the same buffer: an
+    /// edit through either is visible through the other, each keeps its
+    /// own cursor, and each `handle_event` reports its own key's edit.
+    #[test]
+    fn share_document_aliases_one_buffer_with_independent_cursors() {
+        let mut a =
+            CodeEditorHandle::new("hello", Some("vscode"), None, None, false).expect("valid");
+        let mut b = a.share_document().expect("vscode is a known keymap");
+        assert!(a.shares_document_with(&b));
+        assert_eq!(b.keymap_name(), "vscode");
+        assert!(!b.line_numbers(), "inherits the source handle's gutter");
+
+        let typed = a.handle_event(&char_event('X'), false);
+        assert!(typed.text_changed);
+        assert_eq!(b.text(), "Xhello", "b sees a's edit immediately");
+
+        let end = key_event(
+            Key::Named(quadraui::event::NamedKey::End),
+            Modifiers::default(),
+        );
+        a.handle_event(&end, false);
+        assert_eq!(
+            a.selection()["head"],
+            serde_json::json!({"line": 0, "col": 6})
+        );
+        assert_ne!(
+            b.selection()["head"],
+            a.selection()["head"],
+            "moving a's cursor leaves b's own view alone"
+        );
+        let home = key_event(
+            Key::Named(quadraui::event::NamedKey::Home),
+            Modifiers::default(),
+        );
+        b.handle_event(&home, false);
+
+        let typed_b = b.handle_event(&char_event('Y'), false);
+        assert!(typed_b.text_changed);
+        assert_eq!(typed_b.edits.len(), 1);
+        assert_eq!(a.text(), "YXhello");
+
+        let other = CodeEditorHandle::new("YXhello", None, None, None, true).expect("valid");
+        assert!(!a.shares_document_with(&other));
+    }
+
+    /// `set_read_only(true)` refuses keys, paste and undo, leaves
+    /// navigation working, and is per handle: a shared sibling stays
+    /// writable.
+    #[test]
+    fn read_only_refuses_edits_but_keeps_navigation_and_is_per_handle() {
+        let mut a =
+            CodeEditorHandle::new("hello", Some("vscode"), None, None, true).expect("valid");
+        assert!(!a.read_only());
+        a.set_read_only(true);
+        assert!(a.read_only());
+
+        let typed = a.handle_event(&char_event('X'), false);
+        assert!(!typed.text_changed);
+        assert!(typed.edits.is_empty());
+        assert!(typed.message.is_some(), "the refusal is reported");
+        assert!(!a.paste("zz".to_string()));
+        assert_eq!(a.text(), "hello");
+
+        let right = a.handle_event(
+            &key_event(
+                Key::Named(quadraui::event::NamedKey::Right),
+                Modifiers::default(),
+            ),
+            false,
+        );
+        assert!(right.selection_changed, "navigation still works");
+
+        let mut b = a.share_document().expect("valid");
+        assert!(!b.read_only(), "a sibling starts writable");
+        b.handle_event(&char_event('Y'), false);
+        assert_eq!(a.text(), "Yhello");
+
+        a.set_text("loaded");
+        assert_eq!(a.text(), "loaded", "set_text is not a user edit");
+        a.set_read_only(false);
+        a.handle_event(&char_event('!'), false);
+        assert_ne!(a.text(), "loaded");
     }
 
     /// `wrap`/`set_wrap` round-trip through the session's view — off by
