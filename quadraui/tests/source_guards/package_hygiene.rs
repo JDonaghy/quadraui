@@ -216,6 +216,7 @@ const CONSUMER_DOCS: &[&str] = &[
     "docs/CLIPBOARD.md",
     "docs/COMPOSE.md",
     "docs/CONSUMER_PATTERNS.md",
+    "docs/EDITOR_WIDGET_EMBEDDING.md",
     "docs/EVENT_ROUTING_TOUR.md",
     "docs/GUIDE.md",
     "docs/INSTALL.md",
