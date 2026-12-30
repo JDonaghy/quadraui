@@ -75,6 +75,15 @@ pub fn global(
         // sub-command left it — each line's sub-command runs against its
         // own throwaway `ExState`, so that has to come back out here too.
         state.current_line = line_state.current_line;
+        // Only the last line's own cursor jump survives (the cursor ends
+        // where that one left it), so a `:g/pat/s//x/` adds a single
+        // jumplist entry rather than one per matched line.
+        if sub_effects
+            .iter()
+            .any(|e| matches!(e, Effect::Jump { file: None, .. }))
+        {
+            effects.retain(|e| !matches!(e, Effect::Jump { file: None, .. }));
+        }
         effects.extend(sub_effects);
     }
     Ok(effects)
@@ -1226,6 +1235,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(doc.text(), "keep\nkeep\nkeep");
+    }
+
+    #[test]
+    fn global_substitute_reports_only_the_last_lines_cursor_jump() {
+        let mut doc = Document::from_text("a\nx\na\na", UndoKind::Linear);
+        let mut st = state();
+        let effects = global(
+            &LineRange::Default,
+            "/a/s/a/b/",
+            false,
+            &mut st,
+            &mut doc,
+            &mut Registers::new(),
+        )
+        .unwrap();
+        assert_eq!(doc.text(), "b\nx\nb\nb");
+        assert_eq!(
+            effects,
+            vec![Effect::Jump {
+                file: None,
+                pos: Pos::new(3, 0)
+            }]
+        );
     }
 
     #[test]

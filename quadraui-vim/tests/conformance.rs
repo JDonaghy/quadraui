@@ -525,11 +525,15 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // own specific reason below.
     // ---------------------------------------------------------------
 
-    // `&`/`g&` repeat the last `:s`, and `:`/`:s` themselves need an ex
-    // layer this crate doesn't have — same gap as every `ex`-area fixture
-    // above.
+    // `&`/`g&` hand `s` / `%s//~/&` to the host as `Effect::ExCommand`,
+    // and the host's ex layer runs the substitution
+    // (`quadraui-editor`'s `keymap::repeat_substitute_tests` drives these
+    // two fixtures through one); this reference host has no ex layer, so
+    // neither the first `:s` nor the repeat edits the buffer.
     ("misc", "misc:& after &&"),
     ("misc", "misc:g& after range"),
+    // `:`/`:s` themselves need an ex layer this reference host doesn't
+    // have — same gap as every `ex`-area fixture above.
     ("misc", "misc:: with count"),
     ("misc", "misc:3:s"),
     ("misc", "misc:count then : then range"),
@@ -817,12 +821,15 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // new one.
     // ---------------------------------------------------------------
 
-    // `:s`/`&`/`g&`/`@:` — this crate has no ex-command grammar (`:s`
-    // never actually substitutes, so there's nothing for `&`/`g&` to
-    // repeat and nothing for `@:` to re-run), same gap as every
-    // `ins:C-o :s`-style fixture above.
+    // `&`/`g&` hand `s` / `%s//~/&` to the host as `Effect::ExCommand`,
+    // and the host's ex layer runs the substitution
+    // (`quadraui-editor`'s `keymap::repeat_substitute_tests` drives these
+    // two fixtures through one); this reference host has no ex layer, so
+    // the leading `:s` never substitutes and neither does the repeat.
     ("dot", "dot:& repeat sub"),
     ("dot", "dot:g&"),
+    // `@:` re-runs the last `:` line, which this reference host has no ex
+    // layer to run — same gap as every `ins:C-o :s`-style fixture above.
     ("dot", "dot:@:"),
     // `:h redo-register`: repeating a numbered-register paste (`"1p . .`)
     // advances to the next register (1, then 2, then 3, …) each time `.`

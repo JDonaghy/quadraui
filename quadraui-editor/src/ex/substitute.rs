@@ -108,8 +108,17 @@ fn apply_plan(
     match last_matched {
         Some(line) => {
             let target = (line as isize + net_line_delta).max(0) as usize;
-            state.current_line = target.min(doc.line_count().saturating_sub(1));
-            Ok(Vec::new())
+            let target = target.min(doc.line_count().saturating_sub(1));
+            state.current_line = target;
+            // `:s` is a jump motion (`:h jump-motions`) that leaves the
+            // cursor on the first non-blank of the last substituted line.
+            let col = doc.line(target).map_or(0, |text| {
+                text.chars().take_while(|c| *c == ' ' || *c == '\t').count()
+            });
+            Ok(vec![Effect::Jump {
+                file: None,
+                pos: Pos::new(target, col),
+            }])
         }
         None => Ok(plan.not_found()),
     }
@@ -206,7 +215,6 @@ fn apply_window_match(
             &plan.replacement,
             &caps,
             &plan.compiled,
-            plan.previous_replacement.as_deref(),
         ));
         tail = mend;
         matched = true;
@@ -255,9 +263,9 @@ fn apply_window_match(
 pub(super) struct SubstitutePlan {
     compiled: Compiled,
     pattern: String,
+    /// The replacement with every unescaped `~` already expanded to the
+    /// previous call's replacement ([`expand_tilde`]).
     replacement: String,
-    /// The previous call's replacement, which `~` expands to.
-    previous_replacement: Option<String>,
     global: bool,
     no_error: bool,
     /// The `n` flag: report the match count instead of substituting.
@@ -344,9 +352,11 @@ impl SubstitutePlan {
         let (letters, count) = parse_flags_and_count(flags_and_count, state)?;
         validate_flags(&letters)?;
 
-        // Captured before it's overwritten below — `~` in this call's own
-        // `replacement` expands to the *previous* call's replacement string.
-        let previous_replacement = state.last_substitution.as_ref().map(|(_, r, _)| r.clone());
+        // `~` expands to the *previous* call's replacement before this
+        // call overwrites it, and the expanded string is what's recorded,
+        // so a later `~` or `g&` reuses the text this call substituted.
+        let previous = state.last_substitution.as_ref().map(|(_, r, _)| r.as_str());
+        let replacement = expand_tilde(&replacement, previous);
 
         state.last_pattern = Some(pattern.clone());
         state.last_substitution = Some((pattern.clone(), replacement.clone(), letters.clone()));
@@ -367,7 +377,6 @@ impl SubstitutePlan {
             compiled,
             pattern,
             replacement,
-            previous_replacement,
             global: letters.contains('g'),
             no_error: letters.contains('e'),
             count_only: letters.contains('n'),
@@ -386,13 +395,7 @@ impl SubstitutePlan {
     /// `text` with this call's substitution applied, or `None` if the
     /// pattern never matched it.
     pub(super) fn apply(&self, text: &str) -> Option<String> {
-        apply_substitution(
-            &self.compiled,
-            text,
-            &self.replacement,
-            self.global,
-            self.previous_replacement.as_deref(),
-        )
+        apply_substitution(&self.compiled, text, &self.replacement, self.global)
     }
 
     /// The `n` flag's report over `texts` (one per line or cell).
@@ -454,10 +457,12 @@ fn parse_flags_and_count(raw: &str, state: &ExState) -> Result<(String, Option<u
     }
 
     if letters.contains('&') {
-        let (_, _, prev_flags) = state
+        // With no previous call there are no flags to keep, and vim runs
+        // the substitution with none rather than erroring.
+        let prev_flags = state
             .last_substitution
             .as_ref()
-            .ok_or_else(|| "E35: No previous substitute flags".to_string())?;
+            .map_or("", |(_, _, flags)| flags.as_str());
         let mut merged: Vec<char> = letters.chars().filter(|&c| c != '&').collect();
         for c in prev_flags.chars() {
             if !merged.contains(&c) {
@@ -544,7 +549,6 @@ fn apply_substitution(
     text: &str,
     replacement: &str,
     global: bool,
-    previous: Option<&str>,
 ) -> Option<String> {
     let mut out = String::new();
     let mut tail = 0usize;
@@ -553,7 +557,7 @@ fn apply_substitution(
     while let Some(caps) = compiled.captures_at(text, pos) {
         let (mstart, mend) = compiled.span(&caps);
         out.push_str(&text[tail..mstart]);
-        out.push_str(&expand_replacement(replacement, &caps, compiled, previous));
+        out.push_str(&expand_replacement(replacement, &caps, compiled));
         tail = mend;
         matched = true;
         if !global {
@@ -611,16 +615,9 @@ fn push_cased(out: &mut String, s: &str, mode: CaseMode, one_shot: &mut Option<C
 /// `\e`/`\E`, `\&`, `\~`, `\\` in a `:s` replacement string against one
 /// match's captures. `\1`..`\9` go through [`Compiled::group_map`] since
 /// `\zs`/`\ze` can inject a group ahead of the pattern's own, renumbering
-/// them. `~` expands to `previous` (the last `:s` call's own replacement
-/// string, literally — vim's own "repeat the previous replacement"
-/// shorthand); `None` when there's no previous call to reuse, same as a
-/// pattern with nothing to match.
-fn expand_replacement(
-    replacement: &str,
-    caps: &Captures,
-    compiled: &Compiled,
-    previous: Option<&str>,
-) -> String {
+/// them. An unescaped `~` never reaches here — [`expand_tilde`] has
+/// already replaced it with the previous call's replacement.
+fn expand_replacement(replacement: &str, caps: &Captures, compiled: &Compiled) -> String {
     let mut out = String::new();
     let mut mode = CaseMode::None;
     let mut one_shot: Option<CaseMode> = None;
@@ -629,12 +626,6 @@ fn expand_replacement(
         if c == '&' {
             if let Some(m) = caps.get(0) {
                 push_cased(&mut out, m.as_str(), mode, &mut one_shot);
-            }
-            continue;
-        }
-        if c == '~' {
-            if let Some(prev) = previous {
-                push_cased(&mut out, prev, mode, &mut one_shot);
             }
             continue;
         }
@@ -674,6 +665,30 @@ fn expand_replacement(
             Some('e') | Some('E') => mode = CaseMode::None,
             Some(other) => out.push(other),
             None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Vim's `regtilde`: replaces every unescaped `~` in `replacement` with
+/// `previous` (the last `:s` call's own replacement, already expanded the
+/// same way), as replacement source — so a `&` or `\1` inside `previous`
+/// still means the match or a group here. `\~` and every other backslash
+/// pair are kept as written for [`expand_replacement`] to interpret.
+/// `None` (no previous call) expands `~` to nothing.
+fn expand_tilde(replacement: &str, previous: Option<&str>) -> String {
+    let mut out = String::new();
+    let mut chars = replacement.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '~' => out.push_str(previous.unwrap_or("")),
+            '\\' => {
+                out.push('\\');
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            other => out.push(other),
         }
     }
     out
@@ -722,8 +737,29 @@ mod tests {
         let mut st = state();
         let effects =
             substitute(&LineRange::Default, "/foo/bar/", false, &mut st, &mut doc).unwrap();
-        assert!(effects.is_empty());
+        assert_eq!(
+            effects,
+            vec![Effect::Jump {
+                file: None,
+                pos: Pos::new(0, 0)
+            }]
+        );
         assert_eq!(doc.text(), "bar foo");
+    }
+
+    #[test]
+    fn the_cursor_jump_lands_on_the_last_substituted_lines_first_non_blank() {
+        let mut doc = Document::from_text("a\n  a\nx", UndoKind::Linear);
+        let mut st = state();
+        let (range, _) = range::parse_range("%");
+        let effects = substitute(&range, "/a/b/", false, &mut st, &mut doc).unwrap();
+        assert_eq!(
+            effects,
+            vec![Effect::Jump {
+                file: None,
+                pos: Pos::new(1, 2)
+            }]
+        );
     }
 
     #[test]
@@ -923,12 +959,60 @@ mod tests {
     }
 
     #[test]
-    fn tilde_reuses_the_previous_replacement_literally() {
+    fn tilde_reuses_the_previous_replacement() {
         let mut doc = Document::from_text("a b", UndoKind::Linear);
         let mut st = state();
         substitute(&LineRange::Default, "/a/x/", false, &mut st, &mut doc).unwrap();
         substitute(&LineRange::Default, "/b/~y/", false, &mut st, &mut doc).unwrap();
         assert_eq!(doc.text(), "x xy");
+    }
+
+    #[test]
+    fn tilde_is_recorded_expanded_and_reinterprets_the_previous_source() {
+        // Neovim: `:s/a/x&/`, `:s/b/~y/`, `:s/c/~/` on "a b c" gives
+        // "xa xby xcy" — `~` inserts the previous replacement as source
+        // (its `&` is this call's match), and what's recorded is the
+        // expanded string, not a second literal `~`.
+        let mut doc = Document::from_text("a b c", UndoKind::Linear);
+        let mut st = state();
+        for args in ["/a/x&/", "/b/~y/", "/c/~/"] {
+            substitute(&LineRange::Default, args, false, &mut st, &mut doc).unwrap();
+        }
+        assert_eq!(doc.text(), "xa xby xcy");
+        let (_, replacement, _) = st.last_substitution.clone().unwrap();
+        assert_eq!(replacement, "x&y");
+    }
+
+    #[test]
+    fn an_escaped_tilde_stays_a_literal_tilde() {
+        let mut doc = Document::from_text("a b", UndoKind::Linear);
+        let mut st = state();
+        substitute(&LineRange::Default, "/a/x/", false, &mut st, &mut doc).unwrap();
+        substitute(&LineRange::Default, "/b/\\~/", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "x ~");
+    }
+
+    #[test]
+    fn ampersand_flag_with_no_previous_substitute_runs_with_no_flags() {
+        // Neovim: `/a` then `g&` (`:%s//~/&`) with no `:s` yet deletes the
+        // first `a` on every line, with no error.
+        let mut doc = Document::from_text("a a\na a", UndoKind::Linear);
+        let mut st = state();
+        st.last_pattern = Some("a".to_string());
+        let (range, _) = range::parse_range("%");
+        substitute(&range, "//~/&", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), " a\n a");
+    }
+
+    #[test]
+    fn empty_pattern_with_no_previous_search_is_e35_and_leaves_the_text() {
+        let mut doc = Document::from_text("a", UndoKind::Linear);
+        let mut st = state();
+        match substitute(&LineRange::Default, "//~/&", false, &mut st, &mut doc) {
+            Err(message) => assert!(message.contains("E35"), "{message}"),
+            Ok(_) => panic!("expected E35 with no previous pattern"),
+        }
+        assert_eq!(doc.text(), "a");
     }
 
     #[test]
