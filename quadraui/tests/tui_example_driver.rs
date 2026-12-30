@@ -72,6 +72,10 @@ use toolbar_app::ToolbarApp;
 mod toolbar_button_size_demo;
 use toolbar_button_size_demo::ToolbarButtonSizeDemo;
 
+#[path = "../examples/common/toolbar_stack_demo.rs"]
+mod toolbar_stack_demo;
+use toolbar_stack_demo::ToolbarStackDemo;
+
 #[path = "../examples/common/toolbar_overflow_demo.rs"]
 mod toolbar_overflow_demo;
 use toolbar_overflow_demo::ToolbarOverflowDemo;
@@ -18343,4 +18347,214 @@ fn cascade_titlebar_demo_click_close_button_toggles_the_status_message() {
     driver.click(x, y);
 
     assert!(driver.screen_contains("closed"), "{}", driver.screen());
+}
+
+// ─── ToolbarStackDemo: stacked small-button columns in a ribbon Group ───────
+
+/// The demo's toolbar layout, resolved by the driver's own backend at the
+/// rect the demo paints it into — the same layout its click handler
+/// hit-tests against.
+fn toolbar_stack_layout(
+    driver: &TuiDriver<ToolbarStackDemo>,
+) -> (quadraui::Rect, quadraui::primitives::toolbar::ToolbarLayout) {
+    use quadraui::DrawsPrimitives;
+    let backend = driver.backend();
+    let rect = ToolbarStackDemo::toolbar_rect(backend);
+    let layout = backend.layout_primitive(rect, &driver.app().toolbar());
+    (rect, layout.layout)
+}
+
+/// The absolute bounds of the group child whose action id is `id`.
+fn toolbar_stack_child(driver: &TuiDriver<ToolbarStackDemo>, id: &str) -> quadraui::Rect {
+    let (rect, layout) = toolbar_stack_layout(driver);
+    let child = layout
+        .visible_items
+        .iter()
+        .flat_map(|vis| vis.group_children.iter())
+        .find(|c| c.action_id.as_ref().map(|a| a.as_str()) == Some(id))
+        .unwrap_or_else(|| panic!("{id} has a group-child entry:\n{}", driver.screen()));
+    quadraui::Rect::new(
+        rect.x + child.bounds.x,
+        rect.y + child.bounds.y,
+        child.bounds.width,
+        child.bounds.height,
+    )
+}
+
+fn toolbar_stack_status(driver: &TuiDriver<ToolbarStackDemo>) -> String {
+    driver
+        .screen()
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Cut / Copy / Painter stack in one column beside the `Large` Paste,
+/// one row each, and the three rows together are exactly the Paste
+/// button's height — top edge to bottom edge.
+#[test]
+fn toolbar_stack_three_small_buttons_match_the_large_paste_height() {
+    let driver = TuiDriver::new(ToolbarStackDemo::new(), 80, 10);
+    let paste = toolbar_stack_child(&driver, "demo:paste");
+    let cut = toolbar_stack_child(&driver, "demo:cut");
+    let copy = toolbar_stack_child(&driver, "demo:copy");
+    let painter = toolbar_stack_child(&driver, "demo:painter");
+    let screen = driver.screen();
+
+    assert!(cut.x > paste.x, "the stack sits right of Paste:\n{screen}");
+    assert_eq!(cut.x, copy.x, "one column:\n{screen}");
+    assert_eq!(copy.x, painter.x, "one column:\n{screen}");
+    assert_eq!(cut.y, paste.y, "the stack starts on Paste's top row");
+    assert_eq!(copy.y, cut.y + cut.height, "Copy sits right under Cut");
+    assert_eq!(painter.y, copy.y + copy.height, "Painter right under Copy");
+    assert_eq!(
+        cut.height + copy.height + painter.height,
+        paste.height,
+        "three stacked rows span the Large button's height:\n{screen}"
+    );
+    assert_eq!(paste.height, 3.0, "one row per stacked button");
+
+    // And the painted labels land on those three distinct rows.
+    let row = |label: &str| {
+        driver
+            .find_bounds(label)
+            .unwrap_or_else(|| panic!("{label} painted:\n{screen}"))
+            .y
+    };
+    assert_eq!(row("Cut"), cut.y);
+    assert_eq!(row("Copy"), copy.y);
+    assert_eq!(row("Painter"), painter.y);
+    assert!(
+        row("Clipboard") >= paste.y + paste.height,
+        "the caption paints below the stack:\n{screen}"
+    );
+}
+
+/// Every inner button — Paste, each stacked clipboard button, each
+/// button of the two-row Font block — hit-tests to its own id.
+#[test]
+fn toolbar_stack_each_inner_button_fires_by_its_own_id() {
+    for id in [
+        "demo:paste",
+        "demo:cut",
+        "demo:copy",
+        "demo:painter",
+        "demo:bold",
+        "demo:italic",
+        "demo:underline",
+        "demo:strike",
+    ] {
+        let mut driver = TuiDriver::new(ToolbarStackDemo::new(), 80, 10);
+        let b = toolbar_stack_child(&driver, id);
+        driver.click(b.x + b.width / 2.0, b.y + b.height / 2.0);
+        let status = toolbar_stack_status(&driver);
+        assert!(
+            status.contains(&format!("fired {id} ")),
+            "a click inside {id}'s own row fires it: {status:?}\n{}",
+            driver.screen()
+        );
+    }
+}
+
+/// A two-row Stack of four fills column-major: Bold over Italic, then
+/// Underline over Strike in the next column.
+#[test]
+fn toolbar_stack_two_row_block_fills_column_major() {
+    let driver = TuiDriver::new(ToolbarStackDemo::new(), 80, 10);
+    let bold = toolbar_stack_child(&driver, "demo:bold");
+    let italic = toolbar_stack_child(&driver, "demo:italic");
+    let underline = toolbar_stack_child(&driver, "demo:underline");
+    let strike = toolbar_stack_child(&driver, "demo:strike");
+    let screen = driver.screen();
+    assert_eq!(bold.x, italic.x, "first column:\n{screen}");
+    assert_eq!(underline.x, strike.x, "second column:\n{screen}");
+    assert!(underline.x > bold.x, "second column right of the first");
+    assert_eq!(bold.y, underline.y, "top row:\n{screen}");
+    assert_eq!(italic.y, strike.y, "bottom row:\n{screen}");
+    assert_eq!(italic.y, bold.y + bold.height, "Italic right under Bold");
+}
+
+/// Right walks keyboard focus through the group children column-major —
+/// Paste, then Cut, Copy, Painter down the stack, then the Font block's
+/// first column before its second — and paints the focused stacked
+/// button's own row, not its neighbours'; Enter fires it.
+#[test]
+fn toolbar_stack_focus_order_is_column_major_and_enter_fires() {
+    let mut driver = TuiDriver::new(ToolbarStackDemo::new(), 80, 10);
+    let cut_bg = {
+        let (x, y) = driver.find("Cut").expect("Cut painted");
+        driver.style_at(x as u16, y as u16).expect("cell").bg
+    };
+    for id in [
+        "demo:paste",
+        "demo:cut",
+        "demo:copy",
+        "demo:painter",
+        "demo:bold",
+        "demo:italic",
+        "demo:underline",
+        "demo:strike",
+    ] {
+        driver.press_named(NamedKey::Right);
+        let status = toolbar_stack_status(&driver);
+        assert!(
+            status.contains(&format!("focus {id} ")),
+            "next stop is {id}: {status:?}"
+        );
+        if id == "demo:copy" {
+            let (x, y) = driver.find("Copy").expect("Copy painted");
+            let copy_bg = driver.style_at(x as u16, y as u16).expect("cell").bg;
+            let (cx, cy) = driver.find("Cut").expect("Cut painted");
+            let cut_now = driver.style_at(cx as u16, cy as u16).expect("cell").bg;
+            assert_ne!(copy_bg, cut_bg, "the focused Copy row paints focused");
+            assert_eq!(cut_now, cut_bg, "Cut above it keeps its resting fill");
+        }
+    }
+    driver.press_named(NamedKey::Left);
+    driver.press_named(NamedKey::Enter);
+    let status = toolbar_stack_status(&driver);
+    assert!(
+        status.contains("fired demo:underline "),
+        "Enter fires the focused child: {status:?}"
+    );
+}
+
+/// Narrower than the full ribbon, the groups walk the degrade ladder:
+/// icon-only first (labels drop, the stack keeps its three rows), then
+/// flat — the stacked buttons splice into the bar as one row of plain
+/// buttons, each as tall as the bar.
+#[test]
+fn toolbar_stack_degrades_icon_only_then_flat() {
+    let driver = TuiDriver::new(ToolbarStackDemo::new(), 30, 10);
+    let screen = driver.screen();
+    assert!(
+        !driver.screen_contains("Cut"),
+        "icon-only drops labels:\n{screen}"
+    );
+    let cut = toolbar_stack_child(&driver, "demo:cut");
+    let copy = toolbar_stack_child(&driver, "demo:copy");
+    assert_eq!(
+        cut.x, copy.x,
+        "icon-only keeps the stack's column:\n{screen}"
+    );
+    assert!(copy.y > cut.y, "and its rows:\n{screen}");
+
+    let driver = TuiDriver::new(ToolbarStackDemo::new(), 20, 10);
+    let screen = driver.screen();
+    let (rect, layout) = toolbar_stack_layout(&driver);
+    let flat_cut = layout
+        .visible_items
+        .iter()
+        .find(|v| v.action_id.as_ref().map(|a| a.as_str()) == Some("demo:cut"))
+        .unwrap_or_else(|| panic!("flat tier makes Cut a top-level item:\n{screen}"));
+    assert_eq!(
+        flat_cut.bounds.height, rect.height,
+        "full bar height when flat"
+    );
+    assert_eq!(
+        driver.find_bounds("Cut").map(|b| b.y),
+        driver.find_bounds("#").map(|b| b.y),
+        "flat Cut paints on the bar's first row, beside Paste:\n{screen}"
+    );
 }

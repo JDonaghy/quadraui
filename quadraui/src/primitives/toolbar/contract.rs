@@ -239,45 +239,23 @@ impl Primitive for Toolbar {
                     .sum()
             }
         };
-        // Shared by both arms: a caption needs one extra text line on
-        // top of whatever a plain bar already reserves, regardless of
-        // which unit that line is counted in.
-        let has_group_caption = self.buttons.iter().any(|btn| {
-            matches!(
-                btn,
-                ToolbarButton::Group {
-                    caption: Some(_),
-                    ..
+        // Shared by both arms, in whichever unit a line is counted in:
+        // each `Group` needs its content rows (`group_content_rows` — 2
+        // for a `Large` child's icon over label, a `Stack`'s own `rows`)
+        // plus one more for a caption, which never shares a content row
+        // (see `cell_layout::group_caption_row`). The tallest group sets
+        // the bar's height.
+        let lines = self
+            .buttons
+            .iter()
+            .map(|btn| match btn {
+                ToolbarButton::Group { items, caption, .. } => {
+                    super::group_content_rows(items) + usize::from(caption.is_some())
                 }
-            )
-        });
-        // A `Large` child stacks icon over label on both unit regimes,
-        // so it needs a second text line on either.
-        let has_large_group_child = self.buttons.iter().any(|btn| {
-            matches!(btn, ToolbarButton::Group { items, .. }
-            if items.iter().any(|item| matches!(
-                item,
-                ToolbarButton::Action { spec, .. } if super::is_large_action(spec)
-            )))
-        });
-        // A single `Group` carrying both a caption and a `Large` child
-        // needs a row for each: icon, label, caption — the caption can't
-        // share either of the stacked pair's rows (see
-        // `cell_layout::group_caption_row`).
-        let has_captioned_large_group_child = self.buttons.iter().any(|btn| {
-            matches!(btn, ToolbarButton::Group { caption: Some(_), items, .. }
-            if items.iter().any(|item| matches!(
-                item,
-                ToolbarButton::Action { spec, .. } if super::is_large_action(spec)
-            )))
-        });
-        let lines = if has_captioned_large_group_child {
-            3.0
-        } else if has_group_caption || has_large_group_child {
-            2.0
-        } else {
-            1.0
-        };
+                _ => 1,
+            })
+            .max()
+            .unwrap_or(1) as f32;
         let row = match ctx.units() {
             Units::Cells => lines,
             Units::Pixels => {
@@ -586,16 +564,14 @@ pub(super) fn exclude_group_caption_from_children(
         if vis.kind != ToolbarItemKind::Group || vis.group_children.is_empty() {
             continue;
         }
-        let has_caption = matches!(
-            bar.buttons.get(vis.item_idx),
-            Some(ToolbarButton::Group {
-                caption: Some(_),
-                ..
-            })
-        );
-        if !has_caption {
+        let Some(ToolbarButton::Group {
+            caption: Some(_),
+            items,
+            ..
+        }) = bar.buttons.get(vis.item_idx)
+        else {
             continue;
-        }
+        };
         let top = vis.bounds.y + (slot_height - content_height);
         for child in &mut vis.group_children {
             child.bounds.height = content_height;
@@ -603,6 +579,12 @@ pub(super) fn exclude_group_caption_from_children(
                 child.bounds.y = top;
             }
         }
+        let content_y = if bar.valign == ToolbarVAlign::Bottom {
+            top
+        } else {
+            vis.bounds.y
+        };
+        super::restack_group_children(&mut vis.group_children, items, content_y, content_height);
     }
 }
 
@@ -633,7 +615,9 @@ pub enum ToolbarSubPart {
     GroupChild {
         /// The owning `Group`'s index in [`Toolbar::buttons`].
         item: usize,
-        /// The child's index in that `Group`'s own `items`.
+        /// The child's index in that `Group`'s [`super::group_leaves`] —
+        /// its own `items`, with a [`ToolbarButton::Stack`]'s buttons
+        /// expanded in place.
         child: usize,
     },
     /// A [`ToolbarButton::MenuButton`]'s trailing `▾` affordance.
@@ -1075,8 +1059,9 @@ impl Toolbar {
                 .get(i)
                 .filter(|b| matches!(b, ToolbarButton::MenuButton { .. })),
             ToolbarSubPart::GroupChild { item, child } => match buttons.get(item)? {
-                ToolbarButton::Group { items, .. } => items
+                ToolbarButton::Group { items, .. } => super::group_leaves(items)
                     .get(child)
+                    .copied()
                     .filter(|b| matches!(b, ToolbarButton::Action { .. })),
                 _ => None,
             },
@@ -1132,7 +1117,7 @@ impl Toolbar {
             ToolbarButton::Action { id: btn_id, .. }
             | ToolbarButton::Field { id: btn_id, .. }
             | ToolbarButton::MenuButton { id: btn_id, .. } => btn_id == id,
-            ToolbarButton::Group { items, .. } => items.iter().any(|child| {
+            ToolbarButton::Group { items, .. } => super::group_leaves(items).into_iter().any(|child| {
                 matches!(child, ToolbarButton::Action { id: child_id, .. } if child_id == id)
             }),
             _ => false,
@@ -1149,7 +1134,7 @@ impl Toolbar {
             ToolbarButton::Action { id: btn_id, .. }
             | ToolbarButton::Field { id: btn_id, .. }
             | ToolbarButton::MenuButton { id: btn_id, .. } => btn_id == id,
-            ToolbarButton::Group { items, .. } => items.iter().any(|child| {
+            ToolbarButton::Group { items, .. } => super::group_leaves(items).into_iter().any(|child| {
                 matches!(child, ToolbarButton::Action { id: child_id, .. } if child_id == id)
             }),
             _ => false,

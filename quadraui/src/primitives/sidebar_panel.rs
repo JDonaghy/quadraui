@@ -681,6 +681,7 @@ pub(crate) mod native_surface_paint {
                 // embedded `Field`, or `MenuButton` paints only the
                 // header background for those slots.
                 ToolbarButton::Group { .. }
+                | ToolbarButton::Stack { .. }
                 | ToolbarButton::Field { .. }
                 | ToolbarButton::MenuButton { .. } => {}
             }

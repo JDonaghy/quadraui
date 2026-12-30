@@ -115,6 +115,119 @@ fn default_true() -> bool {
     true
 }
 
+fn default_stack_rows() -> u8 {
+    2
+}
+
+// ── Stacked group children ───────────────────────────────────────────────────
+
+/// A [`ToolbarButton::Stack`]'s effective row count: `rows`, floored at 1.
+fn stack_row_count(rows: u8) -> usize {
+    usize::from(rows.max(1))
+}
+
+/// A [`ToolbarButton::Group`]'s children as group-child indices address
+/// them: every item in `items` order, with each [`ToolbarButton::Stack`]
+/// replaced by its own `items` (column-major — see that variant's doc).
+/// A group with no Stack yields `items` unchanged, so
+/// [`GroupChildBounds::item_idx`] is the plain `items` index there.
+pub fn group_leaves(items: &[ToolbarButton]) -> Vec<&ToolbarButton> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            ToolbarButton::Stack { items: inner, .. } => out.extend(inner.iter()),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Per [`group_leaves`] entry: `Some((row, rows))` for a button inside a
+/// [`ToolbarButton::Stack`] (its row within the stack, and the stack's
+/// row count), `None` for a child that spans the group's full height.
+pub(crate) fn group_leaf_rows(items: &[ToolbarButton]) -> Vec<Option<(usize, usize)>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            ToolbarButton::Stack { items: inner, rows } => {
+                let rows = stack_row_count(*rows);
+                out.extend((0..inner.len()).map(|i| Some((i % rows, rows))));
+            }
+            _ => out.push(None),
+        }
+    }
+    out
+}
+
+/// How many text rows a [`ToolbarButton::Group`]'s content needs, caption
+/// excluded: 1 for plain buttons, 2 when it holds a
+/// [`crate::primitives::button::ButtonSize::Large`] child (icon over
+/// label), and a [`ToolbarButton::Stack`]'s own `rows` when that is more.
+/// [`Toolbar`]'s natural height and both caption-row resolvers read it,
+/// so measure, layout and paint agree on where the content ends.
+pub fn group_content_rows(items: &[ToolbarButton]) -> usize {
+    items
+        .iter()
+        .map(|item| match item {
+            ToolbarButton::Action { spec, .. } if is_large_action(spec) => 2,
+            ToolbarButton::Stack { rows, .. } => stack_row_count(*rows),
+            _ => 1,
+        })
+        .max()
+        .unwrap_or(1)
+}
+
+/// The `(y, height)` of row `row` of `rows` within the span `[y, y + h)`:
+/// row boundaries round down, and the last row takes the remainder, so
+/// the rows tile the span exactly and a terminal row never straddles two
+/// buttons. Shared by [`Toolbar::layout_with_options`] (the full slot)
+/// and both caption-carving passes (the carved content span).
+pub fn stack_row_span(y: f32, h: f32, row: usize, rows: usize) -> (f32, f32) {
+    let rows = rows.max(1);
+    let row = row.min(rows - 1);
+    let edge = |r: usize| (h * r as f32 / rows as f32).floor();
+    let top = edge(row);
+    let bottom = if row + 1 == rows { h } else { edge(row + 1) };
+    (y + top, (bottom - top).max(0.0))
+}
+
+/// Re-split every stacked child in `children` (a group's resolved child
+/// bounds over `items`) into its own row of the span `[y, y + h)`, keeping
+/// its column's `x`/`width` — run after a caption pass shrinks the
+/// group's content span, so stacked buttons tile the carved span instead
+/// of the original slot.
+pub(crate) fn restack_group_children(
+    children: &mut [GroupChildBounds],
+    items: &[ToolbarButton],
+    y: f32,
+    h: f32,
+) {
+    let leaf_rows = group_leaf_rows(items);
+    for child in children {
+        if let Some(Some((row, rows))) = leaf_rows.get(child.item_idx) {
+            let (ry, rh) = stack_row_span(y, h, *row, *rows);
+            child.bounds.y = ry;
+            child.bounds.height = rh;
+        }
+    }
+}
+
+/// The main-axis width of a [`ToolbarButton::Stack`] holding `items` in
+/// columns of `rows`: each column as wide as its widest button (`width`
+/// measures one), plus `gap` between adjacent columns.
+fn stack_width(
+    items: &[ToolbarButton],
+    rows: u8,
+    gap: f32,
+    width: impl Fn(&ToolbarButton) -> f32,
+) -> f32 {
+    let columns: Vec<f32> = items
+        .chunks(stack_row_count(rows))
+        .map(|col| col.iter().map(&width).fold(0.0, f32::max))
+        .collect();
+    columns.iter().sum::<f32>() + gap * columns.len().saturating_sub(1) as f32
+}
+
 // ── Data model ───────────────────────────────────────────────────────────────
 
 /// Declarative description of a horizontal toolbar.
@@ -686,6 +799,40 @@ pub enum ToolbarButton {
         #[serde(default)]
         caption: Option<String>,
     },
+    /// A column-stacked run of small buttons inside a [`Self::Group`] —
+    /// the Excel ribbon's Cut/Copy/Format Painter column beside a
+    /// [`crate::primitives::button::ButtonSize::Large`] Paste, or its
+    /// Bold/Italic/Underline block as two rows of three.
+    ///
+    /// `items` ([`Self::Action`]/[`Self::Label`] children) fill columns
+    /// of `rows` buttons each, top to bottom then left to right — so
+    /// `items` order is column-major, and that is the order every
+    /// group-child index ([`GroupChildBounds::item_idx`],
+    /// [`Toolbar::focused_group_child`], [`Toolbar::hovered_group_child`])
+    /// walks them in. Each column is as wide as its widest button; the
+    /// stack spans the group's full content height, split evenly into
+    /// `rows` rows ([`stack_row_span`]), so a stack of `rows` buttons is
+    /// exactly as tall as a `Large` button beside it. A Stack adds one
+    /// row per button to [`Toolbar`]'s natural height
+    /// ([`group_content_rows`]), the same way a `Large` child adds its
+    /// stacked label row.
+    ///
+    /// Every inner button is its own group child: it hit-tests to its
+    /// own [`ToolbarHit::Button`] id, paints its own hover/press/focus/
+    /// active state, and is listed in [`group_leaves`] — the flattened
+    /// child list group-child indices address. Under width pressure the
+    /// owning group's degrade ladder applies to it too: icon-only drops
+    /// its buttons' labels, and flat splices them into the bar as one
+    /// row of ordinary buttons.
+    ///
+    /// Only meaningful as a `Group` child: a top-level Stack is inert
+    /// (measured, never painted, never clickable). `rows` is usually 2
+    /// or 3; `0` reads as `1`.
+    Stack {
+        items: Vec<ToolbarButton>,
+        #[serde(default = "default_stack_rows")]
+        rows: u8,
+    },
     /// An embedded [`crate::primitives::text_field::TextField`] — the
     /// Finder-style trailing-edge search box. `width` resolves how much
     /// main-axis room [`Toolbar::layout_with_options`] gives it: a fixed
@@ -815,6 +962,7 @@ impl ToolbarButton {
             | ToolbarButton::Label { .. }
             | ToolbarButton::Spacer
             | ToolbarButton::Group { .. }
+            | ToolbarButton::Stack { .. }
             | ToolbarButton::Field { .. }
             | ToolbarButton::MenuButton { .. } => None,
         }
@@ -1046,7 +1194,7 @@ impl ToolbarIcons {
                     Cow::Borrowed(btn)
                 }
             }
-            ToolbarButton::Group { items, .. } => {
+            ToolbarButton::Group { items, .. } | ToolbarButton::Stack { items, .. } => {
                 let resolved_items: Vec<Cow<'a, ToolbarButton>> = items
                     .iter()
                     .map(|child| self.resolve_button(child, nerd_fonts_enabled))
@@ -1059,6 +1207,9 @@ impl ToolbarIcons {
                 }
                 let mut cloned = btn.clone();
                 if let ToolbarButton::Group {
+                    items: items_field, ..
+                }
+                | ToolbarButton::Stack {
                     items: items_field, ..
                 } = &mut cloned
                 {
@@ -1226,7 +1377,9 @@ pub enum ToolbarItemKind {
 /// see [`VisibleToolbarItem::group_children`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupChildBounds {
-    /// Index into the owning [`ToolbarButton::Group`]'s `items`.
+    /// Index into the owning [`ToolbarButton::Group`]'s [`group_leaves`]
+    /// — its `items` with each [`ToolbarButton::Stack`] expanded in
+    /// place, which is plain `items` order for a group with no Stack.
     pub item_idx: usize,
     pub bounds: Rect,
     /// `true` iff this child is an [`ToolbarButton::Action`] with
@@ -1558,8 +1711,8 @@ fn toolbar_button_to_menu_item(
             label,
             caption: _,
         } => {
-            let children: Vec<ContextMenuItem> = items
-                .iter()
+            let children: Vec<ContextMenuItem> = group_leaves(items)
+                .into_iter()
                 .filter_map(|child| match child {
                     ToolbarButton::Action {
                         id,
@@ -1777,6 +1930,12 @@ pub fn measure_button(
             let child_sum: f32 = items.iter().map(|c| measure_button(measure, c)).sum();
             child_sum + GROUP_CHROME_PX * (items.len() as f32 + 1.0)
         }
+        // Columns of `rows`, each as wide as its widest button, with one
+        // `GROUP_CHROME_PX` divider between columns — the same per-gap
+        // chrome the owning group charges between its own children.
+        ToolbarButton::Stack { items, rows } => stack_width(items, *rows, GROUP_CHROME_PX, |c| {
+            measure_button(measure, c)
+        }),
         // The baseline (un-grown) width — `width`'s own minimum.
         // `distribute_flex_width` is what grows a `Flex` field past this
         // once every other item's size is known.
@@ -1834,10 +1993,13 @@ pub fn measure_button_slot(
 /// 1. [`Self::Full`]: every child keeps its icon, label and key hint.
 /// 2. [`Self::IconOnly`]: child labels/key-hints drop, icons stay — same
 ///    `[ icon ]` compaction a standalone icon-only `Action` already gets
-///    from its own measurer.
+///    from its own measurer. A [`ToolbarButton::Stack`] child keeps its
+///    columns; its buttons drop their labels the same way.
 /// 3. [`Self::Flat`]: the group itself disappears — its children splice
 ///    into the bar as ordinary top-level items, each painting its own
-///    `[ … ]` bracket, with no shared border or divider at all.
+///    `[ … ]` bracket, with no shared border or divider at all. A Stack
+///    child flattens with it: its buttons splice in as one row
+///    ([`group_leaves`] order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GroupDegradeTier {
     Full,
@@ -1869,6 +2031,10 @@ pub(crate) fn group_child_icon_only(btn: &ToolbarButton) -> ToolbarButton {
             is_active: *is_active,
             tooltip: tooltip.clone(),
             spec: spec.clone(),
+        },
+        ToolbarButton::Stack { items, rows } => ToolbarButton::Stack {
+            items: items.iter().map(group_child_icon_only).collect(),
+            rows: *rows,
         },
         other => other.clone(),
     }
@@ -1920,7 +2086,9 @@ pub(crate) fn tiered_buttons(
             }
             (ToolbarButton::Group { items, .. }, GroupDegradeTier::Flat) => {
                 map.push(None);
-                out.extend(items.iter().cloned());
+                // A Stack flattens with its group: its buttons splice in
+                // as one row of ordinary items, in column-major order.
+                out.extend(group_leaves(items).into_iter().cloned());
             }
             (other, _) => {
                 map.push(Some(out.len()));
@@ -2139,6 +2307,10 @@ pub(crate) fn cell_item_width(btn: &ToolbarButton) -> f32 {
             let child_sum: f32 = items.iter().map(cell_item_width).sum();
             child_sum + items.len() as f32 + 1.0
         }
+        // Columns of `rows`, each as wide as its widest button, with a
+        // 1-cell `│` divider between columns — the same gap the owning
+        // group's own arm above reserves between its children.
+        ToolbarButton::Stack { items, rows } => stack_width(items, *rows, 1.0, cell_item_width),
         // The baseline (un-grown) cell width — `width`'s own minimum.
         // `distribute_flex_width` grows a `Flex` field past this once
         // every other item's width is known.
@@ -2407,7 +2579,7 @@ impl Toolbar {
                     exclusive,
                     ..
                 } => {
-                    for item in items {
+                    for item in group_leaves(items) {
                         if let ToolbarButton::Action {
                             id: child_id,
                             enabled,
@@ -2459,6 +2631,7 @@ impl Toolbar {
             | ToolbarButton::Label { .. }
             | ToolbarButton::Spacer
             | ToolbarButton::Group { .. }
+            | ToolbarButton::Stack { .. }
             // Enter has no keyboard equivalent for opening a menu here —
             // the host's own key router maps Enter/Down on a focused
             // `MenuButton` to the same `ToolbarHit::MenuButton` path a
@@ -2581,6 +2754,8 @@ impl Toolbar {
             // A group is never itself clickable — only its children are,
             // via `group_children` below.
             ToolbarButton::Group { .. } => (ToolbarItemKind::Group, false, None),
+            // Inert outside a `Group` — see `ToolbarButton::Stack`'s doc.
+            ToolbarButton::Stack { .. } => (ToolbarItemKind::Label, false, None),
             ToolbarButton::Field { id, .. } => {
                 (ToolbarItemKind::Field, visible_main > 0.0, Some(*id))
             }
@@ -3109,6 +3284,11 @@ fn toolbar_item_priority(btn: &ToolbarButton, priorities: &ToolbarOverflowPriori
 /// trailing edge) mirrors the main packing loop's trailing-edge clip —
 /// a group that itself got clipped against the bar's edge degrades by
 /// dropping its own trailing children first, same as any other item.
+///
+/// A [`ToolbarButton::Stack`] child takes one slot in that pack and
+/// emits one entry per inner button ([`group_leaves`] order, so each
+/// entry's `item_idx` is its leaf index): its column's `x`/`width` and
+/// its own row of `group_bounds`'s height ([`stack_row_span`]).
 fn layout_group_children<F>(
     items: &[ToolbarButton],
     group_bounds: Rect,
@@ -3131,10 +3311,11 @@ where
     let group_edge = group_bounds.x + group_bounds.width;
     let mut cursor = group_bounds.x + pad;
     let mut out = Vec::with_capacity(items.len());
-    for (i, item) in items.iter().enumerate() {
-        let width = child_widths[i];
-        let visible = (group_edge - cursor).max(0.0).min(width);
-        let (clickable, action_id, is_active) = match item {
+    let mut leaf_idx = 0;
+    // One child's bounds entry, clipped against the group's trailing edge.
+    let mut push_leaf = |leaf: &ToolbarButton, x: f32, width: f32, y: f32, h: f32| {
+        let visible = (group_edge - x).max(0.0).min(width);
+        let (clickable, action_id, is_active) = match leaf {
             ToolbarButton::Action {
                 id,
                 enabled,
@@ -3144,12 +3325,48 @@ where
             _ => (false, None, false),
         };
         out.push(GroupChildBounds {
-            item_idx: i,
-            bounds: Rect::new(cursor, group_bounds.y, visible, group_bounds.height),
+            item_idx: leaf_idx,
+            bounds: Rect::new(x, y, visible, h),
             clickable,
             action_id,
             is_active,
         });
+        leaf_idx += 1;
+    };
+    for (i, item) in items.iter().enumerate() {
+        let width = child_widths[i];
+        match item {
+            // Each column takes its widest button's width; whatever the
+            // stack's own measured width has left over is its
+            // inter-column chrome, split evenly — the same recovery the
+            // group's own `pad` above makes, so this stays unit-agnostic.
+            ToolbarButton::Stack { items: inner, rows } => {
+                let rows = stack_row_count(*rows);
+                let columns: Vec<&[ToolbarButton]> = inner.chunks(rows).collect();
+                let col_widths: Vec<f32> = columns
+                    .iter()
+                    .map(|col| {
+                        col.iter()
+                            .map(|c| measure(c).width.max(0.0))
+                            .fold(0.0, f32::max)
+                    })
+                    .collect();
+                let col_gap = if columns.len() > 1 {
+                    (width - col_widths.iter().sum::<f32>()).max(0.0) / (columns.len() - 1) as f32
+                } else {
+                    0.0
+                };
+                let mut col_x = cursor;
+                for (col, col_w) in columns.iter().zip(&col_widths) {
+                    for (row, leaf) in col.iter().enumerate() {
+                        let (y, h) = stack_row_span(group_bounds.y, group_bounds.height, row, rows);
+                        push_leaf(leaf, col_x, *col_w, y, h);
+                    }
+                    col_x += col_w + col_gap;
+                }
+            }
+            _ => push_leaf(item, cursor, width, group_bounds.y, group_bounds.height),
+        }
         cursor += width + pad;
     }
     out
@@ -3532,8 +3749,9 @@ pub(crate) mod native_surface_paint {
                     );
                 }
                 // Invisible by definition — see `ToolbarButton::Spacer`'s
-                // own doc.
-                ToolbarButton::Spacer => {}
+                // own doc. A top-level `Stack` is inert the same way; it
+                // paints only as a `Group` child (see `paint_group`).
+                ToolbarButton::Spacer | ToolbarButton::Stack { .. } => {}
                 ToolbarButton::Group { items, caption, .. } => {
                     paint_group(
                         vis.item_idx,
@@ -3787,21 +4005,41 @@ pub(crate) mod native_surface_paint {
         );
         surface.surface_stroke_rounded_rect(item, style.corner_radius, theme.separator, 1.0);
 
-        let content_bounds = group_children.first().map(|c| c.bounds).unwrap_or(item);
+        // The vertical span the children occupy — every child's own span
+        // for a plain group, the union of a Stack's rows otherwise.
+        let content_bounds = group_children
+            .iter()
+            .map(|c| c.bounds)
+            .reduce(|a, b| {
+                let top = a.y.min(b.y);
+                let bottom = (a.y + a.height).max(b.y + b.height);
+                Rect::new(a.x, top, a.width, bottom - top)
+            })
+            .unwrap_or(item);
+        let leaves = super::group_leaves(items);
+        let leaf_rows = super::group_leaf_rows(items);
+        let first_x = group_children.first().map_or(item.x, |c| c.bounds.x);
 
         for child in group_children {
             let r = child.bounds;
             if r.width <= 0.0 || r.height <= 0.0 {
                 continue;
             }
-            if child.item_idx > 0 {
-                surface.surface_fill_rect(
-                    Rect::new(r.x - 1.0, content_bounds.y, 1.0, content_bounds.height),
-                    theme.separator,
-                );
+            // A stacked button is one row of its column: it is never
+            // `Large`, and its divider runs only along its own row.
+            let stacked = matches!(leaf_rows.get(child.item_idx), Some(Some(_)));
+            // A divider before every child with a neighbour to its left —
+            // not the first child, nor a leading Stack's first column.
+            if r.x > first_x + 0.5 {
+                let (dy, dh) = if stacked {
+                    (r.y, r.height)
+                } else {
+                    (content_bounds.y, content_bounds.height)
+                };
+                surface.surface_fill_rect(Rect::new(r.x - 1.0, dy, 1.0, dh), theme.separator);
             }
 
-            let Some(child_btn) = items.get(child.item_idx) else {
+            let Some(child_btn) = leaves.get(child.item_idx).copied() else {
                 continue;
             };
             let this_child = (group_item_idx, child.item_idx);
@@ -3831,7 +4069,7 @@ pub(crate) mod native_surface_paint {
                 let mut resolved = spec.clone();
                 resolved.disabled = resolved.disabled || !*enabled;
                 let resolved_button = resolved.to_button(*id, is_focused);
-                if spec.size == button::ButtonSize::Large {
+                if spec.size == button::ButtonSize::Large && !stacked {
                     let (icon, label) = super::large_stacked_content(label, icon.as_deref(), spec);
                     paint_large_action(
                         &resolved_button,
@@ -3905,6 +4143,7 @@ pub(crate) mod native_surface_paint {
                 ToolbarButton::Separator
                 | ToolbarButton::Spacer
                 | ToolbarButton::Group { .. }
+                | ToolbarButton::Stack { .. }
                 | ToolbarButton::Field { .. }
                 | ToolbarButton::MenuButton { .. } => {
                     continue;
@@ -5457,6 +5696,10 @@ mod tests {
                 ToolbarItemMeasure::new(crate::text_util::display_width(text) as f32)
             }
             ToolbarButton::Spacer => ToolbarItemMeasure::new(0.0),
+            ToolbarButton::Stack { items, rows } => {
+                let inner = cell_measure();
+                ToolbarItemMeasure::new(stack_width(items, *rows, 1.0, |c| inner(c).width))
+            }
             ToolbarButton::Group { items, .. } => {
                 let inner = cell_measure();
                 let child_sum: f32 = items.iter().map(|c| inner(c).width).sum();
