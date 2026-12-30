@@ -24,7 +24,8 @@
 //! command line a key at a time (ended by
 //! `<CR>`/`<Esc>`, same shape as `/`/`?`) and surfaces it verbatim as
 //! [`quadraui_text::Effect::ExCommand`] on `<CR>` — this crate has no
-//! ex-command grammar of its own. `gd`/`gr`/`Ctrl-W`/`g@`, which this
+//! ex-command grammar of its own, so `&`/`g&` surface their ex
+//! equivalents (`s`, `%s//~/&`) the same way. `gd`/`gr`/`Ctrl-W`/`g@`, which this
 //! crate doesn't interpret either, forward the same bare keychord as
 //! [`quadraui_text::Effect::HostCommand`] instead, a different variant so
 //! a host can tell `:gd<CR>` apart from a bare `gd`. A key sequence this
@@ -1926,6 +1927,28 @@ impl VimEngine {
             .notify_edit(edit, None, self.document_id.as_deref());
     }
 
+    /// Records an undo step the host committed on its own — an ex
+    /// command line it ran for [`Effect::ExCommand`], say — so `u` on that
+    /// step lands the cursor on `target`, the same way it does for a step
+    /// this engine opened itself ([`Self::undo_cursor_stack`]). Vim puts
+    /// the cursor back where it was before the change when that was on
+    /// the top changed line, and on the top changed line's first non-blank
+    /// otherwise; the host knows which lines changed, so it passes the
+    /// resolved position. Inside a macro or `.` replay the step joins the
+    /// replay's own, so only the replay's tracking is updated. Ignored
+    /// outside Normal mode, where an open Insert session already owns the
+    /// step the host's edit joins.
+    pub fn note_host_undo_step(&mut self, target: Pos) {
+        if let Some(r) = self.replay_undo.as_mut() {
+            r.start.get_or_insert(target);
+            r.changed = true;
+            return;
+        }
+        if self.mode == Mode::Normal {
+            self.push_undo_cursor(target);
+        }
+    }
+
     /// Runs a search whose pattern a host's own command-line UI already
     /// collected (a `/`/`?` prompt widget that gathers its own keystrokes)
     /// instead of this engine's char-by-char `/`/`?` ([`Self::handle_key`]
@@ -2822,9 +2845,10 @@ impl VimEngine {
                 // Only once the stack is empty does `u` fall back to this
                 // crate's own `` `[ `` mark, clamped by the host's generic
                 // `Effect::Undo` handling. A step the host commits without
-                // this engine opening it (an ex command, `=`, a host edit)
-                // has no entry of its own, so a `u` on it pops the entry
-                // of the change before it.
+                // this engine opening it has an entry only when the host
+                // reports it through `Self::note_host_undo_step` (an ex
+                // command line); otherwise (`=`, a host edit) a `u` on it
+                // pops the entry of the change before it.
                 // A `u` inside a replay first undoes the replay's own
                 // changes so far, which the host commits as their own step
                 // right before it undoes (`Self::replay_undo`).
@@ -2939,6 +2963,16 @@ impl VimEngine {
             }
             Key::Char('r') => self.pending = Pending::Replace(count),
             Key::Char(':') => self.pending_command_line = Some(String::new()),
+            // `&` (`:h &`): Vim's synonym for a bare `:s` — the last
+            // substitution again on the current line (or `[count]` lines),
+            // without its flags. The host's ex layer runs it.
+            Key::Char('&') => {
+                let line = match explicit_count {
+                    Some(n) if n > 1 => format!(".,.+{}s", n - 1),
+                    _ => "s".to_string(),
+                };
+                return self.submit_command_line(&line);
+            }
             Key::Char('C') => {
                 return operator_change::change_to_eol(self, buf, ctx, reg, count, named_register)
             }
@@ -3115,6 +3149,10 @@ impl VimEngine {
             // `gd`/`gr`: host-owned (an LSP go-to-definition/references),
             // same as `=`'s `Effect::HostCommand` for reindenting — this
             // crate has no symbol table of its own to resolve either one.
+            // `g&` (`:h g&`): Vim's synonym for `:%s//~/&` — the last
+            // substitution's replacement and flags over every line, with
+            // the last search pattern. The host's ex layer runs it.
+            Key::Char('&') => return self.submit_command_line("%s//~/&"),
             Key::Char('d') => return vec![Effect::HostCommand("gd".to_string(), Vec::new())],
             Key::Char('r') => return vec![Effect::HostCommand("gr".to_string(), Vec::new())],
             // `g@{motion}`: calls a host-supplied `'operatorfunc'` over a
@@ -5211,6 +5249,30 @@ four five",
             "abc",
             "every forwarded verb left the buffer alone"
         );
+    }
+
+    #[test]
+    fn ampersand_and_g_ampersand_hand_their_ex_lines_to_the_host() {
+        let mut buf = VecBuffer::from_text("a a\na a\na a");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('&'));
+        assert_eq!(effects, vec![Effect::ExCommand("s".to_string())]);
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('3'));
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('&'));
+        assert_eq!(effects, vec![Effect::ExCommand(".,.+2s".to_string())]);
+
+        engine.handle_key(&mut buf, &ctx, Key::Char('g'));
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('&'));
+        assert_eq!(effects, vec![Effect::ExCommand("%s//~/&".to_string())]);
+        assert!(!matches!(
+            engine.last_key_outcome(),
+            KeyOutcome::Unhandled(_)
+        ));
+        assert_eq!(buf.text(), "a a\na a\na a", "the engine never edits itself");
+        assert_eq!(engine.mode(), Mode::Normal);
     }
 
     #[test]

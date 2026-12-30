@@ -383,6 +383,18 @@ pub trait Keymap {
     fn sync_last_ex_command(&mut self, line: Option<&str>) {
         let _ = line;
     }
+
+    /// Reports an undo step [`crate::Editor::run_command_line`] committed
+    /// for a `:` line that changed the document, with `target` being
+    /// where vim's `u` lands for it: the cursor from before the edit when
+    /// that sat on the top changed line, else that line's first non-blank.
+    /// `VimKeymap` forwards this to
+    /// [`quadraui_vim::VimEngine::note_host_undo_step`]. The default does
+    /// nothing: a keymap whose undo restores the recorded selections
+    /// ([`Self::undo_restores_selections`]) needs no landing spot.
+    fn note_host_undo_step(&mut self, target: Pos) {
+        let _ = target;
+    }
 }
 
 /// The [`Keymap::name`] of [`VimKeymap`], and the value `keymap.set` /
@@ -829,6 +841,10 @@ impl Keymap for VimKeymap {
 
     fn sync_last_ex_command(&mut self, line: Option<&str>) {
         self.last_ex_command = line.map(str::to_string);
+    }
+
+    fn note_host_undo_step(&mut self, target: Pos) {
+        self.engine.note_host_undo_step(target);
     }
 }
 
@@ -1371,5 +1387,122 @@ mod tests {
             effects.iter().all(|e| !matches!(e, Effect::ExCommand(_))),
             "a bare `:` right after `@a` must not replay the last command line: {effects:?}"
         );
+    }
+}
+
+/// `&`/`g&` driven end to end through an [`crate::Editor`] — the vim
+/// engine hands the ex line over, the editor's ex layer runs it — each
+/// checked against the text and cursor Neovim ends with (`&` unmapped,
+/// so it is Vim's own `:s`).
+#[cfg(test)]
+mod repeat_substitute_tests {
+    use super::*;
+    use crate::document::UndoKind;
+    use crate::host::EditorHost;
+    use crate::{Editor, ViewId};
+    use quadraui_text::{NamedKey, Pos};
+
+    #[derive(Default)]
+    struct MessageHost {
+        messages: Vec<String>,
+    }
+    impl EditorHost for MessageHost {
+        fn message(&mut self, text: String) {
+            self.messages.push(text);
+        }
+    }
+
+    fn session(text: &str) -> (Editor, ViewId, crate::DocumentId) {
+        let mut editor = Editor::new();
+        let doc = editor.open_document(text, UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        (editor, view, doc)
+    }
+
+    /// Types `keys` into `view`, `<CR>`/`<Esc>` spelled the way the
+    /// corpus spells them.
+    fn type_keys(editor: &mut Editor, host: &mut MessageHost, view: ViewId, keys: &str) {
+        let mut rest = keys;
+        while !rest.is_empty() {
+            let (key, len) = if rest.starts_with("<CR>") {
+                (Key::Named(NamedKey::Enter), 4)
+            } else if rest.starts_with("<Esc>") {
+                (Key::Named(NamedKey::Escape), 5)
+            } else {
+                let c = rest.chars().next().unwrap();
+                (Key::Char(c), c.len_utf8())
+            };
+            editor.handle_key(host, view, key, Modifiers::default());
+            rest = &rest[len..];
+        }
+    }
+
+    fn run(text: &str, keys: &str) -> (String, Pos, Vec<String>) {
+        let (mut editor, view, doc) = session(text);
+        let mut host = MessageHost::default();
+        type_keys(&mut editor, &mut host, view, keys);
+        (
+            editor.document(doc).unwrap().text(),
+            editor.view(view).unwrap().selections().primary().head,
+            host.messages,
+        )
+    }
+
+    #[test]
+    fn ampersand_repeats_the_last_substitute_on_the_next_line_without_its_flags() {
+        // corpus `dot:& repeat sub`
+        let (text, cursor, _) = run("a a a\na a", ":s/a/b/<CR>j&");
+        assert_eq!(text, "b a a\nb a");
+        assert_eq!(cursor, Pos::new(1, 0));
+        // corpus `misc:& after &&`: the `g` flag is not kept.
+        let (text, cursor, _) = run("a a a\na a a", ":s/a/b/g<CR>j&");
+        assert_eq!(text, "b b b\nb a a");
+        assert_eq!(cursor, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn a_counted_ampersand_covers_that_many_lines() {
+        let (text, cursor, _) = run("a a\na a\na a", ":s/a/b/<CR>j2&");
+        assert_eq!(text, "b a\nb a\nb a");
+        assert_eq!(cursor, Pos::new(2, 0));
+    }
+
+    #[test]
+    fn g_ampersand_repeats_the_last_substitute_on_every_line_with_its_flags() {
+        // corpus `dot:g&`
+        let (text, cursor, _) = run("a a\na a", ":s/a/b/g<CR>g&");
+        assert_eq!(text, "b b\nb b");
+        assert_eq!(cursor, Pos::new(1, 0));
+        // corpus `misc:g& after range`
+        let (text, cursor, _) = run("a\na\na", ":1s/a/b/<CR>g&");
+        assert_eq!(text, "b\nb\nb");
+        assert_eq!(cursor, Pos::new(2, 0));
+    }
+
+    #[test]
+    fn g_ampersand_uses_the_last_search_pattern_with_the_last_replacement() {
+        let (text, cursor, _) = run("a a\na a\nfoo a", ":s/a/b/g<CR>/foo<CR>g&");
+        assert_eq!(text, "b b\na a\nb a");
+        assert_eq!(cursor, Pos::new(2, 0));
+    }
+
+    #[test]
+    fn undo_after_g_ampersand_reverts_the_whole_repeat_in_one_step() {
+        let (text, cursor, _) = run("a a\na a\nfoo a", ":s/a/b/g<CR>g&u");
+        assert_eq!(text, "b b\na a\nfoo a");
+        assert_eq!(cursor, Pos::new(1, 0));
+        let (text, cursor, _) = run("a a\na a\nfoo a", ":s/a/b/g<CR>/foo<CR>g&u");
+        assert_eq!(text, "b b\na a\nfoo a");
+        assert_eq!(cursor, Pos::new(2, 0));
+    }
+
+    #[test]
+    fn with_no_previous_substitute_both_report_vims_error_and_leave_the_text() {
+        let (text, _, messages) = run("a a\na a", "&");
+        assert_eq!(text, "a a\na a");
+        assert!(messages.iter().any(|m| m.contains("E33")), "{messages:?}");
+        let (text, _, messages) = run("a a\na a", "g&");
+        assert_eq!(text, "a a\na a");
+        assert!(messages.iter().any(|m| m.contains("E35")), "{messages:?}");
     }
 }

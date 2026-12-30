@@ -167,6 +167,20 @@ impl Editor {
         from_view: Option<ViewId>,
         f: impl FnOnce(&mut Document) -> R,
     ) -> Option<R> {
+        self.edit_document_reporting_top(document, from_view, f)
+            .map(|(result, _)| result)
+    }
+
+    /// [`Self::edit_document`], also returning the topmost document line
+    /// `f`'s edits touched (`None` when it changed nothing) — what
+    /// [`Self::run_command_line`] needs to tell the keymap where vim's
+    /// `u` lands for the step.
+    fn edit_document_reporting_top<R>(
+        &mut self,
+        document: DocumentId,
+        from_view: Option<ViewId>,
+        f: impl FnOnce(&mut Document) -> R,
+    ) -> Option<(R, Option<usize>)> {
         let cursors = from_view.and_then(|v| {
             self.views
                 .get(&v)
@@ -181,8 +195,8 @@ impl Editor {
         // it — see `Document::apply`/`Document::close_foreign_group`.
         doc.set_edit_owner(from_view.map(|v| v.0));
         let result = f(doc);
-        self.finish_edit(document, from_view);
-        Some(result)
+        let top = self.finish_edit(document, from_view);
+        Some((result, top))
     }
 
     /// The shared tail of every edit path: re-maps every view on
@@ -200,11 +214,21 @@ impl Editor {
     /// own edit closure needs the view's `selections`/`scroll_top`
     /// alongside the document, which `edit_document`'s `Document`-only
     /// closure has no room for.
-    fn finish_edit(&mut self, document: DocumentId, from_view: Option<ViewId>) {
-        let Some(doc) = self.documents.get_mut(&document) else {
-            return;
-        };
+    ///
+    /// Returns the topmost line any drained edit starts on, `None` when
+    /// there were none. An edit only shifts the lines below its own start,
+    /// so that minimum is also the top changed line of the final text.
+    fn finish_edit(&mut self, document: DocumentId, from_view: Option<ViewId>) -> Option<usize> {
+        let doc = self.documents.get_mut(&document)?;
         let edits = doc.take_pending_edits();
+        let top = edits
+            .iter()
+            .filter_map(|edit| match edit {
+                Edit::Insert { pos, .. } => Some(pos.line),
+                Edit::Delete { range } => Some(range.start.line),
+                _ => None,
+            })
+            .min();
         if !edits.is_empty() {
             for (id, view) in self.views.iter_mut() {
                 if view.document != document {
@@ -232,6 +256,7 @@ impl Editor {
             }
         }
         self.clamp_views_to_document(document);
+        top
     }
 
     /// Drains [`Self::last_edits`] — see that field's own doc.
@@ -877,17 +902,34 @@ impl Editor {
         };
         let mut ex_state = std::mem::take(&mut self.ex_state);
         let mut registers = std::mem::take(&mut self.registers);
-        let effects = self
-            .edit_document(document, Some(view), |doc| {
+        let (effects, top) = self
+            .edit_document_reporting_top(document, Some(view), |doc| {
                 execute_line_with_registers(line, doc, &mut ex_state, &mut registers)
             })
             .unwrap_or_default();
         self.registers = registers;
         self.ex_state = ex_state;
+        let undo_target = top.map(|top| {
+            if primary.head.line == top {
+                primary.head
+            } else {
+                let col = self
+                    .documents
+                    .get(&document)
+                    .and_then(|d| d.line(top))
+                    .map_or(0, |text| {
+                        text.chars().take_while(|c| *c == ' ' || *c == '\t').count()
+                    });
+                Pos::new(top, col)
+            }
+        });
         if let Some(v) = self.views.get_mut(&view) {
             v.keymap.apply_set_options(&self.ex_state.ctx);
             v.keymap
                 .sync_last_ex_command(self.ex_state.last_command_line.as_deref());
+            if let Some(target) = undo_target {
+                v.keymap.note_host_undo_step(target);
+            }
         }
         self.apply_ex_effects(host, view, effects)
     }
