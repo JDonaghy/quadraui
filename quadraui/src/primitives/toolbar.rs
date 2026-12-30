@@ -245,7 +245,8 @@ fn stack_width(
 /// [`ToolbarButton`] variants first: `Action { is_active, .. }` for a
 /// toggle, [`ToolbarButton::Field`] for a search/filter box (embeds a
 /// `TextField` specifically, not an arbitrary widget), `MenuButton` for
-/// a dropdown picker, `Group` for a labelled cluster. If none fit, that's
+/// a dropdown picker, [`ToolbarButton::Combo`] for a value picked from a
+/// list (font, size, number format), `Group` for a labelled cluster. If none fit, that's
 /// a real gap — flag it, don't hand-roll around it.
 ///
 /// # Examples
@@ -4685,6 +4686,11 @@ pub(crate) mod native_surface_paint {
         let caret_w = super::MENU_BUTTON_CARET_PX.min(field.width);
         let mut shown = combo.clone();
         shown.focused = highlighted || combo.focused;
+        // A toolbar combo insets its text off the frame unless the
+        // descriptor picks its own inset.
+        if shown.padding_x.is_none() {
+            shown.padding_x = Some(PILL_FILL_MARGIN_PX * 2.0);
+        }
         // The text stops short of the chevron strip.
         surface.surface_push_clip(Rect::new(
             field.x,
@@ -6632,7 +6638,9 @@ mod tests {
                 let child_sum: f32 = items.iter().map(|c| inner(c).width).sum();
                 ToolbarItemMeasure::new(child_sum + items.len() as f32 + 1.0)
             }
-            ToolbarButton::Field { width, .. } => ToolbarItemMeasure::new(width.min_width()),
+            ToolbarButton::Field { width, .. } | ToolbarButton::Combo { width, .. } => {
+                ToolbarItemMeasure::new(width.min_width())
+            }
             ToolbarButton::MenuButton { label, .. } => {
                 ToolbarItemMeasure::new((4 + crate::text_util::display_width(label) + 2) as f32)
             }
