@@ -1912,6 +1912,47 @@ mod readme_drift {
         }
     }
 
+    /// Pulls `{AREA_UPPER: pass-rate cell}` out of a generated table block,
+    /// one entry per `| **AREA_UPPER...** | N/M | ... | ... |` row, so a
+    /// caller can compare a specific area's own number instead of asking
+    /// "does this number appear anywhere in the block" — which an unrelated
+    /// area's identical or substring-matching rate would also satisfy.
+    ///
+    /// Returns `Err` naming any label that appears more than once, since a
+    /// duplicate row means later lookups would silently see only the last
+    /// one.
+    fn parse_table_rows(block: &str) -> Result<BTreeMap<String, String>, String> {
+        let mut rows = BTreeMap::new();
+        for line in block.lines() {
+            let line = line.trim();
+            let Some(after_bold) = line.strip_prefix("| **") else {
+                continue;
+            };
+            // The label is the run of uppercase ASCII letters/underscores
+            // right after the opening `**` — e.g. `INS` out of
+            // `INS (Insert/Replace mode — …)**`, or `VB` out of `VB**`.
+            let label_len = after_bold
+                .find(|c: char| !(c.is_ascii_uppercase() || c == '_'))
+                .unwrap_or(after_bold.len());
+            let label = &after_bold[..label_len];
+            if label.is_empty() {
+                continue;
+            }
+            let Some(rate) = line.split('|').nth(2) else {
+                continue;
+            };
+            if rows
+                .insert(label.to_string(), rate.trim().to_string())
+                .is_some()
+            {
+                return Err(format!(
+                    "label '{label}' appears more than once in the generated table"
+                ));
+            }
+        }
+        Ok(rows)
+    }
+
     #[test]
     fn every_editor_crate_readmes_pass_rates_match_the_corpus() {
         let expected = expected_pass_rates();
@@ -1930,15 +1971,46 @@ mod readme_drift {
             };
             let block = &text[start..end];
 
+            let rows = match parse_table_rows(block) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    problems.push(format!("{rel}: {e}"));
+                    continue;
+                }
+            };
+
             for (&area, &(pass, total)) in &expected {
-                let needle = format!("{pass}/{total}");
-                if !block.contains(&needle) {
+                let label = area.to_uppercase();
+                let expected_rate = format!("{pass}/{total}");
+                match rows.get(&label) {
+                    None => problems.push(format!(
+                        "{rel}: generated table has no row for area '{area}' \
+                         (expected a `| **{label}` row) — rerun \
+                         `tools/gen_vim_feature_table.py` to regenerate every \
+                         editor-layer crate's README."
+                    )),
+                    Some(actual_rate) if actual_rate != &expected_rate => {
+                        problems.push(format!(
+                            "{rel}: area '{area}'s row shows \"{actual_rate}\" but should \
+                             be \"{expected_rate}\" ({pass} passing of {total} total cases, \
+                             from tests/corpus/{area}.toml and KNOWN_DEVIATIONS in this \
+                             file) — rerun `tools/gen_vim_feature_table.py` to regenerate \
+                             every editor-layer crate's README."
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            // Every row in the table belongs to a known area — catches a
+            // stray or misspelled label that `expected`'s lookup above
+            // would otherwise never notice.
+            for label in rows.keys() {
+                if !expected.keys().any(|area| area.to_uppercase() == *label) {
                     problems.push(format!(
-                        "{rel}: generated table doesn't contain \"{needle}\" for area \
-                         '{area}' (computed as {pass} passing of {total} total cases, \
-                         from tests/corpus/{area}.toml and KNOWN_DEVIATIONS in this \
-                         file) — rerun `tools/gen_vim_feature_table.py` to regenerate \
-                         every editor-layer crate's README."
+                        "{rel}: generated table has a row for unknown area '{label}' \
+                         (not one of {:?})",
+                        expected.keys().collect::<Vec<_>>()
                     ));
                 }
             }
