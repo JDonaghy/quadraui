@@ -72,6 +72,10 @@ use toolbar_app::ToolbarApp;
 mod toolbar_button_size_demo;
 use toolbar_button_size_demo::ToolbarButtonSizeDemo;
 
+#[path = "../examples/common/toolbar_combo_demo.rs"]
+mod toolbar_combo_demo;
+use toolbar_combo_demo::ToolbarComboDemo;
+
 #[path = "../examples/common/toolbar_split_demo.rs"]
 mod toolbar_split_demo;
 use toolbar_split_demo::ToolbarSplitDemo;
@@ -18427,6 +18431,90 @@ fn toolbar_split_grouped_menu_button_requests_its_menu() {
         "{}",
         driver.screen()
     );
+}
+
+// ─── ToolbarComboDemo: Font / Size / Number-format dropdown combos ──────────
+
+fn toolbar_combo_driver() -> TuiDriver<ToolbarComboDemo> {
+    let mut driver = TuiDriver::new(ToolbarComboDemo::new(), 80, 16);
+    driver.set_double_click_folding(false);
+    driver
+}
+
+/// Every combo paints as a bracketed `[value ▾]` cell.
+#[test]
+fn toolbar_combo_paints_bracketed_value_cells() {
+    let driver = toolbar_combo_driver();
+    let screen = driver.screen();
+    assert!(driver.screen_contains("[Calibri"), "{screen}");
+    assert!(driver.screen_contains("[11"), "{screen}");
+    assert!(driver.screen_contains("[General"), "{screen}");
+    assert!(driver.screen_contains(" ▾]"), "{screen}");
+}
+
+/// Clicking the Font combo opens its popup list (every font, not only
+/// the current one); clicking a row commits it under the combo's id.
+#[test]
+fn toolbar_combo_pick_from_popup_commits_under_the_item_id() {
+    let mut driver = toolbar_combo_driver();
+    let (x, y) = driver.find("[Calibri").expect("Font combo paints");
+    driver.click(x + 1.0, y);
+    assert_eq!(driver.app().last_message, "opened demo:font");
+    assert!(driver.screen_contains("Courier New"), "{}", driver.screen());
+    assert!(driver.screen_contains("Verdana"), "{}", driver.screen());
+
+    let (gx, gy) = driver.find("Georgia").expect("list row paints");
+    driver.click(gx, gy);
+    assert_eq!(
+        driver.app().last_message,
+        "demo:font = Georgia",
+        "{}",
+        driver.screen()
+    );
+    assert_eq!(driver.app().value("demo:font"), "Georgia");
+    assert!(driver.screen_contains("[Georgia"), "{}", driver.screen());
+    assert!(!driver.screen_contains("Verdana"), "{}", driver.screen());
+}
+
+/// Typing into the editable Size combo reports each edit and Enter
+/// commits the typed value — one not in the list.
+#[test]
+fn toolbar_combo_typed_size_commits_under_the_item_id() {
+    let mut driver = toolbar_combo_driver();
+    let (x, y) = driver.find("[11").expect("Size combo paints");
+    driver.click(x + 1.0, y);
+    assert_eq!(driver.app().last_message, "opened demo:size");
+    driver.press_named(NamedKey::Backspace);
+    driver.press_named(NamedKey::Backspace);
+    driver.type_char('1');
+    assert_eq!(driver.app().last_message, "typing demo:size = 1");
+    driver.type_char('3');
+    assert_eq!(driver.app().last_message, "typing demo:size = 13");
+    assert!(driver.screen_contains("[13"), "{}", driver.screen());
+    driver.press_named(NamedKey::Enter);
+    assert_eq!(driver.app().last_message, "demo:size = 13");
+    assert_eq!(driver.app().value("demo:size"), "13");
+}
+
+/// The keyboard walks an open list: Down moves the highlight, Enter
+/// commits the highlighted row, and Escape cancels a reopened list.
+#[test]
+fn toolbar_combo_keyboard_highlight_and_cancel() {
+    let mut driver = toolbar_combo_driver();
+    let (x, y) = driver.find("[General").expect("Format combo paints");
+    driver.click(x + 1.0, y);
+    driver.press_named(NamedKey::Down);
+    assert_eq!(driver.app().last_message, "highlight demo:format row 1");
+    driver.press_named(NamedKey::Enter);
+    assert_eq!(driver.app().last_message, "demo:format = Number");
+
+    let (x, y) = driver.find("[Number").expect("Format combo repaints");
+    driver.click(x + 1.0, y);
+    assert_eq!(driver.app().last_message, "opened demo:format");
+    driver.press_named(NamedKey::Escape);
+    assert_eq!(driver.app().last_message, "closed demo:format");
+    assert_eq!(driver.app().value("demo:format"), "Number");
+    assert!(!driver.screen_contains("Currency"), "{}", driver.screen());
 }
 
 // ─── ToolbarStackDemo: stacked small-button columns in a ribbon Group ───────
