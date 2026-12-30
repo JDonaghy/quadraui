@@ -19,7 +19,31 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ## [Unreleased]
 
+### Migrating from 0.1 to 0.2
+
+0.2.0 is the editor-layer crates' one breaking batch: `quadraui-text`,
+`quadraui-vim`, `quadraui-edit`, `quadraui-editor` and `quadraui-syntax`
+all move to 0.2.0 together and require each other at 0.2.0, so bump every
+one you depend on at once (#4048).
+
+- **`Modifiers` is `#[non_exhaustive]`.** A struct literal
+  (`Modifiers { ctrl: true, ..Modifiers::default() }`) no longer compiles
+  outside this crate. Use the new constants and builders instead:
+  `Modifiers::NONE`/`SHIFT`/`CTRL`/`ALT`/`CMD`, combined with `|`
+  (`Modifiers::CTRL | Modifiers::SHIFT`), or
+  `Modifiers::NONE.with_ctrl(c).with_shift(s)` for runtime values. Reading
+  and assigning the `pub` fields on an existing value still works, and
+  `Modifiers::default()` is still `Modifiers::NONE`.
+- `Effect::ModeChanged(String)` and `Effect::HostCommand(String, Vec<String>)`
+  keep their string payloads in 0.2. The typed `ModeId`/`CommandId`
+  constructors and accessors beside them stay the recommended way to build
+  and read them; nothing about them was deprecated, so nothing is removed.
+
 ### Added
+
+- `Modifiers::NONE`, `SHIFT`, `CTRL`, `ALT`, `CMD`, the `with_shift`/
+  `with_ctrl`/`with_alt`/`with_cmd` builders, `Modifiers::union` (and
+  `|`/`|=`) and `Modifiers::is_empty` (#4048).
 
 - `next_grapheme_col`/`prev_grapheme_col`: the char column of the next
   or previous grapheme-cluster boundary on a line, so a motion or a
@@ -39,3 +63,7 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   `categories` and a declared `rust-version` floor, plus the
   `LICENSE-MIT`/`LICENSE-APACHE` symlinks the packaged tarball needs
   (#3392).
+
+### Changed
+
+- `Modifiers` is `#[non_exhaustive]` (#4048).

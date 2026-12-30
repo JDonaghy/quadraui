@@ -89,8 +89,8 @@ use quadraui_editor::{UndoKind, View as SessionView, ViewId};
 #[cfg(feature = "syntax")]
 use quadraui_syntax::{Syntax, SyntaxLanguage};
 use quadraui_text::{
-    Edit, Effect, Key as TextKey, Modifiers as TextModifiers, Pos, Range, RegisterStore, Selection,
-    Selections, TextBuffer,
+    Edit, EditError, Effect, Key as TextKey, Modifiers as TextModifiers, Pos, Range, RegisterStore,
+    Selection, Selections, TextBuffer,
 };
 
 use super::node::{widget, Node};
@@ -2118,20 +2118,37 @@ impl EditorWidget {
     /// Replaces the whole document's text in one undo step, placing the
     /// cursor at the start — a host-driven "load new content" operation
     /// (e.g. a `Document.setText` call from a binding) rather than a
-    /// buffer edit the keymap itself produced.
+    /// buffer edit the keymap itself produced. Neither `Edit` here can
+    /// fail (both target the document's own current bounds), so this
+    /// discards [`Self::try_set_text`]'s `Result` rather than widening
+    /// this method's own signature; call `try_set_text` directly to see
+    /// it instead.
     pub fn set_text(&mut self, text: &str) {
+        let _ = self.try_set_text(text);
+    }
+
+    /// [`Self::set_text`], reporting a failed [`Document::apply`] instead
+    /// of silently discarding it. `Ok(())` when no document is open to
+    /// replace, the same no-op [`Self::set_text`] falls back to in that
+    /// case.
+    pub fn try_set_text(&mut self, text: &str) -> Result<(), EditError> {
         let Some(doc_id) = self.session_view().map(|v| v.document()) else {
-            return;
+            return Ok(());
         };
         let last = self.line_count().saturating_sub(1);
         let end = Pos::new(last, self.line_len(last));
-        self.edit_doc(doc_id, |doc| {
-            doc.begin_undo_group();
-            let _ = doc.apply(Edit::delete(Range::new(Pos::new(0, 0), end)));
-            let _ = doc.apply(Edit::insert(Pos::new(0, 0), text));
-            doc.end_undo_group();
-        });
+        let result = self
+            .edit_doc(doc_id, |doc| {
+                doc.begin_undo_group();
+                let result = doc
+                    .apply(Edit::delete(Range::new(Pos::new(0, 0), end)))
+                    .and_then(|()| doc.apply(Edit::insert(Pos::new(0, 0), text)));
+                doc.end_undo_group();
+                result
+            })
+            .unwrap_or(Ok(()));
         self.jump_to(Pos::new(0, 0));
+        result
     }
 
     /// The primary cursor's character offset from the start of the
@@ -5133,6 +5150,15 @@ mod tests {
         assert_eq!(primary.head, Pos::new(0, 0), "cursor resets to the start");
         ed.update(key('u'));
         assert_eq!(ed.text(), "hello", "set_text undoes as one step");
+    }
+
+    #[test]
+    fn try_set_text_reports_success_and_replaces_the_buffer() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        assert_eq!(ed.try_set_text("goodbye\nworld"), Ok(()));
+        assert_eq!(ed.text(), "goodbye\nworld");
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(primary.head, Pos::new(0, 0), "cursor resets to the start");
     }
 
     #[test]

@@ -1755,26 +1755,17 @@ mod tests {
 
     /// `Ctrl-` held alongside whichever [`Key::Char`] the test sends next.
     fn ctrl() -> Modifiers {
-        Modifiers {
-            ctrl: true,
-            ..Modifiers::default()
-        }
+        Modifiers::CTRL
     }
 
     /// `Alt-` held alongside whichever [`Key::Char`] the test sends next.
     fn alt() -> Modifiers {
-        Modifiers {
-            alt: true,
-            ..Modifiers::default()
-        }
+        Modifiers::ALT
     }
 
     /// `Cmd-` held alongside whichever [`Key::Char`] the test sends next.
     fn cmd() -> Modifiers {
-        Modifiers {
-            cmd: true,
-            ..Modifiers::default()
-        }
+        Modifiers::CMD
     }
 
     fn esc(engine: &mut VimEngine, buf: &mut VecBuffer, ctx: &HostContext) -> Vec<Effect> {
@@ -2601,6 +2592,49 @@ mod tests {
         assert_eq!(buf.text(), "the ");
     }
 
+    /// Indents every new line with a fixed `">>"`, whatever the line it
+    /// leaves.
+    #[derive(Debug)]
+    struct FixedIndent;
+
+    impl HostHooks for FixedIndent {
+        fn autoindent(&self, _line: &str) -> Option<String> {
+            Some(">>".to_string())
+        }
+    }
+
+    #[test]
+    fn autoindent_hook_supplies_the_new_line_indent_while_the_option_is_on() {
+        let mut buf = VecBuffer::from_text("  a");
+        let ctx = HostContext {
+            hooks: Some(std::rc::Rc::new(FixedIndent)),
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        keys(&mut engine, &mut buf, &ctx, "ob");
+        esc(&mut engine, &mut buf, &ctx);
+        assert_eq!(buf.text(), "  a\n>>b");
+    }
+
+    #[test]
+    fn noautoindent_skips_both_the_default_and_the_hook() {
+        for hooks in [
+            None,
+            Some(std::rc::Rc::new(FixedIndent) as std::rc::Rc<dyn HostHooks>),
+        ] {
+            let mut buf = VecBuffer::from_text("  a");
+            let ctx = HostContext {
+                autoindent: false,
+                hooks,
+                ..HostContext::default()
+            };
+            let mut engine = VimEngine::new();
+            keys(&mut engine, &mut buf, &ctx, "ob");
+            esc(&mut engine, &mut buf, &ctx);
+            assert_eq!(buf.text(), "  a\nb");
+        }
+    }
+
     #[test]
     fn abbrev_lookup_expands_on_esc_with_nothing_typed_after() {
         let mut buf = VecBuffer::from_text("");
@@ -2609,20 +2643,6 @@ mod tests {
         keys(&mut engine, &mut buf, &ctx, "iteh");
         esc(&mut engine, &mut buf, &ctx);
         assert_eq!(buf.text(), "the");
-    }
-
-    #[test]
-    #[allow(deprecated)] // proves `HostContext::abbrev_lookup` still works as `hooks`'s fallback.
-    fn abbrev_lookup_deprecated_field_still_expands_as_a_fallback() {
-        let mut buf = VecBuffer::from_text("");
-        let ctx = HostContext {
-            abbrev_lookup: Some(|w| (w == "teh").then(|| "the".to_string())),
-            ..HostContext::default()
-        };
-        let mut engine = VimEngine::new();
-        keys(&mut engine, &mut buf, &ctx, "iteh ");
-        esc(&mut engine, &mut buf, &ctx);
-        assert_eq!(buf.text(), "the ");
     }
 
     #[test]
@@ -2841,14 +2861,7 @@ mod tests {
     /// above covers that half).
     #[test]
     fn alt_composed_punctuation_still_types_in_insert_and_replace_mode() {
-        let composed = [
-            alt(),
-            Modifiers {
-                ctrl: true,
-                alt: true,
-                ..Modifiers::default()
-            },
-        ];
+        let composed = [alt(), Modifiers::CTRL | Modifiers::ALT];
         for mods in composed {
             let mut buf = VecBuffer::from_text("");
             let ctx = HostContext::default();

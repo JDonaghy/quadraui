@@ -633,15 +633,7 @@ mod tests {
         let mut buf = VecBuffer::from_text("abcd\nefgh\nijkl\nmnop");
         let c = ctx();
         let mut engine = VimEngine::new();
-        engine.handle_key_mod(
-            &mut buf,
-            &c,
-            Key::Char('v'),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        );
+        engine.handle_key_mod(&mut buf, &c, Key::Char('v'), Modifiers::CTRL);
         keys(&mut engine, &mut buf, &c, "jld");
         assert_eq!(buf.text(), "cd\ngh\nijkl\nmnop");
         keys(&mut engine, &mut buf, &c, "jj.");

@@ -300,12 +300,10 @@ fn parse_token(token: &str) -> Option<(Key, Modifiers)> {
     if name.is_empty() {
         return None;
     }
-    let mods = Modifiers {
-        ctrl: mods_str.contains('C'),
-        shift: mods_str.contains('S'),
-        alt: mods_str.contains('A'),
-        cmd: false,
-    };
+    let mods = Modifiers::NONE
+        .with_ctrl(mods_str.contains('C'))
+        .with_shift(mods_str.contains('S'))
+        .with_alt(mods_str.contains('A'));
     let named = match name {
         "Right" => Some(NamedKey::Right),
         "Left" => Some(NamedKey::Left),
@@ -360,10 +358,7 @@ mod key_notation_tests {
             parse_keys("<C-Right>"),
             Some(vec![with_mods(
                 Key::Named(NamedKey::Right),
-                Modifiers {
-                    ctrl: true,
-                    ..Modifiers::default()
-                }
+                Modifiers::CTRL
             )])
         );
     }
@@ -374,11 +369,7 @@ mod key_notation_tests {
             parse_keys("<CS-Right>"),
             Some(vec![with_mods(
                 Key::Named(NamedKey::Right),
-                Modifiers {
-                    ctrl: true,
-                    shift: true,
-                    ..Modifiers::default()
-                }
+                Modifiers::CTRL | Modifiers::SHIFT
             )])
         );
     }
@@ -387,22 +378,13 @@ mod key_notation_tests {
     fn a_modified_single_character_is_a_char_key_not_a_named_one() {
         assert_eq!(
             parse_keys("<C-c>"),
-            Some(vec![with_mods(
-                Key::Char('c'),
-                Modifiers {
-                    ctrl: true,
-                    ..Modifiers::default()
-                }
-            )])
+            Some(vec![with_mods(Key::Char('c'), Modifiers::CTRL)])
         );
     }
 
     #[test]
     fn a_chord_is_two_consecutive_tokens() {
-        let ctrl = || Modifiers {
-            ctrl: true,
-            ..Modifiers::default()
-        };
+        let ctrl = || Modifiers::CTRL;
         assert_eq!(
             parse_keys("<C-k><C-c>"),
             Some(vec![

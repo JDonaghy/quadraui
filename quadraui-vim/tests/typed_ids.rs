@@ -6,10 +6,7 @@ use quadraui_text::{CommandId, Effect, Key, ModeId, Modifiers, NamedKey, TextBuf
 use quadraui_vim::{HostContext, Mode, VimEngine, VisualKind};
 
 fn ctrl() -> Modifiers {
-    Modifiers {
-        ctrl: true,
-        ..Modifiers::default()
-    }
+    Modifiers::CTRL
 }
 
 fn esc(engine: &mut VimEngine, buf: &mut VecBuffer, ctx: &HostContext) -> Vec<Effect> {

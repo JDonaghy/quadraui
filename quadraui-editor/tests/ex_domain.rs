@@ -379,10 +379,7 @@ fn a_search_address_finds_the_next_matching_row() {
 #[test]
 fn narrowed_builtins_hand_the_verb_to_the_host_with_its_range() {
     let mut s = sheet();
-    let mut state = ExState {
-        builtins: BuiltinSet::ALL.without(BuiltinSet::DELETE),
-        ..ExState::new()
-    };
+    let mut state = ExState::new().with_builtins(BuiltinSet::ALL.without(BuiltinSet::DELETE));
     let effects = execute_domain_line("2,3d", &mut s, &mut state);
     assert_eq!(s.rows.len(), 4, "d must not have run");
     assert_eq!(

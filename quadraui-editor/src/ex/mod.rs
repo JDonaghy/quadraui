@@ -209,7 +209,14 @@ impl Default for BuiltinSet {
 /// A host owns one `ExState` per command-line session (typically one per
 /// [`crate::View`]) and updates [`Self::current_line`] /
 /// [`Self::visual_range`] from that view's selections before each call.
+///
+/// `#[non_exhaustive]`: new persistent state (another vim register or
+/// "last" slot) is a new field here, not a breaking change, so a consumer
+/// outside this crate starts from [`ExState::new`] (or `Default`) and sets
+/// what it needs through the `with_*` builders or by assigning the `pub`
+/// fields, rather than writing a struct literal.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ExState {
     /// `.` — the cursor's current line, 0-based. The host sets this from
     /// its own selection before calling [`execute_line`].
@@ -274,8 +281,47 @@ pub struct ExState {
 }
 
 impl ExState {
+    /// A fresh session: line 0, no Visual range, no last pattern or
+    /// substitution, Neovim's default options, every built-in enabled,
+    /// and empty mapping/register/mark tables.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// `self` with [`Self::current_line`] set to `line`.
+    pub fn with_current_line(mut self, line: usize) -> Self {
+        self.current_line = line;
+        self
+    }
+
+    /// `self` with [`Self::visual_range`] set to `range`.
+    pub fn with_visual_range(mut self, range: Option<(usize, usize)>) -> Self {
+        self.visual_range = range;
+        self
+    }
+
+    /// `self` with [`Self::ctx`] set to `ctx`.
+    pub fn with_ctx(mut self, ctx: HostContext) -> Self {
+        self.ctx = ctx;
+        self
+    }
+
+    /// `self` with [`Self::builtins`] set to `builtins`.
+    pub fn with_builtins(mut self, builtins: BuiltinSet) -> Self {
+        self.builtins = builtins;
+        self
+    }
+
+    /// `self` with [`Self::mappings`] set to `mappings`.
+    pub fn with_mappings(mut self, mappings: MappingTable) -> Self {
+        self.mappings = mappings;
+        self
+    }
+
+    /// `self` with [`Self::registers`] set to `registers`.
+    pub fn with_registers(mut self, registers: Registers) -> Self {
+        self.registers = registers;
+        self
     }
 }
 
@@ -284,6 +330,22 @@ mod tests {
     use super::*;
     use crate::document::{Document, UndoKind};
     use quadraui_text::Effect;
+
+    #[test]
+    fn builders_set_the_fields_they_name() {
+        let mut ctx = HostContext::default();
+        ctx.shiftwidth = 2;
+        let state = ExState::new()
+            .with_current_line(4)
+            .with_visual_range(Some((1, 3)))
+            .with_ctx(ctx)
+            .with_builtins(BuiltinSet::NONE);
+        assert_eq!(state.current_line, 4);
+        assert_eq!(state.visual_range, Some((1, 3)));
+        assert_eq!(state.ctx.shiftwidth, 2);
+        assert!(!state.builtins.contains(BuiltinSet::SUBSTITUTE));
+        assert!(state.last_pattern.is_none());
+    }
 
     #[test]
     fn a_bare_range_jumps_to_its_last_line() {

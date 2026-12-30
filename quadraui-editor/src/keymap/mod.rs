@@ -845,10 +845,7 @@ impl Keymap for VimKeymap {
         self.ctx.smartcase = ctx.smartcase;
         self.ctx.wrapscan = ctx.wrapscan;
         self.ctx.nrformats.clone_from(&ctx.nrformats);
-        #[allow(deprecated)] // `HostContext::autoindent` itself is `#[deprecated]`.
-        {
-            self.ctx.autoindent = ctx.autoindent;
-        }
+        self.ctx.autoindent = ctx.autoindent;
     }
 
     fn sync_last_ex_command(&mut self, line: Option<&str>) {
@@ -875,10 +872,7 @@ mod tests {
         let mut keymap = VsCodeKeymap::new(VsCodeHostContext::default());
         keymap.handle_key(
             Key::Named(NamedKey::Right),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
+            Modifiers::CTRL,
             &mut doc,
             &mut sel,
             &mut regs,
@@ -1220,10 +1214,7 @@ mod tests {
         let mut vscode = VsCodeKeymap::new(VsCodeHostContext::default());
         vscode.handle_key(
             Key::Named(NamedKey::Right),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
+            Modifiers::CTRL,
             &mut doc,
             &mut sel,
             &mut regs,
@@ -1315,10 +1306,7 @@ mod tests {
         let mut vim = VimKeymap::new(VimHostContext::default());
         vim.sync_last_ex_command(Some("d"));
 
-        let shift = Modifiers {
-            shift: true,
-            ..Modifiers::default()
-        };
+        let shift = Modifiers::SHIFT;
         let effects = vim.handle_key(Key::Char('@'), shift, &mut doc, &mut sel, &mut regs);
         assert_eq!(
             effects,

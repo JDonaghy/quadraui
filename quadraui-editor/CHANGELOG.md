@@ -19,7 +19,31 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ## [Unreleased]
 
+### Migrating from 0.1 to 0.2
+
+0.2.0 is the editor-layer crates' one breaking batch: `quadraui-text`,
+`quadraui-vim`, `quadraui-edit`, `quadraui-editor` and `quadraui-syntax`
+all move to 0.2.0 together and require each other at 0.2.0, so bump every
+one you depend on at once (#4048).
+
+- **`ExState` is `#[non_exhaustive]`.** A struct literal
+  (`ExState { builtins: …, ..ExState::new() }`) no longer compiles outside
+  this crate. Start from `ExState::new()` and chain the new builders
+  (`with_current_line`, `with_visual_range`, `with_ctx`, `with_builtins`,
+  `with_mappings`, `with_registers`), or assign the `pub` fields, which
+  stay public.
+- `:set autoindent`/`:set ai` now toggle `quadraui-vim` 0.2's
+  `HostContext::autoindent: bool`. A host that copied
+  `ctx.autoindent` (an `Option<fn>`) out of `ExState::ctx` copies the
+  `bool` now; see `quadraui-vim`'s migration note for the hook side.
+- Key-modifier values (`Editor::handle_key`, `MappingTable::resolve`) now
+  come from `quadraui-text` 0.2's `Modifiers` constants/builders; see that
+  crate's migration note.
+
 ### Added
+
+- `ExState::with_current_line`, `with_visual_range`, `with_ctx`,
+  `with_builtins`, `with_mappings` and `with_registers` builders (#4048).
 
 - `Document::linear_redo_depth`: how many redo steps a linear undo
   history has queued (`None` on an undo tree). Comparing two readings tells
@@ -100,6 +124,12 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   `VimKeymap`/`VsCodeKeymap` both delegate to their own L1 engine's
   `last_key_outcome`, so a host gets one fallback path for running its
   own bindings regardless of which keymap is active (#3772).
+
+### Changed
+
+- `ExState` is `#[non_exhaustive]` (#4048).
+- Requires `quadraui-text`, `quadraui-vim`, `quadraui-edit` and (with the
+  `syntax` feature) `quadraui-syntax` 0.2 (#4048).
 
 ### Fixed
 
