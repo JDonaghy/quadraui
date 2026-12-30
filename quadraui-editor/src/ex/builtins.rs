@@ -1,10 +1,10 @@
 //! The built-in verbs beyond `:s` (which lives in [`super::substitute`]):
 //! `:g`/`:v`, `:noh`, `:set`, `:d`, `:m`, `:t`/`:co`, `:norm`, `:j`/`:join`,
-//! `:>`/`:<`, `:sort`, and `:earlier`/`:later`.
+//! `:>`/`:<`, `:sort`, `:y`/`:pu`, and `:earlier`/`:later`.
 
 use std::cmp::Ordering;
 
-use quadraui_text::{Edit, Effect, Pos, Range, Selections, TextBuffer};
+use quadraui_text::{Edit, Effect, Pos, Range, RegisterStore, Selections, TextBuffer};
 use quadraui_vim::vim_regex::{self, Compiled};
 use quadraui_vim::{default_autoindent, HostContext, VimEngine};
 
@@ -32,6 +32,7 @@ pub fn global(
     invert: bool,
     state: &mut ExState,
     doc: &mut Document,
+    registers: &mut dyn RegisterStore,
 ) -> Result<Vec<Effect>, String> {
     let (compiled, subcmd) = parse_global(args, state)?;
     let subcmd = subcmd.as_str();
@@ -65,7 +66,7 @@ pub fn global(
             current_line: line,
             ..state.clone()
         };
-        let sub_effects = command::execute_inner(subcmd, doc, &mut line_state)?;
+        let sub_effects = command::execute_inner(subcmd, doc, &mut line_state, registers)?;
         state.last_pattern = line_state.last_pattern;
         state.last_substitution = line_state.last_substitution;
         state.ctx = line_state.ctx;
@@ -461,19 +462,189 @@ fn apply_autoindent(
     }
 }
 
-/// `:d[elete]` — deletes every whole line in `range`.
+/// `:d[elete] [x] [count]` — deletes every whole line in `range` into
+/// register `x` (the unnamed register when omitted), replayed as
+/// `"x{n}dd` through a throwaway [`VimEngine`] so the delete lands in
+/// `registers` under exactly the rules Normal mode `dd` uses (`""`
+/// mirrors it, `"1`-`"9` shift, an uppercase name appends, `"_`
+/// discards). A trailing `count` re-anchors the span the way
+/// [`apply_count`] describes.
 pub fn delete(
     range: &LineRange,
+    args: &str,
     state: &mut ExState,
     doc: &mut Document,
+    registers: &mut dyn RegisterStore,
 ) -> Result<Vec<Effect>, String> {
     let (start, end) =
         range::resolve_range(range, (state.current_line, state.current_line), state, doc)?;
-    let edit_range = whole_lines_range(doc, start, end);
-    doc.apply(Edit::delete(edit_range))
-        .map_err(|e| e.to_string())?;
+    let (register, count) = parse_register_and_count(args)?;
+    let (start, end) = apply_count(start, end, count, doc);
+    let keys = format!("{}{}dd", register_prefix(register), end - start + 1);
+    let (effects, _) = replay_keys(start, &keys, state, doc, registers);
     state.current_line = start.min(doc.line_count().saturating_sub(1));
+    Ok(effects)
+}
+
+/// `:y[ank] [x] [count]` — yanks every whole line in `range` into
+/// register `x` (the unnamed register and `"0` when omitted), replayed as
+/// `"x{n}yy` through a throwaway [`VimEngine`] for the same reason
+/// [`delete`] replays `dd`. Leaves the cursor where it was, as vim does.
+pub fn yank(
+    range: &LineRange,
+    args: &str,
+    state: &mut ExState,
+    doc: &mut Document,
+    registers: &mut dyn RegisterStore,
+) -> Result<Vec<Effect>, String> {
+    let (start, end) =
+        range::resolve_range(range, (state.current_line, state.current_line), state, doc)?;
+    let (register, count) = parse_register_and_count(args)?;
+    let (start, end) = apply_count(start, end, count, doc);
+    let keys = format!("{}{}yy", register_prefix(register), end - start + 1);
+    let (effects, _) = replay_keys(start, &keys, state, doc, registers);
+    Ok(effects)
+}
+
+/// `:[line]pu[t][!] [x]` — puts register `x` (the unnamed register when
+/// omitted) as whole lines after `line` (the current line by default;
+/// `0` means before the first line), or before it with `!`. The register's
+/// own shape is ignored: a charwise or blockwise register still goes in
+/// as lines, one per `\n`-separated row (`:h :put`). `"_` puts one empty
+/// line. The cursor lands on the last inserted line.
+pub fn put(
+    range: &LineRange,
+    args: &str,
+    before: bool,
+    state: &mut ExState,
+    doc: &mut Document,
+    registers: &mut dyn RegisterStore,
+) -> Result<Vec<Effect>, String> {
+    let args = args.trim();
+    let mut chars = args.chars();
+    let name = chars.next().unwrap_or('"');
+    if !chars.as_str().trim().is_empty() {
+        return Err(format!("E488: Trailing characters: {}", chars.as_str()));
+    }
+    let text = if name == '_' {
+        String::new()
+    } else {
+        match registers.get_register(name) {
+            Some((text, linewise)) if linewise || !text.is_empty() => text,
+            _ => return Err(format!("E353: Nothing in register {name}")),
+        }
+    };
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+
+    let target = if final_address(range).is_some_and(is_line_zero) {
+        -1
+    } else {
+        let (_, end) =
+            range::resolve_range(range, (state.current_line, state.current_line), state, doc)?;
+        end as i64
+    };
+    let dest = if before { (target - 1).max(-1) } else { target };
+    let span = text.split('\n').count() as i64;
+    insert_lines_after(doc, dest, text)?;
+    state.current_line =
+        last_line_of_block(dest, span).min(doc.line_count().saturating_sub(1) as i64) as usize;
     Ok(Vec::new())
+}
+
+/// The address a range ends on — what `:put` puts after — or `None` for
+/// [`LineRange::Default`].
+fn final_address(range: &LineRange) -> Option<&range::Address> {
+    match range {
+        LineRange::Default => None,
+        LineRange::Single(addr) | LineRange::Pair(_, addr, _) => Some(addr),
+    }
+}
+
+/// Is `addr` a bare `0` — the line before the first, which
+/// [`range::resolve_address`] itself folds into line 1?
+fn is_line_zero(addr: &range::Address) -> bool {
+    addr.offset == 0 && matches!(addr.base, range::LineRef::Number(0))
+}
+
+/// Splits `:y`/`:d`'s `[x] [count]` argument: a leading register name
+/// (any name Normal mode `"x` could write — a letter, `"`, `-`, `_`, `+`,
+/// `*`; never a digit, which starts the count instead, as in vim's own
+/// `EX_COUNT` commands) and then an optional positive count.
+fn parse_register_and_count(args: &str) -> Result<(Option<char>, Option<usize>), String> {
+    let mut rest = args.trim_start();
+    let mut register = None;
+    if let Some(c) = rest.chars().next() {
+        if c.is_ascii_alphabetic() || matches!(c, '"' | '-' | '_' | '+' | '*') {
+            register = Some(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Ok((register, None));
+    }
+    let count: usize = rest
+        .parse()
+        .map_err(|_| format!("E488: Trailing characters: {rest}"))?;
+    if count == 0 {
+        return Err("E939: Positive count required".to_string());
+    }
+    Ok((register, Some(count)))
+}
+
+/// Vim's `EX_COUNT` rule for a trailing count (`:h :d`): the span starts
+/// at `range`'s last line and covers `count` lines, clamped to the
+/// buffer's end. Without a count the span is `start..=end` unchanged.
+fn apply_count(start: usize, end: usize, count: Option<usize>, doc: &Document) -> (usize, usize) {
+    match count {
+        None => (start, end),
+        Some(count) => {
+            let last = doc.line_count().saturating_sub(1);
+            (end, (end + count - 1).min(last))
+        }
+    }
+}
+
+/// `"x` for a named register, nothing for the unnamed default.
+fn register_prefix(register: Option<char>) -> String {
+    register.map(|c| format!("\"{c}")).unwrap_or_default()
+}
+
+/// Replays `keys` (vim key notation — see
+/// [`crate::keymap::mapping::parse_key_sequence`]) as Normal-mode input
+/// through a fresh [`VimEngine`] whose cursor starts at `line`'s column
+/// 0, reading and writing `registers`, all inside one nested undo group.
+/// Returns the engine's effects (minus its own undo-group markers, which
+/// the group already covers) and the engine itself, for a caller that
+/// wants the cursor it ended on.
+fn replay_keys(
+    line: usize,
+    keys: &str,
+    state: &ExState,
+    doc: &mut Document,
+    mut registers: &mut dyn RegisterStore,
+) -> (Vec<Effect>, VimEngine) {
+    let keys = parse_key_sequence(keys);
+    let mut engine = VimEngine::new();
+    engine.set_selections(Selections::cursor(Pos::new(line, 0)));
+    let mut effects = Vec::new();
+    doc.begin_undo_group();
+    for (key, mods) in &keys {
+        for effect in engine.handle_key_mod_with_registers(
+            doc,
+            &state.ctx,
+            &mut registers,
+            key.clone(),
+            *mods,
+        ) {
+            match effect {
+                Effect::UndoGroupBegin | Effect::UndoGroupEnd => {}
+                other => effects.push(other),
+            }
+        }
+    }
+    doc.end_undo_group();
+    (effects, engine)
 }
 
 /// `:t`/`:co[py] {dest}` — copies `range`'s lines to just after `dest`
@@ -546,6 +717,7 @@ pub fn normal(
     bang: bool,
     state: &mut ExState,
     doc: &mut Document,
+    mut registers: &mut dyn RegisterStore,
 ) -> Result<Vec<Effect>, String> {
     // Real vim's `!` suppresses mapping/abbreviation expansion while
     // replaying `keys`; this crate's `VimEngine` has neither yet, so
@@ -565,7 +737,13 @@ pub fn normal(
         let mut engine = VimEngine::new();
         engine.set_selections(Selections::cursor(Pos::new(line, 0)));
         for (key, mods) in &keys {
-            for effect in engine.handle_key_mod(doc, &state.ctx, key.clone(), *mods) {
+            for effect in engine.handle_key_mod_with_registers(
+                doc,
+                &state.ctx,
+                &mut registers,
+                key.clone(),
+                *mods,
+            ) {
                 match effect {
                     Effect::UndoGroupBegin | Effect::UndoGroupEnd => {}
                     other => effects.push(other),
@@ -975,6 +1153,7 @@ fn compare_sort_keys(a: &str, b: &str, opts: &SortOptions, pattern: Option<&Comp
 mod tests {
     use super::*;
     use crate::document::UndoKind;
+    use crate::registers::Registers;
 
     fn state() -> ExState {
         ExState::new()
@@ -984,7 +1163,15 @@ mod tests {
     fn global_deletes_every_matching_line_regardless_of_shifting() {
         let mut doc = Document::from_text("keep\ndrop\nkeep\ndrop\nkeep", UndoKind::Linear);
         let mut st = state();
-        global(&LineRange::Default, "/drop/d", false, &mut st, &mut doc).unwrap();
+        global(
+            &LineRange::Default,
+            "/drop/d",
+            false,
+            &mut st,
+            &mut doc,
+            &mut Registers::new(),
+        )
+        .unwrap();
         assert_eq!(doc.text(), "keep\nkeep\nkeep");
     }
 
@@ -996,7 +1183,15 @@ mod tests {
         // any line with at least one char — so it never matches a line
         // with none, making `:v/../d` a no-op here; instead delete lines
         // that do *not* contain two chars).
-        global(&LineRange::Default, "/^..$/d", true, &mut st, &mut doc).unwrap();
+        global(
+            &LineRange::Default,
+            "/^..$/d",
+            true,
+            &mut st,
+            &mut doc,
+            &mut Registers::new(),
+        )
+        .unwrap();
         assert_eq!(doc.text(), "bb\ndd");
     }
 
@@ -1004,7 +1199,15 @@ mod tests {
     fn global_with_no_subcommand_messages_each_matching_line() {
         let mut doc = Document::from_text("x\nyes\nz\nyes", UndoKind::Linear);
         let mut st = state();
-        let effects = global(&LineRange::Default, "/yes/", false, &mut st, &mut doc).unwrap();
+        let effects = global(
+            &LineRange::Default,
+            "/yes/",
+            false,
+            &mut st,
+            &mut doc,
+            &mut Registers::new(),
+        )
+        .unwrap();
         assert_eq!(
             effects,
             vec![
@@ -1146,7 +1349,7 @@ mod tests {
         let mut doc = Document::from_text("a\nb\nc\nd", UndoKind::Linear);
         let mut st = state();
         let (range, _) = range::parse_range("2,3");
-        delete(&range, &mut st, &mut doc).unwrap();
+        delete(&range, "", &mut st, &mut doc, &mut Registers::new()).unwrap();
         assert_eq!(doc.text(), "a\nd");
     }
 
@@ -1155,7 +1358,7 @@ mod tests {
         let mut doc = Document::from_text("a\nb\nc", UndoKind::Linear);
         let mut st = state();
         let (range, _) = range::parse_range("2,3");
-        delete(&range, &mut st, &mut doc).unwrap();
+        delete(&range, "", &mut st, &mut doc, &mut Registers::new()).unwrap();
         assert_eq!(doc.text(), "a");
         assert_eq!(doc.line_count(), 1);
     }
@@ -1201,7 +1404,15 @@ mod tests {
         let mut doc = Document::from_text("abc\ndef\nghi", UndoKind::Linear);
         let mut st = state();
         let (range, rest) = range::parse_range("1,3norm x");
-        normal(&range, &rest[4..], false, &mut st, &mut doc).unwrap();
+        normal(
+            &range,
+            &rest[4..],
+            false,
+            &mut st,
+            &mut doc,
+            &mut Registers::new(),
+        )
+        .unwrap();
         assert_eq!(doc.text(), "bc\nef\nhi");
     }
 
@@ -1209,7 +1420,15 @@ mod tests {
     fn normal_understands_escape_notation() {
         let mut doc = Document::from_text("", UndoKind::Linear);
         let mut st = state();
-        normal(&LineRange::Default, " ihi<Esc>", false, &mut st, &mut doc).unwrap();
+        normal(
+            &LineRange::Default,
+            " ihi<Esc>",
+            false,
+            &mut st,
+            &mut doc,
+            &mut Registers::new(),
+        )
+        .unwrap();
         assert_eq!(doc.text(), "hi");
     }
 

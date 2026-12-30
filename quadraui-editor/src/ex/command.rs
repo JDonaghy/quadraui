@@ -1,7 +1,7 @@
 //! Splits one ex command line into its range (see [`super::range`]) and
 //! command name, then dispatches to a built-in or surfaces it unexecuted.
 
-use quadraui_text::{Effect, Pos};
+use quadraui_text::{Effect, Pos, RegisterStore};
 
 use crate::document::Document;
 
@@ -24,10 +24,31 @@ use super::{BuiltinSet, ExState};
 /// as a single undo step: vim's own `u` undoes one whole ex command, never
 /// half of one. [`builtins::normal`] and `:g` each open their own nested
 /// group too, which only extends this one rather than splitting it.
+///
+/// `:y`, `:d`, `:pu` and `:norm` read and write [`ExState::registers`];
+/// a host whose registers live elsewhere (shared with every view through
+/// [`crate::Editor::registers_mut`], say) calls
+/// [`execute_line_with_registers`] instead.
 pub fn execute_line(line: &str, doc: &mut Document, state: &mut ExState) -> Vec<Effect> {
+    let mut registers = std::mem::take(&mut state.registers);
+    let effects = execute_line_with_registers(line, doc, state, &mut registers);
+    state.registers = registers;
+    effects
+}
+
+/// Like [`execute_line`], but `:y`, `:d`, `:pu` and `:norm` read and
+/// write `registers` instead of [`ExState::registers`] — the same store a
+/// host hands [`crate::Keymap::handle_key`], so a `:y a` is there for a
+/// later `"ap` and a `"ayy` for a later `:pu a`.
+pub fn execute_line_with_registers(
+    line: &str,
+    doc: &mut Document,
+    state: &mut ExState,
+    registers: &mut dyn RegisterStore,
+) -> Vec<Effect> {
     let line = line.strip_prefix(':').unwrap_or(line);
     doc.begin_undo_group();
-    let result = execute_inner(line, doc, state);
+    let result = execute_inner(line, doc, state, registers);
     doc.end_undo_group();
     match result {
         Ok(effects) => effects,
@@ -44,6 +65,7 @@ pub(super) fn execute_inner(
     line: &str,
     doc: &mut Document,
     state: &mut ExState,
+    registers: &mut dyn RegisterStore,
 ) -> Result<Vec<Effect>, String> {
     let (range, rest) = range::parse_range(line);
     if rest.is_empty() {
@@ -53,7 +75,7 @@ pub(super) fn execute_inner(
         return result;
     }
     let (name, bang, args) = split_command(rest);
-    dispatch(name, bang, args, &range, doc, state)
+    dispatch(name, bang, args, &range, doc, state, registers)
 }
 
 /// `:>`/`:<` — not a named command at all (`:h :>`'s own syntax is the
@@ -184,6 +206,10 @@ pub(super) enum Verb {
     Join,
     /// `:sort`.
     Sort,
+    /// `:y`/`:yank`.
+    Yank,
+    /// `:pu`/`:put`.
+    Put,
 }
 
 impl Verb {
@@ -202,6 +228,8 @@ impl Verb {
             Verb::Map | Verb::Unmap | Verb::Keymaps => BuiltinSet::MAP,
             Verb::Join => BuiltinSet::JOIN,
             Verb::Sort => BuiltinSet::SORT,
+            Verb::Yank => BuiltinSet::YANK,
+            Verb::Put => BuiltinSet::PUT,
         }
     }
 }
@@ -241,6 +269,10 @@ pub(super) fn classify(name: &str) -> Option<Verb> {
         Some(Verb::Join)
     } else if matches_abbrev(name, "sort", 3) {
         Some(Verb::Sort)
+    } else if matches_abbrev(name, "yank", 1) {
+        Some(Verb::Yank)
+    } else if matches_abbrev(name, "put", 2) {
+        Some(Verb::Put)
     } else {
         None
     }
@@ -260,18 +292,19 @@ pub(super) fn dispatch(
     range: &LineRange,
     doc: &mut Document,
     state: &mut ExState,
+    registers: &mut dyn RegisterStore,
 ) -> Result<Vec<Effect>, String> {
     match enabled_verb(name, state.builtins) {
         Some(Verb::Substitute) => substitute::substitute(range, args, bang, state, doc),
         Some(Verb::Global { vglobal }) => {
-            builtins::global(range, args, bang || vglobal, state, doc)
+            builtins::global(range, args, bang || vglobal, state, doc, registers)
         }
         Some(Verb::NoHlSearch) => Ok(builtins::noh()),
         Some(Verb::Set) => Ok(builtins::set_option(&mut state.ctx, args)),
-        Some(Verb::Delete) => builtins::delete(range, state, doc),
+        Some(Verb::Delete) => builtins::delete(range, args, state, doc, registers),
         Some(Verb::Move) => builtins::move_lines(range, args, state, doc),
         Some(Verb::Copy) => builtins::copy(range, args, state, doc),
-        Some(Verb::Normal) => builtins::normal(range, args, bang, state, doc),
+        Some(Verb::Normal) => builtins::normal(range, args, bang, state, doc, registers),
         Some(Verb::Earlier) => builtins::earlier_later(doc, args, true),
         Some(Verb::Later) => builtins::earlier_later(doc, args, false),
         Some(Verb::Map) => state.mappings.map_command(args),
@@ -282,6 +315,8 @@ pub(super) fn dispatch(
         )]),
         Some(Verb::Join) => builtins::join(range, args, bang, state, doc),
         Some(Verb::Sort) => builtins::sort(range, args, bang, state, doc),
+        Some(Verb::Yank) => builtins::yank(range, args, state, doc, registers),
+        Some(Verb::Put) => builtins::put(range, args, bang, state, doc, registers),
         None => Ok(passthrough(name, bang, args)),
     }
 }

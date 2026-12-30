@@ -230,7 +230,9 @@ fn execute_inner<D: ExDomain>(
             | Verb::Unmap
             | Verb::Keymaps
             | Verb::Join
-            | Verb::Sort,
+            | Verb::Sort
+            | Verb::Yank
+            | Verb::Put,
         )
         | None => {
             let resolved = match range {

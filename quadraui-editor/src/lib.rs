@@ -74,8 +74,8 @@ pub use document::{
     RopeBuffer, UndoKind,
 };
 pub use ex::{
-    compile_search, execute_line, find_match, line_matches, line_matches_compiled, CompiledSearch,
-    ExState,
+    compile_search, execute_line, execute_line_with_registers, find_match, line_matches,
+    line_matches_compiled, CompiledSearch, ExState,
 };
 pub use host::EditorHost;
 pub use keymap::mapping::{MapMode, Mapping, MappingTable, Resolution, Rhs};
