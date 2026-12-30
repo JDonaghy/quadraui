@@ -251,6 +251,15 @@ pub struct EditorWidget {
     /// navigation, selection, search and copy untouched — see
     /// [`EditorWidget::set_read_only`].
     read_only: bool,
+    /// The pattern and direction [`EditorWidget::find`] last searched
+    /// for, [`EditorWidget::find_next`]/[`EditorWidget::find_prev`]'s own
+    /// state — independent of [`quadraui_editor::Editor::last_search`],
+    /// which only vim's native `/`/`?`/`*`/`#`/`gn` grammar drives (see
+    /// [`EditorWidget::run_search`]'s own doc for why this widget's
+    /// keymap-neutral find can't share that state: it has to work the
+    /// same under a keymap, like `VsCodeKeymap`, with no search grammar
+    /// of its own to drive it). `None` before the first [`EditorWidget::find`].
+    last_find: Option<(String, bool)>,
 }
 
 /// One input for an [`EditorWidget`], reported by its
@@ -824,6 +833,7 @@ impl EditorWidget {
             pending_edits_overflowed: false,
             indent_width: 0,
             read_only: false,
+            last_find: None,
         }
     }
 
@@ -2462,6 +2472,261 @@ impl EditorWidget {
         out
     }
 
+    /// Selects the next match of `pattern`, searching `forward` (or
+    /// backward) from the primary cursor and wrapping around the
+    /// document — a host's own find UI (a menu, toolbar, or a non-`View`
+    /// embedding's own search box), independent of the active keymap: it
+    /// works the same under `VsCodeKeymap`, which has no native `/`/`?`
+    /// grammar of its own for [`Self::open_search`] to drive. Scrolls the
+    /// match into view and remembers `pattern`/`forward` for
+    /// [`Self::find_next`]/[`Self::find_prev`]. `false` (a no-op, leaving
+    /// the selection where it was) for an empty or invalid `pattern`, or
+    /// one matching nothing in the document.
+    pub fn find(&mut self, pattern: &str, forward: bool) -> bool {
+        self.last_find = Some((pattern.to_string(), forward));
+        self.find_from_cursor(pattern, forward)
+    }
+
+    /// Repeats [`Self::find`]'s last search in the same direction —
+    /// vim's own `n`, but for this widget's keymap-neutral find. `false`
+    /// (a no-op) if [`Self::find`] has never run, or the pattern no
+    /// longer matches anything.
+    pub fn find_next(&mut self) -> bool {
+        let Some((pattern, forward)) = self.last_find.clone() else {
+            return false;
+        };
+        self.find_from_cursor(&pattern, forward)
+    }
+
+    /// Repeats [`Self::find`]'s last search in the opposite direction —
+    /// vim's own `N` — without changing the direction
+    /// [`Self::find_next`] repeats next. `false` under the same
+    /// condition as [`Self::find_next`].
+    pub fn find_prev(&mut self) -> bool {
+        let Some((pattern, forward)) = self.last_find.clone() else {
+            return false;
+        };
+        self.find_from_cursor(&pattern, !forward)
+    }
+
+    /// [`Self::find`]/[`Self::find_next`]/[`Self::find_prev`]'s shared
+    /// body: selects the next match of `pattern` from the primary
+    /// cursor through [`quadraui_editor::ex::search::find_match`] —
+    /// keymap-neutral, column-level search built for exactly this host —
+    /// then scrolls it into view.
+    fn find_from_cursor(&mut self, pattern: &str, forward: bool) -> bool {
+        let Some(view) = self.session_view() else {
+            return false;
+        };
+        let doc_id = view.document();
+        // The match's own start, not its end (`head`): searching again
+        // from the end would let a backward search immediately re-select
+        // the match it's already on (its start still sits strictly
+        // before its own end), since `find_match` only excludes matches
+        // starting at or after `from` going backward.
+        let from = view.selections().primary().anchor;
+        drop(view);
+        let Some(doc) = self.doc(doc_id) else {
+            return false;
+        };
+        let Some(start) = quadraui_editor::ex::search::find_match(&doc, from, pattern, forward)
+        else {
+            return false;
+        };
+        let Some(end) = match_end(&doc, start, pattern) else {
+            return false;
+        };
+        drop(doc);
+        if let Some(mut view) = self.session_view_mut() {
+            view.set_selections(Selections::single(Selection::new(start, end)));
+        }
+        self.scroll_to_pos(start);
+        true
+    }
+
+    /// Replaces the primary selection with `replacement`, as one undo
+    /// step, independent of the active keymap — pair with [`Self::find`]
+    /// to replace the match it just selected, VS Code's own "Replace"
+    /// button. `false` (a no-op) if the primary selection is a bare
+    /// cursor (nothing to replace) or the document is read-only.
+    pub fn replace(&mut self, replacement: &str) -> bool {
+        if self.refuse_if_read_only() {
+            return false;
+        }
+        let Some(view) = self.session_view() else {
+            return false;
+        };
+        let doc_id = view.document();
+        let range = view.selections().primary().range();
+        drop(view);
+        if range.start == range.end {
+            return false;
+        }
+        let end = insert_end_pos(range.start, replacement);
+        let ok = self
+            .edit_doc(doc_id, |doc| {
+                doc.begin_undo_group();
+                let ok = doc.apply(Edit::delete(range)).is_ok()
+                    && (replacement.is_empty()
+                        || doc.apply(Edit::insert(range.start, replacement)).is_ok());
+                doc.end_undo_group();
+                ok
+            })
+            .unwrap_or(false);
+        if !ok {
+            return false;
+        }
+        self.jump_to(end);
+        self.scroll_to_cursor();
+        true
+    }
+
+    /// Replaces every match of `pattern` in the document with
+    /// `replacement`, as one undo step, independent of the active
+    /// keymap — VS Code's own "Replace All". Returns the number of
+    /// matches replaced (`0` for an empty/invalid `pattern`, no match,
+    /// or a read-only document).
+    pub fn replace_all(&mut self, pattern: &str, replacement: &str) -> usize {
+        if pattern.is_empty() || self.refuse_if_read_only() {
+            return 0;
+        }
+        let Some(doc_id) = self.session_view().map(|v| v.document()) else {
+            return 0;
+        };
+        let Some(doc) = self.doc(doc_id) else {
+            return 0;
+        };
+        let Ok(compiled) = quadraui_editor::ex::search::compile_search(pattern) else {
+            return 0;
+        };
+        // Collected up front, in document order: once the edit loop
+        // below starts deleting/inserting, later ranges would otherwise
+        // shift out from under positions collected mid-loop.
+        let mut matches = Vec::new();
+        for line in 0..doc.line_count() {
+            for (start_byte, end_byte) in
+                quadraui_editor::ex::search::line_matches_compiled(&doc, line, &compiled)
+            {
+                let text = doc.line(line).unwrap_or_default();
+                let text = text.trim_end_matches(['\n', '\r']);
+                matches.push((
+                    Pos::new(line, byte_to_char_col(text, start_byte)),
+                    Pos::new(line, byte_to_char_col(text, end_byte)),
+                ));
+            }
+        }
+        drop(doc);
+        if matches.is_empty() {
+            return 0;
+        }
+        let count = matches.len();
+        self.edit_doc(doc_id, |doc| {
+            doc.begin_undo_group();
+            // Applied back to front so an earlier match's position is
+            // never shifted by a later one's own delete/insert.
+            for (start, end) in matches.iter().rev() {
+                if doc.apply(Edit::delete(Range::new(*start, *end))).is_ok()
+                    && !replacement.is_empty()
+                {
+                    let _ = doc.apply(Edit::insert(*start, replacement));
+                }
+            }
+            doc.end_undo_group();
+        });
+        count
+    }
+
+    /// Inserts `text` at the primary cursor as one undo step, replacing
+    /// the primary selection first if it isn't a bare cursor — the same
+    /// insert-over-the-selection shape [`Self::paste`] gives, but for
+    /// text the host builds itself (a snippet, a generated id) rather
+    /// than the clipboard, independent of the active keymap. `false` (a
+    /// no-op) if `text` is empty or the document is read-only.
+    pub fn insert_at_cursor(&mut self, text: &str) -> bool {
+        self.paste_into_primary(text, false)
+    }
+
+    /// Scrolls just far enough to show `line`/`col` (0-indexed, clamped
+    /// to the document's own end) without moving the cursor or
+    /// selection — a host's own "reveal" action (a search-results list
+    /// or diagnostics panel jumping to a hit it isn't selecting), distinct
+    /// from [`Self::find`], which does move the selection.
+    pub fn reveal(&mut self, line: usize, col: usize) {
+        let line = line.min(self.line_count().saturating_sub(1));
+        let col = col.min(self.line_len(line));
+        self.scroll_to_pos(Pos::new(line, col));
+    }
+
+    /// Runs the command named `id` — the ids
+    /// [`Self::apply_keymap_command`] already recognises (`keymap.toggle`/
+    /// `keymap.set`/`keymap.query`) plus this widget's own keymap-neutral
+    /// actions (`undo`, `redo`, `cut`, `copy`, `paste`, `select_all`,
+    /// `find.next`, `find.prev`) — for a host's command palette or menu
+    /// to bind directly, with no per-command glue of its own. `args` are
+    /// passed straight through to [`Self::apply_keymap_command`] for a
+    /// keymap command; every id handled directly here takes none.
+    /// Returns whether the command changed anything, the same convention
+    /// as the method it dispatches to; `false` for an id this widget
+    /// doesn't recognise under either path.
+    pub fn run_command(&mut self, id: &str, args: &[String]) -> bool {
+        match id {
+            "undo" => self.undo(),
+            "redo" => self.redo(),
+            "cut" => self.cut(),
+            "copy" => self.copy(),
+            "paste" => self.paste(),
+            "select_all" => {
+                self.select_all();
+                true
+            }
+            "find.next" => self.find_next(),
+            "find.prev" => self.find_prev(),
+            _ => self.apply_keymap_command(id, args).is_some(),
+        }
+    }
+
+    /// Routes one [`UiEvent`] for a host with no [`super::View`]/`FrameTree`
+    /// of its own — an [`super::AppLogic`] host that paints
+    /// [`Self::descriptor`] through [`crate::backend::Backend::draw_primitive`]
+    /// directly instead of putting [`Self::node`] in a `Node` tree.
+    /// `rect` is the rect the editor was last painted at, in cell
+    /// rows/columns — the unit [`Self::descriptor`] itself takes, and
+    /// `1.0`/`1.0` cell metrics, the same TUI already paints at. See
+    /// [`Self::handle_ui_event_at`] for a pixel backend (GTK/macOS/Win),
+    /// whose paint rect is in pixels instead. `focused` is whatever the
+    /// host's own focus tracking says about this widget right now — both
+    /// are what [`Self::node`]'s `on_leaf` closure derives from the
+    /// runtime for a `View` host instead, the translation this method
+    /// makes public for one with no `FrameTree` to derive it from.
+    /// Returns the same [`Effect`]s [`Self::update`] does.
+    pub fn handle_ui_event(&mut self, event: &UiEvent, rect: Rect, focused: bool) -> Vec<Effect> {
+        self.handle_ui_event_at(event, rect, focused, 1.0, 1.0)
+    }
+
+    /// [`Self::handle_ui_event`], for a pixel backend: converts `rect`
+    /// from pixels into rows/columns with `cell_width`/`line_height`
+    /// first — the same conversion [`Self::descriptor_at`] applies to
+    /// build the descriptor `rect` was painted from (pass
+    /// [`crate::backend::Backend::measure`]'s own metrics).
+    pub fn handle_ui_event_at(
+        &mut self,
+        event: &UiEvent,
+        rect: Rect,
+        focused: bool,
+        cell_width: f32,
+        line_height: f32,
+    ) -> Vec<Effect> {
+        let Some(kind) = input_for(self.id(), focused, event) else {
+            return Vec::new();
+        };
+        let rows = (rect.height / line_height.max(1.0)).floor().max(0.0) as usize;
+        let cols = (rect.width / cell_width.max(1.0)).floor().max(0.0) as usize;
+        self.update(EditorInput {
+            kind,
+            viewport: Some((rows, cols)),
+        })
+    }
+
     /// Sets the view's known viewport size directly — for a host that
     /// drives [`EditorInput`]s with no viewport of their own (e.g. a
     /// binding wrapping this widget outside [`EditorWidget::node`]'s own
@@ -2568,14 +2833,25 @@ impl EditorWidget {
 
     /// Scrolls just far enough to show the primary cursor.
     fn scroll_to_cursor(&mut self) {
+        let Some(head) = self.session_view().map(|v| v.selections().primary().head) else {
+            return;
+        };
+        self.scroll_to_pos(head);
+    }
+
+    /// Scrolls just far enough to show `pos`, without moving the cursor
+    /// or selection — [`Self::scroll_to_cursor`]'s own body, generalised
+    /// for [`Self::reveal`] to call against a position that isn't
+    /// necessarily where the primary cursor sits.
+    fn scroll_to_pos(&mut self, pos: Pos) {
         // `scroll_top` is an index into the wrap/fold row plan, not a
-        // buffer line, so the head has to be resolved through the same
-        // plan `descriptor`/`View::hit_test` use before comparing it
-        // against `scroll_top` — otherwise a wrapped line above the
-        // cursor pushes its visual row past the buffer-line count
-        // `ensure_visible` expects and the view stops following it.
-        // The shared `view`/`doc` borrows this needs are scoped to end
-        // before `session_view_mut` takes the session exclusively below.
+        // buffer line, so `pos` has to be resolved through the same plan
+        // `descriptor`/`View::hit_test` use before comparing it against
+        // `scroll_top` — otherwise a wrapped line above it pushes its
+        // visual row past the buffer-line count `ensure_visible` expects
+        // and the view stops following it. The shared `view`/`doc`
+        // borrows this needs are scoped to end before `session_view_mut`
+        // takes the session exclusively below.
         let (top, left) = {
             let Some(view) = self.session_view() else {
                 return;
@@ -2583,21 +2859,19 @@ impl EditorWidget {
             let Some(doc) = self.doc(view.document()) else {
                 return;
             };
-            let head = view.selections().primary().head;
             let (rows, cols) = view.viewport_size();
-            let head_row = view.row_index_for_pos(&doc, head);
+            let pos_row = view.row_index_for_pos(&doc, pos);
             let wrap = view.wrap();
             let scroll_top = view.scroll_top();
             let scroll_left = view.scroll_left();
-            let head_col = head.col;
 
-            let top = ensure_visible(scroll_top, rows, head_row);
+            let top = ensure_visible(scroll_top, rows, pos_row);
             // A wrapped row already fits the viewport's width, so there
             // is nothing to scroll horizontally while wrap is on.
             let left = if wrap {
                 0
             } else {
-                ensure_visible(scroll_left, cols, head_col)
+                ensure_visible(scroll_left, cols, pos.col)
             };
             (top, left)
         };
@@ -3265,6 +3539,39 @@ fn insert_end_pos(pos: Pos, text: &str) -> Pos {
         Some((_, after)) => Pos::new(pos.line + text.matches('\n').count(), after.chars().count()),
         None => Pos::new(pos.line, pos.col + text.chars().count()),
     }
+}
+
+/// The end of the match [`quadraui_editor::ex::search::find_match`] found
+/// starting at `start` — that function reports only a match's start, so
+/// [`EditorWidget::find_from_cursor`] re-resolves the same pattern's spans
+/// on `start`'s own line through
+/// [`quadraui_editor::ex::search::line_matches`] to find the one
+/// beginning there, converting its end byte offset back to a char column.
+/// `None` if `start`'s line has no such span — a `pattern` that changed
+/// (or stopped matching) between the two calls.
+fn match_end(doc: &Document, start: Pos, pattern: &str) -> Option<Pos> {
+    let text = doc.line(start.line)?;
+    let text = text.trim_end_matches(['\n', '\r']);
+    let start_byte = char_to_byte_col(text, start.col);
+    let (_, end_byte) = quadraui_editor::ex::search::line_matches(doc, start.line, pattern)
+        .into_iter()
+        .find(|&(s, _)| s == start_byte)?;
+    Some(Pos::new(start.line, byte_to_char_col(text, end_byte)))
+}
+
+/// A byte offset into `text`, as a char column — the inverse of
+/// [`char_to_byte_col`].
+fn byte_to_char_col(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())].chars().count()
+}
+
+/// A char column into `text`, as a byte offset — the inverse of
+/// [`byte_to_char_col`].
+fn char_to_byte_col(text: &str, col: usize) -> usize {
+    text.char_indices()
+        .nth(col)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len())
 }
 
 fn char_class(c: char) -> CharClass {
@@ -5324,6 +5631,186 @@ mod tests {
         );
         assert!(ed.undo(), "the delete and insert undo together");
         assert_eq!(ed.text(), " two");
+    }
+
+    #[test]
+    fn find_selects_the_next_match_and_find_next_repeats_it() {
+        let mut ed = EditorWidget::vim("e", "one two one two");
+        assert!(ed.find("two", true));
+        assert_eq!(ed.selected_text().map(|(t, _)| t), Some("two".to_string()));
+        assert_eq!(
+            ed.selections().map(|s| s.primary().range().start),
+            Some(Pos::new(0, 4))
+        );
+
+        // From the match it just selected, `find_next` lands on the
+        // second "two" rather than re-matching the same one.
+        assert!(ed.find_next());
+        assert_eq!(
+            ed.selections().map(|s| s.primary().range().start),
+            Some(Pos::new(0, 12))
+        );
+
+        // Wrapping forward from there lands back on the first match.
+        assert!(ed.find_next());
+        assert_eq!(
+            ed.selections().map(|s| s.primary().range().start),
+            Some(Pos::new(0, 4))
+        );
+    }
+
+    #[test]
+    fn find_prev_repeats_the_last_find_backward_without_changing_its_direction() {
+        let mut ed = EditorWidget::vim("e", "one two one two");
+        assert!(ed.find("two", true));
+        assert_eq!(
+            ed.selections().map(|s| s.primary().range().start),
+            Some(Pos::new(0, 4))
+        );
+
+        assert!(ed.find_prev());
+        assert_eq!(
+            ed.selections().map(|s| s.primary().range().start),
+            Some(Pos::new(0, 12))
+        );
+
+        // `find_next` still repeats forward — `find_prev` only reversed
+        // this one lookup, not the remembered direction.
+        assert!(ed.find_next());
+        assert_eq!(
+            ed.selections().map(|s| s.primary().range().start),
+            Some(Pos::new(0, 4))
+        );
+    }
+
+    #[test]
+    fn find_reports_false_and_leaves_the_selection_for_no_match() {
+        let mut ed = EditorWidget::vim("e", "one two");
+        let before = ed.selections().map(|s| *s.primary());
+        assert!(!ed.find("xyz", true));
+        assert_eq!(ed.selections().map(|s| *s.primary()), before);
+    }
+
+    #[test]
+    fn find_works_independent_of_the_active_keymap() {
+        // `VsCodeKeymap` has no native `/`/`?` search grammar
+        // (`Keymap::host_may_open_prompt`'s default), so this only
+        // passes if `find` drives the document directly rather than
+        // through the keymap's own prompt submission.
+        let mut ed = EditorWidget::vscode("e", "one two one two");
+        assert!(ed.find("two", true));
+        assert_eq!(ed.selected_text().map(|(t, _)| t), Some("two".to_string()));
+    }
+
+    #[test]
+    fn replace_swaps_the_primary_selection_as_one_undo_step() {
+        let mut ed = EditorWidget::vim("e", "one two");
+        assert!(ed.find("two", true));
+        assert!(ed.replace("three"));
+        assert_eq!(ed.text(), "one three");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "one two");
+    }
+
+    #[test]
+    fn replace_is_a_no_op_with_a_bare_cursor() {
+        let mut ed = EditorWidget::vim("e", "one two");
+        assert!(!ed.replace("x"), "a bare cursor has nothing to replace");
+        assert_eq!(ed.text(), "one two");
+    }
+
+    #[test]
+    fn replace_all_rewrites_every_match_as_one_undo_step() {
+        let mut ed = EditorWidget::vim("e", "a cat sat on a mat");
+        let count = ed.replace_all("at", "og");
+        assert_eq!(count, 3);
+        assert_eq!(ed.text(), "a cog sog on a mog");
+        assert!(ed.undo(), "every replacement undoes in one step");
+        assert_eq!(ed.text(), "a cat sat on a mat");
+    }
+
+    #[test]
+    fn replace_all_reports_zero_for_no_match() {
+        let mut ed = EditorWidget::vim("e", "one two");
+        assert_eq!(ed.replace_all("xyz", "q"), 0);
+        assert_eq!(ed.text(), "one two");
+    }
+
+    #[test]
+    fn insert_at_cursor_inserts_as_one_undo_step_independent_of_the_keymap() {
+        let mut ed = EditorWidget::vim("e", "one two");
+        assert!(ed.insert_at_cursor("zero "));
+        assert_eq!(ed.text(), "zero one two");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "one two");
+    }
+
+    #[test]
+    fn reveal_scrolls_to_a_position_without_moving_the_selection() {
+        let mut ed = EditorWidget::vim("e", &"line\n".repeat(50));
+        ed.set_viewport_size(5, 20);
+        let before = ed.selections().map(|s| *s.primary());
+        ed.reveal(40, 0);
+        assert_eq!(
+            ed.selections().map(|s| *s.primary()),
+            before,
+            "reveal must not move the cursor/selection"
+        );
+        let top = ed.session_view().map(|v| v.scroll_top()).unwrap_or(0);
+        assert!(top > 0, "reveal should have scrolled line 40 into view");
+    }
+
+    #[test]
+    fn run_command_dispatches_every_neutral_action_and_falls_back_to_the_keymap() {
+        let mut ed = EditorWidget::vim("e", "one two one");
+        assert!(ed.find("two", true));
+        assert!(ed.run_command("find.next", &[]));
+        assert_eq!(
+            ed.selections().map(|s| s.primary().range().start),
+            Some(Pos::new(0, 4))
+        );
+
+        assert!(ed.run_command("select_all", &[]));
+        assert_eq!(
+            ed.selected_text().map(|(t, _)| t),
+            Some("one two one".into())
+        );
+        assert!(
+            !ed.run_command("undo", &[]),
+            "select_all made no edit to undo"
+        );
+
+        assert_eq!(ed.keymap_name(), "vim");
+        assert!(
+            ed.run_command("keymap.toggle", &[]),
+            "an unrecognised neutral id falls back to apply_keymap_command"
+        );
+        assert_eq!(ed.keymap_name(), "vscode");
+
+        assert!(!ed.run_command("not.a.real.command", &[]));
+    }
+
+    #[test]
+    fn handle_ui_event_routes_a_key_the_same_as_update() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        for c in "i".chars() {
+            ed.update(key(c));
+        }
+        let rect = Rect::new(0.0, 0.0, 40.0, 10.0);
+        ed.handle_ui_event(&UiEvent::CharTyped('x'), rect, true);
+        assert_eq!(ed.text(), "xhello");
+    }
+
+    #[test]
+    fn handle_ui_event_ignores_an_unfocused_key() {
+        let mut ed = EditorWidget::vim("e", "hello");
+        let rect = Rect::new(0.0, 0.0, 40.0, 10.0);
+        ed.handle_ui_event(&UiEvent::CharTyped('x'), rect, false);
+        assert_eq!(
+            ed.text(),
+            "hello",
+            "an unfocused key must not reach the editor"
+        );
     }
 
     #[test]
