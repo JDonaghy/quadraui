@@ -350,7 +350,7 @@ impl MappingTable {
 /// held (`<C-S-z>` redo needs to stay distinct from `<C-z>` undo) or on a
 /// non-printable [`Key::Named`] ([`NamedKey::Tab`] + shift is a chord a
 /// backend reports as its own `BackTab` key, not folded into a glyph).
-fn shift_bit_matters(key: &Key, mods: &Modifiers) -> bool {
+pub(crate) fn shift_bit_matters(key: &Key, mods: &Modifiers) -> bool {
     !(matches!(key, Key::Char(_)) && !(mods.ctrl || mods.alt || mods.cmd))
 }
 
