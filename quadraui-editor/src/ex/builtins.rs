@@ -1,6 +1,7 @@
 //! The built-in verbs beyond `:s` (which lives in [`super::substitute`]):
 //! `:g`/`:v`, `:noh`, `:set`, `:d`, `:m`, `:t`/`:co`, `:norm`, `:j`/`:join`,
-//! `:>`/`:<`, `:sort`, `:y`/`:pu`, and `:earlier`/`:later`.
+//! `:>`/`:<`, `:sort`, `:y`/`:pu`, `:earlier`/`:later`, and `:ma[rk]`
+//! (`:k`'s own dispatch pre-check in [`super::command`] shares [`set_mark`]).
 
 use std::cmp::Ordering;
 
@@ -548,6 +549,57 @@ pub fn put(
     insert_lines_after(doc, dest, text)?;
     state.current_line =
         last_line_of_block(dest, span).min(doc.line_count().saturating_sub(1) as i64) as usize;
+    Ok(Vec::new())
+}
+
+/// `:[range]ma[rk] {a-zA-Z}` — sets mark `{a-zA-Z}` on `range`'s last line
+/// (default: the current line), through [`set_mark`]. `args` is the single
+/// mark name, with optional leading/trailing whitespace and nothing else
+/// (`:h :mark`'s own grammar has no other argument).
+pub fn mark(
+    range: &LineRange,
+    args: &str,
+    state: &mut ExState,
+    doc: &mut Document,
+) -> Result<Vec<Effect>, String> {
+    let args = args.trim();
+    let mut chars = args.chars();
+    let name = chars
+        .next()
+        .ok_or_else(|| "E471: Argument required".to_string())?;
+    if !name.is_ascii_alphabetic() {
+        return Err("E191: Argument must be a letter or forward/backward quote".to_string());
+    }
+    if !chars.as_str().trim().is_empty() {
+        return Err(format!("E488: Trailing characters: {}", chars.as_str()));
+    }
+    set_mark(range, name, state, doc)
+}
+
+/// Sets mark `name` on `range`'s last line (default: the current line),
+/// column 0 — shared by [`mark`] (`:ma[rk] {x}`) and
+/// [`super::command::dispatch`]'s own pre-check for `:k{x}`, which packs
+/// the mark name directly against the command letter instead of taking it
+/// as a separate argument.
+///
+/// Replaces any mark this document already holds under `name`, the same
+/// way Normal mode's own `m{a-zA-Z}` replaces its own — the old
+/// [`crate::document::MarkSet`] entry is removed outright rather than left
+/// to dangle under a [`crate::document::MarkId`] [`ExState::named_marks`]
+/// no longer points at.
+pub(super) fn set_mark(
+    range: &LineRange,
+    name: char,
+    state: &mut ExState,
+    doc: &mut Document,
+) -> Result<Vec<Effect>, String> {
+    let (_, line) =
+        range::resolve_range(range, (state.current_line, state.current_line), state, doc)?;
+    if let Some(old) = state.named_marks.remove(&name) {
+        doc.remove_mark(old);
+    }
+    let id = doc.insert_mark(Range::at(Pos::new(line, 0)), None);
+    state.named_marks.insert(name, id);
     Ok(Vec::new())
 }
 

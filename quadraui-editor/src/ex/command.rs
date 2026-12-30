@@ -74,6 +74,9 @@ pub(super) fn execute_inner(
     if let Some(result) = try_shift(rest, &range, doc, state) {
         return result;
     }
+    if let Some(result) = try_mark_k(rest, &range, doc, state) {
+        return result;
+    }
     let (name, bang, args) = split_command(rest);
     dispatch(name, bang, args, &range, doc, state, registers)
 }
@@ -111,6 +114,36 @@ fn try_shift(
 #[cfg(test)]
 pub(super) fn is_shift_prefix(rest: &str) -> bool {
     matches!(rest.chars().next(), Some('>') | Some('<'))
+}
+
+/// `:k{a-zA-Z}` — `:mark`'s other spelling (`:h :k`), with the mark name
+/// packed directly against the command letter rather than separated by
+/// whitespace, so it can't go through [`split_command`]'s
+/// leading-ASCII-letters name extraction the way every other built-in
+/// does — that would swallow the mark name into the command name itself
+/// (`"kx"` is a two-letter run, not `"k"` plus an argument). Checked here,
+/// before that extraction runs; `None` when `rest` doesn't start with `k`
+/// followed by exactly one more ASCII letter and nothing else, so the
+/// caller falls through to the ordinary name-based dispatch (a bare `:k`,
+/// `:keepalt`, …).
+fn try_mark_k(
+    rest: &str,
+    range: &LineRange,
+    doc: &mut Document,
+    state: &mut ExState,
+) -> Option<Result<Vec<Effect>, String>> {
+    let mut chars = rest.chars();
+    if chars.next()? != 'k' {
+        return None;
+    }
+    let name = chars.next().filter(|c| c.is_ascii_alphabetic())?;
+    if !chars.as_str().is_empty() {
+        return None;
+    }
+    if !state.builtins.contains(BuiltinSet::MARK) {
+        return Some(Ok(passthrough("k", false, &name.to_string())));
+    }
+    Some(builtins::set_mark(range, name, state, doc))
 }
 
 /// A bare range with no command (`:5`, `:.+3`, `:'<,'>`) moves the cursor
@@ -210,6 +243,9 @@ pub(super) enum Verb {
     Yank,
     /// `:pu`/`:put`.
     Put,
+    /// `:ma[rk]` (`:k{x}` is a separate [`try_mark_k`] dispatch, since its
+    /// mark name packs directly against the command letter).
+    Mark,
 }
 
 impl Verb {
@@ -230,6 +266,7 @@ impl Verb {
             Verb::Sort => BuiltinSet::SORT,
             Verb::Yank => BuiltinSet::YANK,
             Verb::Put => BuiltinSet::PUT,
+            Verb::Mark => BuiltinSet::MARK,
         }
     }
 }
@@ -273,6 +310,8 @@ pub(super) fn classify(name: &str) -> Option<Verb> {
         Some(Verb::Yank)
     } else if matches_abbrev(name, "put", 2) {
         Some(Verb::Put)
+    } else if matches_abbrev(name, "mark", 2) {
+        Some(Verb::Mark)
     } else {
         None
     }
@@ -317,6 +356,7 @@ pub(super) fn dispatch(
         Some(Verb::Sort) => builtins::sort(range, args, bang, state, doc),
         Some(Verb::Yank) => builtins::yank(range, args, state, doc, registers),
         Some(Verb::Put) => builtins::put(range, args, bang, state, doc, registers),
+        Some(Verb::Mark) => builtins::mark(range, args, state, doc),
         None => Ok(passthrough(name, bang, args)),
     }
 }

@@ -21,9 +21,13 @@
 //! three read and write — [`ExState::mappings`]), `:j`/`:join` (replayed
 //! through a throwaway [`quadraui_vim::VimEngine`]'s own `J`/`gJ`), `:>`/
 //! `:<` (shift by `'shiftwidth'`, through
-//! [`quadraui_vim::shift_lines_buffer`]), `:sort`, and `:y`/`:pu`/`:d`'s
+//! [`quadraui_vim::shift_lines_buffer`]), `:sort`, `:y`/`:pu`/`:d`'s
 //! `{register}` argument (see [`ExState::registers`] and
-//! [`execute_line_with_registers`]). An app
+//! [`execute_line_with_registers`]), and `:k{x}`/`:ma[rk] {x}` (a named
+//! mark on the addressed line, stored as a zero-width
+//! [`crate::document::MarkSet`] mark — see [`ExState::named_marks`] —
+//! which a later `'x` address resolves back through [`range::LineRef::Mark`]).
+//! An app
 //! that wants fewer of them — a small SQL box accepting only `:w`/`:q`,
 //! say — shrinks [`ExState::builtins`] down from its default
 //! [`BuiltinSet::ALL`]; anything turned off falls through to
@@ -64,8 +68,11 @@ pub use domain::{
 pub use range::{Address, LineRange, LineRef};
 pub use search::{compile_search, find_match, line_matches, line_matches_compiled, CompiledSearch};
 
+use std::collections::HashMap;
+
 use quadraui_vim::HostContext;
 
+use crate::document::MarkId;
 use crate::keymap::mapping::MappingTable;
 use crate::registers::Registers;
 
@@ -78,7 +85,7 @@ use crate::registers::Registers;
 /// A bitset over a handful of flags rather than a `bitflags`-crate type:
 /// this is the only place in the crate that needs one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BuiltinSet(u16);
+pub struct BuiltinSet(u32);
 
 impl BuiltinSet {
     /// `:s`/`:substitute`.
@@ -116,6 +123,8 @@ impl BuiltinSet {
     pub const YANK: BuiltinSet = BuiltinSet(1 << 14);
     /// `:pu`/`:put`.
     pub const PUT: BuiltinSet = BuiltinSet(1 << 15);
+    /// `:k`/`:ma[rk]`.
+    pub const MARK: BuiltinSet = BuiltinSet(1 << 16);
 
     /// Every built-in this crate implements — [`ExState`]'s default.
     pub const ALL: BuiltinSet = BuiltinSet(
@@ -134,7 +143,8 @@ impl BuiltinSet {
             | Self::SHIFT.0
             | Self::SORT.0
             | Self::YANK.0
-            | Self::PUT.0,
+            | Self::PUT.0
+            | Self::MARK.0,
     );
     /// No built-ins at all — every ex command line surfaces to the host
     /// unexecuted (a bare range still just jumps nowhere and reports
@@ -207,6 +217,18 @@ pub struct ExState {
     /// to [`execute_line_with_registers`] instead, which leaves this one
     /// untouched.
     pub registers: Registers,
+    /// `:k{x}`/`:ma[rk] {x}`'s own marks, by name — each a zero-width
+    /// [`crate::document::MarkSet`] mark on the [`crate::Document`] the
+    /// call that set it targeted, so it shifts and survives undo exactly
+    /// as any other mark does. Only a document the host keeps paired with
+    /// this `ExState` (one [`crate::View`], typically) ever sees a name
+    /// resolve: swapping in a different document leaves a stale id here,
+    /// which simply fails to resolve rather than naming the wrong
+    /// document's line — the same one-document-at-a-time limitation
+    /// [`Self::visual_range`] already has. A host wiring Normal mode's own
+    /// `m`/`` ` ``/`'` through `quadraui-vim`'s `VimEngine` keeps that
+    /// engine's marks separately; the two are not the same store.
+    pub named_marks: HashMap<char, MarkId>,
 }
 
 impl ExState {
@@ -633,6 +655,113 @@ mod tests {
         execute_line("1y q", &mut doc, &mut state);
         execute_line("2norm \"qp", &mut doc, &mut state);
         assert_eq!(doc.text(), "a\nb\na");
+    }
+
+    #[test]
+    fn mark_sets_a_named_mark_a_later_range_address_reads_back() {
+        let mut doc = Document::from_text("a\nb\nc\nd", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("2mark x", &mut doc, &mut state);
+        let effects = execute_line("'x", &mut doc, &mut state);
+        assert_eq!(
+            effects,
+            vec![Effect::Jump {
+                file: None,
+                pos: quadraui_text::Pos::new(1, 0)
+            }]
+        );
+        assert_eq!(state.current_line, 1);
+    }
+
+    #[test]
+    fn k_sets_the_same_mark_as_mark_without_a_separating_space() {
+        let mut doc = Document::from_text("a\nb\nc", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("3kx", &mut doc, &mut state);
+        let effects = execute_line("'x", &mut doc, &mut state);
+        assert_eq!(
+            effects,
+            vec![Effect::Jump {
+                file: None,
+                pos: quadraui_text::Pos::new(2, 0)
+            }]
+        );
+    }
+
+    #[test]
+    fn re_setting_a_mark_replaces_it_rather_than_leaving_a_stale_entry() {
+        let mut doc = Document::from_text("a\nb\nc\nd", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("1mark x", &mut doc, &mut state);
+        execute_line("3mark x", &mut doc, &mut state);
+        assert_eq!(state.named_marks.len(), 1);
+        let effects = execute_line("'x", &mut doc, &mut state);
+        assert_eq!(
+            effects,
+            vec![Effect::Jump {
+                file: None,
+                pos: quadraui_text::Pos::new(2, 0)
+            }]
+        );
+    }
+
+    #[test]
+    fn a_mark_shifts_with_an_edit_above_it() {
+        let mut doc = Document::from_text("a\nb\nc", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("3mark x", &mut doc, &mut state);
+        execute_line("0put _", &mut doc, &mut state);
+        let effects = execute_line("'x", &mut doc, &mut state);
+        assert_eq!(
+            effects,
+            vec![Effect::Jump {
+                file: None,
+                pos: quadraui_text::Pos::new(3, 0)
+            }]
+        );
+    }
+
+    #[test]
+    fn an_unset_mark_is_an_error_message() {
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut state = ExState::new();
+        let effects = execute_line("'q", &mut doc, &mut state);
+        assert_eq!(
+            effects,
+            vec![Effect::Message("E20: Mark not set: 'q".to_string())]
+        );
+    }
+
+    #[test]
+    fn mark_with_no_name_is_an_error_message() {
+        let mut doc = Document::from_text("a", UndoKind::Linear);
+        let mut state = ExState::new();
+        let effects = execute_line("mark", &mut doc, &mut state);
+        assert_eq!(
+            effects,
+            vec![Effect::Message("E471: Argument required".to_string())]
+        );
+    }
+
+    #[test]
+    fn disabling_mark_falls_through_to_the_host_for_both_spellings() {
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut state = ExState {
+            builtins: BuiltinSet::ALL.without(BuiltinSet::MARK),
+            ..ExState::new()
+        };
+        assert_eq!(
+            execute_line("mark x", &mut doc, &mut state),
+            vec![Effect::HostCommand(
+                "mark".to_string(),
+                vec!["x".to_string()]
+            )]
+        );
+        assert_eq!(
+            execute_line("kx", &mut doc, &mut state),
+            vec![Effect::HostCommand("k".to_string(), vec!["x".to_string()])]
+        );
+        assert!(state.named_marks.is_empty());
     }
 
     #[test]
