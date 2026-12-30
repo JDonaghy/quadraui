@@ -849,7 +849,9 @@ impl Editor {
     /// [`execute_line_with_registers`] returns, [`Keymap::apply_set_options`] copies
     /// whatever a `:set` token changed onto `view`'s own keymap — so
     /// `:set sw=2` changes what the very next `>>` does, not just the
-    /// copy [`Self::ex_state`] itself keeps. Everything else (`:w`/`:wq`/
+    /// copy [`Self::ex_state`] itself keeps — and
+    /// [`Keymap::sync_last_ex_command`] pushes `line` itself in, for a
+    /// later `@:` to replay. Everything else (`:w`/`:wq`/
     /// a plugin command's own [`Effect::HostCommand`]) comes back
     /// unhandled for the caller to interpret directly — distinct from
     /// [`Self::apply_effects`]'s own `HostCommand` handling (which calls
@@ -884,6 +886,8 @@ impl Editor {
         self.ex_state = ex_state;
         if let Some(v) = self.views.get_mut(&view) {
             v.keymap.apply_set_options(&self.ex_state.ctx);
+            v.keymap
+                .sync_last_ex_command(self.ex_state.last_command_line.as_deref());
         }
         self.apply_ex_effects(host, view, effects)
     }

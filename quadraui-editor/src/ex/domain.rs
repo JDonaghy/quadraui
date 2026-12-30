@@ -247,7 +247,9 @@ fn execute_inner<D: ExDomain>(
             | Verb::Sort
             | Verb::Yank
             | Verb::Put
-            | Verb::Mark,
+            | Verb::Mark
+            | Verb::Undo
+            | Verb::Redo,
         )
         | None => {
             let resolved = match range {

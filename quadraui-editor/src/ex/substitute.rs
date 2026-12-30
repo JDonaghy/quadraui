@@ -24,7 +24,35 @@ pub fn substitute(
 ) -> Result<Vec<Effect>, String> {
     let _ = bang;
     let plan = SubstitutePlan::parse(args, state)?;
+    apply_plan(range, &plan, state, doc)
+}
 
+/// `:&[&]` (`:h :&`) — repeats the last `:s` call's own pattern and
+/// replacement with a new `[flags] [count]`, never a pattern of its own
+/// (real vim's `:&` takes none). `keep_flags` is `:&&`'s own difference
+/// from a bare `:&`: it merges in the previous call's own flags first,
+/// the same way the `&` flag letter inside `:s` itself does — see
+/// [`SubstitutePlan::repeat`].
+pub(super) fn repeat_last(
+    range: &LineRange,
+    args: &str,
+    keep_flags: bool,
+    state: &mut ExState,
+    doc: &mut Document,
+) -> Result<Vec<Effect>, String> {
+    let plan = SubstitutePlan::repeat(args, keep_flags, state)?;
+    apply_plan(range, &plan, state, doc)
+}
+
+/// [`substitute`]/[`repeat_last`]'s shared body, once a [`SubstitutePlan`]
+/// is in hand: resolves `range`, applies `plan` line by line, and leaves
+/// the cursor where vim does.
+fn apply_plan(
+    range: &LineRange,
+    plan: &SubstitutePlan,
+    state: &mut ExState,
+    doc: &mut Document,
+) -> Result<Vec<Effect>, String> {
     let (start, end) =
         range::resolve_range(range, (state.current_line, state.current_line), state, doc)?;
     let (start, end) = match plan.count {
@@ -142,7 +170,49 @@ impl SubstitutePlan {
             (pattern, replacement, flags_and_count)
         };
 
-        let (letters, count) = parse_flags_and_count(&flags_and_count, state)?;
+        Self::build(pattern, replacement, &flags_and_count, state)
+    }
+
+    /// `:&[&]` (`:h :&`): the bare-repeat branch [`Self::parse`] takes
+    /// when `args` starts with an alphanumeric (or is empty) is this
+    /// exact same shape, but `:&`'s own grammar never has a pattern of
+    /// its own to make that conditional on — it always reuses
+    /// [`ExState::last_substitution`], even for the one case `args` can
+    /// still start with something else (a bare `[count]` with no flag
+    /// letters in front of it). `keep_flags` is `:&&`'s own difference
+    /// from a bare `:&`: it merges in the previous call's own flags
+    /// first, the same way the `&` flag letter inside `:s` itself does —
+    /// [`ampersand_args`] does that merge safely around a leading
+    /// `[count]` with no flags of its own.
+    pub(super) fn repeat(
+        args: &str,
+        keep_flags: bool,
+        state: &mut ExState,
+    ) -> Result<Self, String> {
+        let (pattern, replacement, _) = state
+            .last_substitution
+            .clone()
+            .ok_or_else(|| "E33: No previous substitute regular expression".to_string())?;
+        let merged = if keep_flags {
+            ampersand_args(args)
+        } else {
+            args.trim_start().to_string()
+        };
+        Self::build(pattern, replacement, &merged, state)
+    }
+
+    /// The common tail [`Self::parse`]'s two branches and [`Self::repeat`]
+    /// all finish with, once a pattern and replacement are in hand: flag/
+    /// count parsing, validation, recording this call onto
+    /// [`ExState::last_pattern`]/[`ExState::last_substitution`], and
+    /// compiling the pattern.
+    fn build(
+        pattern: String,
+        replacement: String,
+        flags_and_count: &str,
+        state: &mut ExState,
+    ) -> Result<Self, String> {
+        let (letters, count) = parse_flags_and_count(flags_and_count, state)?;
         validate_flags(&letters)?;
 
         // Captured before it's overwritten below — `~` in this call's own
@@ -260,6 +330,26 @@ fn parse_flags_and_count(raw: &str, state: &ExState) -> Result<(String, Option<u
         letters = merged.into_iter().collect();
     }
     Ok((letters, count))
+}
+
+/// [`SubstitutePlan::repeat`]'s own argument rewrite for `:&&`: forces
+/// the `&` flag letter (`:h :&`'s "keep flags") into `args`'s own leading
+/// run of flag letters, so [`parse_flags_and_count`]'s existing
+/// `&`-merge branch does the actual work — inserted as a run of just `&`
+/// when `args` has no flag letters of its own (a bare `:&&`, or one with
+/// only a trailing `[count]`), so a count stays its own separate token
+/// rather than being swallowed into the inserted `&` (`"&2"` would parse
+/// as the single, invalid flag letter `2` glued onto `&`, not `&` plus a
+/// `[count]` of `2`).
+fn ampersand_args(args: &str) -> String {
+    let trimmed = args.trim_start();
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    let is_count = !first.is_empty() && first.chars().all(|c| c.is_ascii_digit());
+    if first.is_empty() || is_count {
+        format!("& {trimmed}")
+    } else {
+        format!("&{trimmed}")
+    }
 }
 
 /// Rejects any `:s` flag letter this crate doesn't give a real meaning to
@@ -689,5 +779,51 @@ mod tests {
         substitute(&range, r"/,/\r/", false, &mut st, &mut doc).unwrap();
         assert_eq!(doc.text(), "a\na\nb\nb");
         assert_eq!(st.current_line, 3);
+    }
+
+    #[test]
+    fn repeat_without_keep_flags_drops_the_previous_calls_own_flags() {
+        let mut doc = Document::from_text("a a\na a", UndoKind::Linear);
+        let mut st = state();
+        substitute(&LineRange::Default, "/a/b/g", false, &mut st, &mut doc).unwrap();
+        st.current_line = 1;
+        let plan = SubstitutePlan::repeat("", false, &mut st).unwrap();
+        apply_plan(&LineRange::Default, &plan, &mut st, &mut doc).unwrap();
+        // No `g` carried over, so only the first `a` on line 1 changes.
+        assert_eq!(doc.text(), "b b\nb a");
+    }
+
+    #[test]
+    fn repeat_with_keep_flags_merges_in_the_previous_calls_own_flags() {
+        let mut doc = Document::from_text("a a\na a", UndoKind::Linear);
+        let mut st = state();
+        substitute(&LineRange::Default, "/a/b/g", false, &mut st, &mut doc).unwrap();
+        st.current_line = 1;
+        let plan = SubstitutePlan::repeat("", true, &mut st).unwrap();
+        apply_plan(&LineRange::Default, &plan, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "b b\nb b");
+    }
+
+    #[test]
+    fn repeat_with_keep_flags_and_a_trailing_count_keeps_the_count_its_own_token() {
+        let mut doc = Document::from_text("a\na\na\na", UndoKind::Linear);
+        let mut st = state();
+        substitute(&LineRange::Default, "/a/b/", false, &mut st, &mut doc).unwrap();
+        let plan = SubstitutePlan::repeat(" 2", true, &mut st).unwrap();
+        apply_plan(&LineRange::Default, &plan, &mut st, &mut doc).unwrap();
+        // `[count]` restarts the range at the cursor's line (still line 0,
+        // where the first `:s` landed it) and runs 2 lines from there —
+        // line 0 was already changed, so only line 1 matches again.
+        assert_eq!(doc.text(), "b\nb\na\na");
+        assert_eq!(st.current_line, 1);
+    }
+
+    #[test]
+    fn repeat_with_no_previous_substitute_is_an_error() {
+        let mut st = state();
+        match SubstitutePlan::repeat("", true, &mut st) {
+            Err(message) => assert!(message.contains("E33")),
+            Ok(_) => panic!("expected E33 with no previous substitute"),
+        }
     }
 }
