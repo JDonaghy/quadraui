@@ -49,6 +49,15 @@ fragment step for this package (that mechanism, and
 
 ### Fixed
 
+- The test harness's `Widget.rows`/`rowTexts`/`row()` now work on a
+  `tree_table_controller` (`TreeTable`'s hierarchical form): they flatten its
+  `nodes` into the expanded node's visible children, the same shape every
+  other row-bearing widget already gives, instead of throwing "has no
+  rows". `selectedRow` also resolves a `tree_table_controller`'s
+  `selected_id` directly, and subtracts a windowed table/list's
+  `items_window.start` from `selected_idx`/the engine's tracked selection
+  before indexing into the loaded slice, instead of reading past it
+  (#3702).
 - The shell config's `title` is no longer silently inert on the TUI
   backend: with `has_title_bar: true` and no `titleBarView`, the title
   bar band now shows `title` by default instead of staying blank. A

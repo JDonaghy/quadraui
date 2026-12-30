@@ -27,6 +27,7 @@ const {
   Toolbar,
   ToolbarStrip,
   Tree,
+  TreeTable,
   keyName,
 } = require("@quadraui/node/app");
 const { Harness, WidgetNotFoundError, harness } = require("@quadraui/node/testing");
@@ -155,6 +156,59 @@ test("rows report their text, cells and expansion", () => {
       ["sub", "folder"],
     ],
   );
+});
+
+test("a tree_table_controller's rows flatten its expanded nodes", () => {
+  const nodes = [
+    {
+      id: "s",
+      has_children: true,
+      cells: [line("Section")],
+      children: [
+        { id: "a", cells: [line("child-a")] },
+        { id: "b", cells: [line("child-b")] },
+      ],
+    },
+    {
+      id: "collapsed",
+      has_children: true,
+      cells: [line("Collapsed")],
+      children: [{ id: "hidden", cells: [line("hidden-child")] }],
+    },
+  ];
+  const app = new App(30, 10, {
+    view: () =>
+      TreeTable([{ title: "A" }], nodes, {
+        id: "tt",
+        expanded: ["s"],
+        selectedId: "b",
+      }),
+  });
+  const h = harness(app);
+  const tt = h.find({ id: "tt" });
+
+  assert.deepEqual(tt.rowTexts, ["Section", "child-a", "child-b", "Collapsed"]);
+  assert.equal(tt.row("child-a").text, "child-a");
+  assert.equal(tt.row("Section").expanded, true);
+  assert.equal(tt.row("Collapsed").expanded, false);
+  assert.equal(tt.selectedRow.text, "child-b");
+});
+
+test("a windowed table's selectedRow resolves the absolute selection against the loaded slice", () => {
+  const slice = Array.from({ length: 10 }, (_, i) => tableRow(`r${100 + i}`));
+  const app = new App(20, 8, {
+    view: () =>
+      Table([{ title: "A" }], slice, {
+        id: "t",
+        selected: 105,
+        window: { start: 100, total: 1000 },
+      }),
+  });
+  const h = harness(app);
+  const table = h.find({ id: "t" });
+
+  assert.equal(table.selectedRow.text, "r105");
+  assert.equal(table.row({ index: 5 }).text, "r105");
 });
 
 test("row lookup reports what is actually there", () => {
