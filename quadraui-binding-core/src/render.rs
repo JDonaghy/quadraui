@@ -795,10 +795,14 @@ pub(crate) struct ScrollMetrics {
 /// `SectionSize` is still a relative share with no intrinsic length of its
 /// own, so it keeps falling through to [`natural_size`]. For a `Row`/
 /// `Column` on the cross axis, the max over its children's own natural
-/// length along `axis`. For anything else (`Split`/`Tabs`/
-/// `SidebarPanel`/`SplitTree`, or a nested `Scroll`), the same one-unit
-/// fallback a `Leaf` with no intrinsic size gets — deeper measurement of
-/// those node kinds as `Scroll` content is unimplemented today. `node` is
+/// length along `axis`. For anything else (`Split`/`SidebarPanel`/
+/// `SplitTree`, or a nested `Scroll`), the same one-unit fallback a `Leaf`
+/// with no intrinsic size gets — deeper measurement of those node kinds as
+/// `Scroll` content is unimplemented today. `Tabs` is the one exception: its
+/// own [`natural_size`] arm reports a real height (strip plus selected
+/// content), so a `Tabs` measured along the vertical axis gets that instead
+/// of the one-unit fallback; its width still falls back, same as the rest.
+/// `node` is
 /// matched via [`LayoutNode::unstyled`] first -- a `"style"` key is purely
 /// cosmetic, so a `Styled(Row|Column)` content node measures exactly like
 /// an unstyled one, rather than falling through to the one-unit fallback
@@ -1127,7 +1131,11 @@ fn clip_main_axis(
 /// `Primitive::measure`, and a `Row`/`Column` as [`NaturalSize::stacked`]
 /// over its children plus its padding and margin
 /// ([`quadraui::Spacing::outset`]), as the Rust app layer measures a stack.
-/// Other kinds (`Split`/`Tabs`/`SidebarPanel`/`SplitTree`) report [`None`].
+/// A `Tabs` reports its strip height ([`tabs_strip_height`]) plus the
+/// selected entry's own content height, outset by its `padding`/`margin`
+/// the same way a `Row`/`Column` is — its width stays [`None`], since the
+/// strip itself has no intrinsic width. `Split`/`SidebarPanel`/`SplitTree`
+/// report [`None`] on both axes.
 ///
 /// `avail` is the space the caller already knows this node will get — the
 /// container's own inset area in [`layout_container_rects`], or
@@ -1161,6 +1169,30 @@ fn natural_size(
         let extent = crate::layout::titlebar_leading_extent(backend.titlebar_control_inset());
         size.width = size.width.map(|width| width + extent);
         return size;
+    }
+    // A `Tabs` node's own natural height is its strip ([`tabs_strip_height`],
+    // the same height `paint_layout`'s `LayoutNode::Tabs` arm paints) plus
+    // the selected tab's own content height, so a `Content`-sized `Tabs` (a
+    // `Column` child with `size: "content"`) measures to the strip plus its
+    // visible tab rather than collapsing to the generic `NONE` fallback
+    // every other non-`Row`/`Column` node kind still gets. Width is left
+    // unmeasured (`None`): the strip has no intrinsic width of its own, and
+    // tab content generally expects to stretch to whatever width its
+    // container gives it.
+    if let LayoutNode::Tabs(tabs) = node {
+        let char_width = backend.char_width();
+        let strip_height = tabs_strip_height(backend);
+        let content_avail = DynSize::new(avail.width, (avail.height - strip_height).max(0.0));
+        let content = tabs
+            .entries
+            .get(tabs.selected)
+            .map(|entry| natural_size(backend, &entry.content, line_height, content_avail))
+            .unwrap_or(NaturalSize::NONE);
+        let size = NaturalSize::new(
+            content.width,
+            Some(strip_height + content.height.unwrap_or(0.0)),
+        );
+        return tabs.spacing.outset(size, char_width, line_height);
     }
     let (container, horizontal) = match node {
         LayoutNode::Leaf(_) => (None, false),
@@ -2233,6 +2265,94 @@ mod tests {
 
         backend.set_style(Style::default().with_tab_height(48.0));
         assert_eq!(tabs_strip_height(&backend), 48.0);
+    }
+
+    /// Builds a `Tabs` node holding one tab, whose content is a single
+    /// `button` leaf -- enough to give `natural_size` a real content
+    /// height to add to the strip.
+    fn tabs_node_with_one_tab() -> LayoutNode {
+        let tab_bar = TabBar {
+            id: WidgetId::new("tabs"),
+            tabs: vec![quadraui::TabItem {
+                label: "one".to_string(),
+                is_active: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let entries = vec![crate::layout::LayoutTabEntry {
+            id: "content-0".to_string(),
+            content: Box::new(LayoutNode::Leaf(LayoutLeaf {
+                id: "content-0-btn".to_string(),
+                descriptor: LeafDescriptor::Widget {
+                    kind: "button",
+                    widget: Rc::new(Button::new(WidgetId::new("content-0-btn"), "body")),
+                },
+            })),
+        }];
+        LayoutNode::Tabs(crate::layout::LayoutTabs {
+            tab_bar,
+            entries,
+            selected: 0,
+            spacing: Spacing::default(),
+            focused_index: None,
+        })
+    }
+
+    /// A `Tabs` node's own [`natural_size`] is the strip height plus the
+    /// selected tab's content height -- not [`NaturalSize::NONE`] -- so a
+    /// `Content`-sized `Tabs` doesn't collapse to zero.
+    #[test]
+    fn tabs_natural_size_is_strip_plus_selected_content_height() {
+        let node = tabs_node_with_one_tab();
+        let LayoutNode::Tabs(tabs) = &node else {
+            unreachable!()
+        };
+        let mut backend = tui();
+        let line_height = backend.line_height();
+        let avail = DynSize::new(80.0, 24.0);
+        let strip_height = tabs_strip_height(&backend);
+        let content_height =
+            natural_size(&mut backend, &tabs.entries[0].content, line_height, avail)
+                .height
+                .unwrap_or(0.0);
+        assert!(
+            content_height > 0.0,
+            "a button leaf must report a natural height for this test to be meaningful"
+        );
+
+        let size = natural_size(&mut backend, &node, line_height, avail);
+        assert_eq!(size.height, Some(strip_height + content_height));
+    }
+
+    /// The real-world shape the bug report hit: a `Column` whose `Tabs`
+    /// child declares `SectionSize::Content`. Before the `Tabs` arm in
+    /// [`natural_size`], this child's natural height was `NaturalSize::NONE`
+    /// and `stack_rects` defaulted an unmeasured `Content` child to `0.0`
+    /// (see [`quadraui::layout::stack::stack_rects`]), so the tab strip
+    /// painted at zero rows.
+    #[test]
+    fn content_sized_tabs_in_a_column_does_not_collapse_to_zero_height() {
+        let child = LayoutChild {
+            node: tabs_node_with_one_tab(),
+            size: SectionSize::Content,
+            min: None,
+            max: None,
+        };
+        let column = LayoutContainer {
+            children: vec![child],
+            spacing: Spacing::default(),
+            justify: Justify::Start,
+            align: Align::Stretch,
+            wrap: false,
+            id: None,
+        };
+        let area = Rect::new(0.0, 0.0, 40.0, 8.0);
+        let rects = layout_container_rects(&mut tui(), area, &column, false);
+        assert!(
+            rects[0].height > 0.0,
+            "a Content-sized Tabs must not collapse to zero height, got {rects:?}"
+        );
     }
 
     // ── `layout_container_rects`: per-child size/min/max/justify/align ──
