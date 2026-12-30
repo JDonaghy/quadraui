@@ -45,8 +45,10 @@ pub(super) fn repeat_last(
 }
 
 /// [`substitute`]/[`repeat_last`]'s shared body, once a [`SubstitutePlan`]
-/// is in hand: resolves `range`, applies `plan` line by line, and leaves
-/// the cursor where vim does.
+/// is in hand: resolves `range`, applies `plan` one document line at a
+/// time ([`apply_line_match`]) or, for a pattern that can span lines
+/// ([`SubstitutePlan::spans_lines`]), over as many as it needs
+/// ([`apply_window_match`]) — and leaves the cursor where vim does.
 fn apply_plan(
     range: &LineRange,
     plan: &SubstitutePlan,
@@ -72,50 +74,177 @@ fn apply_plan(
     }
 
     let mut last_matched: Option<usize> = None;
-    // A literal `\r` in the replacement expands to an embedded `\n`, which
-    // splits the line it lands on into several; every such split below
-    // (or at) the highest matched line pushes that line's own final
-    // position further down the buffer, so the extra lines every match
-    // introduces are summed here rather than just the last one's.
-    let mut extra_lines = 0usize;
-    // Descending so a replacement that inserts a literal newline (`\r`)
-    // and splits a line in two never shifts a not-yet-processed line's
-    // index — every line this loop still has to visit sits above the one
+    // Every matched line's own replacement can change how many physical
+    // document lines sit where it used to be: a literal `\r` in the
+    // replacement splits it into several (`net_line_delta` goes up), and a
+    // pattern that spans lines ([`SubstitutePlan::spans_lines`]) can
+    // consume and merge several lines into fewer (`net_line_delta` goes
+    // down). Every matched line's own index is at most `line` (the
+    // definition [`last_matched`] tracks), so every one of these deltas —
+    // whichever matched line produced it — lands at or above `line`'s own
+    // final position and all shift it by the same net amount.
+    let mut net_line_delta: isize = 0;
+    // Descending so a replacement that changes how many physical lines sit
+    // where a match used to be — more, from a split `\r`, or fewer, from a
+    // multi-line match's merge — never shifts a not-yet-processed line's
+    // index: every line this loop still has to visit sits above the one
     // just edited.
     for line in (start..=end).rev() {
-        let Some(text) = doc.line(line) else {
-            continue;
+        let delta = if plan.spans_lines() {
+            apply_window_match(line, plan, doc)?
+        } else {
+            apply_line_match(line, plan, doc)?
         };
-        let text = text.into_owned();
-        let Some(new_text) = plan.apply(&text) else {
+        let Some(delta) = delta else {
             continue;
         };
         // The loop runs in descending order, but vim leaves the cursor on
         // the *highest* substituted line — track the max seen regardless
         // of visit order rather than just the last one.
         last_matched = Some(last_matched.map_or(line, |prev| prev.max(line)));
-        extra_lines += new_text.matches('\n').count();
-        let old_len = text.chars().count();
-        doc.apply(Edit::delete(Range::new(
-            Pos::new(line, 0),
-            Pos::new(line, old_len),
-        )))
-        .map_err(|e| e.to_string())?;
-        doc.apply(Edit::insert(Pos::new(line, 0), new_text))
-            .map_err(|e| e.to_string())?;
+        net_line_delta += delta;
     }
 
     match last_matched {
         Some(line) => {
-            // Every matched line's own index is at most `line` (its
-            // definition as the maximum), so every split's extra lines —
-            // whichever matched line produced them — land at or above
-            // `line`'s own final position and all shift it down equally.
-            state.current_line = (line + extra_lines).min(doc.line_count().saturating_sub(1));
+            let target = (line as isize + net_line_delta).max(0) as usize;
+            state.current_line = target.min(doc.line_count().saturating_sub(1));
             Ok(Vec::new())
         }
         None => Ok(plan.not_found()),
     }
+}
+
+/// One `:s` turn over a single document line, for a pattern that can never
+/// match more than one line's own text (`!plan.spans_lines()`) — the
+/// common case. Returns the net document-line delta this turn's edit
+/// produced (the replacement's own embedded `\r`-split newlines, since
+/// exactly one line was consumed), or `None` when `line` had no match.
+fn apply_line_match(
+    line: usize,
+    plan: &SubstitutePlan,
+    doc: &mut Document,
+) -> Result<Option<isize>, String> {
+    let Some(text) = doc.line(line) else {
+        return Ok(None);
+    };
+    let text = text.into_owned();
+    let Some(new_text) = plan.apply(&text) else {
+        return Ok(None);
+    };
+    let delta = new_text.matches('\n').count() as isize;
+    let old_len = text.chars().count();
+    doc.apply(Edit::delete(Range::new(
+        Pos::new(line, 0),
+        Pos::new(line, old_len),
+    )))
+    .map_err(|e| e.to_string())?;
+    doc.apply(Edit::insert(Pos::new(line, 0), new_text))
+        .map_err(|e| e.to_string())?;
+    Ok(Some(delta))
+}
+
+/// One `:s` turn for a pattern that can match across a line boundary
+/// (`plan.spans_lines()` — a literal `\n`, or a `\_`-prefixed atom or
+/// class, per [`quadraui_vim::vim_regex::Compiled::spans_lines`]).
+///
+/// `line`'s own text can never hold such a match on its own, so this pools
+/// it together with every line below it through the end of the document
+/// (the furthest a match starting on `line` could possibly reach) and
+/// matches against that joined text instead. A match found there only
+/// belongs to `line`'s own turn if it *starts* within `line`'s own text —
+/// one starting further down is that later line's own turn, left for this
+/// same outer loop to find once it gets there — so a pool match starting
+/// past `line`'s own length is rejected outright, both for the first
+/// match and, when [`SubstitutePlan`] carries the `g` flag, for every
+/// further match the same global walk [`apply_substitution`] does for a
+/// single line finds in the pool.
+///
+/// On a match, every whole physical line the match (and any further `g`
+/// matches, by the same rule) consumed is deleted and replaced by one
+/// block of text: the replacement(s) expanded in place of what matched,
+/// plus whatever of the last consumed line's own text came after the
+/// final match ended. Returns the net document-line delta this produced
+/// (new lines in that block, minus the lines it replaced), or `None` when
+/// `line` had no match.
+fn apply_window_match(
+    line: usize,
+    plan: &SubstitutePlan,
+    doc: &mut Document,
+) -> Result<Option<isize>, String> {
+    let Some(first_line_text) = doc.line(line) else {
+        return Ok(None);
+    };
+    let first_line_text = first_line_text.into_owned();
+    // The byte offset `first_line_text`'s own trailing `\n` sits at once
+    // it's joined with whatever follows — a match starting at or before
+    // this offset still starts on `line` itself.
+    let boundary = first_line_text.len();
+    let last_doc_line = doc.line_count().saturating_sub(1);
+    let mut pool = first_line_text;
+    for l in (line + 1)..=last_doc_line {
+        let Some(text) = doc.line(l) else {
+            break;
+        };
+        pool.push('\n');
+        pool.push_str(&text);
+    }
+
+    let mut out = String::new();
+    let mut tail = 0usize;
+    let mut pos = 0usize;
+    let mut matched = false;
+    while let Some(caps) = plan.compiled.captures_at(&pool, pos) {
+        let (mstart, mend) = plan.compiled.span(&caps);
+        if mstart > boundary {
+            // Starts on a line below `line` — that line's own turn, not
+            // this one's.
+            break;
+        }
+        out.push_str(&pool[tail..mstart]);
+        out.push_str(&expand_replacement(
+            &plan.replacement,
+            &caps,
+            &plan.compiled,
+            plan.previous_replacement.as_deref(),
+        ));
+        tail = mend;
+        matched = true;
+        if !plan.global {
+            break;
+        }
+        pos = if mstart == mend { mend + 1 } else { mend };
+        while pos < pool.len() && !pool.is_char_boundary(pos) {
+            pos += 1;
+        }
+        if pos > pool.len() {
+            break;
+        }
+    }
+    if !matched {
+        return Ok(None);
+    }
+
+    // The unmatched remainder of the last line this consumed: from `tail`
+    // through that line's own end (its next `\n` in the pool, or the
+    // pool's own end for the document's last line).
+    let suffix_end = pool[tail..].find('\n').map_or(pool.len(), |i| tail + i);
+    let new_text = format!("{out}{}", &pool[tail..suffix_end]);
+
+    let lines_consumed = pool[..suffix_end].matches('\n').count() + 1;
+    let lines_produced = new_text.matches('\n').count() + 1;
+    let last_line = line + lines_consumed - 1;
+    let end_col = doc.line(last_line).map_or(0, |t| t.chars().count());
+
+    doc.apply(Edit::delete(Range::new(
+        Pos::new(line, 0),
+        Pos::new(last_line, end_col),
+    )))
+    .map_err(|e| e.to_string())?;
+    doc.apply(Edit::insert(Pos::new(line, 0), new_text))
+        .map_err(|e| e.to_string())?;
+
+    Ok(Some(lines_produced as isize - lines_consumed as isize))
 }
 
 /// One `:s` call's arguments, parsed and compiled, independent of what
@@ -244,6 +373,14 @@ impl SubstitutePlan {
             count_only: letters.contains('n'),
             count,
         })
+    }
+
+    /// Can a match of this call's pattern consume the `\n` that joins two
+    /// document lines, and so never fit inside one line's own text?
+    /// [`apply_plan`] uses this to switch [`apply_window_match`] in for
+    /// [`apply_line_match`].
+    pub(super) fn spans_lines(&self) -> bool {
+        self.compiled.spans_lines
     }
 
     /// `text` with this call's substitution applied, or `None` if the
@@ -595,6 +732,46 @@ mod tests {
         let mut st = state();
         substitute(&LineRange::Default, "/foo/bar/g", false, &mut st, &mut doc).unwrap();
         assert_eq!(doc.text(), "bar bar bar");
+    }
+
+    #[test]
+    fn a_pattern_spanning_two_lines_keeps_the_text_around_the_match() {
+        let mut doc = Document::from_text("xxfoo\nbarZZZ", UndoKind::Linear);
+        let mut st = state();
+        substitute(
+            &LineRange::Default,
+            "/foo\\nbar/Q/",
+            false,
+            &mut st,
+            &mut doc,
+        )
+        .unwrap();
+        assert_eq!(doc.text(), "xxQZZZ");
+    }
+
+    #[test]
+    fn a_pattern_spanning_lines_merges_every_line_it_crosses_in_range() {
+        let mut doc = Document::from_text("a\nb\nc\nd", UndoKind::Linear);
+        let mut st = state();
+        let (range, _) = range::parse_range("%");
+        substitute(&range, "/\\n//", false, &mut st, &mut doc).unwrap();
+        assert_eq!(doc.text(), "abcd");
+    }
+
+    #[test]
+    fn a_spanning_pattern_with_no_match_leaves_the_buffer_alone() {
+        let mut doc = Document::from_text("foo\nbaz", UndoKind::Linear);
+        let mut st = state();
+        let effects = substitute(
+            &LineRange::Default,
+            "/foo\\nbar/Q/",
+            false,
+            &mut st,
+            &mut doc,
+        )
+        .unwrap();
+        assert_eq!(doc.text(), "foo\nbaz");
+        assert!(matches!(effects.as_slice(), [Effect::Message(_)]));
     }
 
     #[test]
