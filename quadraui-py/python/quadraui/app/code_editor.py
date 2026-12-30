@@ -47,9 +47,12 @@ go through.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple
 
 from .nodes import Node
+
+if TYPE_CHECKING:
+    from quadraui import CodeEditorHandle
 
 Keymap = Literal["vim", "vscode"]
 UndoKind = Literal["linear", "tree"]
@@ -84,12 +87,50 @@ class Document:
     ) -> None:
         from quadraui import CodeEditorHandle  # local import: avoids a cycle with quadraui/__init__.py
 
-        self._handle = CodeEditorHandle(text, keymap, language, undo, line_numbers)
+        self._init_from_handle(CodeEditorHandle(text, keymap, language, undo, line_numbers))
+
+    def _init_from_handle(self, handle: "CodeEditorHandle") -> None:
+        self._handle = handle
         self._on_change: Optional[Callable[[str], None]] = None
         self._on_selection_change: Optional[Callable[[Dict[str, Any]], None]] = None
         self._on_mode_changed: Optional[Callable[[str], None]] = None
         self._on_command: Optional[Callable[[str, List[str]], None]] = None
         self._on_host_command: Optional[Callable[[str, List[str]], None]] = None
+
+    def share(self) -> "Document":
+        """A second `Document` on this one's own buffer -- e.g. a split
+        pane or a read-only preview beside the main editor. It has its
+        own cursor, selections, folds, mode, read-only flag, diagnostics,
+        annotations and `CodeEditor(...)` callbacks, but edits land in the
+        same text and the same undo history: whatever either one types
+        is visible through the other immediately. It starts with a fresh
+        keymap of the same name as this one's, this one's line-number
+        setting, and writable."""
+        shared = Document.__new__(Document)
+        shared._init_from_handle(self._handle.share_document())
+        return shared
+
+    def shares_document_with(self, other: "Document") -> bool:
+        """Whether `other` edits the same buffer as this `Document` --
+        `True` for every `share()` made from it (or from one of those),
+        `False` for an independently constructed one even with the same
+        text."""
+        return self._handle.shares_document_with(other._handle)
+
+    def get_read_only(self) -> bool:
+        """Whether this `Document` refuses edits -- see `set_read_only`."""
+        return self._handle.read_only()
+
+    def set_read_only(self, read_only: bool) -> None:
+        """Turns read-only mode on or off. While on, typed keys, the `:`
+        command line, `cut`, `paste`, `undo` and `redo` leave the text
+        unchanged (the session message says why, and `on_change` doesn't
+        fire); navigation, selection, search and `copy` keep working, and
+        `set_text` still replaces the text -- loading new content into a
+        viewer is not the user editing it. Per `Document`: a `share()`
+        sibling keeps its own setting. See `CodeEditor`'s own
+        `read_only=` kwarg for the declarative form."""
+        self._handle.set_read_only(read_only)
 
     def get_text(self) -> str:
         """The document's whole text."""
@@ -415,6 +456,7 @@ def CodeEditor(
     line_numbers: Optional[bool] = None,
     wrap: Optional[bool] = None,
     indent_width: Optional[int] = None,
+    read_only: Optional[bool] = None,
     size: Optional[Tuple[int, int]] = None,
     on_change: Optional[Callable[[str], None]] = None,
     on_selection_change: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -451,7 +493,10 @@ def CodeEditor(
     per-line indent guides draw a rule at every multiple of
     (`doc.set_indent_width`) -- declarative, like `wrap`; `None` (the
     default) leaves whatever `doc` already has (no guides, unless
-    `doc.set_indent_width(n)` turned them on). `size`, if given, is the
+    `doc.set_indent_width(n)` turned them on). `read_only`, if given,
+    turns read-only mode on (`True`) or off (`False`) when it differs from
+    `doc.get_read_only()` (`doc.set_read_only`); `None` (the default)
+    leaves whatever `doc` already has. `size`, if given, is the
     `(rows, cols)` real rendered viewport (`doc.set_viewport_size`) --
     forwarded on every render so wrap and scroll-into-view use the
     host's actual layout instead of the view's pre-layout default; `None`
@@ -472,6 +517,8 @@ def CodeEditor(
         doc.set_wrap(wrap)
     if indent_width is not None and doc.get_indent_width() != indent_width:
         doc.set_indent_width(indent_width)
+    if read_only is not None and doc.get_read_only() != read_only:
+        doc.set_read_only(read_only)
     if size is not None:
         doc.set_viewport_size(size[0], size[1])
     doc._on_change = on_change

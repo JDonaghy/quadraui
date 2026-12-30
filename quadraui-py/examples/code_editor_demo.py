@@ -32,6 +32,12 @@ shows its own glyph and typed-so-far text instead of the usual hints
 `/` already would; typing a pattern and pressing Enter still runs the
 real vim search and jumps to the match, and Escape cancels it.
 
+Alt-P shows or hides a read-only preview pane under the editor: a second
+`Document` from `doc.share()` on the very same buffer, rendered with
+`CodeEditor(read_only=True)`. Whatever the main pane types appears there
+at once; click into the preview to move its own cursor or search it, but
+typing there changes nothing.
+
     maturin develop
     python quadraui-py/examples/code_editor_demo.py --tui      # a real terminal
     python quadraui-py/examples/code_editor_demo.py --native   # a native window
@@ -55,6 +61,8 @@ doc.close_fold(0, 3)
 doc.set_indent_width(4)
 doc.set_annotation(0, "// alice, 2 days ago")
 doc.set_diagnostic(2, 4, 2, 20, "warning", "unnecessary println")
+preview = doc.share()
+show_preview = False
 keymap: Keymap = "vim"
 status = ""
 
@@ -88,30 +96,46 @@ def status_line() -> str:
         return f" {_PROMPT_GLYPHS[kind]}{doc.get_prompt_input() or ''}"
     return (
         f"{status}   Alt-M: keymap={keymap}   Alt-W: wrap={doc.get_wrap()}   "
-        "Alt-F: fold   Ctrl-F: find   Ctrl-Q: quit"
+        f"Alt-F: fold   Alt-P: preview={show_preview}   Ctrl-F: find   Ctrl-Q: quit"
     )
 
 
+def on_preview_mode_changed(mode: str) -> None:
+    global status
+    status = f"preview: -- {mode} --"
+
+
 def view() -> Node:
+    editor = CodeEditor(
+        doc,
+        id="ed",
+        keymap=keymap,
+        wrap=doc.get_wrap(),
+        on_mode_changed=on_mode_changed,
+        on_command=on_command,
+        on_selection_change=on_selection_change,
+    )
+    if not show_preview:
+        return Column(editor, Text(status_line(), id="status"))
     return Column(
-        CodeEditor(
-            doc,
-            id="ed",
-            keymap=keymap,
-            wrap=doc.get_wrap(),
-            on_mode_changed=on_mode_changed,
-            on_command=on_command,
-            on_selection_change=on_selection_change,
-        ),
+        editor,
+        CodeEditor(preview, id="preview", read_only=True, on_mode_changed=on_preview_mode_changed),
         Text(status_line(), id="status"),
     )
 
 
+def forward(event: Any) -> bool:
+    """Hands `event` to whichever pane has focus."""
+    if app._focused_id == "preview" and show_preview:
+        return preview.handle_key(event)
+    return app._focused_id == "ed" and doc.handle_key(event)
+
+
 def on_event(event: Any) -> bool:
-    global keymap
+    global keymap, show_preview
     press = event.get("KeyPressed") if isinstance(event, dict) else None
     if press is None:
-        return app._focused_id == "ed" and doc.handle_key(event)
+        return forward(event)
     char = press["key"].get("Char", "").lower()
     if char == "m" and press["modifiers"].get("alt"):
         keymap = "vscode" if keymap == "vim" else "vim"
@@ -122,13 +146,16 @@ def on_event(event: Any) -> bool:
     if char == "f" and press["modifiers"].get("alt"):
         doc.toggle_fold(doc.get_selection()["head"]["line"])
         return True
+    if char == "p" and press["modifiers"].get("alt"):
+        show_preview = not show_preview
+        return True
     if char == "f" and press["modifiers"].get("ctrl"):
         doc.open_search(True)
         return True
     if char == "q" and press["modifiers"].get("ctrl"):
         app.quit()
         return True
-    return app._focused_id == "ed" and doc.handle_key(event)
+    return forward(event)
 
 
 app = App(60, 16, view=view, on_event=on_event)

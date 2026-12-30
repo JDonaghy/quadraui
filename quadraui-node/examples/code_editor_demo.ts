@@ -32,6 +32,12 @@
 // already would; typing a pattern and pressing Enter still runs the real
 // vim search and jumps to the match, and Escape cancels it.
 //
+// Alt-P shows or hides a read-only preview pane under the editor: a second
+// `Document` from `doc.share()` on the very same buffer, rendered with
+// `CodeEditor(preview, { readOnly: true })`. Whatever the main pane types
+// appears there at once; click into the preview to move its own cursor or
+// search it, but typing there changes nothing.
+//
 //     node examples/code_editor_demo.ts --tui      # a real terminal
 //     node examples/code_editor_demo.ts --native   # a native window
 //     node examples/code_editor_demo.ts            # headless smoke run
@@ -58,7 +64,8 @@ doc.closeFold(0, 3);
 doc.setIndentWidth(4);
 doc.setAnnotation(0, "// alice, 2 days ago");
 doc.setDiagnostic(2, 4, 2, 20, "warning", "unnecessary println");
-const state = { keymap: "vim" as "vim" | "vscode", status: "" };
+const preview = doc.share();
+const state = { keymap: "vim" as "vim" | "vscode", status: "", showPreview: false };
 const PROMPT_GLYPHS: Record<string, string> = { command: ":", search_forward: "/", search_backward: "?" };
 
 function onSelectionChange(selection: { anchor: { line: number; col: number }; head: { line: number; col: number } }) {
@@ -80,7 +87,7 @@ function statusLine(): string {
   if (kind !== null) {
     return ` ${PROMPT_GLYPHS[kind]}${doc.getPromptInput() ?? ""}`;
   }
-  return `${state.status}   Alt-M: keymap=${state.keymap}   Alt-W: wrap=${doc.getWrap()}   Alt-F: fold   Ctrl-F: find   Ctrl-Q: quit`;
+  return `${state.status}   Alt-M: keymap=${state.keymap}   Alt-W: wrap=${doc.getWrap()}   Alt-F: fold   Alt-P: preview=${state.showPreview}   Ctrl-F: find   Ctrl-Q: quit`;
 }
 
 const app = new App(60, 16, {
@@ -94,6 +101,15 @@ const app = new App(60, 16, {
         onCommand: (name: string, args: string[]) => (state.status = `:${name} ${args.join(" ")} ran`),
         onSelectionChange,
       }),
+      ...(state.showPreview
+        ? [
+            CodeEditor(preview, {
+              id: "preview",
+              readOnly: true,
+              onModeChanged: (mode: string) => (state.status = `preview: -- ${mode} --`),
+            }),
+          ]
+        : []),
       Text(statusLine(), { id: "status" }),
     ]),
   onEvent: (e: unknown) => {
@@ -111,6 +127,10 @@ const app = new App(60, 16, {
       doc.toggleFold(doc.getSelection().head.line);
       return true;
     }
+    if (char === "p" && press.modifiers?.alt) {
+      state.showPreview = !state.showPreview;
+      return true;
+    }
     if (char === "f" && press.modifiers?.ctrl) {
       doc.openSearch(true);
       return true;
@@ -118,6 +138,9 @@ const app = new App(60, 16, {
     if (char === "q" && press.modifiers?.ctrl) {
       app.stopLive();
       return true;
+    }
+    if (app._focusedId === "preview" && state.showPreview) {
+      return preview.handleKey(e);
     }
     return app._focusedId === "ed" && doc.handleKey(e);
   },

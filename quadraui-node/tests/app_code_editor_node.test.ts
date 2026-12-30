@@ -858,3 +858,106 @@ test("CodeEditor binding parity table names a real method in both bindings", () 
     );
   }
 });
+
+/**
+ * Two `CodeEditor`s stacked in one column, `left` focused by id `"left"`
+ * and `right` by `"right"`, each forwarding only its own focused events.
+ */
+function splitApp(
+  left: InstanceType<typeof Document>,
+  right: InstanceType<typeof Document>,
+  rightReadOnly?: boolean,
+) {
+  const app: any = new App(40, 12, {
+    view: () =>
+      Column([
+        CodeEditor(left, { id: "left", keymap: "vim" }),
+        CodeEditor(right, { id: "right", keymap: "vim", readOnly: rightReadOnly }),
+      ]),
+    onEvent: (e: unknown) => {
+      if (app._focusedId === "left") return left.handleKey(e);
+      if (app._focusedId === "right") return right.handleKey(e);
+      return false;
+    },
+  });
+  return app;
+}
+
+function occurrences(haystack: string, needle: string): number {
+  return haystack.split(needle).length - 1;
+}
+
+test("Document.share renders one buffer in two CodeEditors", () => {
+  const doc = new Document("hello", "vim");
+  const other = doc.share();
+  assert.ok(doc.sharesDocumentWith(other));
+  assert.ok(!doc.sharesDocumentWith(new Document("hello", "vim")));
+  const app = splitApp(doc, other);
+  const h = harness(app);
+  h.focus("left");
+  h.press("i");
+  h.type("AB");
+  assert.equal(other.getText(), "ABhello", "the shared document sees the left pane's edit");
+  assert.equal(occurrences(h.screen(), "ABhello"), 2, h.screen());
+
+  h.focus("right");
+  h.press("x");
+  // The left pane's insert at the right pane's cursor pushed that cursor
+  // along with the text, so `x` there deletes the `h` after "AB".
+  assert.equal(doc.getText(), "ABello", "an edit through the right pane lands in the left one too");
+  assert.equal(occurrences(h.screen(), "ABello"), 2, h.screen());
+  assert.equal(doc.getModeLabel(), "Insert");
+  assert.notEqual(other.getModeLabel(), "Insert", "each pane keeps its own mode");
+});
+
+test("CodeEditor readOnly refuses typing but a shared sibling still edits", () => {
+  const doc = new Document("hello", "vim");
+  const viewer = doc.share();
+  const app = splitApp(doc, viewer, true);
+  const h = harness(app);
+  h.focus("right");
+  assert.ok(viewer.getReadOnly());
+  assert.ok(!doc.getReadOnly());
+
+  h.press("x");
+  assert.equal(viewer.getText(), "hello", "x in a read-only pane deletes nothing");
+  assert.ok(!viewer.paste("zz"));
+  assert.ok(!viewer.undo());
+  h.press("l");
+  assert.deepEqual(viewer.getSelection().head, { line: 0, col: 1 }, "navigation still works");
+
+  h.focus("left");
+  h.press("x");
+  assert.equal(doc.getText(), "ello");
+  assert.equal(viewer.getText(), "ello", "the read-only pane shows the writable one's edit");
+
+  viewer.setReadOnly(false);
+  assert.ok(!viewer.getReadOnly());
+  viewer.setText("loaded");
+  assert.equal(doc.getText(), "loaded");
+});
+
+test("a read-only Document's handleEvent reports no text change", () => {
+  const doc = new Document("hello", "vscode");
+  doc.setReadOnly(true);
+  const result = doc._handle.handleEvent(
+    { KeyPressed: { key: { Char: "Z" }, modifiers: { shift: false, ctrl: false, alt: false, cmd: false }, repeat: false } },
+    false,
+  ) as Record<string, unknown>;
+  assert.equal(result.consumed, true);
+  assert.equal(result.textChanged, false);
+  assert.deepEqual(result.edits, []);
+  assert.ok(result.message);
+  assert.equal(doc.getText(), "hello");
+});
+
+test("every public Document method has a CodeEditor binding parity table row", () => {
+  const documented = new Set(parityTableMethodNames(2));
+  const isMethod = (name: string) =>
+    name !== "constructor" && typeof (Document.prototype as any)[name] === "function";
+  const isPublic = (name: string) => !name.startsWith("_");
+  const missing = Object.getOwnPropertyNames(Document.prototype)
+    .filter((name) => isMethod(name) && isPublic(name) && !documented.has(name))
+    .sort();
+  assert.deepEqual(missing, [], `Document methods with no row in docs/CODE_EDITOR_BINDING_PARITY.md: ${missing}`);
+});
