@@ -21,7 +21,9 @@
 //! three read and write — [`ExState::mappings`]), `:j`/`:join` (replayed
 //! through a throwaway [`quadraui_vim::VimEngine`]'s own `J`/`gJ`), `:>`/
 //! `:<` (shift by `'shiftwidth'`, through
-//! [`quadraui_vim::shift_lines_buffer`]), and `:sort`. An app
+//! [`quadraui_vim::shift_lines_buffer`]), `:sort`, and `:y`/`:pu`/`:d`'s
+//! `{register}` argument (see [`ExState::registers`] and
+//! [`execute_line_with_registers`]). An app
 //! that wants fewer of them — a small SQL box accepting only `:w`/`:q`,
 //! say — shrinks [`ExState::builtins`] down from its default
 //! [`BuiltinSet::ALL`]; anything turned off falls through to
@@ -55,7 +57,7 @@ mod range;
 pub mod search;
 mod substitute;
 
-pub use command::execute_line;
+pub use command::{execute_line, execute_line_with_registers};
 pub use domain::{
     execute_domain_line, AddressSpace, DomainAddress, DomainRange, DomainRef, ExDomain,
 };
@@ -65,6 +67,7 @@ pub use search::{compile_search, find_match, line_matches, line_matches_compiled
 use quadraui_vim::HostContext;
 
 use crate::keymap::mapping::MappingTable;
+use crate::registers::Registers;
 
 /// Which of this crate's ex built-ins [`ExState`] will dispatch to.
 /// Anything not in the set falls through to [`crate::EditorHost`] exactly
@@ -109,6 +112,10 @@ impl BuiltinSet {
     pub const SHIFT: BuiltinSet = BuiltinSet(1 << 12);
     /// `:sort`.
     pub const SORT: BuiltinSet = BuiltinSet(1 << 13);
+    /// `:y`/`:yank`.
+    pub const YANK: BuiltinSet = BuiltinSet(1 << 14);
+    /// `:pu`/`:put`.
+    pub const PUT: BuiltinSet = BuiltinSet(1 << 15);
 
     /// Every built-in this crate implements — [`ExState`]'s default.
     pub const ALL: BuiltinSet = BuiltinSet(
@@ -125,7 +132,9 @@ impl BuiltinSet {
             | Self::MAP.0
             | Self::JOIN.0
             | Self::SHIFT.0
-            | Self::SORT.0,
+            | Self::SORT.0
+            | Self::YANK.0
+            | Self::PUT.0,
     );
     /// No built-ins at all — every ex command line surfaces to the host
     /// unexecuted (a bare range still just jumps nowhere and reports
@@ -192,6 +201,12 @@ pub struct ExState {
     /// host's own job: this crate stores and edits the table, it doesn't
     /// intercept input itself.
     pub mappings: MappingTable,
+    /// The register store `:y`, `:d`, `:pu` and `:norm` read and write
+    /// when run through [`execute_line`]. A host that already owns one
+    /// shared across views ([`crate::Editor::registers_mut`]) passes that
+    /// to [`execute_line_with_registers`] instead, which leaves this one
+    /// untouched.
+    pub registers: Registers,
 }
 
 impl ExState {
@@ -413,5 +428,230 @@ mod tests {
                 vec!["1".to_string()]
             )]
         );
+    }
+
+    fn reg(state: &ExState, name: char) -> Option<(String, bool)> {
+        use quadraui_text::RegisterStore;
+        state.registers.get_register(name)
+    }
+
+    #[test]
+    fn delete_into_a_named_register_then_put_it_back() {
+        let mut doc = Document::from_text("a\nb\nc", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("2d a", &mut doc, &mut state);
+        assert_eq!(doc.text(), "a\nc");
+        assert_eq!(state.current_line, 1);
+        assert_eq!(reg(&state, 'a'), Some(("b\n".to_string(), true)));
+
+        execute_line("pu a", &mut doc, &mut state);
+        assert_eq!(doc.text(), "a\nc\nb");
+        assert_eq!(state.current_line, 2);
+    }
+
+    #[test]
+    fn yank_fills_the_unnamed_and_yank_registers_and_leaves_the_cursor() {
+        let mut doc = Document::from_text("a\nb\nc", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("2,3y", &mut doc, &mut state);
+        assert_eq!(doc.text(), "a\nb\nc");
+        assert_eq!(state.current_line, 0);
+        assert_eq!(reg(&state, '"'), Some(("b\nc\n".to_string(), true)));
+        assert_eq!(reg(&state, '0'), Some(("b\nc\n".to_string(), true)));
+
+        execute_line("$pu", &mut doc, &mut state);
+        assert_eq!(doc.text(), "a\nb\nc\nb\nc");
+        assert_eq!(state.current_line, 4);
+    }
+
+    #[test]
+    fn yank_with_a_register_and_a_count_and_an_uppercase_append() {
+        let mut doc = Document::from_text("a\nb\nc\nd", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("yank a 2", &mut doc, &mut state);
+        assert_eq!(reg(&state, 'a'), Some(("a\nb\n".to_string(), true)));
+        execute_line("4y A", &mut doc, &mut state);
+        assert_eq!(reg(&state, 'a'), Some(("a\nb\nd\n".to_string(), true)));
+        assert_eq!(reg(&state, '0'), None, "a named yank never touches \"0");
+    }
+
+    #[test]
+    fn put_bang_and_zero_put_insert_above() {
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut state = ExState {
+            current_line: 1,
+            ..ExState::new()
+        };
+        execute_line("y", &mut doc, &mut state);
+        execute_line("pu!", &mut doc, &mut state);
+        assert_eq!(doc.text(), "a\nb\nb");
+        assert_eq!(state.current_line, 1);
+
+        execute_line("0put", &mut doc, &mut state);
+        assert_eq!(doc.text(), "b\na\nb\nb");
+        assert_eq!(state.current_line, 0);
+    }
+
+    #[test]
+    fn put_inserts_a_charwise_register_as_its_own_line() {
+        use quadraui_text::RegisterStore;
+        let mut doc = Document::from_text("ab\nc", UndoKind::Linear);
+        let mut state = ExState::new();
+        state.registers.set_register('x', "z".to_string(), false);
+        execute_line("put x", &mut doc, &mut state);
+        assert_eq!(doc.text(), "ab\nz\nc");
+        assert_eq!(state.current_line, 1);
+    }
+
+    #[test]
+    fn put_of_the_blackhole_register_inserts_an_empty_line() {
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("put _", &mut doc, &mut state);
+        assert_eq!(doc.text(), "a\n\nb");
+        assert_eq!(state.current_line, 1);
+    }
+
+    #[test]
+    fn put_of_an_empty_register_is_an_error_message() {
+        let mut doc = Document::from_text("a", UndoKind::Linear);
+        let mut state = ExState::new();
+        let effects = execute_line("pu q", &mut doc, &mut state);
+        assert_eq!(
+            effects,
+            vec![Effect::Message("E353: Nothing in register q".to_string())]
+        );
+        assert_eq!(doc.text(), "a");
+    }
+
+    #[test]
+    fn unnamed_deletes_shift_the_numbered_registers() {
+        let mut doc = Document::from_text("a\nb\nc", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("1d", &mut doc, &mut state);
+        execute_line("1d", &mut doc, &mut state);
+        assert_eq!(doc.text(), "c");
+        assert_eq!(reg(&state, '1'), Some(("b\n".to_string(), true)));
+        assert_eq!(reg(&state, '2'), Some(("a\n".to_string(), true)));
+        assert_eq!(reg(&state, '"'), Some(("b\n".to_string(), true)));
+    }
+
+    #[test]
+    fn delete_into_the_blackhole_register_leaves_the_unnamed_register_alone() {
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("y", &mut doc, &mut state);
+        execute_line("d _", &mut doc, &mut state);
+        assert_eq!(doc.text(), "b");
+        assert_eq!(reg(&state, '"'), Some(("a\n".to_string(), true)));
+    }
+
+    #[test]
+    fn delete_with_a_trailing_count_starts_at_the_range_end() {
+        let mut doc = Document::from_text("a\nb\nc\nd", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("2d x 2", &mut doc, &mut state);
+        assert_eq!(doc.text(), "a\nd");
+        assert_eq!(reg(&state, 'x'), Some(("b\nc\n".to_string(), true)));
+        assert_eq!(state.current_line, 1);
+    }
+
+    #[test]
+    fn a_register_delete_is_a_single_undo_step() {
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("d a", &mut doc, &mut state);
+        assert_eq!(doc.text(), "b");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "a\nb");
+        assert!(!doc.undo(), "there should be nothing left to undo");
+    }
+
+    #[test]
+    fn ex_registers_are_shared_with_a_vim_engine_through_the_hosts_store() {
+        use crate::registers::Registers;
+        use quadraui_text::{Key, Modifiers, Pos, Selections};
+        use quadraui_vim::VimEngine;
+
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut state = ExState::new();
+        let mut shared = Registers::new();
+
+        // `:y a` on line 1, then Normal-mode `j"ap` in an engine reading
+        // the same store.
+        execute_line_with_registers("y a", &mut doc, &mut state, &mut shared);
+        let mut engine = VimEngine::new();
+        engine.set_selections(Selections::cursor(Pos::new(0, 0)));
+        for c in ['j', '"', 'a', 'p'] {
+            engine.handle_key_mod_with_registers(
+                &mut doc,
+                &state.ctx,
+                &mut shared,
+                Key::Char(c),
+                Modifiers::default(),
+            );
+        }
+        assert_eq!(doc.text(), "a\nb\na");
+
+        // And back: Normal-mode `"byy` on line 1, then `:pu b`.
+        engine.set_selections(Selections::cursor(Pos::new(1, 0)));
+        for c in ['"', 'b', 'y', 'y'] {
+            engine.handle_key_mod_with_registers(
+                &mut doc,
+                &state.ctx,
+                &mut shared,
+                Key::Char(c),
+                Modifiers::default(),
+            );
+        }
+        state.current_line = 0;
+        execute_line_with_registers("pu b", &mut doc, &mut state, &mut shared);
+        assert_eq!(doc.text(), "a\nb\nb\na");
+
+        assert!(
+            {
+                use quadraui_text::RegisterStore;
+                state.registers.get_register('a').is_none()
+            },
+            "a host-supplied store leaves ExState::registers untouched"
+        );
+    }
+
+    #[test]
+    fn global_delete_into_an_uppercase_register_collects_every_match() {
+        let mut doc = Document::from_text("x1\nkeep\nx2", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("g/x/d A", &mut doc, &mut state);
+        assert_eq!(doc.text(), "keep");
+        assert_eq!(reg(&state, 'a'), Some(("x1\nx2\n".to_string(), true)));
+    }
+
+    #[test]
+    fn normal_reads_and_writes_the_same_registers() {
+        let mut doc = Document::from_text("a\nb", UndoKind::Linear);
+        let mut state = ExState::new();
+        execute_line("1y q", &mut doc, &mut state);
+        execute_line("2norm \"qp", &mut doc, &mut state);
+        assert_eq!(doc.text(), "a\nb\na");
+    }
+
+    #[test]
+    fn disabled_yank_and_put_fall_through_to_the_host() {
+        let mut doc = Document::from_text("a", UndoKind::Linear);
+        let mut state = ExState {
+            builtins: BuiltinSet::ALL
+                .without(BuiltinSet::YANK)
+                .without(BuiltinSet::PUT),
+            ..ExState::new()
+        };
+        assert_eq!(
+            execute_line("y a", &mut doc, &mut state),
+            vec![Effect::HostCommand("y".to_string(), vec!["a".to_string()])]
+        );
+        assert_eq!(
+            execute_line("put", &mut doc, &mut state),
+            vec![Effect::HostCommand("put".to_string(), Vec::new())]
+        );
+        assert_eq!(reg(&state, '"'), None);
     }
 }

@@ -117,14 +117,6 @@ const EXCLUDED: &[(&str, &str)] = &[
         "g:normal dd",
         "`VimEngine` has no operators yet (`d`/`c`/`y` — see its own module doc); `dd` has no handler at all",
     ),
-    (
-        "g:d with count",
-        "`:d`'s trailing `[count]` isn't implemented — `builtins::delete` never sees the sub-command's own `args`",
-    ),
-    (
-        "ex:d 2",
-        "`:d`'s trailing `[count]` isn't implemented — `builtins::delete` never sees the command's own `args`",
-    ),
 ];
 
 /// Splits `keys` into one ex command line per `:`-prefixed segment, or

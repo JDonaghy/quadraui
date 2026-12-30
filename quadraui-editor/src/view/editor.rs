@@ -11,7 +11,7 @@ use quadraui_text::{Edit, Effect, Key, Modifiers, Pos, Selection, Selections, Te
 use super::{DocumentId, View, ViewId};
 use crate::document::marks::shift_pos_for_edit;
 use crate::document::{Document, UndoKind};
-use crate::ex::{execute_line, ExState};
+use crate::ex::{execute_line_with_registers, ExState};
 use crate::host::EditorHost;
 use crate::keymap::mapping::{MapMode, Resolution, Rhs};
 use crate::keymap::Keymap;
@@ -48,7 +48,7 @@ pub struct Editor {
     /// was last called — see [`Self::take_last_edits_overflowed`]'s own
     /// doc for why a caller replaying [`Self::last_edits`] needs this.
     last_edits_overflowed: bool,
-    /// [`execute_line`]'s own cross-call state (`:s`'s last pattern,
+    /// [`crate::ex::execute_line`]'s own cross-call state (`:s`'s last pattern,
     /// `'<`/`'>`, the `:map` table, `:set`'s options, …) — one session-wide
     /// instance, not one per [`View`]: vim's own mapping table and
     /// substitution/search history aren't scoped to a single window
@@ -832,8 +832,10 @@ impl Editor {
         unhandled
     }
 
-    /// Runs one `:` command line through [`execute_line`] against
-    /// `view`'s document, reading and updating [`Self::ex_state`] — the
+    /// Runs one `:` command line through [`execute_line_with_registers`]
+    /// against `view`'s document, reading and updating [`Self::ex_state`]
+    /// and the same register store every keymap reads (so `yy` then `:pu`,
+    /// or `:y a` then `"ap`, see one another's registers) — the
     /// one ex layer every view this `Editor` owns shares, so a bare
     /// L2-only host gets the same `:`/`:map`/`:s//` behaviour as one
     /// with a prompt widget of its own.
@@ -844,7 +846,7 @@ impl Editor {
     /// `view`'s cursor directly and records it into the active keymap's
     /// own jump history (vim's `` `` `` / `Ctrl-O` can return to it), an
     /// error or status line reaches [`EditorHost::message`], and once
-    /// [`execute_line`] returns, [`Keymap::apply_set_options`] copies
+    /// [`execute_line_with_registers`] returns, [`Keymap::apply_set_options`] copies
     /// whatever a `:set` token changed onto `view`'s own keymap — so
     /// `:set sw=2` changes what the very next `>>` does, not just the
     /// copy [`Self::ex_state`] itself keeps. Everything else (`:w`/`:wq`/
@@ -872,11 +874,13 @@ impl Editor {
             Some((a.min(b), a.max(b)))
         };
         let mut ex_state = std::mem::take(&mut self.ex_state);
+        let mut registers = std::mem::take(&mut self.registers);
         let effects = self
             .edit_document(document, Some(view), |doc| {
-                execute_line(line, doc, &mut ex_state)
+                execute_line_with_registers(line, doc, &mut ex_state, &mut registers)
             })
             .unwrap_or_default();
+        self.registers = registers;
         self.ex_state = ex_state;
         if let Some(v) = self.views.get_mut(&view) {
             v.keymap.apply_set_options(&self.ex_state.ctx);
@@ -885,7 +889,7 @@ impl Editor {
     }
 
     /// Applies the effects [`Self::run_command_line`] got from
-    /// [`execute_line`] that name `view` directly, returning everything
+    /// [`execute_line_with_registers`] that name `view` directly, returning everything
     /// else unhandled — see that method's own doc for how this differs
     /// from [`Self::apply_effects`].
     fn apply_ex_effects(
@@ -2639,5 +2643,35 @@ mod tests {
         editor.handle_key(&mut host, view, Key::Char('>'), Modifiers::default());
         editor.handle_key(&mut host, view, Key::Char('>'), Modifiers::default());
         assert_eq!(editor.document(doc).unwrap().text(), "  x");
+    }
+
+    /// `:y`/`:pu` read and write the same register store the view's
+    /// keymap does: a Normal-mode `yy` is there for `:pu`, and an ex
+    /// `:y a` is there for a Normal-mode `"ap`.
+    #[test]
+    fn ex_yank_and_put_share_registers_with_the_keymap() {
+        use quadraui_text::RegisterStore;
+
+        let mut editor = Editor::new();
+        let doc = editor.open_document("a\nb", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+        let mut keys = |editor: &mut Editor, text: &str| {
+            for c in text.chars() {
+                editor.handle_key(&mut host, view, Key::Char(c), Modifiers::default());
+            }
+        };
+
+        keys(&mut editor, "yy");
+        editor.run_command_line(&mut NullHost, view, "pu");
+        assert_eq!(editor.document(doc).unwrap().text(), "a\na\nb");
+
+        editor.run_command_line(&mut NullHost, view, "3y q");
+        keys(&mut editor, "gg\"qP");
+        assert_eq!(editor.document(doc).unwrap().text(), "b\na\na\nb");
+        assert_eq!(
+            editor.registers().get_register('q'),
+            Some(("b\n".to_string(), true))
+        );
     }
 }
