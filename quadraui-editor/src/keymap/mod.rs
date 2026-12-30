@@ -25,6 +25,7 @@
 
 pub mod mapping;
 
+use mapping::shift_bit_matters;
 use quadraui_edit::EditEngine;
 use quadraui_text::{Effect, Key, Modifiers, Pos, RegisterStore, Selections};
 use quadraui_vim::VimEngine;
@@ -634,13 +635,18 @@ impl VimKeymap {
     /// chord or count already in progress — ever leaves the engine
     /// waiting on a register name; one reached mid chord (`g@{motion}`'s
     /// own `@`, say) means something else entirely to it, and must never
-    /// be mistaken for one `@:` itself started.
+    /// be mistaken for one `@:` itself started. `@` sits on Shift on a US
+    /// layout, and real backends report that Shift bit even though it
+    /// carries no information beyond the glyph itself (same redundant bit
+    /// [`shift_bit_matters`] exists to ignore for mapping lookups), so
+    /// this checks mods the same way: Ctrl/Alt/Cmd still rule a fresh `@`
+    /// out, but a bare Shift does not.
     fn at_colon_flags(&mut self, key: &Key, mods: Modifiers) -> (bool, bool) {
         let replay_last_command =
             std::mem::take(&mut self.awaiting_at_colon) && *key == Key::Char(':');
         let fresh_at = !replay_last_command
             && *key == Key::Char('@')
-            && mods == Modifiers::default()
+            && !shift_bit_matters(key, &mods)
             && self.engine.mode() == quadraui_vim::Mode::Normal
             && !self.engine.has_pending_normal_input();
         (replay_last_command, fresh_at)
@@ -1266,6 +1272,32 @@ mod tests {
             &mut sel,
             &mut regs,
         );
+        assert_eq!(effects, vec![Effect::ExCommand("d".to_string())]);
+    }
+
+    #[test]
+    fn at_colon_fires_when_the_host_reports_shift_on_at_sign() {
+        // `@` sits on Shift on a US layout; GTK's `gdk_modifiers_to_quadraui`
+        // and TUI's crossterm mapping both pass that physical Shift key
+        // straight through as `mods.shift: true` even though the glyph
+        // already says "shifted". `@:` must still fire.
+        let mut doc = Document::from_text("hi", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut regs = Registers::new();
+        let mut vim = VimKeymap::new(VimHostContext::default());
+        vim.sync_last_ex_command(Some("d"));
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let effects = vim.handle_key(Key::Char('@'), shift, &mut doc, &mut sel, &mut regs);
+        assert_eq!(
+            effects,
+            Vec::new(),
+            "a bare `@` alone just waits for its register/`:`"
+        );
+        let effects = vim.handle_key(Key::Char(':'), shift, &mut doc, &mut sel, &mut regs);
         assert_eq!(effects, vec![Effect::ExCommand("d".to_string())]);
     }
 
