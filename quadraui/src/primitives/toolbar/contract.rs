@@ -1080,14 +1080,12 @@ impl Interactive for Toolbar {
                 Handled::Consumed
             }
             RoutedEvent::PopupEvent { popup, event } => self.handle_combo_popup(*popup, event),
-            RoutedEvent::PopupDismissed { popup, .. } => {
-                match self.combo_at_popup(*popup) {
-                    Some((id, combo, _)) if combo.open => {
-                        Handled::Event(ToolbarEvent::ComboCancelled { id: *id })
-                    }
-                    _ => Handled::Ignored,
+            RoutedEvent::PopupDismissed { popup, .. } => match self.combo_at_popup(*popup) {
+                Some((id, combo, _)) if combo.open => {
+                    Handled::Event(ToolbarEvent::ComboCancelled { id: *id })
                 }
-            }
+                _ => Handled::Ignored,
+            },
             RoutedEvent::Key(KeyEvent { key, modifiers, .. }) => {
                 if let Some(handled) = self.handle_combo_key(state, key, modifiers) {
                     return handled;
@@ -1119,13 +1117,13 @@ impl Interactive for Toolbar {
             .iter()
             .filter(|vis| vis.kind == ToolbarItemKind::Combo && vis.clickable)
             .filter_map(|vis| match buttons.get(vis.item_idx)? {
-                ToolbarButton::Combo { combo, .. } if combo.open => Some(
-                    combo_list(combo).dropdown_popup(
+                ToolbarButton::Combo { combo, .. } if combo.open => {
+                    Some(combo_list(combo).dropdown_popup(
                         crate::popup::PopupKey(vis.item_idx as u64),
                         vis.bounds,
                         layout.row_height,
-                    ),
-                ),
+                    ))
+                }
                 _ => None,
             })
             .collect()

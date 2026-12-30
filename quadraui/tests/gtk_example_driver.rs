@@ -34,6 +34,10 @@ use toolbar_app::ToolbarApp;
 mod toolbar_button_size_demo;
 use toolbar_button_size_demo::ToolbarButtonSizeDemo;
 
+#[path = "../examples/common/toolbar_combo_demo.rs"]
+mod toolbar_combo_demo;
+use toolbar_combo_demo::ToolbarComboDemo;
+
 #[path = "../examples/common/toolbar_stack_demo.rs"]
 mod toolbar_stack_demo;
 use toolbar_stack_demo::ToolbarStackDemo;
@@ -666,6 +670,64 @@ fn gtk_toolbar_button_size_top_level_large_toggles_to_one_row() {
         driver.painted_texts()
     );
     assert!(label.y < icon.y + icon.height + label.height);
+}
+
+// ─── ToolbarComboDemo: dropdown combos on a pixel surface ──────────────────
+
+fn gtk_toolbar_combo_driver() -> GtkDriver<ToolbarComboDemo> {
+    let mut driver = GtkDriver::new(ToolbarComboDemo::new(), W, H);
+    driver.set_double_click_folding(false);
+    driver
+}
+
+/// Click the centre of the first painted run of `text`.
+fn gtk_click_text(driver: &mut GtkDriver<ToolbarComboDemo>, text: &str) {
+    let b = driver
+        .find_bounds(text)
+        .unwrap_or_else(|| panic!("{text} painted: {:?}", driver.painted_texts()));
+    driver.click(b.x + b.width / 2.0, b.y + b.height / 2.0);
+    driver.render();
+}
+
+/// A click on the Font combo opens its popup list on a pixel surface;
+/// a click on a row commits it under the combo's own id.
+#[test]
+fn gtk_toolbar_combo_pick_from_popup_commits_under_the_item_id() {
+    let mut driver = gtk_toolbar_combo_driver();
+    assert!(driver.screen_contains("▾"), "{:?}", driver.painted_texts());
+    gtk_click_text(&mut driver, "Calibri");
+    assert_eq!(driver.app().last_message, "opened demo:font");
+    assert!(
+        driver.screen_contains("Verdana"),
+        "the list paints every font: {:?}",
+        driver.painted_texts()
+    );
+    gtk_click_text(&mut driver, "Georgia");
+    assert_eq!(
+        driver.app().last_message,
+        "demo:font = Georgia",
+        "{:?}",
+        driver.painted_texts()
+    );
+    assert_eq!(driver.app().value("demo:font"), "Georgia");
+    assert!(!driver.screen_contains("Verdana"), "the list closed");
+}
+
+/// Typing into the editable Size combo on a pixel surface reports each
+/// edit and Enter commits the typed value under the combo's id.
+#[test]
+fn gtk_toolbar_combo_typed_size_commits_under_the_item_id() {
+    let mut driver = gtk_toolbar_combo_driver();
+    gtk_click_text(&mut driver, "11");
+    assert_eq!(driver.app().last_message, "opened demo:size");
+    driver.press_named(NamedKey::Backspace);
+    driver.press_named(NamedKey::Backspace);
+    driver.type_char('1');
+    driver.type_char('3');
+    assert_eq!(driver.app().last_message, "typing demo:size = 13");
+    driver.press_named(NamedKey::Enter);
+    assert_eq!(driver.app().last_message, "demo:size = 13");
+    assert_eq!(driver.app().value("demo:size"), "13");
 }
 
 // ─── ToolbarStackDemo: stacked small-button columns on a pixel surface ─────

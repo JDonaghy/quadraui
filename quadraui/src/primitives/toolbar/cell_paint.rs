@@ -143,7 +143,10 @@ fn combo_cells(value: &str, width: u16) -> Vec<char> {
         cells.push('\u{2026}');
     }
     let used = if truncated { used } else { used.min(budget) };
-    cells.extend(std::iter::repeat_n(' ', budget.saturating_sub(used) as usize));
+    cells.extend(std::iter::repeat_n(
+        ' ',
+        budget.saturating_sub(used) as usize,
+    ));
     cells.extend([' ', '\u{25BE}', ']']);
     cells
 }
