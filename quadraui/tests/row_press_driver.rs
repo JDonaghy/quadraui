@@ -287,12 +287,15 @@ fn a_middle_click_on_a_table_row_reports_its_button() {
     driver.middle_click(x, y);
     assert_eq!(
         driver.app().table_events(),
-        vec![DataTableEvent::RowClicked {
-            idx: 3,
-            col: Some(0),
-            button: MouseButton::Middle,
-            modifiers: Modifiers::default(),
-        }]
+        vec![
+            DataTableEvent::ColumnFocused { col: 0 },
+            DataTableEvent::RowClicked {
+                idx: 3,
+                col: Some(0),
+                button: MouseButton::Middle,
+                modifiers: Modifiers::default(),
+            },
+        ]
     );
 }
 
@@ -361,6 +364,7 @@ fn single_mode_table_treats_a_shift_click_as_a_plain_click() {
     assert_eq!(
         driver.app().table_events(),
         vec![
+            DataTableEvent::ColumnFocused { col: 0 },
             DataTableEvent::RowSelected { idx: 1 },
             DataTableEvent::RowSelected { idx: 3 },
         ]

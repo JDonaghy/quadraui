@@ -5,7 +5,9 @@
 // and every callback fires from the real event a user's gesture produces
 // -- `onSort` from a header click, `onContextMenu` from a right-click,
 // `onColumnResized` from a divider drag, `onRowsRequested` from a windowed
-// table's `RowsRequested`.
+// table's `RowsRequested`, `onColumnFocus` from a press or Left/Right
+// moving the keyboard's column cursor, and `onContextMenu`/`onActivate`'s
+// own trailing `col` argument.
 //
 // Run against a built addon, e.g.:
 //
@@ -185,15 +187,46 @@ test("a header click fires onSort with the next direction", () => {
   assert.deepEqual(state.calls[state.calls.length - 1], [1, true]);
 });
 
-test("a right-click fires onContextMenu", () => {
-  const seen: Array<[number, unknown]> = [];
-  const h = ui({ onContextMenu: (idx: number, position: unknown) => seen.push([idx, position]) });
+test("a right-click fires onContextMenu with the column under the pointer", () => {
+  const seen: Array<[number, unknown, number | undefined]> = [];
+  const h = ui({ onContextMenu: (idx: number, position: unknown, col?: number) => seen.push([idx, position, col]) });
   rightClick(h, "bob");
   assert.deepEqual(
-    seen.map(([idx]) => idx),
-    [1],
+    seen.map(([idx, , col]) => [idx, col]),
+    [[1, 0]],
   );
   assert.ok("x" in (seen[0][1] as object) && "y" in (seen[0][1] as object));
+
+  rightClick(h, "40");
+  assert.deepEqual(
+    seen.map(([idx, , col]) => [idx, col]),
+    [[1, 0], [1, 1]],
+  );
+});
+
+test("a double-click fires onActivate with the last column the keyboard cursor or a press focused", () => {
+  const focused: number[] = [];
+  const activated: Array<[number, number | undefined]> = [];
+  const h = ui({
+    onColumnFocus: (col: number) => focused.push(col),
+    onActivate: (idx: number, col?: number) => activated.push([idx, col]),
+  });
+
+  // The click lands in "Name" (column 0), moving the keyboard's column
+  // cursor there for the first time, so it is reported too.
+  h.clickText("alice");
+  assert.deepEqual(focused, [0]);
+
+  // Right moves the cursor to "Age in years" (column 1).
+  h.press("Right");
+  assert.deepEqual(focused, [0, 1]);
+
+  // A double-click back on "Name" moves the cursor again before
+  // activating the row, and `onActivate`'s own `col` is that move, not
+  // a field of `RowDoubleClicked` itself.
+  h.doubleClickText("cleo");
+  assert.deepEqual(focused, [0, 1, 0]);
+  assert.deepEqual(activated, [[2, 0]]);
 });
 
 test("dragging a divider fires onColumnResized", () => {

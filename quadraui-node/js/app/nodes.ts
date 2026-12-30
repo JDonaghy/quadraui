@@ -1058,17 +1058,32 @@ export interface TableOptions extends LayoutOptions, DragRoleOptions {
    * is one row); when set it wins over `scrollOffset`.
    */
   scrollPx?: number | null;
-  onActivate?: (idx: number) => void;
+  /**
+   * Fires on `RowDoubleClicked` or `RowActivated` (a mouse double-click
+   * and an Enter-to-activate both mean "open this row"). `col` is the
+   * last column a press or Left/Right (`onColumnFocus`) landed the
+   * keyboard's column cursor on -- `undefined` when the table has never
+   * reported one.
+   */
+  onActivate?: (idx: number, col?: number) => void;
   onSelect?: (idx: number) => void;
   onHeaderClick?: (col: number) => void;
   onSort?: (col: number, ascending: boolean) => void;
   onColumnResized?: (col: number, overrides: (number | null)[]) => void;
   onRowsRequested?: (start: number, count: number) => void;
   onSelection?: (indices: number[]) => void;
-  onContextMenu?: (idx: number, position: Point) => void;
-  onClick?: (idx: number, button: MouseButton) => void;
+  /** `col` is the column under the pointer, `undefined` when the press landed outside every column. */
+  onContextMenu?: (idx: number, position: Point, col?: number) => void;
+  /** `col` is the column under the pointer, `undefined` when the press landed outside every column. */
+  onClick?: (idx: number, button: MouseButton, col?: number) => void;
   /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
   onScroll?: (scrollOffset: number) => void;
+  /**
+   * Fires on `ColumnFocused`: Left/Right moved the keyboard's column
+   * cursor, or a press (a click, a right-click, a double-click) landed
+   * on a column other than the one it was last on.
+   */
+  onColumnFocus?: (col: number) => void;
 }
 
 function sortWire(sort: TableSort | undefined): [number, SortDirection] | null {
@@ -1109,12 +1124,18 @@ function nextSortAscending(sort: [number, SortDirection] | null, col: number): b
  * With `selectionMode: "Multi"`, Ctrl/Cmd and Shift clicks, Shift+Up/Down,
  * Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection and fire
  * `onSelection(indices)` (`SelectionSet`); pass the set back as
- * `selectedIndices` to paint it. `onContextMenu(idx, position)` fires on a
- * right-click (`ContextMenuRequested`), and `onClick(idx, button)` on a
- * middle or back/forward press (`RowClicked`). `onScroll(scrollOffset)`
+ * `selectedIndices` to paint it. `onContextMenu(idx, position, col)` fires on a
+ * right-click (`ContextMenuRequested`), and `onClick(idx, button, col)` on a
+ * middle or back/forward press (`RowClicked`) -- `col` is the column under
+ * the pointer. `onScroll(scrollOffset)`
  * fires on `ScrollChanged` -- see `TableOptions.scrollOffset`'s own doc;
  * write it back onto `scrollOffset` to keep the position across a
  * re-render, including one that remounts this id after it left the tree.
+ *
+ * `onColumnFocus(col)` fires on `ColumnFocused`: Left/Right moving the
+ * keyboard's column cursor, or a press landing on a different column than
+ * it was last on. `onActivate`'s own `col` is this same last-focused
+ * column, not a field of `RowDoubleClicked`/`RowActivated` themselves.
  *
  * `draggable: true` arms this table as a drag source, `dropTarget: true`/
  * `"rows"` as a drop target -- see {@link DragRoleOptions} for
@@ -1184,8 +1205,21 @@ function dataTablePayload(
 }
 
 export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], options: TableOptions = {}): Node {
-  const { id = null, sort, onActivate, onSelect, onHeaderClick, onSort, onColumnResized, onRowsRequested, onSelection, onContextMenu, onClick, onScroll } =
-    options;
+  const {
+    id = null,
+    sort,
+    onActivate,
+    onSelect,
+    onHeaderClick,
+    onSort,
+    onColumnResized,
+    onRowsRequested,
+    onSelection,
+    onContextMenu,
+    onClick,
+    onScroll,
+    onColumnFocus,
+  } = options;
   const wireSort = sortWire(sort);
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
@@ -1213,6 +1247,7 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_click: onClick as AnyCallback | undefined,
     on_scroll: onScroll as AnyCallback | undefined,
+    on_column_focus: onColumnFocus as AnyCallback | undefined,
     ...dragRoleCallbacks(options),
   });
   return sized({ kind: "data_table", id, callbacks, children: {}, build }, options);
@@ -1254,8 +1289,21 @@ export type TableBodyOptions = Omit<TableOptions, keyof LayoutOptions | keyof Dr
  * `extraCallbacks`.
  */
 export function TableBody(columns: ColumnDescriptor[], rows: DataRowDescriptor[], options: TableBodyOptions): MsvBody {
-  const { id, sort, onActivate, onSelect, onHeaderClick, onSort, onColumnResized, onRowsRequested, onSelection, onContextMenu, onClick, onScroll } =
-    options;
+  const {
+    id,
+    sort,
+    onActivate,
+    onSelect,
+    onHeaderClick,
+    onSort,
+    onColumnResized,
+    onRowsRequested,
+    onSelection,
+    onContextMenu,
+    onClick,
+    onScroll,
+    onColumnFocus,
+  } = options;
   const wireSort = sortWire(sort);
   const headerClick =
     onSort === undefined
@@ -1274,6 +1322,7 @@ export function TableBody(columns: ColumnDescriptor[], rows: DataRowDescriptor[]
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_click: onClick as AnyCallback | undefined,
     on_scroll: onScroll as AnyCallback | undefined,
+    on_column_focus: onColumnFocus as AnyCallback | undefined,
   });
   return { wire: { Table: dataTablePayload(id, columns, rows, options, wireSort) }, id, callbacks };
 }

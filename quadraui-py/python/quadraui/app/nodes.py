@@ -1597,7 +1597,7 @@ def Table(
     h_scroll: Optional[float] = None,
     selection_mode: str = "Single",
     selected_indices: Optional[list[int]] = None,
-    on_activate: Optional[Callable[[int], None]] = None,
+    on_activate: Optional[Callable[..., None]] = None,
     on_select: Optional[Callable[[int], None]] = None,
     on_header_click: Optional[Callable[[int], None]] = None,
     on_sort: Optional[Callable[[int, bool], None]] = None,
@@ -1605,9 +1605,10 @@ def Table(
     on_column_resized: Optional[Callable[[int, list[Optional[float]]], None]] = None,
     on_rows_requested: Optional[Callable[[int, int], None]] = None,
     on_selection: Optional[Callable[[list[int]], None]] = None,
-    on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
+    on_context_menu: Optional[Callable[..., None]] = None,
     on_header_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
-    on_click: Optional[Callable[[int, str], None]] = None,
+    on_click: Optional[Callable[..., None]] = None,
+    on_column_focus: Optional[Callable[[int], None]] = None,
     draggable: Optional[bool] = None,
     drop_target: Optional["DropTarget"] = None,
     drag_payload_kind: Optional[str] = None,
@@ -1667,11 +1668,20 @@ def Table(
     With `selection_mode="Multi"`, Ctrl/Cmd and Shift clicks, Shift+Up/Down,
     Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection and fire
     `on_selection(indices)` (`SelectionSet`); pass the set back as
-    `selected_indices` to paint it. `on_context_menu(idx, position)` fires
-    on a right-click (`ContextMenuRequested`), and `on_click(idx, button)`
-    on a middle or back/forward press (`RowClicked`).
+    `selected_indices` to paint it. `on_context_menu(idx, position, col)` fires
+    on a right-click (`ContextMenuRequested`), and `on_click(idx, button, col)`
+    on a middle or back/forward press (`RowClicked`) -- `col` is the column
+    under the pointer, accepted only by a callback whose own signature
+    takes it (an `on_context_menu(idx, position)`/`on_click(idx, button)`
+    written before `col` existed keeps working unchanged).
     `on_header_context_menu(col, position)` fires on a right-click on the
     header strip itself, rather than a row (`HeaderContextMenuRequested`).
+
+    `on_column_focus(col)` fires on `ColumnFocused`: Left/Right moving the
+    keyboard's column cursor, or a press landing on a different column
+    than it was last on. `on_activate`'s own trailing `col` (also accepted
+    only by a callback that declares it) is this same last-focused
+    column, not a field of `RowDoubleClicked`/`RowActivated` themselves.
 
     `draggable=True` arms this table as a drag source, `drop_target=True`
     (or `"rows"`/`"widget"`, naming the address scheme explicitly -- a bare
@@ -1742,6 +1752,7 @@ def Table(
         on_header_context_menu=on_header_context_menu,
         on_click=on_click,
         on_scroll=on_scroll,
+        on_column_focus=on_column_focus,
         **_drag_event_callbacks(
             on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
         ),
@@ -1791,7 +1802,7 @@ def TableBody(
     h_scroll: Optional[float] = None,
     selection_mode: str = "Single",
     selected_indices: Optional[list[int]] = None,
-    on_activate: Optional[Callable[[int], None]] = None,
+    on_activate: Optional[Callable[..., None]] = None,
     on_select: Optional[Callable[[int], None]] = None,
     on_header_click: Optional[Callable[[int], None]] = None,
     on_sort: Optional[Callable[[int, bool], None]] = None,
@@ -1799,9 +1810,10 @@ def TableBody(
     on_column_resized: Optional[Callable[[int, list[Optional[float]]], None]] = None,
     on_rows_requested: Optional[Callable[[int, int], None]] = None,
     on_selection: Optional[Callable[[list[int]], None]] = None,
-    on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
+    on_context_menu: Optional[Callable[..., None]] = None,
     on_header_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
-    on_click: Optional[Callable[[int, str], None]] = None,
+    on_click: Optional[Callable[..., None]] = None,
+    on_column_focus: Optional[Callable[[int], None]] = None,
 ) -> _MsvBody:
     """A `DataTable` section body for a `MultiSectionView`'s
     `MsvSection(body=...)` -- the wire-level `SectionBody::Table` a
@@ -1845,6 +1857,7 @@ def TableBody(
         on_header_context_menu=on_header_context_menu,
         on_click=on_click,
         on_scroll=on_scroll,
+        on_column_focus=on_column_focus,
     )
     return _MsvBody({"Table": table}, id=id, callbacks=callbacks)
 

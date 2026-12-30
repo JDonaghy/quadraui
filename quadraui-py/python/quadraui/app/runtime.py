@@ -324,16 +324,21 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "ScrollChanged": ("on_scroll", lambda p: (p["scroll_offset"],)),
     },
     "DataTable": {
-        "RowDoubleClicked": ("on_activate", lambda p: (p["idx"],)),
-        "RowActivated": ("on_activate", lambda p: (p["idx"],)),
+        # `RowDoubleClicked`/`RowActivated`/`ContextMenuRequested`/
+        # `RowClicked` are dispatched by `_dispatch`'s own `DataTable`
+        # block above this map, not here -- each needs a `col` trailing
+        # argument gated by `_bindable_prefix_len`, which this map's
+        # fixed-arity `extract_args` can't express.
         "RowSelected": ("on_select", lambda p: (p["idx"],)),
         "HeaderClicked": ("on_header_click", lambda p: (p["col"],)),
         "ColumnResized": ("on_column_resized", lambda p: (p["col"], p["overrides"])),
         "SelectionSet": ("on_selection", lambda p: (p["indices"],)),
-        "ContextMenuRequested": ("on_context_menu", lambda p: (p["idx"], p["position"])),
-        "RowClicked": ("on_click", lambda p: (p["idx"], p["button"])),
         "HeaderContextMenuRequested": ("on_header_context_menu", lambda p: (p["col"], p["position"])),
         "ScrollChanged": ("on_scroll", lambda p: (p["scroll_offset"],)),
+        # Left/Right moved the keyboard's column cursor, or a press
+        # landed on a different column than it was last on -- see
+        # `DataTable::focus_column` on the Rust side.
+        "ColumnFocused": ("on_column_focus", lambda p: (p["col"],)),
     },
     "List": {
         "SelectionChanged": ("on_select", lambda p: (p["idx"],)),
@@ -630,6 +635,9 @@ class App:
         self._quit_requested = False
         self._dispatching = False
         self._registry: Dict[str, Dict[str, Callable[..., None]]] = {}
+        # Every `DataTable`'s last `ColumnFocused` column, by widget id --
+        # see `_dispatch`'s own `DataTable` block.
+        self._data_table_column_cursor: Dict[str, int] = {}
         self._pending_tasks: "set[asyncio.Task[Any]]" = set()
         self._component_states: Dict[Any, Dict[str, Any]] = {}
         self._menu_views: Dict[str, Dict[str, Any]] = {}
@@ -1706,6 +1714,47 @@ class App:
         # as a top-level key would collide with this check.
         if "kind" in event and event["kind"] in ("drag_started", "drag_over", "dropped"):
             return self._dispatch_drag_gesture(event)
+
+        # A `DataTable` press, double-click or keyboard column move that
+        # needs more than its own flat payload: `ColumnFocused` (a press
+        # or Left/Right landing on a different column than the table's
+        # own `cursor_col`, see `DataTable::focus_column` on the Rust
+        # side) latches this table's last-known column in
+        # `self._data_table_column_cursor`, so `RowDoubleClicked`/
+        # `RowActivated` -- whose own payload carries no `col` -- can
+        # report it to `on_activate` as a trailing argument, the same
+        # column `ContextMenuRequested`'s own `col` field and
+        # `RowClicked`'s own `col` field already carry. `col` is a
+        # trailing argument gated by `_bindable_prefix_len`, the same way
+        # `Toolbar`'s own `rect`/`hidden` are below, so an
+        # `on_activate(idx)`/`on_context_menu(idx, position)`/
+        # `on_click(idx, button)` callback written before this existed
+        # keeps working unchanged. `ColumnFocused` itself, and every
+        # other `DataTable` variant, falls through to
+        # `_CONTAINER_EVENT_MAP` below.
+        if "DataTable" in event:
+            widget_id, activation = event["DataTable"]
+            if isinstance(activation, dict):
+                if "ColumnFocused" in activation:
+                    self._data_table_column_cursor[widget_id] = activation["ColumnFocused"]["col"]
+                else:
+                    for variant_name, callback_name, keys in (
+                        ("RowDoubleClicked", "on_activate", ("idx",)),
+                        ("RowActivated", "on_activate", ("idx",)),
+                        ("ContextMenuRequested", "on_context_menu", ("idx", "position")),
+                        ("RowClicked", "on_click", ("idx", "button")),
+                    ):
+                        payload = activation.get(variant_name)
+                        if payload is None:
+                            continue
+                        callback = self._registry.get(widget_id, {}).get(callback_name)
+                        if callback is None:
+                            return False
+                        col = payload.get("col", self._data_table_column_cursor.get(widget_id))
+                        full_args: Tuple[Any, ...] = tuple(payload[key] for key in keys) + (col,)
+                        n = _bindable_prefix_len(callback, full_args)
+                        self._invoke_callback(callback, *full_args[:n])
+                        return True
 
         # A windowed widget asking for another slice of its rows: a
         # top-level event keyed by the payload's own widget id.

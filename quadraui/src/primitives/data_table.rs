@@ -3743,11 +3743,36 @@ impl DataTable {
         }
     }
 
+    /// Move the keyboard's column cursor to `col` and report it via
+    /// [`DataTableEvent::ColumnFocused`] before the caller's own row event
+    /// — the same trail Left/Right already leaves — so a pointer press on
+    /// a cell is resolved from the same [`DataTableLayout`] paint uses,
+    /// and an app already listening for the focused column (to drive a
+    /// per-cell action) hears it without the row event itself carrying
+    /// `col`. A no-op when the press landed outside every column
+    /// ([`DataTableLayout::column_hit`] returned `None`) or already
+    /// matches the live cursor.
+    fn focus_column(
+        &self,
+        state: &mut DataTableState,
+        col: Option<usize>,
+        cx: &mut crate::interactive::EventCx,
+    ) {
+        use crate::interactive::WidgetAction;
+        if let Some(col) = col {
+            if state.cursor_col != Some(col) {
+                state.cursor_col = Some(col);
+                cx.emit(DataTableEvent::ColumnFocused { col }.into_ui_event(self.id));
+            }
+        }
+    }
+
     /// A press of `button` on body row `idx`, resolved by
     /// [`crate::SelectionCore::press`]: a left press selects (or, in
     /// [`SelectionMode::Multi`], grows the set with Ctrl/Cmd or Shift), a
     /// right press asks for the context menu, any other button reports
     /// [`DataTableEvent::RowClicked`].
+    #[allow(clippy::too_many_arguments)]
     fn handle_row_press(
         &self,
         state: &mut DataTableState,
@@ -3756,6 +3781,7 @@ impl DataTable {
         button: crate::event::MouseButton,
         mods: Modifiers,
         position: crate::event::Point,
+        cx: &mut crate::interactive::EventCx,
     ) -> crate::Handled<DataTableEvent> {
         let current = self.current_idx(state);
         state.selection.sync_painted(&self.selected_indices);
@@ -3766,6 +3792,7 @@ impl DataTable {
             state.cursor = Some(idx);
             state.selected.set(&self.selected_idx, Some(idx));
         }
+        self.focus_column(state, col, cx);
         crate::Handled::Event(DataTableEvent::from_row_press(
             press, idx, col, mods, position,
         ))
@@ -3969,6 +3996,7 @@ impl crate::interactive::Interactive for DataTable {
                         MouseButton::Left,
                         *mods,
                         abs(local),
+                        cx,
                     ),
                     DataTableHit::Footer | DataTableHit::Empty => Handled::Consumed,
                 }
@@ -3979,6 +4007,7 @@ impl crate::interactive::Interactive for DataTable {
                 ..
             } => match hit(local) {
                 DataTableHit::Row { idx } => {
+                    self.focus_column(state, layout.layout.column_hit(local.x), cx);
                     Handled::Event(DataTableEvent::RowDoubleClicked { idx })
                 }
                 _ => Handled::Ignored,
@@ -3996,6 +4025,7 @@ impl crate::interactive::Interactive for DataTable {
                     *button,
                     *mods,
                     abs(local),
+                    cx,
                 ),
                 DataTableHit::Header { col } if *button == MouseButton::Right => {
                     Handled::Event(DataTableEvent::HeaderContextMenuRequested {

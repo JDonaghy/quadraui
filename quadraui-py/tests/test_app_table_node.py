@@ -4,7 +4,9 @@ marker, column widths, the footer, a window over a larger collection), and
 every callback fires from the real event a user's gesture produces --
 `on_sort` from a header click, `on_context_menu` from a right-click,
 `on_column_resized` from a divider drag, `on_rows_requested` from a windowed
-table's `RowsRequested`.
+table's `RowsRequested`, `on_column_focus` from a press or Left/Right
+moving the keyboard's column cursor, and `on_context_menu`/`on_activate`'s
+own trailing `col` argument.
 
 Run against a built wheel/extension, e.g.:
 
@@ -178,6 +180,44 @@ def test_right_click_fires_on_context_menu():
     ui.dispatch({"MouseUp": {"button": "Right", "position": position}})
     assert [idx for idx, _ in seen] == [1]
     assert set(seen[0][1]) >= {"x", "y"}
+
+
+def test_right_click_fires_on_context_menu_with_the_column_when_the_callback_accepts_it():
+    seen = []
+    ui = _ui(on_context_menu=lambda idx, position, col: seen.append((idx, col)))
+    ui.right_click_text("bob")
+    assert seen == [(1, 0)]
+    ui.right_click_text("40")
+    assert seen == [(1, 0), (1, 1)]
+
+
+def test_double_click_fires_on_activate_with_the_last_column_a_press_or_arrow_key_focused():
+    focused = []
+    activated = []
+    ui = _ui(
+        on_column_focus=lambda col: focused.append(col),
+        on_activate=lambda idx, col: activated.append((idx, col)),
+    )
+    # The click lands in "Name" (column 0), moving the keyboard's column
+    # cursor there for the first time, so it is reported too.
+    ui.click_text("alice")
+    assert focused == [0]
+    # Right moves the cursor to "Age in years" (column 1).
+    ui.press("Right")
+    assert focused == [0, 1]
+    # A double-click back on "Name" moves the cursor again before
+    # activating the row, and `on_activate`'s own `col` is that move, not
+    # a field of `RowDoubleClicked` itself.
+    ui.double_click_text("cleo")
+    assert focused == [0, 1, 0]
+    assert activated == [(2, 0)]
+
+
+def test_on_activate_with_no_col_parameter_still_works_unchanged():
+    activated = []
+    ui = _ui(on_activate=lambda idx: activated.append(idx))
+    ui.double_click_text("bob")
+    assert activated == [1]
 
 
 def test_right_click_on_the_header_fires_on_header_context_menu():
