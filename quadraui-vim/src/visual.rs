@@ -193,7 +193,7 @@ pub(crate) fn enter<B: TextBuffer + ?Sized>(
             engine.curswant = None;
         }
     }
-    vec![Effect::ModeChanged(engine.mode.to_string())]
+    vec![Effect::mode_changed(engine.mode.id())]
 }
 
 /// Leaves Visual mode back to Normal: records `` `< ``/`` `> `` and the
@@ -208,7 +208,7 @@ pub(crate) fn leave<B: TextBuffer + ?Sized>(engine: &mut VimEngine, buf: &B) -> 
     let head = clamp_to_buffer(buf, engine.selections.primary().head);
     engine.mode = Mode::Normal;
     engine.set_primary_cursor(head);
-    vec![Effect::ModeChanged(engine.mode.to_string())]
+    vec![Effect::mode_changed(engine.mode.id())]
 }
 
 /// Sets mode to Normal, recording `gv`'s marks and kind first — what every
@@ -263,7 +263,7 @@ pub(crate) fn reselect<B: TextBuffer + ?Sized>(engine: &mut VimEngine, buf: &B) 
     // doing in Normal mode before `gv` has no bearing on this reselected
     // span.
     engine.curswant = None;
-    vec![Effect::ModeChanged(engine.mode.to_string())]
+    vec![Effect::mode_changed(engine.mode.id())]
 }
 
 /// The active selection's size as `:h visual-repeat` reapplies it —
@@ -318,7 +318,7 @@ pub(crate) fn select_extent<B: TextBuffer + ?Sized>(
     engine.selections = Selections::single(Selection::new(start, Pos::new(end_line, end_col)));
     engine.mode = Mode::Visual(extent.kind);
     engine.curswant = extent.to_eol.then_some(CURSWANT_EOL);
-    vec![Effect::ModeChanged(engine.mode.to_string())]
+    vec![Effect::mode_changed(engine.mode.id())]
 }
 
 // ---------------------------------------------------------------------
@@ -522,17 +522,17 @@ pub(crate) fn handle_visual_key<B: TextBuffer, R: RegisterStore>(
         }
     }
     if engine.mode != before {
-        let name = engine.mode.to_string();
+        let id = engine.mode.id();
         let reported = effects
             .iter()
             .rev()
             .find_map(|e| match e {
-                Effect::ModeChanged(m) => Some(m == &name),
+                Effect::ModeChanged(_) => Some(e.mode_id() == Some(id)),
                 _ => None,
             })
             .unwrap_or(false);
         if !reported {
-            effects.push(Effect::ModeChanged(name));
+            effects.push(Effect::mode_changed(id));
         }
     }
     effects

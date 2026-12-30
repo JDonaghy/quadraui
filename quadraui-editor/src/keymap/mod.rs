@@ -27,7 +27,7 @@ pub mod mapping;
 
 use mapping::shift_bit_matters;
 use quadraui_edit::EditEngine;
-use quadraui_text::{Effect, Key, Modifiers, Pos, RegisterStore, Selections};
+use quadraui_text::{CommandId, Effect, Key, Modifiers, Pos, RegisterStore, Selections};
 use quadraui_vim::VimEngine;
 
 use crate::document::Document;
@@ -457,6 +457,18 @@ impl KeymapCommand {
             Self::Set(name) => (KEYMAP_SET_COMMAND, vec![name.clone()]),
             Self::Query => (KEYMAP_SET_COMMAND, Vec::new()),
         }
+    }
+
+    /// The typed [`CommandId`] of [`Self::to_command`]'s command id.
+    pub fn command_id(&self) -> CommandId {
+        CommandId::from_static(self.to_command().0)
+    }
+
+    /// This command as the [`Effect::HostCommand`] a host receives —
+    /// [`Self::from_command`] parses its payload back to this value.
+    pub fn to_effect(&self) -> Effect {
+        let (_, args) = self.to_command();
+        Effect::host_command(self.command_id(), args)
     }
 
     /// The keymap name this command switches to, given the [`Keymap::name`]

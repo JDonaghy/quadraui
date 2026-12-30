@@ -872,4 +872,61 @@ mod tests {
         );
         assert_eq!(reg(&state, '"'), None);
     }
+
+    #[test]
+    fn host_commands_carry_typed_ids() {
+        use crate::keymap::{KeymapCommand, KEYMAP_SET_COMMAND, KEYMAP_TOGGLE_COMMAND};
+        use quadraui_text::CommandId;
+
+        let mut doc = Document::from_text("a", UndoKind::Linear);
+        let mut state = ExState::new();
+        let typed = |effects: Vec<Effect>| -> Vec<(CommandId, Vec<String>)> {
+            effects
+                .iter()
+                .map(|e| {
+                    let id = e.command_id().expect("a HostCommand");
+                    (id, e.command_args().unwrap().to_vec())
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            typed(execute_line("w", &mut doc, &mut state)),
+            vec![(CommandId::WRITE, vec![])]
+        );
+        assert_eq!(
+            typed(execute_line("wq! foo.txt", &mut doc, &mut state)),
+            vec![(CommandId::new("wq!"), vec!["foo.txt".to_string()])]
+        );
+        assert_eq!(
+            typed(execute_line("Keymaps", &mut doc, &mut state)),
+            vec![(
+                CommandId::from_static(crate::keymap::mapping::KEYMAPS_EDIT_COMMAND),
+                vec![]
+            )]
+        );
+        assert_eq!(
+            typed(execute_line(
+                "set keymap! keymap=vscode keymap?",
+                &mut doc,
+                &mut state
+            )),
+            vec![
+                (CommandId::from_static(KEYMAP_TOGGLE_COMMAND), vec![]),
+                (
+                    CommandId::from_static(KEYMAP_SET_COMMAND),
+                    vec!["vscode".to_string()]
+                ),
+                (CommandId::from_static(KEYMAP_SET_COMMAND), vec![]),
+            ]
+        );
+        assert_eq!(
+            KeymapCommand::Set("vscode".into()).to_effect(),
+            Effect::HostCommand(KEYMAP_SET_COMMAND.to_string(), vec!["vscode".to_string()])
+        );
+        assert_eq!(
+            KeymapCommand::Toggle.command_id(),
+            CommandId::from_static(KEYMAP_TOGGLE_COMMAND)
+        );
+    }
 }

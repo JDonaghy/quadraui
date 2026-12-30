@@ -441,7 +441,7 @@ pub(crate) fn gn_select<B: TextBuffer + ?Sized>(
     engine.selections = Selections::single(Selection::new(start, last_char_of(buf, end)));
     engine.mode = Mode::Visual(VisualKind::Char);
     engine.curswant = None;
-    vec![Effect::ModeChanged(engine.mode.to_string())]
+    vec![Effect::mode_changed(engine.mode.id())]
 }
 
 /// Visual-mode `gn`/`gN` (`:h gn`): extends the selection's `head` to the

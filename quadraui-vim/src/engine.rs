@@ -43,8 +43,8 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use quadraui_text::{
-    Edit, Effect, Key, KeyOutcome, Modifiers, NamedKey, Pos, Range, RegisterStore, Selection,
-    Selections, TextBuffer,
+    CommandId, Edit, Effect, Key, KeyOutcome, ModeId, Modifiers, NamedKey, Pos, Range,
+    RegisterStore, Selection, Selections, TextBuffer,
 };
 
 use crate::addsub;
@@ -86,14 +86,26 @@ impl Mode {
     /// string a host reflects (status line, mode indicator) without
     /// knowing this crate's `Mode` type.
     fn name(self) -> &'static str {
+        self.id().as_str()
+    }
+
+    /// The typed [`ModeId`] [`Effect::ModeChanged`] reports this mode as
+    /// — [`Effect::mode_id`] on a mode change this engine emits.
+    pub fn id(self) -> ModeId {
         match self {
-            Mode::Normal => "Normal",
-            Mode::Insert => "Insert",
-            Mode::Replace => "Replace",
-            Mode::Visual(VisualKind::Char) => "Visual",
-            Mode::Visual(VisualKind::Line) => "VisualLine",
-            Mode::Visual(VisualKind::Block) => "VisualBlock",
+            Mode::Normal => ModeId::Normal,
+            Mode::Insert => ModeId::Insert,
+            Mode::Replace => ModeId::Replace,
+            Mode::Visual(VisualKind::Char) => ModeId::Visual,
+            Mode::Visual(VisualKind::Line) => ModeId::VisualLine,
+            Mode::Visual(VisualKind::Block) => ModeId::VisualBlock,
         }
+    }
+}
+
+impl From<Mode> for ModeId {
+    fn from(mode: Mode) -> Self {
+        mode.id()
     }
 }
 
@@ -1312,10 +1324,7 @@ impl VimEngine {
             return Vec::new();
         }
         self.mode = Mode::Normal;
-        vec![
-            Effect::UndoGroupEnd,
-            Effect::ModeChanged(self.mode.to_string()),
-        ]
+        vec![Effect::UndoGroupEnd, Effect::mode_changed(self.mode.id())]
     }
 
     /// Handles one key with no modifiers held — shorthand for
@@ -2470,10 +2479,7 @@ impl VimEngine {
                     return Vec::new();
                 }
                 if let Key::Char(c) = key {
-                    return vec![Effect::HostCommand(
-                        "ctrl-w".to_string(),
-                        vec![c.to_string()],
-                    )];
+                    return vec![Effect::host_command(CommandId::WINDOW, vec![c.to_string()])];
                 }
                 return Vec::new();
             }
@@ -2483,7 +2489,10 @@ impl VimEngine {
                     return Vec::new();
                 }
                 if let Key::Char(c) = key {
-                    return vec![Effect::HostCommand("g@".to_string(), vec![c.to_string()])];
+                    return vec![Effect::host_command(
+                        CommandId::OPERATOR_FUNC,
+                        vec![c.to_string()],
+                    )];
                 }
                 return Vec::new();
             }
@@ -3146,15 +3155,25 @@ impl VimEngine {
                 let forward = (c == 'n') == self.last_search_forward;
                 return crate::search::gn_select(self, buf, ctx, forward, n);
             }
-            // `gd`/`gr`: host-owned (an LSP go-to-definition/references),
-            // same as `=`'s `Effect::HostCommand` for reindenting — this
-            // crate has no symbol table of its own to resolve either one.
             // `g&` (`:h g&`): Vim's synonym for `:%s//~/&` — the last
             // substitution's replacement and flags over every line, with
             // the last search pattern. The host's ex layer runs it.
             Key::Char('&') => return self.submit_command_line("%s//~/&"),
-            Key::Char('d') => return vec![Effect::HostCommand("gd".to_string(), Vec::new())],
-            Key::Char('r') => return vec![Effect::HostCommand("gr".to_string(), Vec::new())],
+            // `gd`/`gr`: host-owned (an LSP go-to-definition/references),
+            // same as `=`'s `Effect::HostCommand` for reindenting — this
+            // crate has no symbol table of its own to resolve either one.
+            Key::Char('d') => {
+                return vec![Effect::host_command(
+                    CommandId::GO_TO_DEFINITION,
+                    Vec::new(),
+                )]
+            }
+            Key::Char('r') => {
+                return vec![Effect::host_command(
+                    CommandId::GO_TO_REFERENCES,
+                    Vec::new(),
+                )]
+            }
             // `g@{motion}`: calls a host-supplied `'operatorfunc'` over a
             // motion's range — a different range-builder from this
             // crate's own operator-pending grammar (`crate::operator`),

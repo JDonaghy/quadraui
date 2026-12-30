@@ -11,7 +11,7 @@
 //! `J`/`gJ` aren't operators at all (no motion follows them), so they're
 //! called directly from `crate::engine`.
 
-use quadraui_text::{Edit, Effect, Pos, Range, TextBuffer};
+use quadraui_text::{CommandId, Edit, Effect, Pos, Range, TextBuffer};
 
 use crate::engine::{HostContext, VimEngine};
 use crate::motion;
@@ -229,8 +229,8 @@ fn dedent_lines<B: TextBuffer>(
 /// [`quadraui_text::Effect::HostCommand`], but this crate ships no indent
 /// policy to drive it with.
 pub(crate) fn host_indent(start_line: usize, end_line: usize) -> Vec<Effect> {
-    vec![Effect::HostCommand(
-        "indent".to_string(),
+    vec![Effect::host_command(
+        CommandId::INDENT,
         vec![start_line.to_string(), end_line.to_string()],
     )]
 }

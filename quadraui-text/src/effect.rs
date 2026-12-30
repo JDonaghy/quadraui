@@ -6,6 +6,8 @@
 //! the engine testable with no host at all: a test just inspects the
 //! returned `Vec<Effect>`.
 
+use std::borrow::Cow;
+
 use crate::key::{Key, Modifiers};
 use crate::pos::Pos;
 
@@ -75,6 +77,184 @@ pub enum Effect {
     /// single verb, never ex syntax) — `:gd` runs an ex command happening
     /// to be named `gd`, while bare `gd` is one keychord.
     ExCommand(String),
+}
+
+impl Effect {
+    /// Builds an [`Effect::ModeChanged`] from a typed [`ModeId`], carrying
+    /// [`ModeId::as_str`] as its name so a host matching on the string
+    /// payload and one reading [`Self::mode_id`] see the same mode.
+    pub fn mode_changed(mode: ModeId) -> Self {
+        Effect::ModeChanged(mode.as_str().to_string())
+    }
+
+    /// Builds an [`Effect::HostCommand`] from a typed [`CommandId`] and its
+    /// positional arguments, carrying [`CommandId::as_str`] as its name.
+    pub fn host_command(id: impl Into<CommandId>, args: Vec<String>) -> Self {
+        Effect::HostCommand(id.into().into_string(), args)
+    }
+
+    /// The typed mode an [`Effect::ModeChanged`] names, or `None` for any
+    /// other variant or a mode name [`ModeId::from_name`] doesn't know.
+    pub fn mode_id(&self) -> Option<ModeId> {
+        match self {
+            Effect::ModeChanged(name) => ModeId::from_name(name),
+            _ => None,
+        }
+    }
+
+    /// The typed id of an [`Effect::HostCommand`], or `None` for any other
+    /// variant.
+    pub fn command_id(&self) -> Option<CommandId> {
+        match self {
+            Effect::HostCommand(name, _) => Some(CommandId::new(name.clone())),
+            _ => None,
+        }
+    }
+
+    /// The positional arguments of an [`Effect::HostCommand`], or `None`
+    /// for any other variant.
+    pub fn command_args(&self) -> Option<&[String]> {
+        match self {
+            Effect::HostCommand(_, args) => Some(args),
+            _ => None,
+        }
+    }
+}
+
+/// An editor engine's mode, as [`Effect::ModeChanged`] reports it — the
+/// typed counterpart of that variant's string payload. Each variant's
+/// [`Self::as_str`] is exactly the string the variant carries, so
+/// [`Self::from_name`] round-trips it.
+///
+/// `#[non_exhaustive]`: an engine's new mode is a new variant here, not a
+/// second mode-id type elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ModeId {
+    /// Vim's Normal mode.
+    Normal,
+    /// Text entry (vim's Insert mode).
+    Insert,
+    /// Overtype entry (vim's `R`/`gR` Replace mode).
+    Replace,
+    /// Characterwise Visual mode (vim's `v`).
+    Visual,
+    /// Linewise Visual mode (vim's `V`).
+    VisualLine,
+    /// Blockwise Visual mode (vim's `Ctrl-V`).
+    VisualBlock,
+}
+
+impl ModeId {
+    /// Every mode id, in declaration order.
+    pub const ALL: [ModeId; 6] = [
+        ModeId::Normal,
+        ModeId::Insert,
+        ModeId::Replace,
+        ModeId::Visual,
+        ModeId::VisualLine,
+        ModeId::VisualBlock,
+    ];
+
+    /// The name [`Effect::ModeChanged`] carries for this mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ModeId::Normal => "Normal",
+            ModeId::Insert => "Insert",
+            ModeId::Replace => "Replace",
+            ModeId::Visual => "Visual",
+            ModeId::VisualLine => "VisualLine",
+            ModeId::VisualBlock => "VisualBlock",
+        }
+    }
+
+    /// The mode whose [`Self::as_str`] is `name`, or `None` for a name no
+    /// variant carries.
+    pub fn from_name(name: &str) -> Option<ModeId> {
+        ModeId::ALL.into_iter().find(|m| m.as_str() == name)
+    }
+}
+
+impl std::fmt::Display for ModeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The name of an [`Effect::HostCommand`] — the typed counterpart of that
+/// variant's string payload. Command names are open-ended (an ex verb, a
+/// keychord, a host plugin's own id), so this is a newtype over the name
+/// rather than an enum; the associated constants name the commands this
+/// workspace's engines emit themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CommandId(Cow<'static, str>);
+
+impl CommandId {
+    /// Vim's `gd`: go to definition.
+    pub const GO_TO_DEFINITION: CommandId = CommandId::from_static("gd");
+    /// Vim's `gr`: go to references.
+    pub const GO_TO_REFERENCES: CommandId = CommandId::from_static("gr");
+    /// Vim's `=` reindent over a line span, which the host performs; its
+    /// arguments are the first and last line.
+    pub const INDENT: CommandId = CommandId::from_static("indent");
+    /// Vim's `Ctrl-W` window command; its argument is the following key.
+    pub const WINDOW: CommandId = CommandId::from_static("ctrl-w");
+    /// Vim's `g@` operatorfunc call.
+    pub const OPERATOR_FUNC: CommandId = CommandId::from_static("g@");
+    /// The VS Code keymap's `Ctrl+G` go-to-line prompt.
+    pub const GO_TO_LINE: CommandId = CommandId::from_static("goToLine");
+    /// The ex `:w` write command.
+    pub const WRITE: CommandId = CommandId::from_static("w");
+
+    /// A command id naming `name`.
+    pub fn new(name: impl Into<String>) -> Self {
+        CommandId(Cow::Owned(name.into()))
+    }
+
+    /// A command id naming a `'static` string, usable in a `const`.
+    pub const fn from_static(name: &'static str) -> Self {
+        CommandId(Cow::Borrowed(name))
+    }
+
+    /// The name [`Effect::HostCommand`] carries for this command.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The name, as an owned string.
+    pub fn into_string(self) -> String {
+        self.0.into_owned()
+    }
+}
+
+impl std::fmt::Display for CommandId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<&str> for CommandId {
+    fn from(name: &str) -> Self {
+        CommandId::new(name)
+    }
+}
+
+impl From<String> for CommandId {
+    fn from(name: String) -> Self {
+        CommandId::new(name)
+    }
+}
+
+impl PartialEq<str> for CommandId {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for CommandId {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
 }
 
 /// Whether one key (or, mid-chord, the key sequence ending in it) a host
@@ -231,5 +411,45 @@ mod tests {
             KeyOutcome::Unhandled(keys) => assert_eq!(keys, seq),
             _ => panic!("expected Unhandled"),
         }
+    }
+
+    #[test]
+    fn mode_changed_constructor_carries_the_mode_name() {
+        for mode in ModeId::ALL {
+            let effect = Effect::mode_changed(mode);
+            assert_eq!(effect, Effect::ModeChanged(mode.as_str().to_string()));
+            assert_eq!(effect.mode_id(), Some(mode));
+        }
+    }
+
+    #[test]
+    fn mode_id_reads_a_string_built_mode_change() {
+        assert_eq!(
+            Effect::ModeChanged("VisualBlock".into()).mode_id(),
+            Some(ModeId::VisualBlock)
+        );
+        assert_eq!(Effect::ModeChanged("Bogus".into()).mode_id(), None);
+        assert_eq!(Effect::Message("Insert".into()).mode_id(), None);
+    }
+
+    #[test]
+    fn host_command_constructor_matches_the_string_variant() {
+        let typed = Effect::host_command(CommandId::GO_TO_DEFINITION, Vec::new());
+        assert_eq!(typed, Effect::HostCommand("gd".into(), Vec::new()));
+        assert_eq!(typed.command_id(), Some(CommandId::GO_TO_DEFINITION));
+        assert_eq!(typed.command_args(), Some(&[][..]));
+
+        let with_args = Effect::HostCommand("write".into(), vec!["f.txt".into()]);
+        assert_eq!(with_args.command_id(), Some(CommandId::new("write")));
+        assert_eq!(with_args.command_args(), Some(&["f.txt".to_string()][..]));
+        assert_eq!(Effect::ExCommand("gd".into()).command_id(), None);
+        assert_eq!(Effect::ExCommand("gd".into()).command_args(), None);
+    }
+
+    #[test]
+    fn command_ids_compare_by_name_regardless_of_storage() {
+        assert_eq!(CommandId::from_static("gr"), CommandId::new("gr"));
+        assert_eq!(CommandId::GO_TO_REFERENCES, "gr");
+        assert_eq!(CommandId::from("w").to_string(), "w");
     }
 }
