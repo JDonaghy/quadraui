@@ -172,6 +172,7 @@ impl SidebarPanelLayout {
                     ToolbarHit::Empty
                     | ToolbarHit::Overflow
                     | ToolbarHit::Field(_)
+                    | ToolbarHit::Combo(_)
                     | ToolbarHit::MenuButton(_)
                     | ToolbarHit::SplitButton { .. } => SidebarPanelHit::ToolbarEmpty,
                 };
@@ -688,6 +689,7 @@ pub(crate) mod native_surface_paint {
                 ToolbarButton::Group { .. }
                 | ToolbarButton::Stack { .. }
                 | ToolbarButton::Field { .. }
+                | ToolbarButton::Combo { .. }
                 | ToolbarButton::MenuButton { .. }
                 | ToolbarButton::SplitButton { .. } => {}
             }

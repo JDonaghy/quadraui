@@ -1857,6 +1857,11 @@ path = "examples/tui_toolbar_split.rs"
 required-features = ["tui"]
 
 [[example]]
+name = "tui_toolbar_combo"
+path = "examples/tui_toolbar_combo.rs"
+required-features = ["tui"]
+
+[[example]]
 name = "tui_toolbar_overflow"
 path = "examples/tui_toolbar_overflow.rs"
 required-features = ["tui"]
@@ -1894,6 +1899,11 @@ required-features = ["gtk"]
 [[example]]
 name = "gtk_toolbar_split"
 path = "examples/gtk_toolbar_split.rs"
+required-features = ["gtk"]
+
+[[example]]
+name = "gtk_toolbar_combo"
+path = "examples/gtk_toolbar_combo.rs"
 required-features = ["gtk"]
 
 [[example]]

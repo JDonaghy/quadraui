@@ -930,6 +930,47 @@ pub enum ToolbarButton {
         #[serde(default)]
         spec: Option<crate::primitives::button::ButtonSpec>,
     },
+    /// A dropdown combo — Excel's Font (`Calibri ▾`), Size (`11 ▾`) and
+    /// Number Format (`General ▾`) boxes: the current value, a trailing
+    /// `▾` chevron, and a popup list of `combo`'s
+    /// [`ComboBox::options`](crate::ComboBox::options).
+    ///
+    /// `combo` is an ordinary [`crate::ComboBox`] descriptor and keeps its
+    /// own field meanings: [`ComboBox::text`](crate::ComboBox::text) is
+    /// what the box shows, `committed` the last confirmed value, `open`
+    /// whether the list is showing, `highlighted` the list cursor. The
+    /// list is the box's own dropdown popup, opened through
+    /// [`crate::interactive::Interactive::popups`] under this item's slot,
+    /// so it paints above the frame and routes on every backend the
+    /// runtime drives. Until the user types, the list shows every option
+    /// (not just those matching the current value); once `text` differs
+    /// from `committed` it filters the way a standalone `ComboBox` does.
+    ///
+    /// `editable` allows typing a value that is not in the list (the
+    /// Size box): printable keys edit `text` and report
+    /// [`ToolbarEvent::ComboChanged`]. A non-editable combo (the Number
+    /// Format box) only picks from its list.
+    ///
+    /// Events, all naming this item's `id`: a click (or Enter / Alt+Down
+    /// on the keyboard cursor) reports [`ToolbarEvent::ComboOpened`];
+    /// Up/Down over the open list report [`ToolbarEvent::ComboHighlighted`];
+    /// a click on a list row, or Enter, reports
+    /// [`ToolbarEvent::ComboCommitted`]; Escape or an outside press
+    /// reports [`ToolbarEvent::ComboCancelled`]. [`Toolbar::apply_combo_event`]
+    /// applies any of them to the descriptor.
+    ///
+    /// `width` sizes the slot the same way a [`Self::Field`]'s does. On a
+    /// cell grid the combo paints as a bracketed `[Calibri ▾]` cell; on a
+    /// pixel surface as the `ComboBox`'s own framed field with the chevron
+    /// in its trailing [`MENU_BUTTON_CARET_PX`] strip. Valid at the top
+    /// level only — a `Group` child of this kind is never painted.
+    Combo {
+        id: WidgetId,
+        combo: crate::primitives::combo_box::ComboBox,
+        width: ToolbarItemWidth,
+        #[serde(default)]
+        editable: bool,
+    },
 }
 
 /// Which half of a [`ToolbarButton::SplitButton`] a
@@ -1030,6 +1071,7 @@ impl ToolbarButton {
             | ToolbarButton::Group { .. }
             | ToolbarButton::Stack { .. }
             | ToolbarButton::Field { .. }
+            | ToolbarButton::Combo { .. }
             | ToolbarButton::MenuButton { .. } => None,
         }
     }
@@ -1114,6 +1156,28 @@ pub enum ToolbarEvent {
         rect: Rect,
         hidden: Vec<WidgetId>,
     },
+    /// A [`ToolbarButton::Combo`]'s list was asked open — a click on the
+    /// combo, or Enter / Alt+Down while the keyboard cursor sits on it.
+    /// The host sets the combo's `open = true`.
+    ComboOpened { id: WidgetId },
+    /// An editable [`ToolbarButton::Combo`]'s text was edited — every
+    /// keystroke. `value` is the whole new text. The host sets the
+    /// combo's `text = value` and `open = true`.
+    ComboChanged { id: WidgetId, value: String },
+    /// Up/Down moved an open [`ToolbarButton::Combo`]'s list cursor.
+    /// `index` addresses the list as it is shown. The host sets the
+    /// combo's `highlighted = Some(index)`.
+    ComboHighlighted { id: WidgetId, index: usize },
+    /// A [`ToolbarButton::Combo`] value was chosen — a click on a list
+    /// row, or Enter (the highlighted row, else an editable combo's
+    /// typed text). The host sets the combo's `committed` and `text` to
+    /// `value` and closes the list.
+    ComboCommitted { id: WidgetId, value: String },
+    /// A [`ToolbarButton::Combo`]'s list was dismissed without a choice —
+    /// Escape, an outside press, or a second click on the combo. The
+    /// host reverts the combo's `text` to `committed` and closes the
+    /// list.
+    ComboCancelled { id: WidgetId },
 }
 
 /// Which button a [`ToolbarHit`] hovers or presses — the one
@@ -1134,6 +1198,7 @@ pub(crate) fn hover_target(hit: &ToolbarHit) -> Option<WidgetId> {
         ToolbarHit::Button(id)
         | ToolbarHit::MenuButton(id)
         | ToolbarHit::Field(id)
+        | ToolbarHit::Combo(id)
         | ToolbarHit::SplitButton { id, .. } => Some(*id),
         ToolbarHit::Empty | ToolbarHit::Overflow => None,
     }
@@ -1444,6 +1509,8 @@ pub enum ToolbarItemKind {
     MenuButton,
     /// [`ToolbarButton::SplitButton`] — action body plus pull-down chevron.
     SplitButton,
+    /// [`ToolbarButton::Combo`] dropdown combo.
+    Combo,
 }
 
 /// Resolved bounds of one [`ToolbarButton::Group`] child, inside a
@@ -1526,6 +1593,8 @@ pub enum ToolbarHit {
         id: WidgetId,
         part: ToolbarSplitPart,
     },
+    /// Click landed on a [`ToolbarButton::Combo`] — carries its id.
+    Combo(WidgetId),
 }
 
 /// Sentinel [`VisibleToolbarItem::item_idx`] for the [`ToolbarItemKind::Overflow`]
@@ -1814,6 +1883,11 @@ impl ToolbarLayout {
                     ToolbarItemKind::MenuButton => {
                         if let Some(id) = &vis.action_id {
                             return ToolbarHit::MenuButton(*id);
+                        }
+                    }
+                    ToolbarItemKind::Combo => {
+                        if let Some(id) = &vis.action_id {
+                            return ToolbarHit::Combo(*id);
                         }
                     }
                     ToolbarItemKind::SplitButton => {
@@ -2290,7 +2364,9 @@ pub fn measure_button(
         // The baseline (un-grown) width — `width`'s own minimum.
         // `distribute_flex_width` is what grows a `Flex` field past this
         // once every other item's size is known.
-        ToolbarButton::Field { width, .. } => width.min_width().max(0.0),
+        ToolbarButton::Field { width, .. } | ToolbarButton::Combo { width, .. } => {
+            width.min_width().max(0.0)
+        }
         ToolbarButton::MenuButton { label, icon, .. } => {
             let text = action_text(label, icon.as_deref(), None);
             measure.width_of(&text) + 2.0 * ACTION_H_PAD + MENU_BUTTON_CARET_PX
@@ -2683,7 +2759,9 @@ pub(crate) fn cell_item_width(btn: &ToolbarButton) -> f32 {
         // The baseline (un-grown) cell width — `width`'s own minimum.
         // `distribute_flex_width` grows a `Flex` field past this once
         // every other item's width is known.
-        ToolbarButton::Field { width, .. } => width.min_width().max(0.0),
+        ToolbarButton::Field { width, .. } | ToolbarButton::Combo { width, .. } => {
+            width.min_width().max(0.0)
+        }
         ToolbarButton::MenuButton { label, icon, .. } => {
             let label_w = display_width(label);
             let icon_w = icon.as_ref().map(|s| display_width(s)).unwrap_or(0);
@@ -3039,6 +3117,77 @@ impl Toolbar {
         None
     }
 
+    /// Apply a [`ToolbarButton::Combo`] event to the combo it names, per
+    /// each `Combo*` variant's own documented contract: open the list
+    /// (highlighting the committed value), take typed text, move the
+    /// highlight, commit a value, or revert and close. Returns `true`
+    /// when `event` is a `Combo*` event naming a top-level combo on this
+    /// bar; any other event leaves the bar untouched and returns `false`.
+    ///
+    /// ```
+    /// use quadraui::{ComboBox, Toolbar, ToolbarButton, ToolbarEvent, ToolbarItemWidth, WidgetId};
+    ///
+    /// let id = WidgetId::new("font");
+    /// let mut combo = ComboBox::new(id, vec!["Arial".into(), "Calibri".into()]);
+    /// combo.text = "Calibri".into();
+    /// combo.committed = "Calibri".into();
+    /// let mut bar = Toolbar::new(WidgetId::new("bar")).with_buttons(vec![ToolbarButton::Combo {
+    ///     id,
+    ///     combo,
+    ///     width: ToolbarItemWidth::Fixed(12.0),
+    ///     editable: false,
+    /// }]);
+    ///
+    /// assert!(bar.apply_combo_event(&ToolbarEvent::ComboOpened { id }));
+    /// assert!(bar.apply_combo_event(&ToolbarEvent::ComboCommitted { id, value: "Arial".into() }));
+    /// let ToolbarButton::Combo { combo, .. } = &bar.buttons[0] else { unreachable!() };
+    /// assert_eq!((combo.committed.as_str(), combo.open), ("Arial", false));
+    /// ```
+    pub fn apply_combo_event(&mut self, event: &ToolbarEvent) -> bool {
+        let target = match event {
+            ToolbarEvent::ComboOpened { id }
+            | ToolbarEvent::ComboChanged { id, .. }
+            | ToolbarEvent::ComboHighlighted { id, .. }
+            | ToolbarEvent::ComboCommitted { id, .. }
+            | ToolbarEvent::ComboCancelled { id } => *id,
+            _ => return false,
+        };
+        let Some(combo) = self.buttons.iter_mut().find_map(|btn| match btn {
+            ToolbarButton::Combo { id, combo, .. } if *id == target => Some(combo),
+            _ => None,
+        }) else {
+            return false;
+        };
+        match event {
+            ToolbarEvent::ComboOpened { .. } => {
+                combo.open = true;
+                combo.highlighted = contract::combo_list(combo)
+                    .filtered_indices()
+                    .iter()
+                    .position(|&i| combo.options[i] == combo.committed);
+            }
+            ToolbarEvent::ComboChanged { value, .. } => {
+                combo.text = value.clone();
+                combo.open = true;
+                combo.highlighted = None;
+            }
+            ToolbarEvent::ComboHighlighted { index, .. } => combo.highlighted = Some(*index),
+            ToolbarEvent::ComboCommitted { value, .. } => {
+                combo.committed = value.clone();
+                combo.text = value.clone();
+                combo.open = false;
+                combo.highlighted = None;
+            }
+            ToolbarEvent::ComboCancelled { .. } => {
+                combo.text = combo.committed.clone();
+                combo.open = false;
+                combo.highlighted = None;
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// The semantic event Enter/Space on the keyboard-focused button
     /// ([`Self::focused_index`]) stands for.
     ///
@@ -3059,6 +3208,8 @@ impl Toolbar {
                 id: *id,
                 value: field.value.clone(),
             }),
+            // Enter on a closed combo opens its list.
+            ToolbarButton::Combo { id, .. } => Some(ToolbarEvent::ComboOpened { id: *id }),
             ToolbarButton::Separator
             | ToolbarButton::Label { .. }
             | ToolbarButton::Spacer
@@ -3191,6 +3342,11 @@ impl Toolbar {
             ToolbarButton::Field { id, .. } => {
                 (ToolbarItemKind::Field, visible_main > 0.0, Some(*id))
             }
+            ToolbarButton::Combo { id, combo, .. } => (
+                ToolbarItemKind::Combo,
+                !combo.disabled && visible_main > 0.0,
+                Some(*id),
+            ),
             ToolbarButton::MenuButton { id, .. } => {
                 (ToolbarItemKind::MenuButton, visible_main > 0.0, Some(*id))
             }
@@ -3872,6 +4028,10 @@ fn distribute_flex_width(sizes: &mut [f32], buttons: &[ToolbarButton], extra: &m
         if let ToolbarButton::Field {
             width: ToolbarItemWidth::Flex { min, max },
             ..
+        }
+        | ToolbarButton::Combo {
+            width: ToolbarItemWidth::Flex { min, max },
+            ..
         } = btn
         {
             let room = (max - min).max(0.0);
@@ -4190,6 +4350,12 @@ pub(crate) mod native_surface_paint {
                 ToolbarButton::Field { field, .. } => {
                     paint_field(item, field, surface, theme);
                 }
+                ToolbarButton::Combo { id, combo, .. } => {
+                    let focused = bar.focused_index == Some(vis.item_idx)
+                        || hovered_id == Some(id)
+                        || pressed_id == Some(id);
+                    paint_combo(item, combo, focused, surface, theme, options);
+                }
                 ToolbarButton::MenuButton {
                     id, label, icon, ..
                 } => {
@@ -4494,6 +4660,61 @@ pub(crate) mod native_surface_paint {
         paint_text_field_gui(surface, item, &layout, field, theme, true);
     }
 
+    /// Paint a [`ToolbarButton::Combo`] at `item`: the held
+    /// [`crate::ComboBox`]'s own framed field (through its own pixel
+    /// painter, so the box reads the same as a standalone one), one text
+    /// line tall and placed per `options.valign`, with the `▾` chevron
+    /// centred in its trailing [`super::MENU_BUTTON_CARET_PX`] strip.
+    /// `highlighted` paints the field's focused border — the keyboard
+    /// cursor, a hover or a press on the slot.
+    fn paint_combo(
+        item: Rect,
+        combo: &crate::primitives::combo_box::ComboBox,
+        highlighted: bool,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        options: ToolbarPaintOptions,
+    ) {
+        if item.width <= 0.0 || item.height <= 0.0 {
+            return;
+        }
+        let line_h = surface.surface_line_height().max(1.0);
+        let box_h = (line_h + 2.0 * PILL_FILL_MARGIN_PX).min(item.height);
+        let box_y = valign_offset_y(options.valign, item.y, item.height, box_h);
+        let field = Rect::new(item.x, box_y, item.width, box_h);
+        let caret_w = super::MENU_BUTTON_CARET_PX.min(field.width);
+        let mut shown = combo.clone();
+        shown.focused = highlighted || combo.focused;
+        // The text stops short of the chevron strip.
+        surface.surface_push_clip(Rect::new(
+            field.x,
+            field.y,
+            (field.width - caret_w).max(0.0),
+            field.height,
+        ));
+        crate::primitives::combo_box::native_surface_paint::field(&shown, field, surface, theme);
+        surface.surface_pop_clip();
+        let border = if shown.focused && !combo.disabled {
+            theme.accent_fg
+        } else {
+            theme.border_fg
+        };
+        surface.surface_stroke_rect(field, border, 1.0);
+        let fg = if combo.disabled {
+            theme.muted_fg
+        } else {
+            theme.surface_fg
+        };
+        let (cw, ch) = surface.surface_measure_text(super::MENU_CHEVRON);
+        let cx = field.x + field.width - caret_w + ((caret_w - cw).max(0.0)) / 2.0;
+        let cy = field.y + ((field.height - ch).max(0.0)) / 2.0;
+        surface.surface_draw_text_run(
+            Rect::new(cx, cy, cw.max(0.0), ch.max(0.0)),
+            super::MENU_CHEVRON,
+            fg,
+        );
+    }
+
     /// Paint one [`ToolbarButton::Group`] slot: a shared border around
     /// `item` (the group's own bounds), a 1px divider between adjacent
     /// children, the active child filled with `theme.selected_bg` (the
@@ -4714,7 +4935,8 @@ pub(crate) mod native_surface_paint {
                 | ToolbarButton::Spacer
                 | ToolbarButton::Group { .. }
                 | ToolbarButton::Stack { .. }
-                | ToolbarButton::Field { .. } => {
+                | ToolbarButton::Field { .. }
+                | ToolbarButton::Combo { .. } => {
                     continue;
                 }
             };

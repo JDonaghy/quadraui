@@ -2205,6 +2205,11 @@ class ToolbarEvent(TypedDict):
     FieldCleared: NotRequired[_ToolbarEventFieldCleared]  # A `ToolbarButton::Field`'s clear (×) control was activated, or Escape was pressed while it had focus and a non-empty value — the field's value is now empty.
     MenuRequested: NotRequired[_ToolbarEventMenuRequested]  # A `ToolbarButton::MenuButton`'s pull-down was asked for — a click anywhere on its pill (body or `▾` affordance), or Enter/Space while the keyboard cursor sits on it.
     OverflowRequested: NotRequired[_ToolbarEventOverflowRequested]  # The trailing `»` affordance a `ToolbarOverflow::Menu` layout paints was activated.
+    ComboOpened: NotRequired[_ToolbarEventComboOpened]  # A `ToolbarButton::Combo`'s list was asked open — a click on the combo, or Enter / Alt+Down while the keyboard cursor sits on it.
+    ComboChanged: NotRequired[_ToolbarEventComboChanged]  # An editable `ToolbarButton::Combo`'s text was edited — every keystroke.
+    ComboHighlighted: NotRequired[_ToolbarEventComboHighlighted]  # Up/Down moved an open `ToolbarButton::Combo`'s list cursor.
+    ComboCommitted: NotRequired[_ToolbarEventComboCommitted]  # A `ToolbarButton::Combo` value was chosen — a click on a list row, or Enter (the highlighted row, else an editable combo's typed text).
+    ComboCancelled: NotRequired[_ToolbarEventComboCancelled]  # A `ToolbarButton::Combo`'s list was dismissed without a choice — Escape, an outside press, or a second click on the combo.
 
 class ToolbarItemWidth(TypedDict):
     """Main-axis width policy for a `ToolbarButton::Field`, passed to `Toolbar::layout_with_options` via `measure_button`/`tui_item_width`."""
@@ -3468,6 +3473,12 @@ class _ToolbarButtonAction(TypedDict):
     spec: NotRequired[Optional[ButtonSpec]]  # Optional `crate::ButtonSpec` override, carrying the B3a vocabulary (variant intent, icon placement/gap, a richer tooltip) this variant's own legacy fields above can't express.
     tooltip: NotRequired[str]  # Optional hover tooltip.
 
+class _ToolbarButtonCombo(TypedDict):
+    combo: ComboBox
+    editable: NotRequired[bool]
+    id: WidgetId
+    width: ToolbarItemWidth
+
 class _ToolbarButtonDict(TypedDict):
     Action: NotRequired[_ToolbarButtonAction]  # A clickable action button.
     Label: NotRequired[_ToolbarButtonLabel]  # A non-clickable label segment (e.g.
@@ -3476,6 +3487,7 @@ class _ToolbarButtonDict(TypedDict):
     Field: NotRequired[_ToolbarButtonField]  # An embedded `crate::primitives::text_field::TextField` — the Finder-style trailing-edge search box.
     MenuButton: NotRequired[_ToolbarButtonMenuButton]  # A pull-down button — "Group by ▾", "Action ▾" — painted as an `Self::Action`-shaped pill plus a trailing `▾` affordance.
     SplitButton: NotRequired[_ToolbarButtonSplitButton]  # A split button — Excel's Paste / Insert / Sum — whose body runs an action and whose `▾` chevron opens a pull-down: an `Self::Action` and a `Self::MenuButton` sharing one pill, one hover/pressed look and one keyboard focus stop.
+    Combo: NotRequired[_ToolbarButtonCombo]  # A dropdown combo — Excel's Font (`Calibri ▾`), Size (`11 ▾`) and Number Format (`General ▾`) boxes: the current value, a trailing `▾` chevron, and a popup list of `combo`'s `ComboBox::options`.
 
 class _ToolbarButtonField(TypedDict):
     field: TextField
@@ -3516,6 +3528,24 @@ class _ToolbarButtonStack(TypedDict):
 class _ToolbarEventButtonClicked(TypedDict):
     id: WidgetId
     is_active: bool
+
+class _ToolbarEventComboCancelled(TypedDict):
+    id: WidgetId
+
+class _ToolbarEventComboChanged(TypedDict):
+    id: WidgetId
+    value: str
+
+class _ToolbarEventComboCommitted(TypedDict):
+    id: WidgetId
+    value: str
+
+class _ToolbarEventComboHighlighted(TypedDict):
+    id: WidgetId
+    index: int
+
+class _ToolbarEventComboOpened(TypedDict):
+    id: WidgetId
 
 class _ToolbarEventFieldChanged(TypedDict):
     id: WidgetId

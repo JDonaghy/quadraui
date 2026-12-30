@@ -486,6 +486,7 @@ impl DialogLayout {
                 ToolbarHit::Empty
                 | ToolbarHit::Overflow
                 | ToolbarHit::Field(_)
+                | ToolbarHit::Combo(_)
                 | ToolbarHit::MenuButton(_)
                 | ToolbarHit::SplitButton { .. } => {}
             }

@@ -672,14 +672,27 @@ impl Interactive for ComboBox {
         if !self.open {
             return Vec::new();
         }
-        let field = layout.local_field();
+        vec![self.dropdown_popup(DROPDOWN, layout.local_field(), layout.row_height)]
+    }
+}
+
+impl ComboBox {
+    /// This box's dropdown list as a popup keyed `key`, anchored at
+    /// `field` (in the owner's local space) and as wide as it, one
+    /// `row_height` row per filtered option up to [`MAX_DROPDOWN_ROWS`].
+    /// Row presses arrive at the owner as [`RoutedEvent::PopupEvent`]s
+    /// whose `sub` is the row's filtered index — what [`Self::pick`]
+    /// takes. The standalone box's own [`Interactive::popups`] and a
+    /// [`crate::ToolbarButton::Combo`]'s both open their list through
+    /// this.
+    pub(crate) fn dropdown_popup(&self, key: PopupKey, field: Rect, row_height: f32) -> Popup {
         let size = dropdown_popup_size(
             field.width,
-            layout.dropdown_rows,
+            self.filtered_indices().len(),
             MAX_DROPDOWN_ROWS,
-            layout.row_height,
+            row_height,
         );
-        vec![Popup::new(DROPDOWN, field, size, self.dropdown())]
+        Popup::new(key, field, size, self.dropdown())
     }
 }
 

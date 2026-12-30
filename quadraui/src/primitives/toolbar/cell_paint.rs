@@ -124,6 +124,30 @@ fn split_button_cells(icon: Option<&str>, label: &str) -> Vec<char> {
     cells
 }
 
+/// A [`ToolbarButton::Combo`]'s `[value ▾]` cells, exactly `width` cells
+/// wide: the value (cut short with `…` when it doesn't fit) padded so the
+/// chevron and closing bracket always sit on the slot's trailing edge.
+/// A slot narrower than four cells paints only as much of `[▾]` as fits.
+fn combo_cells(value: &str, width: u16) -> Vec<char> {
+    if width < 4 {
+        return ['[', '\u{25BE}', ']']
+            .into_iter()
+            .take(width as usize)
+            .collect();
+    }
+    let budget = width - 4;
+    let (count, truncated, used) = fit_chars_to_cells(value, budget);
+    let mut cells = vec!['['];
+    cells.extend(value.chars().take(count as usize));
+    if truncated {
+        cells.push('\u{2026}');
+    }
+    let used = if truncated { used } else { used.min(budget) };
+    cells.extend(std::iter::repeat_n(' ', budget.saturating_sub(used) as usize));
+    cells.extend([' ', '\u{25BE}', ']']);
+    cells
+}
+
 /// Put `cells` on `row` from `x`, wide-char aware, stopping before the
 /// first glyph that would cross `max_w` cells.
 fn put_cells(
@@ -472,6 +496,36 @@ fn draw_toolbar_item(
                 // picks the fallback half on this backend).
                 draw_embedded_text_field(surface, field_rect, field, theme);
             }
+        }
+        // `[Calibri ▾]` on the text row, tinted like a pull-down button.
+        ToolbarButton::Combo { id, combo, .. } => {
+            let is_hovered = !combo.disabled && (hovered_id == Some(id) || item_hovered);
+            let is_pressed = !combo.disabled && pressed_id == Some(id);
+            let (cell_fg, cell_bg) = if combo.disabled {
+                (muted, bar_bg)
+            } else if is_pressed || combo.open {
+                (fg, active_bg)
+            } else if is_hovered {
+                (hover_fg, hover_bg)
+            } else if item_focused {
+                (fg, focus_bg)
+            } else {
+                (fg, bar_bg)
+            };
+            let style = solid_style(cell_fg, cell_bg);
+            for y in rows.clone() {
+                for dx in 0..item_w {
+                    surface.put_char(item_x + dx, y, ' ', style);
+                }
+            }
+            put_cells(
+                surface,
+                item_x,
+                text_row,
+                item_w,
+                combo_cells(&combo.text, item_w),
+                style,
+            );
         }
         // A `Large` split paints as the stacked action whose label row
         // carries the chevron; any other size as one `[ label │▾]` row.
@@ -1247,6 +1301,21 @@ pub fn draw_toolbar_oriented(
             ToolbarButton::Field { field, .. } => {
                 let field_rect = Rect::new(area.x, row, area.width, 1);
                 draw_embedded_text_field(surface, field_rect, field, theme);
+            }
+            ToolbarButton::Combo { combo, .. } => {
+                let fg = if combo.disabled { muted } else { fg };
+                let style = solid_style(fg, bar_bg);
+                for dx in 0..area.width {
+                    surface.put_char(area.x + dx, row, ' ', style);
+                }
+                put_cells(
+                    surface,
+                    area.x,
+                    row,
+                    area.width,
+                    combo_cells(&combo.text, area.width),
+                    style,
+                );
             }
             // One row per item on a rail, so a `Large` split paints its
             // one-row form too.
