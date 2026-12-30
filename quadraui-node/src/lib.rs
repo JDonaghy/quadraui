@@ -2706,6 +2706,47 @@ fn rect_to_json(rect: Rect) -> serde_json::Value {
     })
 }
 
+/// `shell`'s activity bar as the wire-shaped JSON node
+/// [`QuiApp::activity_bar_wire`] returns: one `{"id", "text", "title",
+/// "is_active", "is_keyboard_selected"}` entry per panel/bottom item,
+/// zipped from [`quadraui::ShellView::panels`]/`bottom_items` (which carry
+/// each panel's `title`) against [`quadraui::ShellView::build_activity_bar`]'s
+/// resolved [`quadraui::ActivityItem`]s (which carry `tooltip`, `is_active`
+/// and `is_keyboard_selected`) -- the two sides are built from the same
+/// `panels`/`bottom_items` vectors in the same order, so the zip always
+/// pairs a definition with its own built item.
+fn activity_bar_wire_json(shell: &quadraui::ShellView) -> serde_json::Value {
+    let bar = shell.build_activity_bar();
+    let item_json = |def: &quadraui::PanelDefinition, item: &quadraui::ActivityItem| {
+        serde_json::json!({
+            "id": def.id.as_str(),
+            "text": item.tooltip,
+            "title": def.title,
+            "is_active": item.is_active,
+            "is_keyboard_selected": item.is_keyboard_selected,
+        })
+    };
+    let top_items: Vec<_> = shell
+        .panels
+        .iter()
+        .zip(bar.top_items.iter())
+        .map(|(def, item)| item_json(def, item))
+        .collect();
+    let bottom_items: Vec<_> = shell
+        .bottom_items
+        .iter()
+        .zip(bar.bottom_items.iter())
+        .map(|(def, item)| item_json(def, item))
+        .collect();
+    serde_json::json!({
+        "activity_bar": {
+            "id": bar.id.as_str(),
+            "top_items": top_items,
+            "bottom_items": bottom_items,
+        }
+    })
+}
+
 /// The camelCase JS shape `QuiApp::widget_state` encodes
 /// [`quadraui_binding_core::WidgetStateSnapshot`] into -- every other
 /// field this crate hands to JS already reaches it camelCase (`scrollPx`,
@@ -3613,6 +3654,22 @@ impl QuiApp {
         Ok(())
     }
 
+    /// The shell chrome's activity bar, as a wire-shaped JSON node --
+    /// `{"activity_bar": {"id", "top_items", "bottom_items"}}`, each item
+    /// `{"id", "text", "title", "is_active", "is_keyboard_selected"}` --
+    /// or `null` on a plain app with no shell config. `js/testing.ts`'s
+    /// `Harness` folds this into the same widget tree a sidebar/bottom-panel
+    /// region gets, so a panel row is addressable by `id`/`text` the way a
+    /// sidebar-tab click already is, instead of only by the single-cell
+    /// glyph `clickText` hits.
+    #[napi(js_name = "activityBarWire")]
+    pub fn activity_bar_wire(&self) -> Option<serde_json::Value> {
+        match self.driver.app() {
+            AppHost::Plain(_) => None,
+            AppHost::Shell(host) => Some(activity_bar_wire_json(host.shell_view())),
+        }
+    }
+
     /// A handle for changing the shell from app code: show or hide the
     /// sidebar and bottom panel, switch the sidebar panel or bottom-panel
     /// tab. Safe to call from any callback (like [`Self::actions`] it only
@@ -4041,6 +4098,45 @@ impl QuiApp {
         };
         let rect = quadraui::primitive::with_painted_widgets(|painted| {
             painted.painted_sub_rect(&bar_id, part.sub_target())
+        })?;
+        Some(rect_to_json(rect))
+    }
+
+    /// The absolute rect of one activity-bar row this frame -- a panel's
+    /// or bottom item's own icon cell, by its panel `id` -- resolved
+    /// through the same painted-layout sub-rect record
+    /// [`Self::toolbar_button_rect`] reads, via
+    /// [`quadraui::primitives::activity_bar::ActivityBar::sub_regions`]'s
+    /// own `visible_items` order (bottom-pinned items first, then top
+    /// panels — see that primitive's own doc on
+    /// [`quadraui::primitives::activity_bar::ActivityBarLayout::visible_items`]).
+    /// `null` on a plain app with no shell config, when `id` names
+    /// neither a panel nor a bottom item, or when the row isn't currently
+    /// on screen. `js/testing.ts`'s `Harness.clickPanel` clicks through
+    /// this, so a panel switch in a test is driven the same real
+    /// mouse-click round trip every other click helper uses.
+    #[napi(js_name = "activityBarItemRect")]
+    pub fn activity_bar_item_rect(&self, id: String) -> Option<serde_json::Value> {
+        let AppHost::Shell(host) = self.driver.app() else {
+            return None;
+        };
+        let shell = host.shell_view();
+        let target = WidgetId::new(id);
+        let bottom_len = shell.bottom_items.len();
+        let idx = shell
+            .bottom_items
+            .iter()
+            .position(|p| p.id == target)
+            .or_else(|| {
+                shell
+                    .panels
+                    .iter()
+                    .position(|p| p.id == target)
+                    .map(|i| bottom_len + i)
+            })?;
+        let bar_id = WidgetId::new(quadraui::compose::app_shell::APP_SHELL_ACTIVITY_BAR_ID);
+        let rect = quadraui::primitive::with_painted_widgets(|painted| {
+            painted.painted_sub_rect(&bar_id, quadraui::interactive::SubTarget(idx as u64))
         })?;
         Some(rect_to_json(rect))
     }

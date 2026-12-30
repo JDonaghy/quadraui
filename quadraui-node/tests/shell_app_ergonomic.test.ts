@@ -180,6 +180,52 @@ test("shell control switches the sidebar panel and the bottom-panel tab, notifyi
   assert.ok(bottom.some((e) => JSON.stringify(e).includes("bp:b")));
 });
 
+test("activity-bar panels are addressable by id and tooltip, with the active one flagged", () => {
+  const { app } = newApp();
+  const h = harness(app);
+  const items = h.findAll({ role: "activity_item" });
+  assert.equal(items.length, 2, "one activity_item per panel");
+
+  const files = h.find({ id: "panel:files" });
+  assert.equal(files.role, "activity_item");
+  assert.ok(files.text.includes("Files"), "tooltip text is readable even though TUI paints only the glyph");
+  assert.equal(files.get("is_active"), true, "the first panel is active by default");
+
+  const search = h.find({ id: "panel:search" });
+  assert.equal(search.get("is_active"), false);
+
+  // Findable by its tooltip text too, not only by id.
+  assert.equal(h.find({ role: "activity_item", text: "Search" }).id, "panel:search");
+});
+
+test("a plain App has no activity bar to query", () => {
+  const { App } = require("@quadraui/node/app");
+  const h = harness(new App({ view: () => Text("plain only") }));
+  assert.equal(h.findAll({ role: "activity_item" }).length, 0);
+});
+
+test("h.clickPanel switches the sidebar panel through a real click, not a direct shell-control call", () => {
+  const events: unknown[] = [];
+  const app = new ShellApp(100, 30, {
+    view: () => Text("main content"),
+    shell: { config: SHELL_CONFIG, onShellEvent: (e: unknown) => events.push(e) },
+  });
+  const h = harness(app);
+  h.assertText("FILES");
+  h.clickPanel("panel:search");
+  h.refresh();
+  h.assertText("SEARCH");
+  assert.ok(events.some((e) => JSON.stringify(e).includes("panel:search")));
+  assert.equal(h.find({ id: "panel:search" }).get("is_active"), true);
+  assert.equal(h.find({ id: "panel:files" }).get("is_active"), false);
+});
+
+test("h.clickPanel raises on an id with nothing painted", () => {
+  const { app } = newApp();
+  const h = harness(app);
+  assert.throws(() => h.clickPanel("panel:does-not-exist"));
+});
+
 test("shell control can be driven from inside a callback", () => {
   let app: InstanceType<typeof ShellApp>;
   app = new ShellApp(100, 30, {
