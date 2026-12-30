@@ -1467,6 +1467,21 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
         None
     }
 
+    /// The rect a popup describing sub-part `sub` anchors against, given
+    /// its `region` — see [`Interactive::sub_region_anchor`]. `region`
+    /// when `layout` isn't this widget's own layout type. Defaulted for
+    /// the same reason as [`Self::caret_rect`]; the blanket impl always
+    /// overrides it.
+    fn sub_region_anchor(
+        &self,
+        layout: &dyn PrimitiveLayout,
+        sub: crate::interactive::SubTarget,
+        region: Rect,
+    ) -> Rect {
+        let _ = (layout, sub);
+        region
+    }
+
     /// The item id ([`Self::sub_region_id`]) of the first of this
     /// widget's [`Self::sub_regions`] containing widget-local `local` —
     /// the same most-specific-first order [`painted_hit`] reads — or
@@ -1484,9 +1499,10 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
     }
 
     /// The [`Self::sub_region_tooltip`] of the sub-part
-    /// [`Self::sub_region_id`] names `part`, with that sub-part's
-    /// widget-local rect to anchor it against. `None` when no sub-part is
-    /// `part` or it has no tooltip.
+    /// [`Self::sub_region_id`] names `part`, with the widget-local rect
+    /// to anchor it against ([`Self::sub_region_anchor`] of the
+    /// sub-part's rect). `None` when no sub-part is `part` or it has no
+    /// tooltip.
     fn sub_region_tooltip_for(
         &self,
         layout: &dyn PrimitiveLayout,
@@ -1496,7 +1512,8 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
             .sub_regions(layout)
             .into_iter()
             .find(|(_, sub)| self.sub_region_id(layout, *sub).as_ref() == Some(part))?;
-        Some((self.sub_region_tooltip(layout, sub)?, rect))
+        let text = self.sub_region_tooltip(layout, sub)?;
+        Some((text, self.sub_region_anchor(layout, sub, rect)))
     }
 
     /// A fresh, default-valued interaction state for this widget — the
@@ -1718,6 +1735,18 @@ where
         sub: crate::interactive::SubTarget,
     ) -> Option<String> {
         Interactive::sub_region_tooltip(self, layout.downcast_ref::<W::Layout>()?, sub)
+    }
+
+    fn sub_region_anchor(
+        &self,
+        layout: &dyn PrimitiveLayout,
+        sub: crate::interactive::SubTarget,
+        region: Rect,
+    ) -> Rect {
+        match layout.downcast_ref::<W::Layout>() {
+            Some(layout) => Interactive::sub_region_anchor(self, layout, sub, region),
+            None => region,
+        }
     }
 
     fn hover_on_sub_regions_only(&self) -> bool {
@@ -1991,6 +2020,15 @@ macro_rules! forward_interactive_to_widget {
             sub: crate::interactive::SubTarget,
         ) -> Option<String> {
             self.widget.sub_region_tooltip(layout, sub)
+        }
+
+        fn sub_region_anchor(
+            &self,
+            layout: &W::Layout,
+            sub: crate::interactive::SubTarget,
+            region: Rect,
+        ) -> Rect {
+            self.widget.sub_region_anchor(layout, sub, region)
         }
 
         fn popups(&self, state: &W::State, layout: &W::Layout) -> Vec<crate::popup::Popup> {

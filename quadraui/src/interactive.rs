@@ -615,6 +615,26 @@ pub trait Interactive: Primitive {
         None
     }
 
+    /// The rect a popup describing sub-part `sub` anchors against — its
+    /// [`Self::sub_region_tooltip`], say — given `region`, the part's own
+    /// [`Self::sub_regions`] rect, in the same widget-local space.
+    ///
+    /// A widget whose hit-test slot is larger than what it paints for the
+    /// part (a toolbar pill centred in a bar taller than the pill) returns
+    /// the painted rect, so the popup sits against what the user sees and
+    /// not against the slot's far edge.
+    ///
+    /// Default: `region`.
+    fn sub_region_anchor(
+        &self,
+        layout: &Self::Layout,
+        sub: SubTarget,
+        region: crate::Rect,
+    ) -> crate::Rect {
+        let _ = (layout, sub);
+        region
+    }
+
     /// Whether the pointer counts as on this widget only over the
     /// sub-parts it does not publish as zones (those with no
     /// [`Self::sub_region_name`]); everywhere else in its rect the pointer
