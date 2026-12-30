@@ -37,6 +37,12 @@ fragment step for this package (that mechanism, and
   backend: with `has_title_bar: true` and no `titleBarView`, the title
   bar band now shows `title` by default instead of staying blank. A
   `titleBarView` still paints over it exactly as before (#3749).
+- `app.actions.showOverlay("popover"/"layout_dialog", ...)` with a
+  malformed `float`/`dialog`/`content` descriptor (a missing required
+  field, a wrong type, an unknown key) now raises `InvalidDescriptorError`
+  from the `showOverlay` call itself, instead of only once a later,
+  unrelated `step()` applies the queued action and raises
+  `DecodeFailedError` (#3699).
 
 ## [0.26.0] - 2026-12-28
 ### Added

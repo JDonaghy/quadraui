@@ -276,8 +276,8 @@ pub use deferred::{
     apply_deferred_action, apply_pending_layout_dialog_content, DeferredAction, DeferredError,
 };
 pub use deferred::{
-    decode_overlay, overlay_anchor_from_value, ContextMenuOverlayDescriptor,
-    MessageDialogOverlayDescriptor, OVERLAY_KINDS,
+    decode_overlay, overlay_anchor_from_value, validate_content_bearing_overlay,
+    ContextMenuOverlayDescriptor, MessageDialogOverlayDescriptor, OVERLAY_KINDS,
 };
 pub use drag::find_split_layout;
 pub use drag::{ActiveDrag, DragGestureWireEvent};

@@ -29,6 +29,22 @@ use super::*;
 /// overlay and the id it is dismissed by; a malformed call raises
 /// `InvalidDescriptorError`. `anchor` is an object whose shape `kind`
 /// selects (see [`overlay_anchor_from_value`]).
+///
+/// For `"popover"`/`"layout_dialog"`, also runs
+/// [`validate_content_bearing_overlay`] over `descriptor` before
+/// `decode_overlay` -- `decode_overlay` itself only peeks the chrome's own
+/// `"id"` for those two kinds (the rest of their decode needs a live
+/// backend's theme, so [`DeferredAction::Popover`]/
+/// [`DeferredAction::LayoutDialog`] keep the raw descriptor for
+/// [`quadraui_binding_core::apply_deferred_action`] to decode for real once
+/// queued). Without this, a malformed `"float"`/`"dialog"`/`"content"` key
+/// (a missing required field, a wrong type, an unknown key) would only
+/// surface from that later, unrelated flush -- see
+/// `QuiAppActions::show_overlay`'s own doc. Raised through
+/// [`decode_error_to_js`] rather than [`invalid_descriptor_error`], so the
+/// thrown error keeps the same typed exception subclass
+/// (`MissingFieldError`, `TypeMismatchError`, ...) a render-callback decode
+/// failure already raises for the same [`DecodeError`] variant.
 fn decode_show_overlay(
     kind: &str,
     descriptor: Unknown,
@@ -36,6 +52,10 @@ fn decode_show_overlay(
 ) -> Result<(DeferredAction, String)> {
     let value = to_descriptor_value(descriptor)
         .map_err(|detail| invalid_descriptor_error(format!("showOverlay: {detail}")))?;
+    if matches!(kind, "popover" | "layout_dialog") {
+        validate_content_bearing_overlay("showOverlay", kind, &value)
+            .map_err(decode_error_to_js)?;
+    }
     let anchor = match anchor {
         Some(anchor) => {
             let anchor = to_descriptor_value(anchor)
@@ -186,11 +206,13 @@ impl QuiAppActions {
     ///
     /// Returns the same id [`QuiApp::show_overlay`] would return. For
     /// `"popover"`/`"layout_dialog"`, that id is read straight off
-    /// `descriptor`'s own `"float"`/`"dialog"` chrome key -- the rest of
-    /// the decode [`QuiApp::show_overlay`] runs eagerly instead waits for
-    /// `flush_deferred_actions`, the only place a live backend's theme
-    /// (needed to resolve the content subtree's own `"class"` keys)
-    /// exists -- see [`DeferredAction::Popover`]'s own doc.
+    /// `descriptor`'s own `"float"`/`"dialog"` chrome key -- [`decode_show_overlay`]
+    /// still validates the rest of the descriptor's shape synchronously
+    /// here, through [`validate_content_bearing_overlay`], but the real
+    /// decode (resolving the content subtree's own `"class"` keys against
+    /// a live backend's theme) waits for `flush_deferred_actions`, the
+    /// only place that theme exists -- see [`DeferredAction::Popover`]'s
+    /// own doc.
     #[napi(js_name = "showOverlay")]
     pub fn show_overlay(
         &self,
