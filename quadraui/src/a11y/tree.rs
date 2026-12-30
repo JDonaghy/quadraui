@@ -2769,6 +2769,49 @@ mod tests {
         assert_eq!(children[0].info.a11y_role, Some(A11yRole::Presentation));
     }
 
+    /// A split button reads as its primary action with a nested menu
+    /// button; a pull-down nested in a group reads as a button.
+    #[test]
+    fn toolbar_split_button_nests_its_menu_and_a_grouped_menu_button_is_a_button() {
+        let split = ToolbarButton::SplitButton {
+            id: WidgetId::new("tb:paste"),
+            label: "Paste".into(),
+            icon: None,
+            menu: vec![],
+            enabled: true,
+            is_active: false,
+            tooltip: String::new(),
+            spec: None,
+        };
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![
+            split,
+            ToolbarButton::Group {
+                id: WidgetId::new("tb:grp"),
+                items: vec![ToolbarButton::MenuButton {
+                    id: WidgetId::new("tb:fmt"),
+                    label: "Format".into(),
+                    icon: None,
+                    menu: vec![],
+                }],
+                exclusive: false,
+                label: None,
+                caption: None,
+            },
+        ]);
+        let children = bar.a11y_children();
+        assert_eq!(children[0].key, "splitbutton.tb:paste");
+        assert_eq!(children[0].info.a11y_role, Some(A11yRole::Button));
+        assert_eq!(children[0].info.a11y_label.as_deref(), Some("Paste"));
+        assert_eq!(children[0].children.len(), 1);
+        assert_eq!(
+            children[0].children[0].info.a11y_label.as_deref(),
+            Some("Paste menu")
+        );
+        let grouped = &children[1].children[0];
+        assert_eq!(grouped.info.a11y_role, Some(A11yRole::Button));
+        assert_eq!(grouped.info.a11y_label.as_deref(), Some("Format"));
+    }
+
     #[test]
     fn unmapped_primitive_is_a_labelled_group() {
         let frame = frame_with(vec![float_surface()]);
