@@ -143,7 +143,7 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `abbrev`: every vendored fixture defines its abbreviation with
     // `:iabbrev`/`:cabbrev` typed as real keystrokes, which needs
     // command-line mode — the same no-ex-command-grammar gap as every
-    // `ex`-area fixture below. `HostContext::abbrev_lookup` itself (a
+    // `ex`-area fixture below. `HostHooks::abbrev_lookup` itself (a
     // host-supplied word → expansion table) is implemented and unit-tested
     // directly in `src/insert.rs`; this corpus just can't reach it.
     // ---------------------------------------------------------------
@@ -940,10 +940,7 @@ fn parse_keys(keys: &str) -> Option<Vec<(Key, Modifiers)>> {
 }
 
 fn ctrl_mods() -> Modifiers {
-    Modifiers {
-        ctrl: true,
-        ..Modifiers::default()
-    }
+    Modifiers::CTRL
 }
 
 fn parse_named_key(name: &str) -> Option<(Key, Modifiers)> {
@@ -1057,7 +1054,6 @@ mod key_notation_tests {
 // name mappings this crate doesn't implement and are left unmapped).
 // ---------------------------------------------------------------------
 
-#[allow(deprecated)] // `vim.o.autoindent=` toggles `HostContext::autoindent` directly; see its own `#[deprecated]` note.
 fn host_context_from_setup(setup: &str) -> HostContext {
     let mut ctx = HostContext::default();
     for line in setup.lines() {
@@ -1076,9 +1072,7 @@ fn host_context_from_setup(setup: &str) -> HostContext {
             "whichwrap" => ctx.whichwrap = value,
             "startofline" => ctx.startofline = parse_lua_bool(&value),
             "joinspaces" => ctx.joinspaces = parse_lua_bool(&value),
-            "autoindent" => {
-                ctx.autoindent = parse_lua_bool(&value).then_some(quadraui_vim::default_autoindent);
-            }
+            "autoindent" => ctx.autoindent = parse_lua_bool(&value),
             "nrformats" => {
                 ctx.nrformats = value
                     .split(',')

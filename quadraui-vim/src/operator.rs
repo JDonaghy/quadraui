@@ -1710,10 +1710,7 @@ mod tests {
     use quadraui_text::{Modifiers, VecBuffer};
 
     fn ctrl_mods() -> Modifiers {
-        Modifiers {
-            ctrl: true,
-            ..Modifiers::default()
-        }
+        Modifiers::CTRL
     }
 
     #[test]

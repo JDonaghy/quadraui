@@ -86,12 +86,11 @@ impl From<TextNamedKey> for NamedKey {
 
 impl From<Modifiers> for TextModifiers {
     fn from(m: Modifiers) -> Self {
-        Self {
-            shift: m.shift,
-            ctrl: m.ctrl,
-            alt: m.alt,
-            cmd: m.cmd,
-        }
+        Self::NONE
+            .with_shift(m.shift)
+            .with_ctrl(m.ctrl)
+            .with_alt(m.alt)
+            .with_cmd(m.cmd)
     }
 }
 

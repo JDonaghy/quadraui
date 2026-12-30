@@ -139,28 +139,12 @@ enum ZLanding {
     Bottom,
 }
 
-/// A host-supplied query for the fold (if any) containing `pos`, returned
-/// as the fold's buffer range. A plain function pointer rather than a
-/// closure: every field on [`HostContext`] stays `Clone`/`Debug` without
-/// hand-written impls, and a fold query has no need to capture per-call
-/// state beyond what `pos` already carries.
-///
-/// Deprecated in favor of [`HostHooks::fold_query`] — see
-/// [`HostContext::fold_query`].
-#[deprecated(
-    since = "0.1.4",
-    note = "use `HostContext::hooks` (`HostHooks::fold_query`) instead — it can capture a host's own view/fold state, where a bare `fn` pointer can only read `pos`"
-)]
-pub type FoldQuery = fn(Pos) -> Option<Range>;
-
-/// Host hooks for `fold_query`/`autoindent`/`abbrev_lookup`, carried by
-/// [`HostContext::hooks`] as `Rc<dyn HostHooks>` in place of the bare `fn`
-/// pointers [`HostContext::fold_query`]/[`HostContext::autoindent`]/
-/// [`HostContext::abbrev_lookup`] held (now `#[deprecated]`): a trait
-/// object can capture a host's own view, buffer or abbreviation table —
-/// state a stateless function pointer has no way to reach. Every method
-/// defaults to exactly what those deprecated fields defaulted to, so a
-/// host overrides only the one(s) it actually has state for.
+/// Host hooks — fold lookup, `'autoindent'` text, abbreviations, autopairs
+/// and completion — carried by [`HostContext::hooks`] as
+/// `Rc<dyn HostHooks>`. A trait object can capture a host's own view,
+/// buffer or abbreviation table, which a bare function pointer cannot.
+/// Every method has a default, so a host overrides only the one(s) it
+/// actually has state for.
 pub trait HostHooks: std::fmt::Debug {
     /// The fold (if any) containing `pos`, as its buffer range — for
     /// fold-aware motions (`zj`/`zk`, a line-wise motion skipping a closed
@@ -171,10 +155,10 @@ pub trait HostHooks: std::fmt::Debug {
     }
 
     /// `'autoindent'`: the indent text the new line `<CR>`/`o`/`O` leaves
-    /// starts with, given the text of the line it's leaving. This trait's
-    /// default is [`default_autoindent`] (Vim's own `'autoindent'`,
-    /// copying the leading whitespace); a host that wants
-    /// `'noautoindent'` overrides this to return `None`.
+    /// starts with, given the text of the line it's leaving. Called only
+    /// while [`HostContext::autoindent`] is on. This trait's default is
+    /// [`default_autoindent`] (Vim's own `'autoindent'`, copying the
+    /// leading whitespace); `None` starts the new line unindented.
     fn autoindent(&self, line: &str) -> Option<String> {
         Some(default_autoindent(line))
     }
@@ -281,63 +265,22 @@ pub struct HostContext {
     /// rather than exactly at [`Self::window_width`]
     /// ([`crate::motion::wrap_segments`]).
     pub linebreak: bool,
-    /// Query for the fold (if any) containing a position, for fold-aware
-    /// motions (`zj`/`zk`, line-wise motions skipping a closed fold).
-    /// `None` when the host has no folding.
-    ///
-    /// Deprecated: a host that needs to capture its own view/fold state
-    /// (rather than reaching it through `pos` alone) sets [`Self::hooks`]
-    /// instead — this field's own value stops mattering once `hooks` is
-    /// `Some`. Read, not deleted, when `hooks` is `None`, so an existing
-    /// host that only sets this keeps working unchanged.
-    #[deprecated(
-        since = "0.1.4",
-        note = "use `HostContext::hooks` (`HostHooks::fold_query`) instead — it can capture a host's own view/fold state"
-    )]
-    #[allow(deprecated)] // its own type, `FoldQuery`, is `#[deprecated]` too.
-    pub fold_query: Option<FoldQuery>,
     /// Display cells a (non-tab) character occupies — `2` for a wide CJK
     /// character or emoji, `1` for most others. Tabs are expanded with
     /// [`HostContext::tabstop`] instead. Read by `j`/`k`'s remembered
     /// display column and `|`, so a host whose renderer measures
     /// characters differently passes its own measure here.
     pub display_width: fn(char) -> usize,
-    /// `'autoindent'`'s host hook: given the text of the line `<CR>`/`o`/
-    /// `O` is leaving, returns the indent text the new line starts with.
-    /// This crate holds no indent policy of its own — [`default_autoindent`]
-    /// (Vim's own `'autoindent'`, copying the leading whitespace) is this
-    /// field's default, so a host that wants something smarter (an LSP
-    /// formatter, a language-aware indenter) overrides the function
-    /// pointer; one that wants `'noautoindent'` sets it to `None`.
-    ///
-    /// Deprecated: see [`Self::fold_query`]'s own note — [`Self::hooks`]
-    /// is the capturing replacement, read first when `Some`.
-    #[deprecated(
-        since = "0.1.4",
-        note = "use `HostContext::hooks` (`HostHooks::autoindent`) instead — it can capture a host's own buffer/language state"
-    )]
-    pub autoindent: Option<fn(&str) -> String>,
-    /// Host lookup for an `:iabbrev`/`:cabbrev`-style abbreviation: given
-    /// the word just typed, returns its expansion, or `None` if the word
-    /// isn't an abbreviation. This crate owns no abbreviation table — a
-    /// host wanting abbreviations wires its own table through this hook.
-    /// `None` (the default) means no abbreviations are defined.
-    ///
-    /// Deprecated: see [`Self::fold_query`]'s own note — [`Self::hooks`]
-    /// is the capturing replacement, read first when `Some`.
-    #[deprecated(
-        since = "0.1.4",
-        note = "use `HostContext::hooks` (`HostHooks::abbrev_lookup`) instead — it can capture a host's own abbreviation table"
-    )]
-    pub abbrev_lookup: Option<fn(&str) -> Option<String>>,
-    /// Host hooks for [`HostHooks::fold_query`]/[`HostHooks::autoindent`]/
-    /// [`HostHooks::abbrev_lookup`], replacing [`Self::fold_query`]/
-    /// [`Self::autoindent`]/[`Self::abbrev_lookup`] above: an
-    /// `Rc<dyn HostHooks>` can capture a host's own view, buffer or
-    /// abbreviation table, where those bare `fn` pointers cannot capture
-    /// anything. `None` (the default) falls back to the three deprecated
-    /// fields above, so an existing host that only sets them keeps
-    /// working unchanged.
+    /// `'autoindent'` — whether the new line `<CR>`/`o`/`O` opens starts
+    /// with indent text, which [`HostHooks::autoindent`] supplies
+    /// ([`default_autoindent`] when [`Self::hooks`] is `None`). On by
+    /// default, as in Neovim.
+    pub autoindent: bool,
+    /// The host's [`HostHooks`] — fold lookup, autoindent text,
+    /// abbreviations, autopairs and completion. `None` (the default)
+    /// behaves as every [`HostHooks`] method's own default: no folds,
+    /// [`default_autoindent`], no abbreviations, no autopairs, no
+    /// completion engine.
     pub hooks: Option<Rc<dyn HostHooks>>,
     /// `'nrformats'` — which numeric literal shapes `Ctrl-A`/`Ctrl-X`
     /// recognise besides plain decimal, as Vim's own comma-separated
@@ -384,7 +327,7 @@ pub fn default_display_width(c: char) -> usize {
     c.width().unwrap_or(1)
 }
 
-/// [`HostContext::autoindent`]'s default: Vim's own `'autoindent'`, which
+/// [`HostHooks::autoindent`]'s default: Vim's own `'autoindent'`, which
 /// Neovim enables out of the box — the new line starts with whatever
 /// leading spaces/tabs `line` has.
 pub fn default_autoindent(line: &str) -> String {
@@ -397,7 +340,6 @@ impl Default for HostContext {
     /// Neovim's defaults for every option above — the corpus this crate is
     /// verified against is recorded from Neovim, whose `'startofline'` is
     /// off (Vim's is on).
-    #[allow(deprecated)] // sets every deprecated field's own default, same as before `hooks` existed.
     fn default() -> Self {
         Self {
             shiftwidth: 8,
@@ -413,10 +355,8 @@ impl Default for HostContext {
             window_width: 80,
             wrap: true,
             linebreak: false,
-            fold_query: None,
             display_width: default_display_width,
-            autoindent: Some(default_autoindent),
-            abbrev_lookup: None,
+            autoindent: true,
             hooks: None,
             nrformats: vec!["bin".to_string(), "hex".to_string()],
             ignorecase: false,
@@ -434,44 +374,31 @@ impl HostContext {
         self.whichwrap.split(',').any(|f| f == flag)
     }
 
-    /// The fold (if any) containing `pos`, via [`Self::hooks`] when set,
-    /// else the deprecated [`Self::fold_query`] function pointer — the
-    /// single read site every fold-aware motion goes through, so a
-    /// stateful host's [`HostHooks::fold_query`] and a plain host's old
-    /// function pointer behave identically to every caller.
-    #[allow(deprecated)] // `Self::fold_query`'s own fallback, once `hooks` is unset.
+    /// The fold (if any) containing `pos`, via [`Self::hooks`] — the
+    /// single read site every fold-aware motion goes through.
     pub(crate) fn resolve_fold_query(&self, pos: Pos) -> Option<Range> {
-        match &self.hooks {
-            Some(hooks) => hooks.fold_query(pos),
-            None => self.fold_query.and_then(|query| query(pos)),
-        }
+        self.hooks.as_ref()?.fold_query(pos)
     }
 
-    /// `'autoindent'`'s resolved value for `line`, via [`Self::hooks`]
-    /// when set, else the deprecated [`Self::autoindent`] function
-    /// pointer — see [`Self::resolve_fold_query`]'s own note.
-    #[allow(deprecated)] // `Self::autoindent`'s own fallback, once `hooks` is unset.
+    /// The indent text a new line after `line` starts with: `None` while
+    /// [`Self::autoindent`] is off, else [`HostHooks::autoindent`] (or
+    /// [`default_autoindent`] with no hooks).
     pub(crate) fn resolve_autoindent(&self, line: &str) -> Option<String> {
+        if !self.autoindent {
+            return None;
+        }
         match &self.hooks {
             Some(hooks) => hooks.autoindent(line),
-            None => self.autoindent.map(|f| f(line)),
+            None => Some(default_autoindent(line)),
         }
     }
 
-    /// An abbreviation's expansion for `word`, via [`Self::hooks`] when
-    /// set, else the deprecated [`Self::abbrev_lookup`] function pointer —
-    /// see [`Self::resolve_fold_query`]'s own note.
-    #[allow(deprecated)] // `Self::abbrev_lookup`'s own fallback, once `hooks` is unset.
+    /// An abbreviation's expansion for `word`, via [`Self::hooks`].
     pub(crate) fn resolve_abbrev_lookup(&self, word: &str) -> Option<String> {
-        match &self.hooks {
-            Some(hooks) => hooks.abbrev_lookup(word),
-            None => self.abbrev_lookup.and_then(|f| f(word)),
-        }
+        self.hooks.as_ref()?.abbrev_lookup(word)
     }
 
-    /// [`HostHooks::before_insert_char`]'s resolved value, via [`Self::hooks`]
-    /// — no deprecated fallback field exists for this hook, since it has no
-    /// equivalent among the bare `fn` pointers [`Self::hooks`] replaces.
+    /// [`HostHooks::before_insert_char`]'s resolved value, via [`Self::hooks`].
     pub(crate) fn resolve_before_insert_char(
         &self,
         buf: &mut dyn TextBuffer,
@@ -481,8 +408,7 @@ impl HostContext {
         self.hooks.as_ref()?.before_insert_char(buf, pos, c)
     }
 
-    /// [`HostHooks::completion_trigger`]'s resolved value, via [`Self::hooks`] —
-    /// see [`Self::resolve_before_insert_char`]'s own note.
+    /// [`HostHooks::completion_trigger`]'s resolved value, via [`Self::hooks`].
     pub(crate) fn resolve_completion_trigger(
         &self,
         buf: &mut dyn TextBuffer,
@@ -4427,15 +4353,7 @@ mod tests {
 
         let mut via_ctrl = VimEngine::new();
         let mut buf_ctrl = buf.clone();
-        via_ctrl.handle_key_mod(
-            &mut buf_ctrl,
-            &ctx,
-            Key::Char('f'),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        );
+        via_ctrl.handle_key_mod(&mut buf_ctrl, &ctx, Key::Char('f'), Modifiers::CTRL);
 
         let mut via_named = VimEngine::new();
         let mut buf_named = buf.clone();
@@ -4447,15 +4365,7 @@ mod tests {
             via_named.selections().primary().head
         );
 
-        via_ctrl.handle_key_mod(
-            &mut buf_ctrl,
-            &ctx,
-            Key::Char('b'),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        );
+        via_ctrl.handle_key_mod(&mut buf_ctrl, &ctx, Key::Char('b'), Modifiers::CTRL);
         via_named.handle_key(&mut buf_named, &ctx, Key::Named(NamedKey::PageUp));
         assert_eq!(via_ctrl.scroll_top(), via_named.scroll_top());
     }
@@ -4676,15 +4586,7 @@ mod tests {
         let ctx = HostContext::default();
         let mut engine = VimEngine::new();
         engine.handle_key(&mut buf, &ctx, Key::Char('d'));
-        engine.handle_key_mod(
-            &mut buf,
-            &ctx,
-            Key::Char('w'),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        );
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('w'), Modifiers::CTRL);
         assert_eq!(buf.text(), "abc def");
         assert!(!engine.has_pending_normal_input());
 
@@ -4700,17 +4602,7 @@ mod tests {
     /// rather than being swallowed as an unbound chord.
     #[test]
     fn alt_composed_punctuation_still_moves_by_paragraph_in_normal_mode() {
-        for mods in [
-            Modifiers {
-                alt: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                ctrl: true,
-                alt: true,
-                ..Modifiers::default()
-            },
-        ] {
+        for mods in [Modifiers::ALT, Modifiers::CTRL | Modifiers::ALT] {
             let mut buf = VecBuffer::from_text("a\n\nb\n\nc");
             let ctx = HostContext::default();
             let mut engine = VimEngine::new();
@@ -4729,16 +4621,7 @@ mod tests {
     /// crate's own no-binding shape, so both must still be swallowed.
     #[test]
     fn alt_or_cmd_with_a_letter_is_still_swallowed_as_a_chord() {
-        for mods in [
-            Modifiers {
-                alt: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                cmd: true,
-                ..Modifiers::default()
-            },
-        ] {
+        for mods in [Modifiers::ALT, Modifiers::CMD] {
             let mut buf = VecBuffer::from_text("abc");
             let ctx = HostContext::default();
             let mut engine = VimEngine::new();
@@ -5521,10 +5404,7 @@ four five",
     }
 
     fn ctrl_mods() -> Modifiers {
-        Modifiers {
-            ctrl: true,
-            ..Modifiers::default()
-        }
+        Modifiers::CTRL
     }
 
     #[test]
@@ -5697,16 +5577,7 @@ four five",
     /// unbound `Ctrl` chord does.
     #[test]
     fn unbound_alt_and_cmd_chords_report_unhandled() {
-        for mods in [
-            Modifiers {
-                alt: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                cmd: true,
-                ..Modifiers::default()
-            },
-        ] {
+        for mods in [Modifiers::ALT, Modifiers::CMD] {
             let mut buf = VecBuffer::from_text("abc");
             let ctx = HostContext::default();
             let mut engine = VimEngine::new();
@@ -5793,20 +5664,7 @@ four five",
         ];
         let printable: Vec<char> = ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
 
-        for &mods in &[
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                alt: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                cmd: true,
-                ..Modifiers::default()
-            },
-        ] {
+        for &mods in &[Modifiers::CTRL, Modifiers::ALT, Modifiers::CMD] {
             for &c in &printable {
                 if mods.ctrl && CTRL_BOUND.contains(&c) {
                     continue;

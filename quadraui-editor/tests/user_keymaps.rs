@@ -83,13 +83,7 @@ fn an_any_mode_mapping_fires_regardless_of_which_mode_its_queried_in() {
     let mut state = ExState::new();
     execute_line(":map a <C-k> :Keymaps", &mut doc, &mut state);
 
-    let chord = [(
-        Key::Char('k'),
-        Modifiers {
-            ctrl: true,
-            ..Modifiers::default()
-        },
-    )];
+    let chord = [(Key::Char('k'), Modifiers::CTRL)];
     for mode in [MapMode::Normal, MapMode::Insert, MapMode::Command] {
         assert_eq!(
             state.mappings.resolve(mode, &chord),

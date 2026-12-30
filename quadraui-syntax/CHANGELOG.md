@@ -19,6 +19,17 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ## [Unreleased]
 
+### Migrating from 0.1 to 0.2
+
+0.2.0 is the editor-layer crates' one breaking batch: `quadraui-text`,
+`quadraui-vim`, `quadraui-edit`, `quadraui-editor` and `quadraui-syntax`
+all move to 0.2.0 together and require each other at 0.2.0, so bump every
+one you depend on at once (#4048).
+
+- No `quadraui-syntax` item changed shape; 0.2.0 only moves this crate onto
+  `quadraui-text` 0.2 (whose `Modifiers` is now `#[non_exhaustive]`; see
+  that crate's migration note).
+
 ### Added
 
 - Published to crates.io: `readme`, `documentation`, `keywords`,
@@ -27,6 +38,10 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   shares its root `Cargo.lock`) and tarball `exclude` hygiene, plus the
   `LICENSE-MIT`/`LICENSE-APACHE` symlinks the packaged tarball needs
   (#3392).
+
+### Changed
+
+- Requires `quadraui-text` 0.2 (#4048).
 
 ### Fixed
 

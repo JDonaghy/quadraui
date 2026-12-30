@@ -19,6 +19,19 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ## [Unreleased]
 
+### Migrating from 0.1 to 0.2
+
+0.2.0 is the editor-layer crates' one breaking batch: `quadraui-text`,
+`quadraui-vim`, `quadraui-edit`, `quadraui-editor` and `quadraui-syntax`
+all move to 0.2.0 together and require each other at 0.2.0, so bump every
+one you depend on at once (#4048).
+
+- No `quadraui-edit` item changed shape. Key-modifier values passed to
+  `EditEngine::handle_key` now come from `quadraui-text` 0.2's `Modifiers`
+  constants/builders (`Modifiers::CTRL`, `Modifiers::NONE.with_shift(s)`),
+  since a `Modifiers { .. }` struct literal no longer compiles; see that
+  crate's migration note.
+
 ### Added
 
 - `HostContext::platform` (`Platform::WindowsLinux`, the default, or
@@ -68,6 +81,8 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   tarball needs (#3392).
 
 ### Changed
+
+- Requires `quadraui-text` 0.2 (#4048).
 
 - `Ctrl+Right` lands on the end of the word (VS Code's
   `cursorWordEndRight`) instead of the next word's start, `Ctrl+Left` skips

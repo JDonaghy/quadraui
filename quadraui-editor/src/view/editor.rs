@@ -1264,10 +1264,7 @@ mod tests {
     impl EditorHost for NullHost {}
 
     fn ctrl() -> Modifiers {
-        Modifiers {
-            ctrl: true,
-            ..Modifiers::default()
-        }
+        Modifiers::CTRL
     }
 
     /// `mA` set while a view shows document 1, then `` `A `` typed once
@@ -2432,11 +2429,7 @@ mod tests {
         assert_eq!(editor.document(doc).unwrap().text(), "hello");
         assert_eq!(cursors(&editor, view), vec![Pos::new(0, 5)]);
 
-        let ctrl_shift = Modifiers {
-            ctrl: true,
-            shift: true,
-            ..Modifiers::default()
-        };
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
         editor.handle_key(&mut NullHost, view, Key::Char('Z'), ctrl_shift);
         assert_eq!(editor.document(doc).unwrap().text(), "hello world");
         assert_eq!(cursors(&editor, view), vec![Pos::new(0, 11)]);

@@ -1826,13 +1826,7 @@ mod tests {
     }
 
     fn ctrl(c: char) -> (Key, Modifiers) {
-        (
-            Key::Char(c),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        )
+        (Key::Char(c), Modifiers::CTRL)
     }
 
     fn esc() -> (Key, Modifiers) {
@@ -2300,15 +2294,7 @@ mod tests {
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('V'), Modifiers::default());
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('j'), Modifiers::default());
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('j'), Modifiers::default());
-        engine.handle_key_mod(
-            &mut buf,
-            &ctx,
-            Key::Char('a'),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        );
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('a'), Modifiers::CTRL);
 
         assert_eq!(buf.text(), "2\n2\n2");
         assert_eq!(engine.primary_pos(), Pos::new(0, 0));
@@ -2331,15 +2317,7 @@ mod tests {
 
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('j'), Modifiers::default());
-        engine.handle_key_mod(
-            &mut buf,
-            &ctx,
-            Key::Char('d'),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        );
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('d'), Modifiers::CTRL);
 
         assert_eq!(buf.text(), before, "Ctrl-D must never delete the selection");
         assert!(
@@ -2359,15 +2337,7 @@ mod tests {
         let ctx = HostContext::default();
 
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
-        engine.handle_key_mod(
-            &mut buf,
-            &ctx,
-            Key::Char('c'),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        );
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('c'), Modifiers::CTRL);
 
         assert_eq!(buf.text(), "abc");
         assert_eq!(engine.mode(), Mode::Normal);
@@ -2386,15 +2356,7 @@ mod tests {
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('l'), Modifiers::default());
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('r'), Modifiers::default());
-        engine.handle_key_mod(
-            &mut buf,
-            &ctx,
-            Key::Char('d'),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        );
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('d'), Modifiers::CTRL);
 
         assert_eq!(buf.text(), "abc");
         assert!(matches!(engine.mode(), Mode::Visual(_)));
@@ -2406,17 +2368,7 @@ mod tests {
     /// still moves by paragraph — rather than being swallowed.
     #[test]
     fn alt_composed_punctuation_still_moves_by_paragraph_in_visual_mode() {
-        for mods in [
-            Modifiers {
-                alt: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                ctrl: true,
-                alt: true,
-                ..Modifiers::default()
-            },
-        ] {
+        for mods in [Modifiers::ALT, Modifiers::CTRL | Modifiers::ALT] {
             let mut buf = VecBuffer::from_text("a\n\nb\n\nc");
             let ctx = HostContext::default();
             let mut engine = VimEngine::new();
@@ -2440,20 +2392,7 @@ mod tests {
         const CTRL_BOUND: &[char] = &['v', 'a', 'x', 'd', 'u', 'f', 'b', 'e', 'y', 'c', '['];
         let printable: Vec<char> = ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
 
-        for &mods in &[
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                alt: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                cmd: true,
-                ..Modifiers::default()
-            },
-        ] {
+        for &mods in &[Modifiers::CTRL, Modifiers::ALT, Modifiers::CMD] {
             for &c in &printable {
                 if mods.ctrl && CTRL_BOUND.contains(&c) {
                     continue;

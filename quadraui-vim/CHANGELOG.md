@@ -19,6 +19,31 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ## [Unreleased]
 
+### Migrating from 0.1 to 0.2
+
+0.2.0 is the editor-layer crates' one breaking batch: `quadraui-text`,
+`quadraui-vim`, `quadraui-edit`, `quadraui-editor` and `quadraui-syntax`
+all move to 0.2.0 together and require each other at 0.2.0, so bump every
+one you depend on at once (#4048).
+
+- **`HostContext::fold_query`, `HostContext::abbrev_lookup` and the
+  `FoldQuery` type alias are removed.** They were deprecated in 0.1.4 in
+  favour of `HostContext::hooks`. Implement `HostHooks::fold_query` /
+  `HostHooks::abbrev_lookup` on your hooks type and set
+  `ctx.hooks = Some(Rc::new(my_hooks))`; a trait object can capture the
+  host's own fold or abbreviation state, which a bare `fn` pointer cannot.
+- **`HostContext::autoindent` is now `bool`** (Vim's `'autoindent'` option,
+  on by default), not `Option<fn(&str) -> String>`. `Some(f)` → `true` plus
+  a `HostHooks::autoindent` override that calls `f`; `None` → `false`.
+  While the option is off, neither the hook nor `default_autoindent` is
+  consulted. `HostHooks::autoindent` returning `None` still starts the new
+  line unindented while the option is on.
+- `HostContext` stays `#[non_exhaustive]`; build it from
+  `HostContext::default()` and assign fields, as before.
+- Key-modifier values now come from `quadraui-text` 0.2's `Modifiers`
+  constants/builders (`Modifiers::CTRL`, …); see that crate's migration
+  note.
+
 ### Added
 
 - `shift_lines_buffer`: shift a line range by `'shiftwidth'` on any
@@ -59,6 +84,9 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ### Changed
 
+- `HostContext::autoindent` is the `'autoindent'` on/off option (`bool`);
+  the indent text itself comes from `HostHooks::autoindent` (#4048).
+
 - `VimEngine::submit_command_line` (and `:`'s own `<CR>`) now surfaces the
   typed line as `Effect::ExCommand` instead of `Effect::HostCommand`, so a
   host can tell `:gd<CR>` (ex syntax that happens to name a command `gd`)
@@ -75,6 +103,11 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   behaviour change for the few bindings this crate didn't already
   implement under those prefixes (`[{`, `]}`, `[M`, …): the second key no
   longer runs as an unrelated fresh command (#3772).
+
+### Removed
+
+- `HostContext::fold_query`, `HostContext::abbrev_lookup` and `FoldQuery`,
+  deprecated since 0.1.4 — use `HostContext::hooks` (#4048).
 
 ### Fixed
 

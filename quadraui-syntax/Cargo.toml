@@ -1,6 +1,6 @@
 [package]
 name = "quadraui-syntax"
-version = "0.1.2"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -79,7 +79,7 @@ latex = ["dep:codebook-tree-sitter-latex"]
 sql = ["dep:tree-sitter-sequel"]
 
 [dependencies]
-quadraui-text = { version = "0.1.4", path = "../quadraui-text" }
+quadraui-text = { version = "0.2.0", path = "../quadraui-text" }
 tree-sitter = "0.26"
 streaming-iterator = "0.1.9"
 tree-sitter-rust = { version = "0.24", optional = true }
