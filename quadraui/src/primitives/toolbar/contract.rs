@@ -1117,9 +1117,16 @@ impl Interactive for Toolbar {
             .iter()
             .filter(|vis| vis.kind == ToolbarItemKind::Combo && vis.clickable)
             .filter_map(|vis| match buttons.get(vis.item_idx)? {
-                ToolbarButton::Combo { combo, .. } if combo.open => {
+                ToolbarButton::Combo { id, combo, .. } if combo.open => {
+                    // `vis.item_idx` addresses `buttons`, which is the
+                    // *tiered* list once a degraded `Group` has spliced its
+                    // children into the bar — not `Self::buttons`, the
+                    // space `combo_at_popup` resolves a key in. Re-index
+                    // through the combo's own id so a `Group` flattening
+                    // before this combo can't shift the key out of step.
+                    let idx = self.index_of(id)?;
                     Some(combo_list(combo).dropdown_popup(
-                        crate::popup::PopupKey(vis.item_idx as u64),
+                        crate::popup::PopupKey(idx as u64),
                         vis.bounds,
                         layout.row_height,
                     ))
