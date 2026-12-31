@@ -46,6 +46,13 @@ fragment step for this package (that mechanism, and
   so a registered handler (e.g. an Edit > Paste menu action) can read the
   system clipboard without the native-borrow error calling `QuiApp`'s own
   clipboard methods directly from inside a handler raises (#3931).
+- `ShellOptions.config` (`@quadraui/node/app`) is typed as
+  `ShellConfigDescriptor` instead of `Record<string, unknown>`, so a typo'd
+  or misspelt field is a compile error instead of a runtime one. `TabSpec`
+  (returned by `Tab(...)`) and `progress` (the sanctioned wake for an
+  out-of-band state change such as a poller) are now exported from
+  `@quadraui/node/app` itself, not only from the deep `@quadraui/node/app/runtime`
+  path (#3752).
 
 ### Fixed
 

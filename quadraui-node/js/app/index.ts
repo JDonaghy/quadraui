@@ -104,7 +104,7 @@ setNativeAppFactory({
   nativeInputPollMs: NATIVE_INPUT_POLL_MS,
 });
 
-export { App, ShellApp, WIRE_VERSION, keyName, keyInfo } from "./runtime";
+export { App, ShellApp, WIRE_VERSION, keyName, keyInfo, progress } from "./runtime";
 export type { ShellOptions, KeyInfo, KeyModifiers, PopoverOptions } from "./runtime";
 export { Component } from "./component";
 export { defineWidget } from "./widget";
@@ -179,6 +179,7 @@ export type {
   RowOptions,
   SidebarPanelOptions,
   ScrollOptions,
+  TabSpec,
   TabOptions,
   TabsOptions,
   BreadcrumbsOptions,
