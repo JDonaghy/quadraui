@@ -17,6 +17,12 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Added
 
+- `App`'s `AppOptions.onWindowClose` and `App.setOnWindowClose`: an app can
+  now veto a `WindowClose` event (returning `true`) to keep the window open
+  -- e.g. to confirm via `App.confirm`/`App.showDialog` before calling
+  `App.quit()` -- instead of the window always closing regardless of what
+  `AppOptions.onEvent` returned for it. With no handler registered the
+  window still closes exactly as before (#4085).
 - `QuiApp.cellStyle(x, y)` and the test harness's `Harness.cellStyle(x, y)`
   / `Harness.styleOf(text)`: the per-cell colour readback `cellColors`
   already gave, plus the glyph and ratatui's own text modifiers (`bold`,

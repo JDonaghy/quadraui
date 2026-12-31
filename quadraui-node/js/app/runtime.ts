@@ -974,6 +974,22 @@ export interface AppOptions {
    */
   onEvent?(event: unknown): boolean | void;
   /**
+   * Called when the window's own close control (an OS close button, Cmd-Q,
+   * Alt-F4, ...) is about to close it -- never for {@link App.quit}, which
+   * ends the run unconditionally. Returning `true` vetoes the close and
+   * keeps the window open; returning `undefined` (no explicit `return`, the
+   * common case for an app with nothing to confirm) or `false` lets it
+   * close, same as with no handler registered at all. An app that wants a
+   * confirm returns `true` here, opens {@link App.confirm}/{@link
+   * App.showDialog}, and calls {@link App.quit} once the user agrees --
+   * `quit()` called from that later callback (after this handler's own
+   * dispatch has already returned) still ends the run. It is the first
+   * handler of the chain {@link App.setOnWindowClose} adds to; the first
+   * one to return `true` vetoes the close and stops the rest of the chain
+   * from running.
+   */
+  onWindowClose?(): boolean | void;
+  /**
    * Runs on the main thread -- between frames, never overlapping a node
    * callback's own dispatch -- at most once every {@link tickInterval}
    * seconds (default {@link DEFAULT_TICK_INTERVAL}, 100ms); a mutation it
@@ -1175,6 +1191,12 @@ export class App {
    * `AppOptions.onEvent` first, then each {@link setOnEvent} call.
    */
   private _onEventHandlers: Array<(event: unknown) => boolean | void> = [];
+  /**
+   * Every registered `onWindowClose` handler, in registration order:
+   * `AppOptions.onWindowClose` first, then each {@link setOnWindowClose}
+   * call -- the `WindowClose`-only counterpart of {@link _onEventHandlers}.
+   */
+  private _onWindowCloseHandlers: Array<() => boolean | void> = [];
   private _onTick: (() => unknown) | undefined;
   private _tickIntervalMs: number;
   /**
@@ -1224,6 +1246,9 @@ export class App {
     this._view = options.view;
     if (options.onEvent !== undefined) {
       this._onEventHandlers.push(options.onEvent);
+    }
+    if (options.onWindowClose !== undefined) {
+      this._onWindowCloseHandlers.push(options.onWindowClose);
     }
     this._onTick = options.onTick;
     this._tickIntervalMs = Math.max(options.tickInterval ?? DEFAULT_TICK_INTERVAL, 0) * 1000;
@@ -1316,6 +1341,32 @@ export class App {
     this._onEventHandlers.push(entry);
     return () => {
       this._onEventHandlers = this._onEventHandlers.filter((h) => h !== entry);
+    };
+  }
+
+  /**
+   * Adds a global `onWindowClose` handler alongside the one given at
+   * construction and any earlier `setOnWindowClose` registrations -- it
+   * never replaces them; see {@link AppOptions.onWindowClose}'s own doc for
+   * the veto contract. Handlers run in registration order
+   * (`AppOptions.onWindowClose` first); the first to return `true` vetoes
+   * the close and stops the rest of the chain from running.
+   *
+   * Returns a function that removes exactly this registration (calling it
+   * again is a no-op). Passing `undefined` removes every handler, including
+   * `AppOptions.onWindowClose`, and returns a no-op.
+   */
+  setOnWindowClose(onWindowClose: (() => boolean | void) | undefined): () => void {
+    if (onWindowClose === undefined) {
+      this._onWindowCloseHandlers = [];
+      return () => {};
+    }
+    // A fresh wrapper per registration, so registering the same function
+    // twice yields two independently removable entries.
+    const entry = () => onWindowClose();
+    this._onWindowCloseHandlers.push(entry);
+    return () => {
+      this._onWindowCloseHandlers = this._onWindowCloseHandlers.filter((h) => h !== entry);
     };
   }
 
@@ -1905,16 +1956,22 @@ export class App {
   /**
    * Dispatches one event to a node callback, falling back to `onEvent`, and
    * answers the wrapped `QuiApp`'s handler contract: `false` ends the run
-   * (after {@link quit} or a default quit key), `undefined` keeps it going.
-   * Exposed for driving a focus-scoped event straight through in a test,
-   * same as `_render`.
+   * (after {@link quit} or a default quit key), `undefined` keeps it going,
+   * and (the one case this contract treats specially --
+   * `window_close_reaction` on the Rust side) `true` vetoes a `WindowClose`
+   * that an `onWindowClose` handler claimed. Exposed for driving a
+   * focus-scoped event straight through in a test, same as `_render`.
    */
-  _handle(event: unknown): false | undefined {
+  _handle(event: unknown): true | false | undefined {
     this._dispatching = true;
+    let windowCloseVetoed: boolean;
     try {
-      this._handleEvent(event);
+      windowCloseVetoed = this._handleEvent(event);
     } finally {
       this._dispatching = false;
+    }
+    if (windowCloseVetoed) {
+      return true;
     }
     return this._quitRequested ? false : undefined;
   }
@@ -2024,10 +2081,29 @@ export class App {
     this._quitWaker.postAfter(Math.max(Math.trunc(remainingMs), 1), TICK_WAKE);
   }
 
-  private _handleEvent(event: unknown): void {
+  /**
+   * Returns `true` only for the one case `_handle` must answer specially:
+   * a registered `onWindowClose` handler vetoed a `WindowClose` event. Every
+   * other path -- including a `WindowClose` with no handler, or one whose
+   * handlers all decline -- returns `false` and leaves `_quitRequested` to
+   * carry the rest of `_handle`'s own contract.
+   */
+  private _handleEvent(event: unknown): boolean {
+    if (event === "WindowClose") {
+      // Tried first, ahead of `_dispatch`/`onEvent`: a handler here is the
+      // only thing that can keep the window open, so nothing else gets a
+      // chance to also claim this event. See `AppOptions.onWindowClose`'s
+      // own doc for why "anything but true" must fall through to the same
+      // path a plain, unclaimed `WindowClose` already took.
+      for (const handler of this._onWindowCloseHandlers.slice()) {
+        if (handler() === true) {
+          return true;
+        }
+      }
+    }
     if (typeof event === "object" && event !== null && (event as Record<string, unknown>).User === QUIT_WAKE) {
       this._quitRequested = true;
-      return;
+      return false;
     }
     if (
       typeof event === "object" &&
@@ -2036,7 +2112,7 @@ export class App {
       this._watcher !== null
     ) {
       this.reloadIfChanged();
-      return;
+      return false;
     }
     if (
       typeof event === "object" &&
@@ -2050,13 +2126,13 @@ export class App {
       // event (and, for `TICK_WAKE`, calls `_tick` again right after this,
       // the same "after every native-event batch" cadence that runs it
       // anyway); nothing further to do with it here.
-      return;
+      return false;
     }
     if (typeof event === "object" && event !== null && "FocusChanged" in (event as object)) {
       this._focusedId = (event as Record<string, unknown>).FocusChanged as string | null;
     }
     if (this._dispatch(event)) {
-      return;
+      return false;
     }
     let claimed: boolean | void = undefined;
     // A snapshot, so a handler that registers or unsubscribes another one
@@ -2070,6 +2146,7 @@ export class App {
     if (claimed !== true && this._quitKeys && isQuitKey(event)) {
       this._quitRequested = true;
     }
+    return false;
   }
 
   /**
