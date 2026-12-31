@@ -2417,7 +2417,7 @@ impl VimEngine {
                     self.mark_unhandled();
                     return Vec::new();
                 }
-                return self.handle_z_key(buf, ctx, key, z_count.unwrap_or(1));
+                return self.handle_z_key(buf, ctx, key, z_count);
             }
             Pending::Swallow => {
                 // An unrecognised argument-shaped continuation (`` d`a ``,
@@ -3246,8 +3246,9 @@ impl VimEngine {
         buf: &mut B,
         ctx: &HostContext,
         key: Key,
-        count: usize,
+        z_count: Option<usize>,
     ) -> Vec<Effect> {
+        let count = z_count.unwrap_or(1);
         match key {
             Key::Char('t') => self.scroll_cursor_to(buf, ctx, ZLanding::Top, false),
             Key::Char('z') => self.scroll_cursor_to(buf, ctx, ZLanding::Center, false),
@@ -3275,11 +3276,14 @@ impl VimEngine {
             // `zf{motion}`/`zf{text-object}`: fold-create operator, parsed
             // through the same motion/text-object grammar `d`/`y`/`c` use
             // (`operator::Op::Fold`), so `zfapdd` doesn't leave `ap` to
-            // run as an unrelated fresh command.
+            // run as an unrelated fresh command. The count typed before
+            // `z` (`2zfj`) is this operator's own count, multiplying with
+            // the motion's own the same way `handle_operator_motion`'s
+            // `Counts { op, motion }` does for every other operator.
             Key::Char('f') => {
                 self.pending = Pending::Operator(operator::Pending {
                     op: operator::Op::Fold,
-                    count: None,
+                    count: z_count,
                     register: None,
                     force: None,
                 });
@@ -4451,6 +4455,29 @@ mod tests {
         engine.handle_key(&mut buf, &ctx, Key::Char('d'));
         engine.handle_key(&mut buf, &ctx, Key::Char('d'));
         assert_eq!(buf.text(), "def");
+    }
+
+    /// `2zfj` — the count typed before `z` is the fold operator's own
+    /// count (`:h v_zf`'s `[count]z` prefix), multiplying with the
+    /// motion's own the same way every other prefixed operator in this
+    /// file does (`handle_operator_motion`'s `Counts { op, motion }`).
+    /// `zf2jj` already covers the motion carrying its own count; this
+    /// covers the count landing on `z` itself.
+    #[test]
+    fn two_zfj_multiplies_the_prefix_count_into_the_fold_range() {
+        let mut buf = VecBuffer::from_text("abc\ndef\nghi");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('2'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('z'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('f'));
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('j'));
+        assert_eq!(
+            effects,
+            vec![Effect::Fold(FoldAction::Close {
+                range: Range::new(Pos::new(0, 0), Pos::new(2, 0)),
+            })]
+        );
     }
 
     fn ctx_with_window_width(window_width: usize) -> HostContext {
