@@ -370,27 +370,42 @@ fn shift_fold_region_for_edit(region: FoldRegion, edit: &Edit) -> Option<FoldReg
 /// [`Self::fold_def_query`] falls back to the detected range when no
 /// fold is defined at the cursor, the same fallback
 /// [`View::toggle_fold`] uses, so `za`/`zc`/`Ctrl+Shift+[` fold a block
-/// that nothing has defined yet.
+/// that nothing has defined yet. That detection walks lines in
+/// proportion to the block's size, so it runs only the first time a
+/// fold command actually asks for it — over a [`FoldSource`] captured
+/// with the snapshot — never on a key (typing, a motion) that doesn't.
 #[derive(Debug, Clone, Default)]
 pub struct FoldSnapshot {
     folds: Vec<FoldRegion>,
     fold_defs: Vec<FoldRegion>,
     cursor_line: usize,
-    detected: Option<FoldRegion>,
+    source: Option<FoldSource>,
+    detected: std::cell::OnceCell<Option<FoldRegion>>,
 }
 
 impl FoldSnapshot {
-    /// Captures `view`'s folds, and the range `doc` detects around
-    /// `view`'s primary cursor line.
+    /// Captures `view`'s folds, and what detecting the range `doc` folds
+    /// around `view`'s primary cursor line reads. Constant-time in the
+    /// document's size: the detection itself waits for
+    /// [`Self::fold_def_query`].
     pub(crate) fn capture(view: &View, doc: &Document) -> Self {
-        let cursor_line = view.selections.primary().head.line;
         Self {
             folds: view.folds.clone(),
             fold_defs: view.fold_defs.clone(),
-            cursor_line,
-            detected: detect_enclosing_fold_range(doc, cursor_line)
-                .map(|(start, end)| FoldRegion { start, end }),
+            cursor_line: view.selections.primary().head.line,
+            source: Some(FoldSource::capture(doc)),
+            detected: std::cell::OnceCell::new(),
         }
+    }
+
+    /// The range detected around the cursor's line, computed on the
+    /// first call.
+    fn detected(&self) -> Option<FoldRegion> {
+        *self.detected.get_or_init(|| {
+            let source = self.source.as_ref()?;
+            detect_enclosing_fold_range(source, self.cursor_line)
+                .map(|(start, end)| FoldRegion { start, end })
+        })
     }
 
     /// The outermost closed fold containing `line`, like
@@ -412,7 +427,11 @@ impl FoldSnapshot {
             .copied()
             .filter(|f| f.start <= line && line <= f.end)
             .min_by_key(|f| f.end - f.start)
-            .or(self.detected.filter(|_| line == self.cursor_line))
+            .or_else(|| {
+                (line == self.cursor_line)
+                    .then(|| self.detected())
+                    .flatten()
+            })
     }
 
     /// Every closed fold containing `line`, at every nesting level.
@@ -538,6 +557,74 @@ impl quadraui_edit::FoldHooks for FoldSnapshot {
     }
 }
 
+/// The lines, and the per-header foldable range, the fold detection
+/// reads: a live [`Document`], or the [`FoldSource`] a [`FoldSnapshot`]
+/// keeps of one.
+trait FoldLines {
+    fn line(&self, index: usize) -> Option<std::borrow::Cow<'_, str>>;
+    fn line_count(&self) -> usize;
+    /// The foldable range headed by `line`, like
+    /// `Document::fold_range_at`.
+    fn fold_range_at(&self, line: usize) -> Option<(usize, usize)>;
+}
+
+impl FoldLines for Document {
+    fn line(&self, index: usize) -> Option<std::borrow::Cow<'_, str>> {
+        Document::line(self, index)
+    }
+
+    fn line_count(&self) -> usize {
+        Document::line_count(self)
+    }
+
+    fn fold_range_at(&self, line: usize) -> Option<(usize, usize)> {
+        Document::fold_range_at(self, line)
+    }
+}
+
+/// A detached copy of what `Document::fold_range_at` reads: the buffer
+/// (a rope clone, sharing the original's nodes) and, with the `syntax`
+/// feature, a [`quadraui_syntax::FoldTree`] over the attached parse tree.
+/// Both are constant-time to take, so a [`FoldSnapshot`] can keep one
+/// for a detection that may never run.
+#[derive(Debug, Clone)]
+struct FoldSource {
+    buffer: crate::document::RopeBuffer,
+    #[cfg(feature = "syntax")]
+    tree: Option<quadraui_syntax::FoldTree>,
+}
+
+impl FoldSource {
+    fn capture(doc: &Document) -> Self {
+        Self {
+            buffer: doc.buffer().clone(),
+            #[cfg(feature = "syntax")]
+            tree: doc.syntax().and_then(|s| s.fold_tree()),
+        }
+    }
+}
+
+impl FoldLines for FoldSource {
+    fn line(&self, index: usize) -> Option<std::borrow::Cow<'_, str>> {
+        quadraui_text::TextBuffer::line(&self.buffer, index)
+    }
+
+    fn line_count(&self) -> usize {
+        quadraui_text::TextBuffer::line_count(&self.buffer)
+    }
+
+    fn fold_range_at(&self, line: usize) -> Option<(usize, usize)> {
+        #[cfg(feature = "syntax")]
+        if let Some(tree) = &self.tree {
+            let line_len = self.line(line).map_or(0, |t| t.len());
+            if let Some(range) = tree.fold_range_at(line, line_len) {
+                return Some(range);
+            }
+        }
+        indent_fold_range(self, line)
+    }
+}
+
 /// The foldable range `Document::fold_range_at` detects that contains
 /// `line`: the one headed by `line` itself, otherwise the nearest one
 /// headed above it that reaches down to `line`. Walking up, a header can
@@ -545,7 +632,7 @@ impl quadraui_edit::FoldHooks for FoldSnapshot {
 /// `line` (anything else would have ended the block first), so only
 /// those lines are asked, and the walk stops once a column-0 line has
 /// been passed (or `line` itself sits at column 0).
-pub(crate) fn detect_enclosing_fold_range(doc: &Document, line: usize) -> Option<(usize, usize)> {
+fn detect_enclosing_fold_range(doc: &impl FoldLines, line: usize) -> Option<(usize, usize)> {
     if let Some(range) = doc.fold_range_at(line) {
         return Some(range);
     }
@@ -583,7 +670,7 @@ pub(crate) fn detect_enclosing_fold_range(doc: &Document, line: usize) -> Option
 
 /// A line's indentation, counting a tab as 4 columns — the same measure
 /// [`detect_indent_fold_range`] compares consecutive lines by.
-fn line_indent(doc: &Document, line: usize) -> usize {
+fn line_indent(doc: &impl FoldLines, line: usize) -> usize {
     const TAB_WIDTH: usize = 4;
     let Some(text) = doc.line(line) else {
         return 0;
@@ -607,6 +694,11 @@ fn line_indent(doc: &Document, line: usize) -> usize {
 /// fallback (no fold explicitly defined there yet) both use this to find
 /// what a bare "fold the block under the cursor" should mean.
 pub fn detect_indent_fold_range(doc: &Document, start_line: usize) -> Option<(usize, usize)> {
+    indent_fold_range(doc, start_line)
+}
+
+/// [`detect_indent_fold_range`] over any [`FoldLines`].
+fn indent_fold_range(doc: &impl FoldLines, start_line: usize) -> Option<(usize, usize)> {
     let total = doc.line_count();
     if start_line + 1 >= total {
         return None;
@@ -954,6 +1046,29 @@ mod tests {
             assert!(a.toggle_fold(&doc, 0));
             assert!(a.fold_at(0).is_none());
             assert_eq!(b.fold_at(0), Some(&FoldRegion { start: 0, end: 1 }));
+        }
+
+        /// A [`FoldSnapshot`] resolves its detected range off the parse
+        /// tree it captured, not just indentation: on the block comment's
+        /// header it finds the range only the syntax tree knows about,
+        /// even once the document it was captured from is gone.
+        #[test]
+        fn fold_snapshot_detects_a_syntax_derived_range_without_the_document() {
+            let mut doc = Document::from_text(
+                "fn main() {\n    let x = 1;\n    /* multi\n    line\n    comment */\n}\nafter",
+                UndoKind::Linear,
+            );
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+            let mut v = view();
+            v.set_selections(quadraui_text::Selections::single(
+                quadraui_text::Selection::cursor(Pos::new(2, 4)),
+            ));
+            let snapshot = FoldSnapshot::capture(&v, &doc);
+            drop(doc);
+            assert_eq!(
+                snapshot.fold_def_query(2),
+                Some(FoldRegion { start: 2, end: 3 })
+            );
         }
     }
 }

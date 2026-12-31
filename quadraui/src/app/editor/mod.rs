@@ -4620,6 +4620,40 @@ mod tests {
     /// a loaded CI runner, not a tight release number).
     #[test]
     fn insert_then_frame_cost_through_the_widget_does_not_grow_with_document_size() {
+        assert_insert_then_frame_cost_does_not_grow(|lines| {
+            let mut text = String::with_capacity(lines * 24);
+            for i in 0..lines {
+                text.push_str(&format!("line number {i} of some sample text\n"));
+            }
+            text
+        });
+    }
+
+    /// The same bound on indented text: one `{` header over a body that
+    /// spans the whole document, typing with the cursor in the middle of
+    /// it. Every key hands the keymap a fold snapshot whose detected
+    /// block (what `za`/`Ctrl+Shift+[` would fold) is as large as the
+    /// document here, so resolving it per key rather than only when a
+    /// fold command asks for it shows up as growth with the line count.
+    #[test]
+    fn insert_then_frame_cost_inside_one_large_indented_block_does_not_grow_with_document_size() {
+        assert_insert_then_frame_cost_does_not_grow(|lines| {
+            let mut text = String::with_capacity(lines * 16);
+            text.push_str("{\n");
+            for i in 0..lines.saturating_sub(2) {
+                text.push_str(&format!("  \"k{i}\": 1,\n"));
+            }
+            text.push_str("}\n");
+            text
+        });
+    }
+
+    /// Times one typed key plus one frame through the widget, on the
+    /// document `text_for(lines)` builds at 1,000 and 100,000 lines with
+    /// the cursor at column 2 of the middle line (inside the indented
+    /// variant's indentation), and fails if the larger document
+    /// costs asymptotically more.
+    fn assert_insert_then_frame_cost_does_not_grow(text_for: fn(usize) -> String) {
         const SMALL: usize = 1_000;
         const LARGE: usize = 100_000;
         const ITERS: usize = 50;
@@ -4627,16 +4661,13 @@ mod tests {
         const RATIO_BOUND: f64 = 10.0;
         const MIN_FLOOR_MS: f64 = 0.25;
 
-        fn make_widget(lines: usize) -> EditorWidget {
-            let mut text = String::with_capacity(lines * 24);
-            for i in 0..lines {
-                text.push_str(&format!("line number {i} of some sample text\n"));
-            }
+        let make_widget = |lines: usize| -> EditorWidget {
+            let text = text_for(lines);
             let mut ed = EditorWidget::vscode("e", &text).with_line_numbers(false);
-            ed.jump_to(Pos::new(lines / 2, 0));
+            ed.jump_to(Pos::new(lines / 2, 2));
             let _ = ed.descriptor(Rect::default()); // warm every cache before timing
             ed
-        }
+        };
 
         fn ms_per_insert_and_frame(ed: &mut EditorWidget, iters: usize) -> f64 {
             let start = std::time::Instant::now();

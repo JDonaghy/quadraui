@@ -603,6 +603,12 @@ impl Keymap for VsCodeKeymap {
 /// [`Keymap::handle_key`]'s impl below.
 pub struct VimKeymap {
     engine: VimEngine,
+    /// The host context every key is dispatched with. Once a key has
+    /// gone through [`Keymap::sync_folds`], `ctx.hooks` holds the
+    /// keymap's own fold layer wrapped around the host's hooks rather
+    /// than the host's `Rc` itself: a host that reads it back gets that
+    /// layer, which forwards every non-fold hook to the host's. Writing
+    /// a new value is picked up on the next key.
     pub ctx: VimHostContext,
     /// Set right after a bare, chord-starting `@` reaches
     /// [`Keymap::handle_key`]/[`Keymap::handle_key_stepped`] — the one

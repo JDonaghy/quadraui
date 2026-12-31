@@ -1106,8 +1106,7 @@ impl Syntax {
     /// anywhere in a large file costs this one bounded tree descent, not a
     /// whole-document recompute.
     pub fn fold_range_at(&self, line: usize) -> Option<(usize, usize)> {
-        let fold_kinds = self.language.fold_node_kinds();
-        if fold_kinds.is_empty() {
+        if self.language.fold_node_kinds().is_empty() {
             return None;
         }
         // Same reasoning as `enclosing_scopes`: while stale, the tree's
@@ -1120,38 +1119,19 @@ impl Syntax {
         let tree = self.last_tree.as_ref()?;
         let text = self.last_text.as_deref().unwrap_or("");
         let point = line_end_point(text, line)?;
-        let mut cur = tree.root_node().descendant_for_point_range(point, point);
-        while let Some(n) = cur {
-            let start = n.start_position();
-            if start.row == line {
-                if let Some((_, exclude_last_row)) =
-                    fold_kinds.iter().find(|(kind, _)| *kind == n.kind())
-                {
-                    let end = n.end_position();
-                    // tree-sitter's own convention: an end position at
-                    // column 0 means the node's content stops at the end
-                    // of the *previous* row — that row, not `end.row`
-                    // itself, is the node's true last content line (e.g.
-                    // a markdown `section` that ends exactly where the
-                    // next sibling heading begins).
-                    let content_end_row = if end.column == 0 && end.row > 0 {
-                        end.row - 1
-                    } else {
-                        end.row
-                    };
-                    let fold_end = if *exclude_last_row {
-                        content_end_row.wrapping_sub(1)
-                    } else {
-                        content_end_row
-                    };
-                    if fold_end > start.row && fold_end != usize::MAX {
-                        return Some((start.row, fold_end));
-                    }
-                }
-            }
-            cur = n.parent();
-        }
-        None
+        fold_range_in_tree(tree, self.language, line, point)
+    }
+
+    /// A [`FoldTree`] over this `Syntax`'s current parse tree, or `None`
+    /// before any parse. Cheap: a tree-sitter `Tree` clone shares the
+    /// original's nodes, so a caller can keep one across a call that
+    /// mutates the document this `Syntax` is attached to and answer
+    /// [`FoldTree::fold_range_at`] later, only if it turns out to need it.
+    pub fn fold_tree(&self) -> Option<FoldTree> {
+        Some(FoldTree {
+            tree: self.last_tree.clone()?,
+            language: self.language,
+        })
     }
 
     /// Extract a human-readable name from a scope node.
@@ -1545,6 +1525,72 @@ fn byte_for_pos(text: &str, pos: Pos) -> Option<usize> {
 /// newline. [`Syntax::fold_range_at`] anchors its tree lookup here rather
 /// than at column 0; see that method's own doc for why. `None` if `line`
 /// is past `text`'s last line, same contract as [`byte_for_pos`].
+/// A detached handle on a [`Syntax`]'s parse tree that answers
+/// [`Syntax::fold_range_at`]'s query without borrowing the `Syntax`
+/// itself, built by [`Syntax::fold_tree`].
+#[derive(Debug, Clone)]
+pub struct FoldTree {
+    tree: Tree,
+    language: SyntaxLanguage,
+}
+
+impl FoldTree {
+    /// The foldable range headed by `line`, like
+    /// [`Syntax::fold_range_at`]. `line_len` is `line`'s length in bytes
+    /// (without its line break): the column the descent starts from,
+    /// which [`Syntax::fold_range_at`] reads off its own copy of the text.
+    pub fn fold_range_at(&self, line: usize, line_len: usize) -> Option<(usize, usize)> {
+        fold_range_in_tree(&self.tree, self.language, line, Point::new(line, line_len))
+    }
+}
+
+/// [`Syntax::fold_range_at`]'s descent: from the smallest node enclosing
+/// `point` (the end of `line`), the innermost foldable ancestor starting
+/// on `line` that spans at least one more line.
+fn fold_range_in_tree(
+    tree: &Tree,
+    language: SyntaxLanguage,
+    line: usize,
+    point: Point,
+) -> Option<(usize, usize)> {
+    let fold_kinds = language.fold_node_kinds();
+    if fold_kinds.is_empty() {
+        return None;
+    }
+    let mut cur = tree.root_node().descendant_for_point_range(point, point);
+    while let Some(n) = cur {
+        let start = n.start_position();
+        if start.row == line {
+            if let Some((_, exclude_last_row)) =
+                fold_kinds.iter().find(|(kind, _)| *kind == n.kind())
+            {
+                let end = n.end_position();
+                // tree-sitter's own convention: an end position at
+                // column 0 means the node's content stops at the end
+                // of the *previous* row — that row, not `end.row`
+                // itself, is the node's true last content line (e.g.
+                // a markdown `section` that ends exactly where the
+                // next sibling heading begins).
+                let content_end_row = if end.column == 0 && end.row > 0 {
+                    end.row - 1
+                } else {
+                    end.row
+                };
+                let fold_end = if *exclude_last_row {
+                    content_end_row.wrapping_sub(1)
+                } else {
+                    content_end_row
+                };
+                if fold_end > start.row && fold_end != usize::MAX {
+                    return Some((start.row, fold_end));
+                }
+            }
+        }
+        cur = n.parent();
+    }
+    None
+}
+
 fn line_end_point(text: &str, line: usize) -> Option<Point> {
     let mut line_start = 0;
     for _ in 0..line {
@@ -2874,6 +2920,26 @@ mod tests {
         assert_eq!(syntax.fold_range_at(2), Some((2, 3)));
         // Struct fields fold the same way a function body does.
         assert_eq!(syntax.fold_range_at(7), Some((7, 8)));
+    }
+
+    /// A [`FoldTree`] answers the same query as the `Syntax` it was
+    /// taken from, given each line's byte length.
+    #[test]
+    fn fold_tree_matches_fold_range_at_on_every_line() {
+        let text = "fn main() {\n    let x = 1;\n    /* multi\n    line\n    comment */\n}\n\nstruct Foo {\n    a: u32,\n}\n";
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax.reparse(text);
+        let tree = syntax.fold_tree().expect("parsed");
+        for (line, line_text) in text.lines().enumerate() {
+            assert_eq!(
+                tree.fold_range_at(line, line_text.len()),
+                syntax.fold_range_at(line),
+                "line {line}"
+            );
+        }
+        assert!(Syntax::new_for_language(SyntaxLanguage::Rust)
+            .fold_tree()
+            .is_none());
     }
 
     #[test]
