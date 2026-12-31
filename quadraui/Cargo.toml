@@ -2483,3 +2483,8 @@ required-features = ["tui"]
 name = "tui_data_table_editing"
 path = "examples/tui_data_table_editing.rs"
 required-features = ["tui"]
+
+[[example]]
+name = "gtk_data_table_editing"
+path = "examples/gtk_data_table_editing.rs"
+required-features = ["gtk"]
