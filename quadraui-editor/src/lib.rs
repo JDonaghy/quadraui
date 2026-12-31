@@ -64,6 +64,7 @@ pub mod host;
 pub mod keymap;
 pub mod registers;
 pub mod view;
+pub mod view_option;
 
 pub use decorations::{
     DecorationId, DecorationStyle, Decorations, Diagnostic, DiagnosticSeverity, GitLineStatus,
@@ -82,3 +83,4 @@ pub use keymap::mapping::{MapMode, Mapping, MappingTable, Resolution, Rhs};
 pub use keymap::{Keymap, VimKeymap, VsCodeKeymap};
 pub use registers::{GlobalMarks, Registers};
 pub use view::{DocumentId, Editor, View, ViewId};
+pub use view_option::{ViewOption, ViewOptionCommand};

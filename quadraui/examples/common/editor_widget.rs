@@ -13,9 +13,16 @@
 //! setting. Typing `:set keymap=vscode`, `:set keymap!` or `:set keymap?`
 //! in vim's `:` prompt reaches the same method, and the status line shows
 //! the result through [`EditorWidget::keymap_indicator`]. F3 toggles
-//! soft word-wrap. Click the editor (or Tab to it) to give it keyboard
-//! focus. Undo is `u` in vim's Normal mode and Ctrl-Z in
-//! VS Code. Ctrl-Q quits. Rust keywords are highlighted through the
+//! soft word-wrap and F4 toggles the line-number gutter, both through
+//! [`EditorWidget::apply_view_option_command`] — the same thing
+//! `:set wrap!`/`:set number!` (or `:set nowrap`/`:set nonumber`, `:set
+//! wrap`/`:set number`, `:set wrap?`/`:set number?`) do from the `:`
+//! prompt; unlike `keymap`, [`EditorWidget`] applies `wrap`/`number`
+//! straight to itself either way, so [`Self::route_host_commands`] has
+//! nothing left to do for those two ids by the time it sees them — it
+//! only exists here for `keymap`. Click the editor (or Tab to it) to
+//! give it keyboard focus. Undo is `u` in vim's Normal mode and Ctrl-Z
+//! in VS Code. Ctrl-Q quits. Rust keywords are highlighted through the
 //! widget's highlighter hook.
 
 use quadraui::app::{EditorInput, EditorWidget};
@@ -84,7 +91,7 @@ impl EditorDemo {
             .map(|m| format!("  {m}"))
             .unwrap_or_default();
         format!(
-            " {}{wrap}  Ln {}, Col {}   F2 keymap  F3 wrap  Ctrl-Q quit{message}",
+            " {}{wrap}  Ln {}, Col {}   F2 keymap  F3 wrap  F4 number  Ctrl-Q quit{message}",
             self.editor.keymap_indicator(),
             pos.line + 1,
             pos.col + 1,
@@ -102,8 +109,15 @@ impl EditorDemo {
     /// the ones [`EditorWidget::update`] returns (a submitted `:set
     /// keymap=vscode`, `:set keymap!`, `:set keymap?`) and the ones the
     /// keymap sent straight to the host ([`EditorWidget::take_host_commands`])
-    /// — through [`EditorWidget::apply_keymap_command`]. Anything that isn't
-    /// a keymap command is ignored: this demo has no other host commands.
+    /// — through [`EditorWidget::apply_keymap_command`]. `view.number`/
+    /// `view.wrap` also drain through `take_host_commands` here, but
+    /// [`EditorWidget`] has already applied each to itself by the time
+    /// this runs (see [`EditorWidget::apply_view_option_command`]'s own
+    /// doc), so `apply_keymap_command` — the only thing this loop calls —
+    /// just answers `None` for those two and moves on; a host with more
+    /// than one `EditorWidget` would instead call
+    /// `apply_view_option_command` here to mirror the change onto its
+    /// other editors, the way this demo's single editor never needs to.
     fn route_host_commands(&mut self, effects: Vec<quadraui_text::Effect>) {
         let returned = effects.into_iter().filter_map(|effect| match effect {
             quadraui_text::Effect::HostCommand(name, args) => Some((name, args)),
@@ -125,12 +139,22 @@ impl EditorDemo {
         );
     }
 
+    /// F3's binding: the same `view.wrap` command id `:set wrap!` surfaces,
+    /// applied through [`EditorWidget::apply_view_option_command`].
     fn toggle_wrap(&mut self) {
-        let view_id = self.editor.view_id();
-        if let Some(view) = self.editor.session_mut().view_mut(view_id) {
-            let wrap = !view.wrap();
-            view.set_wrap(wrap);
-        }
+        self.editor.apply_view_option_command(
+            quadraui::app::quadraui_editor::view_option::VIEW_WRAP_COMMAND,
+            &["toggle".to_string()],
+        );
+    }
+
+    /// F4's binding: the same `view.number` command id `:set number!`
+    /// surfaces, applied through [`EditorWidget::apply_view_option_command`].
+    fn toggle_number(&mut self) {
+        self.editor.apply_view_option_command(
+            quadraui::app::quadraui_editor::view_option::VIEW_NUMBER_COMMAND,
+            &["toggle".to_string()],
+        );
     }
 }
 
@@ -154,6 +178,10 @@ impl View for EditorDemo {
             }
             Some((Key::Named(NamedKey::F(3)), _)) => {
                 self.toggle_wrap();
+                return Command::None;
+            }
+            Some((Key::Named(NamedKey::F(4)), _)) => {
+                self.toggle_number();
                 return Command::None;
             }
             _ => {}

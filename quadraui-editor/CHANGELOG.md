@@ -42,6 +42,14 @@ one you depend on at once (#4048).
 
 ### Added
 
+- `view_option::ViewOption`/`ViewOptionCommand`: `:set number`/`:set nu`/
+  `:set wrap` and every boolean form of each (`nonumber`, `invnumber`,
+  `number!`, `number?`, and the same for `wrap`) no longer answer `E518`
+  — `set_option` surfaces each as an `Effect::HostCommand` carrying a
+  `ViewOptionCommand`'s id, the same shape `keymap` already gets, since
+  the line-number gutter and soft wrap are host state, not
+  `quadraui_vim::HostContext` fields (#4116).
+
 - `Document::fold_range_at`: the foldable range headed by a given line,
   preferring an attached `Syntax`'s parse tree
   (`quadraui_syntax::Syntax::fold_range_at`) over
@@ -140,6 +148,10 @@ one you depend on at once (#4048).
 - `ExState` is `#[non_exhaustive]` (#4048).
 - Requires `quadraui-text`, `quadraui-vim`, `quadraui-edit` and (with the
   `syntax` feature) `quadraui-syntax` 0.2 (#4048).
+- `View::set_wrap(true)` now also resets `View::scroll_left` to `0`: a
+  wrapped line never scrolls horizontally, so a horizontal scroll
+  position carried over from just before the switch would otherwise
+  strand the viewport off to one side (#4116).
 
 ### Fixed
 

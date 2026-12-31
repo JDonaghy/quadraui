@@ -1526,6 +1526,103 @@ impl EditorWidget {
         }
     }
 
+    /// This widget's own current value for `option` — [`Self::line_numbers`]
+    /// for [`quadraui_editor::view_option::ViewOption::Number`], the
+    /// session view's own [`quadraui_editor::View::wrap`] for `Wrap`
+    /// (`false` once the view itself is gone).
+    fn view_option(&self, option: quadraui_editor::view_option::ViewOption) -> bool {
+        use quadraui_editor::view_option::ViewOption;
+        match option {
+            ViewOption::Number => self.line_numbers,
+            ViewOption::Wrap => self.session_view().is_some_and(|v| v.wrap()),
+        }
+    }
+
+    /// Applies a `number`/`wrap` [`quadraui_editor::view_option::ViewOptionCommand`]
+    /// to this widget's own gutter/[`quadraui_editor::View::set_wrap`] —
+    /// the counterpart [`Self::apply_view_option_command`] calls on
+    /// itself before handing the same command on to
+    /// [`Self::take_host_commands`].
+    fn set_view_option(&mut self, option: quadraui_editor::view_option::ViewOption, value: bool) {
+        use quadraui_editor::view_option::ViewOption;
+        match option {
+            ViewOption::Number => self.set_line_numbers(value),
+            ViewOption::Wrap => {
+                if let Some(mut view) = self.session_view_mut() {
+                    view.set_wrap(value);
+                }
+            }
+        }
+    }
+
+    /// Applies a `number`/`wrap` [`Effect::HostCommand`] to this widget's
+    /// own session — [`Self::run_command_line`] calls this on every
+    /// `:set number`/`:set nonumber`/`:set wrap`/… token's own command
+    /// id/args before [`Self::update`] ever sees it, since (unlike
+    /// [`Self::apply_keymap_command`], which the app must call itself —
+    /// there's no single right keymap for this widget to switch to on
+    /// its own) there's only one way a view option applies to this
+    /// widget's own session. `name`/`args` are the command id and
+    /// arguments [`quadraui_editor::view_option::ViewOptionCommand::from_command`]
+    /// parses — the same shape [`Self::take_host_commands`] drains, so a
+    /// host with more than one `EditorWidget` (or one that persists the
+    /// setting) calls this again on each of its other editors with the
+    /// same `name`/`args` to keep them in step, the way
+    /// [`Self::apply_keymap_command`]'s own doc describes for `keymap`.
+    ///
+    /// Returns the option's new value: unchanged for
+    /// [`quadraui_editor::view_option::ViewOptionCommand::Query`] (which
+    /// also sets [`Self::message`] to `number`/`nonumber` or
+    /// `wrap`/`nowrap`, the report `:set number?`/`:set wrap?` shows, the
+    /// same `name`/`no{name}` shape vim's own boolean options report).
+    /// Returns `None` when `name`/`args` isn't a view-option command at
+    /// all.
+    pub fn apply_view_option_command(&mut self, name: &str, args: &[String]) -> Option<bool> {
+        use quadraui_editor::view_option::ViewOptionCommand;
+        let cmd = ViewOptionCommand::from_command(name, args)?;
+        let option = cmd.option();
+        let current = self.view_option(option);
+        let value = match cmd {
+            ViewOptionCommand::Query(_) => {
+                let name = option.name();
+                self.message = Some(if current {
+                    name.to_string()
+                } else {
+                    format!("no{name}")
+                });
+                return Some(current);
+            }
+            ViewOptionCommand::Set(_, value) => value,
+            ViewOptionCommand::Toggle(_) => !current,
+        };
+        self.set_view_option(option, value);
+        Some(value)
+    }
+
+    /// Applies every `view.number`/`view.wrap` [`Effect::HostCommand`] in
+    /// `effects` to this widget's own session right away through
+    /// [`Self::apply_view_option_command`], recording each one into
+    /// [`Self::host_commands`] so [`Self::take_host_commands`] still
+    /// reports it — see that method's own doc for why a view option
+    /// applies itself unconditionally rather than waiting for the app's
+    /// own choice the way a keymap command does. Everything else in
+    /// `effects` comes back unchanged, in order.
+    fn apply_view_option_commands(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
+        use quadraui_editor::view_option::ViewOptionCommand;
+        let mut unhandled = Vec::with_capacity(effects.len());
+        for effect in effects {
+            if let Effect::HostCommand(name, args) = &effect {
+                if ViewOptionCommand::from_command(name, args).is_some() {
+                    self.apply_view_option_command(name, args);
+                    self.host_commands.push((name.clone(), args.clone()));
+                    continue;
+                }
+            }
+            unhandled.push(effect);
+        }
+        unhandled
+    }
+
     /// The node showing this editor. `message` wraps each input it
     /// reports in the view's own message type.
     pub fn node<M: 'static>(&self, message: impl Fn(EditorInput) -> M + 'static) -> Node<M> {
@@ -1932,10 +2029,12 @@ impl EditorWidget {
     /// Runs one `:` command line against the session's document through
     /// [`execute_line`], applying whatever it produces that names this
     /// widget's own view directly (a bare-range jump moves the cursor, an
-    /// error or status line becomes [`EditorWidget::message`]) and
-    /// returning everything else unhandled — a `:w`/`:q`/plugin command
-    /// surfaces as [`Effect::HostCommand`] for the app to interpret, same
-    /// as a keymap-originated effect from [`EditorWidget::update`].
+    /// error or status line becomes [`EditorWidget::message`], a `number`/
+    /// `wrap` token goes straight to [`Self::apply_view_option_commands`])
+    /// and returning everything else unhandled — a `:w`/`:q`/plugin
+    /// command surfaces as [`Effect::HostCommand`] for the app to
+    /// interpret, same as a keymap-originated effect from
+    /// [`EditorWidget::update`].
     fn run_command_line(&mut self, line: &str) -> Vec<Effect> {
         if Self::is_nohlsearch_command(line) {
             self.hlsearch_suppressed_for = self
@@ -1953,7 +2052,7 @@ impl EditorWidget {
         self.take_host(host);
         self.scroll_to_cursor();
         self.read_only_guard_after(guard);
-        effects
+        self.apply_view_option_commands(effects)
     }
 
     /// Moves the primary cursor to `pos`, collapsing every other
@@ -3920,6 +4019,14 @@ mod tests {
 
     fn key(c: char) -> EditorInput {
         EditorInput::key(Key::Char(c), Modifiers::default())
+    }
+
+    /// Reads a widget's own [`crate::View::wrap`] directly from the
+    /// session — the same lookup [`EditorWidget::apply_view_option_command`]
+    /// itself makes, for a test asserting on the view's own soft-wrap
+    /// flag without going through a `:set wrap?` round-trip.
+    fn view_wrap(ed: &EditorWidget) -> bool {
+        ed.session().view(ed.view_id()).is_some_and(|v| v.wrap())
     }
 
     /// An in-memory stand-in for the real OS clipboard
@@ -6627,6 +6734,111 @@ mod tests {
             "a third keymap name isn't one of this widget's built-ins"
         );
         assert_eq!(ed.keymap_name(), "vim", "nothing switched");
+    }
+
+    #[test]
+    fn apply_view_option_command_toggles_sets_and_queries_the_gutter() {
+        let mut ed = EditorWidget::vim("e", "hi");
+        assert!(ed.line_numbers(), "shown by default");
+
+        assert_eq!(
+            ed.apply_view_option_command("w", &[]),
+            None,
+            "a non-view-option id is left for the app"
+        );
+
+        assert_eq!(
+            ed.apply_view_option_command("view.number", &["false".to_string()]),
+            Some(false)
+        );
+        assert!(!ed.line_numbers());
+
+        assert_eq!(
+            ed.apply_view_option_command("view.number", &["toggle".to_string()]),
+            Some(true)
+        );
+        assert!(ed.line_numbers());
+
+        assert_eq!(
+            ed.apply_view_option_command("view.number", &[]),
+            Some(true),
+            "a query reports the current value and switches nothing"
+        );
+        assert!(ed.line_numbers(), "query must not have changed it");
+        assert_eq!(ed.message(), Some("number"));
+
+        ed.apply_view_option_command("view.number", &["false".to_string()]);
+        ed.apply_view_option_command("view.number", &[]);
+        assert_eq!(ed.message(), Some("nonumber"));
+    }
+
+    #[test]
+    fn apply_view_option_command_toggles_sets_and_queries_wrap() {
+        let mut ed = EditorWidget::vim("e", "hi");
+        assert!(!view_wrap(&ed), "off by default");
+
+        assert_eq!(
+            ed.apply_view_option_command("view.wrap", &["true".to_string()]),
+            Some(true)
+        );
+        assert!(view_wrap(&ed));
+        assert_eq!(ed.apply_view_option_command("view.wrap", &[]), Some(true));
+        assert_eq!(ed.message(), Some("wrap"));
+
+        assert_eq!(
+            ed.apply_view_option_command("view.wrap", &["toggle".to_string()]),
+            Some(false)
+        );
+        assert!(!view_wrap(&ed));
+        ed.apply_view_option_command("view.wrap", &[]);
+        assert_eq!(ed.message(), Some("nowrap"));
+    }
+
+    /// `:set nonumber`/`:set number` through the `:` prompt apply right
+    /// away to this widget's own gutter — unlike `keymap`, which the app
+    /// must apply itself — and still report through
+    /// [`EditorWidget::take_host_commands`] exactly once per submitted
+    /// line, so a host mirroring the setting onto its other editors
+    /// doesn't see it twice.
+    #[test]
+    fn set_number_ex_command_hides_and_shows_the_gutter_and_reports_once() {
+        let mut ed = EditorWidget::vim("e", "hi");
+        assert!(ed.line_numbers());
+
+        let effects = ed.run_command_line(":set nonumber");
+        assert!(!ed.line_numbers());
+        assert!(
+            effects.is_empty(),
+            "the command is fully handled, nothing left unhandled: {effects:?}"
+        );
+        assert_eq!(
+            ed.take_host_commands(),
+            vec![("view.number".to_string(), vec!["false".to_string()])]
+        );
+        assert_eq!(
+            ed.take_host_commands(),
+            Vec::new(),
+            "draining again reports nothing new"
+        );
+
+        ed.run_command_line(":set number");
+        assert!(ed.line_numbers());
+    }
+
+    /// `:set wrap` applies to [`crate::View::wrap`] through the same
+    /// path, and an unknown option typed alongside it still falls
+    /// through to `E518` untouched.
+    #[test]
+    fn set_wrap_ex_command_changes_the_view_and_an_unknown_option_still_errors() {
+        let mut ed = EditorWidget::vim("e", "hi");
+        assert!(!view_wrap(&ed));
+        ed.run_command_line(":set wrap bogusoption");
+        assert!(view_wrap(&ed));
+        assert_eq!(ed.message(), Some("E518: Unknown option: bogusoption"));
+        assert_eq!(
+            ed.take_host_commands(),
+            vec![("view.wrap".to_string(), vec!["true".to_string()])]
+        );
     }
 
     #[test]
