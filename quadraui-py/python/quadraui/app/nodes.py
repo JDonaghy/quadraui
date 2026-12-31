@@ -1381,6 +1381,7 @@ def Tree(
     on_select: Optional[Callable[[list[int]], None]] = None,
     on_selection: Optional[Callable[[list[list[int]]], None]] = None,
     on_context_menu: Optional[Callable[[list[int], Dict[str, float]], None]] = None,
+    on_row_action: Optional[Callable[[list[int], str], None]] = None,
     scroll_offset: Optional[int] = None,
     scroll_px: Optional[float] = None,
     window: Optional["ItemsWindow"] = None,
@@ -1407,7 +1408,9 @@ def Tree(
     `SelectionChanged`; `on_selection(paths)` on `SelectionSet` (with
     `selection_mode="Multi"`, a Ctrl/Cmd or Shift click);
     `on_context_menu(path, position)` on `ContextMenuRequested` (a
-    right-click).
+    right-click); `on_row_action(path, action_id)` on `RowAction` (a
+    click on one of that row's `TreeRowDescriptor["actions"]` buttons --
+    the row itself is not activated, selected, or expanded/collapsed).
 
     `scroll_offset` is the first visible row, uncontrolled unless pinned:
     a wheel notch, a scrollbar gesture or a selection move into view
@@ -1461,6 +1464,7 @@ def Tree(
         on_select=on_select,
         on_selection=on_selection,
         on_context_menu=on_context_menu,
+        on_row_action=on_row_action,
         on_scroll=on_scroll,
         on_rows_requested=on_rows_requested,
         **_drag_event_callbacks(

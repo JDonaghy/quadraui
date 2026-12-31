@@ -44,6 +44,7 @@ fn fake_rows(prefix: &str, n: usize) -> Vec<TreeRow> {
             is_expanded: None,
             decoration: Decoration::Normal,
             edit: None,
+            actions: Vec::new(),
         })
         .collect()
 }
@@ -67,6 +68,7 @@ impl FileTree {
             is_expanded: Some(self.src_expanded),
             decoration: Decoration::Normal,
             edit: None,
+            actions: Vec::new(),
         }];
         if self.src_expanded {
             rows.push(TreeRow {
@@ -78,6 +80,7 @@ impl FileTree {
                 is_expanded: None,
                 decoration: Decoration::Normal,
                 edit: None,
+                actions: Vec::new(),
             });
             rows.push(TreeRow {
                 path: vec![0, 1],
@@ -88,6 +91,7 @@ impl FileTree {
                 is_expanded: None,
                 decoration: Decoration::Normal,
                 edit: None,
+                actions: Vec::new(),
             });
         }
         rows.push(TreeRow {
@@ -99,6 +103,7 @@ impl FileTree {
             is_expanded: Some(self.tests_expanded),
             decoration: Decoration::Normal,
             edit: None,
+            actions: Vec::new(),
         });
         if self.tests_expanded {
             rows.push(TreeRow {
@@ -110,6 +115,7 @@ impl FileTree {
                 is_expanded: None,
                 decoration: Decoration::Normal,
                 edit: None,
+                actions: Vec::new(),
             });
         }
         rows

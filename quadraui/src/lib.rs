@@ -880,8 +880,8 @@ pub use primitives::tooltip::{
     TooltipMeasure, TooltipPlacement,
 };
 pub use primitives::tree::{
-    selected_paths_for_indices, TreeEvent, TreePaintState, TreeRow, TreeRowEditState,
-    TreeRowMeasure, TreeView, TreeViewHit, TreeViewLayout, VisibleTreeRow,
+    selected_paths_for_indices, RowAction, RowActionVisibility, TreeEvent, TreePaintState, TreeRow,
+    TreeRowEditState, TreeRowMeasure, TreeView, TreeViewHit, TreeViewLayout, VisibleTreeRow,
 };
 pub use primitives::tree_table::{
     TreeTable, TreeTableEvent, TreeTableHit, TreeTableLayout, TreeTableModelEvent, TreeTableNode,

@@ -1450,6 +1450,7 @@ pub(crate) mod native_surface_paint {
                     is_expanded: None,
                     decoration: Default::default(),
                     edit: None,
+                    actions: Vec::new(),
                 })
                 .collect();
             let tree = crate::primitives::tree::TreeView {

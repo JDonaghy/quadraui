@@ -178,6 +178,38 @@ def test_tree_row_click_and_toggle_expand_dispatch_to_their_own_callback():
     assert toggled == [[0]]
 
 
+def test_tree_row_action_dispatches_to_on_row_action_not_on_click_or_on_toggle_expand():
+    clicked = []
+    toggled = []
+    acted = []
+
+    def view():
+        return Tree(
+            rows=[
+                {
+                    "path": [0],
+                    "indent": 0,
+                    "icon": None,
+                    "text": {"spans": []},
+                    "badge": None,
+                    "is_expanded": False,
+                    "actions": [{"id": "pin", "icon": {"glyph": "p", "fallback": "P"}, "tooltip": None, "visibility": "Always"}],
+                }
+            ],
+            id="t:tree",
+            on_click=lambda path, button: clicked.append((path, button)),
+            on_toggle_expand=lambda path: toggled.append(path),
+            on_row_action=lambda path, action_id: acted.append((path, action_id)),
+        )
+
+    app = App(20, 5, view=view)
+    app.push_event({"Tree": ["t:tree", {"RowAction": {"path": [0], "action_id": "pin"}}]})
+    app.step()
+    assert acted == [([0], "pin")]
+    assert clicked == []
+    assert toggled == []
+
+
 def test_table_row_double_clicked_dispatches_on_activate_not_on_select():
     activated = []
     selected = []

@@ -1332,6 +1332,7 @@ mod tests {
                     is_expanded: Some(false),
                     decoration: Decoration::Normal,
                     edit: None,
+                    actions: Vec::new(),
                 }],
                 selection_mode: SelectionMode::Single,
                 selected_path: None,

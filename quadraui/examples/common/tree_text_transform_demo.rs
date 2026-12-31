@@ -47,6 +47,7 @@ fn tree(id: &'static str) -> TreeView {
                 is_expanded: None,
                 decoration: Decoration::Normal,
                 edit: None,
+                actions: Vec::new(),
             })
             .collect(),
         selection_mode: SelectionMode::default(),

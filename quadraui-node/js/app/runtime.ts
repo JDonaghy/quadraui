@@ -703,6 +703,7 @@ const CONTAINER_EVENT_MAP: Record<
     SelectionSet: ["on_selection", (p) => [p.paths]],
     ContextMenuRequested: ["on_context_menu", (p) => [p.path, p.position]],
     ScrollChanged: ["on_scroll", (p) => [p.scroll_offset]],
+    RowAction: ["on_row_action", (p) => [p.path, p.action_id]],
   },
   DataTable: {
     // `RowDoubleClicked`/`RowActivated` are dispatched by `_dispatch`'s own

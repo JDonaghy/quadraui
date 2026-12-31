@@ -1651,6 +1651,16 @@ class RenderFrameDict(TypedDict):
 # What a render callback returns: a layout tree, or a flat frame with one optional descriptor per widget kind.
 RenderOutput = Union[LayoutNode, RenderFrameDict]
 
+class RowAction(TypedDict):
+    """One clickable action at a `TreeRow`'s right edge (e.g. a sidebar's pin/unpin button), reported as `TreeEvent::RowAction` instead of activating, selecting, or expanding/collapsing the row."""
+    icon: Icon  # Painted through the same glyph/fallback resolution every other `Icon` field uses — `Icon::fallback` is what a TUI cell grid paints.
+    id: str  # Stable identifier reported back in `TreeEvent::RowAction` — an app distinguishes "pin" from "unpin" (or several actions on the same row) by this, not by position.
+    tooltip: NotRequired[Optional[str]]  # Shown as a hover tooltip on backends that paint one (TUI has none to show it in).
+    visibility: NotRequired[RowActionVisibility]
+
+# When a `RowAction`'s icon actually paints.
+RowActionVisibility = Literal['OnHover', 'Always']
+
 # How an item-bearing `FieldKind`'s items (`ToggleGroup` / `ButtonRow` / `SegmentedControl` / `Toolbar`) pack within their row's available width — the space between `items_start_x` (from the field's `FormFieldMeasure`) and the row's right edge. Set on `FormSpacing::row_align` as the form-wide default, or on `FormField::row_align` to override a single field.
 RowAlign = Literal['Start', 'Center', 'End', 'Stretch']
 
@@ -2258,9 +2268,11 @@ class TreeEvent(TypedDict):
     RowActivated: NotRequired[_TreeEventRowActivated]  # Enter was pressed on the selected row (typically "open").
     ScrollChanged: NotRequired[_TreeEventScrollChanged]  # A wheel, scrollbar or keyboard move scrolled the viewport: the app should store `scroll_offset` as the tree's new `TreeView::scroll_offset`.
     ContextMenuRequested: NotRequired[_TreeEventContextMenuRequested]  # Right-click on a row.
+    RowAction: NotRequired[_TreeEventRowAction]  # A click landed on one of the row's `TreeRow::actions` buttons.
 
 class TreeRow(TypedDict):
     """One visible row in a `TreeView`."""
+    actions: NotRequired[List[RowAction]]  # Clickable buttons at the row's right edge, before the badge — a sidebar's per-row pin/unpin or inline Git action.
     badge: NotRequired[Optional[Badge]]  # Right-aligned status indicator (e.g.
     decoration: NotRequired[Decoration]
     edit: NotRequired[Optional[TreeRowEditState]]  # When `Some`, backends render an inline text input in place of `text` and `badge`.
@@ -3617,6 +3629,10 @@ class _TreeEventContextMenuRequested(TypedDict):
 class _TreeEventKeyPressed(TypedDict):
     key: str
     modifiers: Modifiers
+
+class _TreeEventRowAction(TypedDict):
+    action_id: str
+    path: List[int]
 
 class _TreeEventRowActivated(TypedDict):
     path: List[int]

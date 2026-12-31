@@ -137,6 +137,7 @@ fn tree_rows(n: usize) -> Vec<TreeRow> {
             is_expanded: None,
             decoration: Decoration::Normal,
             edit: None,
+            actions: Vec::new(),
         })
         .collect()
 }

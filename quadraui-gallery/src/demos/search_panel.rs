@@ -89,6 +89,7 @@ impl SearchPanelDemo {
                 is_expanded: Some(file.expanded),
                 decoration: Decoration::Header,
                 edit: None,
+                actions: Vec::new(),
             });
             if file.expanded {
                 for (mi, m) in file.matches.iter().enumerate() {
@@ -113,6 +114,7 @@ impl SearchPanelDemo {
                         is_expanded: None,
                         decoration: Decoration::Normal,
                         edit: None,
+                        actions: Vec::new(),
                     });
                 }
             }
@@ -283,7 +285,10 @@ impl Demo for SearchPanelDemo {
                                         }
                                     }
                                 }
-                                TreeViewHit::Chevron(_) | TreeViewHit::Empty => {
+                                // This demo's rows never set `actions`.
+                                TreeViewHit::Action(..)
+                                | TreeViewHit::Chevron(_)
+                                | TreeViewHit::Empty => {
                                     self.last_message[variant] = "Empty area".into();
                                 }
                             }

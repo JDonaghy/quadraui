@@ -114,6 +114,7 @@ fn tree_row(path: &[u16], label: &str) -> TreeRow {
         is_expanded: None,
         decoration: Decoration::default(),
         edit: None,
+        actions: Vec::new(),
     }
 }
 

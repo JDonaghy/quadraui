@@ -39,6 +39,7 @@ fn row(path: u16, text: &str, indent: u16, expanded: Option<bool>) -> TreeRow {
         is_expanded: expanded,
         decoration: Default::default(),
         edit: None,
+        actions: Vec::new(),
     }
 }
 

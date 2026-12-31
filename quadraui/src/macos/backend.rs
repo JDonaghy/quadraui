@@ -7477,6 +7477,7 @@ mod tests {
                     is_expanded: None,
                     decoration: Decoration::Normal,
                     edit: None,
+                    actions: Vec::new(),
                 }],
                 selection_mode: SelectionMode::Single,
                 selected_path: None,
