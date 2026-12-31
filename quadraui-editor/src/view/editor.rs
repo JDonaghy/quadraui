@@ -558,6 +558,7 @@ impl Editor {
             let (rows, cols) = v.viewport_size();
             v.keymap.sync_viewport(v.scroll_top, rows);
             v.keymap.sync_wrap(v.wrap, v.linebreak, cols);
+            v.keymap.sync_folds(&v.folds, &v.fold_defs);
             let effects = f(v.keymap.as_mut(), doc, &mut v.selections, registers);
             if let Some(top) = v.keymap.scroll_top() {
                 v.scroll_top = top;
@@ -769,7 +770,22 @@ impl Editor {
                 other => remaining.push(other),
             }
         }
+        self.reveal_cursor_fold(view_id);
         remaining
+    }
+
+    /// Opens every closed fold hiding `view_id`'s primary cursor line —
+    /// [`View::reveal_line`]'s own doc explains why this is safe to call
+    /// unconditionally after every key: a fold-aware motion
+    /// (`j`/`k`/`H`/`L`/`Ctrl-D`/`Ctrl-U`) already skips a closed fold's
+    /// body rather than landing inside it, so this only ever has
+    /// anything to do after a search match, mark or jump (same-document
+    /// or not) lands the cursor there instead.
+    fn reveal_cursor_fold(&mut self, view_id: ViewId) {
+        if let Some(v) = self.views.get_mut(&view_id) {
+            let line = v.selections.primary().head.line;
+            v.reveal_line(line);
+        }
     }
 
     /// Opens an undo group that stays open across every further
@@ -923,6 +939,11 @@ impl Editor {
                 // directly for a line it collected itself.
                 Effect::ExCommand(line) => {
                     unhandled.extend(self.run_command_line(host, view_id, &line))
+                }
+                Effect::Fold(action) => {
+                    if let Some(v) = self.views.get_mut(&view_id) {
+                        v.apply_fold_action(action);
+                    }
                 }
                 other => unhandled.push(other),
             }
@@ -1249,6 +1270,7 @@ impl Editor {
             if let Some(v) = self.views.get_mut(&view_id) {
                 v.selections = Selections::cursor(pos);
             }
+            self.reveal_cursor_fold(view_id);
             return;
         };
         // A document id this `Editor` minted itself (`document_id_string`,
@@ -1272,6 +1294,7 @@ impl Editor {
                     v.selections = Selections::cursor(dest);
                     v.keymap.set_document_id(Some(document_id_string(doc_id)));
                 }
+                self.reveal_cursor_fold(view_id);
             }
         }
     }
@@ -2249,6 +2272,108 @@ mod tests {
         assert!(
             !editor.toggle_fold(ViewId(9999), 0),
             "an unopened view has nothing to toggle"
+        );
+    }
+
+    /// `zfj` (vim's manual fold-create) reaches [`View::close_fold`]
+    /// through `Effect::Fold` end to end, and `za` right after reads that
+    /// same real fold state back out through
+    /// [`crate::keymap::Keymap::sync_folds`]'s per-key snapshot — opening
+    /// it once, then reclosing the exact same region a second time
+    /// (`View::close_fold`'s own round-trip via `View::fold_defs`).
+    #[test]
+    fn vim_zfj_creates_a_fold_and_za_toggles_it() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("line0\nline1\nline2\nline3", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.handle_key(&mut host, view, Key::Char('z'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('f'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('j'), Modifiers::default());
+        assert_eq!(
+            editor.view(view).unwrap().fold_at(0),
+            Some(&crate::view::FoldRegion { start: 0, end: 1 })
+        );
+
+        editor.handle_key(&mut host, view, Key::Char('z'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('a'), Modifiers::default());
+        assert!(
+            editor.view(view).unwrap().fold_at(0).is_none(),
+            "za opens the fold it just found closed"
+        );
+
+        editor.handle_key(&mut host, view, Key::Char('z'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('a'), Modifiers::default());
+        assert_eq!(
+            editor.view(view).unwrap().fold_at(0),
+            Some(&crate::view::FoldRegion { start: 0, end: 1 }),
+            "za recloses the exact region zfj defined, not a fresh guess"
+        );
+    }
+
+    /// `zM` closes every fold defined on the view, open or not; `zR`
+    /// opens every one of them back up — real Vim's own "close/open the
+    /// lot" regardless of which `z` command defined each one.
+    #[test]
+    fn vim_zm_closes_every_fold_and_zr_opens_them_all() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("a\nb\nc\nd\ne\nf", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        {
+            let v = editor.view_mut(view).unwrap();
+            v.close_fold(0, 1);
+            v.open_fold(0);
+            v.close_fold(3, 4);
+        }
+        assert!(editor.view(view).unwrap().fold_at(0).is_none());
+        assert_eq!(
+            editor.view(view).unwrap().fold_at(3),
+            Some(&crate::view::FoldRegion { start: 3, end: 4 })
+        );
+
+        let mut host = NullHost;
+        editor.handle_key(&mut host, view, Key::Char('z'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('M'), Modifiers::default());
+        assert_eq!(
+            editor.view(view).unwrap().fold_at(0),
+            Some(&crate::view::FoldRegion { start: 0, end: 1 }),
+            "zM closes the fold za left open too"
+        );
+        assert_eq!(
+            editor.view(view).unwrap().fold_at(3),
+            Some(&crate::view::FoldRegion { start: 3, end: 4 })
+        );
+
+        editor.handle_key(&mut host, view, Key::Char('z'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('R'), Modifiers::default());
+        assert!(editor.view(view).unwrap().fold_at(0).is_none());
+        assert!(editor.view(view).unwrap().fold_at(3).is_none());
+    }
+
+    /// A search match landing on a line hidden inside a closed fold opens
+    /// it immediately — [`Editor::reveal_cursor_fold`]'s own doc explains
+    /// why this is the right generic place for it rather than something
+    /// `quadraui-vim` decides itself (the engine has no write access to
+    /// `View::folds` at all).
+    #[test]
+    fn a_search_match_inside_a_closed_fold_opens_it() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("aaa\nheader\nneedle\nccc", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        editor.view_mut(view).unwrap().close_fold(1, 2);
+        assert!(editor.view(view).unwrap().is_line_hidden(2));
+
+        let mut host = NullHost;
+        editor.submit_search(&mut host, view, "needle", true);
+
+        assert!(
+            editor.view(view).unwrap().fold_at(1).is_none(),
+            "the fold hiding the match opens so the cursor lands somewhere visible"
+        );
+        assert_eq!(
+            editor.view(view).unwrap().selections().primary().head,
+            Pos::new(2, 0)
         );
     }
 

@@ -12,13 +12,16 @@
 //! listed label that no longer exists in the vendored corpus) fails the
 //! test, so it can only shrink honestly.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use quadraui_text::{
-    Effect, Key, Modifiers, NamedKey, Pos, Selection, Selections, TextBuffer, VecBuffer,
+    Effect, FoldAction, Key, Modifiers, NamedKey, Pos, Range, Selection, Selections, TextBuffer,
+    VecBuffer,
 };
-use quadraui_vim::{HostContext, Mode, VimEngine, VisualKind};
+use quadraui_vim::{HostContext, HostHooks, Mode, VimEngine, VisualKind};
 use serde::Deserialize;
 
 // ---------------------------------------------------------------------
@@ -444,31 +447,14 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("ex", "ex:earlier 1 undoes one step"),
     ("ex", "ex:startinsert then type"),
     // ---------------------------------------------------------------
-    // `fold`: folding (`zf`/`zo`/`zc`/`za`/`zM`/`zR`/`zC`/`zF`/`zj`/`zk`/
-    // `]z`/`[z`, an operator or `Ctrl-D`/`H`/`L` crossing a closed fold,
-    // `'foldmethod'` `marker`/`indent`, and the `:fold`/`:foldclose`/
-    // `:folddoopen`/`:folddoclosed` ex commands) isn't implemented at all
-    // — `crate::scroll`/`crate::operator` have no fold state to open,
-    // close or query, so every motion and operator here behaves as if no
-    // fold were ever defined.
+    // `fold`: the `'foldmethod'` `marker`/`indent` hierarchy and the
+    // `:fold`/`:foldclose`/`:folddoopen`/`:folddoclosed` ex commands — the
+    // syntax/indent-derived ranges and ex-command surface are a later
+    // issue's own scope, not the `z` fold commands and `HostHooks` seam
+    // `crate::engine::handle_z_key`/`crate::operator::Op::Fold` implement
+    // (those cases, and an operator or `Ctrl-D`/`H`/`L` crossing a closed
+    // fold they create, all pass now).
     // ---------------------------------------------------------------
-    ("fold", "fold:zfj hides one line"),
-    ("fold", "fold:zf2j hides two lines"),
-    ("fold", "fold:zfap folds paragraph"),
-    ("fold", "fold:zo then zc recloses the same fold"),
-    ("fold", "fold:za closes an open defined fold"),
-    ("fold", "fold:zM recloses a defined fold"),
-    ("fold", "fold:zC recloses recursively"),
-    ("fold", "fold:zF folds a count of lines"),
-    ("fold", "fold:zj moves to the defined fold header"),
-    ("fold", "fold:zk moves to the defined fold header"),
-    ("fold", "fold:]z moves to end of open fold"),
-    ("fold", "fold:[z moves to start of open fold"),
-    ("fold", "fold:dd on closed fold deletes every line"),
-    ("fold", "fold:yy p on closed fold yanks every line"),
-    ("fold", "fold:C-d skips a closed fold in the viewport"),
-    ("fold", "fold:zt then L past a closed fold"),
-    ("fold", "fold:zz then H before a closed fold"),
     (
         "fold",
         "fold:indent:foldlevel1 j skips the closed nested fold",
@@ -1365,9 +1351,143 @@ fn mode_name(mode: Mode) -> &'static str {
 /// `Ok(())` on an exact match of `expect` or `Err(reason)` describing the
 /// first mismatch. `Err` also covers "can't even be attempted" (an
 /// unsupported key, or an `expect.mode` this crate's `Mode` can't name).
+/// A minimal, in-memory fold store standing in for a real host's own
+/// (`quadraui_editor::view::View::folds`/`fold_defs`, which this crate
+/// doesn't depend on) — just enough of the same two-list shape to answer
+/// [`HostHooks`]'s fold queries and carry out an [`Effect::Fold`] the
+/// engine returns, so the corpus below can drive the fold `z` commands
+/// end to end the same way a real host would.
+#[derive(Debug, Default)]
+struct FoldStore {
+    /// Closed fold regions, `(start, end)`, lines `start+1..=end` hidden.
+    folds: Vec<(usize, usize)>,
+    /// Every fold region ever defined, open or closed.
+    defs: Vec<(usize, usize)>,
+}
+
+impl FoldStore {
+    fn apply(&mut self, action: FoldAction) {
+        match action {
+            FoldAction::Open { range, recursive } => {
+                let (s, e) = (range.start.line, range.end.line);
+                if recursive {
+                    self.folds.retain(|&(fs, _)| !(fs >= s && fs <= e));
+                } else {
+                    self.folds.retain(|&(fs, _)| fs != s);
+                }
+            }
+            FoldAction::Close { range } => {
+                let (s, e) = (range.start.line, range.end.line);
+                if !self.defs.contains(&(s, e)) {
+                    self.defs.push((s, e));
+                }
+                if !self.folds.contains(&(s, e)) {
+                    self.folds.push((s, e));
+                }
+            }
+            FoldAction::Delete { range, recursive } => {
+                let (s, e) = (range.start.line, range.end.line);
+                if recursive {
+                    self.folds.retain(|&(fs, _)| !(fs >= s && fs <= e));
+                    self.defs.retain(|&(fs, _)| !(fs >= s && fs <= e));
+                } else {
+                    self.folds.retain(|&(fs, _)| fs != s);
+                    self.defs.retain(|&(fs, _)| fs != s);
+                }
+            }
+            FoldAction::OpenAll => self.folds.clear(),
+            FoldAction::CloseAll => self.folds = self.defs.clone(),
+            FoldAction::DeleteAll => {
+                self.folds.clear();
+                self.defs.clear();
+            }
+            // `FoldAction` is `#[non_exhaustive]`: an action this harness
+            // doesn't yet know carries out as a no-op rather than failing
+            // to build against a future variant.
+            _ => {}
+        }
+    }
+}
+
+fn to_range(start: usize, end: usize) -> Range {
+    Range::new(Pos::new(start, 0), Pos::new(end, 0))
+}
+
+/// [`HostHooks`] over a shared [`FoldStore`] — `Rc<RefCell<_>>` so the
+/// harness below keeps its own handle to mutate the same store an
+/// already-built [`HostContext::hooks`] reads from, the same way a real
+/// host's own fold-store type would.
+#[derive(Debug, Clone)]
+struct FoldHost(Rc<RefCell<FoldStore>>);
+
+impl HostHooks for FoldHost {
+    fn fold_query(&self, pos: Pos) -> Option<Range> {
+        self.0
+            .borrow()
+            .folds
+            .iter()
+            .filter(|&&(s, e)| s <= pos.line && pos.line <= e)
+            .max_by_key(|&&(s, e)| e - s)
+            .map(|&(s, e)| to_range(s, e))
+    }
+
+    fn fold_def_query(&self, pos: Pos) -> Option<Range> {
+        self.0
+            .borrow()
+            .defs
+            .iter()
+            .filter(|&&(s, e)| s <= pos.line && pos.line <= e)
+            .min_by_key(|&&(s, e)| e - s)
+            .map(|&(s, e)| to_range(s, e))
+    }
+
+    fn fold_chain_at(&self, pos: Pos) -> Vec<Range> {
+        self.0
+            .borrow()
+            .folds
+            .iter()
+            .filter(|&&(s, e)| s <= pos.line && pos.line <= e)
+            .map(|&(s, e)| to_range(s, e))
+            .collect()
+    }
+
+    fn fold_next_start(&self, line: usize) -> Option<usize> {
+        self.0
+            .borrow()
+            .defs
+            .iter()
+            .map(|&(s, _)| s)
+            .filter(|&s| s > line)
+            .min()
+    }
+
+    fn fold_prev_end(&self, line: usize) -> Option<usize> {
+        self.0
+            .borrow()
+            .defs
+            .iter()
+            .map(|&(_, e)| e)
+            .filter(|&e| e < line)
+            .max()
+    }
+}
+
+/// Carries out every [`Effect::Fold`] in `effects` against `store` —
+/// [`FoldHost`]'s write side, called right after a key returns, same as a
+/// real host's own effect-application loop.
+fn apply_fold_effects(store: &Rc<RefCell<FoldStore>>, effects: &[Effect]) {
+    for effect in effects {
+        if let Effect::Fold(action) = effect {
+            store.borrow_mut().apply(*action);
+        }
+    }
+}
+
 fn run_fixture(fixture: &Fixture) -> Result<(), String> {
     let keys = parse_keys(&fixture.keys).ok_or("unsupported key notation in `keys`")?;
     let mut ctx = host_context_from_setup(&fixture.setup);
+    let fold_store = Rc::new(RefCell::new(FoldStore::default()));
+    ctx.hooks = Some(Rc::new(FoldHost(fold_store.clone())));
     let mut buf = VecBuffer::from_text(&fixture.lines.join("\n"));
     let selections = build_selections(&fixture.selections);
     let mode = initial_mode(&selections);
@@ -1377,6 +1497,7 @@ fn run_fixture(fixture: &Fixture) -> Result<(), String> {
         let remaining =
             drive_key_through_history(&mut engine, &mut buf, &ctx, &mut history, key, mods);
         apply_set_textwidth(&mut ctx, &remaining);
+        apply_fold_effects(&fold_store, &remaining);
         apply_undo_redo_effects(&mut engine, &mut buf, &mut history, remaining);
     }
 

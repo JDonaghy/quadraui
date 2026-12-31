@@ -10,7 +10,7 @@
 //! vimcode's: neither list is part of a document's own state, so it isn't
 //! persisted or shared across [`View`]s on the same document.
 
-use quadraui_text::{Edit, Pos};
+use quadraui_text::{Edit, FoldAction, Pos, Range};
 
 use crate::document::marks::shift_pos_for_edit;
 use crate::document::Document;
@@ -117,6 +117,73 @@ impl View {
     /// every fold does not forget them.
     pub fn open_all_folds(&mut self) {
         self.folds.clear();
+    }
+
+    /// Closes every defined fold, at every nesting level — Vim's `zM`.
+    /// `Self::fold_defs` is kept sorted by `start` the same way
+    /// `Self::folds` is (both go through `Self::define_fold`'s own
+    /// insertion point), so cloning it wholesale keeps that invariant.
+    pub fn close_all_folds(&mut self) {
+        self.folds = self.fold_defs.clone();
+    }
+
+    /// Removes every fold in this view, permanently (both closed state
+    /// and every definition) — Vim's `zE`.
+    pub fn delete_all_folds(&mut self) {
+        self.folds.clear();
+        self.fold_defs.clear();
+    }
+
+    /// Opens every closed fold hiding `line`, outermost first, until it
+    /// isn't hidden anymore — a jump, mark or search landing inside a
+    /// closed fold makes it visible immediately rather than leaving the
+    /// cursor on a line the view isn't drawing. A no-op when `line` isn't
+    /// hidden to begin with, including when `line` is a closed fold's own
+    /// (always-visible) header: [`Self::is_line_hidden`] gates the loop
+    /// rather than [`Self::enclosing_closed_fold`] alone, which also
+    /// matches a fold's header line on purpose (other callers need that
+    /// to extend a linewise command over the whole fold) and would open
+    /// it right back up again here.
+    pub fn reveal_line(&mut self, line: usize) {
+        while self.is_line_hidden(line) {
+            let Some(closed) = self.enclosing_closed_fold(line).copied() else {
+                break;
+            };
+            self.open_fold(closed.start);
+        }
+    }
+
+    /// Carries out one `Effect::Fold` — the write side of this module's
+    /// own read-only hooks (`Self::enclosing_closed_fold`/
+    /// `Self::enclosing_fold_def`/…), reached through `quadraui_vim`'s
+    /// and `quadraui-edit`'s respective engines by way of
+    /// [`crate::keymap::Keymap::sync_folds`]'s snapshot.
+    pub fn apply_fold_action(&mut self, action: FoldAction) {
+        match action {
+            FoldAction::Open { range, recursive } => {
+                self.open_fold(range.start.line);
+                if recursive {
+                    self.open_folds_in_range(range.start.line, range.end.line);
+                }
+            }
+            FoldAction::Close { range } => {
+                self.close_fold(range.start.line, range.end.line);
+            }
+            FoldAction::Delete { range, recursive } => {
+                if recursive {
+                    self.delete_folds_in_range(range.start.line, range.end.line);
+                } else {
+                    self.delete_fold_at(range.start.line);
+                }
+            }
+            FoldAction::OpenAll => self.open_all_folds(),
+            FoldAction::CloseAll => self.close_all_folds(),
+            FoldAction::DeleteAll => self.delete_all_folds(),
+            // Forward-compat with a future `FoldAction` variant this
+            // module doesn't know yet — `#[non_exhaustive]` requires this
+            // arm even though every variant above is covered today.
+            _ => {}
+        }
     }
 
     /// Toggles the fold at `line`, like Vim's `za`: if `line` is inside a
@@ -256,6 +323,121 @@ fn shift_fold_region_for_edit(region: FoldRegion, edit: &Edit) -> Option<FoldReg
     let start = shift_pos_for_edit(Pos::new(region.start, 0), edit).line;
     let end = shift_pos_for_edit(Pos::new(region.end, 0), edit).line;
     (start < end).then_some(FoldRegion { start, end })
+}
+
+/// A read-only snapshot of [`View::folds`]/[`View::fold_defs`], for
+/// wiring into an L1 engine's own host-hooks seam
+/// (`quadraui_vim::HostHooks`/`quadraui_edit::FoldHooks`,
+/// `crate::keymap`'s own adapters implement both over this) without a
+/// self-referential `Rc<RefCell<View>>`: an engine only ever reads fold
+/// state at the *start* of a keystroke dispatch — the
+/// [`quadraui_text::Effect::Fold`]s it returns are what actually change
+/// that state, carried out only once the call returns — so a clone taken
+/// right before dispatch answers every query the same way a live
+/// reference would.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FoldSnapshot {
+    folds: Vec<FoldRegion>,
+    fold_defs: Vec<FoldRegion>,
+}
+
+impl FoldSnapshot {
+    pub(crate) fn new(folds: &[FoldRegion], fold_defs: &[FoldRegion]) -> Self {
+        Self {
+            folds: folds.to_vec(),
+            fold_defs: fold_defs.to_vec(),
+        }
+    }
+
+    /// The outermost closed fold containing `line` — mirrors
+    /// [`View::enclosing_closed_fold`].
+    pub(crate) fn fold_query(&self, line: usize) -> Option<FoldRegion> {
+        self.folds
+            .iter()
+            .copied()
+            .filter(|f| f.start <= line && line <= f.end)
+            .max_by_key(|f| f.end - f.start)
+    }
+
+    /// The innermost defined fold containing `line` — mirrors
+    /// [`View::enclosing_fold_def`].
+    pub(crate) fn fold_def_query(&self, line: usize) -> Option<FoldRegion> {
+        self.fold_defs
+            .iter()
+            .copied()
+            .filter(|f| f.start <= line && line <= f.end)
+            .min_by_key(|f| f.end - f.start)
+    }
+
+    /// Every closed fold containing `line`, at every nesting level.
+    pub(crate) fn fold_chain_at(&self, line: usize) -> Vec<FoldRegion> {
+        self.folds
+            .iter()
+            .copied()
+            .filter(|f| f.start <= line && line <= f.end)
+            .collect()
+    }
+
+    /// The start line of the nearest defined fold beginning strictly
+    /// after `line`.
+    pub(crate) fn fold_next_start(&self, line: usize) -> Option<usize> {
+        self.fold_defs
+            .iter()
+            .map(|f| f.start)
+            .filter(|&s| s > line)
+            .min()
+    }
+
+    /// The end line of the nearest defined fold ending strictly before
+    /// `line`.
+    pub(crate) fn fold_prev_end(&self, line: usize) -> Option<usize> {
+        self.fold_defs
+            .iter()
+            .map(|f| f.end)
+            .filter(|&e| e < line)
+            .max()
+    }
+}
+
+/// A fold region's buffer range, at column 0 on both ends (a fold always
+/// spans whole lines).
+fn region_to_range(region: FoldRegion) -> Range {
+    Range::new(Pos::new(region.start, 0), Pos::new(region.end, 0))
+}
+
+impl quadraui_vim::HostHooks for FoldSnapshot {
+    fn fold_query(&self, pos: Pos) -> Option<Range> {
+        self.fold_query(pos.line).map(region_to_range)
+    }
+
+    fn fold_def_query(&self, pos: Pos) -> Option<Range> {
+        self.fold_def_query(pos.line).map(region_to_range)
+    }
+
+    fn fold_chain_at(&self, pos: Pos) -> Vec<Range> {
+        self.fold_chain_at(pos.line)
+            .into_iter()
+            .map(region_to_range)
+            .collect()
+    }
+
+    fn fold_next_start(&self, line: usize) -> Option<usize> {
+        self.fold_next_start(line)
+    }
+
+    fn fold_prev_end(&self, line: usize) -> Option<usize> {
+        self.fold_prev_end(line)
+    }
+}
+
+impl quadraui_edit::FoldHooks for FoldSnapshot {
+    fn fold_query(&self, pos: Pos) -> Option<Range> {
+        self.fold_query(pos.line).map(region_to_range)
+    }
+
+    fn fold_def_query(&self, pos: Pos) -> Option<Range> {
+        self.fold_def_query(pos.line).map(region_to_range)
+    }
 }
 
 /// A line's indentation, counting a tab as 4 columns — the same measure
@@ -484,6 +666,89 @@ mod tests {
         let doc = Document::from_text("if x {\n    a\n\n    b\n}\nafter", UndoKind::Linear);
         assert_eq!(detect_indent_fold_range(&doc, 0), Some((0, 3)));
         assert_eq!(detect_indent_fold_range(&doc, 4), None);
+    }
+
+    #[test]
+    fn close_all_folds_closes_every_definition_at_every_nesting_level() {
+        let mut v = view();
+        v.close_fold(0, 6);
+        v.close_fold(2, 4);
+        v.open_fold(0);
+        assert!(v.fold_at(0).is_none());
+        assert_eq!(v.fold_at(2), Some(&FoldRegion { start: 2, end: 4 }));
+
+        v.close_all_folds();
+        assert_eq!(v.fold_at(0), Some(&FoldRegion { start: 0, end: 6 }));
+        assert_eq!(v.fold_at(2), Some(&FoldRegion { start: 2, end: 4 }));
+    }
+
+    #[test]
+    fn delete_all_folds_drops_every_closed_fold_and_every_definition() {
+        let mut v = view();
+        v.close_fold(0, 2);
+        v.close_fold(4, 6);
+        v.open_fold(4);
+
+        v.delete_all_folds();
+        assert!(v.fold_at(0).is_none());
+        assert!(v.enclosing_fold_def(0).is_none());
+        assert!(v.enclosing_fold_def(5).is_none());
+    }
+
+    #[test]
+    fn reveal_line_opens_every_nested_closed_fold_hiding_it_but_leaves_a_header_alone() {
+        let mut v = view();
+        v.close_fold(0, 6);
+        v.close_fold(2, 4);
+
+        // The outer fold's own header: already visible, so revealing it
+        // must not reopen the fold it belongs to.
+        v.reveal_line(0);
+        assert_eq!(v.fold_at(0), Some(&FoldRegion { start: 0, end: 6 }));
+
+        // Line 3 is hidden by both the outer and the inner fold —
+        // revealing it opens both, outermost first.
+        v.reveal_line(3);
+        assert!(v.fold_at(0).is_none());
+        assert!(v.fold_at(2).is_none());
+        assert!(!v.is_line_hidden(3));
+    }
+
+    #[test]
+    fn apply_fold_action_round_trips_every_variant() {
+        let mut v = view();
+        v.apply_fold_action(FoldAction::Close {
+            range: Range::new(Pos::new(0, 0), Pos::new(2, 0)),
+        });
+        assert_eq!(v.fold_at(0), Some(&FoldRegion { start: 0, end: 2 }));
+
+        v.apply_fold_action(FoldAction::Open {
+            range: Range::new(Pos::new(0, 0), Pos::new(2, 0)),
+            recursive: false,
+        });
+        assert!(v.fold_at(0).is_none());
+
+        v.apply_fold_action(FoldAction::Close {
+            range: Range::new(Pos::new(0, 0), Pos::new(2, 0)),
+        });
+        v.apply_fold_action(FoldAction::Delete {
+            range: Range::new(Pos::new(0, 0), Pos::new(2, 0)),
+            recursive: false,
+        });
+        assert!(v.enclosing_fold_def(0).is_none());
+
+        v.apply_fold_action(FoldAction::Close {
+            range: Range::new(Pos::new(0, 0), Pos::new(2, 0)),
+        });
+        v.apply_fold_action(FoldAction::OpenAll);
+        assert!(v.fold_at(0).is_none());
+        assert!(v.enclosing_fold_def(0).is_some());
+
+        v.apply_fold_action(FoldAction::CloseAll);
+        assert!(v.fold_at(0).is_some());
+
+        v.apply_fold_action(FoldAction::DeleteAll);
+        assert!(v.enclosing_fold_def(0).is_none());
     }
 
     #[cfg(feature = "syntax")]

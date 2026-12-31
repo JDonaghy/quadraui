@@ -22,6 +22,12 @@
 //! through [`HostContext::platform`]'s table, so on macOS `Cmd+C` reaches
 //! the same command `Ctrl+C` does elsewhere.
 //!
+//! Folding: `Ctrl+Shift+[`/`Ctrl+Shift+]` fold/unfold at the cursor
+//! (read through [`HostContext::fold_hooks`]), and the `Ctrl+K` chord's
+//! `Ctrl+0`/`Ctrl+J` fold/unfold everything — every one of these returns
+//! an [`Effect::Fold`] for the host's own fold store to carry out, same
+//! as the vim keymap's `z` commands (`quadraui_vim::HostHooks`'s own doc).
+//!
 //! Undo: `Ctrl+Z` returns [`Effect::Undo`], `Ctrl+Y`/`Ctrl+Shift+Z`
 //! [`Effect::Redo`]. Typing coalesces into one undo step per burst, with
 //! VS Code's own undo stops: a burst is bracketed by
@@ -36,8 +42,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use quadraui_text::{
-    next_grapheme_col, prev_grapheme_col, CommandId, Edit, Effect, Key, KeyOutcome, Modifiers,
-    NamedKey, Pos, Range, Selection, Selections, TextBuffer,
+    next_grapheme_col, prev_grapheme_col, CommandId, Edit, Effect, FoldAction, Key, KeyOutcome,
+    Modifiers, NamedKey, Pos, Range, Selection, Selections, TextBuffer,
 };
 
 use crate::comment::{self, CommentStyleOwned};
@@ -50,7 +56,7 @@ use crate::pairs::{self, PairState};
 /// grammar's test surface, but each is already load-bearing for the
 /// motions it names — `word_separators` for `Ctrl+Left`/`Right`,
 /// `viewport_rows` for `PageUp`/`PageDown`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct HostContext {
     /// `editor.wordSeparators` — characters that end a word run on their
@@ -114,6 +120,35 @@ pub struct HostContext {
     /// `editor.autoSurround` — typing an opener (bracket or quote) over
     /// non-empty selections wraps each one in the pair.
     pub auto_surround: bool,
+    /// The host's fold lookup — `Ctrl+Shift+[`/`Ctrl+Shift+]` (fold/unfold
+    /// at the cursor). `None` (the default) means no folding; the host
+    /// still carries out every [`Effect::Fold`] `Ctrl+K Ctrl+0`/`Ctrl+K
+    /// Ctrl+J` (fold/unfold all) return regardless, since those don't need
+    /// to know what's already folded.
+    pub fold_hooks: Option<std::rc::Rc<dyn FoldHooks>>,
+}
+
+/// The host's fold lookup for `Ctrl+Shift+[`/`Ctrl+Shift+]`, carried as
+/// [`HostContext::fold_hooks`] — a smaller trait than
+/// `quadraui_vim::HostHooks` (this crate doesn't depend on `quadraui-vim`)
+/// but the same two read-only queries, resolved by a host's own fold store
+/// the same way for both keymaps.
+pub trait FoldHooks: fmt::Debug {
+    /// The outermost *closed* fold containing `pos`, as its buffer range
+    /// — `Ctrl+Shift+]`'s "unfold at cursor". `None` (this trait's
+    /// default) means no folding.
+    fn fold_query(&self, pos: Pos) -> Option<Range> {
+        let _ = pos;
+        None
+    }
+
+    /// The innermost *defined* fold (open or closed) containing `pos` —
+    /// `Ctrl+Shift+[`'s "fold at cursor". `None` (this trait's default)
+    /// means nothing is defined at `pos` at all.
+    fn fold_def_query(&self, pos: Pos) -> Option<Range> {
+        let _ = pos;
+        None
+    }
 }
 
 /// Which VS Code default keybinding table [`EditEngine`] follows.
@@ -167,7 +202,20 @@ impl Default for HostContext {
             auto_closing_overtype: true,
             auto_closing_delete: true,
             auto_surround: true,
+            fold_hooks: None,
         }
+    }
+}
+
+impl HostContext {
+    /// The outermost closed fold containing `pos`, via [`Self::fold_hooks`].
+    fn resolve_fold_query(&self, pos: Pos) -> Option<Range> {
+        self.fold_hooks.as_ref()?.fold_query(pos)
+    }
+
+    /// The innermost defined fold containing `pos`, via [`Self::fold_hooks`].
+    fn resolve_fold_def_query(&self, pos: Pos) -> Option<Range> {
+        self.fold_hooks.as_ref()?.fold_def_query(pos)
     }
 }
 
@@ -891,7 +939,7 @@ impl EditEngine {
             if !(plain_ctrl
                 && matches!(
                     key,
-                    Key::Char('c' | 'C' | 'u' | 'U' | 'd' | 'D' | 'x' | 'X')
+                    Key::Char('c' | 'C' | 'u' | 'U' | 'd' | 'D' | 'x' | 'X' | '0' | 'j' | 'J')
                 ))
             {
                 // `Ctrl+K` followed by anything else: this crate
@@ -999,6 +1047,24 @@ impl EditEngine {
                 }
             }
             Key::Char('\\' | '|') if shift_ctrl => jump_to_bracket(buf, sel),
+            // `Ctrl+Shift+[`/`Ctrl+Shift+]`: "Fold"/"Unfold" at the
+            // cursor. `[` closes the fold *defined* there (open or
+            // closed already — closing one that's already closed is a
+            // harmless no-op for the host carrying it out); `]` opens
+            // the closed fold there, if any.
+            Key::Char('[') if shift_ctrl => {
+                if let Some(range) = ctx.resolve_fold_def_query(sel.primary().head) {
+                    return vec![Effect::Fold(FoldAction::Close { range })];
+                }
+            }
+            Key::Char(']') if shift_ctrl => {
+                if let Some(range) = ctx.resolve_fold_query(sel.primary().head) {
+                    return vec![Effect::Fold(FoldAction::Open {
+                        range,
+                        recursive: false,
+                    })];
+                }
+            }
             Key::Named(NamedKey::Right) if shift_alt => self.expand_selection(buf, sel, ctx),
             Key::Named(NamedKey::Left) if shift_alt => self.shrink_selection(sel),
             Key::Char('a') | Key::Char('A') if shift_alt => vscode_block_comment(buf, sel, ctx),
@@ -3375,11 +3441,13 @@ fn vscode_move_to_next_match<B: TextBuffer>(buf: &B, ctx: &HostContext, sel: &mu
 
 /// The `Ctrl+K` chord's second key: `Ctrl+D` moves the primary selection
 /// to the next match ([`vscode_move_to_next_match`]), `Ctrl+X` trims
-/// trailing whitespace, and `Ctrl+C` ("Add Line Comment") and
-/// `Ctrl+U` ("Remove Line Comment") both run [`vscode_toggle_comment`] —
-/// this engine has one comment-toggle grammar, same as `Ctrl+/`, rather
-/// than separate force-add/force-remove passes. Any other second key, or
-/// one not held with `Ctrl`, is ignored.
+/// trailing whitespace, `Ctrl+C` ("Add Line Comment") and `Ctrl+U`
+/// ("Remove Line Comment") both run [`vscode_toggle_comment`] — this
+/// engine has one comment-toggle grammar, same as `Ctrl+/`, rather than
+/// separate force-add/force-remove passes — and `Ctrl+0`/`Ctrl+J`
+/// ("Fold All"/"Unfold All") return an [`Effect::Fold`] for the host's
+/// own fold store to carry out. Any other second key, or one not held
+/// with `Ctrl`, is ignored.
 fn vscode_ctrl_k_dispatch<B: TextBuffer>(
     key: Key,
     mods: Modifiers,
@@ -3395,6 +3463,8 @@ fn vscode_ctrl_k_dispatch<B: TextBuffer>(
             }
             Key::Char('d') | Key::Char('D') => vscode_move_to_next_match(buf, ctx, sel),
             Key::Char('x') | Key::Char('X') => vscode_trim_trailing_whitespace(buf, sel),
+            Key::Char('0') => return vec![Effect::Fold(FoldAction::CloseAll)],
+            Key::Char('j') | Key::Char('J') => return vec![Effect::Fold(FoldAction::OpenAll)],
             _ => {}
         }
     }
@@ -5023,6 +5093,97 @@ mod tests {
         // still runs the plain toggle rather than another chord dispatch.
         engine.handle_key(Key::Char('/'), ctrl(), &mut buf, &mut sel, &ctx);
         assert_eq!(buf.text(), "// abc");
+    }
+
+    // ── Folding ──────────────────────────────────────────────────────────
+
+    /// A fixed [`FoldHooks`] answering both queries with the same single
+    /// region, for testing `Ctrl+Shift+[`/`Ctrl+Shift+]` without a real
+    /// host fold store.
+    #[derive(Debug)]
+    struct FixedFold(Range);
+
+    impl FoldHooks for FixedFold {
+        fn fold_query(&self, pos: Pos) -> Option<Range> {
+            (self.0.start.line <= pos.line && pos.line <= self.0.end.line).then_some(self.0)
+        }
+
+        fn fold_def_query(&self, pos: Pos) -> Option<Range> {
+            self.fold_query(pos)
+        }
+    }
+
+    fn ctx_with_fold(range: Range) -> HostContext {
+        HostContext {
+            fold_hooks: Some(std::rc::Rc::new(FixedFold(range))),
+            ..HostContext::default()
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_bracket_closes_the_fold_defined_at_the_cursor() {
+        let mut buf = VecBuffer::from_text("one\ntwo\nthree");
+        let ctx = ctx_with_fold(Range::new(Pos::new(0, 0), Pos::new(1, 0)));
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        let effects = engine.handle_key(Key::Char('['), ctrl_shift(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            effects,
+            vec![Effect::Fold(FoldAction::Close {
+                range: Range::new(Pos::new(0, 0), Pos::new(1, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_bracket_opens_the_closed_fold_at_the_cursor() {
+        let mut buf = VecBuffer::from_text("one\ntwo\nthree");
+        let ctx = ctx_with_fold(Range::new(Pos::new(0, 0), Pos::new(1, 0)));
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        let effects = engine.handle_key(Key::Char(']'), ctrl_shift(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            effects,
+            vec![Effect::Fold(FoldAction::Open {
+                range: Range::new(Pos::new(0, 0), Pos::new(1, 0)),
+                recursive: false,
+            })]
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_bracket_with_nothing_folded_is_a_noop() {
+        let mut buf = VecBuffer::from_text("one\ntwo");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        assert_eq!(
+            engine.handle_key(Key::Char('['), ctrl_shift(), &mut buf, &mut sel, &ctx),
+            Vec::new()
+        );
+        assert_eq!(
+            engine.handle_key(Key::Char(']'), ctrl_shift(), &mut buf, &mut sel, &ctx),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn ctrl_k_ctrl_0_folds_everything_and_ctrl_k_ctrl_j_unfolds_everything() {
+        let mut buf = VecBuffer::from_text("one\ntwo");
+        let ctx = HostContext::default();
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        engine.handle_key(Key::Char('k'), ctrl(), &mut buf, &mut sel, &ctx);
+        let effects = engine.handle_key(Key::Char('0'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(effects, vec![Effect::Fold(FoldAction::CloseAll)]);
+
+        engine.handle_key(Key::Char('k'), ctrl(), &mut buf, &mut sel, &ctx);
+        let effects = engine.handle_key(Key::Char('j'), ctrl(), &mut buf, &mut sel, &ctx);
+        assert_eq!(effects, vec![Effect::Fold(FoldAction::OpenAll)]);
     }
 
     // ── Typing ───────────────────────────────────────────────────────────

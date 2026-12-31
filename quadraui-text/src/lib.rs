@@ -43,7 +43,7 @@ mod selection;
 
 pub use buffer::{next_grapheme_col, prev_grapheme_col, TextBuffer};
 pub use edit::{Edit, EditError};
-pub use effect::{CommandId, Effect, KeyOutcome, ModeId};
+pub use effect::{CommandId, Effect, FoldAction, KeyOutcome, ModeId};
 pub use key::{Key, Modifiers, NamedKey};
 pub use pos::{Pos, Range};
 pub use reference::VecBuffer;

@@ -274,6 +274,23 @@ pub trait Keymap {
         let _ = (wrap, linebreak, viewport_cols);
     }
 
+    /// Pushes the view's own fold state in before the next
+    /// [`Self::handle_key`] call — [`crate::View::folds`]/
+    /// [`crate::View::fold_defs`], read-only from here. Called by
+    /// [`crate::Editor::handle_key`] on every key, so a keymap with
+    /// fold-aware motions or fold commands of its own (vim's `j`/`k`/
+    /// `za`/`zo`/`zc`/…, VS Code's `Ctrl+Shift+[`/`]`) sees the fold
+    /// state the view is actually showing, not a stale copy from an
+    /// earlier key. The default does nothing: a keymap with no fold
+    /// grammar of its own has nothing to feed.
+    fn sync_folds(
+        &mut self,
+        folds: &[crate::view::FoldRegion],
+        fold_defs: &[crate::view::FoldRegion],
+    ) {
+        let _ = (folds, fold_defs);
+    }
+
     /// This keymap's own idea of [`crate::View::scroll_top`] after the
     /// last [`Self::handle_key`]/[`Self::sync_viewport`] call, for
     /// [`crate::Editor::handle_key`] to copy back into the view — `None`
@@ -569,6 +586,16 @@ impl Keymap for VsCodeKeymap {
         self.ctx.tab_size = ctx.tabstop;
         self.ctx.insert_spaces = ctx.expandtab;
     }
+
+    fn sync_folds(
+        &mut self,
+        folds: &[crate::view::FoldRegion],
+        fold_defs: &[crate::view::FoldRegion],
+    ) {
+        self.ctx.fold_hooks = Some(std::rc::Rc::new(crate::view::folds::FoldSnapshot::new(
+            folds, fold_defs,
+        )));
+    }
 }
 
 /// Adapts `quadraui-vim`'s [`VimEngine`] to [`Keymap`]. `VimEngine` keeps
@@ -796,6 +823,16 @@ impl Keymap for VimKeymap {
         self.ctx.wrap = wrap;
         self.ctx.linebreak = linebreak;
         self.ctx.window_width = viewport_cols;
+    }
+
+    fn sync_folds(
+        &mut self,
+        folds: &[crate::view::FoldRegion],
+        fold_defs: &[crate::view::FoldRegion],
+    ) {
+        self.ctx.hooks = Some(std::rc::Rc::new(crate::view::folds::FoldSnapshot::new(
+            folds, fold_defs,
+        )));
     }
 
     fn scroll_top(&self) -> Option<usize> {

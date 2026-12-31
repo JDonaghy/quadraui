@@ -16876,6 +16876,87 @@ fn editor_widget_searches_with_incremental_highlight_and_n_repeats() {
     assert_eq!(sel.head, quadraui_text::Pos::new(1, 8), "{sel:?}");
 }
 
+/// `zfj` from the `let greeting` line folds it together with the
+/// `println!` line below, hiding the latter; `za` toggles that same
+/// fold open and closed again — real Vim's own round-trip through one
+/// manually defined region (`View::fold_defs`), not a fresh guess each
+/// time.
+#[test]
+fn editor_widget_za_hides_and_shows_an_indented_block() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('j');
+    driver.type_char('z');
+    driver.type_char('f');
+    driver.type_char('j');
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+    assert!(
+        driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+
+    driver.type_char('z');
+    driver.type_char('a');
+    assert!(driver.screen_contains("println!"), "{}", driver.screen());
+
+    driver.type_char('z');
+    driver.type_char('a');
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+}
+
+/// `zM` closes every fold on the view, even one `zo` left open; `zR`
+/// opens every one of them back up — Vim's own "close/open the lot"
+/// regardless of which `z` command defined or opened each one.
+#[test]
+fn editor_widget_zm_then_zr_closes_and_opens_every_fold() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('j');
+    driver.type_char('z');
+    driver.type_char('f');
+    driver.type_char('j');
+    driver.type_char('z');
+    driver.type_char('o');
+    assert!(driver.screen_contains("println!"), "{}", driver.screen());
+
+    driver.type_char('z');
+    driver.type_char('M');
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+
+    driver.type_char('z');
+    driver.type_char('R');
+    assert!(driver.screen_contains("println!"), "{}", driver.screen());
+}
+
+/// A `/` search match landing on a line hidden inside a closed fold
+/// opens that fold immediately, the same way a real jump or mark would
+/// — the cursor never lands on a line the view isn't drawing.
+#[test]
+fn editor_widget_search_into_a_closed_fold_opens_it() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('j');
+    driver.type_char('z');
+    driver.type_char('f');
+    driver.type_char('j');
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+
+    driver.type_char('/');
+    for c in "println".chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Enter);
+
+    assert!(
+        driver.screen_contains("println!"),
+        "a match inside a closed fold should open it: {}",
+        driver.screen()
+    );
+    let sel = *driver.app().editor.selections().expect("view").primary();
+    assert_eq!(sel.head.line, 2, "{sel:?}");
+}
+
 #[test]
 fn editor_widget_shows_the_search_prompt_while_typed_in_visual_mode() {
     let mut driver = editor_driver();
