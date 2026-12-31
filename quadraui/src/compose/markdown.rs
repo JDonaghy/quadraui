@@ -340,7 +340,7 @@ pub fn wrap_rendered_markdown(
     wrap_rendered_markdown_generic(
         base,
         theme,
-        &|c| char_cell_width(c) as usize,
+        &|c, _bold| char_cell_width(c) as usize,
         &|_scale| width,
         false,
     )
@@ -369,13 +369,28 @@ pub fn wrap_rendered_markdown(
 /// cell-grid story for this widget predates this behaviour and the issue
 /// introducing it scopes the change to the pixel grid only.
 ///
+/// A wrapped heading's continuation rows paint at the heading's own
+/// [`RenderedMarkdown::line_scales`] factor too, not body scale: on a
+/// pixel grid that factor is the row's real glyph size
+/// ([`crate::primitives::message_list::MessageList::layout_scaled`]), so
+/// a body-scale continuation row would paint its glyphs at half the
+/// heading's size and leave most of its own row height empty.
+/// [`wrap_rendered_markdown`]'s cell-grid caller keeps every continuation
+/// row at `1.0` regardless — a terminal cell's size never changes with
+/// `scale`, so there is nothing to fix there.
+///
+/// `width_of`'s second argument is the character's owning span's
+/// [`StyledSpan::bold`]; every heading span and any `**bold**` run is
+/// `bold: true`, so a caller whose `width_of` measures a bold run wider
+/// than regular weight wraps it before it would overflow `max_width`.
+///
 /// `max_width <= 0.0` (or non-finite) returns `base` unchanged, the same
 /// no-op convention as [`wrap_rendered_markdown`]'s `width == 0`.
 pub fn wrap_rendered_markdown_px(
     base: &RenderedMarkdown,
     theme: &Theme,
     max_width: f32,
-    width_of: &dyn Fn(char) -> f32,
+    width_of: &dyn Fn(char, bool) -> f32,
 ) -> RenderedMarkdown {
     // Fixed-point scale so the shared integer wrap core
     // ([`wrap_chars_by_width`]/[`wrap_chars_by_word`]) keeps sub-pixel
@@ -385,7 +400,8 @@ pub fn wrap_rendered_markdown_px(
     if !max_width.is_finite() || max_width <= 0.0 || base.lines.is_empty() {
         return base.clone();
     }
-    let fixed_width_of = |c: char| -> usize { (width_of(c).max(0.0) * SCALE).round() as usize };
+    let fixed_width_of =
+        |c: char, bold: bool| -> usize { (width_of(c, bold).max(0.0) * SCALE).round() as usize };
     wrap_rendered_markdown_generic(
         base,
         theme,
@@ -404,14 +420,17 @@ pub fn wrap_rendered_markdown_px(
 
 /// Shared core of [`wrap_rendered_markdown`] and
 /// [`wrap_rendered_markdown_px`]: word-wraps every non-code, non-table
-/// line of `base`, measuring a character's width through `width_of` and
-/// a line's own wrap budget through `budget_for_scale(line_scales[i])` —
-/// both in the same, caller-chosen unit space (display cells for the
-/// cell-grid caller, fixed-point pixels for the pixel-grid one; neither
-/// this function nor its callers ever mixes the two). `reindent_lists`
-/// additionally re-indents a wrapped list item's continuation rows (see
-/// [`wrap_rendered_markdown_px`]'s own doc); the cell-grid caller passes
-/// `false` to keep its output unchanged.
+/// line of `base`, measuring a character's width through `width_of`
+/// (char plus its owning span's `bold`) and a line's own wrap budget
+/// through `budget_for_scale(line_scales[i])` — both in the same,
+/// caller-chosen unit space (display cells for the cell-grid caller,
+/// fixed-point pixels for the pixel-grid one; neither this function nor
+/// its callers ever mixes the two). `reindent_lists` additionally
+/// re-indents a wrapped list item's continuation rows (see
+/// [`wrap_rendered_markdown_px`]'s own doc) and gives a continuation row
+/// its line's own scale instead of body scale `1.0` — both pixel-grid-only
+/// behaviours; the cell-grid caller passes `false` to keep its output
+/// unchanged.
 ///
 /// # Behaviour
 ///
@@ -438,7 +457,7 @@ pub fn wrap_rendered_markdown_px(
 fn wrap_rendered_markdown_generic(
     base: &RenderedMarkdown,
     theme: &Theme,
-    width_of: &dyn Fn(char) -> usize,
+    width_of: &dyn Fn(char, bool) -> usize,
     budget_for_scale: &dyn Fn(f32) -> usize,
     reindent_lists: bool,
 ) -> RenderedMarkdown {
@@ -494,7 +513,16 @@ fn wrap_rendered_markdown_generic(
         // a wrapped row, `None` for a row copied verbatim.
         let mut rows_for_line: Vec<(usize, Range<usize>, usize, Option<CharMap>)> = Vec::new();
 
-        let line_width: usize = plain.chars().map(width_of).sum();
+        // Measured per span (not per `plain` char with a blanket `bold:
+        // false`) so a heading or a `**bold**` run's real, wider advance
+        // decides whether the line needs to wrap at all, matching the
+        // per-span measurement `wrap_spans_with` uses once it does.
+        let line_width: usize = styled
+            .spans
+            .iter()
+            .flat_map(|s| s.text.chars().map(move |c| (c, s.bold)))
+            .map(|(c, bold)| width_of(c, bold))
+            .sum();
         if no_wrap.contains(&i) || line_width <= budget {
             // No wrapping needed: copy the line as-is.
             rows_for_line.push((out.lines.len(), 0..plain.len(), 0, None));
@@ -516,9 +544,22 @@ fn wrap_rendered_markdown_generic(
             for (seg_idx, group) in groups.into_iter().enumerate() {
                 let seg_plain: String = group.iter().map(|s| s.text.as_str()).collect();
                 let seg_styled = StyledText { spans: group };
-                // First segment keeps the original scale (e.g. heading scale).
-                // Continuation rows use body scale 1.0.
-                let seg_scale = if seg_idx == 0 { scale } else { 1.0 };
+                // Every segment of a cell-grid line keeps body scale 1.0
+                // after the first row — a terminal cell never changes size,
+                // so `wrap_rendered_markdown`'s own `scale` is always 1.0
+                // there anyway. On the pixel grid (`reindent_lists`, this
+                // line's only other caller), `scale` is the heading's real
+                // glyph-size multiplier, and `line_scales[i]` sets both
+                // glyph size and row height for every row
+                // (`MessageList::layout_scaled`) — a continuation row at a
+                // smaller scale would paint undersized and under-fill the
+                // taller row its own wrap budget assumed, so it keeps the
+                // line's own scale on every segment instead.
+                let seg_scale = if seg_idx == 0 || reindent_lists {
+                    scale
+                } else {
+                    1.0
+                };
                 // Blockquote continuation rows: re-prepend │ (U+2502 + space)
                 // so the bar glyph appears on every visual row, not just the
                 // first.  The first row already carries the prefix via the
@@ -540,7 +581,10 @@ fn wrap_rendered_markdown_generic(
                     out.line_text.push(format!("{bq_prefix}{seg_plain}"));
                     bq_prefix.len()
                 } else if seg_idx > 0 && list_prefix_len.is_some() {
-                    let marker_chars = plain[..list_prefix_len.unwrap()].chars().count();
+                    let Some(len) = list_prefix_len else {
+                        unreachable!("checked by is_some above")
+                    };
+                    let marker_chars = plain[..len].chars().count();
                     let pad = " ".repeat(marker_chars);
                     let pad_span = StyledSpan::plain(pad.clone());
                     let mut final_spans = vec![pad_span];
@@ -3126,11 +3170,25 @@ mod tests {
         }
     }
 
-    /// A fixed per-character pixel advance — every `width_of` test below
-    /// uses this instead of a real font, so a row's expected pixel width
-    /// is exactly `8.0 * char_count` and assertions can check it directly.
-    fn px_per_char(_c: char) -> f32 {
+    /// A fixed per-character pixel advance, ignoring `bold` — every
+    /// `width_of` test below except the bold-specific one uses this
+    /// instead of a real font, so a row's expected pixel width is
+    /// exactly `8.0 * char_count` and assertions can check it directly.
+    fn px_per_char(_c: char, _bold: bool) -> f32 {
         8.0
+    }
+
+    /// [`px_per_char`], but a bold char measures twice as wide — a
+    /// deliberately exaggerated stand-in for a real proportional font's
+    /// bold/regular gap, so a test asserting a bold run wraps earlier
+    /// than its regular-weight measurement would predict can't pass by
+    /// accident on a width difference too small to matter.
+    fn px_per_char_bold_aware(c: char, bold: bool) -> f32 {
+        if bold {
+            2.0 * px_per_char(c, bold)
+        } else {
+            px_per_char(c, bold)
+        }
     }
 
     #[test]
@@ -3194,8 +3252,14 @@ mod tests {
         // 40px = 5 chars of `width_of`'s own (unscaled) measure.
         let wrapped = wrap_rendered_markdown_px(&base, &theme, 80.0, &px_per_char);
         assert!(wrapped.lines.len() > 1, "expected the heading to wrap");
-        assert!((wrapped.line_scales[0] - 2.0).abs() < f32::EPSILON);
-        assert!((wrapped.line_scales[1] - 1.0).abs() < f32::EPSILON);
+        // Every row of a wrapped heading paints at the heading's own
+        // scale, not body scale — on a pixel grid `line_scales` sets the
+        // row's real glyph size, so a continuation row at a smaller scale
+        // would paint undersized and under-fill the row height its own
+        // wrap budget assumed.
+        for &scale in &wrapped.line_scales {
+            assert!((scale - 2.0).abs() < f32::EPSILON);
+        }
         for (text, &scale) in wrapped.line_text.iter().zip(wrapped.line_scales.iter()) {
             let scaled_px = text.chars().count() as f32 * 8.0 * scale;
             assert!(
@@ -3246,6 +3310,35 @@ mod tests {
         assert!(
             continuation.starts_with("   "),
             "the continuation row must still indent past the marker's own column: {continuation:?}"
+        );
+    }
+
+    /// A line that fits a budget when every char measures at regular
+    /// width still wraps once its bold run is measured wider than its
+    /// regular-weight twin — `width_of`'s second argument (the char's
+    /// owning span's [`StyledSpan::bold`]) must reach the wrap core, not
+    /// just the final glyph paint.
+    #[test]
+    fn wrap_rendered_markdown_px_wraps_earlier_when_its_bold_run_measures_wider() {
+        let theme = Theme::default();
+        let input = "a **bold** b";
+        let base = render_markdown_to_styled(input, &theme);
+        assert_eq!(base.lines.len(), 1, "sanity: one input line");
+        // Plain text is "a bold b" — 8 chars. At a bold-blind 8px/char
+        // measure that's 64px, under an 80px budget: no wrap needed.
+        let unwrapped = wrap_rendered_markdown_px(&base, &theme, 80.0, &px_per_char);
+        assert_eq!(
+            unwrapped.lines.len(),
+            1,
+            "sanity: fits in one row at a bold-blind measure"
+        );
+        // The same 80px budget, but `bold`'s own 4 chars now measure
+        // 16px each (96px total) — over budget, so it must wrap.
+        let wrapped = wrap_rendered_markdown_px(&base, &theme, 80.0, &px_per_char_bold_aware);
+        assert!(
+            wrapped.lines.len() > 1,
+            "expected the bold run to push this line over budget and wrap: {:?}",
+            wrapped.line_text
         );
     }
 
