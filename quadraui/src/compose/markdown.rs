@@ -841,6 +841,9 @@ fn parse_separator_row(line: &str) -> Option<Vec<TableAlign>> {
         .map(|cell| {
             let left = cell.starts_with(':');
             let right = cell.ends_with(':');
+            if cell.len() < left as usize + right as usize {
+                return None;
+            }
             let dashes = &cell[left as usize..cell.len() - right as usize];
             if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
                 return None;
@@ -2617,6 +2620,34 @@ mod tests {
         let r = render_markdown_to_styled(md, &theme);
         assert!(r.tables.is_empty(), "must not detect a table");
         assert_eq!(r.lines.len(), 3);
+    }
+
+    #[test]
+    fn separator_cell_of_bare_colon_does_not_panic() {
+        let theme = Theme::default();
+        // A separator cell that is just ":" has no dashes once both the
+        // left- and right-align colon are stripped; it must be rejected
+        // without the slice-math underflowing.
+        let md = "a | b\n: | :";
+        let r = render_markdown_to_styled(md, &theme);
+        assert!(r.tables.is_empty(), "must not detect a table");
+    }
+
+    #[test]
+    fn separator_cell_of_two_colons_does_not_panic() {
+        let theme = Theme::default();
+        // "::" leaves an empty dash run after stripping both colons.
+        let md = "| x |\n|::|";
+        let r = render_markdown_to_styled(md, &theme);
+        assert!(r.tables.is_empty(), "must not detect a table");
+    }
+
+    #[test]
+    fn separator_row_of_single_colon_does_not_panic() {
+        let theme = Theme::default();
+        let md = "| x |\n|:|";
+        let r = render_markdown_to_styled(md, &theme);
+        assert!(r.tables.is_empty(), "must not detect a table");
     }
 
     #[test]
