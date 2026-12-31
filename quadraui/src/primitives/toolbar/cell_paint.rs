@@ -343,6 +343,12 @@ fn draw_toolbar_item(
                 crate::primitives::button::ButtonVariant::Warning => Some(theme.warning_fg),
                 _ => None,
             });
+            // `ButtonSpec::indicator`'s cell degrade: tint the icon's
+            // own cell background rather than painting a spare row — see
+            // `button::cell_paint::paint`'s matching treatment for a
+            // standalone `Button`. Suppressed while disabled, same as
+            // that painter.
+            let indicator = spec.as_ref().and_then(|s| s.indicator).filter(|_| *enabled);
             // Priority: pressed > hovered > focused > is_active > enabled > intent.
             let (cell_fg, cell_bg) = if !*enabled {
                 (muted, bar_bg)
@@ -385,6 +391,7 @@ fn draw_toolbar_item(
                         label,
                         cell_fg,
                         cell_bg,
+                        indicator,
                     );
                 } else {
                     draw_stacked_action_fallback_row(
@@ -414,15 +421,28 @@ fn draw_toolbar_item(
             cells.push(' ');
             cells.push(']');
 
+            // The icon's own cell range within `cells` -- always leading
+            // right after `[ ` (index 2), since this path never honours
+            // `ButtonIconPosition::Trailing` (see `intent_fg`'s own doc
+            // above). `indicator`'s bar degrades to tinting just these
+            // cells' background, the same treatment the stacked `Large`
+            // painter below and `button::cell_paint::paint` both use.
+            let icon_cells = 2..2 + icon.as_deref().map_or(0, |s| s.chars().count());
+
             // Paint text on the vertically-centred row, advancing
             // by the wide-char-aware cell width of each glyph.
             let mut col: u16 = 0;
-            for ch in cells {
+            for (i, ch) in cells.into_iter().enumerate() {
                 let cw = char_cell_width(ch);
                 if col + cw > item_w {
                     break;
                 }
-                surface.put_char(item_x + col, text_row, ch, solid_style(cell_fg, cell_bg));
+                let bg = if icon_cells.contains(&i) {
+                    indicator.unwrap_or(cell_bg)
+                } else {
+                    cell_bg
+                };
+                surface.put_char(item_x + col, text_row, ch, solid_style(cell_fg, bg));
                 col += cw;
             }
         }
@@ -654,6 +674,7 @@ fn draw_stacked_action_rows(
     label: &str,
     fg: Color,
     bg: Color,
+    indicator: Option<Color>,
 ) {
     let style = solid_style(fg, bg);
     for row in [icon_row, label_row] {
@@ -667,7 +688,7 @@ fn draw_stacked_action_rows(
     let inner_w = item_w.saturating_sub(2);
     let inner_x = item_x + 1;
     paint_stacked_action_content(
-        surface, inner_x, inner_w, icon_row, label_row, icon, label, style,
+        surface, inner_x, inner_w, icon_row, label_row, icon, label, style, indicator,
     );
 }
 
@@ -679,6 +700,13 @@ fn draw_stacked_action_rows(
 /// bracket pair the caller paints around this) and
 /// [`draw_group_horizontal`] (a `Large` [`ToolbarButton::Group`] child,
 /// with no bracket of its own — see that function's own doc).
+///
+/// `indicator`, when set, tints the icon glyph's own cells' background
+/// instead of `style`'s — [`ButtonSpec::indicator`]'s cell degrade, same
+/// treatment [`draw_toolbar_item`]'s `Normal`-size `Action` arm and
+/// `button::cell_paint::paint` both give a standalone `Button`'s icon
+/// cell. [`draw_group_horizontal`] always passes `None` — a `Large`
+/// `Group` child has no `indicator` story yet.
 #[allow(clippy::too_many_arguments)]
 fn paint_stacked_action_content(
     surface: &mut dyn CellSurface,
@@ -689,6 +717,7 @@ fn paint_stacked_action_content(
     icon: Option<&str>,
     label: &str,
     style: CellStyle,
+    indicator: Option<Color>,
 ) {
     if inner_w == 0 {
         return;
@@ -697,9 +726,16 @@ fn paint_stacked_action_content(
     if let Some(icon) = icon {
         let icon_w = display_width(icon) as u16;
         if icon_w <= inner_w {
+            let icon_style = match indicator {
+                Some(color) => CellStyle {
+                    bg: Some(color),
+                    ..style
+                },
+                None => style,
+            };
             let mut col = inner_x + (inner_w - icon_w) / 2;
             for ch in icon.chars() {
-                surface.put_char(col, icon_row, ch, style);
+                surface.put_char(col, icon_row, ch, icon_style);
                 col += char_cell_width(ch);
             }
         }
@@ -1035,6 +1071,7 @@ fn draw_group_horizontal(
                 icon,
                 label,
                 solid_style(cell_fg, cell_bg),
+                None,
             );
             continue;
         }
@@ -3092,6 +3129,89 @@ mod tests {
         assert_eq!(cell_fg(&buf, 2, 0), qc(theme.foreground));
     }
 
+    /// A `Normal`-size spec-backed `Action`'s [`ButtonSpec::indicator`]
+    /// degrades to tinting the icon's own cell background — the cell
+    /// grid has no spare row for a real bar — leaving every other cell
+    /// at the item's own resting background.
+    #[test]
+    fn action_indicator_tints_only_the_icon_cell() {
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let indicator = crate::types::Color::rgb(220, 20, 20);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Delete");
+        spec.indicator = Some(indicator);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("a"),
+                label: "Delete".into(),
+                icon: Some("S".into()),
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &theme,
+            None,
+            None,
+        );
+
+        // `[ S Delete ]` — the icon glyph lands at column 2.
+        assert_eq!(cell_char(&buf, 2, 0), 'S');
+        assert_eq!(cell_bg(&buf, 2, 0), qc(indicator));
+        assert_eq!(cell_bg(&buf, 4, 0), qc(theme.header_bg));
+    }
+
+    /// A disabled `Action` never shows its indicator, same as a
+    /// disabled standalone `Button`.
+    #[test]
+    fn disabled_action_indicator_is_suppressed() {
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let indicator = crate::types::Color::rgb(220, 20, 20);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Delete");
+        spec.indicator = Some(indicator);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("a"),
+                label: "Delete".into(),
+                icon: Some("S".into()),
+                key_hint: None,
+                enabled: false,
+                is_active: false,
+                tooltip: String::new(),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &theme,
+            None,
+            None,
+        );
+
+        assert_ne!(cell_bg(&buf, 2, 0), qc(indicator));
+    }
+
     // ── `ButtonSize::Large` stacked `Action` ────────────────────────────
 
     /// A [`crate::primitives::button::ButtonSize::Large`] `Action`
@@ -3141,6 +3261,52 @@ mod tests {
         );
         assert_eq!(cell_char(&buf, 0, 0), '[');
         assert_eq!(cell_char(&buf, 0, 1), '[');
+    }
+
+    /// [`ButtonSpec::indicator`] on a stacked `Large` action tints the
+    /// icon glyph's own cell on the icon row, leaving the label row's
+    /// cells (and every other icon-row cell) at the item's own resting
+    /// background.
+    #[test]
+    fn large_action_indicator_tints_only_the_icon_cell() {
+        let area = Rect::new(0, 0, 10, 2);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let indicator = crate::types::Color::rgb(220, 20, 20);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Save");
+        spec.size = crate::primitives::button::ButtonSize::Large;
+        spec.indicator = Some(indicator);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("a"),
+                label: "Save".into(),
+                icon: Some("S".into()),
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &theme,
+            None,
+            None,
+        );
+
+        let row0: String = (0..area.width).map(|x| cell_char(&buf, x, 0)).collect();
+        let icon_col = row0.find('S').expect("icon glyph must paint") as u16;
+        assert_eq!(cell_bg(&buf, icon_col, 0), qc(indicator));
+        assert_eq!(cell_bg(&buf, icon_col + 1, 0), qc(theme.header_bg));
+        assert_eq!(cell_bg(&buf, 2, 1), qc(theme.header_bg));
     }
 
     /// The same [`crate::primitives::button::ButtonSize::Large`] action

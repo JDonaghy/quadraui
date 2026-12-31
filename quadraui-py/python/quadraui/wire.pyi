@@ -185,6 +185,7 @@ class Button(TypedDict):
     icon_gap: NotRequired[float]  # Gap, in surface-native pixels, between `Button::icon` and `Button::label`.
     icon_position: NotRequired[ButtonIconPosition]  # Where `Button::icon` paints relative to `Button::label`.
     id: WidgetId
+    indicator: NotRequired[Optional[Color]]  # Current-colour swatch painted as a bar under `Button::icon`.
     label: str  # Visible label.
     tooltip: NotRequired[Optional[str]]  # Hover tooltip text, shown via a host's own `crate::compose::HoverTooltipTracker` after `crate::Style::tooltip_delay_ms` of continuous pointer hover and hidden on pointer leave, a click, or a timeout.
     variant: NotRequired[ButtonVariant]
@@ -215,6 +216,7 @@ class ButtonSpec(TypedDict):
     icon: NotRequired[Optional[Icon]]
     icon_gap: NotRequired[float]
     icon_position: NotRequired[ButtonIconPosition]
+    indicator: NotRequired[Optional[Color]]  # Current-colour swatch painted as a bar under `Self::icon` — the Excel-style font-colour/fill-colour toolbar button, whose bar shows the colour a click would apply.
     label: str
     size: NotRequired[ButtonSize]  # Single-row (the default) or two-row icon-above-label stacked layout — see `ButtonSize`'s own doc for which rasteriser reads this today.
     tooltip: NotRequired[Optional[str]]

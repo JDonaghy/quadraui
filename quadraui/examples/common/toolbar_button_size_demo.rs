@@ -2,8 +2,11 @@
 //! [`gtk_toolbar_button_size`]).
 //!
 //! A three-row [`Toolbar`] with one plain `Action` ("Open", side-by-side
-//! icon + label), one top-level `Action` whose `spec.size` toggles
-//! between [`ButtonSize::Normal`] and [`ButtonSize::Large`], and a
+//! icon + label), one top-level `Action` ("New") whose `spec.size`
+//! toggles between [`ButtonSize::Normal`] and [`ButtonSize::Large`] and
+//! whose `spec` also carries an `indicator` (a red swatch, the current
+//! "font colour") at both sizes — Excel's own colour-button bar under
+//! the glyph (see `ButtonSpec::indicator`'s own doc) — and a
 //! ribbon-style `ToolbarButton::Group` captioned "Font" holding a
 //! permanently-`Large` "Bold" child beside a plain "Italic" one — the
 //! icon-above-label stacked layout a `Large` item resolves whenever the
@@ -59,6 +62,7 @@ impl ToolbarButtonSizeDemo {
         } else {
             ButtonSize::Normal
         };
+        new_spec.indicator = Some(Color::rgb(220, 20, 20));
         let mut bold_spec = ButtonSpec::new("Bold");
         bold_spec.size = ButtonSize::Large;
         Toolbar::new(WidgetId::new("demo:toolbar")).with_buttons(vec![

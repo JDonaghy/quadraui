@@ -190,6 +190,7 @@ export interface Button {
   icon_gap?: number; // Gap, in surface-native pixels, between `Button::icon` and `Button::label`.
   icon_position?: ButtonIconPosition; // Where `Button::icon` paints relative to `Button::label`.
   id: WidgetId;
+  indicator?: Color | null; // Current-colour swatch painted as a bar under `Button::icon`.
   label: string; // Visible label.
   tooltip?: string | null; // Hover tooltip text, shown via a host's own `crate::compose::HoverTooltipTracker` after `crate::Style::tooltip_delay_ms` of continuous pointer hover and hidden on pointer leave, a click, or a timeout.
   variant?: ButtonVariant;
@@ -223,6 +224,7 @@ export interface ButtonSpec {
   icon?: Icon | null;
   icon_gap?: number;
   icon_position?: ButtonIconPosition;
+  indicator?: Color | null; // Current-colour swatch painted as a bar under `Self::icon` — the Excel-style font-colour/fill-colour toolbar button, whose bar shows the colour a click would apply.
   label: string;
   size?: ButtonSize; // Single-row (the default) or two-row icon-above-label stacked layout — see `ButtonSize`'s own doc for which rasteriser reads this today.
   tooltip?: string | null;

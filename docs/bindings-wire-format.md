@@ -1405,6 +1405,7 @@ Declarative description of a standalone button.
 | `icon_gap` | `number` | no | Gap, in surface-native pixels, between `Button::icon` and `Button::label`. |
 | `icon_position` | `ButtonIconPosition` | no | Where `Button::icon` paints relative to `Button::label`. |
 | `id` | `WidgetId` | yes |  |
+| `indicator` | `Color \| null` | no | Current-colour swatch painted as a bar under `Button::icon`. |
 | `label` | `string` | yes | Visible label. |
 | `tooltip` | `string \| null` | no | Hover tooltip text, shown via a host's own `crate::compose::HoverTooltipTracker` after `crate::Style::tooltip_delay_ms` of continuous pointer hover and hidden on pointer leave, a click, or a timeout. |
 | `variant` | `ButtonVariant` | no |  |
@@ -1458,6 +1459,7 @@ Shared, kind-agnostic button description — the fields `Button` itself carries 
 | `icon` | `Icon \| null` | no |  |
 | `icon_gap` | `number` | no |  |
 | `icon_position` | `ButtonIconPosition` | no |  |
+| `indicator` | `Color \| null` | no | Current-colour swatch painted as a bar under `Self::icon` — the Excel-style font-colour/fill-colour toolbar button, whose bar shows the colour a click would apply. |
 | `label` | `string` | yes |  |
 | `size` | `ButtonSize` | no | Single-row (the default) or two-row icon-above-label stacked layout — see `ButtonSize`'s own doc for which rasteriser reads this today. |
 | `tooltip` | `string \| null` | no |  |

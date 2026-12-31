@@ -3517,6 +3517,49 @@ fn toolbar_button_size_click_large_group_child_fires_from_either_row() {
     }
 }
 
+/// "New"'s `spec.indicator` (a red swatch) tints its icon glyph's own
+/// cell background — the TUI degrade for a colour-button bar a real
+/// row has no spare line to paint under the icon — at both
+/// [`ButtonSize::Normal`] (the initial state) and, after `l` toggles
+/// it, [`ButtonSize::Large`]. "Open", with no `indicator`, keeps the
+/// item's own resting background on its icon cell throughout.
+#[test]
+fn toolbar_button_size_indicator_tints_the_icon_cell_at_both_sizes() {
+    let mut driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+    let expect_tinted = |driver: &TuiDriver<ToolbarButtonSizeDemo>| {
+        let (nx, ny) = driver
+            .find("+")
+            .unwrap_or_else(|| panic!("New icon must be visible:\n{}", driver.screen()));
+        let new_bg = driver
+            .style_at(nx as u16, ny as u16)
+            .expect("New icon cell must be on screen")
+            .bg;
+        assert_eq!(
+            new_bg,
+            quadraui::tui::testing::Color::Rgb(220, 20, 20),
+            "New's icon cell must tint with its spec's indicator colour:\n{}",
+            driver.screen()
+        );
+        let (ox, oy) = driver
+            .find("o")
+            .unwrap_or_else(|| panic!("Open icon must be visible:\n{}", driver.screen()));
+        let open_bg = driver
+            .style_at(ox as u16, oy as u16)
+            .expect("Open icon cell must be on screen")
+            .bg;
+        assert_ne!(
+            open_bg,
+            new_bg,
+            "Open carries no indicator, so its icon cell must not share New's tint:\n{}",
+            driver.screen()
+        );
+    };
+
+    expect_tinted(&driver); // ButtonSize::Normal, the initial state.
+    driver.type_char('l');
+    expect_tinted(&driver); // ButtonSize::Large, after the toggle.
+}
+
 // ─── ToolbarOverflowDemo: Clip / Wrap / Menu ────────────────────────────────
 
 /// A 50-column driver makes the demo's (viewport-width/2, floored at 24)
