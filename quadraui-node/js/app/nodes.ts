@@ -86,6 +86,7 @@ import type {
   Toolbar as ToolbarDescriptor,
   ToolbarVAlign,
   TreeRow as TreeRowDescriptor,
+  TreeRowActions,
   TreeStyle,
   TreeTableControllerNode as TreeTableControllerNodeDescriptor,
   ValidationState,
@@ -911,9 +912,16 @@ export interface TreeOptions extends Omit<LayoutOptions, "style"> {
   onSelection?: (paths: TreePath[]) => void;
   onContextMenu?: (path: TreePath, position: Point) => void;
   /**
-   * Fires on `RowAction`: a click on one of that row's
-   * `TreeRowDescriptor.actions` buttons. The row itself is not
-   * activated, selected, or expanded/collapsed.
+   * Per-row action buttons, by row path: each entry's `actions` paint at
+   * that row's right edge, before its badge, and a click on one fires
+   * `onRowAction` instead of clicking the row. A tree with any sends the
+   * `row_action_tree` wire kind; one without sends a plain `tree`.
+   */
+  rowActions?: TreeRowActions[];
+  /**
+   * Fires on `RowAction`: a click on one of that row's `rowActions`
+   * buttons. The row itself is not activated, selected, or
+   * expanded/collapsed.
    */
   onRowAction?: (path: TreePath, actionId: string) => void;
   /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
@@ -938,7 +946,7 @@ export interface TreeOptions extends Omit<LayoutOptions, "style"> {
  * `onSelection(paths)` on `SelectionSet` (with `selectionMode: "Multi"`, a
  * Ctrl/Cmd or Shift click); `onContextMenu(path, position)` on
  * `ContextMenuRequested` (a right-click); `onRowAction(path, actionId)` on
- * `RowAction` (a click on a row's `actions` button); `onScroll(scrollOffset)`
+ * `RowAction` (a click on a row's `rowActions` button); `onScroll(scrollOffset)`
  * on `ScrollChanged` -- see `scrollOffset`'s own doc.
  *
  * With `window` set, the tree asks for more rows through
@@ -956,6 +964,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     scrollOffset,
     scrollPx,
     window,
+    rowActions,
     onClick,
     onToggleExpand,
     onActivate,
@@ -979,6 +988,9 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
     if (scrollPx !== undefined) payload.scroll_px = scrollPx;
     if (window !== undefined) payload.items_window = window;
+    if (rowActions !== undefined && rowActions.length > 0) {
+      return { id: nodeId, row_action_tree: { tree: payload, row_actions: rowActions } };
+    }
     return { id: nodeId, tree: payload };
   }
 

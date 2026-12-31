@@ -81,6 +81,7 @@ if TYPE_CHECKING:
         ToolbarButton as ToolbarButtonDescriptor,
         Toolbar as ToolbarDescriptor,
         TreeRow as TreeRowDescriptor,
+        TreeRowActions,
         TreeStyle,
         TreeTableControllerNode as TreeTableControllerNodeDescriptor,
         ValidationState,
@@ -1382,6 +1383,7 @@ def Tree(
     on_selection: Optional[Callable[[list[list[int]]], None]] = None,
     on_context_menu: Optional[Callable[[list[int], Dict[str, float]], None]] = None,
     on_row_action: Optional[Callable[[list[int], str], None]] = None,
+    row_actions: Optional[Sequence["TreeRowActions"]] = None,
     scroll_offset: Optional[int] = None,
     scroll_px: Optional[float] = None,
     window: Optional["ItemsWindow"] = None,
@@ -1409,8 +1411,13 @@ def Tree(
     `selection_mode="Multi"`, a Ctrl/Cmd or Shift click);
     `on_context_menu(path, position)` on `ContextMenuRequested` (a
     right-click); `on_row_action(path, action_id)` on `RowAction` (a
-    click on one of that row's `TreeRowDescriptor["actions"]` buttons --
-    the row itself is not activated, selected, or expanded/collapsed).
+    click on one of that row's `row_actions` buttons -- the row itself is
+    not activated, selected, or expanded/collapsed).
+
+    `row_actions` is a list of `{"path": ..., "actions": [...]}` entries:
+    each `RowAction` paints at its row's right edge, before the badge. A
+    tree with any sends the `row_action_tree` wire kind; one without
+    sends a plain `tree`.
 
     `scroll_offset` is the first visible row, uncontrolled unless pinned:
     a wheel notch, a scrollbar gesture or a selection move into view
@@ -1453,7 +1460,11 @@ def Tree(
             payload["scroll_px"] = scroll_px
         if window is not None:
             payload["items_window"] = window
-        wire: Dict[str, Any] = {"id": node_id, "tree": payload}
+        wire: Dict[str, Any]
+        if row_actions:
+            wire = {"id": node_id, "row_action_tree": {"tree": payload, "row_actions": list(row_actions)}}
+        else:
+            wire = {"id": node_id, "tree": payload}
         _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
         return wire
 

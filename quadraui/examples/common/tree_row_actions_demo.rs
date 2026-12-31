@@ -1,7 +1,8 @@
-//! Backend-agnostic app code for the `TreeRow::actions` demo
-//! ([`tui_tree_row_actions`]) — a sidebar-shaped flat list where every
-//! row carries one [`quadraui::RowAction`] pin button at its right edge,
-//! reported back as [`quadraui::TreeEvent::RowAction`].
+//! Backend-agnostic app code for the per-row action button demo
+//! ([`tui_tree_row_actions`]) — a sidebar-shaped flat list, painted as a
+//! [`quadraui::RowActionTree`], where every row carries one
+//! [`quadraui::RowAction`] pin button at its right edge, reported back as
+//! [`quadraui::TreeEvent::RowAction`].
 //!
 //! A click on a row's pin button toggles that row into/out of `pinned`
 //! without selecting, activating, or otherwise touching the row itself
@@ -11,7 +12,7 @@
 //! default) and `Always` (shown on every row, whether hovered or not).
 //!
 //! TUI-only (see `CLAUDE.md`'s "One backend per issue"); the seam itself
-//! (`TreeRow::actions`, hit-testing, the event) is backend-neutral, but
+//! (`RowActionTree`, its hit regions, the event) is backend-neutral, but
 //! GTK/macOS/Win painting is explicitly out of scope here.
 //!
 //! Controls:
@@ -23,8 +24,9 @@
 
 use quadraui::{
     AppLogic, Backend, Color, Decoration, DrawsPrimitives, FrameTree, Icon, Key, NamedKey,
-    Reaction, Rect, RowAction, RowActionVisibility, SelectionMode, StatusBar, StatusBarSegment,
-    StyledText, TreeEvent, TreePath, TreeRow, TreeStyle, TreeView, UiEvent, WidgetId,
+    Reaction, Rect, RowAction, RowActionTree, RowActionVisibility, SelectionMode, StatusBar,
+    StatusBarSegment, StyledText, TreeEvent, TreePath, TreeRow, TreeRowActions, TreeStyle,
+    TreeView, UiEvent, WidgetId,
 };
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -77,21 +79,30 @@ impl TreeRowActionsDemo {
     }
 
     fn rows(&self) -> Vec<TreeRow> {
-        let visibility = self.visibility();
         LABELS
             .iter()
             .enumerate()
-            .map(|(i, label)| {
+            .map(|(i, label)| TreeRow {
+                path: vec![i as u16],
+                indent: 0,
+                icon: None,
+                text: StyledText::plain(*label),
+                badge: None,
+                is_expanded: None,
+                decoration: Decoration::Normal,
+                edit: None,
+            })
+            .collect()
+    }
+
+    /// One pin/unpin button per row, keyed by the row's path.
+    fn row_actions(&self) -> Vec<TreeRowActions> {
+        let visibility = self.visibility();
+        (0..LABELS.len())
+            .map(|i| {
                 let pinned = self.pinned.contains(&i);
-                TreeRow {
+                TreeRowActions {
                     path: vec![i as u16],
-                    indent: 0,
-                    icon: None,
-                    text: StyledText::plain(*label),
-                    badge: None,
-                    is_expanded: None,
-                    decoration: Decoration::Normal,
-                    edit: None,
                     actions: vec![RowAction {
                         id: "pin".to_string(),
                         icon: Icon::new("📌", if pinned { "UNPIN" } else { "PIN" }),
@@ -103,17 +114,20 @@ impl TreeRowActionsDemo {
             .collect()
     }
 
-    fn tree(&self) -> TreeView {
-        TreeView {
-            id: self.id,
-            rows: self.rows(),
-            selection_mode: SelectionMode::Single,
-            selected_path: self.selected.clone(),
-            scroll_offset: 0,
-            items_window: None,
-            scroll_px: None,
-            style: TreeStyle::default(),
-            has_focus: true,
+    fn tree(&self) -> RowActionTree {
+        RowActionTree {
+            tree: TreeView {
+                id: self.id,
+                rows: self.rows(),
+                selection_mode: SelectionMode::Single,
+                selected_path: self.selected.clone(),
+                scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
+                style: TreeStyle::default(),
+                has_focus: true,
+            },
+            row_actions: self.row_actions(),
         }
     }
 

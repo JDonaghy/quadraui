@@ -190,10 +190,15 @@ def test_tree_row_action_dispatches_to_on_row_action_not_on_click_or_on_toggle_e
                     "path": [0],
                     "indent": 0,
                     "icon": None,
-                    "text": {"spans": []},
+                    "text": {"spans": [{"text": "alpha"}]},
                     "badge": None,
                     "is_expanded": False,
-                    "actions": [{"id": "pin", "icon": {"glyph": "p", "fallback": "P"}, "tooltip": None, "visibility": "Always"}],
+                }
+            ],
+            row_actions=[
+                {
+                    "path": [0],
+                    "actions": [{"id": "pin", "icon": {"glyph": "p", "fallback": "PIN"}, "visibility": "Always"}],
                 }
             ],
             id="t:tree",
@@ -203,8 +208,10 @@ def test_tree_row_action_dispatches_to_on_row_action_not_on_click_or_on_toggle_e
         )
 
     app = App(20, 5, view=view)
-    app.push_event({"Tree": ["t:tree", {"RowAction": {"path": [0], "action_id": "pin"}}]})
     app.step()
+    # The action paints from the `row_action_tree` wire kind and the real
+    # hit-test resolves a press on it to `RowAction`.
+    _click_text(app, "PIN")
     assert acted == [([0], "pin")]
     assert clicked == []
     assert toggled == []

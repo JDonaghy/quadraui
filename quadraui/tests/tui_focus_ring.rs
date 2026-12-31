@@ -261,7 +261,6 @@ impl SidebarTree {
                     is_expanded: Some(false),
                     decoration: Default::default(),
                     edit: None,
-                    actions: Vec::new(),
                 },
                 quadraui::TreeRow {
                     path: vec![0, 0],
@@ -272,7 +271,6 @@ impl SidebarTree {
                     is_expanded: None,
                     decoration: Default::default(),
                     edit: None,
-                    actions: Vec::new(),
                 },
             ],
             selection_mode: quadraui::SelectionMode::Single,

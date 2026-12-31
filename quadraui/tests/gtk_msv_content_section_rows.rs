@@ -33,7 +33,6 @@ fn row(path: Vec<u16>, text: &str, header: bool) -> TreeRow {
             Decoration::Normal
         },
         edit: None,
-        actions: Vec::new(),
     }
 }
 

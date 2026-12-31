@@ -150,14 +150,16 @@ test("tree row action dispatches to onRowAction, not onClick or onToggleExpand",
             path: [0],
             indent: 0,
             icon: null,
-            text: { spans: [] },
+            text: { spans: [{ text: "alpha" }] },
             badge: null,
             is_expanded: false,
-            actions: [{ id: "pin", icon: { glyph: "p", fallback: "P" }, tooltip: null, visibility: "Always" }],
           },
         ],
         {
           id: "t:tree",
+          rowActions: [
+            { path: [0], actions: [{ id: "pin", icon: { glyph: "p", fallback: "PIN" }, visibility: "Always" }] },
+          ],
           onClick: (path: unknown, button: unknown) => clicked.push([path, button]),
           onToggleExpand: (path: unknown) => toggled.push(path),
           onRowAction: (path: unknown, actionId: string) => acted.push([path, actionId]),
@@ -165,7 +167,13 @@ test("tree row action dispatches to onRowAction, not onClick or onToggleExpand",
       ),
   });
 
-  app.pushEvent({ Tree: ["t:tree", { RowAction: { path: [0], action_id: "pin" } }] });
+  app.step();
+  // The action paints from the `row_action_tree` wire kind and the real
+  // hit-test resolves a press on it to `RowAction`.
+  const rows: string[] = app.screen().split("\n");
+  const y = rows.findIndex((line) => line.includes("PIN"));
+  assert.ok(y >= 0, `PIN painted:\n${rows.join("\n")}`);
+  app.pushEvent({ MouseDown: { button: "Left", position: { x: rows[y].indexOf("PIN") + 0.5, y }, modifiers: {} } });
   app.step();
   assert.deepEqual(acted, [[[0], "pin"]]);
   assert.deepEqual(clicked, []);

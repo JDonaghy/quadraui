@@ -881,7 +881,8 @@ pub use primitives::tooltip::{
 };
 pub use primitives::tree::{
     selected_paths_for_indices, RowAction, RowActionVisibility, TreeEvent, TreePaintState, TreeRow,
-    TreeRowEditState, TreeRowMeasure, TreeView, TreeViewHit, TreeViewLayout, VisibleTreeRow,
+    TreeRowActions, TreeRowEditState, TreeRowMeasure, TreeView, TreeViewHit, TreeViewLayout,
+    VisibleTreeRow,
 };
 pub use primitives::tree_table::{
     TreeTable, TreeTableEvent, TreeTableHit, TreeTableLayout, TreeTableModelEvent, TreeTableNode,
@@ -1015,6 +1016,13 @@ pub use compose::markdown::{
     markdown_rows, render_markdown_to_styled, render_markdown_to_styled_wrapped,
     wrap_rendered_markdown, CodeBlockRange, MarkdownRow, RenderedMarkdown,
 };
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub use compose::row_action_tree::{RowActionHit, RowActionTree, RowActionTreeLayout};
 #[cfg(any(
     feature = "gtk",
     feature = "tui",

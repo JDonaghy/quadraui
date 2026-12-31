@@ -1088,6 +1088,7 @@ export interface LayoutLeafNode {
   pipeline_view?: PipelineView;
   progress?: ProgressBar;
   radio_group?: RadioGroup;
+  row_action_tree?: RowActionTree;
   scripted_widget?: _LayoutLeafNodeScriptedWidget; // The payload of a `"scripted_widget"` layout-tree leaf: the id the widget was registered under through `register_scripted_widget` and this frame's `"props"`, defaulting to `Value::Null` when absent.
   scroll_view?: ScrollView;
   scrollbar?: Scrollbar;
@@ -1599,6 +1600,7 @@ export interface RenderFrameDict {
   pipeline_view?: PipelineView | null;
   progress?: ProgressBar | null;
   radio_group?: RadioGroup | null;
+  row_action_tree?: RowActionTree | null;
   scroll_view?: ScrollView | null;
   scrollbar?: Scrollbar | null;
   select?: Select | null;
@@ -1622,12 +1624,18 @@ export interface RenderFrameDict {
 /** What a render callback returns: a layout tree, or a flat frame with one optional descriptor per widget kind. */
 export type RenderOutput = LayoutNode | RenderFrameDict;
 
-/** One clickable action at a `TreeRow`'s right edge (e.g. a sidebar's pin/unpin button), reported as `TreeEvent::RowAction` instead of activating, selecting, or expanding/collapsing the row. */
+/** One clickable action at a tree row's right edge (e.g. a sidebar's pin/unpin button), reported as `TreeEvent::RowAction` instead of activating, selecting, or expanding/collapsing the row. */
 export interface RowAction {
   icon: Icon; // Painted through the same glyph/fallback resolution every other `Icon` field uses — `Icon::fallback` is what a TUI cell grid paints.
   id: string; // Stable identifier reported back in `TreeEvent::RowAction` — an app distinguishes "pin" from "unpin" (or several actions on the same row) by this, not by position.
   tooltip?: string | null; // Shown as a hover tooltip on backends that paint one (TUI has none to show it in).
   visibility?: RowActionVisibility;
+}
+
+/** A `TreeView` plus the `RowAction` buttons its rows carry. See the module docs. */
+export interface RowActionTree {
+  row_actions?: TreeRowActions[]; // Each row's buttons, by `TreeRow::path`.
+  tree: TreeView; // The tree, exactly as it would paint on its own.
 }
 
 /** When a `RowAction`'s icon actually paints. */
@@ -2199,7 +2207,6 @@ export type TreeEvent = { RowClicked: _TreeEventRowClicked; } | { RowDoubleClick
 
 /** One visible row in a `TreeView`. */
 export interface TreeRow {
-  actions?: RowAction[]; // Clickable buttons at the row's right edge, before the badge — a sidebar's per-row pin/unpin or inline Git action.
   badge?: Badge | null; // Right-aligned status indicator (e.g.
   decoration?: Decoration;
   edit?: TreeRowEditState | null; // When `Some`, backends render an inline text input in place of `text` and `badge`.
@@ -2208,6 +2215,12 @@ export interface TreeRow {
   is_expanded?: boolean | null; // `None` marks a leaf; `Some(true)` marks an expanded branch; `Some(false)` marks a collapsed branch.
   path: number[];
   text: StyledText;
+}
+
+/** The `RowAction`s of the tree row whose `TreeRow::path` is `path`, as a `RowActionTree` carries them alongside its `TreeView`. */
+export interface TreeRowActions {
+  actions: RowAction[]; // Its buttons, left to right.
+  path: number[]; // The row these actions sit on.
 }
 
 /** Inline editing state for a tree row. When present on a `TreeRow`, backends render a text input in place of the normal row label. */
@@ -2329,7 +2342,7 @@ export type Weekday = "Sunday" | "Monday" | "Tuesday" | "Wednesday" | "Thursday"
 export type WidgetId = string;
 
 /** Every leaf widget kind key a layout-tree leaf node may carry. */
-export type WidgetKind = "activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller";
+export type WidgetKind = "activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "row_action_tree" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller";
 
 /** What a binding's `widget_state(id)` reports for one id: the `quadraui::interactive::StateSummary` the widget painted under `id` keeps in its own state (selection, scroll, active tab, expansion), plus a `Split`'s divider ratio, which the host keeps. */
 export interface WidgetStateSnapshot {

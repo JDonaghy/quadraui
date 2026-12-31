@@ -2639,7 +2639,6 @@ impl DbClientApp {
                 is_expanded: Some(conn_expanded),
                 decoration: Decoration::Header,
                 edit: None,
-                actions: Vec::new(),
             });
             if !conn_expanded {
                 continue;
@@ -2655,7 +2654,6 @@ impl DbClientApp {
                 is_expanded: Some(schema_expanded),
                 decoration: Decoration::Normal,
                 edit: None,
-                actions: Vec::new(),
             });
             if !schema_expanded {
                 continue;
@@ -2676,7 +2674,6 @@ impl DbClientApp {
                     is_expanded: None,
                     decoration: Decoration::Normal,
                     edit: None,
-                    actions: Vec::new(),
                 });
             }
         }

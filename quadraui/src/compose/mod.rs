@@ -85,6 +85,15 @@ pub mod notification;
 mod palette_host;
 mod path_picker;
 pub mod ribbon;
+// Drives `TreeView`'s `Interactive` impl, which exists only where a
+// backend does.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub mod row_action_tree;
 mod shell_layout;
 pub mod sidebar;
 pub mod sidebar_panel_body;

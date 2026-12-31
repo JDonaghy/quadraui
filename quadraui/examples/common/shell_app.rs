@@ -505,7 +505,6 @@ fn file_row(path: &[u16], indent: u16, text: &str) -> TreeRow {
         is_expanded: None,
         decoration: Decoration::Normal,
         edit: None,
-        actions: Vec::new(),
     }
 }
 
@@ -519,6 +518,5 @@ fn dir_row(path: &[u16], indent: u16, text: &str) -> TreeRow {
         is_expanded: Some(true),
         decoration: Decoration::Header,
         edit: None,
-        actions: Vec::new(),
     }
 }

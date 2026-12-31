@@ -441,6 +441,13 @@ widget_kinds! {
         feature = "win",
         all(feature = "macos", target_os = "macos")
     ))]
+    "row_action_tree" => crate::RowActionTree,
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     "tree_table" => crate::TreeTable,
     #[cfg(any(
         feature = "gtk",
@@ -1332,7 +1339,6 @@ mod tests {
                     is_expanded: Some(false),
                     decoration: Decoration::Normal,
                     edit: None,
-                    actions: Vec::new(),
                 }],
                 selection_mode: SelectionMode::Single,
                 selected_path: None,

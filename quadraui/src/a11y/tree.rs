@@ -3440,7 +3440,6 @@ mod tests {
                     is_expanded: Some(true),
                     decoration: Decoration::default(),
                     edit: None,
-                    actions: Vec::new(),
                 },
                 TreeRow {
                     path: vec![0, 0],
@@ -3451,7 +3450,6 @@ mod tests {
                     is_expanded: None,
                     decoration: Decoration::default(),
                     edit: None,
-                    actions: Vec::new(),
                 },
                 TreeRow {
                     path: vec![0, 1],
@@ -3462,7 +3460,6 @@ mod tests {
                     is_expanded: None,
                     decoration: Decoration::default(),
                     edit: None,
-                    actions: Vec::new(),
                 },
                 TreeRow {
                     path: vec![1],
@@ -3473,7 +3470,6 @@ mod tests {
                     is_expanded: Some(false),
                     decoration: Decoration::default(),
                     edit: None,
-                    actions: Vec::new(),
                 },
             ],
             selection_mode: SelectionMode::Single,
@@ -3629,7 +3625,6 @@ mod tests {
                             is_expanded: None,
                             decoration: Decoration::default(),
                             edit: None,
-                            actions: Vec::new(),
                         }],
                         selection_mode: SelectionMode::Single,
                         selected_path: None,

@@ -674,6 +674,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`RenderFrameDict`](#wire-renderframedict)
 - [`RenderOutput`](#wire-renderoutput)
 - [`RowAction`](#wire-rowaction)
+- [`RowActionTree`](#wire-rowactiontree)
 - [`RowActionVisibility`](#wire-rowactionvisibility)
 - [`RowAlign`](#wire-rowalign)
 - [`ScrollAxis`](#wire-scrollaxis)
@@ -751,6 +752,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`ToolbarVAlign`](#wire-toolbarvalign)
 - [`TreeEvent`](#wire-treeevent)
 - [`TreeRow`](#wire-treerow)
+- [`TreeRowActions`](#wire-treerowactions)
 - [`TreeRowEditState`](#wire-treeroweditstate)
 - [`TreeStyle`](#wire-treestyle)
 - [`TreeTable`](#wire-treetable)
@@ -2948,6 +2950,7 @@ A widget leaf: an `id` plus exactly one widget-kind key holding that kind's desc
 | `pipeline_view` | `PipelineView` | no |  |
 | `progress` | `ProgressBar` | no |  |
 | `radio_group` | `RadioGroup` | no |  |
+| `row_action_tree` | `RowActionTree` | no |  |
 | `scripted_widget` | `_LayoutLeafNodeScriptedWidget` | no | The payload of a `"scripted_widget"` layout-tree leaf: the id the widget was registered under through `register_scripted_widget` and this frame's `"props"`, defaulting to `Value::Null` when absent. |
 | `scroll_view` | `ScrollView` | no |  |
 | `scrollbar` | `Scrollbar` | no |  |
@@ -3730,6 +3733,7 @@ A flat render frame: one optional descriptor per widget kind.
 | `pipeline_view` | `PipelineView \| null` | no |  |
 | `progress` | `ProgressBar \| null` | no |  |
 | `radio_group` | `RadioGroup \| null` | no |  |
+| `row_action_tree` | `RowActionTree \| null` | no |  |
 | `scroll_view` | `ScrollView \| null` | no |  |
 | `scrollbar` | `Scrollbar \| null` | no |  |
 | `select` | `Select \| null` | no |  |
@@ -3759,7 +3763,7 @@ Alias for `LayoutNode | RenderFrameDict`.
 <a id="wire-rowaction"></a>
 #### `RowAction`
 
-One clickable action at a `TreeRow`'s right edge (e.g. a sidebar's pin/unpin button), reported as `TreeEvent::RowAction` instead of activating, selecting, or expanding/collapsing the row.
+One clickable action at a tree row's right edge (e.g. a sidebar's pin/unpin button), reported as `TreeEvent::RowAction` instead of activating, selecting, or expanding/collapsing the row.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -3767,6 +3771,16 @@ One clickable action at a `TreeRow`'s right edge (e.g. a sidebar's pin/unpin but
 | `id` | `string` | yes | Stable identifier reported back in `TreeEvent::RowAction` — an app distinguishes "pin" from "unpin" (or several actions on the same row) by this, not by position. |
 | `tooltip` | `string \| null` | no | Shown as a hover tooltip on backends that paint one (TUI has none to show it in). |
 | `visibility` | `RowActionVisibility` | no |  |
+
+<a id="wire-rowactiontree"></a>
+#### `RowActionTree`
+
+A `TreeView` plus the `RowAction` buttons its rows carry. See the module docs.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `row_actions` | `TreeRowActions[]` | no | Each row's buttons, by `TreeRow::path`. |
+| `tree` | `TreeView` | yes | The tree, exactly as it would paint on its own. |
 
 <a id="wire-rowactionvisibility"></a>
 #### `RowActionVisibility`
@@ -4750,7 +4764,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `RowActivated` | `_TreeEventRowActivated` | Enter was pressed on the selected row (typically "open"). |
 | `ScrollChanged` | `_TreeEventScrollChanged` | A wheel, scrollbar or keyboard move scrolled the viewport: the app should store `scroll_offset` as the tree's new `TreeView::scroll_offset`. |
 | `ContextMenuRequested` | `_TreeEventContextMenuRequested` | Right-click on a row. |
-| `RowAction` | `_TreeEventRowAction` | A click landed on one of the row's `TreeRow::actions` buttons. |
+| `RowAction` | `_TreeEventRowAction` | A click landed on one of the row's `RowAction` buttons (a `RowActionTree`'s). |
 
 <a id="wire-treerow"></a>
 #### `TreeRow`
@@ -4759,7 +4773,6 @@ One visible row in a `TreeView`.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `actions` | `RowAction[]` | no | Clickable buttons at the row's right edge, before the badge — a sidebar's per-row pin/unpin or inline Git action. |
 | `badge` | `Badge \| null` | no | Right-aligned status indicator (e.g. |
 | `decoration` | `Decoration` | no |  |
 | `edit` | `TreeRowEditState \| null` | no | When `Some`, backends render an inline text input in place of `text` and `badge`. |
@@ -4768,6 +4781,16 @@ One visible row in a `TreeView`.
 | `is_expanded` | `boolean \| null` | no | `None` marks a leaf; `Some(true)` marks an expanded branch; `Some(false)` marks a collapsed branch. |
 | `path` | `number[]` | yes |  |
 | `text` | `StyledText` | yes |  |
+
+<a id="wire-treerowactions"></a>
+#### `TreeRowActions`
+
+The `RowAction`s of the tree row whose `TreeRow::path` is `path`, as a `RowActionTree` carries them alongside its `TreeView`.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `actions` | `RowAction[]` | yes | Its buttons, left to right. |
+| `path` | `number[]` | yes | The row these actions sit on. |
 
 <a id="wire-treeroweditstate"></a>
 #### `TreeRowEditState`
@@ -4990,7 +5013,7 @@ Alias for `string`.
 
 Every leaf widget kind key a layout-tree leaf node may carry.
 
-Alias for `"activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller"`.
+Alias for `"activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "row_action_tree" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller"`.
 
 <a id="wire-widgetstatesnapshot"></a>
 #### `WidgetStateSnapshot`

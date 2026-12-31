@@ -36,7 +36,6 @@ fn build_row(i: usize) -> TreeRow {
             Decoration::Normal
         },
         edit: None,
-        actions: Vec::new(),
     }
 }
 

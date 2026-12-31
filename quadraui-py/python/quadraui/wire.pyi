@@ -1112,6 +1112,7 @@ LayoutLeafNode = TypedDict(
         "pipeline_view": NotRequired[PipelineView],
         "progress": NotRequired[ProgressBar],
         "radio_group": NotRequired[RadioGroup],
+        "row_action_tree": NotRequired[RowActionTree],
         "scripted_widget": NotRequired[_LayoutLeafNodeScriptedWidget],  # The payload of a `"scripted_widget"` layout-tree leaf: the id the widget was registered under through `register_scripted_widget` and this frame's `"props"`, defaulting to `Value::Null` when absent.
         "scroll_view": NotRequired[ScrollView],
         "scrollbar": NotRequired[Scrollbar],
@@ -1629,6 +1630,7 @@ class RenderFrameDict(TypedDict):
     pipeline_view: NotRequired[Optional[PipelineView]]
     progress: NotRequired[Optional[ProgressBar]]
     radio_group: NotRequired[Optional[RadioGroup]]
+    row_action_tree: NotRequired[Optional[RowActionTree]]
     scroll_view: NotRequired[Optional[ScrollView]]
     scrollbar: NotRequired[Optional[Scrollbar]]
     select: NotRequired[Optional[Select]]
@@ -1652,11 +1654,16 @@ class RenderFrameDict(TypedDict):
 RenderOutput = Union[LayoutNode, RenderFrameDict]
 
 class RowAction(TypedDict):
-    """One clickable action at a `TreeRow`'s right edge (e.g. a sidebar's pin/unpin button), reported as `TreeEvent::RowAction` instead of activating, selecting, or expanding/collapsing the row."""
+    """One clickable action at a tree row's right edge (e.g. a sidebar's pin/unpin button), reported as `TreeEvent::RowAction` instead of activating, selecting, or expanding/collapsing the row."""
     icon: Icon  # Painted through the same glyph/fallback resolution every other `Icon` field uses — `Icon::fallback` is what a TUI cell grid paints.
     id: str  # Stable identifier reported back in `TreeEvent::RowAction` — an app distinguishes "pin" from "unpin" (or several actions on the same row) by this, not by position.
     tooltip: NotRequired[Optional[str]]  # Shown as a hover tooltip on backends that paint one (TUI has none to show it in).
     visibility: NotRequired[RowActionVisibility]
+
+class RowActionTree(TypedDict):
+    """A `TreeView` plus the `RowAction` buttons its rows carry. See the module docs."""
+    row_actions: NotRequired[List[TreeRowActions]]  # Each row's buttons, by `TreeRow::path`.
+    tree: TreeView  # The tree, exactly as it would paint on its own.
 
 # When a `RowAction`'s icon actually paints.
 RowActionVisibility = Literal['OnHover', 'Always']
@@ -2268,11 +2275,10 @@ class TreeEvent(TypedDict):
     RowActivated: NotRequired[_TreeEventRowActivated]  # Enter was pressed on the selected row (typically "open").
     ScrollChanged: NotRequired[_TreeEventScrollChanged]  # A wheel, scrollbar or keyboard move scrolled the viewport: the app should store `scroll_offset` as the tree's new `TreeView::scroll_offset`.
     ContextMenuRequested: NotRequired[_TreeEventContextMenuRequested]  # Right-click on a row.
-    RowAction: NotRequired[_TreeEventRowAction]  # A click landed on one of the row's `TreeRow::actions` buttons.
+    RowAction: NotRequired[_TreeEventRowAction]  # A click landed on one of the row's `RowAction` buttons (a `RowActionTree`'s).
 
 class TreeRow(TypedDict):
     """One visible row in a `TreeView`."""
-    actions: NotRequired[List[RowAction]]  # Clickable buttons at the row's right edge, before the badge — a sidebar's per-row pin/unpin or inline Git action.
     badge: NotRequired[Optional[Badge]]  # Right-aligned status indicator (e.g.
     decoration: NotRequired[Decoration]
     edit: NotRequired[Optional[TreeRowEditState]]  # When `Some`, backends render an inline text input in place of `text` and `badge`.
@@ -2281,6 +2287,11 @@ class TreeRow(TypedDict):
     is_expanded: NotRequired[Optional[bool]]  # `None` marks a leaf; `Some(true)` marks an expanded branch; `Some(false)` marks a collapsed branch.
     path: List[int]
     text: StyledText
+
+class TreeRowActions(TypedDict):
+    """The `RowAction`s of the tree row whose `TreeRow::path` is `path`, as a `RowActionTree` carries them alongside its `TreeView`."""
+    actions: List[RowAction]  # Its buttons, left to right.
+    path: List[int]  # The row these actions sit on.
 
 class TreeRowEditState(TypedDict):
     """Inline editing state for a tree row. When present on a `TreeRow`, backends render a text input in place of the normal row label."""
@@ -2419,7 +2430,7 @@ Weekday = Literal['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Frida
 WidgetId = str
 
 # Every leaf widget kind key a layout-tree leaf node may carry.
-WidgetKind = Literal['activity_bar', 'board', 'breadcrumbs', 'button', 'canvas', 'cell_grid', 'chart', 'chat', 'checkbox', 'combo_box', 'command_center', 'command_line', 'context_menu', 'data_table', 'date_picker', 'diff_view', 'editor', 'find_replace', 'form', 'icon_grid', 'image', 'list', 'markdown', 'menu_bar', 'message_list', 'minimap', 'multi_section_view', 'number_input', 'palette', 'password', 'pipeline_view', 'progress', 'radio_group', 'scripted_widget', 'scroll_view', 'scrollbar', 'select', 'slider', 'spinner', 'status_bar', 'switch', 'tab_bar', 'terminal', 'text_display', 'text_field', 'text_input', 'textarea', 'toolbar', 'tree', 'tree_table', 'tree_table_controller']
+WidgetKind = Literal['activity_bar', 'board', 'breadcrumbs', 'button', 'canvas', 'cell_grid', 'chart', 'chat', 'checkbox', 'combo_box', 'command_center', 'command_line', 'context_menu', 'data_table', 'date_picker', 'diff_view', 'editor', 'find_replace', 'form', 'icon_grid', 'image', 'list', 'markdown', 'menu_bar', 'message_list', 'minimap', 'multi_section_view', 'number_input', 'palette', 'password', 'pipeline_view', 'progress', 'radio_group', 'row_action_tree', 'scripted_widget', 'scroll_view', 'scrollbar', 'select', 'slider', 'spinner', 'status_bar', 'switch', 'tab_bar', 'terminal', 'text_display', 'text_field', 'text_input', 'textarea', 'toolbar', 'tree', 'tree_table', 'tree_table_controller']
 
 class WidgetStateSnapshot(TypedDict):
     """What a binding's `widget_state(id)` reports for one id: the `quadraui::interactive::StateSummary` the widget painted under `id` keeps in its own state (selection, scroll, active tab, expansion), plus a `Split`'s divider ratio, which the host keeps."""

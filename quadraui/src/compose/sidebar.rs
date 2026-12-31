@@ -1315,7 +1315,6 @@ mod contract {
                 is_expanded: expanded,
                 decoration: Decoration::Normal,
                 edit: None,
-                actions: Vec::new(),
             }
         }
 
