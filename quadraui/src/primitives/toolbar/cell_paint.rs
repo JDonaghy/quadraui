@@ -560,6 +560,7 @@ fn draw_toolbar_item(
             icon,
             enabled,
             is_active,
+            spec,
             ..
         } => {
             if let Some(large) = super::split_large_action(btn) {
@@ -605,14 +606,30 @@ fn draw_toolbar_item(
                     surface.put_char(item_x + dx, y, ' ', style);
                 }
             }
-            put_cells(
-                surface,
-                item_x,
-                text_row,
-                item_w,
-                split_button_cells(icon.as_deref(), label),
-                style,
-            );
+            // `ButtonSpec::indicator`'s cell degrade, same treatment as
+            // the `Action` arm above: tint the icon's own cells'
+            // background rather than painting a spare row. The icon
+            // sits right after the opening `[ ` (index 2), same as
+            // `split_button_cells` builds it.
+            let indicator = spec.as_ref().and_then(|s| s.indicator).filter(|_| *enabled);
+            let icon_cells = 2..2 + icon.as_deref().map_or(0, |s| s.chars().count());
+            let mut col: u16 = 0;
+            for (i, ch) in split_button_cells(icon.as_deref(), label)
+                .into_iter()
+                .enumerate()
+            {
+                let cw = char_cell_width(ch);
+                if col + cw > item_w {
+                    break;
+                }
+                let bg = if icon_cells.contains(&i) {
+                    indicator.unwrap_or(cell_bg)
+                } else {
+                    cell_bg
+                };
+                surface.put_char(item_x + col, text_row, ch, solid_style(cell_fg, bg));
+                col += cw;
+            }
         }
         ToolbarButton::MenuButton {
             id, label, icon, ..
@@ -3307,6 +3324,91 @@ mod tests {
         assert_eq!(cell_bg(&buf, icon_col, 0), qc(indicator));
         assert_eq!(cell_bg(&buf, icon_col + 1, 0), qc(theme.header_bg));
         assert_eq!(cell_bg(&buf, 2, 1), qc(theme.header_bg));
+    }
+
+    /// A `Normal`-size [`ToolbarButton::SplitButton`]'s
+    /// [`ButtonSpec::indicator`] degrades the same way a plain `Action`'s
+    /// does: tint the icon glyph's own cell, leave the rest of the pill
+    /// (including the trailing chevron) at the item's own resting
+    /// background. This is the Excel Font-colour/Fill-colour button's
+    /// own shape — a split button whose `spec` carries the current
+    /// colour.
+    #[test]
+    fn split_button_indicator_tints_only_the_icon_cell() {
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let indicator = crate::types::Color::rgb(220, 20, 20);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Font Color");
+        spec.indicator = Some(indicator);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::SplitButton {
+                id: WidgetId::new("a"),
+                label: "Font Color".into(),
+                icon: Some("A".into()),
+                menu: Vec::new(),
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+                spec: Some(spec),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &theme,
+            None,
+            None,
+        );
+
+        // `[ A Font Color │▾]` — the icon glyph lands at column 2.
+        assert_eq!(cell_char(&buf, 2, 0), 'A');
+        assert_eq!(cell_bg(&buf, 2, 0), qc(indicator));
+        assert_eq!(cell_bg(&buf, 4, 0), qc(theme.header_bg));
+    }
+
+    /// A disabled `SplitButton` never shows its indicator, same as a
+    /// disabled `Action`.
+    #[test]
+    fn disabled_split_button_indicator_is_suppressed() {
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buf = Buffer::empty(area);
+        let indicator = crate::types::Color::rgb(220, 20, 20);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Font Color");
+        spec.indicator = Some(indicator);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::SplitButton {
+                id: WidgetId::new("a"),
+                label: "Font Color".into(),
+                icon: Some("A".into()),
+                menu: Vec::new(),
+                enabled: false,
+                is_active: false,
+                tooltip: String::new(),
+                spec: Some(spec),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        assert_ne!(cell_bg(&buf, 2, 0), qc(indicator));
     }
 
     /// The same [`crate::primitives::button::ButtonSize::Large`] action

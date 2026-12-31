@@ -4413,6 +4413,7 @@ pub(crate) mod native_surface_paint {
                     icon,
                     enabled,
                     is_active,
+                    spec,
                     ..
                 } => {
                     let is_hovered = *enabled
@@ -4439,10 +4440,13 @@ pub(crate) mod native_surface_paint {
                     } else {
                         theme.foreground
                     };
+                    let indicator = spec.as_ref().and_then(|s| s.indicator).filter(|_| *enabled);
                     paint_split_content(
                         item,
-                        &action_text(label, icon.as_deref(), None),
+                        icon.as_deref(),
+                        label,
                         fg,
+                        indicator,
                         surface,
                         theme,
                         options,
@@ -4488,24 +4492,59 @@ pub(crate) mod native_surface_paint {
         }
     }
 
-    /// A non-`Large` split button's content in `slot`: `text` centred in
-    /// the primary half, a 1px divider, and the `▾` centred in the
-    /// trailing [`MENU_BUTTON_CARET_PX`] strip — the same strip
-    /// [`ToolbarLayout::split_chevron_extent`] hit-tests as the menu half.
+    /// A non-`Large` split button's content in `slot`: `icon`+`label`
+    /// centred in the primary half, a 1px divider, and the `▾` centred
+    /// in the trailing [`MENU_BUTTON_CARET_PX`] strip — the same strip
+    /// [`ToolbarLayout::split_chevron_extent`] hit-tests as the menu
+    /// half. `indicator`, when set, paints
+    /// [`button::native_surface_paint::paint_indicator_bar`] flush with
+    /// `slot`'s own bottom edge under the icon's span — the same
+    /// Excel-style swatch a spec-backed `Action`'s own
+    /// [`crate::primitives::button::ButtonSpec::indicator`] paints,
+    /// since a split button's primary half is otherwise painted
+    /// through `Action` (see [`split_primary_action`]'s own doc) for
+    /// everything but this one-row path.
+    #[allow(clippy::too_many_arguments)]
     fn paint_split_content(
         slot: Rect,
-        text: &str,
+        icon: Option<&str>,
+        label: &str,
         fg: Color,
+        indicator: Option<Color>,
         surface: &mut dyn PaintSurface,
         theme: &Theme,
         options: ToolbarPaintOptions,
     ) {
         let caret_w = super::MENU_BUTTON_CARET_PX.min(slot.width);
         let body_w = slot.width - caret_w;
-        let (tw, th) = surface.surface_measure_text(text);
-        let tx = slot.x + ((body_w - tw).max(0.0)) / 2.0;
-        let ty = valign_offset_y(options.valign, slot.y, slot.height, th);
-        surface.surface_draw_text_run(Rect::new(tx, ty, tw.max(0.0), th.max(0.0)), text, fg);
+        let (iw, ih) = icon.map_or((0.0, 0.0), |i| surface.surface_measure_text(i));
+        let (lw, lh) = if label.is_empty() {
+            (0.0, 0.0)
+        } else {
+            surface.surface_measure_text(label)
+        };
+        let (gap_w, _) = if icon.is_some() && !label.is_empty() {
+            surface.surface_measure_text(" ")
+        } else {
+            (0.0, 0.0)
+        };
+        let content_w = iw + gap_w + lw;
+        let content_h = ih.max(lh);
+        let mut x = slot.x + ((body_w - content_w).max(0.0)) / 2.0;
+        let ty = valign_offset_y(options.valign, slot.y, slot.height, content_h);
+        let mut icon_rect = None;
+        if let Some(icon) = icon {
+            let r = Rect::new(x, ty, iw, content_h);
+            surface.surface_draw_text_run(r, icon, fg);
+            icon_rect = Some(r);
+            x += iw + gap_w;
+        }
+        if !label.is_empty() {
+            surface.surface_draw_text_run(Rect::new(x, ty, lw.max(0.0), content_h), label, fg);
+        }
+        if let (Some(color), Some(icon_rect)) = (indicator, icon_rect) {
+            button::native_surface_paint::paint_indicator_bar(surface, icon_rect, slot, color);
+        }
         let divider_x = slot.x + body_w;
         let pad_y = (slot.height * 0.25).max(2.0);
         surface.surface_fill_rect(
@@ -4941,6 +4980,7 @@ pub(crate) mod native_surface_paint {
                     label,
                     icon,
                     enabled,
+                    spec,
                     ..
                 } => {
                     let fg = if !*enabled {
@@ -4950,8 +4990,17 @@ pub(crate) mod native_surface_paint {
                     } else {
                         theme.foreground
                     };
-                    let text = action_text(label, icon.as_deref(), None);
-                    paint_split_content(r, &text, fg, surface, theme, options);
+                    let indicator = spec.as_ref().and_then(|s| s.indicator).filter(|_| *enabled);
+                    paint_split_content(
+                        r,
+                        icon.as_deref(),
+                        label,
+                        fg,
+                        indicator,
+                        surface,
+                        theme,
+                        options,
+                    );
                     continue;
                 }
                 // A well-behaved `Group` never nests one of these; skip
@@ -6151,6 +6200,71 @@ pub(crate) mod native_surface_paint {
             assert!(
                 pill.x + pill.width > b.x + b.width - super::super::MENU_BUTTON_CARET_PX,
                 "the pill reaches into the chevron strip: {pill:?} in {b:?}"
+            );
+        }
+
+        /// A `Normal`-size [`ToolbarButton::SplitButton`]'s
+        /// [`crate::primitives::button::ButtonSpec::indicator`] — the
+        /// colour buttons' own shape, since Font colour and Fill colour
+        /// are split buttons with a swatch popup — paints a bar under
+        /// the icon the same way a spec-backed `Action`'s own indicator
+        /// does, not just the `Large`-stacked form.
+        #[test]
+        fn split_button_indicator_paints_a_bar_under_the_icon() {
+            let indicator = Color::rgb(220, 20, 20);
+            let mut spec = crate::primitives::button::ButtonSpec::new("Font Color");
+            spec.indicator = Some(indicator);
+            let bar =
+                Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::SplitButton {
+                    id: WidgetId::new("tb:fontcolor"),
+                    label: "Font Color".into(),
+                    icon: Some("A".into()),
+                    menu: vec![],
+                    enabled: true,
+                    is_active: false,
+                    tooltip: String::new(),
+                    spec: Some(spec),
+                }]);
+            let (_, surface) = paint_measured(&bar, None);
+
+            let (icon_rect, _, _) = run(&surface, "A");
+            let (bar_rect, color) = surface
+                .fills
+                .iter()
+                .find(|(_, c)| *c == indicator)
+                .map(|(r, c)| (*r, *c))
+                .expect("the indicator must paint a fill in its own colour");
+
+            assert_eq!(color, indicator);
+            assert!(
+                bar_rect.x >= icon_rect.x - 0.01
+                    && bar_rect.x + bar_rect.width <= icon_rect.x + icon_rect.width + 0.01,
+                "bar {bar_rect:?} must span the icon {icon_rect:?}"
+            );
+        }
+
+        /// A disabled split button never paints its indicator bar.
+        #[test]
+        fn disabled_split_button_paints_no_indicator_bar() {
+            let indicator = Color::rgb(220, 20, 20);
+            let mut spec = crate::primitives::button::ButtonSpec::new("Font Color");
+            spec.indicator = Some(indicator);
+            let bar =
+                Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::SplitButton {
+                    id: WidgetId::new("tb:fontcolor"),
+                    label: "Font Color".into(),
+                    icon: Some("A".into()),
+                    menu: vec![],
+                    enabled: false,
+                    is_active: false,
+                    tooltip: String::new(),
+                    spec: Some(spec),
+                }]);
+            let (_, surface) = paint_measured(&bar, None);
+
+            assert!(
+                !surface.fills.iter().any(|(_, c)| *c == indicator),
+                "a disabled split button must not paint an indicator bar"
             );
         }
 
