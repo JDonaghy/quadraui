@@ -373,15 +373,17 @@ pub fn wrap_rendered_markdown(
         let is_blockquote = plain.starts_with('\u{2502}');
 
         // Rows this original line produced, as `(output_row_idx,
-        // original_byte_range_covered, extra_prefix_bytes)`. Used below to
-        // remap `links` onto the row (and local byte offset within that
-        // row's own plain text) that still holds the link's text after
-        // wrapping.
-        let mut rows_for_line: Vec<(usize, Range<usize>, usize)> = Vec::new();
+        // original_byte_range_covered, extra_prefix_bytes, char_map)`.
+        // Used below to remap `links` onto the row (and local byte offset
+        // within that row's own plain text) that still holds the link's
+        // text after wrapping. `char_map` is
+        // [`align_wrapped_segment`]'s `(original_byte, row_byte)` table for
+        // a wrapped row, `None` for a row copied verbatim.
+        let mut rows_for_line: Vec<(usize, Range<usize>, usize, Option<CharMap>)> = Vec::new();
 
         if no_wrap.contains(&i) || display_width(plain) <= width {
             // No wrapping needed: copy the line as-is.
-            rows_for_line.push((out.lines.len(), 0..plain.len(), 0));
+            rows_for_line.push((out.lines.len(), 0..plain.len(), 0, None));
             out.lines.push(styled.clone());
             out.line_text.push(plain.clone());
             out.line_scales.push(scale);
@@ -428,18 +430,14 @@ pub fn wrap_rendered_markdown(
                     0
                 };
                 out.line_scales.push(seg_scale);
-                // Locate this segment inside `plain` by substring search
-                // from the cursor rather than by summing lengths: a
-                // dropped boundary space (and a mid-row whitespace run
-                // collapsed to one space) both mean `seg_plain` isn't
-                // simply `plain[search_from..][..seg_plain.len()]`.
-                let orig_start = plain[search_from..]
-                    .find(seg_plain.as_str())
-                    .map(|off| search_from + off)
-                    .unwrap_or(search_from);
-                let orig_end = (orig_start + seg_plain.len()).min(plain.len());
-                rows_for_line.push((out.lines.len() - 1, orig_start..orig_end, prefix_len));
-                search_from = orig_end;
+                // Align this segment against `plain` char by char from the
+                // cursor rather than by summing lengths or substring search:
+                // a dropped boundary space and a mid-row whitespace run
+                // collapsed to one space both mean `seg_plain` isn't a
+                // verbatim slice of `plain`.
+                let (orig_range, map) = align_wrapped_segment(plain, search_from, &seg_plain);
+                search_from = orig_range.end;
+                rows_for_line.push((out.lines.len() - 1, orig_range, prefix_len, Some(map)));
             }
         }
 
@@ -452,15 +450,25 @@ pub fn wrap_rendered_markdown(
             if *line_idx != i {
                 continue;
             }
-            let Some((out_idx, orig_range, prefix_len)) = rows_for_line
+            let Some((out_idx, orig_range, prefix_len, map)) = rows_for_line
                 .iter()
-                .find(|(_, orig_range, _)| orig_range.contains(&range.start))
+                .find(|(_, orig_range, _, _)| orig_range.contains(&range.start))
             else {
                 continue;
             };
-            let local_start = range.start - orig_range.start + prefix_len;
             let clipped_end = range.end.min(orig_range.end);
-            let local_end = clipped_end - orig_range.start + prefix_len;
+            let (local_start, local_end) = match map {
+                None => (
+                    range.start - orig_range.start,
+                    clipped_end - orig_range.start,
+                ),
+                Some(map) => {
+                    let row_len = out.line_text[*out_idx].len() - prefix_len;
+                    let start = row_byte_for(map, row_len, range.start);
+                    (start, row_byte_for(map, row_len, clipped_end).max(start))
+                }
+            };
+            let (local_start, local_end) = (local_start + prefix_len, local_end + prefix_len);
             out.links
                 .push((*out_idx, local_start..local_end, url.clone()));
         }
@@ -488,6 +496,58 @@ pub fn wrap_rendered_markdown(
     // rows are produced.
 
     out
+}
+
+/// `(original_byte, row_byte)` pairs, ascending — see [`align_wrapped_segment`].
+type CharMap = Vec<(usize, usize)>;
+
+/// Aligns one wrapped row's text `seg` against the original line `plain`,
+/// starting at byte `from`, and returns the original byte range the row
+/// covers plus an ascending `(original_byte, row_byte)` table with one entry
+/// per row char that came from `plain`.
+///
+/// `wrap_spans` drops the whitespace it breaks on and collapses a mid-row
+/// whitespace run to one space, so `seg` is `plain` minus some whitespace:
+/// a whitespace char in `plain` with no counterpart in `seg` is skipped,
+/// anything else pairs one-to-one. Every offset is a char boundary of its
+/// own string, so slicing with either side never panics.
+fn align_wrapped_segment(plain: &str, from: usize, seg: &str) -> (Range<usize>, CharMap) {
+    let mut map = Vec::new();
+    let mut orig = plain[from..]
+        .char_indices()
+        .map(|(o, c)| (from + o, c))
+        .peekable();
+    let mut start = None;
+    let mut end = from;
+    for (seg_off, sc) in seg.char_indices() {
+        while let Some(&(_, pc)) = orig.peek() {
+            if pc != sc && pc.is_whitespace() && !sc.is_whitespace() {
+                orig.next();
+            } else {
+                break;
+            }
+        }
+        if sc.is_whitespace() && !orig.peek().is_some_and(|&(_, pc)| pc.is_whitespace()) {
+            // Whitespace the wrap produced with no source char here.
+            continue;
+        }
+        let Some((orig_off, pc)) = orig.next() else {
+            break;
+        };
+        start.get_or_insert(orig_off);
+        end = orig_off + pc.len_utf8();
+        map.push((orig_off, seg_off));
+    }
+    (start.unwrap_or(from)..end, map)
+}
+
+/// The row byte the original byte `orig` lands on, through an
+/// [`align_wrapped_segment`] table: the first row char at or past `orig`,
+/// or `row_len` when `orig` is past every char the row holds.
+fn row_byte_for(map: &[(usize, usize)], row_len: usize, orig: usize) -> usize {
+    map.iter()
+        .find(|&&(o, _)| o >= orig)
+        .map_or(row_len, |&(_, r)| r)
 }
 
 /// One visual row of a wrapped [`RenderedMarkdown`] document, ready for a
@@ -2863,6 +2923,32 @@ mod tests {
             "nested row must still indent further than its parent after markdown_rows; \
              top={top_text:?} nested={nested_text:?}"
         );
+    }
+
+    /// A wrapped line whose segments aren't verbatim substrings of its
+    /// plain text (a whitespace run next to multibyte chars) still wraps
+    /// without slicing `line_text` off a char boundary, and every
+    /// remapped link range stays valid into its row's text.
+    #[test]
+    fn wrap_rendered_markdown_keeps_multibyte_rows_on_char_boundaries() {
+        let theme = Theme::default();
+        let docs = [
+            "*  =\u{2eed0}\u{daa2a} \u{ea426} ab cd ef gh ij kl mn",
+            "x  \u{daa2a}\u{daa2a}  \u{ea426}é [l](u) \u{2eed0}  yy zz",
+            "Ѩ\t¥  🕴 ж\u{feff}  ﱫ [link ж](u)  \u{202e}Ⱥ Ⱥ Ⱥ Ⱥ",
+        ];
+        for doc in docs {
+            let base = render_markdown_to_styled(doc, &theme);
+            for width in 1..24 {
+                let wrapped = wrap_rendered_markdown(&base, &theme, width);
+                for (row, range, _) in &wrapped.links {
+                    assert!(
+                        wrapped.line_text[*row].get(range.clone()).is_some(),
+                        "link {range:?} invalid into row {row} at width {width} for {doc:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
