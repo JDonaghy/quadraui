@@ -253,6 +253,57 @@ fn f2_with_no_selection_is_ignored() {
 }
 
 #[test]
+fn left_arrow_after_edit_moves_the_caret_without_losing_the_buffer() {
+    let mut driver = driver();
+    select_alice_col0(&mut driver);
+    driver.press_named(NamedKey::F(2));
+    driver.type_char('X');
+    assert_eq!(
+        driver.app().widget.editing.as_deref().map(|e| e.cursor),
+        Some(1),
+        "typing 'X' at the seeded caret (offset 0) leaves it just past the inserted char"
+    );
+
+    driver.press_named(NamedKey::Left);
+    assert_eq!(
+        applied(&driver).last(),
+        Some(&DataTableEvent::CellEditChanged {
+            row: 0,
+            col: 0,
+            edit: CellEditState {
+                text: "Xalice".into(),
+                cursor: 0,
+                selection_anchor: None,
+                placeholder: None,
+            },
+        }),
+        "a caret-only move with no text change still reports CellEditChanged"
+    );
+    assert_eq!(
+        driver
+            .app()
+            .widget
+            .editing
+            .as_deref()
+            .map(|e| (e.text.as_str(), e.cursor)),
+        Some(("Xalice", 0)),
+        "Left moves the caret back to the start without touching the buffer"
+    );
+
+    driver.type_char('Y');
+    assert_eq!(
+        driver
+            .app()
+            .widget
+            .editing
+            .as_deref()
+            .map(|e| e.text.as_str()),
+        Some("YXalice"),
+        "typing after Left inserts at the moved caret, proving it really moved"
+    );
+}
+
+#[test]
 fn plain_typing_with_no_active_edit_does_not_start_one() {
     let mut driver = driver();
     select_alice_col0(&mut driver);
